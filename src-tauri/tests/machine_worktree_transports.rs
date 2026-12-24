@@ -370,7 +370,9 @@ async fn scenario(root: &Path) {
     let proxy_address = proxy.local_addr().unwrap();
     let loss = tokio::spawn(async move {
         let (mut downstream, _) = proxy.accept().await.unwrap();
-        let mut upstream = tokio::net::TcpStream::connect(tunnel_address).await.unwrap();
+        let mut upstream = tokio::net::TcpStream::connect(tunnel_address)
+            .await
+            .unwrap();
         let mut request = Vec::new();
         loop {
             let b = downstream.read_u8().await.unwrap();

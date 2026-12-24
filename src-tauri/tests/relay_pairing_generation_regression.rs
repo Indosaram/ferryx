@@ -191,26 +191,26 @@ async fn a11_joint_fixture(inject_failure: bool) {
     let (relay_origin, relay) = serve(state).await;
     let router = ferryx_lib::remote::server::create_remote_router(daemon.remote_state().clone())
         .layer(axum::middleware::from_fn(
-        move |request: axum::extract::Request, next: axum::middleware::Next| {
-            let gate = gate.clone();
-            async move {
-                let lose = request.headers().contains_key("x-a11-lose-reply");
-                let response = next.run(request).await;
-                if lose {
-                    let (parts, body) = response.into_parts();
-                    let bytes = axum::body::to_bytes(body, 65536).await.unwrap();
-                    let (sent, release) = gate.lock().await.take().unwrap();
-                    sent.send((parts.status, bytes.clone())).unwrap();
-                    timeout(LIMIT, release.notified())
-                        .await
-                        .expect("client did not release the held relay response");
-                    axum::response::Response::from_parts(parts, axum::body::Body::from(bytes))
-                } else {
-                    response
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let gate = gate.clone();
+                async move {
+                    let lose = request.headers().contains_key("x-a11-lose-reply");
+                    let response = next.run(request).await;
+                    if lose {
+                        let (parts, body) = response.into_parts();
+                        let bytes = axum::body::to_bytes(body, 65536).await.unwrap();
+                        let (sent, release) = gate.lock().await.take().unwrap();
+                        sent.send((parts.status, bytes.clone())).unwrap();
+                        timeout(LIMIT, release.notified())
+                            .await
+                            .expect("client did not release the held relay response");
+                        axum::response::Response::from_parts(parts, axum::body::Body::from(bytes))
+                    } else {
+                        response
+                    }
                 }
-            }
-        },
-    ));
+            },
+        ));
     let (direct, gateway) = serve_router(router).await;
     let reverse = RelayClient::with_identity(
         &relay_origin,
@@ -689,7 +689,7 @@ async fn machine_http_transport() {
             let SessionTransport::Attached { secure, .. } = transport else {
                 panic!("expected an attached transport");
             };
-            tokio::spawn(proxy_secure_to_gateway(secure, machine_far))
+            secure
         };
         let client_attach = attach_relay_session(
             &base,
@@ -699,11 +699,12 @@ async fn machine_http_transport() {
             "1",
             client_dir.path(),
         );
-        let (machine_splice, secure) = timeout(LIMIT, async {
+        let (machine_secure, secure) = timeout(LIMIT, async {
             tokio::join!(machine_attach, client_attach)
         })
         .await
         .unwrap();
+        let machine_splice = tokio::spawn(proxy_secure_to_gateway(machine_secure, machine_far));
         let (mut device, device_far) = tokio::io::duplex(256 * 1024);
         let device_splice = tokio::spawn(proxy_secure_to_gateway(secure.unwrap(), device_far));
 

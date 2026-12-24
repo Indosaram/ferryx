@@ -114,7 +114,10 @@ impl PairedDevice {
 
     async fn carry(&self, local: tokio::net::TcpStream) {
         let (status, session) = self.allocate(&self.machine_id).await;
-        assert_eq!(status, 200, "relay refused an end-to-end session: {session}");
+        assert_eq!(
+            status, 200,
+            "relay refused an end-to-end session: {session}"
+        );
         let secure = attach_relay_session(
             &self.relay,
             session["sessionId"].as_str().unwrap(),

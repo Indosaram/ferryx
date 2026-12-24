@@ -191,7 +191,13 @@ async fn plaintext_relay_reaches_no_gateway_route() {
         let path = route
             .path
             .split('/')
-            .map(|part| if part.starts_with('{') { "item-1" } else { part })
+            .map(|part| {
+                if part.starts_with('{') {
+                    "item-1"
+                } else {
+                    part
+                }
+            })
             .collect::<Vec<_>>()
             .join("/");
         let target = format!("/host/m1{path}");
