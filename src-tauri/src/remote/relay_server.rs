@@ -27,6 +27,7 @@
 //! machine); paired sessions do not count. Pairing expires after 30 seconds; sends
 //! time out after 30 seconds and sessions after their kind's lifetime.
 
+use crate::account::relay_routes::MachineCapabilityStatus;
 use crate::remote::account_gateway::{
     bot_ack, bot_reason, lease_ack, lease_reason, AccountGateway, AccountGatewayError,
     AccountRefusal, AccountRole, AuthorizeCallerRequest, BackfillDeviceKeyRequest,
@@ -47,7 +48,8 @@ use crate::remote::protocol::{
     SupervisorHolderLookup, SupervisorLeaseAck, SupervisorLeaseAcquire, SupervisorLeaseOutcome,
     SupervisorLeaseQuery, SupervisorLeaseRelease, SupervisorLeaseRenew, SupervisorLeaseRequest,
     SupervisorTokenClaim, WsBridgeOpen, WsBridgeReady, DAEMON_CAPABILITIES_HEADER,
-    DAEMON_WS_BRIDGE_BATCHED_CAPABILITY, SUPERVISOR_LEASE_CAPABILITY, WS_BRIDGE_VERSION,
+    DAEMON_WS_BRIDGE_BATCHED_CAPABILITY, HOME_RELAY_CAPABILITY, SUPERVISOR_LEASE_CAPABILITY,
+    WS_BRIDGE_VERSION,
 };
 use crate::remote::relay_node::control::{self as relay_node, NodeHub};
 pub use crate::remote::state::DEFAULT_RELAY_URL;
@@ -1993,6 +1995,18 @@ impl RelayState {
             .lock()
             .get(machine)
             .is_some_and(|channel| channel.supports(capability))
+    }
+
+    /// Whether `machine` may be routed to a data node, from its live control channel.
+    pub fn home_relay_status(&self, machine: &str) -> MachineCapabilityStatus {
+        match self.inner.control_channels.lock().get(machine) {
+            Some(channel) if channel.tx.is_closed() => MachineCapabilityStatus::Offline,
+            Some(channel) if channel.supports(HOME_RELAY_CAPABILITY) => {
+                MachineCapabilityStatus::Supported
+            }
+            Some(_) => MachineCapabilityStatus::Unsupported,
+            None => MachineCapabilityStatus::Offline,
+        }
     }
 
     /// The largest message the data half of `session_id` may send; the default for an unknown
@@ -13518,6 +13532,29 @@ pub(crate) mod tests {
             },
         );
         assert_eq!(state.inner.duplex_bridges.load(Ordering::Relaxed), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn only_a_live_machine_that_advertises_the_home_relay_may_be_routed() {
+        let state = test_state(vec!["test-machine-token".into()]);
+        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
+        let status = || state.home_relay_status("browser-machine");
+        assert_eq!(status(), MachineCapabilityStatus::Offline);
+
+        let _control = bridge_control(&base, Some("wsBridgeV2, homeRelayV1")).await;
+        assert_eq!(status(), MachineCapabilityStatus::Supported);
+
+        // It reconnects with what every released daemon advertises.
+        let older = DAEMON_WS_BRIDGE_CAPABILITIES
+            .split(", ")
+            .map(str::to_string);
+        let (_, notices, ..) =
+            state.register_control_channel_handle("browser-machine".into(), older.collect());
+        assert_eq!(status(), MachineCapabilityStatus::Unsupported);
+        // That channel's socket task ended, but its registration is not cleaned up yet.
+        drop(notices);
+        assert_eq!(status(), MachineCapabilityStatus::Offline);
         server.abort();
     }
 

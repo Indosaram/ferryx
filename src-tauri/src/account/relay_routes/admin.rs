@@ -13,10 +13,12 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::*;
-use crate::account::service::{bearer, parse_json, run_account_blocking};
+use crate::account::service::{bearer, parse_json, run_account_blocking, AccountState};
 use crate::account::store::now_secs;
 
 const ADMIN_BODY_LIMIT_BYTES: usize = 16 * 1024;
+/// The generated token has 64 bytes; this bounds one an operator sets.
+const MIN_ADMIN_TOKEN_BYTES: usize = 32;
 
 /// SHA-256 of the admin token, or nothing on a standby that has no token yet.
 #[derive(Clone)]
@@ -25,8 +27,10 @@ pub struct AdminAuth(Option<String>);
 impl AdminAuth {
     pub fn from_plaintext_token(token: &str) -> Result<Self, String> {
         let trimmed = token.trim();
-        if trimmed.is_empty() {
-            return Err("admin token must not be empty".into());
+        if trimmed.len() < MIN_ADMIN_TOKEN_BYTES {
+            return Err(format!(
+                "admin token is too short; it needs at least {MIN_ADMIN_TOKEN_BYTES} bytes"
+            ));
         }
         Ok(Self(Some(token_hash(trimmed))))
     }
@@ -56,24 +60,26 @@ impl AdminAuth {
 #[derive(Clone)]
 pub struct AdminState {
     data_dir: PathBuf,
+    /// Where machines and account clients reach this control relay.
+    control_origins: [String; 2],
     auth: AdminAuth,
-    capability_probe: Option<MachineCapabilityProbe>,
+    capability_probe: MachineCapabilityProbe,
 }
 
 impl AdminState {
-    pub fn new(data_dir: impl Into<PathBuf>, auth: AdminAuth) -> Self {
+    /// Administers the nodes and routes of `account`'s store. `route assign` asks
+    /// `capability_probe` about the machine for every node other than `node-0`.
+    pub fn new(
+        account: &AccountState,
+        auth: AdminAuth,
+        capability_probe: MachineCapabilityProbe,
+    ) -> Self {
         Self {
-            data_dir: data_dir.into(),
+            data_dir: account.data_dir.clone(),
+            control_origins: [account.relay_origin.clone(), account.origin.clone()],
             auth,
-            capability_probe: None,
+            capability_probe,
         }
-    }
-
-    /// Installs the live directory-channel check `route assign` consults for every node other
-    /// than `node-0`. Without one, assignment does not check the machine.
-    pub fn with_capability_probe(mut self, probe: MachineCapabilityProbe) -> Self {
-        self.capability_probe = Some(probe);
-        self
     }
 }
 
@@ -115,8 +121,13 @@ async fn add_node_handler(
 ) -> Result<(StatusCode, Json<RegisteredNode>), ApiError> {
     state.auth.verify(&headers)?;
     let body: AddNodeBody = parse_json(body).await?;
+    let origin = validate_node_origin(&body.origin)
+        .and_then(|origin| {
+            check_origin_against_control(&origin, &state.control_origins).map(|()| origin)
+        })
+        .map_err(RouteError::into_api_error)?;
     let registered = store_op(&state, move |dir| {
-        register_node_in(dir, &body.node_id, &body.origin)
+        register_node_in(dir, &body.node_id, &origin)
     })
     .await?;
     tracing::info!(node_id = %registered.node.node_id, "relay node added");
@@ -204,19 +215,17 @@ async fn assign_route_handler(
     validate_assign_node_id(&body.node_id).map_err(RouteError::into_api_error)?;
 
     if body.node_id != CONTROL_NODE_ID {
-        if let Some(probe) = &state.capability_probe {
-            let refusal = match probe(&body.machine_id) {
-                MachineCapabilityStatus::Supported => None,
-                MachineCapabilityStatus::Unsupported => {
-                    Some(RouteError::HomeRelayUnsupported(body.machine_id.clone()))
-                }
-                MachineCapabilityStatus::Offline => {
-                    Some(RouteError::MachineOffline(body.machine_id.clone()))
-                }
-            };
-            if let Some(refusal) = refusal {
-                return Err(refusal.into_api_error());
+        let refusal = match (state.capability_probe)(&body.machine_id) {
+            MachineCapabilityStatus::Supported => None,
+            MachineCapabilityStatus::Unsupported => {
+                Some(RouteError::HomeRelayUnsupported(body.machine_id.clone()))
             }
+            MachineCapabilityStatus::Offline => {
+                Some(RouteError::MachineOffline(body.machine_id.clone()))
+            }
+        };
+        if let Some(refusal) = refusal {
+            return Err(refusal.into_api_error());
         }
     }
 
@@ -293,10 +302,20 @@ mod tests {
     #[tokio::test]
     async fn admin_endpoint_auth_capability_hook_and_malformed_input() {
         let dir = seeded_dir();
-        let token = "admin-secret-token";
+        let token = "admin-secret-token-of-32-bytes-or-more";
+        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(
+            dir.path().join("mail"),
+        ));
+        let account = AccountState::new(dir.path(), "https://account.example.com", mailer)
+            .with_relay_origin("https://relay.example.com");
         let state = Arc::new(AdminState::new(
-            dir.path(),
+            &account,
             AdminAuth::from_plaintext_token(token).unwrap(),
+            Arc::new(|machine_id| match machine_id {
+                "m-legacy" => MachineCapabilityStatus::Unsupported,
+                "m-offline" => MachineCapabilityStatus::Offline,
+                _ => MachineCapabilityStatus::Supported,
+            }),
         ));
         let (base, server) = spawn_admin_server(Arc::clone(&state)).await;
         let client = reqwest::Client::builder()
@@ -336,6 +355,21 @@ mod tests {
             (
                 "nodes",
                 r#"{"nodeId":"node-1","origin":"http://node-1.example.com"}"#,
+                "INVALID_NODE_ORIGIN",
+            ),
+            (
+                "nodes",
+                r#"{"nodeId":"node-1","origin":"http://127.0.0.1:9001"}"#,
+                "INVALID_NODE_ORIGIN",
+            ),
+            (
+                "nodes",
+                r#"{"nodeId":"node-1","origin":"https://relay.example.com."}"#,
+                "INVALID_NODE_ORIGIN",
+            ),
+            (
+                "nodes",
+                r#"{"nodeId":"node-1","origin":"https://account.example.com"}"#,
                 "INVALID_NODE_ORIGIN",
             ),
             (
@@ -419,15 +453,6 @@ mod tests {
         let err_json: Value = res.json().await.unwrap();
         assert_eq!(err_json["code"], "NODE_DRAINING");
 
-        let probed_state = Arc::new(
-            AdminState::new(dir.path(), AdminAuth::from_plaintext_token(token).unwrap())
-                .with_capability_probe(Arc::new(|machine_id| match machine_id {
-                    "m-legacy" => MachineCapabilityStatus::Unsupported,
-                    "m-offline" => MachineCapabilityStatus::Offline,
-                    _ => MachineCapabilityStatus::Supported,
-                })),
-        );
-        let (probed_base, probed_server) = spawn_admin_server(probed_state).await;
         let res = client
             .post(format!("{base}/internal/admin/v1/nodes/node-1/activate"))
             .bearer_auth(token)
@@ -437,7 +462,7 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
 
         let res = client
-            .post(format!("{probed_base}/internal/admin/v1/routes/assign"))
+            .post(format!("{base}/internal/admin/v1/routes/assign"))
             .bearer_auth(token)
             .json(&json!({
                 "machineId": "m-legacy",
@@ -453,7 +478,7 @@ mod tests {
         );
 
         let res = client
-            .post(format!("{probed_base}/internal/admin/v1/routes/assign"))
+            .post(format!("{base}/internal/admin/v1/routes/assign"))
             .bearer_auth(token)
             .json(&json!({
                 "machineId": "m-offline",
@@ -469,7 +494,7 @@ mod tests {
         );
 
         let res = client
-            .post(format!("{probed_base}/internal/admin/v1/routes/assign"))
+            .post(format!("{base}/internal/admin/v1/routes/assign"))
             .bearer_auth(token)
             .json(&json!({
                 "machineId": "m-offline",
@@ -522,6 +547,17 @@ mod tests {
         assert_eq!(routes_json["routes"][0]["machineId"], "m-offline");
 
         server.abort();
-        probed_server.abort();
+    }
+
+    #[test]
+    fn a_short_admin_token_is_refused_without_repeating_it() {
+        for short in ["", "   ", "0123456789012345678901234567890 "] {
+            let Err(refusal) = AdminAuth::from_plaintext_token(short) else {
+                panic!("{short:?} must be refused");
+            };
+            assert!(refusal.contains("32 bytes"), "{refusal}");
+            assert!(!refusal.contains("0123456789"), "{refusal}");
+        }
+        assert!(AdminAuth::from_plaintext_token("01234567890123456789012345678901").is_ok());
     }
 }

@@ -152,6 +152,10 @@ pub const DAEMON_WS_BRIDGE_BATCHED_CAPABILITY: &str = "wsBridgeV2";
 /// `wsBridgeV1` so a relay that predates `wsBridgeV2` still splices for it.
 pub const DAEMON_WS_BRIDGE_CAPABILITIES: &str = "wsBridgeV1, wsBridgeV2";
 
+/// Capability a daemon advertises in [`DAEMON_CAPABILITIES_HEADER`] when it can move its data
+/// traffic to a home relay node. Only such a machine may be routed to a node.
+pub const HOME_RELAY_CAPABILITY: &str = "homeRelayV1";
+
 /// Version carried by every ws-bridge handshake frame.
 pub const WS_BRIDGE_VERSION: u8 = 1;
 

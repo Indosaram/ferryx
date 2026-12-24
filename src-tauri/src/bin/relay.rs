@@ -45,6 +45,7 @@ use ferryx_lib::account::origin::{
 };
 use ferryx_lib::account::relay_routes::admin::{admin_router, AdminAuth, AdminState};
 use ferryx_lib::account::relay_routes::validate_node_origin;
+use ferryx_lib::account::service::AccountState;
 use ferryx_lib::account::store::{lock_account_dir, random_token};
 use ferryx_lib::remote::relay_client::is_loopback_host;
 use ferryx_lib::remote::relay_server::{
@@ -470,6 +471,17 @@ fn resolve_server_admin_auth(
     AdminAuth::from_plaintext_token(&read_non_empty_token_file(&path)?)
 }
 
+/// The admin API of this process: `route assign` asks the relay's live control channels.
+fn relay_admin_state(
+    account: &AccountState,
+    auth: AdminAuth,
+    relay: &RelayState,
+) -> Arc<AdminState> {
+    let relay = relay.clone();
+    let probe = Arc::new(move |machine_id: &str| relay.home_relay_status(machine_id));
+    Arc::new(AdminState::new(account, auth, probe))
+}
+
 /// Writes through a rename, so a crash or a full disk never leaves an empty token file behind.
 fn write_new_token_file(path: &Path) -> Result<(), String> {
     use std::io::Write as _;
@@ -733,7 +745,7 @@ async fn main() {
     };
     let mailer = ferryx_lib::account::mailer::create_production_mailer(Some(data_dir.join("mail")));
     let account_state = Arc::new(
-        ferryx_lib::account::service::AccountState::new(&data_dir, &origin, mailer)
+        AccountState::new(&data_dir, &origin, mailer)
             .with_relay_origin(relay_origin)
             .with_deployment_mode(config.deployment_mode)
             .with_proxy_headers(proxy_headers),
@@ -746,7 +758,7 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    let admin_state = Arc::new(AdminState::new(&data_dir, admin_auth));
+    let admin_state = relay_admin_state(&account_state, admin_auth, &state);
 
     let account_public_key = config.account_public_key.or_else(|| {
         account_state
@@ -821,6 +833,7 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferryx_lib::account::relay_routes::MachineCapabilityStatus;
     use std::collections::HashMap;
 
     fn parse(args: &[&str], env: &[(&str, &str)]) -> Result<RelayConfig, String> {
@@ -1101,6 +1114,85 @@ mod tests {
         assert!(AdminAuth::unconfigured().verify(&headers).is_err());
     }
 
+    #[test]
+    fn a_short_operator_admin_token_stops_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("operator-token");
+        std::fs::write(&file, "short-secret\n").unwrap();
+        let file = file.to_str().unwrap();
+        for env in [
+            ("FERRYX_RELAY_ADMIN_TOKEN", "short-secret"),
+            ("FERRYX_RELAY_ADMIN_TOKEN_FILE", file),
+        ] {
+            let config = parse(&[], &[env]).unwrap();
+            let Err(refusal) = resolve_server_admin_auth(&config, dir.path(), false) else {
+                panic!("{} must refuse a short token", env.0);
+            };
+            assert!(refusal.contains("too short"), "{refusal}");
+            assert!(!refusal.contains("short-secret"), "{refusal}");
+        }
+    }
+
+    /// Runs one admin command against `origin`. No token is in the options: the CLI reads the
+    /// control host's data directory.
+    async fn run_admin_cli(
+        origin: &str,
+        data_dir: &Path,
+        args: &[&str],
+    ) -> Result<serde_json::Value, (String, String)> {
+        let mut args = args.to_vec();
+        args.extend(["--control-origin", origin]);
+        let Ok(RelayCliAction::Admin(command, options)) = parse_cli(&args, &[]) else {
+            panic!("{args:?} must parse as an admin command");
+        };
+        execute_admin_command(&command, &options, Some(data_dir))
+            .await
+            .map(|out| serde_json::from_str(&out).unwrap())
+    }
+
+    async fn serve_app(app: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (origin, server)
+    }
+
+    #[tokio::test]
+    async fn the_running_relay_refuses_unsafe_nodes_and_unconnected_machines() {
+        ferryx_lib::install_crypto_provider();
+        let dir = tempfile::tempdir().unwrap();
+        let mailer = Arc::new(ferryx_lib::account::mailer::FileMailer::with_dir(
+            dir.path().join("mail"),
+        ));
+        let account = AccountState::new(dir.path(), "https://account.example.com", mailer)
+            .with_relay_origin("https://relay.example.com");
+        let config = parse(&[], &[]).unwrap();
+        let auth = resolve_server_admin_auth(&config, dir.path(), false).unwrap();
+        let relay = RelayState::new(vec![]);
+        let (origin, server) =
+            serve_app(admin_router(relay_admin_state(&account, auth, &relay))).await;
+        let run = async |args: &[&str]| run_admin_cli(&origin, dir.path(), args).await;
+
+        for unsafe_origin in ["https://relay.example.com.", "http://127.0.0.1:9001"] {
+            let refused = run(&["node", "add", "node-1", unsafe_origin]).await;
+            assert_eq!(refused.unwrap_err().0, "INVALID_NODE_ORIGIN");
+        }
+        run(&["node", "add", "node-1", "https://node-1.example.com"])
+            .await
+            .expect("node add");
+        let refused = run(&["route", "assign", "mistyped", "node-1"]).await;
+        assert_eq!(refused.unwrap_err().0, "MACHINE_OFFLINE");
+        let routes = run(&["route", "list"]).await.unwrap();
+        assert_eq!(routes["routes"], serde_json::json!([]));
+        run(&["route", "assign", "mistyped", "node-0"])
+            .await
+            .expect("control itself needs no capability");
+
+        server.abort();
+    }
+
     #[tokio::test]
     async fn mounted_admin_router_handles_cli_happy_and_refusal_flows() {
         ferryx_lib::install_crypto_provider();
@@ -1108,37 +1200,24 @@ mod tests {
         let mailer = Arc::new(ferryx_lib::account::mailer::FileMailer::with_dir(
             dir.path().join("mail"),
         ));
-        let account_state = Arc::new(ferryx_lib::account::service::AccountState::new(
+        let account_state = Arc::new(AccountState::new(
             dir.path(),
             "http://127.0.0.1:8787",
             mailer,
         ));
         let config = parse(&[], &[]).unwrap();
         let auth = resolve_server_admin_auth(&config, dir.path(), false).unwrap();
-        let admin_state = Arc::new(AdminState::new(dir.path(), auth));
+        // No daemon connects in this test, so the machine the flow assigns is declared capable.
+        let probe = Arc::new(|machine_id: &str| match machine_id {
+            "m1" => MachineCapabilityStatus::Supported,
+            _ => MachineCapabilityStatus::Offline,
+        });
+        let admin_state = Arc::new(AdminState::new(&account_state, auth, probe));
         let app = relay_router_with_account(RelayState::new(vec![]), None, Some(account_state))
             .merge(admin_router(admin_state));
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-        // No token in the options: the CLI reads the control host's data directory.
-        let run = |args: &'static [&'static str]| {
-            let origin = origin.clone();
-            let data_dir = dir.path().to_path_buf();
-            async move {
-                let mut args = args.to_vec();
-                args.extend(["--control-origin", &origin]);
-                let Ok(RelayCliAction::Admin(command, options)) = parse_cli(&args, &[]) else {
-                    panic!("{args:?} must parse as an admin command");
-                };
-                execute_admin_command(&command, &options, Some(&data_dir))
-                    .await
-                    .map(|out| serde_json::from_str::<serde_json::Value>(&out).unwrap())
-            }
-        };
+        let (origin, server) = serve_app(app).await;
+        let run = async |args: &[&str]| run_admin_cli(&origin, dir.path(), args).await;
 
         let added = run(&["node", "add", "node-1", "https://node-1.example.com"])
             .await
