@@ -275,8 +275,8 @@ Remote desktop starts on the tunnel and may then move its UDP media to a direct 
 both ends advertise `DIRECT_PATH_ECHO`, the client decides from measurements:
 
 - Ten echoes go to every candidate address, 100 ms apart, and replies are awaited for up to 500 ms
-  after the last one (1.4 s in all). A candidate with fewer than 7 replies is out; the lowest median round trip wins. A reply counts only when it comes from the address that was
-  asked.
+  after the last one (1.4 s in all). A candidate with fewer than 7 replies is out; the lowest
+  median round trip wins. A reply counts only when it comes from the address that was asked.
 - The winner is used only when it is at most 1.25 times the tunnel's round trip, or at most 10 ms
   more. Without a tunnel sample it must be at most 150 ms.
 - On the direct path the client sends one echo a second. Media returns to the tunnel after 3
