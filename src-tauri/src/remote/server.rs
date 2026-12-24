@@ -14565,12 +14565,12 @@ impl axum::serve::Listener for GatewayListener {
 }
 
 impl RemoteServerHandle {
-    /// Prepare a replacement without changing the active listener or relay publication.
-    pub(crate) async fn prepare_relay(
-        state: Arc<RemoteGatewayState>,
+    /// Everything a relay start needs from the configuration and this machine, checked without
+    /// touching the running gateway: the relay origin and the machine identity.
+    pub(crate) async fn check_relay(
+        state: &Arc<RemoteGatewayState>,
         relay_url: Option<&str>,
-        address: SocketAddr,
-    ) -> Result<crate::remote::relay_client::RelayClient, String> {
+    ) -> Result<(String, crate::remote::auth::MachineIdentity), String> {
         let url = relay_url
             .map(str::trim)
             .filter(|url| !url.is_empty())
@@ -14580,9 +14580,19 @@ impl RemoteServerHandle {
             crate::remote::relay_client::is_insecure_relay_allowed(),
         )
         .map_err(|error| format!("Invalid relay configuration: {error}"))?;
-        let identity = load_gateway_identity(Arc::clone(&state))
+        let identity = load_gateway_identity(Arc::clone(state))
             .await
             .map_err(|_| "Machine identity unavailable".to_string())?;
+        Ok((url.to_owned(), identity))
+    }
+
+    /// Prepare a replacement without changing the active listener or relay publication.
+    pub(crate) async fn prepare_relay(
+        state: Arc<RemoteGatewayState>,
+        relay_url: Option<&str>,
+        address: SocketAddr,
+    ) -> Result<crate::remote::relay_client::RelayClient, String> {
+        let (url, identity) = Self::check_relay(&state, relay_url).await?;
         let client = match std::env::var("FERRYX_MACHINE_TOKEN")
             .ok()
             .filter(|token| !token.trim().is_empty())
@@ -14655,6 +14665,35 @@ impl RemoteServerHandle {
         }
         task
     }
+
+    /// [`Self::stop`] that returns once the relay client ended and every address this gateway
+    /// listened on can be bound again. Answers those addresses.
+    pub(crate) async fn stop_and_release(self) -> Vec<SocketAddr> {
+        let addresses: Vec<_> = self.listeners.iter().map(|l| l.local_addr).collect();
+        if let Some(relay_task) = self.stop() {
+            // Aborted by `stop`: a cancellation is the expected outcome.
+            let _ = relay_task.await;
+        }
+        wait_until_released(&addresses).await;
+        addresses
+    }
+}
+
+/// Waits until no listener holds any of `addresses`. Our own sockets are closed by then, but a
+/// child process forked meanwhile keeps a copy until its exec. An address another program holds
+/// is given up after a few seconds; the bind that follows reports it.
+pub(crate) async fn wait_until_released(addresses: &[SocketAddr]) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    for address in addresses {
+        while tokio::time::Instant::now() < deadline {
+            match tokio::net::TcpListener::bind(address).await {
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                _ => break,
+            }
+        }
+    }
 }
 
 /// Binds a single listener and spawns the axum server loop on it, wiring the
@@ -14689,7 +14728,10 @@ async fn bind_and_serve(
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
     let epoch = track_bound_address.then(|| {
-        *state.bound_address.write() = Some(local_addr.to_string());
+        // Held over the epoch change, so a previous listener that is just ending either clears
+        // its own address before this one is published or sees the new epoch and clears nothing.
+        let mut bound_address = state.bound_address.write();
+        *bound_address = Some(local_addr.to_string());
         state
             .primary_listener_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -14718,14 +14760,15 @@ async fn bind_and_serve(
         .await
         .ok();
 
-        if epoch.is_some_and(|epoch| {
-            state_clone
-                .primary_listener_epoch
-                .load(std::sync::atomic::Ordering::SeqCst)
-                == epoch
-        }) {
+        let Some(epoch) = epoch else { return };
+        let mut bound_address = state_clone.bound_address.write();
+        if state_clone
+            .primary_listener_epoch
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == epoch
+        {
+            *bound_address = None;
             *state_clone.is_running.write() = false;
-            *state_clone.bound_address.write() = None;
             // The gateway is no longer serving, so it must stop advertising itself: a stale
             // origin would send every later attach into a refused connect before the relay
             // fallback ran.

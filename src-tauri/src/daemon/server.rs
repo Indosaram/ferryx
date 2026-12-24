@@ -14681,53 +14681,57 @@ impl DaemonServer {
             .await
             .map_err(|error| error.to_string());
         }
+        if config.mode == RemoteNetworkMode::Relay {
+            RemoteServerHandle::check_relay(&self.remote_state, config.relay_url.as_deref())
+                .await?;
+        }
+        // Every mode binds the same loopback port (so does the loopback-only grant listener of an
+        // `Off` gateway): the running gateway has to release it before the next one starts.
+        let released = self.release_gateway().await;
         if config.mode == RemoteNetworkMode::Off {
-            let prev_handle = self.remote_server_handle.lock().take();
-            if let Some(handle) = prev_handle {
-                handle.stop();
-            }
             *self.remote_state.config.write() = config;
-            *self.remote_state.is_running.write() = false;
-            *self.remote_state.bound_address.write() = None;
             self.remote_state
                 .persist_config()
                 .map_err(|error| format!("Failed to persist remote gateway config: {error}"))?;
             return Ok(());
         }
 
-        // An `Off` gateway that is running is the loopback-only grant listener, which holds the
-        // loopback port the new mode binds: release it first.
-        if prev_config.mode == RemoteNetworkMode::Off {
-            let grant_handle = self.remote_server_handle.lock().take();
-            if let Some(handle) = grant_handle {
-                handle.stop();
-                *self.remote_state.is_running.write() = false;
-                *self.remote_state.bound_address.write() = None;
-            }
+        let Err(error) = self.start_gateway(config).await else {
+            return Ok(());
+        };
+        self.release_gateway().await;
+        let Some(addresses) = released.filter(|_| prev_config.mode != RemoteNetworkMode::Off)
+        else {
+            *self.remote_state.config.write() = prev_config;
+            return Err(error);
+        };
+        crate::remote::server::wait_until_released(&addresses).await;
+        match self.start_gateway(prev_config).await {
+            Ok(()) => Err(error),
+            Err(restore) => Err(format!(
+                "{error}. The previous remote access mode could not be restarted: {restore}"
+            )),
         }
-        let prev_running = *self.remote_state.is_running.read();
-        let prev_address = self.remote_state.bound_address.read().clone();
-        *self.remote_state.config.write() = config.clone();
+    }
 
-        match start_remote_server(Arc::clone(&self.remote_state)).await {
-            Ok((handle, _addr)) => {
-                let prev_handle = self.remote_server_handle.lock().take();
-                if let Some(h) = prev_handle {
-                    h.stop();
-                }
-                *self.remote_server_handle.lock() = Some(handle);
-                self.remote_state
-                    .persist_config()
-                    .map_err(|error| format!("Failed to persist remote gateway config: {error}"))?;
-                Ok(())
-            }
-            Err(err) => {
-                *self.remote_state.config.write() = prev_config;
-                *self.remote_state.is_running.write() = prev_running;
-                *self.remote_state.bound_address.write() = prev_address;
-                Err(err)
-            }
-        }
+    /// Stops the running gateway and waits until its addresses are free. `None`: none was running.
+    async fn release_gateway(&self) -> Option<Vec<std::net::SocketAddr>> {
+        let handle = self.remote_server_handle.lock().take()?;
+        let addresses = handle.stop_and_release().await;
+        *self.remote_state.is_running.write() = false;
+        *self.remote_state.bound_address.write() = None;
+        self.remote_state.published_origins.write().clear();
+        Some(addresses)
+    }
+
+    /// Starts the gateway `config` asks for and saves it. The previous one is released already.
+    async fn start_gateway(&self, config: RemoteGatewayConfig) -> Result<(), String> {
+        *self.remote_state.config.write() = config;
+        let (handle, _address) = start_remote_server(Arc::clone(&self.remote_state)).await?;
+        *self.remote_server_handle.lock() = Some(handle);
+        self.remote_state
+            .persist_config()
+            .map_err(|error| format!("Failed to persist remote gateway config: {error}"))
     }
 
     pub async fn pump_sequenced_stream<W>(
