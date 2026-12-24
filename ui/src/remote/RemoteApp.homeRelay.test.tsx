@@ -88,8 +88,7 @@ describe("RemoteApp with a home node", () => {
     await act(async () => { render(<RemoteApp />); });
     await waitFor(() => expect(tunnelOrigins).toContain(NODE.replace("https:", "wss:")));
 
-    // The node saw allocations only, and nothing left in plaintext to any relay. The page's own
-    // origin is asked without a credential whether it serves accounts.
+    // The node saw allocations only, and nothing left in plaintext to any relay.
     const relayed = requests.filter(({ url }) => new URL(url).origin !== window.location.origin);
     expect(new Set(relayed.map(({ url }) => url))).toEqual(new Set([`${NODE}/api/v1/attach/session?e2e=1`]));
     expect(new Set(relayed.map(({ init }) => init?.body))).toEqual(new Set([JSON.stringify({ machineId: MACHINE })]));
