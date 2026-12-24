@@ -5098,7 +5098,7 @@ pub mod commands {
                 &entry.shared.audio,
                 device_name,
             )
-                .map_err(|error| rd_error(RD_INVALID_OPTIONS, error.to_string()))
+            .map_err(|error| rd_error(RD_INVALID_OPTIONS, error.to_string()))
         })
         .await
     }
