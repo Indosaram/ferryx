@@ -563,6 +563,10 @@ def owner_unharmed(before, marker):
     for name, digest in before["kept"].items():
         if name == ".ferryx/supervisors.json" and now["kept"][name] != digest:
             harm.append("%s changed" % name)
+    for folder, names in before["folders"].items():
+        gone = sorted(set(names) - set(now["folders"].get(folder, [])))
+        if gone:
+            harm.append("%s lost %s" % (folder, ", ".join(gone)))
     crossed = []
     for folder in list(now["folders"]) + [os.path.dirname(repo) for repo in now["stores"]]:
         crossed += [os.path.join(folder, path) for path in files_with(folder, marker)]
