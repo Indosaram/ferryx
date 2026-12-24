@@ -156,6 +156,10 @@ pub const DAEMON_WS_BRIDGE_CAPABILITIES: &str = "wsBridgeV1, wsBridgeV2";
 /// traffic to a home relay node. Only such a machine may be routed to a node.
 pub const HOME_RELAY_CAPABILITY: &str = "homeRelayV1";
 
+/// Header on the control upgrade to a data node: the epoch of the route that led the daemon there,
+/// in decimal.
+pub const ROUTE_EPOCH_HEADER: &str = "x-ferryx-route-epoch";
+
 /// Version carried by every ws-bridge handshake frame.
 pub const WS_BRIDGE_VERSION: u8 = 1;
 

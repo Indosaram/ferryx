@@ -44,7 +44,7 @@ use crate::remote::relay_server::RelayState;
 
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// A node that made no request for this long holds nothing any more.
-const NODE_SILENCE_LIMIT: Duration = Duration::from_secs(45);
+pub(super) const NODE_SILENCE_LIMIT: Duration = Duration::from_secs(45);
 /// How long a node may serve an account session's answer without asking again. A session stays
 /// watched for that long even when a snapshot sent meanwhile does not list it yet.
 const SESSION_ANSWER_TTL: Duration = Duration::from_secs(60);
@@ -89,6 +89,8 @@ struct NodeLink {
 
 struct NodeView {
     last_request: Instant,
+    /// The last heartbeat that reached this process, whether or not the store took it.
+    last_heartbeat: Option<tokio::time::Instant>,
     revision: u64,
     state: Option<NodeState>,
     machines: HashMap<String, Held>,
@@ -101,6 +103,8 @@ struct NodeView {
 
 struct Held {
     channel_generation: Option<u64>,
+    /// The route epoch the node admitted the machine under.
+    route_epoch: u64,
     /// What the node was last told.
     standing: MachineStanding,
 }
@@ -121,6 +125,7 @@ impl NodeHub {
                 wake: Notify::new(),
                 view: Mutex::new(NodeView {
                     last_request: Instant::now(),
+                    last_heartbeat: None,
                     revision: 0,
                     state: None,
                     machines: HashMap::new(),
@@ -149,16 +154,30 @@ impl NodeHub {
         machines
     }
 
-    /// Whether a node that still talks to control holds `machine_id`'s control channel.
-    pub(crate) fn holds_channel(&self, machine_id: &str) -> bool {
-        self.links().iter().any(|link| {
-            let view = link.view.lock();
-            view.last_request.elapsed() < NODE_SILENCE_LIMIT
-                && view
-                    .machines
-                    .get(machine_id)
-                    .is_some_and(|held| held.channel_generation.is_some())
-        })
+    /// The node that holds `machine_id`'s control channel and still talks to control, with the
+    /// route epoch it admitted the machine under. The newest when a move left two.
+    pub(crate) fn admitted(&self, machine_id: &str) -> Option<(String, u64)> {
+        self.nodes
+            .lock()
+            .iter()
+            .filter_map(|(node_id, link)| {
+                let view = link.view.lock();
+                let held = view.machines.get(machine_id)?;
+                let live = held.channel_generation.is_some()
+                    && view.last_request.elapsed() < NODE_SILENCE_LIMIT;
+                live.then(|| (node_id.clone(), held.route_epoch))
+            })
+            .max_by_key(|(_, route_epoch)| *route_epoch)
+    }
+
+    pub(super) fn held_by(&self, node_id: &str) -> Vec<String> {
+        let link = self.link(node_id);
+        let view = link.view.lock();
+        view.machines.keys().cloned().collect()
+    }
+
+    pub(super) fn last_heartbeat(&self, node_id: &str) -> Option<tokio::time::Instant> {
+        self.link(node_id).view.lock().last_heartbeat
     }
 
     /// Tells the nodes that hold one of `machines`, whose owners were found stopped.
@@ -441,6 +460,7 @@ async fn admit(
         .admit_node_machine(ControlAdmissionRequest {
             machine_id: request.machine_id.clone(),
             public_key: request.public_key.clone(),
+            route_epoch: None,
         })
         .await?;
     // The same rule as control's own admission, except that a node never creates the binding.
@@ -464,6 +484,7 @@ async fn admit(
         request.machine_id.clone(),
         Held {
             channel_generation: Some(request.channel_generation),
+            route_epoch: request.route_epoch,
             standing: MachineStanding {
                 machine_id: request.machine_id,
                 enrollment_id: admission.enrollment_id.clone(),
@@ -503,6 +524,7 @@ async fn heartbeat(
         let link = api.link(&node);
         let _turn = link.turn.read().await;
         let mut view = link.view.lock();
+        view.last_heartbeat = Some(tokio::time::Instant::now());
         for lost in request.lost {
             // A later admission of the same machine outlives a late loss report.
             if let Some(held) = view.machines.get_mut(&lost.machine_id).filter(|held| {
@@ -517,6 +539,7 @@ async fn heartbeat(
     let record = blocking(move || Ok(heartbeat_in(&data_dir, &node.node_id, now_secs())?)).await?;
     answer(HeartbeatAnswer {
         state: record.state,
+        origin: Some(record.origin),
     })
 }
 
@@ -541,10 +564,13 @@ async fn snapshot(
     for session in request.sessions {
         sessions.entry(session).or_insert(now);
     }
-    let channels: HashMap<String, Option<u64>> = request
+    let channels: HashMap<String, (Option<u64>, u64)> = request
         .machines
         .iter()
-        .map(|machine| (machine.machine_id.clone(), machine.channel_generation))
+        .map(|machine| {
+            let channel = (machine.channel_generation, machine.route_epoch);
+            (machine.machine_id.clone(), channel)
+        })
         .collect();
     let held: Vec<(String, Option<String>)> = request
         .machines
@@ -573,8 +599,10 @@ async fn snapshot(
         .iter()
         .filter(|standing| standing.access != MachineAccess::Revoked)
         .map(|standing| {
+            let (channel_generation, route_epoch) = channels[&standing.machine_id];
             let held = Held {
-                channel_generation: channels[&standing.machine_id],
+                channel_generation,
+                route_epoch,
                 standing: standing.clone(),
             };
             (standing.machine_id.clone(), held)
@@ -871,4 +899,4 @@ impl NodeApi {
 
 #[cfg(test)]
 #[path = "control_tests.rs"]
-mod tests;
+pub(super) mod tests;

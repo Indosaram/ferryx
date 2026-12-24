@@ -17,6 +17,8 @@ use crate::remote::account_gateway::{
 };
 
 pub(crate) mod control;
+pub mod node;
+pub mod recovery;
 
 pub const NODE_ID_HEADER: &str = "x-ferryx-node-id";
 pub const NODE_CONTRACT_HEADER: &str = "x-ferryx-node-contract";
@@ -117,6 +119,9 @@ pub struct LostChannel {
 #[serde(rename_all = "camelCase")]
 pub struct HeartbeatAnswer {
     pub state: NodeState,
+    /// The origin control registered for the node. Its host has to be the node's audience.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

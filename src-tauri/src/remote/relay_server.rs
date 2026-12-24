@@ -48,8 +48,8 @@ use crate::remote::protocol::{
     SupervisorHolderLookup, SupervisorLeaseAck, SupervisorLeaseAcquire, SupervisorLeaseOutcome,
     SupervisorLeaseQuery, SupervisorLeaseRelease, SupervisorLeaseRenew, SupervisorLeaseRequest,
     SupervisorTokenClaim, WsBridgeOpen, WsBridgeReady, DAEMON_CAPABILITIES_HEADER,
-    DAEMON_WS_BRIDGE_BATCHED_CAPABILITY, HOME_RELAY_CAPABILITY, SUPERVISOR_LEASE_CAPABILITY,
-    WS_BRIDGE_VERSION,
+    DAEMON_WS_BRIDGE_BATCHED_CAPABILITY, HOME_RELAY_CAPABILITY, ROUTE_EPOCH_HEADER,
+    SUPERVISOR_LEASE_CAPABILITY, WS_BRIDGE_VERSION,
 };
 use crate::remote::relay_node::control::{self as relay_node, NodeHub};
 pub use crate::remote::state::DEFAULT_RELAY_URL;
@@ -466,6 +466,8 @@ struct WaitingHalf {
     /// splice watches this instead of vanishing when its socket is dropped, so the browser
     /// half still receives the exact reason.
     suspension: SuspensionSignal,
+    /// On a data node, the hash of the account session that opened this one.
+    account_session: Option<String>,
     /// Largest message the data half may send: [`WS_BRIDGE_DATA_MAX_MESSAGE`] for a ws-bridge
     /// session, [`MAX_MESSAGE_SIZE`] for every other session.
     data_max_message: usize,
@@ -910,6 +912,17 @@ impl RelayState {
         Self::with_key_store(machine_tokens, Some(path.as_ref().to_path_buf()))
     }
 
+    /// Builds the relay of a data node: no machine tokens, and no file for the key bindings,
+    /// which come from control.
+    pub fn new_data_node(audience: impl Into<String>) -> Self {
+        let mut state = Self::with_key_store(Vec::new(), None)
+            .expect("a relay without a key store file cannot fail to load it");
+        Arc::get_mut(&mut state.inner)
+            .expect("nothing else holds a new relay")
+            .control_audience = audience.into();
+        state
+    }
+
     /// Builds a relay that announces and verifies `audience`.
     ///
     /// Normally the deployment's public origin. Binding it makes a control
@@ -1235,7 +1248,7 @@ impl RelayState {
                 .lock()
                 .get(machine_id)
                 .is_some_and(|ch| !ch.tx.is_closed());
-            online || inner.nodes.holds_channel(machine_id)
+            online || inner.nodes.admitted(machine_id).is_some()
         })));
     }
 
@@ -1407,13 +1420,18 @@ impl RelayState {
         }
     }
 
-    async fn bind_machine_key_async(&self, auth: &ControlAuth) -> Result<(), String> {
+    async fn bind_machine_key_async(
+        &self,
+        auth: &ControlAuth,
+        route_epoch: Option<u64>,
+    ) -> Result<(), String> {
         let admission = if let Some(gateway) = self.account_gateway() {
             Some(
                 gateway
                     .authorize_control_admission(ControlAdmissionRequest {
                         machine_id: auth.machine_id.clone(),
                         public_key: auth.public_key.clone(),
+                        route_epoch,
                     })
                     .await
                     .map_err(|error| match error {
@@ -1430,13 +1448,20 @@ impl RelayState {
             .as_ref()
             .is_some_and(|outcome| outcome.account_enrolled);
 
-        let record_state = self.clone();
-        let record_auth = auth.clone();
-        crate::ipc::run_blocking(move || {
-            Ok(record_state.record_machine_key(&record_auth, account_enrolled))
-        })
-        .await
-        .map_err(|error| error.to_string())??;
+        if admission.as_ref().is_some_and(|outcome| outcome.binds_key) {
+            self.inner
+                .machine_public_keys
+                .lock()
+                .insert(auth.machine_id.clone(), auth.public_key.clone());
+        } else {
+            let record_state = self.clone();
+            let record_auth = auth.clone();
+            crate::ipc::run_blocking(move || {
+                Ok(record_state.record_machine_key(&record_auth, account_enrolled))
+            })
+            .await
+            .map_err(|error| error.to_string())??;
+        }
 
         // Admission is a sighting, including a reconnect of an already-bound key. It runs after
         // `machine_public_keys` is released: it is a disk write.
@@ -1462,7 +1487,7 @@ impl RelayState {
 
     #[cfg(test)]
     fn bind_machine_key(&self, auth: &ControlAuth) -> Result<(), String> {
-        block_on_gateway(self.bind_machine_key_async(auth))
+        block_on_gateway(self.bind_machine_key_async(auth, None))
     }
 
     /// Pins `auth.machine_id` to its public key, in memory and in the relay's key store.
@@ -1981,6 +2006,7 @@ impl RelayState {
                 notify: None,
                 active: false,
                 suspension: new_suspension_signal(),
+                account_session: None,
                 data_max_message: MAX_MESSAGE_SIZE,
             },
         );
@@ -2420,6 +2446,7 @@ impl RelayState {
                     opaque: false,
                     session_kind: SessionKind::Http,
                     suspension: new_suspension_signal(),
+                    account_session: None,
                     data_max_message: if ws_bridge {
                         WS_BRIDGE_DATA_MAX_MESSAGE
                     } else {
@@ -3233,6 +3260,7 @@ async fn attach_session(
         }
     };
 
+    let account_session = device_bearer(&headers).map(crate::account::store::token_hash);
     // An account session bearer is resolved first, exactly as before. Only an `?e2e=1`
     // caller whose bearer is not an account session falls through to the device-token check;
     // `Unavailable` fails closed with 503 and never falls through.
@@ -3315,7 +3343,11 @@ async fn attach_session(
         true,
         request.session_kind,
     ) {
-        Ok(()) => {}
+        Ok(()) => {
+            if authorized_by_account {
+                state.note_account_session(&session_id, account_session);
+            }
+        }
         Err(IssueRejection::Busy) => {
             return relay_error(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -5185,24 +5217,19 @@ pub fn relay_router_with_account(
     .merge(node_router)
 }
 
-fn relay_router_with_gateway(
-    state: RelayState,
-    account_public_key: Option<String>,
-    gateway: Option<Arc<dyn AccountGateway>>,
-    account_router: Option<Router>,
-) -> Router {
-    if let Some(gateway) = gateway {
-        state.set_account_gateway(gateway);
-    } else {
-        state.clear_account_gateway();
-    }
-    let grant_gate = crate::remote::account_grants::GrantGate {
-        account_public_key,
-        delivery: state.clone(),
-    };
-    let mut router = Router::new()
+/// Everything a data node serves: tunnels and requests to its machines, for daemons and clients
+/// that `gateway` admits.
+pub fn relay_node_router(state: RelayState, gateway: Arc<dyn AccountGateway>) -> Router {
+    state.set_account_gateway(gateway);
+    tunnel_routes()
+        .with_state(state)
+        .layer(axum::middleware::from_fn(relay_cors_middleware))
+}
+
+/// The routes that every relay role serves.
+fn tunnel_routes() -> Router<RelayState> {
+    Router::new()
         .route("/healthz", get(healthz_handler))
-        .route("/api/v1/pair/exchange", post(pair_exchange_handler))
         .route("/api/v1/attach/session", post(attach_session_handler))
         .route(
             "/host/{machine_id}/api/v1/socket-ticket",
@@ -5250,6 +5277,25 @@ fn relay_router_with_gateway(
         .route("/tunnel/data/{session_id}", get(data_handler))
         .route("/tunnel/client/{session_id}", get(client_handler))
         .route("/tunnel/opaque/{session_id}", get(opaque_handler))
+}
+
+fn relay_router_with_gateway(
+    state: RelayState,
+    account_public_key: Option<String>,
+    gateway: Option<Arc<dyn AccountGateway>>,
+    account_router: Option<Router>,
+) -> Router {
+    if let Some(gateway) = gateway {
+        state.set_account_gateway(gateway);
+    } else {
+        state.clear_account_gateway();
+    }
+    let grant_gate = crate::remote::account_grants::GrantGate {
+        account_public_key,
+        delivery: state.clone(),
+    };
+    let mut router = tunnel_routes()
+        .route("/api/v1/pair/exchange", post(pair_exchange_handler))
         .route("/install.sh", get(install_script_handler))
         .route("/install.ps1", get(install_ps1_handler))
         .route("/download/version", get(download_version_handler))
@@ -5364,17 +5410,123 @@ impl RelayState {
     /// Every machine that currently holds a live control tunnel or relay session, here or on a
     /// data node.
     fn suspension_candidates(&self) -> Vec<String> {
-        let mut candidates: HashSet<String> =
+        let mut candidates = self.machines_in_use();
+        candidates.extend(self.inner.nodes.held_machines());
+        candidates.into_iter().collect()
+    }
+
+    /// Every machine with a live control tunnel or relay session on this relay.
+    pub(crate) fn machines_in_use(&self) -> HashSet<String> {
+        let mut machines: HashSet<String> =
             self.inner.control_channels.lock().keys().cloned().collect();
-        candidates.extend(
+        machines.extend(
             self.inner
                 .pending_sessions
                 .lock()
                 .values()
                 .map(|entry| entry.owner.clone()),
         );
-        candidates.extend(self.inner.nodes.held_machines());
-        candidates.into_iter().collect()
+        machines
+    }
+
+    /// Remembers which account session opened `session_id`, so that its sign-out can end it.
+    fn note_account_session(&self, session_id: &str, account_session: Option<String>) {
+        if let Some(entry) = self.inner.pending_sessions.lock().get_mut(session_id) {
+            entry.account_session = account_session;
+        }
+    }
+
+    pub(crate) fn has_control_channel(&self, machine_id: &str) -> bool {
+        self.inner
+            .control_channels
+            .lock()
+            .get(machine_id)
+            .is_some_and(|channel| !channel.tx.is_closed())
+    }
+
+    /// The hashes of the account sessions that opened a session which is still live.
+    pub(crate) fn account_sessions(&self) -> HashSet<String> {
+        self.inner
+            .pending_sessions
+            .lock()
+            .values()
+            .filter_map(|entry| entry.account_session.clone())
+            .collect()
+    }
+
+    /// Ends the relay sessions that the account session with this hash opened.
+    pub(crate) fn close_account_session(&self, account_session: &str, reason: &str) {
+        let signals: Vec<SuspensionSignal> = self
+            .inner
+            .pending_sessions
+            .lock()
+            .values()
+            .filter(|entry| entry.account_session.as_deref() == Some(account_session))
+            .map(|entry| Arc::clone(&entry.suspension))
+            .collect();
+        for signal in signals {
+            signal.send_replace(Some(reason.to_string()));
+        }
+    }
+
+    /// Ends the control tunnels and relay sessions of `machines` with `reason`. Returns how many
+    /// sessions and tunnels it ended.
+    pub(crate) fn close_machines(&self, machines: HashSet<String>, reason: &str) -> (usize, usize) {
+        // One control tunnel may be registered under its machine id and under an alias.
+        // Both keys share a generation, so matching on the generation ends exactly one
+        // tunnel once, whichever name the account store knows the machine by.
+        let (stopped_generations, stopped_keys): (HashSet<u64>, HashSet<String>) = {
+            let channels = self.inner.control_channels.lock();
+            let generations: HashSet<u64> = channels
+                .iter()
+                .filter(|(key, _)| machines.contains(*key))
+                .map(|(_, channel)| channel.generation)
+                .collect();
+            // A session outlives its control tunnel, so the stopped machines themselves are
+            // keys too: matching only on live channel names would leave a session that was
+            // already paired running with no control tunnel left to close.
+            let mut keys: HashSet<String> = machines.clone();
+            keys.extend(
+                channels
+                    .iter()
+                    .filter(|(key, channel)| {
+                        machines.contains(*key) || generations.contains(&channel.generation)
+                    })
+                    .map(|(key, _)| key.clone()),
+            );
+            (generations, keys)
+        };
+
+        let suspended_sessions: Vec<(String, SuspensionSignal)> = self
+            .inner
+            .pending_sessions
+            .lock()
+            .iter()
+            .filter(|(_, entry)| stopped_keys.contains(&entry.owner))
+            .map(|(session_id, entry)| (session_id.clone(), Arc::clone(&entry.suspension)))
+            .collect();
+        let suspended_controls: Vec<SuspensionSignal> = {
+            let signals = self.inner.control_suspensions.lock();
+            stopped_generations
+                .iter()
+                .filter_map(|generation| signals.get(generation).cloned())
+                .collect()
+        };
+
+        // Arm outside every lock: waking a splice task must never run while a relay map is
+        // locked.
+        for (session_id, signal) in &suspended_sessions {
+            tracing::warn!(
+                %session_id,
+                reason,
+                "closing a relay session of a machine that may not go on"
+            );
+            signal.send_replace(Some(reason.to_string()));
+        }
+        for signal in &suspended_controls {
+            signal.send_replace(Some(reason.to_string()));
+        }
+        (suspended_sessions.len(), suspended_controls.len())
     }
 
     #[cfg(test)]
@@ -5418,65 +5570,13 @@ impl RelayState {
         }
         self.inner.nodes.announce_suspension(&targets.machines);
 
-        // One control tunnel may be registered under its machine id and under an alias.
-        // Both keys share a generation, so matching on the generation ends exactly one
-        // tunnel once, whichever name the account store knows the machine by.
-        let (stopped_generations, stopped_keys): (HashSet<u64>, HashSet<String>) = {
-            let channels = self.inner.control_channels.lock();
-            let generations: HashSet<u64> = channels
-                .iter()
-                .filter(|(key, _)| targets.machines.contains(*key))
-                .map(|(_, channel)| channel.generation)
-                .collect();
-            // A session outlives its control tunnel, so the stopped machines themselves are
-            // keys too: matching only on live channel names would leave a session that was
-            // already paired running with no control tunnel left to close.
-            let mut keys: HashSet<String> = targets.machines.clone();
-            keys.extend(
-                channels
-                    .iter()
-                    .filter(|(key, channel)| {
-                        targets.machines.contains(*key) || generations.contains(&channel.generation)
-                    })
-                    .map(|(key, _)| key.clone()),
-            );
-            (generations, keys)
-        };
-
-        let suspended_sessions: Vec<(String, SuspensionSignal)> = self
-            .inner
-            .pending_sessions
-            .lock()
-            .iter()
-            .filter(|(_, entry)| stopped_keys.contains(&entry.owner))
-            .map(|(session_id, entry)| (session_id.clone(), Arc::clone(&entry.suspension)))
-            .collect();
-        let suspended_controls: Vec<SuspensionSignal> = {
-            let signals = self.inner.control_suspensions.lock();
-            stopped_generations
-                .iter()
-                .filter_map(|generation| signals.get(generation).cloned())
-                .collect()
-        };
-
-        // Arm outside every lock: waking a splice task must never run while a relay map is
-        // locked.
-        for (session_id, signal) in &suspended_sessions {
-            tracing::warn!(
-                %session_id,
-                reason = SUSPENSION_REASON,
-                "closing relay session of a stopped account owner"
-            );
-            signal.send_replace(Some(SUSPENSION_REASON.to_string()));
-        }
-        for signal in &suspended_controls {
-            signal.send_replace(Some(SUSPENSION_REASON.to_string()));
-        }
+        let (closed_sessions, closed_controls) =
+            self.close_machines(targets.machines, SUSPENSION_REASON);
 
         Ok(SuspensionSweep {
             stopped_owners: targets.owners.len(),
-            closed_sessions: suspended_sessions.len(),
-            closed_controls: suspended_controls.len(),
+            closed_sessions,
+            closed_controls,
         })
     }
 }
@@ -5902,6 +6002,20 @@ async fn control_handler(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let capabilities = daemon_capabilities(&headers);
+    let route_epoch = headers
+        .get(ROUTE_EPOCH_HEADER)
+        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
+        .filter(|epoch| (1..1 << 53).contains(epoch));
+    let is_data_node = state
+        .account_gateway()
+        .is_some_and(|gateway| gateway.is_data_node());
+    if is_data_node && route_epoch.is_none() {
+        return Ok(relay_error(
+            StatusCode::BAD_REQUEST,
+            "BAD_REQUEST",
+            "a data node needs the machine's route epoch",
+        ));
+    }
     if let Some(token) = &token {
         // Legacy identities remain token-keyed. Never allow a bearer to replace
         // a previously bound Ed25519 identity, even if their strings coincide.
@@ -5918,7 +6032,15 @@ async fn control_handler(
         .max_frame_size(MAX_MESSAGE_SIZE)
         .read_buffer_size(CONTROL_READ_BUFFER)
         .on_upgrade(move |socket| {
-            authenticate_control_socket(socket, state, token, machine_id, capabilities, ip)
+            authenticate_control_socket(
+                socket,
+                state,
+                token,
+                machine_id,
+                capabilities,
+                route_epoch,
+                ip,
+            )
         }))
 }
 
@@ -5935,6 +6057,7 @@ async fn authenticate_control_socket(
     token: Option<String>,
     machine_id: Option<String>,
     capabilities: Arc<[String]>,
+    route_epoch: Option<u64>,
     ip: IpAddr,
 ) {
     if let Some(token) = token {
@@ -6004,12 +6127,13 @@ async fn authenticate_control_socket(
         let auth_for_bind = auth.clone();
         let state_for_bind = state.clone();
         // A task of its own, so a bind the timeout abandons still finishes its writes.
-        let bound =
-            tokio::spawn(
-                async move { state_for_bind.bind_machine_key_async(&auth_for_bind).await },
-            )
-            .await
-            .map_err(|error| error.to_string())?;
+        let bound = tokio::spawn(async move {
+            state_for_bind
+                .bind_machine_key_async(&auth_for_bind, route_epoch)
+                .await
+        })
+        .await
+        .map_err(|error| error.to_string())?;
         if let Err(error) = bound {
             // Only a key or enrollment-token mismatch is the daemon's own credential problem;
             // billing, suspension and persistence refusals are not.
@@ -20133,15 +20257,18 @@ pub(crate) mod tests {
         );
 
         let bind = state
-            .bind_machine_key_async(&crate::remote::protocol::ControlAuth {
-                enrollment_token: None,
-                machine_id: machine_id.into(),
-                display_name: "Stub Machine".into(),
-                public_key: "pk-1".into(),
-                signature: "sig".into(),
-                timestamp: 1000,
-                device_key: None,
-            })
+            .bind_machine_key_async(
+                &crate::remote::protocol::ControlAuth {
+                    enrollment_token: None,
+                    machine_id: machine_id.into(),
+                    display_name: "Stub Machine".into(),
+                    public_key: "pk-1".into(),
+                    signature: "sig".into(),
+                    timestamp: 1000,
+                    device_key: None,
+                },
+                None,
+            )
             .await;
         let bind_err = bind.expect_err("unavailable gateway must fail control bind");
         assert!(

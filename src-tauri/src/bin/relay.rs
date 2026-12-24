@@ -14,6 +14,12 @@
 //! The relay origin advertised in machine records can be configured via
 //! `FERRYX_ACCOUNT_RELAY_ORIGIN`, falling back to the resolved account origin.
 //!
+//! `--role <all|control|node>` / `FERRYX_RELAY_ROLE` (default `all`; `control` is the same): a
+//! `node` serves only the tunnels of the machines its control relay routes to it. It opens no
+//! account store and needs `FERRYX_RELAY_CONTROL_ORIGIN`, `FERRYX_RELAY_NODE_ID`,
+//! `FERRYX_RELAY_NODE_TOKEN_FILE`, `FERRYX_RELAY_AUDIENCE` (its own public host) and
+//! `FERRYX_RELAY_ACCOUNT_PUBLIC_KEY`.
+//!
 //! HTTPS (optional; without these flags the relay serves plain HTTP exactly as before):
 //!
 //! - `--tls-domain <name>` / `FERRYX_RELAY_TLS_DOMAIN` (repeatable, comma-separated): obtain
@@ -44,13 +50,15 @@ use ferryx_lib::account::origin::{
     deployment_mode_with, missing_lemon_squeezy_env_vars, DeploymentMode,
 };
 use ferryx_lib::account::relay_routes::admin::{admin_router, AdminAuth, AdminState};
-use ferryx_lib::account::relay_routes::validate_node_origin;
+use ferryx_lib::account::relay_routes::{is_valid_node_id, validate_node_origin, CONTROL_NODE_ID};
 use ferryx_lib::account::service::AccountState;
 use ferryx_lib::account::store::{lock_account_dir, random_token};
 use ferryx_lib::remote::relay_client::is_loopback_host;
+use ferryx_lib::remote::relay_node::node::{origin_host, NodeSettings, RemoteAccountGateway};
+use ferryx_lib::remote::relay_node::recovery::spawn_node_recovery;
 use ferryx_lib::remote::relay_server::{
-    bump_supervisor_lease_epoch, relay_router_with_account, spawn_session_reaper,
-    spawn_suspension_sweeper, RelayState,
+    bump_supervisor_lease_epoch, relay_node_router, relay_router_with_account,
+    spawn_session_reaper, spawn_suspension_sweeper, RelayState, LEGACY_CONTROL_AUDIENCE,
 };
 use ferryx_lib::remote::relay_tls::{self, AcmeSettings, TlsAcceptorMode};
 use std::path::{Path, PathBuf};
@@ -89,6 +97,8 @@ struct RelayConfig {
     tls: TlsConfig,
     admin_token: Option<String>,
     admin_token_file: Option<PathBuf>,
+    /// Set for `--role node`; every other role serves the account store.
+    node: Option<NodeSettings>,
 }
 
 /// Debug output leaves out every token.
@@ -166,18 +176,13 @@ fn non_empty(value: Option<String>) -> Option<String> {
     value.filter(|value| !value.trim().is_empty())
 }
 
-fn parse_args(args: &[String]) -> Result<RelayConfig, String> {
-    parse_args_with(args, |name| std::env::var(name).ok())
-}
-
 /// `env` looks up environment variables, so tests can supply them without touching the
 /// process environment.
 fn parse_args_with(
     args: &[String],
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<RelayConfig, String> {
-    let deployment_mode = deployment_mode_with(&env)
-        .map_err(|err| format!("configuration error: {}", err.message))?;
+    let mut role = non_empty(env("FERRYX_RELAY_ROLE"));
 
     // A set but unparseable port is a startup error: silently binding the default sends the
     // operator chasing "connection refused" on the port they asked for.
@@ -213,6 +218,7 @@ fn parse_args_with(
                 .ok_or_else(|| format!("{flag} requires a value"))
         };
         match arg.as_str() {
+            "--role" => role = Some(value_of("--role")?),
             "--port" => {
                 let value = value_of("--port")?;
                 port = Some(
@@ -281,6 +287,35 @@ fn parse_args_with(
         DEFAULT_TLS_PORT
     };
 
+    let node = match role.as_deref() {
+        None | Some("all" | "control") => None,
+        Some("node") => {
+            if !machine_tokens.is_empty() {
+                return Err(
+                    "a relay node admits daemons through control and takes no machine tokens"
+                        .into(),
+                );
+            }
+            let settings = node_settings(&env, account_public_key.as_deref())?;
+            if let TlsConfig::Acme { domains, .. } = &tls {
+                if !domains.contains(&settings.audience) {
+                    return Err(format!(
+                        "FERRYX_RELAY_AUDIENCE {:?} is not one of the TLS domains of this node",
+                        settings.audience
+                    ));
+                }
+            }
+            Some(settings)
+        }
+        Some(other) => return Err(format!("unknown role {other:?}; use all, control or node")),
+    };
+    // A node bills nobody, so it needs no deployment mode.
+    let deployment_mode = match node {
+        Some(_) => DeploymentMode::SelfHost,
+        None => deployment_mode_with(&env)
+            .map_err(|err| format!("configuration error: {}", err.message))?,
+    };
+
     Ok(RelayConfig {
         port: port.unwrap_or(default_port),
         machine_tokens,
@@ -289,7 +324,71 @@ fn parse_args_with(
         tls,
         admin_token,
         admin_token_file,
+        node,
     })
+}
+
+/// What a data node cannot run without. Control is not asked here: a node starts while control is
+/// down and admits nobody until it answers.
+fn node_settings(
+    env: impl Fn(&str) -> Option<String>,
+    account_public_key: Option<&str>,
+) -> Result<NodeSettings, String> {
+    let required =
+        |name: &str| non_empty(env(name)).ok_or_else(|| format!("a relay node needs {name}"));
+    let node_id = required("FERRYX_RELAY_NODE_ID")?;
+    if !is_valid_node_id(&node_id) || node_id == CONTROL_NODE_ID {
+        return Err(format!("invalid FERRYX_RELAY_NODE_ID value: {node_id:?}"));
+    }
+    let audience = required("FERRYX_RELAY_AUDIENCE")?;
+    let is_host = origin_host(&format!("https://{audience}")).as_ref() == Some(&audience)
+        || audience.parse::<std::net::IpAddr>().is_ok();
+    if audience == LEGACY_CONTROL_AUDIENCE || !is_host {
+        return Err(format!(
+            "FERRYX_RELAY_AUDIENCE has to be this node's public host, got {audience:?}"
+        ));
+    }
+    let control_origin = validate_node_origin(&required("FERRYX_RELAY_CONTROL_ORIGIN")?)
+        .map_err(|error| format!("FERRYX_RELAY_CONTROL_ORIGIN: {error}"))?;
+    if control_origin.starts_with("http://") && !is_loopback_host(&audience) {
+        return Err(
+            "a relay node reaches control over https, or over http when both are on loopback"
+                .into(),
+        );
+    }
+    let account_public_key =
+        account_public_key.ok_or("a relay node needs FERRYX_RELAY_ACCOUNT_PUBLIC_KEY")?;
+    base64::engine::general_purpose::STANDARD
+        .decode(account_public_key)
+        .ok()
+        .and_then(|bytes| ed25519_dalek::VerifyingKey::try_from(bytes.as_slice()).ok())
+        .ok_or("FERRYX_RELAY_ACCOUNT_PUBLIC_KEY is not a base64 Ed25519 public key")?;
+    let token_file = PathBuf::from(required("FERRYX_RELAY_NODE_TOKEN_FILE")?);
+    Ok(NodeSettings {
+        control_origin,
+        node_id,
+        token: read_non_empty_token_file(&token_file)?,
+        audience,
+    })
+}
+
+/// Serves the machines that control routes here. Opens no account store.
+fn node_router(settings: NodeSettings) -> Result<axum::Router, String> {
+    tracing::info!(
+        node_id = %settings.node_id,
+        control = %settings.control_origin,
+        "ferryx-relay running as a data node"
+    );
+    let state = RelayState::new_data_node(settings.audience.clone());
+    spawn_session_reaper(state.clone());
+    let gateway = Arc::new(RemoteAccountGateway::new(settings)?);
+    let (link, link_state) = (Arc::clone(&gateway), state.clone());
+    tokio::spawn(async move {
+        let reason = link.run(link_state).await;
+        eprintln!("ferryx-relay: {reason}");
+        std::process::exit(2);
+    });
+    Ok(relay_node_router(state, gateway))
 }
 
 fn parse_admin_options<F>(
@@ -660,35 +759,8 @@ async fn prepare_tls(tls: TlsConfig) -> Result<Option<TlsAcceptorMode>, String> 
     }
 }
 
-#[tokio::main]
-async fn main() {
-    // The relay terminates TLS itself and also talks to the account origin over TLS.
-    ferryx_lib::install_crypto_provider();
-    tracing_subscriber::fmt::init();
-
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let config = match parse_cli_action_with(&args, |name| std::env::var(name).ok()) {
-        Ok(RelayCliAction::BumpLeaseEpoch) => run_bump_lease_epoch(),
-        Ok(RelayCliAction::Admin(command, options)) => {
-            let data_dir = optional_account_data_dir();
-            match execute_admin_command(&command, &options, data_dir.as_deref()).await {
-                Ok(out) => {
-                    println!("{out}");
-                    return;
-                }
-                Err((code, message)) => {
-                    eprintln!("ferryx-relay: {code}: {message}");
-                    std::process::exit(1);
-                }
-            }
-        }
-        Ok(RelayCliAction::Serve(config)) => config,
-        Err(err) => {
-            eprintln!("ferryx-relay: {err}");
-            std::process::exit(2);
-        }
-    };
-
+/// The account server and canonical relay. Exits when its account store cannot be served.
+fn control_router(config: &RelayConfig) -> axum::Router {
     if config.machine_tokens.is_empty() {
         eprintln!(
             "ferryx-relay: no Machine Tokens configured; set FERRYX_RELAY_MACHINE_TOKENS \
@@ -751,7 +823,7 @@ async fn main() {
             .with_proxy_headers(proxy_headers),
     );
     let standby = account_state.is_read_only();
-    let admin_auth = match resolve_server_admin_auth(&config, &data_dir, standby) {
+    let admin_auth = match resolve_server_admin_auth(config, &data_dir, standby) {
         Ok(auth) => auth,
         Err(err) => {
             eprintln!("ferryx-relay: {err}");
@@ -760,7 +832,7 @@ async fn main() {
     };
     let admin_state = relay_admin_state(&account_state, admin_auth, &state);
 
-    let account_public_key = config.account_public_key.or_else(|| {
+    let account_public_key = config.account_public_key.clone().or_else(|| {
         account_state
             .signing_key()
             .ok()
@@ -780,6 +852,9 @@ async fn main() {
             "ferryx-relay running as a read-only warm standby: account writes are refused"
         );
     }
+    if !standby {
+        let _node_recovery = spawn_node_recovery(state.clone(), data_dir);
+    }
     if matches!(config.deployment_mode, DeploymentMode::Commercial) && !standby {
         // Only a commercial relay enforces suspension. The task is detached on purpose: it
         // must outlive this scope for the whole process, like the session reaper above.
@@ -791,6 +866,48 @@ async fn main() {
         let _notice_sweeper =
             ferryx_lib::account::billing::notices::spawn_billing_notice_sweeper(account_state);
     }
+    router
+}
+
+#[tokio::main]
+async fn main() {
+    // The relay terminates TLS itself and also talks to the account origin over TLS.
+    ferryx_lib::install_crypto_provider();
+    tracing_subscriber::fmt::init();
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let config = match parse_cli_action_with(&args, |name| std::env::var(name).ok()) {
+        Ok(RelayCliAction::BumpLeaseEpoch) => run_bump_lease_epoch(),
+        Ok(RelayCliAction::Admin(command, options)) => {
+            let data_dir = optional_account_data_dir();
+            match execute_admin_command(&command, &options, data_dir.as_deref()).await {
+                Ok(out) => {
+                    println!("{out}");
+                    return;
+                }
+                Err((code, message)) => {
+                    eprintln!("ferryx-relay: {code}: {message}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Ok(RelayCliAction::Serve(config)) => config,
+        Err(err) => {
+            eprintln!("ferryx-relay: {err}");
+            std::process::exit(2);
+        }
+    };
+
+    let router = match config.node.clone() {
+        None => control_router(&config),
+        Some(settings) => match node_router(settings) {
+            Ok(router) => router,
+            Err(err) => {
+                eprintln!("ferryx-relay: {err}");
+                std::process::exit(2);
+            }
+        },
+    };
 
     let addr = std::net::SocketAddr::from(([0, 0, 0, 0], config.port));
     let listener = match tokio::net::TcpListener::bind(addr).await {
@@ -1112,6 +1229,95 @@ mod tests {
         headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
         assert!(auth.verify(&headers).is_ok());
         assert!(AdminAuth::unconfigured().verify(&headers).is_err());
+    }
+
+    /// Every setting a node needs. Its token file is in `dir`.
+    fn node_env(dir: &Path) -> Vec<(&'static str, String)> {
+        let token_file = dir.join("node-token");
+        std::fs::write(&token_file, "node-secret\n").unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+        let key = base64::engine::general_purpose::STANDARD.encode(key.verifying_key());
+        vec![
+            ("FERRYX_RELAY_ROLE", "node".into()),
+            (
+                "FERRYX_RELAY_CONTROL_ORIGIN",
+                "https://relay.example.com".into(),
+            ),
+            ("FERRYX_RELAY_NODE_ID", "node-1".into()),
+            (
+                "FERRYX_RELAY_NODE_TOKEN_FILE",
+                token_file.to_str().unwrap().into(),
+            ),
+            ("FERRYX_RELAY_AUDIENCE", "node-1.example.com".into()),
+            ("FERRYX_RELAY_ACCOUNT_PUBLIC_KEY", key),
+        ]
+    }
+
+    fn parse_node(args: &[&str], env: &[(&'static str, String)]) -> Result<RelayConfig, String> {
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        parse(args, &env)
+    }
+
+    #[test]
+    fn a_node_starts_only_with_everything_it_needs() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = node_env(dir.path());
+        let config = parse_node(&[], &env).unwrap();
+        let node = config.node.clone().expect("the node role");
+        assert_eq!(node.token, "node-secret");
+        assert_eq!(node.audience, "node-1.example.com");
+        assert!(!format!("{config:?}{node:?}").contains("node-secret"));
+
+        for (name, _) in &env[1..] {
+            let without: Vec<_> = env.iter().filter(|(k, _)| k != name).cloned().collect();
+            let Err(refusal) = parse_node(&[], &without) else {
+                panic!("a node must not start without {name}");
+            };
+            assert!(refusal.contains(name), "{refusal}");
+        }
+        let refuse = |name: &'static str, values: &[&str]| {
+            for value in values {
+                let mut env = env.clone();
+                env.iter_mut().find(|(k, _)| *k == name).unwrap().1 = value.to_string();
+                assert!(parse_node(&[], &env).is_err(), "{name}={value:?}");
+            }
+        };
+        refuse(
+            "FERRYX_RELAY_AUDIENCE",
+            &[
+                "relay",
+                "https://node-1.example.com",
+                "node-1.example.com:443",
+                "Node-1.example.com",
+            ],
+        );
+        refuse("FERRYX_RELAY_NODE_ID", &["node-0", "Node 1"]);
+        refuse(
+            "FERRYX_RELAY_CONTROL_ORIGIN",
+            &[
+                "http://relay.example.com",
+                "http://127.0.0.1:8787",
+                "relay.example.com",
+            ],
+        );
+        refuse(
+            "FERRYX_RELAY_ACCOUNT_PUBLIC_KEY",
+            &["not a key", "c2hvcnQ="],
+        );
+        refuse("FERRYX_RELAY_NODE_TOKEN_FILE", &["/nonexistent/node-token"]);
+        refuse("FERRYX_RELAY_ROLE", &["worker"]);
+        assert!(parse_node(&["--machine-token", "shared"], &env).is_err());
+        assert!(parse_node(&["--tls-domain", "other.example.com"], &env).is_err());
+        assert!(parse_node(&["--tls-domain", "node-1.example.com"], &env).is_ok());
+    }
+
+    #[test]
+    fn the_role_defaults_to_the_account_server() {
+        assert!(parse(&[], &[]).unwrap().node.is_none());
+        for role in ["all", "control"] {
+            assert!(parse(&["--role", role], &[]).unwrap().node.is_none());
+        }
+        assert!(parse(&["--role", "node"], &[]).is_err());
     }
 
     #[test]

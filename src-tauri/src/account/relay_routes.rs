@@ -636,9 +636,13 @@ pub fn heartbeat(
     ensure_route_tables(conn)?;
     let mut node = live_node(conn, node_id)?;
     node.last_heartbeat = node.last_heartbeat.max(now);
+    if node.state == NodeState::Down {
+        // It was silent and is back. The machines it lost stay where they went.
+        node.state = NodeState::Active;
+    }
     conn.execute(
-        "UPDATE relay_nodes SET last_heartbeat = ?1 WHERE node_id = ?2",
-        params![node.last_heartbeat as i64, node_id],
+        "UPDATE relay_nodes SET last_heartbeat = ?1, state = ?2 WHERE node_id = ?3",
+        params![node.last_heartbeat as i64, node.state.as_str(), node_id],
     )
     .map_err(sql_error("Failed to update node heartbeat"))?;
     Ok(node)

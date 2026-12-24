@@ -16,14 +16,14 @@ use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::Message as ClientMessage;
 
-const WAIT: Duration = Duration::from_secs(20);
+pub(in crate::remote::relay_node) const WAIT: Duration = Duration::from_secs(20);
 /// Refreshes and frames on their own clock are out of the way unless a test asks for them.
-const QUIET: StreamTiming = StreamTiming {
+pub(in crate::remote::relay_node) const QUIET: StreamTiming = StreamTiming {
     refresh: Duration::from_secs(3600),
     alive: Duration::from_secs(3600),
     idle: Duration::from_secs(3600),
 };
-const PROMPT: StreamTiming = StreamTiming {
+pub(in crate::remote::relay_node) const PROMPT: StreamTiming = StreamTiming {
     refresh: Duration::from_millis(20),
     ..QUIET
 };
@@ -31,24 +31,24 @@ const PROMPT: StreamTiming = StreamTiming {
 type Stream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-fn key(seed: u8) -> String {
+pub(in crate::remote::relay_node) fn key(seed: u8) -> String {
     let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
     STANDARD.encode(key.verifying_key().to_bytes())
 }
 
 /// A control relay with the account `u1` (session `session-1`), its machine `m1` (key 1) routed to
 /// `node-1`, and a second node.
-struct Control {
-    base: String,
-    relay: RelayState,
-    gateway: Arc<LocalAccountGateway>,
-    account: Arc<AccountState>,
-    token: String,
-    other_token: String,
-    epoch: u64,
-    client: reqwest::Client,
-    server: tokio::task::JoinHandle<()>,
-    _dir: tempfile::TempDir,
+pub(in crate::remote::relay_node) struct Control {
+    pub(in crate::remote::relay_node) base: String,
+    pub(in crate::remote::relay_node) relay: RelayState,
+    pub(in crate::remote::relay_node) gateway: Arc<LocalAccountGateway>,
+    pub(in crate::remote::relay_node) account: Arc<AccountState>,
+    pub(in crate::remote::relay_node) token: String,
+    pub(in crate::remote::relay_node) other_token: String,
+    pub(in crate::remote::relay_node) epoch: u64,
+    pub(in crate::remote::relay_node) client: reqwest::Client,
+    pub(in crate::remote::relay_node) server: tokio::task::JoinHandle<()>,
+    pub(in crate::remote::relay_node) _dir: tempfile::TempDir,
 }
 
 impl Drop for Control {
@@ -58,7 +58,10 @@ impl Drop for Control {
 }
 
 impl Control {
-    async fn start(mode: DeploymentMode, timing: StreamTiming) -> Self {
+    pub(in crate::remote::relay_node) async fn start(
+        mode: DeploymentMode,
+        timing: StreamTiming,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mailer = Arc::new(FileMailer::with_dir(dir.path().join("mail")));
         let account = Arc::new(
@@ -121,11 +124,16 @@ impl Control {
         control
     }
 
-    fn dir(&self) -> &std::path::Path {
+    pub(in crate::remote::relay_node) fn dir(&self) -> &std::path::Path {
         &self.account.data_dir
     }
 
-    fn enroll(&self, user_id: &str, machine_id: &str, public_key: &str) {
+    pub(in crate::remote::relay_node) fn enroll(
+        &self,
+        user_id: &str,
+        machine_id: &str,
+        public_key: &str,
+    ) {
         let record = MachineRecord {
             machine_record_id: format!("rec-{machine_id}"),
             owner_user_id: user_id.into(),
@@ -150,7 +158,7 @@ impl Control {
             .unwrap();
     }
 
-    fn unenroll(&self, machine_id: &str) {
+    pub(in crate::remote::relay_node) fn unenroll(&self, machine_id: &str) {
         self.account
             .mutate(|store| {
                 store.machines.remove(&format!("rec-{machine_id}"));
@@ -159,7 +167,7 @@ impl Control {
             .unwrap();
     }
 
-    fn sign_out(&self, bearer: &str) {
+    pub(in crate::remote::relay_node) fn sign_out(&self, bearer: &str) {
         self.account
             .mutate(|store| {
                 store.sessions.remove(&token_hash(bearer));
@@ -168,14 +176,14 @@ impl Control {
             .unwrap();
     }
 
-    fn assign(&self, machine_id: &str, node_id: &str) -> u64 {
+    pub(in crate::remote::relay_node) fn assign(&self, machine_id: &str, node_id: &str) -> u64 {
         assign_machine_in(self.dir(), machine_id, node_id, now_secs())
             .unwrap()
             .route_epoch
     }
 
     /// Puts `u1` one machine over the Free limit, in a grace period that began `ago` seconds ago.
-    fn start_grace(&self, ago: u64) {
+    pub(in crate::remote::relay_node) fn start_grace(&self, ago: u64) {
         for index in 0..FREE_HOSTS {
             self.enroll("u1", &format!("filler-{index}"), &format!("key-{index}"));
         }
@@ -195,7 +203,7 @@ impl Control {
             .unwrap();
     }
 
-    fn upgrade(&self) {
+    pub(in crate::remote::relay_node) fn upgrade(&self) {
         self.account
             .mutate(|store| {
                 store.subscriptions.insert(
@@ -220,12 +228,21 @@ impl Control {
             .unwrap();
     }
 
-    fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+    pub(in crate::remote::relay_node) fn request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+    ) -> reqwest::RequestBuilder {
         self.client
             .request(method, format!("{}/internal/node/v1/{path}", self.base))
     }
 
-    async fn post_as(&self, node: (&str, &str), path: &str, body: Value) -> (u16, Value) {
+    pub(in crate::remote::relay_node) async fn post_as(
+        &self,
+        node: (&str, &str),
+        path: &str,
+        body: Value,
+    ) -> (u16, Value) {
         let response = self
             .request(reqwest::Method::POST, path)
             .header(NODE_ID_HEADER, node.0)
@@ -242,18 +259,30 @@ impl Control {
         )
     }
 
-    async fn post(&self, path: &str, body: Value) -> (u16, Value) {
+    pub(in crate::remote::relay_node) async fn post(
+        &self,
+        path: &str,
+        body: Value,
+    ) -> (u16, Value) {
         self.post_as(("node-1", &self.token), path, body).await
     }
 
     /// The value of an `ok` answer.
-    async fn ok<T: serde::de::DeserializeOwned>(&self, path: &str, body: Value) -> T {
+    pub(in crate::remote::relay_node) async fn ok<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: Value,
+    ) -> T {
         let (status, answer) = self.post(path, body).await;
         assert_eq!((status, &answer["result"]), (200, &json!("ok")), "{answer}");
         serde_json::from_value(answer["value"].clone()).unwrap()
     }
 
-    async fn refusal(&self, path: &str, body: Value) -> AccountRefusal {
+    pub(in crate::remote::relay_node) async fn refusal(
+        &self,
+        path: &str,
+        body: Value,
+    ) -> AccountRefusal {
         let (status, answer) = self.post(path, body).await;
         assert_eq!(
             (status, &answer["result"]),
@@ -263,19 +292,22 @@ impl Control {
         serde_json::from_value(answer["value"].clone()).unwrap()
     }
 
-    fn admit_body(&self, generation: u64) -> Value {
+    pub(in crate::remote::relay_node) fn admit_body(&self, generation: u64) -> Value {
         json!({
             "machineId": "m1", "publicKey": key(1),
             "routeEpoch": self.epoch, "channelGeneration": generation,
         })
     }
 
-    async fn admit(&self, generation: u64) -> AdmitAnswer {
+    pub(in crate::remote::relay_node) async fn admit(&self, generation: u64) -> AdmitAnswer {
         self.ok("admit", self.admit_body(generation)).await
     }
 
     /// A snapshot of a node that holds `m1` under `enrollment_id` and one account session.
-    async fn snapshot(&self, enrollment_id: Option<&str>) -> SnapshotAnswer {
+    pub(in crate::remote::relay_node) async fn snapshot(
+        &self,
+        enrollment_id: Option<&str>,
+    ) -> SnapshotAnswer {
         let body = SnapshotRequest {
             machines: vec![HeldMachine {
                 machine_id: "m1".into(),
@@ -290,7 +322,7 @@ impl Control {
     }
 
     /// Opens the event stream and reads its hello.
-    async fn stream(&self) -> Stream {
+    pub(in crate::remote::relay_node) async fn stream(&self) -> Stream {
         let url = format!(
             "{}/internal/node/v1/events",
             self.base.replacen("http", "ws", 1)
@@ -310,7 +342,9 @@ impl Control {
     }
 }
 
-async fn serve(router: Router) -> (String, tokio::task::JoinHandle<()>) {
+pub(in crate::remote::relay_node) async fn serve(
+    router: Router,
+) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let service = router.into_make_service_with_connect_info::<std::net::SocketAddr>();
@@ -344,11 +378,11 @@ async fn close_reason(stream: &mut Stream) -> String {
     }
 }
 
-fn caller(bearer: &str, machine_id: &str) -> Value {
+pub(in crate::remote::relay_node) fn caller(bearer: &str, machine_id: &str) -> Value {
     json!({ "kind": "caller", "bearer": bearer, "machineId": machine_id })
 }
 
-fn machine(machine_id: &str) -> Value {
+pub(in crate::remote::relay_node) fn machine(machine_id: &str) -> Value {
     json!({ "kind": "machine", "machineId": machine_id })
 }
 
@@ -497,6 +531,7 @@ async fn account_refusals_reach_the_node_unchanged() {
             .authorize_control_admission(ControlAdmissionRequest {
                 machine_id: "m1".into(),
                 public_key: key(1),
+                route_epoch: None,
             })
             .await,
         Err(AccountGatewayError::Refused(admission.clone()))
@@ -505,7 +540,7 @@ async fn account_refusals_reach_the_node_unchanged() {
         (admission.status, admission.code.as_str()),
         (403, "REMOTE_SUSPENDED")
     );
-    assert!(!control.relay.nodes().holds_channel("m1"));
+    assert!(control.relay.nodes().admitted("m1").is_none());
 }
 
 #[tokio::test]
@@ -568,7 +603,7 @@ async fn a_node_acts_only_for_machines_routed_to_it() {
     let details = refusal.details.unwrap();
     assert_eq!(details["expectedEpoch"], control.epoch);
     assert_eq!(details["presentedEpoch"], stale["routeEpoch"]);
-    assert!(!control.relay.nodes().holds_channel("m1"));
+    assert!(control.relay.nodes().admitted("m1").is_none());
 }
 
 #[tokio::test]
@@ -605,7 +640,7 @@ async fn admission_needs_the_key_control_bound() {
         (unbound.status, unbound.code.as_str()),
         (403, MACHINE_KEY_UNBOUND)
     );
-    assert!(!control.relay.nodes().holds_channel("stranger"));
+    assert!(control.relay.nodes().admitted("stranger").is_none());
 
     // The account enrollment is a binding too, before control's relay ever saw the machine.
     control.enroll("u1", "fresh", &key(9));
@@ -636,6 +671,7 @@ async fn an_outage_is_unavailable_and_never_an_answer() {
         .authorize_control_admission(ControlAdmissionRequest {
             machine_id: "m1".into(),
             public_key: key(1),
+            route_epoch: None,
         })
         .await;
     assert!(
@@ -667,7 +703,7 @@ async fn an_outage_is_unavailable_and_never_an_answer() {
             "the detail stays here: {body}"
         );
     }
-    assert!(!control.relay.nodes().holds_channel("m1"));
+    assert!(control.relay.nodes().admitted("m1").is_none());
 
     // With the whole store unreadable not even the token can be judged: that is no 401.
     let store = control.dir().join(STORE_SQLITE_FILENAME);
@@ -792,7 +828,7 @@ async fn a_snapshot_replaces_what_control_knew() {
         MachineAccess::Allowed { ends_in_secs: None }
     );
     assert_eq!(standing.route.as_ref().unwrap().route_epoch, control.epoch);
-    assert!(control.relay.nodes().holds_channel("m1"));
+    assert!(control.relay.nodes().admitted("m1").is_some());
 
     // Held as never enrolled: the enrollment is news, not a revocation.
     let standing = control.snapshot(None).await.machines.remove(0);
@@ -809,7 +845,7 @@ async fn a_snapshot_replaces_what_control_knew() {
     assert_eq!(snapshot.machines[0].access, MachineAccess::Revoked);
     assert_eq!(snapshot.machines[0].enrollment_id, None);
     assert_eq!(snapshot.revoked_sessions, [token_hash("session-1")]);
-    assert!(!control.relay.nodes().holds_channel("m1"));
+    assert!(control.relay.nodes().admitted("m1").is_none());
 
     let admitted: AdmitAnswer = control.admit(2).await;
     assert_eq!(
@@ -1061,7 +1097,7 @@ async fn the_relay_serves_the_node_api_without_cors() {
     assert!(!response.headers().contains_key(cors));
     let answer: NodeAnswer<AdmitAnswer> = response.json().await.unwrap();
     assert!(matches!(answer, NodeAnswer::Ok(_)));
-    assert!(control.relay.nodes().holds_channel("m1"));
+    assert!(control.relay.nodes().admitted("m1").is_some());
     let health = control
         .client
         .get(format!("{base}/healthz"))

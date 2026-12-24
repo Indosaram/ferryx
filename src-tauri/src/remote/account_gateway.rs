@@ -56,6 +56,8 @@ pub enum AccountRole {
     Primary,
     Standby,
     Relay,
+    /// A data node: it asks its control relay.
+    Node,
 }
 
 impl AccountRole {
@@ -64,6 +66,7 @@ impl AccountRole {
             AccountRole::Primary => "primary",
             AccountRole::Standby => "standby",
             AccountRole::Relay => "relay",
+            AccountRole::Node => "node",
         }
     }
 }
@@ -236,12 +239,18 @@ pub struct MachineEntitlementRequest {
 pub struct ControlAdmissionRequest {
     pub machine_id: String,
     pub public_key: String,
+    /// The route epoch the daemon came with. Only a data node asks for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_epoch: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ControlAdmissionOutcome {
     pub account_enrolled: bool,
+    /// Control has bound the machine to this key, so the relay keeps no binding of its own.
+    #[serde(default)]
+    pub binds_key: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backfill_owner_user_id: Option<String>,
 }
@@ -347,6 +356,11 @@ pub trait AccountGateway: Send + Sync {
         &self,
         request: SupervisorBotCall,
     ) -> Result<SupervisorBotAck, AccountGatewayError>;
+
+    /// True on a data node, whose daemons have to name the route epoch they come with.
+    fn is_data_node(&self) -> bool {
+        false
+    }
 
     /// Identifies an in-process account service, so that setting a new gateway over the same one
     /// keeps its live probe.
@@ -789,6 +803,7 @@ impl AccountGateway for LocalAccountGateway {
             let enrolled = authorize_admission(&account, record, &request.public_key)?;
             Ok(ControlAdmissionOutcome {
                 account_enrolled: enrolled.is_some(),
+                binds_key: false,
                 backfill_owner_user_id: enrolled
                     .map(|enrolled| enrolled.record)
                     .filter(|record| record.device_key.is_none())
