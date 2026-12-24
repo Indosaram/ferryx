@@ -109,6 +109,7 @@ export function MahoContentsHeader({
           <button
             type="button"
             className="maho-contents-header__host"
+            data-placeholder={hasPage ? "false" : "true"}
             aria-label={`Address: ${address}. Press Enter to edit`}
             title={hasPage && tab ? tab.url : host}
             onClick={onOpenAddress}

@@ -1,4 +1,4 @@
-import { Plus, Sparkles } from "lucide-react";
+import { ChevronDown, Plus, Sparkles } from "lucide-react";
 import { useState } from "react";
 import { supportedBrowserProfiles, useBrowserSettings } from "../../../lib/browserSettings";
 import { SPACE_IDENTITY_ICONS, type BrowserStore } from "../../../state/browserStore";
@@ -32,7 +32,13 @@ export function MahoCreateSpace({ store, onDone }: { store: BrowserStore; onDone
         <button type="button" aria-label="No icon" aria-pressed={!icon} onClick={() => { setIcon(undefined); setPickingIcon(false); }}>None</button>
         {SPACE_IDENTITY_ICONS.map((candidate) => <button type="button" key={candidate} aria-label={candidate} aria-pressed={icon === candidate} onClick={() => { setIcon(candidate); setPickingIcon(false); }}><MahoSpaceIdentity icon={candidate} /></button>)}
       </div> : null}
-      <label className="maho-create-space-pane__profile">Profile<select aria-label="Choose profile" value={profileId} onChange={(event) => setProfileId(event.target.value)}>{supportedBrowserProfiles(settings).map((profile) => <option key={profile.id} value={profile.id}>{profile.name}</option>)}</select></label>
+      <label className="maho-create-space-pane__profile">
+        Profile
+        <span className="maho-create-space-pane__select-wrap">
+          <select aria-label="Choose profile" value={profileId} onChange={(event) => setProfileId(event.target.value)}>{supportedBrowserProfiles(settings).map((profile) => <option key={profile.id} value={profile.id}>{profile.name}</option>)}</select>
+          <ChevronDown className="maho-create-space-pane__select-chevron" aria-hidden="true" />
+        </span>
+      </label>
       <fieldset><legend>Choose a Theme</legend><div className="maho-space-colors" role="group" aria-label="Space color">{SPACE_PRESETS.map((preset) => <button type="button" key={preset.id} className="maho-space-colors__swatch" aria-label={preset.label} aria-pressed={color === preset.hex} style={{ backgroundColor: preset.hex }} onClick={() => setColor(preset.hex)} />)}</div></fieldset>
       <div className="maho-create-space-pane__bottom">
         {error ? <p role="alert">{error}</p> : null}
