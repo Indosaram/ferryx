@@ -795,44 +795,31 @@ fn an_ssh_grant_row_stays_loadable_by_the_pre_ssh_grant_loader() {
 }
 
 #[test]
-fn load_refuses_an_ssh_grant_row_that_is_not_linked() {
+fn standalone_unenrolled_attach_row_loads_and_preserves_empty_epoch() {
     let root = fixture();
     let mut store = Inventory::open(root.path()).unwrap();
-    let row = pair_ssh_grant(&mut store, "ssh-unlinked");
+    let row = store
+        .pair_attached(&pairing("pin-unenrolled"), None, ssh_grant_attach())
+        .expect("standalone PIN pairing without account enrollment must persist");
     drop(store);
-    let mut disk: serde_json::Value =
-        serde_json::from_slice(&fs::read(path(root.path())).unwrap()).unwrap();
-    let record = disk["hosts"][&row.host_id].as_object_mut().unwrap();
-    assert!(record.remove("sshHostId").is_some());
-    // Both the stored form and the empty epoch an older join build wrote.
-    for epoch in [UNENROLLED_EPOCH_ON_DISK, ""] {
-        disk["hosts"][&row.host_id]["attach"]["enrollmentEpoch"] = epoch.into();
-        let bytes = serde_json::to_vec(&disk).unwrap();
-        fs::write(path(root.path()), &bytes).unwrap();
-        assert_eq!(
-            Inventory::open(root.path()).unwrap_err(),
-            InventoryError::Unavailable,
-            "an unlinked row with epoch {epoch:?} must not load"
-        );
-        assert_eq!(fs::read(path(root.path())).unwrap(), bytes);
-    }
+    let mut reopened = Inventory::open(root.path()).expect("reopen standalone unenrolled row");
+    let lease = reopened.capture(&row.host_id, row.generation).unwrap();
+    assert_eq!(lease.attach(), Some(&ssh_grant_attach()));
+    assert_eq!(reopened.list()[0].ssh_host_id, None);
     root.close().unwrap();
 }
 
 #[test]
-fn unlinking_an_ssh_grant_row_is_refused() {
+fn unlinking_an_ssh_grant_row_keeps_its_e2e_attach_key() {
     let root = fixture();
     let mut store = Inventory::open(root.path()).unwrap();
     let row = pair_ssh_grant(&mut store, "ssh-keep-link");
-    let before = fs::read(path(root.path())).unwrap();
-    assert_eq!(
-        store
-            .set_ssh_host_id(&row.host_id, row.generation, None)
-            .unwrap_err(),
-        InventoryError::InvalidInput
-    );
-    assert_eq!(fs::read(path(root.path())).unwrap(), before);
-    assert_eq!(store.list()[0].ssh_host_id.as_deref(), Some("ssh-host-1"));
+    store
+        .set_ssh_host_id(&row.host_id, row.generation, None)
+        .expect("standalone unenrolled E2E attach survives SSH unlink");
+    assert_eq!(store.list()[0].ssh_host_id, None);
+    let lease = store.capture(&row.host_id, row.generation).unwrap();
+    assert_eq!(lease.attach(), Some(&ssh_grant_attach()));
     root.close().unwrap();
 }
 

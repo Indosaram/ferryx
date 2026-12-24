@@ -46,8 +46,6 @@ async fn spontaneous_remote_exit_reaps_native_owner() {
 async fn socket_fixture(native: bool, drop_connected: bool, spontaneous: Option<bool>) {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().to_owned();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
     let (input_tx, input_rx) = tokio::sync::oneshot::channel();
     let input_tx = Arc::new(tokio::sync::Mutex::new(Some(input_tx)));
     let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
@@ -55,12 +53,10 @@ async fn socket_fixture(native: bool, drop_connected: bool, spontaneous: Option<
     let (terminate_tx, terminate_rx) = tokio::sync::oneshot::channel::<()>();
     let terminate_rx = Arc::new(tokio::sync::Mutex::new(Some(terminate_rx)));
     let attaches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let router = Router::new()
-        .route("/api/v1/pair/exchange", post(|| async { Json(json!({"token":"fixture-secret","machineId":"a","device":{"id":"d","name":"d","permission":"control","accessScope":"machine","createdAt":1,"lastSeenAt":1}})) }))
-        .route("/host/a/api/v1/capabilities", get(|| async { Json(json!({"apiVersion":1,"machineId":"a","daemonEpoch":"1","platform":"linux","accessScope":"machine","permission":"control","capabilities":["terminalCreateV1","terminalStreamV1"],"limits":{"directoryEntries":1000,"terminalSessions":64}})) }))
-        .route("/host/a/api/v1/sessions/s", get(|| async { Json(json!({"status":"running","session":{"target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"workspaceId":"w","worktree":null,"cwd":"/fixture","cols":80,"rows":24,"running":true,"providerSession":null,"startSequence":"10","endSequence":"10"}})) }))
-        .route("/host/a/api/v1/socket-ticket", post(|| async { Json(json!({"ticket":"fixture-ticket"})) }))
-        .route("/host/a/api/v1/terminal/s", get(move |ws: WebSocketUpgrade, headers: axum::http::HeaderMap, uri: axum::http::Uri| {
+    let gateway = Router::new()
+        .route("/api/v1/capabilities", get(|| async { Json(json!({"apiVersion":1,"machineId":"a","daemonEpoch":"1","platform":"linux","accessScope":"machine","permission":"control","capabilities":["terminalCreateV1","terminalStreamV1"],"limits":{"directoryEntries":1000,"terminalSessions":64}})) }))
+        .route("/api/v1/sessions/s", get(|| async { Json(json!({"status":"running","session":{"target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"workspaceId":"w","worktree":null,"cwd":"/fixture","cols":80,"rows":24,"running":true,"providerSession":null,"startSequence":"10","endSequence":"10"}})) }))
+        .route("/api/v1/terminal/s", get(move |ws: WebSocketUpgrade, headers: axum::http::HeaderMap, uri: axum::http::Uri| {
             let input_tx = input_tx.clone();
             let closed_tx = closed_tx.clone();
             let terminate_rx = terminate_rx.clone();
@@ -68,10 +64,10 @@ async fn socket_fixture(native: bool, drop_connected: bool, spontaneous: Option<
             async move {
                 assert_eq!(headers["authorization"], "Bearer fixture-secret");
                 assert_eq!(uri.query(), Some(if connection == 0 {
-                    "daemonEpoch=1&ticket=fixture-ticket"
+                    "daemonEpoch=1"
                 } else {
                     assert_eq!(spontaneous, Some(false));
-                    "daemonEpoch=1&afterSequence=11&ticket=fixture-ticket"
+                    "daemonEpoch=1&afterSequence=11"
                 }));
                 ws.on_upgrade(move |mut socket| async move {
                     socket.send(Message::Text(json!({"type":"attached","target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"generation":"7","cols":80,"rows":24,"startSequence":"10","endSequence":"10","replayGap":null}).to_string().into())).await.unwrap();
@@ -98,19 +94,11 @@ async fn socket_fixture(native: bool, drop_connected: bool, spontaneous: Option<
                 })
             }
         }));
-    let (shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, router)
-            .with_graceful_shutdown(async {
-                let _ = stopped.await;
-            })
-            .await
-            .unwrap();
-    });
+    let relay = super::test_e2e_relay::MockE2eRelay::spawn("a", gateway).await;
     let service = super::service::PairedHostService::open_test_loopback(path.join("data"));
     let host = service
         .pair(super::service::PairRequest {
-            relay_origin: format!("http://{address}"),
+            relay_origin: relay.origin.clone(),
             pin: super::service::Secret("fixture".into()),
             display_label: "fixture".into(),
         })
@@ -282,14 +270,7 @@ async fn socket_fixture(native: bool, drop_connected: bool, spontaneous: Option<
         .await
         .unwrap()
         .unwrap();
-    shutdown.send(()).unwrap();
-    // `axum::serve` owns the listener, so the server task finishing is what proves the port was
-    // released. Connecting to the old address cannot prove it: another test running in parallel
-    // may already have been handed the same ephemeral port, and that connect then succeeds.
-    tokio::time::timeout(Duration::from_secs(5), server)
-        .await
-        .unwrap()
-        .unwrap();
+    relay.shutdown_graceful().await;
     drop(service);
     root.close().unwrap();
     assert!(!path.exists());
@@ -352,11 +333,51 @@ async fn direct_stream_loss_resumes_over_relay_from_cursor() {
         Message::Text(json!({"type":"attached","target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"generation":generation,"cols":80,"rows":24,"startSequence":"10","endSequence":"11","replayGap":null}).to_string().into())
     };
 
-    // Direct adapter: one stream that takes one input, emits sequence 11, then dies.
+    // Relay: must see the retained cursor, and only input written after recovery.
+    let relay_attaches = Arc::new(AtomicUsize::new(0));
+    let creates = Arc::new(AtomicUsize::new(0));
+    let (relay_inputs_tx, relay_inputs_rx) = tokio::sync::oneshot::channel::<Vec<Message>>();
+    let relay_inputs_tx = Arc::new(tokio::sync::Mutex::new(Some(relay_inputs_tx)));
+    let (attaches, created) = (relay_attaches.clone(), creates.clone());
+    let relay_gateway = Router::new()
+        .route("/api/v1/capabilities", get(caps))
+        .route("/api/v1/sessions", post(move || {
+            let created = created.clone();
+            async move { created.fetch_add(1, SeqCst); axum::http::StatusCode::INTERNAL_SERVER_ERROR }
+        }))
+        .route("/api/v1/sessions/s", get(session))
+        .route("/api/v1/terminal/s", get(move |ws: WebSocketUpgrade, uri: axum::http::Uri| {
+            let attaches = attaches.clone();
+            let relay_inputs_tx = relay_inputs_tx.clone();
+            async move {
+                attaches.fetch_add(1, SeqCst);
+                assert_eq!(uri.query(), Some("daemonEpoch=1&afterSequence=11"));
+                ws.on_upgrade(move |mut socket| async move {
+                    socket.send(attached("8")).await.unwrap();
+                    socket.send(Message::Binary(encode_frame(Metadata::Replay { start: Some(12), end: Some(12), gap: None }, b"relay", false).unwrap().into())).await.unwrap();
+                    let mut inputs = Vec::new();
+                    while let Some(Ok(message)) = socket.recv().await {
+                        match message {
+                            Message::Close(_) => break,
+                            Message::Binary(_) => inputs.push(message),
+                            _ => {}
+                        }
+                    }
+                    relay_inputs_tx.lock().await.take().unwrap().send(inputs).unwrap();
+                })
+            }
+        }));
+    let relay = super::test_e2e_relay::MockE2eRelay::spawn_with_relay_delay(
+        "a",
+        relay_gateway,
+        Duration::from_millis(25),
+    )
+    .await;
+
+    // Direct adapter: one stream that takes one input, emits sequence 11, then waits until the
+    // test tears down the direct adapter (abrupt link loss, no Close frame).
     let (direct_input_tx, direct_input_rx) = tokio::sync::oneshot::channel::<Message>();
     let direct_input_tx = Arc::new(tokio::sync::Mutex::new(Some(direct_input_tx)));
-    let direct_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let direct_origin = format!("http://{}", direct_listener.local_addr().unwrap());
     let direct_router = Router::new()
         .route("/api/v1/capabilities", get(caps))
         .route("/api/v1/sessions/s", get(session))
@@ -406,60 +427,20 @@ async fn direct_stream_loss_resumes_over_relay_from_cursor() {
                             .unwrap()
                             .send(input)
                             .unwrap();
-                        // Abrupt loss: no Close frame, no exit.
-                        drop(socket);
+                        // Keep the inner socket open until the direct tunnel itself is torn down.
+                        std::future::pending::<()>().await;
                     })
                 }
             }),
         );
-    let direct =
-        tokio::spawn(async move { axum::serve(direct_listener, direct_router).await.unwrap() });
-
-    // Relay: must see the retained cursor, and only input written after recovery.
-    let relay_attaches = Arc::new(AtomicUsize::new(0));
-    let creates = Arc::new(AtomicUsize::new(0));
-    let (relay_inputs_tx, relay_inputs_rx) = tokio::sync::oneshot::channel::<Vec<Message>>();
-    let relay_inputs_tx = Arc::new(tokio::sync::Mutex::new(Some(relay_inputs_tx)));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (attaches, created) = (relay_attaches.clone(), creates.clone());
-    let router = Router::new()
-        .route("/api/v1/pair/exchange", post(|| async { Json(json!({"token":"fixture-secret","machineId":"a","device":{"id":"d","name":"d","permission":"control","accessScope":"machine","createdAt":1,"lastSeenAt":1}})) }))
-        .route("/host/a/api/v1/capabilities", get(caps))
-        .route("/host/a/api/v1/sessions", post(move || {
-            let created = created.clone();
-            async move { created.fetch_add(1, SeqCst); axum::http::StatusCode::INTERNAL_SERVER_ERROR }
-        }))
-        .route("/host/a/api/v1/sessions/s", get(session))
-        .route("/host/a/api/v1/socket-ticket", post(|| async { Json(json!({"ticket":"fixture-ticket"})) }))
-        .route("/host/a/api/v1/terminal/s", get(move |ws: WebSocketUpgrade, uri: axum::http::Uri| {
-            let attaches = attaches.clone();
-            let relay_inputs_tx = relay_inputs_tx.clone();
-            async move {
-                attaches.fetch_add(1, SeqCst);
-                assert_eq!(uri.query(), Some("daemonEpoch=1&afterSequence=11&ticket=fixture-ticket"));
-                ws.on_upgrade(move |mut socket| async move {
-                    socket.send(attached("8")).await.unwrap();
-                    socket.send(Message::Binary(encode_frame(Metadata::Replay { start: Some(12), end: Some(12), gap: None }, b"relay", false).unwrap().into())).await.unwrap();
-                    let mut inputs = Vec::new();
-                    while let Some(Ok(message)) = socket.recv().await {
-                        match message {
-                            Message::Close(_) => break,
-                            Message::Binary(_) => inputs.push(message),
-                            _ => {}
-                        }
-                    }
-                    relay_inputs_tx.lock().await.take().unwrap().send(inputs).unwrap();
-                })
-            }
-        }));
-    let relay = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let direct = relay.spawn_direct(direct_router).await;
+    let direct_origin = direct.origin.clone();
 
     let root = tempfile::tempdir().unwrap();
     let service = super::service::PairedHostService::open_test_loopback(root.path().join("data"));
     let host = service
         .pair(super::service::PairRequest {
-            relay_origin: format!("http://{address}"),
+            relay_origin: relay.origin.clone(),
             pin: super::service::Secret("fixture".into()),
             display_label: "fixture".into(),
         })
@@ -512,6 +493,9 @@ async fn direct_stream_loss_resumes_over_relay_from_cursor() {
             .unwrap();
     }
     assert_eq!(proxy.descriptor().after_sequence, Some(Epoch(11)));
+
+    // Abrupt direct-link loss: tear down the direct adapter with no Close frame.
+    direct.shutdown().await;
 
     assert_eq!(
         tokio::time::timeout(bound, proxy.receive())
@@ -568,8 +552,7 @@ async fn direct_stream_loss_resumes_over_relay_from_cursor() {
     assert_eq!(creates.load(SeqCst), 0);
     GLOBAL_DIRECT_ROUTES.reset(&host.host_id);
     drop(proxy);
-    direct.abort();
-    relay.abort();
+    relay.shutdown().await;
     drop(service);
     root.close().unwrap();
 }
@@ -577,14 +560,10 @@ async fn direct_stream_loss_resumes_over_relay_from_cursor() {
 #[tokio::test]
 async fn deferred_history_is_requested_and_rebuilds_the_pane_after_live_output() {
     let root = tempfile::tempdir().unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let router = Router::new()
-        .route("/api/v1/pair/exchange", post(|| async { Json(json!({"token":"fixture-secret","machineId":"a","device":{"id":"d","name":"d","permission":"control","accessScope":"machine","createdAt":1,"lastSeenAt":1}})) }))
-        .route("/host/a/api/v1/capabilities", get(|| async { Json(json!({"apiVersion":1,"machineId":"a","daemonEpoch":"1","platform":"linux","accessScope":"machine","permission":"control","capabilities":["terminalCreateV1","terminalStreamV1"],"limits":{"directoryEntries":1000,"terminalSessions":64}})) }))
-        .route("/host/a/api/v1/sessions/s", get(|| async { Json(json!({"status":"running","session":{"target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"workspaceId":"w","worktree":null,"cwd":"/fixture","cols":80,"rows":24,"running":true,"providerSession":null,"startSequence":"1","endSequence":"10"}})) }))
-        .route("/host/a/api/v1/socket-ticket", post(|| async { Json(json!({"ticket":"fixture-ticket"})) }))
-        .route("/host/a/api/v1/terminal/s", get(|ws: WebSocketUpgrade| async move {
+    let gateway = Router::new()
+        .route("/api/v1/capabilities", get(|| async { Json(json!({"apiVersion":1,"machineId":"a","daemonEpoch":"1","platform":"linux","accessScope":"machine","permission":"control","capabilities":["terminalCreateV1","terminalStreamV1"],"limits":{"directoryEntries":1000,"terminalSessions":64}})) }))
+        .route("/api/v1/sessions/s", get(|| async { Json(json!({"status":"running","session":{"target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"workspaceId":"w","worktree":null,"cwd":"/fixture","cols":80,"rows":24,"running":true,"providerSession":null,"startSequence":"1","endSequence":"10"}})) }))
+        .route("/api/v1/terminal/s", get(|ws: WebSocketUpgrade| async move {
             ws.on_upgrade(|mut socket| async move {
                 socket.send(Message::Text(json!({"type":"attached","target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"generation":"7","cols":80,"rows":24,"startSequence":"1","endSequence":"10","replayGap":{"requestedAfterSequence":"0","availableFromSequence":"10"},"deferredHistory":true}).to_string().into())).await.unwrap();
                 let Some(Ok(Message::Text(request))) = socket.recv().await else {
@@ -606,19 +585,11 @@ async fn deferred_history_is_requested_and_rebuilds_the_pane_after_live_output()
                 while let Some(message) = socket.recv().await { if matches!(message, Ok(Message::Close(_)) | Err(_)) { break; } }
             })
         }));
-    let (shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, router)
-            .with_graceful_shutdown(async {
-                let _ = stopped.await;
-            })
-            .await
-            .unwrap();
-    });
+    let relay = super::test_e2e_relay::MockE2eRelay::spawn("a", gateway).await;
     let service = super::service::PairedHostService::open_test_loopback(root.path().join("data"));
     let host = service
         .pair(super::service::PairRequest {
-            relay_origin: format!("http://{address}"),
+            relay_origin: relay.origin.clone(),
             pin: super::service::Secret("fixture".into()),
             display_label: "fixture".into(),
         })
@@ -670,6 +641,7 @@ async fn deferred_history_is_requested_and_rebuilds_the_pane_after_live_output()
     assert!(published.ends_with(b"\x1bcolder-restlive"));
     assert_eq!(proxy.descriptor().after_sequence, Some(Epoch(11)));
     drop(proxy);
-    let _ = shutdown.send(());
-    server.await.unwrap();
+    relay.shutdown().await;
+    drop(service);
+    root.close().unwrap();
 }

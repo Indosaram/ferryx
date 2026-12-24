@@ -3500,8 +3500,6 @@ mod paired_host_native_tests {
             root.join("relay-keys.json"),
         )
         .map_err(anyhow::Error::msg)?;
-        // PIN-paired fixture hosts still use the legacy plaintext relay proxy.
-        relay_state.set_require_e2e(false);
         let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let origin = format!("http://{}", relay_listener.local_addr()?);
         tasks.spawn(async move {
@@ -3555,11 +3553,11 @@ mod paired_host_native_tests {
             let lease = daemon.paired_hosts.test_capture(host.host_id.clone(), host.generation).await.map_err(|e| anyhow::anyhow!(e.code))?;
             let mut cancelled = lease.cancellation();
             let token = lease.token()?.to_owned();
-            let migrated = client.paired_host_migrate_legacy(crate::paired_host::service::MigrationRequest {
+            let migrate_err = client.paired_host_migrate_legacy(crate::paired_host::service::MigrationRequest {
                 relay_origin: origin.clone(), machine_id: host.machine_id.clone(), display_label: host.display_label.clone(), device_token: Secret(token.clone()),
-            }).await.map_err(|e| anyhow::anyhow!(e.code))?;
-            ensure!(migrated.generation == host.generation && migrated.host_id == host.host_id, "migration retry changed authority");
-            ensure!(client.paired_host_read(migrated).await.map_err(|e| anyhow::anyhow!(e.code))? == host, "migration durable receipt failed");
+            }).await.unwrap_err();
+            ensure!(migrate_err.code == "REPAIR_REQUIRED", "legacy plaintext migration must be refused with REPAIR_REQUIRED");
+            ensure!(client.paired_host_read(MigrationReceipt { host_id: host.host_id.clone(), generation: host.generation }).await.map_err(|e| anyhow::anyhow!(e.code))? == host, "rejected migration mutated host");
             let serialized = serde_json::to_string(&host)?;
             ensure!(!serialized.contains(&token) && !serialized.contains("deviceToken"), "native projection leaked credential");
             use std::os::unix::fs::PermissionsExt;
@@ -3580,7 +3578,7 @@ mod paired_host_native_tests {
             ensure!(restart.list().await.map_err(|e| anyhow::anyhow!(e.code))? == vec![restarted], "restart persistence mismatch");
             drop(restart);
             let migration = crate::paired_host::service::MigrationRequest { relay_origin: origin.clone(), machine_id: repaired.machine_id.clone(), display_label: repaired.display_label.clone(), device_token: Secret(token.clone()) };
-            ensure!(client.paired_host_migrate_legacy(migration).await.unwrap_err().code == "PAIRED_HOST_MIGRATION_PENDING", "old credential replaced re-pair");
+            ensure!(client.paired_host_migrate_legacy(migration).await.unwrap_err().code == "REPAIR_REQUIRED", "old credential replaced re-pair");
             ensure!(client.paired_host_list().await.map_err(|e| anyhow::anyhow!(e.code))? == vec![repaired.clone()], "failed migration damaged inventory");
             let mirror = issue(crate::remote::auth::DeviceAccessScope::Mirror).await.map_err(anyhow::Error::msg)?;
             let mirrored = client.paired_host_pair(PairRequest { relay_origin: origin.clone(), pin: Secret(mirror.pin), display_label: "Fixture host".into() })
@@ -6508,6 +6506,7 @@ impl DaemonServer {
             capabilities.push(crate::daemon::protocol::VAULT_BROKER_CAPABILITY.into());
         }
         capabilities.push(super::protocol::LIST_SESSION_SUMMARIES_CAPABILITY.into());
+        capabilities.push(super::protocol::RESOURCE_PROCESSES_CAPABILITY.into());
         capabilities.push(super::protocol::HANDSHAKE_FULL_CAPABILITIES_V1.into());
         capabilities.push(super::protocol::LOCAL_SPLIT_LIFECYCLE_CAPABILITY.into());
         capabilities.push(super::protocol::CLOSE_WORKSPACE_SESSIONS_CAPABILITY.into());
@@ -10197,6 +10196,49 @@ impl DaemonServer {
                     match crate::ipc::run_blocking(move || Ok(sampler.sample(&probes, &runtime_dir))).await {
                         Ok(snapshot) => DaemonResponse::ResourceUsageOk { snapshot },
                         Err(error) => daemon_error(format!("Resource sampling failed: {error}")),
+                    }
+                }
+                Ok(DaemonRequest::ResourceProcesses { session_id }) => {
+                    let probes = self.resource_probes();
+                    let sampler = Arc::clone(&self.resource_sampler);
+                    let extra_protected = match origin {
+                        super::supervisor_peer::PeerOrigin::Process(peer) => vec![peer.pid],
+                        _ => Vec::new(),
+                    };
+                    match crate::ipc::run_blocking(move || {
+                        Ok(sampler.sample_processes(
+                            &probes,
+                            session_id.as_deref(),
+                            &extra_protected,
+                        ))
+                    })
+                    .await
+                    {
+                        Ok(snapshot) => DaemonResponse::ResourceProcessesOk { snapshot },
+                        Err(error) => daemon_error(format!("Process sampling failed: {error}")),
+                    }
+                }
+                Ok(DaemonRequest::KillProcess { pid, started_at }) => {
+                    let extra_protected = match origin {
+                        super::supervisor_peer::PeerOrigin::Process(peer) => vec![peer.pid],
+                        _ => Vec::new(),
+                    };
+                    match crate::ipc::run_blocking(move || {
+                        crate::daemon::resource_usage::kill_process(
+                            pid,
+                            started_at,
+                            &extra_protected,
+                        )
+                        .map_err(crate::ipc::IpcError::from)
+                    })
+                    .await
+                    {
+                        Ok(()) => DaemonResponse::KillProcessOk,
+                        Err(error) => DaemonResponse::Error {
+                            code: Some(error.code.to_string()),
+                            message: error.message,
+                            details: error.details,
+                        },
                     }
                 }
                 // Compat for GUIs before mobile-standalone-diff-removal; remove at the next

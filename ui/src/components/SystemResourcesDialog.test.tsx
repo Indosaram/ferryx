@@ -1,19 +1,47 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { HostResourceSnapshot } from "../lib/systemResources";
+import type { HostResourceSnapshot, ProcessListSnapshot } from "../lib/systemResources";
 import { remoteHostStore, type HostEndpoint } from "../state/remoteHostStore";
 
-const { fetchSystemResources, fetchPairedResources, fetchSshResources, listSshHosts } = vi.hoisted(() => ({
+const {
+  fetchSystemResources,
+  fetchPairedResources,
+  fetchSshResources,
+  fetchSystemProcesses,
+  killSystemProcess,
+  fetchPairedProcesses,
+  killPairedProcess,
+  fetchSshProcesses,
+  killSshProcess,
+  listSshHosts,
+} = vi.hoisted(() => ({
   fetchSystemResources: vi.fn(),
   fetchPairedResources: vi.fn(),
   fetchSshResources: vi.fn(),
+  fetchSystemProcesses: vi.fn(),
+  killSystemProcess: vi.fn(),
+  fetchPairedProcesses: vi.fn(),
+  killPairedProcess: vi.fn(),
+  fetchSshProcesses: vi.fn(),
+  killSshProcess: vi.fn(),
   listSshHosts: vi.fn(),
 }));
 
 vi.mock("../lib/systemResources", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../lib/systemResources")>();
-  return { ...actual, fetchSystemResources, fetchPairedResources, fetchSshResources };
+  return {
+    ...actual,
+    fetchSystemResources,
+    fetchPairedResources,
+    fetchSshResources,
+    fetchSystemProcesses,
+    killSystemProcess,
+    fetchPairedProcesses,
+    killPairedProcess,
+    fetchSshProcesses,
+    killSshProcess,
+  };
 });
 
 vi.mock("../lib/sshHosts", async (importOriginal) => {
@@ -63,6 +91,12 @@ beforeEach(() => {
   fetchSystemResources.mockReset();
   fetchPairedResources.mockReset();
   fetchSshResources.mockReset();
+  fetchSystemProcesses.mockReset();
+  killSystemProcess.mockReset();
+  fetchPairedProcesses.mockReset();
+  killPairedProcess.mockReset();
+  fetchSshProcesses.mockReset();
+  killSshProcess.mockReset();
   listSshHosts.mockReset();
   listSshHosts.mockResolvedValue([]);
   remoteHostStore.reset();
@@ -932,5 +966,226 @@ describe("SystemResourcesDialog placement metrics", () => {
       .find((el) => el.getAttribute("aria-label") === "omarchy")!;
     expect(within(omarchyCard).getByTestId("resource-top-processes")).toHaveTextContent("cargo");
     expect(fetchSshResources.mock.calls.filter(([h]) => h.id === "ssh-omarchy")).toHaveLength(1);
+  });
+});
+
+describe("SystemResourcesDialog process viewer and kill", () => {
+  const localProcs: ProcessListSnapshot = {
+    sampledAtMs: 1_700_000_000_000,
+    platform: "macos",
+    totalCount: 4,
+    truncated: false,
+    processes: [
+      { pid: 1, parentPid: 0, name: "launchd", startedAt: 10, cpuPercent: 0.2, residentBytes: 10 * 1024 ** 2, protected: true },
+      { pid: 4242, parentPid: 1, name: "zsh", startedAt: 100, cpuPercent: 0.5, residentBytes: 16 * 1024 ** 2, sessionId: "backend-1" },
+      { pid: 4299, parentPid: 4242, name: "cargo", startedAt: 101, cpuPercent: 85.0, residentBytes: 512 * 1024 ** 2, sessionId: "backend-1" },
+      { pid: 9001, parentPid: 1, name: "worker-daemon", startedAt: 102, cpuPercent: 2.0, residentBytes: 64 * 1024 ** 2 },
+    ],
+    unavailable: [],
+  };
+
+  it("makes zero process requests while on the default Sessions tab and polls Processes only while open", async () => {
+    vi.useFakeTimers();
+    try {
+      fetchSystemResources.mockResolvedValue(snapshot);
+      fetchSystemProcesses.mockResolvedValue(localProcs);
+      const view = render(<SystemResourcesDialog onClose={() => undefined} />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(fetchSystemProcesses).not.toHaveBeenCalled();
+
+      fireEvent.click(screen.getByRole("tab", { name: /Processes/ }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(fetchSystemProcesses).toHaveBeenCalledTimes(1);
+      expect(fetchSystemProcesses).toHaveBeenCalledWith(null);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(fetchSystemProcesses).toHaveBeenCalledTimes(2);
+
+      fireEvent.click(screen.getByRole("tab", { name: /Sessions/ }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(6000);
+      });
+      expect(fetchSystemProcesses).toHaveBeenCalledTimes(2);
+
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("filters, protects system PIDs, confirms kill, handles structured errors, and refreshes on success", async () => {
+    fetchSystemResources.mockResolvedValue(snapshot);
+    fetchSystemProcesses.mockResolvedValue(localProcs);
+    killSystemProcess
+      .mockRejectedValueOnce({ code: "PERMISSION_DENIED", message: "EPERM" })
+      .mockResolvedValueOnce(undefined);
+
+    render(<SystemResourcesDialog onClose={() => undefined} />);
+    await screen.findAllByTestId("resource-session-row");
+
+    fireEvent.click(screen.getByRole("tab", { name: /Processes/ }));
+    const rows = await screen.findAllByTestId("resource-process-row");
+    expect(rows).toHaveLength(4);
+
+    expect(screen.getByTestId("process-protected-badge")).toHaveTextContent("Protected");
+    expect(screen.getByRole("button", { name: "Kill process launchd (1)" })).toBeDisabled();
+
+    const search = screen.getByRole("searchbox", { name: "Filter processes" });
+    fireEvent.change(search, { target: { value: "cargo" } });
+    expect(screen.getAllByTestId("resource-process-row")).toHaveLength(1);
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(screen.getAllByTestId("resource-process-row")).toHaveLength(4);
+
+    fireEvent.click(screen.getByRole("button", { name: "Kill process cargo (4299)" }));
+    const confirm = screen.getByRole("alertdialog", { name: "Kill process" });
+    expect(confirm).toHaveTextContent("Kill cargo (PID 4299)?");
+    expect(confirm).toHaveTextContent("backend-1");
+    fireEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+    expect(killSystemProcess).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Kill process cargo (4299)" }));
+    const confirm2 = screen.getByRole("alertdialog", { name: "Kill process" });
+    fireEvent.click(within(confirm2).getByRole("button", { name: "Kill process" }));
+    await waitFor(() => expect(killSystemProcess).toHaveBeenCalledWith(4299, 101));
+    expect(await within(confirm2).findByRole("alert")).toHaveTextContent("Permission denied");
+
+    const callsBefore = fetchSystemProcesses.mock.calls.length;
+    fireEvent.click(within(confirm2).getByRole("button", { name: "Kill process" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog", { name: "Kill process" })).not.toBeInTheDocument());
+    await waitFor(() => expect(fetchSystemProcesses.mock.calls.length).toBeGreaterThan(callsBefore));
+  });
+
+  it("expands a session's child process tree on demand and kills a child process", async () => {
+    fetchSystemResources.mockResolvedValue(snapshot);
+    fetchSystemProcesses.mockResolvedValue({
+      ...localProcs,
+      totalCount: 2,
+      processes: localProcs.processes.filter((p) => p.sessionId === "backend-1"),
+    });
+    killSystemProcess.mockResolvedValue(undefined);
+
+    render(<SystemResourcesDialog onClose={() => undefined} />);
+    await screen.findAllByTestId("resource-session-row");
+    expect(fetchSystemProcesses).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Show processes for backend-1" }));
+    await waitFor(() => expect(fetchSystemProcesses).toHaveBeenCalledWith("backend-1"));
+    const treeRows = await screen.findAllByTestId("resource-session-process");
+    expect(treeRows.map((row) => row.textContent)).toEqual([
+      expect.stringContaining("zsh"),
+      expect.stringContaining("cargo"),
+    ]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Kill process cargo (4299)" }));
+    const confirm = screen.getByRole("alertdialog", { name: "Kill process" });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Kill process" }));
+    await waitFor(() => expect(killSystemProcess).toHaveBeenCalledWith(4299, 101));
+  });
+
+  it("handles paired update-required, repair-required, and remote process kill while keeping session kill hidden", async () => {
+    fetchSystemResources.mockResolvedValue(snapshot);
+    withHosts([
+      pairedHost("h-e2e", "box-e2e"),
+      pairedHost("h-oldproc", "box-oldproc"),
+      pairedHost("h-legacy", "box-legacy"),
+    ]);
+    fetchPairedResources.mockImplementation(async (host: { hostId: string }) => ({
+      status: "sampled",
+      snapshot: {
+        ...snapshot,
+        platform: "linux",
+        sessions: [
+          { sessionId: `remote-${host.hostId}`, pid: 500, worktreePath: "proj", cpuPercent: 5, residentBytes: 1024 ** 2, processCount: 2 },
+        ],
+      },
+    }));
+    fetchPairedProcesses.mockImplementation(async (host: { hostId: string }) => {
+      if (host.hostId === "h-oldproc") return { status: "update-required" };
+      if (host.hostId === "h-legacy") return { status: "repair-required" };
+      return {
+        status: "sampled",
+        snapshot: {
+          sampledAtMs: 1,
+          platform: "linux",
+          totalCount: 1,
+          truncated: false,
+          processes: [{ pid: 777, parentPid: 500, name: "rustc", startedAt: 888, cpuPercent: 99, residentBytes: 1024 ** 3 }],
+          unavailable: [],
+        },
+      };
+    });
+    killPairedProcess.mockResolvedValue(undefined);
+
+    render(<SystemResourcesDialog onClose={() => undefined} />);
+    await waitFor(() => expect(screen.getAllByTestId("resource-machine")).toHaveLength(4));
+
+    const byLabel = (label: string) =>
+      screen.getAllByTestId("resource-machine").find((el) => el.getAttribute("aria-label") === label)!;
+
+    expect(within(byLabel("box-e2e")).queryByRole("button", { name: /Kill session/ })).not.toBeInTheDocument();
+
+    fireEvent.click(within(byLabel("box-oldproc")).getByRole("tab", { name: /Processes/ }));
+    expect(await within(byLabel("box-oldproc")).findByTestId("process-list-notice")).toHaveTextContent(
+      "Update Ferryx on box-oldproc to inspect and terminate processes.",
+    );
+
+    fireEvent.click(within(byLabel("box-legacy")).getByRole("tab", { name: /Processes/ }));
+    expect(await within(byLabel("box-legacy")).findByTestId("process-list-notice")).toHaveTextContent(
+      "Re-pair box-legacy over end-to-end encryption to inspect and terminate processes.",
+    );
+
+    fireEvent.click(within(byLabel("box-e2e")).getByRole("tab", { name: /Processes/ }));
+    await within(byLabel("box-e2e")).findByTestId("resource-process-row");
+    fireEvent.click(within(byLabel("box-e2e")).getByRole("button", { name: "Kill process rustc (777)" }));
+    const confirm = screen.getByRole("alertdialog", { name: "Kill process" });
+    expect(confirm).toHaveTextContent("Host: box-e2e");
+    fireEvent.click(within(confirm).getByRole("button", { name: "Kill process" }));
+    await waitFor(() =>
+      expect(killPairedProcess).toHaveBeenCalledWith({ hostId: "h-e2e", generation: "3" }, 777, 888),
+    );
+  });
+
+  it("samples and kills processes on an SSH host", async () => {
+    fetchSystemResources.mockResolvedValue(snapshot);
+    listSshHosts.mockResolvedValue([
+      { id: "ssh-box", label: "build-ssh", hostname: "100.65.1.1", source: "manual", authMethod: "agent" },
+    ]);
+    fetchSshResources.mockResolvedValue({
+      status: "sampled",
+      snapshot: { ...snapshot, platform: "posix", sessions: [] },
+    });
+    fetchSshProcesses.mockResolvedValue({
+      status: "sampled",
+      snapshot: {
+        sampledAtMs: 1,
+        platform: "posix",
+        totalCount: 1,
+        truncated: false,
+        processes: [{ pid: 333, parentPid: 1, name: "python3", startedAt: 20261223120000, cpuPercent: 12, residentBytes: 50 * 1024 ** 2 }],
+        unavailable: [],
+      },
+    });
+    killSshProcess.mockResolvedValue(undefined);
+
+    render(<SystemResourcesDialog onClose={() => undefined} />);
+    await waitFor(() => expect(screen.getAllByTestId("resource-machine")).toHaveLength(2));
+
+    const sshCard = screen.getAllByTestId("resource-machine")[1]!;
+    fireEvent.click(within(sshCard).getByRole("tab", { name: /Processes/ }));
+    await within(sshCard).findByTestId("resource-process-row");
+
+    fireEvent.click(within(sshCard).getByRole("button", { name: "Kill process python3 (333)" }));
+    const confirm = screen.getByRole("alertdialog", { name: "Kill process" });
+    expect(confirm).toHaveTextContent("Host: build-ssh");
+    fireEvent.click(within(confirm).getByRole("button", { name: "Kill process" }));
+    await waitFor(() =>
+      expect(killSshProcess).toHaveBeenCalledWith({ id: "ssh-box" }, 333, 20261223120000),
+    );
   });
 });

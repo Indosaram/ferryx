@@ -259,6 +259,7 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
         capabilities.push(crate::daemon::protocol::VAULT_BROKER_CAPABILITY);
     }
     capabilities.push(crate::daemon::protocol::LIST_SESSION_SUMMARIES_CAPABILITY);
+    capabilities.push(crate::daemon::protocol::RESOURCE_PROCESSES_CAPABILITY);
     capabilities.push(crate::daemon::protocol::HANDSHAKE_FULL_CAPABILITIES_V1);
     capabilities.push(crate::daemon::protocol::LOCAL_SPLIT_LIFECYCLE_CAPABILITY);
     capabilities.push(crate::daemon::protocol::CLOSE_WORKSPACE_SESSIONS_CAPABILITY);
@@ -302,8 +303,6 @@ async fn scenario(binary: &Path, root: &Path, machine: bool) -> anyhow::Result<(
         root.join("relay-keys.json"),
     )
     .map_err(anyhow::Error::msg)?;
-    // PIN-paired fixture hosts still use the legacy plaintext relay proxy.
-    relay_state.set_require_e2e(false);
     let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let relay_url = format!("http://{}", relay_listener.local_addr()?);
     let (relay_stop, relay_shutdown) = tokio::sync::oneshot::channel();
@@ -386,6 +385,7 @@ async fn scenario(binary: &Path, root: &Path, machine: bool) -> anyhow::Result<(
             let mut capabilities = vec!["directoryBrowseV1", "machineWorkspaceV1", "managedWorktreesV1", "pairedPasteUploadV1", "pairedPasteUploadV2", "pairedFileReadV1", "pairedFileWriteV1", "vaultSyncV1", "pairedFileListV1", "pairedFileMkdirV1", "layoutSyncV1"];
             capabilities.push(crate::remote::repo_discovery::REPO_DISCOVERY_CAPABILITY);
             capabilities.push(crate::remote::resources_api::RESOURCE_USAGE_CAPABILITY);
+            capabilities.push(crate::remote::resources_api::RESOURCE_PROCESSES_CAPABILITY);
             capabilities.push(crate::ipc::worktree::COMMIT_STAGE_ALL_CAPABILITY);
             capabilities.push(crate::remote::server::GIT_ROOT_CHECKOUT_CAPABILITY);
             if machine_terminal_ready { capabilities.push("terminalCreateV1"); capabilities.push("terminalStreamV1"); capabilities.push(crate::remote::machine_protocol::EXTERNAL_WORKTREE_SPAWN_CAPABILITY); capabilities.push(crate::daemon::protocol::TERMINAL_CONTINUE_CAPABILITY); capabilities.push(crate::remote::machine_protocol::SESSION_AGENT_LAUNCH_CAPABILITY); capabilities.push(crate::remote::machine_protocol::SHELL_PREFERENCE_CAPABILITY); capabilities.push(crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1); capabilities.push(crate::remote::reference_chat::REFERENCE_PAYLOAD_V1); capabilities.push(crate::remote::reference_chat::control::REFERENCE_COMPOSER_CONTROL_CAPABILITY); }

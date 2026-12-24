@@ -5,13 +5,17 @@ use std::time::Duration;
 use super::runtime::{parse_fields, RemoteEnvironment, RemotePlatform};
 use super::{direct, SshHost};
 use crate::daemon::resource_usage::{
-    sanitize_process_name, HostResourceSnapshot, ProcessResourceUsage,
+    sanitize_process_name, HostResourceSnapshot, ProcessListSnapshot, ProcessResourceInfo,
+    ProcessResourceUsage, MAX_REPORTED_PROCESSES,
 };
-use crate::ipc::IpcError;
+use crate::ipc::{IpcError, IpcErrorCode};
 
 const PROBE_DEADLINE: Duration = Duration::from_secs(12);
 const FIELD_COUNT: usize = 10;
 const MAX_SSH_TOP_PROCESSES: usize = 12;
+const PROCESS_OUTPUT_LIMIT: usize = 512 * 1024;
+const PROCESS_FIELD_COUNT: usize = 2;
+const KILL_FIELD_COUNT: usize = 2;
 
 pub async fn sample(
     host: &SshHost,
@@ -29,6 +33,398 @@ pub async fn sample(
         })?;
     let fields = parse_fields(&output, &marker, FIELD_COUNT)?;
     Ok(snapshot_from_fields(environment.platform, &fields))
+}
+
+pub async fn sample_processes(
+    host: &SshHost,
+    environment: &RemoteEnvironment,
+) -> Result<ProcessListSnapshot, IpcError> {
+    let marker = format!("FERRYX_PROCS_V1_{}", uuid::Uuid::new_v4().simple());
+    let script = process_probe_script(environment.platform, &marker);
+    let plan = direct::ssh_plan(host, environment.executor.command(&script), false)?;
+    let output = direct::bounded_output_with_limit(&plan, PROBE_DEADLINE, PROCESS_OUTPUT_LIMIT)
+        .await
+        .map_err(|mut err| {
+            let details = err.details.get_or_insert_with(|| serde_json::json!({}));
+            details["stage"] = "processes".into();
+            err
+        })?;
+    let fields = parse_fields(&output, &marker, PROCESS_FIELD_COUNT)?;
+    Ok(parse_process_list(environment.platform, fields[0], fields[1]))
+}
+
+pub async fn kill_process(
+    host: &SshHost,
+    environment: &RemoteEnvironment,
+    pid: u32,
+    started_at: Option<u64>,
+) -> Result<(), IpcError> {
+    validate_ssh_kill_pid(environment.platform, pid)?;
+    let marker = format!("FERRYX_KILL_V1_{}", uuid::Uuid::new_v4().simple());
+    let script = kill_process_script(environment.platform, &marker, pid, started_at);
+    let plan = direct::ssh_plan(host, environment.executor.command(&script), false)?;
+    let output = direct::bounded_output(&plan, PROBE_DEADLINE)
+        .await
+        .map_err(|mut err| {
+            let details = err.details.get_or_insert_with(|| serde_json::json!({}));
+            details["stage"] = "kill_process".into();
+            err
+        })?;
+    let fields = parse_fields(&output, &marker, KILL_FIELD_COUNT)?;
+    map_kill_status(pid, fields[0], fields[1])
+}
+
+fn validate_ssh_kill_pid(platform: RemotePlatform, pid: u32) -> Result<(), IpcError> {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return Err(IpcError::new(
+            IpcErrorCode::InvalidArgument,
+            format!("Invalid process id {pid}"),
+        ));
+    }
+    let protected = match platform {
+        RemotePlatform::Posix => pid <= 1,
+        RemotePlatform::Windows => pid <= 4,
+    };
+    if protected {
+        return Err(IpcError::new(
+            IpcErrorCode::ProcessProtected,
+            format!("Process {pid} is a protected system process"),
+        ));
+    }
+    Ok(())
+}
+
+fn process_probe_script(platform: RemotePlatform, marker: &str) -> String {
+    match platform {
+        RemotePlatform::Posix => format!(
+            concat!(
+                "if LC_ALL=C ps -p $$ -o pid=,ppid=,pcpu=,rss=,lstart=,comm= >/dev/null 2>&1; then ",
+                "printf '{}\\000lstart\\000'; ",
+                "LC_ALL=C ps -eo pid=,ppid=,pcpu=,rss=,lstart=,comm= 2>/dev/null | tr -d '\\000'; ",
+                "printf '\\000'; ",
+                "else ",
+                "printf '{}\\000basic\\000'; ",
+                "LC_ALL=C ps -eo pid=,ppid=,pcpu=,rss=,comm= 2>/dev/null | tr -d '\\000'; ",
+                "printf '\\000'; ",
+                "fi"
+            ),
+            marker, marker
+        ),
+        RemotePlatform::Windows => format!(
+            concat!(
+                "[Console]::Write(('{}','cim','' -join [char]0)); ",
+                "try {{ ",
+                "Get-CimInstance Win32_Process -ErrorAction Stop | ForEach-Object {{ ",
+                "$ct=''; ",
+                "if ($null -ne $_.CreationDate) {{ try {{ $ct=[string]$_.CreationDate.ToFileTimeUtc() }} catch {{}} }}; ",
+                "$n=if ($null -ne $_.Name) {{ [string]$_.Name -replace \"[\\r\\n\\t\\0]\",' ' }} else {{ '' }}; ",
+                "[Console]::WriteLine(('' + $_.ProcessId + \"`t\" + $_.ParentProcessId + \"`t\" + $_.WorkingSetSize + \"`t\" + $ct + \"`t\" + $n)) ",
+                "}} ",
+                "}} catch {{}}; ",
+                "[Console]::Write([char]0)"
+            ),
+            marker
+        ),
+    }
+}
+
+fn kill_process_script(
+    platform: RemotePlatform,
+    marker: &str,
+    pid: u32,
+    started_at: Option<u64>,
+) -> String {
+    match platform {
+        RemotePlatform::Posix => {
+            let kill_block = format!(
+                concat!(
+                    "err=$(kill -KILL {pid} 2>&1); rc=$?; ",
+                    "if [ \"$rc\" -eq 0 ]; then printf '{marker}\\000OK\\000\\000'; ",
+                    "else ",
+                    "case \"$err\" in ",
+                    "*[Nn]o\\ such\\ process*|*ESRCH*) printf '{marker}\\000NOT_FOUND\\000\\000' ;; ",
+                    "*[Oo]peration\\ not\\ permitted*|*[Pp]ermission\\ denied*|*EPERM*) printf '{marker}\\000PERMISSION_DENIED\\000\\000' ;; ",
+                    "*) printf '{marker}\\000ERROR\\000%s\\000' \"$(printf '%s' \"$err\" | tr -d '\\000\\r\\n')\" ;; ",
+                    "esac; ",
+                    "fi"
+                ),
+                pid = pid,
+                marker = marker,
+            );
+            let body = if let Some(expected) = started_at {
+                format!(
+                    concat!(
+                        "ls=$(LC_ALL=C ps -p {pid} -o lstart= 2>/dev/null | ",
+                        "awk 'NR==1 && NF>=5 {{ m=index(\"JanFebMarAprMayJunJulAugSepOctNovDec\",$2); ",
+                        "if(m>0 && (m-1)%3==0) {{ split($4,t,\":\"); ",
+                        "printf \"%04d%02d%02d%02d%02d%02d\", $5, (m-1)/3+1, $3, t[1], t[2], t[3]; }} }}'); ",
+                        "if [ -z \"$ls\" ]; then ",
+                        "if [ -z \"$(LC_ALL=C ps -p {pid} -o pid= 2>/dev/null)\" ]; then ",
+                        "printf '{marker}\\000NOT_FOUND\\000\\000'; ",
+                        "else ",
+                        "printf '{marker}\\000IDENTITY_MISMATCH\\000\\000'; ",
+                        "fi; ",
+                        "elif [ \"$ls\" != \"{expected}\" ]; then ",
+                        "printf '{marker}\\000IDENTITY_MISMATCH\\000\\000'; ",
+                        "else ",
+                        "{kill_block}; ",
+                        "fi"
+                    ),
+                    pid = pid,
+                    marker = marker,
+                    expected = expected,
+                    kill_block = kill_block,
+                )
+            } else {
+                kill_block
+            };
+            format!(
+                concat!(
+                    "LC_ALL=C; export LC_ALL; ",
+                    "if [ \"{pid}\" -eq \"$$\" ]; then ",
+                    "printf '{marker}\\000PROTECTED\\000shell\\000'; ",
+                    "else ",
+                    "{body}; ",
+                    "fi"
+                ),
+                pid = pid,
+                marker = marker,
+                body = body,
+            )
+        }
+        RemotePlatform::Windows => {
+            let identity_check = if let Some(expected) = started_at {
+                format!(
+                    concat!(
+                        "$ct=''; if ($null -ne $p.CreationDate) {{ try {{ $ct=[string]$p.CreationDate.ToFileTimeUtc() }} catch {{}} }}; ",
+                        "if ($ct -ne '{expected}') {{ $status='IDENTITY_MISMATCH' }} else {{ "
+                    ),
+                    expected = expected
+                )
+            } else {
+                "{ ".to_string()
+            };
+            format!(
+                concat!(
+                    "$status='ERROR'; $detail=''; ",
+                    "if ({pid} -eq $PID) {{ $status='PROTECTED'; $detail='shell' }} else {{ ",
+                    "$p=Get-CimInstance Win32_Process -Filter 'ProcessId={pid}' -ErrorAction SilentlyContinue; ",
+                    "if ($null -eq $p) {{ $status='NOT_FOUND' }} else {{ ",
+                    "{identity_check}",
+                    "try {{ Stop-Process -Id {pid} -Force -ErrorAction Stop; $status='OK' }} ",
+                    "catch {{ ",
+                    "$msg=[string]$_.Exception.Message; ",
+                    "if ($msg -match 'Access is denied' -or $_.Exception -is [System.UnauthorizedAccessException]) {{ $status='PERMISSION_DENIED' }} ",
+                    "elseif ($msg -match 'Cannot find a process') {{ $status='NOT_FOUND' }} ",
+                    "else {{ $status='ERROR'; $detail=($msg -replace \"[\\r\\n\\0]\",' ') }} ",
+                    "}} ",
+                    "}} ",
+                    "}} }}; ",
+                    "[Console]::Write(('{marker}',$status,$detail,'' -join [char]0))"
+                ),
+                pid = pid,
+                marker = marker,
+                identity_check = identity_check,
+            )
+        }
+    }
+}
+
+fn map_kill_status(pid: u32, status: &str, detail: &str) -> Result<(), IpcError> {
+    match status.trim() {
+        "OK" => Ok(()),
+        "NOT_FOUND" => Err(IpcError::new(
+            IpcErrorCode::ProcessNotFound,
+            format!("Process {pid} is no longer running"),
+        )),
+        "PROTECTED" => Err(IpcError::new(
+            IpcErrorCode::ProcessProtected,
+            format!("Process {pid} is protected"),
+        )),
+        "IDENTITY_MISMATCH" => Err(IpcError::new(
+            IpcErrorCode::ProcessIdentityMismatch,
+            format!("Process {pid} identity changed since it was sampled"),
+        )),
+        "PERMISSION_DENIED" => Err(IpcError::new(
+            IpcErrorCode::PermissionDenied,
+            format!("Permission denied to terminate process {pid}"),
+        )),
+        other => {
+            let msg = if detail.trim().is_empty() {
+                format!("Failed to terminate process {pid} ({other})")
+            } else {
+                format!("Failed to terminate process {pid}: {}", detail.trim())
+            };
+            Err(IpcError::new(IpcErrorCode::IoError, msg))
+        }
+    }
+}
+
+fn parse_process_list(platform: RemotePlatform, mode: &str, raw: &str) -> ProcessListSnapshot {
+    let mut processes = match platform {
+        RemotePlatform::Posix => parse_posix_processes(mode.trim() == "lstart", raw),
+        RemotePlatform::Windows => parse_windows_processes(raw),
+    };
+    let total_count = u32::try_from(processes.len()).unwrap_or(u32::MAX);
+    processes.sort_by(|a, b| {
+        b.resident_bytes
+            .unwrap_or(0)
+            .cmp(&a.resident_bytes.unwrap_or(0))
+            .then_with(|| {
+                b.cpu_percent
+                    .unwrap_or(-1.0)
+                    .total_cmp(&a.cpu_percent.unwrap_or(-1.0))
+            })
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    let truncated = processes.len() > MAX_REPORTED_PROCESSES;
+    if truncated {
+        processes.truncate(MAX_REPORTED_PROCESSES);
+    }
+    let mut unavailable = Vec::new();
+    if platform == RemotePlatform::Windows {
+        unavailable.push("processCpuPercent".to_string());
+    }
+    ProcessListSnapshot {
+        sampled_at_ms: now_millis(),
+        platform: platform_name(platform).to_string(),
+        total_count,
+        truncated,
+        processes,
+        unavailable,
+    }
+}
+
+fn parse_lstart_tokens(tokens: &[&str]) -> Option<u64> {
+    if tokens.len() < 5 {
+        return None;
+    }
+    let month: u64 = match tokens[1] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let day: u64 = tokens[2].parse().ok()?;
+    let mut hms = tokens[3].split(':');
+    let hour: u64 = hms.next()?.parse().ok()?;
+    let min: u64 = hms.next()?.parse().ok()?;
+    let sec: u64 = hms.next()?.parse().ok()?;
+    let year: u64 = tokens[4].parse().ok()?;
+    if !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    Some(
+        year * 10_000_000_000
+            + month * 100_000_000
+            + day * 1_000_000
+            + hour * 10_000
+            + min * 100
+            + sec,
+    )
+}
+
+fn split_n_ws_tokens(line: &str, count: usize) -> Option<(Vec<&str>, &str)> {
+    let mut tokens = Vec::with_capacity(count);
+    let mut rest = line.trim_start();
+    for _ in 0..count {
+        if rest.is_empty() {
+            return None;
+        }
+        let end = rest.find(char::is_whitespace)?;
+        tokens.push(&rest[..end]);
+        rest = rest[end..].trim_start();
+    }
+    Some((tokens, rest))
+}
+
+fn parse_posix_processes(has_lstart: bool, raw: &str) -> Vec<ProcessResourceInfo> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let token_count = if has_lstart { 9 } else { 4 };
+        let Some((tokens, comm_rest)) = split_n_ws_tokens(trimmed, token_count) else {
+            continue;
+        };
+        let Ok(pid) = tokens[0].parse::<u32>() else {
+            continue;
+        };
+        let parent_pid = tokens[1].parse::<u32>().unwrap_or(0);
+        let cpu_percent = parse_f32(tokens[2]);
+        let resident_bytes = tokens[3]
+            .parse::<u64>()
+            .ok()
+            .map(|kb| kb.saturating_mul(1024));
+        let started_at = if has_lstart {
+            parse_lstart_tokens(&tokens[4..9])
+        } else {
+            None
+        };
+        let name = sanitize_process_name(comm_rest);
+        if name.is_empty() {
+            continue;
+        }
+        out.push(ProcessResourceInfo {
+            pid,
+            parent_pid,
+            name,
+            started_at,
+            cpu_percent,
+            resident_bytes,
+            session_id: None,
+            protected: pid <= 1,
+        });
+    }
+    out
+}
+
+fn parse_windows_processes(raw: &str) -> Vec<ProcessResourceInfo> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.trim().is_empty() {
+            continue;
+        }
+        let mut cols = trimmed.splitn(5, '\t');
+        let Some(pid_raw) = cols.next() else { continue };
+        let Some(ppid_raw) = cols.next() else { continue };
+        let Some(rss_raw) = cols.next() else { continue };
+        let Some(started_raw) = cols.next() else { continue };
+        let Some(name_raw) = cols.next() else { continue };
+        let Ok(pid) = pid_raw.trim().parse::<u32>() else {
+            continue;
+        };
+        let parent_pid = ppid_raw.trim().parse::<u32>().unwrap_or(0);
+        let resident_bytes = parse_u64(rss_raw);
+        let started_at = started_raw.trim().parse::<u64>().ok();
+        let name = sanitize_process_name(name_raw);
+        if name.is_empty() {
+            continue;
+        }
+        out.push(ProcessResourceInfo {
+            pid,
+            parent_pid,
+            name,
+            started_at,
+            cpu_percent: None,
+            resident_bytes,
+            session_id: None,
+            protected: pid <= 4,
+        });
+    }
+    out
 }
 
 fn probe_script(platform: RemotePlatform, marker: &str) -> String {
@@ -536,5 +932,145 @@ mod tests {
             FIELD_COUNT + 2,
             "frame: {frame}"
         );
+    }
+
+    #[test]
+    fn posix_process_list_parses_lstart_paths_spaces_and_protects_pid_1() {
+        let raw = "\
+    1     0   0.2  26672 Sun Dec 20 23:29:15 2026     /sbin/launchd
+  512     1  14.5 102400 Wed Dec 23 14:05:12 2026     /Applications/Foo.app/Contents/MacOS/Foo Bar
+  900   512   0.0   2048 Wed Dec 23 14:06:00 2026     kworker/u16:2
+";
+        let snapshot = parse_process_list(RemotePlatform::Posix, "lstart", raw);
+        assert_eq!(snapshot.platform, "posix");
+        assert_eq!(snapshot.total_count, 3);
+        assert!(!snapshot.truncated);
+        assert!(snapshot.unavailable.is_empty());
+        assert_eq!(snapshot.processes[0].pid, 512);
+        assert_eq!(snapshot.processes[0].name, "Foo Bar");
+        assert_eq!(snapshot.processes[0].resident_bytes, Some(102400 * 1024));
+        assert_eq!(snapshot.processes[0].cpu_percent, Some(14.5));
+        assert_eq!(snapshot.processes[0].started_at, Some(20261223140512));
+        assert!(!snapshot.processes[0].protected);
+
+        assert_eq!(snapshot.processes[1].pid, 1);
+        assert_eq!(snapshot.processes[1].name, "launchd");
+        assert_eq!(snapshot.processes[1].started_at, Some(20261220232915));
+        assert!(snapshot.processes[1].protected);
+
+        assert_eq!(snapshot.processes[2].pid, 900);
+        assert_eq!(snapshot.processes[2].name, "kworker/u16:2");
+    }
+
+    #[test]
+    fn posix_basic_fallback_leaves_started_at_absent() {
+        let raw = "  42 1 3.5 4096 Web Content\n";
+        let snapshot = parse_process_list(RemotePlatform::Posix, "basic", raw);
+        assert_eq!(snapshot.processes.len(), 1);
+        assert_eq!(snapshot.processes[0].pid, 42);
+        assert_eq!(snapshot.processes[0].name, "Web Content");
+        assert_eq!(snapshot.processes[0].started_at, None);
+        assert_eq!(snapshot.processes[0].resident_bytes, Some(4096 * 1024));
+    }
+
+    #[test]
+    fn windows_process_list_parses_cim_rows_and_marks_cpu_unavailable() {
+        let raw = "4\t0\t1048576\t133800000000000000\tSystem\r\n\
+                   1200\t4\t52428800\t133800012345678900\tCode Helper.exe\r\n";
+        let snapshot = parse_process_list(RemotePlatform::Windows, "cim", raw);
+        assert_eq!(snapshot.platform, "windows");
+        assert_eq!(snapshot.total_count, 2);
+        assert!(snapshot.unavailable.contains(&"processCpuPercent".to_string()));
+        assert_eq!(snapshot.processes[0].pid, 1200);
+        assert_eq!(snapshot.processes[0].name, "Code Helper.exe");
+        assert_eq!(snapshot.processes[0].cpu_percent, None);
+        assert_eq!(snapshot.processes[0].resident_bytes, Some(52_428_800));
+        assert_eq!(
+            snapshot.processes[0].started_at,
+            Some(133_800_012_345_678_900)
+        );
+        assert!(!snapshot.processes[0].protected);
+
+        assert_eq!(snapshot.processes[1].pid, 4);
+        assert!(snapshot.processes[1].protected);
+    }
+
+    #[test]
+    fn process_list_truncates_above_cap() {
+        let mut raw = String::new();
+        for pid in 10..(10 + MAX_REPORTED_PROCESSES as u32 + 25) {
+            raw.push_str(&format!("{pid} 1 0.0 100 worker\n"));
+        }
+        let snapshot = parse_process_list(RemotePlatform::Posix, "basic", &raw);
+        assert_eq!(snapshot.total_count as usize, MAX_REPORTED_PROCESSES + 25);
+        assert!(snapshot.truncated);
+        assert_eq!(snapshot.processes.len(), MAX_REPORTED_PROCESSES);
+    }
+
+    #[test]
+    fn ssh_kill_validation_and_status_mapping_enforce_guards() {
+        assert_eq!(
+            validate_ssh_kill_pid(RemotePlatform::Posix, 0)
+                .unwrap_err()
+                .code,
+            IpcErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            validate_ssh_kill_pid(RemotePlatform::Posix, 1)
+                .unwrap_err()
+                .code,
+            IpcErrorCode::ProcessProtected
+        );
+        assert!(validate_ssh_kill_pid(RemotePlatform::Posix, 2).is_ok());
+        assert_eq!(
+            validate_ssh_kill_pid(RemotePlatform::Windows, 4)
+                .unwrap_err()
+                .code,
+            IpcErrorCode::ProcessProtected
+        );
+        assert!(validate_ssh_kill_pid(RemotePlatform::Windows, 5).is_ok());
+
+        assert!(map_kill_status(50, "OK", "").is_ok());
+        assert_eq!(
+            map_kill_status(50, "NOT_FOUND", "").unwrap_err().code,
+            IpcErrorCode::ProcessNotFound
+        );
+        assert_eq!(
+            map_kill_status(50, "PROTECTED", "shell").unwrap_err().code,
+            IpcErrorCode::ProcessProtected
+        );
+        assert_eq!(
+            map_kill_status(50, "IDENTITY_MISMATCH", "")
+                .unwrap_err()
+                .code,
+            IpcErrorCode::ProcessIdentityMismatch
+        );
+        assert_eq!(
+            map_kill_status(50, "PERMISSION_DENIED", "")
+                .unwrap_err()
+                .code,
+            IpcErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            map_kill_status(50, "ERROR", "boom").unwrap_err().code,
+            IpcErrorCode::IoError
+        );
+    }
+
+    #[test]
+    fn kill_scripts_guard_self_and_emit_marker() {
+        let posix = kill_process_script(RemotePlatform::Posix, "M_K", 1234, Some(20261223140512));
+        assert!(posix.contains("M_K"));
+        assert!(posix.contains("LC_ALL=C; export LC_ALL"));
+        assert!(posix.contains("-eq \"$$\""));
+        assert!(posix.contains("20261223140512"));
+        assert!(posix.contains("kill -KILL 1234"));
+
+        let win = kill_process_script(RemotePlatform::Windows, "M_W", 4321, Some(133800012345));
+        assert!(win.contains("M_W"));
+        assert!(win.contains("4321 -eq $PID"));
+        assert!(win.contains("133800012345"));
+        assert!(win.contains("Stop-Process -Id 4321 -Force"));
+        assert!(win.contains("$status,$detail,'' -join [char]0"));
     }
 }
