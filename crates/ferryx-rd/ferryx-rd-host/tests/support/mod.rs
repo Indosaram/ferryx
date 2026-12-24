@@ -11,7 +11,7 @@ use std::sync::{mpsc, Arc, Mutex, Once, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ferryx_rd_app::{ClientSession, SessionConfig, SessionEvent};
+use ferryx_rd_app::{ClientSession, SessionConfig, SessionEvent, SessionRuntime};
 use ferryx_rd_host::session::{
     stop_server, DisplayInfo, HostConfig, HostServer, PairingRecord, PairingStore,
     SyntheticHostSpec, DEFAULT_MAX_UDP_PAYLOAD_BYTES,
@@ -331,7 +331,7 @@ pub struct Rig {
     pub host_udp_port: u16,
     host_tcp: SocketAddr,
     stop: Arc<AtomicBool>,
-    control: Option<thread::JoinHandle<()>>,
+    control: SessionRuntime,
     host: Option<thread::JoinHandle<()>>,
     _dir: tempfile::TempDir,
 }
@@ -423,17 +423,16 @@ pub fn rig(setup: Setup, before_connect: impl FnOnce(u16)) -> Rig {
     session
         .set_udp_read_timeout(Some(Duration::from_millis(4)))
         .unwrap();
-    let control = thread::spawn({
-        let session = session.clone();
-        move || while session.receive_tcp_event().is_ok() {}
-    });
+    // The apps' control loop: a blocking read would hold the stream and delay every send to the
+    // host's next message.
+    let control = session.spawn_tcp_runtime().unwrap();
     Rig {
         session,
         tunnel,
         host_udp_port,
         host_tcp,
         stop,
-        control: Some(control),
+        control,
         host: Some(host_thread),
         _dir: dir,
     }
@@ -515,7 +514,7 @@ impl Rig {
     pub fn shutdown(mut self) {
         self.session.disconnect().unwrap();
         stop_server(&self.stop, self.host_tcp);
-        let _ = self.control.take().unwrap().join();
+        self.control.stop().unwrap();
         let _ = self.host.take().unwrap().join();
         if let Some(stun) = STUN.get() {
             stun.hosts.lock().unwrap().remove(&self.host_udp_port);

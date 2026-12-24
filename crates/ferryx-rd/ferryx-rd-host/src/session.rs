@@ -904,7 +904,8 @@ pub struct SyntheticHostSpec {
 
 /// The interface addresses a direct path is offered on (see
 /// [`ferryx_rd_net::direct_path::local_ipv4_candidates`]) at which this process receives a
-/// datagram it sends to itself.
+/// datagram it sends to itself, from that same address (Docker's NAT rewrites the source of a
+/// datagram to one of its own bridge addresses).
 ///
 /// Dev-only: loopback direct-path tests run the host and the client in one process, so they can
 /// only exercise the path on an address the host firewall delivers to that process. A macOS
@@ -925,7 +926,7 @@ pub fn self_deliverable_ipv4_candidates() -> Vec<std::net::Ipv4Addr> {
         let mut buffer = [0_u8; 16];
         loop {
             match receiver.recv_from(&mut buffer) {
-                Ok((length, _)) if buffer[..length] == nonce => return Ok(true),
+                Ok((length, from)) if buffer[..length] == nonce => return Ok(from.ip() == ip),
                 Ok(_) => continue,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
                 Err(error) if error.kind() == io::ErrorKind::TimedOut => return Ok(false),

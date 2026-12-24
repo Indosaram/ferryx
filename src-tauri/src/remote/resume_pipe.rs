@@ -1237,7 +1237,7 @@ mod tests {
                 Ok(read) => read,
             };
             let left = budget
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                     Some(left.saturating_sub(read))
                 })
                 .expect("the update always applies");

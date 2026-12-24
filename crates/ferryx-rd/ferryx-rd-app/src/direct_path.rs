@@ -129,15 +129,17 @@ impl DirectPathClient {
 
 /// The echo requests of one measurement and the round trips of the answered ones, per candidate.
 struct Measurement {
+    candidates: Vec<SocketAddr>,
     pending: HashMap<[u8; DIRECT_PATH_ECHO_NONCE_LEN], (usize, Instant)>,
     replies: Vec<Vec<Duration>>,
 }
 
 impl Measurement {
-    fn new(candidates: usize) -> Self {
+    fn new(candidates: &[SocketAddr]) -> Self {
         Self {
+            candidates: candidates.to_vec(),
             pending: HashMap::new(),
-            replies: vec![Vec::new(); candidates],
+            replies: vec![Vec::new(); candidates.len()],
         }
     }
 
@@ -146,12 +148,16 @@ impl Measurement {
     }
 
     /// Credits the candidate whose request carried the reply's nonce. Anything else, such as the
-    /// host's punches or a forged reply, is ignored.
-    fn reply(&mut self, datagram: &[u8], at: Instant) {
+    /// host's punches or a forged reply, is ignored. So is a reply from another address of the
+    /// host: the switched socket is connected to the candidate and would never receive it.
+    fn reply(&mut self, datagram: &[u8], from: SocketAddr, at: Instant) {
         let Ok(reply) = DirectPathEchoReply::decode(datagram) else {
             return;
         };
-        if let Some((candidate, sent)) = self.pending.remove(&reply.nonce) {
+        let Some((candidate, sent)) = self.pending.remove(&reply.nonce) else {
+            return;
+        };
+        if self.candidates[candidate] == from {
             self.replies[candidate].push(at.saturating_duration_since(sent));
         }
     }
@@ -480,7 +486,7 @@ impl ClientSession {
         // Samples left by an earlier path are not from this period.
         self.take_path_samples()?;
         let started = Instant::now();
-        let mut measured = Measurement::new(candidates.len());
+        let mut measured = Measurement::new(candidates);
         let mut rounds = 0;
         let mut samples = 0;
         let mut buffer = [0_u8; 2048];
@@ -510,8 +516,8 @@ impl ClientSession {
                 break;
             }
             // A read timeout only means it is time to look at the schedule again.
-            if let Ok((length, _)) = socket.recv_from(&mut buffer) {
-                measured.reply(&buffer[..length], Instant::now());
+            if let Ok((length, from)) = socket.recv_from(&mut buffer) {
+                measured.reply(&buffer[..length], from, Instant::now());
             }
         }
         let tunnel = median(&self.take_path_samples()?);
@@ -1097,7 +1103,10 @@ mod tests {
     #[test]
     fn candidates_measured_together_each_get_their_own_replies() {
         let start = Instant::now();
-        let mut measured = Measurement::new(8);
+        let hosts: Vec<SocketAddr> = (1..=8)
+            .map(|last| SocketAddr::from(([192, 0, 2, last], 9000)))
+            .collect();
+        let mut measured = Measurement::new(&hosts);
         for round in 0..10_u8 {
             for candidate in 0..8_u8 {
                 measured.sent(nonce(round * 8 + candidate), usize::from(candidate), start);
@@ -1109,14 +1118,19 @@ mod tests {
                     nonce: nonce(round * 8 + candidate),
                 };
                 let at = start + millis(10 + u64::from(candidate));
-                measured.reply(&reply.encode(), at);
+                measured.reply(&reply.encode(), hosts[usize::from(candidate)], at);
             }
         }
-        // A forged nonce, a replayed reply and a punch credit nothing.
+        // A forged nonce, a replayed reply, a punch and an answer from another address of the
+        // host credit nothing.
         for forged in [nonce(0xff), nonce(0)] {
-            measured.reply(&DirectPathEchoReply { nonce: forged }.encode(), start);
+            let reply = DirectPathEchoReply { nonce: forged };
+            measured.reply(&reply.encode(), hosts[0], start);
         }
-        measured.reply(ferryx_rd_proto::DIRECT_PATH_PUNCH, start);
+        measured.reply(ferryx_rd_proto::DIRECT_PATH_PUNCH, hosts[0], start);
+        measured.sent(nonce(200), 0, start);
+        let reply = DirectPathEchoReply { nonce: nonce(200) };
+        measured.reply(&reply.encode(), hosts[1], start);
         assert!(measured.replies.iter().all(|replies| replies.len() == 10));
         assert_eq!(best_candidate(&measured.replies), Some((0, millis(10))));
     }
