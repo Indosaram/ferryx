@@ -18,7 +18,7 @@
 //! [`RELAY_MUX_SEGMENT`] (32 KiB, well under `MAX_ATTACH_FRAME = 65519`) and served round-robin
 //! across active channels so one busy terminal cannot stall another pane's input or HTTP RPC.
 
-use crate::remote::attach_crypto::{
+use ferryx_attach_core::crypto::{
     read_frame_or_end, write_frame, AttachError, SecureStream, MAX_ATTACH_FRAME,
 };
 use std::collections::{HashMap, VecDeque};

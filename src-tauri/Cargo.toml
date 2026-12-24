@@ -154,6 +154,7 @@ ferryx-core = { path = "../crates/ferryx-core" }
 ferryx-daemon-protocol = { path = "../crates/ferryx-daemon-protocol" }
 # The direct QUIC path and path selection (`paired_host` re-exports them).
 ferryx-paired-host = { path = "../crates/ferryx-paired-host" }
+ferryx-remote-core = { path = "../crates/ferryx-remote-core" }
 ferryx-foundation = { path = "../crates/ferryx-foundation" }
 ferryx-remote-chat = { path = "../crates/ferryx-remote-chat" }
 ferryx-cloud-host = { path = "../crates/ferryx-cloud-host" }
@@ -447,6 +448,7 @@ ferryx-terminal = { path = "../crates/ferryx-terminal", features = ["test-suppor
 ferryx-browser = { path = "../crates/ferryx-browser", features = ["test-support"] }
 ferryx-vault = { path = "../crates/ferryx-vault", features = ["test-support"] }
 ferryx-paired-host = { path = "../crates/ferryx-paired-host", features = ["test-support"] }
+ferryx-remote-core = { path = "../crates/ferryx-remote-core", features = ["test-support"] }
 # Tests need the scripted OS-presence implementation without turning it on in production.
 keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74", features = ["scripted-presence"] }
 proptest = "1"

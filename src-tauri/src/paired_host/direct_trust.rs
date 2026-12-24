@@ -17,6 +17,7 @@
 //! A machine without a key stays on the relay. All methods here do synchronous disk IO; async
 //! callers go through [`trusted_key`] / [`provision`] / [`provision_from_account`], which run on
 //! `ferryx_foundation::blocking::run_blocking`.
+pub use ferryx_paired_host::direct_trust::{validate_machine_id, TrustError};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
@@ -24,7 +25,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub const TRUST_FILE: &str = "direct-trust.json";
-const MAX_MACHINE_ID: usize = 128;
 
 /// Set to `0` to disable account-attested automatic pinning on this machine (default on).
 pub const AUTO_TRUST_ENV: &str = "FERRYX_DIRECT_AUTO_TRUST";
@@ -41,26 +41,6 @@ pub fn auto_trust_enabled_from(value: Option<&str>) -> bool {
         value.map(str::trim),
         Some("0") | Some("false") | Some("off") | Some("no")
     )
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum TrustError {
-    #[error("invalid machine id")]
-    InvalidMachineId,
-    #[error("invalid ed25519 public key")]
-    InvalidKey,
-    #[error("direct trust store unavailable: {0}")]
-    Io(String),
-    #[error("direct trust store is corrupt")]
-    Corrupt,
-    #[error("a different key is already pinned for this machine; pass --replace")]
-    PinConflict,
-    #[error("a manual pin exists for this machine; account keys never override it")]
-    ManualPinWins,
-    #[error("account key change requires a strictly newer enrollment epoch")]
-    StaleEpoch,
-    #[error("this machine was revoked; only a manual provision can trust it again")]
-    Revoked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -288,15 +268,6 @@ impl DirectTrustStore {
             None => Ok(None),
         }
     }
-}
-
-pub fn validate_machine_id(machine_id: &str) -> Result<(), TrustError> {
-    let ok = !machine_id.is_empty()
-        && machine_id.len() <= MAX_MACHINE_ID
-        && machine_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'));
-    ok.then_some(()).ok_or(TrustError::InvalidMachineId)
 }
 
 pub fn parse_verifying_key(public_key_b64: &str) -> Result<VerifyingKey, TrustError> {

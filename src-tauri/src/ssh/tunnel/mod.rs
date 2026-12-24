@@ -13,5 +13,5 @@ pub mod registry;
 // rather than stubbed.
 #[cfg(unix)]
 pub mod runtime_records;
-use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 pub use ferryx_daemon_protocol::tunnel::*;
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};

@@ -42,7 +42,7 @@ pub mod push;
 pub mod push_seal;
 pub mod reference_chat;
 pub mod relay_client;
-pub mod relay_mux;
+pub use ferryx_remote_core::relay_mux;
 pub mod relay_server;
 pub mod relay_tls;
 #[cfg(feature = "remote-desktop")]
@@ -53,7 +53,7 @@ pub mod sealed_offer;
 pub mod security_settings;
 pub mod server;
 pub(crate) mod session_api;
-pub mod session_transport;
+pub use ferryx_remote_core::session_transport;
 mod ssh;
 pub mod ssh_server;
 pub mod state;
@@ -97,6 +97,8 @@ mod tests;
 
 pub mod design_mode;
 
+#[cfg(test)]
+mod relay_mux_gateway_tests;
 #[cfg(test)]
 mod filesystem_tests;
 

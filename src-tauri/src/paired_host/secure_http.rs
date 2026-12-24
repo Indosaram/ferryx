@@ -2603,7 +2603,7 @@ mod tests {
         GLOBAL_DIRECT_ROUTES.reset(host_id);
 
         // Seed a live SshForward mux into GLOBAL_RELAY_MUXES.
-        let (mux, srv) = relay_mux::tests::make_mux_pair().await;
+        let (mux, srv) = ferryx_remote_core::test_support::make_mux_pair().await;
         let seeded =
             relay_mux::open_channel_with(key, || async move { Ok((mux, AttachPath::SshForward)) })
                 .await
