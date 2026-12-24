@@ -91,11 +91,21 @@ pub fn rank_ipv4_candidates(addresses: impl IntoIterator<Item = Ipv4Addr>) -> Ve
         .collect()
 }
 
+/// Whether `ip` is in RFC 6598 CGNAT (`100.64.0.0/10`), used by overlay networks such as Tailscale.
+pub fn is_cgnat_overlay(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            a == 100 && (64..128).contains(&b)
+        }
+        IpAddr::V6(_) => false,
+    }
+}
+
 fn rank(ip: Ipv4Addr) -> u8 {
-    let [a, b, ..] = ip.octets();
     if ip.is_private() {
         0
-    } else if a == 100 && (64..128).contains(&b) {
+    } else if is_cgnat_overlay(IpAddr::V4(ip)) {
         1
     } else {
         2
@@ -286,6 +296,16 @@ pub fn with_reflexive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cgnat_overlay_is_exactly_100_64_slash_10() {
+        for inside in ["100.64.0.0", "100.100.1.2", "100.127.255.255"] {
+            assert!(is_cgnat_overlay(inside.parse().unwrap()), "{inside}");
+        }
+        for outside in ["100.63.255.255", "100.128.0.0", "10.0.0.1", "fd7a:115c:a1e0::1"] {
+            assert!(!is_cgnat_overlay(outside.parse().unwrap()), "{outside}");
+        }
+    }
 
     /// Answers each binding request with `mapped` (or the requester's own address).
     fn fake_stun(mapped: Option<SocketAddr>) -> SocketAddr {

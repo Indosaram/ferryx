@@ -488,10 +488,8 @@ pub struct ClientSession {
     relay_stop: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
     relay_worker: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
     direct_path: Arc<Mutex<direct_path::DirectPathClient>>,
-    /// Set while a switched direct path waits for its first authenticated datagram.
-    direct_path_verifying: Arc<AtomicBool>,
-    /// Authenticated datagrams received, for direct path verification.
-    udp_authenticated: Arc<AtomicU64>,
+    /// Set while a switched direct path is watched by `check_direct_path`.
+    direct_path_watched: Arc<AtomicBool>,
     trace: ReceiverTrace,
     #[cfg(test)]
     tcp_wait: Arc<Mutex<Option<mpsc::Sender<()>>>>,
@@ -531,8 +529,7 @@ impl ClientSession {
             relay_stop: Arc::new(Mutex::new(None)),
             relay_worker: Arc::new(Mutex::new(None)),
             direct_path: Arc::new(Mutex::new(direct_path::DirectPathClient::default())),
-            direct_path_verifying: Arc::new(AtomicBool::new(false)),
-            udp_authenticated: Arc::new(AtomicU64::new(0)),
+            direct_path_watched: Arc::new(AtomicBool::new(false)),
             trace: std::env::var_os("MAHO_RECEIVER_TRACE_PATH")
                 .map(|path| ReceiverTrace::at_path(path.into()))
                 .unwrap_or_default(),
@@ -2032,7 +2029,7 @@ impl ClientSession {
         };
         record.event = ReceiverTraceEvent::Authenticated;
         self.udp_registered.store(true, Ordering::Relaxed);
-        self.udp_authenticated.fetch_add(1, Ordering::Relaxed);
+        udp.authenticated.fetch_add(1, Ordering::Relaxed);
         self.check_direct_path(received_at)?;
         record.frame = if self.trace.enabled() {
             match header.packet_type {
@@ -2062,7 +2059,7 @@ impl ClientSession {
 
     /// Abandons any direct path attempt and releases the tunnel transport it held.
     fn end_direct_path(&self) -> Result<(), SessionError> {
-        self.direct_path_verifying.store(false, Ordering::Release);
+        self.direct_path_watched.store(false, Ordering::Release);
         let tunnel = self
             .direct_path
             .lock()
@@ -3125,6 +3122,9 @@ struct UdpTransport {
     cancel: tokio::sync::watch::Sender<bool>,
     timeout: Mutex<Option<Duration>>,
     state: Mutex<UdpRecvState>,
+    /// Datagrams from this socket that authenticated, so a direct path is verified only by what
+    /// arrived on it.
+    authenticated: AtomicU64,
     #[cfg(test)]
     alloc_count: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -3153,6 +3153,7 @@ impl UdpTransport {
                 received_at: std::time::Instant::now(),
                 applied_slice: timeout,
             }),
+            authenticated: AtomicU64::new(0),
             #[cfg(test)]
             alloc_count: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]

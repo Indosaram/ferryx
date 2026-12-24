@@ -5,9 +5,12 @@
 //! control stream. Once the host answers with its own addresses, a short-lived prober sends
 //! authenticated `Ping` probes to each of them and drains the host's punch datagrams. When the
 //! host reports the path it moved media to, the session's datagram transport is swapped for the
-//! direct socket; the tunnel transport is kept, and if nothing authenticated arrives on the
-//! direct path within [`VERIFY_WINDOW`] the session swaps back and tells the host to return.
+//! direct socket; the tunnel transport is kept, and if the direct transport itself receives
+//! nothing authenticated within its verify window the session swaps back and tells the host to
+//! return.
 //! No step needs user input or trust beyond the session keys the tunnel already negotiated.
+
+use std::sync::MutexGuard;
 
 use super::*;
 use ferryx_rd_proto::{DirectPathCandidates, DirectPathProbe, DirectPathSwitch};
@@ -19,6 +22,13 @@ const PROBE_INTERVAL: Duration = Duration::from_millis(100);
 const STUN_WAIT: Duration = Duration::from_millis(700);
 /// How long the direct path has to deliver an authenticated datagram after the switch.
 pub(super) const VERIFY_WINDOW: Duration = Duration::from_secs(2);
+/// Stricter verification ceiling for CGNAT/overlay paths (e.g. Tailscale): a real P2P overlay
+/// answers in tens of milliseconds, whereas a DERP-relayed overlay can take 1-3+ seconds and
+/// should fall back to the tunnel instead of being treated as a fast direct path.
+pub(super) const OVERLAY_VERIFY_WINDOW: Duration = Duration::from_millis(500);
+/// How long a verified path to a Windows host may stay silent before media returns to the
+/// tunnel. Only that host repeats frames (every 500 ms) while its screen is still.
+pub(super) const DIRECT_STALL_WINDOW: Duration = Duration::from_secs(3);
 
 /// Disable with `FERRYX_RD_DIRECT_PATH=0` (for example to measure the tunnel).
 fn enabled() -> bool {
@@ -35,7 +45,13 @@ pub(super) struct DirectPathClient {
     /// The tunnel transport media left, for a return.
     tunnel: Option<Arc<UdpTransport>>,
     switched_at: Option<std::time::Instant>,
-    authenticated_at_switch: u64,
+    /// The switched transport; only datagrams it received itself vouch for the direct path.
+    transport: Option<Arc<UdpTransport>>,
+    /// Whether the active direct peer is in RFC 6598 CGNAT (`100.64.0.0/10`, e.g. Tailscale).
+    is_overlay: bool,
+    /// Set once the path is verified: the datagrams `transport` had received and when that count
+    /// last grew.
+    heard: Option<(u64, std::time::Instant)>,
 }
 
 impl DirectPathClient {
@@ -230,46 +246,32 @@ impl ClientSession {
         let timeout = *tunnel.timeout.lock().map_err(|_| SessionError::Poisoned)?;
         socket.set_read_timeout(timeout)?;
         let transport = Arc::new(UdpTransport::new(socket)?);
-        *udp = Some(transport);
+        *udp = Some(Arc::clone(&transport));
         drop(udp);
+        let is_overlay = ferryx_rd_net::direct_path::is_cgnat_overlay(host.ip());
         direct.tunnel = Some(tunnel);
+        direct.transport = Some(transport);
         direct.switched_at = Some(std::time::Instant::now());
-        direct.authenticated_at_switch = self.udp_authenticated.load(Ordering::Relaxed);
-        self.direct_path_verifying.store(true, Ordering::Release);
+        direct.is_overlay = is_overlay;
+        direct.heard = None;
+        self.direct_path_watched.store(true, Ordering::Release);
         drop(direct);
-        tracing::info!(%host, "media moved to a direct UDP path");
+        tracing::info!(%host, is_overlay, "media moved to a direct UDP path");
         // Guarantees authenticated traffic on the new path and repairs a frame split across it.
         self.send_control(ControlMessage::RequestKeyFrame)
     }
 
-    /// Settles a switched path: verified once an authenticated datagram arrived on it, returned
-    /// to the tunnel when none did within [`VERIFY_WINDOW`].
-    pub(super) fn check_direct_path(&self, now: std::time::Instant) -> Result<(), SessionError> {
-        if !self.direct_path_verifying.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let mut direct = self
-            .direct_path
-            .lock()
-            .map_err(|_| SessionError::Poisoned)?;
-        let Some(switched_at) = direct.switched_at else {
-            self.direct_path_verifying.store(false, Ordering::Release);
-            return Ok(());
-        };
-        if self.udp_authenticated.load(Ordering::Relaxed) > direct.authenticated_at_switch {
-            self.direct_path_verifying.store(false, Ordering::Release);
-            tracing::info!("direct UDP path verified");
-            return Ok(());
-        }
-        if now.duration_since(switched_at) < VERIFY_WINDOW {
-            return Ok(());
-        }
-        self.direct_path_verifying.store(false, Ordering::Release);
+    /// Returns media to the held tunnel transport and tells the host to send it there again.
+    fn revert_direct_path(
+        &self,
+        mut direct: MutexGuard<'_, DirectPathClient>,
+        reason: &'static str,
+    ) -> Result<(), SessionError> {
+        self.direct_path_watched.store(false, Ordering::Release);
         let token = direct.token;
-        let Some(tunnel) = direct.tunnel.take() else {
+        let Some(tunnel) = direct.reset() else {
             return Ok(());
         };
-        direct.reset();
         drop(direct);
         if let Some(abandoned) = self
             .udp
@@ -279,13 +281,75 @@ impl ClientSession {
         {
             abandoned.cancel.send_replace(true);
         }
-        tracing::warn!("no authenticated datagram on the direct UDP path; back on the tunnel");
+        tracing::warn!(reason, "reverting direct UDP path back to the tunnel");
         self.send_control(ControlMessage::DirectPathSwitch(DirectPathSwitch {
             token,
             direct: false,
             candidate_index: 0,
         }))?;
         self.send_control(ControlMessage::RequestKeyFrame)
+    }
+
+    /// Whether silence on a verified path means it stalled. `negotiated()` cannot answer this:
+    /// the client never advertises host OS bits.
+    fn host_repeats_frames(&self) -> Result<bool, SessionError> {
+        Ok(self
+            .state
+            .lock()
+            .map_err(|_| SessionError::Poisoned)?
+            .server
+            .as_ref()
+            .is_some_and(|server| server.capabilities.contains(Capabilities::HOST_OS_WINDOWS)))
+    }
+
+    /// Watches a switched direct path. It is verified once its own transport received an
+    /// authenticated datagram within [`OVERLAY_VERIFY_WINDOW`] (CGNAT/overlay peers) or
+    /// [`VERIFY_WINDOW`], and returns to the tunnel otherwise. A verified path to a host that
+    /// repeats frames also returns after [`DIRECT_STALL_WINDOW`] of silence.
+    pub(super) fn check_direct_path(&self, now: std::time::Instant) -> Result<(), SessionError> {
+        if !self.direct_path_watched.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let host_repeats_frames = self.host_repeats_frames()?;
+        let mut direct = self
+            .direct_path
+            .lock()
+            .map_err(|_| SessionError::Poisoned)?;
+        let (Some(switched_at), Some(transport)) = (direct.switched_at, &direct.transport) else {
+            self.direct_path_watched.store(false, Ordering::Release);
+            return Ok(());
+        };
+        let authenticated = transport.authenticated.load(Ordering::Relaxed);
+        let Some((heard, heard_at)) = direct.heard else {
+            let window = if direct.is_overlay {
+                OVERLAY_VERIFY_WINDOW
+            } else {
+                VERIFY_WINDOW
+            };
+            let elapsed = now.saturating_duration_since(switched_at);
+            // An overlay answering later than its window is a relayed overlay, not a fast path.
+            if authenticated > 0 && (!direct.is_overlay || elapsed <= window) {
+                direct.heard = Some((authenticated, now));
+                tracing::info!(
+                    elapsed_ms = elapsed.as_millis() as u64,
+                    is_overlay = direct.is_overlay,
+                    "direct UDP path verified"
+                );
+                return Ok(());
+            }
+            if authenticated == 0 && elapsed < window {
+                return Ok(());
+            }
+            return self.revert_direct_path(direct, "direct UDP path not verified in its window");
+        };
+        if authenticated > heard {
+            direct.heard = Some((authenticated, now));
+            return Ok(());
+        }
+        if !host_repeats_frames || now.saturating_duration_since(heard_at) < DIRECT_STALL_WINDOW {
+            return Ok(());
+        }
+        self.revert_direct_path(direct, "direct UDP path stalled")
     }
 
     /// Whether the session's media currently uses a direct path (diagnostics).
@@ -307,10 +371,12 @@ mod tests {
         ClientSession::new(config).unwrap()
     }
 
-    /// Installs a tunnel transport and a pending attempt whose host candidate is `host`.
-    fn armed(session: &ClientSession, host: SocketAddr) -> Arc<UdpTransport> {
+    /// Installs a tunnel transport and a pending attempt whose host candidate is `host`. Returns
+    /// the transport and the loopback bridge it is connected to.
+    fn armed(session: &ClientSession, host: SocketAddr) -> (Arc<UdpTransport>, UdpSocket) {
+        let bridge = loopback_host();
         let tunnel_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
-        tunnel_socket.connect(host).unwrap();
+        tunnel_socket.connect(bridge.local_addr().unwrap()).unwrap();
         tunnel_socket
             .set_read_timeout(Some(Duration::from_millis(4)))
             .unwrap();
@@ -318,9 +384,9 @@ mod tests {
         *session.udp.lock().unwrap() = Some(Arc::clone(&tunnel));
         let mut direct = session.direct_path.lock().unwrap();
         direct.token = 5;
-        direct.socket = Some(UdpSocket::bind("127.0.0.1:0").unwrap());
+        direct.socket = Some(UdpSocket::bind("0.0.0.0:0").unwrap());
         direct.host_candidates = vec![host];
-        tunnel
+        (tunnel, bridge)
     }
 
     fn current(session: &ClientSession) -> Arc<UdpTransport> {
@@ -335,6 +401,35 @@ mod tests {
         }
     }
 
+    fn loopback_host() -> UdpSocket {
+        UdpSocket::bind("127.0.0.1:0").unwrap()
+    }
+
+    /// Records a handshake from a host advertising `capabilities`.
+    fn host_advertises(session: &ClientSession, capabilities: Capabilities) {
+        session.state.lock().unwrap().server = Some(Handshake {
+            name: "host".into(),
+            width: 0,
+            height: 0,
+            scale: 1.0,
+            version: PROTOCOL_VERSION,
+            capabilities,
+            pairing_id: "pairing".into(),
+            session_salt: [0; 16],
+        });
+    }
+
+    /// Delivers one authenticated datagram's worth of credit to the current transport.
+    fn hear(session: &ClientSession) {
+        current(session)
+            .authenticated
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn verified(session: &ClientSession) -> bool {
+        session.direct_path.lock().unwrap().heard.is_some()
+    }
+
     #[test]
     fn silent_direct_path_returns_to_the_tunnel_after_the_window() {
         let dir = tempfile::tempdir().unwrap();
@@ -343,7 +438,7 @@ mod tests {
             .unwrap()
             .local_addr()
             .unwrap();
-        let tunnel = armed(&session, host);
+        let (tunnel, _bridge) = armed(&session, host);
         // A stale token never switches.
         let _ = session.on_direct_path_switch(switch(4));
         assert!(Arc::ptr_eq(&current(&session), &tunnel));
@@ -383,13 +478,111 @@ mod tests {
             .unwrap();
         armed(&session, host);
         let _ = session.on_direct_path_switch(switch(5));
-        session.udp_authenticated.fetch_add(1, Ordering::Relaxed);
+        hear(&session);
         let late = std::time::Instant::now() + VERIFY_WINDOW * 3;
         session.check_direct_path(late).unwrap();
         assert!(session.direct_path_active());
-        assert!(!session.direct_path_verifying.load(Ordering::Acquire));
+        assert!(verified(&session));
         // Ending the session releases the held tunnel.
         session.end_direct_path().unwrap();
         assert!(!session.direct_path_active());
+    }
+
+    #[test]
+    fn an_overlay_peer_first_heard_after_its_window_returns_to_the_tunnel() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = session(&dir);
+        let host: SocketAddr = "100.65.239.35:19731".parse().unwrap();
+        let (tunnel, _bridge) = armed(&session, host);
+        let _ = session.on_direct_path_switch(switch(5));
+        assert!(session.direct_path_active());
+        let direct = current(&session);
+
+        let switched = std::time::Instant::now();
+        hear(&session);
+        let _ = session.check_direct_path(switched + Duration::from_millis(550));
+        assert!(!session.direct_path_active());
+        assert!(Arc::ptr_eq(&current(&session), &tunnel));
+        assert!(*direct.cancel.borrow());
+    }
+
+    #[test]
+    fn an_overlay_peer_heard_within_its_window_is_verified() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = session(&dir);
+        let host: SocketAddr = "100.65.239.35:19731".parse().unwrap();
+        armed(&session, host);
+        let _ = session.on_direct_path_switch(switch(5));
+        hear(&session);
+        session
+            .check_direct_path(std::time::Instant::now() + Duration::from_millis(50))
+            .unwrap();
+        assert!(session.direct_path_active());
+        assert!(verified(&session));
+        session.end_direct_path().unwrap();
+    }
+
+    #[test]
+    fn a_silent_verified_path_returns_only_for_a_host_that_repeats_frames() {
+        for (capabilities, returns) in [
+            (Capabilities::HOST_OS_WINDOWS, true),
+            (Capabilities::HOST_OS_MACOS, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let session = session(&dir);
+            host_advertises(&session, capabilities);
+            let host = loopback_host();
+            let (tunnel, _bridge) = armed(&session, host.local_addr().unwrap());
+            let _ = session.on_direct_path_switch(switch(5));
+            let verified_at = std::time::Instant::now() + Duration::from_millis(20);
+            hear(&session);
+            session.check_direct_path(verified_at).unwrap();
+            assert!(verified(&session));
+
+            session
+                .check_direct_path(verified_at + DIRECT_STALL_WINDOW - Duration::from_millis(100))
+                .unwrap();
+            assert!(session.direct_path_active());
+
+            let _ = session
+                .check_direct_path(verified_at + DIRECT_STALL_WINDOW + Duration::from_millis(10));
+            assert_eq!(session.direct_path_active(), !returns);
+            assert_eq!(Arc::ptr_eq(&current(&session), &tunnel), returns);
+        }
+    }
+
+    #[test]
+    fn a_datagram_on_the_old_tunnel_transport_does_not_verify_the_direct_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = session(&dir);
+        let host = loopback_host();
+        let (tunnel, bridge) = armed(&session, host.local_addr().unwrap());
+        *tunnel.timeout.lock().unwrap() = Some(Duration::from_secs(10));
+        let (key, salt) = ([7_u8; 32], [9_u8; 16]);
+        *session.udp_receive.lock().unwrap() =
+            Some(DatagramCipher::derive(&key, &salt, Direction::HostToClient).unwrap());
+        session.state.lock().unwrap().state = SessionState::Ready;
+        let (entered, reading_tunnel) = mpsc::channel();
+        *tunnel.entered.lock().unwrap() = Some(entered);
+        let receiver = session.clone();
+        let reading = thread::spawn(move || receiver.receive_udp_event());
+        reading_tunnel
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+
+        // The switch happens while that read is still waiting on the tunnel transport.
+        let _ = session.on_direct_path_switch(switch(5));
+        let datagram = DatagramCipher::derive(&key, &salt, Direction::HostToClient)
+            .unwrap()
+            .seal_datagram(&PacketHeader::new(PacketType::Ping, 1, 0, 0), &[])
+            .unwrap();
+        bridge
+            .send_to(&datagram, tunnel.socket.local_addr().unwrap())
+            .unwrap();
+        assert_eq!(reading.join().unwrap().unwrap(), SessionEvent::Ping);
+
+        let _ = session.check_direct_path(std::time::Instant::now() + VERIFY_WINDOW);
+        assert!(!session.direct_path_active());
+        assert!(Arc::ptr_eq(&current(&session), &tunnel));
     }
 }
