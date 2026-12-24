@@ -334,9 +334,8 @@ async fn time_relay_healthz(
     url: &str,
     samples: usize,
 ) -> Result<Vec<f64>, ProbeFailure> {
-    let unavailable = |error: reqwest::Error| {
-        failure(ProbeRoute::Relay, "relay_unavailable", error.to_string())
-    };
+    let unavailable =
+        |error: reqwest::Error| failure(ProbeRoute::Relay, "relay_unavailable", error.to_string());
     let mut rtts = Vec::with_capacity(samples);
     for index in 0..=samples {
         let started = Instant::now();
@@ -691,7 +690,10 @@ mod tests {
 
         assert_eq!(rtts.len(), 3);
         let requests: Vec<_> = std::iter::from_fn(|| seen.try_recv().ok()).collect();
-        assert_eq!(requests, [1; 4], "a warm-up and three samples, one connection");
+        assert_eq!(
+            requests, [1; 4],
+            "a warm-up and three samples, one connection"
+        );
         server.abort();
     }
 

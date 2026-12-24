@@ -149,10 +149,7 @@ struct Fresh {
     link: Link,
 }
 
-async fn open_fresh<S>(
-    mut secure: SecureStream<S>,
-    path: AttachPath,
-) -> Result<Fresh, OpenError>
+async fn open_fresh<S>(mut secure: SecureStream<S>, path: AttachPath) -> Result<Fresh, OpenError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -397,7 +394,10 @@ impl<D: Redial> Keeper<D> {
         }
         let due = self.outage.is_some()
             || (self.link.is_some()
-                && self.mux.upgrade().is_some_and(|mux| mux.open_channels() > 0)
+                && self
+                    .mux
+                    .upgrade()
+                    .is_some_and(|mux| mux.open_channels() > 0)
                 && self
                     .pipe
                     .last_frame_at()

@@ -630,12 +630,7 @@ mod tests {
                 false,
             );
         }
-        let late = direct.offer(
-            offer(99, &["10.255.255.1:9"]),
-            &host,
-            Instant::now(),
-            false,
-        );
+        let late = direct.offer(offer(99, &["10.255.255.1:9"]), &host, Instant::now(), false);
         assert!(late.unwrap().candidates.is_empty());
         assert_ne!(direct.token, Some(99));
     }
@@ -773,9 +768,8 @@ mod tests {
         socket
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
-        let cipher = || {
-            DatagramCipher::derive(&[3; 32], &[4; 16], Direction::ClientToHost).unwrap()
-        };
+        let cipher =
+            || DatagramCipher::derive(&[3; 32], &[4; 16], Direction::ClientToHost).unwrap();
         (socket, cipher(), cipher())
     }
 

@@ -72,9 +72,11 @@ fn a_direct_path_that_becomes_slow_returns_to_the_tunnel() {
     let (rig, link) = settled_behind_nat(lan);
     link.set_one_way_delay(Duration::from_millis(200));
     // Slow replies must outweigh the fast ones and then stay the median for ten seconds.
-    rig.receive_until(Duration::from_secs(45), "return from the slow path", |rig| {
-        !rig.session.direct_path_active()
-    });
+    rig.receive_until(
+        Duration::from_secs(45),
+        "return from the slow path",
+        |rig| !rig.session.direct_path_active(),
+    );
     rig.await_tunnel_frame();
     rig.shutdown();
 }
@@ -86,9 +88,11 @@ fn a_direct_path_that_goes_silent_returns_to_the_tunnel_within_five_seconds() {
     };
     let (rig, link) = settled_behind_nat(lan);
     link.cut();
-    rig.receive_until(Duration::from_secs(5), "return from the silent path", |rig| {
-        !rig.session.direct_path_active()
-    });
+    rig.receive_until(
+        Duration::from_secs(5),
+        "return from the silent path",
+        |rig| !rig.session.direct_path_active(),
+    );
     rig.await_tunnel_frame();
     rig.shutdown();
 }

@@ -302,7 +302,12 @@ mod tests {
         for inside in ["100.64.0.0", "100.100.1.2", "100.127.255.255"] {
             assert!(is_cgnat_overlay(inside.parse().unwrap()), "{inside}");
         }
-        for outside in ["100.63.255.255", "100.128.0.0", "10.0.0.1", "fd7a:115c:a1e0::1"] {
+        for outside in [
+            "100.63.255.255",
+            "100.128.0.0",
+            "10.0.0.1",
+            "fd7a:115c:a1e0::1",
+        ] {
             assert!(!is_cgnat_overlay(outside.parse().unwrap()), "{outside}");
         }
     }

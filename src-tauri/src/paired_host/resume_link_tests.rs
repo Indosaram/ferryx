@@ -252,9 +252,14 @@ fn deadline() -> Instant {
 
 async fn mux_over(host: &Arc<FakeHost>) -> Arc<RelayMuxClient> {
     let (secure, path) = host.establish(deadline()).await.expect("session");
-    open(secure, path, Arc::clone(host), "resume-link-test".to_owned())
-        .await
-        .expect("resumable mux")
+    open(
+        secure,
+        path,
+        Arc::clone(host),
+        "resume-link-test".to_owned(),
+    )
+    .await
+    .expect("resumable mux")
 }
 
 async fn echo(stream: &mut RelayMuxStream, bytes: &[u8]) {

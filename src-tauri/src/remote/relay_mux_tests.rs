@@ -951,7 +951,13 @@ async fn an_attachment_that_falls_silent_is_detached_after_45_seconds() {
     );
     // One position exchange and then nothing: the resume hello is tag 1, received u64,
     // window u32, eof u8.
-    let position = [&[1u8][..], &0u64.to_be_bytes(), &1024u32.to_be_bytes(), &[0]].concat();
+    let position = [
+        &[1u8][..],
+        &0u64.to_be_bytes(),
+        &1024u32.to_be_bytes(),
+        &[0],
+    ]
+    .concat();
     let mut framed = Vec::new();
     write_frame(&mut framed, &position).await.expect("frame");
     client.send_frame(&framed).await.expect("position");

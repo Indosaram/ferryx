@@ -331,8 +331,14 @@ where
     Fut: Future<Output = io::Result<G>> + Send + 'static,
 {
     let (stream_rx, stream_tx) = tokio::io::split(io);
-    if let Err(error) =
-        serve_frames(stream_rx, stream_tx, MuxCipher::Stream, connect_gateway, None).await
+    if let Err(error) = serve_frames(
+        stream_rx,
+        stream_tx,
+        MuxCipher::Stream,
+        connect_gateway,
+        None,
+    )
+    .await
     {
         tracing::debug!(%error, "resumable relay mux ended");
     }
@@ -1011,18 +1017,11 @@ impl RelayMuxClient {
             resumable,
         });
 
-        let writer_handle = tokio::spawn(run_writer(
-            stream_tx,
-            cipher.clone(),
-            Arc::clone(&queue),
-        ))
-        .abort_handle();
-        let reader_handle = tokio::spawn(client_read_task(
-            stream_rx,
-            cipher,
-            Arc::downgrade(&client),
-        ))
-        .abort_handle();
+        let writer_handle =
+            tokio::spawn(run_writer(stream_tx, cipher.clone(), Arc::clone(&queue))).abort_handle();
+        let reader_handle =
+            tokio::spawn(client_read_task(stream_rx, cipher, Arc::downgrade(&client)))
+                .abort_handle();
         {
             let mut state = client.channels.lock().unwrap_or_else(|p| p.into_inner());
             if state.dead {

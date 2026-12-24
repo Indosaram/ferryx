@@ -92,9 +92,8 @@ struct Set {
 impl Set {
     fn current() -> Self {
         // `option_env!` keeps a plain `cargo test`, which builds no relay, compiling.
-        let built = |path: Option<&str>| {
-            PathBuf::from(path.expect("run this test with --features server"))
-        };
+        let built =
+            |path: Option<&str>| PathBuf::from(path.expect("run this test with --features server"));
         Self {
             daemon: built(option_env!("CARGO_BIN_EXE_ferryx")),
             cli: built(option_env!("CARGO_BIN_EXE_ferryx-cli")),
@@ -260,7 +259,9 @@ async fn start(mut command: Command, ready: &str, log: &Path) -> Child {
             if stdout.read_line(&mut line).await.expect("read stdout") == 0 {
                 return false;
             }
-            sink.write_all(line.as_bytes()).await.expect("write the log");
+            sink.write_all(line.as_bytes())
+                .await
+                .expect("write the log");
             if line.contains(ready) {
                 return true;
             }
@@ -835,7 +836,10 @@ async fn check_resumed(rig: &mut Rig, combo: &str) {
                 first.expect("five lines were sent")
             };
             let (recovery, (next, end)) = tokio::join!(keystrokes, output.count(1001, RECOVERY));
-            assert!(matches!(end, Line::End), "output stalled at {next}: {fault:?}");
+            assert!(
+                matches!(end, Line::End),
+                "output stalled at {next}: {fault:?}"
+            );
             assert_eq!(next, STREAM_LINES + 1, "output was cut short: {fault:?}");
             assert_eq!(output.finish(LIMIT).await.exit, Some(0));
             idle.round_trip(RECOVERY).await;
@@ -891,7 +895,11 @@ async fn check_compatible(rig: &mut Rig, combo: &str) {
         }
         let outcome = if matches!(end, Some(Line::Silent)) {
             // A real socket on a lost address can stay silent far longer than this.
-            assert_eq!(fault, Fault::AddressChange, "{combo}: exec hung after {fault:?}");
+            assert_eq!(
+                fault,
+                Fault::AddressChange,
+                "{combo}: exec hung after {fault:?}"
+            );
             "stalled"
         } else {
             let echoed_all = all_sent && end.is_none();
@@ -1053,7 +1061,11 @@ async fn check_detached_resources(current: &Set, logs: &Path) {
         });
         commands.push(exec.child);
     }
-    assert_eq!(running(pid, &marker).await, STREAMS, "not every stream started");
+    assert_eq!(
+        running(pid, &marker).await,
+        STREAMS,
+        "not every stream started"
+    );
 
     // A killed client sends no Close, so its streams are detached rather than ended.
     for daemon in &mut daemons {

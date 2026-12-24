@@ -1008,10 +1008,9 @@ impl AsyncRead for ResumeIo {
         }
         match inner.ended {
             Some(EndReason::Closed) => Poll::Ready(Ok(())),
-            Some(reason) => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                reason,
-            ))),
+            Some(reason) => {
+                Poll::Ready(Err(io::Error::new(io::ErrorKind::ConnectionReset, reason)))
+            }
             None => {
                 inner.read_waker = Some(cx.waker().clone());
                 Poll::Pending

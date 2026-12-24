@@ -757,7 +757,11 @@ async fn setup(plan: &Plan) -> Result<Bench, String> {
         .await
         .map_err(|error| format!("cannot resolve localhost: {error}"))?
         .collect();
-    if resolved.is_empty() || resolved.iter().any(|addr| addr.ip().to_string() != relay_ip) {
+    if resolved.is_empty()
+        || resolved
+            .iter()
+            .any(|addr| addr.ip().to_string() != relay_ip)
+    {
         return Err(format!(
             "localhost resolves to {resolved:?}, not to {relay_ip}; run this through netem.sh"
         ));
@@ -859,7 +863,10 @@ async fn bench(plan: Plan) -> Result<Verdict, String> {
         document["run"] = json!(run);
         document["revision"] = json!(revision);
         document["kernel"] = json!(kernel.trim());
-        write_json(&plan.out.join(format!("{prefix}-run{run:02}.json")), &document)?;
+        write_json(
+            &plan.out.join(format!("{prefix}-run{run:02}.json")),
+            &document,
+        )?;
         println!("{document}");
         documents.push(document);
     }

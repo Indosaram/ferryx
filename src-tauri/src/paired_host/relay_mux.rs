@@ -415,8 +415,7 @@ impl Drop for PromotePermit {
 
 static GLOBAL_RELAY_MUXES: LazyLock<Mutex<Registry>> =
     LazyLock::new(|| Mutex::new(Registry::new()));
-static GLOBAL_BULK_MUXES: LazyLock<Mutex<Registry>> =
-    LazyLock::new(|| Mutex::new(Registry::new()));
+static GLOBAL_BULK_MUXES: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::new()));
 
 /// Which of a host's two muxes a channel goes on (D21): transfers have their own connection, so
 /// they do not hold up the terminals and requests behind them.
@@ -1001,9 +1000,10 @@ where
             }
             OpenAction::Wait(mut rx) => {
                 let _ = rx.wait_for(|v| v.is_some()).await;
-                let outcome = rx.borrow().clone().unwrap_or_else(|| {
-                    DialOutcome::Failed(ClientError::local("HOST_UNAVAILABLE"))
-                });
+                let outcome = rx
+                    .borrow()
+                    .clone()
+                    .unwrap_or_else(|| DialOutcome::Failed(ClientError::local("HOST_UNAVAILABLE")));
                 return finish_dial_outcome(outcome);
             }
         }

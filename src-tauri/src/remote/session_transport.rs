@@ -198,7 +198,12 @@ where
     F: Fn() -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = std::io::Result<G>> + Send + 'static,
 {
-    serve_gateway(secure, Some((ResumeHost::process(), owner)), connect_gateway).await
+    serve_gateway(
+        secure,
+        Some((ResumeHost::process(), owner)),
+        connect_gateway,
+    )
+    .await
 }
 
 pub(crate) async fn serve_gateway<S, G, F, Fut>(
