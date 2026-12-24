@@ -21,7 +21,7 @@ $SUDO apt-get install -y -qq build-essential cmake pkg-config libssl-dev curl gi
   libgbm-dev libegl-dev libgl-dev libxcb1-dev libxcb-shm0-dev \
   libxcb-randr0-dev libxcb-xfixes0-dev libx11-dev libxext-dev \
   libxrandr-dev libxfixes-dev libxtst-dev libxi-dev \
-  fonts-dejavu-core fonts-noto-color-emoji
+  fonts-dejavu-core fonts-noto-color-emoji fonts-noto-cjk
 # webrtc-audio-processing's meson.build needs meson >= 0.63 and Ubuntu 22.04 ships 0.61: take a
 # newer one from PyPI into a venv (PEP 668 refuses system pip) and link it ahead of /usr/bin.
 meson_version=$(meson --version 2>/dev/null || echo 0)
