@@ -156,7 +156,6 @@ async fn an_import_granted_before_the_hub_opened_does_not_block_the_next_switch(
         // The import never goes on: only a switch that does not wait for it is answered.
         let hosted = leased.host("ops").await.unwrap();
         assert_eq!(hosted["holder"]["machineId"], "second-machine", "{hosted}");
-        stop_no_takeover();
         assert_eq!(
             leased.last_release_of_b().checkpoint_id,
             Some(received),
