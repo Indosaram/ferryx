@@ -1,7 +1,7 @@
 //! Machine DTOs only. Admission and persistence are owned by later packets.
 use crate::scoped_contracts::{Epoch, RunTarget};
-use ferryx_remote_core::machine_error::{request_id, required};
 pub use ferryx_remote_core::machine_error::{is_hyphenated_uuid, ErrorEnvelope, MachineError};
+use ferryx_remote_core::machine_error::{request_id, required};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -128,7 +128,6 @@ pub fn decode_json<T: serde::de::DeserializeOwned>(
     }
     Ok(serde_json::from_slice(bytes)?)
 }
-
 
 fn explicit_null<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
 where
