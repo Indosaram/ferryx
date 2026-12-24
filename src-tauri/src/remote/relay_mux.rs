@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::{mpsc, watch, Notify};
+use tokio::sync::{broadcast, mpsc, watch, Notify};
 
 pub const RELAY_MUX_HELLO: &[u8] = b"FXMUX1\r\n";
 pub const RELAY_MUX_HELLO_OK: &[u8] = b"FXMUX1OK\r\n";
@@ -42,6 +42,10 @@ pub const RELAY_MUX_SILENCE_LIMIT: Duration = Duration::from_secs(45);
 /// Grace window after an explicit network-change reprobe (`probe_liveness_now`) before a
 /// silent mux is marked dead and evicted.
 pub const RELAY_MUX_REPROBE_GRACE: Duration = Duration::from_secs(8);
+/// Spacing of the pings one [`RelayMuxClient::measure_rtt`] sends.
+pub const RELAY_MUX_PROBE_SPACING: Duration = Duration::from_millis(100);
+/// Pongs a measurement may fall behind by before it loses some.
+const PONG_BACKLOG: usize = 256;
 /// Bytes buffered toward one gateway connection before it counts as behind. A gateway that is
 /// behind keeps its channel while it still drains (a large paste into a slow reader); one that
 /// takes nothing for `CHANNEL_INBOUND_STALL` has stopped reading and its channel is reset. Below
@@ -615,6 +619,10 @@ pub struct RelayMuxClient {
     channels: Mutex<ClientChannels>,
     next_channel: AtomicU32,
     probe_now: Arc<Notify>,
+    /// The sequence the next `Ping` carries; the host echoes it in its `Pong`.
+    ping_sequence: AtomicU64,
+    /// Every sequenced `Pong` with its arrival time.
+    pongs: broadcast::Sender<(u64, tokio::time::Instant)>,
     /// A live mux to a paired host is reason to watch for local network changes.
     _local_route: watch::Receiver<u64>,
 }
@@ -657,6 +665,8 @@ impl RelayMuxClient {
             }),
             next_channel: AtomicU32::new(1),
             probe_now: Arc::clone(&probe_now),
+            ping_sequence: AtomicU64::new(0),
+            pongs: broadcast::channel(PONG_BACKLOG).0,
             _local_route: crate::paired_host::local_route::subscribe(),
         });
 
@@ -710,6 +720,50 @@ impl RelayMuxClient {
         if self.is_live() {
             self.probe_now.notify_one();
         }
+    }
+
+    fn next_ping(&self) -> (u64, Vec<u8>) {
+        let sequence = self.ping_sequence.fetch_add(1, Ordering::Relaxed);
+        let frame = encode_mux_frame(0, MuxKind::Ping, &sequence.to_be_bytes());
+        (sequence, frame)
+    }
+
+    /// Sends `samples` pings, [`RELAY_MUX_PROBE_SPACING`] apart without waiting for the previous
+    /// answer, and returns the round trip of each one answered within `limit`. A host that does
+    /// not echo the sequence yields no sample.
+    pub async fn measure_rtt(&self, samples: usize, limit: Duration) -> Vec<Duration> {
+        let mut pongs = self.pongs.subscribe();
+        let mut spacing = tokio::time::interval(RELAY_MUX_PROBE_SPACING);
+        spacing.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let deadline = tokio::time::sleep(limit);
+        tokio::pin!(deadline);
+        let mut unanswered: HashMap<u64, tokio::time::Instant> = HashMap::new();
+        let mut sent = 0;
+        let mut rtts = Vec::with_capacity(samples);
+        while rtts.len() < samples {
+            tokio::select! {
+                () = &mut deadline => break,
+                pong = pongs.recv() => match pong {
+                    Ok((sequence, arrived)) => {
+                        if let Some(sent_at) = unanswered.remove(&sequence) {
+                            rtts.push(arrived.saturating_duration_since(sent_at));
+                        }
+                    }
+                    // Lost answers count as unanswered pings.
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => break,
+                },
+                _ = spacing.tick(), if sent < samples => {
+                    let (sequence, frame) = self.next_ping();
+                    unanswered.insert(sequence, tokio::time::Instant::now());
+                    if !self.queue.push_control(frame) {
+                        break;
+                    }
+                    sent += 1;
+                }
+            }
+        }
+        rtts
     }
 
     pub fn mark_dead(&self) {
@@ -843,7 +897,16 @@ async fn client_read_task<R: AsyncRead + Unpin>(
                     mux.queue
                         .push_control(encode_mux_frame(0, MuxKind::Pong, payload));
                 }
-                MuxKind::Pong | MuxKind::Open => {}
+                MuxKind::Pong => {
+                    // An empty or foreign payload answers no measurement. Sending fails only
+                    // when nothing is measuring.
+                    if let Ok(sequence) = <[u8; 8]>::try_from(payload) {
+                        let _ = mux
+                            .pongs
+                            .send((u64::from_be_bytes(sequence), tokio::time::Instant::now()));
+                    }
+                }
+                MuxKind::Open => {}
             }
         }
     }
@@ -903,10 +966,8 @@ async fn client_ping_task(
             mux.mark_dead();
             return;
         }
-        if !mux
-            .queue
-            .push_control(encode_mux_frame(0, MuxKind::Ping, &[]))
-        {
+        let (_, ping) = mux.next_ping();
+        if !mux.queue.push_control(ping) {
             mux.mark_dead();
             return;
         }

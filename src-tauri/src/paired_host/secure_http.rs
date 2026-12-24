@@ -1299,7 +1299,7 @@ fn maybe_spawn_relay_promotion(target: &SecureTarget<'_>, key: &MuxKey) {
             Ok(_) | Err(_) => None,
         };
 
-        if let Some(promoted_path) = permit.finish(dialed) {
+        if let Some(promoted_path) = permit.finish_if_as_fast(dialed).await {
             super::direct_route::GLOBAL_DIRECT_ROUTES
                 .record_active_transport(&host_id, promoted_path);
             tracing::info!(

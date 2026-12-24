@@ -584,6 +584,61 @@ async fn a_channel_over_its_byte_budget_waits_for_the_writer_to_drain() {
 }
 
 #[tokio::test]
+async fn measure_rtt_yields_one_sample_per_answered_ping() {
+    let (client_secure, server_secure) = encrypted_pair().await;
+    let server_task = tokio::spawn(async move {
+        serve_secure_gateway(server_secure, || async {
+            Err::<tokio::io::DuplexStream, _>(io::Error::other("no gateway"))
+        })
+        .await
+    });
+    let client = RelayMuxClient::handshake(
+        client_secure,
+        Duration::from_secs(30),
+        Duration::from_secs(90),
+    )
+    .await
+    .expect("handshake succeeds");
+
+    let rtts = client.measure_rtt(3, Duration::from_secs(5)).await;
+
+    assert_eq!(rtts.len(), 3);
+    server_task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_empty_pong_is_ignored_and_the_mux_stays_live() {
+    let (client_secure, mut server_secure) = encrypted_pair().await;
+    let server_task = tokio::spawn(async move {
+        let hello = server_secure.recv_frame().await.unwrap();
+        assert_eq!(hello.as_slice(), RELAY_MUX_HELLO);
+        server_secure.send_frame(RELAY_MUX_HELLO_OK).await.unwrap();
+        while let Ok(frame) = server_secure.recv_frame().await {
+            if let Some((0, MuxKind::Ping, _)) = decode_mux_frame(&frame) {
+                server_secure
+                    .send_frame(&encode_mux_frame(0, MuxKind::Pong, &[]))
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+    let client = RelayMuxClient::handshake(
+        client_secure,
+        Duration::from_secs(30),
+        Duration::from_secs(90),
+    )
+    .await
+    .expect("handshake succeeds");
+
+    let rtts = client.measure_rtt(3, Duration::from_secs(1)).await;
+
+    assert!(rtts.is_empty());
+    assert!(client.is_live());
+    client.open_stream().expect("the mux still opens channels");
+    server_task.abort();
+}
+
+#[tokio::test]
 async fn probe_liveness_now_marks_silent_mux_dead_within_reprobe_grace() {
     let (client_secure, mut server_secure) = encrypted_pair().await;
     // Complete only the FXMUX1 hello handshake, then go completely silent (simulate half-open IP).

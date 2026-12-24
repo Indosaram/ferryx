@@ -6,6 +6,7 @@
 //! `(host_id, generation)` and falls back to the legacy one-session-per-stream path.
 
 use super::client::ClientError;
+use super::direct_metrics::{DirectFailureReason, DirectSide, GLOBAL_DIRECT_METRICS};
 use super::path_select::AttachPath;
 use crate::remote::relay_mux::{
     MuxHandshakeError, RelayMuxClient, RelayMuxStream, RELAY_MUX_PING_INTERVAL,
@@ -30,6 +31,58 @@ pub(crate) const RELAY_PROMOTE_MAX: Duration = Duration::from_secs(300);
 pub(crate) fn promote_backoff(failures: u32) -> Duration {
     let shift = failures.min(4);
     (RELAY_PROMOTE_BASE * (1u32 << shift)).min(RELAY_PROMOTE_MAX)
+}
+
+/// Pings sent over each side of a promotion comparison, and how long their answers count.
+const PROMOTION_PINGS: usize = 5;
+const PROMOTION_PING_LIMIT: Duration = Duration::from_secs(5);
+
+/// The median round trips that refused a route; `None` for a side that answered no ping.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SlowerThanRelay {
+    pub candidate: Option<Duration>,
+    pub relay: Option<Duration>,
+}
+
+async fn median_rtt(mux: &RelayMuxClient) -> Option<Duration> {
+    let mut rtts = mux.measure_rtt(PROMOTION_PINGS, PROMOTION_PING_LIMIT).await;
+    rtts.sort_unstable();
+    let middle = rtts.len() / 2;
+    let upper = *rtts.get(middle)?;
+    Some(if rtts.len() % 2 == 1 {
+        upper
+    } else {
+        (rtts[middle - 1] + upper) / 2
+    })
+}
+
+/// Why `candidate` may not replace the live `relay` mux, if it may not (D20): it answers nothing,
+/// or it is slower than both 1.25 times the relay and 10 ms more than it. A relay that answers no
+/// ping cannot be compared with.
+pub(crate) async fn slower_than_relay(
+    relay: &RelayMuxClient,
+    candidate: impl Future<Output = Option<Duration>>,
+) -> Option<SlowerThanRelay> {
+    let (relay, candidate) = tokio::join!(median_rtt(relay), candidate);
+    let accepted = candidate.is_some_and(|candidate| {
+        relay.is_none_or(|relay| {
+            candidate <= relay.mul_f64(1.25).max(relay + Duration::from_millis(10))
+        })
+    });
+    (!accepted).then_some(SlowerThanRelay { candidate, relay })
+}
+
+/// The live relay mux of `host_id`, if it has one.
+pub(crate) fn live_relay_client(host_id: &str) -> Option<Arc<RelayMuxClient>> {
+    let reg = GLOBAL_RELAY_MUXES.lock().unwrap_or_else(|p| p.into_inner());
+    reg.live
+        .iter()
+        .find(|(k, slot)| {
+            k.host_id == host_id
+                && slot.entry.path == AttachPath::Relay
+                && slot.entry.client.is_live()
+        })
+        .map(|(_, slot)| Arc::clone(&slot.entry.client))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -153,6 +206,46 @@ impl PromotePermit {
     /// actually swapped from the original slot to the faster path.
     pub fn finish(self, outcome: Option<(Arc<RelayMuxClient>, AttachPath)>) -> Option<AttachPath> {
         self.finish_at(outcome, Instant::now())
+    }
+
+    /// [`Self::finish`] for a relay promotion: the dialed mux replaces the live relay mux only if
+    /// it is about as fast. A refusal is a failed attempt and backs off like one.
+    pub async fn finish_if_as_fast(
+        self,
+        dialed: Option<(Arc<RelayMuxClient>, AttachPath)>,
+    ) -> Option<AttachPath> {
+        let Some((candidate, path)) = dialed else {
+            return self.finish(None);
+        };
+        let relay = self
+            .registry
+            .lock()
+            .live
+            .get(&self.key)
+            .filter(|slot| slot.id == self.base_slot_id && slot.entry.client.is_live())
+            .map(|slot| Arc::clone(&slot.entry.client));
+        if let Some(relay) = relay {
+            if let Some(refusal) = slower_than_relay(&relay, median_rtt(&candidate)).await {
+                let host_id = &self.key.host_id;
+                GLOBAL_DIRECT_METRICS.record_attempt(DirectSide::Client, host_id);
+                GLOBAL_DIRECT_METRICS.record_failure(
+                    DirectSide::Client,
+                    host_id,
+                    DirectFailureReason::SlowerThanRelay,
+                );
+                tracing::info!(
+                    host_id = %host_id,
+                    generation = self.key.generation,
+                    path = ?path,
+                    candidate_rtt = ?refusal.candidate,
+                    relay_rtt = ?refusal.relay,
+                    "route is slower than the relay; keeping the paired host mux on the relay"
+                );
+                candidate.mark_dead();
+                return self.finish(None);
+            }
+        }
+        self.finish(Some((candidate, path)))
     }
 
     pub(crate) fn finish_at(
