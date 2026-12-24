@@ -72,16 +72,6 @@ A ticket is single-use, names exactly one socket path, expires after 30 seconds,
 gateway does not fall back to another credential. Socket routes also accept the
 `Authorization` header from clients that can send one.
 
-### Loopback browser session
-
-On the loopback listener only, a trusted local caller can mint a one-time web-login ticket
-(`POST /api/v1/web-login/ticket`, bearer only, valid 60 seconds). The ticket reaches the
-browser only in a URL fragment (`/__ferryx/web#ticket=...`); the bootstrap page trades it
-with a `POST` for an `HttpOnly; SameSite=Strict` session cookie. A session idles out after
-1 hour and ends after 12 hours. Cookie requests must come from a loopback peer with a
-literal loopback `Host`; writes and WebSocket upgrades also need a loopback `Origin` and the
-`X-Ferryx-Csrf` header. A bearer header always wins over the cookie.
-
 ### Attach channel
 
 `GET /api/v1/attach` upgrades to a WebSocket that runs a Noise
@@ -102,7 +92,7 @@ same-origin only.
 | Area | Paths |
 |------|-------|
 | Discovery | `/llms.txt`, `/api/help`, `/api/v1/health`, `/api/v1/capabilities` |
-| Pairing and devices | `/api/v1/pair/exchange`, `/api/v1/devices...`, `/api/v1/socket-ticket`, `/api/v1/web-login/...`, `/__ferryx/web...` |
+| Pairing and devices | `/api/v1/pair/exchange`, `/api/v1/devices...`, `/api/v1/socket-ticket` |
 | Terminals and sessions | `/api/v1/sessions...`, `/api/v1/terminal/{sessionId}`, `/api/v1/terminal/preferences`, `/api/v1/events` |
 | Workspaces and worktrees | `/api/v1/workspace/...`, `/api/v1/worktrees/...`, `/api/v1/fs/...`, `/api/v1/github/pr/...` |
 | Agents | `/api/v1/agent-control/...`, `/api/v1/agent-history/...`, `/api/v1/agent-accounts...`, `/api/v1/approvals/issue` |
@@ -117,11 +107,8 @@ same-origin only.
 `auth` values in `/api/help`:
 
 - `none` - no credential.
-- `device` - device bearer (on loopback, the browser session cookie also works where the
-  route accepts it).
+- `device` - device bearer.
 - `ticket` - WebSocket; a socket ticket in `?ticket=`, or the bearer header.
-- `login-ticket` - the one-time web-login ticket.
-- `loopback-cookie` - the loopback browser session cookie.
 - `attach-key` - the Noise attach handshake.
 
 ## Terminal WebSocket
