@@ -279,38 +279,26 @@ fn query_accepts_only_path_depth_and_include_hidden() {
     }
 }
 
-#[test]
-fn relay_allows_only_the_discovery_query_fields() {
-    use crate::remote::relay_server::{allowed_http_route, validate_http_query};
-    assert!(allowed_http_route(
-        &axum::http::Method::GET,
-        "fs/repositories"
-    ));
-    assert!(!allowed_http_route(
-        &axum::http::Method::POST,
-        "fs/repositories"
-    ));
-    assert!(validate_http_query(
-        "fs/repositories",
-        Some("path=%2Fhome%2Fa&depth=3&includeHidden=false")
-    )
-    .is_ok());
-    for raw in [
-        "depth=0",
-        "depth=5",
-        "includeHidden=1",
-        "path=a&path=b",
-        "token=secret",
-        "workspaceId=x",
-        "path=%00",
-    ] {
-        assert!(
-            validate_http_query("fs/repositories", Some(raw)).is_err(),
-            "{raw}"
-        );
-    }
-    // The directory route did not gain the new field.
-    assert!(validate_http_query("fs/directories", Some("depth=3")).is_err());
+#[tokio::test]
+async fn relay_refuses_plaintext_discovery_requests_with_e2e_required() {
+    let state = crate::remote::relay_server::RelayState::new(vec![]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, crate::remote::relay_server::relay_router(state)).await;
+    });
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .get(format!(
+            "http://{addr}/host/m1/api/v1/fs/repositories?path=%2Fhome%2Fa"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::UPGRADE_REQUIRED);
+    server.abort();
 }
 
 #[tokio::test]

@@ -29,6 +29,9 @@ pub mod ssh_forward;
 pub mod upload;
 
 #[cfg(test)]
+pub(crate) mod test_e2e_relay;
+
+#[cfg(test)]
 mod proxy_tests;
 
 #[cfg(test)]

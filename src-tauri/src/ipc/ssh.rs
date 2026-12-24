@@ -1094,6 +1094,32 @@ pub async fn cmd_ssh_host_resources<R: Runtime>(
 
 #[cfg(feature = "desktop")]
 #[tauri::command]
+pub async fn cmd_ssh_host_processes<R: Runtime>(
+    app: AppHandle<R>,
+    host_id: String,
+) -> Result<crate::daemon::resource_usage::ProcessListSnapshot, IpcError> {
+    let path = get_ssh_store_path(&app)?;
+    let host = run_blocking(move || crate::ssh::projects::enabled_host(&path, &host_id)).await?;
+    let environment = crate::ssh::runtime::detect(&host).await?;
+    crate::ssh::resources::sample_processes(&host, &environment).await
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+pub async fn cmd_ssh_host_kill_process<R: Runtime>(
+    app: AppHandle<R>,
+    host_id: String,
+    pid: u32,
+    started_at: Option<u64>,
+) -> Result<(), IpcError> {
+    let path = get_ssh_store_path(&app)?;
+    let host = run_blocking(move || crate::ssh::projects::enabled_host(&path, &host_id)).await?;
+    let environment = crate::ssh::runtime::detect(&host).await?;
+    crate::ssh::resources::kill_process(&host, &environment, pid, started_at).await
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
 pub async fn cmd_ssh_import_config<R: Runtime>(
     app: AppHandle<R>,
     config_text: String,

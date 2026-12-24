@@ -64,8 +64,6 @@ impl Fixture {
         })
         .await
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        // The PIN-paired fixture host still uses the legacy plaintext relay proxy.
-        relay.set_require_e2e(false);
         let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let origin = format!("http://{}", relay_listener.local_addr()?);
         tasks.spawn(async move {
@@ -987,6 +985,8 @@ async fn an_unconfirmed_ssh_close_keeps_the_pane_for_a_retry() {
 
         // The relay is the only route to the host; without it the close cannot be confirmed.
         fixture.tasks.shutdown().await;
+        crate::paired_host::secure_http::evict_sessions(&host.host_id, None);
+        crate::paired_host::relay_mux::evict_host(&host.host_id);
         let closed = sessions.close_for_test(&pane).await;
         assert!(
             closed

@@ -40,7 +40,7 @@ mod native_transport_tests {
             })
             .await;
         tasks.shutdown().await;
-        assert_eq!(outcome.unwrap_err().code, "PAIRED_HOST_MIGRATION_PENDING");
+        assert_eq!(outcome.unwrap_err().code, "REPAIR_REQUIRED");
         assert!(seen_rx.await.is_err(), "redirect was followed");
         assert_eq!(std::fs::read(&source).unwrap(), b"private-fixture-secret");
         assert!(service.list().await.unwrap().is_empty());
@@ -50,41 +50,50 @@ mod native_transport_tests {
     }
     #[tokio::test]
     async fn paused_authenticated_response_cannot_adopt_after_repair_or_forget() {
-        use axum::{
-            routing::{get, post},
-            Json,
-        };
+        use axum::{routing::get, Json};
         use serde_json::json;
         let root = tempfile::tempdir().unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let origin = format!("http://{address}");
         // Each delayed HTTP request publishes its release gate before awaiting it.
         let (arrived, mut arrivals) =
             tokio::sync::mpsc::channel::<tokio::sync::oneshot::Sender<()>>(2);
-        let router = axum::Router::new()
-            .route("/api/v1/pair/exchange", post(|Json(input): Json<serde_json::Value>| async move {
-                // The real direct gateway deserializes `PairExchangeRequest`, whose field is
-                // `code`; a fixture that reads `pin` let a mismatch in the client ship.
-                let pin = input["code"].as_str().expect("direct gateway requires code");
-                Json(json!({"token": pin, "machineId": if pin == "other" { "b" } else { "a" },
-                    "device": {"id":"fixture", "name":"fixture", "permission":"control", "accessScope":"machine", "createdAt":1, "lastSeenAt":1}}))
-            }))
-            .route("/host/{machine}/api/v1/capabilities", get(move |axum::extract::Path(machine): axum::extract::Path<String>, headers: axum::http::HeaderMap| {
+        let gateway = axum::Router::new().route(
+            "/api/v1/capabilities",
+            get(move |headers: axum::http::HeaderMap| {
                 let arrived = arrived.clone();
                 async move {
                     let authorization = headers.get("authorization").unwrap().to_str().unwrap();
                     assert!(authorization.starts_with("Bearer "));
+                    let machine = if authorization == "Bearer other" { "b" } else { "a" };
                     if authorization == "Bearer delayed" {
                         let (release, gate) = tokio::sync::oneshot::channel();
                         arrived.send(release).await.unwrap();
-                        tokio::time::timeout(Duration::from_secs(5), gate).await.unwrap().unwrap();
+                        tokio::time::timeout(Duration::from_secs(5), gate)
+                            .await
+                            .unwrap()
+                            .unwrap();
                     }
                     Json(json!({"apiVersion":1,"machineId":machine,"daemonEpoch":"1","platform":"macos","accessScope":"machine","permission":"control","capabilities":[],"limits":{"directoryEntries":10,"terminalSessions":10}}))
                 }
-            }));
-        let mut tasks = tokio::task::JoinSet::new();
-        tasks.spawn(async move { axum::serve(listener, router).await });
+            }),
+        );
+        let exchange: crate::paired_host::test_e2e_relay::ExchangeHook =
+            std::sync::Arc::new(|input| {
+                // The real direct gateway deserializes `PairExchangeRequest`, whose field is
+                // `code`; a fixture that reads `pin` let a mismatch in the client ship.
+                let pin = input["code"].as_str().expect("direct gateway requires code");
+                let machine = if pin == "other" { "b" } else { "a" };
+                (
+                    pin.to_owned(),
+                    machine.to_owned(),
+                    json!({"id":"fixture", "name":"fixture", "permission":"control", "accessScope":"machine", "createdAt":1, "lastSeenAt":1}),
+                )
+            });
+        let relay = crate::paired_host::test_e2e_relay::MockE2eRelay::spawn_with_exchange(
+            "a", exchange, gateway,
+        )
+        .await;
+        let address = relay.addr;
+        let origin = relay.origin.clone();
         let service = PairedHostService::open_test_loopback(root.path().join("data"));
         let pair = |pin: &str| PairRequest {
             relay_origin: origin.clone(),
@@ -130,7 +139,7 @@ mod native_transport_tests {
             }
         })
         .await;
-        tasks.shutdown().await;
+        relay.shutdown_graceful().await;
         let refused = tokio::net::TcpStream::connect(address).await.is_err();
         let path = root.path().to_owned();
         root.close().unwrap();
@@ -266,8 +275,8 @@ mod native_transport_tests {
 use super::direct_connect::stop_direct;
 use super::direct_route::GLOBAL_DIRECT_ROUTES;
 use super::inventory::{
-    self, ExternalChange, GrantScope, HostView, Inventory, InventoryError, LegacyCredential,
-    MigrationReceipt, Pairing,
+    self, ExternalChange, GrantScope, HostView, Inventory, InventoryError, MigrationReceipt,
+    Pairing,
 };
 use super::reachability::{
     now_ms, HostReachability, ReachabilityBook, ReachabilitySink, ReachabilityState,
@@ -348,9 +357,6 @@ impl ServiceError {
     }
     fn invalid() -> Self {
         InventoryError::InvalidInput.into()
-    }
-    fn migration() -> Self {
-        InventoryError::MigrationPending.into()
     }
 }
 impl From<InventoryError> for ServiceError {
@@ -1070,43 +1076,6 @@ impl PairedHostService {
             retryable: Some(false),
         })
     }
-    async fn authenticate(
-        &self,
-        origin: &str,
-        machine: &str,
-        token: &str,
-    ) -> Result<(
-        GrantScope,
-        Vec<crate::paired_host::inventory::PublishedOrigin>,
-    )> {
-        if token.is_empty() || token.len() > 8192 || !token.bytes().all(|b| (33..=126).contains(&b))
-        {
-            return Err(ServiceError::invalid());
-        }
-        let host_id = inventory::host_key(origin, machine)?;
-        let caps: crate::remote::machine_protocol::Capabilities = self
-            .json(
-                self.http
-                    .get(format!("{host_id}/api/v1/capabilities"))
-                    .header(
-                        super::secure_http::CLIENT_BUILD_HEADER,
-                        super::secure_http::CLIENT_BUILD,
-                    )
-                    .bearer_auth(token),
-            )
-            .await?;
-        if caps.machine_id != machine
-            || (caps.access_scope == crate::remote::machine_protocol::AccessScope::Machine
-                && caps.permission != crate::remote::machine_protocol::Permission::Control)
-        {
-            return Err(InventoryError::Unauthorized.into());
-        }
-        let scope = match caps.access_scope {
-            crate::remote::machine_protocol::AccessScope::Machine => GrantScope::Machine,
-            crate::remote::machine_protocol::AccessScope::Mirror => GrantScope::Mirror,
-        };
-        Ok((scope, caps.published_origins))
-    }
     pub async fn pair(&self, request: PairRequest) -> Result<HostView> {
         let mut host = tokio::time::timeout(Duration::from_secs(30), self.pair_inner(request))
             .await
@@ -1175,6 +1144,10 @@ impl PairedHostService {
             token: Secret,
             machine_id: String,
             device: crate::remote::auth::DeviceInfo,
+            #[serde(default)]
+            machine_attach_public_key: Option<String>,
+            #[serde(default)]
+            enrollment_epoch: Option<String>,
         }
         let exchanged: Exchange = self.json(self.http.post(format!("{origin}/api/v1/pair/exchange"))
             .header("content-type", "application/json")
@@ -1183,9 +1156,67 @@ impl PairedHostService {
             // `code`, so send both. `normalize_origin` admits a loopback http origin only
             // under the insecure opt-in, which is exactly the direct-pairing path.
             .body(serde_json::to_vec(&serde_json::json!({"pin": request.pin.0, "code": request.pin.0, "deviceName": "Ferryx Desktop", "attachPublicKey": attach_public_key})).map_err(|_| ServiceError::invalid())?)).await?;
-        let (grant_scope, advertised_origins) = self
-            .authenticate(&origin, &exchanged.machine_id, &exchanged.token.0)
-            .await?;
+        if !token_ok(&exchanged.token.0) {
+            return Err(InventoryError::Unauthorized.into());
+        }
+        let attach = exchanged
+            .machine_attach_public_key
+            .map(|key| super::inventory::HostAttach {
+                machine_attach_public_key: key,
+                enrollment_epoch: exchanged.enrollment_epoch.unwrap_or_default(),
+            })
+            .filter(super::inventory::HostAttach::is_valid_ssh_grant)
+            .ok_or_else(|| ServiceError {
+                code: "REPAIR_REQUIRED".into(),
+                message: "This host does not support end-to-end encrypted pairing; update Ferryx on that host.".into(),
+                details: None,
+                retryable: Some(false),
+            })?;
+        // Verify the issued credential inside an end-to-end encrypted attach session — never
+        // over plaintext relay HTTP.
+        let mut session = super::secure_http::SecureHttpSession::establish(
+            &self.http,
+            None,
+            &origin,
+            &exchanged.token.0,
+            &exchanged.machine_id,
+            &attach,
+            &[],
+        )
+        .await
+        .map_err(|error| {
+            ServiceError::new(
+                error.code,
+                "Failed to establish end-to-end encrypted session with host",
+            )
+            .with_retryable(false)
+        })?;
+        const LIMIT: usize = 64 * 1024;
+        let (caps_response, _) = session
+            .request(
+                "GET",
+                "/api/v1/capabilities",
+                &[
+                    ("Authorization", format!("Bearer {}", exchanged.token.0)),
+                    (
+                        "X-Ferryx-Client-Build",
+                        super::secure_http::CLIENT_BUILD.to_owned(),
+                    ),
+                ],
+                None,
+                LIMIT,
+            )
+            .await
+            .map_err(|(error, _)| {
+                ServiceError::new(
+                    error.code,
+                    "Failed to verify paired host capabilities over encrypted session",
+                )
+                .with_retryable(false)
+            })?;
+        drop(session);
+        let (caps, grant_scope) = read_capabilities(&caps_response, &exchanged.machine_id)?;
+        let advertised_origins = caps.published_origins;
         let issued_scope = match exchanged.device.access_scope {
             crate::remote::auth::DeviceAccessScope::Machine => GrantScope::Machine,
             crate::remote::auth::DeviceAccessScope::Mirror => GrantScope::Mirror,
@@ -1208,48 +1239,20 @@ impl PairedHostService {
                 if store.generation_snapshot()?.get(&host_id) != snapshot.get(&host_id) {
                     return Err(InventoryError::StaleGeneration);
                 }
-                store.pair_with_device(&pairing, device_id)
+                store.pair_attached(&pairing, device_id, attach)
             })
             .await?;
         self.adopt_advertised_origins(host_id_for_origins, host.generation, advertised_origins)
             .await;
         Ok(host)
     }
-    pub async fn migrate_legacy(&self, request: MigrationRequest) -> Result<MigrationReceipt> {
-        let (receipt, mut view) =
-            tokio::time::timeout(Duration::from_secs(20), self.migrate_inner(request))
-                .await
-                .map_err(|_| ServiceError::migration())?
-                .map_err(|_| ServiceError::migration())?;
-        // The authenticate round-trip just reached the host.
-        if self
-            .record_reachability(
-                receipt.host_id.clone(),
-                receipt.generation,
-                ReachabilityState::Online,
-                None,
-            )
-            .await
-        {
-            view.online = true;
-        }
-        // A same-generation receipt (already migrated) keeps its current route.
-        stop_direct(
-            &GLOBAL_DIRECT_ROUTES,
-            &receipt.host_id,
-            receipt.generation.0.saturating_sub(1),
-        );
-        let generation = receipt.generation.0.to_string();
-        self.authority_changed(&receipt.host_id);
-        if let Some(sink) = &self.event_sink {
-            sink(InventoryChangeEvent {
-                r#type: "migrate".into(),
-                host: Some(view),
-                host_id: Some(receipt.host_id.clone()),
-                generation: Some(generation),
-            });
-        }
-        Ok(receipt)
+    pub async fn migrate_legacy(&self, _request: MigrationRequest) -> Result<MigrationReceipt> {
+        Err(ServiceError {
+            code: "REPAIR_REQUIRED".into(),
+            message: "Legacy plaintext credentials are no longer supported; re-pair this host over an encrypted connection.".into(),
+            details: None,
+            retryable: Some(false),
+        })
     }
     pub async fn redeem_grant(&self, request: RedeemGrantRequest) -> Result<HostView> {
         let host = tokio::time::timeout(Duration::from_secs(45), self.redeem_inner(request))
@@ -1467,50 +1470,6 @@ impl PairedHostService {
         self.adopt_advertised_origins(host_id_for_origins, host.generation, advertised_origins)
             .await;
         Ok(host)
-    }
-    async fn migrate_inner(
-        &self,
-        request: MigrationRequest,
-    ) -> Result<(MigrationReceipt, HostView)> {
-        let origin = self.origin(&request.relay_origin)?;
-        let host_id = inventory::host_key(&origin, &request.machine_id)?;
-        let snapshot = self.run(|store| store.generation_snapshot()).await?;
-        let (grant_scope, advertised_origins) = self
-            .authenticate(&origin, &request.machine_id, &request.device_token.0)
-            .await?;
-        let legacy = LegacyCredential {
-            host_id,
-            pairing: Pairing {
-                relay_origin: origin,
-                machine_id: request.machine_id,
-                display_label: request.display_label,
-                grant_scope,
-                device_token: request.device_token.0,
-            },
-        };
-        let (receipt, view) = self
-            .run(move |store| {
-                if store.generation_snapshot()?.get(&legacy.host_id)
-                    != snapshot.get(&legacy.host_id)
-                {
-                    return Err(InventoryError::MigrationPending);
-                }
-                let receipt = store.migrate_copy(&legacy)?;
-                let view = store
-                    .list()
-                    .into_iter()
-                    .find(|v| v.host_id == receipt.host_id)
-                    .ok_or(InventoryError::MigrationPending)?;
-                Ok((receipt, view))
-            })
-            .await?;
-        self.adopt_advertised_origins(
-            receipt.host_id.clone(),
-            receipt.generation,
-            advertised_origins,
-        )
-        .await;
-        Ok((receipt, view))
     }
 }
 

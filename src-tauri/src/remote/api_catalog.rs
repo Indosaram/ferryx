@@ -119,6 +119,8 @@ const ROUTES: &[RouteEntry] = &[
     route("GET", "/api/v1/fs/directories", Device, "Read-only directory browse."),
     route("GET", "/api/v1/fs/repositories", Device, "Repository discovery."),
     route("GET", "/api/v1/resources", Device, "This machine's resource sample."),
+    route("GET", "/api/v1/resources/processes", Device, "On-demand process list for this machine or one session (machine Control devices)."),
+    route("POST", "/api/v1/resources/processes/kill", Device, "Force-terminate a non-protected process by PID and optional start time (machine Control devices)."),
     route("GET", "/api/v1/themes", Device, "Published themes."),
     route("GET", "/api/v1/themes/{themeId}/background", Device, "A theme's background image."),
     // Agents

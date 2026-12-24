@@ -2,12 +2,21 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   appendHistory,
+  buildSessionProcessTree,
+  fetchPairedProcesses,
   fetchPairedResources,
+  fetchSshProcesses,
   fetchSshResources,
+  fetchSystemProcesses,
+  filterAndSortProcesses,
   formatBytes,
   formatDuration,
   formatPercent,
+  formatProcessKillError,
   groupSessionsByWorktree,
+  killPairedProcess,
+  killSshProcess,
+  killSystemProcess,
   resourceHosts,
   RESOURCE_HISTORY_LIMIT,
   sessionsByCost,
@@ -16,6 +25,8 @@ import {
   usageRatio,
   worktreeLabel,
   type HostResourceSnapshot,
+  type ProcessListSnapshot,
+  type ProcessResourceInfo,
   type SessionResourceUsage,
 } from "./systemResources";
 import type { HostEndpoint } from "../state/remoteHostStore";
@@ -171,5 +182,155 @@ describe("systemResources", () => {
     expect(sortProcesses(procs, "memory").map((p) => p.pid)).toEqual([20, 30, 35, 10]);
     expect(sortProcesses(procs, "cpu").map((p) => p.pid)).toEqual([10, 30, 35, 20]);
     expect(sortProcesses(procs, "name").map((p) => p.pid)).toEqual([20, 30, 35, 10]);
+  });
+
+  const processSnapshot: ProcessListSnapshot = {
+    sampledAtMs: 2,
+    platform: "linux",
+    totalCount: 2,
+    truncated: false,
+    processes: [
+      { pid: 100, parentPid: 1, name: "zsh", startedAt: 10, cpuPercent: 0.5, residentBytes: 1000, sessionId: "s-1" },
+      { pid: 101, parentPid: 100, name: "cargo", startedAt: 11, cpuPercent: 50, residentBytes: 5000, sessionId: "s-1" },
+    ],
+    unavailable: [],
+  };
+
+  it("reads and kills local daemon processes via typed commands", async () => {
+    const fetchCall = vi.fn(async () => processSnapshot);
+    await expect(fetchSystemProcesses("s-1", fetchCall)).resolves.toEqual(processSnapshot);
+    expect(fetchCall).toHaveBeenCalledWith("cmd_system_processes", { sessionId: "s-1" });
+
+    const killCall = vi.fn(async () => null);
+    await expect(killSystemProcess(101, 11, killCall)).resolves.toBeUndefined();
+    expect(killCall).toHaveBeenCalledWith("cmd_system_kill_process", { pid: 101, startedAt: 11 });
+  });
+
+  it("reads paired host processes and classifies capability/repair refusals", async () => {
+    const call = vi.fn(async () => ({
+      hostId: "h1",
+      generation: "4",
+      result: { kind: "resourceProcesses", data: processSnapshot },
+    }));
+    await expect(fetchPairedProcesses(host, "s-1", call)).resolves.toEqual({
+      status: "sampled",
+      snapshot: processSnapshot,
+    });
+    expect(call).toHaveBeenCalledWith("paired_host_operation", {
+      request: {
+        hostId: "h1",
+        generation: "4",
+        operation: { kind: "resourceProcesses", sessionId: "s-1" },
+      },
+    });
+
+    const refuse = (error: unknown) => vi.fn(async () => { throw error; });
+    await expect(fetchPairedProcesses(host, null, refuse({ code: "PAIRED_HOST_CAPABILITY_UNAVAILABLE" })))
+      .resolves.toEqual({ status: "update-required" });
+    await expect(fetchPairedProcesses(host, null, refuse({ code: "REPAIR_REQUIRED" })))
+      .resolves.toEqual({ status: "repair-required" });
+    await expect(fetchPairedProcesses(host, null, refuse({ code: "HOST_UNAVAILABLE" })))
+      .resolves.toEqual({ status: "unreachable" });
+    await expect(
+      fetchPairedProcesses(
+        host,
+        null,
+        vi.fn(async () => ({ hostId: "other", result: { kind: "resourceProcesses", data: processSnapshot } })),
+      ),
+    ).resolves.toEqual({ status: "unreachable" });
+  });
+
+  it("kills paired and SSH processes and rejects malformed paired envelopes", async () => {
+    const pairedOk = vi.fn(async () => ({
+      hostId: "h1",
+      generation: "4",
+      result: { kind: "killProcess", data: null },
+    }));
+    await expect(killPairedProcess(host, 101, 11, pairedOk)).resolves.toBeUndefined();
+    expect(pairedOk).toHaveBeenCalledWith("paired_host_operation", {
+      request: {
+        hostId: "h1",
+        generation: "4",
+        operation: { kind: "killProcess", pid: 101, startedAt: 11 },
+      },
+    });
+    await expect(
+      killPairedProcess(host, 101, null, vi.fn(async () => ({ hostId: "wrong", result: { kind: "killProcess" } }))),
+    ).rejects.toMatchObject({ code: "PAIRED_HOST_INVALID_RESPONSE" });
+
+    const sshFetch = vi.fn(async () => processSnapshot);
+    await expect(fetchSshProcesses({ id: "ssh-1" }, sshFetch)).resolves.toEqual({
+      status: "sampled",
+      snapshot: processSnapshot,
+    });
+    expect(sshFetch).toHaveBeenCalledWith("cmd_ssh_host_processes", { hostId: "ssh-1" });
+
+    const sshKill = vi.fn(async () => null);
+    await expect(killSshProcess({ id: "ssh-1" }, 101, 11, sshKill)).resolves.toBeUndefined();
+    expect(sshKill).toHaveBeenCalledWith("cmd_ssh_host_kill_process", {
+      hostId: "ssh-1",
+      pid: 101,
+      startedAt: 11,
+    });
+  });
+
+  it("builds a cycle-safe pre-order session process tree and supports subtree-only mode", () => {
+    const rows: ProcessResourceInfo[] = [
+      { pid: 10, parentPid: 1, name: "zsh", cpuPercent: 0.1, residentBytes: 100 },
+      { pid: 20, parentPid: 10, name: "small", cpuPercent: 1, residentBytes: 200 },
+      { pid: 21, parentPid: 10, name: "big", cpuPercent: 2, residentBytes: 800 },
+      { pid: 30, parentPid: 21, name: "leaf", cpuPercent: 5, residentBytes: 300 },
+      { pid: 40, parentPid: 41, name: "cyc-a", cpuPercent: 0, residentBytes: 50 },
+      { pid: 41, parentPid: 40, name: "cyc-b", cpuPercent: 0, residentBytes: 90 },
+    ];
+    const full = buildSessionProcessTree(rows, 10);
+    expect(full.map((n) => [n.process.pid, n.depth])).toEqual([
+      [10, 0],
+      [21, 1],
+      [30, 2],
+      [20, 1],
+      [41, 0],
+      [40, 1],
+    ]);
+
+    const subtreeOnly = buildSessionProcessTree(rows, 10, { includeOrphans: false });
+    expect(subtreeOnly.map((n) => [n.process.pid, n.depth])).toEqual([
+      [10, 0],
+      [21, 1],
+      [30, 2],
+      [20, 1],
+    ]);
+    expect(buildSessionProcessTree(rows, 999, { includeOrphans: false })).toEqual([]);
+  });
+
+  it("filters processes by name, pid, or sessionId and sorts by memory, cpu, or name", () => {
+    const rows: ProcessResourceInfo[] = [
+      { pid: 10, parentPid: 1, name: "zeta", cpuPercent: 80, residentBytes: 100, sessionId: "sess-a" },
+      { pid: 20, parentPid: 1, name: "alpha", cpuPercent: 5, residentBytes: 900 },
+      { pid: 30, parentPid: 1, name: "mid", cpuPercent: 40, residentBytes: 400 },
+    ];
+    expect(filterAndSortProcesses(rows, "", "memory").map((p) => p.pid)).toEqual([20, 30, 10]);
+    expect(filterAndSortProcesses(rows, "", "cpu").map((p) => p.pid)).toEqual([10, 30, 20]);
+    expect(filterAndSortProcesses(rows, "", "name").map((p) => p.pid)).toEqual([20, 30, 10]);
+    expect(filterAndSortProcesses(rows, "20", "memory").map((p) => p.pid)).toEqual([20]);
+    expect(filterAndSortProcesses(rows, "sess-a", "memory").map((p) => p.pid)).toEqual([10]);
+  });
+
+  it("formats structured process-kill error codes including nested machineError codes", () => {
+    expect(formatProcessKillError({ code: "PROCESS_PROTECTED" })).toContain("protected");
+    expect(formatProcessKillError({ code: "PROCESS_NOT_FOUND" })).toContain("no longer running");
+    expect(
+      formatProcessKillError({
+        code: "PAIRED_HOST_REMOTE_ERROR",
+        machineError: { code: "PROCESS_IDENTITY_MISMATCH" },
+      }),
+    ).toContain("reused");
+    expect(formatProcessKillError({ code: "PERMISSION_DENIED" })).toContain("Permission denied");
+    expect(formatProcessKillError({ code: "DAEMON_UPGRADE_REQUIRED" })).toContain("background service");
+    expect(formatProcessKillError({ code: "PAIRED_HOST_CAPABILITY_UNAVAILABLE" })).toContain("Update Ferryx");
+    expect(formatProcessKillError({ code: "REPAIR_REQUIRED" })).toContain("Re-pair");
+    expect(formatProcessKillError({ code: "HOST_UNAVAILABLE" })).toContain("Could not reach");
+    expect(formatProcessKillError({ code: "UNKNOWN_OTHER", message: "custom error" })).toBe("custom error");
+    expect(formatProcessKillError(null)).toBe("Failed to terminate process.");
   });
 });
