@@ -344,7 +344,7 @@ describe("NativeTerminalPane IPC failure reporting and visible error state", () 
   it("asks for older history once per visit to the top, and never from the bottom", async () => {
     const load = nativeTerminalEventMocks.loadPairedHistory;
     load.mockClear();
-    render(<NativeTerminalPane session={createSession("daemon-session:a")} isFocused />);
+    render(<NativeTerminalPane session={createSession("daemon-session:a")} />);
     await waitFor(() => expect(nativeTerminalEventMocks.scrollbarListener).not.toBeNull());
     const scrolled = (offset: number, total = 500) => act(() => {
       nativeTerminalEventMocks.scrollbarListener?.({ sessionId: "daemon-session:a", total, offset, len: 24 });
