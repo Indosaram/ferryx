@@ -4,23 +4,30 @@
 //! terminal WebSocket, and DAG watch over a single encrypted session. Concurrent callers
 //! coalesce onto one dial; an older daemon that answers HTTP 400 to `FXMUX1` is remembered per
 //! `(host_id, generation)` and falls back to the legacy one-session-per-stream path.
+//!
+//! A mux to a host that speaks `FXMUX2` runs on a resumable stream that [`super::resume_link`]
+//! keeps attached, so a dropped or replaced connection does not end its channels.
 
 use super::client::ClientError;
 use super::direct_metrics::{DirectFailureReason, DirectSide, GLOBAL_DIRECT_METRICS};
 use super::path_select::AttachPath;
+use super::resume_link::{self, OpenError, Redial};
 use crate::remote::relay_mux::{
     MuxHandshakeError, RelayMuxClient, RelayMuxStream, RELAY_MUX_PING_INTERVAL,
     RELAY_MUX_SILENCE_LIMIT,
 };
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 /// How long a transport failure during the mux handshake keeps a generation on the legacy
 /// tunnel before the mux is dialed again.
 const TRANSIENT_LEGACY_PIN: Duration = Duration::from_secs(60);
+
+/// How long a host generation that refused `FXMUX2` is dialed with `FXMUX1` only.
+const RESUME_SKIP: Duration = Duration::from_secs(600);
 
 /// Initial cooldown after a `Relay` mux is established before trying to promote to a faster path.
 pub(crate) const RELAY_PROMOTE_BASE: Duration = Duration::from_secs(30);
@@ -44,7 +51,7 @@ pub(crate) struct SlowerThanRelay {
     pub relay: Option<Duration>,
 }
 
-async fn median_rtt(mux: &RelayMuxClient) -> Option<Duration> {
+pub(crate) async fn median_rtt(mux: &RelayMuxClient) -> Option<Duration> {
     let mut rtts = mux.measure_rtt(PROMOTION_PINGS, PROMOTION_PING_LIMIT).await;
     rtts.sort_unstable();
     let middle = rtts.len() / 2;
@@ -79,7 +86,7 @@ pub(crate) fn live_relay_client(host_id: &str) -> Option<Arc<RelayMuxClient>> {
         .iter()
         .find(|(k, slot)| {
             k.host_id == host_id
-                && slot.entry.path == AttachPath::Relay
+                && slot.entry.current_path() == AttachPath::Relay
                 && slot.entry.client.is_live()
         })
         .map(|(_, slot)| Arc::clone(&slot.entry.client))
@@ -94,7 +101,15 @@ pub struct MuxKey {
 #[derive(Clone)]
 pub struct MuxEntry {
     pub client: Arc<RelayMuxClient>,
+    /// The route the mux was dialed over; see [`Self::current_path`].
     pub path: AttachPath,
+}
+
+impl MuxEntry {
+    /// The route carrying the mux now: a resumable one moves between routes.
+    pub fn current_path(&self) -> AttachPath {
+        self.client.attached_path().unwrap_or(self.path)
+    }
 }
 
 #[derive(Clone)]
@@ -147,6 +162,10 @@ struct Registry {
     legacy_no_mux: HashMap<MuxKey, LegacyPin>,
     promote: HashMap<MuxKey, PromoteState>,
     promoting: HashMap<MuxKey, PromotingSlot>,
+    /// Until when a host generation is not offered `FXMUX2` again.
+    no_resume: HashMap<MuxKey, tokio::time::Instant>,
+    /// Muxes a promotion took out of `live`, which their open channels still hold.
+    replaced: Vec<(MuxKey, Weak<RelayMuxClient>)>,
     next_slot_id: u64,
 }
 
@@ -158,6 +177,8 @@ impl Registry {
             legacy_no_mux: HashMap::new(),
             promote: HashMap::new(),
             promoting: HashMap::new(),
+            no_resume: HashMap::new(),
+            replaced: Vec::new(),
             next_slot_id: 0,
         }
     }
@@ -168,6 +189,23 @@ impl Registry {
             self.next_slot_id = 1;
         }
         self.next_slot_id
+    }
+
+    /// Takes out the replaced muxes of the matching generations that channels still hold.
+    fn take_replaced(&mut self, matches: impl Fn(&MuxKey) -> bool) -> Vec<Arc<RelayMuxClient>> {
+        let mut taken = Vec::new();
+        self.replaced.retain(|(key, mux)| {
+            let Some(mux) = mux.upgrade() else {
+                return false;
+            };
+            if matches(key) {
+                taken.push(mux);
+                false
+            } else {
+                true
+            }
+        });
+        taken
     }
 }
 
@@ -267,9 +305,9 @@ impl PromotePermit {
                 slot.id == self.base_slot_id
                     && slot.entry.client.is_live()
                     && if self.direct_only {
-                        slot.entry.path != AttachPath::Direct
+                        slot.entry.current_path() != AttachPath::Direct
                     } else {
-                        slot.entry.path == AttachPath::Relay
+                        slot.entry.current_path() == AttachPath::Relay
                     }
             });
             let accepted_target = |path: AttachPath| {
@@ -290,6 +328,11 @@ impl PromotePermit {
                         },
                     );
                     reg.promote.remove(&self.key);
+                    if let Some(old) = &old {
+                        reg.replaced.retain(|(_, mux)| mux.strong_count() > 0);
+                        reg.replaced
+                            .push((self.key.clone(), Arc::downgrade(&old.entry.client)));
+                    }
                     (Some(path), old.map(|slot| slot.entry.client))
                 }
                 (true, failed) => {
@@ -342,9 +385,9 @@ impl Drop for PromotePermit {
                     slot.id == self.base_slot_id
                         && slot.entry.client.is_live()
                         && if self.direct_only {
-                            slot.entry.path != AttachPath::Direct
+                            slot.entry.current_path() != AttachPath::Direct
                         } else {
-                            slot.entry.path == AttachPath::Relay
+                            slot.entry.current_path() == AttachPath::Relay
                         }
                 });
                 if still_same_base {
@@ -379,10 +422,10 @@ pub fn active_path(host_id: &str) -> Option<AttachPath> {
     reg.live
         .iter()
         .find(|(k, slot)| k.host_id == host_id && slot.entry.client.is_live())
-        .map(|(_, slot)| slot.entry.path)
+        .map(|(_, slot)| slot.entry.current_path())
 }
 
-/// True when `host_id` currently has a live `FXMUX1` client backed by `AttachPath::Direct`.
+/// True when `host_id` currently has a live mux client backed by `AttachPath::Direct`.
 pub fn is_direct_live(host_id: &str) -> bool {
     active_path(host_id) == Some(AttachPath::Direct)
 }
@@ -422,7 +465,7 @@ fn begin_or_wait_direct_promotion_at(
     if !slot.entry.client.is_live() {
         return DirectPromotionAction::NotNeeded;
     }
-    if slot.entry.path == AttachPath::Direct {
+    if slot.entry.current_path() == AttachPath::Direct {
         return DirectPromotionAction::AlreadyDirect;
     }
     let slot_id = slot.id;
@@ -477,7 +520,7 @@ fn try_begin_promotion_at(
     let (base_slot_id, done_tx) = {
         let mut reg = registry.lock();
         let slot = reg.live.get(key)?;
-        if slot.entry.path != AttachPath::Relay || !slot.entry.client.is_live() {
+        if slot.entry.current_path() != AttachPath::Relay || !slot.entry.client.is_live() {
             return None;
         }
         let slot_id = slot.id;
@@ -520,9 +563,10 @@ fn try_begin_promotion_at(
 }
 
 fn evict_host_in(registry: &Mutex<Registry>, host_id: &str) {
-    let removed: Vec<MuxEntry> = {
+    let removed: Vec<Arc<RelayMuxClient>> = {
         let mut reg = registry.lock().unwrap_or_else(|p| p.into_inner());
         reg.legacy_no_mux.retain(|k, _| k.host_id != host_id);
+        reg.no_resume.retain(|k, _| k.host_id != host_id);
         reg.promote.retain(|k, _| k.host_id != host_id);
         reg.promoting.retain(|k, _| k.host_id != host_id);
         let keys: Vec<MuxKey> = reg
@@ -531,12 +575,15 @@ fn evict_host_in(registry: &Mutex<Registry>, host_id: &str) {
             .filter(|k| k.host_id == host_id)
             .cloned()
             .collect();
-        keys.into_iter()
-            .filter_map(|k| reg.live.remove(&k).map(|slot| slot.entry))
-            .collect()
+        let mut removed = reg.take_replaced(|k| k.host_id == host_id);
+        removed.extend(
+            keys.into_iter()
+                .filter_map(|k| reg.live.remove(&k).map(|slot| slot.entry.client)),
+        );
+        removed
     };
-    for entry in removed {
-        entry.client.mark_dead();
+    for client in removed {
+        client.mark_dead();
     }
 }
 
@@ -556,12 +603,15 @@ fn evict_generation_in(registry: &Mutex<Registry>, host_id: &str, generation: u6
         // otherwise one transient transport failure keeps the host off the mux until the daemon
         // restarts or re-pairs.
         reg.legacy_no_mux.remove(&key);
+        reg.no_resume.remove(&key);
         reg.promote.remove(&key);
         reg.promoting.remove(&key);
-        reg.live.remove(&key).map(|slot| slot.entry)
+        let mut removed = reg.take_replaced(|replaced| *replaced == key);
+        removed.extend(reg.live.remove(&key).map(|slot| slot.entry.client));
+        removed
     };
-    if let Some(entry) = removed {
-        entry.client.mark_dead();
+    for client in removed {
+        client.mark_dead();
     }
 }
 
@@ -607,14 +657,24 @@ fn evict_direct_for_host_in(registry: &Mutex<Registry>, host_id: &str) {
         let keys: Vec<MuxKey> = reg
             .live
             .iter()
-            .filter(|(k, slot)| k.host_id == host_id && slot.entry.path == AttachPath::Direct)
+            .filter(|(k, slot)| {
+                k.host_id == host_id && slot.entry.current_path() == AttachPath::Direct
+            })
             .map(|(k, _)| k.clone())
             .collect();
         for k in &keys {
             reg.promote.remove(k);
             reg.promoting.remove(k);
         }
+        // A resumable mux stays: its stream moves to another route instead of ending.
         keys.into_iter()
+            .filter(|k| {
+                !reg.live
+                    .get(k)
+                    .is_some_and(|slot| slot.entry.client.request_replacement())
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
             .filter_map(|k| reg.live.remove(&k).map(|slot| slot.entry))
             .collect()
     };
@@ -623,8 +683,9 @@ fn evict_direct_for_host_in(registry: &Mutex<Registry>, host_id: &str) {
     }
 }
 
-/// Evicts any live `AttachPath::Direct` mux for `host_id` when its QUIC direct route drops,
-/// leaving `Relay` and `SshForward` muxes untouched.
+/// Takes any live `AttachPath::Direct` mux for `host_id` off its QUIC direct route when that drops
+/// (a resumable one is told to reattach, another is evicted), leaving `Relay` and `SshForward`
+/// muxes untouched.
 pub fn evict_direct_for_host(host_id: &str) {
     evict_direct_for_host_in(&GLOBAL_RELAY_MUXES, host_id);
 }
@@ -642,7 +703,7 @@ fn clear_promote_backoff_for_in(registry: &Mutex<Registry>, host_id: &str, now: 
         .iter()
         .filter(|(k, slot)| {
             k.host_id == host_id
-                && slot.entry.path != AttachPath::Direct
+                && slot.entry.current_path() != AttachPath::Direct
                 && slot.entry.client.is_live()
         })
         .map(|(k, _)| k.clone())
@@ -723,6 +784,9 @@ where
 
 enum OpenAction {
     Done(OpenChannelOutcome),
+    /// The live mux is between attachments; a channel opened now would be queued, and its
+    /// request delivered even after the caller gave up.
+    Reattach(Arc<RelayMuxClient>),
     Wait(watch::Receiver<Option<DialOutcome>>),
     Dial(watch::Sender<Option<DialOutcome>>),
 }
@@ -776,80 +840,90 @@ where
         return Ok(OpenChannelOutcome::UseLegacy);
     }
 
-    let action = {
-        let mut guard = registry.lock().unwrap_or_else(|p| p.into_inner());
-        let reg = &mut *guard;
-        reg.live.retain(|k, slot| {
-            k.host_id != key.host_id
-                || (k.generation == key.generation && slot.entry.client.is_live())
-        });
-        if !reg.promote.is_empty() {
-            let live = &reg.live;
-            reg.promote.retain(|k, _| {
-                live.get(k).is_some_and(|slot| {
-                    slot.entry.path != AttachPath::Direct && slot.entry.client.is_live()
-                })
+    loop {
+        let action = {
+            let mut guard = registry.lock().unwrap_or_else(|p| p.into_inner());
+            let reg = &mut *guard;
+            reg.live.retain(|k, slot| {
+                k.host_id != key.host_id
+                    || (k.generation == key.generation && slot.entry.client.is_live())
             });
-        }
-        if !reg.promoting.is_empty() {
-            let live = &reg.live;
-            reg.promoting.retain(|k, in_flight| {
-                live.get(k).is_some_and(|slot| {
-                    slot.id == in_flight.base_slot_id
-                        && if in_flight.direct_only {
-                            slot.entry.path != AttachPath::Direct
-                        } else {
-                            slot.entry.path == AttachPath::Relay
-                        }
-                })
-            });
-        }
-        let now = now_override.unwrap_or_else(Instant::now);
-        reg.legacy_no_mux.retain(|k, pin| {
-            (k.host_id != key.host_id || k.generation == key.generation) && pin.holds(now)
-        });
-
-        if reg.legacy_no_mux.contains_key(&key) {
-            OpenAction::Done(OpenChannelOutcome::UseLegacy)
-        } else if let Some(stream) = reg.live.get(&key).and_then(|slot| {
-            slot.entry
-                .client
-                .open_stream()
-                .ok()
-                .map(|stream| OpenChannelOutcome::Stream {
-                    stream,
-                    path: slot.entry.path,
-                    reused: true,
-                })
-        }) {
-            OpenAction::Done(stream)
-        } else {
-            reg.live.remove(&key);
-            reg.promote.remove(&key);
-            reg.promoting.remove(&key);
-            if let Some(rx) = reg.dialing.get(&key) {
-                OpenAction::Wait(rx.clone())
-            } else {
-                let (tx, rx) = watch::channel(None);
-                reg.dialing.insert(key.clone(), rx);
-                OpenAction::Dial(tx)
+            if !reg.promote.is_empty() {
+                let live = &reg.live;
+                reg.promote.retain(|k, _| {
+                    live.get(k).is_some_and(|slot| {
+                        slot.entry.current_path() != AttachPath::Direct
+                            && slot.entry.client.is_live()
+                    })
+                });
             }
-        }
-    };
+            if !reg.promoting.is_empty() {
+                let live = &reg.live;
+                reg.promoting.retain(|k, in_flight| {
+                    live.get(k).is_some_and(|slot| {
+                        slot.id == in_flight.base_slot_id
+                            && if in_flight.direct_only {
+                                slot.entry.current_path() != AttachPath::Direct
+                            } else {
+                                slot.entry.current_path() == AttachPath::Relay
+                            }
+                    })
+                });
+            }
+            let now = now_override.unwrap_or_else(Instant::now);
+            reg.legacy_no_mux.retain(|k, pin| {
+                (k.host_id != key.host_id || k.generation == key.generation) && pin.holds(now)
+            });
 
-    match action {
-        OpenAction::Done(outcome) => Ok(outcome),
-        OpenAction::Dial(tx) => {
-            let outcome = run_dial(registry, &key, tx, now_override, dial).await;
-            finish_dial_outcome(outcome)
-        }
-        OpenAction::Wait(mut rx) => {
-            let _ = rx.wait_for(|v| v.is_some()).await;
-            let outcome = rx
-                .borrow()
-                .clone()
-                .unwrap_or_else(|| DialOutcome::Failed(ClientError::local("HOST_UNAVAILABLE")));
-            finish_dial_outcome(outcome)
+            let detached = reg
+                .live
+                .get(&key)
+                .filter(|slot| slot.entry.client.is_detached())
+                .map(|slot| Arc::clone(&slot.entry.client));
+            if reg.legacy_no_mux.contains_key(&key) {
+                OpenAction::Done(OpenChannelOutcome::UseLegacy)
+            } else if let Some(client) = detached {
+                OpenAction::Reattach(client)
+            } else if let Some(stream) = reg.live.get(&key).and_then(|slot| {
+                slot.entry
+                    .client
+                    .open_stream()
+                    .ok()
+                    .map(|stream| OpenChannelOutcome::Stream {
+                        stream,
+                        path: slot.entry.current_path(),
+                        reused: true,
+                    })
+            }) {
+                OpenAction::Done(stream)
+            } else {
+                reg.live.remove(&key);
+                reg.promote.remove(&key);
+                reg.promoting.remove(&key);
+                if let Some(rx) = reg.dialing.get(&key) {
+                    OpenAction::Wait(rx.clone())
+                } else {
+                    let (tx, rx) = watch::channel(None);
+                    reg.dialing.insert(key.clone(), rx);
+                    OpenAction::Dial(tx)
+                }
+            }
+        };
+
+        match action {
+            OpenAction::Done(outcome) => return Ok(outcome),
+            OpenAction::Reattach(client) => client.wait_attached().await,
+            OpenAction::Dial(tx) => {
+                let outcome = run_dial(registry, &key, tx, now_override, dial).await;
+                return finish_dial_outcome(outcome);
+            }
+            OpenAction::Wait(mut rx) => {
+                let _ = rx.wait_for(|v| v.is_some()).await;
+                let outcome = rx.borrow().clone().unwrap_or_else(|| {
+                    DialOutcome::Failed(ClientError::local("HOST_UNAVAILABLE"))
+                });
+                return finish_dial_outcome(outcome);
+            }
         }
     }
 }
@@ -975,12 +1049,12 @@ fn finish_dial_outcome(outcome: DialOutcome) -> Result<OpenChannelOutcome, Clien
             .open_stream()
             .map(|stream| OpenChannelOutcome::Stream {
                 stream,
-                path: entry.path,
+                path: entry.current_path(),
                 reused: false,
             })
             .map_err(|error| {
                 tracing::warn!(
-                    path = ?entry.path,
+                    path = ?entry.current_path(),
                     cause = %error,
                     "relay mux channel open failed; the caller will fall back to a legacy tunnel"
                 );
@@ -998,6 +1072,59 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     RelayMuxClient::handshake(secure, RELAY_MUX_PING_INTERVAL, RELAY_MUX_SILENCE_LIMIT).await
+}
+
+fn resume_skipped(key: &MuxKey) -> bool {
+    let now = tokio::time::Instant::now();
+    let mut reg = GLOBAL_RELAY_MUXES.lock().unwrap_or_else(|p| p.into_inner());
+    reg.no_resume.retain(|_, until| now < *until);
+    reg.no_resume.contains_key(key)
+}
+
+pub(crate) fn skip_resume(key: &MuxKey) {
+    GLOBAL_RELAY_MUXES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .no_resume
+        .insert(key.clone(), tokio::time::Instant::now() + RESUME_SKIP);
+}
+
+/// A host's mux on a session from `dialer`. With `resume` it is resumable (`FXMUX2`) and
+/// kept attached by `dialer`; a host that refuses that costs one more session, is dialed with
+/// `FXMUX1`, and is not offered `FXMUX2` again for [`RESUME_SKIP`] (D10).
+pub(crate) async fn dial_mux<D: Redial>(
+    key: &MuxKey,
+    dialer: Arc<D>,
+    resume: bool,
+    deadline: tokio::time::Instant,
+) -> Result<(Arc<RelayMuxClient>, AttachPath), Result<MuxHandshakeError, ClientError>> {
+    let (mut secure, mut path) = dialer.establish(deadline).await.map_err(Err)?;
+    if resume && !resume_skipped(key) {
+        let open = resume_link::open(secure, path, Arc::clone(&dialer), key.host_id.clone());
+        let opened = tokio::time::timeout_at(deadline, open)
+            .await
+            .map_err(|_| Err(ClientError::local("TIMEOUT")))?;
+        match opened {
+            Ok(mux) => return Ok((mux, path)),
+            Err(OpenError::Transport(error)) => {
+                return Err(Ok(MuxHandshakeError::Transport(error)))
+            }
+            Err(OpenError::Refused(reply)) => {
+                tracing::info!(
+                    host_id = %key.host_id,
+                    ?reply,
+                    "paired host refused a resumable mux; using a plain one"
+                );
+                skip_resume(key);
+                (secure, path) = dialer.establish(deadline).await.map_err(Err)?;
+            }
+        }
+    }
+    let mux = tokio::time::timeout_at(deadline, handshake_stream(secure))
+        .await
+        .map_err(|_| Err(ClientError::local("TIMEOUT")))?
+        .map_err(Ok)?;
+    Ok((mux, path))
 }
 
 #[cfg(test)]

@@ -24,12 +24,13 @@
 //! [`RELAY_MUX_SEGMENT`] (32 KiB, well under `MAX_ATTACH_FRAME = 65519`) and served round-robin
 //! across active channels so one busy terminal cannot stall another pane's input or HTTP RPC.
 
+use crate::paired_host::path_select::AttachPath;
 use crate::remote::attach_crypto::{
     read_frame_or_end, write_frame, AttachError, SecureStream, MAX_ATTACH_FRAME,
 };
 use crate::remote::resume_pipe::{
     is_valid_resume_id, Attachment, AttachmentExit, ResumeIo, ResumeOwner, ResumePipe,
-    ResumeRefusal, ResumeRegistry,
+    ResumeRefusal, ResumeRegistry, ResumeState,
 };
 use crate::remote::session_transport::proxy_secure_to_gateway;
 use std::collections::{HashMap, VecDeque};
@@ -911,6 +912,15 @@ pub struct RelayMuxClient {
     pongs: broadcast::Sender<(u64, tokio::time::Instant)>,
     /// A live mux to a paired host is reason to watch for local network changes.
     _local_route: watch::Receiver<u64>,
+    resumable: Option<ResumableStream>,
+}
+
+/// What an FXMUX2 client has beyond FXMUX1: the stream it runs on and the route carrying it.
+struct ResumableStream {
+    pipe: ResumePipe,
+    path: Mutex<AttachPath>,
+    /// Asks whoever keeps the stream attached to move it to another session.
+    replace: Arc<Notify>,
 }
 
 impl RelayMuxClient {
@@ -938,8 +948,49 @@ impl RelayMuxClient {
 
         let (stream_rx, stream_tx) = tokio::io::split(secure.inner);
         let cipher = MuxCipher::noise(secure.transport);
+        let client = Self::start(stream_rx, stream_tx, cipher, None);
+        if !ping_interval.is_zero() {
+            let reprobe_grace = if silence_limit < RELAY_MUX_REPROBE_GRACE {
+                (silence_limit / 2).max(Duration::from_millis(50))
+            } else {
+                RELAY_MUX_REPROBE_GRACE
+            };
+            tokio::spawn(client_ping_task(
+                Arc::downgrade(&client),
+                ping_interval,
+                silence_limit,
+                reprobe_grace,
+                Arc::clone(&client.probe_now),
+            ));
+        }
+
+        Ok(client)
+    }
+
+    /// An FXMUX2 client on a stream that already has its first attachment, over `path`. It runs
+    /// no silence or reprobe rule: whoever keeps the stream attached decides about its path.
+    pub(crate) fn over_stream(pipe: ResumePipe, io: ResumeIo, path: AttachPath) -> Arc<Self> {
+        let (stream_rx, stream_tx) = tokio::io::split(io);
+        let resumable = ResumableStream {
+            pipe,
+            path: Mutex::new(path),
+            replace: Arc::new(Notify::new()),
+        };
+        Self::start(stream_rx, stream_tx, MuxCipher::Stream, Some(resumable))
+    }
+
+    /// The client and its reader and writer tasks on one carrier of mux frames.
+    fn start<R, W>(
+        stream_rx: R,
+        stream_tx: W,
+        cipher: MuxCipher,
+        resumable: Option<ResumableStream>,
+    ) -> Arc<Self>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
         let queue = FairQueue::new();
-        let probe_now = Arc::new(Notify::new());
         let client = Arc::new(Self {
             queue: Arc::clone(&queue),
             channels: Mutex::new(ClientChannels {
@@ -950,10 +1001,11 @@ impl RelayMuxClient {
                 tasks: Vec::new(),
             }),
             next_channel: AtomicU32::new(1),
-            probe_now: Arc::clone(&probe_now),
+            probe_now: Arc::new(Notify::new()),
             ping_sequence: AtomicU64::new(0),
             pongs: broadcast::channel(PONG_BACKLOG).0,
             _local_route: crate::paired_host::local_route::subscribe(),
+            resumable,
         });
 
         let writer_handle = tokio::spawn(run_writer(
@@ -978,22 +1030,76 @@ impl RelayMuxClient {
                 state.tasks.push(reader_handle);
             }
         }
-        if !ping_interval.is_zero() {
-            let reprobe_grace = if silence_limit < RELAY_MUX_REPROBE_GRACE {
-                (silence_limit / 2).max(Duration::from_millis(50))
-            } else {
-                RELAY_MUX_REPROBE_GRACE
-            };
-            tokio::spawn(client_ping_task(
-                Arc::downgrade(&client),
-                ping_interval,
-                silence_limit,
-                reprobe_grace,
-                probe_now,
-            ));
-        }
+        client
+    }
 
-        Ok(client)
+    /// The state of the resumable stream; `None` for FXMUX1.
+    pub(crate) fn resume_state(&self) -> Option<watch::Receiver<ResumeState>> {
+        self.resumable.as_ref().map(|stream| stream.pipe.state())
+    }
+
+    /// Whether the resumable stream is between working attachments.
+    pub(crate) fn is_detached(&self) -> bool {
+        let Some(state) = self.resume_state() else {
+            return false;
+        };
+        let current = *state.borrow();
+        matches!(current, ResumeState::Interrupted { .. })
+    }
+
+    /// Returns once the resumable stream is attached again or gone for good, which marks the mux
+    /// dead; at once for FXMUX1.
+    pub(crate) async fn wait_attached(&self) {
+        let Some(mut state) = self.resume_state() else {
+            return;
+        };
+        // The pipe `self` holds keeps the sender alive, so the wait cannot fail.
+        let ended = state
+            .wait_for(|state| !matches!(state, ResumeState::Interrupted { .. }))
+            .await
+            .is_ok_and(|state| matches!(*state, ResumeState::Ended(_)));
+        if ended {
+            self.mark_dead();
+        }
+    }
+
+    /// The route of the latest attachment; `None` for FXMUX1.
+    pub(crate) fn attached_path(&self) -> Option<AttachPath> {
+        self.resumable
+            .as_ref()
+            .map(|stream| *stream.path.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    pub(crate) fn set_attached_path(&self, path: AttachPath) {
+        if let Some(stream) = &self.resumable {
+            *stream.path.lock().unwrap_or_else(|p| p.into_inner()) = path;
+        }
+    }
+
+    /// Fires when the route under the stream was given up.
+    pub(crate) fn replacement_requests(&self) -> Option<Arc<Notify>> {
+        self.resumable
+            .as_ref()
+            .map(|stream| Arc::clone(&stream.replace))
+    }
+
+    /// Asks for the stream to move to another session; `false` for FXMUX1, which cannot.
+    pub(crate) fn request_replacement(&self) -> bool {
+        match &self.resumable {
+            Some(stream) => {
+                stream.replace.notify_one();
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) fn open_channels(&self) -> usize {
+        self.channels
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .inbound
+            .len()
     }
 
     pub fn is_live(&self) -> bool {
@@ -1053,6 +1159,10 @@ impl RelayMuxClient {
     }
 
     pub fn mark_dead(&self) {
+        // A dead mux discards what its stream still holds: none of it may arrive later.
+        if let Some(stream) = &self.resumable {
+            stream.pipe.abort();
+        }
         let tasks = {
             let mut state = self.channels.lock().unwrap_or_else(|p| p.into_inner());
             state.dead = true;
@@ -1268,6 +1378,13 @@ impl Drop for RelayMuxStream {
             self.mux.close_write(self.channel);
         }
         self.mux.detach_channel(self.channel);
+    }
+}
+
+impl RelayMuxStream {
+    /// The state of the resumable stream under this channel; `None` for FXMUX1.
+    pub(crate) fn resume_state(&self) -> Option<watch::Receiver<ResumeState>> {
+        self.mux.resume_state()
     }
 }
 
