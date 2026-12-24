@@ -191,15 +191,3 @@ code, pre, kbd {
 .demo-locked-split [data-testid="pane-toolbar-hotspot"] {
   display: none;
 }
-
-@media (max-width: 639px) {
-  .demo-locked-split .h-titlebar {
-    height: auto;
-    min-height: 44px;
-  }
-  .demo-locked-split button,
-  .demo-locked-split [role="button"],
-  .demo-locked-split a {
-    min-height: 44px;
-  }
-}

@@ -100,7 +100,7 @@ export async function invoke(command: string, rawArgs?: unknown): Promise<unknow
         presented: true,
       };
     case 'cmd_native_terminal_set_focus': case 'cmd_native_terminal_set_bounds': return { cursorCol: 0, cursorRow: 0, cellWidthPx: 8, cellHeightPx: 17 };
-    case 'cmd_native_terminal_detach': case 'cmd_native_terminal_send_input': case 'cmd_native_terminal_scroll': case 'cmd_native_terminal_set_scrollbar_overlay': case 'cmd_native_terminal_set_attention_frame': return undefined;
+    case 'cmd_native_terminal_detach': case 'cmd_native_terminal_send_input': case 'cmd_native_terminal_scroll': case 'cmd_native_terminal_set_preedit': case 'cmd_native_terminal_set_scrollbar_overlay': case 'cmd_native_terminal_set_attention_frame': return undefined;
     case 'cmd_native_terminal_scrollbar': return { total: 0, offset: 0, len: 0 };
     case 'cmd_native_qa_enabled': return false;
     case 'cmd_native_terminal_copy_selection': return null;
