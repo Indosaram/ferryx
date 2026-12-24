@@ -5,6 +5,7 @@ use crate::ipc::{run_blocking, IpcError, IpcErrorCode};
 use crate::terminal::TerminalSignal;
 use crate::worktree::{WorkspaceRegistry, WorktreeError, WorktreeIdentity};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+pub use ferryx_daemon_client::ipc::terminal::SpawnTerminalRequest;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -15,7 +16,6 @@ use std::time::{Duration, Instant};
 use tauri::ipc::{Channel, Response};
 #[cfg(feature = "desktop")]
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
-pub use ferryx_daemon_client::ipc::terminal::SpawnTerminalRequest;
 
 pub const TERMINAL_LIFECYCLE_EVENT: &str = "terminal_lifecycle";
 

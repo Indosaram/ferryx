@@ -5,10 +5,10 @@
 //! `/proc/<pid>/cmdline` on Linux). Flattened `ps` args lose quoting and spaces, so they are
 //! never used. Agent detection (`foreground.rs`) is intentionally untouched.
 
+pub use ferryx_daemon_client::terminal::manual_ssh::ManualSshProcess;
 pub use ferryx_terminal::foreground::parse_procargs2;
 #[cfg(target_os = "macos")]
 use ferryx_terminal::foreground::procargs;
-pub use ferryx_daemon_client::terminal::manual_ssh::ManualSshProcess;
 
 pub const CODE_AMBIGUOUS: &str = "MANUAL_SSH_AMBIGUOUS";
 pub const CODE_UNSUPPORTED: &str = "MANUAL_SSH_UNSUPPORTED";

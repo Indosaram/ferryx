@@ -1,6 +1,7 @@
 //! Transient OpenSSH askpass credentials. Only a random capability crosses into
 //! child environment; passwords never enter argv, environment, or files.
 use super::{SshAuthMethod, SshHost};
+pub use ferryx_daemon_client::ssh::password::Password;
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use std::{
     collections::HashMap,
@@ -9,7 +10,6 @@ use std::{
     sync::{Mutex, OnceLock},
     time::Duration,
 };
-pub use ferryx_daemon_client::ssh::password::Password;
 
 struct Credential {
     password: Password,

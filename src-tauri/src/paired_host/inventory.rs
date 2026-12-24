@@ -2,13 +2,15 @@
 //! (under its mutation gate) and offload disk operations to a blocking worker.
 //! No network calls, renderer state, or implicit process-global path resolution.
 use crate::scoped_contracts::Epoch;
+pub use ferryx_daemon_client::paired_host::inventory::{
+    AuthStatus, GrantScope, HostView, InventoryError, MigrationReceipt,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
 };
 use tokio::sync::watch;
-pub use ferryx_daemon_client::paired_host::inventory::{AuthStatus, GrantScope, HostView, InventoryError, MigrationReceipt};
 
 const FILE_NAME: &str = "paired-hosts.v1.json";
 

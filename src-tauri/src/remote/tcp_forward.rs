@@ -18,7 +18,9 @@ use serde::Deserialize;
 
 use super::auth::{DeviceAccessScope, DevicePermission};
 use super::state::RemoteGatewayState;
-pub use ferryx_daemon_client::remote::tcp_forward::{PREVIEW_FORWARD_TARGET, TCP_FORWARD_CAPABILITY, TCP_FORWARD_TARGET};
+pub use ferryx_daemon_client::remote::tcp_forward::{
+    PREVIEW_FORWARD_TARGET, TCP_FORWARD_CAPABILITY, TCP_FORWARD_TARGET,
+};
 
 pub const PREVIEW_FORWARD_CAPABILITY: &str = "preview_loopback_v1";
 #[derive(Debug, Deserialize)]

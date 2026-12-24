@@ -285,13 +285,15 @@ use super::reachability::{
     now_ms, HostReachability, ReachabilityBook, ReachabilitySink, ReachabilityState,
 };
 use crate::scoped_contracts::Epoch;
+pub use ferryx_daemon_client::paired_host::service::{
+    MigrationRequest, PairRequest, RedeemGrantRequest, Secret, ServiceError,
+};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
-pub use ferryx_daemon_client::paired_host::service::{MigrationRequest, PairRequest, RedeemGrantRequest, Secret, ServiceError};
 
 pub type Result<T> = std::result::Result<T, ServiceError>;
 

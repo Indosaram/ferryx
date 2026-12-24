@@ -1,3 +1,8 @@
+pub use ferryx_daemon_client::session::{
+    PersistedBrowserTabState, PersistedLayout, PersistedTab, PersistedTabGroup,
+    PersistedTerminalSession, PersistedTerminalTabState, PersistedWorkspace,
+    PersistedWorkspaceSession, PersistedWorktree,
+};
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -5,7 +10,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-pub use ferryx_daemon_client::session::{PersistedBrowserTabState, PersistedLayout, PersistedTab, PersistedTabGroup, PersistedTerminalSession, PersistedTerminalTabState, PersistedWorkspace, PersistedWorkspaceSession, PersistedWorktree};
 
 /// Mirrors `window_registry::PRIMARY_WINDOW_LABEL`; kept local so session persistence stays
 /// usable from the daemon build, which does not link the window registry.

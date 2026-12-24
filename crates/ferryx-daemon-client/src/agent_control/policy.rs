@@ -11,10 +11,10 @@
 //! workspace operations on restart, which would mix supervisor keystrokes into worktree recovery.
 //! This log keeps the device id, the operation and the outcome beside that journal instead.
 
-use serde::Deserialize;
-use serde::Serialize;
 use super::AgentControlOp;
 use super::TeamMachineOp;
+use serde::Deserialize;
+use serde::Serialize;
 
 /// The Settings card's view: the switch, the excluded devices and the newest audit records.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,13 +1,13 @@
 //! Same-target remote terminal runtime. SSH child ownership remains in `ssh::bridge`.
 
 use crate::scoped_contracts::TargetRef;
+use crate::ssh::bridge::*;
 use crate::ssh::helper_setup::HelperLocation;
 use crate::ssh::runtime::RemoteEnvironment;
 use crate::ssh::SshHost;
+pub use ferryx_terminal::{RemoteFailure, RemoteFailureKind};
 use serde::Deserialize;
 use serde::Serialize;
-pub use ferryx_terminal::{RemoteFailure, RemoteFailureKind};
-use crate::ssh::bridge::*;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

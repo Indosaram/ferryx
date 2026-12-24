@@ -3,11 +3,11 @@
 use super::projects;
 use crate::remote::machine_protocol as m;
 use crate::scoped_contracts::Epoch;
+pub use ferryx_paired_host::ClientError;
 use reqwest::Method;
 use serde::Deserialize;
 use serde::Serialize;
 use std::time::Duration;
-pub use ferryx_paired_host::ClientError;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

@@ -26,8 +26,8 @@ use sha2::{Digest, Sha256};
 
 use super::companion_state::{CompanionStateError, CompanionStateStore, InputDedupSnapshot};
 use super::protocol::{ClientControlMessage, ServerControlMessage};
-use ferryx_daemon_client::remote::input_ack::SNAPSHOT_KEY_PREFIX;
 pub use ferryx_daemon_client::remote::input_ack::InputStreamKey;
+use ferryx_daemon_client::remote::input_ack::SNAPSHOT_KEY_PREFIX;
 
 /// Sequences whose payload digest the host remembers per stream.
 pub const MAX_DEDUP_RING_LEN: usize = 1_024;

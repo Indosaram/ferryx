@@ -13,13 +13,13 @@ use crate::{
     },
     scoped_contracts::Epoch,
 };
+pub use ferryx_daemon_client::terminal::paired_daemon::Descriptor;
+#[cfg(feature = "local-split-qa")]
+pub use ferryx_daemon_client::terminal::paired_daemon::PairedRouteReceipt;
 use futures_util::{SinkExt, StreamExt};
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 use tokio_tungstenite::tungstenite::Message;
 use {crate::paired_host::secure_http::PairedStream, tokio_tungstenite::MaybeTlsStream};
-pub use ferryx_daemon_client::terminal::paired_daemon::Descriptor;
-#[cfg(feature = "local-split-qa")]
-pub use ferryx_daemon_client::terminal::paired_daemon::PairedRouteReceipt;
 type Result<T> = std::result::Result<T, ClientError>;
 /// Bound on one relay->direct upgrade. Input queued in the owner mailbox while
 /// it runs must still be answered well inside the 30s operation deadline.

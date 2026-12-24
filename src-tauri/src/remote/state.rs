@@ -5,6 +5,10 @@ use crate::remote::browser_backend::RemoteBrowserBackend;
 use crate::remote::protocol::{RemoteActiveDesktopSelection, RemoteEventMessage};
 use crate::terminal::TerminalService;
 use crate::worktree::WorkspaceRegistry;
+use ferryx_daemon_client::remote::state::PersistedRemoteGatewayConfig;
+pub use ferryx_daemon_client::remote::state::{
+    RemoteGatewayConfig, RemoteNetworkMode, RemoteRestartPolicy, REMOTE_GATEWAY_PORT,
+};
 use parking_lot::RwLock;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -13,8 +17,6 @@ use std::sync::Arc;
 #[cfg(test)]
 use tokio::sync::Notify;
 use tokio::sync::{broadcast, watch};
-pub use ferryx_daemon_client::remote::state::{REMOTE_GATEWAY_PORT, RemoteGatewayConfig, RemoteNetworkMode, RemoteRestartPolicy};
-use ferryx_daemon_client::remote::state::PersistedRemoteGatewayConfig;
 
 pub type DesktopEventSink = Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
 pub const REMOTE_ACTIVE_SELECTION_CHANGED_EVENT: &str = "remote_active_selection_changed";

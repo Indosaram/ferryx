@@ -1,7 +1,10 @@
+pub use ferryx_daemon_client::dag::journal::{
+    DagAmendRecord, DagBottleneck, DagEdge, DagNodeError, DagNodeRunStats, DagNodeSnapshot,
+    DagNodeState, DagResultArtifact, DagRoute, DagRunCounts, DagRunSnapshot, DagRunStatus, DagWave,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
-pub use ferryx_daemon_client::dag::journal::{DagAmendRecord, DagBottleneck, DagEdge, DagNodeError, DagNodeRunStats, DagNodeSnapshot, DagNodeState, DagResultArtifact, DagRoute, DagRunCounts, DagRunSnapshot, DagRunStatus, DagWave};
 
 #[derive(Debug, thiserror::Error)]
 pub enum DagJournalError {

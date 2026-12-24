@@ -16,6 +16,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+pub use ferryx_daemon_client::remote::repo_discovery::{MAX_DEPTH, REPO_DISCOVERY_CAPABILITY};
 use std::{
     collections::{HashMap, VecDeque},
     io::Read,
@@ -26,7 +27,6 @@ use std::{
     },
     time::{Duration, Instant},
 };
-pub use ferryx_daemon_client::remote::repo_discovery::{MAX_DEPTH, REPO_DISCOVERY_CAPABILITY};
 
 pub const DEFAULT_DEPTH: u8 = 3;
 /// Directory names never descended into, hidden or not.

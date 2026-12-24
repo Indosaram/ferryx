@@ -7,10 +7,10 @@
 //! retried final chunk whose staging file is gone can be answered.
 use crate::remote::machine_protocol as m;
 use base64::Engine as _;
+pub use ferryx_daemon_client::paired_host::file_write::PAIRED_FILE_WRITE_CAPABILITY;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
-pub use ferryx_daemon_client::paired_host::file_write::PAIRED_FILE_WRITE_CAPABILITY;
 
 /// Advertised by a local daemon whose protocol carries [crate::paired_host::client::Operation::FileWrite].
 pub const PAIRED_FILE_WRITE_PROXY_CAPABILITY: &str = "pairedFileWriteProxyV1";

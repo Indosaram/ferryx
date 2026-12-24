@@ -1,6 +1,13 @@
 //! In-memory native relay ownership. No PTY, shell, or SSH launcher exists here.
 use super::paired_daemon::Proxy;
 use crate::scoped_contracts::Epoch;
+#[cfg(feature = "local-split-qa")]
+pub use ferryx_daemon_client::terminal::paired_runtime::{
+    PairedDialAudit, PairedRecoveryAttemptReceipt,
+};
+pub use ferryx_daemon_client::terminal::paired_runtime::{
+    PairedRecoveryOutcome, PairedSessionStatus, RetryOwnedResult,
+};
 use parking_lot::Mutex;
 use std::{
     collections::HashMap,
@@ -12,9 +19,6 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{mpsc, oneshot};
-pub use ferryx_daemon_client::terminal::paired_runtime::{PairedRecoveryOutcome, PairedSessionStatus, RetryOwnedResult};
-#[cfg(feature = "local-split-qa")]
-pub use ferryx_daemon_client::terminal::paired_runtime::{PairedDialAudit, PairedRecoveryAttemptReceipt};
 
 fn default_descriptors_path() -> Option<PathBuf> {
     if let Ok(dir) = std::env::var("FERRYX_PAIRED_DESCRIPTORS_DIR") {

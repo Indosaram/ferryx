@@ -1,8 +1,8 @@
 //! Daemon-owned per-host reachability. It travels beside `HostView` in its own struct
 //! and event, so the frozen `HostView` wire shape never changes (rolling-handover compat).
 use crate::scoped_contracts::Epoch;
-use std::{collections::HashMap, sync::Arc};
 pub use ferryx_daemon_client::paired_host::reachability::{HostReachability, ReachabilityState};
+use std::{collections::HashMap, sync::Arc};
 
 /// Tauri/daemon event name; the payload is one `HostReachability` JSON object.
 pub const PAIRED_HOST_REACHABILITY_CHANGED_EVENT: &str = "paired_host_reachability_changed";

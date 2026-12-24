@@ -1,9 +1,9 @@
 //! Native pairing orchestration. Only the daemon constructs this authority.
 
 use super::inventory::InventoryError;
+use ferryx_paired_host::ClientError;
 use serde::Deserialize;
 use serde::Serialize;
-use ferryx_paired_host::ClientError;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(transparent)]

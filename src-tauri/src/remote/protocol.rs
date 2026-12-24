@@ -1,7 +1,11 @@
 use crate::worktree::WorktreeIdentity;
+pub use ferryx_daemon_client::remote::protocol::{
+    RemoteActiveDesktopSelection, RemoteGridCursor, RemoteGridCursorVisualStyle, RemoteGridFrame,
+    RemoteGridLine, RemoteGridRun, RemoteSessionAttention, RemoteTerminalTabInfo,
+    RemoteWorktreeAttention,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-pub use ferryx_daemon_client::remote::protocol::{RemoteActiveDesktopSelection, RemoteGridCursor, RemoteGridCursorVisualStyle, RemoteGridFrame, RemoteGridLine, RemoteGridRun, RemoteSessionAttention, RemoteTerminalTabInfo, RemoteWorktreeAttention};
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
