@@ -526,27 +526,26 @@ pub fn lock_account_dir(dir: &Path) -> Result<File, String> {
     Ok(file)
 }
 
+/// Writes `value` owner-only (0600) through a synced temporary file and a rename. The temporary
+/// file is this write's own, so overlapping writes of one path never take each other's; the last
+/// rename wins. A caller that changes what it read holds a lock of its own across both.
 pub(crate) fn write_private_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let temp = path.with_extension(format!("tmp.{}", std::process::id()));
     let bytes = serde_json::to_vec_pretty(value)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    let temp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4().simple()));
+    let written = ferryx_hub::checkpoint_import::write_private_file(&temp, &bytes)
+        .and_then(|()| std::fs::rename(&temp, path));
+    if written.is_err() {
+        if let Err(error) = std::fs::remove_file(&temp) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(%error, path = %temp.display(), "partial private file not removed");
+            }
+        }
     }
-    {
-        use std::io::Write;
-        let mut file = options.open(&temp)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-    }
-    std::fs::rename(&temp, path)
+    written
 }
 
 #[cfg(test)]
@@ -613,6 +612,60 @@ mod tests {
             1,
             "login codes stay so the consume path can report expiry instead of reuse"
         );
+    }
+
+    /// Threads of one process write the same private file at once: every write succeeds, the
+    /// file is always one whole value, and nothing is left beside it.
+    #[test]
+    fn overlapping_private_json_writes_all_succeed() {
+        const WRITERS: usize = 8;
+        const ROUNDS: usize = 25;
+        let dir = tempfile::tempdir().expect("temp");
+        let path = dir.path().join("index.json");
+        let start = std::sync::Barrier::new(WRITERS);
+        std::thread::scope(|scope| {
+            for writer in 0..WRITERS {
+                let (path, start) = (&path, &start);
+                scope.spawn(move || {
+                    let results: Vec<_> = (0..ROUNDS)
+                        .map(|_| {
+                            start.wait();
+                            write_private_json(path, &vec![writer; 64])
+                        })
+                        .collect();
+                    for result in results {
+                        result.expect("an overlapping write succeeds");
+                    }
+                });
+            }
+        });
+        let written: Vec<usize> =
+            serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("one whole value");
+        assert_eq!(written, vec![written[0]; 64]);
+        assert_eq!(names_in(dir.path()), ["index.json"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn a_failed_private_json_write_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().expect("temp");
+        // A directory that is not empty cannot be replaced by a file.
+        let path = dir.path().join("index.json");
+        std::fs::create_dir_all(path.join("inside")).expect("dir");
+        write_private_json(&path, &1).expect_err("the rename is refused");
+        assert_eq!(names_in(dir.path()), ["index.json"]);
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("list")
+            .map(|entry| entry.expect("entry").file_name().into_string().expect("name"))
+            .collect()
     }
 
     #[test]

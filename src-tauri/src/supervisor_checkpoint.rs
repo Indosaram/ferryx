@@ -224,12 +224,10 @@ impl CheckpointStore {
                 "the checkpoint does not match its id",
             ));
         }
-        std::fs::create_dir_all(&self.dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700))?;
-        }
+        // Held until the index is written: a move, a standby pull and a publish may save at once,
+        // and each keeps the entries it read.
+        let index_path = self.dir.join(INDEX_FILE);
+        let lock = crate::remote::auth::lock_private_json(&index_path)?;
         let path = self.path_of(id);
         if !path.exists() {
             let tmp = self
@@ -265,7 +263,7 @@ impl CheckpointStore {
                 self.remove_archive(&orphan);
             }
         }
-        crate::account::store::write_private_json(&self.dir.join(INDEX_FILE), &index)?;
+        crate::remote::auth::write_private_json_locked(&index_path, &index, &lock)?;
         Ok(entry)
     }
 }
