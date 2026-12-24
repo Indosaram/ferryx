@@ -12,7 +12,7 @@ use super::{
     client::ClientError,
     inventory::{HostAttach, PublishedOrigin},
     path_select::{AttachPath, CandidatePath},
-    relay_mux::{self, MuxKey, OpenChannelOutcome},
+    relay_mux::{self, MuxKey, MuxLane, OpenChannelOutcome},
     resume_link::{Redial, Routes},
 };
 use crate::remote::attach_crypto::{WebSocketByteStream, MAX_ATTACH_PLAINTEXT};
@@ -1425,11 +1425,11 @@ impl Redial for HostRoute {
     }
 }
 
-fn maybe_spawn_relay_promotion(target: &SecureTarget<'_>, key: &MuxKey) {
+fn maybe_spawn_relay_promotion(target: &SecureTarget<'_>, lane: MuxLane, key: &MuxKey) {
     if !has_non_relay_candidates(target) {
         return;
     }
-    let Some(permit) = relay_mux::try_begin_promotion(key) else {
+    let Some(permit) = relay_mux::try_begin_promotion(lane, key) else {
         return;
     };
     let route = HostRoute::of(target, CandidateScope::NonRelayOnly);
@@ -1463,11 +1463,29 @@ fn maybe_spawn_relay_promotion(target: &SecureTarget<'_>, key: &MuxKey) {
     });
 }
 
-/// Opens one channel on the host's shared mux, dialing it when absent. Waiting on another
+/// The lane of a request or socket to `path_and_query` (D21): command streams, file contents and
+/// socket forwarding go on the bulk mux.
+fn mux_lane(path_and_query: &str) -> MuxLane {
+    let path = path_and_query
+        .split_once('?')
+        .map_or(path_and_query, |(path, _)| path);
+    match path {
+        "/api/v1/exec/stream"
+        | "/api/v1/cloud/socket"
+        | "/api/v1/tunnel/tcp"
+        | "/api/v1/workspace/file-read"
+        | "/api/v1/workspace/worktree-file-read"
+        | "/api/v1/workspace/file-write" => MuxLane::Bulk,
+        _ => MuxLane::Interactive,
+    }
+}
+
+/// Opens one channel on the host's mux of `lane`, dialing it when absent. Waiting on another
 /// caller's dial, on a detached mux, the dial itself and the mux handshake all end at
 /// `deadline`.
 async fn open_mux_channel(
     target: &SecureTarget<'_>,
+    lane: MuxLane,
     deadline: tokio::time::Instant,
 ) -> Result<OpenChannelOutcome, ClientError> {
     let key = MuxKey {
@@ -1475,7 +1493,7 @@ async fn open_mux_channel(
         generation: target.generation,
     };
     let route = HostRoute::of(target, CandidateScope::All);
-    let open = relay_mux::open_channel_with(key.clone(), || route.dial_mux(deadline));
+    let open = relay_mux::open_lane_channel_with(lane, key.clone(), || route.dial_mux(deadline));
     let outcome = tokio::time::timeout_at(deadline, open)
         .await
         .unwrap_or_else(|_| Err(ClientError::local("TIMEOUT")))?;
@@ -1485,13 +1503,13 @@ async fn open_mux_channel(
                 .record_active_transport(target.host_id, *path);
         }
         if *path == AttachPath::Relay {
-            maybe_spawn_relay_promotion(target, &key);
+            maybe_spawn_relay_promotion(target, lane, &key);
         } else if *path != AttachPath::Direct
             && super::direct_route::GLOBAL_DIRECT_ROUTES
                 .origin_for(target.host_id)
                 .is_some()
         {
-            maybe_spawn_direct_promotion(target, &key);
+            maybe_spawn_direct_promotion(target, lane, &key);
         }
     }
     Ok(outcome)
@@ -1516,9 +1534,9 @@ async fn dial_direct_promotion_mux(
     }
 }
 
-fn maybe_spawn_direct_promotion(target: &SecureTarget<'_>, key: &MuxKey) {
+fn maybe_spawn_direct_promotion(target: &SecureTarget<'_>, lane: MuxLane, key: &MuxKey) {
     let relay_mux::DirectPromotionAction::Dial(permit) =
-        relay_mux::begin_or_wait_direct_promotion(key)
+        relay_mux::begin_or_wait_direct_promotion(lane, key)
     else {
         return;
     };
@@ -1552,7 +1570,7 @@ pub async fn promote_mux_to_direct(target: &SecureTarget<'_>) -> bool {
         host_id: target.host_id.to_owned(),
         generation: target.generation,
     };
-    match relay_mux::begin_or_wait_direct_promotion(&key) {
+    match relay_mux::begin_or_wait_direct_promotion(MuxLane::Interactive, &key) {
         relay_mux::DirectPromotionAction::AlreadyDirect => true,
         relay_mux::DirectPromotionAction::NotNeeded | relay_mux::DirectPromotionAction::Backoff => {
             false
@@ -1648,7 +1666,8 @@ pub async fn shared_request(
     // outlasted every caller's budget, which then saw TIMEOUT having waited for nothing.
     let deadline = establish_deadline();
     let mut mux_error: Option<ClientError> = None;
-    match open_mux_channel(target, deadline).await {
+    let lane = mux_lane(path_and_query);
+    match open_mux_channel(target, lane, deadline).await {
         Ok(OpenChannelOutcome::Stream {
             mut stream,
             path,
@@ -1658,14 +1677,17 @@ pub async fn shared_request(
             {
                 Ok(response) => return Ok(response),
                 Err((error, reached)) if error.code == "HOST_UNAVAILABLE" => {
-                    let evicted =
-                        relay_mux::evict_generation_if_dead(target.host_id, target.generation);
+                    let evicted = relay_mux::evict_generation_if_dead(
+                        lane,
+                        target.host_id,
+                        target.generation,
+                    );
                     mark_direct_disconnected_if_evicted(target.host_id, path, evicted);
                     if may_replay(idempotent, reached) {
                         // One fresh mux dial (or fresh channel when the mux stayed alive and only
                         // this single channel hit EOF) before falling back to a legacy session.
                         if reused {
-                            match open_mux_channel(target, deadline).await {
+                            match open_mux_channel(target, lane, deadline).await {
                                 Ok(OpenChannelOutcome::Stream {
                                     stream: mut fresh,
                                     path: fresh_path,
@@ -1684,6 +1706,7 @@ pub async fn shared_request(
                                         Ok(response) => return Ok(response),
                                         Err((error, sent)) if error.code == "HOST_UNAVAILABLE" => {
                                             let evicted = relay_mux::evict_generation_if_dead(
+                                                lane,
                                                 target.host_id,
                                                 target.generation,
                                             );
@@ -1828,12 +1851,13 @@ pub async fn open_secure_websocket_with_path(
     };
 
     let deadline = establish_deadline();
+    let lane = mux_lane(path_and_query);
     if target.session_kind != SessionKind::RemoteDesktop {
         if let OpenChannelOutcome::Stream {
             stream,
             path,
             reused,
-        } = open_mux_channel(target, deadline).await?
+        } = open_mux_channel(target, lane, deadline).await?
         {
             let request = build_request()?;
             let first = tokio::time::timeout(
@@ -1851,11 +1875,14 @@ pub async fn open_secure_websocket_with_path(
                     return Err(websocket_upgrade_error_for_path(error, path));
                 }
                 _ if reused => {
-                    let evicted =
-                        relay_mux::evict_generation_if_dead(target.host_id, target.generation);
+                    let evicted = relay_mux::evict_generation_if_dead(
+                        lane,
+                        target.host_id,
+                        target.generation,
+                    );
                     mark_direct_disconnected_if_evicted(target.host_id, path, evicted);
                     if let OpenChannelOutcome::Stream { stream, path, .. } =
-                        open_mux_channel(target, deadline).await?
+                        open_mux_channel(target, lane, deadline).await?
                     {
                         let request = build_request()?;
                         let (socket, _) = tokio::time::timeout(
@@ -1873,14 +1900,20 @@ pub async fn open_secure_websocket_with_path(
                     }
                 }
                 Err(_) => {
-                    let evicted =
-                        relay_mux::evict_generation_if_dead(target.host_id, target.generation);
+                    let evicted = relay_mux::evict_generation_if_dead(
+                        lane,
+                        target.host_id,
+                        target.generation,
+                    );
                     mark_direct_disconnected_if_evicted(target.host_id, path, evicted);
                     return Err(ClientError::local("TIMEOUT"));
                 }
                 Ok(Err(error)) => {
-                    let evicted =
-                        relay_mux::evict_generation_if_dead(target.host_id, target.generation);
+                    let evicted = relay_mux::evict_generation_if_dead(
+                        lane,
+                        target.host_id,
+                        target.generation,
+                    );
                     mark_direct_disconnected_if_evicted(target.host_id, path, evicted);
                     return Err(websocket_upgrade_error_for_path(error, path));
                 }
@@ -1962,6 +1995,27 @@ mod tests {
         let origin = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (origin, bodies)
+    }
+
+    #[test]
+    fn only_streams_contents_and_forwards_take_the_bulk_lane() {
+        for path in [
+            "/api/v1/exec/stream",
+            "/api/v1/cloud/socket",
+            "/api/v1/tunnel/tcp?host=127.0.0.1&port=5432",
+            "/api/v1/workspace/file-read",
+            "/api/v1/workspace/worktree-file-read",
+            "/api/v1/workspace/file-write",
+        ] {
+            assert_eq!(mux_lane(path), MuxLane::Bulk, "{path}");
+        }
+        for path in [
+            "/api/v1/sessions/s1/terminal",
+            "/api/v1/events",
+            "/api/v1/workspace/file-list",
+        ] {
+            assert_eq!(mux_lane(path), MuxLane::Interactive, "{path}");
+        }
     }
 
     #[tokio::test]
@@ -2627,7 +2681,7 @@ mod tests {
             published_origins: &[],
             session_kind: SessionKind::Http,
         };
-        let outcome = open_mux_channel(&target, establish_deadline())
+        let outcome = open_mux_channel(&target, MuxLane::Interactive, establish_deadline())
             .await
             .unwrap();
         assert!(matches!(

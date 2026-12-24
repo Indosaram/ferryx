@@ -7,6 +7,8 @@
 //!
 //! A mux to a host that speaks `FXMUX2` runs on a resumable stream that [`super::resume_link`]
 //! keeps attached, so a dropped or replaced connection does not end its channels.
+//!
+//! Each host has a second mux of the same kind for transfers ([`MuxLane::Bulk`]).
 
 use super::client::ClientError;
 use super::direct_metrics::{DirectFailureReason, DirectSide, GLOBAL_DIRECT_METRICS};
@@ -28,6 +30,10 @@ const TRANSIENT_LEGACY_PIN: Duration = Duration::from_secs(60);
 
 /// How long a host generation that refused `FXMUX2` is dialed with `FXMUX1` only.
 const RESUME_SKIP: Duration = Duration::from_secs(600);
+
+/// How long a bulk mux may go without a channel before it is closed, and how often that is checked.
+const BULK_IDLE_LIMIT: Duration = Duration::from_secs(60);
+const BULK_IDLE_CHECK: Duration = Duration::from_secs(5);
 
 /// Initial cooldown after a `Relay` mux is established before trying to promote to a faster path.
 pub(crate) const RELAY_PROMOTE_BASE: Duration = Duration::from_secs(30);
@@ -210,7 +216,7 @@ impl Registry {
 }
 
 enum RegistryRef {
-    Global,
+    Global(MuxLane),
     #[cfg(test)]
     Local(Arc<Mutex<Registry>>),
 }
@@ -218,7 +224,7 @@ enum RegistryRef {
 impl RegistryRef {
     fn lock(&self) -> std::sync::MutexGuard<'_, Registry> {
         match self {
-            Self::Global => GLOBAL_RELAY_MUXES.lock().unwrap_or_else(|p| p.into_inner()),
+            Self::Global(lane) => lane.registry().lock().unwrap_or_else(|p| p.into_inner()),
             #[cfg(test)]
             Self::Local(reg) => reg.lock().unwrap_or_else(|p| p.into_inner()),
         }
@@ -409,6 +415,27 @@ impl Drop for PromotePermit {
 
 static GLOBAL_RELAY_MUXES: LazyLock<Mutex<Registry>> =
     LazyLock::new(|| Mutex::new(Registry::new()));
+static GLOBAL_BULK_MUXES: LazyLock<Mutex<Registry>> =
+    LazyLock::new(|| Mutex::new(Registry::new()));
+
+/// Which of a host's two muxes a channel goes on (D21): transfers have their own connection, so
+/// they do not hold up the terminals and requests behind them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MuxLane {
+    Interactive,
+    Bulk,
+}
+
+impl MuxLane {
+    const ALL: [Self; 2] = [Self::Interactive, Self::Bulk];
+
+    fn registry(self) -> &'static Mutex<Registry> {
+        match self {
+            Self::Interactive => &GLOBAL_RELAY_MUXES,
+            Self::Bulk => &GLOBAL_BULK_MUXES,
+        }
+    }
+}
 
 pub fn mux_enabled() -> bool {
     !matches!(
@@ -440,8 +467,8 @@ pub enum DirectPromotionAction {
 
 /// Claims or joins a `Direct`-only promotion for `key` when a live non-`Direct` mux (`Relay` or
 /// `SshForward`) exists and its direct promotion cooldown has elapsed.
-pub fn begin_or_wait_direct_promotion(key: &MuxKey) -> DirectPromotionAction {
-    begin_or_wait_direct_promotion_at(RegistryRef::Global, key, Instant::now())
+pub fn begin_or_wait_direct_promotion(lane: MuxLane, key: &MuxKey) -> DirectPromotionAction {
+    begin_or_wait_direct_promotion_at(RegistryRef::Global(lane), key, Instant::now())
 }
 
 #[cfg(test)]
@@ -499,8 +526,8 @@ fn begin_or_wait_direct_promotion_at(
 
 /// Claims the exclusive background promotion slot for `key` if it currently holds a live `Relay`
 /// mux whose promotion cooldown has elapsed and no promotion dial is already in flight.
-pub fn try_begin_promotion(key: &MuxKey) -> Option<PromotePermit> {
-    try_begin_promotion_at(RegistryRef::Global, key, Instant::now())
+pub fn try_begin_promotion(lane: MuxLane, key: &MuxKey) -> Option<PromotePermit> {
+    try_begin_promotion_at(RegistryRef::Global(lane), key, Instant::now())
 }
 
 #[cfg(test)]
@@ -588,7 +615,9 @@ fn evict_host_in(registry: &Mutex<Registry>, host_id: &str) {
 }
 
 pub fn evict_host(host_id: &str) {
-    evict_host_in(&GLOBAL_RELAY_MUXES, host_id);
+    for lane in MuxLane::ALL {
+        evict_host_in(lane.registry(), host_id);
+    }
 }
 
 fn evict_generation_in(registry: &Mutex<Registry>, host_id: &str, generation: u64) {
@@ -616,7 +645,9 @@ fn evict_generation_in(registry: &Mutex<Registry>, host_id: &str, generation: u6
 }
 
 pub fn evict_generation(host_id: &str, generation: u64) {
-    evict_generation_in(&GLOBAL_RELAY_MUXES, host_id, generation);
+    for lane in MuxLane::ALL {
+        evict_generation_in(lane.registry(), host_id, generation);
+    }
 }
 
 fn evict_generation_if_dead_in(registry: &Mutex<Registry>, host_id: &str, generation: u64) -> bool {
@@ -647,8 +678,8 @@ fn evict_generation_if_dead_in(registry: &Mutex<Registry>, host_id: &str, genera
 /// Evicts `(host_id, generation)` ONLY when its live mux is already dead (or absent).
 /// Prevents a single channel's clean EOF/reset on a healthy mux from killing every other
 /// multiplexed terminal stream sharing that connection.
-pub fn evict_generation_if_dead(host_id: &str, generation: u64) -> bool {
-    evict_generation_if_dead_in(&GLOBAL_RELAY_MUXES, host_id, generation)
+pub fn evict_generation_if_dead(lane: MuxLane, host_id: &str, generation: u64) -> bool {
+    evict_generation_if_dead_in(lane.registry(), host_id, generation)
 }
 
 fn evict_direct_for_host_in(registry: &Mutex<Registry>, host_id: &str) {
@@ -687,7 +718,9 @@ fn evict_direct_for_host_in(registry: &Mutex<Registry>, host_id: &str) {
 /// (a resumable one is told to reattach, another is evicted), leaving `Relay` and `SshForward`
 /// muxes untouched.
 pub fn evict_direct_for_host(host_id: &str) {
-    evict_direct_for_host_in(&GLOBAL_RELAY_MUXES, host_id);
+    for lane in MuxLane::ALL {
+        evict_direct_for_host_in(lane.registry(), host_id);
+    }
 }
 
 fn clear_promote_backoff_for_in(registry: &Mutex<Registry>, host_id: &str, now: Instant) {
@@ -722,7 +755,9 @@ fn clear_promote_backoff_for_in(registry: &Mutex<Registry>, host_id: &str, now: 
 /// Clears promotion cooldown for `host_id` (and seeds an immediate retry window for any live
 /// `Relay`/`SshForward` mux on `host_id`) when a verified QUIC `Direct` route is published.
 pub fn clear_promote_backoff_for(host_id: &str) {
-    clear_promote_backoff_for_in(&GLOBAL_RELAY_MUXES, host_id, Instant::now());
+    for lane in MuxLane::ALL {
+        clear_promote_backoff_for_in(lane.registry(), host_id, Instant::now());
+    }
 }
 
 fn clear_promote_backoff_all_in(registry: &Mutex<Registry>, now: Instant) {
@@ -736,7 +771,9 @@ fn clear_promote_backoff_all_in(registry: &Mutex<Registry>, now: Instant) {
 /// Resets Relay mux promotion backoff for every live host so a network change can immediately
 /// retry promoting off `AttachPath::Relay` instead of waiting out the previous backoff window.
 pub fn clear_promote_backoff_all() {
-    clear_promote_backoff_all_in(&GLOBAL_RELAY_MUXES, Instant::now());
+    for lane in MuxLane::ALL {
+        clear_promote_backoff_all_in(lane.registry(), Instant::now());
+    }
 }
 
 fn probe_live_muxes_now_in(registry: &Mutex<Registry>) {
@@ -757,7 +794,9 @@ fn probe_live_muxes_now_in(registry: &Mutex<Registry>) {
 /// local IP after a network switch is detected and evicted within the short reprobe grace instead
 /// of waiting out the full silence limit.
 pub fn probe_live_muxes_now() {
-    probe_live_muxes_now_in(&GLOBAL_RELAY_MUXES);
+    for lane in MuxLane::ALL {
+        probe_live_muxes_now_in(lane.registry());
+    }
 }
 
 pub enum OpenChannelOutcome {
@@ -779,7 +818,50 @@ where
         Output = Result<(Arc<RelayMuxClient>, AttachPath), Result<MuxHandshakeError, ClientError>>,
     >,
 {
-    open_channel_in(&GLOBAL_RELAY_MUXES, key, mux_enabled(), dial).await
+    open_lane_channel_with(MuxLane::Interactive, key, dial).await
+}
+
+/// [`open_channel_with`] on the mux of `lane`, dialed on its first use.
+pub async fn open_lane_channel_with<F, Fut>(
+    lane: MuxLane,
+    key: MuxKey,
+    dial: F,
+) -> Result<OpenChannelOutcome, ClientError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<
+        Output = Result<(Arc<RelayMuxClient>, AttachPath), Result<MuxHandshakeError, ClientError>>,
+    >,
+{
+    let outcome = open_channel_in(lane.registry(), key.clone(), mux_enabled(), dial).await?;
+    let dialed = matches!(outcome, OpenChannelOutcome::Stream { reused: false, .. });
+    if lane == MuxLane::Bulk && dialed {
+        tokio::spawn(close_when_idle(lane.registry(), key));
+    }
+    Ok(outcome)
+}
+
+/// Lets go of `key`'s mux once it has had no channel for [`BULK_IDLE_LIMIT`], which closes its
+/// connection. Ends with the mux's registry entry.
+async fn close_when_idle(registry: &Mutex<Registry>, key: MuxKey) {
+    loop {
+        tokio::time::sleep(BULK_IDLE_CHECK).await;
+        let mut reg = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(slot) = reg.live.get(&key) else {
+            return;
+        };
+        if slot
+            .entry
+            .client
+            .idle_for()
+            .is_some_and(|idle| idle >= BULK_IDLE_LIMIT)
+        {
+            reg.promote.remove(&key);
+            reg.promoting.remove(&key);
+            reg.live.remove(&key);
+            return;
+        }
+    }
 }
 
 enum OpenAction {

@@ -898,6 +898,8 @@ struct ClientChannels {
     dead: bool,
     last_inbound: Instant,
     inbound_seq: u64,
+    /// When a channel was last opened or closed.
+    last_channel_change: tokio::time::Instant,
     tasks: Vec<tokio::task::AbortHandle>,
 }
 
@@ -998,6 +1000,7 @@ impl RelayMuxClient {
                 dead: false,
                 last_inbound: Instant::now(),
                 inbound_seq: 0,
+                last_channel_change: tokio::time::Instant::now(),
                 tasks: Vec::new(),
             }),
             next_channel: AtomicU32::new(1),
@@ -1100,6 +1103,15 @@ impl RelayMuxClient {
             .unwrap_or_else(|p| p.into_inner())
             .inbound
             .len()
+    }
+
+    /// How long the mux has had no channel, or `None` while it has one.
+    pub(crate) fn idle_for(&self) -> Option<Duration> {
+        let state = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .inbound
+            .is_empty()
+            .then(|| state.last_channel_change.elapsed())
     }
 
     pub fn is_live(&self) -> bool {
@@ -1208,6 +1220,7 @@ impl RelayMuxClient {
                 return Err(io::Error::other("relay mux channel limit reached"));
             }
             state.inbound.insert(channel, tx);
+            state.last_channel_change = tokio::time::Instant::now();
         }
         if !self
             .queue
@@ -1240,11 +1253,9 @@ impl RelayMuxClient {
     }
 
     fn detach_channel(&self, channel: u32) {
-        self.channels
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .inbound
-            .remove(&channel);
+        let mut state = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+        state.inbound.remove(&channel);
+        state.last_channel_change = tokio::time::Instant::now();
     }
 }
 
@@ -1279,6 +1290,7 @@ async fn client_read_task<R: AsyncRead + Unpin>(
                 }
                 MuxKind::Close => {
                     state.inbound.remove(&channel);
+                    state.last_channel_change = tokio::time::Instant::now();
                 }
                 MuxKind::Ping => {
                     drop(state);

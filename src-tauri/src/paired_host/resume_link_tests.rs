@@ -1,5 +1,7 @@
 use super::*;
-use crate::paired_host::relay_mux::{self, DirectPromotionAction, MuxKey, OpenChannelOutcome};
+use crate::paired_host::relay_mux::{
+    self, DirectPromotionAction, MuxKey, MuxLane, OpenChannelOutcome,
+};
 use crate::remote::attach_crypto::AttachInitiator;
 use crate::remote::attach_identity::AttachIdentity;
 use crate::remote::relay_mux::{RelayMuxStream, ResumeDenial, ResumeHost};
@@ -502,7 +504,8 @@ async fn eviction_reaches_a_mux_that_a_promotion_replaced() {
         panic!("expected a channel");
     };
     let state = stream.resume_state().expect("resumable");
-    let DirectPromotionAction::Dial(permit) = relay_mux::begin_or_wait_direct_promotion(&key)
+    let DirectPromotionAction::Dial(permit) =
+        relay_mux::begin_or_wait_direct_promotion(MuxLane::Interactive, &key)
     else {
         panic!("expected to promote");
     };
@@ -516,4 +519,54 @@ async fn eviction_reaches_a_mux_that_a_promotion_replaced() {
     relay_mux::evict_host(&key.host_id);
 
     assert_eq!(*state.borrow(), ResumeState::Ended(EndReason::Aborted));
+}
+
+async fn open_on(lane: MuxLane, key: &MuxKey, host: &Arc<FakeHost>) -> (RelayMuxStream, bool) {
+    let opened = relay_mux::open_lane_channel_with(lane, key.clone(), || {
+        relay_mux::dial_mux(key, Arc::clone(host), true, deadline())
+    })
+    .await;
+    let Ok(OpenChannelOutcome::Stream { stream, reused, .. }) = opened else {
+        panic!("expected a channel");
+    };
+    (stream, reused)
+}
+
+#[tokio::test(start_paused = true)]
+async fn transfers_get_a_mux_of_their_own_that_closes_when_idle_and_is_evicted_too() {
+    let host = FakeHost::new();
+    let key = MuxKey {
+        host_id: "resume-link-lanes".to_owned(),
+        generation: 1,
+    };
+    let (mut terminal, _) = open_on(MuxLane::Interactive, &key, &host).await;
+    let (transfer, reused) = open_on(MuxLane::Bulk, &key, &host).await;
+    assert!(!reused, "the first transfer dials its own mux");
+    assert_eq!(host.established.load(Ordering::SeqCst), 2);
+
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    let (second, reused) = open_on(MuxLane::Bulk, &key, &host).await;
+    assert!(reused, "a mux with a channel stays");
+    let mut bulk_state = transfer.resume_state().expect("resumable");
+    drop(transfer);
+    drop(second);
+    tokio::time::sleep(Duration::from_secs(50)).await;
+    assert!(matches!(*bulk_state.borrow(), ResumeState::Live));
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        bulk_state.wait_for(|state| matches!(state, ResumeState::Ended(_))),
+    )
+    .await
+    .expect("idle bulk mux closes in time")
+    .expect("idle bulk mux closes");
+
+    echo(&mut terminal, b"still here").await;
+    let (transfer, reused) = open_on(MuxLane::Bulk, &key, &host).await;
+    assert!(!reused, "the next transfer dials again");
+
+    relay_mux::evict_generation(&key.host_id, key.generation);
+    for stream in [&terminal, &transfer] {
+        let state = stream.resume_state().expect("resumable");
+        assert_eq!(*state.borrow(), ResumeState::Ended(EndReason::Aborted));
+    }
 }
