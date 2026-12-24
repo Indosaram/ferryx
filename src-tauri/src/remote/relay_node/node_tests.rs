@@ -39,6 +39,8 @@ enum Line {
     Version2,
     /// Requests whose path starts like this are taken and never answered.
     Hangs(&'static str),
+    /// Control admits a daemon, but the node hears of it only once the line is up again.
+    HoldsAdmission,
 }
 
 /// The way to control's node API, which a test can cut. Counts what the node asked.
@@ -138,10 +140,18 @@ impl Node {
                     *front.asked.lock().entry(path.clone()).or_default() += 1;
                     let line = *front.line.lock();
                     match line {
+                        Line::HoldsAdmission if path == "admit" => {
+                            let answer = next.run(request).await;
+                            *front.asked.lock().entry("held".into()).or_default() += 1;
+                            until(|| matches!(*front.line.lock(), Line::Up)).await;
+                            answer
+                        }
                         Line::Hangs(start) if path.starts_with(start) => {
                             std::future::pending().await
                         }
-                        Line::Up | Line::Hangs(_) => next.run(request).await,
+                        Line::Up | Line::Hangs(_) | Line::HoldsAdmission => {
+                            next.run(request).await
+                        }
                         Line::OnlyStream | Line::Down => StatusCode::BAD_GATEWAY.into_response(),
                         Line::Version2 => (
                             StatusCode::CONFLICT,
@@ -563,6 +573,27 @@ async fn a_machine_without_a_channel_is_still_watched() {
         node.way.set(Line::Down);
         assert!(node.daemon().await.is_err());
     }
+}
+
+#[tokio::test]
+async fn control_learns_of_a_daemon_whose_admission_a_snapshot_crossed() {
+    let mut node = Node::start(DeploymentMode::SelfHost, QUIET).await;
+    node.follow().await;
+    until(|| node.gateway.memory.lock().control_answers).await;
+    let known = || node.control.relay.nodes().admitted("m1").is_some();
+
+    node.way.set(Line::HoldsAdmission);
+    let crossed = async {
+        until(|| node.way.asked("held") == 1).await;
+        let asked = node.way.asked("snapshot");
+        node.gateway.resync.notify_one();
+        // It does not name the machine, so control forgets the admission.
+        until(|| node.way.asked("snapshot") > asked && !known()).await;
+        node.way.set(Line::Up);
+    };
+    let (daemon, ()) = tokio::join!(node.daemon(), crossed);
+    let _daemon = daemon.unwrap();
+    until(known).await;
 }
 
 #[tokio::test]

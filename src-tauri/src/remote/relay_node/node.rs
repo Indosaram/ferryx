@@ -136,6 +136,8 @@ struct Memory {
     /// Counts admissions; also the source of channel generations. It starts at the time of day, so
     /// that a restarted node goes on above the generations control may still know.
     admissions: u64,
+    /// Counts the snapshots that were asked for, so an admission knows whether one crossed it.
+    snapshots: u64,
     /// Whether the last request got an answer from the node API.
     control_answers: bool,
     failed_at: Option<Instant>,
@@ -563,6 +565,7 @@ impl RemoteAccountGateway {
                 machines,
                 sessions: sessions.into_iter().collect(),
             };
+            memory.snapshots += 1;
             (request, memory.admissions, memory.evictions)
         };
         let answer: SnapshotAnswer = match self.ask("snapshot", &request, REQUEST_TIMEOUT).await? {
@@ -841,10 +844,10 @@ impl AccountGateway for RemoteAccountGateway {
         let route_epoch = request
             .route_epoch
             .ok_or_else(|| no_answer("the daemon named no route epoch"))?;
-        let channel_generation = {
+        let (channel_generation, snapshots) = {
             let mut memory = self.memory.lock();
             memory.admissions += 1;
-            memory.admissions
+            (memory.admissions, memory.snapshots)
         };
         let key = GrantKey::Admission {
             machine_id: request.machine_id.clone(),
@@ -873,6 +876,10 @@ impl AccountGateway for RemoteAccountGateway {
             .get(&request.machine_id)
             .is_none_or(|held| held.channel_generation < Some(channel_generation));
         if is_latest {
+            // That snapshot did not name the machine, so control may have forgotten it again.
+            if memory.snapshots != snapshots {
+                self.resync.notify_one();
+            }
             memory.machines.insert(
                 request.machine_id,
                 Admitted {
