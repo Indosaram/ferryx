@@ -12,6 +12,7 @@ use super::{
 };
 use crate::ssh::tunnel_store::Clock;
 use crate::ssh::{password, SshHost};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use serde::Serialize;
 use std::{
     collections::{HashMap, VecDeque},
