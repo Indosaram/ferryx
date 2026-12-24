@@ -2781,12 +2781,8 @@ pub(crate) mod stub_tests {
         // connection, and an in-memory database is lost with it.
         let dir = std::env::temp_dir().join(format!("hub-tg-409-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
-        let pool = owner_pool_on(
-            crate::storage::connect(&dir.join("hub.db"))
-                .await
-                .unwrap(),
-        )
-        .await;
+        let store = crate::storage::connect(&dir.join("hub.db")).await.unwrap();
+        let pool = owner_pool_on(store).await;
         let conflict = json!({"ok": false, "error_code": 409,
             "description": "Conflict: terminated by other getUpdates request; make sure that only one bot instance is running"});
         let (base, calls) = serve_stub(vec![("getUpdates", vec![(409, conflict)])]).await;
