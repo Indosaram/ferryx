@@ -408,13 +408,44 @@ test("release and acquire racing on one host never lose the installed claim", as
   if (existsSync(join(dir, "racer"))) {
     assert.match(readFileSync(join(dir, "racer"), "utf8").trim(), /^(pid \d+|until \d+)$/);
   }
-  // A guard temp copy may legitimately survive: when a guard moved aside turns out to belong
-  // to a live pid whose name was already reinstalled, fx_claim_guard keeps the copy rather
-  // than drop a live holder's guard ("litter is the lesser fault"). What must never survive
-  // is a tombstone, or a guard still installed under the claim's own name.
-  const leftovers = readdirSync(dir).filter(n => n.startsWith(".racer"));
-  const strays = leftovers.filter(n => !/^\.racer\.guard\.[A-Za-z0-9]+$/.test(n));
-  assert.deepEqual(strays, [], "no tombstone or installed guard survives the race");
+  // Every run ended normally, so no guard, copy of one, breaker or tombstone is left.
+  assert.deepEqual(readdirSync(dir).filter(n => n.startsWith(".racer")), []);
+});
+
+// The interleaving behind a guard left installed by the race above, step by step: the
+// holder releases and exits after its pid was read, and another run takes the guard.
+// The liveness check is where this run stands at that moment, and where the other run
+// releases: it must still find its own guard there.
+test("a guard taken over between the read and the takeover stays its holder's to drop", async t => {
+  const { dir } = sandbox(t);
+  mkdirSync(dir, { recursive: true });
+  const guard = join(dir, ".raced.guard");
+  writeFileSync(guard, `${DEAD_PID}\n`);
+  const r = await run(dir, `
+    g=${sq(guard)}
+    eval "real_$(declare -f fx_pid_alive)"
+    fx_pid_alive() {
+      case "$1" in
+        ${DEAD_PID}) rm -f "$g"; printf '%s\\n' ${process.pid} >"$g"; return 1 ;;
+        ${process.pid}) # it releases once, and keeps running
+          [ -n "\${released:-}" ] || { released=1; [ "$(fx_guard_pid "$g")" != "$1" ] || rm -f "$g"; }
+          return 0 ;;
+      esac
+      real_fx_pid_alive "$1"
+    }
+    fx_claim_guard raced; echo "rc=$?"`);
+  assert.equal(r.out.trim(), "rc=1", "the other run holds the guard");
+  assert.deepEqual(readdirSync(dir), [], "the guard its holder dropped does not come back");
+});
+
+test("a breaker that died does not wedge the guard", async t => {
+  const { dir } = sandbox(t);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, ".stuck.guard"), `${DEAD_PID}\n`);
+  writeFileSync(join(dir, `.stuck.guard.break-${DEAD_PID}`), `${DEAD_PID}\n`);
+  const r = await run(dir, "fx_claim_guard stuck && fx_claim_unguard stuck");
+  assert.equal(r.code, 0);
+  assert.deepEqual(readdirSync(dir), []);
 });
 
 // ln(1) reports success when its second argument is an existing directory, linking
