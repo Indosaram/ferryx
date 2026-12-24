@@ -13,7 +13,7 @@ pub(super) async fn ws_terminal_handler(
     // "<host_id>::<session_id>" (see `worktree::parse_host_scoped_session_id`). The
     // session backend itself only knows about raw session IDs, so unwrap the scope
     // (if present) before doing any lookups or routing.
-    let credential = socket_credential(
+    let token = socket_token(
         &state,
         &headers,
         &query,
@@ -25,11 +25,11 @@ pub(super) async fn ws_terminal_handler(
         &format!("/api/v1/terminal/{requested_session_id}"),
     )
     .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
-    let remote = credential.is_remote_device();
-    let device = credential
-        .device_async(&state.auth_manager)
+    let device = state
+        .auth_manager
+        .validate_token_async(&token)
         .await
-        .ok_or((StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
+        .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
     let mut revocation = state
         .auth_manager
         .device_revocation(&device.id)
@@ -45,11 +45,6 @@ pub(super) async fn ws_terminal_handler(
                 .router()
                 .find_legacy_peer_for_session(&requested_session_id)
         }) {
-            // The predecessor daemon authenticates the forwarded socket by a device bearer,
-            // which a browser session does not have.
-            let token = credential
-                .into_bearer()
-                .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
             return machine_owner_socket::upgrade(
                 ws,
                 peer,
@@ -69,7 +64,6 @@ pub(super) async fn ws_terminal_handler(
             revocation,
             state,
             json_refusal,
-            remote,
         )
         .await;
     }
@@ -162,7 +156,7 @@ pub(super) async fn ws_terminal_handler(
     .map_err(|_| (StatusCode::NOT_FOUND, "Session not found".into()))?;
 
     Ok(ws.on_upgrade(move |socket| async move {
-        let _awake = remote.then(|| state.activity_lease.attach());
+        let _awake = state.activity_lease.attach();
         let resized = Arc::new(std::sync::atomic::AtomicBool::new(initial_resized));
         let _ = while_device_authorized(
             &mut revocation,
@@ -173,7 +167,6 @@ pub(super) async fn ws_terminal_handler(
                 GatewaySocketContext {
                     device,
                     state: Arc::clone(&state),
-                    remote,
                 },
                 TerminalSocketOptions {
                     render_grid,
@@ -210,11 +203,7 @@ pub(super) async fn handle_terminal_socket(
     context: GatewaySocketContext,
     options: TerminalSocketOptions,
 ) {
-    let GatewaySocketContext {
-        device,
-        state,
-        remote,
-    } = context;
+    let GatewaySocketContext { device, state } = context;
     let TerminalSocketOptions {
         render_grid,
         requested_geometry,
@@ -280,11 +269,7 @@ pub(super) async fn handle_terminal_socket(
             socket,
             session_id,
             attachment,
-            GatewaySocketContext {
-                device,
-                state,
-                remote,
-            },
+            GatewaySocketContext { device, state },
             recovery,
             recovery_state,
             TerminalSocketOptions {
@@ -392,7 +377,7 @@ pub(super) async fn handle_terminal_socket(
                         )
                     });
                     if can_control && !is_outage && !is_ssh {
-                        note_remote_input(&read_state, remote, &bytes);
+                        note_remote_input(&read_state, &bytes);
                         agent_control_service::note_raw_write(&input_marks, &session_id_clone);
                         agent_control_service::note_human_keystrokes_bytes(
                             &session_id_clone,
@@ -411,7 +396,7 @@ pub(super) async fn handle_terminal_socket(
                         if is_ssh {
                             if let ClientControlMessage::RemoteWrite { data, .. } = &ctrl {
                                 if can_control {
-                                    note_remote_input(&read_state, remote, data.as_bytes());
+                                    note_remote_input(&read_state, data.as_bytes());
                                     agent_control_service::note_raw_write(
                                         &input_marks,
                                         &session_id_clone,
@@ -473,8 +458,7 @@ pub(super) async fn handle_terminal_socket(
                             && matches!(ctrl, ClientControlMessage::RemoteWrite { .. })
                         {
                             if let Some(answer) =
-                                local_remote_write(&read_state, &session_id_clone, &ctrl, remote)
-                                    .await
+                                local_remote_write(&read_state, &session_id_clone, &ctrl).await
                             {
                                 if input_answer_tx.send(answer).await.is_err() {
                                     break;
@@ -574,11 +558,11 @@ pub(super) async fn next_recovery(
     }
 }
 
-/// Records remote keyboard input on the awake lease. Only a paired device's input (`remote`)
-/// counts: the loopback browser session is local use. A terminal report (a focus, cursor or colour
-/// answer) is the client's terminal replying to the pane, not the user typing, so it does not.
-pub(super) fn note_remote_input(state: &RemoteGatewayState, remote: bool, bytes: &[u8]) {
-    if remote && !crate::daemon::session_service::is_terminal_report(bytes) {
+/// Records a paired device's keyboard input on the awake lease. A terminal report (a focus, cursor
+/// or colour answer) is the client's terminal replying to the pane, not the user typing, so it does
+/// not count.
+pub(super) fn note_remote_input(state: &RemoteGatewayState, bytes: &[u8]) {
+    if !crate::daemon::session_service::is_terminal_report(bytes) {
         state.activity_lease.touch();
     }
 }

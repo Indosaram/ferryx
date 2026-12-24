@@ -71,17 +71,16 @@ pub(in crate::remote) fn authenticate_machine_request(
     if let Ok(device) = DESKTOP_REFERENCE_TRUST.try_with(DeviceInfo::clone) {
         return Ok(device);
     }
-    RequestCredential::of(headers)
-        .and_then(|credential| credential.device(&state.auth_manager))
+    extract_token(headers)
+        .and_then(|token| state.auth_manager.validate_token(&token).ok())
         .ok_or_else(|| Box::new(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED")))
 }
 
 /// Whether the request in scope came from a paired remote device: a device bearer, not the
-/// loopback browser session and not the desktop's own chat running in-process under
-/// [`DESKTOP_REFERENCE_TRUST`]. Only such a request starts a turn that keeps the host awake.
+/// desktop's own chat running in-process under [`DESKTOP_REFERENCE_TRUST`]. Only such a request
+/// starts a turn that keeps the host awake.
 pub(super) fn request_is_remote_device(headers: &HeaderMap) -> bool {
-    DESKTOP_REFERENCE_TRUST.try_with(|_| ()).is_err()
-        && RequestCredential::of(headers).is_some_and(|credential| credential.is_remote_device())
+    DESKTOP_REFERENCE_TRUST.try_with(|_| ()).is_err() && extract_token(headers).is_some()
 }
 
 pub(in crate::remote) async fn authenticate_machine_request_async(
@@ -91,14 +90,13 @@ pub(in crate::remote) async fn authenticate_machine_request_async(
     if let Ok(device) = DESKTOP_REFERENCE_TRUST.try_with(DeviceInfo::clone) {
         return Ok(device);
     }
-    // The same credential as [`authenticate_machine_request`]: the bearer, or without one the
-    // browser session cookie the middleware verified for this request.
-    let credential = RequestCredential::of(headers)
+    let token = extract_token(headers)
         .ok_or_else(|| Box::new(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED")))?;
-    credential
-        .device_async(&state.auth_manager)
+    state
+        .auth_manager
+        .validate_token_async(&token)
         .await
-        .ok_or_else(|| Box::new(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED")))
+        .map_err(|_| Box::new(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED")))
 }
 
 /// The response an HTTP adapter refuses a request with, boxed so `Result<_, Refusal>` stays

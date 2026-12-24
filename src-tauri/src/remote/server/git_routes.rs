@@ -207,16 +207,15 @@ pub(super) struct ApprovalIssueResponse {
 }
 
 /// `POST /api/v1/approvals/issue`: mints a single-use, short-lived approval receipt bound to the
-/// calling device, the write and its confirmation digest. A browser session authenticates by its
-/// cookie, and the gateway middleware requires its CSRF value for this write; a view-only device
-/// cannot approve anything.
+/// calling device, the write and its confirmation digest. A view-only device cannot approve
+/// anything.
 pub(super) async fn approval_issue_route(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
     body: Result<Json<ApprovalIssueBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     use crate::remote::approval_receipts::ApprovalReceiptError;
-    let device = match authenticate_bearer_or_cookie(&state, &headers).await {
+    let device = match authenticate_bearer(&state, &headers).await {
         Ok(device) => device,
         Err((status, _)) => return machine_error(status, "UNAUTHORIZED"),
     };

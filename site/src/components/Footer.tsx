@@ -23,12 +23,12 @@ export function Footer({ basePath, locale }: { readonly basePath: string; readon
           <span>{locale.footer.tagline}</span>
         </div>
 
-        <div className="flex flex-wrap items-center justify-center gap-x-6 gap-y-1">
+        <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1">
           <a
             href="https://github.com/Indosaram/ferryx"
             target="_blank"
             rel="noreferrer"
-            className="inline-flex min-h-11 items-center gap-1 hover:text-ink transition-colors"
+            className="inline-flex min-h-11 min-w-[40px] items-center justify-center gap-1 px-1 hover:text-ink transition-colors"
           >
             <Github className="h-3.5 w-3.5" />
             GitHub
@@ -37,33 +37,33 @@ export function Footer({ basePath, locale }: { readonly basePath: string; readon
             href={DISCORD_INVITE_URL}
             target="_blank"
             rel="noreferrer"
-            className="inline-flex min-h-11 items-center gap-1 hover:text-ink transition-colors"
+            className="inline-flex min-h-11 min-w-[40px] items-center justify-center gap-1 px-1 hover:text-ink transition-colors"
           >
             <DiscordIcon className="h-3.5 w-3.5" />
             Discord
           </a>
-          <a href={`${locale.basePath}#features`} className="inline-flex min-h-11 items-center hover:text-ink transition-colors">{locale.footer.features}</a>
+          <a href={`${locale.basePath}#features`} className="inline-flex min-h-11 min-w-[40px] items-center justify-center px-1 hover:text-ink transition-colors">{locale.footer.features}</a>
           <a
             href={`${basePath}docs/architecture/`}
-            className="inline-flex min-h-11 items-center hover:text-ink transition-colors"
+            className="inline-flex min-h-11 min-w-[40px] items-center justify-center px-1 hover:text-ink transition-colors"
           >
             {locale.footer.architecture}
           </a>
           <a
             href={`${basePath}use-cases/parallel-ai-agents/`}
-            className="inline-flex min-h-11 items-center hover:text-ink transition-colors"
+            className="inline-flex min-h-11 min-w-[40px] items-center justify-center px-1 hover:text-ink transition-colors"
           >
             {locale.footer.useCases}
           </a>
           <a
             href={`${basePath}compare/`}
-            className="inline-flex min-h-11 items-center hover:text-ink transition-colors"
+            className="inline-flex min-h-11 min-w-[40px] items-center justify-center px-1 hover:text-ink transition-colors"
           >
             {locale.footer.compare}
           </a>
           <a
             href={`${basePath}privacy/`}
-            className="inline-flex min-h-11 items-center text-ink-soft hover:text-ink transition-colors whitespace-nowrap"
+            className="inline-flex min-h-11 min-w-[40px] items-center justify-center px-1 text-ink-soft hover:text-ink transition-colors whitespace-nowrap"
           >
             {locale.footer.privacy}
           </a>

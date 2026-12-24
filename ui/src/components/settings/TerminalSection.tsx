@@ -20,7 +20,7 @@ type ShellPreset = { value: string; label: string };
 
 /**
  * Presets are keyed to the HOST platform reported by the backend, never to the
- * browser OS: the remote web client can drive a host of a different platform.
+ * browser OS: the mobile app can drive a host of a different platform.
  */
 const WINDOWS_SHELL_PRESETS: ShellPreset[] = [
   { value: "pwsh", label: "PowerShell" },

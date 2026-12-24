@@ -99,7 +99,6 @@ pub(super) async fn machine_terminal_upgrade(
     mut revoked: tokio::sync::watch::Receiver<bool>,
     state: Arc<RemoteGatewayState>,
     json_refusal: bool,
-    remote: bool,
 ) -> Result<Response, (StatusCode, String)> {
     use crate::daemon::session_service::DaemonSessionService;
     if device.permission != DevicePermission::Control {
@@ -226,7 +225,7 @@ pub(super) async fn machine_terminal_upgrade(
         .max_write_buffer_size(1024 * 1024)
         .write_buffer_size(0)
         .on_upgrade(move |socket| async move {
-            let _awake = remote.then(|| state.activity_lease.attach());
+            let _awake = state.activity_lease.attach();
             let session_id = session.target.session_id.clone();
             let device_id = device.id.clone();
             let generation = lease.generation;
@@ -243,7 +242,6 @@ pub(super) async fn machine_terminal_upgrade(
                 GatewaySocketContext {
                     device,
                     state: Arc::clone(&state),
-                    remote,
                 },
                 MachineSocketScope {
                     generation,
@@ -453,9 +451,6 @@ where
 pub(super) struct GatewaySocketContext {
     pub(super) device: DeviceInfo,
     pub(super) state: Arc<RemoteGatewayState>,
-    /// A paired device's bearer opened the socket ([`RequestCredential::is_remote_device`]);
-    /// only then does its input keep the host awake. The loopback browser session is local use.
-    pub(super) remote: bool,
 }
 
 /// The admitted machine socket's identity and options: the generations it speaks for, the fence
@@ -483,11 +478,7 @@ pub(super) async fn handle_machine_terminal_socket(
         resized,
         render_grid,
     } = scope;
-    let GatewaySocketContext {
-        device,
-        state,
-        remote,
-    } = context;
+    let GatewaySocketContext { device, state } = context;
     use crate::remote::protocol::MachineTerminalControl;
     use crate::remote::terminal_wire::{encode_frame, Metadata, ReplayGap};
     use crate::scoped_contracts::Epoch;
@@ -1066,7 +1057,7 @@ pub(super) async fn handle_machine_terminal_socket(
                 }
                 match message {
                     Message::Binary(bytes) if bytes.len() <= 64 * 1024 => {
-                        note_remote_input(&state, remote, &bytes);
+                        note_remote_input(&state, &bytes);
                         // Typing here makes this viewer the size driver, so its size takes over.
                         if !crate::daemon::session_service::is_terminal_report(&bytes)
                             && services.sessions.claim_remote_size(

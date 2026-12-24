@@ -95,6 +95,7 @@ mod serve_loop;
 mod ssh_store;
 mod stream_pump;
 mod subscription_streams;
+#[cfg(any(unix, test))]
 mod transferred_ownership;
 mod transport_endpoints;
 
@@ -102,17 +103,24 @@ pub(crate) use super::instance_lock::*;
 pub use super::runtime_fs::*;
 pub use agent_ingress::*;
 use background_tasks::*;
+#[cfg(unix)]
 pub use binary_upgrade::*;
 pub(crate) use capabilities::*;
 use client_connections::*;
 use foreground_observer::*;
-pub(crate) use handover_authority::*;
+use handover_authority::*;
+#[cfg(unix)]
+pub(crate) use handover_authority::{
+    handover_delivery_verdict, handover_delivery_verdict_owned, handover_effective_owned,
+    handover_restorable_unexported,
+};
 use paired_sessions::*;
 pub(crate) use panel_events::*;
 pub(crate) use remote_gateway::*;
 use request_dispatch::*;
 pub use ssh_store::*;
 pub(crate) use stream_pump::*;
+#[cfg(any(unix, test))]
 use transferred_ownership::*;
 pub(crate) use transport_endpoints::*;
 

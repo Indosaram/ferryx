@@ -1,38 +1,36 @@
-import { Suspense, lazy, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useEffect, useState } from "react";
 import type { LandingLocale } from "@/lib/locale";
 
-// Astro hydrates this island on visibility; import the workspace only after that.
+// Eagerly mounted on client load so the live dark workspace is visible above the fold.
 const LiveFerryxDemo = lazy(() => import("./LiveFerryxDemo"));
 
-const PLACEHOLDER =
-  "flex h-[560px] items-center justify-center rounded-[20px] border border-line bg-surface text-[13px] text-ink-soft";
+function DemoChromeFallback({ message }: { message: string }) {
+  return (
+    <div className="relative flex h-[560px] flex-col overflow-hidden rounded-[20px] bg-[#0e0e10] ring-1 ring-line-strong/80 shadow-window">
+      <div className="flex h-10 items-center gap-2 border-b border-white/10 px-4">
+        <i className="h-3 w-3 rounded-full bg-[#ff5f57]" />
+        <i className="h-3 w-3 rounded-full bg-[#febc2e]" />
+        <i className="h-3 w-3 rounded-full bg-[#28c840]" />
+        <span className="ml-2 font-mono text-[12px] text-white/60">ferryx — workspace</span>
+      </div>
+      <div className="flex flex-1 items-center justify-center font-mono text-[13px] text-white/65">
+        {message}
+      </div>
+    </div>
+  );
+}
 
 export default function LazyLiveDemo({ locale }: { locale: LandingLocale }) {
-  const hostRef = useRef<HTMLDivElement>(null);
   const [mount, setMount] = useState(false);
 
   useEffect(() => {
-    const host = hostRef.current;
-    if (!host) return;
-    if (typeof IntersectionObserver === "undefined") {
-      setMount(true);
-      return;
-    }
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          setMount(true);
-          observer.disconnect();
-        }
-      },
-      { rootMargin: "800px 0px" },
-    );
-    observer.observe(host);
-    return () => observer.disconnect();
+    setMount(true);
   }, []);
 
+  const loadingText = locale.code === 'en' ? 'Loading the live preview...' : '正在加载实时预览……';
+
   return (
-    <div ref={hostRef} onKeyDownCapture={(event) => {
+    <div onKeyDownCapture={(event) => {
       // The desktop terminal consumes Tab. Let website visitors leave the demo
       // using the normal page sequence instead of forwarding Tab into the PTY.
       if (event.key === "Tab" && event.target instanceof HTMLTextAreaElement) {
@@ -45,11 +43,11 @@ export default function LazyLiveDemo({ locale }: { locale: LandingLocale }) {
       }
     }}>
       {mount ? (
-        <Suspense fallback={<div className={PLACEHOLDER}>{locale.code === 'en' ? 'Loading the live preview...' : '正在加载实时预览……'}</div>}>
+        <Suspense fallback={<DemoChromeFallback message={loadingText} />}>
           <LiveFerryxDemo />
         </Suspense>
       ) : (
-        <div className={PLACEHOLDER}>{locale.code === 'en' ? 'The live preview loads as you scroll to it.' : '滚动到此处时将加载实时预览。'}</div>
+        <DemoChromeFallback message={loadingText} />
       )}
     </div>
   );

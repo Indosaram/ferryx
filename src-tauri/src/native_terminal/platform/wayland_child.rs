@@ -79,6 +79,7 @@ const WL_REGISTRY_BIND: u32 = 0;
 const WL_COMPOSITOR_CREATE_SURFACE: u32 = 0;
 const WL_COMPOSITOR_CREATE_REGION: u32 = 1;
 const WL_SURFACE_DESTROY: u32 = 0;
+const WL_SURFACE_ATTACH: u32 = 1;
 const WL_SURFACE_SET_INPUT_REGION: u32 = 5;
 const WL_SURFACE_COMMIT: u32 = 6;
 const WL_SURFACE_SET_BUFFER_SCALE: u32 = 8;
@@ -391,6 +392,25 @@ impl WaylandChild {
             );
             wl_display_flush(self.display);
         }
+    }
+
+    /// Takes the surface off screen: one without a buffer is not shown. The next presented frame
+    /// attaches a buffer again.
+    pub fn hide(&self) {
+        // SAFETY: a null buffer is a valid argument, and the surface is ours until `Drop`.
+        unsafe {
+            wl_proxy_marshal_flags(
+                self.surface.as_ptr(),
+                WL_SURFACE_ATTACH,
+                std::ptr::null(),
+                wl_proxy_get_version(self.surface.as_ptr()),
+                0,
+                std::ptr::null_mut::<c_void>(),
+                0 as c_int,
+                0 as c_int,
+            );
+        }
+        self.commit();
     }
 
     pub fn commit(&self) {

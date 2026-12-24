@@ -77,3 +77,118 @@ SOFTWARE.
 ```
 
 The same text is in `crates/ferryx-rd/LICENSE`.
+
+
+## WebRTC AudioProcessing (Remote Desktop viewer echo cancellation)
+
+Builds with the `voice-processing` feature of `ferryx-rd-render` (the Remote Desktop viewer
+microphone) statically link Google's WebRTC AudioProcessing module (AEC3) and abseil-cpp:
+
+- `webrtc-audio-processing`, `webrtc-audio-processing-sys` and `webrtc-audio-processing-config`
+  2.1.0 (Rust bindings), BSD-3-Clause. Fetched from https://github.com/Indosaram/webrtc-audio-processing
+  (a mirror of the 5060-Solutions fork; tag `ferryx-pin-79d84c8`) at rev
+  `79d84c8028de1143a8b2e30506e0b6875bf2a8a9`, the head of the upstream pull request
+  tonarino/webrtc-audio-processing#102.
+- The bundled libwebrtc-audio-processing sources (the freedesktop/PulseAudio packaging of WebRTC
+  AudioProcessing, https://gitlab.freedesktop.org/pulseaudio/webrtc-audio-processing), BSD-3-Clause,
+  with WebRTC's additional patent grant below.
+- abseil-cpp 20240722.0, Apache License 2.0, downloaded at build time by meson's wrap from
+  github.com/abseil/abseil-cpp with the wrapdb.mesonbuild.com patch (both pinned by sha256 in the
+  bundled meson wrap file). The full license text is in
+  `docs/legal/third-party/abseil-cpp-20240722.0-LICENSE.txt`; abseil ships no NOTICE file.
+
+License of the Rust bindings and of WebRTC AudioProcessing:
+
+```text
+Copyright (c) 2011, Google Inc. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+  * Redistributions of source code must retain the above copyright
+    notice, this list of conditions and the following disclaimer.
+
+  * Redistributions in binary form must reproduce the above copyright
+    notice, this list of conditions and the following disclaimer in
+    the documentation and/or other materials provided with the
+    distribution.
+
+  * Neither the name of Google nor the names of its contributors may
+    be used to endorse or promote products derived from this software
+    without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+WebRTC additional IP rights grant (PATENTS):
+
+```text
+Additional IP Rights Grant (Patents)
+
+"This implementation" means the copyrightable works distributed by
+Google as part of the WebRTC code package.
+
+Google hereby grants to you a perpetual, worldwide, non-exclusive,
+no-charge, irrevocable (except as stated in this section) patent
+license to make, have made, use, offer to sell, sell, import,
+transfer, and otherwise run, modify and propagate the contents of this
+implementation of the WebRTC code package, where such license applies
+only to those patent claims, both currently owned by Google and
+acquired in the future, licensable by Google that are necessarily
+infringed by this implementation of the WebRTC code package. This
+grant does not include claims that would be infringed only as a
+consequence of further modification of this implementation. If you or
+your agent or exclusive licensee institute or order or agree to the
+institution of patent litigation against any entity (including a
+cross-claim or counterclaim in a lawsuit) alleging that this
+implementation of the WebRTC code package or any code incorporated
+within this implementation of the WebRTC code package constitutes
+direct or contributory patent infringement, or inducement of patent
+infringement, then any patent rights granted to you under this License
+for this implementation of the WebRTC code package shall terminate as
+of the date such litigation is filed.
+```
+
+## FerryxMic virtual microphone drivers
+
+- Windows: `drivers/windows/FerryxMic` is derived from Microsoft's SysVAD sample
+  (https://github.com/microsoft/Windows-driver-samples, `audio/sysvad`) under the Microsoft Public
+  License; the text is in `drivers/windows/FerryxMic/LICENSE-MS-PL.txt` and the upstream commit
+  in `drivers/windows/FerryxMic/UPSTREAM.txt`.
+- macOS: `FerryxMic.driver` links libASPL (https://github.com/gavv/libASPL, submodule
+  `drivers/macos/third_party/libASPL`, commit `47f688ed6bb637ab8b7f4b36864734b2b1f69b6b`):
+
+```text
+The MIT License (MIT)
+
+Copyright (c) Victor Gaydov and contributors.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

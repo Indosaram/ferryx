@@ -72,7 +72,7 @@ export function validateConfig(raw) {
     if (!host || typeof host !== "object") throw new FailoverConfigError("CONFIG_INVALID", `${role} is required`);
     requireString(host.name, `${role}.name`);
     requireString(host.user, `${role}.user`);
-    for (const field of ["binary", "dataDir", "relayDataDir", "uiDistDir"]) requireAbsolute(host[field], `${role}.${field}`);
+    for (const field of ["binary", "dataDir", "relayDataDir"]) requireAbsolute(host[field], `${role}.${field}`);
     requireString(host.directHostname, `${role}.directHostname`);
     if (host.ssh !== null && host.ssh !== undefined) requireString(host.ssh, `${role}.ssh`);
   }
@@ -152,7 +152,6 @@ function unitVars(config, host) {
     PUBLIC_HOSTNAME: config.publicHostname,
     DATA_DIR: host.dataDir,
     RELAY_DATA_DIR: host.relayDataDir,
-    UI_DIST_DIR: host.uiDistDir,
     BINARY: host.binary,
     PORT: config.port,
   };
@@ -213,11 +212,9 @@ export function deployStandbyPlan(config) {
         "standby-user-and-dirs",
         "service user and private data directories",
         `id -u ${q(s.user)} >/dev/null 2>&1 || sudo useradd -r -s /usr/sbin/nologin -d /var/lib/ferryx ${q(s.user)}; ` +
-          `sudo install -d -m 0700 -o ${q(s.user)} -g ${q(s.user)} ${q(s.dataDir)} ${q(s.relayDataDir)} && ` +
-          `sudo install -d -m 0755 -o ${q(s.user)} -g ${q(s.user)} ${q(s.uiDistDir)}`,
+          `sudo install -d -m 0700 -o ${q(s.user)} -g ${q(s.user)} ${q(s.dataDir)} ${q(s.relayDataDir)}`,
       ),
       run(sh, "standby-marker", "mark the data directory read-only before any database exists", `sudo -u ${q(s.user)} touch ${q(marker)}`),
-      run(ph, "copy-ui", "copy the served remote web client from the primary", `${pushToStandby} --delete ${q(`${p.uiDistDir}/`)} ${q(`${sh}:${s.uiDistDir}/`)}`),
       run(ph, "copy-signing-key", "same account signing key, so grants verify on both hosts", `${pushToStandby} ${q(`${p.dataDir}/account-signing-key.json`)} ${q(`${sh}:${s.dataDir}/account-signing-key.json`)}`),
       run(ph, "copy-relay-keys", "same durable machine key registry", `${pushToStandby} ${q(`${p.relayDataDir}/machine_keys.json`)} ${q(`${sh}:${s.relayDataDir}/machine_keys.json`)}`),
       local("copy-binary", "ship the release binary", `scp src-tauri/target/release/ferryx-relay ${q(`${sh}:/tmp/ferryx-relay`)}`),

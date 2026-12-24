@@ -15,7 +15,7 @@ a hub small-lane model) degrade to typed "unavailable" states when they are miss
 | Layer | State at `b1eed85b5` |
 |---|---|
 | Modules, wire shapes, storage formats, defaults in this guide | Landed in Waves 1–6 and covered by the receipts in §14 |
-| Entry-point wiring: `ferryx ask` / `why` / `_commit-owner` / `run` dispatch in `main.rs` and `bin/cli.rs`; daemon boot staging of the hook wrappers, `git` shim, initial guard snapshot and login-shell self-check; `lib.rs` command registration (agent accounts, checkpoints and custody, PR create/merge, Land, summary dry run and opt-in, tray and hotkey); tray install; gateway route mounting (web login, phone Land/PR writes, approval receipts); pane custody start-up reconcile and spawn/exit hooks; phone screen-capture reporting, approval-receipt issuance and `inputAck=1` | Wave 7 integration, **wired in this revision**; its consolidated remote gate is **pending final gate** |
+| Entry-point wiring: `ferryx ask` / `why` / `_commit-owner` / `run` dispatch in `main.rs` and `bin/cli.rs`; daemon boot staging of the hook wrappers, `git` shim, initial guard snapshot and login-shell self-check; `lib.rs` command registration (agent accounts, checkpoints and custody, PR create/merge, Land, summary dry run and opt-in, tray and hotkey); tray install; gateway route mounting (phone Land/PR writes, approval receipts); pane custody start-up reconcile and spawn/exit hooks; phone screen-capture reporting, approval-receipt issuance and `inputAck=1` | Wave 7 integration, **wired in this revision**; its consolidated remote gate is **pending final gate** |
 | Consolidated cross-platform gates (fault injection, security/privacy, three-OS host and SSH helper, mobile/PWA matrix), macOS arm64 Codemagic gate, Windows host runtime checks | Wave 8 and final verification, **pending final gate** |
 
 Where a section depends on Wave 7 wiring, it says what is wired and what is not. Treat anything
@@ -238,9 +238,9 @@ attached console and prints nothing to the invoking shell. Run interactive CLI c
 
 ## 4. Notifications, alert discipline and capture privacy
 
-### 4.1 Web Push and APNs
+### 4.1 APNs
 
-Web Push (VAPID) needs no third-party credentials. APNs is optional and is configured only
+Phone push goes through APNs only. It is optional and is configured only
 through the environment of the process that sends pushes:
 
 | Variable | Meaning |
@@ -252,8 +252,8 @@ through the environment of the process that sends pushes:
 | `FERRYX_APNS_SANDBOX` | Read by the mobile shell to pick the sandbox APNs environment |
 
 All three of key file, key ID and team ID must be set together; a partial set is an error,
-because silently sending nothing is worse than refusing. With none set APNs is off and Web
-Push keeps working wherever it is configured. The private key never reaches a log line.
+because silently sending nothing is worse than refusing. With none set APNs is off and no phone
+push is sent. The private key never reaches a log line.
 Generate the `.p8` in your own Apple Developer account; Ferryx ships none.
 
 Live APNs delivery to a physical device needs your credentials and hardware and is recorded as
@@ -291,7 +291,7 @@ secret or host path.
 
 There is deliberately no "not recording" state (`notification/capture_guard`).
 
-What is wired today (`F-W78-13`): the gateway's `PanelPresenceRequest` and the web client's
+What is wired today (`F-W78-13`): the gateway's `PanelPresenceRequest` and the mobile app's
 `reportPanelVisible` accept optional `screenCaptured` and `privacySilence` fields, and the
 gateway forwards them into `state.set_panel_presence(..., CaptureGuard::from_report(...))`, so
 a report that carries them suppresses alerts. The phone sends those reports itself
@@ -299,23 +299,22 @@ a report that carries them suppresses alerts. The phone sends those reports itse
 shell's `get_screen_captured` command and carries `screenCaptured`; reports go out when the
 Supervisor panel becomes the screen, on a 45 s heartbeat and on window focus while it stays
 the screen, at once when the shell dispatches `ferryx:screen-capture-changed`, and a final one
-when the panel stops being the screen. The web app and PWA, and a failed or unsupported probe
-(Android), send `screenCaptured: false`; use the privacy toggle there.
+when the panel stops being the screen. A failed or unsupported probe (Android)
+sends `screenCaptured: false`; use the privacy toggle there.
 
 ---
 
-## 5. Mobile companion vs PWA
+## 5. Mobile app
 
-The native companion (`com.ferryx.mobile`, iOS and Android) and the HTTPS PWA share one UI but
-not the same capabilities. The PWA is honest about what it cannot do.
+The phone client is the native companion (`com.ferryx.mobile`, iOS and Android). Ferryx serves no
+web client.
 
-| Capability | Native companion | HTTPS PWA |
-|---|---|---|
-| Route | Authenticated race (Noise IK against the pinned machine attach key) across tailnet, mDNS `.local`, up to two LAN IPs and the relay; routes refresh from `GET /api/v1/capabilities` every 5 min while connected and visible | Relay only (`PWA_RELAY_ONLY_MIXED_CONTENT`): an HTTPS page cannot open plain `ws://` LAN sockets |
-| Pairing QR | Routes, pinned host key and invite token in the URL fragment; error correction `M`, version `<= 12`; optional routes dropped in a fixed order; core too large fails with `QR_PAYLOAD_TOO_LARGE` | Same QR |
-| Secret hand-off (`ferryx ask --secret`) | Saved once on the phone (iOS Keychain with `BiometryCurrentSet`, Android `BiometricPrompt`-gated Keystore); fresh biometric unlock; sealed in Rust, the webview sees only the envelope; no biometric store → `BIOMETRIC_UNAVAILABLE` | Manual type-once entry, sealed with WebCrypto, never persisted; no X25519 in WebCrypto → `WEBCRYPTO_UNAVAILABLE` and nothing is sent |
-| Dev-server preview | Loopback-only proxy on `127.0.0.1:0` per site, each connection over its own E2E Noise stream to `/api/v1/tunnel/tcp?preview=true` on the machine's own loopback; HTTP and WebSocket/HMR; `Host` must be exactly `127.0.0.1:<port>`; at most 32 connections, 32 MiB bodies, 10 min idle teardown | `PREVIEW_REQUIRES_NATIVE_COMPANION`; never a plaintext relay URL |
-| Stalled loads | Loaders turn into an actionable `stalled` state after 10 s | Same |
+| Capability | Native companion |
+|---|---|
+| Route | Authenticated race (Noise IK against the pinned machine attach key) across tailnet, mDNS `.local`, up to two LAN IPs and the relay; routes refresh from `GET /api/v1/capabilities` every 5 min while connected and visible |
+| Secret hand-off (`ferryx ask --secret`) | Saved once on the phone (iOS Keychain with `BiometryCurrentSet`, Android `BiometricPrompt`-gated Keystore); fresh biometric unlock; sealed in Rust, the webview sees only the envelope; no biometric store → `BIOMETRIC_UNAVAILABLE` |
+| Dev-server preview | Loopback-only proxy on `127.0.0.1:0` per site, each connection over its own E2E Noise stream to `/api/v1/tunnel/tcp?preview=true` on the machine's own loopback; HTTP and WebSocket/HMR; `Host` must be exactly `127.0.0.1:<port>`; at most 32 connections, 32 MiB bodies, 10 min idle teardown |
+| Stalled loads | Loaders turn into an actionable `stalled` state after 10 s |
 
 No plaintext relay fallback exists for inbox, secrets, search, device diagnostics, preview or
 git/GitHub writes: those travel only inside the authenticated E2E tunnel.
@@ -324,14 +323,13 @@ Where the phone reaches these:
 
 * **Dev-server preview:** a session's Actions sheet has *Preview dev server*. The companion
   allocates its attach session (or uses the direct route it won) and mints a single-use ticket
-  for `PREVIEW_FORWARD_TARGET`; the PWA shows the `PREVIEW_REQUIRES_NATIVE_COMPANION` card with
-  the `ferryx-cli tunnel` command instead.
+  for `PREVIEW_FORWARD_TARGET`.
 * **Git writes:** the same sheet has *Create pull request*, *Squash merge* and *Land* while the
   E2E channel is up and a managed worktree is selected (§11.5).
 * **Fleet:** the phone home has a *Fleet* tab next to Supervisor and Worktrees that reads each
   account computer's `GET /api/v1/resources` over that computer's own tunnel (§10). A computer
   that cannot answer is shown as offline or needing an update, never idle.
-* **Terminal input:** gateway terminal sockets from the web client and the companion ask for
+* **Terminal input:** gateway terminal sockets from the mobile app ask for
   sequenced, acknowledged input (`inputAck=1`, negotiated as `inputAckV1`). A host that does not
   offer it ignores the parameter and the client keeps the legacy input frames.
 
@@ -536,8 +534,7 @@ Approval receipts: `POST /api/v1/approvals/issue` with `{ op, targetDigest, work
 is bound to the calling device, the op and exactly that confirmation digest, expires after
 5 minutes and is consumed by the first write that presents it; `worktreePath` is recorded for
 audit only and never resolved. Receipts are kept in `approval-receipts.v1.json` beside the
-gateway's auth store. Issuing needs a `Control` device; a loopback browser session also needs
-the CSRF header (§12.1). A missing, forged, expired, replayed or mismatched receipt, or a
+gateway's auth store. Issuing needs a `Control` device. A missing, forged, expired, replayed or mismatched receipt, or a
 ledger that cannot be read, is refused with `APPROVAL_RECEIPT_INVALID`.
 
 On the phone, `RemoteGitConfirmSheet` reads the worktree's HEAD, branch and checkout path from
@@ -563,31 +560,9 @@ and never released, and releases nothing when a predecessor that kept sessions c
 
 ---
 
-## 12. Local browser login and tunnels
+## 12. Tunnels
 
-### 12.1 Loopback cookie login
-
-The desktop can open the local web client in a browser on the same machine without a PIN:
-
-* A trusted local caller mints a single-use ticket (`POST /api/v1/web-login/ticket`, 60 s, at
-  most 256 pending). The ticket travels only in the URL fragment
-  (`http://127.0.0.1:<port>/__ferryx/web#ticket=...`); the bootstrap page scrubs it and trades it
-  via `POST /__ferryx/web/exchange` for an `HttpOnly; SameSite=Strict` cookie named
-  `ferryx_web_session_<port>`, signed with HMAC-SHA256 under a key in
-  `<data>/web-login-hmac.json`.
-* Sessions expire after **1 hour idle** (sliding, at most 12 h total). Every request must come
-  from a loopback peer with a literal loopback `Host`; state-changing requests also need a
-  loopback `Origin` and the double-submit `X-Ferryx-Csrf` header (`ferryx_csrf_<port>`).
-* **RFC 6265 caveat:** browser cookies are not isolated by port. Any page served from another
-  port on `127.0.0.1` shares the cookie jar and can read or overwrite these cookies. The port
-  suffix only stops two Ferryx listeners clobbering each other; it is not a security boundary.
-* **Instant revocation:** `POST /api/v1/web-login/rotate` (loopback, Bearer token) rotates the
-  key and invalidates every browser session at once, without restarting the daemon and without
-  touching paired devices.
-
-The gateway mounts these routes (`web_login::web_login_router`).
-
-### 12.2 Preview tickets vs machine forwards
+### 12.1 Preview tickets vs machine forwards
 
 | Target | Constant | Used by | Reaches |
 |---|---|---|---|

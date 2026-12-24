@@ -25,6 +25,7 @@ import { remoteDesktopStore, useRemoteDesktopSession, type RemoteDesktopStatus }
 import { remoteHostStore, selectHostList, type HostEndpoint } from "../../state/remoteHostStore";
 import { Button } from "../ui/button";
 import { IconButton } from "../ui/IconButton";
+import { RdMicIndicator } from "./RdMicControls";
 
 const RANGE = SIDEBAR_RANGE_BY_MODE.remoteDesktop;
 const KEYBOARD_STEP = 16;
@@ -123,7 +124,7 @@ export type RemoteDesktopActivitySidebarProps = {
   onSelectHost: (hostId: string | null) => void;
   /**
    * Places this machine in a pane beside the focused terminal. Omitted where the surface is not a
-   * pane host (the remote web client has no pane tree), which hides the action instead of faking it.
+   * pane host (the mobile app has no pane tree), which hides the action instead of faking it.
    */
   onOpenBesideTerminal?: (hostId: string) => void;
 };
@@ -575,6 +576,11 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
           </button>
 
           <div className="flex shrink-0 items-center gap-1">
+            <RdMicIndicator
+              rdSessionId={session?.rdSessionId ?? null}
+              connected={status === "connected"}
+              testId={`rd-host-mic-${id}`}
+            />
             {onOpenBesideTerminal ? (
               <IconButton
                 size="sm"

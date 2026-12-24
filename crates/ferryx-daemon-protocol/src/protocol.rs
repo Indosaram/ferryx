@@ -106,6 +106,12 @@ pub const BINARY_STREAM_CAPABILITY: &str = "binaryStreamV1";
 /// `rd-host-consent` `{requestId, clientName}`.
 pub const REMOTE_DESKTOP_CAPABILITY: &str = "remoteDesktopV1";
 
+/// Advertised beside [`REMOTE_DESKTOP_CAPABILITY`] by a daemon whose host takes the guest
+/// microphone grant (`allowMicrophone` on `RemoteDesktopHostSet`), reports `mic` in
+/// [`RdHostState`] and serves `RemoteDesktopHostMicRefresh`. Without it the GUI asks the owner to
+/// update the background service instead of sending a grant the daemon would drop.
+pub const REMOTE_DESKTOP_MIC_CAPABILITY: &str = "remoteDesktopMicV1";
+
 /// Supervisor chat ops (`DaemonRequest::SupervisorChatV1`).
 pub const SUPERVISOR_CHAT_CAPABILITY: &str = "supervisorChatV1";
 
@@ -139,14 +145,11 @@ pub const WORKTREE_CUSTODY_V1: &str = "worktreeCustodyV1";
 /// Worktree landing (merge back into the base branch).
 pub const WORKTREE_LAND_V1: &str = "worktreeLandV1";
 
-/// Browser login by cookie handoff.
-pub const WEB_LOGIN_COOKIE_V1: &str = "webLoginCookieV1";
-
 /// Loopback previews of a host's dev servers.
 pub const PREVIEW_LOOPBACK_V1: &str = "previewLoopbackV1";
 
 /// Every team-machine capability, in declaration order.
-pub const TEAM_MACHINE_CAPABILITIES: [&str; 16] = [
+pub const TEAM_MACHINE_CAPABILITIES: [&str; 15] = [
     AGENT_GUARD_V1,
     INBOX_ASK_V1,
     SESSION_TRIAGE_V1,
@@ -161,7 +164,6 @@ pub const TEAM_MACHINE_CAPABILITIES: [&str; 16] = [
     RESOURCE_PRESSURE_V1,
     WORKTREE_CUSTODY_V1,
     WORKTREE_LAND_V1,
-    WEB_LOGIN_COOKIE_V1,
     PREVIEW_LOOPBACK_V1,
 ];
 
@@ -915,6 +917,50 @@ pub struct RdHostState {
     pub sessions: Vec<RdHostSession>,
     pub pending: Vec<RdHostPending>,
     pub error: Option<String>,
+    /// Whether guests may talk into this host's virtual microphone. Off unless the owner turns
+    /// it on; a daemon without `remoteDesktopMicV1` omits it.
+    #[serde(default)]
+    pub allow_microphone: bool,
+    /// The host's virtual microphone; absent from a daemon without `remoteDesktopMicV1`.
+    #[serde(default)]
+    pub mic: Option<RdHostMicState>,
+}
+
+/// Readiness of the host's virtual microphone (the wire `MicSinkState`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RdHostMicSink {
+    Ready,
+    NotInstalled,
+    Unsupported,
+    Failed,
+    NeedsUpdate,
+}
+
+/// The host's virtual microphone as host settings show it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RdHostMicState {
+    pub sink: RdHostMicSink,
+    /// Device names of the guests talking into it now.
+    #[serde(default)]
+    pub active_guests: Vec<String>,
+    /// Contract version of the installed driver, where the microphone is a driver.
+    #[serde(default)]
+    pub installed_version: Option<u32>,
+    /// Contract version this build needs, where the microphone is a driver.
+    #[serde(default)]
+    pub bundled_version: Option<u32>,
+    /// Whether host settings can install, update or remove the driver from this build. Filled
+    /// by the GUI, which owns the bundle and the administrator prompt.
+    #[serde(default)]
+    pub installable: bool,
+    /// Why the driver cannot be managed here, when it cannot.
+    #[serde(default)]
+    pub notice: Option<String>,
+    /// The background service predates microphones and must be updated first.
+    #[serde(default)]
+    pub daemon_outdated: bool,
 }
 
 /// What a prompt asks for: pick one of its options, approve or reject an action, or type text.

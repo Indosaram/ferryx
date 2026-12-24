@@ -75,10 +75,7 @@ function describeProbeOutcome(outcome: string | undefined): TestResult {
 }
 
 const PHONE_ALERT_NOTICE: Partial<Record<PhoneAlertState, string>> = {
-  denied: "Notifications are blocked in this browser. Allow them in the browser's site settings, then try again.",
-  dismissed: "Notification permission was not granted.",
-  insecure: "Phone alerts need a secure (HTTPS) connection to this computer.",
-  unsupported: "This browser does not support push notifications.",
+  unsupported: "Phone alerts are only available in the Ferryx mobile app.",
   error: "Phone alerts could not be turned on. Try again.",
 };
 
@@ -89,11 +86,10 @@ const FINISHED_MODE_LABEL: Record<PhoneFinishedMode, string> = {
 };
 
 /**
- * Phone alerts for the paired remote web app: subscribes this browser to the gateway's Web Push
- * and keeps the gateway's copy of the alert preferences in step. Permission is asked only when
- * the user turns Phone alerts on, never on load.
+ * Phone alerts for the paired mobile app: registers the device's APNs token and keeps the
+ * gateway's copy of the alert preferences in step.
  */
-export function PhoneAlertsSettings({ request }: { request: PushRequest }) {
+export function PhoneAlertsSettings({ request, hostId }: { request: PushRequest; hostId: string }) {
   const { settings, updateSettings } = useNotificationSettings();
   const [state, setState] = useState<PhoneAlertState | null>(null);
   const [busy, setBusy] = useState(false);
@@ -105,20 +101,22 @@ export function PhoneAlertsSettings({ request }: { request: PushRequest }) {
 
   useEffect(() => {
     let cancelled = false;
-    void readPhoneAlertState().then((next) => {
+    void readPhoneAlertState(hostId).then((next) => {
       if (!cancelled) setState(next);
     });
     return () => { cancelled = true; };
-  }, []);
+  }, [hostId]);
 
   const enabled = state === "enabled";
-  const unavailable = state === "unsupported" || state === "insecure";
+  const unavailable = state === "unsupported";
 
   const handleToggle = async (checked: boolean) => {
     setBusy(true);
     setTestResult(null);
     try {
-      setState(checked ? await enablePhoneAlerts(request, preferences) : await disablePhoneAlerts(request));
+      setState(checked
+        ? await enablePhoneAlerts(request, preferences, hostId)
+        : await disablePhoneAlerts(request, hostId));
     } finally {
       setBusy(false);
     }
@@ -146,7 +144,7 @@ export function PhoneAlertsSettings({ request }: { request: PushRequest }) {
 
   return (
     <SettingsGroup title="Phone alerts" description="Alerts on this phone when an agent needs you, even with the app closed.">
-      <SettingRow label="Phone alerts" description="Allow this browser to receive alerts from this computer.">
+      <SettingRow label="Phone alerts" description="Allow this app to receive alerts from this computer.">
         <Switch
           aria-label="Phone alerts"
           data-testid="phone-alerts-toggle"
@@ -156,7 +154,7 @@ export function PhoneAlertsSettings({ request }: { request: PushRequest }) {
         />
       </SettingRow>
       {notice ? (
-        <Alert role="alert" variant={state === "denied" || state === "error" ? "destructive" : "default"} className="my-2" data-testid="phone-alerts-notice">
+        <Alert role="alert" variant={state === "error" ? "destructive" : "default"} className="my-2" data-testid="phone-alerts-notice">
           <AlertDescription className="text-[12px] leading-normal">{notice}</AlertDescription>
         </Alert>
       ) : null}

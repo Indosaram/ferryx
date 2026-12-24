@@ -8,13 +8,13 @@ pub(super) async fn ws_events_handler(
     headers: HeaderMap,
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> Result<Response, (StatusCode, String)> {
-    let credential = socket_credential(&state, &headers, &query, "/api/v1/events")
+    let token = socket_token(&state, &headers, &query, "/api/v1/events")
         .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
-    let remote = credential.is_remote_device();
-    let device = credential
-        .device_async(&state.auth_manager)
+    let device = state
+        .auth_manager
+        .validate_token_async(&token)
         .await
-        .ok_or((StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
+        .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
     let mut revocation = state
         .auth_manager
         .device_revocation(&device.id)
@@ -34,11 +34,8 @@ pub(super) async fn ws_events_handler(
         // excluded) also get prompt bodies on the `panel.session` frames; every other machine
         // device gets state only. The socket asks the policy again for every frame, so a later
         // change takes effect at once.
-        // A predecessor daemon only knows device bearers: for a browser session its rows are
-        // not merged and the inventory is reported partial.
-        let token = credential.into_bearer().unwrap_or_default();
         return Ok(ws.on_upgrade(move |socket| async move {
-            let _awake = remote.then(|| state.activity_lease.attach());
+            let _awake = state.activity_lease.attach();
             let _ = while_device_authorized(
                 &mut revocation,
                 crate::remote::machine_events::serve(socket, state, receiver, device, token),
@@ -54,7 +51,7 @@ pub(super) async fn ws_events_handler(
     let history_rx = state.agent_events.subscribe_history();
     let active_selection = state.active_selection();
     Ok(ws.on_upgrade(move |socket| async move {
-        let _awake = remote.then(|| state.activity_lease.attach());
+        let _awake = state.activity_lease.attach();
         let _ = while_device_authorized(
             &mut revocation,
             handle_events_socket(

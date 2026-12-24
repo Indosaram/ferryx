@@ -42,7 +42,7 @@ use axum::{
         Path as AxumPath, Query, State,
     },
     http::{header, HeaderMap, StatusCode},
-    response::{Html, IntoResponse, Response},
+    response::{IntoResponse, Response},
     routing::{delete, get, post},
     Json, Router,
 };
@@ -74,13 +74,12 @@ mod machine_socket;
 mod push_routes;
 mod reference_chat_context;
 mod reference_chat_routes;
-mod static_assets;
+mod router_fallbacks;
 mod team_routes;
 mod terminal_frames;
 mod terminal_socket;
 mod token_lifetime;
 mod vault_routes;
-mod web_login_service;
 mod workspace_boundaries;
 mod workspace_selection;
 mod workspace_state;
@@ -103,17 +102,12 @@ pub(crate) use machine_socket::*;
 use push_routes::*;
 pub(crate) use reference_chat_context::*;
 pub(crate) use reference_chat_routes::*;
-pub(crate) use static_assets::*;
+pub(crate) use router_fallbacks::*;
 pub(super) use team_routes::*;
 pub(crate) use terminal_frames::*;
 pub(super) use terminal_socket::*;
 pub use token_lifetime::*;
 use vault_routes::*;
-#[cfg(test)]
-pub(crate) use web_login_service::install_test_web_login_service;
-#[cfg(feature = "desktop")]
-pub(crate) use web_login_service::shared_web_login_service;
-use web_login_service::{ensure_web_login_service, WEB_LOGIN_SERVICE};
 pub(super) use workspace_boundaries::*;
 pub use workspace_selection::*;
 pub(crate) use workspace_state::*;
@@ -888,17 +882,11 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         .route("/api/v1/push/test", post(push_test))
         .route("/api/v1/push/session-mute", post(push_session_mute))
         .route("/api/v1/push/panel-presence", post(push_panel_presence))
-        .route("/api/v1/push/vapid-public-key", get(push_vapid_public_key))
-        .route("/api/v1/push/subscribe", post(push_subscribe))
         .route("/api/v1/push/apns", post(push_apns_subscribe))
         .route("/api/v1/push/apns/unsubscribe", post(push_apns_unsubscribe))
-        .route("/api/v1/push/unsubscribe", post(push_unsubscribe))
         .route("/api/v1/push/preferences", post(push_preferences))
-        .route("/api/push/vapid-public-key", get(push_vapid_public_key))
-        .route("/api/push/subscribe", post(push_subscribe))
         .route("/api/push/apns", post(push_apns_subscribe))
         .route("/api/push/apns/unsubscribe", post(push_apns_unsubscribe))
-        .route("/api/push/unsubscribe", post(push_unsubscribe))
         .route("/api/push/preferences", post(push_preferences))
         .fallback(remote_fallback)
         .method_not_allowed_fallback(remote_method_not_allowed)
@@ -920,19 +908,6 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         router = router.merge(super::remote_desktop::router(Arc::clone(&state)));
     }
 
-    // Loopback browser login (ticket, bootstrap page, cookie exchange, session, rotation,
-    // logout). Each route runs its own bearer or strict-loopback cookie check.
-    if let Some(service) = WEB_LOGIN_SERVICE.get() {
-        router = router.merge(super::web_login::web_login_router(
-            super::web_login::WebLoginRouteState {
-                service: Arc::clone(service),
-                authority: Arc::clone(&state.auth_manager)
-                    as Arc<dyn super::web_login::WebLoginBearerAuthority>,
-                bound_port: resolved_gateway_port(&state),
-            },
-        ));
-    }
-
     if cfg!(not(test)) {
         // The gateway this router belongs to: the port its loopback listener actually bound
         // (`resolved_gateway_port`), so a loopback-only grant server or QA daemon on a non-default
@@ -942,7 +917,7 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
     }
 
     // Outermost pre-CORS DNS-rebinding guard: applied AFTER every `.merge(...)`
-    // (`remote_desktop`, `web_login`, `attach_router`) so every HTTP and WebSocket
+    // (`remote_desktop`, `attach_router`) so every HTTP and WebSocket
     // route rejects spoofed/malformed `Host` headers with 403 before CORS or auth runs.
     router.layer(axum::middleware::from_fn_with_state(
         Arc::clone(&state),

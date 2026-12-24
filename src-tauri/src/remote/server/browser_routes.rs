@@ -247,7 +247,7 @@ pub(super) async fn browser_command(
     headers: HeaderMap,
     Json(body): Json<BrowserCommandBody>,
 ) -> Result<Response, (StatusCode, String)> {
-    let device = authenticate_bearer_or_cookie(&state, &headers).await?;
+    let device = authenticate_bearer(&state, &headers).await?;
 
     // A command acts on one browser inside the desktop's published scope, so an absent scope
     // is refused rather than defaulted: no scope means nothing is shared right now. The browser
@@ -394,7 +394,7 @@ pub(super) async fn headless_browser_for_control(
     state: &RemoteGatewayState,
     headers: &HeaderMap,
 ) -> Result<Arc<crate::remote::headless_browser_backend::HeadlessBrowserBackend>, Refusal> {
-    let device = authenticate_bearer_or_cookie(state, headers)
+    let device = authenticate_bearer(state, headers)
         .await
         .map_err(|(status, message)| headless_route_refusal(status, "UNAUTHORIZED", &message))?;
     if device.permission != DevicePermission::Control {
@@ -433,7 +433,7 @@ pub(super) async fn open_headless_browser_session(
         body.width.unwrap_or(default_width),
         body.height.unwrap_or(default_height),
     );
-    // Only a paired device's tab keeps the host awake; the loopback session is desktop use.
+    // Only a paired device's tab keeps the host awake.
     let awake = request_is_remote_device(&headers).then_some(&state.activity_lease);
     let session = headless
         .open_tab(&body.url, viewport, awake)
@@ -562,7 +562,7 @@ pub(super) async fn list_browser_sessions(
     headers: HeaderMap,
     Query(_query): Query<BrowserSessionsQuery>,
 ) -> Result<Response, (StatusCode, String)> {
-    let _device = authenticate_bearer_or_cookie(&state, &headers).await?;
+    let _device = authenticate_bearer(&state, &headers).await?;
 
     // The query scope is deliberately discarded: only the server-derived desktop
     // scope decides what this device may see (R4-3). The backend is consulted even
@@ -592,7 +592,7 @@ pub(super) async fn identify_browser_session(
     headers: HeaderMap,
     Query(_query): Query<BrowserSessionsQuery>,
 ) -> Result<Response, (StatusCode, String)> {
-    let _device = authenticate_bearer_or_cookie(&state, &headers).await?;
+    let _device = authenticate_bearer(&state, &headers).await?;
 
     let (scope, inventory) = match authorized_browser_inventory(&state).await {
         Ok(result) => result,
@@ -632,13 +632,13 @@ pub(super) async fn ws_browser_handler(
     if !valid_socket_target(&target) {
         return Err((StatusCode::BAD_REQUEST, "Invalid browser target".into()));
     }
-    let credential = socket_credential(&state, &headers, &query, &target)
+    let token = socket_token(&state, &headers, &query, &target)
         .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
-    let remote = credential.is_remote_device();
-    let device = credential
-        .device_async(&state.auth_manager)
+    let device = state
+        .auth_manager
+        .validate_token_async(&token)
         .await
-        .ok_or((StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
+        .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
 
     // Attachment is validated against the authoritative desktop inventory, not the
     // browser ID the caller happens to name (R4-3).
@@ -668,14 +668,13 @@ pub(super) async fn ws_browser_handler(
         .max_message_size(4 * 1024 * 1024)
         .max_frame_size(4 * 1024 * 1024)
         .on_upgrade(move |socket| async move {
-            let _awake = remote.then(|| auth_state.activity_lease.attach());
+            let _awake = auth_state.activity_lease.attach();
             run_browser_ws_session(
                 socket,
                 browser_id,
                 GatewaySocketContext {
                     device,
                     state: auth_state,
-                    remote,
                 },
                 service_epoch,
                 backend,
@@ -708,11 +707,7 @@ pub(super) async fn run_browser_ws_session(
     admission: Arc<AdmissionController>,
     mut revocation: tokio::sync::watch::Receiver<bool>,
 ) {
-    let GatewaySocketContext {
-        device,
-        state,
-        remote,
-    } = context;
+    let GatewaySocketContext { device, state } = context;
     let connection_id = format!("conn_{}", uuid::Uuid::new_v4());
     // The scope this socket was admitted under. A later desktop scope change
     // invalidates the socket rather than silently re-targeting it (R4-4). A headless tab's
@@ -977,7 +972,7 @@ pub(super) async fn run_browser_ws_session(
                 }
                 match msg {
                     Ok(Message::Text(text)) => {
-                        if remote && browser_frame_is_client_input(&text) {
+                        if browser_frame_is_client_input(&text) {
                             state.activity_lease.touch();
                         }
                         let cancel_token = session.cancel_token.clone();

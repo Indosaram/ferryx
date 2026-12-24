@@ -326,7 +326,7 @@ impl DaemonServer {
             });
         }));
         // Remote desktop consent prompts and session changes reach the GUI the same way; the
-        // GUI re-emits `rd-host-consent` and `rd-host-state-changed` as Tauri events.
+        // GUI re-emits `rd-host-consent`, `rd-host-state-changed` and `rd-host-mic` as Tauri events.
         #[cfg(feature = "remote-desktop")]
         {
             let rd_tx = remote_event_tx.clone();

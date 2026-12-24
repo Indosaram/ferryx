@@ -570,7 +570,7 @@ pub(super) async fn list_legacy_sessions(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<RemoteTerminalSession>>, (StatusCode, String)> {
-    let _device = authenticate_bearer_or_cookie(&state, &headers).await?;
+    let _device = authenticate_bearer(&state, &headers).await?;
 
     let cache = state
         .workspace_snapshot()
@@ -593,7 +593,7 @@ pub(super) async fn get_workspace_state(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Result<Json<RemoteWorkspaceState>, (StatusCode, String)> {
-    let device = authenticate_bearer_or_cookie(&state, &headers).await?;
+    let device = authenticate_bearer(&state, &headers).await?;
 
     let cache = state
         .workspace_snapshot()

@@ -60,37 +60,50 @@ function Chrome({ label, children }: { label: string; children: React.ReactNode 
 }
 
 export function SupervisorVisual() {
-  const step = useCycle(3, 1400);
-  const prompts = [
-    { agent: "claude", ask: "Run the test suite? (y/n)", typed: "yes" },
-    { agent: "codex", ask: "Use pnpm or npm?", typed: "pnpm" },
-    { agent: "claude", ask: "git push --force origin main?", typed: null },
+  const step = useCycle(3, 1500);
+  const frames = [
+    {
+      agent: "claude",
+      line: "Step 2: run cargo test --workspace",
+      kind: "lane" as const,
+      badge: "Turn started · confirmed",
+      footer: "lane active · Slack synced · Take over ready",
+    },
+    {
+      agent: "codex",
+      line: "Use pnpm or npm for workspace?",
+      kind: "question" as const,
+      badge: "Question routed to Inbox · waiting on you",
+      footer: "routed to Inbox & Slack · never answers for you",
+    },
+    {
+      agent: "claude",
+      line: "git push --force origin main?",
+      kind: "question" as const,
+      badge: "Question routed to Inbox · waiting on you",
+      footer: "held for your reply · Take over ready",
+    },
   ];
-  const current = prompts[step];
+  const current = frames[step];
   return (
     <Chrome label="supervisor">
       <div className="flex h-full flex-col justify-center gap-3 px-4 font-mono text-[13px]">
-        <div className="truncate text-white/65">
-          <span className="text-white/85">{current.agent}</span> {current.ask}
+        <div className="truncate text-white/70">
+          <span className="text-white/90">{current.agent}</span> {current.line}
         </div>
         <div
-          className={`flex h-[26px] items-center gap-2 rounded-md px-2.5 text-[12px] transition-colors duration-300 ${current.typed ? "bg-white/[0.12] text-white/90" : "bg-white/[0.05] text-white/70"}`}
+          className={`flex min-h-[28px] items-center gap-2 rounded-md px-2.5 text-[12px] transition-colors duration-300 ${
+            current.kind === "lane"
+              ? "bg-white/[0.12] text-white/90"
+              : "bg-white/[0.06] text-white/80"
+          }`}
         >
-          <Eye className="h-3 w-3 shrink-0" />
-          {current.typed ? (
-            <>
-              <span className="min-w-0 truncate">Supervisor typed</span>
-              <span className="shrink-0 text-emerald-300/80">{current.typed}</span>
-              <span className="ml-auto shrink-0 rounded bg-white/10 px-1.5 text-[12px] text-white/80">Take over</span>
-            </>
-          ) : (
-            <>
-              <span className="shrink-0">Left to you</span>
-              <span className="min-w-0 flex-1 truncate text-white/55">it is in your Inbox</span>
-            </>
-          )}
+          <Eye className="h-3.5 w-3.5 shrink-0" />
+          <span className={`min-w-0 truncate ${current.kind === "lane" ? "text-emerald-300/90" : "text-amber-300/90"}`}>
+            {current.badge}
+          </span>
         </div>
-        <div className="text-[12px] text-white/50">answered {current.typed ? step + 1 : 2} · asked you {current.typed ? 0 : 1}</div>
+        <div className="truncate text-[12px] text-white/65">{current.footer}</div>
       </div>
     </Chrome>
   );
@@ -255,7 +268,7 @@ export function PersistenceVisual() {
             <span className={index <= step ? "text-emerald-300/80" : "text-white/60"}>
               {index <= step ? "✓" : "·"}
             </span>
-            <span className={index <= step ? "text-white/75" : "text-white/45"}>{stage}</span>
+            <span className={index <= step ? "text-white/75" : "text-white/60"}>{stage}</span>
           </div>
         ))}
       </div>

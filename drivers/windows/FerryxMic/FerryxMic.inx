@@ -1,0 +1,120 @@
+;
+; FerryxMic.inx - Ferryx virtual microphone (one WaveRT capture endpoint).
+;
+; Copyright (c) Microsoft Corporation All Rights Reserved
+; Portions Copyright (c) Ferryx contributors.
+; Licensed under the Microsoft Public License (MS-PL); see LICENSE-MS-PL.txt.
+; Derived from SysVAD TabletAudioSample/ComponentizedAudioSample.inx (see UPSTREAM.txt).
+;
+; Installed by "ferryx-rd-host --install-mic-driver <this inf>", which creates the
+; root-enumerated devnode Root\FerryxMic and binds this package to it.
+;
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = MEDIA
+ClassGUID   = {4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+DriverVer   = 01/01/2026,1.0.0.1
+CatalogFile = FerryxMic.cat
+PnpLockDown = 1
+
+[SourceDisksNames]
+222 = %DiskName%,,,""
+
+[SourceDisksFiles]
+ferryxmic.sys = 222
+
+[Manufacturer]
+%MfgName% = FerryxMic,NT$ARCH$.10.0...19041
+
+[FerryxMic.NT$ARCH$.10.0...19041]
+%FerryxMic.DeviceDesc% = FerryxMic, Root\FerryxMic
+
+[DestinationDirs]
+FerryxMic.CopyList = 13
+
+[FerryxMic.CopyList]
+ferryxmic.sys
+
+[FerryxMic.NT]
+Include  = ks.inf,wdmaudio.inf
+Needs    = KS.Registration,WDMAUDIO.Registration
+CopyFiles = FerryxMic.CopyList
+AddReg   = FerryxMic.AddReg
+
+[FerryxMic.NT.Interfaces]
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_Wave%,     FerryxMic.I.Wave
+AddInterface = %KSCATEGORY_REALTIME%, %KSNAME_Wave%,     FerryxMic.I.Wave
+AddInterface = %KSCATEGORY_CAPTURE%,  %KSNAME_Wave%,     FerryxMic.I.Wave
+AddInterface = %KSCATEGORY_AUDIO%,    %KSNAME_Topology%, FerryxMic.I.Topology
+AddInterface = %KSCATEGORY_TOPOLOGY%, %KSNAME_Topology%, FerryxMic.I.Topology
+
+[FerryxMic.AddReg]
+HKR,,AssociatedFilters,,"wdmaud,swmidi,redbook"
+HKR,,Driver,,ferryxmic.sys
+HKR,Drivers,SubClasses,,"wave,mixer"
+HKR,Drivers\wave\wdmaud.drv,Driver,,wdmaud.drv
+HKR,Drivers\mixer\wdmaud.drv,Driver,,wdmaud.drv
+HKR,Drivers\wave\wdmaud.drv,Description,,%FerryxMic.DeviceDesc%
+HKR,Drivers\mixer\wdmaud.drv,Description,,%FerryxMic.DeviceDesc%
+; Endpoint name of the microphone pin (FERRYXMIC_PIN_NAME in ferryxmic.h).
+HKR,%MEDIA_CATEGORIES%\%FerryxMicPinNameGUID%,Name,,%FerryxMic.PinName%
+
+[FerryxMic.I.Wave]
+AddReg = FerryxMic.I.Wave.AddReg
+
+[FerryxMic.I.Wave.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%FerryxMic.Wave.szPname%
+
+[FerryxMic.I.Topology]
+AddReg = FerryxMic.I.Topology.AddReg
+
+[FerryxMic.I.Topology.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%FerryxMic.Topology.szPname%
+
+[FerryxMic.NT.Services]
+AddService = FerryxMic,0x00000002,FerryxMic.Service
+
+[FerryxMic.Service]
+DisplayName   = %FerryxMic.SvcDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\ferryxmic.sys
+
+[FerryxMic.NT.HW]
+AddReg = FerryxMic.HW.AddReg
+
+[FerryxMic.HW.AddReg]
+; FILE_DEVICE_SOUND
+HKR,,DeviceType,0x10001,0x0000001D
+; The audio stack (audiodg runs as LOCAL SERVICE) opens the KS filters, so the
+; device object keeps SysVAD's SDDL_DEVOBJ_SYS_ALL_ADM_RWX_WORLD_RWX_RES_RWX.
+; The driver itself narrows the feeder control interface to
+; D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU).
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GRGWGX;;;BA)(A;;GRGWGX;;;WD)(A;;GRGWGX;;;RC)"
+
+[Strings]
+; Non-localizable
+KSNAME_Wave          = "WaveFerryxMic"
+KSNAME_Topology      = "TopologyFerryxMic"
+Proxy.CLSID          = "{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
+KSCATEGORY_AUDIO     = "{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_CAPTURE   = "{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_REALTIME  = "{EB115FFC-10C8-4964-831D-6DCB02E6F23F}"
+KSCATEGORY_TOPOLOGY  = "{DDA54A40-1E4C-11D1-A050-405705C10000}"
+MEDIA_CATEGORIES     = "MediaCategories"
+FerryxMicPinNameGUID = {17c446c5-92eb-431d-a8a5-72c5d9fb8c9c}
+
+; Localizable
+ProviderName                = "Ferryx"
+MfgName                     = "Ferryx"
+DiskName                    = "Ferryx Microphone Driver Disk"
+FerryxMic.DeviceDesc        = "Ferryx Virtual Audio Device"
+FerryxMic.SvcDesc           = "Ferryx Virtual Audio Device"
+FerryxMic.PinName           = "Ferryx Microphone"
+FerryxMic.Wave.szPname      = "Ferryx Microphone Wave"
+FerryxMic.Topology.szPname  = "Ferryx Microphone Topology"

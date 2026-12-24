@@ -284,14 +284,6 @@ try {
 
     # Match tauri.conf.json resource destinations; never depend on caller CWD.
     $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
-    $distSource = Join-Path $repoRoot "ui/dist"
-    $distIndex = Join-Path $distSource "index.html"
-    if (-not (Test-Path -LiteralPath $distIndex -PathType Leaf)) {
-        throw "ERROR: Required MSIX resource missing: $distIndex"
-    }
-    New-Item -ItemType Directory -Path (Join-Path $stagingDir "ui") | Out-Null
-    Copy-Item -LiteralPath $distSource -Destination (Join-Path $stagingDir "ui/dist") -Recurse
-
     # The bundled Chromium engine payload (browser-engine-automation T1), as tauri.conf.json's
     # bundle resources lay it out: src-tauri/resources/browser-engine/payload -> browser-engine/.
     # The Windows package carries windows-x86_64 only; the release pipeline stages it with

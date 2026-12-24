@@ -70,12 +70,16 @@ fn valid_session_id(session_id: &str) -> bool {
 pub(super) async fn read_processes(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
-    Query(query): Query<ProcessListQuery>,
+    query: Result<Query<ProcessListQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
-    let _admission = match super::workspace_api::admit(state.clone(), headers, false, &id).await {
+    let admission = match super::workspace_api::admit(state.clone(), headers, false, &id).await {
         Ok(admission) => admission,
         Err(refusal) => return refusal.into(),
+    };
+    let Query(query) = match query {
+        Ok(query) => query,
+        Err(_) => return super::session_api::failure("INVALID_REQUEST", &id),
     };
     if let Some(ref sid) = query.session_id {
         if !valid_session_id(sid) {
@@ -85,17 +89,44 @@ pub(super) async fn read_processes(
     let probes = probes(&state);
     let sampler = Arc::clone(&SAMPLER);
     let session_id = query.session_id;
-    let Ok(snapshot) = ferryx_foundation::blocking::run_blocking(move || {
-        Ok(sampler.sample_processes(&probes, session_id.as_deref(), &[]))
-    })
-    .await
-    else {
-        return super::session_api::failure("MACHINE_SERVICE_UNAVAILABLE", &id);
+    let sampled = tokio::time::timeout_at(
+        admission.deadline.into(),
+        ferryx_foundation::blocking::run_blocking(move || {
+            Ok(sampler.sample_processes(&probes, session_id.as_deref(), &[]))
+        }),
+    )
+    .await;
+    let mut snapshot = match sampled {
+        Ok(Ok(snapshot)) => snapshot,
+        Ok(Err(_)) => return super::session_api::failure("MACHINE_SERVICE_UNAVAILABLE", &id),
+        Err(_) => return super::session_api::failure("TIMEOUT", &id),
     };
+    if *admission.revoked.borrow() {
+        return super::session_api::failure("UNAUTHORIZED", &id);
+    }
+    // Enforce PROCESS_LIST_JSON_MAX_BYTES so runaway sessions or long names degrade cleanly to
+    // `truncated: true` instead of exceeding the paired client's response cap.
+    let max_bytes = crate::remote::machine_protocol::PROCESS_LIST_JSON_MAX_BYTES;
+    let mut encoded = match serde_json::to_vec(&snapshot) {
+        Ok(bytes) => bytes,
+        Err(_) => return super::session_api::failure("INTERNAL_ERROR", &id),
+    };
+    while encoded.len() > max_bytes && !snapshot.processes.is_empty() {
+        let keep = snapshot.processes.len() * 3 / 4;
+        snapshot.processes.truncate(keep);
+        snapshot.truncated = true;
+        encoded = match serde_json::to_vec(&snapshot) {
+            Ok(bytes) => bytes,
+            Err(_) => return super::session_api::failure("INTERNAL_ERROR", &id),
+        };
+    }
     (
         StatusCode::OK,
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(snapshot),
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::CONTENT_TYPE, "application/json"),
+        ],
+        encoded,
     )
         .into_response()
 }
@@ -106,7 +137,7 @@ pub(super) async fn kill_process(
     body: axum::body::Bytes,
 ) -> Response {
     let id = uuid::Uuid::new_v4().to_string();
-    let _admission = match super::workspace_api::admit(state.clone(), headers, true, &id).await {
+    let admission = match super::workspace_api::admit(state.clone(), headers, true, &id).await {
         Ok(admission) => admission,
         Err(refusal) => return refusal.into(),
     };
@@ -122,33 +153,41 @@ pub(super) async fn kill_process(
             return super::session_api::failure("INVALID_REQUEST", &id);
         }
     };
-    let result = ferryx_foundation::blocking::run_blocking(move || {
-        Ok(crate::daemon::resource_usage::kill_process(
-            req.pid,
-            req.started_at,
-            &[],
-        ))
-    })
+    let revoked = admission.revoked.clone();
+    let result = tokio::time::timeout_at(
+        admission.deadline.into(),
+        ferryx_foundation::blocking::run_blocking(move || {
+            if *revoked.borrow() {
+                return Ok(Err(KillProcessError::PermissionDenied { pid: req.pid }));
+            }
+            Ok(crate::daemon::resource_usage::kill_process(
+                req.pid,
+                req.started_at,
+                &[],
+            ))
+        }),
+    )
     .await;
     match result {
-        Ok(Ok(())) => (
+        Ok(Ok(Ok(()))) => (
             StatusCode::OK,
             [(header::CACHE_CONTROL, "no-store")],
             Json(serde_json::json!({ "ok": true })),
         )
             .into_response(),
-        Ok(Err(error)) => {
+        Ok(Ok(Err(error))) => {
             let code = match error {
                 KillProcessError::InvalidPid { .. } => "INVALID_REQUEST",
                 KillProcessError::Protected { .. } => "PROCESS_PROTECTED",
                 KillProcessError::NotFound { .. } => "PROCESS_NOT_FOUND",
                 KillProcessError::IdentityMismatch { .. } => "PROCESS_IDENTITY_MISMATCH",
                 KillProcessError::PermissionDenied { .. } => "PERMISSION_DENIED",
-                KillProcessError::Io { .. } => "MACHINE_SERVICE_UNAVAILABLE",
+                KillProcessError::Io { .. } => "INTERNAL_ERROR",
             };
             super::session_api::failure(code, &id)
         }
-        Err(_) => super::session_api::failure("MACHINE_SERVICE_UNAVAILABLE", &id),
+        Ok(Err(_)) => super::session_api::failure("MACHINE_SERVICE_UNAVAILABLE", &id),
+        Err(_) => super::session_api::failure("TIMEOUT", &id),
     }
 }
 
@@ -643,13 +682,29 @@ mod tests {
                 .spawn()
                 .expect("spawn sleep");
             #[cfg(windows)]
-            let mut child = std::process::Command::new("cmd")
-                .args(["/C", "ping -n 60 127.0.0.1 >nul"])
+            let mut child = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 60"])
                 .spawn()
                 .expect("spawn child");
             let child_pid = child.id();
 
-            let listed: ProcessListSnapshot = client
+            // Sample child's started_at directly via ResourceSampler (host-wide list is capped
+            // at 1,000 rows so low-RSS `sleep` can sit past row 1,000 on busy workstations).
+            let direct_probe = crate::daemon::resource_usage::SessionProbe {
+                session_id: "test-http-kill-child".into(),
+                worktree_path: None,
+                pid: Some(child_pid),
+            };
+            let direct_snap =
+                SAMPLER.sample_processes(&[direct_probe], Some("test-http-kill-child"), &[]);
+            let started_at = direct_snap
+                .processes
+                .iter()
+                .find(|p| p.pid == child_pid)
+                .and_then(|p| p.started_at)
+                .expect("spawned child should report started_at");
+
+            let listed_raw: serde_json::Value = client
                 .get(&list_url)
                 .bearer_auth(&machine)
                 .send()
@@ -658,14 +713,12 @@ mod tests {
                 .json()
                 .await
                 .unwrap();
-            let child_row = listed
-                .processes
-                .iter()
-                .find(|p| p.pid == child_pid)
-                .expect("spawned child must appear in process list");
-            let started_at = child_row
-                .started_at
-                .expect("spawned child should report started_at");
+            assert!(
+                listed_raw["unavailable"].is_array(),
+                "unavailable must always serialize as an array"
+            );
+            let listed: ProcessListSnapshot = serde_json::from_value(listed_raw).unwrap();
+            assert!(!listed.processes.is_empty());
 
             let mismatch = client
                 .post(&kill_url)

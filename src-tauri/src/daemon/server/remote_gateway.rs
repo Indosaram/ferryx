@@ -89,7 +89,7 @@ pub(super) async fn refresh_cors_saved_host_origins(
 }
 
 impl DaemonServer {
-    /// Serves `RemoteDesktopHost{Get,Set,Respond}`. The host may block (disk, capture probe,
+    /// Serves `RemoteDesktopHost{Get,Set,MicRefresh,Respond}`. The host may block (disk, capture probe,
     /// thread join), so every call runs on a blocking worker.
     #[cfg(feature = "remote-desktop")]
     pub(super) async fn handle_remote_desktop(&self, request: DaemonRequest) -> DaemonResponse {
@@ -121,7 +121,8 @@ impl DaemonServer {
                 enabled,
                 allow_input,
                 allow_clipboard,
-            } => host.set(enabled, allow_input, allow_clipboard),
+                allow_microphone,
+            } => host.set(enabled, allow_input, allow_clipboard, allow_microphone),
             DaemonRequest::RemoteDesktopHostRespond {
                 request_id,
                 approve,

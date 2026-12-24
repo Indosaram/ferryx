@@ -377,7 +377,10 @@ impl LinuxInputInjector {
                     tracing::warn!(%uinput_err, "uinput unavailable; using X11 XTest input fallback");
                     Ok(Self::X11(x11))
                 }
-                Err(_) => Err(uinput_err),
+                Err(x11_err) => Err(io::Error::new(
+                    uinput_err.kind(),
+                    format!("uinput: {uinput_err}; X11 XTest: {x11_err}"),
+                )),
             },
         }
     }

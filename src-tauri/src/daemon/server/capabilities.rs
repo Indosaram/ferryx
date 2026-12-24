@@ -128,6 +128,8 @@ impl DaemonServer {
         }
         #[cfg(feature = "remote-desktop")]
         capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_CAPABILITY.into());
+        #[cfg(feature = "remote-desktop")]
+        capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_MIC_CAPABILITY.into());
         // Advertised only while this generation holds the broker's writer lock, so a
         // client that sees it can act on the vault instead of retrying.
         if self.vault.is_ready() {

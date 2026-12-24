@@ -1,8 +1,11 @@
 //! Daemon runtime directory, socket-path validation and endpoint discovery shared by client and server.
 
+#[cfg(not(target_os = "windows"))]
+use ferryx_foundation::runtime_paths::dirs_next;
 #[cfg(not(unix))]
 use ferryx_foundation::runtime_paths::get_runtime_dir;
-use ferryx_foundation::runtime_paths::{dirs_next, get_legacy_socket_path, get_socket_path};
+#[cfg(unix)]
+use ferryx_foundation::runtime_paths::{get_legacy_socket_path, get_socket_path};
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
 #[cfg(unix)]

@@ -15,6 +15,7 @@ ensure_bun
 ensure_zig 0.17.0
 ensure_tauri_linux_deps
 ensure_ferryx_linux_deps
+ensure_voice_build_tools
 ensure_sccache
 [ -f src-tauri/vendor/ghostty/build.zig ] || git submodule update --init --recursive --depth 1
 if [ "$(os)" = linux ]; then

@@ -236,7 +236,7 @@ impl RemoteServerHandle {
 ///
 /// Builds the router after binding and publishing `state.bound_address` (when
 /// `track_bound_address` is set) so routes wired inside `create_remote_router` — notably
-/// `attach_router`'s loopback target and web-login cookie naming — see the real bound port even
+/// `attach_router`'s loopback target — see the real bound port even
 /// for loopback-only grant servers and ephemeral (`port == 0`) binds.
 pub(super) async fn bind_and_serve(
     bind_addr: SocketAddr,
@@ -424,7 +424,6 @@ pub(super) async fn start_remote_server_inner(
     // Baseline listener: always loopback, never the wildcard address.
     let loopback_addr: SocketAddr = (std::net::Ipv4Addr::LOCALHOST, config.port).into();
     reference_chat_sweep_recorded_staging(&state);
-    ensure_web_login_service().await;
     let router_state = Arc::clone(&state);
     let (primary_local_addr, shutdown_tx, primary_listener) = bind_and_serve(
         loopback_addr,

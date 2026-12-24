@@ -342,6 +342,37 @@ describe("RemoteDesktopPane", () => {
     expect(invoke).not.toHaveBeenCalledWith("cmd_rd_disconnect", expect.anything());
   });
 
+  it("tells the user the host could not start instead of a generic connect failure", async () => {
+    invoke.mockImplementation(async (command: string) => {
+      if (command === "cmd_rd_connect") throw { code: "RD_HOST_START_FAILED", message: "x", details: {} };
+      return undefined;
+    });
+    render(<RemoteDesktopPane hostId="host-1" label="Studio" visible />);
+    await waitFor(() =>
+      expect(screen.getByTestId("remote-desktop-status")).toHaveTextContent("remote desktop host could not start"),
+    );
+  });
+
+  it("says why the pane is view-only, and clears when input returns", async () => {
+    render(<RemoteDesktopPane hostId="host-1" label="Studio" visible />);
+    await waitFor(() => expect(remoteDesktopStore.getSession("host-1")?.rdSessionId).toBe("rd-1"));
+    act(() => {
+      channels[0].onmessage(statusFrame("connected"));
+      channels[0].onmessage(metaFrame({ inputAllowed: false, inputUnavailable: true }));
+    });
+    expect(screen.getByTestId("rd-view-only")).toHaveAttribute("data-reason", "unavailable");
+    // The native video window covers the canvas's box, so the notice must be laid out outside it.
+    const videoBox = screen.getByTestId("remote-desktop-canvas").parentElement!;
+    expect(videoBox).not.toContainElement(screen.getByTestId("rd-view-only"));
+    expect(screen.getByTestId("rd-view-only").parentElement).toBe(screen.getByTestId("remote-desktop-pane"));
+
+    act(() => channels[0].onmessage(metaFrame({ inputAllowed: false, inputUnavailable: false })));
+    expect(screen.getByTestId("rd-view-only")).toHaveAttribute("data-reason", "not-allowed");
+
+    act(() => channels[0].onmessage(metaFrame({ inputAllowed: true, inputUnavailable: false })));
+    expect(screen.queryByTestId("rd-view-only")).not.toBeInTheDocument();
+  });
+
   it("disconnects only through the explicit Disconnect button", async () => {
     render(<RemoteDesktopPane hostId="host-1" label="Studio" visible />);
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_connect", expect.anything()));
@@ -1186,6 +1217,16 @@ describe("RemoteDesktopPane modal yielding", () => {
     return dialog;
   }
 
+  /** A right-click menu as the app shell draws it, outside the pane. */
+  function openDomMenu() {
+    const menu = document.createElement("div");
+    menu.setAttribute("role", "menu");
+    menu.dataset.slot = "menu-popup";
+    menu.dataset.testModal = "true";
+    document.body.appendChild(menu);
+    return menu;
+  }
+
   async function connectedNativePane() {
     surfaceBackend("wgpu", null, "rd-wgpu");
     const view = render(<RemoteDesktopPane hostId="host-1" label="Studio" visible />);
@@ -1231,14 +1272,48 @@ describe("RemoteDesktopPane modal yielding", () => {
     expect(pane).toHaveAttribute("data-native-terminal-input-owner", "true");
   });
 
+  it.each(["modal", "menu"])("shows current canvas frames while a %s hides the video window off macOS", async (kind) => {
+    const clearRect = vi.fn();
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({ clearRect } as unknown as CanvasRenderingContext2D);
+    const { pane } = await connectedNativePane();
+    await waitFor(() => expect(pane).toHaveAttribute("data-rd-surface-visible", "true"));
+    const canvasRequests = () => invoke.mock.calls
+      .filter(([command]) => command === "cmd_rd_set_options")
+      .map(([, args]) => (args as { options: { canvasPresentation?: boolean } }).options.canvasPresentation)
+      .filter((value) => value !== undefined);
+    // Later requests are the ones made while the video window is on screen.
+    clearRect.mockClear();
+    invoke.mockClear();
+    act(() => channels[0].onmessage(nativePresentedFrame(1280, 720)));
+    expect(canvasRequests()).toEqual([]);
+
+    const overlay = await act(async () => (kind === "menu" ? openDomMenu() : openModal()));
+    await waitFor(() => expect(pane).toHaveAttribute("data-rd-surface-visible", "false"));
+    // The picture from before the video window took over must not show through.
+    expect(clearRect).toHaveBeenCalled();
+    expect(canvasRequests()).toEqual([true]);
+
+    await act(async () => {
+      overlay.remove();
+    });
+    await waitFor(() => expect(pane).toHaveAttribute("data-rd-surface-visible", "true"));
+    expect(canvasRequests()).toEqual([true, false]);
+  });
+
   it("keeps the macOS surface beneath a modal while still suspending input", async () => {
     platform.mac = true;
     const { pane } = await connectedNativePane();
 
     await act(async () => {
       openModal();
+      openDomMenu();
     });
     await waitFor(() => expect(pane).toHaveAttribute("data-rd-interactive", "false"));
+    // The canvas has nothing to stand in for there.
+    expect(invoke).not.toHaveBeenCalledWith("cmd_rd_set_options", {
+      rdSessionId: "rd-wgpu",
+      options: { canvasPresentation: true },
+    });
     // WKWebView paints the dialog over the native view, so the surface may stay up.
     expect(pane).toHaveAttribute("data-rd-surface-visible", "true");
     // Staying painted is not owning input: the modal takes the keys, not this canvas.

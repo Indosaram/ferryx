@@ -3,10 +3,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { RdSessionStats } from "../lib/remoteDesktop";
 
-const { rdStats } = vi.hoisted(() => ({ rdStats: vi.fn() }));
+const { rdStats, useRdMicState } = vi.hoisted(() => ({ rdStats: vi.fn(), useRdMicState: vi.fn() }));
 
-// The HUD talks to the backend only through `rdStats`; every other import is type-only.
-vi.mock("../lib/remoteDesktop", () => ({ rdStats }));
+// The HUD talks to the backend only through these two; every other import is type-only.
+vi.mock("../lib/remoteDesktop", () => ({ rdStats, useRdMicState }));
 
 import { RemoteDesktopStatsOverlay } from "./RemoteDesktopStatsOverlay";
 
@@ -63,6 +63,8 @@ beforeEach(() => {
   vi.useFakeTimers();
   rdStats.mockReset();
   rdStats.mockResolvedValue(stats());
+  useRdMicState.mockReset();
+  useRdMicState.mockReturnValue(null);
 });
 
 afterEach(() => {
@@ -70,7 +72,34 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+function mic(enabled: boolean) {
+  return {
+    rdSessionId: "rd-1",
+    available: true,
+    reason: null,
+    enabled,
+    levelDb: -20,
+    latencyMs: enabled ? 34.25 : null,
+    stats: enabled ? { lossPermille: 52, fecFrames: 7, plcFrames: 2, bufferedMs: 30 } : null,
+  };
+}
+
 describe("RemoteDesktopStatsOverlay", () => {
+  it("shows the microphone uplink readings only while the microphone is on", async () => {
+    useRdMicState.mockReturnValue(mic(false));
+    const view = render(<RemoteDesktopStatsOverlay rdSessionId="rd-1" open visible />);
+    await tick(0);
+    expect(screen.queryByTestId("remote-desktop-stats-mic")).not.toBeInTheDocument();
+
+    useRdMicState.mockReturnValue(mic(true));
+    view.rerender(<RemoteDesktopStatsOverlay rdSessionId="rd-1" open visible />);
+    const section = screen.getByTestId("remote-desktop-stats-mic");
+    expect(section).toHaveTextContent("34.3 ms");
+    expect(section).toHaveTextContent("5.2%");
+    expect(section).toHaveTextContent("7 / 2");
+    expect(section).toHaveTextContent("30 ms");
+  });
+
   it("does not ask for stats unless the HUD is open, visible, and bound to a session", async () => {
     const closed = render(<RemoteDesktopStatsOverlay rdSessionId="rd-1" open={false} visible />);
     await tick(2_000);

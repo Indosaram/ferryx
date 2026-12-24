@@ -47,10 +47,18 @@ ensure_bun
 ensure_zig 0.17.0
 ensure_tauri_linux_deps
 ensure_ferryx_linux_deps
+# Only commands that build voice-processing (src-tauri's default features do) get the voice tools,
+# so every other farm run keeps its environment as it was.
+case "$BF_CMD" in *voice-processing* | *src-tauri*) ensure_voice_build_tools ;; esac
+# The vendored OpenSSL build runs perl ./Configure, and Git Bash's perl lacks Locale::Maketext::Simple;
+# the runner's Strawberry Perl has it (build-test.yml keeps its cargo steps on pwsh for the same reason).
+if [ "$(os)" = windows ] && [ -x /c/Strawberry/perl/bin/perl.exe ]; then
+  export OPENSSL_SRC_PERL='C:\Strawberry\perl\bin\perl.exe'
+fi
 [ -f src-tauri/vendor/ghostty/build.zig ] || git submodule update --init --recursive --depth 1
 # zig's own package fetch fails some of the time on hosted runners; curl with retries does not.
 bash scripts/zig-prefetch.sh src-tauri/vendor/ghostty || echo 'warning: zig package prefetch failed; the ghostty build fetches them itself'
-if [ "$(os)" = linux ]; then
+if [ "$(os)" = linux ] || [ "$(os)" = windows ]; then
   # Multi-GB staticlib/cdylib outputs overflow the runner disk; tests need only the rlib.
   [ -f src-tauri/Cargo.toml ] && sed -i 's/^crate-type = .*/crate-type = ["rlib"]/' src-tauri/Cargo.toml
 fi

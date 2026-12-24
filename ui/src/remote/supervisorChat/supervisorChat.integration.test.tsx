@@ -9,7 +9,7 @@ import { createFakeChatTransport, type FakeChatTransport } from "../../lib/super
 import type { ChatOp, MemoryScope, SupervisorThread, SupervisorTurn } from "../../lib/supervisorChatTypes";
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
-import { useDecisionDeepLink } from "../decisionDeepLink";
+import { NATIVE_OPEN_URL_EVENT, useDecisionDeepLink } from "../decisionDeepLink";
 import { SupervisorSessionStrip } from "../home/SupervisorSessionStrip";
 import type { SupervisorFetch, SupervisorHttpResponse } from "../remoteSupervisor";
 import { PhoneSupervisorHome } from "../supervisorPanel/PhoneSupervisorHome";
@@ -164,16 +164,6 @@ function DeepLinkedWidePanel({ chat }: { readonly chat: PhoneChatInputs }) {
   );
 }
 
-function installWorker() {
-  const listeners = new Set<(event: MessageEvent) => void>();
-  const worker = {
-    addEventListener: (_type: string, listener: (event: MessageEvent) => void) => listeners.add(listener),
-    removeEventListener: (_type: string, listener: (event: MessageEvent) => void) => listeners.delete(listener),
-  };
-  Object.defineProperty(navigator, "serviceWorker", { configurable: true, value: worker });
-  return { post: (data: unknown) => act(() => listeners.forEach((listener) => listener({ data } as MessageEvent))) };
-}
-
 const feed = () => screen.findByRole("log", { name: "Turn feed" });
 
 async function send(prompt: string) {
@@ -189,7 +179,6 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
-  Reflect.deleteProperty(navigator, "serviceWorker");
   window.history.replaceState(null, "", "/");
   act(() => publishPhoneChatPresence(null));
 });
@@ -297,25 +286,25 @@ describe("supervisor chat on the phone surfaces (real surface, fake device route
     const holder = machine("mach-studio", "Mac Studio");
     seedThread(holder.fake, "thr-123", "Release notes");
     window.history.replaceState(null, "", CHAT_LINK);
-    installWorker();
     render(<DeepLinkedWidePanel chat={inputs([holder], holder.machineId)} />);
     await waitFor(async () => expect(within(await feed()).getAllByTestId("chat-turn")).toHaveLength(2));
     expect(holder.fake.calls.some((op) => op.op === "threadDetail" && op.threadId === "thr-123")).toBe(true);
     expect(window.location.search).toBe("");
   });
 
-  it("opens the thread a warm window is told about by the service worker", async () => {
+  it("opens the thread a warm window is told about by the native shell", async () => {
     const holder = machine("mach-studio", "Mac Studio");
     seedThread(holder.fake, "thr-456", "Other thread");
     seedThread(holder.fake, "thr-123", "Release notes");
-    const worker = installWorker();
     render(<DeepLinkedWidePanel chat={inputs([holder], holder.machineId)} />);
-    // The window lands in the latest chat, not the linked one, until the worker names it.
+    // The window lands in the latest chat, not the linked one, until a tap names it.
     const main = await screen.findByTestId("chat-main-panel");
     await waitFor(() => expect(within(main).getByRole("heading", { level: 2 })).toHaveTextContent("Other thread"));
     expect(holder.fake.calls.some((op) => op.op === "threadDetail" && op.threadId === "thr-123")).toBe(false);
 
-    worker.post({ type: "ferryx:open-url", url: CHAT_LINK });
+    act(() => {
+      window.dispatchEvent(new CustomEvent(NATIVE_OPEN_URL_EVENT, { detail: { url: CHAT_LINK } }));
+    });
 
     await waitFor(() => expect(within(screen.getByTestId("chat-main-panel")).getByRole("heading", { level: 2 })).toHaveTextContent("Release notes"));
     await waitFor(() => expect(holder.fake.calls.some((op) => op.op === "threadDetail" && op.threadId === "thr-123")).toBe(true));

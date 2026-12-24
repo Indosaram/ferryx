@@ -9,7 +9,7 @@
 > Verification: an end-to-end v1 direct connection between two real machines was measured on
 > 2026-12-15 (see "End-to-end direct connection between two machines" in the
 > [verification table](#verification-status)).
-> The QUIC offer v2 (LAN, NAT and IPv6 candidates), the WebRTC path for the web client and
+> The QUIC offer v2 (LAN, NAT and IPv6 candidates), the WebRTC path for the mobile app and
 > mobile webview, and the web route chip with relay fallback are not released yet and have not
 > been measured on real machines.
 > Relay-side performance work and the per-item rollback live in
@@ -197,12 +197,12 @@ One UDP socket asks two STUN servers for its mapped address and compares the ful
   and a host that has not measured itself is never skipped.
 - `ferryx-cli direct nat` runs the same classification for this machine (below).
 
-## Web client and mobile webview: WebRTC DataChannel
+## Mobile app: WebRTC DataChannel
 
 Code: `src-tauri/src/remote/webrtc_direct.rs` (host), `ui/src/remote/webrtcCarrier.ts`,
 `ui/src/remote/accountSession.ts` and `ui/src/lib/directPathUpgrade.ts` (client).
 
-Browsers cannot speak QUIC to an arbitrary peer, so the web client (and PWA) uses a WebRTC
+A webview cannot speak QUIC to an arbitrary peer, so the mobile app uses a WebRTC
 DataChannel for its direct path. The same code runs in the mobile companion's webview.
 
 - **Capability.** While `FERRYX_DIRECT_WEBRTC` is not `0` on the host, `GET /api/v1/capabilities`
@@ -239,9 +239,9 @@ DataChannel for its direct path. The same code runs in the mobile companion's we
   (consent freshness). Traffic moves back to the relay first, then the next attempt is scheduled
   after 30 s, doubling up to 30 min; a success resets the backoff.
 
-### Route chip and setting (web client)
+### Route chip and setting (mobile app)
 
-The remote web client's header shows the connection route as a `Direct` or `Relay` chip
+The mobile app's header shows the connection route as a `Direct` or `Relay` chip
 (`data-testid="remote-active-route"`, `ui/src/remote/RemoteApp.tsx`), with the reason beside it
 while the route is the relay. Next to it a "Connection route" selector offers `Auto` and `Relay`;
 `Relay` stores `ferryx.remote.directPath` = `0` in browser storage and drops a live direct path
@@ -294,7 +294,7 @@ failure.
 | `FERRYX_DIRECT_OFFER_V2` | daemon (host) and desktop client | `0`: v1 offers only on that side |
 | `FERRYX_DIRECT_WEBRTC` | daemon (host) | `0`: no `directWebRtcV1`, offers refused with `404` |
 | `FERRYX_DIRECT_AUTO_TRUST` | either machine | `0`: no account-attested pinning (above) |
-| `ferryx.remote.directPath` | web client storage | `0`: the account connection stays on the relay |
+| `ferryx.remote.directPath` | mobile app storage | `0`: the account connection stays on the relay |
 
 Each is read at use time. `FERRYX_DIRECT_OFFER_V2` and `FERRYX_DIRECT_WEBRTC` turn off on `0`
 after trimming whitespace; `FERRYX_DIRECT_AUTO_TRUST` on `0`, `false`, `off` or `no` (trimmed);

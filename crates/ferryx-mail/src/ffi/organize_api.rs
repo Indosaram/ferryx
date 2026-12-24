@@ -1607,7 +1607,7 @@ fn validate_scheduled_at(scheduled_at: &str) -> Result<()> {
             "Invalid scheduled_at format, expected RFC 3339".to_string(),
         ))
     })?;
-    // A short undo-send delay computed on another clock (the remote web client) may arrive a
+    // A short undo-send delay computed on another clock (the mobile app) may arrive a
     // moment late; such a send is simply due at once.
     if dt.with_timezone(&chrono::Utc)
         <= chrono::Utc::now() - chrono::Duration::seconds(SCHEDULE_PAST_GRACE_SECS)

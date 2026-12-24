@@ -53,5 +53,8 @@
 
   <Capabilities>
     <rescap:Capability Name="runFullTrust" />
+    <!-- Remote Desktop viewer microphone. The Store edition cannot install the FerryxMic kernel
+         driver, so it never acts as a virtual-microphone host. -->
+    <DeviceCapability Name="microphone" />
   </Capabilities>
 </Package>

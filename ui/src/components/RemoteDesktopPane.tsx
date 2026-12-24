@@ -121,6 +121,7 @@ import {
 } from "../lib/remoteDesktopToolbarPosition";
 import { RemoteDesktopStatsOverlay } from "./RemoteDesktopStatsOverlay";
 import { readRdPreferences, RemoteDesktopToolbar, writeRdPreference } from "./RemoteDesktopToolbar";
+import { RdMicButton, RdMicDeviceSelect } from "./remoteDesktop/RdMicControls";
 import { loadRdHostQuality, saveRdHostQuality } from "../lib/remoteDesktopPrefs";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -506,6 +507,10 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
       noticeTimerRef.current = null;
     }, 3500);
   }, []);
+  const showMicError = useCallback(
+    (error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))),
+    [showNotice],
+  );
 
   useEffect(() => () => {
     if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
@@ -968,6 +973,25 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
   useEffect(() => {
     reportSurfaceGeometry();
   }, [surfaceVisible, presentBackend, dockControlsInFlow, reportSurfaceGeometry]);
+
+  // A menu or dialog over the video window hides it (off macOS) and shows the canvas instead, whose
+  // picture dates from before the window took over: drop it and ask for the current one.
+  const canvasStandsIn =
+    !isMac && presentBackend === "wgpu" && isConnected && visible && !surfaceVisible;
+  useEffect(() => {
+    if (!rdSessionId || !canvasStandsIn) return;
+    const present = (canvasPresentation: boolean) => {
+      void rdSetOptions(rdSessionId, { canvasPresentation }).catch((error: unknown) => {
+        console.warn("Remote desktop canvas presentation update failed", error);
+      });
+    };
+    const canvas = canvasRef.current;
+    if (canvas && fitModeRef.current !== "actual") {
+      canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
+    }
+    present(true);
+    return () => present(fitModeRef.current === "actual");
+  }, [rdSessionId, canvasStandsIn]);
 
   // The native surface tracks layout through ResizeObserver and monitor-DPR changes through
   // `resize` (ResizeObserver does not fire when only the pixel density changes).
@@ -3176,6 +3200,13 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                 {audioMuted ? <VolumeX className="size-3.5" aria-hidden /> : <Volume2 className="size-3.5" aria-hidden />}
               </button>
 
+              <RdMicButton
+                rdSessionId={rdSessionId}
+                connected={isConnected}
+                className={cn(toolbarBtn(false), "justify-center px-0")}
+                onError={showMicError}
+              />
+
               <button
                 type="button"
                 data-testid="rd-fullscreen-toggle"
@@ -3256,7 +3287,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
               onToggleStats={toggleStats}
               onTogglePointerLock={togglePointerLock}
             />
-            <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-5">
+            <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
               <label className="flex flex-col gap-1 text-[11px] font-medium text-muted-foreground">
                 <span>Cursor</span>
                 <span className="relative">
@@ -3332,6 +3363,14 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                   <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
                 </span>
               </label>
+
+              <RdMicDeviceSelect
+                rdSessionId={rdSessionId}
+                connected={isConnected}
+                open={detailsOpen}
+                className={detailSelectClass}
+                onError={showMicError}
+              />
 
               <div className="flex flex-col justify-end">
                 <label className="flex h-7 cursor-pointer items-center gap-2 rounded-md border border-input bg-background px-2.5 text-[11.5px] font-medium text-foreground transition-colors hover:bg-surface-hover">
@@ -3539,6 +3578,20 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
           </div>
         ) : null}
       </div>
+
+      {/* In flow, not over the video: off macOS the native video window covers its whole box. */}
+      {status === "connected" && (meta?.inputUnavailable || meta?.inputAllowed === false) ? (
+        <div
+          role="status"
+          data-testid="rd-view-only"
+          data-reason={meta.inputUnavailable ? "unavailable" : "not-allowed"}
+          className="shrink-0 border-t border-border/60 bg-background px-3 py-1.5 text-center text-[12.5px] leading-snug text-foreground"
+        >
+          {meta.inputUnavailable
+            ? "View only: this machine cannot accept keyboard or mouse input. Check remote desktop hosting on that machine, then reconnect."
+            : "View only: keyboard and mouse control is not allowed on this connection."}
+        </div>
+      ) : null}
     </div>
   );
 }

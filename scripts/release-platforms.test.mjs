@@ -8,6 +8,7 @@ import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto"
 
 import {
   probeMacbook,
+  probeMacosBuildHost,
   probeOmaki,
   probeMahoWin,
   preflightAll,
@@ -91,6 +92,24 @@ test("createWindowsBuildScript: reads signing secret from a remote file", () => 
   assert.doesNotMatch(script, /TAURI_SIGNING_PRIVATE_KEY\s*=\s*['\"]/);
 });
 
+test("createWindowsBuildScript: without a root the signing secret goes first, then a target that exists", () => {
+  const script = createWindowsBuildScript({
+    workspaceDir: "C:/Users/sook/ferryx-releases/test",
+    plan: { tag: "v2026.09.20.7", msixVersion: "2026.920.7.0", channels: { nsisMigration: true } },
+    hostConfig: {},
+    signingSecretFile: "tauri-signing-secret.json",
+  });
+  const finallyAt = script.indexOf("} finally {\n  if ($cargoTargetLock)");
+  assert.ok(finallyAt > 0, "the build script ends in its cleanup block");
+  const cleanup = script.slice(finallyAt);
+  const secret = cleanup.indexOf("Remove-Item -LiteralPath $signingSecretFile");
+  const env = cleanup.indexOf("Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD");
+  const target = cleanup.indexOf("if ($cargoTarget) { Remove-Item -LiteralPath $cargoTarget -Recurse");
+  assert.ok(secret > 0 && env > secret, "secret file and signing env are cleared");
+  assert.ok(target > env, "the cargo target is removed only after the secrets, and only when it was set");
+  assert.doesNotMatch(cleanup, /^\s*Remove-Item -LiteralPath \$cargoTarget/m);
+});
+
 test("probeMacbook: correctly inspects disk budget and detects insufficiency", async () => {
   const hostConfig = {
     platform: "darwin",
@@ -128,6 +147,122 @@ test("probeMacbook: passes disk check when budget is conservative", async () => 
   assert.ok(typeof result.signing.hasNotaryProfile === "boolean");
   // Ensure no secret or credential is leaked in the signing result
   assert.equal(Object.keys(result.signing).length, 2);
+});
+
+const VOICE_FAILURE = /voice-processing/;
+
+/** A build host behind a fake ssh that runs the probe here, on PATH stubs for the voice-build tools. */
+function voiceHost(t, { meson = "1.9.1", ninja = "1.13.0", llvmTools = true, online = true } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "ferryx-voice-probe-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = join(dir, "bin");
+  mkdirSync(bin);
+  const objcopyDir = join(dir, "sysroot/lib/rustlib/host/bin");
+  mkdirSync(objcopyDir, { recursive: true });
+  if (llvmTools) writeFileSync(join(objcopyDir, "rust-objcopy"), "");
+  const stub = (path, body) => writeFileSync(path, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  const tool = (version) => (version ? `echo ${version}` : "exit 127");
+  stub(join(bin, "meson"), tool(meson));
+  stub(join(bin, "ninja"), tool(ninja));
+  stub(join(bin, "rustc"), `[ "$1" = --print ] && echo '${dir}/sysroot' || echo 'rustc 1.100.1 (fixture)'`);
+  stub(join(bin, "curl"), `echo "$*" >> '${dir}/curl.log'\n${online ? "exit 0" : "exit 6"}`);
+  const packageCache = join(dir, "packagecache");
+  const cargoHome = join(dir, "cargo");
+  mkdirSync(packageCache);
+  stub(join(dir, "ssh"), `export MESON_PACKAGE_CACHE_DIR='${packageCache}' CARGO_HOME='${cargoHome}'\nexec bash -s`);
+  return { dir, bin, packageCache, cargoHome, options: { sshCommand: join(dir, "ssh") } };
+}
+
+const macosBuildHost = (host) => ({ buildSsh: "mac-build", buildRoot: host.dir, minFreeBytes: 1, path: host.bin });
+const linuxHost = (host) => ({ platform: "linux", ssh: "linux-build", root: host.dir, minFreeBytes: 1, path: host.bin });
+
+test("preflight: a host with the WebRTC build tools and sources passes the voice-build check", async (t) => {
+  const host = voiceHost(t);
+  for (const result of [
+    await probeMacosBuildHost(macosBuildHost(host), host.options),
+    await probeOmaki(linuxHost(host), host.options),
+  ]) {
+    assert.deepEqual(result.voiceBuild, { meson: "1.9.1", ninja: "1.13.0", cp: true, llvmTools: true, unreachable: [], ok: true });
+    assert.deepEqual(result.failures.filter((failure) => VOICE_FAILURE.test(failure)), []);
+  }
+});
+
+test("preflight: names each WebRTC build prerequisite a host lacks", async (t) => {
+  const host = voiceHost(t, { meson: "", ninja: "", llvmTools: false, online: false });
+  for (const [where, result] of [
+    ["macOS build host 'mac-build'", await probeMacosBuildHost(macosBuildHost(host), host.options)],
+    ["omaki", await probeOmaki(linuxHost(host), host.options)],
+  ]) {
+    assert.equal(result.voiceBuild.ok, false);
+    const failures = result.failures.filter((failure) => VOICE_FAILURE.test(failure));
+    assert.ok(failures.some((failure) => failure.startsWith(`meson is missing on ${where}`)));
+    assert.ok(failures.some((failure) => failure.startsWith(`ninja is missing on ${where}`)));
+    assert.ok(failures.some((failure) => failure.startsWith(`llvm-tools is missing on ${where}`)));
+    assert.deepEqual(result.voiceBuild.unreachable.map((url) => new URL(url).hostname).sort(), [
+      "github.com",
+      "github.com",
+      "gitlab.freedesktop.org",
+      "wrapdb.mesonbuild.com",
+    ]);
+    assert.equal(failures.length, 7, failures.join("\n"));
+  }
+});
+
+test("preflight: requires meson 0.63 or newer", async (t) => {
+  for (const [version, ok] of [["0.61.2", false], ["0.62.9", false], ["0.63.0", true], ["1.0.0", true]]) {
+    const host = voiceHost(t, { meson: version });
+    const result = await probeMacosBuildHost(macosBuildHost(host), host.options);
+    assert.equal(result.voiceBuild.ok, ok, version);
+    assert.equal(result.failures.some((failure) => failure.startsWith(`meson ${version} on `)), !ok, version);
+  }
+});
+
+test("preflight: an offline host passes with the sources already in the cargo and meson caches", async (t) => {
+  const host = voiceHost(t, { online: false });
+  const cargoToml = readFileSync("crates/ferryx-rd/ferryx-rd-render/Cargo.toml", "utf8");
+  const rev = /^webrtc-audio-processing = .*rev = "([0-9a-f]{7})/m.exec(cargoToml)[1];
+  const submodule = join(
+    host.cargoHome,
+    "git/checkouts/webrtc-audio-processing-0123456789abcdef",
+    rev,
+    "webrtc-audio-processing-sys/webrtc-audio-processing",
+  );
+  mkdirSync(submodule, { recursive: true });
+  writeFileSync(join(submodule, "meson.build"), "");
+  writeFileSync(join(host.packageCache, "abseil-cpp-20240722.0.tar.gz"), "");
+  writeFileSync(join(host.packageCache, "abseil-cpp_20240722.0-3_patch.zip"), "");
+  const result = await probeMacosBuildHost(macosBuildHost(host), host.options);
+  assert.equal(result.voiceBuild.ok, true, result.failures.join("\n"));
+  assert.equal(existsSync(join(host.dir, "curl.log")), false, "nothing is requested when both caches are filled");
+});
+
+test("preflight: reports what the Windows host lacks for the WebRTC build", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "ferryx-voice-win-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const probe = {
+    arch: "X64",
+    freeBytes: 2048,
+    systemFreeBytes: 2048,
+    tools: { bun: "1.4.0", zig: "0.17.0", rust: "1.100.1", cargo: "1.100.1" },
+    windows: { hasVswhere: true, hasLinker: true, hasMakeAppx: true },
+  };
+  const answer = (voice) => {
+    writeFileSync(join(dir, "out"), ["---PROBE_START---", JSON.stringify(probe), "---PROBE_END---", ...voice, ""].join("\r\n"));
+    writeFileSync(join(dir, "ssh"), `#!/bin/sh\ncat '${dir}/out'\n`, { mode: 0o755 });
+    writeFileSync(join(dir, "scp"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    return probeMahoWin(
+      { platform: "win32", ssh: "win-build", root: "C:/releases", minFreeBytes: 1024 },
+      { sshCommand: join(dir, "ssh"), scpCommand: join(dir, "scp") },
+    );
+  };
+  const ready = await answer(["voice.cp=C:\\Git\\usr\\bin\\cp.exe", "voice.meson=1.9.1", "voice.ninja=1.12.0", "voice.objcopy=not-needed"]);
+  assert.equal(ready.ok, true, ready.failures.join("\n"));
+  const lacking = await answer(["voice.cp=", "voice.meson=", "voice.ninja=1.12.0", "voice.objcopy=not-needed", "voice.unreachable=https://wrapdb.mesonbuild.com/x"]);
+  assert.equal(lacking.ok, false);
+  assert.equal(lacking.failures.length, 3, lacking.failures.join("\n"));
+  assert.match(lacking.failures[0], /^meson is missing on maho-win/);
+  assert.match(lacking.failures[1], /^cp is missing on maho-win/);
+  assert.match(lacking.failures[2], /^maho-win cannot download https:\/\/wrapdb\.mesonbuild\.com\/x/);
 });
 
 test("createGitBundles: produces valid standalone git bundles and sha256 digests", () => {
@@ -818,6 +953,9 @@ test("remote builders: wait for foreign cargo/rustc first, keep the host's rustc
   assert.match(windows, /^  \$foreignBuilds = Get-FerryxForeignBuilds$/m);
   assert.match(windows, /Get-CimInstance -ClassName Win32_Process/);
   assert.match(windows, /^\$cargoTargetLockPath = Join-Path 'C:\/rel' 'cargo-target\.lock'$/m);
+  // A short target on the system drive keeps the bundled WebRTC sources under MAX_PATH for cl.exe.
+  assert.match(windows, /^\$cargoTarget = Join-Path \$env:SystemDrive 'fxt\\[0-9a-f]{8}'$/m);
+  assert.doesNotMatch(windows, /Remove-Item -LiteralPath \$cargoTarget/, "the per-root target persists");
   assert.match(windows, /^\$cargoTargetLockCap = 300$/m);
   assert.ok(windows.indexOf("$cargoTargetLockPath") < windows.indexOf("Get-FerryxForeignBuilds"));
   assert.match(windows, /if \(\$cargoTargetLock\) \{ \$cargoTargetLock\.Dispose\(\) \}/);
@@ -1460,7 +1598,7 @@ fi
  * models the real commands (codesign mutates file contents, ditto copies,
  * hdiutil snapshots the staging folder) so DMG contents can be inspected.
  */
-function createMacFinalizeFixture(tmp, { notaryStatus = "Accepted" } = {}) {
+function createMacFinalizeFixture(tmp, { notaryStatus = "Accepted", micDriver = true } = {}) {
   const macosDir = join(tmp, "bundle", "macos");
   const appPath = join(macosDir, "Ferryx.app");
   const payloadDir = join(appPath, "Contents", "Resources", "mhc", "aarch64-apple-darwin", "mhc");
@@ -1469,6 +1607,11 @@ function createMacFinalizeFixture(tmp, { notaryStatus = "Accepted" } = {}) {
   writeFileSync(join(appPath, "Contents", "MacOS", "ferryx"), "macho:main");
   writeFileSync(join(payloadDir, "mhc"), "macho:mhc");
   writeFileSync(join(payloadDir, "README"), "text:readme");
+  if (micDriver) {
+    const driver = join(appPath, "Contents", "Resources", "drivers", "macos", "FerryxMic.driver", "Contents", "MacOS");
+    mkdirSync(driver, { recursive: true });
+    writeFileSync(join(driver, "FerryxMic"), "macho:mic");
+  }
 
   const dmgDir = join(tmp, "bundle", "dmg");
   mkdirSync(dmgDir, { recursive: true });
@@ -2155,6 +2298,35 @@ for (const [dir, file, message] of [
     }
   });
 }
+
+test("finalizeMacosBundle: a Developer ID release without the mic driver fails before signing; ad-hoc builds do not", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "ferryx-mic-required-"));
+  try {
+    const fixture = createMacFinalizeFixture(tmp, { micDriver: false });
+    const args = { appPath: fixture.appPath, dmgPath: null, workspaceDir: fixture.workspaceDir, exec: fixture.exec };
+    assert.throws(
+      () =>
+        finalizeMacosBundle({
+          ...args,
+          signingIdentity: "Developer ID Application: Indo Yoon (5DUM8WPB4C)",
+          notaryProfile: "FerryxNotary",
+          approveNotarization: true,
+        }),
+      /Refusing to produce a macOS release without the virtual microphone driver.*drivers\/macos\/signed/s,
+    );
+    assert.deepEqual(fixture.calls, [], "nothing is signed or submitted");
+
+    // The fixture reports a Developer ID signature; an ad-hoc bundle reports Signature=adhoc.
+    const adhocExec = (command, commandArgs, opts) =>
+      command === "codesign" && commandArgs[0] === "-dv"
+        ? { status: 0, stdout: "", stderr: "Signature=adhoc\n" }
+        : fixture.exec(command, commandArgs, opts);
+    finalizeMacosBundle({ ...args, signingIdentity: "-", exec: adhocExec });
+    finalizeMacosBundle({ ...args, signingIdentity: null });
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
 
 test("finalizeMacosBundle: refuses a signed release that skips notarization", () => {
   // A Developer ID build without a notarization ticket is rejected by Gatekeeper on end-user

@@ -42,6 +42,7 @@ pub const TRAY_ID: &str = "ferryx.tray";
 pub const MAIN_WINDOW_LABEL: &str = "main";
 const MENU_TOGGLE_ID: &str = "ferryx.tray.toggle";
 const MENU_ATTENTION_ID: &str = "ferryx.tray.attention";
+const MENU_MIC_ID: &str = "ferryx.tray.microphone";
 const MENU_QUIT_ID: &str = "ferryx.tray.quit";
 
 /// The tray has not been built yet (startup wiring has not run, or runs later).
@@ -91,10 +92,27 @@ pub fn attention_label(count: u32) -> String {
     }
 }
 
-/// OS objects of a built tray. Both are cheap handles that marshal to the main thread.
+/// "Microphone in use by <guests>" while remote desktop guests talk into this host's virtual
+/// microphone; the tooltip and a menu line show it.
+pub fn microphone_label(guests: &[String]) -> Option<String> {
+    (!guests.is_empty()).then(|| format!("Microphone in use by {}", guests.join(", ")))
+}
+
+/// Everything the tray shows, pushed as one unit so a count update never erases the
+/// microphone line and the other way round.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrayView {
+    count: u32,
+    mic_guests: Vec<String>,
+}
+
+/// OS objects of a built tray. All are cheap handles that marshal to the main thread.
 struct TrayHandles<R: Runtime> {
     tray: TrayIcon<R>,
+    menu: Menu<R>,
     attention_item: MenuItem<R>,
+    /// In the menu only while a guest talks into the microphone.
+    mic_item: MenuItem<R>,
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     base_icon: Image<'static>,
 }
@@ -105,7 +123,9 @@ impl<R: Runtime> Clone for TrayHandles<R> {
     fn clone(&self) -> Self {
         Self {
             tray: self.tray.clone(),
+            menu: self.menu.clone(),
             attention_item: self.attention_item.clone(),
+            mic_item: self.mic_item.clone(),
             base_icon: self.base_icon.clone(),
         }
     }
@@ -121,7 +141,17 @@ enum TrayBackend<R: Runtime> {
 
 struct TrayInner<R: Runtime> {
     status: TrayStatus,
+    mic_guests: Vec<String>,
     backend: TrayBackend<R>,
+}
+
+impl<R: Runtime> TrayInner<R> {
+    fn view(&self) -> TrayView {
+        TrayView {
+            count: self.status.count,
+            mic_guests: self.mic_guests.clone(),
+        }
+    }
 }
 
 /// App-managed tray state. `inner` is never held across a call into the OS tray, so a
@@ -137,6 +167,7 @@ impl<R: Runtime> Default for TrayController<R> {
         Self {
             inner: Mutex::new(TrayInner {
                 status: TrayStatus::unavailable(REASON_NOT_INITIALIZED, 0),
+                mic_guests: Vec::new(),
                 backend: TrayBackend::Pending,
             }),
             apply_lock: Mutex::new(()),
@@ -162,24 +193,34 @@ impl<R: Runtime> TrayController<R> {
         inner.status.clone()
     }
 
-    fn mark_installed(&self, handles: TrayHandles<R>) -> u32 {
+    fn mark_installed(&self, handles: TrayHandles<R>) {
         let mut inner = self.inner.lock();
         inner.backend = TrayBackend::Installed(handles);
         inner.status = TrayStatus::available(inner.status.count);
-        inner.status.count
     }
 
     /// Stores `count` and pushes it to the OS tray when one is installed.
+    pub fn apply_count(&self, count: u32) -> TrayStatus {
+        self.apply(|inner| inner.status.count = count)
+    }
+
+    /// Stores the guests talking into the virtual microphone and pushes them to the OS tray.
+    pub fn apply_mic_guests(&self, guests: Vec<String>) -> TrayStatus {
+        self.apply(|inner| inner.mic_guests = guests)
+    }
+
+    /// Applies `update` to the stored view and pushes the view to the OS tray when one is
+    /// installed.
     ///
-    /// OS writes are serialized by `apply_lock` and always carry the latest stored count, so
-    /// concurrent callers cannot leave a stale count on the tray. A caller that finds the lock
+    /// OS writes are serialized by `apply_lock` and always carry the latest stored view, so
+    /// concurrent callers cannot leave a stale view on the tray. A caller that finds the lock
     /// held returns at once: waiting could deadlock `install` on the main thread against a
     /// holder whose OS call is marshalled to that thread. The holder re-checks the stored
-    /// count after releasing and pushes again when it changed, so no store is lost.
-    pub fn apply_count(&self, count: u32) -> TrayStatus {
+    /// view after releasing and pushes again when it changed, so no store is lost.
+    fn apply(&self, update: impl FnOnce(&mut TrayInner<R>)) -> TrayStatus {
         let handles = {
             let mut inner = self.inner.lock();
-            inner.status.count = count;
+            update(&mut inner);
             let installed: Option<TrayHandles<R>> = match &inner.backend {
                 TrayBackend::Installed(handles) => Some(handles.clone()),
                 TrayBackend::Pending | TrayBackend::Unavailable => None,
@@ -193,13 +234,12 @@ impl<R: Runtime> TrayController<R> {
             let Some(apply) = self.apply_lock.try_lock() else {
                 return self.status();
             };
-            let pushed = self.inner.lock().status.count;
-            let outcome = push_count_to_tray(&handles, pushed);
+            let pushed = self.inner.lock().view();
+            let outcome = push_view_to_tray(&handles, &pushed);
             self.record_push_outcome(outcome);
             drop(apply);
-            let status = self.status();
-            if status.count == pushed {
-                return status;
+            if self.inner.lock().view() == pushed {
+                return self.status();
             }
         }
     }
@@ -213,31 +253,48 @@ impl<R: Runtime> TrayController<R> {
                 }
             }
             Err(error) => {
-                tracing::warn!("failed to update tray attention count: {error}");
+                tracing::warn!("failed to update the tray: {error}");
                 inner.status.reason = Some(REASON_UPDATE_FAILED.to_string());
             }
         }
     }
 }
 
-fn push_count_to_tray<R: Runtime>(handles: &TrayHandles<R>, count: u32) -> tauri::Result<()> {
+fn push_view_to_tray<R: Runtime>(handles: &TrayHandles<R>, view: &TrayView) -> tauri::Result<()> {
+    let count = view.count;
     let label = attention_label(count);
     handles.attention_item.set_text(&label)?;
+    let microphone = microphone_label(&view.mic_guests);
+    let listed = handles.menu.get(MENU_MIC_ID).is_some();
+    match &microphone {
+        Some(text) => {
+            handles.mic_item.set_text(text)?;
+            if !listed {
+                handles.menu.insert(&handles.mic_item, 1)?;
+            }
+        }
+        None if listed => handles.menu.remove(&handles.mic_item)?,
+        None => {}
+    }
+    let tooltip = microphone.unwrap_or(label);
     #[cfg(target_os = "macos")]
     {
-        macos::apply_count(&handles.tray, count)
+        macos::apply_count(&handles.tray, count)?;
+        handles.tray.set_tooltip(Some(&tooltip))
     }
     #[cfg(target_os = "windows")]
     {
-        windows::apply_count(&handles.tray, &handles.base_icon, count, &label)
+        windows::apply_count(&handles.tray, &handles.base_icon, count, &tooltip)
     }
     #[cfg(target_os = "linux")]
     {
+        // AppIndicator has no tooltip; the menu line carries the microphone state.
+        let _ = tooltip;
         linux::apply_count(&handles.tray, count)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
-        let _ = (&handles.tray, &handles.base_icon);
+        let _ = (&handles.tray, &handles.base_icon, tooltip);
         Ok(())
     }
 }
@@ -263,6 +320,13 @@ pub fn set_attention_count<R: Runtime>(app: &AppHandle<R>, count: u32) -> TraySt
     controller(app).apply_count(count)
 }
 
+/// Shows which remote desktop guests talk into this host's virtual microphone (empty clears it).
+///
+/// Blocking for the same reason as [`set_attention_count`].
+pub fn set_microphone_guests<R: Runtime>(app: &AppHandle<R>, guests: Vec<String>) -> TrayStatus {
+    controller(app).apply_mic_guests(guests)
+}
+
 /// Builds the tray once and replays the last recorded count into it. Idempotent: later calls
 /// return the stored status. Never panics: an unsupported platform yields `supported: false`.
 ///
@@ -275,8 +339,8 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> TrayStatus {
     }
     match build_tray(app) {
         Ok(handles) => {
-            let count = state.mark_installed(handles);
-            state.apply_count(count)
+            state.mark_installed(handles);
+            state.apply(|_| {})
         }
         Err(reason) => state.mark_unavailable(reason),
     }
@@ -325,6 +389,7 @@ fn build_tray_icon<R: Runtime>(
         false,
         None::<&str>,
     )?;
+    let mic_item = MenuItem::with_id(app, MENU_MIC_ID, "", false, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, MENU_QUIT_ID, "Quit Ferryx", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&toggle, &attention_item, &separator, &quit])?;
@@ -340,7 +405,9 @@ fn build_tray_icon<R: Runtime>(
     let tray = builder.build(app)?;
     Ok(TrayHandles {
         tray,
+        menu,
         attention_item,
+        mic_item,
         base_icon: icon,
     })
 }
@@ -444,6 +511,37 @@ mod tests {
         assert_eq!(attention_label(1), "Ferryx (1)");
         assert_eq!(attention_label(42), "Ferryx (42)");
         assert_eq!(attention_label(u32::MAX), format!("Ferryx ({})", u32::MAX));
+    }
+
+    #[test]
+    fn microphone_label_names_every_guest_talking() {
+        assert_eq!(microphone_label(&[]), None);
+        assert_eq!(
+            microphone_label(&["MacBook Air".to_owned()]).as_deref(),
+            Some("Microphone in use by MacBook Air")
+        );
+        assert_eq!(
+            microphone_label(&["Air".to_owned(), "Phone".to_owned()]).as_deref(),
+            Some("Microphone in use by Air, Phone")
+        );
+    }
+
+    #[test]
+    fn microphone_guests_and_count_are_kept_side_by_side() {
+        let controller = TrayController::<tauri::test::MockRuntime>::default();
+        controller.apply_count(3);
+        controller.apply_mic_guests(vec!["Air".to_owned()]);
+        let view = controller.inner.lock().view();
+        assert_eq!(
+            view,
+            TrayView {
+                count: 3,
+                mic_guests: vec!["Air".to_owned()],
+            }
+        );
+        controller.apply_mic_guests(Vec::new());
+        assert_eq!(controller.status().count, 3);
+        assert!(controller.inner.lock().view().mic_guests.is_empty());
     }
 
     #[test]
