@@ -613,7 +613,7 @@ async function main() {
     ...Array.from({ length: o.os === "darwin" ? o.xeno : 0 }, (_, n) => host(`xeno-${n}`, true)),
     ...(ctx.store ? providers.map(p => lane("sandbox", p, (batch, alive) => onSandbox(p, batch, ctx, alive))) : []),
     // Gate commands are not limited: there is one of each.
-    ...// One more than that for the second copy of an overdue build.
+    // One more than that for the second copy of an overdue build.
     ...(o.gha ? Array.from({ length: jobs.filter(j => j.kind !== "shard").length + 1 }, (_, n) => lane("gha", `gha-job-${n}`, (batch, alive, signal) => onGha(batch, ctx, alive, signal))) : []),
     ...Array.from({ length: needsBundle ? o.gha : 0 }, (_, n) => lane("gha-shard", `gha-shards-${n}`, (batch, alive, signal) => onGhaShards(batch, ctx, alive, signal))),
   ];
