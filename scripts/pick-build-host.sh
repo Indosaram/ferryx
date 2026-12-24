@@ -428,20 +428,14 @@ if [ -z "$best" ] && [ "${#cloud_hosts[@]}" -gt 0 ]; then
   done
 fi
 
-# Paid fallbacks, in order. Both cost money for a real build; neither is a probe target.
-#   1. Docker Cloud Sandboxes ($250 credit, Medium 4 vCPU/8 GiB $0.280/h, expires 2027-05-06)
-#   2. XenoBox macOS runners (prepaid Project-Maho wallet)
+# The paid fallback costs money for a real build and is never a probe target.
 if [ -z "$best" ]; then
   [ -z "$WANT_OS" ] || echo "no idle host with os $WANT_OS (FERRYX_BUILD_OS=$WANT_OS); wait and retry, never another OS" >&2
   cat >&2 <<'MSG'
 no idle free host and no free cloud sandbox slot (roster lines `<name> cloud <provider> slots=<n>`).
-Paid fallbacks, in this order:
-  1. Docker Cloud Sandboxes  -> scripts/build-on-sbx.sh <slug> -- <command...>
-     $250 credit, Medium (4 vCPU / 8 GiB) at $0.280/h, expires 2027-05-06.
-     Requires: sbx daemon start, then sbx login (check: sbx --cloud diagnose).
-  2. XenoBox macOS runners   -> scripts/xenobox-gate.sh <slug> <rev> -- <command...>
-     macOS only; prepaid Project-Maho wallet (box status), checked before every run.
-Ask the user before spending on either.
+Paid fallback, XenoBox macOS runners -> scripts/xenobox-gate.sh <slug> <rev> -- <command...>
+  macOS only; prepaid Project-Maho wallet (box status), checked before every run.
+Ask the user before spending on it.
 MSG
   [ -z "$WANT_OS" ] || echo "(only $WANT_OS hosts were considered)" >&2
   exit 3

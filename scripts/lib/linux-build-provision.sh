@@ -1,8 +1,8 @@
 set -euo pipefail
 # Provision a fresh Debian/Ubuntu sandbox for a Ferryx Linux build and check the repository
-# out at one revision. Shared by scripts/build-on-sbx.sh (Docker Cloud Sandboxes) and the
-# `cloud` transport of scripts/build-remote.sh (ferryx-cli cloud boxes): both read this file
-# and run it inside the sandbox, so it never runs on the host that reads it.
+# out at one revision. The `cloud` transport of scripts/build-remote.sh (ferryx-cli cloud
+# boxes) reads this file and runs it inside the sandbox, so it never runs on the host that
+# reads it.
 #   $1 = repo url, $2 = revision, $3 = checkout dir (default /work)
 export DEBIAN_FRONTEND=noninteractive
 SUDO=
