@@ -80,7 +80,10 @@ impl WorkspaceWatch {
                 // Full means an invalidation is already pending; closed means unsubscribe.
                 let _ = sender.try_send(());
             })
-            .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE")?;
+            .map_err(|error| {
+                tracing::warn!(%error, "Workspace watcher could not start");
+                "MACHINE_SERVICE_UNAVAILABLE"
+            })?;
         Ok(Self {
             watcher,
             paths: BTreeMap::new(),
@@ -131,7 +134,8 @@ impl WorkspaceWatch {
             }
             for (path, recursive) in &self.paths {
                 if paths.get(path) != Some(recursive) {
-                    self.watcher.unwatch(path).map_err(|_| {
+                    self.watcher.unwatch(path).map_err(|error| {
+                        tracing::warn!(%error, ?path, "Workspace unwatch failed");
                         ferryx_foundation::ipc_error::IpcError::internal(
                             "MACHINE_SERVICE_UNAVAILABLE",
                         )
@@ -149,7 +153,8 @@ impl WorkspaceWatch {
                                 RecursiveMode::NonRecursive
                             },
                         )
-                        .map_err(|_| {
+                        .map_err(|error| {
+                            tracing::warn!(%error, ?path, "Workspace watch failed");
                             ferryx_foundation::ipc_error::IpcError::internal(
                                 "MACHINE_SERVICE_UNAVAILABLE",
                             )
