@@ -250,8 +250,9 @@ function computesdk() {
 }
 
 // The free plan holds one instabox sandbox, so this reuses the one named by FLEET_INSTABOX (a roster
-// host) instead of creating: resumed for the run, cleaned and stopped after it. Its own idle
-// auto-suspend is the deadline that survives a killed client.
+// host) instead of creating: woken for the run, cleaned and stopped after it. It has NO hard
+// deadline: sandbox timeouts are gone and maxRunMinutes is paid, and idle auto-suspend left it
+// running 42 minutes after a killed client. So it only runs when asked for by name.
 function instabox() {
   const cli = async (args, stdin) => {
     const p = Bun.spawn(["instabox", ...args], { stdin: stdin === undefined ? "ignore" : new Blob([stdin]), stdout: "pipe", stderr: "pipe", timeout: 300_000 });
@@ -274,7 +275,7 @@ function instabox() {
       const box = await json(["get", name]);
       const wake = { stopped: "start", suspended: "resume", paused: "resume" }[box.state];
       if (!wake) throw new Error(`instabox ${name} is ${box.state}: someone else is using it`);
-      if (!box.autoSuspendAfterSeconds) throw new Error(`instabox ${name} has no idle auto-suspend, so nothing would stop it`);
+      if (!box.autoSuspendAfterSeconds) throw new Error(`instabox ${name} has no idle auto-suspend, so nothing would ever stop it`);
       const r = await cli([wake, name]);
       if (r.code) throw new Error(`instabox ${wake} ${name}: ${r.out.trim()}`);
       return name;
@@ -294,6 +295,8 @@ export const PROVIDERS = {
   e2b, daytona: () => daytona("DAYTONA_API_KEY"), "daytona-alt": () => daytona("DAYTONA_ALT_API_KEY"),
   freestyle, blaxel, computesdk, instabox,
 };
+// What `run` uses unasked: the providers with their own hard TTL, a free quota and room for the bundle.
+const RUN_DEFAULT = "e2b,daytona,daytona-alt,freestyle";
 
 const r2 = () => new Bun.S3Client({
   endpoint: env("SCCACHE_ENDPOINT"), bucket: env("SCCACHE_BUCKET"), region: "auto",
@@ -395,7 +398,7 @@ export function summary(r) {
 
 async function main() {
   const [mode, ...rest] = process.argv.slice(2);
-  const o = { providers: Object.keys(PROVIDERS).join(","), ttl: "1800", shards: "24", index: "0" };
+  const o = { providers: mode === "run" ? RUN_DEFAULT : Object.keys(PROVIDERS).join(","), ttl: "1800", shards: "24", index: "0" };
   for (let i = 0; i < rest.length; i += 2) o[rest[i].replace(/^--/, "")] = rest[i + 1];
   const names = o.providers.split(",");
   const unknown = names.filter(n => !PROVIDERS[n]);
