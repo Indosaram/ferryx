@@ -622,7 +622,10 @@ until_ok 70 "node-1 down" node_where node-1 'n.state === "down" && n.machines ==
 
 say "start node-1 again and cancel a drain"
 run_block node-1 node-1 "node: start the process"
-until_ok 30 "node-1 active and empty" node_where node-1 'n.state === "active" && n.assignedMachines === 0'
+# It was down, and the order to drain it still stands.
+until_ok 30 "node-1 draining again and empty" node_where node-1 'n.state === "draining" && n.assignedMachines === 0'
+run_block control node-1 "control: cancel the drain"
+node_where node-1 'n.state === "active" && !n.drain' || die "the drain from before the stop was not cancelled"
 # Without a TARGET, as the document says.
 run_block control node-1 "control: drain the node"
 node_where node-1 'n.state === "draining" && n.drain.targetNodeId === "node-0"' || die "node-1 is not draining to node-0"

@@ -269,7 +269,8 @@ and not a deadline: the drain goes on, and the rules above stay the same.
 **The drain never closes a session and never stops the node.** A session that never ends, for example
 an open terminal, stays there until it reaches its own limit: 1 hour, or 24 hours for remote desktop. It can
 take that long until the node is empty. Once `assignedMachines` is 0, you decide whether to wait for the
-sessions or to stop the node now. Stopping it cuts what is left; those clients reconnect through the new node. Ordering the drain again starts the 10 minutes again, and can name another target.
+sessions or to stop the node now. Stopping it cuts what is left; those clients reconnect through the new node.
+Ordering the drain again starts the 10 minutes again, and can name another target.
 
 ```bash
 # node: stop the process
@@ -283,11 +284,9 @@ After 45 s the node is `down`. To use it again, start it:
 sudo systemctl enable --now ferryx-relay-node.service
 ```
 
-Then look at its `state` in `relay node list`. If it is `active`, the node takes machines again; it has none
-yet. If it is `draining`, the drain is still in force, for example because the node was stopped for less than
-45 s. Then activate it.
-
-Activating also cancels a drain while the node is still running. Machines that have moved stay where they are:
+The drain is still in force, however long the node was stopped: with its first heartbeat the node is
+`draining` again and takes no machines. Activate it to end the drain. The same command cancels a drain
+while the node is still running. Machines that have moved stay where they are:
 
 ```bash
 # control: cancel the drain
@@ -435,7 +434,7 @@ their traffic passes control on its way to the node.
 | `NODE_ALREADY_EXISTS`, `NODE_ORIGIN_IN_USE` | A node with this id, or with this origin, is registered | Use another id or origin |
 | `NODE_UNKNOWN` | No such node | `relay node list` |
 | `NODE_REVOKED` | The node was revoked for good; its id cannot be added again either | Use a new id |
-| `NODE_DRAINING`, `NODE_DOWN` | The node takes no machines now | Activate or start it, or use another |
+| `NODE_DRAINING`, `NODE_DOWN` | The node takes no machines now | Activate a node that is `draining`, start one that is `down`, or use another |
 | `MACHINE_OFFLINE` | The machine has no channel to control | Retry when it is online |
 | `HOME_RELAY_UNSUPPORTED` | Home routing is switched off on control, or the machine's Ferryx is too old for nodes | Switch home routing on again ("Roll back"), or update the machine; until then it stays on `node-0` |
 | `ACCOUNT_STORE_READ_ONLY` | This control relay is a warm standby | Use the primary |
