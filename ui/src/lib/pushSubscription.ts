@@ -1,5 +1,6 @@
 import { requestNativePushPermission } from "./tauri";
 import { isMobileCompanion } from "./clientRuntime";
+import { remotePhoneAlertsStorageKey } from "./storageKeys";
 
 /** What the native shell returns: the APNs token and the environment it was minted for. */
 type NativePushRegistration = { token: string; sandbox: boolean };
@@ -21,15 +22,22 @@ export function jsonPost(body: unknown): RequestInit {
   return { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
 }
 
-/** Where push stands in this shell, read without ever prompting for permission. */
-export async function readPhoneAlertState(): Promise<PhoneAlertState> {
-  return isMobileCompanion() ? "disabled" : "unsupported";
+/** Where push stands for one host, read from the remembered opt-in without ever prompting. */
+export async function readPhoneAlertState(hostId: string): Promise<PhoneAlertState> {
+  if (!isMobileCompanion()) return "unsupported";
+  return localStorage.getItem(remotePhoneAlertsStorageKey(hostId)) === null ? "disabled" : "enabled";
+}
+
+/** Drops a host's remembered opt-in, for when this phone stops holding that host's device token. */
+export function forgetPhoneAlerts(hostId: string): void {
+  localStorage.removeItem(remotePhoneAlertsStorageKey(hostId));
 }
 
 /** The "Phone alerts" tap: asks for permission (only here) and registers the APNs token. */
 export async function enablePhoneAlerts(
   request: PushRequest,
   preferences: PhoneAlertPreferences,
+  hostId: string,
 ): Promise<PhoneAlertState> {
   if (!isMobileCompanion()) return "unsupported";
   let registration: NativePushRegistration | null;
@@ -47,18 +55,22 @@ export async function enablePhoneAlerts(
       "/api/v1/push/apns",
       jsonPost({ token: registration.token, sandbox: registration.sandbox, ...preferences }),
     );
-    return res.ok ? "enabled" : "error";
+    if (!res.ok) return "error";
+    localStorage.setItem(remotePhoneAlertsStorageKey(hostId), "1");
+    return "enabled";
   } catch {
     return "error";
   }
 }
 
 /** Removes this device's token on the gateway; the token row is the only record of the opt-in. */
-export async function disablePhoneAlerts(request: PushRequest): Promise<PhoneAlertState> {
+export async function disablePhoneAlerts(request: PushRequest, hostId: string): Promise<PhoneAlertState> {
   if (!isMobileCompanion()) return "unsupported";
   try {
     const res = await request("/api/v1/push/apns/unsubscribe", { method: "POST" });
-    return res.ok ? "disabled" : "error";
+    if (!res.ok) return "error";
+    forgetPhoneAlerts(hostId);
+    return "disabled";
   } catch {
     return "error";
   }

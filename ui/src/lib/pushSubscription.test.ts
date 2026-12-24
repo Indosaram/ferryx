@@ -33,6 +33,7 @@ import {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  localStorage.clear();
   nativeShellState.mobile = false;
   nativeShellState.permission = async () => null;
 });
@@ -53,7 +54,7 @@ describe("pushSubscription on the native iOS shell", () => {
     const request = nativeShell(async () => ({ token: "ab".repeat(32), sandbox: true }), requests);
 
     await expect(
-      enablePhoneAlerts(request as never, { phoneNeedsInput: true, phoneFinishedMode: "longTurns" }),
+      enablePhoneAlerts(request as never, { phoneNeedsInput: true, phoneFinishedMode: "longTurns" }, "host-a"),
     ).resolves.toBe("enabled");
 
     expect(requests).toEqual(["/api/v1/push/apns"]);
@@ -75,7 +76,7 @@ describe("pushSubscription on the native iOS shell", () => {
     const request = nativeShell(async () => null, requests);
 
     await expect(
-      enablePhoneAlerts(request as never, { phoneNeedsInput: true, phoneFinishedMode: "off" }),
+      enablePhoneAlerts(request as never, { phoneNeedsInput: true, phoneFinishedMode: "off" }, "host-a"),
     ).resolves.toBe("error");
     expect(requests).toEqual([]);
   });
@@ -87,7 +88,7 @@ describe("pushSubscription on the native iOS shell", () => {
     }, requests);
 
     await expect(
-      enablePhoneAlerts(request as never, { phoneNeedsInput: true, phoneFinishedMode: "off" }),
+      enablePhoneAlerts(request as never, { phoneNeedsInput: true, phoneFinishedMode: "off" }, "host-a"),
     ).resolves.toBe("error");
     expect(requests).toEqual([]);
   });
@@ -98,25 +99,36 @@ describe("pushSubscription on the native iOS shell", () => {
     const requests: string[] = [];
     const request = nativeShell(async () => ({ token: "ab".repeat(32), sandbox: true }), requests);
 
-    await expect(disablePhoneAlerts(request as never)).resolves.toBe("disabled");
+    await expect(disablePhoneAlerts(request as never, "host-a")).resolves.toBe("disabled");
     expect(requests).toEqual(["/api/v1/push/apns/unsubscribe"]);
+  });
+
+  it("remembers the opt-in per host until it is turned off", async () => {
+    const request = nativeShell(async () => ({ token: "ab".repeat(32), sandbox: true }), []);
+
+    await enablePhoneAlerts(request as never, { phoneNeedsInput: true, phoneFinishedMode: "off" }, "host-a");
+    await expect(readPhoneAlertState("host-a")).resolves.toBe("enabled");
+    await expect(readPhoneAlertState("host-b")).resolves.toBe("disabled");
+
+    await disablePhoneAlerts(request as never, "host-a");
+    await expect(readPhoneAlertState("host-a")).resolves.toBe("disabled");
   });
 
   it("keeps reporting the outage when the gateway refuses the APNs removal", async () => {
     nativeShellState.mobile = true;
     const request = vi.fn(async () => new Response(null, { status: 500 }));
-    await expect(disablePhoneAlerts(request as never)).resolves.toBe("error");
+    await expect(disablePhoneAlerts(request as never, "host-a")).resolves.toBe("error");
     expect(request).toHaveBeenCalledWith("/api/v1/push/apns/unsubscribe", expect.objectContaining({ method: "POST" }));
   });
 });
 
 describe("phone alerts outside the native shell and preferences", () => {
   it("reports unsupported outside the mobile companion without touching Web Push", async () => {
-    await expect(readPhoneAlertState()).resolves.toBe("unsupported");
+    await expect(readPhoneAlertState("host-a")).resolves.toBe("unsupported");
     await expect(
-      enablePhoneAlerts(vi.fn(), { phoneNeedsInput: true, phoneFinishedMode: "longTurns" }),
+      enablePhoneAlerts(vi.fn(), { phoneNeedsInput: true, phoneFinishedMode: "longTurns" }, "host-a"),
     ).resolves.toBe("unsupported");
-    await expect(disablePhoneAlerts(vi.fn())).resolves.toBe("unsupported");
+    await expect(disablePhoneAlerts(vi.fn(), "host-a")).resolves.toBe("unsupported");
   });
 
   it("posts preference changes to the gateway", async () => {

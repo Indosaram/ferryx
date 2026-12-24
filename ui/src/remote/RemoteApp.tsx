@@ -96,7 +96,7 @@ import { listedWorktreeSessions, type RemoteSidebarTarget } from "./RemoteSideba
 import { PhoneAlertsSettings } from "../components/settings/NotificationsSection";
 import { useApplyAppearanceSettings } from "../lib/appearanceSettings";
 import { RemoteAppearanceButton, RemoteAppearanceSheet } from "./appearance/RemoteAppearanceSheet";
-import { muteSessionPush, type PushRequest } from "../lib/pushSubscription";
+import { forgetPhoneAlerts, muteSessionPush, type PushRequest } from "../lib/pushSubscription";
 import type { SidebarViewId } from "../components/sidebar/SidebarViewTabs";
 import { DecisionFocusContext, useDecisionDeepLink, type DecisionFocus } from "./decisionDeepLink";
 import { usePanelPresence } from "./panelPresence";
@@ -2455,6 +2455,7 @@ export const RemoteHostConnection: React.FC<{
     }
     setInitialAccountTarget(null);
     clearRemoteAuthToken(hostId);
+    forgetPhoneAlerts(hostId);
     const host = remoteHostStore.getState().hosts[hostId];
     if (host) remoteHostStore.upsertHost({ ...host, deviceToken: null, authStatus: "unpaired" });
     setToken(null);
@@ -9874,7 +9875,8 @@ export const RemoteHostConnection: React.FC<{
           testId="phone-alerts-sheet"
         >
           <div className="px-2 pb-3">
-            <PhoneAlertsSettings request={phonePushRequest} />
+            {/* The computer the request reaches: an account connection names its machine. */}
+            <PhoneAlertsSettings hostId={activeTunnelConnection?.machine.machineId ?? hostId} request={phonePushRequest} />
           </div>
         </MobileSheet>
       ) : null}

@@ -89,7 +89,7 @@ const FINISHED_MODE_LABEL: Record<PhoneFinishedMode, string> = {
  * Phone alerts for the paired mobile app: registers the device's APNs token and keeps the
  * gateway's copy of the alert preferences in step.
  */
-export function PhoneAlertsSettings({ request }: { request: PushRequest }) {
+export function PhoneAlertsSettings({ request, hostId }: { request: PushRequest; hostId: string }) {
   const { settings, updateSettings } = useNotificationSettings();
   const [state, setState] = useState<PhoneAlertState | null>(null);
   const [busy, setBusy] = useState(false);
@@ -101,11 +101,11 @@ export function PhoneAlertsSettings({ request }: { request: PushRequest }) {
 
   useEffect(() => {
     let cancelled = false;
-    void readPhoneAlertState().then((next) => {
+    void readPhoneAlertState(hostId).then((next) => {
       if (!cancelled) setState(next);
     });
     return () => { cancelled = true; };
-  }, []);
+  }, [hostId]);
 
   const enabled = state === "enabled";
   const unavailable = state === "unsupported";
@@ -114,7 +114,9 @@ export function PhoneAlertsSettings({ request }: { request: PushRequest }) {
     setBusy(true);
     setTestResult(null);
     try {
-      setState(checked ? await enablePhoneAlerts(request, preferences) : await disablePhoneAlerts(request));
+      setState(checked
+        ? await enablePhoneAlerts(request, preferences, hostId)
+        : await disablePhoneAlerts(request, hostId));
     } finally {
       setBusy(false);
     }
