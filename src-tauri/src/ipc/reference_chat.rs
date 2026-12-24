@@ -8,7 +8,7 @@ use tauri::State;
 use crate::daemon::protocol::{
     DaemonRequest, DaemonResponse, DesktopReferenceChatIdentity, DesktopReferenceChatKind,
     DesktopReferenceChatReply, DesktopReferenceChatRequest, ReferenceChatFileOp,
-    DESKTOP_REFERENCE_CHAT_V2_CAPABILITY, PANE_CHAT_FORWARD_CAPABILITY,
+    DESKTOP_REFERENCE_CHAT_V2_CAPABILITY,
 };
 use crate::daemon::DaemonClient;
 use crate::ipc::{IpcError, IpcErrorCode};
@@ -84,24 +84,14 @@ pub async fn cmd_desktop_reference_chat(
     );
     if needs_v2
         && !daemon
-            .supports_capability(DESKTOP_REFERENCE_CHAT_V2_CAPABILITY)
-            .await?
+            .supports_capability_or_false(DESKTOP_REFERENCE_CHAT_V2_CAPABILITY)
+            .await
     {
         return Err(crate::daemon::client::local_daemon_too_old_for_chat());
     }
     let daemon_request = DaemonRequest::ReferenceChat { request };
     let response = if paired {
-        if is_read {
-            if !daemon
-                .supports_capability(PANE_CHAT_FORWARD_CAPABILITY)
-                .await?
-            {
-                return Err(crate::daemon::client::local_daemon_too_old_for_chat());
-            }
-            daemon.send_request(daemon_request).await?
-        } else {
-            daemon.send_pane_chat_forward(daemon_request).await?
-        }
+        daemon.send_pane_chat_forward(daemon_request).await?
     } else if is_read {
         daemon.send_request(daemon_request).await?
     } else {
@@ -192,13 +182,13 @@ async fn forwarded_file(
     if crate::terminal::paired_runtime::Runtime::owns(session_id) {
         return forwarded_reply(daemon.send_pane_chat_forward(request).await);
     }
-    match daemon
-        .supports_capability(DESKTOP_REFERENCE_CHAT_V2_CAPABILITY)
+    if daemon
+        .supports_capability_or_false(DESKTOP_REFERENCE_CHAT_V2_CAPABILITY)
         .await
     {
-        Ok(true) => forwarded_reply(daemon.send_request_one_shot(request).await),
-        Ok(false) => None,
-        Err(error) => Some(daemon_transport_refusal(error)),
+        forwarded_reply(daemon.send_request_one_shot(request).await)
+    } else {
+        None
     }
 }
 
