@@ -160,6 +160,8 @@ ferryx-rd-app = { path = "../crates/ferryx-rd/ferryx-rd-app", optional = true, f
 ferryx-browser-import = { path = "../crates/ferryx-browser-import" }
 ferryx-mail = { path = "../crates/ferryx-mail" }
 ferryx-ptykeeper = { path = "../crates/ferryx-ptykeeper" }
+# Owns the libghostty-vt build and its link directives (`links = "ghostty-vt"`).
+ferryx-vt = { path = "../crates/ferryx-vt" }
 ferryx-browser-engine-protocol = { path = "../crates/browser-engine-protocol" }
 async-trait = "0.1"
 tauri = { version = "2", features = ["macos-private-api", "test", "unstable", "image-png", "devtools"], optional = true }

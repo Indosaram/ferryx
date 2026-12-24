@@ -13,7 +13,7 @@ This directory defines the Phase 1 build contract and verification harness for e
 ## Build Guarantees & Architecture
 
 1. **Structured, Fail-Fast Verification**:
-   - `build.rs` delegates compilation to `build_ghostty::build_ghostty_vt()`.
+   - `crates/ferryx-vt/build.rs` owns the build (`links = "ghostty-vt"`) and delegates compilation to `build_ghostty::build_ghostty_vt()`; `src-tauri` links the library through that crate.
    - All helper paths strictly propagate structured `Result<GhosttyBuildConfig, String>` with zero production `unwrap()` or `expect()`.
    - `verify_zig` validates that `zig` is present in `PATH` (or specified via the `ZIG` environment variable) and that its version starts with `0.17.0`.
    - `verify_submodule_sha` validates that the vendored submodule exists at `src-tauri/vendor/ghostty`, contains `build.zig`, and resolves to commit `7645eb5efb3c147726fc2104f87f0ac2c49681ee`.

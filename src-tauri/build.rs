@@ -1,5 +1,3 @@
-#[path = "native_terminal/build_ghostty.rs"]
-mod build_ghostty;
 mod build_platform;
 
 // Mirrors tauri-build 2.x's windows-app-manifest.xml. Embedded via the linker
@@ -42,12 +40,6 @@ fn main() {
             "cargo:rustc-link-arg-tests=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' publicKeyToken='6595b64144ccf1df' language='*' processorArchitecture='*'"
         );
     }
-    // The remote gateway needs real VT parsing even without native GPU presentation.
-    if let Err(err) = build_ghostty::build_ghostty_vt() {
-        eprintln!("\n[ghostty build error] {err}\n");
-        std::process::exit(1);
-    }
-
     // tauri-build reads `DEP_TAURI_DEV`, which only exists when the `tauri` crate is linked, so
     // the desktop-free CLI build (`--no-default-features`) skips it entirely.
     if std::env::var_os("CARGO_FEATURE_DESKTOP").is_none() {
