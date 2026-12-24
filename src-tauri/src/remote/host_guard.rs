@@ -1,7 +1,7 @@
 //! Outermost pre-CORS HTTP `Host` header DNS-rebinding guard.
 //!
 //! Runs before `CorsLayer`, authentication middleware, and all merged sub-routers
-//! (`remote_desktop`, `web_login`, `attach_router`, `/api/v1/health`, and WebSocket
+//! (`remote_desktop`, `attach_router`, `/api/v1/health`, and WebSocket
 //! upgrade routes) so spoofed or malformed `Host` headers are rejected with HTTP
 //! `403 Forbidden` before any application logic executes.
 
@@ -533,7 +533,7 @@ mod tests {
         ));
 
         let merged_subrouter = Router::new()
-            .route("/web-login/status", get(|| async { StatusCode::OK }))
+            .route("/attach/status", get(|| async { StatusCode::OK }))
             .route("/remote-desktop/status", get(|| async { StatusCode::OK }));
 
         let app = Router::new()
@@ -553,7 +553,7 @@ mod tests {
 
         for path in [
             "/api/v1/health",
-            "/web-login/status",
+            "/attach/status",
             "/remote-desktop/status",
         ] {
             let bad = http
@@ -604,7 +604,7 @@ mod tests {
         for path in [
             "/api/v1/health",
             "/api/v1/capabilities",
-            "/api/v1/web-login/session",
+            "/api/v1/devices",
             "/api/v1/remote-desktop/status",
         ] {
             let resp = http

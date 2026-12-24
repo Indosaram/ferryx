@@ -274,101 +274,18 @@ pub(super) fn extract_token(headers: &HeaderMap) -> Option<String> {
         .map(|token| token.trim().to_string())
 }
 
-/// What authenticated an HTTP request: the bearer in its `Authorization` header or, without one,
-/// the loopback browser session [`token_lifetime_middleware`] verified for this very request.
-///
-/// It is read on the request's own task, where the middleware's task-local is set, so it can be
-/// carried onto a blocking worker or a spawned transaction and checked again there. A Bearer
-/// header always wins: an invalid one is refused, never retried as the cookie.
-#[derive(Clone)]
-enum RequestCredential {
-    Bearer(String),
-    WebSession { device_id: String },
-}
-
-/// Marks a socket ticket minted from a browser session: the ticket map holds this prefix and the
-/// device id where a ticket minted from a bearer holds the bearer. No device bearer has this
-/// form; every socket consumer redeems tickets through [`socket_credential`] or
-/// [`machine_socket_device`], which resolve it to the live device it names.
-const WEB_SESSION_TICKET_PREFIX: &str = "web-session-device:";
-
-impl RequestCredential {
-    fn of(headers: &HeaderMap) -> Option<Self> {
-        match extract_token(headers) {
-            Some(token) => Some(Self::Bearer(token)),
-            None => COOKIE_AUTHENTICATED_DEVICE
-                .try_with(|cookie| Self::WebSession {
-                    device_id: cookie.0.id.clone(),
-                })
-                .ok(),
-        }
-    }
-
-    /// The live device the credential names now; `None` once it is revoked, expired or unknown.
-    fn device(&self, auth: &crate::remote::auth::AuthManager) -> Option<DeviceInfo> {
-        match self {
-            Self::Bearer(token) => auth.validate_token(token).ok(),
-            Self::WebSession { device_id } => auth.live_device(device_id),
-        }
-    }
-
-    /// [`Self::device`] without blocking a runtime worker: a Bearer is validated off the runtime.
-    async fn device_async(
-        &self,
-        auth: &Arc<crate::remote::auth::AuthManager>,
-    ) -> Option<DeviceInfo> {
-        match self {
-            Self::Bearer(token) => auth.validate_token_async(token).await.ok(),
-            Self::WebSession { device_id } => auth.live_device(device_id),
-        }
-    }
-
-    /// The device bearer, which only a Bearer credential has.
-    fn into_bearer(self) -> Option<String> {
-        match self {
-            Self::Bearer(token) => Some(token),
-            Self::WebSession { .. } => None,
-        }
-    }
-
-    /// Whether a paired device's bearer sent this, as opposed to the loopback browser session
-    /// (`web_login.rs`), which only a browser on this machine can hold. Only a remote client keeps
-    /// the host awake, so the awake lease asks this before it counts a request or socket.
-    fn is_remote_device(&self) -> bool {
-        matches!(self, Self::Bearer(_))
-    }
-
-    fn into_ticket_value(self) -> String {
-        match self {
-            Self::Bearer(token) => token,
-            Self::WebSession { device_id } => format!("{WEB_SESSION_TICKET_PREFIX}{device_id}"),
-        }
-    }
-
-    fn from_ticket_value(value: String) -> Self {
-        match value.strip_prefix(WEB_SESSION_TICKET_PREFIX) {
-            Some(device_id) => Self::WebSession {
-                device_id: device_id.to_owned(),
-            },
-            None => Self::Bearer(value),
-        }
-    }
-}
-
-/// The device that sent a web-client request, by its bearer or its verified loopback browser
-/// session cookie, or the 401 these routes answer without one.
-///
-/// Pairing, the browser-login ticket mint and device administration do not use it: they stay
-/// Bearer-only, so a browser session can never mint itself another credential.
-async fn authenticate_bearer_or_cookie(
+/// The device whose bearer sent a request, or the 401 these routes answer without one.
+async fn authenticate_bearer(
     state: &RemoteGatewayState,
     headers: &HeaderMap,
 ) -> Result<DeviceInfo, (StatusCode, String)> {
-    RequestCredential::of(headers)
-        .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?
-        .device_async(&state.auth_manager)
+    let token = extract_token(headers)
+        .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
+    state
+        .auth_manager
+        .validate_token_async(&token)
         .await
-        .ok_or((StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))
+        .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))
 }
 
 /// How long a direct-gateway socket ticket stays redeemable.
@@ -427,23 +344,23 @@ pub(crate) fn valid_socket_target(target: &str) -> bool {
 
 /// Mints a single-use ticket for one WebSocket upgrade.
 ///
-/// The bearer is presented in the `Authorization` header and never appears in a URL; a loopback
-/// browser session presents its cookie and `X-Ferryx-Csrf` instead. The returned ticket is what
-/// the browser puts in the socket query string, so a leaked URL exposes only a one-shot
-/// credential that expires in seconds.
+/// The bearer is presented in the `Authorization` header and never appears in a URL. The returned
+/// ticket is what the client puts in the socket query string, so a leaked URL exposes only a
+/// one-shot credential that expires in seconds.
 async fn issue_socket_ticket(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
     Json(request): Json<SocketTicketRequest>,
 ) -> Result<Json<SocketTicketResponse>, (StatusCode, String)> {
-    let credential = RequestCredential::of(&headers)
+    let token = extract_token(&headers)
         .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".to_string()))?;
-    // Authorize with the real device store, so a revoked or unknown credential cannot
+    // Authorize with the real device store, so a revoked or unknown token cannot
     // trade itself for a working ticket.
-    credential.device_async(&state.auth_manager).await.ok_or((
-        StatusCode::UNAUTHORIZED,
-        "Invalid or revoked token".to_string(),
-    ))?;
+    state
+        .auth_manager
+        .validate_token_async(&token)
+        .await
+        .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
     if !valid_socket_target(&request.target) {
         return Err((StatusCode::BAD_REQUEST, "Unsupported socket target".into()));
     }
@@ -460,10 +377,7 @@ async fn issue_socket_ticket(
                 "Too many pending socket tickets".into(),
             ));
         }
-        tickets.insert(
-            ticket.clone(),
-            (credential.into_ticket_value(), request.target, expires_at),
-        );
+        tickets.insert(ticket.clone(), (token, request.target, expires_at));
     }
     Ok(Json(SocketTicketResponse { ticket, expires_at }))
 }
@@ -482,34 +396,31 @@ pub(super) fn consume_socket_ticket(
     Some(token)
 }
 
-/// Resolves the credential authorizing a WebSocket upgrade.
+/// Resolves the bearer authorizing a WebSocket upgrade.
 ///
 /// A `ticket` is preferred and is single-use: presenting one consumes it, so a
-/// replayed URL cannot open a second socket. The `Authorization` header and a verified
-/// loopback browser session remain accepted so existing clients keep working.
-fn socket_credential(
+/// replayed URL cannot open a second socket. The `Authorization` header remains
+/// accepted so existing clients keep working.
+fn socket_token(
     state: &RemoteGatewayState,
     headers: &HeaderMap,
     query: &AuthQuery,
     target: &str,
-) -> Option<RequestCredential> {
+) -> Option<String> {
     if let Some(ticket) = query.ticket.as_deref() {
         // A supplied ticket must stand on its own; falling back to another
         // credential here would let an invalid ticket be ignored rather than refused.
-        return consume_socket_ticket(state, ticket, target)
-            .map(RequestCredential::from_ticket_value);
+        return consume_socket_ticket(state, ticket, target);
     }
-    RequestCredential::of(headers)
+    extract_token(headers)
 }
 
 /// The live device authorizing a machine socket upgrade (DAG stream, exec, TCP forward, cloud
 /// socket), or the 401 such a route answers.
 ///
-/// A `ticket` is redeemed exactly like [`socket_credential`] redeems one, so a ticket minted from a
-/// verified browser session (`web-session-device:<id>`) is accepted as that session's device
-/// rather than refused as an unknown bearer. Without a ticket the `Authorization` bearer, then a
-/// verified loopback browser session, then the route's legacy query `token` are tried. Whatever
-/// the credential, the device must still be live: a revoked or unknown one fails closed.
+/// A `ticket` is redeemed exactly like [`socket_token`] redeems one. Without a ticket the
+/// `Authorization` bearer, then the route's legacy query `token` are tried. Either way the device
+/// must still be live: a revoked or unknown one fails closed.
 pub(super) async fn machine_socket_device(
     state: &RemoteGatewayState,
     headers: &HeaderMap,
@@ -517,18 +428,17 @@ pub(super) async fn machine_socket_device(
     legacy_token: Option<&str>,
     target: &str,
 ) -> Result<DeviceInfo, (StatusCode, String)> {
-    let credential = match ticket {
-        Some(ticket) => {
-            consume_socket_ticket(state, ticket, target).map(RequestCredential::from_ticket_value)
-        }
-        None => RequestCredential::of(headers)
-            .or_else(|| legacy_token.map(|token| RequestCredential::Bearer(token.to_owned()))),
+    let token = match ticket {
+        Some(ticket) => consume_socket_ticket(state, ticket, target),
+        None => extract_token(headers)
+            .or_else(|| legacy_token.map(str::to_owned)),
     }
     .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".to_string()))?;
-    credential.device_async(&state.auth_manager).await.ok_or((
-        StatusCode::UNAUTHORIZED,
-        "Invalid or revoked token".to_string(),
-    ))
+    state
+        .auth_manager
+        .validate_token_async(&token)
+        .await
+        .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))
 }
 
 async fn health_check() -> Json<HealthResponse> {
@@ -1246,7 +1156,7 @@ async fn list_legacy_sessions(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<RemoteTerminalSession>>, (StatusCode, String)> {
-    let _device = authenticate_bearer_or_cookie(&state, &headers).await?;
+    let _device = authenticate_bearer(&state, &headers).await?;
 
     let cache = state
         .workspace_snapshot()
@@ -1269,7 +1179,7 @@ async fn get_workspace_state(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Result<Json<RemoteWorkspaceState>, (StatusCode, String)> {
-    let device = authenticate_bearer_or_cookie(&state, &headers).await?;
+    let device = authenticate_bearer(&state, &headers).await?;
 
     let cache = state
         .workspace_snapshot()
@@ -1909,7 +1819,7 @@ async fn get_agent_history(
     Query(query): Query<AgentHistoryQuery>,
     headers: HeaderMap,
 ) -> Result<Json<AgentHistoryResponse>, (StatusCode, Json<serde_json::Value>)> {
-    authenticate_bearer_or_cookie(&state, &headers)
+    authenticate_bearer(&state, &headers)
         .await
         .map_err(|_| {
             (
@@ -2111,7 +2021,7 @@ async fn select_workspace(
     headers: HeaderMap,
     Json(payload): Json<RemoteSelectWorkspaceRequest>,
 ) -> Result<Json<RemoteSelectionRequestPayload>, (StatusCode, String)> {
-    let device = authenticate_bearer_or_cookie(&state, &headers).await?;
+    let device = authenticate_bearer(&state, &headers).await?;
 
     if device.permission != DevicePermission::Control {
         return Err((
@@ -2277,12 +2187,13 @@ async fn select_workspace(
 
 fn create_worktree_blocking(
     State(state): State<Arc<RemoteGatewayState>>,
-    credential: &RequestCredential,
+    token: &str,
     Json(payload): Json<RemoteCreateWorktreeRequest>,
 ) -> Result<Json<RemoteWorktreeInfo>, (StatusCode, String)> {
-    let device = credential
-        .device(&state.auth_manager)
-        .ok_or((StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
+    let device = state
+        .auth_manager
+        .validate_token(token)
+        .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
 
     if device.permission != DevicePermission::Control {
         return Err((
@@ -2320,12 +2231,13 @@ fn create_worktree_blocking(
 
 fn delete_worktree_blocking(
     State(state): State<Arc<RemoteGatewayState>>,
-    credential: &RequestCredential,
+    token: &str,
     Json(payload): Json<RemoteDeleteWorktreeRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let device = credential
-        .device(&state.auth_manager)
-        .ok_or((StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
+    let device = state
+        .auth_manager
+        .validate_token(token)
+        .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
 
     if device.permission != DevicePermission::Control {
         return Err((
@@ -2350,14 +2262,12 @@ pub fn machine_token_configured() -> bool {
     std::env::var("FERRYX_MACHINE_TOKEN").is_ok_and(|token| !token.trim().is_empty())
 }
 
-// Device administration stays Bearer-only: a browser session cannot list, revoke or re-role
-// paired devices.
 async fn list_devices(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<DeviceInfo>>, (StatusCode, String)> {
-    let token =
-        extract_token(&headers).ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
+    let token = extract_token(&headers)
+        .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
     let _device = state
         .auth_manager
         .validate_token_async(&token)
@@ -2372,8 +2282,8 @@ async fn revoke_device(
     headers: HeaderMap,
     AxumPath(device_id): AxumPath<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let token =
-        extract_token(&headers).ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
+    let token = extract_token(&headers)
+        .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
     let device = state
         .auth_manager
         .validate_token_async(&token)
@@ -2408,8 +2318,8 @@ async fn set_device_permission(
     AxumPath(device_id): AxumPath<String>,
     body: axum::body::Bytes,
 ) -> Result<Json<DeviceInfo>, (StatusCode, String)> {
-    let token =
-        extract_token(&headers).ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
+    let token = extract_token(&headers)
+        .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
     let device = state
         .auth_manager
         .validate_token_async(&token)
@@ -2457,13 +2367,13 @@ async fn ws_events_handler(
     headers: HeaderMap,
     State(state): State<Arc<RemoteGatewayState>>,
 ) -> Result<Response, (StatusCode, String)> {
-    let credential = socket_credential(&state, &headers, &query, "/api/v1/events")
+    let token = socket_token(&state, &headers, &query, "/api/v1/events")
         .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
-    let remote = credential.is_remote_device();
-    let device = credential
-        .device_async(&state.auth_manager)
+    let device = state
+        .auth_manager
+        .validate_token_async(&token)
         .await
-        .ok_or((StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
+        .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
     let mut revocation = state
         .auth_manager
         .device_revocation(&device.id)
@@ -2483,11 +2393,8 @@ async fn ws_events_handler(
         // excluded) also get prompt bodies on the `panel.session` frames; every other machine
         // device gets state only. The socket asks the policy again for every frame, so a later
         // change takes effect at once.
-        // A predecessor daemon only knows device bearers: for a browser session its rows are
-        // not merged and the inventory is reported partial.
-        let token = credential.into_bearer().unwrap_or_default();
         return Ok(ws.on_upgrade(move |socket| async move {
-            let _awake = remote.then(|| state.activity_lease.attach());
+            let _awake = state.activity_lease.attach();
             let _ = while_device_authorized(
                 &mut revocation,
                 super::machine_events::serve(socket, state, receiver, device, token),
@@ -2503,7 +2410,7 @@ async fn ws_events_handler(
     let history_rx = state.agent_events.subscribe_history();
     let active_selection = state.active_selection();
     Ok(ws.on_upgrade(move |socket| async move {
-        let _awake = remote.then(|| state.activity_lease.attach());
+        let _awake = state.activity_lease.attach();
         let _ = while_device_authorized(
             &mut revocation,
             handle_events_socket(
@@ -2677,7 +2584,7 @@ async fn ws_terminal_handler(
     // "<host_id>::<session_id>" (see `worktree::parse_host_scoped_session_id`). The
     // session backend itself only knows about raw session IDs, so unwrap the scope
     // (if present) before doing any lookups or routing.
-    let credential = socket_credential(
+    let token = socket_token(
         &state,
         &headers,
         &query,
@@ -2689,11 +2596,11 @@ async fn ws_terminal_handler(
         &format!("/api/v1/terminal/{requested_session_id}"),
     )
     .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
-    let remote = credential.is_remote_device();
-    let device = credential
-        .device_async(&state.auth_manager)
+    let device = state
+        .auth_manager
+        .validate_token_async(&token)
         .await
-        .ok_or((StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
+        .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
     let mut revocation = state
         .auth_manager
         .device_revocation(&device.id)
@@ -2709,11 +2616,6 @@ async fn ws_terminal_handler(
                 .router()
                 .find_legacy_peer_for_session(&requested_session_id)
         }) {
-            // The predecessor daemon authenticates the forwarded socket by a device bearer,
-            // which a browser session does not have.
-            let token = credential
-                .into_bearer()
-                .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
             return machine_owner_socket::upgrade(
                 ws,
                 peer,
@@ -2733,7 +2635,6 @@ async fn ws_terminal_handler(
             revocation,
             state,
             json_refusal,
-            remote,
         )
         .await;
     }
@@ -2826,7 +2727,7 @@ async fn ws_terminal_handler(
     .map_err(|_| (StatusCode::NOT_FOUND, "Session not found".into()))?;
 
     Ok(ws.on_upgrade(move |socket| async move {
-        let _awake = remote.then(|| state.activity_lease.attach());
+        let _awake = state.activity_lease.attach();
         let resized = Arc::new(std::sync::atomic::AtomicBool::new(initial_resized));
         let _ = while_device_authorized(
             &mut revocation,
@@ -2837,7 +2738,6 @@ async fn ws_terminal_handler(
                 GatewaySocketContext {
                     device,
                     state: Arc::clone(&state),
-                    remote,
                 },
                 TerminalSocketOptions {
                     render_grid,
@@ -2954,7 +2854,6 @@ async fn machine_terminal_upgrade(
     mut revoked: tokio::sync::watch::Receiver<bool>,
     state: Arc<RemoteGatewayState>,
     json_refusal: bool,
-    remote: bool,
 ) -> Result<Response, (StatusCode, String)> {
     use crate::daemon::session_service::DaemonSessionService;
     if device.permission != DevicePermission::Control {
@@ -3081,7 +2980,7 @@ async fn machine_terminal_upgrade(
         .max_write_buffer_size(1024 * 1024)
         .write_buffer_size(0)
         .on_upgrade(move |socket| async move {
-            let _awake = remote.then(|| state.activity_lease.attach());
+            let _awake = state.activity_lease.attach();
             let session_id = session.target.session_id.clone();
             let device_id = device.id.clone();
             let generation = lease.generation;
@@ -3098,7 +2997,6 @@ async fn machine_terminal_upgrade(
                 GatewaySocketContext {
                     device,
                     state: Arc::clone(&state),
-                    remote,
                 },
                 MachineSocketScope {
                     generation,
@@ -3421,9 +3319,6 @@ where
 struct GatewaySocketContext {
     device: DeviceInfo,
     state: Arc<RemoteGatewayState>,
-    /// A paired device's bearer opened the socket ([`RequestCredential::is_remote_device`]);
-    /// only then does its input keep the host awake. The loopback browser session is local use.
-    remote: bool,
 }
 
 /// The admitted machine socket's identity and options: the generations it speaks for, the fence
@@ -3451,11 +3346,7 @@ async fn handle_machine_terminal_socket(
         resized,
         render_grid,
     } = scope;
-    let GatewaySocketContext {
-        device,
-        state,
-        remote,
-    } = context;
+    let GatewaySocketContext { device, state } = context;
     use crate::remote::protocol::MachineTerminalControl;
     use crate::remote::terminal_wire::{encode_frame, Metadata, ReplayGap};
     use crate::scoped_contracts::Epoch;
@@ -4034,7 +3925,7 @@ async fn handle_machine_terminal_socket(
                 }
                 match message {
                     Message::Binary(bytes) if bytes.len() <= 64 * 1024 => {
-                        note_remote_input(&state, remote, &bytes);
+                        note_remote_input(&state, &bytes);
                         // Typing here makes this viewer the size driver, so its size takes over.
                         if !crate::daemon::session_service::is_terminal_report(&bytes)
                             && services.sessions.claim_remote_size(
@@ -4388,11 +4279,7 @@ async fn handle_terminal_socket(
     context: GatewaySocketContext,
     options: TerminalSocketOptions,
 ) {
-    let GatewaySocketContext {
-        device,
-        state,
-        remote,
-    } = context;
+    let GatewaySocketContext { device, state } = context;
     let TerminalSocketOptions {
         render_grid,
         requested_geometry,
@@ -4458,11 +4345,7 @@ async fn handle_terminal_socket(
             socket,
             session_id,
             attachment,
-            GatewaySocketContext {
-                device,
-                state,
-                remote,
-            },
+            GatewaySocketContext { device, state },
             recovery,
             recovery_state,
             TerminalSocketOptions {
@@ -4570,7 +4453,7 @@ async fn handle_terminal_socket(
                         )
                     });
                     if can_control && !is_outage && !is_ssh {
-                        note_remote_input(&read_state, remote, &bytes);
+                        note_remote_input(&read_state, &bytes);
                         agent_control_service::note_raw_write(&input_marks, &session_id_clone);
                         agent_control_service::note_human_keystrokes_bytes(
                             &session_id_clone,
@@ -4589,7 +4472,7 @@ async fn handle_terminal_socket(
                         if is_ssh {
                             if let ClientControlMessage::RemoteWrite { data, .. } = &ctrl {
                                 if can_control {
-                                    note_remote_input(&read_state, remote, data.as_bytes());
+                                    note_remote_input(&read_state, data.as_bytes());
                                     agent_control_service::note_raw_write(
                                         &input_marks,
                                         &session_id_clone,
@@ -4651,7 +4534,7 @@ async fn handle_terminal_socket(
                             && matches!(ctrl, ClientControlMessage::RemoteWrite { .. })
                         {
                             if let Some(answer) =
-                                local_remote_write(&read_state, &session_id_clone, &ctrl, remote)
+                                local_remote_write(&read_state, &session_id_clone, &ctrl)
                                     .await
                             {
                                 if input_answer_tx.send(answer).await.is_err() {
@@ -4777,11 +4660,11 @@ async fn next_recovery(stream: &mut Option<RecoveryStream>) -> Option<RemoteReco
     }
 }
 
-/// Records remote keyboard input on the awake lease. Only a paired device's input (`remote`)
-/// counts: the loopback browser session is local use. A terminal report (a focus, cursor or colour
-/// answer) is the client's terminal replying to the pane, not the user typing, so it does not.
-fn note_remote_input(state: &RemoteGatewayState, remote: bool, bytes: &[u8]) {
-    if remote && !crate::daemon::session_service::is_terminal_report(bytes) {
+/// Records a paired device's keyboard input on the awake lease. A terminal report (a focus, cursor
+/// or colour answer) is the client's terminal replying to the pane, not the user typing, so it does
+/// not count.
+fn note_remote_input(state: &RemoteGatewayState, bytes: &[u8]) {
+    if !crate::daemon::session_service::is_terminal_report(bytes) {
         state.activity_lease.touch();
     }
 }
@@ -5077,7 +4960,6 @@ async fn local_remote_write(
     state: &RemoteGatewayState,
     session_id: &str,
     control: &ClientControlMessage,
-    remote: bool,
 ) -> Option<Message> {
     use super::input_ack::RemoteWriteRoute;
     let (data, sequenced) = match super::input_ack::route_remote_write(control, session_id)? {
@@ -5111,7 +4993,7 @@ async fn local_remote_write(
     };
     agent_control_service::note_raw_write(&state.agent_events, session_id);
     agent_control_service::note_human_keystrokes_bytes(session_id, data.as_bytes());
-    note_remote_input(state, remote, data.as_bytes());
+    note_remote_input(state, data.as_bytes());
     let answer = match &sequenced {
         None => {
             let _ = state
@@ -5210,11 +5092,7 @@ async fn handle_terminal_grid_socket(
     recovery_state: Arc<parking_lot::RwLock<Option<RemoteRecoveryStatus>>>,
     options: TerminalSocketOptions,
 ) {
-    let GatewaySocketContext {
-        device,
-        state,
-        remote,
-    } = context;
+    let GatewaySocketContext { device, state } = context;
     let TerminalSocketOptions {
         input_ack, resized, ..
     } = options;
@@ -5656,7 +5534,7 @@ async fn handle_terminal_grid_socket(
                         )
                     });
                     if can_control && !is_outage && !is_ssh {
-                        note_remote_input(&read_state, remote, &bytes);
+                        note_remote_input(&read_state, &bytes);
                         agent_control_service::note_raw_write(&input_marks, &session_id_clone);
                         agent_control_service::note_human_keystrokes_bytes(
                             &session_id_clone,
@@ -5675,7 +5553,7 @@ async fn handle_terminal_grid_socket(
                         if is_ssh {
                             if let ClientControlMessage::RemoteWrite { data, .. } = &ctrl {
                                 if can_control {
-                                    note_remote_input(&read_state, remote, data.as_bytes());
+                                    note_remote_input(&read_state, data.as_bytes());
                                     agent_control_service::note_raw_write(
                                         &input_marks,
                                         &session_id_clone,
@@ -5751,7 +5629,7 @@ async fn handle_terminal_grid_socket(
                             && matches!(ctrl, ClientControlMessage::RemoteWrite { .. })
                         {
                             if let Some(answer) =
-                                local_remote_write(&read_state, &session_id_clone, &ctrl, remote)
+                                local_remote_write(&read_state, &session_id_clone, &ctrl)
                                     .await
                             {
                                 if !send_bounded_grid_message(&recv_tx, answer).await {
@@ -6043,15 +5921,14 @@ async fn get_terminal_preferences(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Result<Json<crate::terminal::TerminalPreferences>, (StatusCode, String)> {
-    // Read on this task: the browser session the middleware verified is not visible on the
-    // blocking worker.
-    let credential = RequestCredential::of(&headers)
+    let token = extract_token(&headers)
         .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
     crate::ipc::run_blocking(move || {
         Ok((|| {
-            credential
-                .device(&state.auth_manager)
-                .ok_or((StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
+            state
+                .auth_manager
+                .validate_token(&token)
+                .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
             let preferences = crate::terminal::load_terminal_preferences();
             // This legacy display endpoint is not machine execution configuration.
             let remote = crate::terminal::TerminalPreferences {
@@ -6059,9 +5936,10 @@ async fn get_terminal_preferences(
                 default_shell: None,
                 ..preferences
             };
-            credential
-                .device(&state.auth_manager)
-                .ok_or((StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
+            state
+                .auth_manager
+                .validate_token(&token)
+                .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
             Ok(Json(remote))
         })())
     })
@@ -6072,11 +5950,6 @@ async fn get_terminal_preferences(
             "Preferences unavailable".into(),
         )
     })?
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct PushUnsubscribeRequest {
-    endpoint: String,
 }
 
 fn push_store_error(error: crate::remote::push::PushStoreError) -> (StatusCode, String) {
@@ -6103,46 +5976,14 @@ async fn push_store_write<T: Send + 'static>(
         .map_err(push_store_error)
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct VapidPublicKeyResponse {
-    public_key: String,
-}
-
-async fn push_vapid_public_key(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-) -> Result<Json<VapidPublicKeyResponse>, (StatusCode, String)> {
-    authenticate_bearer_or_cookie(&state, &headers).await?;
-    let keys = state
-        .push
-        .vapid()
-        .await
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))?;
-    Ok(Json(VapidPublicKeyResponse {
-        public_key: keys.public_key().to_string(),
-    }))
-}
-
-async fn push_subscribe(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-    Json(payload): Json<crate::remote::push::PushSubscribeRequest>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let device = authenticate_bearer_or_cookie(&state, &headers).await?;
-    push_store_write(&state, move |store| store.subscribe(&device.id, payload)).await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// `POST /api/v1/push/apns`: an iOS install registers its APNs device token, because a WKWebView
-/// cannot create a Web Push subscription the way a browser does.
+/// `POST /api/v1/push/apns`: an iOS install registers its APNs device token.
 async fn push_apns_subscribe(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
     Json(payload): Json<crate::remote::push::PushApnsSubscribeRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     use crate::remote::apns::ApnsEnvironment;
-    let device = authenticate_bearer_or_cookie(&state, &headers).await?;
+    let device = authenticate_bearer(&state, &headers).await?;
     let environment = if payload.sandbox {
         ApnsEnvironment::Sandbox
     } else {
@@ -6160,19 +6001,6 @@ async fn push_apns_subscribe(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn push_unsubscribe(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-    Json(payload): Json<PushUnsubscribeRequest>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let device = authenticate_bearer_or_cookie(&state, &headers).await?;
-    push_store_write(&state, move |store| {
-        store.unsubscribe(&device.id, &payload.endpoint)
-    })
-    .await?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
 /// `POST /api/v1/push/apns/unsubscribe`: the iOS install stops receiving alerts. Apple has no
 /// push endpoint to delete, so the only record is the stored row: without this the token stays
 /// registered and the phone keeps getting decision alerts after the user switched them off.
@@ -6181,7 +6009,7 @@ async fn push_apns_unsubscribe(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let device = authenticate_bearer_or_cookie(&state, &headers).await?;
+    let device = authenticate_bearer(&state, &headers).await?;
     push_store_write(&state, move |store| store.revoke_apns_device(&device.id)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -6191,7 +6019,7 @@ async fn push_preferences(
     headers: HeaderMap,
     Json(payload): Json<crate::remote::push::PushPreferences>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let device = authenticate_bearer_or_cookie(&state, &headers).await?;
+    let device = authenticate_bearer(&state, &headers).await?;
     let updated = push_store_write(&state, move |store| {
         store.set_preferences(&device.id, &payload)
     })
@@ -6219,7 +6047,7 @@ async fn push_session_mute(
     headers: HeaderMap,
     Json(payload): Json<SessionMuteRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let device = authenticate_bearer_or_cookie(&state, &headers).await?;
+    let device = authenticate_bearer(&state, &headers).await?;
     if device.permission != DevicePermission::Control {
         return Err((StatusCode::FORBIDDEN, "Control permission required".into()));
     }
@@ -6255,7 +6083,7 @@ async fn push_panel_presence(
     headers: HeaderMap,
     Json(payload): Json<PanelPresenceRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let device = authenticate_bearer_or_cookie(&state, &headers).await?;
+    let device = authenticate_bearer(&state, &headers).await?;
     state.set_panel_presence(
         &device.id,
         payload.visible,
@@ -6275,32 +6103,29 @@ struct PushTestResponse {
     removed: usize,
 }
 
-/// Sends one test push to every subscription of the calling device, over both transports.
+/// Sends one test push to every registration of the calling device.
 /// Desktop focus does not hold it back: the user asked for it.
 async fn push_test(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Result<Json<PushTestResponse>, (StatusCode, String)> {
     use crate::remote::push::{AgentStateNotification, SendOutcome};
-    let device = authenticate_bearer_or_cookie(&state, &headers).await?;
-    let targets = state.push.store.for_device(&device.id);
-    // An iOS install has no PushManager and registers only an APNs token, so a Web Push only
-    // lookup would answer 404 to exactly the phone whose settings button asked.
+    let device = authenticate_bearer(&state, &headers).await?;
     let apns_targets = state.push.store.apns_for_device(&device.id);
-    let apns = if apns_targets.is_empty() {
-        None
-    } else {
-        state.push.apns().await
-    };
-    let any_apns = apns.is_some();
-    if (targets.is_empty() && apns_targets.is_empty())
-        || state.auth_manager.live_device(&device.id).is_none()
-    {
+    if apns_targets.is_empty() || state.auth_manager.live_device(&device.id).is_none() {
         return Err((
             StatusCode::NOT_FOUND,
             "No push subscription for this device".into(),
         ));
     }
+    // A token is registered but this daemon holds no Apple key, so nothing can be sent to it.
+    // Answering 200 would tell the phone its alerts work when the alert never left here.
+    let Some(sender) = state.push.apns().await else {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            "APNs is not configured on this computer, so the test alert was not sent".into(),
+        ));
+    };
     let notification = AgentStateNotification {
         agent_id: String::new(),
         agent_name: "Ferryx".into(),
@@ -6310,46 +6135,26 @@ async fn push_test(
         body: "Phone alerts are working.".into(),
         url: None,
     };
-    let mut outcomes = futures_util::future::join_all(
-        targets
+    let outcomes = futures_util::future::join_all(
+        apns_targets
             .iter()
-            .map(|sub| state.push.send(sub, &notification)),
+            .map(|sub| state.push.send_apns(&sender, sub, &notification)),
     )
     .await;
-    if let Some(sender) = &apns {
-        outcomes.extend(
-            futures_util::future::join_all(
-                apns_targets
-                    .iter()
-                    .map(|sub| state.push.send_apns(sender, sub, &notification)),
-            )
-            .await,
-        );
-    }
     let delivered = outcomes
         .iter()
         .filter(|o| **o == SendOutcome::Delivered)
         .count();
     let removed = outcomes.iter().filter(|o| **o == SendOutcome::Gone).count();
-    if delivered == 0 {
-        // A token is registered but this daemon holds no Apple key, so nothing could be sent to
-        // it. Answering 200 would tell the phone its alerts work when the alert never left here.
-        if !apns_targets.is_empty() && !any_apns {
-            return Err((
-                StatusCode::BAD_GATEWAY,
-                "APNs is not configured on this computer, so the test alert was not sent".into(),
-            ));
-        }
-        if removed < outcomes.len() {
-            let reason = outcomes
-                .iter()
-                .find_map(|outcome| match outcome {
-                    SendOutcome::Failed(reason) => Some(reason.clone()),
-                    _ => None,
-                })
-                .unwrap_or_default();
-            return Err((StatusCode::BAD_GATEWAY, reason));
-        }
+    if delivered == 0 && removed < outcomes.len() {
+        let reason = outcomes
+            .iter()
+            .find_map(|outcome| match outcome {
+                SendOutcome::Failed(reason) => Some(reason.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        return Err((StatusCode::BAD_GATEWAY, reason));
     }
     Ok(Json(PushTestResponse {
         sent: outcomes.len(),
@@ -6427,17 +6232,16 @@ pub(super) fn authenticate_machine_request(
     if let Ok(device) = DESKTOP_REFERENCE_TRUST.try_with(DeviceInfo::clone) {
         return Ok(device);
     }
-    RequestCredential::of(headers)
-        .and_then(|credential| credential.device(&state.auth_manager))
+    extract_token(headers)
+        .and_then(|token| state.auth_manager.validate_token(&token).ok())
         .ok_or_else(|| Box::new(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED")))
 }
 
 /// Whether the request in scope came from a paired remote device: a device bearer, not the
-/// loopback browser session and not the desktop's own chat running in-process under
-/// [`DESKTOP_REFERENCE_TRUST`]. Only such a request starts a turn that keeps the host awake.
+/// desktop's own chat running in-process under [`DESKTOP_REFERENCE_TRUST`]. Only such a request
+/// starts a turn that keeps the host awake.
 fn request_is_remote_device(headers: &HeaderMap) -> bool {
-    DESKTOP_REFERENCE_TRUST.try_with(|_| ()).is_err()
-        && RequestCredential::of(headers).is_some_and(|credential| credential.is_remote_device())
+    DESKTOP_REFERENCE_TRUST.try_with(|_| ()).is_err() && extract_token(headers).is_some()
 }
 
 pub(super) async fn authenticate_machine_request_async(
@@ -6447,14 +6251,13 @@ pub(super) async fn authenticate_machine_request_async(
     if let Ok(device) = DESKTOP_REFERENCE_TRUST.try_with(DeviceInfo::clone) {
         return Ok(device);
     }
-    // The same credential as [`authenticate_machine_request`]: the bearer, or without one the
-    // browser session cookie the middleware verified for this request.
-    let credential = RequestCredential::of(headers)
+    let token = extract_token(headers)
         .ok_or_else(|| Box::new(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED")))?;
-    credential
-        .device_async(&state.auth_manager)
+    state
+        .auth_manager
+        .validate_token_async(&token)
         .await
-        .ok_or_else(|| Box::new(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED")))
+        .map_err(|_| Box::new(machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED")))
 }
 
 /// The response an HTTP adapter refuses a request with, boxed so `Result<_, Refusal>` stays
@@ -6938,17 +6741,18 @@ async fn list_sessions(
     uri: axum::http::Uri,
 ) -> Result<Response, Refusal> {
     let auth_state = state.clone();
-    // Read on this task: the browser session the middleware verified is not visible on the
-    // blocking worker.
-    let credential = RequestCredential::of(&headers);
+    let token = extract_token(&headers);
     // This is an existing legacy route: until a grant selects the machine
     // projection, retain its original missing/invalid-credential response.
     let device = crate::ipc::run_blocking(move || {
         Ok((|| -> Result<DeviceInfo, Refusal> {
-            credential
-                .ok_or_else(|| (StatusCode::UNAUTHORIZED, "Missing auth token").into_response())?
-                .device(&auth_state.auth_manager)
-                .ok_or_else(|| {
+            let token = token.ok_or_else(|| {
+                (StatusCode::UNAUTHORIZED, "Missing auth token").into_response()
+            })?;
+            auth_state
+                .auth_manager
+                .validate_token(&token)
+                .map_err(|_| {
                     (StatusCode::UNAUTHORIZED, "Invalid or revoked token")
                         .into_response()
                         .into()
@@ -7009,10 +6813,8 @@ async fn worktree_mutation_boundary(
 ) -> Result<Response, Refusal> {
     let deadline = std::time::Instant::now() + Duration::from_secs(40);
     let auth_state = state.clone();
-    // Read on this task: the browser session the middleware verified is not visible on the
-    // blocking workers below.
-    let credential = RequestCredential::of(&headers);
-    let auth_credential = credential.clone();
+    let token = extract_token(&headers);
+    let auth_token = token.clone();
     let permit = super::workspace_api::AUTH_SLOTS
         .clone()
         .try_acquire_owned()
@@ -7021,8 +6823,8 @@ async fn worktree_mutation_boundary(
         Duration::from_secs(10),
         crate::ipc::run_blocking(move || {
             let _permit = permit;
-            Ok(auth_credential
-                .and_then(|credential| credential.device(&auth_state.auth_manager))
+            Ok(auth_token
+                .and_then(|token| auth_state.auth_manager.validate_token(&token).ok())
                 .ok_or_else(|| machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED")))
         }),
     )
@@ -7094,22 +6896,23 @@ async fn worktree_mutation_boundary(
             budget,
             || -> Result<Response, Refusal> {
                 let auth_state = state.clone();
-                let credential = credential
+                let token = token
                     .ok_or_else(|| machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED"))?;
                 let response = if delete {
                     let payload = serde_json::from_slice::<RemoteDeleteWorktreeRequest>(&body)
                         .map_err(|_| machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST"))?;
-                    delete_worktree_blocking(State(state), &credential, Json(payload))
+                    delete_worktree_blocking(State(state), &token, Json(payload))
                         .into_response()
                 } else {
                     let payload = serde_json::from_slice::<RemoteCreateWorktreeRequest>(&body)
                         .map_err(|_| machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST"))?;
-                    create_worktree_blocking(State(state), &credential, Json(payload))
+                    create_worktree_blocking(State(state), &token, Json(payload))
                         .into_response()
                 };
-                credential
-                    .device(&auth_state.auth_manager)
-                    .ok_or_else(|| machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED"))?;
+                auth_state
+                    .auth_manager
+                    .validate_token(&token)
+                    .map_err(|_| machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED"))?;
                 Ok(response)
             },
         ))
@@ -7137,7 +6940,7 @@ async fn worktree_list_boundary(
     headers: HeaderMap,
     uri: axum::http::Uri,
 ) -> Response {
-    let Ok(device) = authenticate_bearer_or_cookie(&state, &headers).await else {
+    let Ok(device) = authenticate_bearer(&state, &headers).await else {
         return machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED");
     };
 
@@ -7576,9 +7379,7 @@ async fn worktree_file_read_boundary(
     use super::worktree_file_read::{self as wfr, ReadRoot, WorktreeFileReadError as E};
     let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
     let gateway_timeout = || machine_error(StatusCode::GATEWAY_TIMEOUT, "TIMEOUT");
-    // Read on this task: the browser session the middleware verified is not visible on the
-    // blocking workers below.
-    let credential = RequestCredential::of(&headers);
+    let token = extract_token(&headers);
     let permit = super::workspace_api::AUTH_SLOTS
         .clone()
         .try_acquire_owned()
@@ -7588,8 +7389,8 @@ async fn worktree_file_read_boundary(
         deadline,
         crate::ipc::run_blocking(move || {
             let _permit = permit;
-            Ok(credential
-                .and_then(|credential| credential.device(&auth_state.auth_manager))
+            Ok(token
+                .and_then(|token| auth_state.auth_manager.validate_token(&token).ok())
                 .and_then(|device| {
                     let revoked = auth_state.auth_manager.device_revocation(&device.id).ok()?;
                     Some((device, revoked))
@@ -8674,7 +8475,7 @@ async fn browser_command(
     headers: HeaderMap,
     Json(body): Json<BrowserCommandBody>,
 ) -> Result<Response, (StatusCode, String)> {
-    let device = authenticate_bearer_or_cookie(&state, &headers).await?;
+    let device = authenticate_bearer(&state, &headers).await?;
 
     // A command acts on one browser inside the desktop's published scope, so an absent scope
     // is refused rather than defaulted: no scope means nothing is shared right now. The browser
@@ -8986,7 +8787,7 @@ async fn headless_browser_for_control(
     state: &RemoteGatewayState,
     headers: &HeaderMap,
 ) -> Result<Arc<super::headless_browser_backend::HeadlessBrowserBackend>, Refusal> {
-    let device = authenticate_bearer_or_cookie(state, headers)
+    let device = authenticate_bearer(state, headers)
         .await
         .map_err(|(status, message)| headless_route_refusal(status, "UNAUTHORIZED", &message))?;
     if device.permission != DevicePermission::Control {
@@ -9025,7 +8826,7 @@ async fn open_headless_browser_session(
         body.width.unwrap_or(default_width),
         body.height.unwrap_or(default_height),
     );
-    // Only a paired device's tab keeps the host awake; the loopback session is desktop use.
+    // Only a paired device's tab keeps the host awake.
     let awake = request_is_remote_device(&headers).then_some(&state.activity_lease);
     let session = headless
         .open_tab(&body.url, viewport, awake)
@@ -9174,7 +8975,7 @@ async fn list_browser_sessions(
     headers: HeaderMap,
     Query(_query): Query<BrowserSessionsQuery>,
 ) -> Result<Response, (StatusCode, String)> {
-    let _device = authenticate_bearer_or_cookie(&state, &headers).await?;
+    let _device = authenticate_bearer(&state, &headers).await?;
 
     // The query scope is deliberately discarded: only the server-derived desktop
     // scope decides what this device may see (R4-3). The backend is consulted even
@@ -9204,7 +9005,7 @@ async fn identify_browser_session(
     headers: HeaderMap,
     Query(_query): Query<BrowserSessionsQuery>,
 ) -> Result<Response, (StatusCode, String)> {
-    let _device = authenticate_bearer_or_cookie(&state, &headers).await?;
+    let _device = authenticate_bearer(&state, &headers).await?;
 
     let (scope, inventory) = match authorized_browser_inventory(&state).await {
         Ok(result) => result,
@@ -9244,13 +9045,13 @@ async fn ws_browser_handler(
     if !valid_socket_target(&target) {
         return Err((StatusCode::BAD_REQUEST, "Invalid browser target".into()));
     }
-    let credential = socket_credential(&state, &headers, &query, &target)
+    let token = socket_token(&state, &headers, &query, &target)
         .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
-    let remote = credential.is_remote_device();
-    let device = credential
-        .device_async(&state.auth_manager)
+    let device = state
+        .auth_manager
+        .validate_token_async(&token)
         .await
-        .ok_or((StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
+        .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
 
     // Attachment is validated against the authoritative desktop inventory, not the
     // browser ID the caller happens to name (R4-3).
@@ -9280,14 +9081,13 @@ async fn ws_browser_handler(
         .max_message_size(4 * 1024 * 1024)
         .max_frame_size(4 * 1024 * 1024)
         .on_upgrade(move |socket| async move {
-            let _awake = remote.then(|| auth_state.activity_lease.attach());
+            let _awake = auth_state.activity_lease.attach();
             run_browser_ws_session(
                 socket,
                 browser_id,
                 GatewaySocketContext {
                     device,
                     state: auth_state,
-                    remote,
                 },
                 service_epoch,
                 backend,
@@ -9320,11 +9120,7 @@ async fn run_browser_ws_session(
     admission: Arc<AdmissionController>,
     mut revocation: tokio::sync::watch::Receiver<bool>,
 ) {
-    let GatewaySocketContext {
-        device,
-        state,
-        remote,
-    } = context;
+    let GatewaySocketContext { device, state } = context;
     let connection_id = format!("conn_{}", uuid::Uuid::new_v4());
     // The scope this socket was admitted under. A later desktop scope change
     // invalidates the socket rather than silently re-targeting it (R4-4). A headless tab's
@@ -10441,14 +10237,14 @@ fn reference_chat_authorize(
     headers: &HeaderMap,
     target: &reference_types::ReferenceTargetRef,
 ) -> Arc<dyn reference_input::ReferenceAuthorizer> {
-    let credential = RequestCredential::of(headers);
+    let token = extract_token(headers);
     let auth = Arc::clone(&state.auth_manager);
     let state = Arc::clone(state);
     let target = target.clone();
     // Captured now: the submit and answer transactions run on spawned tasks the scope does not reach.
     let desktop_trusted = DESKTOP_REFERENCE_TRUST.try_with(|_| ()).is_ok();
     Arc::new(reference_input::AsyncReferenceAuthorizer(move || {
-        let credential = credential.clone();
+        let token = token.clone();
         let auth = Arc::clone(&auth);
         let state = Arc::clone(&state);
         let target = target.clone();
@@ -10456,10 +10252,10 @@ fn reference_chat_authorize(
             if desktop_trusted {
                 return reference_chat_ensure_provider(&state, &target);
             }
-            let credential = credential.ok_or_else(|| {
+            let token = token.ok_or_else(|| {
                 reference_chat_scope(ScopeErrorCode::Unauthorized, "the caller's token is gone")
             })?;
-            let device = credential.device_async(&auth).await.ok_or_else(|| {
+            let device = auth.validate_token_async(&token).await.map_err(|_| {
                 reference_chat_scope(
                     ScopeErrorCode::Unauthorized,
                     "the caller's device is no longer authorized",
@@ -12743,11 +12539,8 @@ pub(crate) fn cors_origin_allowed(
         || path == "/api/v1/health"
         || matches!(
             path,
-            "/api/v1/push/vapid-public-key"
-                | "/api/v1/push/subscribe"
-                | "/api/v1/push/apns"
+            "/api/v1/push/apns"
                 | "/api/v1/push/apns/unsubscribe"
-                | "/api/v1/push/unsubscribe"
                 | "/api/v1/push/preferences"
                 | "/api/v1/push/session-mute"
                 | "/api/v1/push/panel-presence"
@@ -13187,61 +12980,6 @@ pub(crate) fn input_ack_authority(
     static AUTHORITY: std::sync::LazyLock<parking_lot::Mutex<super::input_ack::InputAckAuthority>> =
         std::sync::LazyLock::new(Default::default);
     &AUTHORITY
-}
-
-/// This process's web login service, set once by [`ensure_web_login_service`].
-static WEB_LOGIN_SERVICE: std::sync::OnceLock<Arc<super::web_login::WebLoginService>> =
-    std::sync::OnceLock::new();
-
-/// The web login service whose tickets and cookies this process's gateway honours, once the
-/// gateway has loaded it. A ticket is redeemable only if it was minted here.
-#[cfg(feature = "desktop")]
-pub(crate) fn shared_web_login_service() -> Option<Arc<super::web_login::WebLoginService>> {
-    WEB_LOGIN_SERVICE.get().map(Arc::clone)
-}
-
-/// The process's web login service for a test, loaded from a key under `data_dir` unless an
-/// earlier test already loaded one: the service is process-wide, as in the gateway.
-#[cfg(test)]
-pub(crate) fn install_test_web_login_service(
-    data_dir: &std::path::Path,
-) -> Arc<super::web_login::WebLoginService> {
-    Arc::clone(WEB_LOGIN_SERVICE.get_or_init(|| {
-        Arc::new(
-            super::web_login::WebLoginService::load_or_create(
-                super::web_login::web_login_hmac_path(data_dir),
-                Arc::new(super::web_login::SystemWebLoginClock),
-            )
-            .expect("web login key"),
-        )
-    }))
-}
-
-/// Loads the web login service once from the signing key in the Ferryx data directory, the same
-/// file the desktop's `Open in browser` reads, so a session cookie signed by either process
-/// verifies at the other. The key file is read on a blocking worker.
-async fn ensure_web_login_service() -> Option<Arc<super::web_login::WebLoginService>> {
-    if let Some(service) = WEB_LOGIN_SERVICE.get() {
-        return Some(Arc::clone(service));
-    }
-    let data_dir = crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))?;
-    let loaded = crate::ipc::run_blocking(move || {
-        super::web_login::WebLoginService::load_or_create(
-            super::web_login::web_login_hmac_path(&data_dir),
-            Arc::new(super::web_login::SystemWebLoginClock),
-        )
-        .map_err(crate::ipc::IpcError::internal)
-    })
-    .await;
-    match loaded {
-        Ok(service) => Some(Arc::clone(
-            WEB_LOGIN_SERVICE.get_or_init(|| Arc::new(service)),
-        )),
-        Err(error) => {
-            tracing::error!(error = %error.message, "Web login key unavailable; browser login is disabled");
-            None
-        }
-    }
 }
 
 /// Refuses an end-to-end route with `error`'s code and message on the machine error envelope.
@@ -13691,16 +13429,15 @@ struct ApprovalIssueResponse {
 }
 
 /// `POST /api/v1/approvals/issue`: mints a single-use, short-lived approval receipt bound to the
-/// calling device, the write and its confirmation digest. A browser session authenticates by its
-/// cookie, and the gateway middleware requires its CSRF value for this write; a view-only device
-/// cannot approve anything.
+/// calling device, the write and its confirmation digest. A view-only device cannot approve
+/// anything.
 async fn approval_issue_route(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
     body: Result<Json<ApprovalIssueBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     use super::approval_receipts::ApprovalReceiptError;
-    let device = match authenticate_bearer_or_cookie(&state, &headers).await {
+    let device = match authenticate_bearer(&state, &headers).await {
         Ok(device) => device,
         Err((status, _)) => return machine_error(status, "UNAUTHORIZED"),
     };
@@ -13926,7 +13663,7 @@ async fn agent_accounts_list_route(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err((status, _)) = authenticate_bearer_or_cookie(&state, &headers).await {
+    if let Err((status, _)) = authenticate_bearer(&state, &headers).await {
         return machine_error(status, "UNAUTHORIZED");
     }
     let listed = crate::ipc::run_blocking(|| {
@@ -14674,17 +14411,11 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         .route("/api/v1/push/test", post(push_test))
         .route("/api/v1/push/session-mute", post(push_session_mute))
         .route("/api/v1/push/panel-presence", post(push_panel_presence))
-        .route("/api/v1/push/vapid-public-key", get(push_vapid_public_key))
-        .route("/api/v1/push/subscribe", post(push_subscribe))
         .route("/api/v1/push/apns", post(push_apns_subscribe))
         .route("/api/v1/push/apns/unsubscribe", post(push_apns_unsubscribe))
-        .route("/api/v1/push/unsubscribe", post(push_unsubscribe))
         .route("/api/v1/push/preferences", post(push_preferences))
-        .route("/api/push/vapid-public-key", get(push_vapid_public_key))
-        .route("/api/push/subscribe", post(push_subscribe))
         .route("/api/push/apns", post(push_apns_subscribe))
         .route("/api/push/apns/unsubscribe", post(push_apns_unsubscribe))
-        .route("/api/push/unsubscribe", post(push_unsubscribe))
         .route("/api/push/preferences", post(push_preferences))
         .fallback(remote_fallback)
         .method_not_allowed_fallback(remote_method_not_allowed)
@@ -14706,19 +14437,6 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         router = router.merge(super::remote_desktop::router(Arc::clone(&state)));
     }
 
-    // Loopback browser login (ticket, bootstrap page, cookie exchange, session, rotation,
-    // logout). Each route runs its own bearer or strict-loopback cookie check.
-    if let Some(service) = WEB_LOGIN_SERVICE.get() {
-        router = router.merge(super::web_login::web_login_router(
-            super::web_login::WebLoginRouteState {
-                service: Arc::clone(service),
-                authority: Arc::clone(&state.auth_manager)
-                    as Arc<dyn super::web_login::WebLoginBearerAuthority>,
-                bound_port: resolved_gateway_port(&state),
-            },
-        ));
-    }
-
     if cfg!(not(test)) {
         // The gateway this router belongs to: the port its loopback listener actually bound
         // (`resolved_gateway_port`), so a loopback-only grant server or QA daemon on a non-default
@@ -14728,7 +14446,7 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
     }
 
     // Outermost pre-CORS DNS-rebinding guard: applied AFTER every `.merge(...)`
-    // (`remote_desktop`, `web_login`, `attach_router`) so every HTTP and WebSocket
+    // (`remote_desktop`, `attach_router`) so every HTTP and WebSocket
     // route rejects spoofed/malformed `Host` headers with 403 before CORS or auth runs.
     router.layer(axum::middleware::from_fn_with_state(
         Arc::clone(&state),
@@ -14840,18 +14558,6 @@ mod user_activity_tests {
     }
 }
 
-/// A request the gateway middleware authenticated by the loopback browser session cookie, with
-/// the live device the cookie names. Only [`token_lifetime_middleware`] creates it, after the
-/// strict loopback, `Origin`, CSRF and signature checks; a client cannot supply it.
-#[derive(Clone)]
-pub(crate) struct CookieAuthenticatedDevice(pub(crate) DeviceInfo);
-
-tokio::task_local! {
-    /// Set only by [`token_lifetime_middleware`] around the handler of a cookie-authenticated
-    /// request, so [`authenticate_machine_request`] resolves it to the cookie's device.
-    static COOKIE_AUTHENTICATED_DEVICE: CookieAuthenticatedDevice;
-}
-
 /// Binds the bot a supervisor route admits to its request (see `hub_runtime::with_admission`).
 async fn bot_admission_middleware(
     request: axum::extract::Request,
@@ -14873,31 +14579,12 @@ async fn bot_admission_middleware(
 /// maps the failure to a generic 401. A successful reconnect inside the last week of the token's
 /// lifetime answers the replacement in [`ROTATED_TOKEN_HEADER`]; the presented token keeps working
 /// until its own expiry, so a client that misses the header loses nothing and retries next time.
-///
-/// A request without a bearer that carries this listener's browser session cookie is held to the
-/// cookie rules here: a strict loopback peer and `Host`, and for a write or a WebSocket upgrade a
-/// loopback `Origin` plus the session's `X-Ferryx-Csrf` value. The cookie must name a live device
-/// (a revoked one is refused), which the handler then sees as a [`CookieAuthenticatedDevice`]
-/// request extension and through [`authenticate_machine_request`]. A Bearer header always wins.
 async fn token_lifetime_middleware(
     State(state): State<Arc<RemoteGatewayState>>,
-    mut request: axum::extract::Request,
+    request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
     let token = extract_token(request.headers());
-    let cookie_device = match token {
-        Some(_) => None,
-        None => match web_session_cookie_device(&state, &request) {
-            Ok(device) => device,
-            Err(rejection) => {
-                let code = match rejection {
-                    super::web_login::WebAuthRejection::Unauthorized => "UNAUTHORIZED",
-                    super::web_login::WebAuthRejection::Forbidden => "PERMISSION_DENIED",
-                };
-                return machine_error(rejection.status(), code);
-            }
-        },
-    };
     if token
         .as_deref()
         .is_some_and(|token| state.auth_manager.token_is_expired(token))
@@ -14905,20 +14592,11 @@ async fn token_lifetime_middleware(
         return machine_error(StatusCode::UNAUTHORIZED, "TOKEN_EXPIRED");
     }
     let rotates = is_reconnect_route(request.uri().path());
-    // The loopback browser session is local desktop use and never counts.
     let user_activity = is_user_activity(request.method(), request.uri().path())
         && token
             .as_deref()
             .is_some_and(|token| state.auth_manager.token_is_known(token));
-    let mut response = match cookie_device {
-        Some(device) => {
-            request.extensions_mut().insert(device.clone());
-            COOKIE_AUTHENTICATED_DEVICE
-                .scope(device, next.run(request))
-                .await
-        }
-        None => next.run(request).await,
-    };
+    let mut response = next.run(request).await;
     if user_activity
         && !matches!(
             response.status(),
@@ -14942,57 +14620,6 @@ async fn token_lifetime_middleware(
         Err(error) => tracing::warn!("device token rotation failed: {error}"),
     }
     response
-}
-
-/// Checks the loopback browser session cookie of a bearer-less request, when it carries one, and
-/// returns the live device it names.
-fn web_session_cookie_device(
-    state: &RemoteGatewayState,
-    request: &axum::extract::Request,
-) -> Result<Option<CookieAuthenticatedDevice>, super::web_login::WebAuthRejection> {
-    let Some(service) = WEB_LOGIN_SERVICE.get() else {
-        return Ok(None);
-    };
-    let bound_port = resolved_gateway_port(state);
-    let cookie_prefix = format!("{}=", super::web_login::session_cookie_name(bound_port));
-    let carries_cookie = request
-        .headers()
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .any(|value| {
-            value
-                .split(';')
-                .any(|pair| pair.trim_start().starts_with(&cookie_prefix))
-        });
-    if !carries_cookie {
-        return Ok(None);
-    }
-    let peer = request
-        .extensions()
-        .get::<axum::extract::ConnectInfo<SocketAddr>>()
-        .map(|info| info.0)
-        .ok_or(super::web_login::WebAuthRejection::Unauthorized)?;
-    let is_ws_upgrade = request
-        .headers()
-        .get(header::UPGRADE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
-    let auth = service.authenticate_request(
-        peer,
-        request.method(),
-        is_ws_upgrade,
-        request.headers(),
-        bound_port,
-    )?;
-    match auth {
-        super::web_login::WebRequestAuth::Cookie(claims) => state
-            .auth_manager
-            .live_device(&claims.device_id)
-            .map(|device| Some(CookieAuthenticatedDevice(device)))
-            .ok_or(super::web_login::WebAuthRejection::Unauthorized),
-        super::web_login::WebRequestAuth::Bearer(_) => Ok(None),
-    }
 }
 
 pub static ALLOW_INSECURE_DIRECT: std::sync::atomic::AtomicBool =
@@ -15236,7 +14863,7 @@ impl RemoteServerHandle {
 ///
 /// Builds the router after binding and publishing `state.bound_address` (when
 /// `track_bound_address` is set) so routes wired inside `create_remote_router` — notably
-/// `attach_router`'s loopback target and web-login cookie naming — see the real bound port even
+/// `attach_router`'s loopback target — see the real bound port even
 /// for loopback-only grant servers and ephemeral (`port == 0`) binds.
 async fn bind_and_serve(
     bind_addr: SocketAddr,
@@ -15424,7 +15051,6 @@ async fn start_remote_server_inner(
     // Baseline listener: always loopback, never the wildcard address.
     let loopback_addr: SocketAddr = (std::net::Ipv4Addr::LOCALHOST, config.port).into();
     reference_chat_sweep_recorded_staging(&state);
-    ensure_web_login_service().await;
     let router_state = Arc::clone(&state);
     let (primary_local_addr, shutdown_tx, primary_listener) = bind_and_serve(
         loopback_addr,
@@ -16571,9 +16197,9 @@ mod tests {
     }
 
     /// Only a device bearer starts an awake turn: the desktop's own chat (in-process under
-    /// DESKTOP_REFERENCE_TRUST) and the loopback browser session are local use.
+    /// DESKTOP_REFERENCE_TRUST) is local use.
     #[tokio::test]
-    async fn the_desktop_bridge_and_the_loopback_session_never_start_an_awake_turn() {
+    async fn the_desktop_bridge_never_starts_an_awake_turn() {
         let mut bearer = HeaderMap::new();
         bearer.insert(
             header::AUTHORIZATION,
@@ -16590,13 +16216,6 @@ mod tests {
             !desktop,
             "the desktop bridge is local use even with a bearer"
         );
-        let cookie = COOKIE_AUTHENTICATED_DEVICE
-            .scope(
-                CookieAuthenticatedDevice(desktop_reference_device()),
-                async { request_is_remote_device(&HeaderMap::new()) },
-            )
-            .await;
-        assert!(!cookie, "the loopback browser session is local use");
     }
 
     /// R4-3: the desktop scope is derived server-side from the authenticated
@@ -17608,10 +17227,9 @@ mod tests {
         handle.stop();
     }
 
-    /// Push subscribe/unsubscribe endpoints must require a valid Bearer
-    /// device token, matching every other authenticated remote route, and
-    /// must reject unauthenticated requests with 401 rather than silently
-    /// registering/removing push subscriptions.
+    /// Push register/unregister endpoints must require a valid Bearer device token, matching
+    /// every other authenticated remote route, and must reject unauthenticated requests with 401
+    /// rather than silently registering or removing registrations.
     #[tokio::test]
     async fn test_push_auth() {
         let pty = Arc::new(crate::terminal::PtyManager::new());
@@ -17623,38 +17241,28 @@ mod tests {
             registry.clone(),
         ));
 
-        let subscribe_result = push_subscribe(
+        let subscribe_result = push_apns_subscribe(
             State(Arc::clone(&state)),
             HeaderMap::new(),
-            Json(crate::remote::push::PushSubscribeRequest {
-                endpoint: "https://fcm.googleapis.com/fcm/send/unauth".to_string(),
-                keys: crate::remote::push::PushSubscriptionKeys {
-                    p256dh: "p256dh-key".to_string(),
-                    auth: "auth-key".to_string(),
-                },
+            Json(crate::remote::push::PushApnsSubscribeRequest {
+                token: "a".repeat(64),
                 phone_needs_input: true,
-                phone_finished_mode: crate::remote::push::FinishedMode::LongTurns,
+                sandbox: true,
             }),
         )
         .await;
         let (status, _) = subscribe_result.expect_err("unauthenticated subscribe must be rejected");
         assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-        let unsubscribe_result = push_unsubscribe(
-            State(Arc::clone(&state)),
-            HeaderMap::new(),
-            Json(PushUnsubscribeRequest {
-                endpoint: "https://fcm.googleapis.com/fcm/send/unauth".to_string(),
-            }),
-        )
-        .await;
+        let unsubscribe_result =
+            push_apns_unsubscribe(State(Arc::clone(&state)), HeaderMap::new()).await;
         let (status, _) =
             unsubscribe_result.expect_err("unauthenticated unsubscribe must be rejected");
         assert_eq!(status, StatusCode::UNAUTHORIZED);
 
         assert!(
-            state.push.store.list_subscriptions().is_empty(),
-            "unauthenticated request must not have registered a subscription"
+            state.push.store.list_apns().is_empty(),
+            "unauthenticated request must not have registered a token"
         );
     }
 
@@ -17680,15 +17288,10 @@ mod tests {
             async move { axum::serve(listener, router).await.unwrap() }
         });
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        let endpoint = "https://fcm.googleapis.com/fcm/send/route-test";
         let routes = [
-            ("vapid-public-key", None, StatusCode::OK),
             (
-                "subscribe",
-                Some(serde_json::json!({
-                    "endpoint": endpoint,
-                    "keys": { "p256dh": "p256dh-key", "auth": "auth-key" },
-                })),
+                "apns",
+                Some(serde_json::json!({ "token": "a".repeat(64), "sandbox": true })),
                 StatusCode::NO_CONTENT,
             ),
             (
@@ -17696,21 +17299,16 @@ mod tests {
                 Some(serde_json::json!({ "phoneNeedsInput": false })),
                 StatusCode::NO_CONTENT,
             ),
-            (
-                "unsubscribe",
-                Some(serde_json::json!({ "endpoint": endpoint })),
-                StatusCode::NO_CONTENT,
-            ),
+            ("apns/unsubscribe", None, StatusCode::NO_CONTENT),
         ];
         for prefix in ["/api/v1/push", "/api/push"] {
             for (route, body, authorized) in &routes {
                 let path = format!("{prefix}/{route}");
                 let request = |bearer: Option<&str>| {
-                    let url = format!("http://{addr}{path}");
-                    let mut request = match body {
-                        Some(body) => http.post(url).json(body),
-                        None => http.get(url),
-                    };
+                    let mut request = http.post(format!("http://{addr}{path}"));
+                    if let Some(body) = body {
+                        request = request.json(body);
+                    }
                     if let Some(bearer) = bearer {
                         request = request.bearer_auth(bearer);
                     }
@@ -20666,198 +20264,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
-    /// A browser session cookie authenticates ordinary handlers as its live device: no bearer is
-    /// needed for a read, a write still needs the CSRF header, and revoking the device ends it.
-    #[tokio::test]
-    async fn web_login_cookie_authenticates_handlers_as_its_live_device() {
-        use crate::remote::web_login::{session_cookie_name, WEB_EXCHANGE_PATH};
-        let dir = tempfile::tempdir().unwrap();
-        let service = install_test_web_login_service(dir.path());
-        let state = Arc::new(RemoteGatewayState::new_with_paths(
-            Arc::new(TerminalService::default()),
-            WorkspaceRegistry::new(),
-            Some(dir.path().join("remote-config.json")),
-            Some(dir.path().join("remote-auth.json")),
-        ));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        state.config.write().port = addr.port();
-        let router = create_remote_router(Arc::clone(&state));
-        let server = tokio::spawn(async move {
-            axum::serve(
-                listener,
-                router.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .await
-            .unwrap();
-        });
-
-        let pin = state
-            .auth_manager
-            .create_pairing_code(DevicePermission::Control);
-        let (_token, device) = state
-            .auth_manager
-            .exchange_pairing_code(&pin, "Browser")
-            .unwrap();
-        let minted = service.mint_ticket(&device.id, addr.port()).unwrap();
-        let base = format!("http://{addr}");
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap();
-
-        let exchanged = client
-            .post(format!("{base}{WEB_EXCHANGE_PATH}"))
-            .header(reqwest::header::ORIGIN, &base)
-            .json(&serde_json::json!({ "ticket": minted.ticket }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(exchanged.status(), reqwest::StatusCode::OK);
-        let session_prefix = format!("{}=", session_cookie_name(addr.port()));
-        let set_cookie = exchanged
-            .headers()
-            .get_all(reqwest::header::SET_COOKIE)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .find(|value| value.starts_with(&session_prefix))
-            .expect("port-named session cookie")
-            .to_owned();
-        assert!(
-            set_cookie.contains("HttpOnly"),
-            "session cookie must be HttpOnly"
-        );
-        assert!(
-            set_cookie.contains("SameSite=Strict"),
-            "session cookie must be SameSite=Strict"
-        );
-        let cookie = set_cookie.split(';').next().unwrap().to_owned();
-        let session: serde_json::Value = exchanged.json().await.unwrap();
-        assert!(session["csrfToken"]
-            .as_str()
-            .is_some_and(|csrf| !csrf.is_empty()));
-
-        let capabilities = |cookie: &str| {
-            client
-                .get(format!("{base}/api/v1/capabilities"))
-                .header(reqwest::header::COOKIE, cookie)
-                .send()
-        };
-        assert_eq!(
-            capabilities(&cookie).await.unwrap().status(),
-            reqwest::StatusCode::OK,
-            "a cookie-authenticated read needs no bearer"
-        );
-
-        let without_csrf = client
-            .post(format!("{base}/api/v1/socket-ticket"))
-            .header(reqwest::header::COOKIE, &cookie)
-            .header(reqwest::header::ORIGIN, &base)
-            .json(&serde_json::json!({ "target": "/api/v1/events" }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(without_csrf.status(), reqwest::StatusCode::FORBIDDEN);
-
-        let csrf = session["csrfToken"].as_str().unwrap().to_owned();
-        let with_csrf = client
-            .post(format!("{base}/api/v1/socket-ticket"))
-            .header(reqwest::header::COOKIE, &cookie)
-            .header(reqwest::header::ORIGIN, &base)
-            .header(crate::remote::web_login::CSRF_HEADER, &csrf)
-            .json(&serde_json::json!({ "target": "/api/v1/events" }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(
-            with_csrf.status(),
-            reqwest::StatusCode::OK,
-            "a browser session with its CSRF value mints a socket ticket without a bearer"
-        );
-        let minted_socket: serde_json::Value = with_csrf.json().await.unwrap();
-        let socket_ticket = minted_socket["ticket"].as_str().expect("socket ticket");
-        let redeemed = consume_socket_ticket(&state, socket_ticket, "/api/v1/events")
-            .map(RequestCredential::from_ticket_value)
-            .and_then(|credential| credential.device(&state.auth_manager))
-            .expect("the ticket redeems as the session's live device");
-        assert_eq!(redeemed.id, device.id);
-
-        // The loopback browser session is desktop use: neither its writes nor its sockets keep
-        // the host awake.
-        state.set_active_selection(RemoteActiveDesktopSelection {
-            workspace_id: Some("ws1".into()),
-            worktree_slug: Some("main".into()),
-            ..Default::default()
-        });
-        let cookie_write = client
-            .post(format!("{base}/api/v1/workspace/select"))
-            .header(reqwest::header::COOKIE, &cookie)
-            .header(reqwest::header::ORIGIN, &base)
-            .header(crate::remote::web_login::CSRF_HEADER, &csrf)
-            .json(&serde_json::json!({ "workspaceId": "ws1", "worktreeSlug": "main" }))
-            .send()
-            .await
-            .unwrap();
-        assert!(!matches!(
-            cookie_write.status(),
-            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
-        ));
-        let events_ticket: serde_json::Value = client
-            .post(format!("{base}/api/v1/socket-ticket"))
-            .header(reqwest::header::COOKIE, &cookie)
-            .header(reqwest::header::ORIGIN, &base)
-            .header(crate::remote::web_login::CSRF_HEADER, &csrf)
-            .json(&serde_json::json!({ "target": "/api/v1/events" }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let events_ticket = events_ticket["ticket"].as_str().expect("events ticket");
-        let (mut events, _) = tokio_tungstenite::connect_async(format!(
-            "ws://{addr}/api/v1/events?ticket={events_ticket}"
-        ))
-        .await
-        .expect("cookie session events upgrade");
-        futures_util::StreamExt::next(&mut events)
-            .await
-            .expect("snapshot")
-            .expect("snapshot frame");
-        assert_eq!(state.activity_lease.sockets(), 0);
-        assert!(
-            !state.activity_lease.wanted(),
-            "the loopback browser session must not keep the host awake"
-        );
-        drop(events);
-
-        let cookie_mint = client
-            .post(format!(
-                "{base}{}",
-                crate::remote::web_login::WEB_LOGIN_TICKET_PATH
-            ))
-            .header(reqwest::header::COOKIE, &cookie)
-            .header(reqwest::header::ORIGIN, &base)
-            .header(crate::remote::web_login::CSRF_HEADER, &csrf)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(
-            cookie_mint.status(),
-            reqwest::StatusCode::UNAUTHORIZED,
-            "a browser session cannot mint itself a browser login ticket"
-        );
-
-        state.auth_manager.revoke_device(&device.id).unwrap();
-        assert_eq!(
-            capabilities(&cookie).await.unwrap().status(),
-            reqwest::StatusCode::UNAUTHORIZED,
-            "a revoked device's cookie is refused"
-        );
-
-        server.abort();
-    }
 
     fn merge_confirmation() -> crate::ipc::github_pr_write::WriteConfirmation {
         let mut confirmation = crate::ipc::github_pr_write::WriteConfirmation {
@@ -21056,14 +20462,12 @@ mod tests {
         server.abort();
     }
 
-    /// IS-21: a browser session (cookie + CSRF) mints a socket ticket that every machine socket
-    /// route redeems as the session's live device, exactly once, and an approval receipt with the
-    /// same credentials; a revoked device's ticket fails closed.
+    /// IS-21: a device bearer mints a socket ticket that every machine socket route redeems as the
+    /// live device, exactly once, and an approval receipt with the same bearer; a revoked
+    /// device's ticket fails closed.
     #[tokio::test]
-    async fn web_session_socket_tickets_redeem_on_machine_sockets_as_the_live_device() {
-        use crate::remote::web_login::{session_cookie_name, CSRF_HEADER, WEB_EXCHANGE_PATH};
+    async fn socket_tickets_redeem_on_machine_sockets_as_the_live_device() {
         let dir = tempfile::tempdir().unwrap();
-        let service = install_test_web_login_service(dir.path());
         let state = Arc::new(RemoteGatewayState::new_with_paths(
             Arc::new(TerminalService::default()),
             WorkspaceRegistry::new(),
@@ -21086,51 +20490,21 @@ mod tests {
         let pin = state
             .auth_manager
             .create_pairing_code(DevicePermission::Control);
-        let (_token, device) = state
+        let (token, device) = state
             .auth_manager
-            .exchange_pairing_code(&pin, "Browser")
+            .exchange_pairing_code(&pin, "Phone")
             .unwrap();
-        let minted = service.mint_ticket(&device.id, addr.port()).unwrap();
         let base = format!("http://{addr}");
         let client = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();
-        let exchanged = client
-            .post(format!("{base}{WEB_EXCHANGE_PATH}"))
-            .header(reqwest::header::ORIGIN, &base)
-            .json(&serde_json::json!({ "ticket": minted.ticket }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(exchanged.status(), reqwest::StatusCode::OK);
-        let session_prefix = format!("{}=", session_cookie_name(addr.port()));
-        let cookie = exchanged
-            .headers()
-            .get_all(reqwest::header::SET_COOKIE)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .find(|value| value.starts_with(&session_prefix))
-            .expect("port-named session cookie")
-            .split(';')
-            .next()
-            .unwrap()
-            .to_owned();
-        let session: serde_json::Value = exchanged.json().await.unwrap();
-        let csrf = session["csrfToken"]
-            .as_str()
-            .expect("csrf token")
-            .to_owned();
 
-        let post = |path: &str, body: serde_json::Value, with_csrf: bool| {
-            let request = client
-                .post(format!("{base}{path}"))
-                .header(reqwest::header::COOKIE, &cookie)
-                .header(reqwest::header::ORIGIN, &base)
-                .json(&body);
-            let request = if with_csrf {
-                request.header(CSRF_HEADER, &csrf)
+        let post = |path: &str, body: serde_json::Value, bearer: bool| {
+            let request = client.post(format!("{base}{path}")).json(&body);
+            let request = if bearer {
+                request.bearer_auth(&token)
             } else {
                 request
             };
@@ -21150,7 +20524,7 @@ mod tests {
             }
         };
 
-        // An approval receipt needs the session's CSRF value like any other cookie write.
+        // An approval receipt needs the bearer like any other write.
         let digest = "a".repeat(64);
         let approval = serde_json::json!({ "op": "land", "targetDigest": digest });
         assert_eq!(
@@ -21158,7 +20532,7 @@ mod tests {
                 .await
                 .unwrap()
                 .status(),
-            reqwest::StatusCode::FORBIDDEN
+            reqwest::StatusCode::UNAUTHORIZED
         );
         assert_eq!(
             post("/api/v1/approvals/issue", approval, true)
@@ -21184,7 +20558,7 @@ mod tests {
                 target,
             )
             .await
-            .expect("a browser-session ticket redeems as its live device");
+            .expect("a ticket redeems as its live device");
             assert_eq!(redeemed.id, device.id, "{target}");
             let replayed = machine_socket_device(
                 &state,
