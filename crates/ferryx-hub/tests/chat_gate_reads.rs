@@ -97,6 +97,7 @@ fn only_a_confirmed_token_of_the_active_bot_posts() {
     let (api, posts) = slack_stand_in();
     // Before any thread of this process reads the environment.
     std::env::set_var("HOME", &home);
+    std::env::set_var("FERRYX_HUB_ISOLATED_HOME", &home);
     std::env::set_var("FERRYX_HUB_SLACK_API", &api);
     let work = bot_with_token(&home, "work", "xoxb-work", &api);
     let lab = bot_with_token(&home, "lab", "xoxb-lab", &api);
