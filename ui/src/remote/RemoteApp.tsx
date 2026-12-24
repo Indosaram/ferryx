@@ -648,6 +648,9 @@ const ROUTE_LABEL: Record<CandidateEndpointType, string> = {
   relay: "Relay",
 };
 
+/** How long a requested session may take to appear before it is reported as gone. */
+const REQUESTED_SESSION_TIMEOUT_MS = 10000;
+
 type RemoteActiveSelectionEvent = {
   readonly workspaceId: string | null;
   readonly worktreeSlug: string | null;
@@ -7748,6 +7751,57 @@ export const RemoteHostConnection: React.FC<{
     });
   }, [token, transportBaseUrl]);
 
+  /* A search hit names a session that is opened once it appears in the model. Account mode has no
+     device token until a worktree opens, so there it resolves through the account inventory. A
+     session that never appears is reported once its wait runs out. */
+  const [requestedSessionId, setRequestedSessionId] = useState<string | null>(null);
+  const openPhoneScreen = phoneNav.openSession;
+  const requestedSessionRef = useRef<string | null>(null);
+  requestedSessionRef.current = requestedSessionId;
+  useEffect(() => {
+    if (!requestedSessionId) return;
+    const timer = setTimeout(() => {
+      if (requestedSessionRef.current !== requestedSessionId) return;
+      setRequestedSessionId(null);
+      toast.error("That session isn't available anymore", {
+        description: "It may have ended, or its computer is offline.",
+      });
+    }, REQUESTED_SESSION_TIMEOUT_MS);
+    return () => clearTimeout(timer);
+  }, [requestedSessionId]);
+  useEffect(() => {
+    if (!requestedSessionId || token || !accountSessionToken) return;
+    const option = accountDiscovery.accountOptions.find((row) => row.sessionId === requestedSessionId && !row.unavailable);
+    if (!option) return;
+    setRequestedSessionId(null);
+    openPhoneSessionRef.current(option);
+  }, [requestedSessionId, token, accountSessionToken, accountDiscovery.accountOptions]);
+  useEffect(() => {
+    if (!requestedSessionId || !token || pending) return;
+    const workspaceId = model.context.workspaceId;
+    if (model.context.activeTerminal?.sessionId === requestedSessionId) {
+      setRequestedSessionId(null);
+      return;
+    }
+    const tab = model.context.terminalTabs?.find((row) => row.sessionId === requestedSessionId);
+    const option = model.options.find((row) => row.sessionId === requestedSessionId && !row.unavailable);
+    const target: RemoteContextOption | null = option
+      ?? (tab && workspaceId
+        ? {
+            workspaceId: tab.workspaceId ?? workspaceId,
+            worktreeSlug: tab.worktreeSlug ?? model.context.worktreeSlug,
+            worktreeLabel: tabWorktreeLabel(tab, model.context.worktreeLabel),
+            tabId: tab.id,
+            sessionId: requestedSessionId,
+          }
+        : null);
+    if (!target) return;
+    setRequestedSessionId(null);
+    void selectContext(target).then((ok) => {
+      if (ok && phoneHome) openPhoneScreen();
+    });
+  }, [requestedSessionId, token, pending, model, selectContext, phoneHome, openPhoneScreen]);
+
   /* A tapped decision alert opens `/?panel=decision&session=<sessionRef>`. The panel is brought up on the surface in use (the
      phone's Supervisor home, the wide layout's Supervisor tab) and the card is focused by its
      exact sessionRef; a focus no card claims expires with a note instead of landing later. */
@@ -7841,7 +7895,7 @@ export const RemoteHostConnection: React.FC<{
     }
     setSearchOpen(false);
     setViewMode("chat");
-    if (model.context.activeTerminal?.sessionId !== sessionId) setAlertSessionId(sessionId);
+    if (model.context.activeTerminal?.sessionId !== sessionId) setRequestedSessionId(sessionId);
     return true;
   }, [chatSessionRows, model.context.activeTerminal?.sessionId, setViewMode]);
   const [pendingJumpMessageId, setPendingJumpMessageId] = useState<string | null>(null);
