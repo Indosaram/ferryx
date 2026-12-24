@@ -2046,7 +2046,11 @@ mod real_launchd {
 
         // Parentage is only evidence of supervision once the log says supervision was enabled.
         let gate = await_log(&log_path, GATE_ON).await;
-        assert_log(&gate, GATE_ON, "supervision is enabled beside the keeper job");
+        assert_log(
+            &gate,
+            GATE_ON,
+            "supervision is enabled beside the keeper job",
+        );
 
         let daemon = await_daemon(&runtime, None).await;
         lab.run.record("daemon", daemon);

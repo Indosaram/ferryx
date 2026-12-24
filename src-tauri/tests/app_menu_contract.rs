@@ -12,7 +12,8 @@ const LIVE_MENU_EVENTS: [&str; 2] = ["menu_new_terminal_tab", "menu_close_tab"];
 // Linux gets no menu bar (GTK would pack it above the webview); macOS and Windows do.
 #[test]
 fn app_menu_is_compiled_for_desktop_platforms_except_linux() {
-    let definition = "#[cfg(all(feature = \"desktop\", not(target_os = \"linux\")))]\nfn install_app_menu<R:";
+    let definition =
+        "#[cfg(all(feature = \"desktop\", not(target_os = \"linux\")))]\nfn install_app_menu<R:";
     assert!(LIB_SOURCE.contains(definition));
 
     let installation = LIB_SOURCE
