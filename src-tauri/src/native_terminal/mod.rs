@@ -8,7 +8,7 @@
 // The headless half lives in `ferryx-native-vt`; these keep its module paths resolving here.
 #[cfg(feature = "native-terminal")]
 use ferryx_native_vt::{
-    bell, color, cursor, engine, error, images, key, mouse, snapshot, terminal, viewport,
+    bell, color, cursor, engine, error, key, mouse, snapshot, terminal, viewport,
 };
 pub use ferryx_native_vt::{compression, paste, snapshot_codec, thread_ownership};
 
