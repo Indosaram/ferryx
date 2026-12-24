@@ -3,11 +3,14 @@
 //   playwright  the playwright-core folder        chromium  the browser to run
 //   link        a one-time sign-in link
 //   origin      the relay that serves the client  out       where the screenshots go
+//   chat        a chat to keep open at desktop width: writes the file `opened`, waits for the file `back`
 //   tag         their prefix                      bots      by bot id, what its row must say
 import { createRequire } from "node:module";
+import { existsSync, watch, writeFileSync } from "node:fs";
+import { basename, dirname } from "node:path";
 import type { Page } from "playwright-core";
 
-type Input = { playwright: string; chromium: string; link: string; origin: string; out: string; tag: string; bots: Record<string, string> };
+type Input = { playwright: string; chromium: string; link: string; origin: string; out: string; tag: string; bots: Record<string, string>; chat?: { thread: string; says: string; opened: string; back: string } };
 const input: Input = JSON.parse(process.argv[2]);
 const { chromium } = createRequire(import.meta.url)(input.playwright) as typeof import("playwright-core");
 const WAIT = 60_000;
@@ -65,6 +68,52 @@ async function otherWaysIn(page: Page, shot: (what: string) => Promise<unknown>)
     });
   }
   return found;
+}
+
+/** When `path` is there, or after `limit` ms with an error. */
+function appears(path: string, limit: number) {
+  return new Promise<void>((resolve, reject) => {
+    const end = (error?: Error) => {
+      clearTimeout(timer);
+      watcher.close();
+      error ? reject(error) : resolve();
+    };
+    const timer = setTimeout(() => end(new Error(`${path} never came`)), limit);
+    const watcher = watch(dirname(path), (_, name) => name === basename(path) && existsSync(path) && end());
+    if (existsSync(path)) end();
+  });
+}
+
+/** Opens one chat while a computer is off and stays in it while that computer comes back. */
+async function chatStaysOpen(page: Page, chat: NonNullable<Input["chat"]>, refused: string[], shot: (what: string) => Promise<unknown>) {
+  const surface = page.getByTestId("supervisor-chat-surface");
+  const row = surface.locator(`[data-testid="chat-thread-row"][data-thread-id="${chat.thread}"]`);
+  if (!(await row.isVisible())) await surface.getByRole("button", { name: /back|chats/i }).first().click({ timeout: WAIT });
+  await row.click({ timeout: WAIT });
+  const reply = surface.getByText(chat.says).first();
+  await reply.waitFor({ state: "visible", timeout: WAIT });
+  const draft = surface.locator("textarea").first();
+  await draft.fill("PSL draft");
+  await surface.evaluate((node) => node.setAttribute("data-psl-mark", "1"));
+  await reply.scrollIntoViewIfNeeded();
+  await shot("chat-while-off");
+  const grant = refused.map((line) => line.split(" ")[2]).find((path) => path.endsWith("/grants"));
+  const noticed = grant
+    ? page.waitForResponse((response) => response.status() < 400 && new URL(response.url()).pathname === grant, { timeout: 300_000 }).then(() => true, () => false)
+    : Promise.resolve(false);
+  writeFileSync(chat.opened, "");
+  await appears(chat.back, 300_000);
+  const seen = await noticed;
+  await page.waitForLoadState("networkidle").catch(() => undefined);
+  await shot("chat-after-return");
+  const result = {
+    browserNoticedTheReturn: seen,
+    sameSurface: (await surface.getAttribute("data-psl-mark")) === "1",
+    replyVisible: await reply.isVisible(),
+    draft: await draft.inputValue().catch(() => null),
+  };
+  if (!result.sameSurface || !result.replyVisible || result.draft !== "PSL draft") throw new Error(`the chat did not stay open: ${JSON.stringify(result)}`);
+  return result;
 }
 
 /** Until no animation that ends is still running. */
@@ -131,7 +180,9 @@ try {
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
       if (overflow > 0) throw new Error(`the page is ${overflow} px too wide`);
       if (errors.length > 0) throw new Error("the page threw");
-      console.log(JSON.stringify({ width: name, sidebar: await sidebar(page), opened }));
+      const bar = await sidebar(page);
+      const chat = input.chat && !options.isMobile ? await chatStaysOpen(page, input.chat, refused, shot) : undefined;
+      console.log(JSON.stringify({ width: name, chat, sidebar: bar, opened }));
     } catch (error) {
       failed = true;
       await shot("failed").catch(() => undefined);

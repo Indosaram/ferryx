@@ -674,12 +674,33 @@ def steps(rig):
         first = browse(rig, "first-up", {"default": "Runs on"})[0]["sidebar"]["sections"][0]["machine"]
         machine = next(one for one in rig.machines.values() if one.id == first)
         rig.measured("the first computer of the side bar", {"machine": machine.name, "all, by id": sorted((one.id, name) for name, one in rig.machines.items())})
+        bot, name = (WORK, "b") if machine.name == "a" else ("default", "a")
+        chat = web_chat(rig, rig.machine(name), bot)
+        failure = []
+
+        def look():
+            try:
+                browse(rig, "first-down", {bot: "Runs on"}, chat)
+            except Exception as error:
+                failure.append(error)
+
+        def opened():
+            return failure or rig.relay_host("exec", argv=["test", "-f", chat["opened"]], timeout=20)["rc"] == 0
+
         machine.stop()
+        looking = threading.Thread(target=look)
         try:
-            browse(rig, "first-down", {WORK if machine.name == "a" else "default": "Runs on"})
+            looking.start()
+            rig.until("the browser has the chat open", opened, 200)
         finally:
             machine.start()
-        rig.until("%s is back" % machine.name, lambda: not machine.bots().get("registryError") and all(holder(rig.machine("a"), bot) == rig.machine(name).id for bot, name in (("default", "a"), (WORK, "b"))), 200)
+            try:
+                rig.until("%s is back" % machine.name, lambda: not machine.bots().get("registryError") and all(holder(rig.machine("a"), one) == rig.machine(at).id for one, at in (("default", "a"), (WORK, "b"))), 200)
+            finally:
+                rig.relay_host("exec", argv=["touch", chat["back"]], timeout=20)
+                looking.join()
+        if failure:
+            raise failure[0]
 
     @step("bot-switch", "a changes to another bot and back: each uses its own Slack and keeps its own files", ["chat"])
     def _(rig):
@@ -898,13 +919,28 @@ def settle(rig, name, topic, texts, machines):
     need(not any(counted.values()), "%s: conflicts are still reported: %s" % (name, counted))
 
 
-def browse(rig, label, places):
+def web_chat(rig, machine, bot):
+    """One answered chat of `bot` on its holder, for the browser to keep open."""
+    ask = lambda op: machine.ask({"type": "supervisorChatV1", "supervisorId": bot, "op": op})
+    program = {"id": "psl-web", "name": "PSL web", "kind": "claude_code", "command": machine.host.python, "args": [machine.host.beside("fake_harness.py"), machine.dir + "/home/web-turns.jsonl"], "defaultModel": "claude-opus-5-5", "enabled": True}
+    made = ask({"op": "upsertHarness", "input": program})
+    need(made.get("type") != "error", "the harness was refused: %s" % json.dumps(made)[:600])
+    thread = found(ask({"op": "createThread", "input": {"title": "PSL web chat", "harnessId": "psl-web"}}), "threadId")
+    need(thread, "no thread was made")
+    answer = json.dumps(ask({"op": "sendTurn", "threadId": thread, "input": {"prompt": "say something", "requestId": "psl-web-1", "harnessId": "psl-web", "recallMemories": False}}))
+    need("PSLREPLY" in answer, "the chat was not answered: %s" % answer[:600])
+    chat = {"thread": thread, "says": "PSLREPLY", "opened": rig.relay_host.root + "/chat-opened", "back": rig.relay_host.root + "/first-back"}
+    rig.relay_host("exec", argv=["rm", "-f", chat["opened"], chat["back"]], timeout=20)
+    return chat
+
+
+def browse(rig, label, places, chat=None):
     host = rig.relay_host
     for need_ in ("playwright", "chromium"):
         if need_ not in host.bin:
             raise NotRun("no %s is configured on %s" % (need_, host.name))
-    ask = {"playwright": host.bin["playwright"], "chromium": host.bin["chromium"], "link": rig.browser_link(), "origin": rig.origin, "out": host.root, "tag": label, "bots": places}
-    done = host("exec", argv=["bun", host.root + "/browser.ts", json.dumps(ask)], timeout=400, wait=460)
+    ask = {"playwright": host.bin["playwright"], "chromium": host.bin["chromium"], "link": rig.browser_link(), "origin": rig.origin, "out": host.root, "tag": label, "bots": places, **({"chat": chat} if chat else {})}
+    done = host("exec", argv=["bun", host.root + "/browser.ts", json.dumps(ask)], timeout=900, wait=960)
     for line in done["out"].splitlines():
         rig.measured("browser", line)
     rig.measured("screenshots", "%s:%s/%s-*.png" % (host.name, host.root, label))

@@ -7,7 +7,7 @@
       "ssh": "psl-linux",
       "ssh_config": "~/.cache/psl-t9/ssh_config",
       "root": "/home/user/code/ferryx-wt/.evidence/per-supervisor-lease/linux",
-      "bin_dir": "/home/user/code/ferryx-wt/.evidence/per-supervisor-lease/bin/862faa6fe",
+      "bin_dir": "/home/user/code/ferryx-wt/.evidence/per-supervisor-lease/bin/117f0df49",
       "mhc_dir": "/home/user/code/ferryx-wt/.evidence/per-supervisor-lease/bin/mhc-c96c2bfe6",
       "bin": {
         "daemon": "{bin_dir}/ferryx-cli",
@@ -27,7 +27,7 @@
     "mac": {
       "os": "darwin",
       "root": "/Volumes/T9-Mac/project/ferryx-wt/.evidence/psl-mac",
-      "bin_dir": "/Volumes/T9-Mac/project/ferryx-wt/.evidence/per-supervisor-lease/bin/b66680589",
+      "bin_dir": "/Volumes/T9-Mac/project/ferryx-wt/.evidence/per-supervisor-lease/bin/117f0df49",
       "mhc_dir": "/Volumes/T9-Mac/project/ferryx-wt/.evidence/per-supervisor-lease/bin/mhc-c96c2bfe6",
       "bin": {
         "daemon": "{bin_dir}/ferryx-cli",
