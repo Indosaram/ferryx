@@ -52,12 +52,13 @@ repo_root=$(cd "$(dirname "$0")/.." && pwd)
 split_list=$(fx_split_crates_list "$repo_root")
 while IFS= read -r split_manifest; do
   [ -n "$split_manifest" ] || continue
+  features=$(cd "$repo_root" && bun scripts/lib/crate-features.mjs "$split_manifest")
   if [ "$TEST_SUITE" = "full" ]; then
-    cargo test "${mode_flags[@]}" --manifest-path "$split_manifest" \
+    cargo test "${mode_flags[@]}" --manifest-path "$split_manifest" $features \
       --target aarch64-apple-darwin \
       --no-fail-fast
   elif [ -d "$(dirname "$split_manifest")/tests" ]; then
-    cargo test "${mode_flags[@]}" --manifest-path "$split_manifest" \
+    cargo test "${mode_flags[@]}" --manifest-path "$split_manifest" $features \
       --target aarch64-apple-darwin \
       --no-fail-fast \
       --test '*'

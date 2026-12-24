@@ -621,7 +621,8 @@ jobs:
           while IFS= read -r m; do
             [ -n "$m" ] || continue
             echo "Checking split crate: $m"
-            cargo check --manifest-path "$m" --target ${{ matrix.target }}
+            f=$(bun scripts/lib/crate-features.mjs "$m")
+            cargo check --manifest-path "$m" --target ${{ matrix.target }} $f
           done <<< "$split_list"
 
       # cargo check does not invoke link.exe, so it cannot catch mismatched Ghostty static and
@@ -693,7 +694,8 @@ jobs:
           while IFS= read -r m; do
             [ -n "$m" ] || continue
             echo "Testing split crate: $m"
-            cargo test --manifest-path "$m" --target ${{ matrix.target }} -- --test-threads=1
+            f=$(bun scripts/lib/crate-features.mjs "$m")
+            cargo test --manifest-path "$m" --target ${{ matrix.target }} $f -- --test-threads=1
           done <<< "$split_list"
 
       # Suites that cannot run on a hosted runner, each skipped with the reason it was measured
@@ -769,7 +771,8 @@ jobs:
           while IFS= read -r m; do
             [ -n "$m" ] || continue
             echo "Testing split crate: $m"
-            cargo test --manifest-path "$m" --target ${{ matrix.target }} -- --test-threads=1
+            f=$(bun scripts/lib/crate-features.mjs "$m")
+            cargo test --manifest-path "$m" --target ${{ matrix.target }} $f -- --test-threads=1
           done <<< "$split_list"
 
       # The remote grid mirror spans Rust and TypeScript: this asserts real serialized

@@ -3,7 +3,7 @@
 // disposable sandboxes at once, and gives one verdict.
 //   bun scripts/test-fleet/fleet.mjs [--ref REV] [--os linux|darwin|windows] [--only job,...]
 //       [--gha 8] [--hosts 1] [--sandboxes e2b,daytona,daytona-alt,freestyle|none] [--xeno 0]
-//       [--shards 24] [--batch 2] [--host-jobs 3] [--host-shards 8] [--ttl 1800] [--workflow-ref main]
+//       [--shards 24] [--integration-jobs 4] [--batch 2] [--host-jobs 3] [--host-shards 8] [--ttl 1800] [--workflow-ref main]
 //   bun scripts/test-fleet/fleet.mjs verdict RUN_DIR      the verdict of a finished run, again
 // Every job lives in one table (jobs.json in the run directory). A machine claims jobs when it is
 // free: GitHub takes the gate commands and compiles the test bundle once, sandboxes and further
@@ -46,19 +46,21 @@ const CRATE_ALSO = { "crates/ferryx-rd/Cargo.toml": "cargo test --manifest-path 
 
 function crateCommand(manifest) {
   const lock = manifest.replace(/Cargo\.toml$/, "Cargo.lock");
-  const test = `cargo test $([ -f ${lock} ] && echo --locked) --manifest-path ${manifest} --no-fail-fast -- --test-threads=1`;
+  // The features src-tauri builds the crate with: tests behind one would silently not exist.
+  const test = `f=$(bun scripts/lib/crate-features.mjs ${manifest}) && cargo test $([ -f ${lock} ] && echo --locked) --manifest-path ${manifest} $f --no-fail-fast -- --test-threads=1`;
   return CRATE_ALSO[manifest] ? `${test} && ${CRATE_ALSO[manifest]}` : test;
 }
 
 // The lines of crates/split-crates.txt, read as scripts/lib/split-crates.sh reads them.
 export const splitCrates = text => text.split(/\r?\n/).map(l => l.replace(/#.*/, "").trim()).filter(Boolean);
 
-export function jobList({ os, shards, crates, gha }) {
+export function jobList({ os, shards, crates, gha, integration = 4 }) {
   const command = (id, cmd, group = id) => ({ id, group, kind: "cmd", cmd });
+  const itests = Array.from({ length: integration }, (_, i) => command(`itest-${i}`, `bun scripts/test-fleet/shard.mjs integration --index ${i} --of ${integration}`, "integration"));
   const linux = os !== "linux" ? [] : [
     command("clippy", GATE.clippy), command("check", GATE.check),
     ...[...new Set([...crates, ...CRATES])].map(m => command(m.split("/").at(-2), crateCommand(m), "crates")),
-    command("fmt", GATE.fmt), command("ui", GATE.ui), command("policy", GATE.policy),
+    command("fmt", GATE.fmt), command("ui", GATE.ui), command("policy", GATE.policy), ...itests,
   ];
   // Only a GitHub build can be run elsewhere: its binaries embed the runner's checkout path.
   const build = gha ? [{ id: "lib-build", group: "lib", kind: "build" }] : [];
@@ -72,9 +74,9 @@ export function select(jobs, only) {
   const unknown = names.filter(n => !jobs.some(j => j.id === n || j.group === n));
   if (unknown.length) throw new Error(`unknown job ${unknown.join(",")}; known: ${[...new Set(jobs.flatMap(j => j.kind === "shard" ? [j.group] : [j.id, j.group]))].join(",")}`);
   const picked = jobs.filter(j => names.includes(j.id) || names.includes(j.group));
-  // The suite is only a verdict as a whole.
-  const lib = picked.some(j => j.group === "lib");
-  return jobs.filter(j => picked.includes(j) || (lib && j.group === "lib"));
+  // A test suite is only a verdict as a whole.
+  const suites = ["lib", "integration"].filter(s => picked.some(j => j.group === s));
+  return jobs.filter(j => picked.includes(j) || suites.includes(j.group));
 }
 
 // What a free machine takes. live: every lane that can still run something.
@@ -171,14 +173,18 @@ export async function dispatch(jobs, lanes, { options, record = () => {}, timer 
   }
 }
 
-export function verdict(jobs, { sha, shards, results, leftovers = [] }) {
+export function verdict(jobs, { sha, shards, results, integration = [], leftovers = [] }) {
   const problems = [];
-  let lib;
-  if (jobs.some(j => j.kind === "shard")) {
-    lib = merge(results, shards);
-    problems.push(...lib.problems);
-    for (const r of results) if (r.commit !== sha) problems.push(`shard ${r.index} tested ${r.commit}, not ${sha}`);
-  }
+  const suite = (reports, count, label) => {
+    const v = merge(reports, count);
+    problems.push(...v.problems.map(p => label + p));
+    for (const r of reports) if (r.commit !== sha) problems.push(`${label}shard ${r.index} tested ${r.commit}, not ${sha}`);
+    return v;
+  };
+  const lib = jobs.some(j => j.kind === "shard") ? suite(results, shards, "") : undefined;
+  // Counted by target: each is in exactly one slice, and each slice accounts for every test it listed.
+  const slices = jobs.filter(j => j.group === "integration").length;
+  const itests = slices ? suite(integration, slices, "integration: ") : undefined;
   // A lost bundle build does not matter once every shard has run some other way.
   const covered = jobs.every(j => j.kind !== "shard" || results.some(r => r.index === j.index));
   for (const j of jobs.filter(j => j.kind !== "shard")) {
@@ -191,7 +197,7 @@ export function verdict(jobs, { sha, shards, results, leftovers = [] }) {
     const then = j.state === "pending" ? "no machine was left to run it" : `then ${j.state !== "done" ? j.state : j.ok ? "ok" : "FAILED"} on ${j.machine}`;
     return `moved ${j.id}: ${j.moved.why} on ${j.moved.from}, ${then}`;
   });
-  return { problems: [...problems, ...leftovers], lib, moves };
+  return { problems: [...problems, ...leftovers], lib, itests, moves };
 }
 
 export const hostEnv = env => ({ ...env, FERRYX_BUILD_NO_CLOUD: "1", FERRYX_BUILD_NO_METERED: "1", FERRYX_BUILD_RAM_FLOOR_GB: HOST_RAM_FLOOR_GB });
@@ -207,12 +213,14 @@ async function sh(cmd, ok = true) {
   return out.trim();
 }
 
-function readResults(dir) {
+function readResults(dir, kind = "shard") {
   if (!existsSync(dir)) return [];
-  return readdirSync(dir, { recursive: true }).filter(f => /shard-\d+\.json$/.test(f)).map(f => JSON.parse(readFileSync(join(dir, f), "utf8")));
+  return readdirSync(dir, { recursive: true }).filter(f => new RegExp(`${kind}-\\d+\\.json$`).test(f)).map(f => JSON.parse(readFileSync(join(dir, f), "utf8")));
 }
 
-const shardResult = s => ({ id: `lib-${s.index}`, ok: s.complete && !s.failed.length, machine: s.machine, seconds: s.seconds, shard: s });
+const unpack = line => JSON.parse(gunzipSync(Buffer.from(line, "base64")).toString());
+
+const shardResult = s => ({ id: `${s.kind === "integration" ? "itest" : "lib"}-${s.index}`, ok: s.complete && !s.failed.length, machine: s.machine, seconds: s.seconds, shard: s });
 
 async function farmRun(ctx, fields, alive) {
   const tag = `${ctx.tag}-g${++ctx.seq}`;
@@ -260,6 +268,11 @@ async function onGha([job], ctx, alive) {
     const built = log.match(/fleet: bundle commit=([0-9a-f]{40}) listSha=([0-9a-f]{64})/);
     if (built) result.built = { key: ctx.bundle, commit: built[1], listSha: built[2] };
     result.ok = !!built;
+  }
+  if (job.group === "integration") {
+    const report = log.match(/FLEET_RESULT (\S+)/);
+    if (report) result.shard = { ...unpack(report[1]), machine: result.machine };
+    result.ok &&= !!report;
   }
   return [result];
 }
@@ -380,10 +393,9 @@ export async function onHost(batch, ctx, slug, xeno = false) {
   ctx.procs?.add(p);
   const code = await p.exited, text = readFileSync(log, "utf8");
   ctx.procs?.delete(p);
-  const got = [
-    ...[...text.matchAll(/^FLEET_RESULT (\S+)/gm)].map(m => shardResult(JSON.parse(gunzipSync(Buffer.from(m[1], "base64")).toString()))),
-    ...[...text.matchAll(/^FLEET_JOB (\S+) exit=(\d+) seconds=(\d+) machine=(\S+)/gm)].map(m => ({ id: m[1], ok: m[2] === "0", machine: m[4], seconds: Number(m[3]) })),
-  ];
+  const reports = [...text.matchAll(/^FLEET_RESULT (\S+)/gm)].map(m => shardResult(unpack(m[1])));
+  const commands = [...text.matchAll(/^FLEET_JOB (\S+) exit=(\d+) seconds=(\d+) machine=(\S+)/gm)].map(m => ({ id: m[1], ok: m[2] === "0", machine: m[4], seconds: Number(m[3]), shard: reports.find(r => r.id === m[1])?.shard }));
+  const got = [...commands, ...reports.filter(r => !commands.some(c => c.id === r.id))];
   console.log(`fleet: host run ${slug} exit ${code}, ${got.length}/${batch.length} results, log ${log}`);
   const why = text.split(/\r?\n/).findLast(l => /^(fleet|fatal|build-remote|box|error): /.test(l)) ?? `exit ${code}`;
   // 3: no idle host, 4: no roster, 5: claim lost; box exits 2 or 3 when it cannot run at all.
@@ -434,7 +446,8 @@ async function cleanup(ctx, providers) {
 
 function report(table, dir) {
   const results = readResults(join(dir, "results"));
-  const v = verdict(table.jobs, { ...table, results });
+  const integration = readResults(join(dir, "results"), "itest");
+  const v = verdict(table.jobs, { ...table, results, integration });
   const state = j => j.kind === "shard" && j.state === "done" && !results.some(r => r.index === j.index) ? "MISSING"
     : j.state === "done" ? (j.ok ? "ok" : "FAILED") : j.state;
   for (const j of table.jobs) console.log(`fleet: ${j.id.padEnd(20)} ${state(j)} ${j.machine ?? "-"} ${j.seconds === undefined ? "-" : `${j.seconds}s`}`);
@@ -442,6 +455,10 @@ function report(table, dir) {
   for (const p of v.problems) console.log(`fleet: ${p}`);
   for (const d of table.dropped ?? []) console.log(`fleet: unavailable ${d}`);
   if (v.lib) console.log(`fleet: ${v.lib.total} library tests, ${v.lib.passed} passed, ${v.lib.failed.length} failed, ${v.lib.ignored} ignored`);
+  if (v.itests) {
+    for (const s of integration.flatMap(r => r.skipped)) console.log(`fleet: skipped ${s.name}: ${s.reason}`);
+    console.log(`fleet: ${v.itests.total} integration targets, ${integration.reduce((a, r) => a + r.listed, 0)} tests listed, ${v.itests.passed} passed, ${v.itests.failed.length} failed, ${v.itests.ignored} ignored`);
+  }
   console.log(`fleet: ${table.jobs.length} jobs, wall ${table.wallSeconds}s: ${v.problems.length ? "FAIL" : "PASS"}`);
   return v.problems.length ? 1 : 0;
 }
@@ -460,7 +477,7 @@ async function main() {
     if (!res.ok) throw new Error(`R2 get ${args[0]} -> ${res.status}`);
     return Bun.write(args[1], res);
   }
-  const o = { ref: "HEAD", os: "linux", only: "", gha: 8, hosts: -1, xeno: 0, sandboxes: "e2b,daytona,daytona-alt,freestyle", shards: 24, batch: 2, "host-jobs": 3, "host-shards": 8, ttl: 1800, "workflow-ref": "main" };
+  const o = { ref: "HEAD", os: "linux", only: "", gha: 8, hosts: -1, xeno: 0, sandboxes: "e2b,daytona,daytona-alt,freestyle", shards: 24, "integration-jobs": 4, batch: 2, "host-jobs": 3, "host-shards": 8, ttl: 1800, "workflow-ref": "main" };
   const a = process.argv.slice(2);
   for (let i = 0; i < a.length; i += 2) {
     const k = a[i].replace(/^--/, "");
@@ -475,7 +492,7 @@ async function main() {
   const sha = await sh(["git", "rev-parse", "--verify", `${o.ref}^{commit}`]);
   if (!(await sh(["git", "branch", "-r", "--contains", sha]))) throw new Error(`${sha} is not pushed`);
   const crates = splitCrates(await sh(["git", "show", `${sha}:crates/split-crates.txt`]));
-  const jobs = select(jobList({ os: o.os, shards: o.shards, crates, gha: o.gha > 0 }), o.only);
+  const jobs = select(jobList({ os: o.os, shards: o.shards, crates, gha: o.gha > 0, integration: o["integration-jobs"] }), o.only);
   const tag = `fleet-${Date.now().toString(36)}`, dir = join(homedir(), ".cache/test-fleet", tag);
   mkdirSync(join(dir, "results"), { recursive: true });
   const ctx = { sha, os: o.os, shards: o.shards, dir, tag, ttl: o.ttl, workflowRef: o["workflow-ref"], bundle: `${PREFIX}/${tag}/fleet.tgz`, seq: 0, runs: new Set(), boxes: new Map(), leftovers: [], sandboxRuns: new Set(), procs: new Set(), signals: new EventEmitter() };
@@ -519,7 +536,7 @@ async function main() {
   let files = 0;
   const record = results => {
     for (const r of results) if (r.built) ctx.built = r.built;
-    for (const r of results) if (r.shard) writeFileSync(join(dir, "results", `${files++}-shard-${r.shard.index}.json`), JSON.stringify(r.shard));
+    for (const r of results) if (r.shard) writeFileSync(join(dir, "results", `${files++}-${r.shard.kind === "integration" ? "itest" : "shard"}-${r.shard.index}.json`), JSON.stringify(r.shard));
     table.wallSeconds = Math.round((Date.now() - started) / 1000);
     writeFileSync(join(dir, "jobs.json"), JSON.stringify(table, null, 2));
   };
