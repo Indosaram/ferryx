@@ -306,8 +306,9 @@ export const MobileChatComposer = React.forwardRef<
       }
       if (event.key === "Enter" && !event.shiftKey && !mod) {
         if (isImeConfirmingKey(event as never, Boolean(event.isComposing))) return false;
-        // Touch keyboards show enterKeyHint="enter" and insert a newline; the Send button sends.
-        if (coarsePointer()) return false;
+        // Soft touch keyboards (keyboardOpen=true) insert a newline on Enter; hardware keyboards
+        // on tablets (keyboardOpen=false even with coarsePointer) still send on Enter.
+        if (keyboardOpen) return false;
         // Enter sends, from a list or a quote too (composer.md:31 "Enter sends. In a list or
         // quote, Shift+Enter continues it"). A plain textarea has no code block to protect, so
         // Enter is always the send.
@@ -331,6 +332,7 @@ export const MobileChatComposer = React.forwardRef<
       handleQueue,
       handleSend,
       handleSteer,
+      keyboardOpen,
       onEditQueued,
       onSendQueuedNow,
       pasteChordRef,

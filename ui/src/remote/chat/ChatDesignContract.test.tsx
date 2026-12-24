@@ -257,7 +257,7 @@ describe("chat design contract", () => {
         />
       </ChatDensityProvider>,
     );
-    expect(screen.getByTestId("queue-follow-up-button")).toHaveClass("h-8", "text-xs");
+    expect(screen.getByTestId("queue-follow-up-button")).toHaveClass("h-7", "text-xs");
     expect(screen.getByTestId("dictation-mic-button")).toHaveClass("size-7");
     expect(screen.getByTestId("chat-host-refusal-retry")).toHaveClass("h-7");
     fireEvent.click(screen.getByTestId("work-row"));

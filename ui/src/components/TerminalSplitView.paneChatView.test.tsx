@@ -109,10 +109,11 @@ describe("TerminalSplitView pane chat view", () => {
     const seenArgs: Parameters<RenderChatPane>[0][] = [];
     const onOpenChatFile = vi.fn();
     const onOpenChatExternal = vi.fn();
+    const session = agentSession();
     render(
       <TerminalSplitView
         layout={layout("chat")}
-        sessions={{ "session-1": agentSession() }}
+        sessions={{ "session-1": session }}
         chatViewAvailable
         chatWorkspaceLabel="ferryx"
         chatBranchName="feat/chat-parity"
@@ -130,9 +131,10 @@ describe("TerminalSplitView pane chat view", () => {
       workspaceLabel: "ferryx",
       branchName: "feat/chat-parity",
       prBadge: { number: 12, state: "open" },
-      onOpenFile: onOpenChatFile,
       onOpenExternal: onOpenChatExternal,
     });
+    seenArgs[0]?.onOpenFile?.("src/main.rs", 42);
+    expect(onOpenChatFile).toHaveBeenCalledWith(session, "leaf-1", "src/main.rs", 42);
   });
 
   it("does not offer chat for non-agent panes, gated hosts, or without a chat renderer", () => {

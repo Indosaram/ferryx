@@ -271,7 +271,7 @@ describe("desktopChatLane follow-up queue, controls, and workspace files", () =>
 
     rerender({ session: { ...baseSession, lifecycle: "running" } });
     await vi.waitFor(() => expect(submitted).toEqual(["edited follow-up"]));
-    expect(result.current.queuedMessages).toHaveLength(0);
+    await vi.waitFor(() => expect(result.current.queuedMessages).toHaveLength(0));
   });
 
   it("applies live controls, rejects start-only controls, and holds after an unknown outcome", async () => {

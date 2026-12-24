@@ -639,16 +639,16 @@ describe("composer capabilities and dictation", () => {
     expect(screen.getAllByRole("button").filter((button) => button.querySelector(".lucide-mic"))).toHaveLength(1);
   });
 
-  it("does not send on plain Enter on coarse-pointer touch devices, while fine-pointer still sends", () => {
+  it("does not send on plain Enter while a soft touch keyboard is open, while hardware/fine-pointer Enter still sends", () => {
     const originalMatchMedia = window.matchMedia;
     try {
       setCoarsePointer(true);
-      const onSendTouch = vi.fn();
-      render(<MobileChatComposer onSend={onSendTouch} value="line one" onValueChange={vi.fn()} />);
+      const onSendSoftKeyboard = vi.fn();
+      render(<MobileChatComposer onSend={onSendSoftKeyboard} keyboardOpen value="line one" onValueChange={vi.fn()} />);
       const touchInput = screen.getByTestId("chat-composer-textarea");
       expect(touchInput).toHaveAttribute("enterKeyHint", "enter");
       fireEvent.keyDown(touchInput, { key: "Enter", keyCode: 13 });
-      expect(onSendTouch).not.toHaveBeenCalled();
+      expect(onSendSoftKeyboard).not.toHaveBeenCalled();
       cleanup();
 
       setCoarsePointer(false);
