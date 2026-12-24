@@ -5170,15 +5170,6 @@ mod tests {
     }
 
     #[test]
-    fn test_read_and_write_port_file_round_trip() {
-        let temp_dir = tempfile::tempdir().expect("tempdir");
-        let port_path = temp_dir.path().join("browser.port");
-        write_port_file(&port_path, 43210).expect("write port file");
-        let read_port = read_port_from_file(&port_path).expect("read port file");
-        assert_eq!(read_port, 43210);
-    }
-
-    #[test]
     fn test_write_port_file_replaces_existing_file() {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let port_path = temp_dir.path().join("browser.port");

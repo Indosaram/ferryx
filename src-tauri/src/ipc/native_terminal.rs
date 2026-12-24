@@ -5804,51 +5804,6 @@ mod tests {
     }
 
     #[test]
-    fn authoritative_mouse_event_uses_rendered_physical_size_and_cell_metrics() {
-        let bounds = LogicalBounds {
-            x: 0.0,
-            y: 0.0,
-            width: 800.0,
-            height: 600.0,
-            scale_factor: 2.0,
-        };
-        let cell_metrics = crate::native_terminal::composition::CellMetrics {
-            width_px: 10,
-            height_px: 20,
-        };
-
-        let event = authoritative_mouse_event(&test_mouse_event(None), &bounds, &cell_metrics)
-            .expect("authoritative mouse event");
-        let size = event.size.expect("authoritative renderer size");
-
-        assert_eq!(size.screen_width, 1600);
-        assert_eq!(size.screen_height, 1200);
-        assert_eq!(size.cell_width, 10);
-        assert_eq!(size.cell_height, 20);
-    }
-
-    #[test]
-    fn authoritative_mouse_event_scales_logical_position_to_physical_pixels() {
-        let bounds = LogicalBounds {
-            x: 0.0,
-            y: 0.0,
-            width: 800.0,
-            height: 600.0,
-            scale_factor: 2.0,
-        };
-        let cell_metrics = crate::native_terminal::composition::CellMetrics {
-            width_px: 10,
-            height_px: 20,
-        };
-
-        let event = authoritative_mouse_event(&test_mouse_event(None), &bounds, &cell_metrics)
-            .expect("authoritative mouse event");
-
-        assert_eq!(event.position.x, 21.0);
-        assert_eq!(event.position.y, 40.5);
-    }
-
-    #[test]
     fn authoritative_mouse_event_replaces_frontend_renderer_size() {
         let bounds = LogicalBounds {
             x: 0.0,
@@ -5871,24 +5826,25 @@ mod tests {
             padding_right: 8,
             padding_left: 8,
         };
+        let expected_size = Some(MouseRendererSize {
+            screen_width: 1600,
+            screen_height: 1200,
+            cell_width: 10,
+            cell_height: 20,
+            padding_top: 0,
+            padding_bottom: 0,
+            padding_right: 0,
+            padding_left: 0,
+        });
 
-        let event =
-            authoritative_mouse_event(&test_mouse_event(Some(bogus_size)), &bounds, &cell_metrics)
-                .expect("authoritative mouse event");
-
-        assert_eq!(
-            event.size,
-            Some(MouseRendererSize {
-                screen_width: 1600,
-                screen_height: 1200,
-                cell_width: 10,
-                cell_height: 20,
-                padding_top: 0,
-                padding_bottom: 0,
-                padding_right: 0,
-                padding_left: 0,
-            })
-        );
+        for initial_size in [None, Some(bogus_size)] {
+            let event =
+                authoritative_mouse_event(&test_mouse_event(initial_size), &bounds, &cell_metrics)
+                    .expect("authoritative mouse event");
+            assert_eq!(event.position.x, 21.0);
+            assert_eq!(event.position.y, 40.5);
+            assert_eq!(event.size, expected_size);
+        }
     }
 
     #[test]
@@ -5909,60 +5865,62 @@ mod tests {
 
     #[test]
     fn test_classify_clipboard_content_prefers_non_empty_text() {
-        assert_eq!(
-            classify_clipboard_content(Some("hello".to_string()), &[]),
-            NativeTerminalClipboardContent::Text {
-                text: "hello".to_string()
-            }
-        );
-        assert_eq!(
-            classify_clipboard_content(Some("hello".to_string()), &["public.png".to_string()]),
-            NativeTerminalClipboardContent::Text {
-                text: "hello".to_string()
-            }
-        );
-        assert_eq!(
-            classify_clipboard_content(Some("hello".to_string()), &["public.file-url".to_string()]),
-            NativeTerminalClipboardContent::Text {
-                text: "hello".to_string()
-            }
-        );
-    }
-
-    #[test]
-    fn test_classify_clipboard_content_image_when_image_uti_or_non_empty_types() {
-        assert_eq!(
-            classify_clipboard_content(None, &["public.png".to_string()]),
-            NativeTerminalClipboardContent::Image
-        );
-        assert_eq!(
-            classify_clipboard_content(Some("".to_string()), &["public.png".to_string()]),
-            NativeTerminalClipboardContent::Image
-        );
-        assert_eq!(
-            classify_clipboard_content(None, &["public.jpeg".to_string()]),
-            NativeTerminalClipboardContent::Image
-        );
-        assert_eq!(
-            classify_clipboard_content(None, &["public.file-url".to_string()]),
-            NativeTerminalClipboardContent::Image
-        );
-        assert_eq!(
-            classify_clipboard_content(Some("".to_string()), &["public.file-url".to_string()]),
-            NativeTerminalClipboardContent::Image
-        );
-    }
-
-    #[test]
-    fn test_classify_clipboard_content_empty_when_no_text_and_empty_types() {
-        assert_eq!(
-            classify_clipboard_content(None, &[]),
-            NativeTerminalClipboardContent::Empty
-        );
-        assert_eq!(
-            classify_clipboard_content(Some("".to_string()), &[]),
-            NativeTerminalClipboardContent::Empty
-        );
+        for (text, types, expected) in [
+            (
+                Some("hello"),
+                vec![],
+                NativeTerminalClipboardContent::Text {
+                    text: "hello".to_string(),
+                },
+            ),
+            (
+                Some("hello"),
+                vec!["public.png"],
+                NativeTerminalClipboardContent::Text {
+                    text: "hello".to_string(),
+                },
+            ),
+            (
+                Some("hello"),
+                vec!["public.file-url"],
+                NativeTerminalClipboardContent::Text {
+                    text: "hello".to_string(),
+                },
+            ),
+            (
+                None,
+                vec!["public.png"],
+                NativeTerminalClipboardContent::Image,
+            ),
+            (
+                Some(""),
+                vec!["public.png"],
+                NativeTerminalClipboardContent::Image,
+            ),
+            (
+                None,
+                vec!["public.jpeg"],
+                NativeTerminalClipboardContent::Image,
+            ),
+            (
+                None,
+                vec!["public.file-url"],
+                NativeTerminalClipboardContent::Image,
+            ),
+            (
+                Some(""),
+                vec!["public.file-url"],
+                NativeTerminalClipboardContent::Image,
+            ),
+            (None, vec![], NativeTerminalClipboardContent::Empty),
+            (Some(""), vec![], NativeTerminalClipboardContent::Empty),
+        ] {
+            let owned_types: Vec<String> = types.into_iter().map(str::to_string).collect();
+            assert_eq!(
+                classify_clipboard_content(text.map(str::to_string), &owned_types),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -6208,55 +6166,65 @@ mod tests {
 
     #[test]
     fn test_classify_windows_clipboard_prefers_text() {
-        let text = Some("Hello Windows".to_string());
-        let format_ids = vec![CF_UNICODETEXT_ID, CF_BITMAP_ID];
-        let format_names = vec!["PNG".to_string()];
-        assert_eq!(
-            classify_windows_clipboard(text, &format_ids, &format_names),
-            NativeTerminalClipboardContent::Text {
-                text: "Hello Windows".to_string()
-            }
-        );
-    }
-
-    #[test]
-    fn test_classify_windows_clipboard_image_when_bitmap_dib_hdrop_or_custom_image() {
-        assert_eq!(
-            classify_windows_clipboard(None, &[CF_BITMAP_ID], &[]),
-            NativeTerminalClipboardContent::Image
-        );
-        assert_eq!(
-            classify_windows_clipboard(None, &[CF_DIB_ID], &[]),
-            NativeTerminalClipboardContent::Image
-        );
-        assert_eq!(
-            classify_windows_clipboard(None, &[CF_DIBV5_ID], &[]),
-            NativeTerminalClipboardContent::Image
-        );
-        assert_eq!(
-            classify_windows_clipboard(None, &[CF_HDROP_ID], &[]),
-            NativeTerminalClipboardContent::Image
-        );
-        assert_eq!(
-            classify_windows_clipboard(None, &[49152], &["PNG".to_string()]),
-            NativeTerminalClipboardContent::Image
-        );
-        assert_eq!(
-            classify_windows_clipboard(Some("".to_string()), &[CF_BITMAP_ID], &[]),
-            NativeTerminalClipboardContent::Image
-        );
-    }
-
-    #[test]
-    fn test_classify_windows_clipboard_empty_when_no_text_or_image() {
-        assert_eq!(
-            classify_windows_clipboard(None, &[], &[]),
-            NativeTerminalClipboardContent::Empty
-        );
-        assert_eq!(
-            classify_windows_clipboard(Some("".to_string()), &[], &[]),
-            NativeTerminalClipboardContent::Empty
-        );
+        for (text, format_ids, format_names, expected) in [
+            (
+                Some("Hello Windows"),
+                vec![CF_UNICODETEXT_ID, CF_BITMAP_ID],
+                vec!["PNG"],
+                NativeTerminalClipboardContent::Text {
+                    text: "Hello Windows".to_string(),
+                },
+            ),
+            (
+                None,
+                vec![CF_BITMAP_ID],
+                vec![],
+                NativeTerminalClipboardContent::Image,
+            ),
+            (
+                None,
+                vec![CF_DIB_ID],
+                vec![],
+                NativeTerminalClipboardContent::Image,
+            ),
+            (
+                None,
+                vec![CF_DIBV5_ID],
+                vec![],
+                NativeTerminalClipboardContent::Image,
+            ),
+            (
+                None,
+                vec![CF_HDROP_ID],
+                vec![],
+                NativeTerminalClipboardContent::Image,
+            ),
+            (
+                None,
+                vec![49152],
+                vec!["PNG"],
+                NativeTerminalClipboardContent::Image,
+            ),
+            (
+                Some(""),
+                vec![CF_BITMAP_ID],
+                vec![],
+                NativeTerminalClipboardContent::Image,
+            ),
+            (None, vec![], vec![], NativeTerminalClipboardContent::Empty),
+            (
+                Some(""),
+                vec![],
+                vec![],
+                NativeTerminalClipboardContent::Empty,
+            ),
+        ] {
+            let owned_names: Vec<String> = format_names.into_iter().map(str::to_string).collect();
+            assert_eq!(
+                classify_windows_clipboard(text.map(str::to_string), &format_ids, &owned_names),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -6344,51 +6312,49 @@ mod tests {
 
     #[test]
     fn test_classify_linux_clipboard_prefers_text_over_image_types() {
-        assert_eq!(
-            classify_linux_clipboard(
-                Some("Hello Linux".to_string()),
-                &["image/png".to_string(), "text/plain".to_string()]
+        for (text, types, expected) in [
+            (
+                Some("Hello Linux"),
+                vec!["image/png", "text/plain"],
+                NativeTerminalClipboardContent::Text {
+                    text: "Hello Linux".to_string(),
+                },
             ),
-            NativeTerminalClipboardContent::Text {
-                text: "Hello Linux".to_string()
-            }
-        );
-    }
-
-    #[test]
-    fn test_classify_linux_clipboard_image_only_for_image_types() {
-        assert_eq!(
-            classify_linux_clipboard(None, &["image/png".to_string()]),
-            NativeTerminalClipboardContent::Image
-        );
-        assert_eq!(
-            classify_linux_clipboard(Some("".to_string()), &["image/jpeg".to_string()]),
-            NativeTerminalClipboardContent::Image
-        );
-        assert_eq!(
-            classify_linux_clipboard(None, &["text/uri-list".to_string()]),
-            NativeTerminalClipboardContent::Empty
-        );
-        assert_eq!(
-            classify_linux_clipboard(None, &[]),
-            NativeTerminalClipboardContent::Empty
-        );
-    }
-
-    #[test]
-    fn test_classify_linux_clipboard_image_wins_when_only_image_types_advertised() {
-        // The untyped text read can emit raw image bytes; the lossy decode makes them non-empty.
-        assert_eq!(
-            classify_linux_clipboard(Some("PNG\u{fffd}".to_string()), &["image/png".to_string()]),
-            NativeTerminalClipboardContent::Image
-        );
-        assert_eq!(
-            classify_linux_clipboard(
-                Some("garbage".to_string()),
-                &["image/jpeg".to_string(), "image/bmp".to_string()]
+            (
+                None,
+                vec!["image/png"],
+                NativeTerminalClipboardContent::Image,
             ),
-            NativeTerminalClipboardContent::Image
-        );
+            (
+                Some(""),
+                vec!["image/jpeg"],
+                NativeTerminalClipboardContent::Image,
+            ),
+            (
+                None,
+                vec!["text/uri-list"],
+                NativeTerminalClipboardContent::Empty,
+            ),
+            (None, vec![], NativeTerminalClipboardContent::Empty),
+            // The untyped text read can emit raw image bytes; the lossy decode makes them
+            // non-empty, so image-only advertised types still classify as Image.
+            (
+                Some("PNG\u{fffd}"),
+                vec!["image/png"],
+                NativeTerminalClipboardContent::Image,
+            ),
+            (
+                Some("garbage"),
+                vec!["image/jpeg", "image/bmp"],
+                NativeTerminalClipboardContent::Image,
+            ),
+        ] {
+            let owned_types: Vec<String> = types.into_iter().map(str::to_string).collect();
+            assert_eq!(
+                classify_linux_clipboard(text.map(str::to_string), &owned_types),
+                expected
+            );
+        }
     }
 
     #[test]

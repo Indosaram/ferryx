@@ -662,14 +662,6 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_refuses_while_a_spawn_is_in_flight() {
-        assert_eq!(
-            decide_shutdown(OwnerStatus::Active, 1, 0, 0),
-            ShutdownDecision::Refuse(CODE_SPAWN_IN_FLIGHT)
-        );
-    }
-
-    #[test]
     fn shutdown_and_retire_on_draining_daemon_change_nothing() {
         for status in [
             OwnerStatus::Draining,

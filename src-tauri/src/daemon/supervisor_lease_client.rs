@@ -3195,6 +3195,10 @@ mod tests {
         assert_eq!(handle.state().role(), Role::Holder { fence: 0 });
         assert!(handle.is_holder_now());
         assert!(
+            !handle.state().snapshot().lease_capable,
+            "an incapable relay never latches the capability"
+        );
+        assert!(
             relay.sent.lock().is_empty(),
             "no lease traffic to an incapable relay"
         );

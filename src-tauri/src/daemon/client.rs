@@ -9230,14 +9230,11 @@ mod close_workspace_sessions_tests {
         )
         .unwrap_err();
         assert_eq!(failed.code, IpcErrorCode::InternalError);
-    }
 
-    #[test]
-    fn a_code_less_error_from_a_daemon_that_advertises_the_capability_stays_internal() {
-        let failed =
+        let advertised_codeless =
             close_workspace_sessions_reply(code_less("daemon is shutting down"), true).unwrap_err();
-        assert_eq!(failed.code, IpcErrorCode::InternalError);
-        assert_eq!(failed.message, "daemon is shutting down");
+        assert_eq!(advertised_codeless.code, IpcErrorCode::InternalError);
+        assert_eq!(advertised_codeless.message, "daemon is shutting down");
     }
 
     #[test]
@@ -12115,28 +12112,22 @@ mod tests {
             pty_details.get("sessionId").and_then(|v| v.as_str()),
             Some("test-id")
         );
-    }
 
-    #[test]
-    fn test_attach_session_not_found_wrong_id() {
-        let err = parse_attach_error_response(
+        let wrong_id = parse_attach_error_response(
             "Session 'other-id' not found".to_string(),
             None,
             None,
             "test-id",
         );
-        assert_eq!(err.code, IpcErrorCode::InternalError);
-        assert_eq!(err.message, "Session 'other-id' not found");
-        assert!(err.details.is_none());
-    }
+        assert_eq!(wrong_id.code, IpcErrorCode::InternalError);
+        assert_eq!(wrong_id.message, "Session 'other-id' not found");
+        assert!(wrong_id.details.is_none());
 
-    #[test]
-    fn test_attach_arbitrary_error_not_session_not_found() {
-        let err =
+        let arbitrary =
             parse_attach_error_response("Internal server error".to_string(), None, None, "test-id");
-        assert_eq!(err.code, IpcErrorCode::InternalError);
-        assert_eq!(err.message, "Internal server error");
-        assert!(err.details.is_none());
+        assert_eq!(arbitrary.code, IpcErrorCode::InternalError);
+        assert_eq!(arbitrary.message, "Internal server error");
+        assert!(arbitrary.details.is_none());
     }
 
     #[test]
@@ -12207,8 +12198,8 @@ mod tests {
     }
 
     #[test]
-    fn test_remote_set_active_selection_is_retry_safe() {
-        let req = DaemonRequest::RemoteSetActiveSelection {
+    fn test_remote_session_details_and_retry_are_retry_safe() {
+        let selection_req = DaemonRequest::RemoteSetActiveSelection {
             ssh_store_path: None,
             selection: Some(RemoteActiveDesktopSelection {
                 workspace_id: Some("ws".into()),
@@ -12221,11 +12212,8 @@ mod tests {
                 session_attention: Vec::new(),
             }),
         };
-        assert!(request_is_retry_safe(&req));
-    }
+        assert!(request_is_retry_safe(&selection_req));
 
-    #[test]
-    fn test_remote_session_details_and_retry_are_retry_safe() {
         let details_req = DaemonRequest::RemoteSessionDetails {
             session_id: "test-remote-session".into(),
         };

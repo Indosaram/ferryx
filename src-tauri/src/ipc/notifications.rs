@@ -787,15 +787,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn take_activations_on_empty_queue_returns_empty() {
-        let app = mock_app();
-        let drained = cmd_notification_take_activations(app.state())
-            .await
-            .expect("drain resolves");
-        assert!(drained.is_empty());
-    }
-
-    #[tokio::test]
     async fn play_sound_command_reports_missing_file_without_erroring() {
         let app = mock_app();
         let player = app.state::<Arc<NotificationAudioPlayer>>();

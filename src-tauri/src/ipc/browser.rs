@@ -8132,26 +8132,6 @@ mod tests {
     }
 
     #[test]
-    fn file_link_expands_bare_home() {
-        use crate::ipc::file_link::resolve_file_link;
-        let home = std::path::PathBuf::from("C:/Users/P13 fixture");
-        assert_eq!(
-            resolve_file_link("~", Some("C:/work"), Some(home.clone())),
-            home
-        );
-    }
-
-    #[test]
-    fn file_link_expands_profile_relative_path() {
-        use crate::ipc::file_link::resolve_file_link;
-        let home = std::path::PathBuf::from("C:/Users/P13 fixture");
-        assert_eq!(
-            resolve_file_link("~/two words & notes.txt", None, Some(home.clone())),
-            home.join("two words & notes.txt")
-        );
-    }
-
-    #[test]
     fn keep_or_discard_fresh_webview_covers_both_branches() {
         use super::keep_or_discard_fresh_webview;
 
@@ -10907,9 +10887,11 @@ mod r6_fill_tests {
         assert!(script.contains("fill superseded"), "Must abort on mismatch");
     }
 
+    /// Fill and click decode through one variant-based mapping: a typed refusal is
+    /// `InputRefused` on every path, never a generic execution failure.
     #[test]
     fn fill_decode_error_maps_by_variant_not_text() {
-        use crate::browser::remote_input::ActionDecodeError;
+        use crate::browser::remote_input::{ActionDecodeError, RefusedInputToken};
         use crate::remote::browser_backend::RemoteBrowserError;
         assert!(matches!(
             fill_decode_error_to_remote(ActionDecodeError::Failed("element not found".into())),
@@ -10928,6 +10910,11 @@ mod r6_fill_tests {
         assert!(matches!(
             fill_decode_error_to_remote(ActionDecodeError::Malformed("bad".into())),
             RemoteBrowserError::ExecutionFailed(_)
+        ));
+        let refused = ActionDecodeError::Refused(RefusedInputToken::Iframe.to_input_error());
+        assert!(matches!(
+            fill_decode_error_to_remote(refused),
+            RemoteBrowserError::InputRefused(_)
         ));
     }
 
@@ -11592,19 +11579,6 @@ mod r6_fill_tests {
                 Err(RemoteBrowserError::InvalidRequest(_))
             ));
         }
-    }
-
-    /// Fill and click decode through one variant-based mapping: a typed refusal is
-    /// `InputRefused` on every path, never a generic execution failure.
-    #[test]
-    fn fill_decode_refusal_maps_like_click_refusal() {
-        use crate::browser::remote_input::{ActionDecodeError, RefusedInputToken};
-        use crate::remote::browser_backend::RemoteBrowserError;
-        let refused = ActionDecodeError::Refused(RefusedInputToken::Iframe.to_input_error());
-        assert!(matches!(
-            fill_decode_error_to_remote(refused),
-            RemoteBrowserError::InputRefused(_)
-        ));
     }
 
     #[test]

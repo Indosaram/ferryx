@@ -1661,30 +1661,20 @@ fn resolve_preview_target_relative_and_canonical() {
     assert!(!resolved.is_directory);
     let canonical_expected = std::fs::canonicalize(&file_path).unwrap();
     assert_eq!(resolved.resolved_path, canonical_expected.to_string_lossy());
-}
 
-#[test]
-fn resolve_preview_target_directory() {
-    let dir = TempDir::new().expect("tempdir");
     let sub = dir.path().join("subdir");
     std::fs::create_dir_all(&sub).expect("create dir");
+    let resolved_dir = resolve_preview_target("subdir", Some(dir.path()), None);
+    assert!(resolved_dir.exists);
+    assert!(resolved_dir.is_directory);
+    let canonical_dir = std::fs::canonicalize(&sub).unwrap();
+    assert_eq!(resolved_dir.resolved_path, canonical_dir.to_string_lossy());
 
-    let resolved = resolve_preview_target("subdir", Some(dir.path()), None);
-    assert!(resolved.exists);
-    assert!(resolved.is_directory);
-    let canonical_expected = std::fs::canonicalize(&sub).unwrap();
-    assert_eq!(resolved.resolved_path, canonical_expected.to_string_lossy());
-}
-
-#[test]
-fn resolve_preview_target_missing_file() {
-    let dir = TempDir::new().expect("tempdir");
-    let resolved = resolve_preview_target("nonexistent.txt", Some(dir.path()), None);
-
-    assert!(!resolved.exists);
-    assert!(!resolved.is_directory);
+    let resolved_missing = resolve_preview_target("nonexistent.txt", Some(dir.path()), None);
+    assert!(!resolved_missing.exists);
+    assert!(!resolved_missing.is_directory);
     assert_eq!(
-        resolved.resolved_path,
+        resolved_missing.resolved_path,
         dir.path().join("nonexistent.txt").to_string_lossy()
     );
 }

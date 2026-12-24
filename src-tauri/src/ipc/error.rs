@@ -364,11 +364,6 @@ mod conversion_tests {
 
         let not_found_browser = IpcError::from(BrowserError::NotFound("b-1".into()));
         assert_eq!(not_found_browser.code, IpcErrorCode::BrowserNotFound);
-    }
-
-    #[test]
-    fn test_browser_download_cancel_maps_to_cancelled_not_failed() {
-        use crate::browser::BrowserError;
 
         let cancelled = IpcError::from(BrowserError::DownloadCancelled);
         assert_eq!(cancelled.code, IpcErrorCode::BrowserDownloadCancelled);
@@ -379,28 +374,21 @@ mod conversion_tests {
 
         let failed = IpcError::from(BrowserError::DownloadFailed("HTTP 500".into()));
         assert_eq!(failed.code, IpcErrorCode::BrowserDownloadFailed);
-    }
 
-    #[test]
-    fn test_browser_platform_unsupported_maps_to_unsupported() {
-        use crate::browser::BrowserError;
-
-        let err = IpcError::from(BrowserError::PlatformUnsupported("linux".into()));
-        assert_eq!(err.code, IpcErrorCode::Unsupported);
-        assert_eq!(serde_json::to_string(&err.code).unwrap(), "\"UNSUPPORTED\"");
-    }
-
-    #[test]
-    fn test_browser_unsupported_profile_maps_to_invalid_argument() {
-        use crate::browser::BrowserError;
-
-        let err = IpcError::from(BrowserError::UnsupportedProfile("profile-x".into()));
-        assert_eq!(err.code, IpcErrorCode::InvalidArgument);
+        let unsupported = IpcError::from(BrowserError::PlatformUnsupported("linux".into()));
+        assert_eq!(unsupported.code, IpcErrorCode::Unsupported);
         assert_eq!(
-            serde_json::to_string(&err.code).unwrap(),
+            serde_json::to_string(&unsupported.code).unwrap(),
+            "\"UNSUPPORTED\""
+        );
+
+        let profile_err = IpcError::from(BrowserError::UnsupportedProfile("profile-x".into()));
+        assert_eq!(profile_err.code, IpcErrorCode::InvalidArgument);
+        assert_eq!(
+            serde_json::to_string(&profile_err.code).unwrap(),
             "\"INVALID_ARGUMENT\""
         );
-        assert!(err.message.contains("profile-x"));
+        assert!(profile_err.message.contains("profile-x"));
     }
 
     #[test]

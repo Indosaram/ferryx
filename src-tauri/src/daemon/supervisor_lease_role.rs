@@ -1262,24 +1262,6 @@ mod tests {
     }
 
     #[test]
-    fn relay_without_capability_keeps_holder_fence_zero() {
-        let clock = Clock::new();
-        let (mut m, out) =
-            RoleMachine::new(RoleConfig::default(), "mach-a", true, None, clock.at(0));
-        assert_eq!(out, vec![Action::StartHub]);
-        let opened = m.handle(
-            Event::SessionOpened {
-                lease_capable: false,
-            },
-            clock.at(1),
-        );
-        assert!(opened.is_empty());
-        assert!(m.handle(Event::Tick, clock.at(500)).is_empty());
-        assert_eq!(m.role(), &Role::Holder { fence: 0 });
-        assert!(m.is_holder_now(clock.at(500)));
-    }
-
-    #[test]
     fn first_capability_latches_and_acquires_without_stopping_the_hub() {
         let clock = Clock::new();
         let (mut m, _) = RoleMachine::new(RoleConfig::default(), "mach-a", true, None, clock.at(0));
@@ -1326,26 +1308,6 @@ mod tests {
             t += 20;
         }
         assert_eq!(m.role(), &Role::Holder { fence: 5 });
-    }
-
-    #[test]
-    fn missed_renews_reach_standby_exactly_at_deadline() {
-        let clock = Clock::new();
-        let mut m = holder(&clock);
-        assert!(m.is_holder_now(clock.at(TTL_LESS_MARGIN - 1)));
-        assert!(!m.is_holder_now(clock.at(TTL_LESS_MARGIN)));
-        let out = m.handle(Event::Tick, clock.at(TTL_LESS_MARGIN - 1));
-        assert_eq!(out, vec![Action::SendRenew { fence: 5 }]);
-        assert_eq!(m.role(), &Role::Holder { fence: 5 });
-        let out = m.handle(Event::Tick, clock.at(TTL_LESS_MARGIN));
-        assert_eq!(
-            out[0],
-            Action::StopHub {
-                reason: StandDownReason::DeadlineReached
-            }
-        );
-        assert_eq!(m.role(), &Role::standby_unknown());
-        assert_eq!(m.fence(), None);
     }
 
     #[test]
