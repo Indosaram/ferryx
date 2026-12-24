@@ -6402,7 +6402,9 @@ mod transport {
                     }
                 }
                 // Windows reports an earlier send to a closed port here; the session goes on.
-                Err(error) => tracing::debug!(%error, "remote desktop bridge: loopback UDP receive"),
+                Err(error) => {
+                    tracing::debug!(%error, "remote desktop bridge: loopback UDP receive")
+                }
             }
         }
     }
@@ -7589,7 +7591,8 @@ mod transport {
                     let incoming = Arc::clone(&incoming);
                     async move {
                         let frame: Bytes =
-                            wire::encode_bridge_frame(wire::BRIDGE_UDP, &[0_u8; INCOMING_PAYLOAD]).into();
+                            wire::encode_bridge_frame(wire::BRIDGE_UDP, &[0_u8; INCOMING_PAYLOAD])
+                                .into();
                         for _ in 0..INCOMING_FRAMES {
                             host_tx
                                 .feed(Message::Binary(frame.clone()))
@@ -7682,9 +7685,13 @@ mod transport {
                     let incoming = Arc::clone(&incoming);
                     async move {
                         for _ in 0..INCOMING_FRAMES {
-                            write_stdio_frame(&mut ssh_out, StreamChannel::Udp, &[0_u8; INCOMING_PAYLOAD])
-                                .await
-                                .expect("host video");
+                            write_stdio_frame(
+                                &mut ssh_out,
+                                StreamChannel::Udp,
+                                &[0_u8; INCOMING_PAYLOAD],
+                            )
+                            .await
+                            .expect("host video");
                             incoming.count();
                         }
                         ssh_out

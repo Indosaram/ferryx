@@ -373,8 +373,8 @@ impl Delivery {
             self.watch = StallWatch::new(now);
         }
         let quiet = self.watch.poll(self.received, now);
-        self.confirmed = self.received > self.sent_before
-            && quiet.is_none_or(|quiet| quiet < DELIVERY_STALL);
+        self.confirmed =
+            self.received > self.sent_before && quiet.is_none_or(|quiet| quiet < DELIVERY_STALL);
     }
 
     fn capture_closed(&mut self) {
