@@ -45,7 +45,7 @@ fixes. Fixes ship in a new release; older releases are not patched. See
   runbook is [docs/relay-failover.md](docs/relay-failover.md).
 
 In scope: the desktop app, the headless daemon and `ferryx-cli`, the remote gateway, the
-mobile web client, `ferryx-relay` and its account service, and the install scripts published
+mobile app, `ferryx-relay` and its account service, and the install scripts published
 in this repository.
 
 ## Release provenance

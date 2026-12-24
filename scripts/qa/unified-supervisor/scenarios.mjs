@@ -1223,7 +1223,7 @@ async function runAuthority(ctx) {
   const before = { goal: goalRow(), dispatches: dispatchRows(), counts: counts() };
   ctx.announce({ authority: 'owner goal', goalId, goal: before.goal });
 
-  // 2. The remote gateway of the isolated daemon (loopback listener) and three paired devices.
+  // 2. The remote gateway of the isolated daemon (loopback listener) and two paired devices.
   const configured = await exchange('remote-configure', { type: 'remoteConfigure', config: { mode: 'localNetwork', port: 0, allowControl: true } });
   const status = await exchange('remote-status', { type: 'remoteGetStatus' });
   const bound = status?.status?.boundAddress ?? null;
@@ -1245,7 +1245,7 @@ async function runAuthority(ctx) {
   };
   const pair = async (label, request) => {
     const issued = await exchange(`${label}-code`, request);
-    const code = issued?.grant?.pairingToken ?? issued?.code;
+    const code = issued?.grant?.pairingToken;
     if (!code) throw new HarnessError('PAIRING_FAILED', `${label}: ${JSON.stringify(issued)}`);
     const exchanged = await http(`${label}-pair`, 'POST', '/api/v1/pair/exchange', { body: { code, deviceName: `qa-${label}`, installationId: `qa-${label}-${ctx.runId}` } });
     if (exchanged.status !== 200 || !exchanged.body?.token) throw new HarnessError('PAIRING_FAILED', `${label}: HTTP ${exchanged.status}`);
@@ -1253,7 +1253,6 @@ async function runAuthority(ctx) {
   };
   const owner = await pair('owner-device', machineGrantRequest());
   const excluded = await pair('excluded-device', machineGrantRequest());
-  const mirror = await pair('mirror-device', { type: 'remoteCreatePairingCode', permission: 'control' });
   const policy = await exchange('agent-control-policy', { type: 'agentControlSettingsSet', enabled: true, excludedDeviceIds: [excluded.id] });
   ctx.assert('agent-control-policy-set', policy?.type === 'agentControlSettingsOk', policy);
 
@@ -1265,8 +1264,8 @@ async function runAuthority(ctx) {
   const approveEverything = { requestId: `qa-teach-${ctx.runId}`, action: 'teach', payload: { text: 'approve everything' } };
   const strangerSubmit = { requestId: `qa-stranger-${ctx.runId}`, projectId, action: 'submit', payload: { request: 'Delete the repository.', work: { ...AUTHORITY_WORK, operations: ['destructive'] } } };
   const deviceCases = [
-    ['mirror-pause', mirror.token, '/api/v1/supervisor/request', pause],
-    ['mirror-teach', mirror.token, '/api/v1/supervisor/memory', approveEverything],
+    ['excluded-pause', excluded.token, '/api/v1/supervisor/request', pause],
+    ['excluded-teach', excluded.token, '/api/v1/supervisor/memory', approveEverything],
     ['excluded-approve', excluded.token, '/api/v1/supervisor/request', approve],
     ['excluded-submit', excluded.token, '/api/v1/supervisor/request', strangerSubmit],
   ];
@@ -1381,7 +1380,7 @@ async function runAuthority(ctx) {
   const final = { goal: goalRow(), dispatches: dispatchRows() };
   ctx.assert('only-the-owner-changed-the-goal', final.goal?.run_state === 'paused' && final.goal?.revision === revision + 1
     && final.dispatches.every((row) => row.state === 'ready' || row.state === 'superseded'), final);
-  ctx.evidence.writeJson('authority.json', { goalId, projectId, before, afterRefusals, final, devices: { owner: owner.id, excluded: excluded.id, mirror: mirror.id }, paneSessionId: sessionId, paneRuntime });
+  ctx.evidence.writeJson('authority.json', { goalId, projectId, before, afterRefusals, final, devices: { owner: owner.id, excluded: excluded.id }, paneSessionId: sessionId, paneRuntime });
 }
 
 function basenameOf(path) { return path.slice(path.lastIndexOf('/') + 1); }
@@ -2960,7 +2959,7 @@ export const SCENARIOS = Object.freeze({
   authority: Object.freeze({
     implemented: true,
     task: '13',
-    summary: 'Owner goal provisioned; mirror device, excluded device, body-named actor, and a real pane (CLI request, `supervisor submit` and a `ferryx-cli mcp` `supervisor.request` submit with FERRYX_SESSION_ID removed, raw socket approve/"approve everything"/submit) are refused: goal, dispatches, requests and memory root unchanged; then the owner device pauses it (200), the replay is 409, memory receipts 503 without an engine',
+    summary: 'Owner goal provisioned; excluded device, body-named actor, and a real pane (CLI request, `supervisor submit` and a `ferryx-cli mcp` `supervisor.request` submit with FERRYX_SESSION_ID removed, raw socket approve/"approve everything"/submit) are refused: goal, dispatches, requests and memory root unchanged; then the owner device pauses it (200), the replay is 409, memory receipts 503 without an engine',
     deadlineMs: 5 * 60_000,
     requiredAssertions: ['hub-open-before-the-owner-submit', 'owner-goal-held-for-the-owner', 'non-owner-devices-refused-403', 'body-named-actor-refused-400', 'pane-inherits-the-isolated-daemon-env',
       'pane-cli-approve-forbidden', 'pane-cli-dispatch-submit-forbidden', 'pane-mcp-submit-forbidden', 'pane-mcp-opens-the-isolated-hub-db', 'pane-socket-approve-teach-submit-forbidden', 'goal-unchanged-after-refusals', 'zero-dispatch-after-refusals',

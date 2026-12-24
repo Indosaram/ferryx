@@ -94,6 +94,27 @@ describe("RemoteApp - MobileTopBar and Sheets (Todo 7)", () => {
     cleanup();
     localStorage.clear();
     vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+  });
+
+  it("offers phone alerts in the iOS app only", async () => {
+    vi.stubGlobal("fetch", ticketed(vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(baseState))));
+    const view = render(<RemoteApp />);
+    await screen.findByTestId("mobile-top-bar");
+    fireEvent.click(screen.getByRole("button", { name: "More actions" }));
+    await screen.findByTestId("overflow-action-open-terminal");
+    expect(screen.queryByTestId("overflow-action-phone-alerts")).not.toBeInTheDocument();
+    view.unmount();
+
+    vi.stubEnv("VITE_FERRYX_MOBILE", "1");
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)");
+    render(<RemoteApp />);
+    await screen.findByTestId("mobile-top-bar");
+    fireEvent.click(screen.getByRole("button", { name: "More actions" }));
+    fireEvent.click(await screen.findByTestId("overflow-action-phone-alerts"));
+
+    expect(await screen.findByRole("switch", { name: "Phone alerts" })).toBeInTheDocument();
   });
 
   it("renders exactly one mobile-top-bar and hides mobile-chat-header under compact matchMedia", async () => {

@@ -39,7 +39,7 @@ async fn fixture() -> Fixture {
     // caller the layout route must refuse.
     let view_pin = state
         .auth_manager
-        .create_pairing_code(DevicePermission::View);
+        .issue_mirror_test_grant(DevicePermission::View);
     let (view, view_device) = state
         .auth_manager
         .exchange_pairing_code(&view_pin, "layout mirror")

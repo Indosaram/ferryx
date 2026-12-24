@@ -2,9 +2,7 @@ import { useEffect, useState } from "react";
 import { AlertTriangle, Radio, Trash2 } from "lucide-react";
 
 import {
-  createPairingCode,
   getAgentControlSettings,
-  openRemoteInBrowser,
   setAgentControlSettings,
   type AgentControlSettings,
   type DeviceInfo,
@@ -14,8 +12,8 @@ import {
 
 import { AlertText, MicroButton, SettingRow, SettingsHeading } from "./primitives";
 import {
-  applyRelayUrl, notifyPairingMinted, refreshStatus, revokeDevice, setAutoTrustDisabled,
-  setDevicePermission, startPairingRefresh, switchToLocalNetwork, toggleRemoteAccess,
+  applyRelayUrl, refreshStatus, revokeDevice, setAutoTrustDisabled,
+  setDevicePermission, switchToLocalNetwork, toggleRemoteAccess,
   useRemoteAccessState,
 } from "./remote/useRemoteAccessState";
 import { DEFAULT_RELAY_ORIGIN } from "../../lib/pairedHostInventory";
@@ -26,8 +24,6 @@ import { Card } from "../ui/card";
 import { Input } from "../ui/input";
 import { Switch } from "../ui/switch";
 import { SegmentedControl } from "../ui/SegmentedControl";
-
-const refreshAfterPairingChange = () => { void refreshStatus(); };
 
 const DEFAULT_RELAY_PLACEHOLDER = DEFAULT_RELAY_ORIGIN;
 
@@ -41,17 +37,10 @@ function errorMessage(error: unknown, fallback: string): string {
   return fallback;
 }
 
-type PairingRole = "view" | "control";
-
 const ROLE_OPTIONS = [
   { value: "view", label: "Watch only" },
   { value: "control", label: "Can type" },
 ] as const;
-
-function formatCountdown(seconds: number): string {
-  const s = Math.max(0, seconds);
-  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
-}
 
 const REACH_LABELS = {
   loopback: "this computer only",
@@ -66,26 +55,11 @@ function exposureLabel(status: RemoteGatewayStatus): string {
 }
 
 /** Plain-language facts about who can reach this machine right now. Always visible. */
-function AccessFactsCard({ status, statusError, onPairingExpired }: {
+function AccessFactsCard({ status, statusError }: {
   status: RemoteGatewayStatus | null;
   statusError: boolean;
-  onPairingExpired: () => void;
 }) {
   const scope = status?.enabled ? status.bindScope ?? "loopback" : null;
-  const pairing = status?.pairingWindow;
-  const [pairingLeft, setPairingLeft] = useState(0);
-  useEffect(() => {
-    if (!pairing?.open || pairing.secondsLeft <= 0) { setPairingLeft(0); return; }
-    const expiresAt = Date.now() + pairing.secondsLeft * 1000;
-    setPairingLeft(pairing.secondsLeft);
-    const timer = window.setInterval(() => {
-      const left = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
-      setPairingLeft(left);
-      if (left === 0) { window.clearInterval(timer); onPairingExpired(); }
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [pairing, onPairingExpired]);
-  const pairingOpen = Boolean(pairing?.open) && pairingLeft > 0;
   return (
     <section aria-label="Access" className="mb-6 space-y-3">
       <h3 className="text-[12.5px] font-semibold">Access</h3>
@@ -106,107 +80,8 @@ function AccessFactsCard({ status, statusError, onPairingExpired }: {
             <li data-testid="access-fact-token" data-configured={String(Boolean(status.tokenConfigured))}>
               Machine token: {status.tokenConfigured ? "set on this computer" : "not set"}
             </li>
-            <li data-testid="access-fact-pairing" data-open={String(pairingOpen)}>
-              Pairing: {pairingOpen ? `a code is live for ${formatCountdown(pairingLeft)}` : "closed, no live code"}
-            </li>
           </ul>
         )}
-      </Card>
-    </section>
-  );
-}
-
-/**
- * Mints a one-time code for a browser that opens this machine's own address, and counts down to
- * its expiry. The relay never accepts this code; everything else signs in with the account.
- */
-export function PairDeviceCard({ disabled, className = "mt-8 space-y-3", onMinted }: {
-  disabled: boolean;
-  className?: string;
-  onMinted?: () => void;
-}) {
-  const [role, setRole] = useState<PairingRole>("view");
-  const [pairing, setPairing] = useState<{ code: string; expiresAt: number; role: PairingRole } | null>(null);
-  const [remaining, setRemaining] = useState(0);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!pairing) return;
-    const stopRefresh = startPairingRefresh(pairing.expiresAt);
-    // Declared before `tick`, so the synchronous first tick can never read the handle in its TDZ.
-    let timer: number | undefined;
-    const tick = () => {
-      const left = Math.max(0, Math.ceil((pairing.expiresAt - Date.now()) / 1000));
-      setRemaining(left);
-      if (left === 0) {
-        if (timer !== undefined) window.clearInterval(timer);
-        stopRefresh();
-      }
-    };
-    timer = window.setInterval(tick, 1000);
-    tick();
-    return () => {
-      if (timer !== undefined) window.clearInterval(timer);
-      stopRefresh();
-    };
-  }, [pairing]);
-
-  const mint = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      const minted = role;
-      const created = await createPairingCode(minted);
-      setPairing({ code: created.code, expiresAt: Date.now() + created.expiresInSeconds * 1000, role: minted });
-      setRemaining(created.expiresInSeconds);
-      notifyPairingMinted();
-      onMinted?.();
-    } catch (err: unknown) {
-      setError(errorMessage(err, "Failed to create a pairing code"));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const expired = pairing !== null && remaining <= 0;
-  const live = pairing !== null && !expired;
-
-  return (
-    <section aria-label="Pair a device" className={className}>
-      <h3 className="text-[12.5px] font-semibold">Pair a device</h3>
-      <Card className="space-y-3 rounded-lg border border-border bg-card p-3 shadow-none">
-        <p className="text-[12px] text-muted-foreground">
-          For a phone or browser on the same network: open this computer&apos;s own address there and enter this code. Everywhere else, sign in with your Ferryx account; no code is needed.
-        </p>
-        <SegmentedControl<PairingRole>
-          label="Device role"
-          value={role}
-          options={ROLE_OPTIONS}
-          onChange={setRole}
-          disabled={live || busy}
-          className="max-w-64"
-        />
-        {pairing && live ? (
-          <div className="flex items-baseline gap-3">
-            <span data-testid="pair-device-code" className="font-mono text-[22px] tracking-[0.3em] text-foreground">
-              {pairing.code}
-            </span>
-            <span data-testid="pair-device-countdown" role="timer" className="text-[12px] text-muted-foreground">
-              Expires in {formatCountdown(remaining)}
-            </span>
-            <span data-testid="pair-device-role" data-role={pairing.role} className="text-[12px] text-muted-foreground">
-              Grants: {ROLE_OPTIONS.find((option) => option.value === pairing.role)?.label}
-            </span>
-          </div>
-        ) : null}
-        {expired ? <p className="text-[12px] text-muted-foreground">This code has expired.</p> : null}
-        {error ? <AlertText>{error}</AlertText> : null}
-        {!pairing || expired ? (
-          <Button type="button" variant="outline" size="sm" disabled={disabled || busy} onClick={() => void mint()}>
-            {expired ? "New code" : "Pair a device"}
-          </Button>
-        ) : null}
       </Card>
     </section>
   );
@@ -345,7 +220,6 @@ export function RemoteAccessSection({ detailsOnly = false, hideTitle = false }: 
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [roleBusyId, setRoleBusyId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [openingBrowser, setOpeningBrowser] = useState(false);
   const [relayUrl, setRelayUrl] = useState(appliedRelayUrl);
   const [relayUrlDirty, setRelayUrlDirty] = useState(false);
 
@@ -368,18 +242,6 @@ export function RemoteAccessSection({ detailsOnly = false, hideTitle = false }: 
       await toggleRemoteAccess(enabled, relayUrl);
     } catch (error: unknown) {
       setActionError(errorMessage(error, "Failed to update remote access"));
-    }
-  };
-
-  const handleOpenInBrowser = async () => {
-    setActionError(null);
-    setOpeningBrowser(true);
-    try {
-      await openRemoteInBrowser();
-    } catch (error: unknown) {
-      setActionError(errorMessage(error, "Failed to open the remote client in the browser"));
-    } finally {
-      setOpeningBrowser(false);
     }
   };
 
@@ -430,7 +292,7 @@ export function RemoteAccessSection({ detailsOnly = false, hideTitle = false }: 
 
   if (detailsOnly) return <section aria-label="Gateway diagnostics" className="space-y-2 text-sm">
     {statusError ? <p role="alert">Gateway status unavailable. <Button variant="outline" size="sm" onClick={() => void refreshStatus()}>Retry</Button></p> : null}
-    <AccessFactsCard status={status} statusError={statusError} onPairingExpired={refreshAfterPairingChange} />
+    <AccessFactsCard status={status} statusError={statusError} />
     {status?.gateStatus && typeof status.gateStatus === "object" && "insecureLanGated" in status.gateStatus ? (
       <p data-testid="gateway-gate-warning" role="note">
         Direct LAN access is gated: {status.gateStatus.insecureLanGated.reason}. Only loopback and trusted-overlay connections are accepted.
@@ -462,11 +324,11 @@ export function RemoteAccessSection({ detailsOnly = false, hideTitle = false }: 
       {status?.enabled ? (
         <GatewayReadiness status={status} />
       ) : null}
-      <AccessFactsCard status={status} statusError={statusError} onPairingExpired={refreshAfterPairingChange} />
+      <AccessFactsCard status={status} statusError={statusError} />
       <div className="border-y border-border">
         <SettingRow
           label="Allow remote access"
-          description="Serve live terminal sessions to paired devices. Authorized browsers reconnect automatically while this stays on."
+          description="Serve live terminal sessions to paired devices. Authorized devices reconnect automatically while this stays on."
         >
           <Switch
             id="remote-access-enable"
@@ -476,23 +338,6 @@ export function RemoteAccessSection({ detailsOnly = false, hideTitle = false }: 
             onCheckedChange={(checked) => void handleToggle(checked)}
           />
         </SettingRow>
-
-        {status?.enabled ? (
-          <SettingRow
-            label="Open in browser"
-            description="Open this machine's remote client in your browser, already signed in."
-          >
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={loading || statusError || openingBrowser}
-              onClick={() => void handleOpenInBrowser()}
-            >
-              Open in browser
-            </Button>
-          </SettingRow>
-        ) : null}
 
         <div className="flex flex-col gap-2 border-b border-border/40 py-3 last:border-0 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
           <div className="max-w-[480px] space-y-0.5">
@@ -556,10 +401,11 @@ export function RemoteAccessSection({ detailsOnly = false, hideTitle = false }: 
         ) : null}
       </div>
 
-      <PairDeviceCard disabled={!status?.enabled || statusError} />
-
       <div className="mt-8 space-y-3">
         <h3 className="text-[12.5px] font-semibold">Authorized Devices</h3>
+        <p className="text-[12px] text-muted-foreground">
+          To add a phone, open the Ferryx app on it and sign in with the same email as on this computer.
+        </p>
         {devicesError ? <p role="alert">Authorized devices unavailable. <Button variant="outline" size="sm" onClick={() => void refreshStatus()}>Retry</Button></p> : null}
         <Card className="divide-y divide-border rounded-lg border border-border bg-card shadow-none">
           {devices.length === 0 ? (

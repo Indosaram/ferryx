@@ -1,11 +1,9 @@
-import { describe, expect, it, beforeEach, vi } from "vitest";
-import { act, cleanup, render, screen, fireEvent } from "@testing-library/react";
+import { describe, expect, it, beforeEach } from "vitest";
 import { suggestDeviceName } from "./deviceIdentity";
 import {
   getOrCreateInstallationId,
   REMOTE_INSTALLATION_ID_STORAGE_KEY,
 } from "../lib/storageKeys";
-import { PairingPage } from "./PairingPage";
 
 describe("deviceIdentity", () => {
   describe("suggestDeviceName", () => {
@@ -64,67 +62,6 @@ describe("deviceIdentity", () => {
       const id = getOrCreateInstallationId();
       expect(id).toBe("legacy-id-12345");
       expect(localStorage.getItem(REMOTE_INSTALLATION_ID_STORAGE_KEY)).toBe("legacy-id-12345");
-    });
-  });
-
-  describe("PairingPage with Device Name input", () => {
-    beforeEach(() => {
-      localStorage.clear();
-    });
-
-    it("renders device name pre-filled, allows editing, and submits installationId with deviceName", async () => {
-      const onPaired = vi.fn();
-      let finishResponse: (response: Response) => void = () => {
-        throw new Error("Response completion not initialized");
-      };
-      const response = new Promise<Response>((resolve) => { finishResponse = resolve; });
-      const fetchMock = vi.fn((_url: string, _init?: RequestInit) => response);
-      let deadline: ReturnType<typeof setTimeout> | undefined;
-      const completed = new Promise<void>((resolve, reject) => {
-        onPaired.mockImplementation(() => resolve());
-        deadline = setTimeout(() => reject(new Error("Pairing callback not received")), 1000);
-      });
-
-      vi.stubGlobal("fetch", fetchMock);
-      try {
-        render(<PairingPage onPaired={onPaired} onContinue={vi.fn()} />);
-
-        const nameInput = screen.getByLabelText(/Phone name/i);
-        expect(nameInput).toHaveValue(suggestDeviceName());
-        fireEvent.change(nameInput, { target: { value: "My Custom Laptop" } });
-        fireEvent.change(screen.getByLabelText(/Pairing code/i), { target: { value: "654321" } });
-
-        fireEvent.click(screen.getByRole("button", { name: /Connect/i }));
-        expect(fetchMock).toHaveBeenCalledTimes(1);
-        expect(onPaired).not.toHaveBeenCalled();
-        const [url, init] = fetchMock.mock.calls[0];
-        expect(url).toBe("/api/v1/pair/exchange");
-        expect(init?.method).toBe("POST");
-        const body = init?.body;
-        if (typeof body !== "string") throw new Error("Expected JSON request body");
-        const capturedBody: unknown = JSON.parse(body);
-        const installationId = localStorage.getItem(REMOTE_INSTALLATION_ID_STORAGE_KEY);
-        expect(installationId).toEqual(expect.any(String));
-        expect(installationId).not.toBe("");
-        expect(capturedBody).toEqual({
-          code: "654321",
-          deviceName: "My Custom Laptop",
-          installationId,
-        });
-
-        await act(async () => {
-          finishResponse(new Response(JSON.stringify({
-            token: "mock-token-xyz", machineId: "m-123", displayName: "Host",
-          }), { status: 200, headers: { "Content-Type": "application/json" } }));
-          await completed;
-        });
-        expect(onPaired).toHaveBeenCalledExactlyOnceWith("mock-token-xyz");
-      } finally {
-        clearTimeout(deadline);
-        cleanup();
-        vi.unstubAllGlobals();
-        localStorage.clear();
-      }
     });
   });
 });

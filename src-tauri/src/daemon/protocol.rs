@@ -149,13 +149,11 @@ pub const RESOURCE_PRESSURE_V1: &str = "resourcePressureV1";
 pub const WORKTREE_CUSTODY_V1: &str = "worktreeCustodyV1";
 /// Worktree landing (merge back into the base branch).
 pub const WORKTREE_LAND_V1: &str = "worktreeLandV1";
-/// Browser login by cookie handoff.
-pub const WEB_LOGIN_COOKIE_V1: &str = "webLoginCookieV1";
 /// Loopback previews of a host's dev servers.
 pub const PREVIEW_LOOPBACK_V1: &str = "previewLoopbackV1";
 
 /// Every team-machine capability, in declaration order.
-pub const TEAM_MACHINE_CAPABILITIES: [&str; 16] = [
+pub const TEAM_MACHINE_CAPABILITIES: [&str; 15] = [
     AGENT_GUARD_V1,
     INBOX_ASK_V1,
     SESSION_TRIAGE_V1,
@@ -170,7 +168,6 @@ pub const TEAM_MACHINE_CAPABILITIES: [&str; 16] = [
     RESOURCE_PRESSURE_V1,
     WORKTREE_CUSTODY_V1,
     WORKTREE_LAND_V1,
-    WEB_LOGIN_COOKIE_V1,
     PREVIEW_LOOPBACK_V1,
 ];
 /// Advertised only while this daemon owns the in-process keyferryx writer lock.
@@ -755,9 +752,6 @@ pub struct DaemonRemoteStatus {
     /// A static relay machine token (`FERRYX_MACHINE_TOKEN`) is set in the daemon process.
     #[serde(default)]
     pub token_configured: bool,
-    /// Live pairing code state; absent from a daemon that predates it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pairing_window: Option<crate::remote::auth::PairingWindowStatus>,
 }
 
 /// One action on a lane's goal contract, as the desktop (`cmd_supervisor_goal`), the CLI
@@ -2280,11 +2274,6 @@ pub enum DaemonRequest {
     RemoteConfigure {
         config: RemoteGatewayConfig,
     },
-    /// The code a browser on this machine's own network types to open its direct gateway.
-    #[serde(rename_all = "camelCase")]
-    RemoteCreatePairingCode {
-        permission: Option<DevicePermission>,
-    },
     RemoteListDevices,
     #[serde(rename_all = "camelCase")]
     RemoteRevokeDevice {
@@ -3444,10 +3433,6 @@ pub enum DaemonResponse {
     #[serde(rename_all = "camelCase")]
     CapabilitiesOk {
         capabilities: Vec<String>,
-    },
-    #[serde(rename_all = "camelCase")]
-    RemotePairingCodeOk {
-        code: String,
     },
     #[serde(rename_all = "camelCase")]
     RemoteListDevicesOk {
@@ -6542,18 +6527,11 @@ mod tests {
                 gate_reason: None,
                 insecure_modes: Vec::new(),
                 token_configured: false,
-                pairing_window: None,
             },
         };
         let status_json = serde_json::to_string(&remote_status_resp).expect("serialize status");
         assert!(status_json.contains(r#""isRunning":true"#));
         assert!(status_json.contains(r#""boundAddress":"0.0.0.0:43821""#));
-
-        let pair_resp = DaemonResponse::RemotePairingCodeOk {
-            code: "123456".to_string(),
-        };
-        let pair_json = serde_json::to_string(&pair_resp).expect("serialize pair code");
-        assert!(pair_json.contains(r#""code":"123456""#));
     }
 
     #[test]

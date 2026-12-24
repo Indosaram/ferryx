@@ -1,5 +1,5 @@
 use ferryx_lib::{
-    remote::{auth::DevicePermission, server::create_remote_router, state::RemoteGatewayState},
+    remote::{auth::{DeviceAccessScope, DevicePermission}, server::create_remote_router, state::RemoteGatewayState},
     terminal::TerminalService,
     worktree::WorkspaceRegistry,
 };
@@ -51,12 +51,19 @@ async fn service_less_fixture(inject_readiness_failure: bool) {
             Some(root.path().join("config")),
             Some(root.path().join("auth")),
         ));
-        let pin = state
+        state
             .auth_manager
-            .create_pairing_code(DevicePermission::Control);
+            .register_account_machine_capability(
+                "legacy-grant",
+                DevicePermission::Control,
+                DeviceAccessScope::Mirror,
+                None,
+                None,
+            )
+            .unwrap();
         let token = state
             .auth_manager
-            .exchange_pairing_code(&pin, "legacy")
+            .exchange_pairing_code("legacy-grant", "legacy")
             .unwrap()
             .0;
         (root, state, token)

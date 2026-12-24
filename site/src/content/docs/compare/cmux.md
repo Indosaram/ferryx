@@ -17,7 +17,7 @@ Facts as of 2026-10: checked on 2026-10-24 against the cmux [README](https://git
 | Linux | AppImage and .deb (x86_64), plus a headless `ferryx-cli` | No desktop app; [Linux request #330](https://github.com/manaflow-ai/cmux/issues/330) is open, its most-reacted issue |
 | Terminal core | libghostty-vt parser, WGPU renderer | libghostty, reads your existing Ghostty config |
 | License | Source-available under the Ferryx License, free for individuals and small companies | The README calls it "Free and GPL-licensed" |
-| Remote | SSH workspaces, mobile web client, outbound relay | `cmux ssh user@remote`, plus Cloud workspaces |
+| Remote | SSH workspaces, mobile app, outbound relay | `cmux ssh user@remote`, plus Cloud workspaces |
 
 ## Where the two actually differ
 

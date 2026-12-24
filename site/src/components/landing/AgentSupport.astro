@@ -3,18 +3,21 @@
 // scripts/gen-site-agents.mjs (prebuild). Any other command still runs in a pane — it just
 // runs without a status read.
 import agents from '../../data/agents.json';
+import type { LandingLocale } from '../../lib/locale';
+
+const { locale } = Astro.props as { locale: LandingLocale };
+const footnote = locale.agents.footnote.replace('{count}', String(agents.length));
 ---
 
 <section id="agents" class="py-20 sm:py-24 border-t border-line bg-page">
   <div class="mx-auto max-w-6xl px-4 sm:px-6">
     <div class="text-center max-w-2xl mx-auto mb-10">
-      <p class="text-[13px] font-medium text-ink-faint mb-3">Agents</p>
+      <p class="text-[13px] font-medium text-ink-faint mb-3">{locale.agents.eyebrow}</p>
       <h2 class="text-[clamp(2rem,4vw,3rem)] font-medium tracking-[-0.035em] leading-[1.05] text-ink">
-        Works with the agents you already use
+        {locale.agents.title}
       </h2>
       <p class="mt-4 text-[15px] leading-relaxed text-ink-soft">
-        Any command that runs in a terminal runs in a pane — Claude Code, Codex, Antigravity (agy),
-        or anything else you can type.
+        {locale.agents.description}
       </p>
     </div>
 
@@ -22,21 +25,19 @@ import agents from '../../data/agents.json';
       {
         agents.map((agent) => (
           <li class="rounded-full border border-line bg-surface text-[13px] text-ink-soft transition-colors hover:border-line-strong">
-            <a href={agent.homepage} rel="noopener" class="inline-flex min-h-9 items-center rounded-full px-3.5 hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30">
+            <a href={agent.homepage} rel="noopener" class="inline-flex min-h-11 items-center rounded-full px-3.5 hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30">
               {agent.displayName}
             </a>
           </li>
         ))
       }
-      <li class="inline-flex min-h-9 items-center rounded-full border border-dashed border-line bg-surface px-3.5 text-[13px] text-ink-soft">
-        + any CLI
+      <li class="inline-flex min-h-11 items-center rounded-full border border-dashed border-line bg-surface px-3.5 text-[13px] text-ink-soft">
+        {locale.agents.anyCli}
       </li>
     </ul>
 
     <p class="mx-auto mt-6 max-w-2xl text-center text-[13px] leading-relaxed text-ink-faint">
-      Status detection ships for the {agents.length} agents above and reads each pane as working, waiting on
-      you, or idle. It drives the pane status indicator, desktop notifications, and the Dock
-      attention badge on macOS.
+      {footnote}
     </p>
   </div>
 </section>

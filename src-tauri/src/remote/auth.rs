@@ -15,7 +15,7 @@ pub use ferryx_foundation::remote_paths::{
     validate_machine_grant, verify_account_enrollment, verify_control_challenge,
     verify_machine_signature, verify_message, write_private_json, write_private_json_locked,
     DeviceAccessScope, DeviceInfo, DevicePermission, InvalidAttachKey, MachineGrantError,
-    MachineIdentity, PairingWindowStatus, PrivateJsonLock, SshLoginGrant, ACCOUNT_ENROLL_DOMAIN,
+    MachineIdentity, PrivateJsonLock, SshLoginGrant, ACCOUNT_ENROLL_DOMAIN,
     DEVICE_IDLE_EXPIRY_SECS, TOKEN_ABSOLUTE_LIFETIME_SECS, TOKEN_ROTATION_WINDOW_SECS,
 };
 
@@ -244,18 +244,6 @@ impl PairingFailureBudget {
         if self.closes_at.is_none_or(|closes_at| now >= closes_at) {
             *self = Self::default();
         }
-    }
-
-    /// Failed attempts `source` may still spend before it is rate limited: its own
-    /// budget, capped by what the global ceiling has left.
-    fn remaining(&self, source: &str, now: Instant) -> u32 {
-        if self.closes_at.is_none_or(|closes_at| now >= closes_at) {
-            return PAIRING_FAILURE_BUDGET;
-        }
-        let own = self.per_source.get(source).copied().unwrap_or(0);
-        PAIRING_FAILURE_BUDGET
-            .saturating_sub(own)
-            .min(PAIRING_GLOBAL_FAILURE_CEILING.saturating_sub(self.total))
     }
 
     fn admits(&self, source: &str) -> bool {
@@ -566,7 +554,7 @@ impl AuthManager {
 
     /// Validates a Machine Token presented by the daemon when establishing
     /// a reverse tunnel to the relay. Never matches Device Bearer Tokens or
-    /// Pairing PINs; each credential tier is checked against its own store.
+    /// Pairing grants; each credential tier is checked against its own store.
     pub fn validate_machine_token(&self, token: &str) -> Result<(), AuthError> {
         if self.machine_tokens.read().contains(token) {
             Ok(())
@@ -581,23 +569,6 @@ impl AuthManager {
         self.machine_tokens.write().remove(token)
     }
 
-    /// Mints the 6-digit code a browser on this machine's own network types to open its direct
-    /// gateway without an account. It never leaves this machine (no relay learns it) and issues a
-    /// mirror-scope device only; every other client pairs through an account or SSH grant.
-    pub fn create_pairing_code(&self, default_permission: DevicePermission) -> String {
-        let pin: u32 = rand::thread_rng().gen_range(100_000..=999_999);
-        let code = format!("{pin:06}");
-        self.issue_pairing_capability(
-            &code,
-            default_permission,
-            DeviceAccessScope::Mirror,
-            None,
-            None,
-            false,
-        );
-        code
-    }
-
     /// A single-use grant for test setup, as a redeemed account or SSH login grant issues it.
     #[cfg(test)]
     pub(crate) fn issue_test_grant(
@@ -608,6 +579,13 @@ impl AuthManager {
         let token = mint_bearer_token();
         self.register_scoped_pairing_capability(&token, permission, access_scope)?;
         Ok(token)
+    }
+
+    /// A mirror grant for test setup; a phone that mirrors the desktop holds this scope.
+    #[cfg(test)]
+    pub(crate) fn issue_mirror_test_grant(&self, permission: DevicePermission) -> String {
+        self.issue_test_grant(permission, DeviceAccessScope::Mirror)
+            .expect("mirror grant")
     }
 
     #[cfg(test)]
@@ -645,7 +623,7 @@ impl AuthManager {
 
     /// Registers the single-use capability of an account grant the account service vouched was
     /// requested by `account_machine_id`, an enrolled machine of this account. The device it issues carries that id in [`DeviceInfo::account_machine_id`].
-    pub(crate) fn register_account_machine_capability(
+    pub fn register_account_machine_capability(
         &self,
         token: &str,
         permission: DevicePermission,
@@ -771,18 +749,9 @@ impl AuthManager {
         )
     }
 
-    /// Failed pairing attempts the network peer `source` may still make before it
-    /// is rate limited, so a client can tell its user how many guesses are left.
-    pub fn pairing_attempts_remaining_from(&self, source: Option<IpAddr>) -> u32 {
-        self.pairing_window
-            .read()
-            .failures
-            .remaining(&pairing_source_key(source), Instant::now())
-    }
-
     /// The device a re-pair with this `installationId` may take over: only one whose bound
     /// attach key equals the new pairing's (both absent included). A device id carries remote vault
-    /// pins and sealed-lease addressing, so a fresh PIN with a guessed installation id must not
+    /// pins and sealed-lease addressing, so a fresh grant with a guessed installation id must not
     /// inherit a device bound to another key, or bind a key to a keyless one; that exchange gets a
     /// new device instead. Requiring the exact key also makes the match unique among duplicates.
     fn reusable_installation_device(
@@ -1187,7 +1156,7 @@ impl AuthManager {
 
     /// Whether a live (unrevoked, not idle-expired) device was created by exchanging an SSH
     /// login grant: its holder reattaches through an SSH forward to this machine's loopback
-    /// gateway. PIN, relay and account pairings never count.
+    /// gateway. Account pairings never count.
     pub(crate) fn holds_live_ssh_login_grant_device(&self) -> bool {
         self.list_devices()
             .iter()
@@ -1307,28 +1276,6 @@ impl AuthManager {
         Ok(device)
     }
 
-    /// Whether a pairing code is live now and how long the longest-lived one has left.
-    pub fn pairing_window_status(&self) -> PairingWindowStatus {
-        let now = Instant::now();
-        let seconds_left = self
-            .pairing_window
-            .read()
-            .codes
-            .values()
-            .map(|pairing| {
-                pairing
-                    .lifetime
-                    .saturating_sub(now.saturating_duration_since(pairing.created_at))
-            })
-            .max()
-            .unwrap_or_default();
-        let seconds_left = u32::try_from(seconds_left.as_secs()).unwrap_or(u32::MAX);
-        PairingWindowStatus {
-            open: seconds_left > 0,
-            seconds_left,
-        }
-    }
-
     /// Registers a callback run with the device id after each successful revocation.
     pub(crate) fn account_peer_admitted(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.account_peer_admitted)
@@ -1362,7 +1309,7 @@ impl AuthManager {
             .expect("persist forced device permission");
     }
 
-    /// Test-only hook: backdates an active pairing PIN's creation time so
+    /// Test-only hook: backdates a live grant's creation time so
     /// expiration logic can be exercised deterministically, without a real
     /// 60-second sleep in the test suite.
     #[cfg(test)]
@@ -1639,9 +1586,9 @@ pub enum PermissionChangeError {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AuthError {
-    #[error("Invalid pairing code")]
+    #[error("Invalid pairing grant")]
     InvalidPairingCode,
-    #[error("Pairing code has expired")]
+    #[error("Pairing grant has expired")]
     ExpiredPairingCode,
     #[error("Pairing attempt limit reached; wait for a new pairing window")]
     PairingRateLimited,
@@ -1726,7 +1673,7 @@ mod tests {
         let path = dir.path().join("remote-auth.json");
         let issuer = AuthManager::with_persistence(Some(path.clone()));
         let code = match scope {
-            DeviceAccessScope::Mirror => issuer.create_pairing_code(DevicePermission::View),
+            DeviceAccessScope::Mirror => issuer.issue_mirror_test_grant(DevicePermission::View),
             DeviceAccessScope::Machine => issuer
                 .issue_test_grant(DevicePermission::Control, scope)
                 .unwrap(),
@@ -1806,7 +1753,7 @@ mod tests {
         assert!(manager.authorizes_attach_key(&key));
 
         let mirror_key = STANDARD.encode([8_u8; 32]);
-        let mirror = manager.create_pairing_code(DevicePermission::Control);
+        let mirror = manager.issue_mirror_test_grant(DevicePermission::Control);
         let (_, phone) = manager
             .exchange_pairing_code_from(&mirror, "phone", None, Some(&mirror_key), None)
             .expect("mirror exchange");
@@ -1884,9 +1831,9 @@ mod tests {
         );
     }
 
-    /// Verifies the three credential tiers - Machine Token, 60s Pairing PIN,
+    /// Verifies the three credential tiers - Machine Token, 60s mirror grant,
     /// and Device Bearer Token - are validated independently, that a token
-    /// from one tier never authenticates another, and that the pairing PIN
+    /// from one tier never authenticates another, and that the grant
     /// both expires after 60 seconds and is consumed on first use.
     #[test]
     fn test_auth_credential_separation() {
@@ -1903,31 +1850,30 @@ mod tests {
             Err(AuthError::Unauthorized)
         ));
 
-        // --- Tier 2: 60-second Pairing PIN, single-use, strict expiry ---
-        let code = manager.create_pairing_code(DevicePermission::Control);
-        assert_eq!(code.len(), 6, "pairing PIN must be a 6-digit code");
+        // --- Tier 2: 60-second mirror grant, single-use, strict expiry ---
+        let code = manager.issue_mirror_test_grant(DevicePermission::Control);
 
-        // A pairing PIN must never validate as a machine token or vice versa.
+        // A grant must never validate as a machine token or vice versa.
         assert!(matches!(
             manager.validate_machine_token(&code),
             Err(AuthError::Unauthorized)
         ));
 
-        // Backdate the PIN past its 60-second window and confirm it is rejected.
+        // Backdate the grant past its 60-second window and confirm it is rejected.
         manager.backdate_pairing_code(&code, Duration::from_secs(61));
         assert!(matches!(
             manager.exchange_pairing_code(&code, "Expired Phone"),
             Err(AuthError::ExpiredPairingCode)
         ));
 
-        // Issue a fresh PIN and consume it exactly once.
-        let code = manager.create_pairing_code(DevicePermission::View);
+        // Issue a fresh grant and consume it exactly once.
+        let code = manager.issue_mirror_test_grant(DevicePermission::View);
         let (device_token, device) = manager
             .exchange_pairing_code(&code, "Tablet")
             .expect("a fresh, unexpired pairing code must exchange successfully");
         assert_eq!(device.permission, DevicePermission::View);
 
-        // Re-using the same PIN must fail: pairing codes are single-use.
+        // Re-using the same grant must fail: grants are single-use.
         assert!(matches!(
             manager.exchange_pairing_code(&code, "Second Device"),
             Err(AuthError::InvalidPairingCode)
@@ -1966,7 +1912,7 @@ mod tests {
     #[test]
     fn test_repairing_with_same_installation_id_replaces_and_invalidates_old_token() {
         let manager = AuthManager::new();
-        let code1 = manager.create_pairing_code(DevicePermission::Control);
+        let code1 = manager.issue_mirror_test_grant(DevicePermission::Control);
         let (token1, device1) = manager
             .exchange_pairing_code_with_installation(&code1, "Phone 1", Some("install-unique-1"))
             .expect("first pairing succeeds");
@@ -1974,7 +1920,7 @@ mod tests {
         assert_eq!(manager.list_devices().len(), 1);
         assert!(manager.validate_token(&token1).is_ok());
 
-        let code2 = manager.create_pairing_code(DevicePermission::Control);
+        let code2 = manager.issue_mirror_test_grant(DevicePermission::Control);
         let (token2, device2) = manager
             .exchange_pairing_code_with_installation(&code2, "Phone 2", Some("install-unique-1"))
             .expect("second pairing succeeds");
@@ -2001,9 +1947,9 @@ mod tests {
     }
 
     #[test]
-    fn test_repairing_view_pin_preserves_view_permission_on_replacement() {
+    fn test_repairing_view_grant_preserves_view_permission_on_replacement() {
         let manager = AuthManager::new();
-        let code1 = manager.create_pairing_code(DevicePermission::Control);
+        let code1 = manager.issue_mirror_test_grant(DevicePermission::Control);
         let (_token1, device1) = manager
             .exchange_pairing_code_with_installation(
                 &code1,
@@ -2013,7 +1959,7 @@ mod tests {
             .expect("first pairing succeeds");
         assert_eq!(device1.permission, DevicePermission::Control);
 
-        let code2 = manager.create_pairing_code(DevicePermission::View);
+        let code2 = manager.issue_mirror_test_grant(DevicePermission::View);
         let (token2, device2) = manager
             .exchange_pairing_code_with_installation(&code2, "View Device", Some("install-perm-1"))
             .expect("second pairing succeeds");
@@ -2021,7 +1967,7 @@ mod tests {
         assert_eq!(
             device2.permission,
             DevicePermission::View,
-            "re-pairing with view PIN must not produce a control device"
+            "re-pairing with a view grant must not produce a control device"
         );
         assert_eq!(manager.list_devices().len(), 1);
         assert_eq!(
@@ -2036,7 +1982,7 @@ mod tests {
     #[test]
     fn test_device_name_length_capped_and_list_devices_filters_idle() {
         let auth = AuthManager::new();
-        let code = auth.create_pairing_code(DevicePermission::Control);
+        let code = auth.issue_mirror_test_grant(DevicePermission::Control);
         let long_name = "A".repeat(150);
         let (_token, device) = auth
             .exchange_pairing_code_with_installation(&code, &long_name, Some("inst-len"))
@@ -2067,12 +2013,12 @@ mod tests {
     fn test_device_idle_expiry() {
         // 1. In-memory: validate_token itself must enforce idle window
         let mem_manager = AuthManager::new();
-        let code1 = mem_manager.create_pairing_code(DevicePermission::Control);
+        let code1 = mem_manager.issue_mirror_test_grant(DevicePermission::Control);
         let (idle_token, idle_device) = mem_manager
             .exchange_pairing_code(&code1, "Idle Device")
             .expect("pair idle");
 
-        let code2 = mem_manager.create_pairing_code(DevicePermission::Control);
+        let code2 = mem_manager.issue_mirror_test_grant(DevicePermission::Control);
         let (active_token, active_device) = mem_manager
             .exchange_pairing_code(&code2, "Active Device")
             .expect("pair active");
@@ -2163,7 +2109,7 @@ mod tests {
     #[test]
     fn test_pairing_exchange_with_blank_name_stores_fallback() {
         let manager = AuthManager::new();
-        let code1 = manager.create_pairing_code(DevicePermission::Control);
+        let code1 = manager.issue_mirror_test_grant(DevicePermission::Control);
         let (_token1, device1) = manager
             .exchange_pairing_code(&code1, "   ")
             .expect("pairing succeeds");
@@ -2179,7 +2125,7 @@ mod tests {
             "stored name must match fallback"
         );
 
-        let code2 = manager.create_pairing_code(DevicePermission::Control);
+        let code2 = manager.issue_mirror_test_grant(DevicePermission::Control);
         let (_token2, device2) = manager
             .exchange_pairing_code(&code2, "")
             .expect("pairing succeeds");
@@ -2650,7 +2596,7 @@ mod persistence_tests {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let path = dir.path().join("remote-auth.json");
         let manager = AuthManager::with_persistence(Some(path.clone()));
-        let code = manager.create_pairing_code(DevicePermission::Control);
+        let code = manager.issue_mirror_test_grant(DevicePermission::Control);
         let (token, device) = manager.exchange_pairing_code(&code, "Phone").expect("pair");
         assert!(manager.revoke_device(&device.id).unwrap());
 
@@ -2738,7 +2684,7 @@ mod persistence_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("remote-auth.json");
         let manager = AuthManager::with_persistence(Some(path.clone()));
-        let code = manager.create_pairing_code(DevicePermission::Control);
+        let code = manager.issue_mirror_test_grant(DevicePermission::Control);
         let (token, device) = manager.exchange_pairing_code(&code, "Phone").unwrap();
         let file = std::fs::File::options().write(true).open(&path).unwrap();
         file.set_modified(SystemTime::now() - Duration::from_secs(2))
@@ -2769,7 +2715,7 @@ mod persistence_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("remote-auth.json");
         let manager = AuthManager::with_persistence(Some(path.clone()));
-        let code = manager.create_pairing_code(DevicePermission::Control);
+        let code = manager.issue_mirror_test_grant(DevicePermission::Control);
         let (token, device) = manager.exchange_pairing_code(&code, "Phone").unwrap();
         let other = AuthManager::with_persistence(Some(path));
         assert!(manager.validate_token(&token).is_ok());
@@ -2787,7 +2733,7 @@ mod persistence_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("remote-auth.json");
         let manager = AuthManager::with_persistence(Some(path.clone()));
-        let code = manager.create_pairing_code(DevicePermission::Control);
+        let code = manager.issue_mirror_test_grant(DevicePermission::Control);
         let (token, _) = manager.exchange_pairing_code(&code, "Phone").unwrap();
         let old_time = SystemTime::now() - Duration::from_secs(2);
         std::fs::File::options()
@@ -2825,7 +2771,7 @@ mod persistence_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("remote-auth.json");
         let manager = AuthManager::with_persistence(Some(path.clone()));
-        let code = manager.create_pairing_code(DevicePermission::Control);
+        let code = manager.issue_mirror_test_grant(DevicePermission::Control);
         let (token, device) = manager.exchange_pairing_code(&code, "Phone").unwrap();
         let other = AuthManager::with_persistence(Some(path));
         other.set_injected_snapshot_failure(true);
@@ -2846,7 +2792,7 @@ mod persistence_tests {
         let dir = tempfile::tempdir().unwrap();
         for path in [None, Some(dir.path().join("remote-auth.json"))] {
             let manager = Arc::new(AuthManager::with_persistence(path));
-            let code = manager.create_pairing_code(DevicePermission::Control);
+            let code = manager.issue_mirror_test_grant(DevicePermission::Control);
             let (token, device) = manager.exchange_pairing_code(&code, "Phone").unwrap();
 
             assert_eq!(
@@ -2865,7 +2811,7 @@ mod persistence_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("remote-auth.json");
         let manager = Arc::new(AuthManager::with_persistence(Some(path.clone())));
-        let code = manager.create_pairing_code(DevicePermission::Control);
+        let code = manager.issue_mirror_test_grant(DevicePermission::Control);
         let (token, device) = manager.exchange_pairing_code(&code, "Phone").unwrap();
         let other = AuthManager::with_persistence(Some(path));
         assert!(manager.validate_token_async(&token).await.is_ok());
@@ -2883,7 +2829,7 @@ mod persistence_tests {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let path = dir.path().join("remote-auth.json");
         let manager = AuthManager::with_persistence(Some(path.clone()));
-        let code = manager.create_pairing_code(DevicePermission::Control);
+        let code = manager.issue_mirror_test_grant(DevicePermission::Control);
         let (token, device) = manager.exchange_pairing_code(&code, "Phone").expect("pair");
         assert!(path.exists(), "pairing must persist immediately");
 
@@ -2976,7 +2922,7 @@ mod persistence_tests {
         let auth_path = base_dir.join("remote-auth.json");
         let manager = AuthManager::with_persistence(Some(auth_path.clone()));
 
-        let code = manager.create_pairing_code(DevicePermission::Control);
+        let code = manager.issue_mirror_test_grant(DevicePermission::Control);
 
         // Inject snapshot storage failure (e.g. disk full)
         manager.set_injected_snapshot_failure(true);
@@ -3009,7 +2955,7 @@ mod persistence_tests {
         let manager = AuthManager::with_persistence(Some(auth_path.clone()));
 
         // Pair device successfully
-        let code = manager.create_pairing_code(DevicePermission::Control);
+        let code = manager.issue_mirror_test_grant(DevicePermission::Control);
         let (token, device) = manager
             .exchange_pairing_code(&code, "Test Device")
             .expect("pairing must succeed");
@@ -3066,7 +3012,7 @@ mod persistence_tests {
         let manager = AuthManager::with_persistence(Some(auth_path.clone()));
 
         // Pair device successfully
-        let code = manager.create_pairing_code(DevicePermission::Control);
+        let code = manager.issue_mirror_test_grant(DevicePermission::Control);
         let (token, _device) = manager
             .exchange_pairing_code(&code, "Test Device")
             .expect("pairing must succeed");
@@ -3091,7 +3037,7 @@ mod persistence_tests {
         let auth_path = temp_dir.path().join("remote-auth.json");
         let manager = Arc::new(AuthManager::with_persistence(Some(auth_path)));
 
-        let code = manager.create_pairing_code(DevicePermission::Control);
+        let code = manager.issue_mirror_test_grant(DevicePermission::Control);
 
         let manager1 = Arc::clone(&manager);
         let code1 = code.clone();
@@ -3125,7 +3071,7 @@ mod persistence_tests {
     #[test]
     fn one_source_exhausting_its_budget_does_not_lock_out_another() {
         let manager = AuthManager::new();
-        let code = manager.create_pairing_code(DevicePermission::View);
+        let code = manager.issue_mirror_test_grant(DevicePermission::View);
         for _ in 0..PAIRING_FAILURE_BUDGET {
             assert!(matches!(
                 manager.exchange_pairing_code_from("000000", "guess", None, None, peer(2)),
@@ -3144,35 +3090,11 @@ mod persistence_tests {
     }
 
     #[test]
-    fn remaining_attempts_count_down_per_source() {
-        let manager = AuthManager::new();
-        manager.create_pairing_code(DevicePermission::View);
-        assert_eq!(
-            manager.pairing_attempts_remaining_from(peer(2)),
-            PAIRING_FAILURE_BUDGET
-        );
-        assert!(manager
-            .exchange_pairing_code_from("000000", "guess", None, None, peer(2))
-            .is_err());
-        assert_eq!(manager.pairing_attempts_remaining_from(peer(2)), 4);
-        assert_eq!(
-            manager.pairing_attempts_remaining_from(peer(3)),
-            PAIRING_FAILURE_BUDGET
-        );
-        for _ in 1..PAIRING_FAILURE_BUDGET {
-            assert!(manager
-                .exchange_pairing_code_from("000000", "guess", None, None, peer(2))
-                .is_err());
-        }
-        assert_eq!(manager.pairing_attempts_remaining_from(peer(2)), 0);
-    }
-
-    #[test]
     fn the_budget_survives_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("remote-auth.json");
         let manager = AuthManager::with_persistence(Some(path.clone()));
-        let code = manager.create_pairing_code(DevicePermission::Control);
+        let code = manager.issue_mirror_test_grant(DevicePermission::Control);
         for _ in 0..PAIRING_FAILURE_BUDGET {
             assert!(manager
                 .exchange_pairing_code_from("000000", "guess", None, None, peer(2))
@@ -3235,7 +3157,7 @@ mod persistence_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("remote-auth.json");
         let manager = AuthManager::with_persistence(Some(path.clone()));
-        let code = manager.create_pairing_code(DevicePermission::View);
+        let code = manager.issue_mirror_test_grant(DevicePermission::View);
         let (token, device) = manager.exchange_pairing_code(&code, "Viewer").unwrap();
         assert_eq!(
             manager.validate_token(&token).unwrap().permission,

@@ -323,7 +323,7 @@ async fn fixture() -> ReferenceRouteFixture {
     // is machine-created, so that Mirror device is refused as if the session were unknown.
     let view_pin = state
         .auth_manager
-        .create_pairing_code(DevicePermission::View);
+        .issue_mirror_test_grant(DevicePermission::View);
     let (view, _) = state
         .auth_manager
         .exchange_pairing_code(&view_pin, "reference-route-view")
@@ -2319,7 +2319,7 @@ async fn r23_repeated_accepted_route_turns_obey_aggregate_preview_budget() {
     *state.agent_history_home.write() = Some(root.path().join("history"));
     let pin = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (control, _) = state
         .auth_manager
         .exchange_pairing_code(&pin, "budget")
@@ -2682,7 +2682,7 @@ async fn reference_provider_rotation_case(rotation: &str, named: Option<&str>) {
     publish_reference_provider(&state, &session_id, "provider-a");
     let pin = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (control, _) = state
         .auth_manager
         .exchange_pairing_code(&pin, "provider-test")
@@ -2787,7 +2787,7 @@ async fn reference_attachment_cleanup_case(outcome: &str, delete_first: bool) {
     *state.agent_history_home.write() = Some(root.path().join("history"));
     let pin = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (control, _) = state
         .auth_manager
         .exchange_pairing_code(&pin, "attachment-test")
@@ -2972,7 +2972,7 @@ async fn a_chat_submit_is_refused_when_the_screen_cannot_be_read_whole() {
     ));
     let pin = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (control, _) = state
         .auth_manager
         .exchange_pairing_code(&pin, "reference-route-truncated")
@@ -3037,7 +3037,7 @@ async fn a_chat_submit_without_a_registry_id_is_still_delivered() {
     ));
     let pin = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (control, _) = state
         .auth_manager
         .exchange_pairing_code(&pin, "reference-route-no-registry")
@@ -3110,7 +3110,7 @@ fn unhubbed_pane(
     ));
     let pin = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (control, _) = state
         .auth_manager
         .exchange_pairing_code(&pin, session_id)
@@ -3390,7 +3390,7 @@ async fn r25_history_and_prompt_preserve_real_resolver_selection_matrix() {
         }
         let pin = state
             .auth_manager
-            .create_pairing_code(DevicePermission::Control);
+            .issue_mirror_test_grant(DevicePermission::Control);
         let (control, _) = state
             .auth_manager
             .exchange_pairing_code(&pin, case)
@@ -3696,7 +3696,7 @@ async fn an_answer_whose_caller_leaves_after_navigation_still_finishes_its_keys(
     *state.agent_history_home.write() = Some(home.path().to_path_buf());
     let pin = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (control, _) = state
         .auth_manager
         .exchange_pairing_code(&pin, session_id)
@@ -3945,7 +3945,7 @@ async fn a_chat_submit_is_refused_when_the_screen_history_has_a_replay_gap() {
     ));
     let pin = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (control, _) = state
         .auth_manager
         .exchange_pairing_code(&pin, "reference-route-post-gap")
@@ -4010,7 +4010,7 @@ async fn a_chat_submit_to_an_agent_without_a_prompt_detector_ignores_a_replay_ga
     ));
     let pin = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (control, _) = state
         .auth_manager
         .exchange_pairing_code(&pin, "reference-route-post-gap-no-detector")
@@ -4833,7 +4833,7 @@ async fn a_device_downgraded_from_the_desktop_can_no_longer_type() {
     let pin = fixture
         .state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (phone, device) = fixture
         .state
         .auth_manager
@@ -5039,7 +5039,7 @@ async fn history_after_negotiates_a_delta_and_leaves_rev2_bytes_unchanged() {
     std::fs::write(folder.join("native-delta.jsonl"), &jsonl).expect("transcript");
     let pin = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (control, _) = state
         .auth_manager
         .exchange_pairing_code(&pin, session)
@@ -5356,7 +5356,7 @@ async fn a_mirror_device_cannot_see_a_machine_only_session() {
     let mirror_pin = fixture
         .state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (mirror, mirror_device) = fixture
         .state
         .auth_manager

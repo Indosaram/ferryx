@@ -23,7 +23,6 @@ use crate::daemon::protocol::{
     DaemonRemoteStatus, DaemonRequest, DaemonResponse, DaemonStreamMessage, HistorySegmentWire,
     CLOSE_WORKSPACE_SESSIONS_FAILED, DAEMON_PROTOCOL_VERSION,
 };
-use crate::remote::auth::DevicePermission;
 use crate::remote::server::{
     start_loopback_only_remote_server, start_remote_server, RemoteServerHandle,
 };
@@ -11429,9 +11428,6 @@ impl DaemonServer {
                             .await
                             .unwrap_or_default(),
                             token_configured: crate::remote::server::machine_token_configured(),
-                            pairing_window: Some(
-                                self.remote_state.auth_manager.pairing_window_status(),
-                            ),
                         },
                     }
                 }
@@ -12254,14 +12250,6 @@ impl DaemonServer {
                 },
                 Ok(DaemonRequest::RemoteIssueSshGrant { attach_public_key }) => {
                     Box::pin(self.issue_ssh_login_grant(attach_public_key)).await
-                }
-                Ok(DaemonRequest::RemoteCreatePairingCode { permission }) => {
-                    DaemonResponse::RemotePairingCodeOk {
-                        code: self
-                            .remote_state
-                            .auth_manager
-                            .create_pairing_code(permission.unwrap_or(DevicePermission::Control)),
-                    }
                 }
                 Ok(DaemonRequest::RemoteListDevices) => {
                     let devices = self.remote_state.auth_manager.list_devices();
@@ -16534,6 +16522,7 @@ mod idle_cost_tests {
 #[cfg(test)]
 mod live_relay_apply_tests {
     use super::*;
+    use crate::remote::auth::DevicePermission;
 
     struct Gateway(DaemonServer, [tokio::net::TcpListener; 2]);
 
@@ -16579,7 +16568,7 @@ mod live_relay_apply_tests {
             .0
             .remote_state
             .auth_manager
-            .create_pairing_code(DevicePermission::Control);
+            .issue_mirror_test_grant(DevicePermission::Control);
         let (token, _) = server
             .0
             .remote_state
@@ -18583,7 +18572,7 @@ mod tests {
         let code = server
             .remote_state
             .auth_manager
-            .create_pairing_code(DevicePermission::Control);
+            .issue_mirror_test_grant(DevicePermission::Control);
         let token = server
             .remote_state
             .auth_manager
@@ -18688,7 +18677,7 @@ mod tests {
             other => panic!("Expected RemoteStatusOk, got {other:?}"),
         }
 
-        // 2. Configure to LocalNetwork and create pairing code
+        // 2. Configure to LocalNetwork
         line.clear();
         let conf_req = DaemonRequest::RemoteConfigure {
             config: crate::remote::state::RemoteGatewayConfig {
@@ -18705,21 +18694,6 @@ mod tests {
         reader.read_line(&mut line).await.unwrap();
         let resp: DaemonResponse = serde_json::from_str(line.trim()).unwrap();
         assert!(matches!(resp, DaemonResponse::RemoteConfigureOk));
-
-        line.clear();
-        let pair_req = DaemonRequest::RemoteCreatePairingCode {
-            permission: Some(DevicePermission::Control),
-        };
-        let mut json = serde_json::to_string(&pair_req).unwrap();
-        json.push('\n');
-        write_half.write_all(json.as_bytes()).await.unwrap();
-
-        reader.read_line(&mut line).await.unwrap();
-        let resp: DaemonResponse = serde_json::from_str(line.trim()).unwrap();
-        match resp {
-            DaemonResponse::RemotePairingCodeOk { code } => assert_eq!(code.len(), 6),
-            other => panic!("Expected RemotePairingCodeOk, got {other:?}"),
-        }
 
         // 3. Active selection set & get
         line.clear();
@@ -18761,51 +18735,6 @@ mod tests {
 
         drop(write_half);
         let _ = server_task.await;
-    }
-
-    #[tokio::test]
-    async fn test_remote_create_pairing_code_mints_a_local_code_without_reconfiguring() {
-        for mode in [
-            RemoteNetworkMode::Off,
-            RemoteNetworkMode::LocalNetwork,
-            RemoteNetworkMode::Tailscale,
-        ] {
-            let server = Arc::new(DaemonServer::new());
-            *server.remote_state.config.write() = RemoteGatewayConfig {
-                mode,
-                port: 0,
-                ..Default::default()
-            };
-
-            let (client_stream, server_stream) = UnixStream::pair().expect("unix pair");
-            let server_clone = Arc::clone(&server);
-            let server_task = tokio::spawn(async move {
-                server_clone.handle_client(server_stream).await;
-            });
-
-            let (read_half, mut write_half) = client_stream.into_split();
-            let mut reader = BufReader::new(read_half);
-            let mut line = String::new();
-
-            let pair_req = DaemonRequest::RemoteCreatePairingCode {
-                permission: Some(DevicePermission::Control),
-            };
-            let mut json = serde_json::to_string(&pair_req).unwrap();
-            json.push('\n');
-            write_half.write_all(json.as_bytes()).await.unwrap();
-
-            reader.read_line(&mut line).await.unwrap();
-            let resp: DaemonResponse = serde_json::from_str(line.trim()).unwrap();
-            match resp {
-                DaemonResponse::RemotePairingCodeOk { code } => assert_eq!(code.len(), 6),
-                other => panic!("Expected RemotePairingCodeOk for mode {mode:?}, got {other:?}"),
-            }
-            assert_eq!(server.remote_state.config.read().mode, mode);
-            assert_eq!(server.remote_state.config.read().relay_url, None);
-
-            drop(write_half);
-            let _ = server_task.await;
-        }
     }
 
     #[tokio::test]
@@ -23073,6 +23002,7 @@ mod identity_admission_tests {
 #[cfg(test)]
 mod ssh_grant_gateway_tests {
     use super::*;
+    use crate::remote::auth::DevicePermission;
     use crate::remote::server::{DirectGatewayGateStatus, DIRECT_GATE_TEST_MUTEX};
     use crate::remote::state::InterfaceResolver;
 

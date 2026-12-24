@@ -22,14 +22,10 @@ const LLMS_TXT: &str = include_str!("../../../docs/api/llms.md");
 pub enum RouteAuth {
     /// No credential.
     None,
-    /// Device bearer in `Authorization` (or the loopback browser session where accepted).
+    /// Device bearer in `Authorization`.
     Device,
     /// WebSocket: a single-use socket ticket in `?ticket=`, or the bearer header.
     Ticket,
-    /// The one-time web-login ticket.
-    LoginTicket,
-    /// The loopback browser session cookie.
-    LoopbackCookie,
     /// The Noise attach handshake against the machine attach key.
     AttachKey,
 }
@@ -56,7 +52,7 @@ const fn route(
     }
 }
 
-use RouteAuth::{AttachKey, Device, LoginTicket, LoopbackCookie, None as Open, Ticket};
+use RouteAuth::{AttachKey, Device, None as Open, Ticket};
 
 #[rustfmt::skip]
 const ROUTES: &[RouteEntry] = &[
@@ -71,12 +67,6 @@ const ROUTES: &[RouteEntry] = &[
     route("POST", "/api/v1/devices/{id}/revoke", Device, "Revoke a paired device."),
     route("POST", "/api/v1/devices/{id}/permission", Device, "Lower a device's permission to view (Control devices only)."),
     route("POST", "/api/v1/socket-ticket", Device, "Mint a single-use, 30-second ticket for one WebSocket upgrade."),
-    route("POST", crate::remote::web_login::WEB_LOGIN_TICKET_PATH, Device, "Mint a one-time loopback browser login ticket (bearer only)."),
-    route("GET", crate::remote::web_login::WEB_BOOTSTRAP_PATH, Open, "Loopback browser login bootstrap page."),
-    route("POST", crate::remote::web_login::WEB_EXCHANGE_PATH, LoginTicket, "Trade a browser login ticket for a session cookie."),
-    route("GET", crate::remote::web_login::WEB_LOGIN_SESSION_PATH, LoopbackCookie, "Browser session status."),
-    route("POST", crate::remote::web_login::WEB_LOGIN_ROTATE_PATH, LoopbackCookie, "Rotate the browser session."),
-    route("POST", crate::remote::web_login::WEB_LOGIN_LOGOUT_PATH, LoopbackCookie, "End the browser session."),
     route("GET", "/api/v1/attach", AttachKey, "WebSocket: end-to-end attach channel (Noise IK handshake)."),
     route("POST", "/api/v1/direct/offer", Device, "Negotiate a direct peer connection (machine Control devices)."),
     route("POST", "/api/v1/direct/webrtc/offer", Device, "Negotiate a WebRTC direct peer connection over an authenticated attach session (machine Control devices)."),
@@ -241,17 +231,11 @@ const ROUTES: &[RouteEntry] = &[
     route("POST", "/api/v1/push/test", Device, "Send a test push to the calling device."),
     route("POST", "/api/v1/push/session-mute", Device, "Mute or unmute push for one session."),
     route("POST", "/api/v1/push/panel-presence", Device, "Report whether the client shows the panel."),
-    route("GET", "/api/v1/push/vapid-public-key", Device, "Web Push VAPID public key."),
-    route("POST", "/api/v1/push/subscribe", Device, "Register a Web Push subscription."),
     route("POST", "/api/v1/push/apns", Device, "Register an APNs device token."),
     route("POST", "/api/v1/push/apns/unsubscribe", Device, "Remove an APNs device token."),
-    route("POST", "/api/v1/push/unsubscribe", Device, "Remove a Web Push subscription."),
     route("POST", "/api/v1/push/preferences", Device, "Update push preferences."),
-    route("GET", "/api/push/vapid-public-key", Device, "Legacy alias of /api/v1/push/vapid-public-key."),
-    route("POST", "/api/push/subscribe", Device, "Legacy alias of /api/v1/push/subscribe."),
     route("POST", "/api/push/apns", Device, "Legacy alias of /api/v1/push/apns."),
     route("POST", "/api/push/apns/unsubscribe", Device, "Legacy alias of /api/v1/push/apns/unsubscribe."),
-    route("POST", "/api/push/unsubscribe", Device, "Legacy alias of /api/v1/push/unsubscribe."),
     route("POST", "/api/push/preferences", Device, "Legacy alias of /api/v1/push/preferences."),
     // Mail, voice, diagnostics
     route("POST", "/api/v1/mail/call", Device, "Run one mail RPC method (mail owner only)."),

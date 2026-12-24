@@ -18,7 +18,7 @@ async fn router_response(
     let token = if authenticated {
         let pin = state
             .auth_manager
-            .create_pairing_code(DevicePermission::Control);
+            .issue_mirror_test_grant(DevicePermission::Control);
         Some(
             state
                 .auth_manager
@@ -196,7 +196,7 @@ fn a03_machine_view_capability_cannot_issue_a_device() {
 fn a03_mirror_view_issuance_preserves_view() {
     use crate::remote::auth::DeviceAccessScope;
     let auth = AuthManager::new();
-    let pin = auth.create_pairing_code(DevicePermission::View);
+    let pin = auth.issue_mirror_test_grant(DevicePermission::View);
     let (_, device) = auth.exchange_pairing_code(&pin, "mirror viewer").unwrap();
     assert_eq!(device.permission, DevicePermission::View);
     assert_eq!(device.access_scope, DeviceAccessScope::Mirror);

@@ -1644,8 +1644,7 @@ function gapOrCode(kind, result) {
 
 /**
  * Continuation create is POST /api/v1/sessions, which admits only a Machine-scope
- * Control device. The shared reference-chat token is the Mirror phone
- * (remoteCreatePairingCode). The real continuation client pairs with
+ * Control device. The continuation client pairs its own device with
  * a machine grant (remoteIssueSshGrant). The bearer stays in memory.
  */
 async function machineScopeBearer(ctx) {

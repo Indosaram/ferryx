@@ -323,7 +323,7 @@ async fn auth_boundary_fixture(revoke: bool, inject: bool) {
     // workers finish; count is only the initial expected cohort, not teardown.
     let pin = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let mirror = state
         .auth_manager
         .exchange_pairing_code(&pin, "mirror")
@@ -438,7 +438,7 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
             .unwrap();
         let (token, device) = auth.exchange_pairing_code(&pin, "a06").unwrap();
-        let pin = auth.create_pairing_code(DevicePermission::Control);
+        let pin = auth.issue_mirror_test_grant(DevicePermission::Control);
         Ok((
             token,
             device,

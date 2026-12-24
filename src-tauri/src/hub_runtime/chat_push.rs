@@ -7,7 +7,7 @@
 //! for its thread. Only a turn sent from elsewhere pushes: a paired device (phone, CarPlay; its
 //! origin is `device:<id>`), another machine or an outbox delivering for one. A send made at the
 //! holder's own desktop (origin = this machine) never does. A reply also stays quiet while a
-//! client shows the panel (the focused holder desktop, or a phone or browser with the panel in
+//! client shows the panel (the focused holder desktop, or a paired client with the panel in
 //! front). It is a `finished` alert: each subscription's
 //! finished-turn setting decides with the measured turn length, so the default "long turns only"
 //! does not repeat a short reply CarPlay already spoke.
@@ -106,37 +106,22 @@ fn notification(push: &ChatReplyPush) -> AgentStateNotification {
 async fn deliver(state: &Arc<RemoteGatewayState>, push: &ChatReplyPush) -> usize {
     let notification = notification(push);
     let turn_ms = Some(u64::try_from(push.turn.as_millis()).unwrap_or(u64::MAX));
-    let live = |device_id: &str| state.auth_manager.live_device(device_id).is_some();
+    let Some(sender) = state.push.apns().await else {
+        return 0;
+    };
     let subs: Vec<_> = state
-        .push
-        .store
-        .list_subscriptions()
-        .into_iter()
-        .filter(|sub| PushKind::Finished.wanted_by(sub, turn_ms) && live(&sub.device_id))
-        .collect();
-    let apns = state.push.apns().await;
-    let apns_subs: Vec<_> = state
         .push
         .store
         .list_apns()
         .into_iter()
-        .filter(|sub| PushKind::Finished.wanted_by_apns(sub, turn_ms) && live(&sub.device_id))
+        .filter(|sub| {
+            PushKind::Finished.wanted_by_apns(sub, turn_ms)
+                && state.auth_manager.live_device(&sub.device_id).is_some()
+        })
         .collect();
-    let mut sends: Vec<std::pin::Pin<Box<dyn Future<Output = SendOutcome> + Send + '_>>> =
-        Vec::new();
+    let mut sends = Vec::new();
     for sub in &subs {
-        let notification = &notification;
-        sends.push(Box::pin(
-            async move { state.push.send(sub, notification).await },
-        ));
-    }
-    if let Some(sender) = &apns {
-        for sub in &apns_subs {
-            let notification = &notification;
-            sends.push(Box::pin(async move {
-                state.push.send_apns(sender, sub, notification).await
-            }));
-        }
+        sends.push(state.push.send_apns(&sender, sub, &notification));
     }
     let outcomes = futures_util::future::join_all(sends).await;
     for outcome in &outcomes {
@@ -150,13 +135,12 @@ async fn deliver(state: &Arc<RemoteGatewayState>, push: &ChatReplyPush) -> usize
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::push::{FinishedMode, PushSubscribeRequest, PushSubscriptionKeys};
+    use crate::remote::apns::ApnsEnvironment;
+    use crate::remote::push::{FinishedMode, PushPreferences};
     use axum::{extract::State, http::StatusCode, routing::post, Router};
-    use base64::Engine;
     use std::time::Duration;
     use tokio::sync::mpsc;
 
-    const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
     const WAIT: Duration = Duration::from_secs(10);
 
     /// A hub chat event in its wire form, so fields a later hub adds with defaults still parse.
@@ -289,25 +273,25 @@ mod tests {
         assert_eq!(public.kind(), Some(PushKind::Finished));
     }
 
-    struct MockPush {
-        addr: std::net::SocketAddr,
-        bodies: mpsc::UnboundedReceiver<Vec<u8>>,
-        components: ece::EcKeyComponents,
-        auth: [u8; 16],
+    /// A local stand-in for Apple's push host that records each send's token and payload.
+    struct MockApns {
+        base_url: String,
+        sends: mpsc::UnboundedReceiver<(String, serde_json::Value)>,
         server: tokio::task::JoinHandle<()>,
     }
 
-    impl MockPush {
+    impl MockApns {
         async fn start() -> Self {
-            let (tx, bodies) = mpsc::unbounded_channel::<Vec<u8>>();
+            let (tx, sends) = mpsc::unbounded_channel::<(String, serde_json::Value)>();
             let app = Router::new()
                 .route(
-                    "/push/{id}",
+                    "/3/device/{token}",
                     post(
-                        |State(tx): State<mpsc::UnboundedSender<Vec<u8>>>,
-                         body: axum::body::Bytes| async move {
-                            let _ = tx.send(body.to_vec());
-                            StatusCode::CREATED
+                        |State(tx): State<mpsc::UnboundedSender<(String, serde_json::Value)>>,
+                         axum::extract::Path(token): axum::extract::Path<String>,
+                         axum::Json(payload): axum::Json<serde_json::Value>| async move {
+                            let _ = tx.send((token, payload));
+                            StatusCode::OK
                         },
                     ),
                 )
@@ -317,35 +301,32 @@ mod tests {
             let server = tokio::spawn(async move {
                 axum::serve(listener, app).await.unwrap();
             });
-            let (keypair, auth) = ece::generate_keypair_and_auth_secret().unwrap();
             Self {
-                addr,
-                bodies,
-                components: keypair.raw_components().unwrap(),
-                auth,
+                base_url: format!("http://{addr}"),
+                sends,
                 server,
             }
         }
 
-        fn subscription(&self, id: &str, mode: FinishedMode) -> PushSubscribeRequest {
-            PushSubscribeRequest {
-                endpoint: format!("http://{}/push/{id}", self.addr),
-                keys: PushSubscriptionKeys {
-                    p256dh: B64.encode(self.components.public_key()),
-                    auth: B64.encode(self.auth),
-                },
-                phone_needs_input: true,
-                phone_finished_mode: mode,
-            }
-        }
-
-        fn decrypt(&self, body: &[u8]) -> serde_json::Value {
-            let plain = ece::decrypt(&self.components, &self.auth, body).unwrap();
-            serde_json::from_slice(&plain).unwrap()
+        /// Points `state`'s APNs sender at this mock. Must run before the first send.
+        fn install(&self, state: &RemoteGatewayState) {
+            use jwt_simple::algorithms::ES256KeyPair;
+            let credentials = crate::remote::apns::ApnsCredentials::for_test(
+                ES256KeyPair::generate().to_pem().unwrap(),
+                "HLC2K69Y8G",
+                "5DUM8WPB4C",
+            );
+            let sender = crate::remote::apns::ApnsSender::for_test(
+                credentials,
+                "com.ferryx.mobile".to_string(),
+                reqwest::Client::builder().no_proxy().build().unwrap(),
+                self.base_url.clone(),
+            );
+            state.push.install_apns_for_test(Arc::new(sender));
         }
     }
 
-    impl Drop for MockPush {
+    impl Drop for MockApns {
         fn drop(&mut self) {
             self.server.abort();
         }
@@ -362,15 +343,13 @@ mod tests {
             Some(dir.join("remote-config.json")),
             Some(dir.join("remote-auth.json")),
         ));
-        state.push.store.allow_loopback_endpoints();
-        state.push.install_no_apns_for_test();
         state
     }
 
     fn paired_device(state: &RemoteGatewayState, name: &str) -> String {
         let code = state
             .auth_manager
-            .create_pairing_code(crate::remote::auth::DevicePermission::Control);
+            .issue_mirror_test_grant(crate::remote::auth::DevicePermission::Control);
         let (_, device) = state
             .auth_manager
             .exchange_pairing_code(&code, name)
@@ -382,22 +361,30 @@ mod tests {
     async fn a_reply_reaches_each_phone_its_finished_setting_admits() {
         let dir = tempfile::tempdir().unwrap();
         let state = gateway(dir.path());
-        let mut mock = MockPush::start().await;
-        let every = paired_device(&state, "Every turn");
-        let long_only = paired_device(&state, "Long turns");
-        state
-            .push
-            .store
-            .subscribe(&every, mock.subscription("every", FinishedMode::EveryTurn))
-            .unwrap();
-        state
-            .push
-            .store
-            .subscribe(
-                &long_only,
-                mock.subscription("long", FinishedMode::LongTurns),
-            )
-            .unwrap();
+        let mut mock = MockApns::start().await;
+        mock.install(&state);
+        let register = |name: &str, token: &str, mode: FinishedMode| {
+            let device = paired_device(&state, name);
+            state
+                .push
+                .store
+                .subscribe_apns(&device, token, ApnsEnvironment::Sandbox, true)
+                .unwrap();
+            state
+                .push
+                .store
+                .set_preferences(
+                    &device,
+                    &PushPreferences {
+                        phone_finished_mode: Some(mode),
+                        ..PushPreferences::default()
+                    },
+                )
+                .unwrap();
+        };
+        let every = "a".repeat(64);
+        register("Every turn", &every, FinishedMode::EveryTurn);
+        register("Long turns", &"b".repeat(64), FinishedMode::LongTurns);
         let reply = |turn: Duration| ChatReplyPush {
             thread_id: "thr-123".into(),
             title: "Supervisor replied",
@@ -411,12 +398,11 @@ mod tests {
             1,
             "a short reply alerts only the every-turn phone"
         );
-        let body = tokio::time::timeout(WAIT, mock.bodies.recv())
+        let (token, payload) = tokio::time::timeout(WAIT, mock.sends.recv())
             .await
             .unwrap()
             .unwrap();
-        let payload = mock.decrypt(&body);
-        assert_eq!(payload["state"], "finished");
+        assert_eq!(token, every);
         assert_eq!(payload["url"], "/?panel=chat&thread=thr-123");
         assert_eq!(payload["agent_id"], "thr-123");
 

@@ -84,10 +84,9 @@ async fn cors_rejects_an_unlisted_origin_and_allows_the_relay_origin() {
     for same_origin_only in [
         "/api/v1/health",
         "/index.html",
-        "/api/push/subscribe",
-        "/api/v1/push/vapid-public-key",
-        "/api/v1/push/subscribe",
-        "/api/v1/push/unsubscribe",
+        "/api/push/apns",
+        "/api/v1/push/apns",
+        "/api/v1/push/apns/unsubscribe",
         "/api/v1/push/preferences",
         "/api/v1/push/session-mute",
         "/api/v1/push/panel-presence",

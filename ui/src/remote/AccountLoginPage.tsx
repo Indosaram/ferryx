@@ -2,7 +2,6 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { MailCheck } from "lucide-react";
 import {
   AccountSessionError,
-  consumeLogin,
   isTerminalLoginPollError,
   pollLogin,
   requestLogin,
@@ -14,8 +13,6 @@ import { userFacingError } from "./userFacingError";
 interface AccountLoginPageProps {
   relayUrl: string;
   onLoginSuccess: (token: string, email: string) => void;
-  /** Opens the pairing-code entry for a phone paired straight to a computer. */
-  onPairWithCode?: () => void;
   /** Why the user is here again, e.g. after a sign-out the server forced. */
   notice?: string | null;
 }
@@ -52,13 +49,11 @@ function formatRemaining(ms: number): string {
 export const AccountLoginPage: React.FC<AccountLoginPageProps> = ({
   relayUrl,
   onLoginSuccess,
-  onPairWithCode,
   notice = null,
 }) => {
   const [email, setEmail] = useState("");
   const [codeRequested, setCodeRequested] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [consuming, setConsuming] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [sentAt, setSentAt] = useState<number | null>(null);
   const [now, setNow] = useState(() => Date.now());
@@ -67,7 +62,6 @@ export const AccountLoginPage: React.FC<AccountLoginPageProps> = ({
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const isMountedRef = useRef(true);
   const onLoginSuccessRef = useRef(onLoginSuccess);
-  const consumedCodesRef = useRef<Set<string>>(new Set());
 
   useLayoutEffect(() => {
     onLoginSuccessRef.current = onLoginSuccess;
@@ -147,58 +141,6 @@ export const AccountLoginPage: React.FC<AccountLoginPageProps> = ({
     }, LOGIN_POLL_INTERVAL_MS);
   };
 
-  useEffect(() => {
-    let code: string | null = null;
-    const hash = window.location.hash;
-    if (hash.startsWith("#code=")) {
-      code = new URLSearchParams(hash.slice(1)).get("code");
-    } else if (hash.startsWith("#login=")) {
-      code = new URLSearchParams(hash.slice(1)).get("login");
-    } else if (hash.startsWith("#account_token=")) {
-      code = new URLSearchParams(hash.slice(1)).get("account_token");
-    } else if (hash.length > 1) {
-      const hashParams = new URLSearchParams(hash.slice(1));
-      code = hashParams.get("code") ?? hashParams.get("login") ?? hashParams.get("account_token");
-    }
-    if (!code && window.location.search) {
-      const searchParams = new URLSearchParams(window.location.search);
-      code = searchParams.get("code") ?? searchParams.get("login") ?? searchParams.get("account_token");
-    }
-
-    if (code && code.trim()) {
-      const trimmedCode = code.trim();
-      if (consumedCodesRef.current.has(trimmedCode)) return;
-      consumedCodesRef.current.add(trimmedCode);
-
-      stopPolling();
-      setLoading(true);
-      setConsuming(true);
-      setError(null);
-      // The account API is not necessarily on the page origin (the desktop app
-      // serves this client without an account router), so resolve it first.
-      resolveAccountOrigin(relayUrl)
-        .then(async (origin) => ({ origin, res: await consumeLogin(origin, trimmedCode) }))
-        .then(({ origin, res }) => {
-          storeAccountSessionToken(res.token, origin, res.accountId);
-          if (window.history && typeof window.history.replaceState === "function") {
-            window.history.replaceState(null, "", window.location.pathname);
-          }
-          onLoginSuccessRef.current(res.token, res.email);
-        })
-        .catch((err) => {
-          console.warn("Sign-in link consume failed", err);
-          setError(loginErrorMessage(err, "sign you in"));
-          if (window.history && typeof window.history.replaceState === "function") {
-            window.history.replaceState(null, "", window.location.pathname);
-          }
-        })
-        .finally(() => {
-          setConsuming(false);
-          setLoading(false);
-        });
-    }
-  }, [relayUrl]);
-
   const handleRequestLink = async (e: React.SyntheticEvent) => {
     e.preventDefault();
     if (!email.trim() || loading) return;
@@ -262,10 +204,6 @@ export const AccountLoginPage: React.FC<AccountLoginPageProps> = ({
               {error}
             </div>
           )}
-
-          {consuming ? (
-            <p role="status" className="text-center text-sm text-muted-foreground">Signing you in...</p>
-          ) : null}
 
           {!codeRequested ? (
             <form onSubmit={handleRequestLink} className="space-y-5">
@@ -344,17 +282,6 @@ export const AccountLoginPage: React.FC<AccountLoginPageProps> = ({
               </button>
             </div>
           )}
-
-          {onPairWithCode ? (
-            <button
-              type="button"
-              data-testid="account-login-pair-with-code"
-              onClick={onPairWithCode}
-              className="flex h-11 w-full items-center justify-center rounded-lg text-sm font-medium text-muted-foreground transition-colors hover:text-foreground focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            >
-              Pair with a code instead
-            </button>
-          ) : null}
         </div>
       </main>
     </div>

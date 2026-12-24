@@ -4152,7 +4152,7 @@ pub fn relay_router_with_account(
         .route("/api/v1/attach/session", post(attach_session_handler))
         // Legacy plaintext relay proxy routes are removed: every `/host/{machine}/api/v1/*`
         // request unconditionally answers 426 `E2E_REQUIRED` instead of falling through to the
-        // static SPA fallback.
+        // `404` fallback.
         .route(
             "/host/{machine_id}/api/v1/{*path}",
             any(legacy_plaintext_refused),
@@ -4164,9 +4164,7 @@ pub fn relay_router_with_account(
         .route("/install.ps1", get(install_ps1_handler))
         .route("/download/version", get(download_version_handler))
         .route("/download/{artifact}", get(download_cli_artifact_handler))
-        .fallback(axum::routing::get(
-            crate::remote::server::serve_static_or_index,
-        ))
+        .fallback(crate::remote::server::remote_fallback)
         .with_state(state)
         .merge(crate::remote::account_grants::grant_gate_router(grant_gate));
 

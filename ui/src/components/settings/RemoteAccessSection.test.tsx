@@ -29,18 +29,15 @@ await import("@testing-library/jest-dom/vitest");
 const getRemoteStatus = vi.fn();
 const listRemoteDevices = vi.fn();
 const getTailscaleStatus = vi.fn();
-const createPairingCode = vi.fn();
 const enableRemoteGateway = vi.fn();
 const disableRemoteGateway = vi.fn();
 const revokeRemoteDevice = vi.fn();
 const setRemoteDevicePermission = vi.fn();
-const openRemoteInBrowser = vi.fn();
 
 vi.mock("../../lib/tauri", () => ({
   getRemoteStatus: () => getRemoteStatus(),
   listRemoteDevices: () => listRemoteDevices(),
   getTailscaleStatus: () => getTailscaleStatus(),
-  createPairingCode: (perm?: "view" | "control") => createPairingCode(perm),
   enableRemoteGateway: (req: unknown) => enableRemoteGateway(req),
   disableRemoteGateway: () => disableRemoteGateway(),
   revokeRemoteDevice: (id: string) => revokeRemoteDevice(id),
@@ -48,12 +45,11 @@ vi.mock("../../lib/tauri", () => ({
   // The agent-control card is covered by RemoteAccessSection.agentControl.test.tsx; null hides it here.
   getAgentControlSettings: () => Promise.resolve(null),
   setAgentControlSettings: vi.fn(),
-  openRemoteInBrowser: () => openRemoteInBrowser(),
 }));
 
 const { RemoteAccessSection } = await import("./RemoteAccessSection");
 const { refreshStatus, resetRemoteAccessStateForTests, useRemoteAccessState } = await import("./remote/useRemoteAccessState");
-import type { DeviceInfo, RemoteGatewayStatus } from "../../lib/tauri";
+import type { RemoteGatewayStatus } from "../../lib/tauri";
 
 function deferred<T>() {
   let resolve: (value: T) => void = () => { throw new Error("Deferred promise not initialized"); };
@@ -98,7 +94,6 @@ describe("RemoteAccessSection", () => {
       selfDns: null,
       tailnetName: null,
     });
-    createPairingCode.mockResolvedValue({ code: "123456", expiresInSeconds: 60 });
     enableRemoteGateway.mockResolvedValue(enabledStatus);
     disableRemoteGateway.mockResolvedValue(disabledStatus);
     revokeRemoteDevice.mockResolvedValue(true);
@@ -110,12 +105,11 @@ describe("RemoteAccessSection", () => {
     vi.useRealTimers();
   });
 
-  it("must not render a Generate QR button", async () => {
-    render(<RemoteAccessSection />);
-    expect(screen.queryByRole("button", { name: /generate qr|regenerate/i })).toBeNull();
+  it("offers no pairing code or QR and names the account way to add a phone", async () => {
+    await act(async () => { render(<RemoteAccessSection />); });
+    expect(screen.queryByRole("button", { name: /generate qr|regenerate|pair a device/i })).toBeNull();
     expect(screen.queryByAltText(/pairing qr code/i)).toBeNull();
-    expect(screen.queryByTestId("remote-pairing-code")).toBeNull();
-    expect(screen.queryByTestId("pairing-url")).toBeNull();
+    expect(screen.getByText(/open the Ferryx app on it and sign in with the same email/i)).toBeInTheDocument();
   });
 
   it("never exposes a manual machine secret or token input", async () => {
@@ -167,15 +161,6 @@ describe("RemoteAccessSection", () => {
 
     fireEvent.change(field, { target: { value: "https://relay.example.com" } });
     expect(field).toHaveValue("https://relay.example.com");
-  });
-
-  // Test A (C7): render the section, await the status settle, and assert createPairingCode was NOT called.
-  it("does not automatically mint a pairing code when mounting with remote access enabled", async () => {
-    render(<RemoteAccessSection />);
-
-    expect(getRemoteStatus).toHaveBeenCalledTimes(1);
-    expect(createPairingCode).not.toHaveBeenCalled();
-    expect(screen.queryByRole("button", { name: /generate qr|regenerate/i })).toBeNull();
   });
 
   it("sends the typed relay URL when enabling remote access", async () => {
@@ -303,98 +288,6 @@ describe("RemoteAccessSection", () => {
     await waitFor(() => expect(revokeRemoteDevice).toHaveBeenCalledWith("dev-test-2"));
   });
 
-  it("does not automatically mint a pairing code when toggling remote access on", async () => {
-    getRemoteStatus.mockResolvedValueOnce(disabledStatus).mockResolvedValue(enabledStatus);
-    enableRemoteGateway.mockResolvedValue(enabledStatus);
-
-    render(<RemoteAccessSection />);
-
-    const toggle = await screen.findByRole("switch", { name: "Remote Access" });
-    expect(toggle).not.toBeChecked();
-
-    fireEvent.click(toggle);
-
-    await waitFor(() => {
-      expect(enableRemoteGateway).toHaveBeenCalled();
-    });
-    expect(createPairingCode).not.toHaveBeenCalled();
-    expect(screen.queryByRole("button", { name: /generate qr|regenerate/i })).toBeNull();
-  });
-
-  it("pairs a device for the chosen role and counts the code down to a new-code prompt", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: false });
-    createPairingCode.mockResolvedValue({ code: "482913", expiresInSeconds: 600 });
-    await act(async () => { render(<RemoteAccessSection />); });
-
-    fireEvent.click(screen.getByRole("tab", { name: "Can type" }));
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Pair a device" })); });
-
-    expect(createPairingCode).toHaveBeenCalledWith("control");
-    expect(screen.getByTestId("pair-device-code")).toHaveTextContent("482913");
-    expect(screen.getByTestId("pair-device-countdown")).toHaveTextContent("10:00");
-
-    await act(async () => { vi.advanceTimersByTime(1000); });
-    expect(screen.getByTestId("pair-device-countdown")).toHaveTextContent("9:59");
-    expect(screen.queryByRole("button", { name: "New code" })).toBeNull();
-
-    await act(async () => { vi.advanceTimersByTime(599_000); });
-    expect(screen.queryByTestId("pair-device-code")).toBeNull();
-    expect(screen.getByRole("button", { name: "New code" })).toBeInTheDocument();
-  });
-
-  it("refreshes the Access card after minting and ticks its pairing countdown", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: false });
-    createPairingCode.mockResolvedValue({ code: "482913", expiresInSeconds: 60 });
-    await act(async () => { render(<RemoteAccessSection />); });
-    expect(screen.getByTestId("access-fact-pairing")).toHaveTextContent("Pairing: closed, no live code");
-
-    getRemoteStatus.mockResolvedValue({ ...enabledStatus, pairingWindow: { open: true, secondsLeft: 60 } });
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Pair a device" })); });
-    const fact = screen.getByTestId("access-fact-pairing");
-    expect(fact).toHaveTextContent("Pairing: a code is live for 1:00");
-
-    await act(async () => { vi.advanceTimersByTime(1000); });
-    expect(fact).toHaveTextContent("Pairing: a code is live for 0:59");
-  });
-
-  it("refetches status when the Access card's pairing countdown runs out", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: false });
-    getRemoteStatus.mockResolvedValue({ ...enabledStatus, pairingWindow: { open: true, secondsLeft: 2 } });
-    await act(async () => { render(<RemoteAccessSection />); });
-    const fact = screen.getByTestId("access-fact-pairing");
-    expect(fact).toHaveTextContent("Pairing: a code is live for 0:02");
-    const callsBefore = getRemoteStatus.mock.calls.length;
-
-    getRemoteStatus.mockResolvedValue({ ...enabledStatus, pairingWindow: { open: false, secondsLeft: 0 } });
-    await act(async () => { vi.advanceTimersByTime(1000); });
-    expect(fact).toHaveTextContent("Pairing: a code is live for 0:01");
-    await act(async () => { vi.advanceTimersByTime(1000); });
-    expect(getRemoteStatus.mock.calls.length).toBe(callsBefore + 1);
-    expect(screen.getByTestId("access-fact-pairing")).toHaveTextContent("Pairing: closed, no live code");
-    expect(screen.getByTestId("access-fact-pairing")).toHaveAttribute("data-open", "false");
-  });
-
-  it("binds the role to a live code and locks the role picker until the code expires", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: false });
-    createPairingCode.mockResolvedValue({ code: "482913", expiresInSeconds: 60 });
-    await act(async () => { render(<RemoteAccessSection />); });
-
-    fireEvent.click(screen.getByRole("tab", { name: "Can type" }));
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Pair a device" })); });
-
-    const watchOnly = screen.getByRole("tab", { name: "Watch only" });
-    expect(watchOnly).toBeDisabled();
-    expect(screen.getByRole("tab", { name: "Can type" })).toBeDisabled();
-    fireEvent.click(watchOnly);
-    expect(screen.getByRole("tab", { name: "Can type" })).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByTestId("pair-device-role")).toHaveAttribute("data-role", "control");
-    expect(createPairingCode).toHaveBeenCalledWith("control");
-
-    await act(async () => { vi.advanceTimersByTime(60_000); });
-    expect(screen.queryByTestId("pair-device-role")).toBeNull();
-    expect(screen.getByRole("tab", { name: "Watch only" })).toBeEnabled();
-  });
-
   it("states loopback reach and relay exposure in the Access card", async () => {
     getRemoteStatus.mockResolvedValue({ ...enabledStatus, boundAddress: "127.0.0.1:43821", bindScope: "loopback", publicExposure: false });
     render(<RemoteAccessSection />);
@@ -511,77 +404,13 @@ describe("RemoteAccessSection", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
-  it("refreshes authorized devices while a live code is displayed and stops on a device-count change", async () => {
-    // Given an open pairing code and no authorized devices.
-    vi.useFakeTimers();
-    await act(async () => { render(<RemoteAccessSection />); });
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Pair a device" })); });
-    const phone: DeviceInfo = { id: "new-phone", name: "New Phone", permission: "view", createdAt: 0, lastSeenAt: 0, revoked: false };
-    listRemoteDevices.mockResolvedValue([phone]);
-    // When an external phone appears at the next bounded refresh.
-    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
-    // Then Authorized Devices updates and further pairing polls stop.
-    expect(screen.getByRole("button", { name: "Revoke device New Phone" })).toBeInTheDocument();
-    const calls = listRemoteDevices.mock.calls.length;
-    await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
-    expect(listRemoteDevices).toHaveBeenCalledTimes(calls);
-  });
-
-  it.each(["expiry", "unmount"])("stops pairing refreshes on %s", async (ending) => {
-    // Given a live code with a five-second lifetime.
-    vi.useFakeTimers();
-    createPairingCode.mockResolvedValue({ code: "482913", expiresInSeconds: 5 });
-    const view = await act(async () => render(<RemoteAccessSection />));
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Pair a device" })); });
-    await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
-    expect(listRemoteDevices).toHaveBeenCalledTimes(3);
-    // When the code expires or its owner unmounts.
-    if (ending === "unmount") view.unmount();
-    else await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
-    const calls = listRemoteDevices.mock.calls.length;
-    // Then no later refresh occurs.
-    await act(async () => { await vi.advanceTimersByTimeAsync(9000); });
-    expect(listRemoteDevices).toHaveBeenCalledTimes(calls);
-  });
-
-  it("does not poll when no pairing code has been minted", async () => {
-    // Given a mounted section without a code.
+  it("does not poll without a focus event", async () => {
+    // Given a mounted section.
     vi.useFakeTimers();
     await act(async () => { render(<RemoteAccessSection />); });
     // When time advances without a focus event.
     await act(async () => { await vi.advanceTimersByTimeAsync(9000); });
     // Then only the initial fetch ran.
     expect(listRemoteDevices).toHaveBeenCalledTimes(1);
-  });
-
-  it("renders no QR control while the remaining surface renders", async () => {
-    render(<RemoteAccessSection />);
-
-    expect(screen.queryByRole("button", { name: /generate qr|regenerate/i })).toBeNull();
-    expect(screen.queryByAltText(/pairing qr code/i)).toBeNull();
-    expect(screen.queryByTestId("remote-pairing-code")).toBeNull();
-
-    // Remaining surface renders properly
-    expect(screen.getByRole("switch", { name: "Remote Access" })).toBeInTheDocument();
-    expect(screen.getByLabelText("Relay / Signaling Server URL")).toBeInTheDocument();
-    expect(screen.getByText("Authorized Devices")).toBeInTheDocument();
-  });
-
-  it("offers Open in browser while remote access is on and opens the signed-in client", async () => {
-    openRemoteInBrowser.mockResolvedValue({ expiresAtMs: 0 });
-    await act(async () => { render(<RemoteAccessSection />); });
-
-    const open = await screen.findByRole("button", { name: "Open in browser" });
-    await waitFor(() => expect(open).toBeEnabled());
-    await act(async () => { fireEvent.click(open); });
-
-    expect(openRemoteInBrowser).toHaveBeenCalledTimes(1);
-  });
-
-  it("hides Open in browser while remote access is off", async () => {
-    getRemoteStatus.mockResolvedValue(disabledStatus);
-    await act(async () => { render(<RemoteAccessSection />); });
-
-    expect(screen.queryByRole("button", { name: "Open in browser" })).toBeNull();
   });
 });

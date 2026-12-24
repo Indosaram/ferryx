@@ -36,13 +36,13 @@ async fn roles_dedupe_wait_and_revoke() {
     let auth = crate::remote::AuthManager::new();
     let (token, d) = auth
         .exchange_pairing_code(
-            &auth.create_pairing_code(crate::remote::DevicePermission::Control),
+            &auth.issue_mirror_test_grant(crate::remote::DevicePermission::Control),
             "qa",
         )
         .unwrap();
     let (view, vd) = auth
         .exchange_pairing_code(
-            &auth.create_pairing_code(crate::remote::DevicePermission::View),
+            &auth.issue_mirror_test_grant(crate::remote::DevicePermission::View),
             "view",
         )
         .unwrap();

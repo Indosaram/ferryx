@@ -35,7 +35,7 @@ export function Features({ locale, basePath }: { locale: LandingLocale; basePath
             return (
               <div
                 key={feature.title}
-                className="grid grid-cols-1 items-center gap-8 rounded-2xl border border-line bg-surface p-8 shadow-card transition-colors hover:border-line-strong sm:p-10 lg:grid-cols-2 lg:gap-12"
+                className="grid grid-cols-1 items-center gap-8 rounded-2xl border border-line bg-surface p-8 shadow-card sm:p-10 lg:grid-cols-2 lg:gap-12"
               >
                 <div className={flip ? "lg:order-2" : undefined}>
                   <p className="text-[13px] font-medium text-ink-faint mb-3">

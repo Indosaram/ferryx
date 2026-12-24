@@ -323,7 +323,7 @@ async fn http_route_lists_repositories_and_capability_needs_machine_control() {
             .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
             .unwrap();
         let machine = auth.exchange_pairing_code(&pin, "discovery").unwrap().0;
-        let pin = auth.create_pairing_code(DevicePermission::Control);
+        let pin = auth.issue_mirror_test_grant(DevicePermission::Control);
         Ok((
             machine,
             auth.exchange_pairing_code(&pin, "mirror").unwrap().0,

@@ -59,7 +59,7 @@ import {
 import { BUILD_STAMP } from "../lib/buildStamp";
 import { stripTabs } from "./RemoteTerminalTabStrip";
 import { sidebarAttentionByMachine } from "./remoteSidebarLive";
-import { isMobileCompanion } from "../lib/clientRuntime";
+import { isIosCompanion } from "../lib/clientRuntime";
 import { MobileTopBar, type MobileTopBarActivityState } from "./chat/MobileTopBar";
 import {
   harnessDescriptor,
@@ -95,7 +95,7 @@ import { listedWorktreeSessions, type RemoteSidebarTarget } from "./RemoteSideba
 import { PhoneAlertsSettings } from "../components/settings/NotificationsSection";
 import { useApplyAppearanceSettings } from "../lib/appearanceSettings";
 import { RemoteAppearanceButton, RemoteAppearanceSheet } from "./appearance/RemoteAppearanceSheet";
-import { muteSessionPush, type PushRequest } from "../lib/pushSubscription";
+import { forgetPhoneAlerts, muteSessionPush, type PushRequest } from "../lib/pushSubscription";
 import type { SidebarViewId } from "../components/sidebar/SidebarViewTabs";
 import { DecisionFocusContext, useDecisionDeepLink, type DecisionFocus } from "./decisionDeepLink";
 import { usePanelPresence } from "./panelPresence";
@@ -209,14 +209,6 @@ import {
 } from "./remoteClient";
 
 import { AccountLoginPage } from "./AccountLoginPage";
-import { ApprovePage, isApproveRoute } from "./ApprovePage";
-import {
-  isDefaultRelayOrigin,
-  isPairRoute,
-  PAIR_ROUTE_PATH,
-  PairingPage,
-  servesAccountApi,
-} from "./PairingPage";
 import {
   connectionFailureGraceMs,
   rankConnectionFailure,
@@ -226,15 +218,6 @@ import {
   type AccountWorktreeOption,
   type AcquireConnectionOutcome,
 } from "./useAccountWorktrees";
-import {
-  cookieSessionLabel,
-  currentPageHostname,
-  onCookieSessionExpired,
-  probeCookieSession,
-  setActiveCookieSession,
-  shouldProbeCookieSession,
-  type CookieSession,
-} from "./cookieAuth";
 import { useBoundedRead } from "./useBoundedRead";
 import {
   HISTORY_SEARCH_CAPABILITY,
@@ -655,8 +638,9 @@ const ROUTE_LABEL: Record<CandidateEndpointType, string> = {
   tailscale: "Tailscale direct",
   relay: "Relay",
 };
-/** How long a tapped phone alert waits for its session before it is reported as gone. */
-const ALERT_TAP_TIMEOUT_MS = 10000;
+
+/** How long a requested session may take to appear before it is reported as gone. */
+const REQUESTED_SESSION_TIMEOUT_MS = 10000;
 
 type RemoteActiveSelectionEvent = {
   readonly workspaceId: string | null;
@@ -953,19 +937,6 @@ function readDirectCandidateHints(hostId: string, readUrl: boolean): CandidateEn
 
 function relayEndpoint(url: string): CandidateEndpoint {
   return { type: "relay", url, priority: CANDIDATE_PRIORITY.relay };
-}
-
-function hasMagicLinkCode(): boolean {
-  if (typeof window === "undefined") return false;
-  const parseCode = (searchOrHash: string): string | null => {
-    if (!searchOrHash) return null;
-    const str = searchOrHash.startsWith("#") || searchOrHash.startsWith("?") ? searchOrHash.slice(1) : searchOrHash;
-    const params = new URLSearchParams(str);
-    const code = params.get("code") ?? params.get("login") ?? params.get("account_token");
-    return code && code.trim().length > 0 ? code.trim() : null;
-  };
-
-  return Boolean(parseCode(window.location.hash) || parseCode(window.location.search));
 }
 
 /* ------------------------------------------------------------------------- *
@@ -1895,7 +1866,6 @@ export const RemoteApp: React.FC = () => {
   // The shared shell-agnostic applier also follows storage and system-theme changes.
   useApplyAppearanceSettings();
   const state = useSyncExternalStore(remoteHostStore.subscribe, remoteHostStore.getState);
-  const [magicLinkOverridden, setMagicLinkOverridden] = useState(() => hasMagicLinkCode());
   // The mode the user asked for lives here, ABOVE the keyed connection below: the key is the
   // host identity, so a pairing adoption or a host switch remounts that subtree. Chat stays the
   // default because this state is born chat; an explicit terminal choice now survives the
@@ -1904,127 +1874,24 @@ export const RemoteApp: React.FC = () => {
   const [viewMode, setViewMode] = useState<"chat" | "terminal" | "browser" | "mail">("chat");
   // Opening another host is opening a new context: it lands in chat like a new worktree does.
   // Adjusted during render so the new host's first frame never mounts the previous mode.
-  const openedHostKey = magicLinkOverridden ? null : state.activeHostId;
+  const openedHostKey = state.activeHostId;
   const [viewModeHostKey, setViewModeHostKey] = useState(openedHostKey);
   if (viewModeHostKey !== openedHostKey) {
     setViewModeHostKey(openedHostKey);
     setViewMode("chat");
   }
-  // Hooks stay above every early return. The /approve route is fixed for the page's lifetime.
-  const [approveRoute] = useState(() => isApproveRoute(window.location.pathname));
-  /* The /pair route belongs to a machine's own gateway: a browser on its network enters the local
-     code there. A relay page and the native companion have no code entry and open sign-in. */
-  const [pairRoute, setPairRoute] = useState(() => isPairRoute(window.location.pathname));
-  /* A relay page is a page that serves the account API. Two positive signals, never a negative
-     one: the product relay origin itself, or a real `application/json` health answer. A 404 (the
-     desktop gateway's SPA fallback), an HTML body or a failed probe mean "direct", so a transient network blip never reclassifies the page. */
-  const [servesAccountApiAtOrigin, setServesAccountApiAtOrigin] = useState(false);
-  /* A direct local credential already proves this page is the gateway itself, so the mount probe
-     would spend a request learning what the stored token already says. Read once, at entry: a
-     token written later by pairing still probes, and the host drawer can ask on demand below. */
-  const [hasLocalDirectToken] = useState(() =>
-    localStorage.getItem("ferryx_remote_token") !== null ||
-    localStorage.getItem(`ferryx_remote_token_local:${window.location.origin}`) !== null);
-  /* A local-token page skips the mount probe; a surface that needs the classification asks for it. */
-  const [probeOriginRequested, setProbeOriginRequested] = useState(false);
-  const pageIsRelay = isDefaultRelayOrigin(window.location.origin) || servesAccountApiAtOrigin;
-  /* A loopback browser the desktop opened holds no bearer: its credential is the HttpOnly cookie
-     session, probed once at entry and kept in memory only. Its end (a 401) returns to sign-in. */
-  const [cookieProbeWanted] = useState(() => !approveRoute && !pairRoute && shouldProbeCookieSession({
-    hostname: currentPageHostname(),
-    pageIsRelay: isDefaultRelayOrigin(window.location.origin),
-    hasStoredDeviceToken: hasLocalDirectToken || Boolean(selectActiveHost(remoteHostStore.getState())?.deviceToken),
-    hasStoredAccountToken: getStoredAccountSessionToken(window.location.origin) !== null,
-  }));
-  const [cookieProbePending, setCookieProbePending] = useState(cookieProbeWanted);
-  const [cookieSession, setCookieSession] = useState<CookieSession | null>(null);
-  useEffect(() => {
-    if (!cookieProbeWanted) return;
-    const controller = new AbortController();
-    void probeCookieSession(undefined, controller.signal).then((session) => {
-      if (controller.signal.aborted) return;
-      setActiveCookieSession(session);
-      setCookieSession(session);
-      setCookieProbePending(false);
-    });
-    return () => controller.abort();
-  }, [cookieProbeWanted]);
-  useEffect(() => onCookieSessionExpired(() => setCookieSession(null)), []);
-  useEffect(() => {
-    if (pageIsRelay) return;
-    if (hasLocalDirectToken && !pairRoute && !probeOriginRequested) return;
-    let disposed = false;
-    void servesAccountApi(window.location.origin).then((serves) => {
-      if (!disposed && serves) setServesAccountApiAtOrigin(true);
-    });
-    return () => { disposed = true; };
-  }, [pageIsRelay, hasLocalDirectToken, pairRoute, probeOriginRequested]);
-  useEffect(() => {
-    const onPopState = () => setPairRoute(isPairRoute(window.location.pathname));
-    window.addEventListener("popstate", onPopState);
-    return () => window.removeEventListener("popstate", onPopState);
-  }, []);
-  if (approveRoute) {
-    // The approval link points at the account origin itself, not at a saved host.
-    return <ApprovePage relayUrl={window.location.origin} />;
-  }
-  if (pairRoute && !pageIsRelay && !isMobileCompanion()) {
-    return (
-      <PairingPage
-        onUseAccount={() => {
-          window.history.replaceState(null, "", "/");
-          setPairRoute(false);
-        }}
-        onPaired={(token) => {
-          // A direct gateway serves its API at the page origin: the same-origin connection reads this slot.
-          remoteHostStore.setActiveHost(null);
-          setRemoteAuthToken(token, `local:${window.location.origin}`);
-        }}
-        onContinue={() => {
-          // Leave the pairing route so a reload opens the paired host, not a fresh code form.
-          window.history.replaceState(null, "", "/");
-          setPairRoute(false);
-        }}
-      />
-    );
-  }
-  const bypassSavedHost = magicLinkOverridden;
-  const host = bypassSavedHost ? null : selectActiveHost(state);
-  const hostId = (bypassSavedHost ? null : state.activeHostId) ?? `local:${window.location.origin}`;
+  const host = selectActiveHost(state);
+  const hostId = state.activeHostId ?? `local:${window.location.origin}`;
   const address = host?.address ?? window.location.origin;
   const relayUrl = new URL(address.includes("://") ? address : `http://${address}`).origin;
-  if (cookieProbePending) {
-    return (
-      <div
-        data-testid="remote-cookie-session-probe"
-        role="status"
-        aria-live="polite"
-        className="flex min-h-dvh items-center justify-center bg-background text-sm text-muted-foreground"
-      >
-        Checking this browser's sign-in...
-      </div>
-    );
-  }
   return (
     <RemoteHostConnection
-      key={`${hostId}:${relayUrl}:${cookieSession ? cookieSessionLabel(cookieSession) : ""}`}
+      key={`${hostId}:${relayUrl}`}
       hostId={hostId}
       relayUrl={relayUrl}
-      cookieSession={cookieSession}
-      readUrlHints={state.activeHostId === null || magicLinkOverridden}
+      readUrlHints={state.activeHostId === null}
       viewMode={viewMode}
       onViewModeChange={setViewMode}
-      initialMagicLinkRequested={magicLinkOverridden}
-      pageIsRelay={pageIsRelay}
-      onNeedRelayClassification={() => setProbeOriginRequested(true)}
-      onPairWithCode={pageIsRelay || isMobileCompanion() ? undefined : () => {
-        window.history.pushState(null, "", PAIR_ROUTE_PATH);
-        setPairRoute(true);
-      }}
-      onMagicLinkConsumed={() => {
-        remoteHostStore.setActiveHost(null);
-        setMagicLinkOverridden(false);
-      }}
     />
   );
 };
@@ -2131,21 +1998,9 @@ export const RemoteHostConnection: React.FC<{
   // same chat default from the local fallback.
   viewMode?: "chat" | "terminal" | "browser" | "mail";
   onViewModeChange?: (mode: "chat" | "terminal" | "browser" | "mail") => void;
-  initialMagicLinkRequested?: boolean;
-  onMagicLinkConsumed?: () => void;
-  onPairWithCode?: () => void;
-  /** This host's page was reached through the relay: the local computer is not a selectable host. */
-  pageIsRelay?: boolean;
-  /** The loopback cookie session this page booted with; its stand-in replaces a bearer token. */
-  cookieSession?: CookieSession | null;
-  /** A surface needs the relay classification; a page holding a direct token skipped the mount probe. */
-  onNeedRelayClassification?: () => void;
-}> = ({ hostId, relayUrl, readUrlHints, viewMode: controlledViewMode, onViewModeChange, initialMagicLinkRequested = false, onMagicLinkConsumed, onPairWithCode, pageIsRelay = false, onNeedRelayClassification, cookieSession = null }) => {
+}> = ({ hostId, relayUrl, readUrlHints, viewMode: controlledViewMode, onViewModeChange }) => {
   const desktopSidebar = useRemoteDesktopSidebar();
-  const [magicLinkActive, setMagicLinkActive] = useState(initialMagicLinkRequested);
   const [token, setToken] = useState<string | null>(() => {
-    if (initialMagicLinkRequested) return null;
-    if (cookieSession) return cookieSessionLabel(cookieSession);
     const storedHost = remoteHostStore.getState().hosts[hostId];
     const scoped = storedHost?.deviceToken ?? getRemoteAuthToken(hostId);
     if (scoped || !readUrlHints) return scoped;
@@ -2222,13 +2077,7 @@ export const RemoteHostConnection: React.FC<{
       viewport.removeEventListener("scroll", update);
     };
   }, []);
-  const [hostDrawerOpen, setHostDrawerOpenState] = useState(false);
-  /* Opening the drawer is the moment a page that skipped the mount probe learns its role: the
-     drawer hides the local computer on a relay page, so the classification has to be settled. */
-  const setHostDrawerOpen = (open: boolean) => {
-    if (open) onNeedRelayClassification?.();
-    setHostDrawerOpenState(open);
-  };
+  const [hostDrawerOpen, setHostDrawerOpen] = useState(false);
   // Chat is the default at EVERY width: the terminal is a mode the user asks for, never the
   // landing surface of a phone or a desktop. One owner decides the mode, so no nested drawer
   // can mount the same session twice. When the caller owns that mode, the choice outlives this
@@ -2389,7 +2238,7 @@ export const RemoteHostConnection: React.FC<{
   initialAccountTargetRef.current = initialAccountTarget;
 
   const [accountSessionToken, setAccountSessionToken] = useState<string | null>(
-    () => (initialMagicLinkRequested ? null : getStoredAccountSessionToken(relayUrl)),
+    () => getStoredAccountSessionToken(relayUrl),
   );
   const [activeTunnelConnection, setActiveTunnelConnection] = useState<AccountConnection | null>(null);
   const [directRouteStats, setDirectRouteStats] = useState<DirectRouteStats | null>(null);
@@ -2545,6 +2394,7 @@ export const RemoteHostConnection: React.FC<{
     }
     setInitialAccountTarget(null);
     clearRemoteAuthToken(hostId);
+    forgetPhoneAlerts(hostId);
     const host = remoteHostStore.getState().hosts[hostId];
     if (host) remoteHostStore.upsertHost({ ...host, deviceToken: null, authStatus: "unpaired" });
     setToken(null);
@@ -5192,8 +5042,7 @@ export const RemoteHostConnection: React.FC<{
   useEffect(() => {
     if (phoneSessionLost) phoneBack();
   }, [phoneBack, phoneSessionLost]);
-  /* Edge swipe back on the Session screen, only where the app owns the left edge (installed
-     PWA or the Tauri mobile shell); a browser tab keeps the browser's own back swipe. */
+  /* Edge swipe back on the Session screen, only where the app owns the left edge. */
   const [edgeSwipeHost] = useState(edgeSwipeHostSupported);
   const sessionScreenRef = useEdgeSwipeBack({ enabled: phoneHome && edgeSwipeHost, onBack: phoneBack });
   const activeMachineInventory = activeTunnelConnection
@@ -7829,7 +7678,7 @@ export const RemoteHostConnection: React.FC<{
     toast.success(`Deleted ${target.label}`, note ? { description: note } : undefined);
   }, [retryAccountMachine]);
 
-  /* Phone alerts speak to the paired gateway with this device's bearer. */
+  /* Phone alerts and session mute/panel presence speak to the paired gateway with this device's bearer. */
   const phonePushRequest = useCallback<PushRequest>((path, init = {}) => {
     if (!token) return Promise.reject(new Error("This device is not paired."));
     return remoteFetch(transportBaseUrl, path, {
@@ -7838,63 +7687,40 @@ export const RemoteHostConnection: React.FC<{
     });
   }, [token, transportBaseUrl]);
 
-  /* A tapped phone alert names a backend session: the service worker focuses this window and
-     posts it, or opens `/#session=<id>`. It is opened once the session appears in the model. */
-  const [alertSessionId, setAlertSessionId] = useState<string | null>(() => {
-    const match = /^#session=([^&]+)$/.exec(window.location.hash);
-    if (!match) return null;
-    window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search);
-    try {
-      return decodeURIComponent(match[1]);
-    } catch {
-      return null;
-    }
-  });
-  useEffect(() => {
-    const worker = navigator.serviceWorker;
-    if (!worker) return;
-    const onMessage = (event: MessageEvent) => {
-      const data = event.data as { type?: unknown; sessionId?: unknown } | null;
-      if (data?.type === "ferryx:open-session" && typeof data.sessionId === "string" && data.sessionId) {
-        setAlertSessionId(data.sessionId);
-      }
-    };
-    worker.addEventListener("message", onMessage);
-    return () => worker.removeEventListener("message", onMessage);
-  }, []);
-  /* Account mode has no device token until a worktree opens: a tap there resolves through the
-     account inventory and opens the Session screen. A tap that matches nothing is reported once
-     its wait runs out instead of firing later on an unrelated refresh. */
+  /* A search hit names a session that is opened once it appears in the model. Account mode has no
+     device token until a worktree opens, so there it resolves through the account inventory. A
+     session that never appears is reported once its wait runs out. */
+  const [requestedSessionId, setRequestedSessionId] = useState<string | null>(null);
   const openPhoneScreen = phoneNav.openSession;
-  const alertTapSessionRef = useRef<string | null>(null);
-  alertTapSessionRef.current = alertSessionId;
+  const requestedSessionRef = useRef<string | null>(null);
+  requestedSessionRef.current = requestedSessionId;
   useEffect(() => {
-    if (!alertSessionId) return;
+    if (!requestedSessionId) return;
     const timer = setTimeout(() => {
-      if (alertTapSessionRef.current !== alertSessionId) return;
-      setAlertSessionId(null);
+      if (requestedSessionRef.current !== requestedSessionId) return;
+      setRequestedSessionId(null);
       toast.error("That session isn't available anymore", {
         description: "It may have ended, or its computer is offline.",
       });
-    }, ALERT_TAP_TIMEOUT_MS);
+    }, REQUESTED_SESSION_TIMEOUT_MS);
     return () => clearTimeout(timer);
-  }, [alertSessionId]);
+  }, [requestedSessionId]);
   useEffect(() => {
-    if (!alertSessionId || token || !accountSessionToken) return;
-    const option = accountDiscovery.accountOptions.find((row) => row.sessionId === alertSessionId && !row.unavailable);
+    if (!requestedSessionId || token || !accountSessionToken) return;
+    const option = accountDiscovery.accountOptions.find((row) => row.sessionId === requestedSessionId && !row.unavailable);
     if (!option) return;
-    setAlertSessionId(null);
+    setRequestedSessionId(null);
     openPhoneSessionRef.current(option);
-  }, [alertSessionId, token, accountSessionToken, accountDiscovery.accountOptions]);
+  }, [requestedSessionId, token, accountSessionToken, accountDiscovery.accountOptions]);
   useEffect(() => {
-    if (!alertSessionId || !token || pending) return;
+    if (!requestedSessionId || !token || pending) return;
     const workspaceId = model.context.workspaceId;
-    if (model.context.activeTerminal?.sessionId === alertSessionId) {
-      setAlertSessionId(null);
+    if (model.context.activeTerminal?.sessionId === requestedSessionId) {
+      setRequestedSessionId(null);
       return;
     }
-    const tab = model.context.terminalTabs?.find((row) => row.sessionId === alertSessionId);
-    const option = model.options.find((row) => row.sessionId === alertSessionId && !row.unavailable);
+    const tab = model.context.terminalTabs?.find((row) => row.sessionId === requestedSessionId);
+    const option = model.options.find((row) => row.sessionId === requestedSessionId && !row.unavailable);
     const target: RemoteContextOption | null = option
       ?? (tab && workspaceId
         ? {
@@ -7902,18 +7728,17 @@ export const RemoteHostConnection: React.FC<{
             worktreeSlug: tab.worktreeSlug ?? model.context.worktreeSlug,
             worktreeLabel: tabWorktreeLabel(tab, model.context.worktreeLabel),
             tabId: tab.id,
-            sessionId: alertSessionId,
+            sessionId: requestedSessionId,
           }
         : null);
     if (!target) return;
-    setAlertSessionId(null);
+    setRequestedSessionId(null);
     void selectContext(target).then((ok) => {
       if (ok && phoneHome) openPhoneScreen();
     });
-  }, [alertSessionId, token, pending, model, selectContext, phoneHome, openPhoneScreen]);
+  }, [requestedSessionId, token, pending, model, selectContext, phoneHome, openPhoneScreen]);
 
-  /* A tapped decision alert opens `/?panel=decision&session=<sessionRef>`, or the service worker
-     posts `ferryx:open-url` to this window. The panel is brought up on the surface in use (the
+  /* A tapped decision alert opens `/?panel=decision&session=<sessionRef>`. The panel is brought up on the surface in use (the
      phone's Supervisor home, the wide layout's Supervisor tab) and the card is focused by its
      exact sessionRef; a focus no card claims expires with a note instead of landing later. */
   const [sidebarView, setSidebarView] = useState<SidebarViewId>("supervisor");
@@ -8006,7 +7831,7 @@ export const RemoteHostConnection: React.FC<{
     }
     setSearchOpen(false);
     setViewMode("chat");
-    if (model.context.activeTerminal?.sessionId !== sessionId) setAlertSessionId(sessionId);
+    if (model.context.activeTerminal?.sessionId !== sessionId) setRequestedSessionId(sessionId);
     return true;
   }, [chatSessionRows, model.context.activeTerminal?.sessionId, setViewMode]);
   const [pendingJumpMessageId, setPendingJumpMessageId] = useState<string | null>(null);
@@ -8090,9 +7915,7 @@ export const RemoteHostConnection: React.FC<{
         ? { workspaceId: model.context.workspaceId, slug: null }
         : null;
   const canRunGitActions = e2eChannelUp && gitWorktree !== null;
-  /* The route this page's traffic takes right now. A browser page served by the computer itself
-     has no route to name; a browser page through the relay is locked there. */
-  const routeViaRelay = Boolean(activeTunnelConnection) || Boolean(activeHost?.relayOrigin) || pageIsRelay;
+  const routeViaRelay = Boolean(activeTunnelConnection) || Boolean(activeHost?.relayOrigin);
   const mailRequiresE2E = routeViaRelay || transportBaseUrl.includes("/host/");
   /* Mail is offered whenever the host advertises it. A dropped secure channel is transient: an open
      Mail stays mounted and says it is reconnecting, and entry points stay visible but disabled. */
@@ -8184,19 +8007,16 @@ export const RemoteHostConnection: React.FC<{
     };
   }, [canOpenMail, remoteMailTransport]);
 
-  if ((!token && !accountSessionToken) || magicLinkActive) {
+  if (!token && !accountSessionToken) {
     return (
       <AccountLoginPage
         relayUrl={relayUrl}
-        onPairWithCode={onPairWithCode}
         notice={signedOutNotice}
         onLoginSuccess={(tok, email) => {
           setSignedOutNotice(null);
           storeAccountEmail(email);
           setAccountEmail(email || null);
           setAccountSessionToken(tok);
-          setMagicLinkActive(false);
-          onMagicLinkConsumed?.();
         }}
       />
     );
@@ -8475,7 +8295,8 @@ export const RemoteHostConnection: React.FC<{
     : null;
   const headlessBrowserSupported = chatGateway?.capabilities.includes(HEADLESS_BROWSER_CAPABILITY) === true;
   const canOpenBrowser = canOpenBrowserView(Boolean(token), browserSessions.length, chatGateway?.capabilities);
-  const phoneAlertsSupported = !isMobileCompanion() && typeof navigator !== "undefined" && "serviceWorker" in navigator;
+  /* Only the iOS shell registers a push token (`request_push_permission` answers null elsewhere). */
+  const phoneAlertsSupported = isIosCompanion();
   const CONNECTION_SHORT: Record<string, string> = {
     relay: "Relay",
     lan: "LAN",
@@ -8491,9 +8312,7 @@ export const RemoteHostConnection: React.FC<{
     ? null
     : activeRouteKind === "direct"
       ? "Direct"
-      : directRuntime !== "native-mobile" && activeRouteKind === "relay" && !activeTunnelConnection
-        ? "Relay (browser)"
-        : ROUTE_LABEL[activeRouteKind];
+      : ROUTE_LABEL[activeRouteKind];
   const activeRouteReason = accountDirect && accountDirect.route !== "direct" ? accountDirect.reason : null;
   const activeRouteTitle = accountDirect
     ? accountDirect.route === "direct"
@@ -8501,7 +8320,7 @@ export const RemoteHostConnection: React.FC<{
       : accountDirect.route === "attempting"
         ? "Trying a direct connection; traffic stays on the relay meanwhile."
         : `Through the relay${activeRouteReason ? ` (${activeRouteReason.replace(/_/g, " ")})` : ""}.`
-    : directRuntime === "native-mobile" ? undefined : "Browsers reach your computer only through the relay.";
+    : undefined;
 
   const terminalTabs =
     effectiveModel.context.terminalTabs ?? model.context.terminalTabs ?? [];
@@ -9881,7 +9700,6 @@ export const RemoteHostConnection: React.FC<{
           onDisconnect={disconnect}
           onSignOut={handleSignOut}
           isAccountSession={false}
-          showLocalComputer={!pageIsRelay}
         />
       )}
 
@@ -10046,7 +9864,8 @@ export const RemoteHostConnection: React.FC<{
           testId="phone-alerts-sheet"
         >
           <div className="px-2 pb-3">
-            <PhoneAlertsSettings request={phonePushRequest} />
+            {/* The computer the request reaches: an account connection names its machine. */}
+            <PhoneAlertsSettings hostId={activeTunnelConnection?.machine.machineId ?? hostId} request={phonePushRequest} />
           </div>
         </MobileSheet>
       ) : null}

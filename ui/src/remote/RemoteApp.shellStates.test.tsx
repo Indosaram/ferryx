@@ -12,9 +12,6 @@ import * as attachTunnelModule from "./attachTunnel";
 import { TunnelError, type TunnelResponse, type TunnelTransport } from "./attachTunnel";
 import * as accountAttachModule from "./accountAttach";
 import { remoteHostStore } from "../state/remoteHostStore";
-import { ACCOUNT_ORIGIN_HEALTH_PATH } from "./PairingPage";
-import * as cookieAuthModule from "./cookieAuth";
-import { CSRF_HEADER, setActiveCookieSession, WEB_LOGIN_SESSION_PATH } from "./cookieAuth";
 
 vi.mock("./RemoteTerminal", () => ({
   RemoteTerminal: ({
@@ -175,25 +172,6 @@ describe("RemoteApp shell states", () => {
     expect(fetchMock.mock.calls.some(([input]) => String(input).includes("/api/v1/workspace/worktrees"))).toBe(false);
   });
 
-  it("a tapped alert for a session that never appears is cleared and reported", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    try {
-      window.history.replaceState(null, "", "/#session=gone-session");
-      vi.stubGlobal("fetch", ticketed(vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(baseState))));
-      render(<RemoteApp />);
-      await screen.findByTestId("mobile-top-bar");
-
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(10_000);
-      });
-
-      expect(await screen.findByText("That session isn't available anymore")).toBeInTheDocument();
-    } finally {
-      vi.useRealTimers();
-      window.history.replaceState(null, "", "/");
-    }
-  });
-
   it("a paired link whose events socket stays down offers Reconnect instead of a wordless reconnecting line", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
@@ -226,42 +204,6 @@ describe("RemoteApp shell states", () => {
     } finally {
       vi.useRealTimers();
     }
-  });
-});
-
-describe("RemoteApp computer drawer on a relay page", () => {
-  beforeEach(() => {
-    localStorage.setItem("ferryx_remote_token", "test-token");
-    vi.stubGlobal("WebSocket", EventWebSocket);
-  });
-
-  afterEach(() => {
-    cleanup();
-    localStorage.clear();
-    vi.unstubAllGlobals();
-    window.history.replaceState(null, "", "/");
-    EventWebSocket.instances = [];
-  });
-
-  it.each([
-    { page: "a relay page", localOffered: false },
-    { page: "a direct gateway page", localOffered: true },
-  ])("offers This computer in the drawer only when $page is not the relay", async ({ localOffered }) => {
-    // Given a paired shell opened on the page
-    vi.stubGlobal("fetch", ticketed(vi.fn<typeof fetch>(async (input) => {
-      if (!String(input).endsWith(ACCOUNT_ORIGIN_HEALTH_PATH)) return jsonResponse(baseState);
-      return localOffered ? new Response("<!doctype html>", { status: 404 }) : Response.json({ status: "ok" });
-    })));
-    render(<RemoteApp />);
-    await screen.findByTestId("mobile-top-bar");
-
-    // When the computer drawer is opened from the overflow menu
-    fireEvent.click(screen.getByRole("button", { name: "More actions" }));
-    fireEvent.click(await screen.findByTestId("overflow-action-machines"));
-    await screen.findByTestId("mobile-host-drawer");
-
-    // Then the page-origin computer is listed only where the page origin is a computer
-    await waitFor(() => expect(screen.queryByTestId("mobile-host-option-local") !== null).toBe(localOffered));
   });
 });
 
@@ -423,107 +365,6 @@ describe("RemoteApp account shell states", () => {
     await waitFor(() => expect(screen.getByTestId("remote-connection-strip")).toHaveAttribute("data-reason", "UNAUTHORIZED"), { timeout: 5000 });
     expect(screen.getByTestId("remote-connection-reconnect")).toHaveAttribute("data-action", "sign-in");
   }, 20000);
-});
-
-const COOKIE_SESSION = {
-  authenticated: true,
-  mode: "cookie",
-  deviceId: "web-device-1",
-  csrfToken: "csrf-token-abcdefghijklmnop",
-  expiresAtMs: 9_999_999_999_999,
-};
-
-function headerValue(init: RequestInit | undefined, name: string): string | null {
-  return new Headers(init?.headers).get(name);
-}
-
-/** Moves the page to `url` without navigating: the boot decision reads the real `location`. */
-function setPageUrl(url: string): void {
-  (globalThis as unknown as { jsdom: { reconfigure(options: { url: string }): void } }).jsdom.reconfigure({ url });
-}
-
-describe("RemoteApp loopback cookie session", () => {
-  let pageUrl = "";
-
-  beforeEach(() => {
-    pageUrl = window.location.href;
-    localStorage.clear();
-    remoteHostStore.reset();
-    vi.stubGlobal("WebSocket", EventWebSocket);
-    setPageUrl("http://127.0.0.1:3000/");
-  });
-
-  afterEach(() => {
-    cleanup();
-    setActiveCookieSession(null);
-    localStorage.clear();
-    remoteHostStore.reset();
-    vi.unstubAllGlobals();
-    setPageUrl(pageUrl);
-    EventWebSocket.instances = [];
-  });
-
-  it("a loopback page with no stored token boots from the cookie session and sends mutations with the CSRF header, never a bearer", async () => {
-    // Given a loopback page whose browser holds a valid HttpOnly session cookie and no stored token
-    const fetchMock = vi.fn<typeof fetch>(async (input) => {
-      const url = String(input instanceof Request ? input.url : input);
-      if (url.endsWith(WEB_LOGIN_SESSION_PATH)) return jsonResponse(COOKIE_SESSION);
-      if (url.includes("/api/v1/socket-ticket")) return jsonResponse({ ticket: "ui-test-ticket", expiresAt: 9999999999 });
-      return jsonResponse(baseState);
-    });
-    vi.stubGlobal("fetch", fetchMock);
-
-    // When the app boots
-    render(<RemoteApp />);
-
-    // Then the workspace opens instead of the sign-in page
-    await screen.findByTestId("mobile-top-bar");
-    expect(screen.queryByTestId("account-email-input")).toBeNull();
-
-    // And the events socket ticket (a POST) rides the same-origin cookie with the CSRF header only
-    await waitFor(() => {
-      expect(fetchMock.mock.calls.some(([input]) => String(input).includes("/api/v1/socket-ticket"))).toBe(true);
-    });
-    const ticket = fetchMock.mock.calls.find(([input]) => String(input).includes("/api/v1/socket-ticket"));
-    expect(ticket?.[1]?.method).toBe("POST");
-    expect(ticket?.[1]?.credentials).toBe("same-origin");
-    expect(headerValue(ticket?.[1], CSRF_HEADER)).toBe(COOKIE_SESSION.csrfToken);
-    expect(headerValue(ticket?.[1], "Authorization")).toBeNull();
-  });
-
-  it("a cookie session the host answers with 401 returns the page to sign-in", async () => {
-    // Given a loopback cookie session that the host no longer accepts
-    const fetchMock = vi.fn<typeof fetch>(async (input) => {
-      const url = String(input instanceof Request ? input.url : input);
-      if (url.endsWith(WEB_LOGIN_SESSION_PATH)) return jsonResponse(COOKIE_SESSION);
-      if (url.includes("/api/v1/socket-ticket")) {
-        return { ok: false, status: 401, json: vi.fn(async () => ({ code: "UNAUTHORIZED" })), text: vi.fn(async () => "") } as unknown as Response;
-      }
-      return jsonResponse(baseState);
-    });
-    vi.stubGlobal("fetch", fetchMock);
-
-    // When the app boots and its first cookie-authenticated mutation is refused
-    render(<RemoteApp />);
-
-    // Then the session ends in memory and the sign-in page is shown
-    await screen.findByTestId("account-email-input");
-    expect(cookieAuthModule.activeCookieSession()).toBeNull();
-  });
-
-  it("a non-loopback page never probes the cookie session", async () => {
-    // Given a page served from a LAN address with no stored token
-    setPageUrl("http://192.168.1.20:3000/");
-    const fetchMock = vi.fn<typeof fetch>(async () => jsonResponse(baseState));
-    vi.stubGlobal("fetch", fetchMock);
-
-    // When the app boots
-    render(<RemoteApp />);
-
-    // Then it goes straight to sign-in without reading the cookie session
-    await screen.findByTestId("account-email-input");
-    expect(fetchMock.mock.calls.some(([input]) => String(input).endsWith(WEB_LOGIN_SESSION_PATH))).toBe(false);
-  });
 });
 
 describe("RemoteApp schema compatibility gate", () => {

@@ -2813,7 +2813,6 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         crate::ipc::agent_accounts::cmd_agent_accounts_set_chain,
         crate::ipc::agent_accounts::cmd_agent_accounts_probe_now,
         crate::ipc::agent_accounts::cmd_agent_accounts_toggle,
-        crate::ipc::web_login::cmd_remote_open_in_browser,
         crate::ipc::worktree_custody::cmd_worktree_checkpoint_create,
         crate::ipc::worktree_custody::cmd_worktree_checkpoint_list,
         crate::ipc::worktree_custody::cmd_worktree_checkpoint_restore,
@@ -2941,7 +2940,6 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         cmd_remote_status,
         cmd_remote_enable,
         cmd_remote_disable,
-        cmd_remote_pairing_create,
         cmd_remote_devices,
         cmd_remote_device_revoke,
         cmd_remote_device_set_permission,
@@ -4241,11 +4239,10 @@ mod tests {
         });
 
         let client = Arc::new(DaemonClient::new_with_socket(socket_path));
-        let code = client
-            .remote_create_pairing_code(Some(DevicePermission::Control))
-            .await
-            .expect("create code");
-        assert_eq!(code.len(), 6);
+        let code = server
+            .remote_state()
+            .auth_manager
+            .issue_mirror_test_grant(DevicePermission::Control);
         let status = client.remote_get_status().await.expect("configured status");
         assert_eq!(status.mode, remote::RemoteNetworkMode::Relay);
         assert!(status.is_running);

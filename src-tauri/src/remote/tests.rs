@@ -18,7 +18,7 @@ mod machine_auth;
 #[test]
 fn test_auth_manager_pairing_and_revocation() {
     let auth = AuthManager::new();
-    let code = auth.create_pairing_code(DevicePermission::Control);
+    let code = auth.issue_mirror_test_grant(DevicePermission::Control);
 
     // Invalid code fails
     assert!(auth
@@ -204,7 +204,7 @@ async fn test_terminal_preferences_requires_a_valid_unrevoked_remote_token() {
 
     let pairing_code = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (token, device) = state
         .auth_manager
         .exchange_pairing_code(&pairing_code, "PreferencesTest")
@@ -253,7 +253,7 @@ async fn test_active_selection_change_is_broadcast_to_authenticated_event_client
 
     let pairing_code = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (token, _) = state
         .auth_manager
         .exchange_pairing_code(&pairing_code, "EventTest")
@@ -309,7 +309,7 @@ async fn test_authenticated_event_clients_receive_the_current_active_selection_o
 
     let pairing_code = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (token, _) = state
         .auth_manager
         .exchange_pairing_code(&pairing_code, "LateEventClient")
@@ -357,7 +357,7 @@ async fn test_authenticated_event_clients_receive_selection_changes_after_the_sn
 
     let pairing_code = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (token, _) = state
         .auth_manager
         .exchange_pairing_code(&pairing_code, "OrderedEventClient")
@@ -398,7 +398,7 @@ async fn test_authenticated_event_clients_receive_selection_changes_after_the_sn
 }
 
 #[tokio::test]
-async fn test_remote_server_serves_spa_index_html() {
+async fn remote_server_serves_no_web_page() {
     let terminal_service = Arc::new(TerminalService::default());
     let state = Arc::new(RemoteGatewayState::new(
         terminal_service,
@@ -416,97 +416,13 @@ async fn test_remote_server_serves_spa_index_html() {
         .await
         .expect("start server");
 
-    let (status, body) = http_request(addr, "GET", "/", None, None).await;
-    assert_eq!(status, 200);
-    assert!(
-        body.contains(r#"<div id="root"></div>"#) || body.contains("/assets/"),
-        "Remote server must serve compiled SPA index HTML, got:\n{body}"
-    );
-    assert!(
-        !body.contains("Ferryx Remote Server Active"),
-        "Remote server must not fall back to placeholder when compiled UI is available"
-    );
-
-    // SPA navigation fallback: non-asset path returns index.html
-    let (spa_status, spa_body) = http_request(addr, "GET", "/workspaces/active", None, None).await;
-    assert_eq!(spa_status, 200);
-    assert!(
-        spa_body.contains(r#"<div id="root"></div>"#) || spa_body.contains("/assets/"),
-        "SPA fallback route must serve compiled index.html"
-    );
+    for path in ["/", "/login", "/pair", "/index.html", "/assets/index.js"] {
+        let (status, body) = http_request(addr, "GET", path, None, None).await;
+        assert_eq!(status, 404, "{path} answered {body}");
+        assert!(body.contains("NOT_FOUND"), "{path} answered {body}");
+    }
 
     handle.stop();
-}
-
-#[test]
-fn test_resolve_dist_dir_packaged_macos_bundle_layout() {
-    let dir = tempfile::TempDir::new().expect("tempdir");
-    let macos_dir = dir.path().join("Ferryx.app/Contents/MacOS");
-    let resources_ui_dist = dir.path().join("Ferryx.app/Contents/Resources/ui/dist");
-    std::fs::create_dir_all(&macos_dir).unwrap();
-    std::fs::create_dir_all(&resources_ui_dist).unwrap();
-    std::fs::write(
-        resources_ui_dist.join("index.html"),
-        "<!doctype html><html><body><div id=\"root\"></div></body></html>",
-    )
-    .unwrap();
-
-    let exe_path = macos_dir.join("ferryx");
-    let isolated_cwd = dir.path().join("isolated_cwd");
-    std::fs::create_dir_all(&isolated_cwd).unwrap();
-
-    let resolved =
-        crate::remote::server::resolve_dist_dir_from(Some(&isolated_cwd), Some(&exe_path), None);
-    let expected = resources_ui_dist.canonicalize().unwrap();
-    assert_eq!(resolved.as_deref(), Some(expected.as_path()));
-}
-
-#[test]
-fn test_resolve_dist_dir_packaged_windows_or_linux_bundle_layout() {
-    let dir = tempfile::TempDir::new().expect("tempdir");
-    let bin_dir = dir.path().join("usr/bin");
-    let resources_ui_dist = dir.path().join("usr/lib/Ferryx/ui/dist");
-    std::fs::create_dir_all(&bin_dir).unwrap();
-    std::fs::create_dir_all(&resources_ui_dist).unwrap();
-    std::fs::write(
-        resources_ui_dist.join("index.html"),
-        "<!doctype html><html><body><div id=\"root\"></div></body></html>",
-    )
-    .unwrap();
-
-    let exe_path = bin_dir.join("ferryx");
-
-    let resolved = crate::remote::server::resolve_dist_dir_from(None, Some(&exe_path), None)
-        .expect("linux deb layout must resolve ui/dist");
-    assert!(
-        resolved.ends_with("usr/lib/Ferryx/ui/dist"),
-        "expected usr/lib/Ferryx/ui/dist, got {}",
-        resolved.display()
-    );
-    let expected = resources_ui_dist.canonicalize().unwrap();
-    assert_eq!(resolved, expected);
-}
-
-#[test]
-fn test_resolve_dist_dir_isolated_runtime_debug_fallback() {
-    let dir = tempfile::TempDir::new().expect("tempdir");
-    let isolated_cwd = dir.path().join("isolated_cwd");
-    let fake_exe = dir.path().join("somewhere/else/ferryx");
-    std::fs::create_dir_all(&isolated_cwd).unwrap();
-    std::fs::create_dir_all(fake_exe.parent().unwrap()).unwrap();
-
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let expected_dist = manifest_dir.join("../ui/dist");
-
-    if expected_dist.join("index.html").exists() {
-        let resolved = crate::remote::server::resolve_dist_dir_from(
-            Some(&isolated_cwd),
-            Some(&fake_exe),
-            Some(&manifest_dir),
-        );
-        let expected = expected_dist.canonicalize().unwrap();
-        assert_eq!(resolved.as_deref(), Some(expected.as_path()));
-    }
 }
 
 #[test]
@@ -671,7 +587,7 @@ async fn scoped_remote_inventory_lists_registered_projects_without_desktop() {
     assert!(state.active_selection().is_none());
     let code = state
         .auth_manager
-        .create_pairing_code(DevicePermission::View);
+        .issue_mirror_test_grant(DevicePermission::View);
     let (token, _) = state
         .auth_manager
         .exchange_pairing_code(&code, "Inventory fixture")
@@ -799,7 +715,7 @@ async fn test_active_desktop_terminal_contract_and_safe_selection_bridge() {
 
     let code_ctrl = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (token_ctrl, _) = state
         .auth_manager
         .exchange_pairing_code(&code_ctrl, "ControlDevice")
@@ -807,7 +723,7 @@ async fn test_active_desktop_terminal_contract_and_safe_selection_bridge() {
 
     let code_view = state
         .auth_manager
-        .create_pairing_code(DevicePermission::View);
+        .issue_mirror_test_grant(DevicePermission::View);
     let (token_view, _) = state
         .auth_manager
         .exchange_pairing_code(&code_view, "ViewDevice")
@@ -1121,7 +1037,7 @@ async fn test_remote_listener_persistence_and_startup_restoration_lifecycle() {
 
     let code = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (token, device) = state
         .auth_manager
         .exchange_pairing_code(&code, "TestTablet")
@@ -1308,14 +1224,13 @@ async fn test_gui_remote_forwarding_and_no_gui_gateway_ownership() {
     // Verify daemon is the authority holding the bound state
     assert!(*server.remote_state().is_running.read());
 
-    // 3. Create pairing code via GUI IPC command -> generated on daemon
-    let pair_resp =
-        crate::ipc::remote::cmd_remote_pairing_create(app.state(), Some(DevicePermission::Control))
-            .await
-            .expect("cmd_remote_pairing_create");
-    assert_eq!(pair_resp.code.len(), 6);
+    // 3. A grant issued on the daemon
+    let grant = server
+        .remote_state()
+        .auth_manager
+        .issue_mirror_test_grant(DevicePermission::Control);
 
-    // 4. Exchange pairing code against daemon HTTP server
+    // 4. Exchange the grant against the daemon HTTP server
     let bound_addr: std::net::SocketAddr = enable_resp.bound_address.unwrap().parse().unwrap();
     let (pair_status, pair_body) = http_request(
         bound_addr,
@@ -1324,7 +1239,7 @@ async fn test_gui_remote_forwarding_and_no_gui_gateway_ownership() {
         None,
         Some(&format!(
             r#"{{"code":"{}","deviceName":"ForwardDevice"}}"#,
-            pair_resp.code
+            grant
         )),
     )
     .await;
@@ -1443,7 +1358,7 @@ async fn test_daemon_pairing_and_revocation_authority() {
     let config_path = dir.path().join("remote-config.json");
     let auth_path = dir.path().join("remote-auth.json");
 
-    let (_daemon_dir, daemon_client, _server, server_task) =
+    let (_daemon_dir, daemon_client, server, server_task) =
         setup_test_daemon_with_remote_paths(Some(config_path), Some(auth_path)).await;
 
     // Configure daemon to listen on local network port 0
@@ -1461,13 +1376,12 @@ async fn test_daemon_pairing_and_revocation_authority() {
     assert!(status.is_running);
     let bound_addr: std::net::SocketAddr = status.bound_address.unwrap().parse().unwrap();
 
-    // Create pairing code via daemon authority
-    let code = daemon_client
-        .remote_create_pairing_code(Some(DevicePermission::Control))
-        .await
-        .expect("create pairing code");
+    let code = server
+        .remote_state()
+        .auth_manager
+        .issue_mirror_test_grant(DevicePermission::Control);
 
-    // Exchange pairing code on daemon's HTTP listener
+    // Exchange the grant on the daemon's HTTP listener
     let (pair_status, pair_body) = http_request(
         bound_addr,
         "POST",
@@ -1858,7 +1772,7 @@ impl GridSocketTestHarness {
 
         let pairing_code = state
             .auth_manager
-            .create_pairing_code(DevicePermission::Control);
+            .issue_mirror_test_grant(DevicePermission::Control);
         let (token, _) = state
             .auth_manager
             .exchange_pairing_code(&pairing_code, "GridSocketTest")
@@ -2058,7 +1972,7 @@ async fn test_grid_render_attach_sends_full_frame_with_session_dimensions() {
 
     let pairing_code = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (token, _) = state
         .auth_manager
         .exchange_pairing_code(&pairing_code, "GridMirrorTest")
@@ -2164,7 +2078,7 @@ async fn recovery_consistency_grid_socket_replay_gap_recovers_retained_snapshot_
     });
     let pairing_code = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (token, _) = state
         .auth_manager
         .exchange_pairing_code(&pairing_code, "GridSocketTest")
@@ -2355,7 +2269,7 @@ async fn recovery_consistency_grid_socket_non_empty_gap_chunk_covered_by_snapsho
 
     let pairing_code = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (token, _) = state
         .auth_manager
         .exchange_pairing_code(&pairing_code, "GridSocketTest")
@@ -2623,7 +2537,7 @@ async fn test_connected_terminal_websocket_closed_when_active_selection_changes(
 
     let code_ctrl = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (token_ctrl, _) = state
         .auth_manager
         .exchange_pairing_code(&code_ctrl, "ControlDevice")
@@ -2695,7 +2609,7 @@ async fn test_daemon_owned_remote_chain_end_to_end() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     let config_path = dir.path().join("remote-config.json");
     let auth_path = dir.path().join("remote-auth.json");
-    let (_daemon_dir, daemon_client, _server, server_task) =
+    let (_daemon_dir, daemon_client, server, server_task) =
         setup_test_daemon_with_remote_paths(Some(config_path), Some(auth_path)).await;
 
     // 2. Register temporary workspace repository
@@ -2776,11 +2690,11 @@ async fn test_daemon_owned_remote_chain_end_to_end() {
         .parse()
         .unwrap();
 
-    // 6. Create & exchange Control pairing code
-    let pair_code = daemon_client
-        .remote_create_pairing_code(Some(DevicePermission::Control))
-        .await
-        .expect("create pairing code");
+    // 6. Exchange a Control mirror grant
+    let pair_code = server
+        .remote_state()
+        .auth_manager
+        .issue_mirror_test_grant(DevicePermission::Control);
 
     let (pair_status, pair_body) = http_request(
         bound_addr,
@@ -2961,10 +2875,10 @@ async fn test_daemon_remote_worktree_selection_then_grid_terminal_control() {
         .expect("machine pair token")
         .to_string();
 
-    let mirror_pair_code = daemon_client
-        .remote_create_pairing_code(Some(DevicePermission::Control))
-        .await
-        .expect("create mirror control pairing code");
+    let mirror_pair_code = server
+        .remote_state()
+        .auth_manager
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (pair_status, pair_body) = http_request(
         bound_addr,
         "POST",
@@ -3390,7 +3304,7 @@ async fn test_remote_select_workspace_with_tab_selector_and_primary_worktree() {
 
     let code_ctrl = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (token_ctrl, _) = state
         .auth_manager
         .exchange_pairing_code(&code_ctrl, "ControlDevice")
@@ -3398,7 +3312,7 @@ async fn test_remote_select_workspace_with_tab_selector_and_primary_worktree() {
 
     let code_view = state
         .auth_manager
-        .create_pairing_code(DevicePermission::View);
+        .issue_mirror_test_grant(DevicePermission::View);
     let (token_view, _) = state
         .auth_manager
         .exchange_pairing_code(&code_view, "ViewDevice")
@@ -3688,7 +3602,7 @@ async fn test_workspace_state_agent_activity_and_worktree_attention_rollup() {
 
     let code_ctrl = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (token_ctrl, _) = state
         .auth_manager
         .exchange_pairing_code(&code_ctrl, "ControlDevice")
@@ -4065,7 +3979,7 @@ async fn test_repeated_workspace_state_reads_do_not_rerun_git_discovery_and_refr
 
     let code_ctrl = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (token_ctrl, _) = state
         .auth_manager
         .exchange_pairing_code(&code_ctrl, "ControlDevice")
@@ -4567,7 +4481,7 @@ async fn test_remote_gateway_legacy_peer_attach_write_output_exit_and_listing() 
     };
     let pairing_code = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (token, _) = state
         .auth_manager
         .exchange_pairing_code(&pairing_code, "LegacyPeerTestDevice")
@@ -4889,7 +4803,7 @@ async fn test_headless_handover_workspace_state_selects_live_session_without_des
     };
     let pairing_code = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (token, _) = state
         .auth_manager
         .exchange_pairing_code(&pairing_code, "HandoverTestDevice")

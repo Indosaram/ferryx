@@ -311,7 +311,7 @@ mod tests {
         let view_pin = fixture
             .state
             .auth_manager
-            .create_pairing_code(DevicePermission::View);
+            .issue_mirror_test_grant(DevicePermission::View);
         let (view_token, _) = fixture
             .state
             .auth_manager

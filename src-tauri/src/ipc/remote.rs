@@ -1,7 +1,7 @@
 // allow: SIZE_OK — IPC remote gateway command handlers and forwarding bridge within constrained write scope
 use crate::daemon::client::DaemonClient;
 use crate::ipc::IpcError;
-use crate::remote::auth::{DeviceInfo, DevicePermission, PairingWindowStatus};
+use crate::remote::auth::{DeviceInfo, DevicePermission};
 use crate::remote::protocol::{
     RemoteActiveDesktopSelection, RemoteSessionAttention, RemoteTerminalTabInfo,
     RemoteWorktreeAttention,
@@ -171,8 +171,6 @@ pub struct RemoteGatewayStatusResponse {
     pub bind_scope: RemoteBindScope,
     /// True while the relay is connected or an insecure transport mode is in effect.
     pub public_exposure: bool,
-    #[serde(default)]
-    pub pairing_window: PairingWindowStatus,
     /// Direct-path telemetry of the process that runs the direct paths (the daemon, or this
     /// process when it owns the gateway). Empty against a daemon that predates it.
     #[serde(default)]
@@ -218,13 +216,6 @@ pub struct EnableRemoteGatewayRequest {
     pub relay_url: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CreatePairingCodeResponse {
-    pub code: String,
-    pub expires_in_seconds: u32,
-}
-
 #[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn cmd_remote_status(
@@ -268,7 +259,6 @@ pub async fn cmd_remote_status(
                 token_configured: status.token_configured,
                 bind_scope,
                 public_exposure,
-                pairing_window: status.pairing_window.unwrap_or_default(),
                 direct_path: client.direct_path_status().await.unwrap_or_else(|error| {
                     tracing::debug!(error = %error.message, "direct-path status unavailable");
                     Default::default()
@@ -298,7 +288,6 @@ pub async fn cmd_remote_status(
                 token_configured: crate::remote::server::machine_token_configured(),
                 bind_scope,
                 public_exposure,
-                pairing_window: state.auth_manager.pairing_window_status(),
                 enabled: is_running,
                 mode: config.mode,
                 port: config.port,
@@ -411,27 +400,6 @@ pub async fn cmd_remote_disable(
         }
     }
     cmd_remote_status(manager).await
-}
-
-/// Mints the short-lived code a browser on the local network types into this machine's own page.
-#[cfg(feature = "desktop")]
-#[tauri::command]
-pub async fn cmd_remote_pairing_create(
-    manager: State<'_, Arc<RemoteGatewayManager>>,
-    permission: Option<DevicePermission>,
-) -> Result<CreatePairingCodeResponse, IpcError> {
-    let code = match &manager.inner {
-        RemoteGatewayManagerInner::Daemon(client) => {
-            client.remote_create_pairing_code(permission).await?
-        }
-        RemoteGatewayManagerInner::State { state, .. } => state
-            .auth_manager
-            .create_pairing_code(permission.unwrap_or(DevicePermission::Control)),
-    };
-    Ok(CreatePairingCodeResponse {
-        code,
-        expires_in_seconds: 60,
-    })
 }
 
 #[cfg(feature = "desktop")]

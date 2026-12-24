@@ -2286,7 +2286,7 @@ mod tests {
                 let view_code = gw
                     .state
                     .auth_manager
-                    .create_pairing_code(DevicePermission::View);
+                    .issue_mirror_test_grant(DevicePermission::View);
                 let (mirror_token, mirror) = gw
                     .state
                     .auth_manager

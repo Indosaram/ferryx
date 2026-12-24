@@ -114,8 +114,8 @@ unknown field).
 
 The standalone `ferryx-account` binary answers CORS preflights and adds the same CORS headers
 the relay adds when it embeds the router (`relay_cors_middleware` in
-`src-tauri/src/remote/relay_server.rs`), so the desktop app (`tauri://localhost`) and the remote
-web client can call either one cross-origin.
+`src-tauri/src/remote/relay_server.rs`), so the desktop app (`tauri://localhost`) and the mobile
+app can call either one cross-origin.
 
 ## Enrolling a machine
 
@@ -262,9 +262,7 @@ records, every live record is kept and only offline siblings are flagged).
 
 A machine is added with the account or over SSH; there is no PIN for it in the app, the CLI, the
 daemon or the relay. `POST /api/v1/pair/exchange` on a machine's own gateway redeems an account or
-SSH grant into a device token. It also takes the 6-digit code from Settings > Remote Access, which
-only opens that one machine's gateway in a browser on the same network. The relay does not serve
-the exchange.
+SSH grant into a device token. The relay does not serve the exchange.
 
 ## Relay traffic
 

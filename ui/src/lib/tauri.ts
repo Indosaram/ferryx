@@ -616,8 +616,6 @@ export async function getWorktreeStatus(request: WorktreeStatusRequest) {
   return invokeCommand<DirtyState>("cmd_worktree_status", { request });
 }
 
-/** `cmd_remote_open_in_browser`: the sign-in ticket itself never reaches the renderer. */
-export type RemoteOpenInBrowserResult = { expiresAtMs: number };
 /** `attribution::WhyReport`; the Rust DTO serializes its field names unchanged (snake_case). */
 export type AttributionWhy = {
   sha: string;
@@ -652,14 +650,6 @@ export type AgentHistoryIndexStatus = {
   scanComplete: boolean;
   scanEpoch: number;
 };
-
-/**
- * Opens this machine's remote web client in the system browser, signed in through a one-time
- * ticket. Rejects when the remote gateway is not serving on loopback.
- */
-export async function openRemoteInBrowser() {
-  return invokeCommand<RemoteOpenInBrowserResult>("cmd_remote_open_in_browser");
-}
 
 /** Mirrors `DryRunEstimate` (`ferryx-hub` `sessions/summary.rs`): what a live pass would do and cost. */
 export type SummaryDryRunEstimate = {
@@ -912,9 +902,6 @@ export type NativePushRegistration = { token: string; sandbox: boolean };
  * (`request_push_permission` in `mobile/src-tauri`). Resolves to the device token and the APNs
  * environment it belongs to, or null when the platform registers no token. A denied prompt
  * rejects with the reason.
- *
- * Only the native shell can do this: an iOS WKWebView has no `PushManager`, so the Web Push path
- * in `lib/pushSubscription.ts` never applies there.
  */
 export async function requestNativePushPermission(): Promise<NativePushRegistration | null> {
   return invokeCommand<NativePushRegistration | null>("request_push_permission", {});
@@ -1865,7 +1852,6 @@ export type RemoteGatewayStatus = {
   bindScope?: RemoteBindScope;
   /** True while the relay is connected or an insecure transport mode is in effect. */
   publicExposure?: boolean;
-  pairingWindow?: { open: boolean; secondsLeft: number };
 };
 
 export type RemoteBindScope = "loopback" | "lan" | "relay";
@@ -1881,11 +1867,6 @@ export type DeviceInfo = {
   createdAt: number;
   lastSeenAt: number;
   revoked: boolean;
-};
-
-export type CreatePairingCodeResponse = {
-  code: string;
-  expiresInSeconds: number;
 };
 
 export async function getRemoteStatus(): Promise<RemoteGatewayStatus> {
@@ -1913,10 +1894,6 @@ export async function enableRemoteGateway(request: {
 
 export async function disableRemoteGateway(): Promise<RemoteGatewayStatus> {
   return invokeCommand<RemoteGatewayStatus>("cmd_remote_disable");
-}
-
-export async function createPairingCode(permission?: "view" | "control"): Promise<CreatePairingCodeResponse> {
-  return invokeCommand<CreatePairingCodeResponse>("cmd_remote_pairing_create", { permission });
 }
 
 export async function listRemoteDevices(): Promise<DeviceInfo[]> {

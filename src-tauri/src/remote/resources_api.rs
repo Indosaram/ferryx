@@ -370,7 +370,7 @@ mod tests {
                 .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
                 .unwrap();
             let machine = auth.exchange_pairing_code(&pin, "resources").unwrap().0;
-            let pin = auth.create_pairing_code(DevicePermission::Control);
+            let pin = auth.issue_mirror_test_grant(DevicePermission::Control);
             let mirror = auth.exchange_pairing_code(&pin, "mirror").unwrap().0;
             Ok((machine, mirror))
         })
@@ -476,9 +476,9 @@ mod tests {
             assert!(auth
                 .issue_test_grant(DevicePermission::View, DeviceAccessScope::Machine)
                 .is_err());
-            let pin = auth.create_pairing_code(DevicePermission::View);
+            let pin = auth.issue_mirror_test_grant(DevicePermission::View);
             let mirror_view = auth.exchange_pairing_code(&pin, "mirror-viewer").unwrap().0;
-            let pin = auth.create_pairing_code(DevicePermission::Control);
+            let pin = auth.issue_mirror_test_grant(DevicePermission::Control);
             let mirror = auth.exchange_pairing_code(&pin, "mirror").unwrap().0;
             Ok((machine, mirror_view, mirror))
         })

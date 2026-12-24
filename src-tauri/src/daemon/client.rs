@@ -2194,7 +2194,6 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::PairedHostRevoke { .. } => "pairedHostRevoke",
         DaemonRequest::RemoteIssueSshGrant { .. } => "remoteIssueSshGrant",
         DaemonRequest::RemoteConfigure { .. } => "remoteConfigure",
-        DaemonRequest::RemoteCreatePairingCode { .. } => "remoteCreatePairingCode",
         DaemonRequest::RemoteListDevices => "remoteListDevices",
         DaemonRequest::RemoteRevokeDevice { .. } => "remoteRevokeDevice",
         DaemonRequest::RemoteSetDevicePermission { .. } => "remoteSetDevicePermission",
@@ -8926,25 +8925,6 @@ impl DaemonClient {
         }
     }
 
-    pub async fn remote_create_pairing_code(
-        &self,
-        permission: Option<DevicePermission>,
-    ) -> Result<String, IpcError> {
-        let resp = self
-            .send_request(DaemonRequest::RemoteCreatePairingCode { permission })
-            .await?;
-        match resp {
-            DaemonResponse::RemotePairingCodeOk { code } => Ok(code),
-            DaemonResponse::Error { message, .. } => {
-                Err(IpcError::new(IpcErrorCode::InternalError, message))
-            }
-            _ => Err(IpcError::new(
-                IpcErrorCode::InternalError,
-                "Unexpected daemon response",
-            )),
-        }
-    }
-
     pub async fn remote_list_devices(&self) -> Result<Vec<DeviceInfo>, IpcError> {
         let resp = self.send_request(DaemonRequest::RemoteListDevices).await?;
         match resp {
@@ -11730,7 +11710,7 @@ mod tests {
 
         let listener = UnixListener::bind(&socket_path).unwrap();
         let server = Arc::new(DaemonServer::new());
-        // Pair locally without auto-configuring the workstation's relay connection.
+        // Stay off the workstation's relay connection.
         server.remote_state().config.write().mode = RemoteNetworkMode::LocalNetwork;
         let server_clone = Arc::clone(&server);
 
@@ -11756,12 +11736,6 @@ mod tests {
         let status = client.remote_get_status().await.expect("remote get status");
         assert_eq!(status.mode, RemoteNetworkMode::LocalNetwork);
         assert!(!status.is_running);
-
-        let pair_code = client
-            .remote_create_pairing_code(Some(DevicePermission::Control))
-            .await
-            .expect("create pairing code");
-        assert_eq!(pair_code.len(), 6);
 
         let devices = client.remote_list_devices().await.expect("list devices");
         assert!(devices.is_empty());

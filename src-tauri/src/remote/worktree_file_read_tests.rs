@@ -234,7 +234,7 @@ impl Fixture {
         let pin = self
             .state
             .auth_manager
-            .create_pairing_code(DevicePermission::View);
+            .issue_mirror_test_grant(DevicePermission::View);
         let (token, device) = self
             .state
             .auth_manager
@@ -249,7 +249,7 @@ impl Fixture {
         let pin = self
             .state
             .auth_manager
-            .create_pairing_code(DevicePermission::Control);
+            .issue_mirror_test_grant(DevicePermission::Control);
         let (token, device) = self
             .state
             .auth_manager

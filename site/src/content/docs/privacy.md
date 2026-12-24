@@ -1,7 +1,7 @@
 ---
 title: Ferryx Privacy Declaration
 description: "How Ferryx handles data: local-first storage, remote gateway traffic, pairing tokens, region-aware website analytics, and zero desktop telemetry."
-lastUpdated: 2026-10-29
+lastUpdated: 2026-12-24
 prev: false
 next: false
 ---
@@ -101,7 +101,7 @@ Client permissions govern available actions:
 
 Clients paired with View permission have input keystrokes discarded (`src-tauri/src/remote/server.rs:1477-1485,1850-1858`), but can still trigger terminal resizes and revoke their own tokens (`:1191-1197,1511-1516,1885-1895`). The gateway HTTP router exposes routes for session streaming and metadata without endpoints for repository tree browsing (`:2132-2162`), though Control sessions can execute arbitrary shell commands inside terminals.
 
-Remote gateway endpoints accept and store web push subscription payloads in memory (`src-tauri/src/remote/server.rs:2102-2129`, `src-tauri/src/remote/push.rs:16-63`). The codebase currently includes no dispatching caller to send push notifications to external notification services.
+The iOS app can register its Apple Push Notification service (APNs) device token with a paired host, which stores it on the host (`src-tauri/src/remote/push.rs`). Only when the host owner configures an Apple push key does the host send notifications through Apple's push service.
 
 ## Grants, tokens, and credentials
 
@@ -110,8 +110,7 @@ Pairing authorizes access to protected session endpoints (`src-tauri/src/remote/
 Defensive layers protect pairing credentials:
 
 - **Machine identity:** The host generates a unique machine UUID and an Ed25519 keypair lazily on the first pair exchange, identity lookup, or Relay startup (`src-tauri/src/remote/auth.rs:75-104`, `src-tauri/src/daemon/server.rs:1918-1923`, `src-tauri/src/remote/server.rs:332-346,2287-2293`). These reside in `identity.json`. Hostname discovery queries `PATH` with fallback to "Ferryx machine" (`src-tauri/src/remote/auth.rs:86-94`). Unix writes set 0700 parent and 0600 file permissions (`:868-910`), without retroactively updating permissions on read (`:75-84`). Windows relies on inherited filesystem ACLs.
-- **Grants:** A machine is added with a single-use grant that the account service or an SSH login issues for one client key. The relay never sees the exchange.
-- **Local browser code:** A browser on the machine's own network can open its gateway with a 6-digit code shown on that machine. The code works once, expires 60 seconds after creation, and is not accepted by the relay. Unused codes and grants are included in best-effort saves to `remote-auth.json` (`src-tauri/src/remote/auth.rs:395-423,768-779`). Expiry rejects use; it does not guarantee immediate disk erasure, and failed saves can leave older records.
+- **Grants:** A machine is added with a single-use grant that the account service or an SSH login issues for one client key. The relay never sees the exchange. Unused grants are included in best-effort saves to `remote-auth.json`; expiry rejects use, but does not guarantee immediate disk erasure.
 - **Rate limiting:** Failed pairing attempts are counted in an in-memory window (`src-tauri/src/remote/auth.rs:269-286,446-467`). After 5 failures, subsequent attempts return HTTP 429 until the window resets or the daemon restarts. This failure budget is not persisted across restarts.
 - **Device tokens:** Successful pairing mints a 64-character alphanumeric bearer token (`src-tauri/src/remote/auth.rs:208-227,545-573`). Approved devices and tokens are stored in `remote-auth.json` (`:289-298,735-779`). Clients store the token in browser or webview `localStorage` (`ui/src/lib/remoteClient.ts:6-30`).
 - **Socket tickets:** Connecting to WebSockets can use a short-lived single-use ticket minted by an authenticated client (`src-tauri/src/remote/server.rs:254-323`, `src-tauri/src/remote/state.rs:298`), avoiding long-lived tokens in query strings.

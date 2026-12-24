@@ -170,19 +170,6 @@ You can build either the main `ferryx` binary or the standalone `ferryx-cli` bin
    ```
    Because there is no root Cargo workspace file, Cargo emits build artifacts under `src-tauri/target/release/` unless redirected by `CARGO_TARGET_DIR` or `--target`.
 
-### Web Assets for Remote Gateway
-
-The remote gateway server locates frontend web assets through `resolve_dist_dir_from` (`src-tauri/src/remote/server.rs:1956-2008`). It searches relative to the binary (`<exe_dir>/ui/dist`, `<exe_dir>/resources/ui/dist`, `<exe_dir>/../Resources/ui/dist`), compile-time manifest dir, and working directory (`<cwd>/ui/dist`).
-Installing only the `ferryx` binary to `/usr/local/bin/ferryx` leaves the web server without web assets. When assets are missing, the server responds with fallback placeholder HTML (`src-tauri/src/remote/server.rs:2070`).
-To serve the browser UI, copy the built `ui/dist` folder into a searched location:
-
-```bash
-sudo mkdir -p /usr/local/bin/ui
-sudo cp -r ui/dist /usr/local/bin/ui/
-```
-
-Or run the service with a working directory containing `ui/dist`.
-
 ---
 
 ## 4. Daemon Mechanics, Sockets, and File Locking

@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import QRCode from "qrcode";
 
 import {
   enableRemoteGateway,
@@ -7,7 +6,7 @@ import {
   listRemoteDevices,
   type RemoteGatewayStatus,
 } from "../../lib/tauri";
-import { PairDeviceCard } from "../settings/RemoteAccessSection";
+import { DEFAULT_RELAY_ORIGIN } from "../../lib/pairedHostInventory";
 import { Button } from "../ui/button";
 import { WizardStatus } from "./WizardPrimitives";
 
@@ -26,54 +25,7 @@ function errorMessage(error: unknown, fallback: string): string {
 }
 
 /**
- * The page a phone opens to reach this machine, or null when no address is known yet: the relay,
- * where it signs in, or this machine's own pairing page on the local network.
- */
-export function remoteAccessUrl(status: RemoteGatewayStatus | null): string | null {
-  if (!status?.enabled) return null;
-  if (status.mode === "relay" && status.relayUrl) {
-    // A phone browser opens the relay page over http(s); the configured relay may be its ws(s) tunnel address.
-    const page = status.relayUrl.replace(/^ws(s?):\/\//i, "http$1://").replace(/\/+$/, "");
-    return `${page}/`;
-  }
-  if (status.localIp) return `http://${status.localIp}:${status.port}/pair`;
-  const host = status.boundAddress?.replace(/:\d+$/, "");
-  if (host && host !== "0.0.0.0" && host !== "[::]") return `http://${host}:${status.port}/pair`;
-  return null;
-}
-
-function RemoteUrlQr({ url }: { url: string }) {
-  const [svg, setSvg] = useState<string | null>(null);
-  useEffect(() => {
-    let live = true;
-    QRCode.toString(url, { type: "svg", margin: 1 })
-      .then((markup) => { if (live) setSvg(markup); })
-      .catch(() => { if (live) setSvg(null); });
-    return () => { live = false; };
-  }, [url]);
-  return (
-    <div className="flex items-center gap-3">
-      {svg ? (
-        <img
-          data-testid="onboarding-phone-qr"
-          alt="QR code for the remote access address"
-          src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`}
-          className="size-28 shrink-0 rounded-md bg-white p-1"
-        />
-      ) : null}
-      <div className="min-w-0 text-[12px] text-muted-foreground">
-        Scan with your phone camera, or open
-        <code data-testid="onboarding-phone-url" className="mt-1 block break-all font-mono text-[11px] text-foreground">
-          {url}
-        </code>
-      </div>
-    </div>
-  );
-}
-
-/**
- * Optional setup step: connect a phone. Through the relay the phone signs in with the Ferryx
- * account; on the local network it opens this machine's own page and enters a one-time code.
+ * Optional setup step: pair the Ferryx mobile app with this computer.
  * Never turns the gateway on by itself; the user has to press the button.
  */
 export function PhoneStep({ paired, onPaired }: PhoneStepProps): JSX.Element {
@@ -119,10 +71,10 @@ export function PhoneStep({ paired, onPaired }: PhoneStepProps): JSX.Element {
     setEnabling(true);
     setEnableError(null);
     try {
-      const relayUrl = status?.relayUrl?.trim();
+      // The phone finds this computer through the account's relay; the local network alone never reaches it.
       setStatus(await enableRemoteGateway({
-        mode: relayUrl ? "relay" : "localNetwork",
-        relayUrl: relayUrl || undefined,
+        mode: "relay",
+        relayUrl: status?.relayUrl?.trim() || DEFAULT_RELAY_ORIGIN,
       }));
     } catch (error: unknown) {
       setEnableError(errorMessage(error, "Failed to turn on remote access"));
@@ -141,9 +93,6 @@ export function PhoneStep({ paired, onPaired }: PhoneStepProps): JSX.Element {
       </div>
     );
   }
-
-  const url = remoteAccessUrl(status);
-  const viaRelay = status?.mode === "relay" && Boolean(status.relayUrl);
 
   return (
     <div className="space-y-4">
@@ -167,13 +116,11 @@ export function PhoneStep({ paired, onPaired }: PhoneStepProps): JSX.Element {
           {enableError ? <p role="alert" className="text-[12px] text-destructive">{enableError}</p> : null}
         </div>
       ) : null}
-      {url ? <RemoteUrlQr url={url} /> : null}
-      {status?.enabled && viaRelay ? (
+      {status?.enabled ? (
         <p data-testid="onboarding-phone-sign-in" className="text-[12px] text-foreground">
-          On your phone, sign in with the same Ferryx account as on this computer. No code is needed.
+          Open the Ferryx app on your phone and sign in with the same email as on this computer. No code is needed.
         </p>
       ) : null}
-      {status?.enabled && !viaRelay ? <PairDeviceCard disabled={false} className="space-y-3" /> : null}
       <p data-testid="onboarding-phone-waiting" className="text-[11px] text-muted-foreground">
         This step finishes when the phone appears in your device list.
       </p>

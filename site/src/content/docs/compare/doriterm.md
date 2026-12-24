@@ -4,7 +4,7 @@ description: Doriterm links your machines through an end-to-end encrypted mesh o
 draft: false
 ---
 
-[Doriterm](https://github.com/sisyphuslabs/doriterm) puts the shells and coding agents on your machines in a browser tab, a phone and a desktop app. A host runs beside [herdr-core](https://github.com/herdrdev/herdr-core) on each machine, the machines link into one mesh, and sessions are end-to-end encrypted with Noise. It is licensed under AGPL-3.0. [Ferryx](https://github.com/Indosaram/ferryx) is a source-available desktop terminal workspace whose own daemon owns the terminals, with a mobile web client and an end-to-end encrypted relay.
+[Doriterm](https://github.com/sisyphuslabs/doriterm) puts the shells and coding agents on your machines in a browser tab, a phone and a desktop app. A host runs beside [herdr-core](https://github.com/herdrdev/herdr-core) on each machine, the machines link into one mesh, and sessions are end-to-end encrypted with Noise. It is licensed under AGPL-3.0. [Ferryx](https://github.com/Indosaram/ferryx) is a source-available desktop terminal workspace whose own daemon owns the terminals, with a mobile app and an end-to-end encrypted relay.
 
 Facts as of 2026-12-08: checked on 2026-12-08 against the Doriterm [README](https://github.com/sisyphuslabs/doriterm), its [architecture doc](https://github.com/sisyphuslabs/doriterm/blob/dev/docs/architecture.md), the desktop [package.json](https://github.com/sisyphuslabs/doriterm/blob/dev/apps/desktop/package.json) and release [v0.1.45](https://github.com/sisyphuslabs/doriterm/releases/tag/v0.1.45) (2026-12-08). Ferryx facts are from [v2026.1203.1](https://github.com/Indosaram/ferryx/releases/latest) and the [product facts](/docs/facts/) page. Anything marked "not stated by the project" was not found in the project's own site, repository or release notes on that day.
 
@@ -17,7 +17,7 @@ Facts as of 2026-12-08: checked on 2026-12-08 against the Doriterm [README](http
 | Terminal runtime | Ferryx's own Rust PTY daemon | herdr-core (`hc`), installed by the desktop app when missing ([README](https://github.com/sisyphuslabs/doriterm)) |
 | Agents | Any CLI agent; status detection ships for <!-- agents:count -->16<!-- /agents:count --> | Shells and coding agents, grouped as needs you, working, idle, done or offline ([README](https://github.com/sisyphuslabs/doriterm)) |
 | Worktrees | Managed worktrees at `.ferryx-worktrees/<workspace-id>/<slug>`, jailed to the repository root | not stated by the project ([README](https://github.com/sisyphuslabs/doriterm)) |
-| Remote and mobile | Authenticated mobile web client; relay traffic end-to-end encrypted, plaintext refused by default | Browser tab, installable phone web app and desktop app; Noise IKpsk2 for the first pairing, then IK; the relay forwards ciphertext ([README](https://github.com/sisyphuslabs/doriterm)) |
+| Remote and mobile | Authenticated mobile app; relay traffic end-to-end encrypted, plaintext refused by default | Browser tab, installable phone web app and desktop app; Noise IKpsk2 for the first pairing, then IK; the relay forwards ciphertext ([README](https://github.com/sisyphuslabs/doriterm)) |
 | License | Ferryx License, source-available; free for individuals and companies under 50 people and USD 5M revenue | AGPL-3.0 ([README](https://github.com/sisyphuslabs/doriterm)) |
 
 ## Where the two actually differ

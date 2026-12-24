@@ -84,7 +84,7 @@ body with an error (the client's HTTP stack sees an aborted response, never a sh
 looks complete) and logs a warning with `stage="upstream_body_transfer"` and a reason such as
 `the host closed the channel mid-body`. Before this change the same failure was a `502`.
 Clients treat an aborted body as a transport failure: the paired-host machine client
-(`src-tauri/src/paired_host/client.rs`, "response body read failed") and the web client's
+(`src-tauri/src/paired_host/client.rs`, "response body read failed") and the mobile app's
 `remoteFetch` (`ui/src/remote/relayE2E.ts`).
 
 ## Item 2: ws-bridge frame splice for browser bridges
@@ -220,7 +220,7 @@ the feature on. What turns it off differs:
 | `FERRYX_RELAY_WS_BRIDGE` | daemon | `0` stops advertising `wsBridgeV1` and `wsBridgeV2` | at each control connect |
 | `FERRYX_DIRECT_OFFER_V2` | daemon (host) and desktop client | `0`: the host drops `directOfferV2`/`directNatClass` and refuses v2 offers; the client sends v1 | per offer / capabilities read |
 | `FERRYX_DIRECT_WEBRTC` | daemon (host) | `0` drops `directWebRtcV1`/`stunServers` and refuses `POST /api/v1/direct/webrtc/offer` with `404` | per request |
-| `ferryx.remote.directPath` (browser storage) | web client | `0` keeps the account connection on the relay; set from the route selector (Auto / Relay) next to the route chip | on change, applied to the live connection |
+| `ferryx.remote.directPath` (app storage) | mobile app | `0` keeps the account connection on the relay; set from the route selector (Auto / Relay) next to the route chip | on change, applied to the live connection |
 
 ## Deploy order and rollback
 
