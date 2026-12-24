@@ -23,8 +23,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use tracing::warn;
 
 use crate::virtual_mic::{
-    queue_wait, write_block, SinkFeed, UnderrunLog, VirtualMicSink, MIC_BLOCK_SAMPLES,
-    RING_SAMPLES,
+    queue_wait, write_block, SinkFeed, UnderrunLog, VirtualMicSink, MIC_BLOCK_SAMPLES, RING_SAMPLES,
 };
 use crate::virtual_mic_default::{AudioChange, AudioInputs};
 
