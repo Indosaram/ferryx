@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "platform": "macos",
+  "signing": "developer-id-notarized",
+  "driverVersion": "1.0.0",
+  "sourceTree": "40a53170a83f5c9e1df8e6842e863394da7dadba",
+  "notarySubmission": "602cfc41-ab13-4174-aa49-5a3f707959bd",
+  "signedAt": "2026-12-21T20:47:53Z",
+  "files": {
+    "FerryxMic.driver/Contents/CodeResources": "7a2ef8b8f4806b43e07545a4bc7ad19fbf5e2b473b7ada70ade84e575d200034",
+    "FerryxMic.driver/Contents/Info.plist": "af9c55d7bea4e1369db341d91d02cf5ff6e471b7b0c303c00152766a7973d28c",
+    "FerryxMic.driver/Contents/MacOS/FerryxMic": "097ca5c55ac45990b4514698ca16dff59b6d8eb9f9ce32df1edf739bad619c88",
+    "FerryxMic.driver/Contents/_CodeSignature/CodeResources": "6686de10a28a2fe11b36cbb86dcbacc827cfc4ea116b4dabf1845e5aee629e9b"
+  }
+}

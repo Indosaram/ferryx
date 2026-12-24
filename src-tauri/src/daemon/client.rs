@@ -2242,6 +2242,7 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::SupervisorSetup { .. } => "supervisorSetup",
         DaemonRequest::RemoteDesktopHostGet => "remoteDesktopHostGet",
         DaemonRequest::RemoteDesktopHostSet { .. } => "remoteDesktopHostSet",
+        DaemonRequest::RemoteDesktopHostMicRefresh => "remoteDesktopHostMicRefresh",
         DaemonRequest::RemoteDesktopHostRespond { .. } => "remoteDesktopHostRespond",
         DaemonRequest::RemoteDesktopLocalPair { .. } => "remoteDesktopLocalPair",
         DaemonRequest::ReferenceChatIdentity => "referenceChatIdentity",
@@ -8168,6 +8169,12 @@ impl DaemonClient {
             .unwrap_or(false)
     }
 
+    /// Whether the daemon advertises `capability`. An older daemon, or one that cannot answer,
+    /// is treated as not supporting it.
+    pub async fn supports_capability_or_false(&self, capability: &str) -> bool {
+        self.supports_capability(capability).await.unwrap_or(false)
+    }
+
     /// Whether the daemon spawns `TerminalStartup::AgentLaunch`. An older daemon answers that
     /// startup with an untyped malformed-request error, so callers gate on this instead.
     pub async fn supports_agent_launch(&self) -> bool {
@@ -8756,6 +8763,7 @@ impl DaemonClient {
     pub async fn kill_process(&self, pid: u32, started_at: Option<u64>) -> Result<(), IpcError> {
         let mut slot = self.connection.lock().await;
         let cached = slot.take();
+        let from_cache = cached.is_some();
         let mut conn = match cached {
             Some(conn) => conn,
             None => self.connect_and_handshake().await?,
@@ -8770,7 +8778,23 @@ impl DaemonClient {
         let request = DaemonRequest::KillProcess { pid, started_at };
         let response = match conn.request(&request).await {
             Ok(response) => response,
-            Err(error) => return Err(error.into_ipc_error(&request, false)),
+            Err(error) if from_cache && !error.may_have_been_delivered => {
+                // Connection broke before writing the request (e.g. idle socket closed after
+                // daemon restart); safe to reconnect and send once.
+                drop(conn);
+                conn = self.connect_and_handshake().await?;
+                if !conn.has_capability(crate::daemon::protocol::RESOURCE_PROCESSES_CAPABILITY) {
+                    *slot = Some(conn);
+                    return Err(IpcError::new(
+                        IpcErrorCode::DaemonUpgradeRequired,
+                        "Running background service does not support process termination; restart Ferryx to upgrade.",
+                    ));
+                }
+                conn.request(&request)
+                    .await
+                    .map_err(|error| error.into_ipc_error(&request, true))?
+            }
+            Err(error) => return Err(error.into_ipc_error(&request, true)),
         };
         *slot = Some(conn);
         match response {
@@ -14022,7 +14046,7 @@ mod local_split_transport_tests {
                 )
                 .await;
                 let mut line = String::new();
-                while conn.reader.read_line(&mut line).await.unwrap() > 0 {
+                if conn.reader.read_line(&mut line).await.unwrap() > 0 {
                     let req: DaemonRequest = serde_json::from_str(&line).unwrap();
                     if matches!(req, DaemonRequest::GetCapabilities) {
                         peer_calls.fetch_add(1, Ordering::SeqCst);

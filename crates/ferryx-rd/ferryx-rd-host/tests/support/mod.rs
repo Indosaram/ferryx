@@ -374,6 +374,7 @@ pub fn rig(setup: Setup, before_connect: impl FnOnce(u16)) -> Rig {
         output_name: None,
         allow_input: Arc::new(AtomicBool::new(true)),
         allow_clipboard: Arc::new(AtomicBool::new(false)),
+        allow_microphone: Arc::new(AtomicBool::new(false)),
         max_udp_payload_bytes: DEFAULT_MAX_UDP_PAYLOAD_BYTES,
     };
     let (mut host, _observer) = HostServer::bind_synthetic_for_test(
@@ -385,6 +386,7 @@ pub fn rig(setup: Setup, before_connect: impl FnOnce(u16)) -> Rig {
             width: 16,
             height: 16,
             frame_interval: setup.frame_interval,
+            refuses_input: false,
         },
     )
     .unwrap();

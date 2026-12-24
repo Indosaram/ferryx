@@ -123,7 +123,6 @@ sudo install -m 755 src-tauri/target/release/ferryx-relay /usr/local/bin/ferryx-
 | `FERRYX_RELAY_MACHINE_TOKENS` | `--machine-token <tok>` | (empty) | Comma-separated list of pre-shared machine tokens. |
 | `FERRYX_RELAY_ACCOUNT_PUBLIC_KEY` | `--account-public-key <key>` | unset | Base64-encoded public key of the embedded account authority to enable signed grant submission; unset leaves that route closed. |
 | `FERRYX_RELAY_DATA_DIR` | none | `~/.ferryx/relay` | Durable machine key registry; override for a dedicated service user. |
-| `FERRYX_UI_DIST_DIR` | none | packaged/build-dependent | Directory containing the built remote web app (`ui/dist`); required when the server binary has no bundled UI assets. |
 | `FERRYX_RELAY_FALLBACK_URLS` | none | unset | Set on a **daemon**, not the relay: comma-separated HTTPS relay origins to try when the configured relay refuses or drops the control channel. |
 
 ### Deployment Mode Requirement (`FERRYX_DEPLOYMENT_MODE=selfhost`)
@@ -220,7 +219,6 @@ Environment=FERRYX_ACCOUNT_ORIGIN=https://relay.example.com
 Environment=FERRYX_ACCOUNT_RELAY_ORIGIN=https://relay.example.com
 Environment=FERRYX_ACCOUNT_DATA_DIR=/var/lib/ferryx/account-data
 Environment=FERRYX_RELAY_DATA_DIR=/var/lib/ferryx/relay
-Environment=FERRYX_UI_DIST_DIR=/var/lib/ferryx/ui-dist
 # Supply a mail delivery provider for users outside this host, through a
 # private EnvironmentFile (RESEND_API_KEY + FERRYX_MAIL_FROM, or webhook keys).
 EnvironmentFile=-/etc/ferryx/relay.env
@@ -235,10 +233,7 @@ WantedBy=multi-user.target
 
 Enable and start the service:
 
-Build the remote web client with `bun run --cwd ui build` and copy the resulting `ui/dist`
-into `/var/lib/ferryx/ui-dist` with permissions readable by the `ferryx` service account.
-Without those assets the account API can work but the browser UI will not be usable. Provide a
-private `/etc/ferryx/relay.env` for mail credentials, or use the file mailer for an explicitly
+Provide a private `/etc/ferryx/relay.env` for mail credentials, or use the file mailer for an explicitly
 local test; do not include real secrets in the unit file. Ensure port 8787 is reachable only by
 the proxy on the relay host: this binary itself binds `0.0.0.0`, not `127.0.0.1`.
 
@@ -470,21 +465,17 @@ daemon simply to apply a documentation example.
 
 ---
 
-## Browser and Phone Access
+## Remote Access
 
-When accessing your sessions remotely:
+The relay serves no web client. Opening its address in a browser answers 404, except for the two
+pages the account service needs: the page the emailed sign-in link opens, and the page that tells
+you where to approve a new computer.
 
-1. Open your phone or laptop browser and navigate to your relay URL:
-   ```text
-   https://relay.example.com
-   ```
-2. The web client loads the standalone remote interface.
-3. If logging in via account, enter your email to receive a magic link pointing back to your self-hosted instance.
-4. Sign in to the account hosted at that same origin, select your enrolled machine, then open its
-   session. `ferryx pair generate` and `ferryx remote pair generate` no longer issue PINs; do not
-   use them as onboarding steps.
+Connect from another computer with the Ferryx desktop app: set the account server to your relay in
+Settings, Remote, sign in there, then open the enrolled machine. The mobile app currently signs in
+to the default relay (`https://relay.ferryx.dev`) only, so it cannot reach a self-hosted relay yet.
 
-The web client allocates a session with `POST /api/v1/attach/session`, which answers `opaque: true`,
+A client allocates a session with `POST /api/v1/attach/session`, which answers `opaque: true`,
 and attaches to `GET /tunnel/opaque/:session_id` with the negotiated session credentials.
 `GET /tunnel/client/:session_id` is only the plaintext (`opaque: false`) allocation path, which a
 relay refuses with 426 `E2E_REQUIRED` unless it runs with `FERRYX_RELAY_REQUIRE_E2E=0`.

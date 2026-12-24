@@ -1,5 +1,5 @@
 use crate::{
-    codec::{push_f32, push_u16, push_u32, Decoder},
+    codec::{push_f32, push_u16, push_u32, push_u64, Decoder},
     CodecError, WireCodec,
 };
 
@@ -398,6 +398,73 @@ impl WireCodec for AudioFragment {
         Ok(Self {
             header,
             data: data.to_vec(),
+        })
+    }
+}
+
+/// `MicFrame::flags` bit 0: first packet after a DTX-suppressed gap.
+pub const MIC_FLAG_TALKSPURT_START: u8 = 1;
+pub const MAX_MIC_OPUS_BYTES: usize = 400;
+
+/// One client-to-host Opus microphone packet (`PacketType::MicFrame`).
+///
+/// `frame_seq` advances on every 10 ms capture tick, including ticks that DTX
+/// suppressed, so the host orders audio by it and never by
+/// `PacketHeader::sequence`. `capture_us` is on the client parity epoch clock
+/// (`ClockPing::client_send_us`). Little-endian; the Opus payload is the rest of
+/// the packet and holds `1..=MAX_MIC_OPUS_BYTES` bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MicFrame {
+    pub frame_seq: u32,
+    pub flags: u8,
+    pub capture_us: u64,
+    pub opus: Vec<u8>,
+}
+
+impl MicFrame {
+    pub const HEADER_SIZE: usize = 13;
+
+    fn validate_opus_len(len: usize) -> Result<(), CodecError> {
+        if len == 0 {
+            return Err(CodecError::InvalidValue {
+                field: "mic opus length",
+                value: 0,
+            });
+        }
+        if len > MAX_MIC_OPUS_BYTES {
+            return Err(CodecError::LengthLimit {
+                field: "mic opus data",
+                actual: len,
+                max: MAX_MIC_OPUS_BYTES,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl WireCodec for MicFrame {
+    fn encode(&self) -> Result<Vec<u8>, CodecError> {
+        Self::validate_opus_len(self.opus.len())?;
+        let mut output = Vec::with_capacity(Self::HEADER_SIZE + self.opus.len());
+        push_u32(&mut output, self.frame_seq);
+        output.push(self.flags);
+        push_u64(&mut output, self.capture_us);
+        output.extend_from_slice(&self.opus);
+        Ok(output)
+    }
+
+    fn decode(input: &[u8]) -> Result<Self, CodecError> {
+        let mut decoder = Decoder::new(input);
+        let frame_seq = decoder.u32("mic frame sequence")?;
+        let flags = decoder.u8("mic frame flags")?;
+        let capture_us = decoder.u64("mic capture time")?;
+        let opus = decoder.take_remaining();
+        Self::validate_opus_len(opus.len())?;
+        Ok(Self {
+            frame_seq,
+            flags,
+            capture_us,
+            opus: opus.to_vec(),
         })
     }
 }

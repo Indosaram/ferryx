@@ -120,6 +120,7 @@ test("buildMacosOnRemoteHost: compiles on the build host and brings back only un
   // The only uploads are the two plan bundles.
   const uploads = readdirSync(log)
     .filter((name) => name.startsWith("scp-"))
+    .sort((a, b) => Number.parseInt(a.slice(4), 10) - Number.parseInt(b.slice(4), 10))
     .map((name) => readFileSync(join(log, name), "utf8").trim().split("\n"))
     .filter((argv) => argv.at(-1).startsWith("builder@maho-mac:"))
     .map((argv) => argv.at(-2));

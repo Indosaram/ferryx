@@ -5639,7 +5639,7 @@ function WorkspaceApp({
     setSearchLeafId(leafId);
   }, []);
 
-  // Desktop only: the remote web client has no native surface to select on.
+  // Desktop only: the mobile app has no native surface to select on.
   const handleToggleTerminalCopyMode = useCallback(() => {
     if (activeRemoteHostRef.current) return;
     const currentState = stateRef.current;

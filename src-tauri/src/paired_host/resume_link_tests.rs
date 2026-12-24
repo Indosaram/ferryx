@@ -527,8 +527,9 @@ async fn eviction_reaches_a_mux_that_a_promotion_replaced() {
 }
 
 async fn open_on(lane: MuxLane, key: &MuxKey, host: &Arc<FakeHost>) -> (RelayMuxStream, bool) {
-    let opened = relay_mux::open_lane_channel_with(lane, key.clone(), || {
-        relay_mux::dial_mux(key, Arc::clone(host), true, deadline())
+    let opened = relay_mux::open_lane_channel_with(lane, key.clone(), || async {
+        let (mux, path) = relay_mux::dial_mux(key, Arc::clone(host), true, deadline()).await?;
+        Ok((mux, path, None))
     })
     .await;
     let Ok(OpenChannelOutcome::Stream { stream, reused, .. }) = opened else {

@@ -18,7 +18,7 @@ Facts as of 2026-12-08: checked on 2026-12-08 against the GOAT 2 [README](https:
 | Agents | Any CLI agent; status detection ships for <!-- agents:count -->16<!-- /agents:count --> | Codex, Claude Code, ACP agents, Cursor, OpenCode, Muse, Pi and OmO, driven through their CLIs and protocols ([README](https://github.com/goat-si/goat)) |
 | Worktrees | Managed worktrees at `.ferryx-worktrees/<workspace-id>/<slug>`, jailed to the repository root | not stated by the project ([README](https://github.com/goat-si/goat)) |
 | Interface model | Terminal panes, one per agent | Bots with delegated worker threads, file-first thread logs ([README](https://github.com/goat-si/goat)) |
-| Remote and mobile | Authenticated mobile web client; relay traffic end-to-end encrypted, plaintext refused by default | Pen 2 end-to-end encrypted peer mesh with relay ciphertext forwarding; Expo iOS and Android companion ([README](https://github.com/goat-si/goat), [Pen 2](https://github.com/goat-si/goat/blob/goat2/pen/README.md)) |
+| Remote and mobile | Authenticated mobile app; relay traffic end-to-end encrypted, plaintext refused by default | Pen 2 end-to-end encrypted peer mesh with relay ciphertext forwarding; Expo iOS and Android companion ([README](https://github.com/goat-si/goat), [Pen 2](https://github.com/goat-si/goat/blob/goat2/pen/README.md)) |
 | License | Ferryx License, source-available; free for individuals and companies under 50 people and USD 5M revenue | MIT ([README](https://github.com/goat-si/goat)) |
 
 ## Where the two actually differ

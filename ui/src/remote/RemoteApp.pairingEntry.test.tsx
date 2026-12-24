@@ -2,7 +2,7 @@ import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RemoteApp } from "./RemoteApp";
-import { isDefaultRelayOrigin, RELAY_CODE_UNKNOWN, RELAY_PAIRING_INCOMPLETE, servesAccountApi } from "./PairingPage";
+import { RELAY_CODE_UNKNOWN, RELAY_PAIRING_INCOMPLETE } from "./PairingPage";
 import { DEFAULT_RELAY_ORIGIN } from "../lib/pairedHostInventory";
 import { remoteHostKey, remoteHostStore } from "../state/remoteHostStore";
 import { clearStoredAccountSessionToken, storeAccountOrigin } from "./accountSession";
@@ -156,30 +156,6 @@ describe("RemoteApp pairing entry", () => {
     expect(screen.queryByText(/code expired/)).toBeNull();
   });
 
-  it("relay=1 stores the token on the relay host keyed by machine id, not the page-origin slot", async () => {
-    window.history.replaceState(null, "", "/pair?relay=1");
-    const fetchMock = vi.fn<typeof fetch>(async (input) => {
-      if (String(input).includes("/api/v1/pair/exchange")) {
-        return Response.json({ token: "relay-token", machineId: "m-9", displayName: "Desk" });
-      }
-      return new Response("{}", { status: 404 });
-    });
-    vi.stubGlobal("fetch", fetchMock);
-    await act(async () => { render(<RemoteApp />); });
-
-    await submitCode("482913");
-
-    const origin = window.location.origin;
-    const key = remoteHostKey(origin, "m-9");
-    const state = remoteHostStore.getState();
-    expect(fetchMock).toHaveBeenCalledWith("/api/v1/pair/exchange", expect.objectContaining({ method: "POST" }));
-    expect(state.activeHostId).toBe(key);
-    expect(state.hosts[key]?.deviceToken).toBe("relay-token");
-    expect(localStorage.getItem(`ferryx_remote_token_local:${origin}`)).toBeNull();
-    await waitFor(() => expect(window.location.pathname).toBe("/"));
-    expect(window.location.search).toBe("");
-  });
-
   it("a successful exchange stores the device token and leaves the pairing route", async () => {
     window.history.replaceState(null, "", "/pair");
     vi.stubGlobal("fetch", vi.fn<typeof fetch>(async (input) => {
@@ -233,8 +209,9 @@ describe("RemoteApp pairing entry", () => {
   });
 
   it("a relay exchange that answers without a machine id reports an error instead of storing an unusable host", async () => {
-    // Given a relay pairing page whose exchange succeeds without the host identity
-    window.history.replaceState(null, "", "/pair?relay=1");
+    // Given a mobile-app relay pairing page whose exchange succeeds without the host identity
+    vi.stubEnv("VITE_FERRYX_MOBILE", "1");
+    window.history.replaceState(null, "", "/pair");
     vi.stubGlobal("fetch", vi.fn<typeof fetch>(async (input) => {
       if (String(input).includes("/api/v1/pair/exchange")) return Response.json({ token: "orphan-token" });
       return new Response("{}", { status: 404 });
@@ -253,8 +230,9 @@ describe("RemoteApp pairing entry", () => {
   });
 
   it("a relay exchange that omits the cosmetic display name still pairs under the machine id", async () => {
-    // Given a relay exchange answering with a machine id but no display name
-    window.history.replaceState(null, "", "/pair?relay=1");
+    // Given a mobile-app relay exchange answering with a machine id but no display name
+    vi.stubEnv("VITE_FERRYX_MOBILE", "1");
+    window.history.replaceState(null, "", "/pair");
     vi.stubGlobal("fetch", vi.fn<typeof fetch>(async (input) => {
       if (String(input).includes("/api/v1/pair/exchange")) return Response.json({ token: "tok", machineId: "m-1" });
       return new Response("{}", { status: 404 });
@@ -288,65 +266,14 @@ describe("RemoteApp pairing entry", () => {
     expect(screen.queryByRole("heading", { name: "Pair this phone" })).toBeNull();
   });
 
-  it("a relay page's pairing entry keeps the relay marker so a reload stays on the relay", async () => {
-    // Given a relay page (the desktop's link marker is present) showing sign-in
-    window.history.replaceState(null, "", "/?relay=1");
-    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(new Response("{}", { status: 404 })));
-    await act(async () => { render(<RemoteApp />); });
-
-    // When pairing with a code is chosen
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Pair with a code instead" })); });
-
-    // Then the history entry keeps the marker that classifies the page
-    expect(window.location.pathname).toBe("/pair");
-    expect(window.location.search).toBe("?relay=1");
-    expect(screen.getByRole("heading", { name: "Pair this phone" })).toBeInTheDocument();
-  });
-
-  it("a direct gateway's pairing entry adds no relay marker", async () => {
-    // Given a direct gateway page showing sign-in
+  it("opening pairing from sign-in pushes /pair without a query marker", async () => {
     window.history.replaceState(null, "", "/");
     vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(new Response("{}", { status: 404 })));
     await act(async () => { render(<RemoteApp />); });
 
-    // When pairing with a code is chosen
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Pair with a code instead" })); });
 
-    // Then the entry is the plain LAN route the gateway serves
     expect(window.location.pathname).toBe("/pair");
     expect(window.location.search).toBe("");
-  });
-});
-
-describe("relay origin classification", () => {
-  afterEach(() => {
-    vi.unstubAllGlobals();
-    window.history.replaceState(null, "", "/");
-  });
-
-  it("treats an origin whose account health route answers JSON as the relay", async () => {
-    vi.stubGlobal("fetch", vi.fn<typeof fetch>().mockResolvedValue(Response.json({ status: "ok" })));
-
-    await expect(servesAccountApi("https://relay.example.com")).resolves.toBe(true);
-  });
-
-  it.each([
-    { name: "the desktop gateway's SPA fallback 404", response: () => new Response("<!doctype html>", { status: 404 }) },
-    { name: "an HTML answer at 200", response: () => new Response("<html></html>", { status: 200, headers: { "Content-Type": "text/html" } }) },
-  ])("treats $name as a direct gateway, not a relay", async ({ response }) => {
-    vi.stubGlobal("fetch", vi.fn<typeof fetch>(async () => response()));
-
-    await expect(servesAccountApi("http://127.0.0.1:43821")).resolves.toBe(false);
-  });
-
-  it("treats a failed health probe as a direct gateway so a blip cannot reclassify the page", async () => {
-    vi.stubGlobal("fetch", vi.fn<typeof fetch>(async () => { throw new TypeError("Failed to fetch"); }));
-
-    await expect(servesAccountApi("http://127.0.0.1:43821")).resolves.toBe(false);
-  });
-
-  it("classifies only the product relay origin as the relay by origin", () => {
-    expect(isDefaultRelayOrigin(DEFAULT_RELAY_ORIGIN)).toBe(true);
-    expect(isDefaultRelayOrigin(window.location.origin)).toBe(false);
   });
 });

@@ -6,6 +6,9 @@
   "bundle": {
     "macOS": {
       "entitlements": "./Entitlements.plist"
+    },
+    "resources": {
+      "resources/drivers/macos/payload": "drivers/macos"
     }
   }
 }

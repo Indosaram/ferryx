@@ -5,8 +5,9 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { useState, useSyncExternalStore } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { invoke, channels } = vi.hoisted(() => ({
+const { invoke, channels, events } = vi.hoisted(() => ({
   invoke: vi.fn(),
+  events: new Map<string, (event: { payload: unknown }) => void>(),
   channels: [] as Array<{ onmessage: (payload: unknown) => void }>,
 }));
 vi.mock("@tauri-apps/api/core", () => ({
@@ -20,10 +21,16 @@ vi.mock("@tauri-apps/api/core", () => ({
     }
   },
 }));
-vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => undefined) }));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn(async (name: string, handler: (event: { payload: unknown }) => void) => {
+    events.set(name, handler);
+    return () => undefined;
+  }),
+}));
 
+import micFixtures from "../../devtools/fixtures/rd-mic-states.json";
 import { DesktopActivityBar } from "../activity/DesktopActivityBar";
-import { __resetRdSupportedForTests } from "../../lib/remoteDesktop";
+import { __resetRdMicForTests, __resetRdSupportedForTests, RD_MIC_STATE_EVENT } from "../../lib/remoteDesktop";
 import { loadSidebarWidthForMode, type ActivityMode } from "../../lib/sidebarPersistence";
 import { sidebarWidthStorageKey } from "../../lib/storageKeys";
 import { remoteDesktopStore } from "../../state/remoteDesktopStore";
@@ -140,6 +147,8 @@ afterEach(() => {
   remoteDesktopStore.reset();
   invoke.mockReset();
   channels.length = 0;
+  events.clear();
+  __resetRdMicForTests();
   __resetRdSupportedForTests();
   localStorage.clear();
 });
@@ -204,6 +213,41 @@ describe("Remote Desktop Activity mode", () => {
     // The other host keeps running.
     expect(remoteDesktopStore.getSession("host-2")).toMatchObject({ status: "connected", rdSessionId: "rd-host-2" });
     expect(screen.getByTestId("activity-mode-remoteDesktop-badge")).toHaveTextContent("1");
+  });
+
+  it("shows a hidden pane's live microphone in its tab and sidebar row", async () => {
+    render(<Harness />);
+    fireEvent.click(await screen.findByTestId("rd-connect-host-1"));
+    fireEvent.click(screen.getByTestId("rd-connect-host-2"));
+    await waitFor(() => expect(remoteDesktopStore.getSession("host-2")?.rdSessionId).toBe("rd-host-2"));
+    await waitFor(() => expect(remoteDesktopStore.getSession("host-1")?.rdSessionId).toBe("rd-host-1"));
+    act(() => channels[0].onmessage(statusFrame("connected")));
+    act(() => channels[1].onmessage(statusFrame("connected")));
+    expect(screen.getByTestId("rd-view-host-1")).toHaveAttribute("hidden");
+    const emitMic = (state: Record<string, unknown>) =>
+      act(() => events.get(RD_MIC_STATE_EVENT)?.({ payload: { ...state, rdSessionId: "rd-host-1" } }));
+
+    emitMic(micFixtures.off);
+    expect(screen.queryByTestId("rd-tab-mic-host-1")).toBeNull();
+    emitMic(micFixtures.on);
+
+    const row = within(screen.getByTestId("rd-host-host-1"));
+    expect(screen.getByRole("tab", { name: "Studio Microphone is live" })).toBe(screen.getByTestId("rd-tab-host-1"));
+    expect(row.getByText("Microphone is live")).toBeInTheDocument();
+    // The row's own button has an aria-label, which would hide the text from screen readers.
+    expect(screen.getByTestId("rd-host-select-host-1")).not.toContainElement(screen.getByTestId("rd-host-mic-host-1"));
+    expect(screen.queryByTestId("rd-tab-mic-host-2")).toBeNull();
+    expect(screen.queryByTestId("rd-host-mic-host-2")).toBeNull();
+
+    emitMic({ ...micFixtures.on, reason: "device_error" });
+    expect(screen.getByRole("tab", { name: "Studio Microphone is on but not working" })).toBeInTheDocument();
+    expect(row.getByText("Microphone is on but not working")).toBeInTheDocument();
+
+    // An ended session reports no further state, so its last one must not linger.
+    emitMic(micFixtures.on);
+    act(() => channels[0].onmessage(statusFrame("connecting")));
+    expect(screen.queryByTestId("rd-tab-mic-host-1")).toBeNull();
+    expect(screen.queryByTestId("rd-host-mic-host-1")).toBeNull();
   });
 
   it("disables Connect for an offline or ungranted machine and says why", async () => {

@@ -80,6 +80,13 @@ keystore.properties
 /src-tauri/resources/browser-engine/payload/*
 !/src-tauri/resources/browser-engine/payload/.gitkeep
 
+# FerryxMic virtual microphone bundle payloads, staged by scripts/drivers/stage-mic-drivers.mjs
+# from the committed signed packages in src-tauri/resources/drivers/<os>/signed/ (never commit
+# the payload). The payload dirs are tauri bundle resources, so a committed .gitkeep keeps them
+# present on a clean clone.
+/src-tauri/resources/drivers/*/payload/*
+!/src-tauri/resources/drivers/*/payload/.gitkeep
+
 # Local notarization scratch (build-notarized-local.mjs)
 .notary-run/
 

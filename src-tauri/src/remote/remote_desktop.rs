@@ -10,7 +10,9 @@
 //! Every method of [`RemoteDesktopHost`] may block (disk, thread joins); callers run it on a
 //! blocking worker.
 
-use crate::daemon::protocol::{RdHostPending, RdHostSession, RdHostState};
+use crate::daemon::protocol::{
+    RdHostMicSink, RdHostMicState, RdHostPending, RdHostSession, RdHostState,
+};
 use crate::paired_host::client::{RD_DGRAM_ID_HEADER, RD_DGRAM_OPT_IN_HEADER};
 use crate::paired_host::direct::datagram::{
     send_datagram_checked, DatagramChannelGuard, DatagramSendOutcome,
@@ -28,17 +30,19 @@ use axum::{
     Json, Router,
 };
 use ferryx_rd_host::guests::{GuestRegistry, HostEvent};
+use ferryx_rd_host::mic_hub::MicMixerHub;
 use ferryx_rd_host::worker_control::{
-    WorkerControlClient, WorkerControlEndpoint, WorkerControlStatus,
+    WorkerControlClient, WorkerControlEndpoint, WorkerControlError, WorkerControlStatus,
 };
 use ferryx_rd_host::{HostConfig, HostServer, PairingRecord, PairingStore};
+use ferryx_rd_proto::MicSinkState;
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -56,6 +60,9 @@ const MAX_STREAM_MESSAGE: usize = 64 * 1024;
 pub const CONSENT_EVENT: &str = "rd-host-consent";
 /// Tauri event the GUI re-emits whenever sessions or pending prompts change.
 pub const STATE_CHANGED_EVENT: &str = "rd-host-state-changed";
+/// Tauri event the GUI re-emits whenever the guests talking into the virtual microphone change:
+/// `{activeGuests: string[]}`. The tray and the start notification follow it.
+pub const MIC_EVENT: &str = "rd-host-mic";
 /// Bound on how long starting the host (capture probe, encoder setup, bind) may take.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a stream request waits for loopback to refuse a probe datagram to the running host's
@@ -115,6 +122,10 @@ struct HostSettings {
     enabled: bool,
     allow_input: bool,
     allow_clipboard: bool,
+    /// Whether guests may talk into the virtual microphone. Off unless the owner turns it on;
+    /// settings saved before microphones existed read as off.
+    #[serde(default)]
+    allow_microphone: bool,
 }
 
 impl Default for HostSettings {
@@ -123,6 +134,7 @@ impl Default for HostSettings {
             enabled: true,
             allow_input: true,
             allow_clipboard: true,
+            allow_microphone: false,
         }
     }
 }
@@ -149,8 +161,19 @@ pub struct RemoteDesktopHost {
     inner: Mutex<Inner>,
     allow_input: Arc<AtomicBool>,
     allow_clipboard: Arc<AtomicBool>,
+    allow_microphone: Arc<AtomicBool>,
+    /// The virtual-microphone mixer of the in-process host. It outlives host restarts, so the
+    /// sink state and the change listener survive them.
+    mic_hub: Arc<MicMixerHub>,
     sink: Arc<RwLock<Option<RdEventSink>>>,
-    external_worker_probe: RwLock<WorkerControlProbe>,
+    external_worker_probe: Arc<RwLock<WorkerControlProbe>>,
+    /// Keeps the external worker's microphone watcher alive; dropping the host ends it.
+    worker_mic_watch: OnceLock<std::sync::mpsc::Sender<()>>,
+    worker_possible: AtomicBool,
+    /// Whether the external worker last said that guests may talk into its microphone; `None`
+    /// until it answers. After a failed revoke it still may, whatever the owner's settings say.
+    worker_mic: Mutex<Option<bool>>,
+    talkers: Arc<MicTalkers>,
     config_probe: RwLock<HostConfigProbe>,
     /// Test-only loopback endpoints standing in for a running host (no capture needed).
     #[cfg(test)]
@@ -227,14 +250,32 @@ fn store_error(error: ferryx_rd_host::session::SessionError) -> RdError {
 
 impl RemoteDesktopHost {
     pub fn new(dir: Option<PathBuf>) -> Self {
+        Self::with_mic_hub(dir, Arc::new(MicMixerHub::system()))
+    }
+
+    fn with_mic_hub(dir: Option<PathBuf>, mic_hub: Arc<MicMixerHub>) -> Self {
         let defaults = HostSettings::default();
+        let sink = Arc::new(RwLock::new(None));
+        let talkers = Arc::new(MicTalkers {
+            hub: Arc::downgrade(&mic_hub),
+            sink: Arc::clone(&sink),
+            state: Mutex::default(),
+        });
+        install_mic_listener(&mic_hub, Arc::clone(&talkers));
         Self {
             dir,
             inner: Mutex::new(Inner::default()),
             allow_input: Arc::new(AtomicBool::new(defaults.allow_input)),
             allow_clipboard: Arc::new(AtomicBool::new(defaults.allow_clipboard)),
-            sink: Arc::new(RwLock::new(None)),
-            external_worker_probe: RwLock::new(default_worker_control_probe()),
+            allow_microphone: Arc::new(AtomicBool::new(defaults.allow_microphone)),
+            mic_hub,
+            sink,
+            external_worker_probe: Arc::new(RwLock::new(default_worker_control_probe())),
+            worker_mic_watch: OnceLock::new(),
+            // Only the Windows service runs sessions outside this process.
+            worker_possible: AtomicBool::new(cfg!(windows)),
+            worker_mic: Mutex::new(None),
+            talkers,
             config_probe: RwLock::new(Arc::new(host_config) as HostConfigProbe),
             #[cfg(test)]
             test_endpoints: Mutex::new(None),
@@ -254,6 +295,7 @@ impl RemoteDesktopHost {
     #[cfg(test)]
     pub(crate) fn set_test_worker_control_probe(&self, probe: WorkerControlProbe) {
         *self.external_worker_probe.write() = probe;
+        self.worker_possible.store(true, Ordering::SeqCst);
     }
 
     pub async fn is_capable(&self) -> bool {
@@ -284,6 +326,14 @@ impl RemoteDesktopHost {
 
     pub fn set_event_sink(&self, sink: RdEventSink) {
         *self.sink.write() = Some(sink);
+        if self.worker_possible.load(Ordering::SeqCst) {
+            self.worker_mic_watch.get_or_init(|| {
+                watch_worker_mic(
+                    Arc::clone(&self.external_worker_probe),
+                    Arc::clone(&self.talkers),
+                )
+            });
+        }
     }
 
     fn dir(&self) -> Result<&PathBuf, RdError> {
@@ -316,6 +366,8 @@ impl RemoteDesktopHost {
             .store(inner.settings.allow_input, Ordering::SeqCst);
         self.allow_clipboard
             .store(inner.settings.allow_clipboard, Ordering::SeqCst);
+        self.allow_microphone
+            .store(inner.settings.allow_microphone, Ordering::SeqCst);
     }
 
     fn save_settings(&self, settings: HostSettings) -> Result<(), RdError> {
@@ -336,10 +388,21 @@ impl RemoteDesktopHost {
 
     fn probe_external_worker(&self) -> Option<(WorkerControlEndpoint, WorkerControlStatus)> {
         let probe = Arc::clone(&self.external_worker_probe.read());
-        let endpoint = probe()?;
+        let Some(endpoint) = probe() else {
+            *self.worker_mic.lock() = Some(false);
+            return None;
+        };
         match WorkerControlClient::status(&endpoint) {
-            Ok(status) => Some((endpoint, status)),
+            Ok(status) => {
+                *self.worker_mic.lock() = Some(status.allow_microphone);
+                Some((endpoint, status))
+            }
             Err(error) => {
+                // Nobody listens there any more. Any other failure leaves a worker that may still
+                // run, with the microphone as it last was.
+                if error.code == "UNREACHABLE" {
+                    *self.worker_mic.lock() = Some(false);
+                }
                 tracing::debug!(
                     code = %error.code,
                     message = %error.message,
@@ -350,22 +413,72 @@ impl RemoteDesktopHost {
         }
     }
 
+    /// Hands the worker what guests may do; `disconnect` also ends its sessions.
+    fn push_worker_policy(
+        &self,
+        endpoint: &WorkerControlEndpoint,
+        settings: HostSettings,
+        disconnect: bool,
+    ) -> Result<WorkerControlStatus, WorkerControlError> {
+        let updated = WorkerControlClient::set_policy(
+            endpoint,
+            settings.allow_input,
+            settings.allow_clipboard,
+            settings.allow_microphone,
+            disconnect,
+        )?;
+        *self.worker_mic.lock() = Some(updated.allow_microphone);
+        Ok(updated)
+    }
+
+    /// Hosting is off: the worker allows nothing and ends its sessions.
+    fn disable_worker(&self, endpoint: &WorkerControlEndpoint) {
+        let nothing = HostSettings {
+            enabled: false,
+            allow_input: false,
+            allow_clipboard: false,
+            allow_microphone: false,
+        };
+        if let Err(error) = self.push_worker_policy(endpoint, nothing, true) {
+            tracing::warn!(
+                code = %error.code,
+                message = %error.message,
+                "disabling external remote desktop worker failed"
+            );
+        }
+    }
+
+    /// Whether guests may be able to talk into the worker's microphone. One that has not answered
+    /// yet may have kept a grant from before this daemon started.
+    fn worker_mic_on(&self) -> bool {
+        let answered = *self.worker_mic.lock();
+        answered.unwrap_or_else(|| self.worker_possible.load(Ordering::SeqCst))
+    }
+
+    /// Fails when `settings` take the microphone away and the worker did not confirm it.
+    fn confirm_mic_revoked(&self, settings: HostSettings) -> Result<(), RdError> {
+        if (settings.enabled && settings.allow_microphone) || !self.worker_mic_on() {
+            return Ok(());
+        }
+        Err(RdError::new(
+            "RD_HOST_MIC_REVOKE_FAILED",
+            "The remote desktop service did not turn the microphone off, so viewers may still be able to talk into this machine. Try again, or restart this machine.",
+        ))
+    }
+
     fn sync_external_policy(
+        &self,
         endpoint: &WorkerControlEndpoint,
         status: WorkerControlStatus,
         settings: HostSettings,
     ) -> WorkerControlStatus {
         if status.allow_input == settings.allow_input
             && status.allow_clipboard == settings.allow_clipboard
+            && status.allow_microphone == settings.allow_microphone
         {
             return status;
         }
-        match WorkerControlClient::set_policy(
-            endpoint,
-            settings.allow_input,
-            settings.allow_clipboard,
-            false,
-        ) {
+        match self.push_worker_policy(endpoint, settings, false) {
             Ok(updated) => updated,
             Err(error) => {
                 tracing::warn!(
@@ -378,12 +491,31 @@ impl RemoteDesktopHost {
         }
     }
 
-    fn snapshot_from_worker(settings: HostSettings, status: WorkerControlStatus) -> RdHostState {
+    fn snapshot_from_worker(
+        &self,
+        settings: HostSettings,
+        status: WorkerControlStatus,
+    ) -> RdHostState {
+        let mut mic = self.mic_state();
+        // The worker owns the microphone guests talk into; one that predates microphones has
+        // none, and the driver itself is machine-wide, so the local probe stands in.
+        if let Some(worker_mic) = &status.mic {
+            if let Ok(sink) = MicSinkState::try_from(worker_mic.sink) {
+                mic.sink = mic_sink(sink);
+            }
+            self.talkers
+                .publish(Some(worker_mic.active_guests.clone()), None);
+        } else {
+            self.talkers.publish(Some(Vec::new()), None);
+        }
+        mic.active_guests = self.talkers.names();
         RdHostState {
             enabled: settings.enabled,
             running: settings.enabled,
             allow_input: settings.allow_input,
             allow_clipboard: settings.allow_clipboard,
+            allow_microphone: self.guests_may_talk(settings),
+            mic: Some(mic),
             sessions: status
                 .sessions
                 .into_iter()
@@ -414,34 +546,73 @@ impl RemoteDesktopHost {
             Self::stop_locked(&mut inner);
             inner.error = None;
             if inner.settings.enabled {
-                let _ = Self::sync_external_policy(&endpoint, status, inner.settings);
-            } else if status.allow_input || status.allow_clipboard || !status.sessions.is_empty() {
-                if let Err(error) = WorkerControlClient::set_policy(&endpoint, false, false, true) {
-                    tracing::warn!(
-                        code = %error.code,
-                        message = %error.message,
-                        "disabling external remote desktop worker on restore failed"
-                    );
-                }
+                let _ = self.sync_external_policy(&endpoint, status, inner.settings);
+            } else if status.allow_input
+                || status.allow_clipboard
+                || status.allow_microphone
+                || !status.sessions.is_empty()
+            {
+                self.disable_worker(&endpoint);
             }
         }
     }
 
+    /// Reading the state probes the virtual microphone again, so a driver installed or removed
+    /// outside the app shows up, and every guest's `MicStatus` follows. Blocks, briefly.
     pub fn state(&self) -> RdHostState {
+        self.mic_hub.refresh_sink_state();
         let mut inner = self.inner.lock();
         self.ensure_loaded(&mut inner);
         if inner.settings.enabled {
             if let Some((endpoint, status)) = self.probe_external_worker() {
                 Self::stop_locked(&mut inner);
                 inner.error = None;
-                let status = Self::sync_external_policy(&endpoint, status, inner.settings);
-                return Self::snapshot_from_worker(inner.settings, status);
+                // The talker watcher polls plain status, so only this read makes the worker
+                // probe again. A worker that predates microphones refuses; its status stands.
+                let status = match WorkerControlClient::refresh_mic(&endpoint) {
+                    Ok(refreshed) => refreshed,
+                    Err(error) => {
+                        tracing::warn!(
+                            code = %error.code,
+                            message = %error.message,
+                            "refreshing the external remote desktop worker's microphone failed"
+                        );
+                        status
+                    }
+                };
+                let status = self.sync_external_policy(&endpoint, status, inner.settings);
+                return self.snapshot_from_worker(inner.settings, status);
+            }
+        } else if self.worker_mic_on() {
+            // Turning hosting off may not have reached the worker's microphone; try again.
+            if let Some((endpoint, _)) = self.probe_external_worker() {
+                self.disable_worker(&endpoint);
             }
         }
-        Self::snapshot(&inner)
+        self.snapshot(&inner)
     }
 
-    fn snapshot(inner: &Inner) -> RdHostState {
+    /// What the owner allows, or what the external worker still allows after a failed revoke.
+    fn guests_may_talk(&self, settings: HostSettings) -> bool {
+        settings.allow_microphone || self.worker_mic_on()
+    }
+
+    /// The in-process host's virtual microphone. `installable` and `notice` belong to the GUI,
+    /// which owns the bundled driver and the administrator prompt. Callers hold `inner`, so this
+    /// asks the audio service only through the hub's bounded probe.
+    fn mic_state(&self) -> RdHostMicState {
+        RdHostMicState {
+            sink: mic_sink(self.mic_hub.sink_state()),
+            active_guests: self.talkers.names(),
+            installed_version: self.mic_hub.driver_version(),
+            bundled_version: ferryx_rd_host::virtual_mic::required_driver_version(),
+            installable: false,
+            notice: None,
+            daemon_outdated: false,
+        }
+    }
+
+    fn snapshot(&self, inner: &Inner) -> RdHostState {
         let (sessions, pending) = match &inner.running {
             Some(running) => (
                 running
@@ -475,6 +646,8 @@ impl RemoteDesktopHost {
             sessions,
             pending,
             error: inner.error.clone(),
+            allow_microphone: self.guests_may_talk(inner.settings),
+            mic: Some(self.mic_state()),
         }
     }
 
@@ -483,29 +656,38 @@ impl RemoteDesktopHost {
         enabled: bool,
         allow_input: bool,
         allow_clipboard: bool,
+        allow_microphone: bool,
     ) -> Result<RdHostState, RdError> {
+        if !allow_microphone {
+            // Before the lock, which a slow request may hold: a revoke never waits for one.
+            self.allow_microphone.store(false, Ordering::SeqCst);
+        }
         let mut inner = self.inner.lock();
         self.ensure_loaded(&mut inner);
+        if !allow_microphone {
+            // Loading may have just restored a saved grant, and saving can fail; a revoke holds
+            // either way.
+            self.allow_microphone.store(false, Ordering::SeqCst);
+            inner.settings.allow_microphone = false;
+        }
         let settings = HostSettings {
             enabled,
             allow_input,
             allow_clipboard,
+            allow_microphone,
         };
         self.save_settings(settings)?;
         inner.settings = settings;
         self.allow_input.store(allow_input, Ordering::SeqCst);
         self.allow_clipboard
             .store(allow_clipboard, Ordering::SeqCst);
+        self.allow_microphone
+            .store(allow_microphone, Ordering::SeqCst);
         if enabled {
             if let Some((endpoint, status)) = self.probe_external_worker() {
                 Self::stop_locked(&mut inner);
                 inner.error = None;
-                let updated = match WorkerControlClient::set_policy(
-                    &endpoint,
-                    allow_input,
-                    allow_clipboard,
-                    false,
-                ) {
+                let updated = match self.push_worker_policy(&endpoint, settings, false) {
                     Ok(updated) => updated,
                     Err(error) => {
                         tracing::warn!(
@@ -516,7 +698,8 @@ impl RemoteDesktopHost {
                         status
                     }
                 };
-                return Ok(Self::snapshot_from_worker(inner.settings, updated));
+                self.confirm_mic_revoked(settings)?;
+                return Ok(self.snapshot_from_worker(inner.settings, updated));
             }
             if inner.running.is_none() {
                 // The next request starts the host; a stale failure must not mark it stopped.
@@ -526,16 +709,11 @@ impl RemoteDesktopHost {
             Self::stop_locked(&mut inner);
             inner.error = None;
             if let Some((endpoint, _)) = self.probe_external_worker() {
-                if let Err(error) = WorkerControlClient::set_policy(&endpoint, false, false, true) {
-                    tracing::warn!(
-                        code = %error.code,
-                        message = %error.message,
-                        "disabling external remote desktop worker failed"
-                    );
-                }
+                self.disable_worker(&endpoint);
             }
         }
-        Ok(Self::snapshot(&inner))
+        self.confirm_mic_revoked(settings)?;
+        Ok(self.snapshot(&inner))
     }
 
     pub fn respond(&self, request_id: &str, approve: bool) -> Result<RdHostState, RdError> {
@@ -547,7 +725,7 @@ impl RemoteDesktopHost {
                     Ok((true, status)) => {
                         Self::stop_locked(&mut inner);
                         inner.error = None;
-                        return Ok(Self::snapshot_from_worker(inner.settings, status));
+                        return Ok(self.snapshot_from_worker(inner.settings, status));
                     }
                     Ok((false, _)) => {
                         return Err(RdError::new(
@@ -580,7 +758,7 @@ impl RemoteDesktopHost {
                 "the remote desktop request is no longer pending",
             ));
         }
-        Ok(Self::snapshot(&inner))
+        Ok(self.snapshot(&inner))
     }
 
     /// The device's pairing, minted on first use. Refused unless the host is enabled and running.
@@ -597,7 +775,7 @@ impl RemoteDesktopHost {
             if let Some((endpoint, status)) = self.probe_external_worker() {
                 Self::stop_locked(&mut inner);
                 inner.error = None;
-                let _ = Self::sync_external_policy(&endpoint, status, inner.settings);
+                let _ = self.sync_external_policy(&endpoint, status, inner.settings);
                 let pairing_id = pairing_id_for_device(device_id);
                 match WorkerControlClient::ensure_pairing(&endpoint, &pairing_id, device_name) {
                     Ok(grant) => {
@@ -664,7 +842,7 @@ impl RemoteDesktopHost {
             if let Some((endpoint, status)) = self.probe_external_worker() {
                 Self::stop_locked(&mut inner);
                 inner.error = None;
-                let _ = Self::sync_external_policy(&endpoint, status, inner.settings);
+                let _ = self.sync_external_policy(&endpoint, status, inner.settings);
                 let pairing_id = pairing_id_for_device("ssh-local");
                 match WorkerControlClient::ensure_pairing(&endpoint, &pairing_id, label) {
                     Ok(grant) => {
@@ -762,7 +940,7 @@ impl RemoteDesktopHost {
         if let Some((endpoint, status)) = self.probe_external_worker() {
             Self::stop_locked(&mut inner);
             inner.error = None;
-            let status = Self::sync_external_policy(&endpoint, status, inner.settings);
+            let status = self.sync_external_policy(&endpoint, status, inner.settings);
             return Ok((
                 SocketAddr::from((Ipv4Addr::LOCALHOST, status.tcp_port)),
                 SocketAddr::from((Ipv4Addr::LOCALHOST, status.udp_port)),
@@ -802,8 +980,12 @@ impl RemoteDesktopHost {
             spawn_host(
                 store,
                 Arc::clone(&self.config_probe.read()),
-                Arc::clone(&self.allow_input),
-                Arc::clone(&self.allow_clipboard),
+                HostGrants {
+                    allow_input: Arc::clone(&self.allow_input),
+                    allow_clipboard: Arc::clone(&self.allow_clipboard),
+                    allow_microphone: Arc::clone(&self.allow_microphone),
+                    mic_hub: Arc::clone(&self.mic_hub),
+                },
                 Arc::clone(&self.sink),
             )
         }) {
@@ -882,11 +1064,18 @@ struct Started {
     host_name: String,
 }
 
+/// What the owner lets guests do, shared live with the running host.
+struct HostGrants {
+    allow_input: Arc<AtomicBool>,
+    allow_clipboard: Arc<AtomicBool>,
+    allow_microphone: Arc<AtomicBool>,
+    mic_hub: Arc<MicMixerHub>,
+}
+
 fn spawn_host(
     store: PairingStore,
     config_probe: HostConfigProbe,
-    allow_input: Arc<AtomicBool>,
-    allow_clipboard: Arc<AtomicBool>,
+    grants: HostGrants,
     sink: Arc<RwLock<Option<RdEventSink>>>,
 ) -> Result<Running, RdError> {
     let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Started, String>>(1);
@@ -895,14 +1084,22 @@ fn spawn_host(
     let thread = std::thread::Builder::new()
         .name("ferryx-rd-host".into())
         .spawn(move || {
+            let HostGrants {
+                allow_input,
+                allow_clipboard,
+                allow_microphone,
+                mic_hub,
+            } = grants;
             let server = config_probe(store).and_then(|mut config| {
                 config.allow_input = allow_input;
                 config.allow_clipboard = allow_clipboard;
+                config.allow_microphone = allow_microphone;
                 // Media may ride direct QUIC datagrams; keep every packet inside that budget.
                 config.max_udp_payload_bytes =
                     ferryx_rd_host::session::QUIC_TUNNEL_MAX_UDP_PAYLOAD_BYTES;
                 let host_name = config.host_name.clone();
-                let server = bind_host(config)?;
+                let mut server = bind_host(config)?;
+                server.set_mic_hub(mic_hub);
                 let tcp = server.tcp_addr().map_err(|error| error.to_string())?;
                 let udp = server.udp_addr().map_err(|error| error.to_string())?;
                 Ok((server, host_name, tcp, udp))
@@ -956,6 +1153,154 @@ fn spawn_host(
             ))
         }
     }
+}
+
+fn mic_sink(state: MicSinkState) -> RdHostMicSink {
+    match state {
+        MicSinkState::Ready => RdHostMicSink::Ready,
+        MicSinkState::NotInstalled => RdHostMicSink::NotInstalled,
+        MicSinkState::Unsupported => RdHostMicSink::Unsupported,
+        MicSinkState::Failed => RdHostMicSink::Failed,
+        MicSinkState::NeedsUpdate => RdHostMicSink::NeedsUpdate,
+    }
+}
+
+/// Forwards every change of the virtual microphone (a guest started or stopped talking, the
+/// sink changed state) as [`MIC_EVENT`] and [`STATE_CHANGED_EVENT`]. The hub calls its listener
+/// with its own lock held, so the listener only wakes a thread that reads the hub afterwards.
+/// That thread starts on the first change, so a host nobody talks into runs none.
+/// How often an external session worker is asked who is talking, while it has sessions and
+/// while it has none. Its hub cannot call into this process, and worker control is
+/// request/response only.
+const WORKER_MIC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+const WORKER_MIC_IDLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+/// Consecutive failed status calls after which the worker's guests are gone.
+const WORKER_MIC_FAILURES: u32 = 3;
+
+/// The one place in-process and external-worker microphone guests are merged and reported.
+struct MicTalkers {
+    hub: std::sync::Weak<MicMixerHub>,
+    sink: Arc<RwLock<Option<RdEventSink>>>,
+    /// The worker's last guests, then the guests and in-process sink state last reported.
+    state: Mutex<(Vec<String>, Vec<String>, Option<MicSinkState>)>,
+}
+
+impl MicTalkers {
+    fn merge(&self, worker: &[String]) -> Vec<String> {
+        let mut names = self
+            .hub
+            .upgrade()
+            .map(|hub| hub.active_guest_names())
+            .unwrap_or_default();
+        for guest in worker {
+            if !names.contains(guest) {
+                names.push(guest.clone());
+            }
+        }
+        names
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.merge(&self.state.lock().0)
+    }
+
+    /// Records the worker's guests if given, then reports when the merged list or the given
+    /// in-process sink state changed. Settings re-reads on `rd-host-mic`, so a sink change
+    /// has to send it too; a repeat of the same list and sink sends nothing.
+    fn publish(&self, worker: Option<Vec<String>>, sink_state: Option<MicSinkState>) {
+        // Held across the sends, so two reporters cannot deliver out of order.
+        let mut state = self.state.lock();
+        if let Some(worker) = worker {
+            state.0 = worker;
+        }
+        let names = self.merge(&state.0);
+        if names == state.1 && sink_state.is_none_or(|now| state.2 == Some(now)) {
+            return;
+        }
+        let Some(sink) = self.sink.read().clone() else {
+            return;
+        };
+        sink(MIC_EVENT, serde_json::json!({ "activeGuests": names }));
+        sink(STATE_CHANGED_EVENT, serde_json::json!({}));
+        state.1 = names;
+        state.2 = sink_state.or(state.2);
+    }
+}
+
+/// Polls the external worker until the returned sender drops. A single failed call changes
+/// nothing; a worker that stays away counts as nobody talking.
+fn watch_worker_mic(
+    probe: Arc<RwLock<WorkerControlProbe>>,
+    talkers: Arc<MicTalkers>,
+) -> std::sync::mpsc::Sender<()> {
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let spawned = std::thread::Builder::new()
+        .name("ferryx-rd-worker-mic".into())
+        .spawn(move || {
+            let mut failures = 0_u32;
+            let mut wait = WORKER_MIC_INTERVAL;
+            while stopped.recv_timeout(wait) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                let probe = Arc::clone(&probe.read());
+                match probe().and_then(|endpoint| WorkerControlClient::status(&endpoint).ok()) {
+                    Some(status) => {
+                        failures = 0;
+                        wait = if status.sessions.is_empty()
+                            && status
+                                .mic
+                                .as_ref()
+                                .is_none_or(|mic| mic.active_guests.is_empty())
+                        {
+                            WORKER_MIC_IDLE_INTERVAL
+                        } else {
+                            WORKER_MIC_INTERVAL
+                        };
+                        let guests = status.mic.map(|mic| mic.active_guests);
+                        talkers.publish(Some(guests.unwrap_or_default()), None);
+                    }
+                    None => {
+                        failures = failures.saturating_add(1);
+                        if failures >= WORKER_MIC_FAILURES {
+                            wait = WORKER_MIC_IDLE_INTERVAL;
+                            talkers.publish(Some(Vec::new()), None);
+                        }
+                    }
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "external worker microphone watcher did not start");
+    }
+    stop
+}
+
+fn install_mic_listener(hub: &Arc<MicMixerHub>, talkers: Arc<MicTalkers>) {
+    let wake: OnceLock<std::sync::mpsc::Sender<()>> = OnceLock::new();
+    hub.set_change_listener(Box::new(move || {
+        let wake = wake.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            let talkers = Arc::clone(&talkers);
+            let spawned = std::thread::Builder::new()
+                .name("ferryx-rd-mic-events".into())
+                .spawn(move || {
+                    while rx.recv().is_ok() {
+                        // Coalesce a burst into one report of the latest state.
+                        while rx.try_recv().is_ok() {}
+                        let Some(sink_state) = talkers.hub.upgrade().map(|hub| hub.sink_state())
+                        else {
+                            return;
+                        };
+                        talkers.publish(None, Some(sink_state));
+                    }
+                });
+            if let Err(error) = spawned {
+                tracing::warn!(%error, "remote desktop microphone event forwarder did not start");
+            }
+            tx
+        });
+        // A forwarder that did not start dropped its receiver; the change is then only visible
+        // on the next state read.
+        let _ = wake.send(());
+    }));
 }
 
 fn spawn_event_forwarder(
@@ -1639,6 +1984,7 @@ pub fn router(state: Arc<RemoteGatewayState>) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU8;
 
     #[test]
     fn loopback_udp_probe_tells_a_dead_port_from_a_live_one() {
@@ -1730,12 +2076,266 @@ mod tests {
         let host = RemoteDesktopHost::new(Some(dir.path().to_path_buf()));
         let state = host.state();
         assert!(state.enabled && state.allow_input && state.allow_clipboard);
+        assert!(
+            !state.allow_microphone,
+            "the microphone grant is off by default"
+        );
+        assert!(
+            state.mic.is_some(),
+            "this daemon reports its virtual microphone"
+        );
 
         let store = PairingStore::new(dir.path().join(PAIRINGS_FILE));
         let record = pairing_for_device(&store, "device-a", "Laptop").expect("pair");
         let (trust, permissions) = store.authorization(&record.id).expect("authorization");
         assert_eq!(trust, ferryx_rd_proto::PairingTrust::Owner);
         assert_eq!(permissions, None);
+    }
+
+    /// A hub whose probe reports `installed` and whose sink plays into nothing.
+    fn fake_mic_hub(installed: Arc<AtomicU8>) -> MicMixerHub {
+        MicMixerHub::new(
+            Arc::new(|| -> Box<dyn ferryx_rd_host::virtual_mic::VirtualMicSink> {
+                Box::new(ferryx_rd_host::virtual_mic::UnsupportedSink)
+            }),
+            Arc::new(move || {
+                MicSinkState::try_from(installed.load(Ordering::SeqCst)).expect("sink state")
+            }),
+        )
+    }
+
+    #[test]
+    fn host_settings_saved_before_microphones_keep_the_microphone_off() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join(SETTINGS_FILE),
+            br#"{"enabled":true,"allowInput":true,"allowClipboard":false}"#,
+        )
+        .expect("write old settings");
+        let host = RemoteDesktopHost::new(Some(dir.path().to_path_buf()));
+        let state = host.state();
+        assert!(state.enabled && state.allow_input && !state.allow_clipboard);
+        assert!(!state.allow_microphone);
+        assert!(!host.allow_microphone.load(Ordering::SeqCst));
+        assert!(!HostSettings::default().allow_microphone);
+
+        let granted = host.set(true, true, false, true).expect("grant microphone");
+        assert!(granted.allow_microphone);
+        assert!(host.allow_microphone.load(Ordering::SeqCst));
+        let saved: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join(SETTINGS_FILE)).expect("read settings"),
+        )
+        .expect("settings json");
+        assert_eq!(saved["allowMicrophone"], true);
+        let reloaded = RemoteDesktopHost::new(Some(dir.path().to_path_buf())).state();
+        assert!(reloaded.allow_microphone);
+    }
+
+    #[test]
+    fn a_microphone_revoke_never_waits_for_a_hung_audio_service() {
+        let bound = Duration::from_secs(10);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hung = Arc::new(AtomicBool::new(false));
+        let driver_hung = Arc::clone(&hung);
+        let (_release, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let hub = Arc::new(MicMixerHub::with_driver_probe(
+            Arc::new(|| -> Box<dyn ferryx_rd_host::virtual_mic::VirtualMicSink> {
+                Box::new(ferryx_rd_host::virtual_mic::UnsupportedSink)
+            }),
+            Arc::new(|| MicSinkState::Ready),
+            Arc::new(move || {
+                if driver_hung.load(Ordering::SeqCst) {
+                    // Answers only once the test is over.
+                    let _ = released.lock().recv();
+                }
+                Some(7)
+            }),
+        ));
+        let host = Arc::new(RemoteDesktopHost::with_mic_hub(
+            Some(dir.path().to_path_buf()),
+            Arc::clone(&hub),
+        ));
+        host.set_test_worker_control_probe(Arc::new(|| None));
+        host.set(true, true, true, true).expect("grant microphone");
+        assert_eq!(hub.sink_state(), MicSinkState::Ready);
+        hub.refresh_sink_state();
+        hung.store(true, Ordering::SeqCst);
+        hub.start_sink_refresh();
+
+        // The state answers from the last probe while the audio service hangs.
+        let mic = host.state().mic.expect("mic state");
+        assert_eq!(mic.installed_version, Some(7));
+
+        // A request that holds the host up does not hold the revoke up.
+        let busy = host.inner.lock();
+        let revoking = Arc::clone(&host);
+        let revoke = std::thread::spawn(move || revoking.set(true, true, true, false));
+        let deadline = std::time::Instant::now() + bound;
+        while host.allow_microphone.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the revoke waits for the host"
+            );
+            std::thread::yield_now();
+        }
+        drop(busy);
+        let state = revoke.join().unwrap().expect("revoke");
+        assert!(!state.allow_microphone);
+    }
+
+    /// An external worker whose `setPolicy` fails while `refuse` is set; `mic_on` is what it lets
+    /// guests do.
+    fn stubborn_worker(
+        refuse: Arc<AtomicBool>,
+        mic_on: Arc<AtomicBool>,
+    ) -> ferryx_rd_host::worker_control::WorkerControlEndpoint {
+        use std::io::{BufRead, Write};
+
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind worker");
+        let control_port = listener.local_addr().expect("worker address").port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.expect("accept");
+                let mut line = String::new();
+                std::io::BufReader::new(&stream)
+                    .read_line(&mut line)
+                    .expect("read request");
+                let request: serde_json::Value = serde_json::from_str(&line).expect("request json");
+                let reply = if request["op"] == "setPolicy" && refuse.load(Ordering::SeqCst) {
+                    serde_json::json!({ "ok": "err", "code": "BUSY", "message": "refused" })
+                } else {
+                    if request["op"] == "setPolicy" {
+                        mic_on.store(request["allowMicrophone"] == true, Ordering::SeqCst);
+                    }
+                    serde_json::json!({ "ok": "ok", "payload": {
+                        "type": "status",
+                        "tcpPort": 19760,
+                        "udpPort": 19761,
+                        "hostName": "WIN-SYSTEM-HOST",
+                        "allowInput": true,
+                        "allowClipboard": true,
+                        "allowMicrophone": mic_on.load(Ordering::SeqCst),
+                        "sessions": [],
+                        "pending": [],
+                    }})
+                };
+                writeln!(stream, "{reply}").expect("reply");
+            }
+        });
+        WorkerControlEndpoint {
+            pid: std::process::id(),
+            session_id: 1,
+            control_port,
+            token: "token".into(),
+            tcp_port: 19760,
+            udp_port: 19761,
+            host_name: "WIN-SYSTEM-HOST".into(),
+        }
+    }
+
+    #[test]
+    fn a_failed_worker_microphone_revoke_reaches_the_owner_and_stays_visible_until_it_works() {
+        // Taking the microphone away and turning hosting off both have to reach the worker.
+        for enabled in [true, false] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let refuse = Arc::new(AtomicBool::new(false));
+            let mic_on = Arc::new(AtomicBool::new(false));
+            let endpoint = stubborn_worker(Arc::clone(&refuse), Arc::clone(&mic_on));
+            let host = RemoteDesktopHost::new(Some(dir.path().to_path_buf()));
+            host.set_test_worker_control_probe(Arc::new(move || Some(endpoint.clone())));
+            let granted = host.set(true, true, true, true).expect("grant microphone");
+            assert!(granted.allow_microphone && mic_on.load(Ordering::SeqCst));
+
+            refuse.store(true, Ordering::SeqCst);
+            let error = host.set(enabled, true, true, false).unwrap_err();
+            assert_eq!(error.code, "RD_HOST_MIC_REVOKE_FAILED");
+            assert!(host.state().allow_microphone, "guests may still talk");
+
+            // Reading the state tries again.
+            refuse.store(false, Ordering::SeqCst);
+            host.state();
+            assert!(!mic_on.load(Ordering::SeqCst));
+            assert!(!host.state().allow_microphone);
+        }
+    }
+
+    #[test]
+    fn a_worker_that_never_answered_may_still_have_its_microphone_on() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind worker");
+        let control_port = listener.local_addr().expect("worker address").port();
+        // Takes every request and hangs up without a reply.
+        std::thread::spawn(move || listener.incoming().for_each(drop));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = RemoteDesktopHost::new(Some(dir.path().to_path_buf()));
+        host.set_test_worker_control_probe(Arc::new(move || {
+            Some(WorkerControlEndpoint {
+                pid: std::process::id(),
+                session_id: 1,
+                control_port,
+                token: "token".into(),
+                tcp_port: 19760,
+                udp_port: 19761,
+                host_name: "WIN-SYSTEM-HOST".into(),
+            })
+        }));
+
+        let error = host.set(false, true, true, false).unwrap_err();
+        assert_eq!(error.code, "RD_HOST_MIC_REVOKE_FAILED");
+        assert!(host.state().allow_microphone);
+
+        // No worker at all has no microphone.
+        host.set_test_worker_control_probe(Arc::new(|| None));
+        let state = host.set(false, true, true, false).expect("revoke");
+        assert!(!state.allow_microphone);
+    }
+
+    #[test]
+    fn mic_refresh_and_talking_guests_reach_host_settings_and_events() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let installed = Arc::new(AtomicU8::new(MicSinkState::NotInstalled as u8));
+        let host = RemoteDesktopHost::with_mic_hub(
+            Some(dir.path().to_path_buf()),
+            Arc::new(fake_mic_hub(Arc::clone(&installed))),
+        );
+        let (events_tx, events_rx) = std::sync::mpsc::channel::<(String, serde_json::Value)>();
+        let events_tx = Mutex::new(events_tx);
+        host.set_event_sink(Arc::new(move |name: &str, payload: serde_json::Value| {
+            let _ = events_tx.lock().send((name.to_owned(), payload));
+        }));
+        // Each event reports the hub's latest state, so one change can surface in more than one
+        // event; wait for the state expected rather than counting events.
+        let mic_event_reaches = |expected: serde_json::Value| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                let (name, payload) = events_rx
+                    .recv_timeout(left)
+                    .unwrap_or_else(|_| panic!("no microphone event reported {expected}"));
+                if name == MIC_EVENT && payload["activeGuests"] == expected {
+                    return;
+                }
+            }
+        };
+
+        let mic = host.state().mic.expect("mic state");
+        assert_eq!(mic.sink, RdHostMicSink::NotInstalled);
+        assert!(mic.active_guests.is_empty());
+
+        // The driver appears, installed from anywhere: the next read shows it.
+        installed.store(MicSinkState::Ready as u8, Ordering::SeqCst);
+        assert_eq!(host.state().mic.expect("mic").sink, RdHostMicSink::Ready);
+        mic_event_reaches(serde_json::json!([]));
+
+        let mut guest = host.mic_hub.join("Laptop");
+        guest.set_active(true);
+        mic_event_reaches(serde_json::json!(["Laptop"]));
+        assert_eq!(
+            host.state().mic.expect("mic").active_guests,
+            vec!["Laptop".to_owned()]
+        );
+        drop(guest);
+        mic_event_reaches(serde_json::json!([]));
     }
 
     #[test]
@@ -1774,7 +2374,7 @@ mod tests {
     fn a_disabled_host_refuses_pairing_and_streams_and_revocation_drops_the_record() {
         let dir = tempfile::tempdir().expect("tempdir");
         let host = RemoteDesktopHost::new(Some(dir.path().to_path_buf()));
-        host.set(false, true, true).expect("disable host");
+        host.set(false, true, true, false).expect("disable host");
         assert_eq!(
             host.pair("device-a", "Laptop").unwrap_err().code,
             "RD_HOST_DISABLED"
@@ -1794,6 +2394,139 @@ mod tests {
     }
 
     #[test]
+    fn mic_guests_of_an_external_worker_reach_the_daemon_events() {
+        use ferryx_rd_host::worker_control::{WorkerControlMic, WorkerControlServer};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hub = Arc::new(fake_mic_hub(Arc::new(AtomicU8::new(
+            MicSinkState::Ready as u8,
+        ))));
+        let server = WorkerControlServer::bind(
+            "WIN-SYSTEM-HOST".into(),
+            19730,
+            19731,
+            1,
+            PairingStore::new(dir.path().join("host-authorizations.json")),
+            Arc::new(GuestRegistry::default()),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+            Some(WorkerControlMic {
+                allow_microphone: Arc::new(AtomicBool::new(true)),
+                hub: Arc::clone(&hub),
+            }),
+        )
+        .expect("bind worker control");
+        let endpoint = server.endpoint();
+        let host = RemoteDesktopHost::new(Some(dir.path().to_path_buf()));
+        host.set_test_worker_control_probe(Arc::new(move || Some(endpoint.clone())));
+        let (events, received) = std::sync::mpsc::channel();
+        host.set_event_sink(Arc::new(move |name, payload| {
+            // The receiver outlives every send the assertions wait for.
+            let _ = events.send((name.to_owned(), payload));
+        }));
+        let next = || {
+            received
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .expect("worker mic event")
+        };
+
+        let mut guest = hub.join("Surface");
+        guest.set_active(true);
+        assert_eq!(
+            next(),
+            (
+                MIC_EVENT.to_owned(),
+                serde_json::json!({ "activeGuests": ["Surface"] })
+            )
+        );
+        assert_eq!(next().0, STATE_CHANGED_EVENT);
+        drop(guest);
+        assert_eq!(
+            next(),
+            (
+                MIC_EVENT.to_owned(),
+                serde_json::json!({ "activeGuests": [] })
+            )
+        );
+    }
+
+    #[test]
+    fn mic_worker_guests_survive_a_failed_status_local_changes_and_merge_across_restarts() {
+        use ferryx_rd_host::worker_control::{WorkerControlMic, WorkerControlServer};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sink_state = || Arc::new(AtomicU8::new(MicSinkState::Ready as u8));
+        let worker_hub = Arc::new(fake_mic_hub(sink_state()));
+        let start = || {
+            WorkerControlServer::bind(
+                "WIN-SYSTEM-HOST".into(),
+                19730,
+                19731,
+                1,
+                PairingStore::new(dir.path().join("host-authorizations.json")),
+                Arc::new(GuestRegistry::default()),
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(AtomicBool::new(true)),
+                Some(WorkerControlMic {
+                    allow_microphone: Arc::new(AtomicBool::new(true)),
+                    hub: Arc::clone(&worker_hub),
+                }),
+            )
+            .expect("bind worker control")
+        };
+        let server = start();
+        let endpoint = Arc::new(Mutex::new(Some(server.endpoint())));
+        let fail_once = Arc::new(AtomicBool::new(false));
+        let local_hub = Arc::new(fake_mic_hub(sink_state()));
+        let host =
+            RemoteDesktopHost::with_mic_hub(Some(dir.path().to_path_buf()), Arc::clone(&local_hub));
+        let (probe_endpoint, probe_fail) = (Arc::clone(&endpoint), Arc::clone(&fail_once));
+        let (failed, saw_failure) = std::sync::mpsc::channel();
+        host.set_test_worker_control_probe(Arc::new(move || {
+            if probe_fail.swap(false, Ordering::SeqCst) {
+                let _ = failed.send(());
+                return None;
+            }
+            probe_endpoint.lock().clone()
+        }));
+        let (events, received) = std::sync::mpsc::channel();
+        host.set_event_sink(Arc::new(move |name, payload| {
+            if name == MIC_EVENT {
+                let _ = events.send(payload["activeGuests"].clone());
+            }
+        }));
+        let timeout = std::time::Duration::from_secs(30);
+        // A sink change re-sends an unchanged list so Settings re-reads; only new lists count.
+        let mut last = serde_json::Value::Null;
+        let mut next = move || loop {
+            let guests = received.recv_timeout(timeout).expect("mic event");
+            if guests != last {
+                last = guests.clone();
+                return guests;
+            }
+        };
+
+        let mut remote = worker_hub.join("Surface");
+        remote.set_active(true);
+        assert_eq!(next(), serde_json::json!(["Surface"]));
+        // One failed status, then a real change: no empty report may come between them.
+        fail_once.store(true, Ordering::SeqCst);
+        saw_failure.recv_timeout(timeout).expect("failed status");
+        let mut local = local_hub.join("Local");
+        local.set_active(true);
+        assert_eq!(next(), serde_json::json!(["Local", "Surface"]));
+        drop(local);
+        assert_eq!(next(), serde_json::json!(["Surface"]));
+        // The worker crashes and stays away, then comes back.
+        *endpoint.lock() = None;
+        drop(server);
+        assert_eq!(next(), serde_json::json!([]));
+        let restarted = start();
+        *endpoint.lock() = Some(restarted.endpoint());
+        assert_eq!(next(), serde_json::json!(["Surface"]));
+    }
+
+    #[test]
     fn delegates_lifecycle_pairing_policy_and_revocation_to_external_worker() {
         use ferryx_rd_host::worker_control::WorkerControlServer;
 
@@ -1803,6 +2536,10 @@ mod tests {
         let worker_registry = Arc::new(GuestRegistry::default());
         let worker_allow_input = Arc::new(AtomicBool::new(true));
         let worker_allow_clipboard = Arc::new(AtomicBool::new(true));
+        let worker_allow_microphone = Arc::new(AtomicBool::new(false));
+        let worker_hub = Arc::new(fake_mic_hub(Arc::new(AtomicU8::new(
+            MicSinkState::Ready as u8,
+        ))));
         let mut server = WorkerControlServer::bind(
             "WIN-SYSTEM-HOST".into(),
             19730,
@@ -1812,6 +2549,10 @@ mod tests {
             Arc::clone(&worker_registry),
             Arc::clone(&worker_allow_input),
             Arc::clone(&worker_allow_clipboard),
+            Some(ferryx_rd_host::worker_control::WorkerControlMic {
+                allow_microphone: Arc::clone(&worker_allow_microphone),
+                hub: Arc::clone(&worker_hub),
+            }),
         )
         .expect("bind worker control");
         let endpoint = server.endpoint();
@@ -1850,12 +2591,20 @@ mod tests {
             .expect("local load")
             .is_some());
 
-        let updated = host.set(true, false, true).expect("update policy");
+        let updated = host.set(true, false, true, true).expect("update policy");
         assert!(
             updated.enabled && updated.running && !updated.allow_input && updated.allow_clipboard
         );
+        assert!(updated.allow_microphone);
         assert!(!worker_allow_input.load(Ordering::SeqCst));
         assert!(worker_allow_clipboard.load(Ordering::SeqCst));
+        assert!(worker_allow_microphone.load(Ordering::SeqCst));
+        // The worker's guests, not the daemon's, are the ones talking.
+        let mut guest = worker_hub.join("Phone");
+        guest.set_active(true);
+        let talking = host.state().mic.expect("mic state");
+        assert_eq!(talking.active_guests, vec!["Phone".to_owned()]);
+        guest.set_active(false);
 
         // Also seed daemon local store so revoke_device proves both stores are cleared.
         let _ = pairing_for_device(&daemon_store, "device-air", "MacBook Air").expect("seed");
@@ -1874,10 +2623,11 @@ mod tests {
             "RD_NOT_FOUND"
         );
 
-        let disabled = host.set(false, false, true).expect("disable");
+        let disabled = host.set(false, false, true, false).expect("disable");
         assert!(!disabled.enabled && !disabled.running);
         assert!(!worker_allow_input.load(Ordering::SeqCst));
         assert!(!worker_allow_clipboard.load(Ordering::SeqCst));
+        assert!(!worker_allow_microphone.load(Ordering::SeqCst));
         assert_eq!(
             host.pair("device-air", "Air").unwrap_err().code,
             "RD_HOST_DISABLED"
@@ -1904,13 +2654,17 @@ mod tests {
             worker_registry,
             Arc::new(AtomicBool::new(true)),
             Arc::new(AtomicBool::new(true)),
+            None,
         )
         .expect("bind worker control");
         let endpoint = server.endpoint();
 
         let host = RemoteDesktopHost::new(Some(daemon_dir.path().to_path_buf()));
         host.set_test_worker_control_probe(Arc::new(move || Some(endpoint.clone())));
-        assert!(host.state().running);
+        let state = host.state();
+        assert!(state.running);
+        // A worker that predates microphones reports no guests talking.
+        assert!(state.mic.expect("mic state").active_guests.is_empty());
 
         server.stop();
         // With the worker gone the in-process host stands by; nothing is started until asked.
@@ -1918,7 +2672,7 @@ mod tests {
         assert!(standby.running && standby.error.is_none());
         assert!(host.inner.lock().running.is_none());
         let disabled = host
-            .set(false, true, true)
+            .set(false, true, true, false)
             .expect("disable after worker stop");
         assert!(!disabled.enabled && !disabled.running);
     }
@@ -1941,7 +2695,7 @@ mod tests {
         host.restore();
         let idle = host.state();
         assert!(idle.enabled && idle.running && idle.error.is_none());
-        let updated = host.set(true, false, true).expect("update policy");
+        let updated = host.set(true, false, true, false).expect("update policy");
         assert!(updated.running && !updated.allow_input);
         assert_eq!(probes.load(Ordering::SeqCst), 0);
         assert!(host.inner.lock().running.is_none());

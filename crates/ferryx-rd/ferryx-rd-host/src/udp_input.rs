@@ -12,8 +12,10 @@ impl HostServer {
     /// The only consumer of a registered peer's datagrams. Socket reads are
     /// owned by `UdpRecoveryRoutes::drain`; each packet is authenticated once
     /// with the session c2h cipher and dispatched by type, so recovery NACKs,
-    /// input batches and direct path echoes never consume or desynchronize
-    /// each other. `echo` is given when the peer measures by echo.
+    /// input batches, direct path echoes and microphone frames never consume
+    /// or desynchronize each other. `echo` is given when the peer measures by
+    /// echo. `MicFrame`s are only queued here; the mic hub's pacer decodes
+    /// them.
     pub(super) fn receive_udp_datagrams(
         &self,
         peer: SocketAddr,
@@ -21,6 +23,7 @@ impl HostServer {
         nacks: Option<&mpsc::SyncSender<ferryx_rd_proto::FrameNack>>,
         mut input: Option<UdpInputSink<'_>>,
         mut echo: Option<&mut super::direct_path::DirectPathHost>,
+        mut mic: Option<&mut MicGuest>,
     ) -> Result<(), SessionError> {
         let packets = self
             .udp_recovery
@@ -74,6 +77,14 @@ impl HostServer {
                         }
                     }
                 }
+                PacketType::MicFrame => {
+                    let Some(mic) = mic.as_deref_mut() else {
+                        continue;
+                    };
+                    if let Ok(frame) = ferryx_rd_proto::MicFrame::decode(&payload) {
+                        mic.push(frame, Instant::now());
+                    }
+                }
                 _ => {}
             }
         }
@@ -121,6 +132,7 @@ mod tests {
             consent_sender: Some(consent),
             allow_input: Arc::new(AtomicBool::new(true)),
             allow_clipboard: Arc::new(AtomicBool::new(true)),
+            allow_microphone: Arc::new(AtomicBool::new(false)),
             max_udp_payload_bytes: DEFAULT_MAX_UDP_PAYLOAD_BYTES,
         })
         .unwrap();
@@ -210,6 +222,7 @@ mod tests {
                     echo: false,
                     permissions,
                 }),
+                None,
                 None,
             )
             .unwrap();

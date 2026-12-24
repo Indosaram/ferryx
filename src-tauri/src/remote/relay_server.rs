@@ -9,10 +9,10 @@
 //!   channel.
 //! - `GET /tunnel/data/:session_id`   - the desktop daemon opens one of these
 //!   per session, in response to a control-channel notification.
-//! - `GET /tunnel/client/:session_id` - the remote client opens one of these
-//!   to attach to the session. Once both the data and client sockets are
-//!   present the relay proxies frames between them, bidirectionally, until
-//!   either side disconnects.
+//! - `GET /tunnel/opaque/:session_id` - the remote client opens one of these
+//!   to splice an end-to-end encrypted Noise IK session with the desktop daemon.
+//!   Plaintext `/host/*` proxy routes and `/tunnel/client/*` are removed and
+//!   unconditionally answered with `426 UPGRADE_REQUIRED` (`E2E_REQUIRED`).
 //!
 //! Control channels authenticate by Ed25519 challenge-response, or by a
 //! configured legacy Machine Token. Data and client
@@ -1951,6 +1951,7 @@ impl RelayState {
         fresh
     }
 
+    #[cfg(test)]
     async fn authorize_device_token(
         &self,
         machine_id: &str,
@@ -2621,6 +2622,7 @@ impl RelayState {
 
     /// True when the machine's live control generation advertised `capability`. A reconnect
     /// replaces the channel, so nothing advertised by an earlier generation survives it.
+    #[cfg(test)]
     fn machine_supports(&self, machine: &str, capability: &str) -> bool {
         self.inner
             .control_channels
@@ -3339,6 +3341,14 @@ async fn attach_session(
 
     if !authorized_by_account {
         // Reached only with `?e2e=1`: the bearer must be a device token this machine accepts.
+        if state.device_token_locked_out(ip) {
+            return crate::account::service::ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "RATE_LIMITED",
+                "too many refused device tokens from this source",
+            )
+            .into_response();
+        }
         let unauthorized = || {
             crate::account::service::ApiError::new(
                 StatusCode::UNAUTHORIZED,
@@ -3350,12 +3360,13 @@ async fn attach_session(
         let Some(token) = device_bearer(&headers).map(str::to_owned) else {
             return unauthorized();
         };
-        match state
-            .authorize_device_token(&request.machine_id, &token)
-            .await
-        {
-            Ok(true) => {}
-            Ok(false) => return unauthorized(),
+        match state.check_device_token(&request.machine_id, &token).await {
+            Ok(DeviceTokenCheck::Authorized) => {}
+            Ok(DeviceTokenCheck::Refused) => {
+                state.record_device_token_refusal(ip);
+                return unauthorized();
+            }
+            Ok(DeviceTokenCheck::RefusedCached) => return unauthorized(),
             Err(status) => return device_token_unconfirmed(status),
         }
         if let Some(account) = account_state
@@ -4625,13 +4636,11 @@ pub fn relay_router_with_account(
         .route("/healthz", get(healthz_handler))
         .route("/api/v1/pair/exchange", post(pair_exchange_handler))
         .route("/api/v1/attach/session", post(attach_session_handler))
-        // Legacy plaintext relay proxy routes are removed: every `/host/{machine}/api/v1/*`
-        // request unconditionally answers 426 `E2E_REQUIRED` instead of falling through to the
-        // static SPA fallback.
-        .route(
-            "/host/{machine_id}/api/v1/{*path}",
-            any(legacy_plaintext_refused),
-        )
+        // Legacy plaintext relay proxy routes are removed: every `/host/{machine}` or
+        // `/host/{machine}/*` request unconditionally answers 426 `E2E_REQUIRED` instead of
+        // falling through to the `404` fallback.
+        .route("/host/{machine_id}", any(legacy_plaintext_refused))
+        .route("/host/{machine_id}/{*path}", any(legacy_plaintext_refused))
         .route("/tunnel/control", get(control_handler))
         .route("/tunnel/data/{session_id}", get(data_handler))
         .route("/tunnel/opaque/{session_id}", get(opaque_handler))
@@ -4639,9 +4648,7 @@ pub fn relay_router_with_account(
         .route("/install.ps1", get(install_ps1_handler))
         .route("/download/version", get(download_version_handler))
         .route("/download/{artifact}", get(download_cli_artifact_handler))
-        .fallback(axum::routing::get(
-            crate::remote::server::serve_static_or_index,
-        ))
+        .fallback(crate::remote::server::remote_fallback)
         .with_state(state)
         .merge(crate::remote::account_grants::grant_gate_router(grant_gate));
 
@@ -17378,5 +17385,104 @@ pub(crate) mod tests {
         );
         close_control(&state, control).await;
         relay.abort();
+    }
+
+    #[tokio::test]
+    async fn legacy_host_routes_including_bare_and_no_trailing_slash_return_426() {
+        let (base, server) = spawn_test_relay().await;
+        let http_base = base.replace("ws://", "http://");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+
+        for path in [
+            "/host/m1",
+            "/host/m1/api/v1",
+            "/host/m1/api/v1/resources",
+            "/host/m1/other",
+        ] {
+            let response = client
+                .get(format!("{http_base}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UPGRADE_REQUIRED,
+                "legacy host path {path} must return 426 E2E_REQUIRED"
+            );
+            let body: serde_json::Value = response.json().await.unwrap();
+            assert_eq!(body["error"]["code"], "E2E_REQUIRED", "path={path}");
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn attach_session_locks_out_ip_after_repeated_device_token_refusals() {
+        let state = test_state(vec![]);
+        let (_generation, mut notices, _grants) =
+            state.register_control_channel("owned-machine".into());
+        let tmp = tempfile::tempdir().unwrap();
+        let account = test_account_state(
+            tmp.path(),
+            "user-1",
+            "user-session-token",
+            "owned-machine",
+            "other-machine",
+        );
+        let (base, server) =
+            spawn_test_relay_with_account_state(state.clone(), Some(account)).await;
+        let http_base = base.replace("ws://", "http://");
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+
+        for attempt in 0..5 {
+            let request = tokio::spawn({
+                let client = client.clone();
+                let url = format!("{http_base}/api/v1/attach/session?e2e=1");
+                async move {
+                    client
+                        .post(url)
+                        .bearer_auth(format!("bad-token-{attempt}"))
+                        .json(&serde_json::json!({ "machineId": "owned-machine" }))
+                        .send()
+                        .await
+                }
+            });
+            let (line, mut data) = next_machine_request(&base, &mut notices).await;
+            assert_eq!(line, DEVICE_PROBE_REQUEST_LINE);
+            reply_http(&mut data, StatusCode::UNAUTHORIZED, b"").await;
+
+            let response = timeout(Duration::from_secs(5), request)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        // The 6th attempt from the same IP must be rejected with 429 without probing the machine.
+        let locked = client
+            .post(format!("{http_base}/api/v1/attach/session?e2e=1"))
+            .bearer_auth("bad-token-6")
+            .json(&serde_json::json!({ "machineId": "owned-machine" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(locked.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body: serde_json::Value = locked.json().await.unwrap();
+        assert_eq!(body["code"], "RATE_LIMITED");
+        assert!(matches!(
+            notices.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        server.abort();
     }
 }

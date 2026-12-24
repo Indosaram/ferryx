@@ -39,6 +39,10 @@ function run(command, args) {
 
 run("bun", ["scripts/fetch-ffmpeg.mjs"]);
 
+// The FerryxMic virtual microphone driver: staged only from a verified signed package, otherwise
+// the payload is emptied and the bundle carries no driver (never an unsigned one).
+run("bun", ["scripts/drivers/stage-mic-drivers.mjs"]);
+
 if (process.env.FERRYX_ENGINE_STAGED === "1") {
   // The release script already staged every platform it packages.
   console.log("before-build: the release pipeline staged the Chromium engine; skipping the hook stage");

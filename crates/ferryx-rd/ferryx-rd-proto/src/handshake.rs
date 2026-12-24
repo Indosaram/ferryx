@@ -53,8 +53,13 @@ impl Capabilities {
     pub const HOST_OS_MACOS: Self = Self(1 << 29);
     pub const HOST_OS_WINDOWS: Self = Self(1 << 30);
     pub const HOST_OS_LINUX: Self = Self(1 << 31);
+    /// Client-to-host microphone uplink (`PacketType::MicFrame`, `Mic*` control messages).
+    pub const MIC_UPLINK: Self = Self(1 << 32);
+    /// The host says when it cannot inject keyboard and mouse input
+    /// (`ControlMessage::InputUnavailable`), as opposed to refusing it by policy.
+    pub const INPUT_STATUS: Self = Self(1 << 33);
     /// The client measures direct path candidates with echo datagrams and names the one media
-    /// moves to; used only together with `DIRECT_PATH`. Bits 32 and 33 belong to other features.
+    /// moves to; used only together with `DIRECT_PATH`.
     pub const DIRECT_PATH_ECHO: Self = Self(1 << 34);
 
     pub const fn empty() -> Self {
@@ -125,7 +130,9 @@ impl Capabilities {
                 | Self::INPUT_ECHO.0
                 | Self::CLIPBOARD_TEXT_CHUNK.0
                 | Self::UNICODE_TEXT.0
-                | Self::WHEEL_UNIT.0,
+                | Self::WHEEL_UNIT.0
+                | Self::MIC_UPLINK.0
+                | Self::INPUT_STATUS.0,
         )
     }
 

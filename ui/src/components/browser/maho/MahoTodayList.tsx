@@ -22,7 +22,7 @@ export type MahoTodayListProps = {
   spaceId?: string;
   activeBrowserId?: string | null;
   onActivateTab?: (browserId: string) => void;
-  /** Absent on a host with no pane system (the remote web client); the row then omits the action. */
+  /** Absent on a host with no pane system (the mobile app); the row then omits the action. */
   onOpenBesideTerminal?: (browserId: string) => void;
   /** A row's x ended this tab's session; the host drops any pane that still shows it. */
   onSessionClosed?: (browserId: string) => void;

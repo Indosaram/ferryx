@@ -34,6 +34,8 @@ pub struct SessionStats {
 pub struct SessionInfo {
     pub host_status: Option<HostStatus>,
     pub permissions: Option<GuestPermissions>,
+    /// The host said it cannot inject keyboard and mouse input for this session.
+    pub input_unavailable: bool,
     pub ended: Option<SessionEndReason>,
     pub secure_attention_response: Option<SecureAttentionResponse>,
     pub pairing_trust: Option<PairingTrust>,

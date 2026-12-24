@@ -593,6 +593,41 @@ describe("commands", () => {
     expect(invoke).toHaveBeenCalledWith("cmd_rd_surface_detach", { rdSessionId: "rd-9" });
   });
 
+  it("never leaves a surface behind when a pane closes during its attach", async () => {
+    const bounds = { x: 0, y: 0, width: 800, height: 600, scaleFactor: 1 };
+    // The backend stores the surface only when its creation ends; detach empties the slot.
+    let slot: number | null = null;
+    const finishAttach: Array<() => void> = [];
+    invoke.mockImplementation((command: string) => {
+      if (command === "cmd_rd_surface_detach") slot = null;
+      if (command !== "cmd_rd_surface_attach") return Promise.resolve(undefined);
+      const id = finishAttach.length + 1;
+      return new Promise((resolve) => {
+        finishAttach.push(() => {
+          slot = id;
+          resolve({ backend: "wgpu", reason: null });
+        });
+      });
+    });
+
+    const attached = rdSurfaceAttach("rd-order", bounds);
+    const detached = rdSurfaceDetach("rd-order");
+    finishAttach[0]();
+    await Promise.all([attached, detached]);
+    expect(slot).toBeNull();
+
+    // A new pane may attach before the old one is gone; only its surface may stay.
+    const first = rdSurfaceAttach("rd-order", bounds);
+    const closed = rdSurfaceDetach("rd-order");
+    const second = rdSurfaceAttach("rd-order", bounds);
+    finishAttach[1]();
+    await Promise.all([first, closed]);
+    await vi.waitFor(() => expect(finishAttach).toHaveLength(3));
+    finishAttach[2]();
+    await second;
+    expect(slot).toBe(3);
+  });
+
   it("reads display refresh and forwards changes with an unlisten callback", async () => {
     const refresh = { refreshHz: 75, millihertz: 75000, monitorName: null, source: "monitor" };
     invoke.mockResolvedValueOnce(refresh);
@@ -616,9 +651,9 @@ describe("commands", () => {
 
   it("surfaces structured errors and maps them by code", async () => {
     invoke.mockRejectedValueOnce({ code: "RD_HOST_DISABLED", message: "disabled", details: {} });
-    const error = await rdHostSet({ enabled: true, allowInput: false, allowClipboard: false }).catch((err: unknown) => err);
+    const error = await rdHostSet({ enabled: true, allowInput: false, allowClipboard: false, allowMicrophone: false }).catch((err: unknown) => err);
     expect(error).toMatchObject({ code: "RD_HOST_DISABLED" });
-    expect(invoke).toHaveBeenCalledWith("cmd_rd_host_set", { enabled: true, allowInput: false, allowClipboard: false });
+    expect(invoke).toHaveBeenCalledWith("cmd_rd_host_set", { enabled: true, allowInput: false, allowClipboard: false, allowMicrophone: false });
     expect(rdErrorMessage({ code: "RD_HOST_DISABLED", message: "x" })).toMatch(/turned off/);
     expect(rdErrorMessage({ code: "OTHER", message: "raw message" })).toBe("raw message");
   });

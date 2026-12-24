@@ -109,6 +109,7 @@ pub struct MuxEntry {
     pub client: Arc<RelayMuxClient>,
     /// The route the mux was dialed over; see [`Self::current_path`].
     pub path: AttachPath,
+    pub direct_epoch: Option<u64>,
 }
 
 impl MuxEntry {
@@ -120,7 +121,7 @@ impl MuxEntry {
 
 #[derive(Clone)]
 enum DialOutcome {
-    Ready(MuxEntry),
+    Ready(MuxEntry, u64),
     Unsupported,
     Failed(ClientError),
 }
@@ -249,16 +250,23 @@ impl PromotePermit {
     /// (`None`). Returns the promoted [`AttachPath`] only when the registry's live entry was
     /// actually swapped from the original slot to the faster path.
     pub fn finish(self, outcome: Option<(Arc<RelayMuxClient>, AttachPath)>) -> Option<AttachPath> {
-        self.finish_at(outcome, Instant::now())
+        self.finish_with_epoch(outcome.map(|(client, path)| (client, path, None)))
+    }
+
+    pub fn finish_with_epoch(
+        self,
+        outcome: Option<(Arc<RelayMuxClient>, AttachPath, Option<u64>)>,
+    ) -> Option<AttachPath> {
+        self.finish_with_epoch_at(outcome, Instant::now())
     }
 
     /// [`Self::finish`] for a relay promotion: the dialed mux replaces the live relay mux only if
     /// it is about as fast. A refusal is a failed attempt and backs off like one.
     pub async fn finish_if_as_fast(
         self,
-        dialed: Option<(Arc<RelayMuxClient>, AttachPath)>,
+        dialed: Option<(Arc<RelayMuxClient>, AttachPath, Option<u64>)>,
     ) -> Option<AttachPath> {
-        let Some((candidate, path)) = dialed else {
+        let Some((candidate, path, direct_epoch)) = dialed else {
             return self.finish(None);
         };
         let relay = self
@@ -289,12 +297,20 @@ impl PromotePermit {
                 return self.finish(None);
             }
         }
-        self.finish(Some((candidate, path)))
+        self.finish_with_epoch(Some((candidate, path, direct_epoch)))
     }
 
     pub(crate) fn finish_at(
-        mut self,
+        self,
         outcome: Option<(Arc<RelayMuxClient>, AttachPath)>,
+        now: Instant,
+    ) -> Option<AttachPath> {
+        self.finish_with_epoch_at(outcome.map(|(client, path)| (client, path, None)), now)
+    }
+
+    pub(crate) fn finish_with_epoch_at(
+        mut self,
+        outcome: Option<(Arc<RelayMuxClient>, AttachPath, Option<u64>)>,
         now: Instant,
     ) -> Option<AttachPath> {
         self.active = false;
@@ -324,12 +340,18 @@ impl PromotePermit {
                 }
             };
             match (still_same_base, outcome) {
-                (true, Some((client, path))) if accepted_target(path) && client.is_live() => {
+                (true, Some((client, path, direct_epoch)))
+                    if accepted_target(path) && client.is_live() =>
+                {
                     let new_id = reg.alloc_slot_id();
                     let old = reg.live.insert(
                         self.key.clone(),
                         LiveSlot {
-                            entry: MuxEntry { client, path },
+                            entry: MuxEntry {
+                                client,
+                                path,
+                                direct_epoch,
+                            },
                             id: new_id,
                         },
                     );
@@ -348,9 +370,9 @@ impl PromotePermit {
                     });
                     state.failures = state.failures.saturating_add(1);
                     state.next_promote_at = now + promote_backoff(state.failures);
-                    (None, failed.map(|(client, _)| client))
+                    (None, failed.map(|(client, _, _)| client))
                 }
-                (false, stale) => (None, stale.map(|(client, _)| client)),
+                (false, stale) => (None, stale.map(|(client, _, _)| client)),
             }
         };
 
@@ -681,6 +703,47 @@ pub fn evict_generation_if_dead(lane: MuxLane, host_id: &str, generation: u64) -
     evict_generation_if_dead_in(lane.registry(), host_id, generation)
 }
 
+fn evict_dead_slot_in(
+    registry: &Mutex<Registry>,
+    host_id: &str,
+    generation: u64,
+    slot_id: u64,
+) -> Option<Option<u64>> {
+    let key = MuxKey {
+        host_id: host_id.to_owned(),
+        generation,
+    };
+    let removed = {
+        let mut reg = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(slot) = reg.live.get(&key) else {
+            return None;
+        };
+        if slot.id != slot_id || slot.entry.client.is_live() {
+            return None;
+        }
+        reg.legacy_no_mux.remove(&key);
+        reg.promote.remove(&key);
+        reg.promoting.remove(&key);
+        reg.live.remove(&key).map(|slot| slot.entry)
+    };
+    removed.map(|entry| {
+        entry.client.mark_dead();
+        entry.direct_epoch
+    })
+}
+
+/// Evicts `(host_id, generation)` ONLY if its current registry slot is still `slot_id` and that
+/// mux is already dead. Returns `Some(direct_epoch)` only when this call evicted that exact dead
+/// slot, preventing a stale request from tearing down a newer direct route epoch.
+pub fn evict_dead_slot(
+    lane: MuxLane,
+    host_id: &str,
+    generation: u64,
+    slot_id: u64,
+) -> Option<Option<u64>> {
+    evict_dead_slot_in(lane.registry(), host_id, generation, slot_id)
+}
+
 fn evict_direct_for_host_in(registry: &Mutex<Registry>, host_id: &str) {
     let removed: Vec<MuxEntry> = {
         let mut reg = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -802,6 +865,7 @@ pub enum OpenChannelOutcome {
     Stream {
         stream: RelayMuxStream,
         path: AttachPath,
+        slot_id: u64,
         reused: bool,
     },
     UseLegacy,
@@ -817,7 +881,7 @@ where
         Output = Result<(Arc<RelayMuxClient>, AttachPath), Result<MuxHandshakeError, ClientError>>,
     >,
 {
-    open_lane_channel_with(MuxLane::Interactive, key, dial).await
+    open_channel_in(&GLOBAL_RELAY_MUXES, key, mux_enabled(), dial).await
 }
 
 /// [`open_channel_with`] on the mux of `lane`, dialed on its first use.
@@ -829,10 +893,14 @@ pub async fn open_lane_channel_with<F, Fut>(
 where
     F: FnOnce() -> Fut,
     Fut: Future<
-        Output = Result<(Arc<RelayMuxClient>, AttachPath), Result<MuxHandshakeError, ClientError>>,
+        Output = Result<
+            (Arc<RelayMuxClient>, AttachPath, Option<u64>),
+            Result<MuxHandshakeError, ClientError>,
+        >,
     >,
 {
-    let outcome = open_channel_in(lane.registry(), key.clone(), mux_enabled(), dial).await?;
+    let outcome = open_channel_in_inner_epoch(lane.registry(), key.clone(), mux_enabled(), None, dial)
+        .await?;
     let dialed = matches!(outcome, OpenChannelOutcome::Stream { reused: false, .. });
     if lane == MuxLane::Bulk && dialed {
         tokio::spawn(close_when_idle(lane.registry(), key));
@@ -917,6 +985,28 @@ where
         Output = Result<(Arc<RelayMuxClient>, AttachPath), Result<MuxHandshakeError, ClientError>>,
     >,
 {
+    open_channel_in_inner_epoch(registry, key, enabled, now_override, || async move {
+        dial().await.map(|(client, path)| (client, path, None))
+    })
+    .await
+}
+
+async fn open_channel_in_inner_epoch<F, Fut>(
+    registry: &Mutex<Registry>,
+    key: MuxKey,
+    enabled: bool,
+    now_override: Option<Instant>,
+    dial: F,
+) -> Result<OpenChannelOutcome, ClientError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<
+        Output = Result<
+            (Arc<RelayMuxClient>, AttachPath, Option<u64>),
+            Result<MuxHandshakeError, ClientError>,
+        >,
+    >,
+{
     if !enabled {
         return Ok(OpenChannelOutcome::UseLegacy);
     }
@@ -973,6 +1063,7 @@ where
                     .map(|stream| OpenChannelOutcome::Stream {
                         stream,
                         path: slot.entry.current_path(),
+                        slot_id: slot.id,
                         reused: true,
                     })
             }) {
@@ -1041,7 +1132,10 @@ async fn run_dial<F, Fut>(
 where
     F: FnOnce() -> Fut,
     Fut: Future<
-        Output = Result<(Arc<RelayMuxClient>, AttachPath), Result<MuxHandshakeError, ClientError>>,
+        Output = Result<
+            (Arc<RelayMuxClient>, AttachPath, Option<u64>),
+            Result<MuxHandshakeError, ClientError>,
+        >,
     >,
 {
     let mut cleanup = DialCleanup {
@@ -1050,8 +1144,12 @@ where
         tx: Some(tx),
     };
     let outcome = match dial().await {
-        Ok((client, path)) => {
-            let entry = MuxEntry { client, path };
+        Ok((client, path, direct_epoch)) => {
+            let entry = MuxEntry {
+                client,
+                path,
+                direct_epoch,
+            };
             let settled_at = now_override.unwrap_or_else(Instant::now);
             let mut reg = registry.lock().unwrap_or_else(|p| p.into_inner());
             let slot_id = reg.alloc_slot_id();
@@ -1075,7 +1173,7 @@ where
             } else {
                 reg.promote.remove(key);
             }
-            DialOutcome::Ready(entry)
+            DialOutcome::Ready(entry, slot_id)
         }
         Err(Ok(MuxHandshakeError::Unsupported)) => {
             let mut reg = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -1126,12 +1224,13 @@ where
 
 fn finish_dial_outcome(outcome: DialOutcome) -> Result<OpenChannelOutcome, ClientError> {
     match outcome {
-        DialOutcome::Ready(entry) => entry
+        DialOutcome::Ready(entry, slot_id) => entry
             .client
             .open_stream()
             .map(|stream| OpenChannelOutcome::Stream {
                 stream,
                 path: entry.current_path(),
+                slot_id,
                 reused: false,
             })
             .map_err(|error| {

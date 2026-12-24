@@ -12,6 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::guests::{self, GuestCommand, GuestRegistry, GuestSession, PendingRequest};
+use crate::mic_hub::{MicGuest, MicMixerHub};
 use ferryx_rd_net::{
     BootstrapLockout, DatagramCipher, Direction, PskIdentity, TlsPskError, TlsPskServer,
     BOOTSTRAP_IDENTITY, PAIRING_IDENTITY_PREFIX,
@@ -45,6 +46,8 @@ use tracing::{debug, info, warn};
 use crate::display_mode::{DisplayModeError, DisplayModeRegistry, UnsupportedBackend};
 use uuid::Uuid;
 
+#[cfg(target_os = "macos")]
+use crate::audio_stall;
 #[cfg(target_os = "linux")]
 use crate::capture_linux::{CaptureConfig as LinuxCaptureConfig, LinuxCapture};
 #[cfg(target_os = "macos")]
@@ -589,6 +592,9 @@ pub struct HostConfig {
     pub output_name: Option<String>,
     pub allow_input: Arc<AtomicBool>,
     pub allow_clipboard: Arc<AtomicBool>,
+    /// Whether guests may talk into this host's virtual microphone. Off by
+    /// default; separate from `GuestPermissions::audio`, which governs playback.
+    pub allow_microphone: Arc<AtomicBool>,
     /// Maximum UDP payload (before the encrypted envelope) this host may emit.
     /// Every sender chunk, fragment and pacing figure derives from it.
     /// Standalone LAN/Tailscale defaults to [`DEFAULT_MAX_UDP_PAYLOAD_BYTES`];
@@ -635,6 +641,7 @@ impl HostConfig {
             consent_sender: None,
             allow_input: Arc::new(AtomicBool::new(true)),
             allow_clipboard: Arc::new(AtomicBool::new(true)),
+            allow_microphone: Arc::new(AtomicBool::new(false)),
             max_udp_payload_bytes: DEFAULT_MAX_UDP_PAYLOAD_BYTES,
         })
     }
@@ -681,6 +688,7 @@ impl HostConfig {
             consent_sender: None,
             allow_input: Arc::new(AtomicBool::new(true)),
             allow_clipboard: Arc::new(AtomicBool::new(true)),
+            allow_microphone: Arc::new(AtomicBool::new(false)),
             max_udp_payload_bytes: DEFAULT_MAX_UDP_PAYLOAD_BYTES,
         })
     }
@@ -755,6 +763,7 @@ impl HostConfig {
             consent_sender: None,
             allow_input: Arc::new(AtomicBool::new(true)),
             allow_clipboard: Arc::new(AtomicBool::new(true)),
+            allow_microphone: Arc::new(AtomicBool::new(false)),
             max_udp_payload_bytes: DEFAULT_MAX_UDP_PAYLOAD_BYTES,
         })
     }
@@ -779,7 +788,10 @@ impl SessionState {
             Self::Authenticated => {
                 matches!(
                     packet_type,
-                    PacketType::InputEvent | PacketType::InputBatch | PacketType::Control
+                    PacketType::InputEvent
+                        | PacketType::InputBatch
+                        | PacketType::Control
+                        | PacketType::MicFrame
                 )
             }
             Self::Closed => false,
@@ -900,6 +912,8 @@ pub struct SyntheticHostSpec {
     pub height: u32,
     /// Wall-clock spacing between synthetic frames.
     pub frame_interval: Duration,
+    /// Behave like a host whose platform input injector could not be created.
+    pub refuses_input: bool,
 }
 
 /// The interface addresses a direct path is offered on (see
@@ -960,6 +974,7 @@ struct SyntheticObserved {
 #[cfg(feature = "testing")]
 #[derive(Debug, Default)]
 pub struct SyntheticHostObserver {
+    refuses_input: bool,
     observed: Mutex<SyntheticObserved>,
     changed: std::sync::Condvar,
 }
@@ -2095,6 +2110,22 @@ impl Drop for MacCaptureOwner {
     }
 }
 
+/// See [`audio_stall::run`]: one audio restart at a time in this process.
+#[cfg(target_os = "macos")]
+static MAC_AUDIO_RESTARTING: AtomicBool = AtomicBool::new(false);
+
+/// The capture that stands in for lost audio; dropping it stops it.
+#[cfg(target_os = "macos")]
+struct MacStandInCapture {
+    _capture: ScreenCapture,
+}
+
+// SAFETY: it moves from the thread that started it to the one that keeps it, and only one of them
+// ever has it. ScreenCaptureKit itself hands it over from its own queue when the start completes,
+// and stopping it is a message to the stream that may come from any thread.
+#[cfg(target_os = "macos")]
+unsafe impl Send for MacStandInCapture {}
+
 #[cfg(target_os = "macos")]
 impl MacMediaHandle {
     fn spawn(
@@ -2249,28 +2280,44 @@ impl MediaSource for MacMediaSource {
                 .name("ferryx-rd-host-macos-audio".into())
                 .spawn(move || {
                     let slot = Arc::new(MacAudioSlot::default());
-                    while !audio_state.is_cancelled()
-                        && !audio_stopped.load(std::sync::atomic::Ordering::Acquire)
-                    {
-                        match capture_rx.audio.recv_timeout(Duration::from_secs(1)) {
-                            Ok(CaptureEvent::Audio {
+                    let restart_stop = Arc::clone(&audio_stopped);
+                    audio_stall::run(
+                        &capture_rx.audio,
+                        &MAC_AUDIO_RESTARTING,
+                        Instant::now,
+                        || {
+                            audio_state.is_cancelled()
+                                || audio_stopped.load(std::sync::atomic::Ordering::Acquire)
+                        },
+                        move || {
+                            let (capture, outputs) = ScreenCapture::start_audio_cancellable(
+                                config.display_id,
+                                &restart_stop,
+                                // Starting waits for a coreaudiod that is still coming up.
+                                Instant::now() + Duration::from_secs(10),
+                            )?;
+                            let capture = MacStandInCapture { _capture: capture };
+                            Ok::<_, crate::capture_macos::CaptureError>((capture, outputs.audio))
+                        },
+                        |event| {
+                            // The capture callback puts nothing else into the audio queue.
+                            let CaptureEvent::Audio {
                                 pcm_f32_le,
                                 captured_at,
-                            }) => {
-                                if !audio_ready.load(std::sync::atomic::Ordering::Acquire) {
-                                    continue;
-                                }
-                                slot.publish(captured_at, pcm_f32_le, Instant::now());
-                                match audio_sender.try_send(MediaEvent::MacAudio(Arc::clone(&slot)))
-                                {
-                                    Ok(()) | Err(mpsc::TrySendError::Full(_)) => {}
-                                    Err(mpsc::TrySendError::Disconnected(_)) => break,
-                                }
+                            } = event
+                            else {
+                                return true;
+                            };
+                            if !audio_ready.load(std::sync::atomic::Ordering::Acquire) {
+                                return true;
                             }
-                            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                            Err(mpsc::RecvTimeoutError::Timeout) | Ok(_) => {}
-                        }
-                    }
+                            slot.publish(captured_at, pcm_f32_le, Instant::now());
+                            !matches!(
+                                audio_sender.try_send(MediaEvent::MacAudio(Arc::clone(&slot))),
+                                Err(mpsc::TrySendError::Disconnected(_))
+                            )
+                        },
+                    );
                 })?;
             let mut awaiting_keyframe = true;
             let deadline = Instant::now() + Duration::from_secs(15);
@@ -3787,6 +3834,9 @@ struct StreamRestart {
 
 #[path = "direct_path.rs"]
 mod direct_path;
+#[cfg(test)]
+#[path = "mic_session_tests.rs"]
+mod mic_session_tests;
 #[path = "transport_recovery.rs"]
 mod transport_recovery;
 #[cfg(test)]
@@ -3826,7 +3876,10 @@ pub struct HostServer {
     _advertisement: Option<ferryx_rd_net::discovery::ServiceAdvertiser>,
     #[cfg(all(test, target_os = "linux"))]
     prepared_admission_input: Mutex<Option<LinuxInputInjector>>,
+    #[cfg(all(target_os = "linux", test))]
+    refuse_input_injection: std::sync::atomic::AtomicBool,
     display_modes: Arc<DisplayModeRegistry>,
+    mic_hub: Arc<MicMixerHub>,
 }
 
 #[cfg(test)]
@@ -3856,6 +3909,7 @@ fn host_guest_capabilities() -> Capabilities {
         | Capabilities::INPUT_ECHO
         | Capabilities::UNICODE_TEXT
         | Capabilities::WHEEL_UNIT
+        | Capabilities::INPUT_STATUS
         | Capabilities::current_host_os();
     #[cfg(target_os = "windows")]
     {
@@ -3889,8 +3943,21 @@ fn host_guest_capabilities() -> Capabilities {
     if crate::clipboard_linux::ClipboardBackend::detect().is_ok() {
         capabilities |= Capabilities::CLIPBOARD_IMAGE;
     }
+    if mic_uplink_advertised() {
+        capabilities |= Capabilities::MIC_UPLINK;
+    }
     capabilities
 }
+
+/// Whether this host advertises `Capabilities::MIC_UPLINK`: every host can
+/// receive `MicFrame`s; `MicStatus` tells the guest whether its virtual
+/// microphone is installed.
+pub fn mic_uplink_advertised() -> bool {
+    true
+}
+
+/// How often an active guest gets `MicStats`.
+const MIC_STATS_INTERVAL: Duration = Duration::from_secs(1);
 
 fn send_session_end(
     stream: &mut ferryx_rd_net::TlsPskStream<TcpStream>,
@@ -3940,6 +4007,18 @@ impl HostServer {
 
     pub fn sessions(&self) -> Vec<GuestSession> {
         self.guests.sessions()
+    }
+
+    /// The virtual-microphone mixer every session of this host feeds.
+    pub fn mic_hub(&self) -> &Arc<MicMixerHub> {
+        &self.mic_hub
+    }
+
+    /// Makes every session of this host feed `hub` instead of its own. A
+    /// host that is restarted keeps one hub, so its guests, sink state and
+    /// change listener survive the restart. Call before serving.
+    pub fn set_mic_hub(&mut self, hub: Arc<MicMixerHub>) {
+        self.mic_hub = hub;
     }
 
     pub fn kick_session(&self, id: &str) -> bool {
@@ -4091,7 +4170,10 @@ impl HostServer {
             pixel_height: spec.height.max(1),
             scale_factor_milli: 1_000,
         };
-        let observer = Arc::new(SyntheticHostObserver::default());
+        let observer = Arc::new(SyntheticHostObserver {
+            refuses_input: spec.refuses_input,
+            ..SyntheticHostObserver::default()
+        });
         let capture_audio = config.capture_audio;
         let source: Arc<dyn MediaSource> = Arc::new(SyntheticHostSource::new(
             &spec,
@@ -4445,7 +4527,10 @@ impl HostServer {
             _advertisement,
             #[cfg(all(test, target_os = "linux"))]
             prepared_admission_input: Mutex::new(None),
+            #[cfg(all(target_os = "linux", test))]
+            refuse_input_injection: std::sync::atomic::AtomicBool::new(false),
             display_modes,
+            mic_hub: Arc::new(MicMixerHub::system()),
         })
     }
 
@@ -4789,7 +4874,7 @@ impl HostServer {
         #[cfg(all(target_os = "linux", not(test)))]
         let output_name = self.config.output_name.clone();
         #[cfg(all(target_os = "linux", test))]
-        let prepared_input = tests::admission_input(self)?;
+        let prepared_input = tests::admission_input(self);
         // `config.display` is probed once when the host binds, so a resolution change
         // since then would map every pointer event into a stale rectangle. Read the
         // live output per connection and keep the bind-time geometry as the fallback.
@@ -4826,7 +4911,7 @@ impl HostServer {
                 LinuxInputInjector::new(geometry).map_err(SessionError::Io)?
             };
             #[cfg(all(target_os = "linux", test))]
-            let input = prepared_input;
+            let input = prepared_input.map_err(SessionError::Io)?;
             Ok(input)
         };
         // A synthetic test host records accepted input instead of driving a
@@ -4834,11 +4919,15 @@ impl HostServer {
         // accessibility permission or display.
         #[cfg(feature = "testing")]
         let input = match &self.synthetic {
+            Some(observer) if observer.refuses_input => InputDispatch::start(|| {
+                Err(SessionError::Io(io::ErrorKind::PermissionDenied.into()))
+            })?,
             Some(observer) => InputDispatch::start_recording(Arc::clone(observer))?,
             None => InputDispatch::start(create_input)?,
         };
         #[cfg(not(feature = "testing"))]
         let input = InputDispatch::start(create_input)?;
+        effective_permissions = input.limit(effective_permissions);
         // Establish the diagnostic clock before any session-local timestamps.
         let _trace = host_trace::enabled();
         let session_origin = Instant::now();
@@ -4913,6 +5002,11 @@ impl HostServer {
         let mut peer_has_stream_options = false;
         let mut last_sent_policy = self.config.host_policy();
         let mut input_disabled_warned = false;
+        // Present only when both sides negotiated MIC_UPLINK.
+        let mut mic: Option<MicGuest> = None;
+        let mut mic_enabled = false;
+        let mut mic_status_sent: Option<(bool, u64)> = None;
+        let mut next_mic_stats = Instant::now();
 
         let result = (|| -> Result<(), SessionError> {
             // If authenticated and media_receiver is set, we run UDP sending in a dedicated thread to avoid TCP blocking it.
@@ -5080,7 +5174,8 @@ impl HostServer {
                     } else {
                         let udp_lane = (peer_caps.contains(Capabilities::FEC_NACK)
                             || peer_caps.contains(Capabilities::UDP_INPUT)
-                            || direct_path::echo_negotiated(host_caps, peer_caps))
+                            || direct_path::echo_negotiated(host_caps, peer_caps)
+                            || mic.is_some())
                             && udp_peer.is_some()
                             && c2h_cipher.is_some();
                         if stream.read_needs_write()
@@ -5455,10 +5550,10 @@ impl HostServer {
                         send_session_end(&mut stream, peer_caps, reason)?;
                         break;
                     }
-                    let current = guests::intersect(
+                    let current = input.limit(guests::intersect(
                         grant_permissions,
                         self.permission_ceiling(host_caps, clipboard_sync),
-                    );
+                    ));
                     if current != effective_permissions {
                         if (effective_permissions.keyboard && !current.keyboard)
                             || (effective_permissions.mouse && !current.mouse)
@@ -5480,6 +5575,31 @@ impl HostServer {
                         effective_permissions = current;
                         audio_allowed.store(current.audio, Ordering::SeqCst);
                         send_permissions(&mut stream, peer_caps, current)?;
+                    }
+                    if let Some(mic) = mic.as_mut() {
+                        let granted = self.config.allow_microphone.load(Ordering::SeqCst);
+                        mic.set_active(granted && mic_enabled);
+                        let generation = self.mic_hub.generation();
+                        // Nothing to say until the first probe answers; the loop asks again.
+                        if mic_status_sent != Some((granted, generation))
+                            && self.mic_hub.status_ready()
+                        {
+                            send_tcp_control(
+                                &mut stream,
+                                ControlMessage::MicStatus(self.mic_hub.status(granted)),
+                            )?;
+                            mic_status_sent = Some((granted, generation));
+                        }
+                        let now = Instant::now();
+                        if mic.is_active() && now >= next_mic_stats {
+                            next_mic_stats = now + MIC_STATS_INTERVAL;
+                            if let Some(playout) = mic.playout() {
+                                send_tcp_control(
+                                    &mut stream,
+                                    ControlMessage::MicStats(playout.mic_stats(session_origin)),
+                                )?;
+                            }
+                        }
                     }
                     // UDP_INPUT sessions demultiplex registered traffic and preserve
                     // unknown endpoints in the shared admission inbox; legacy sessions
@@ -5524,7 +5644,7 @@ impl HostServer {
                     let input_lane = peer_caps.contains(Capabilities::UDP_INPUT);
                     // Echo requests arrive from the registered peer once media moved there.
                     let echo = direct_path::echo_negotiated(host_caps, peer_caps);
-                    if recovery || input_lane || echo {
+                    if recovery || input_lane || echo || mic.is_some() {
                         if let (Some(peer), Some(cipher)) = (udp_peer, c2h_cipher.as_mut()) {
                             self.receive_udp_datagrams(
                                 peer,
@@ -5537,6 +5657,7 @@ impl HostServer {
                                     permissions: effective_permissions,
                                 }),
                                 echo.then_some(&mut direct_path),
+                                mic.as_mut(),
                             )?;
                         }
                     }
@@ -6207,11 +6328,14 @@ impl HostServer {
                             self.config.pairing_store.save(record.clone())?;
                         }
                         provisional = None;
-                        effective_permissions = guests::intersect(
+                        effective_permissions = input.limit(guests::intersect(
                             grant_permissions,
                             self.permission_ceiling(host_caps, clipboard_sync),
-                        );
+                        ));
                         send_permissions(&mut stream, peer_caps, effective_permissions)?;
+                        if !input.available && peer_caps.contains(Capabilities::INPUT_STATUS) {
+                            send_tcp_control(&mut stream, ControlMessage::InputUnavailable)?;
+                        }
                         audio_allowed.store(effective_permissions.audio, Ordering::SeqCst);
                         let guest = GuestSession {
                             id: Uuid::new_v4().to_string(),
@@ -6225,6 +6349,13 @@ impl HostServer {
                         guest_guard = Some(guard);
                         display_lease = Some(self.display_modes.join());
                         guest_commands = Some(commands);
+                        if peer_caps.contains(Capabilities::MIC_UPLINK)
+                            && host_caps.contains(Capabilities::MIC_UPLINK)
+                        {
+                            mic = Some(self.mic_hub.join(guest.name.clone()));
+                            // The driver may have come or gone since the last probe.
+                            self.mic_hub.start_sink_refresh();
+                        }
                         active_guest = Some(guest);
                         state = SessionState::Authenticated;
                         if peer_caps.contains(Capabilities::PAIRING_TRUST) {
@@ -6273,6 +6404,16 @@ impl HostServer {
                             client = handshake.name,
                             "v3 handshake authenticated; UDP ciphers armed"
                         );
+                    }
+                    PacketType::MicFrame => {
+                        // TCP fallback for viewers without a datagram lane. A
+                        // frame from a guest that did not negotiate the uplink,
+                        // or a malformed one, is dropped without ending the session.
+                        if let (Some(mic), Ok(frame)) =
+                            (mic.as_mut(), ferryx_rd_proto::MicFrame::decode(payload))
+                        {
+                            mic.push(frame, Instant::now());
+                        }
                     }
                     PacketType::InputBatch => {
                         if !peer_caps.contains(Capabilities::UDP_INPUT) {
@@ -6412,6 +6553,7 @@ impl HostServer {
                             ControlMessage::RttPing(probe) => {
                                 send_tcp_control(&mut stream, ControlMessage::RttPong(probe))?
                             }
+                            ControlMessage::MicState(request) => mic_enabled = request.enabled,
                             ControlMessage::DirectPathOffer(offer) => {
                                 // Starts resolving the STUN servers before the answer needs them.
                                 let _ = ferryx_rd_net::direct_path::stun_servers_nonblocking();
@@ -6463,9 +6605,13 @@ impl HostServer {
                                 }
                             }
                             ControlMessage::SecureAttentionRequest(request) => {
-                                let result = self.guests.secure_attention(
-                                    active_guest.as_ref().ok_or(SessionError::PreAuth)?,
-                                );
+                                let guest = active_guest.as_ref().ok_or(SessionError::PreAuth)?;
+                                // A view-only session must not reach the secure desktop either.
+                                let result = if input.available {
+                                    self.guests.secure_attention(guest)
+                                } else {
+                                    ferryx_rd_proto::SecureAttentionResult::PermissionDenied
+                                };
                                 send_tcp_control(
                                     &mut stream,
                                     ControlMessage::SecureAttentionResponse(
@@ -6486,7 +6632,10 @@ impl HostServer {
                             | ControlMessage::CursorShape(_)
                             | ControlMessage::SecureAttentionResponse(_)
                             | ControlMessage::DisplayModeList(_)
-                            | ControlMessage::DisplayModeResult(_) => {
+                            | ControlMessage::DisplayModeResult(_)
+                            | ControlMessage::MicStatus(_)
+                            | ControlMessage::MicStats(_)
+                            | ControlMessage::InputUnavailable => {
                                 return Err(SessionError::PreAuth)
                             }
                             ControlMessage::DisplayModeRequest(request) => {
@@ -8153,6 +8302,8 @@ struct InputDispatch {
     queue: Arc<(Mutex<InputQueue>, std::sync::Condvar)>,
     acks: Receiver<InputAckMessage>,
     completed: thread::JoinHandle<()>,
+    /// False when the platform injector could not be created.
+    available: bool,
     /// Attached only by a synthetic test host: every event the host accepts is
     /// recorded here, on both the TCP and the UDP input lane, before any
     /// platform injection is attempted.
@@ -8166,7 +8317,10 @@ struct InputDispatch {
 /// injector, so its contract tests need neither uinput access, accessibility
 /// permission nor a display.
 enum InputWorker {
-    Platform(PlatformInput),
+    Platform(Box<PlatformInput>),
+    /// The platform injector could not be created: the session still streams, and the guest
+    /// is told it holds no keyboard or mouse.
+    Unavailable,
     /// A synthetic test host: accepted input is recorded by the dispatch, and
     /// nothing is injected.
     #[cfg(feature = "testing")]
@@ -8178,6 +8332,7 @@ impl InputWorker {
     fn inject(&mut self, event: &InputEvent) -> bool {
         match self {
             Self::Platform(input) => inject_input(event, |event| input.inject(event)),
+            Self::Unavailable => false,
             #[cfg(feature = "testing")]
             Self::RecordOnly => true,
         }
@@ -8186,6 +8341,7 @@ impl InputWorker {
     fn reset(&mut self) {
         match self {
             Self::Platform(input) => reset_input(input),
+            Self::Unavailable => {}
             #[cfg(feature = "testing")]
             Self::RecordOnly => {}
         }
@@ -8195,6 +8351,7 @@ impl InputWorker {
     fn flush_idle_text(&mut self, now: Instant) {
         match self {
             Self::Platform(input) => input.flush_idle_text(now),
+            Self::Unavailable => {}
             #[cfg(feature = "testing")]
             Self::RecordOnly => {}
         }
@@ -8233,6 +8390,7 @@ fn run_input_worker(
             // refresh, pointer reset) has nothing to apply and is dropped.
             QueuedInput::Job(job) => match input {
                 InputWorker::Platform(platform) => job(platform),
+                InputWorker::Unavailable => {}
                 #[cfg(feature = "testing")]
                 InputWorker::RecordOnly => {}
             },
@@ -8298,23 +8456,25 @@ impl InputDispatch {
             .spawn(move || {
                 let mut input = match create() {
                     Ok(input) => {
-                        let _ = ready_tx.send(Ok(()));
-                        InputWorker::Platform(input)
+                        let _ = ready_tx.send(true);
+                        InputWorker::Platform(Box::new(input))
                     }
                     Err(error) => {
-                        let _ = ready_tx.send(Err(error));
-                        return;
+                        warn!(%error, "input injection unavailable; serving this session view-only");
+                        let _ = ready_tx.send(false);
+                        InputWorker::Unavailable
                     }
                 };
                 run_input_worker(&mut input, &worker_queue, &worker_ack_tx);
             })?;
-        ready_rx.recv().map_err(|_| SessionError::MediaStopped)??;
+        let available = ready_rx.recv().map_err(|_| SessionError::MediaStopped)?;
         Ok(Self {
             ack_tx,
             applied,
             queue,
             acks,
             completed,
+            available,
             #[cfg(feature = "testing")]
             recorder: None,
         })
@@ -8344,6 +8504,7 @@ impl InputDispatch {
             queue,
             acks,
             completed,
+            available: true,
             recorder: Some(recorder),
         })
     }
@@ -8352,6 +8513,16 @@ impl InputDispatch {
     fn record(&self, events: &[InputEvent]) {
         if let Some(recorder) = &self.recorder {
             recorder.record_inputs(events);
+        }
+    }
+
+    /// Withdraws the input permissions this host cannot honour. Applies to what the session
+    /// is told and enforces, never to the grant stored for the pairing.
+    fn limit(&self, permissions: GuestPermissions) -> GuestPermissions {
+        GuestPermissions {
+            keyboard: permissions.keyboard && self.available,
+            mouse: permissions.mouse && self.available,
+            ..permissions
         }
     }
 
@@ -9748,6 +9919,7 @@ mod tests {
                     permissions,
                 }),
                 None,
+                None,
             )
             .unwrap();
         // Reliable barrier recovers a later lost move before the button job.
@@ -10485,6 +10657,12 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     pub(super) fn admission_input(server: &HostServer) -> io::Result<LinuxInputInjector> {
+        if server
+            .refuse_input_injection
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        }
         if let Some(input) = server.prepared_admission_input.lock().unwrap().take() {
             return Ok(input);
         }
@@ -11051,6 +11229,7 @@ mod tests {
             consent_sender: Some(consent_sender),
             allow_input: Arc::new(AtomicBool::new(true)),
             allow_clipboard: Arc::new(AtomicBool::new(true)),
+            allow_microphone: Arc::new(AtomicBool::new(false)),
             max_udp_payload_bytes: DEFAULT_MAX_UDP_PAYLOAD_BYTES,
         }
     }
@@ -11590,10 +11769,34 @@ mod tests {
 
     #[test]
     fn scripted_loopback_pairs_arms_ciphers_and_receives_ten_timestamped_frames() {
+        scripted_loopback(false, true);
+    }
+
+    /// A host that cannot create its input injector (no uinput access and no X server) used
+    /// to drop the connection right after TLS, which a viewer saw as an unexpected EOF.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_host_without_input_injection_streams_view_only() {
+        scripted_loopback(true, true);
+    }
+
+    /// An older viewer does not know the notice, so it must only get the withdrawn permissions.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_viewer_without_input_status_is_never_sent_the_notice() {
+        scripted_loopback(true, false);
+    }
+
+    fn scripted_loopback(refuse_input: bool, input_status: bool) {
+        let expect_notice = refuse_input && input_status;
         let directory = tempdir().unwrap();
         let store = PairingStore::new(directory.path().join("pairing-keys.json"));
         let (consent_tx, consent_rx) = mpsc::channel();
         let server = HostServer::bind_synthetic(test_config(store, consent_tx), 12).unwrap();
+        #[cfg(target_os = "linux")]
+        server
+            .refuse_input_injection
+            .store(refuse_input, std::sync::atomic::Ordering::SeqCst);
         let tcp_addr = server.tcp_addr().unwrap();
         let udp_addr = server.udp_addr().unwrap();
         let server_thread = thread::spawn(move || server.serve_n(1).unwrap());
@@ -11625,7 +11828,13 @@ mod tests {
             height: 0,
             scale: 1.0,
             version: PROTOCOL_VERSION,
-            capabilities: Capabilities::AUTHENTICATED_UDP_REGISTRATION,
+            capabilities: Capabilities::AUTHENTICATED_UDP_REGISTRATION
+                | Capabilities::GUEST_PERMISSIONS
+                | if input_status {
+                    Capabilities::INPUT_STATUS
+                } else {
+                    Capabilities::empty()
+                },
             pairing_id: grant.pairing_id,
             session_salt: salt,
         };
@@ -11634,11 +11843,65 @@ mod tests {
             .unwrap();
         packet.extend_from_slice(&handshake.encode().unwrap());
         tcp.write_frame(&packet).unwrap();
-        let ack = tcp.read_frame().unwrap();
-        assert_eq!(
-            decode_tcp_packet(&ack).0.packet_type,
-            PacketType::HandshakeAck
-        );
+        let mut acknowledged = false;
+        let mut permissions = None;
+        let mut unavailable = false;
+        for _ in 0..32 {
+            let frame = tcp.read_frame().unwrap();
+            let (header, payload) = decode_tcp_packet(&frame);
+            match header.packet_type {
+                PacketType::HandshakeAck => acknowledged = true,
+                PacketType::Control => match ControlMessage::decode(payload).unwrap() {
+                    ControlMessage::GuestPermissions(sent) => permissions = Some(sent),
+                    ControlMessage::InputUnavailable => unavailable = true,
+                    _ => {}
+                },
+                _ => {}
+            }
+            if acknowledged && permissions.is_some() && (unavailable || !expect_notice) {
+                break;
+            }
+        }
+        assert!(acknowledged);
+        let permissions = permissions.expect("host announces its permissions");
+        assert_eq!(unavailable, expect_notice);
+        if refuse_input {
+            assert!(!permissions.keyboard && !permissions.mouse);
+            // A click on a view-only session is refused outright, not held for later.
+            let click = InputEvent {
+                event_type: ferryx_rd_proto::InputEventType::LeftMouseDown,
+                x: 0.5,
+                y: 0.5,
+                key_code: 0,
+                modifiers: ferryx_rd_proto::Modifiers::empty(),
+                scroll_dx: 0.0,
+                scroll_dy: 0.0,
+            };
+            let mut packet = PacketHeader::new(PacketType::InputEvent, 0, 7, 0)
+                .encode()
+                .unwrap();
+            packet.extend_from_slice(&click.encode().unwrap());
+            tcp.write_frame(&packet).unwrap();
+            let ack = (0..32)
+                .find_map(|_| {
+                    let frame = tcp.read_frame().unwrap();
+                    let (header, payload) = decode_tcp_packet(&frame);
+                    if header.packet_type != PacketType::Control {
+                        return None;
+                    }
+                    match ControlMessage::decode(payload).unwrap() {
+                        ControlMessage::InputAck(ack) => Some(ack),
+                        ControlMessage::InputUnavailable => {
+                            assert!(expect_notice, "an older viewer was sent the notice");
+                            None
+                        }
+                        _ => None,
+                    }
+                })
+                .expect("the host answers a refused click");
+            assert!(!ack.success);
+            assert_eq!(ack.error_code, 2);
+        }
 
         let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
         udp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -12224,6 +12487,11 @@ mod tests {
         ));
         assert!(
             matches!(read_control(&mut tcp), ControlMessage::HostStatus(s) if s.guest_names == vec!["Owner name"])
+        );
+        // MIC_UPLINK is part of the host's capabilities, so the guest learns at
+        // once that the microphone is not granted (the default).
+        assert!(
+            matches!(read_control(&mut tcp), ControlMessage::MicStatus(s) if !s.granted && s.active_guests == 0)
         );
         let guest = match events.recv_timeout(Duration::from_secs(3)).unwrap() {
             crate::guests::HostEvent::GuestConnected(g) => g,

@@ -849,7 +849,7 @@ mod tests {
         server.udp_recovery.lock().unwrap().register(peer);
         deliver(&server, &client, &sealed(&mut send, 1, &request(7, 0, 9)));
         server
-            .receive_udp_datagrams(peer, &mut receive, None, None, Some(&mut direct))
+            .receive_udp_datagrams(peer, &mut receive, None, None, Some(&mut direct), None)
             .unwrap();
         assert_eq!(reply(&client), replied(9));
     }

@@ -269,6 +269,40 @@ pub fn parse_fields<'a>(
         .collect()
 }
 
+/// Like [`parse_fields`], but decodes each NUL-delimited field with `from_utf8_lossy` so a
+/// single non-UTF-8 process name on the remote host cannot abort an entire process listing.
+pub fn parse_fields_lossy(
+    bytes: &[u8],
+    marker: &str,
+    count: usize,
+) -> Result<Vec<String>, IpcError> {
+    let prefix = format!("{marker}\0");
+    let start = bytes
+        .windows(prefix.len())
+        .position(|part| part == prefix.as_bytes())
+        .ok_or_else(|| {
+            error(
+                IpcErrorCode::ParseError,
+                "response",
+                "Missing SSH response frame",
+            )
+        })?;
+    let fields = bytes[start + prefix.len()..]
+        .split(|b| *b == 0)
+        .collect::<Vec<_>>();
+    if fields.len() != count + 1 || fields.last() != Some(&b"".as_slice()) {
+        return Err(error(
+            IpcErrorCode::ParseError,
+            "response",
+            "Malformed SSH response frame",
+        ));
+    }
+    Ok(fields[..count]
+        .iter()
+        .map(|field| String::from_utf8_lossy(field).into_owned())
+        .collect())
+}
+
 pub async fn detect(host: &SshHost) -> Result<RemoteEnvironment, IpcError> {
     detect_for(host, None).await
 }

@@ -299,6 +299,9 @@ pub fn open_system_settings_for_target_with_launcher(
                 "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
             }
             "notifications" => "x-apple.systempreferences:com.apple.preference.notifications",
+            "microphone" => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+            }
             _ => {
                 return OpenPermissionsSettingsResult {
                     opened: false,
@@ -325,6 +328,7 @@ pub fn open_system_settings_for_target_with_launcher(
     {
         let uri = match target {
             "notifications" => Some("ms-settings:notifications"),
+            "microphone" => Some("ms-settings:privacy-microphone"),
             _ => None,
         };
         if let Some(uri) = uri {
