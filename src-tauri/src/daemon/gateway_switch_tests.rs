@@ -44,7 +44,9 @@ impl Gateway {
         );
         let auth = &server.remote_state.auth_manager;
         let grant = auth.issue_mirror_test_grant(DevicePermission::Control);
-        let (token, _) = auth.exchange_pairing_code(&grant, "gateway-switch").unwrap();
+        let (token, _) = auth
+            .exchange_pairing_code(&grant, "gateway-switch")
+            .unwrap();
         Self {
             server,
             relay: tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
@@ -126,7 +128,10 @@ impl Gateway {
 async fn local_network_switches_to_relay_and_back_on_the_same_port() {
     let _guard = DIRECT_GATE_TEST_MUTEX.lock().await;
     let gateway = Gateway::new().await;
-    gateway.switch(RemoteNetworkMode::LocalNetwork).await.unwrap();
+    gateway
+        .switch(RemoteNetworkMode::LocalNetwork)
+        .await
+        .unwrap();
     gateway.assert_serves(RemoteNetworkMode::LocalNetwork).await;
 
     let _open = gateway.accepted_connection().await;
@@ -134,7 +139,10 @@ async fn local_network_switches_to_relay_and_back_on_the_same_port() {
     gateway.assert_serves(RemoteNetworkMode::Relay).await;
 
     let _open = gateway.accepted_connection().await;
-    gateway.switch(RemoteNetworkMode::LocalNetwork).await.unwrap();
+    gateway
+        .switch(RemoteNetworkMode::LocalNetwork)
+        .await
+        .unwrap();
     gateway.assert_serves(RemoteNetworkMode::LocalNetwork).await;
 }
 
@@ -145,7 +153,10 @@ async fn relay_switches_to_local_network_on_the_same_port() {
     gateway.switch(RemoteNetworkMode::Relay).await.unwrap();
     gateway.assert_serves(RemoteNetworkMode::Relay).await;
 
-    gateway.switch(RemoteNetworkMode::LocalNetwork).await.unwrap();
+    gateway
+        .switch(RemoteNetworkMode::LocalNetwork)
+        .await
+        .unwrap();
     gateway.assert_serves(RemoteNetworkMode::LocalNetwork).await;
 }
 
@@ -227,7 +238,10 @@ async fn a_switch_to_an_unavailable_tailscale_brings_the_relay_back() {
 async fn an_invalid_relay_is_refused_before_the_running_gateway_is_touched() {
     let _guard = DIRECT_GATE_TEST_MUTEX.lock().await;
     let gateway = Gateway::new().await;
-    gateway.switch(RemoteNetworkMode::LocalNetwork).await.unwrap();
+    gateway
+        .switch(RemoteNetworkMode::LocalNetwork)
+        .await
+        .unwrap();
     let listener = |gateway: &Gateway| {
         gateway
             .server
@@ -246,6 +260,10 @@ async fn an_invalid_relay_is_refused_before_the_running_gateway_is_touched() {
         .expect_err("a plaintext public relay is refused");
 
     assert!(error.contains("Invalid relay configuration"), "{error}");
-    assert_eq!(listener(&gateway), running, "the listener was not restarted");
+    assert_eq!(
+        listener(&gateway),
+        running,
+        "the listener was not restarted"
+    );
     gateway.assert_serves(RemoteNetworkMode::LocalNetwork).await;
 }
