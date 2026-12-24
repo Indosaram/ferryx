@@ -762,7 +762,10 @@ mod tests {
         target.reveal();
         assert!(on_screen());
         target.update_viewport(None);
-        assert!(!on_screen(), "a window without bounds must not cover a menu");
+        assert!(
+            !on_screen(),
+            "a window without bounds must not cover a menu"
+        );
         target.update_viewport(bounds);
         assert!(!on_screen(), "bounds alone must not show an old picture");
         target.reveal();
