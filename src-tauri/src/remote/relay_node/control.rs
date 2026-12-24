@@ -433,8 +433,18 @@ pub(crate) fn router(
         .with_state(api)
 }
 
-/// Checks the token and the contract version before a handler sees the request.
+/// The contract version the node sent, if it is one of `served`.
+fn served_contract(headers: &HeaderMap, served: &[u32]) -> Option<u32> {
+    let sent = headers.get(NODE_CONTRACT_HEADER)?.to_str().ok()?;
+    let sent = sent.parse().ok()?;
+    served.contains(&sent).then_some(sent)
+}
+
+/// Checks the token and the contract version before a handler sees the request. The answer has the
+/// version of the request, because a node takes no other.
 async fn authenticate(State(api): State<NodeApi>, mut request: Request, next: Next) -> Response {
+    let contract = served_contract(request.headers(), SUPPORTED_NODE_CONTRACTS)
+        .unwrap_or(NODE_CONTRACT_VERSION);
     let mut response = match api.identify(request.headers()).await {
         Ok(node) => {
             request.extensions_mut().insert(node);
@@ -442,10 +452,9 @@ async fn authenticate(State(api): State<NodeApi>, mut request: Request, next: Ne
         }
         Err(error) => error.into_response(),
     };
-    response.headers_mut().insert(
-        NODE_CONTRACT_HEADER,
-        HeaderValue::from(NODE_CONTRACT_VERSION),
-    );
+    response
+        .headers_mut()
+        .insert(NODE_CONTRACT_HEADER, HeaderValue::from(contract));
     response
 }
 
@@ -523,21 +532,30 @@ async fn admit(
     let route = api
         .routed_here(&node, &request.machine_id, Some(request.route_epoch))
         .await?;
-    link.view.lock().machines.insert(
-        request.machine_id.clone(),
-        Held {
-            channel_generation: Some(request.channel_generation),
-            route_epoch: request.route_epoch,
-            standing: MachineStanding {
-                machine_id: request.machine_id,
-                enrollment_id: admission.enrollment_id.clone(),
-                access: MachineAccess::Allowed {
-                    ends_in_secs: admission.ends_in_secs,
-                },
-                route: Some(route.clone()),
+    let held = Held {
+        channel_generation: Some(request.channel_generation),
+        // The daemon can present a later epoch, after control went back to an older database.
+        route_epoch: route.route_epoch,
+        standing: MachineStanding {
+            machine_id: request.machine_id.clone(),
+            enrollment_id: admission.enrollment_id.clone(),
+            access: MachineAccess::Allowed {
+                ends_in_secs: admission.ends_in_secs,
             },
+            route: Some(route.clone()),
         },
-    );
+    };
+    {
+        let mut view = link.view.lock();
+        // An admission its daemon gave up can end after the next one.
+        let is_latest = view
+            .machines
+            .get(&request.machine_id)
+            .is_none_or(|known| known.channel_generation <= held.channel_generation);
+        if is_latest {
+            view.machines.insert(request.machine_id, held);
+        }
+    }
     answer(AdmitAnswer {
         public_key: request.public_key,
         enrollment_id: admission.enrollment_id,
@@ -643,10 +661,12 @@ async fn snapshot(
         .iter()
         .filter(|standing| standing.access != MachineAccess::Revoked)
         .map(|standing| {
-            let (channel_generation, route_epoch) = channels[&standing.machine_id];
+            let (channel_generation, presented) = channels[&standing.machine_id];
+            let stored = standing.route.as_ref().map(|route| route.route_epoch);
             let held = Held {
                 channel_generation,
-                route_epoch,
+                // Not a later one than control's own, as in `admit`.
+                route_epoch: stored.map_or(presented, |stored| stored.min(presented)),
                 standing: standing.clone(),
             };
             (standing.machine_id.clone(), held)
@@ -707,10 +727,7 @@ impl NodeApi {
             })?)
         })
         .await?;
-        let version = headers
-            .get(NODE_CONTRACT_HEADER)
-            .and_then(|value| value.to_str().ok()?.parse::<u32>().ok());
-        if !version.is_some_and(|version| SUPPORTED_NODE_CONTRACTS.contains(&version)) {
+        if served_contract(headers, SUPPORTED_NODE_CONTRACTS).is_none() {
             return Err(NodeError::ContractUnsupported);
         }
         self.link(&node).view.lock().last_request = Instant::now();
