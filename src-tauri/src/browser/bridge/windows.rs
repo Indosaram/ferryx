@@ -25,8 +25,8 @@
 //! method: an open DevTools window shares the target and owns that state (design 3.7).
 
 use super::cdp_order::{
-    leak_probe_outcome, parse_script_identifier, CdpBridgeCommand, CdpBridgeEvent,
-    ProbeOutcome, DISARM_BROKER_SCRIPT,
+    leak_probe_outcome, parse_script_identifier, CdpBridgeCommand, CdpBridgeEvent, ProbeOutcome,
+    DISARM_BROKER_SCRIPT,
 };
 use super::keys::{chord_to_action, Chord, KeyId, KeyPlatform};
 use super::worlds::{with_world, WorldState, WORLDS};
