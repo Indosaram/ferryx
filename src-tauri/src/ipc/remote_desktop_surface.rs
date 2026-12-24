@@ -482,6 +482,10 @@ impl RdNativeSurface {
                 .expect("live native target")
                 .reveal_after_present();
             self.revealed = true;
+            // X11 drops what is presented to an unmapped window, so show this frame once more:
+            // a host with a still screen may send no other.
+            #[cfg(target_os = "linux")]
+            return self.present_frame(decoded);
         }
         Ok(dimensions)
     }
