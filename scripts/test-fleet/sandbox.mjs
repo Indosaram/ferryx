@@ -3,9 +3,11 @@
 //   run --bundle fleet.tgz --rev SHA --shards N --index I --providers a,b [--ttl SEC] [--out DIR]
 //   list [--providers a,b]     every box each provider reports
 //   delete-template            the E2B template `run` builds when it is missing
-// The bundle goes to R2 once; a box only ever gets short-lived presigned URLs, never a key. Every
-// box is created with the provider's own hard deadline, so a killed client cannot leave one
-// running, and is deleted on every exit path and checked against the provider's list.
+// A box only ever gets short-lived presigned URLs, never a key, and gets them as a file through the
+// provider's file API, so they are on no command line. Every box is registered by its name before
+// the create call and is deleted on every exit path (failed create and signals included), checked
+// against the provider's list; its hard deadline covers a killed client. R2 objects live one run.
+// Exits 1 when a shard is not proven passed or a box or object may be left behind.
 // Keys come from the environment: SCCACHE_ENDPOINT, SCCACHE_BUCKET, AWS_ACCESS_KEY_ID,
 // AWS_SECRET_ACCESS_KEY and the providers' own (E2B_API_KEY, DAYTONA_API_KEY, ...).
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -22,6 +24,13 @@ const env = name => {
   if (!v) throw new Error(`${name} is not set`);
   return v;
 };
+
+async function send(method, url, headers, content, path) {
+  const form = new FormData();
+  form.append("file", new Blob([content]), path.split("/").at(-1));
+  const res = await fetch(url, { method, headers, body: form, signal: AbortSignal.timeout(90_000) });
+  if (!res.ok) throw new Error(`${method} ${new URL(url).pathname} -> ${res.status} ${(await res.text()).slice(0, 300)}`);
+}
 
 async function api(method, url, headers, body, { ok = [], timeout = 90_000 } = {}) {
   const res = await fetch(url, {
@@ -73,9 +82,14 @@ export function parseEnvdStream(bytes) {
   return { code, out };
 }
 
+export const shellExports = vars => Object.entries(vars).map(([k, v]) => `export ${k}='${String(v).replaceAll("'", `'\\''`)}'`).join("\n");
+
+// Where box.sh reads what must not be on a command line.
+const BOX_ENV = "/tmp/fleet-box.env";
+
 // The command every provider runs: write box.sh with its settings and start it detached.
 export function launchCommand(script, vars) {
-  const exports = Object.entries(vars).map(([k, v]) => `export ${k}='${String(v).replaceAll("'", `'\\''`)}'`).join("\n");
+  const exports = shellExports(vars);
   const at = script.indexOf("\n") + 1;
   const payload = Buffer.from(script.slice(0, at) + exports + "\n" + script.slice(at)).toString("base64");
   // The exit status file tells the poller about a box whose upload itself failed.
@@ -86,6 +100,7 @@ function e2b() {
   const base = "https://api.e2b.app";
   const headers = () => ({ "X-API-Key": env("E2B_API_KEY") });
   const tokens = new Map();
+  let templateID;
   const templates = () => api("GET", `${base}/templates`, headers());
   const findTemplate = async () => (await templates()).find(t => [...(t.names ?? []), ...(t.aliases ?? [])].some(n => n.split("/").at(-1) === E2B_TEMPLATE));
 
@@ -105,8 +120,11 @@ function e2b() {
 
   return {
     quota: "8 vCPU, 8 GB, about 10 GB disk, 1 h per box",
+    // Outside create(), so an interrupted run does not wait for a template build.
+    async prepare() {
+      templateID = await template();
+    },
     async create(name, ttl) {
-      const templateID = await template();
       const box = await api("POST", `${base}/v2/sandboxes`, headers(), { templateID, timeout: Math.min(ttl, 3600), autoPause: false, metadata: { name } });
       tokens.set(box.sandboxID, box.envdAccessToken);
       return box.sandboxID;
@@ -124,6 +142,7 @@ function e2b() {
       if (!res.ok) throw new Error(`envd -> ${res.status} ${(await res.text()).slice(0, 300)}`);
       return parseEnvdStream(new Uint8Array(await res.arrayBuffer()));
     },
+    upload: (id, path, content) => send("POST", `https://sandbox.e2b.app/files?path=${encodeURIComponent(path)}`, { "E2b-Sandbox-Id": id, "E2b-Sandbox-Port": "49983", "X-Access-Token": tokens.get(id) }, content, path),
     destroy: id => api("DELETE", `${base}/sandboxes/${id}`, headers(), undefined, { ok: [404] }),
     list: async () => (await api("GET", `${base}/v2/sandboxes?state=running,paused&limit=100`, headers())).map(s => ({ id: s.sandboxID, name: s.metadata?.name ?? "" })),
     async deleteTemplate() {
@@ -160,6 +179,7 @@ function daytona(keyName) {
       const r = await api("POST", `${toolbox.get(id)}/${id}/process/execute`, headers(), { command: `bash -c "echo ${Buffer.from(command).toString("base64")} | base64 -d | bash"`, timeout: 60 });
       return { code: r.exitCode, out: r.result ?? "" };
     },
+    upload: (id, path, content) => send("POST", `${toolbox.get(id)}/${id}/files/upload?path=${encodeURIComponent(path)}`, headers(), content, path),
     destroy: id => api("DELETE", `${base}/sandbox/${id}`, headers(), undefined, { ok: [404, 409] }),
     async list() {
       const r = await api("GET", `${base}/sandbox?limit=100`, headers());
@@ -184,6 +204,7 @@ function freestyle() {
       const r = await api("POST", `${base}/${id}/exec-await`, headers(), { command, timeoutMs: 60_000 });
       return { code: r.statusCode, out: `${r.stdout ?? ""}${r.stderr ?? ""}` };
     },
+    upload: (id, path, content) => api("PUT", `${base}/${id}/fs/write`, headers(), { path, content, mode: 0o644 }),
     destroy: id => api("DELETE", `${base}/${id}`, headers(), undefined, { ok: [404] }),
     list: async () => (await api("GET", `${base}?limit=100`, headers())).vms.map(v => ({ id: v.id, name: v.slug ?? "", state: v.state })),
   };
@@ -219,6 +240,7 @@ function blaxel() {
       const r = await api("POST", `${urls.get(id)}/process`, headers(), { command: `sh -c "echo ${Buffer.from(command).toString("base64")} | base64 -d | sh"`, waitForCompletion: true, timeout: 60 });
       return { code: r.exitCode, out: r.logs ?? r.stdout ?? "" };
     },
+    upload: (id, path, content) => api("PUT", `${urls.get(id)}/filesystem/${encodeURIComponent(path)}`, headers(), { content }),
     destroy: id => api("DELETE", `${base}/${id}`, headers(), undefined, { ok: [404] }),
     async list() {
       const r = await api("GET", base, headers());
@@ -233,9 +255,9 @@ function computesdk() {
   const boxes = new Map();
   return {
     quota: "size large: 8 GB, 16 GB disk, Debian 12 image",
-    async create(_name, ttl) {
+    async create(name, ttl) {
       // Its image is Debian, so box.sh chroots; lithosbox containers may not mount /proc.
-      const box = await (await sdk()).create({ size: "large", timeout: ttl * 1000, ignore: ["lithosbox"] });
+      const box = await (await sdk()).create({ size: "large", timeout: ttl * 1000, ignore: ["lithosbox"], label: name });
       boxes.set(box.sandboxId, box);
       return box.sandboxId;
     },
@@ -243,9 +265,9 @@ function computesdk() {
       const r = await boxes.get(id).runCommand(command, { timeout: 60_000 });
       return { code: r.exitCode, out: `${r.stdout}${r.stderr}` };
     },
+    upload: (id, path, content) => boxes.get(id).filesystem.writeFile(path, content),
     destroy: async id => (await sdk()).destroy(id),
-    // The platform keeps no caller-chosen name.
-    list: async () => (await (await sdk()).list()).map(s => ({ id: s.instanceId ?? s.sandboxId, name: "" })),
+    list: async () => (await (await sdk()).list()).map(s => ({ id: s.instanceId ?? s.sandboxId, name: s.instance?.detail?.label ?? "" })),
   };
 }
 
@@ -253,12 +275,15 @@ function computesdk() {
 // host) instead of creating: woken for the run, cleaned and stopped after it. It has NO hard
 // deadline: sandbox timeouts are gone and maxRunMinutes is paid, and idle auto-suspend left it
 // running 42 minutes after a killed client. So it only runs when asked for by name.
-function instabox() {
-  const cli = async (args, stdin) => {
-    const p = Bun.spawn(["instabox", ...args], { stdin: stdin === undefined ? "ignore" : new Blob([stdin]), stdout: "pipe", stderr: "pipe", timeout: 300_000 });
-    const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
-    return { code: await p.exited, out: out + err, stdout: out };
-  };
+async function instaboxCli(args, stdin) {
+  const p = Bun.spawn(["instabox", ...args], { stdin: stdin === undefined ? "ignore" : new Blob([stdin]), stdout: "pipe", stderr: "pipe", timeout: 300_000 });
+  const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
+  return { code: await p.exited, out: out + err, stdout: out };
+}
+
+export function instabox(cli = instaboxCli) {
+  // Run name -> the sandbox this process asked to wake under it.
+  const woken = new Map();
   const json = async args => {
     const r = await cli([...args, "--json"]);
     if (r.code) throw new Error(`instabox ${args.join(" ")}: ${r.out.trim()}`);
@@ -270,22 +295,36 @@ function instabox() {
     reused: true,
     // Its image leaves about 3 GB free on the root disk, too little for the unpacked bundle.
     vars: { FLEET_TMPFS: "6g" },
-    async create() {
+    async create(run) {
       const name = env("FLEET_INSTABOX");
       const box = await json(["get", name]);
       const wake = { stopped: "start", suspended: "resume", paused: "resume" }[box.state];
       if (!wake) throw new Error(`instabox ${name} is ${box.state}: someone else is using it`);
       if (!box.autoSuspendAfterSeconds) throw new Error(`instabox ${name} has no idle auto-suspend, so nothing would ever stop it`);
+      woken.set(run, name);
       const r = await cli([wake, name]);
-      if (r.code) throw new Error(`instabox ${wake} ${name}: ${r.out.trim()}`);
+      if (r.code) {
+        // A wake that timed out may still happen: stop it now, and reaping watches for a late one.
+        const stop = await cli(["stop", name]);
+        throw new Error(`instabox ${wake} ${name}: ${r.out.trim()}${stop.code ? `; stop: ${stop.out.trim()}` : ""}`);
+      }
       return name;
     },
     exec,
+    // Sent on stdin like every command here, never as an argument.
+    async upload(id, path, content) {
+      const r = await exec(id, `cat > ${path} <<'FLEET_EOF'\n${content}\nFLEET_EOF`);
+      if (r.code) throw new Error(`instabox write ${path}: ${r.out.trim()}`);
+    },
+    // The sandbox does not carry the run's name, so only the one woken under it is this run's.
+    async find(run) {
+      return (await this.list()).filter(b => b.id === woken.get(run)).map(b => b.id);
+    },
     async destroy(id) {
       // The sandbox outlives the run, so kill whatever still runs in the chroot and remove only box.sh's files.
       await exec(id, "for p in /proc/[0-9]*; do [ \"$(sudo readlink $p/root)\" = /ubuntu2404 ] && sudo kill -KILL ${p##*/}; done; sudo pkill -KILL -f '/tmp/fleet-box[.]sh'; sudo rm -rf --one-file-system /ubuntu2404 /tmp/fleet-* /home/runner/work/ferryx; true");
       const r = await cli(["stop", id]);
-      if (r.code) throw new Error(`instabox stop ${id}: ${r.out.trim()}`);
+      if (r.code && (await json(["get", id])).state !== "stopped") throw new Error(`instabox stop ${id}: ${r.out.trim()}`);
     },
     list: async () => (await json(["ls"])).filter(b => b.state !== "stopped").map(b => ({ id: b.name, name: b.name, state: b.state })),
   };
@@ -303,57 +342,137 @@ const r2 = () => new Bun.S3Client({
   accessKeyId: env("AWS_ACCESS_KEY_ID"), secretAccessKey: env("AWS_SECRET_ACCESS_KEY"),
 });
 
-async function stage(store, key, path) {
+const DAY_MS = 24 * 3600_000;
+export const TIMING = { pollMs: 10_000, probeMs: 45_000, everyMs: 3000, confirmMs: 120_000, lateMs: 60_000, attempts: 3 };
+
+async function stage(store, key, path, signal) {
   const size = Bun.file(path).size;
   if (!size) throw new Error(`${path} is missing or empty`);
-  if (await store.exists(key) && (await store.stat(key)).size === size) return console.log(`sandbox: ${key} already in R2 (${size} bytes)`);
   const started = Date.now();
   // One streamed PUT: Bun 1.4.0's S3 multipart upload of a 500 MB file stalled with no connection.
-  const res = await fetch(store.presign(key, { method: "PUT", expiresIn: 3600 }), { method: "PUT", body: Bun.file(path), signal: AbortSignal.timeout(1_800_000) });
+  const res = await fetch(store.presign(key, { method: "PUT", expiresIn: 3600 }), { method: "PUT", body: Bun.file(path), signal: AbortSignal.any([signal, AbortSignal.timeout(1_800_000)]) });
   if (!res.ok) throw new Error(`R2 put ${key} -> ${res.status} ${(await res.text()).slice(0, 300)}`);
   console.log(`sandbox: R2 put ${key}, ${size} bytes in ${(Date.now() - started) / 1000}s`);
 }
 
-// Boxes this process made and has not yet seen disappear.
-const live = new Map();
-
-async function remove(provider, p, id) {
-  try {
-    await p.destroy(id);
-    await until(`${provider} to drop ${id}`, 120_000, async () => !(await p.list()).some(b => b.id === id));
-    live.delete(id);
-    console.log(`sandbox: ${provider} ${id} ${p.reused ? "cleaned and stopped" : "deleted"}, gone from the provider's list`);
-  } catch (e) {
-    console.log(`sandbox: ${provider} ${id} NOT CONFIRMED DELETED: ${e.message}; its TTL still applies`);
+// What a killed run left in R2. Only the runner's own prefix: the bucket also holds the sccache.
+export async function sweep(store, now = Date.now()) {
+  for (let startAfter; ;) {
+    const page = await store.list({ prefix: `${PREFIX}/`, ...(startAfter && { startAfter }) });
+    const objects = page.contents ?? [];
+    for (const o of objects) {
+      if (!o.key.startsWith(`${PREFIX}/`) || !(now - new Date(o.lastModified).getTime() > DAY_MS)) continue;
+      await store.delete(o.key);
+      console.log(`sandbox: R2 deleted leftover ${o.key}`);
+    }
+    if (!page.isTruncated || !objects.length) return;
+    startAfter = objects.at(-1).key;
   }
 }
 
-async function onProvider(provider, ctx) {
-  const p = PROVIDERS[provider]();
-  const { store, run, ttl, bundleKey, out, vars } = ctx;
-  const resultKey = `${PREFIX}/${run}/${provider}.tgz`;
+// The revision and test list a bundle was built from, as shard.mjs recorded them.
+export async function manifest(bundle) {
+  const p = Bun.spawn(["tar", "-xzOf", bundle, "fleet-out/bins.json"], { stdout: "pipe", stderr: "pipe" });
+  const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
+  if (await p.exited) throw new Error(`${bundle} has no fleet-out/bins.json: ${err.trim()}`);
+  return JSON.parse(out);
+}
+
+// A box passes only with every requested shard of this build, complete and without a failure.
+export function shardProblem(found, { indices, shards, commit, listSha }) {
+  for (const index of indices) {
+    const s = found.find(s => s.index === index);
+    if (!s) return `no result for shard ${index}`;
+    for (const [key, want] of Object.entries({ shards, commit, listSha })) {
+      if (s[key] !== want) return `shard ${index} has ${key} ${s[key]}, not ${want}`;
+    }
+    if (s.complete !== true) return `shard ${index} did not finish every test`;
+    if (s.failed.length) return `shard ${index} failed ${s.failed.join(", ")}`;
+  }
+}
+
+async function attempt(times, everyMs, action) {
+  for (let i = 1; ; i++) {
+    try {
+      return await action();
+    } catch (e) {
+      if (i >= times) throw e;
+      await Bun.sleep(everyMs);
+    }
+  }
+}
+
+// Deletes what was registered under one name. A create that failed may still have made the box,
+// now or a little later, so the provider's list is watched for that name; no other name is touched.
+async function reap({ provider, p, name, settled, box }, t, leaks) {
+  await settled;
+  const find = () => (p.find ? p.find(name) : p.list().then(all => all.filter(b => b.name === name).map(b => b.id)));
+  const leak = (id, e) => {
+    leaks.push({ provider, box: id, name, error: e.message });
+    console.log(`sandbox: ${provider} ${id ?? name} NOT CONFIRMED DELETED: ${e.message}; only its TTL applies`);
+  };
+  const watchUntil = box.id ? 0 : Date.now() + t.lateMs;
+  const failed = new Set();
+  for (;;) {
+    let listed = [], unlisted;
+    try {
+      listed = await attempt(t.attempts, t.everyMs, find);
+    } catch (e) {
+      unlisted = e;
+    }
+    for (const id of new Set([...(box.id ? [box.id] : []), ...listed])) {
+      if (failed.has(id)) continue;
+      try {
+        await attempt(t.attempts, t.everyMs, async () => {
+          await p.destroy(id);
+          await until(`${provider} to drop ${id}`, t.confirmMs, async () => !(await p.list()).some(b => b.id === id), t.everyMs);
+        });
+        console.log(`sandbox: ${provider} ${id} ${p.reused ? "cleaned and stopped" : "deleted"}, gone from the provider's list`);
+      } catch (e) {
+        failed.add(id);
+        leak(id, e);
+      }
+    }
+    delete box.id;
+    if (Date.now() >= watchUntil) {
+      if (unlisted) leak(undefined, new Error(`could not list boxes named ${name}: ${unlisted.message}`));
+      return;
+    }
+    await Bun.sleep(t.everyMs);
+  }
+}
+
+async function onProvider(provider, run) {
+  const { store, ttl, out, t } = run;
+  const resultKey = `${PREFIX}/${run.id}/${provider}.tgz`;
   const started = Date.now();
-  const report = { provider, quota: p.quota, rc: null };
-  let id;
+  const report = { provider, rc: null };
+  let claim;
   try {
-    id = await p.create(`${NAME_PREFIX}${run}-${provider}`, ttl);
-    live.set(id, { provider, p });
-    report.box = id;
+    const p = run.providers[provider]();
+    report.quota = p.quota;
+    await p.prepare?.();
+    run.check();
+    claim = run.claim(provider, p, resultKey);
+    const id = (report.box = await claim.created);
     console.log(`sandbox: ${provider} ${id} created, ttl ${ttl}s`);
     await p.started?.(id);
-    const command = launchCommand(readFileSync(BOX_SCRIPT, "utf8"), {
-      ...vars, ...p.vars, FLEET_MACHINE: provider,
-      BUNDLE_URL: store.presign(bundleKey, { method: "GET", expiresIn: ttl }),
+    run.check();
+    await p.upload(id, BOX_ENV, shellExports({
+      BUNDLE_URL: store.presign(run.bundleKey, { method: "GET", expiresIn: ttl }),
       RESULT_URL: store.presign(resultKey, { method: "PUT", expiresIn: ttl }),
-    });
+    }));
+    const command = launchCommand(readFileSync(BOX_SCRIPT, "utf8"), { ...run.vars, ...p.vars, FLEET_MACHINE: provider });
+    run.check();
     const launch = await p.exec(id, command);
     if (launch.code !== 0 || !launch.out.includes("started")) throw new Error(`launch exited ${launch.code}: ${launch.out.slice(-800)}`);
     await p.hold?.(id, ttl);
-    let seen = "", finished = "", errors = 0, next = Date.now() + 45_000;
+    let seen = "", finished = "", errors = 0, next = Date.now() + t.probeMs;
     await until("the result in R2", Math.max(60_000, ttl * 1000 - (Date.now() - started) - 60_000), async () => {
+      run.check();
       if (await store.exists(resultKey)) return true;
       if (Date.now() < next) return false;
-      next = Date.now() + 45_000;
+      next = Date.now() + t.probeMs;
       try {
         const probe = (await p.exec(id, "cat /tmp/fleet-box.done 2>/dev/null; echo '|'; grep -h '^box: phase' /tmp/fleet-result/box.log 2>/dev/null | tail -n 1; tail -n 1 /tmp/fleet-result/box.log /tmp/fleet-box.out 2>/dev/null")).out;
         const [done, ...rest] = probe.split("|");
@@ -367,7 +486,7 @@ async function onProvider(provider, ctx) {
       }
       if (finished) throw new Error(finished);
       return false;
-    }, 10_000);
+    }, t.pollMs);
     const dir = join(out, provider);
     mkdirSync(dir, { recursive: true });
     await Bun.write(join(dir, "result.tgz"), await store.file(resultKey).arrayBuffer());
@@ -376,24 +495,115 @@ async function onProvider(provider, ctx) {
     const log = readFileSync(join(dir, "box.log"), "utf8");
     report.r2get = /^box: R2 get ok/m.test(log);
     report.r2put = true;
-    for (const f of new Bun.Glob("shard-*.json").scanSync(dir)) {
-      const s = JSON.parse(readFileSync(join(dir, f), "utf8"));
+    const found = [...new Bun.Glob("shard-*.json").scanSync(dir)].map(f => JSON.parse(readFileSync(join(dir, f), "utf8")));
+    for (const s of found) {
       report.shard = { index: s.index, shards: s.shards, commit: s.commit, listSha: s.listSha, tests: s.tests.length, passed: s.passed, ignored: s.ignored, failed: s.failed, complete: s.complete, seconds: s.seconds };
     }
-    if (report.rc !== 0) report.error = log.trimEnd().split("\n").slice(-8).join("\n");
+    const problem = shardProblem(found, run.want);
+    if (problem) report.rc ||= 1;
+    if (report.rc !== 0) report.error = [problem, log.trimEnd().split("\n").slice(-8).join("\n")].filter(Boolean).join("\n");
   } catch (e) {
     report.error = e.message;
   } finally {
-    if (id) await remove(provider, p, id);
+    if (claim) await run.reap(claim);
+    // After the box is gone, so that nothing can upload it again.
+    await run.drop(resultKey);
   }
+  report.leaks = run.leaks.filter(l => l.provider === provider || l.key === resultKey);
   report.wallSeconds = (Date.now() - started) / 1000;
   return report;
+}
+
+// One run over every named provider. Resolves with the exit status; a signal resolves it with 130
+// once every box, created or still being created, and every object of this run is gone.
+export async function runFleet({ names, providers = PROVIDERS, store, bundle, rev, shards, index, ttl, out, signals = process, timing }) {
+  const built = await manifest(bundle);
+  if (built.commit !== rev) throw new Error(`${bundle} was built from ${built.commit ?? "an unrecorded revision"}, not ${rev}`);
+  if (!built.listSha) throw new Error(`${bundle} records no test list hash`);
+  const t = { ...TIMING, ...timing };
+  const id = `${Date.now().toString(36)}${crypto.randomUUID().slice(0, 4)}`;
+  const bundleKey = `${PREFIX}/${id}/fleet.tgz`;
+  const claims = new Set(), leaks = [], abort = new AbortController();
+  const run = {
+    id, providers, store, bundleKey, ttl, out, t, leaks,
+    vars: { REV: rev, SHARDS: String(shards), INDEX: index },
+    want: { indices: String(index).split(",").map(Number), shards: Number(shards), commit: rev, listSha: built.listSha },
+    check() {
+      if (abort.signal.aborted) throw new Error("interrupted");
+    },
+    // Registered before create() is even awaited: cleanup always knows the name.
+    claim(provider, p, resultKey) {
+      const claim = { provider, p, resultKey, name: `${NAME_PREFIX}${id}-${provider}`, box: {} };
+      console.log(`sandbox: ${provider} creating ${claim.name}`);
+      claim.created = (async () => p.create(claim.name, ttl))();
+      claim.settled = claim.created.then(box => { claim.box.id = box; }, () => {});
+      claims.add(claim);
+      return claim;
+    },
+    reap: claim => (claim.reaped ??= reap(claim, t, leaks)),
+    async drop(key) {
+      try {
+        await attempt(t.attempts, t.everyMs, () => store.delete(key));
+      } catch (e) {
+        leaks.push({ key, error: e.message });
+        console.log(`sandbox: R2 ${key} NOT DELETED: ${e.message}; the next run sweeps it after a day`);
+      }
+    },
+  };
+  mkdirSync(out, { recursive: true });
+
+  let interrupted, onInterrupt;
+  const signalled = new Promise(resolve => { onInterrupt = resolve; });
+  const handler = signal => {
+    if (interrupted) return console.log(`sandbox: ${signal} ignored, still cleaning up`);
+    console.log(`sandbox: ${signal}, deleting this run's boxes and objects`);
+    abort.abort();
+    interrupted = (async () => {
+      await Promise.all([...claims].map(run.reap));
+      await Promise.all([bundleKey, ...[...claims].map(c => c.resultKey)].map(run.drop));
+      writeFileSync(join(out, "leaks.json"), JSON.stringify(leaks, null, 2));
+      return 130;
+    })();
+    onInterrupt(interrupted);
+  };
+  const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
+  for (const s of SIGNALS) signals.on(s, handler);
+
+  const work = async () => {
+    try {
+      await sweep(store);
+    } catch (e) {
+      console.log(`sandbox: R2 sweep failed: ${e.message}`);
+    }
+    let reports;
+    try {
+      run.check();
+      await stage(store, bundleKey, bundle, abort.signal);
+      console.log(`sandbox: run ${id}, shard ${index}/${shards} of ${rev.slice(0, 9)} on ${names.join(",")}, results ${out}`);
+      reports = await Promise.all(names.map(async n => {
+        const r = await onProvider(n, run);
+        console.log(summary(r));
+        return r;
+      }));
+    } finally {
+      await run.drop(bundleKey);
+    }
+    writeFileSync(join(out, "report.json"), JSON.stringify(reports, null, 2));
+    writeFileSync(join(out, "leaks.json"), JSON.stringify(leaks, null, 2));
+    return reports.every(r => r.rc === 0) && !leaks.length ? 0 : 1;
+  };
+  try {
+    const code = await Promise.race([work().catch(e => { if (!interrupted) throw e; return interrupted; }), signalled]);
+    return interrupted ? await interrupted : code;
+  } finally {
+    for (const s of SIGNALS) signals.off(s, handler);
+  }
 }
 
 export function summary(r) {
   const s = r.shard;
   const tests = s ? `${s.passed}/${s.tests} passed, ${s.failed.length} failed, ${s.seconds}s` : "no shard result";
-  return `sandbox: ${r.provider} rc=${r.rc} ${tests}, box ${r.seconds ?? "?"}s, wall ${r.wallSeconds}s, peak RSS ${r.peakRssKb ? Math.round(r.peakRssKb / 1024) : "?"} MB${r.error ? `\n  ${r.error.replaceAll("\n", "\n  ")}` : ""}`;
+  return `sandbox: ${r.provider} rc=${r.rc} ${tests}, box ${r.seconds ?? "?"}s, wall ${r.wallSeconds}s, peak RSS ${r.peakRssKb ? Math.round(r.peakRssKb / 1024) : "?"} MB${r.leaks?.length ? `, LEAKED ${r.leaks.map(l => l.box ?? l.key ?? l.name).join(", ")}` : ""}${r.error ? `\n  ${r.error.replaceAll("\n", "\n  ")}` : ""}`;
 }
 
 async function main() {
@@ -416,27 +626,8 @@ async function main() {
   } else if (mode === "delete-template") {
     console.log(`sandbox: E2B template ${(await e2b().deleteTemplate()) ?? "not found"} deleted`);
   } else if (mode === "run" && o.bundle && /^[0-9a-f]{40}$/.test(o.rev ?? "")) {
-    const run = Date.now().toString(36);
-    const store = r2();
-    const bundleKey = `${PREFIX}/${o.rev}/fleet.tgz`;
-    const out = o.out ?? join(homedir(), ".cache/test-fleet", `sandbox-${run}`);
-    mkdirSync(out, { recursive: true });
-    await stage(store, bundleKey, o.bundle);
-    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
-      process.once(signal, async () => {
-        await Promise.all([...live].map(([id, b]) => remove(b.provider, b.p, id)));
-        process.exit(130);
-      });
-    }
-    const ctx = { store, run, ttl: Number(o.ttl), bundleKey, out, vars: { REV: o.rev, SHARDS: o.shards, INDEX: o.index } };
-    console.log(`sandbox: run ${run}, shard ${o.index}/${o.shards} of ${o.rev.slice(0, 9)} on ${names.join(",")}, results ${out}`);
-    const reports = await Promise.all(names.map(async n => {
-      const r = await onProvider(n, ctx).catch(e => ({ provider: n, rc: null, error: e.message }));
-      console.log(summary(r));
-      return r;
-    }));
-    writeFileSync(join(out, "report.json"), JSON.stringify(reports, null, 2));
-    process.exit(reports.every(r => r.rc === 0) ? 0 : 1);
+    const out = o.out ?? join(homedir(), ".cache/test-fleet", `sandbox-${Date.now().toString(36)}`);
+    process.exit(await runFleet({ names, store: r2(), bundle: o.bundle, rev: o.rev, shards: o.shards, index: o.index, ttl: Number(o.ttl), out }));
   } else {
     console.error("usage: sandbox.mjs run --bundle FILE --rev SHA40 [--shards N --index I --providers a,b --ttl SEC --out DIR] | list | delete-template");
     process.exit(2);

@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { plan } from "./fleet.mjs";
 import { chunk, lastStarted, merge, parseList, parseRun, shardOf } from "./shard.mjs";
 
@@ -46,4 +49,24 @@ test("the plan hands every shard to exactly one machine", () => {
 test("a process that died is blamed on the test it was running", () => {
   expect(lastStarted("test a::one ... ok\ntest fake::x ... ok\ntest a::two ... half a line", ["a::one", "a::two", "a::three"])).toBe("a::two");
   expect(lastStarted("no output", ["a::one"])).toBeUndefined();
+});
+
+test("run refuses binaries of another revision or with another test list", async () => {
+  const root = resolve(import.meta.dir, "../..");
+  const head = Bun.spawn(["git", "rev-parse", "HEAD"], { cwd: root, stdout: "pipe" });
+  const commit = (await new Response(head.stdout).text()).trim();
+  const dir = mkdtempSync(join(tmpdir(), "shard-test-"));
+  try {
+    const exe = join(dir, "exe");
+    writeFileSync(exe, '#!/bin/sh\necho "a::one: test"\n');
+    chmodSync(exe, 0o755);
+    for (const [built, message] of [[{ commit: "0".repeat(40) }, "were built from"], [{ commit, listSha: "other" }, "lists other tests"]]) {
+      writeFileSync(join(dir, "bins.json"), JSON.stringify({ exe, ...built }));
+      const run = Bun.spawn(["bun", "scripts/test-fleet/shard.mjs", "run", "--from", dir, "--shards", "1", "--index", "0", "--out", join(dir, "out")], { cwd: root, stdout: "ignore", stderr: "pipe" });
+      expect(await new Response(run.stderr).text()).toContain(message);
+      expect(await run.exited).not.toBe(0);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
