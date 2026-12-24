@@ -4,6 +4,12 @@ use crate::scoped_contracts::TargetRef;
 use crate::ssh::bridge::*;
 #[cfg(test)]
 use crate::ssh::{helper_setup::HelperLocation, runtime::RemoteEnvironment, SshHost};
+#[cfg(feature = "local-split-qa")]
+pub(crate) use ferryx_daemon_client::terminal::remote::TransportQaOwnerEvent;
+pub use ferryx_daemon_client::terminal::remote::{
+    RemoteConnectionState, RemoteReplayGap, RemoteSessionConfig, RemoteSessionDescriptor,
+    RemoteSessionDetails,
+};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -14,9 +20,6 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
-pub use ferryx_daemon_client::terminal::remote::{RemoteConnectionState, RemoteReplayGap, RemoteSessionConfig, RemoteSessionDescriptor, RemoteSessionDetails};
-#[cfg(feature = "local-split-qa")]
-pub(crate) use ferryx_daemon_client::terminal::remote::TransportQaOwnerEvent;
 
 type Rpc<'a, T> = Pin<Box<dyn Future<Output = Result<T, BridgeError>> + Send + 'a>>;
 pub type RemoteOperation = Pin<Box<dyn Future<Output = Result<(), RemoteFailure>> + Send>>;
