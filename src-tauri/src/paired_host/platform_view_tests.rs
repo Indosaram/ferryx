@@ -90,7 +90,7 @@ async fn seeded() -> (
     PairedHostService,
     super::inventory::HostView,
 ) {
-    let (root, host) = crate::ipc::run_blocking(|| {
+    let (root, host) = ferryx_foundation::blocking::run_blocking(|| {
         let root = tempfile::tempdir().unwrap();
         let host = Inventory::open(root.path())
             .unwrap()

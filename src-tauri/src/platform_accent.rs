@@ -8,7 +8,7 @@
 //!   (`"kdeglobals"`), or `matugen` palette JSON (`"matugen"`)
 //!
 //! All synchronous OS, filesystem, and subprocess operations are executed by callers
-//! via `crate::ipc::run_blocking`.
+//! via `ferryx_foundation::blocking::run_blocking`.
 
 use serde::{Deserialize, Serialize};
 
@@ -156,7 +156,7 @@ pub fn parse_matugen_accent(contents: &str) -> Option<String> {
 
 /// Detects the current operating system's accent color synchronously.
 ///
-/// Must be called off async executor threads (e.g. inside `crate::ipc::run_blocking`).
+/// Must be called off async executor threads (e.g. inside `ferryx_foundation::blocking::run_blocking`).
 pub fn detect_platform_accent() -> PlatformAccent {
     #[cfg(target_os = "macos")]
     {

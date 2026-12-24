@@ -557,7 +557,7 @@ pub(crate) async fn read_hosted_bot() -> HostedBot {
 }
 
 pub(super) async fn read_hosted_bot_for_home(home: Option<std::path::PathBuf>) -> HostedBot {
-    let read = crate::ipc::run_blocking(move || Ok(read_hosted_bot_in(home.as_deref()))).await;
+    let read = ferryx_foundation::blocking::run_blocking(move || Ok(read_hosted_bot_in(home.as_deref()))).await;
     let hosted = match read {
         Ok(hosted) => hosted,
         Err(error) => {
@@ -579,7 +579,7 @@ pub(super) async fn boot_lease_facts() -> BootLeaseFacts {
     use crate::daemon::supervisor_lease_client::{lease_file_path_for, load_persisted};
     // Resolved here, as the lease file below: both are read from the same directory.
     let dir = crate::remote::auth::canonical_remote_dir();
-    let enrolled = crate::ipc::run_blocking(move || {
+    let enrolled = ferryx_foundation::blocking::run_blocking(move || {
         Ok(dir.is_some_and(|dir| {
             crate::account::enroll_client::load_enrollment_record_in(&dir).is_some()
         }))
@@ -1023,7 +1023,7 @@ pub(super) async fn ungated_role_refusal(
     if lease_gate().is_some() {
         return None;
     }
-    let read = crate::ipc::run_blocking(move || {
+    let read = ferryx_foundation::blocking::run_blocking(move || {
         let hosted = read_hosted_bot_in(home.as_deref());
         let Some(bot) = hosted.bot() else {
             return Ok(hosted.not_leased());
@@ -1398,7 +1398,7 @@ pub(super) async fn spawn_lease_client(
     supervisor: ferryx_hub::supervisor_home::SupervisorId,
 ) -> (Arc<dyn LeaseGate>, tokio::task::JoinHandle<()>) {
     let enrollment =
-        crate::ipc::run_blocking(|| Ok(crate::account::enroll_client::load_enrollment_record()))
+        ferryx_foundation::blocking::run_blocking(|| Ok(crate::account::enroll_client::load_enrollment_record()))
             .await
             .ok()
             .flatten();
@@ -1769,7 +1769,7 @@ pub(super) async fn delivery_settings(launch: &HubLaunch) -> Option<DeliverySett
     let on_slack = local_home.platform.eq_ignore_ascii_case("slack");
     let bot = hosted_bot_or_default();
     // The local secret chain reads files: off the async runtime threads.
-    let local = crate::ipc::run_blocking(move || {
+    let local = ferryx_foundation::blocking::run_blocking(move || {
         // Another bot's token is in its own home, never in the gateway secrets file.
         let token = ferryx_hub::config::configured_secret_for("SLACK_BOT_TOKEN", &bot);
         let gateway_home = ferryx_hub::config::secret_home().filter(|_| bot.is_default());
@@ -1874,8 +1874,8 @@ async fn checkpoint_delivery_env() -> Option<std::collections::BTreeMap<String, 
     }
     let dir = crate::supervisor_checkpoint::checkpoint_dir()?;
     let path = crate::supervisor_checkpoint::CheckpointStore::new(dir).path_of(&newest.id);
-    let read = crate::ipc::run_blocking(move || {
-        let internal = |error: String| crate::ipc::error::IpcError::internal(error);
+    let read = ferryx_foundation::blocking::run_blocking(move || {
+        let internal = |error: String| ferryx_foundation::ipc_error::IpcError::internal(error);
         let bytes = std::fs::read(&path).map_err(|error| internal(error.to_string()))?;
         ferryx_hub::hub_env::archive_delivery_env(&bytes)
             .map_err(|error| internal(error.to_string()))

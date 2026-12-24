@@ -8,7 +8,7 @@ use super::error::NativeTerminalError;
 use super::sys::constants::{GHOSTTY_COLOR_SCHEME_DARK, GHOSTTY_COLOR_SCHEME_LIGHT};
 use super::sys::ffi::ghostty_color_scheme_report_encode;
 use super::sys::types::GhosttyTerminal;
-use crate::terminal::TerminalAppearance;
+use ferryx_terminal_types::preferences::TerminalAppearance;
 
 /// Start of the OSC 7501 support query reply (`OSC 7501 ; ? : states=...`).
 pub(crate) const PROGRAM_STATUS_REPLY_PREFIX: &[u8] = b"\x1b]7501;?";
@@ -227,7 +227,7 @@ pub unsafe extern "C" fn terminal_color_scheme_callback(
     if out_scheme.is_null() {
         return false;
     }
-    let scheme = color_scheme_for(crate::terminal::terminal_appearance());
+    let scheme = color_scheme_for(ferryx_terminal_types::preferences::terminal_appearance());
     // SAFETY: libghostty-vt passes a valid, writable GhosttyColorScheme (C enum, int-sized).
     unsafe { *out_scheme = scheme };
     true

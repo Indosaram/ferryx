@@ -279,7 +279,7 @@ pub fn now_ms() -> u64 {
 
 /// Probes one profile now (bounded by the provider's cadence and timeout) and stores the
 /// reading. Blocking: spawns the provider CLI and writes the store; call through
-/// `crate::ipc::run_blocking`.
+/// `ferryx_foundation::blocking::run_blocking`.
 pub fn probe_profile_blocking(
     store: &AgentAccountStore,
     account_id: &str,

@@ -207,8 +207,8 @@ pub fn extract_cell_snapshot(
 
 #[cfg(test)]
 mod tests {
-    use crate::native_terminal::engine::TerminalEngine;
-    use crate::native_terminal::NativeTerminal;
+    use crate::engine::TerminalEngine;
+    use crate::NativeTerminal;
 
     fn snapshot_cells(seq: &[u8]) -> (super::CellSnapshot, super::CellSnapshot) {
         let mut terminal = NativeTerminal::new(80, 24).expect("create live native terminal");

@@ -481,7 +481,7 @@ async fn serve_exec(socket: WebSocket, machine: Arc<crate::daemon::MachineServic
         let machine = Arc::clone(&machine);
         let ws = start_req.workspace_id.clone();
         let cwd = start_req.cwd.clone();
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             Ok(resolve_exec_cwd(&machine, ws.as_deref(), cwd.as_deref()))
         })
         .await

@@ -259,7 +259,7 @@ fn inspect(pid: u32) -> Result<ProcessView, ProcError> {
 
 #[cfg(unix)]
 async fn inspect_blocking(pid: u32) -> Result<ProcessView, ProcError> {
-    crate::ipc::run_blocking(move || Ok(inspect(pid)))
+    ferryx_foundation::blocking::run_blocking(move || Ok(inspect(pid)))
         .await
         .unwrap_or(Err(ProcError::Unreadable))
 }
@@ -271,7 +271,7 @@ async fn pids_running_blocking(
 ) -> HashSet<u32> {
     let signal = Arc::clone(signal);
     let executable = executable.to_path_buf();
-    crate::ipc::run_blocking(move || Ok(signal.pids_running(&executable)))
+    ferryx_foundation::blocking::run_blocking(move || Ok(signal.pids_running(&executable)))
         .await
         .unwrap_or_default()
         .into_iter()
@@ -846,7 +846,7 @@ impl DaemonSessionService {
             }
         }
         let manifest_path = peer.socket_path().with_file_name("handover_routes.json");
-        let manifest = crate::ipc::run_blocking(move || {
+        let manifest = ferryx_foundation::blocking::run_blocking(move || {
             Ok(crate::daemon::manifest::HandoverManifest::load_from_path(
                 &manifest_path,
             ))
@@ -883,9 +883,9 @@ impl DaemonSessionService {
         drained: &[RetireSessionResult],
     ) -> Result<tokio::net::UnixStream, Box<Refusal>> {
         let path = peer.socket_path().to_path_buf();
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             crate::daemon::server::validate_runtime_socket_path(&path)
-                .map_err(crate::ipc::IpcError::internal)
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await
         .map_err(|error| {
@@ -912,7 +912,7 @@ impl DaemonSessionService {
                 Some(serde_json::json!({ "pid": pid, "peerPid": served_by })),
             )));
         }
-        let executable = crate::ipc::run_blocking(move || Ok(executable_path(pid)))
+        let executable = ferryx_foundation::blocking::run_blocking(move || Ok(executable_path(pid)))
             .await
             .ok()
             .flatten();

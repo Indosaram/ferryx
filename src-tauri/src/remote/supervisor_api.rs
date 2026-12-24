@@ -176,7 +176,7 @@ pub(crate) struct LaneLifecycleBody {
     body: serde_json::Value,
     #[serde(
         default,
-        deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+        deserialize_with = "ferryx_agent_control_proto::fence::deserialize_optional_supervisor_id"
     )]
     supervisor_id: Option<String>,
 }
@@ -244,7 +244,7 @@ pub(crate) struct PauseBody {
     paused: bool,
     #[serde(
         default,
-        deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
     )]
     supervisor_id: Option<String>,
 }
@@ -1113,7 +1113,7 @@ pub(crate) struct AdoptArchivedBody {
     goal_ids: Option<Vec<String>>,
     #[serde(
         default,
-        deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
     )]
     supervisor_id: Option<String>,
 }
@@ -1236,7 +1236,7 @@ pub(crate) struct ReleaseToBody {
     target_machine_id: String,
     #[serde(
         default,
-        deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+        deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
     )]
     supervisor_id: Option<String>,
 }

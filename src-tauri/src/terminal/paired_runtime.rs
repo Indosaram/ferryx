@@ -894,7 +894,7 @@ impl Runtime {
             .clone()
             .ok_or_else(|| "QA_DESCRIPTOR_STORE_REQUIRED".to_owned())?;
         let id = id.to_owned();
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             let restored = Runtime::new(Some(path));
             Ok(restored
                 .descriptor(&id)
@@ -937,7 +937,7 @@ impl Runtime {
     }
 
     pub fn owns(id: &str) -> bool {
-        id.starts_with("daemon-session:")
+        ferryx_terminal_types::session::is_paired_session_id(id)
     }
     pub fn contains(&self, id: &str) -> bool {
         self.owners

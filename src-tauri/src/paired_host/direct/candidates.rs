@@ -183,7 +183,7 @@ pub async fn gather_candidates(
 /// This machine's interface addresses, listed on a blocking worker; empty when the listing fails
 /// or misses `deadline`. Unfiltered: callers keep what [`is_host_candidate_ip`] accepts.
 pub async fn list_interface_ips(deadline: tokio::time::Instant) -> Vec<IpAddr> {
-    let listed = crate::ipc::run_blocking(|| {
+    let listed = ferryx_foundation::blocking::run_blocking(|| {
         Ok(if_addrs::get_if_addrs()
             .map(|interfaces| interfaces.iter().map(if_addrs::Interface::ip).collect())
             .unwrap_or_else(|error| {

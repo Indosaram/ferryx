@@ -336,7 +336,7 @@ async fn blocking<T: Send + 'static>(
     what: &'static str,
     operation: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
-    match crate::ipc::run_blocking(move || Ok(operation())).await {
+    match ferryx_foundation::blocking::run_blocking(move || Ok(operation())).await {
         Ok(value) => Some(value),
         Err(error) => {
             tracing::warn!(what, %error, "awake lease blocking call failed");

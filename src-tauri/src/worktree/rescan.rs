@@ -19,7 +19,7 @@
 //! worktrees of OTHER checkouts outside the root are intentionally not part
 //! of a workspace, consistent with the path jail.
 
-use crate::ipc::run_blocking;
+use ferryx_foundation::blocking::run_blocking;
 #[cfg(feature = "desktop")]
 use crate::ipc::worktree::emit_worktree_changed;
 use crate::ipc::worktree::WorktreeChangeKind;

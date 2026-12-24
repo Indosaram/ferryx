@@ -659,13 +659,13 @@ pub fn source_generation_key(source_exe: &Path) -> Result<String, RuntimeStageEr
     ))
 }
 
-/// [`stage_runtime`] on a blocking thread (`crate::ipc::run_blocking`).
+/// [`stage_runtime`] on a blocking thread (`ferryx_foundation::blocking::run_blocking`).
 pub async fn stage_runtime_blocking(
     root: PathBuf,
     source_exe: PathBuf,
-) -> Result<StagedRuntime, crate::ipc::IpcError> {
-    crate::ipc::run_blocking(move || {
-        stage_runtime(&root, &source_exe).map_err(crate::ipc::IpcError::internal)
+) -> Result<StagedRuntime, ferryx_foundation::ipc_error::IpcError> {
+    ferryx_foundation::blocking::run_blocking(move || {
+        stage_runtime(&root, &source_exe).map_err(ferryx_foundation::ipc_error::IpcError::internal)
     })
     .await
 }

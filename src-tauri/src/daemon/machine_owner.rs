@@ -65,7 +65,7 @@ impl DaemonSessionService {
         }
         let service = self.clone();
         let id = id.to_owned();
-        crate::ipc::run_blocking(move || Ok(service.machine_detail(&id, epoch)))
+        ferryx_foundation::blocking::run_blocking(move || Ok(service.machine_detail(&id, epoch)))
             .await
             .map_err(machine_service_join_failed)?
     }
@@ -82,7 +82,7 @@ impl DaemonSessionService {
         }
         let service = self.clone();
         let id = id.to_owned();
-        crate::ipc::run_blocking(move || Ok(service.machine_journal_detail(&id)))
+        ferryx_foundation::blocking::run_blocking(move || Ok(service.machine_journal_detail(&id)))
             .await
             .map_err(machine_service_join_failed)?
     }
@@ -268,7 +268,7 @@ impl DaemonSessionService {
         epoch: Epoch,
     ) -> Result<Sessions, String> {
         let service = self.clone();
-        let mut inventory = crate::ipc::run_blocking(move || {
+        let mut inventory = ferryx_foundation::blocking::run_blocking(move || {
             let _adopted = service.reconcile_machine_session_metadata();
             let records = service.workspace_service.journal.sessions();
             let revision = service.workspace_service.journal.session_revision();

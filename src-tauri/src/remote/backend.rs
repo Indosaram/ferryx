@@ -305,7 +305,7 @@ impl RemoteSessionBackend for crate::daemon::session_service::DaemonSessionServi
         let pid = self.machine_pty(id).and_then(|session| session.pid());
         Box::pin(async move {
             let pid = pid?;
-            crate::ipc::run_blocking(move || Ok(crate::ipc::terminal::process_cwd(pid)))
+            ferryx_foundation::blocking::run_blocking(move || Ok(crate::ipc::terminal::process_cwd(pid)))
                 .await
                 .ok()
                 .flatten()

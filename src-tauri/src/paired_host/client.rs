@@ -134,9 +134,9 @@ pub enum Operation {
     /// `fence` marks a supervisor's input: it rides the send/answer/stop body and the host
     /// refuses it when stale (`STALE_SUPERVISOR_FENCE`). A person's control carries none.
     AgentControl {
-        op: crate::agent_control::AgentControlOp,
+        op: ferryx_agent_control_proto::AgentControlOp,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        fence: Option<crate::agent_control::fence::SupervisorFence>,
+        fence: Option<ferryx_agent_control_proto::fence::SupervisorFence>,
     },
     /// Host and per-session resource sample (`resourceUsageV1`); read-only.
     Resources,
@@ -194,7 +194,7 @@ pub enum Operation {
         fence: u64,
         #[serde(
             default,
-            deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id",
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_optional_supervisor_id",
             skip_serializing_if = "Option::is_none"
         )]
         supervisor_id: Option<String>,
@@ -538,11 +538,11 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
     }
     // The agent-control access refusal's fixed marker (no remote prose): a standby keys its
     // grant repair on it.
-    if code == "FORBIDDEN" && crate::agent_control::policy::is_agent_control_refusal(&error.details)
+    if code == "FORBIDDEN" && ferryx_agent_control_proto::policy::is_agent_control_refusal(&error.details)
     {
         details.insert(
-            crate::agent_control::policy::REFUSAL_DETAIL.into(),
-            crate::agent_control::policy::AGENT_CONTROL_REFUSAL.into(),
+            ferryx_agent_control_proto::policy::REFUSAL_DETAIL.into(),
+            ferryx_agent_control_proto::policy::AGENT_CONTROL_REFUSAL.into(),
         );
     }
     if matches!(
@@ -1053,10 +1053,10 @@ impl Operation {
             }
             Self::SupervisorFence { supervisor_id, .. } => {
                 path = "supervisor/fence";
-                r.capability = Some(crate::agent_control::fence::SUPERVISOR_FENCE_CAPABILITY);
+                r.capability = Some(ferryx_agent_control_proto::fence::SUPERVISOR_FENCE_CAPABILITY);
                 if supervisor_id.is_some() {
                     r.bots_capability =
-                        Some(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
+                        Some(ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY);
                 }
             }
             Self::VaultLeaseRequest { .. } => {
@@ -1073,38 +1073,38 @@ impl Operation {
             }
             Self::AgentControl { op, .. } => {
                 path = "agent-control/sessions";
-                r.capability = Some(crate::agent_control::AGENT_CONTROL_REMOTE_CAPABILITY);
+                r.capability = Some(ferryx_agent_control_proto::AGENT_CONTROL_REMOTE_CAPABILITY);
                 match op {
-                    crate::agent_control::AgentControlOp::List => {}
+                    ferryx_agent_control_proto::AgentControlOp::List => {}
                     // Placement's resource read is answered by the host's resources route,
                     // which every host with `resourceUsageV1` serves.
-                    crate::agent_control::AgentControlOp::HostResources(_) => {
+                    ferryx_agent_control_proto::AgentControlOp::HostResources(_) => {
                         path = "resources";
                         r.capability =
                             Some(crate::remote::resources_api::RESOURCE_USAGE_CAPABILITY);
                         r.response_limit = m::RESOURCES_JSON_MAX_BYTES;
                     }
-                    crate::agent_control::AgentControlOp::Read { session_id }
-                    | crate::agent_control::AgentControlOp::Send { session_id, .. }
-                    | crate::agent_control::AgentControlOp::Deliver { session_id, .. }
-                    | crate::agent_control::AgentControlOp::Answer { session_id, .. }
-                    | crate::agent_control::AgentControlOp::Stop { session_id, .. }
-                    | crate::agent_control::AgentControlOp::Wait { session_id, .. }
-                    | crate::agent_control::AgentControlOp::Acknowledge { session_id, .. } => {
+                    ferryx_agent_control_proto::AgentControlOp::Read { session_id }
+                    | ferryx_agent_control_proto::AgentControlOp::Send { session_id, .. }
+                    | ferryx_agent_control_proto::AgentControlOp::Deliver { session_id, .. }
+                    | ferryx_agent_control_proto::AgentControlOp::Answer { session_id, .. }
+                    | ferryx_agent_control_proto::AgentControlOp::Stop { session_id, .. }
+                    | ferryx_agent_control_proto::AgentControlOp::Wait { session_id, .. }
+                    | ferryx_agent_control_proto::AgentControlOp::Acknowledge { session_id, .. } => {
                         if !crate::agent_transcript::is_valid_session_id(session_id) {
                             return Err(ClientError::local("INVALID_REQUEST"));
                         }
                     }
-                    crate::agent_control::AgentControlOp::Events { instance, after } => {
+                    ferryx_agent_control_proto::AgentControlOp::Events { instance, after } => {
                         path = "agent-control/events";
                         r.capability =
-                            Some(crate::agent_control::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY);
+                            Some(ferryx_agent_control_proto::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY);
                         r.query.push(("after".into(), after.to_string()));
                         if let Some(instance) = instance {
                             r.query.push(("instance".into(), instance.clone()));
                         }
                     }
-                    crate::agent_control::AgentControlOp::Spawn {
+                    ferryx_agent_control_proto::AgentControlOp::Spawn {
                         parent_session_id, ..
                     } => {
                         if parent_session_id.as_deref().is_some_and(|parent| {
@@ -1114,14 +1114,14 @@ impl Operation {
                         }
                         path = "agent-control/spawn";
                         // A host that cannot spawn is never sent one.
-                        r.capability = Some(crate::agent_control::AGENT_CONTROL_SPAWN_CAPABILITY);
+                        r.capability = Some(ferryx_agent_control_proto::AGENT_CONTROL_SPAWN_CAPABILITY);
                     }
-                    crate::agent_control::AgentControlOp::Ask(_)
-                    | crate::agent_control::AgentControlOp::InboxAnswer(_)
-                    | crate::agent_control::AgentControlOp::InboxCancel(_)
-                    | crate::agent_control::AgentControlOp::Triage(_)
-                    | crate::agent_control::AgentControlOp::ScheduledSend(_)
-                    | crate::agent_control::AgentControlOp::ClearUnknownDraft(_) => {
+                    ferryx_agent_control_proto::AgentControlOp::Ask(_)
+                    | ferryx_agent_control_proto::AgentControlOp::InboxAnswer(_)
+                    | ferryx_agent_control_proto::AgentControlOp::InboxCancel(_)
+                    | ferryx_agent_control_proto::AgentControlOp::Triage(_)
+                    | ferryx_agent_control_proto::AgentControlOp::ScheduledSend(_)
+                    | ferryx_agent_control_proto::AgentControlOp::ClearUnknownDraft(_) => {
                         if op.team_session_id().is_some_and(|session_id| {
                             !crate::agent_transcript::is_valid_session_id(session_id)
                         }) {
@@ -1140,26 +1140,26 @@ impl Operation {
                 // reports causal start receipts; any other host is never sent it. Its budget
                 // covers the host's readiness wait, its submit deadline and the start wait.
                 // An older host without the read store is never sent an acknowledgement.
-                if matches!(op, crate::agent_control::AgentControlOp::Acknowledge { .. }) {
-                    r.capability = Some(crate::agent_control::required_capability(op, None));
+                if matches!(op, ferryx_agent_control_proto::AgentControlOp::Acknowledge { .. }) {
+                    r.capability = Some(ferryx_agent_control_proto::required_capability(op, None));
                     r.method = Method::POST;
                 }
-                if let crate::agent_control::AgentControlOp::Deliver { observe_ms, .. } = op {
-                    r.capability = Some(crate::agent_control::AGENT_CONTROL_RECEIPTS_CAPABILITY);
-                    let observe = crate::agent_control::delivery::observe_deadline(*observe_ms);
+                if let ferryx_agent_control_proto::AgentControlOp::Deliver { observe_ms, .. } = op {
+                    r.capability = Some(ferryx_agent_control_proto::AGENT_CONTROL_RECEIPTS_CAPABILITY);
+                    let observe = ferryx_agent_control_proto::delivery::observe_deadline(*observe_ms);
                     let submit = crate::remote::reference_chat::input::REFERENCE_SUBMIT_DEADLINE_MS;
                     r.budget_secs = Some(
                         submit
                             .div_ceil(1000)
                             .saturating_add(
-                                crate::agent_control::delivery::PANE_READY_WAIT.as_secs(),
+                                ferryx_agent_control_proto::delivery::PANE_READY_WAIT.as_secs(),
                             )
                             .saturating_add(observe.as_secs())
                             .saturating_add(15)
                             .min(315),
                     );
                 }
-                if let crate::agent_control::AgentControlOp::Wait {
+                if let ferryx_agent_control_proto::AgentControlOp::Wait {
                     until,
                     instance,
                     after_revision,
@@ -1168,13 +1168,13 @@ impl Operation {
                     ..
                 } = op
                 {
-                    if !crate::agent_control::events::until_is_known(until) || *timeout_ms == 0 {
+                    if !ferryx_agent_control_proto::events::until_is_known(until) || *timeout_ms == 0 {
                         return Err(ClientError::local("INVALID_REQUEST"));
                     }
                     r.capability =
-                        Some(crate::agent_control::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY);
+                        Some(ferryx_agent_control_proto::AGENT_CONTROL_EPOCH_CURSOR_CAPABILITY);
                     let timeout_ms = (*timeout_ms)
-                        .min(crate::agent_control::policy::AGENT_CONTROL_TIMEOUT_MAX_MS);
+                        .min(ferryx_agent_control_proto::policy::AGENT_CONTROL_TIMEOUT_MAX_MS);
                     r.query.push(("until".into(), until.clone()));
                     if let Some(instance) = instance {
                         r.query.push(("instance".into(), instance.clone()));
@@ -1195,42 +1195,42 @@ impl Operation {
                 r.segments.push(session_id.clone())
             }
             Self::AgentControl { op, .. } => match op {
-                crate::agent_control::AgentControlOp::Read { session_id }
-                | crate::agent_control::AgentControlOp::Send { session_id, .. }
-                | crate::agent_control::AgentControlOp::Deliver { session_id, .. }
-                | crate::agent_control::AgentControlOp::Answer { session_id, .. }
-                | crate::agent_control::AgentControlOp::Stop { session_id, .. }
-                | crate::agent_control::AgentControlOp::Wait { session_id, .. }
-                | crate::agent_control::AgentControlOp::Acknowledge { session_id, .. } => {
+                ferryx_agent_control_proto::AgentControlOp::Read { session_id }
+                | ferryx_agent_control_proto::AgentControlOp::Send { session_id, .. }
+                | ferryx_agent_control_proto::AgentControlOp::Deliver { session_id, .. }
+                | ferryx_agent_control_proto::AgentControlOp::Answer { session_id, .. }
+                | ferryx_agent_control_proto::AgentControlOp::Stop { session_id, .. }
+                | ferryx_agent_control_proto::AgentControlOp::Wait { session_id, .. }
+                | ferryx_agent_control_proto::AgentControlOp::Acknowledge { session_id, .. } => {
                     r.segments.push(session_id.clone());
-                    if matches!(op, crate::agent_control::AgentControlOp::Wait { .. }) {
+                    if matches!(op, ferryx_agent_control_proto::AgentControlOp::Wait { .. }) {
                         r.segments.push("wait".into());
                     } else if matches!(
                         op,
-                        crate::agent_control::AgentControlOp::Send { .. }
-                            | crate::agent_control::AgentControlOp::Deliver { .. }
+                        ferryx_agent_control_proto::AgentControlOp::Send { .. }
+                            | ferryx_agent_control_proto::AgentControlOp::Deliver { .. }
                     ) {
                         r.segments.push("send".into());
-                    } else if matches!(op, crate::agent_control::AgentControlOp::Answer { .. }) {
+                    } else if matches!(op, ferryx_agent_control_proto::AgentControlOp::Answer { .. }) {
                         r.segments.push("answer".into());
-                    } else if matches!(op, crate::agent_control::AgentControlOp::Stop { .. }) {
+                    } else if matches!(op, ferryx_agent_control_proto::AgentControlOp::Stop { .. }) {
                         r.segments.push("stop".into());
-                    } else if matches!(op, crate::agent_control::AgentControlOp::Acknowledge { .. })
+                    } else if matches!(op, ferryx_agent_control_proto::AgentControlOp::Acknowledge { .. })
                     {
                         r.segments.push("ack".into());
                     }
                 }
-                crate::agent_control::AgentControlOp::List
-                | crate::agent_control::AgentControlOp::Events { .. }
-                | crate::agent_control::AgentControlOp::Spawn { .. }
-                | crate::agent_control::AgentControlOp::HostResources(_) => {}
+                ferryx_agent_control_proto::AgentControlOp::List
+                | ferryx_agent_control_proto::AgentControlOp::Events { .. }
+                | ferryx_agent_control_proto::AgentControlOp::Spawn { .. }
+                | ferryx_agent_control_proto::AgentControlOp::HostResources(_) => {}
                 // The team-machine route names its op in the path; its body names the pane.
-                crate::agent_control::AgentControlOp::Ask(_)
-                | crate::agent_control::AgentControlOp::InboxAnswer(_)
-                | crate::agent_control::AgentControlOp::InboxCancel(_)
-                | crate::agent_control::AgentControlOp::Triage(_)
-                | crate::agent_control::AgentControlOp::ScheduledSend(_)
-                | crate::agent_control::AgentControlOp::ClearUnknownDraft(_) => {}
+                ferryx_agent_control_proto::AgentControlOp::Ask(_)
+                | ferryx_agent_control_proto::AgentControlOp::InboxAnswer(_)
+                | ferryx_agent_control_proto::AgentControlOp::InboxCancel(_)
+                | ferryx_agent_control_proto::AgentControlOp::Triage(_)
+                | ferryx_agent_control_proto::AgentControlOp::ScheduledSend(_)
+                | ferryx_agent_control_proto::AgentControlOp::ClearUnknownDraft(_) => {}
             },
             Self::Operation { request_id } => {
                 if uuid::Uuid::parse_str(request_id).is_err() {
@@ -1323,7 +1323,7 @@ impl Operation {
                 {
                     if bot != "default" {
                         r.bots_capability =
-                            Some(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
+                            Some(ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY);
                     }
                     r.bot_wire_id = Some(bot.to_owned());
                 }
@@ -1345,7 +1345,7 @@ impl Operation {
                         r.bot_wire_id = Some(raw.clone());
                         if !bot.is_default() {
                             r.bots_capability =
-                                Some(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
+                                Some(ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY);
                         }
                     }
                     Some(_) => return Err(ClientError::local("INVALID_REQUEST")),
@@ -1377,7 +1377,7 @@ impl Operation {
                     });
                 if let Some(bot) = effective.filter(|bot| *bot != "default") {
                     r.bots_capability =
-                        Some(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
+                        Some(ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY);
                     let mut owned = body.clone();
                     if let Some(obj) = owned.as_object_mut() {
                         obj.insert("supervisorId".to_owned(), serde_json::json!(bot));
@@ -1406,7 +1406,7 @@ impl Operation {
                     .filter(|bot| !bot.is_empty() && *bot != "default")
                 {
                     r.bots_capability =
-                        Some(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
+                        Some(ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY);
                     if let Some(obj) = value.as_object_mut() {
                         obj.insert("supervisorId".to_owned(), serde_json::json!(bot));
                     }
@@ -1435,7 +1435,7 @@ impl Operation {
             }
             Self::AgentControl {
                 op:
-                    crate::agent_control::AgentControlOp::Acknowledge {
+                    ferryx_agent_control_proto::AgentControlOp::Acknowledge {
                         expected_episode: Some(episode),
                         ..
                     },
@@ -1448,7 +1448,7 @@ impl Operation {
             }
             // A plain read of `GET /api/v1/resources`: no body, no journal.
             Self::AgentControl {
-                op: crate::agent_control::AgentControlOp::HostResources(_),
+                op: ferryx_agent_control_proto::AgentControlOp::HostResources(_),
                 ..
             } => {}
             Self::AgentControl { op, fence }
@@ -1466,7 +1466,7 @@ impl Operation {
                     .is_some_and(|fence| fence.peer_supervisor_id().is_some())
                 {
                     r.bots_capability =
-                        Some(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
+                        Some(ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY);
                 }
             }
             Self::VaultLeaseRequest { request } => {
@@ -3592,7 +3592,7 @@ impl MachineClient {
             // A bot other than `default` is never fenced on a host that cannot tell bots apart.
             if Some(missing) == route.bots_capability {
                 return Err(ClientError::local(
-                    crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD,
+                    ferryx_agent_control_proto::fence::SUPERVISOR_PEER_TOO_OLD,
                 ));
             }
             // An old peer without sealed remote leases gets the plan's stable code, before any
@@ -3606,7 +3606,7 @@ impl MachineClient {
         }
         stamp_bot_id(
             &mut route,
-            satisfies_capability(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY),
+            satisfies_capability(ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY),
         )?;
         strip_agent_memory(
             &mut route,
@@ -4111,8 +4111,8 @@ fn map_result(
 
 /// The machine route of one team-machine operation: `agent-control/team/<op>`, its body the
 /// payload. The host replies with the operation's own result.
-fn team_machine_route(op: crate::agent_control::TeamMachineOp) -> &'static str {
-    use crate::agent_control::TeamMachineOp;
+fn team_machine_route(op: ferryx_agent_control_proto::TeamMachineOp) -> &'static str {
+    use ferryx_agent_control_proto::TeamMachineOp;
     match op {
         TeamMachineOp::Ask => "agent-control/team/ask",
         TeamMachineOp::InboxAnswer => "agent-control/team/inboxAnswer",
@@ -4125,16 +4125,16 @@ fn team_machine_route(op: crate::agent_control::TeamMachineOp) -> &'static str {
 }
 
 fn agent_control_body(
-    op: &crate::agent_control::AgentControlOp,
-    fence: Option<&crate::agent_control::fence::SupervisorFence>,
+    op: &ferryx_agent_control_proto::AgentControlOp,
+    fence: Option<&ferryx_agent_control_proto::fence::SupervisorFence>,
 ) -> serde_json::Value {
     let mut body = match op {
-        crate::agent_control::AgentControlOp::Send {
+        ferryx_agent_control_proto::AgentControlOp::Send {
             text, request_id, ..
         } => {
             serde_json::json!({ "text": text, "requestId": request_id })
         }
-        crate::agent_control::AgentControlOp::Deliver {
+        ferryx_agent_control_proto::AgentControlOp::Deliver {
             text,
             request_id,
             observe_ms,
@@ -4143,9 +4143,9 @@ fn agent_control_body(
             "text": text,
             "requestId": request_id,
             // Never 0 on the wire: its presence is what makes the host deliver.
-            "observeMs": crate::agent_control::delivery::observe_deadline(*observe_ms).as_millis() as u64,
+            "observeMs": ferryx_agent_control_proto::delivery::observe_deadline(*observe_ms).as_millis() as u64,
         }),
-        crate::agent_control::AgentControlOp::Answer {
+        ferryx_agent_control_proto::AgentControlOp::Answer {
             prompt_id,
             screen_revision,
             answer,
@@ -4157,16 +4157,16 @@ fn agent_control_body(
             "answer": answer,
             "requestId": request_id,
         }),
-        crate::agent_control::AgentControlOp::Stop { request_id, .. } => {
+        ferryx_agent_control_proto::AgentControlOp::Stop { request_id, .. } => {
             serde_json::json!({ "requestId": request_id })
         }
-        crate::agent_control::AgentControlOp::Spawn { .. }
-        | crate::agent_control::AgentControlOp::Ask(_)
-        | crate::agent_control::AgentControlOp::InboxAnswer(_)
-        | crate::agent_control::AgentControlOp::InboxCancel(_)
-        | crate::agent_control::AgentControlOp::Triage(_)
-        | crate::agent_control::AgentControlOp::ScheduledSend(_)
-        | crate::agent_control::AgentControlOp::ClearUnknownDraft(_) => {
+        ferryx_agent_control_proto::AgentControlOp::Spawn { .. }
+        | ferryx_agent_control_proto::AgentControlOp::Ask(_)
+        | ferryx_agent_control_proto::AgentControlOp::InboxAnswer(_)
+        | ferryx_agent_control_proto::AgentControlOp::InboxCancel(_)
+        | ferryx_agent_control_proto::AgentControlOp::Triage(_)
+        | ferryx_agent_control_proto::AgentControlOp::ScheduledSend(_)
+        | ferryx_agent_control_proto::AgentControlOp::ClearUnknownDraft(_) => {
             // The op's own camelCase fields, minus its tag.
             let mut body = serde_json::to_value(op).unwrap_or(serde_json::Value::Null);
             if let Some(fields) = body.as_object_mut() {
@@ -4174,12 +4174,12 @@ fn agent_control_body(
             }
             body
         }
-        crate::agent_control::AgentControlOp::List
-        | crate::agent_control::AgentControlOp::Read { .. }
-        | crate::agent_control::AgentControlOp::Wait { .. }
-        | crate::agent_control::AgentControlOp::Events { .. }
-        | crate::agent_control::AgentControlOp::Acknowledge { .. }
-        | crate::agent_control::AgentControlOp::HostResources(_) => serde_json::Value::Null,
+        ferryx_agent_control_proto::AgentControlOp::List
+        | ferryx_agent_control_proto::AgentControlOp::Read { .. }
+        | ferryx_agent_control_proto::AgentControlOp::Wait { .. }
+        | ferryx_agent_control_proto::AgentControlOp::Events { .. }
+        | ferryx_agent_control_proto::AgentControlOp::Acknowledge { .. }
+        | ferryx_agent_control_proto::AgentControlOp::HostResources(_) => serde_json::Value::Null,
     };
     if let (Some(fence), Some(fields)) = (fence, body.as_object_mut()) {
         fields.insert("supervisorFence".into(), serde_json::json!(fence.fence));
@@ -4845,7 +4845,7 @@ mod websocket_upgrade_error_tests {
             machine_attach_public_key: relay.attach_public_key.clone(),
             enrollment_epoch: String::new(),
         };
-        let (root, host) = crate::ipc::run_blocking(move || {
+        let (root, host) = ferryx_foundation::blocking::run_blocking(move || {
             let root = tempfile::tempdir().unwrap();
             let mut inventory =
                 Inventory::open_test_loopback(&root.path().join("inventory")).unwrap();
@@ -4963,7 +4963,7 @@ mod websocket_upgrade_error_tests {
 
         GLOBAL_DIRECT_ROUTES.reset(&host.host_id);
         relay.shutdown().await;
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             root.close().unwrap();
             Ok(())
         })

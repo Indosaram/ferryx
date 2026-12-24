@@ -25,7 +25,7 @@ use crate::daemon::agent_hook_install::{
 use crate::daemon::agent_hook_install::{
     hook_script_for, merged_settings_text, Reporter, SKILL_SOURCE,
 };
-use crate::ipc::IpcError;
+use ferryx_foundation::ipc_error::IpcError;
 use std::future::Future;
 use std::time::Duration;
 
@@ -121,7 +121,7 @@ pub(super) fn parse_found(output: &[u8]) -> Result<Found, IpcError> {
 
 fn unexpected() -> IpcError {
     super::runtime::error(
-        crate::ipc::IpcErrorCode::ParseError,
+        ferryx_foundation::ipc_error::IpcErrorCode::ParseError,
         "agent_hooks",
         "The remote host returned an unexpected hook-file result",
     )

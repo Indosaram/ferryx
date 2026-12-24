@@ -15,7 +15,7 @@
 //!   `command_names` is exhaustive *before* any `launch_variants` list is consulted. `mhc` is both
 //!   maho's command name and omo's launcher variant; a variant-first scan would answer omo.
 
-use crate::agent_detect::registry;
+use crate::registry;
 
 /// What a single process's argv identifies it as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

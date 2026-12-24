@@ -49,7 +49,7 @@ async fn machine_event_cancellation_read_budget_expires_when_catalog_refresh_is_
 
 async fn contention(expire: bool) {
     // Given a private authority and actual catalog mutex held by a joined writer.
-    let (root, owner, token) = crate::ipc::run_blocking(|| {
+    let (root, owner, token) = ferryx_foundation::blocking::run_blocking(|| {
         let root = tempfile::tempdir().unwrap();
         let owner = DaemonServer::new_with_paths(
             Some(root.path().join("config")),
@@ -133,7 +133,7 @@ async fn contention(expire: bool) {
     }).catch_unwind().await;
     // Always release contention and join owned work before surfacing assertions.
     release.send(()).unwrap();
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         writer.join().unwrap();
         Ok(())
     })
@@ -156,7 +156,7 @@ async fn contention(expire: bool) {
     unsubscribed.unwrap().unwrap();
     drop(drained);
     drop((service, state, owner));
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         root.close().unwrap();
         Ok(())
     })
@@ -174,7 +174,7 @@ async fn contention(expire: bool) {
 #[tokio::test]
 async fn machine_event_retire_closes_an_open_events_socket() {
     use tokio_tungstenite::tungstenite::Message;
-    let (root, owner, token) = crate::ipc::run_blocking(|| {
+    let (root, owner, token) = ferryx_foundation::blocking::run_blocking(|| {
         let root = tempfile::tempdir().unwrap();
         let owner = DaemonServer::new_with_paths(
             Some(root.path().join("config")),
@@ -250,7 +250,7 @@ async fn machine_event_retire_closes_an_open_events_socket() {
         .unwrap()
         .unwrap();
     drop((events, state, owner));
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         root.close().unwrap();
         Ok(())
     })

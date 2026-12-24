@@ -14,7 +14,7 @@
 pub mod account;
 pub mod agent_accounts;
 pub mod agent_control;
-pub mod agent_detect;
+pub use ferryx_agent_detect as agent_detect;
 pub mod agent_history;
 pub mod agent_transcript;
 pub mod attribution;

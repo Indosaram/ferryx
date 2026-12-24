@@ -44,7 +44,7 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, String> + Send + 'static,
 {
-    crate::ipc::run_blocking(move || Ok(operation()))
+    ferryx_foundation::blocking::run_blocking(move || Ok(operation()))
         .await
         .map_err(|error| format!("account blocking task failed: {error}"))?
 }
@@ -468,7 +468,7 @@ where
     D: FnOnce(Option<u64>, Option<u64>, Option<&str>, u64) -> Option<NoticeKind> + Send + 'static,
 {
     let data_dir = state.data_dir.clone();
-    let lock_guard = crate::ipc::run_blocking(move || Ok(NoticeFileLock::acquire(&data_dir)))
+    let lock_guard = ferryx_foundation::blocking::run_blocking(move || Ok(NoticeFileLock::acquire(&data_dir)))
         .await
         .map_err(|error| format!("billing notices lock thread panicked: {error}"))??;
 

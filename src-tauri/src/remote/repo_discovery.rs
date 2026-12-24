@@ -458,7 +458,7 @@ pub(crate) async fn repositories(
         })?;
     let auth_state = state.clone();
     let auth_headers = headers.clone();
-    let auth_work = crate::ipc::run_blocking(move || {
+    let auth_work = ferryx_foundation::blocking::run_blocking(move || {
         let permit = auth_permit;
         let result = if auth_flag.load(Ordering::Acquire) || tokio::time::Instant::now() >= deadline
         {
@@ -499,7 +499,7 @@ pub(crate) async fn repositories(
     let permit = limits.acquire(&device.id).map_err(|response| *response)?;
     let flag = cancel.0.clone();
     let started = Instant::now();
-    let work = crate::ipc::run_blocking(move || {
+    let work = ferryx_foundation::blocking::run_blocking(move || {
         let _permit = permit; // Cancellation cannot free a still-blocked worker slot.
         #[cfg(test)]
         let home = state.browse_home.read().clone();

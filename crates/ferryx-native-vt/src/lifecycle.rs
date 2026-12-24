@@ -223,7 +223,7 @@ pub fn create_native_terminal(
     // strictly above the 10 KiB default so the pruning that motivated this stays gone.
     // The output hub narrows this to the session's own share of the daemon-wide
     // scrollback budget once the session is registered.
-    let scrollback_bytes = crate::terminal::NATIVE_SCROLLBACK_CEILING_BYTES;
+    let scrollback_bytes = ferryx_terminal_types::preferences::NATIVE_SCROLLBACK_CEILING_BYTES;
     let reg_bytes = unsafe {
         ghostty_terminal_set(
             non_null.as_ptr(),
@@ -236,7 +236,7 @@ pub fn create_native_terminal(
         return Err(e);
     }
 
-    let default_lines: usize = crate::terminal::DEFAULT_SCROLLBACK_LINES;
+    let default_lines: usize = ferryx_terminal_types::preferences::DEFAULT_SCROLLBACK_LINES;
     let reg_lines = unsafe {
         ghostty_terminal_set(
             non_null.as_ptr(),

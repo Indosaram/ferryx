@@ -224,7 +224,7 @@ unsafe fn apply_viewport(
             configure_window_background(
                 &window,
                 crate::native_terminal::renderer::RendererTheme::from(
-                    crate::terminal::preferences::cached_terminal_preferences().as_ref(),
+                    ferryx_terminal_types::preferences::cached_terminal_preferences().as_ref(),
                 )
                 .background,
             );
@@ -359,7 +359,7 @@ impl MacosCompositorTarget {
         configure_window_background(
             ns_window,
             crate::native_terminal::renderer::RendererTheme::from(
-                crate::terminal::preferences::cached_terminal_preferences().as_ref(),
+                ferryx_terminal_types::preferences::cached_terminal_preferences().as_ref(),
             )
             .background,
         );

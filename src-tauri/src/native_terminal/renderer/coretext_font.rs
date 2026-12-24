@@ -15,7 +15,7 @@ pub mod macos {
     use objc2_core_text::{CTFont, CTFontSymbolicTraits};
 
     use crate::native_terminal::composition::CellMetrics;
-    use crate::terminal::preferences::DEFAULT_TERMINAL_FONT_SIZE;
+    use ferryx_terminal_types::preferences::DEFAULT_TERMINAL_FONT_SIZE;
 
     #[repr(C)]
     pub struct CGSize {

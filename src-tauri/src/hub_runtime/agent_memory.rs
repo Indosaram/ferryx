@@ -245,9 +245,9 @@ impl AgentSync {
         self.foreign
             .get_or_try_init(|| async {
                 let (data_dir, bot) = (self.shared.data_dir.clone(), self.bot.clone());
-                let others = crate::ipc::run_blocking(move || {
+                let others = ferryx_foundation::blocking::run_blocking(move || {
                     super::memory_sync::other_store_paths(&data_dir, &bot)
-                        .map_err(crate::ipc::IpcError::internal)
+                        .map_err(ferryx_foundation::ipc_error::IpcError::internal)
                 })
                 .await
                 .map_err(|error| {
@@ -546,7 +546,7 @@ impl DirWatch for NotifyWatch {
     async fn set(&self, dirs: BTreeSet<PathBuf>) {
         let state = Arc::clone(&self.state);
         let changed = Arc::clone(&self.changed);
-        let set = crate::ipc::run_blocking(move || {
+        let set = ferryx_foundation::blocking::run_blocking(move || {
             let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
             if let Err(error) = rewatch(&mut state, dirs, changed) {
                 tracing::debug!(%error, "agent memory commits are not watched; the tick covers them");

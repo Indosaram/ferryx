@@ -9,7 +9,7 @@
 //! inside the time window. No model is ever asked.
 //!
 //! Every function that touches git or the companion state blocks; async callers go through
-//! `crate::ipc::run_blocking`.
+//! `ferryx_foundation::blocking::run_blocking`.
 use crate::remote::companion_state::{
     AttributionRecord, CompanionState, CompanionStateStore, FileEditStamp,
 };
@@ -504,9 +504,9 @@ pub fn why(
 pub async fn cmd_attribution_why(
     repo: String,
     sha: String,
-) -> Result<WhyReport, crate::ipc::IpcError> {
-    use crate::ipc::{IpcError, IpcErrorCode};
-    crate::ipc::run_blocking(move || {
+) -> Result<WhyReport, ferryx_foundation::ipc_error::IpcError> {
+    use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
+    ferryx_foundation::blocking::run_blocking(move || {
         let data = crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))
             .ok_or_else(|| {
                 IpcError::new(IpcErrorCode::IoError, "Ferryx data directory unavailable")

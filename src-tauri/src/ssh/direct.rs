@@ -1,6 +1,6 @@
 //! Direct OpenSSH transport. Remote paths never enter local filesystem APIs.
 use super::{SshAuthMethod, SshHost};
-use crate::ipc::{IpcError, IpcErrorCode};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use crate::terminal::shell::ShellCommandPlan;
 pub use ferryx_foundation::util::quote_posix;
 use std::process::Stdio;
@@ -686,7 +686,7 @@ pub(crate) async fn bounded_output_with_stdin_limit(
     input: Vec<u8>,
     max_bytes: usize,
 ) -> Result<Vec<u8>, IpcError> {
-    let (stdout_file, child_stdout) = crate::ipc::run_blocking(|| {
+    let (stdout_file, child_stdout) = ferryx_foundation::blocking::run_blocking(|| {
         let file = tempfile::tempfile()
             .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))?;
         let child_file = file
@@ -727,7 +727,7 @@ async fn collect_finite_output(
 ) -> Result<Vec<u8>, IpcError> {
     #[cfg(windows)]
     {
-        let (stdout_file, child_stdout) = crate::ipc::run_blocking(|| {
+        let (stdout_file, child_stdout) = ferryx_foundation::blocking::run_blocking(|| {
             let file = tempfile::tempfile()
                 .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))?;
             let child_stdout = file
@@ -912,7 +912,7 @@ async fn collect_windows_output(
                 }
                 _ = interval.tick() => {
                     let file = stdout_file.clone();
-                    let len = crate::ipc::run_blocking(move || {
+                    let len = ferryx_foundation::blocking::run_blocking(move || {
                         let metadata_file = file.try_clone().map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))?;
                         metadata_file.metadata().map(|metadata| metadata.len())
                             .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))
@@ -927,7 +927,7 @@ async fn collect_windows_output(
         let stderr = stderr_bytes.expect("stderr read completed");
         use std::io::{Read, Seek, SeekFrom};
         let file = stdout_file.clone();
-        let stdout = crate::ipc::run_blocking(move || {
+        let stdout = ferryx_foundation::blocking::run_blocking(move || {
             let mut file = file.try_clone().map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))?;
             file.seek(SeekFrom::Start(0)).map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))?;
             let mut bytes = Vec::new();

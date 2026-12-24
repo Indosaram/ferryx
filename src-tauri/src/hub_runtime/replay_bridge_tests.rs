@@ -97,7 +97,7 @@ async fn execute_gaps_a_refused_durable_epoch_but_replays_the_retained_current_t
                 panic!("bridge must dispatch agent control");
             };
             assert!(host_id.is_none());
-            let fence = crate::agent_control::fence::SupervisorFence::from_wire_for(
+            let fence = ferryx_agent_control_proto::fence::SupervisorFence::from_wire_for(
                 supervisor_fence,
                 supervisor_account,
                 supervisor_id,
@@ -166,7 +166,7 @@ async fn execute_replays_persisted_observations_after_restart_unfenced() {
         None,
         Some(auth_path.clone()),
     ));
-    let current = crate::agent_control::fence::SupervisorFence::new("account-1", 12);
+    let current = ferryx_agent_control_proto::fence::SupervisorFence::new("account-1", 12);
     gateway
         .supervisor_fence
         .admit(&current)

@@ -23,7 +23,7 @@
 //! answer `403 PLAN_COMING_SOON` before any Lemon Squeezy call.
 //!
 //! Every synchronous account-store operation runs through [`offload`], which is
-//! `crate::ipc::run_blocking` carrying a nested `Result<_, ApiError>` so the structured error
+//! `ferryx_foundation::blocking::run_blocking` carrying a nested `Result<_, ApiError>` so the structured error
 //! (code, status, details) survives the thread hop and the Tokio reactor is never blocked.
 //!
 //! The webhook path follows the plan's ordering rule: the Lemon Squeezy request (authoritative
@@ -151,7 +151,7 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, ApiError> + Send + 'static,
 {
-    crate::ipc::run_blocking(move || Ok(operation()))
+    ferryx_foundation::blocking::run_blocking(move || Ok(operation()))
         .await
         .map_err(|error| ApiError::internal(format!("account blocking task failed: {error}")))?
 }
@@ -741,7 +741,7 @@ pub async fn billing_entitlement(
 ) -> Result<Json<EntitlementResponse>, ApiError> {
     require_billing_enabled(&state)?;
     let auth_state = state.clone();
-    let user = crate::ipc::run_blocking(move || {
+    let user = ferryx_foundation::blocking::run_blocking(move || {
         Ok(crate::account::service::authenticate_account_reader(
             &auth_state,
             &headers,

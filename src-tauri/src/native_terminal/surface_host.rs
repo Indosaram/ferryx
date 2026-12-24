@@ -26,8 +26,8 @@ pub use super::surface_snapshot::snapshot_for_layout;
 use super::terminal::NativeTerminal;
 use super::thread_ownership::{GpuThread, GpuWorker, LentSlot};
 use crate::daemon::{DaemonAttachment, DaemonStreamMessage};
-use crate::terminal::output_hub::HistorySegment;
-use crate::terminal::preferences::cached_terminal_preferences;
+use ferryx_terminal_types::session::HistorySegment;
+use ferryx_terminal_types::preferences::cached_terminal_preferences;
 
 pub const NATIVE_TERMINAL_TITLE_EVENT: &str = "native_terminal_title";
 pub const NATIVE_TERMINAL_BELL_EVENT: &str = "native_terminal_bell";
@@ -3544,7 +3544,7 @@ fn restore_reader_after_history(session: &mut NativeTerminalSession, data: &[u8]
     let Some(rows_below) = session.rows_below_reader else {
         return;
     };
-    let marker = crate::terminal::paired_daemon::HISTORY_REBUILT;
+    let marker = ferryx_terminal_types::session::HISTORY_REBUILT;
     if memchr::memmem::find(data, marker).is_none() {
         return;
     }
@@ -3580,7 +3580,7 @@ impl ReplayRequestToken {
     /// while its sequence space belongs to the serving daemon's hub and restarts with that daemon.
     pub fn continues_pty_lifetime(&self) -> bool {
         if self.attach_tuple.as_ref().is_some_and(|tuple| {
-            crate::terminal::paired_runtime::Runtime::owns(&tuple.backend_session_id)
+            ferryx_terminal_types::session::is_paired_session_id(&tuple.backend_session_id)
         }) {
             return false;
         }
@@ -4810,7 +4810,7 @@ impl NativeTerminalSurfaceHostState {
     ///
     /// Holding each session's lock serializes this with that session's history replay, which runs
     /// under the same lock with PTY writes suppressed.
-    pub fn report_color_scheme_to_sessions(&self, appearance: crate::terminal::TerminalAppearance) {
+    pub fn report_color_scheme_to_sessions(&self, appearance: ferryx_terminal_types::preferences::TerminalAppearance) {
         for (session_id, session) in self.session_handles() {
             let session = session.lock();
             if session.output_stream_ended {
@@ -5777,7 +5777,7 @@ impl NativeTerminalSurfaceHostState {
         // Shared by this attach's pump and writer, so a synthetic disconnect from the writer is
         // followed by the pump's next real status; a reattach starts a fresh one.
         let remote_status = Arc::new(Mutex::new(
-            crate::terminal::remote_status_key::RemoteStatusDedup::default(),
+            ferryx_terminal_types::remote_status_key::RemoteStatusDedup::default(),
         ));
         let remote_status_pump = Arc::clone(&remote_status);
         let pump_task = tokio::spawn(async move {
@@ -6541,7 +6541,7 @@ impl NativeTerminalSurfaceHostState {
                         remote_gen_notify_pump.notify_waiters();
                         let changed = remote_status_pump.lock().should_emit(
                             &session_id_owned,
-                            crate::terminal::remote_status_key::RemoteStatusKey::from_parts(
+                            ferryx_terminal_types::remote_status_key::RemoteStatusKey::from_parts(
                                 &state,
                                 generation,
                                 &failure,
@@ -6703,7 +6703,7 @@ impl NativeTerminalSurfaceHostState {
                                         let failure = serde_json::json!({ "kind": "network", "message": "Remote terminal control connection timed out" });
                                         let changed = remote_status_writer.lock().should_emit(
                                             &id,
-                                            crate::terminal::remote_status_key::RemoteStatusKey::from_parts(
+                                            ferryx_terminal_types::remote_status_key::RemoteStatusKey::from_parts(
                                                 &"disconnected", target_gen, &failure,
                                                 &serde_json::Value::Null, &serde_json::Value::Null,
                                             ),

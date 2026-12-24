@@ -1031,7 +1031,7 @@ impl HubControlStartError {
 /// `ferryx hub start` for the desktop's setup card: the same `start` line on the hub control
 /// socket, never a daemon restart. Returns whether this call started the hub, as
 /// [`start_supervisor`] does: `false` when the `status` read first already saw it running.
-/// Blocking (it runs its own runtime); call it through `crate::ipc::run_blocking`.
+/// Blocking (it runs its own runtime); call it through `ferryx_foundation::blocking::run_blocking`.
 pub fn start_hub_over_control_socket() -> Result<bool, HubControlStartError> {
     let path = ferryx_hub::control::control_socket(&home_dir());
     #[cfg(unix)]

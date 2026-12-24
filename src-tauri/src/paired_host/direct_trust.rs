@@ -16,7 +16,7 @@
 //!
 //! A machine without a key stays on the relay. All methods here do synchronous disk IO; async
 //! callers go through [`trusted_key`] / [`provision`] / [`provision_from_account`], which run on
-//! `crate::ipc::run_blocking`.
+//! `ferryx_foundation::blocking::run_blocking`.
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
@@ -311,10 +311,10 @@ pub fn parse_verifying_key(public_key_b64: &str) -> Result<VerifyingKey, TrustEr
 /// Async lookup on a blocking worker. Any failure (corrupt store, IO) is reported
 /// as "not trusted" to the route layer, which keeps the relay; the error is logged.
 pub async fn trusted_key(store: DirectTrustStore, machine_id: String) -> Option<VerifyingKey> {
-    let result = crate::ipc::run_blocking(move || {
+    let result = ferryx_foundation::blocking::run_blocking(move || {
         store
             .trusted_key(&machine_id)
-            .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))
+            .map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(e.to_string()))
     })
     .await;
     match result {
@@ -332,11 +332,11 @@ pub async fn provision(
     machine_id: String,
     public_key_b64: String,
     replace: bool,
-) -> Result<(), crate::ipc::IpcError> {
-    crate::ipc::run_blocking(move || {
+) -> Result<(), ferryx_foundation::ipc_error::IpcError> {
+    ferryx_foundation::blocking::run_blocking(move || {
         store
             .provision(&machine_id, &public_key_b64, replace)
-            .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))
+            .map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(e.to_string()))
     })
     .await
 }
@@ -348,7 +348,7 @@ pub async fn provision_from_account(
     public_key_b64: String,
     epoch: u64,
 ) -> Result<(), TrustError> {
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         Ok(store.provision_from_account(&machine_id, &public_key_b64, epoch))
     })
     .await

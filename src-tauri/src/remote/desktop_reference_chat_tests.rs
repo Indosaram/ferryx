@@ -57,7 +57,7 @@ fn code(reply: &crate::daemon::protocol::DesktopReferenceChatReply) -> String {
 async fn desktop_submit_reuses_a_live_pty_without_a_network_listener() {
     let (_root, state) = daemon_state();
     let terminal = state.terminal_service.clone();
-    let (session, _exit) = crate::ipc::run_blocking(move || Ok(terminal.spawn_shell(80, 24)?))
+    let (session, _exit) = ferryx_foundation::blocking::run_blocking(move || Ok(terminal.spawn_shell(80, 24)?))
         .await
         .expect("spawn isolated test pane");
     let mut submit = request(&state, DesktopReferenceChatKind::Submit, &session);

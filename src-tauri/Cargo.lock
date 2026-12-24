@@ -3417,7 +3417,6 @@ dependencies = [
  "ferryx-rd-render",
  "ferryx-remote-chat",
  "ferryx-vault",
- "ferryx-vt",
  "flate2",
  "futures-util",
  "gdk",

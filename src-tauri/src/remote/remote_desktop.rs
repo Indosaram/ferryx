@@ -270,7 +270,7 @@ impl RemoteDesktopHost {
         }
         #[cfg(target_os = "linux")]
         {
-            return crate::ipc::run_blocking(|| {
+            return ferryx_foundation::blocking::run_blocking(|| {
                 Ok(ferryx_rd_host::session::HostConfig::linux_probe_capable())
             })
             .await

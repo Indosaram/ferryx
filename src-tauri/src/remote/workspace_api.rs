@@ -92,7 +92,7 @@ pub(super) async fn admit_until(
     };
     let auth_state = state.clone();
     let auth_headers = headers.clone();
-    let authenticated = crate::ipc::run_blocking(move || {
+    let authenticated = ferryx_foundation::blocking::run_blocking(move || {
         let _permit = auth_permit;
         #[cfg(test)]
         if auth_state.machine_services.is_some() {
@@ -178,7 +178,7 @@ where
     let cancellation = cancel.1.clone();
     let request = id.clone();
     let (auth_tx, auth_rx) = tokio::sync::oneshot::channel();
-    let task = crate::ipc::run_blocking(move || {
+    let task = ferryx_foundation::blocking::run_blocking(move || {
         Ok((|| {
             let revoked = admission.revoked.clone();
             let _admission = admission;
@@ -560,7 +560,7 @@ mod child_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn child_from_multi_thread_runtime_and_blocking_worker() {
         assert_sync_child();
-        crate::ipc::run_blocking(|| {
+        ferryx_foundation::blocking::run_blocking(|| {
             assert_sync_child();
             Ok(())
         })
@@ -1038,7 +1038,7 @@ pub(crate) async fn event_projects(
         deadline: Instant::now() + Duration::from_secs(10),
         revoked,
     };
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         let (_permit, _grant) = (permit, grant);
         Ok(project_inventory(&service, &context, ProjectListScope::All))
     })

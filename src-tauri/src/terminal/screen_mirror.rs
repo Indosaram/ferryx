@@ -16,7 +16,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tokio::sync::Notify;
 
-use crate::native_terminal::{
+use ferryx_native_vt::{
     CompressionScheduler, CompressionStep, NativeTerminal, NativeTerminalError, TerminalEngine,
 };
 use crate::terminal::program_status::{ProgramStatusRecords, ProgramStatusSummary};
@@ -70,8 +70,8 @@ pub struct MirrorFrame {
     pub epoch: u64,
     pub cols: u16,
     pub rows: u16,
-    pub cursor: crate::native_terminal::CursorSnapshot,
-    pub lines: Vec<Arc<Vec<crate::native_terminal::CellSnapshot>>>,
+    pub cursor: ferryx_native_vt::CursorSnapshot,
+    pub lines: Vec<Arc<Vec<ferryx_native_vt::CellSnapshot>>>,
 }
 
 /// Longest title kept, in bytes: libghostty's own cap for OSC 0/2, so the title a reader sees
@@ -542,7 +542,7 @@ impl ScreenMirror {
         let top = self.terminal.scrollback_rows()?;
         if back > 0 {
             self.terminal
-                .scroll_viewport(crate::native_terminal::ScrollViewport::Row(
+                .scroll_viewport(ferryx_native_vt::ScrollViewport::Row(
                     top.saturating_sub(back),
                 ))?;
         }
@@ -550,7 +550,7 @@ impl ScreenMirror {
         let snapshot = self.terminal.shared_grid_snapshot();
         if back > 0 {
             self.terminal
-                .scroll_viewport(crate::native_terminal::ScrollViewport::Bottom)?;
+                .scroll_viewport(ferryx_native_vt::ScrollViewport::Bottom)?;
         }
         let snapshot = snapshot?;
         let frame = MirrorFrame {
@@ -624,7 +624,7 @@ impl Drop for ScreenMirror {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_terminal::compression::COMPRESSION_IDLE_DELAY;
+    use ferryx_native_vt::compression::COMPRESSION_IDLE_DELAY;
 
     #[test]
     fn grid_export_copies_only_changed_rows() {

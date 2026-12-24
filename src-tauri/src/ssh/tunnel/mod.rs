@@ -13,7 +13,7 @@ pub mod registry;
 // rather than stubbed.
 #[cfg(unix)]
 pub mod runtime_records;
-use crate::ipc::{IpcError, IpcErrorCode};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, net::Ipv6Addr};
 

@@ -136,14 +136,7 @@ pub struct ResizePoint {
     pub rows: u16,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub struct HistorySegment {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cols: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rows: Option<u16>,
-    pub bytes: Vec<u8>,
-}
+pub use ferryx_terminal_types::session::HistorySegment;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryRange {

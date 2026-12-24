@@ -268,7 +268,7 @@ mod tests {
         let server = std::sync::Arc::new(server);
         let server_clone = Arc::clone(&server);
         let (_repo, _home_dir) =
-            crate::ipc::run_blocking(move || -> Result<_, crate::ipc::error::IpcError> {
+            ferryx_foundation::blocking::run_blocking(move || -> Result<_, ferryx_foundation::ipc_error::IpcError> {
                 let repo = init_test_git_repo();
                 server_clone
                     .handle_register_workspace("test-local-ws", repo.path().to_str().unwrap())
@@ -318,7 +318,7 @@ mod tests {
     async fn recovery_consistency_real_paired_absent_actor_projection() {
         let server = crate::daemon::server::DaemonServer::new();
         let (store_file, _tmp_dir) =
-            crate::ipc::run_blocking(|| -> Result<_, crate::ipc::error::IpcError> {
+            ferryx_foundation::blocking::run_blocking(|| -> Result<_, ferryx_foundation::ipc_error::IpcError> {
                 let tmp_dir = tempfile::tempdir().unwrap();
                 let store_file = tmp_dir.path().join("paired_descriptors.json");
                 let descriptor = crate::terminal::paired_daemon::Descriptor {
@@ -372,7 +372,7 @@ mod tests {
         let server = std::sync::Arc::new(server);
         let server_clone = Arc::clone(&server);
         let (_repo, _home_dir) =
-            crate::ipc::run_blocking(move || -> Result<_, crate::ipc::error::IpcError> {
+            ferryx_foundation::blocking::run_blocking(move || -> Result<_, ferryx_foundation::ipc_error::IpcError> {
                 let repo = init_test_git_repo();
                 server_clone
                     .handle_register_workspace("test-exit-ws", repo.path().to_str().unwrap())
@@ -488,7 +488,7 @@ mod tests {
         assert_eq!(descriptor.host_id, desc_decoded.host_id);
         assert_eq!(descriptor.generation, desc_decoded.generation);
 
-        crate::ipc::run_blocking(move || -> Result<_, crate::ipc::error::IpcError> {
+        ferryx_foundation::blocking::run_blocking(move || -> Result<_, ferryx_foundation::ipc_error::IpcError> {
             let tmp_dir = tempfile::tempdir().unwrap();
             let auth_file = tmp_dir.path().join("durable_authority.json");
             std::fs::write(&auth_file, &json).unwrap();

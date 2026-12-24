@@ -8,7 +8,7 @@ use crate::daemon::resource_usage::{
     sanitize_process_name, HostResourceSnapshot, ProcessListSnapshot, ProcessResourceInfo,
     ProcessResourceUsage, MAX_REPORTED_PROCESSES,
 };
-use crate::ipc::{IpcError, IpcErrorCode};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 
 const PROBE_DEADLINE: Duration = Duration::from_secs(12);
 const FIELD_COUNT: usize = 10;

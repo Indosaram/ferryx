@@ -197,7 +197,7 @@ pub(super) async fn serve(
     let workspaces = services.workspaces.clone();
     let lookup = workspace_id.clone();
     let workspaces_for_catalog = workspaces.clone();
-    let resolved = crate::ipc::run_blocking(move || {
+    let resolved = ferryx_foundation::blocking::run_blocking(move || {
         Ok(workspaces_for_catalog.catalog().map(|catalog| {
             catalog
                 .workspaces
@@ -227,18 +227,18 @@ pub(super) async fn serve(
     let scan_root = root.clone();
     let workspace_id_for_scan = workspace_id.clone();
     let workspaces_for_scan = workspaces.clone();
-    let Ok((runs, worktree_roots)) = crate::ipc::run_blocking(move || {
+    let Ok((runs, worktree_roots)) = ferryx_foundation::blocking::run_blocking(move || {
         let mut all_runs = crate::daemon::dag_service::scan_project_inventory(&scan_root);
         let mut extra_roots = Vec::new();
         // Authority check: query canonical workspace service worktree manager
         let manager = workspaces_for_scan
             .worktree_manager(&workspace_id_for_scan, false)
             .map_err(|e| {
-                crate::ipc::IpcError::internal(format!("Worktree authority unavailable: {e}"))
+                ferryx_foundation::ipc_error::IpcError::internal(format!("Worktree authority unavailable: {e}"))
             })?;
         let worktrees = manager
             .list_worktrees()
-            .map_err(|e| crate::ipc::IpcError::internal(format!("Worktree listing failed: {e}")))?;
+            .map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(format!("Worktree listing failed: {e}")))?;
         for wt in worktrees {
             let wt_path = std::path::PathBuf::from(&wt.path);
             if wt_path != scan_root && wt_path.is_dir() {
@@ -248,7 +248,7 @@ pub(super) async fn serve(
             }
         }
         all_runs.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-        Ok::<_, crate::ipc::IpcError>((all_runs, extra_roots))
+        Ok::<_, ferryx_foundation::ipc_error::IpcError>((all_runs, extra_roots))
     })
     .await
     else {
@@ -309,13 +309,13 @@ pub(super) async fn serve(
                 if should_reconcile {
                     let ws_id = workspace_id.clone();
                     let ws_svc = workspaces.clone();
-                    let resolution = crate::ipc::run_blocking(move || {
+                    let resolution = ferryx_foundation::blocking::run_blocking(move || {
                         let manager = ws_svc
                             .worktree_manager(&ws_id, false)
-                            .map_err(|e| crate::ipc::IpcError::internal(format!("Worktree authority unavailable: {e}")))?;
+                            .map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(format!("Worktree authority unavailable: {e}")))?;
                         let worktrees = manager
                             .list_worktrees()
-                            .map_err(|e| crate::ipc::IpcError::internal(format!("Worktree listing failed: {e}")))?;
+                            .map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(format!("Worktree listing failed: {e}")))?;
                         let mut roots = std::collections::HashSet::new();
                         for wt in worktrees {
                             let path = std::path::PathBuf::from(&wt.path);
@@ -323,7 +323,7 @@ pub(super) async fn serve(
                                 roots.insert(path);
                             }
                         }
-                        Ok::<_, crate::ipc::IpcError>(roots)
+                        Ok::<_, ferryx_foundation::ipc_error::IpcError>(roots)
                     }).await;
 
                     let current_roots = match resolution {
@@ -351,7 +351,7 @@ pub(super) async fn serve(
                             );
 
                             let scan_path = new_root.clone();
-                            let scan_result = crate::ipc::run_blocking(move || {
+                            let scan_result = ferryx_foundation::blocking::run_blocking(move || {
                                 Ok(crate::daemon::dag_service::scan_project_inventory(&scan_path))
                             }).await;
 

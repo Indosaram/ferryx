@@ -950,7 +950,7 @@ async fn control_close_parked_after_session_removal_defers_exit_until_its_guard_
 async fn control_hello_and_retirement_marker_carry_the_generation_key() {
     let mut fixture = ControlFixture::new();
     let key =
-        crate::ipc::run_blocking(|| Ok(crate::daemon::owner_admission::current_generation_key()))
+        ferryx_foundation::blocking::run_blocking(|| Ok(crate::daemon::owner_admission::current_generation_key()))
             .await
             .unwrap();
     match fixture.control(ControlRequest::Hello, None).await {
@@ -1153,7 +1153,7 @@ async fn a_recovery_card_tap_for_a_paired_host_session_is_answered_locally() {
     let server = Arc::new(DaemonServer::new());
     let card = crate::hub_runtime::panel_autonomy::tests::take_recovery_card().await;
     let request = DaemonRequest::AgentControl {
-        request: crate::agent_control::AgentControlOp::Answer {
+        request: ferryx_agent_control_proto::AgentControlOp::Answer {
             session_id: "card2".into(),
             prompt_id: card.clone(),
             screen_revision: card.clone(),
@@ -1830,7 +1830,7 @@ async fn daemon_advertises_supervisor_bots_v1_and_refuses_foreign_bot_with_holde
             assert!(
                 capabilities
                     .iter()
-                    .any(|c| c == crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY),
+                    .any(|c| c == ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY),
                 "capabilities must advertise supervisorBotsV1: {capabilities:?}"
             );
         }
@@ -1878,7 +1878,7 @@ async fn daemon_advertises_supervisor_bots_v1_and_refuses_foreign_bot_with_holde
         // A recovery card answer reaches the hub, not a pane.
         DaemonRequest::AgentControl {
             host_id: None,
-            request: crate::agent_control::AgentControlOp::Answer {
+            request: ferryx_agent_control_proto::AgentControlOp::Answer {
                 session_id: "s1".into(),
                 prompt_id: format!("{}1", ferryx_hub::supervisor::recovery::CARD_PREFIX),
                 screen_revision: "r".into(),
@@ -1940,7 +1940,7 @@ async fn daemon_advertises_supervisor_bots_v1_and_refuses_foreign_bot_with_holde
     // The owner's own pane operation naming a bot held elsewhere belongs to that bot's machine.
     let pane = |fence: Option<u64>| DaemonRequest::AgentControl {
         host_id: None,
-        request: crate::agent_control::AgentControlOp::List,
+        request: ferryx_agent_control_proto::AgentControlOp::List,
         supervisor_fence: fence,
         supervisor_account: fence.map(|_| "user-1".into()),
         supervisor_id: Some("ops".into()),

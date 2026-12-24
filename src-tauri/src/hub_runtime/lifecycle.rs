@@ -999,7 +999,7 @@ fn file_failure(error: ferryx_hub::supervisor_home::SupervisorsFileError) -> Req
 async fn settings_step<T: Send + 'static>(
     step: impl FnOnce() -> Result<T, RequestFailure> + Send + 'static,
 ) -> Result<T, RequestFailure> {
-    crate::ipc::run_blocking(move || Ok(step()))
+    ferryx_foundation::blocking::run_blocking(move || Ok(step()))
         .await
         .map_err(|error| RequestFailure::new("INTERNAL", error.message))?
 }

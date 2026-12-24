@@ -2522,10 +2522,10 @@ impl HandoverManager {
         let legacy_path = self.legacy_socket_path.write().take();
         let retirement_action = self.retirement_action.read().clone();
         tokio::spawn(async move {
-            let cleanup = crate::ipc::run_blocking(move || {
+            let cleanup = ferryx_foundation::blocking::run_blocking(move || {
                 if let Some(path) = legacy_path {
                     fs::remove_file(&path).map_err(|error| {
-                        crate::ipc::IpcError::internal(format!(
+                        ferryx_foundation::ipc_error::IpcError::internal(format!(
                             "Legacy socket cleanup failed: {error}"
                         ))
                     })?;
@@ -2533,7 +2533,7 @@ impl HandoverManager {
                         manifest.remove_route(&path);
                     })
                     .map_err(|error| {
-                        crate::ipc::IpcError::internal(format!(
+                        ferryx_foundation::ipc_error::IpcError::internal(format!(
                             "Legacy route cleanup failed: {error}"
                         ))
                     })?;

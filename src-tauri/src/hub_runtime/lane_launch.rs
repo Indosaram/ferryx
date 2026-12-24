@@ -104,7 +104,7 @@ pub(crate) struct DaemonResourceProbe {
 impl ResourceProbe for DaemonResourceProbe {
     async fn read(&self, cwd: &str) -> HostReadings {
         let path = std::path::PathBuf::from(cwd);
-        let host = crate::ipc::run_blocking(move || {
+        let host = ferryx_foundation::blocking::run_blocking(move || {
             Ok(crate::daemon::resource_usage::admission_reading(&path))
         })
         .await
@@ -369,7 +369,7 @@ pub(crate) async fn agent_trusts_repo(agent: &str, repo: &str) -> bool {
         return false;
     };
     let (agent, repo) = (agent.to_owned(), repo.to_owned());
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         let Ok(text) = std::fs::read_to_string(&path) else {
             return Ok(false);
         };
@@ -531,9 +531,9 @@ mod tests {
     use std::sync::Mutex;
 
     const TREE: &str = "/Users/owner/code/project-lanes/lane-7";
-    const TRUST: &str = include_str!("../agent_detect/fixtures/screens/claude/trust.screen");
-    const IDLE: &str = include_str!("../agent_detect/fixtures/screens/claude/idle.screen");
-    const CODEX_IDLE: &str = include_str!("../agent_detect/fixtures/screens/codex/idle.screen");
+    const TRUST: &str = include_str!("../../../crates/ferryx-agent-detect/src/fixtures/screens/claude/trust.screen");
+    const IDLE: &str = include_str!("../../../crates/ferryx-agent-detect/src/fixtures/screens/claude/idle.screen");
+    const CODEX_IDLE: &str = include_str!("../../../crates/ferryx-agent-detect/src/fixtures/screens/codex/idle.screen");
     /// codex's folder-trust dialog in the shape the codex `trust_directory` rule reads.
     const CODEX_TRUST: &str = "> You are in /Users/owner/code/project-lanes/lane-7\n\n  Do you trust the contents of this directory? Working with untrusted contents comes with higher risk of prompt injection.\n\n› 1. Yes, continue\n  2. No, quit\n\n  Press enter to continue\n";
 

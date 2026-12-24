@@ -14,7 +14,7 @@
 //! Match blocks (including Fedora/RHEL's Match final all) are refused before -G.
 
 use super::{validate_spec, TunnelSpec, UNSUPPORTED_CONFIG_PIECES};
-use crate::ipc::{IpcError, IpcErrorCode};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use crate::ssh::{SshAuthMethod, SshHost, SshHostSource};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

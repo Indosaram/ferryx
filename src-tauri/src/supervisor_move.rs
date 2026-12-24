@@ -140,14 +140,14 @@ async fn wire_bot(
     let tells_bots_apart = value["capabilities"].as_array().is_some_and(|names| {
         names
             .iter()
-            .any(|name| name == crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY)
+            .any(|name| name == ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY)
     });
     match (tells_bots_apart, bot.is_default()) {
         (true, _) => Ok(Some(bot.to_string())),
         (false, true) => Ok(None),
         (false, false) => Err(MoveError::new(
             409,
-            crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD,
+            ferryx_agent_control_proto::fence::SUPERVISOR_PEER_TOO_OLD,
             "the holder cannot tell supervisor bots apart; update it first",
         )),
     }
@@ -215,7 +215,7 @@ async fn ask_to_take_over(
     if wire_bot(channel, target, bot).await?.is_none() {
         return Err(MoveError::new(
             409,
-            crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD,
+            ferryx_agent_control_proto::fence::SUPERVISOR_PEER_TOO_OLD,
             "that machine cannot switch supervisor bots; update it first",
         ));
     }
@@ -320,7 +320,7 @@ impl PairedMovePeer<'_> {
 }
 
 /// The holder's agent-control access refusal (403 FORBIDDEN with the fixed marker,
-/// [`crate::agent_control::policy::is_agent_control_refusal`]); any other answer is the holder's.
+/// [`ferryx_agent_control_proto::policy::is_agent_control_refusal`]); any other answer is the holder's.
 fn agent_control_refusal(response: &HttpResponse) -> bool {
     if response.status != 403 {
         return false;
@@ -329,7 +329,7 @@ fn agent_control_refusal(response: &HttpResponse) -> bool {
     value["error"]["code"] == "FORBIDDEN"
         && value["error"]["details"]
             .as_object()
-            .is_some_and(crate::agent_control::policy::is_agent_control_refusal)
+            .is_some_and(ferryx_agent_control_proto::policy::is_agent_control_refusal)
 }
 
 fn peer_error(error: crate::paired_host::client::ClientError) -> MoveError {
@@ -2264,7 +2264,7 @@ mod tests {
             };
             if path == "/api/v1/capabilities" {
                 let names = if self.bots_capable {
-                    vec![crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY]
+                    vec![ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY]
                 } else {
                     Vec::new()
                 };
@@ -2365,7 +2365,7 @@ mod tests {
                 })
             };
             if path == "/api/v1/capabilities" {
-                let bots = crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY;
+                let bots = ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY;
                 let names = if self.bots_capable {
                     vec![bots]
                 } else {
@@ -2435,7 +2435,7 @@ mod tests {
             let refused = ask_to_take_over(&link, &hosts, &account, &old, bot, "mach-b").await;
             assert_eq!(
                 refused.unwrap_err().code,
-                crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD
+                ferryx_agent_control_proto::fence::SUPERVISOR_PEER_TOO_OLD
             );
         }
         // Two machines with one label: the owner must say which.
@@ -2491,7 +2491,7 @@ mod tests {
         assert_eq!(old.unwrap(), None);
         assert_eq!(
             refused.unwrap_err().code,
-            crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD
+            ferryx_agent_control_proto::fence::SUPERVISOR_PEER_TOO_OLD
         );
     }
 }

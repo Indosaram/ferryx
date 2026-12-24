@@ -1,7 +1,7 @@
 /**
  * Chat launch wire contracts and per-agent launch capabilities for `sessionAgentLaunchV1`.
  * Every agent in `LAUNCHABLE_CHAT_AGENTS` reports an explicit `idle` state in
- * `src-tauri/src/agent_detect/manifests/*.toml` (`droid` is excluded: no idle rule), and
+ * `crates/ferryx-agent-detect/src/manifests/*.toml` (`droid` is excluded: no idle rule), and
  * option tables strictly mirror confirmed CLI flags so the host never refuses with
  * `AGENT_LAUNCH_UNSUPPORTED`.
  */

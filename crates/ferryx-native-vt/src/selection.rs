@@ -1227,8 +1227,8 @@ pub fn apply_mouse_gesture(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_terminal::engine::TerminalEngine;
-    use crate::native_terminal::{MousePosition, NativeTerminal};
+    use crate::engine::TerminalEngine;
+    use crate::{MousePosition, NativeTerminal};
 
     #[test]
     fn mouse_gesture_without_authoritative_renderer_size_is_rejected() {

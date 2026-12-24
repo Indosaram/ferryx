@@ -205,8 +205,8 @@ impl McpManager {
 
             if let Some(path) = guard.config_path.clone() {
                 let snapshot = guard.config.clone();
-                if let Err(err) = crate::ipc::run_blocking(move || {
-                    save_config(&path, &snapshot).map_err(crate::ipc::IpcError::internal)
+                if let Err(err) = ferryx_foundation::blocking::run_blocking(move || {
+                    save_config(&path, &snapshot).map_err(ferryx_foundation::ipc_error::IpcError::internal)
                 })
                 .await
                 {
@@ -227,8 +227,8 @@ impl McpManager {
             }
             if let Some(path) = guard.config_path.clone() {
                 let snapshot = guard.config.clone();
-                if let Err(err) = crate::ipc::run_blocking(move || {
-                    save_config(&path, &snapshot).map_err(crate::ipc::IpcError::internal)
+                if let Err(err) = ferryx_foundation::blocking::run_blocking(move || {
+                    save_config(&path, &snapshot).map_err(ferryx_foundation::ipc_error::IpcError::internal)
                 })
                 .await
                 {
@@ -266,8 +266,8 @@ impl McpManager {
 
         if let Some(path) = guard.config_path.clone() {
             let snapshot = guard.config.clone();
-            crate::ipc::run_blocking(move || {
-                save_config(&path, &snapshot).map_err(crate::ipc::IpcError::internal)
+            ferryx_foundation::blocking::run_blocking(move || {
+                save_config(&path, &snapshot).map_err(ferryx_foundation::ipc_error::IpcError::internal)
             })
             .await
             .map_err(|err| err.message)?;

@@ -18,7 +18,7 @@ use std::{
 async fn journal_writer_preserves_real_machine_socket_attachment() {
     use futures_util::{SinkExt, StreamExt};
     use serde_json::{json, Value};
-    let (root, owner, token, workspace) = crate::ipc::run_blocking(|| {
+    let (root, owner, token, workspace) = ferryx_foundation::blocking::run_blocking(|| {
         let root = tempfile::tempdir().unwrap();
         let project = root.path().join("project");
         std::fs::create_dir(&project).unwrap();
@@ -300,7 +300,7 @@ async fn journal_writer_preserves_real_machine_socket_attachment() {
     gateway.join().unwrap();
     assert!(tokio::net::TcpStream::connect(address).await.is_err());
     drop((service, state, owner));
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         root.close().unwrap();
         Ok(())
     })
@@ -371,7 +371,7 @@ async fn journal_mutation_deadline_retains_admission_until_worker_drains() {
 
 async fn contention(mutation: bool, revoke: bool, expire: bool) {
     // Given a real writer holding the journal mutex through durable publication.
-    let (root, server, token, device_id) = crate::ipc::run_blocking(|| {
+    let (root, server, token, device_id) = ferryx_foundation::blocking::run_blocking(|| {
         let root = tempfile::tempdir().unwrap();
         let server = DaemonServer::new_with_paths(
             Some(root.path().join("config")),
@@ -507,7 +507,7 @@ async fn contention(mutation: bool, revoke: bool, expire: bool) {
         assert!(health.is_ok(), "journal mutex blocked unrelated HTTP executor: {health:?}");
         eprintln!("JOURNAL_CONTENTION mutation={mutation} independent_http_responded=true");
         if revoke {
-            crate::ipc::run_blocking(move || Ok(auth_state.auth_manager.revoke_device(&device_id).unwrap()))
+            ferryx_foundation::blocking::run_blocking(move || Ok(auth_state.auth_manager.revoke_device(&device_id).unwrap()))
                 .await.unwrap().then_some(()).unwrap();
         }
         if revoke || expire {

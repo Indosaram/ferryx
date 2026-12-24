@@ -179,7 +179,7 @@ async fn blackholed_direct_route_falls_back_to_relay_within_3s() {
         Duration::from_millis(25),
     )
     .await;
-    let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+    let root = ferryx_foundation::blocking::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
         .await
         .unwrap();
     let service = PairedHostService::open_test_loopback(root.path().join("data"));
@@ -272,7 +272,7 @@ async fn blackholed_direct_route_falls_back_to_relay_within_3s() {
     pair.close_host();
     direct_gateway.shutdown().await;
     relay.shutdown().await;
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         root.close().unwrap();
         Ok(())
     })

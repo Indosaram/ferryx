@@ -11,7 +11,7 @@
 
 use super::*;
 
-use crate::agent_control::AgentControlOp;
+use ferryx_agent_control_proto::AgentControlOp;
 use crate::daemon::protocol::{
     SupervisorDispatchAction, SupervisorEngineAction, SupervisorGoalAction, SupervisorReadAction,
     SupervisorSetupAction,

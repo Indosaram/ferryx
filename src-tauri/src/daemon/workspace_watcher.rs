@@ -104,12 +104,12 @@ impl WorkspaceWatch {
         mut self,
         service: Arc<DaemonWorkspaceService>,
     ) -> Result<Self, String> {
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             #[cfg(test)]
             if let Some(probe) = service.transaction_probe.read().clone() {
                 probe("watchRefreshRequested");
             }
-            let catalog = service.catalog().map_err(crate::ipc::IpcError::internal)?;
+            let catalog = service.catalog().map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
             let mut paths = BTreeMap::new();
             for row in catalog.workspaces.values() {
                 // A registration can outlive its directories (temp or removed worktrees).
@@ -123,12 +123,12 @@ impl WorkspaceWatch {
                 }
             }
             if paths.len() > 2048 {
-                return Err(crate::ipc::IpcError::internal("CAPACITY_EXCEEDED"));
+                return Err(ferryx_foundation::ipc_error::IpcError::internal("CAPACITY_EXCEEDED"));
             }
             for (path, recursive) in &self.paths {
                 if paths.get(path) != Some(recursive) {
                     self.watcher.unwatch(path).map_err(|_| {
-                        crate::ipc::IpcError::internal("MACHINE_SERVICE_UNAVAILABLE")
+                        ferryx_foundation::ipc_error::IpcError::internal("MACHINE_SERVICE_UNAVAILABLE")
                     })?;
                 }
             }
@@ -144,7 +144,7 @@ impl WorkspaceWatch {
                             },
                         )
                         .map_err(|_| {
-                            crate::ipc::IpcError::internal("MACHINE_SERVICE_UNAVAILABLE")
+                            ferryx_foundation::ipc_error::IpcError::internal("MACHINE_SERVICE_UNAVAILABLE")
                         })?;
                 }
             }
@@ -181,7 +181,7 @@ mod tests {
     #[tokio::test]
     async fn parent_watch_promoted_to_project_observes_nested_file() {
         // Given a parent watched nonrecursively for one registered child.
-        let (root, service, parent, file) = crate::ipc::run_blocking(|| {
+        let (root, service, parent, file) = ferryx_foundation::blocking::run_blocking(|| {
             let root = tempfile::tempdir().unwrap();
             let parent = root.path().join("parent");
             std::fs::create_dir_all(parent.join("child")).unwrap();
@@ -223,7 +223,7 @@ mod tests {
         // When that existing parent becomes a project, then a nested file changes.
         let watcher = watcher.refresh(service.clone()).await.unwrap();
         let changed_file = file.clone();
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             std::fs::write(changed_file, b"after").unwrap();
             Ok(())
         })
@@ -242,7 +242,7 @@ mod tests {
         // Then real native notification reaches the observer; clean up before asserting.
         drop(watcher);
         drop(service);
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             root.close().unwrap();
             Ok(())
         })
@@ -261,7 +261,7 @@ mod tests {
     #[tokio::test]
     async fn refresh_survives_registered_projects_whose_paths_are_gone() {
         // Given one live project plus registrations whose root, or root and parent, vanished.
-        let (root, service, live, vanished_parent) = crate::ipc::run_blocking(|| {
+        let (root, service, live, vanished_parent) = ferryx_foundation::blocking::run_blocking(|| {
             let root = tempfile::tempdir().unwrap();
             let base = std::fs::canonicalize(root.path()).unwrap();
             let live = base.join("live");
@@ -300,7 +300,7 @@ mod tests {
         };
         drop(refreshed);
         drop(service);
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             root.close().unwrap();
             Ok(())
         })

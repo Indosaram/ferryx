@@ -16,7 +16,7 @@ use std::time::Duration;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::Value;
 
-use crate::agent_control::inbox::SealedSecretEnvelope;
+use ferryx_agent_control_proto::inbox::SealedSecretEnvelope;
 use crate::agent_control::secret_seal::{self, RecipientKey};
 use crate::agent_control::{
     exit_code_for, AgentControlOp, AskHold, AskPayload, AskSecretRequest, TeamMachineOp,
@@ -200,10 +200,10 @@ pub struct DaemonAsk;
 #[async_trait::async_trait]
 impl AskDaemon for DaemonAsk {
     async fn machine_attach_pubkey(&self) -> Result<[u8; 32], AskFailure> {
-        let public_key = crate::ipc::run_blocking(|| {
+        let public_key = ferryx_foundation::blocking::run_blocking(|| {
             crate::remote::attach_identity::load_or_generate_canonical_attach_identity()
                 .map(|identity| identity.public_key)
-                .map_err(crate::ipc::error::IpcError::internal)
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await
         .map_err(|_| {

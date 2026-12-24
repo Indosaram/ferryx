@@ -190,7 +190,7 @@ thread_local! {
 mod tests {
     #[tokio::test]
     async fn v1_migration_retains_legacy_rows_observations_and_empty_authority_distinction() {
-        crate::ipc::run_blocking(|| {
+        ferryx_foundation::blocking::run_blocking(|| {
             let root = tempfile::tempdir().unwrap();
             let path = root.path().join("catalog");
             let missing = root.path().join("missing-volume/repo");
