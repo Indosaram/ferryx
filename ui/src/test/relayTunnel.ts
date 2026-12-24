@@ -7,6 +7,21 @@ export const RELAY_ATTACH_INFO = { attachPublicKey: "machine-attach-key", enroll
 
 export type StubRelayTunnel = ReturnType<typeof relayTunnel>;
 
+/** One connection over a host's tunnel: what it carries is recorded per host, being closed is its own. */
+function relayConnection({ fetchLike, openWebSocket }: StubRelayTunnel) {
+  let closed = false;
+  return {
+    fetchLike,
+    openWebSocket,
+    close: () => {
+      closed = true;
+    },
+    get isClosed() {
+      return closed;
+    },
+  };
+}
+
 /**
  * Relay `/host/` traffic only travels inside the Noise IK tunnel. This stands in for that tunnel:
  * what it carries is answered by the test's stubbed `fetch` and `WebSocket` at the host's base URL,
@@ -29,7 +44,6 @@ function relayTunnel(base: string) {
     }),
     openWebSocket: vi.fn(async (pathAndQuery: string, _headers?: Record<string, string>) =>
       new WebSocket(`${base.replace(/^http/, "ws")}${pathAndQuery}`) as unknown as TunnelWebSocket),
-    close: vi.fn(),
   };
 }
 
@@ -45,7 +59,7 @@ export function stubRelayTunnels() {
   };
   vi.spyOn(accountAttach, "getOrCreateAttachKey").mockResolvedValue({ publicKey: "attach-pk", privateKey: "attach-sk" });
   const open = vi.spyOn(relayE2E, "openRelayE2ETransport").mockImplementation((params) =>
-    tunnel(params.relayOrigin, params.machineId));
+    relayConnection(tunnel(params.relayOrigin, params.machineId)));
   return {
     open,
     of(machineId: string): StubRelayTunnel {
