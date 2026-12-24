@@ -551,11 +551,7 @@ mod tests {
         });
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
 
-        for path in [
-            "/api/v1/health",
-            "/attach/status",
-            "/remote-desktop/status",
-        ] {
+        for path in ["/api/v1/health", "/attach/status", "/remote-desktop/status"] {
             let bad = http
                 .get(format!("http://{addr}{path}"))
                 .header(header::HOST, "attacker.com")

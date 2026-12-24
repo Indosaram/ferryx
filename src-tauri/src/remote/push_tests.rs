@@ -411,7 +411,10 @@ async fn a_second_card_inside_the_window_is_held_and_flushed_once() {
     assert_eq!(received.len(), 1, "the held cards go out as one push");
     let payload = &received[0].payload;
     assert_eq!(payload["url"], "/?panel=decision");
-    assert_eq!(payload["aps"]["alert"]["body"], "2 sessions need a decision");
+    assert_eq!(
+        payload["aps"]["alert"]["body"],
+        "2 sessions need a decision"
+    );
     assert_eq!(
         state.flush_decision_batch(t0 + DECISION_BATCH_WINDOW).await,
         0,
@@ -641,12 +644,8 @@ async fn fan_out_follows_session_visibility_per_access_scope() {
     register(&state, &machine.id, &machine_token, FinishedMode::Off);
     *state.machine_owned_override.write() = Some(Arc::new(|id: &str| id.starts_with("machine-")));
     // `received()` drains, so each list is what arrived since the previous check.
-    let mut reached = || -> Vec<String> {
-        mock.received()
-            .into_iter()
-            .map(|send| send.token)
-            .collect()
-    };
+    let mut reached =
+        || -> Vec<String> { mock.received().into_iter().map(|send| send.token).collect() };
 
     assert_eq!(
         state
@@ -803,12 +802,7 @@ async fn an_apns_only_device_receives_the_decision_push() {
     state
         .push
         .store
-        .subscribe_apns(
-            &device,
-            &token,
-            ApnsEnvironment::Sandbox,
-            true,
-        )
+        .subscribe_apns(&device, &token, ApnsEnvironment::Sandbox, true)
         .unwrap();
 
     assert_eq!(state.dispatch_decision_push(&[REF.to_string()]).await, 1);
@@ -851,12 +845,7 @@ async fn a_gone_apns_token_is_deleted_and_the_deletion_is_persisted() {
         state
             .push
             .store
-            .subscribe_apns(
-                &device,
-                &token,
-                ApnsEnvironment::Sandbox,
-                true,
-            )
+            .subscribe_apns(&device, &token, ApnsEnvironment::Sandbox, true)
             .unwrap();
 
         assert_eq!(state.dispatch_decision_push(&[REF.to_string()]).await, 1);
@@ -885,12 +874,7 @@ async fn a_delivered_apns_token_is_kept() {
     state
         .push
         .store
-        .subscribe_apns(
-            &device,
-            &token,
-            ApnsEnvironment::Sandbox,
-            true,
-        )
+        .subscribe_apns(&device, &token, ApnsEnvironment::Sandbox, true)
         .unwrap();
 
     assert_eq!(state.dispatch_decision_push(&[REF.to_string()]).await, 1);
@@ -914,22 +898,12 @@ async fn revoke_removes_the_device_apns_token_too() {
     state
         .push
         .store
-        .subscribe_apns(
-            &device,
-            &mine,
-            ApnsEnvironment::Sandbox,
-            true,
-        )
+        .subscribe_apns(&device, &mine, ApnsEnvironment::Sandbox, true)
         .unwrap();
     state
         .push
         .store
-        .subscribe_apns(
-            &other,
-            &theirs,
-            ApnsEnvironment::Sandbox,
-            true,
-        )
+        .subscribe_apns(&other, &theirs, ApnsEnvironment::Sandbox, true)
         .unwrap();
 
     assert!(state.auth_manager.revoke_device(&device).unwrap());
@@ -949,12 +923,7 @@ async fn an_unpaired_device_loses_its_apns_token_on_restart() {
     state
         .push
         .store
-        .subscribe_apns(
-            &device,
-            &"33".repeat(32),
-            ApnsEnvironment::Sandbox,
-            true,
-        )
+        .subscribe_apns(&device, &"33".repeat(32), ApnsEnvironment::Sandbox, true)
         .unwrap();
     drop(state);
     // The auth store is gone, so the device is unpaired; only the push store still names it.
@@ -984,12 +953,7 @@ async fn preferences_reach_the_apns_row_and_persist() {
     state
         .push
         .store
-        .subscribe_apns(
-            &device,
-            &token,
-            ApnsEnvironment::Sandbox,
-            true,
-        )
+        .subscribe_apns(&device, &token, ApnsEnvironment::Sandbox, true)
         .unwrap();
 
     let updated = state
@@ -1036,12 +1000,7 @@ async fn push_test_sends_through_apns_for_an_apns_only_device() {
     state
         .push
         .store
-        .subscribe_apns(
-            &device.id,
-            &apns_token,
-            ApnsEnvironment::Sandbox,
-            true,
-        )
+        .subscribe_apns(&device.id, &apns_token, ApnsEnvironment::Sandbox, true)
         .unwrap();
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1120,12 +1079,7 @@ async fn push_test_reports_a_missing_apple_key_instead_of_success() {
     state
         .push
         .store
-        .subscribe_apns(
-            &device.id,
-            &"66".repeat(32),
-            ApnsEnvironment::Sandbox,
-            true,
-        )
+        .subscribe_apns(&device.id, &"66".repeat(32), ApnsEnvironment::Sandbox, true)
         .unwrap();
     // No APNs sender: pinned so the assertion does not depend on this machine's environment.
     state.push.install_no_apns_for_test();
@@ -1228,8 +1182,9 @@ fn finished_pushes_follow_the_finished_mode_and_errors_default_on() {
         "needs-input still gates decisions"
     );
     assert!(PushKind::Error.wanted_by_apns(&every, None));
-    assert!(!PushKind::Error
-        .wanted_by_apns(&registration(true, FinishedMode::EveryTurn, false), None));
+    assert!(
+        !PushKind::Error.wanted_by_apns(&registration(true, FinishedMode::EveryTurn, false), None)
+    );
     // An older stored registration has no error switch: errors are on.
     let old: ApnsSubscription = serde_json::from_value(serde_json::json!({
         "deviceId": "d", "token": "a", "needsInput": true, "finishedMode": "longTurns"

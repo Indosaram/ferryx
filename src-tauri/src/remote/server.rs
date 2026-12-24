@@ -279,8 +279,8 @@ async fn authenticate_bearer(
     state: &RemoteGatewayState,
     headers: &HeaderMap,
 ) -> Result<DeviceInfo, (StatusCode, String)> {
-    let token = extract_token(headers)
-        .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
+    let token =
+        extract_token(headers).ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
     state
         .auth_manager
         .validate_token_async(&token)
@@ -430,8 +430,7 @@ pub(super) async fn machine_socket_device(
 ) -> Result<DeviceInfo, (StatusCode, String)> {
     let token = match ticket {
         Some(ticket) => consume_socket_ticket(state, ticket, target),
-        None => extract_token(headers)
-            .or_else(|| legacy_token.map(str::to_owned)),
+        None => extract_token(headers).or_else(|| legacy_token.map(str::to_owned)),
     }
     .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".to_string()))?;
     state
@@ -1819,14 +1818,12 @@ async fn get_agent_history(
     Query(query): Query<AgentHistoryQuery>,
     headers: HeaderMap,
 ) -> Result<Json<AgentHistoryResponse>, (StatusCode, Json<serde_json::Value>)> {
-    authenticate_bearer(&state, &headers)
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({ "error": "UNAUTHORIZED" })),
-            )
-        })?;
+    authenticate_bearer(&state, &headers).await.map_err(|_| {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "UNAUTHORIZED" })),
+        )
+    })?;
 
     if !crate::agent_transcript::is_valid_session_id(&session_id) {
         return Err((
@@ -2266,8 +2263,8 @@ async fn list_devices(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<DeviceInfo>>, (StatusCode, String)> {
-    let token = extract_token(&headers)
-        .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
+    let token =
+        extract_token(&headers).ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
     let _device = state
         .auth_manager
         .validate_token_async(&token)
@@ -2282,8 +2279,8 @@ async fn revoke_device(
     headers: HeaderMap,
     AxumPath(device_id): AxumPath<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let token = extract_token(&headers)
-        .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
+    let token =
+        extract_token(&headers).ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
     let device = state
         .auth_manager
         .validate_token_async(&token)
@@ -2318,8 +2315,8 @@ async fn set_device_permission(
     AxumPath(device_id): AxumPath<String>,
     body: axum::body::Bytes,
 ) -> Result<Json<DeviceInfo>, (StatusCode, String)> {
-    let token = extract_token(&headers)
-        .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
+    let token =
+        extract_token(&headers).ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
     let device = state
         .auth_manager
         .validate_token_async(&token)
@@ -4534,8 +4531,7 @@ async fn handle_terminal_socket(
                             && matches!(ctrl, ClientControlMessage::RemoteWrite { .. })
                         {
                             if let Some(answer) =
-                                local_remote_write(&read_state, &session_id_clone, &ctrl)
-                                    .await
+                                local_remote_write(&read_state, &session_id_clone, &ctrl).await
                             {
                                 if input_answer_tx.send(answer).await.is_err() {
                                     break;
@@ -5629,8 +5625,7 @@ async fn handle_terminal_grid_socket(
                             && matches!(ctrl, ClientControlMessage::RemoteWrite { .. })
                         {
                             if let Some(answer) =
-                                local_remote_write(&read_state, &session_id_clone, &ctrl)
-                                    .await
+                                local_remote_write(&read_state, &session_id_clone, &ctrl).await
                             {
                                 if !send_bounded_grid_message(&recv_tx, answer).await {
                                     break;
@@ -5768,8 +5763,8 @@ async fn get_terminal_preferences(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Result<Json<crate::terminal::TerminalPreferences>, (StatusCode, String)> {
-    let token = extract_token(&headers)
-        .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
+    let token =
+        extract_token(&headers).ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
     crate::ipc::run_blocking(move || {
         Ok((|| {
             state
@@ -6593,17 +6588,13 @@ async fn list_sessions(
     // projection, retain its original missing/invalid-credential response.
     let device = crate::ipc::run_blocking(move || {
         Ok((|| -> Result<DeviceInfo, Refusal> {
-            let token = token.ok_or_else(|| {
-                (StatusCode::UNAUTHORIZED, "Missing auth token").into_response()
-            })?;
-            auth_state
-                .auth_manager
-                .validate_token(&token)
-                .map_err(|_| {
-                    (StatusCode::UNAUTHORIZED, "Invalid or revoked token")
-                        .into_response()
-                        .into()
-                })
+            let token = token
+                .ok_or_else(|| (StatusCode::UNAUTHORIZED, "Missing auth token").into_response())?;
+            auth_state.auth_manager.validate_token(&token).map_err(|_| {
+                (StatusCode::UNAUTHORIZED, "Invalid or revoked token")
+                    .into_response()
+                    .into()
+            })
         })())
     })
     .await
@@ -6743,18 +6734,16 @@ async fn worktree_mutation_boundary(
             budget,
             || -> Result<Response, Refusal> {
                 let auth_state = state.clone();
-                let token = token
-                    .ok_or_else(|| machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED"))?;
+                let token =
+                    token.ok_or_else(|| machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED"))?;
                 let response = if delete {
                     let payload = serde_json::from_slice::<RemoteDeleteWorktreeRequest>(&body)
                         .map_err(|_| machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST"))?;
-                    delete_worktree_blocking(State(state), &token, Json(payload))
-                        .into_response()
+                    delete_worktree_blocking(State(state), &token, Json(payload)).into_response()
                 } else {
                     let payload = serde_json::from_slice::<RemoteCreateWorktreeRequest>(&body)
                         .map_err(|_| machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST"))?;
-                    create_worktree_blocking(State(state), &token, Json(payload))
-                        .into_response()
+                    create_worktree_blocking(State(state), &token, Json(payload)).into_response()
                 };
                 auth_state
                     .auth_manager
@@ -9232,7 +9221,7 @@ async fn run_browser_ws_session(
                 }
                 match msg {
                     Ok(Message::Text(text)) => {
-                        if remote && browser_frame_is_client_input(&text) {
+                        if browser_frame_is_client_input(&text) {
                             state.activity_lease.touch();
                         }
                         let cancel_token = session.cancel_token.clone();
@@ -20105,7 +20094,6 @@ mod tests {
         fake_relay_server.abort();
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
-
 
     fn merge_confirmation() -> crate::ipc::github_pr_write::WriteConfirmation {
         let mut confirmation = crate::ipc::github_pr_write::WriteConfirmation {
