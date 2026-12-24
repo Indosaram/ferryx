@@ -26,42 +26,63 @@ impl DaemonSessionService {
             .map_err(machine_service_join_failed)
     }
 
+    async fn legacy_peer_machine_detail(
+        peer: &crate::daemon::proxy::LegacyPeer,
+        id: &str,
+    ) -> Result<SessionDetail, String> {
+        let response = peer
+            .send_request(&DaemonRequest::MachineSessionDetail {
+                session_id: id.into(),
+            })
+            .await
+            .map_err(|_| "HOST_UNAVAILABLE".to_owned())?;
+        match response {
+            DaemonResponse::MachineSessionDetailOk { detail } => {
+                let target = match &detail {
+                    SessionDetail::Running { session } | SessionDetail::Exited { session, .. } => {
+                        &session.target
+                    }
+                    SessionDetail::Expired { target } => target,
+                };
+                if target.session_id != id {
+                    return Err("SESSION_OWNERSHIP_CHANGED".into());
+                }
+                Ok(detail)
+            }
+            DaemonResponse::Error { message, .. } if message == "SESSION_NOT_FOUND" => Err(message),
+            DaemonResponse::Error { message, .. } if message == "HOST_UNAVAILABLE" => Err(message),
+            _ => Err("MACHINE_OWNER_UNSUPPORTED".into()),
+        }
+    }
+
     pub(crate) async fn machine_detail_routed(
         self: &Arc<Self>,
         id: &str,
         epoch: Epoch,
     ) -> Result<SessionDetail, String> {
         if let Some(peer) = self.session_router.find_legacy_peer_for_session(id) {
-            let response = peer
-                .send_request(&DaemonRequest::MachineSessionDetail {
-                    session_id: id.into(),
-                })
-                .await
-                .map_err(|_| "HOST_UNAVAILABLE".to_owned())?;
-            return match response {
-                DaemonResponse::MachineSessionDetailOk { detail } => {
-                    let target = match &detail {
-                        SessionDetail::Running { session }
-                        | SessionDetail::Exited { session, .. } => &session.target,
-                        SessionDetail::Expired { target } => target,
-                    };
-                    if target.session_id != id {
-                        return Err("SESSION_OWNERSHIP_CHANGED".into());
-                    }
-                    Ok(detail)
-                }
-                DaemonResponse::Error { message, .. } if message == "SESSION_NOT_FOUND" => {
-                    Err(message)
-                }
-                DaemonResponse::Error { message, .. } if message == "HOST_UNAVAILABLE" => {
-                    Err(message)
-                }
-                _ => Err("MACHINE_OWNER_UNSUPPORTED".into()),
-            };
+            return Self::legacy_peer_machine_detail(&peer, id).await;
         }
         let service = self.clone();
         let id = id.to_owned();
         crate::ipc::run_blocking(move || Ok(service.machine_detail(&id, epoch)))
+            .await
+            .map_err(machine_service_join_failed)?
+    }
+
+    /// Routed lookup restricted to machine-journal-owned sessions on this daemon (no
+    /// `desktop_gui_detail` fallback). Used by agent-state ingress so desktop GUI panes stay local
+    /// and retain process-walk ownership proof.
+    pub(crate) async fn machine_journal_detail_routed(
+        self: &Arc<Self>,
+        id: &str,
+    ) -> Result<SessionDetail, String> {
+        if let Some(peer) = self.session_router.find_legacy_peer_for_session(id) {
+            return Self::legacy_peer_machine_detail(&peer, id).await;
+        }
+        let service = self.clone();
+        let id = id.to_owned();
+        crate::ipc::run_blocking(move || Ok(service.machine_journal_detail(&id)))
             .await
             .map_err(machine_service_join_failed)?
     }

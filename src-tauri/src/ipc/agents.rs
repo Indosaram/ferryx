@@ -839,10 +839,9 @@ pub(crate) fn extract_session_id_from_path(agent_type: &str, path: &str) -> Opti
         "pi" => {
             return pi_session_id_from_path(&normalized, |key| env::var_os(key));
         }
-        // Every other store root - omo's two spellings, maho's `~/.maho/agent/sessions/`, and the
-        // rest - is the agent's own registry entry, so a new agent needs no arm here. The aliases
-        // count: mhc keeps its conversations in omo's store.
-        other => registry::readable_store_markers(other),
+        // Every other store root is the agent's own registry entry, so a new agent needs no arm
+        // here.
+        other => registry::store_markers(other).unwrap_or_default(),
     };
     // A provider may own more than one store spelling (omo does, above), so this is a set of
     // accepted roots rather than one string.
@@ -1839,11 +1838,7 @@ mod tests {
     #[test]
     fn session_discovery_finds_a_maho_conversation_kept_in_the_omo_store() {
         let id = "01a27518-5364-7ee1-a45e-5b828597d008";
-        for root in [
-            ".omo/sessions",
-            ".omo/agent/sessions",
-            ".maho/agent/sessions",
-        ] {
+        for root in [".omo/sessions", ".omo/agent/sessions"] {
             assert_eq!(
                 extract_session_id_from_path(
                     "maho",

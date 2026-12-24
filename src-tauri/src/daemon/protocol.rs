@@ -99,7 +99,7 @@ pub const SETUP_COMMAND_CAPABILITY: &str = "setupCommandV1";
 /// Advertised in `GetCapabilities` by a daemon that serves `AgentMemoryBlock`.
 pub const AGENT_MEMORY_BLOCK_CAPABILITY: &str = "agentMemoryBlockV1";
 pub use ferryx_foundation::agent_session::{
-    store_semantics, AgentLauncher, AgentProviderSession, AgentProviderSessionKey, StoreSemantics,
+    uses_omo_store, AgentLauncher, AgentProviderSession, AgentProviderSessionKey,
     TERMINAL_CONTINUE_CAPABILITY,
 };
 /// Advertised in `GetCapabilities` by a daemon that honours `Attach { controlOnly: true }`.
