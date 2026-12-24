@@ -128,7 +128,7 @@ pub struct SnapshotSlot {
     /// restores compressed pages, so the pump re-arms idle compression.
     history_read: tokio::sync::Notify,
     /// Test hook: every idle wait the session pump armed, in order.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     idle_wakeups: Mutex<Vec<std::time::Duration>>,
 }
 
@@ -152,7 +152,7 @@ impl SnapshotSlot {
             frame_builder: Mutex::new(None),
             animation_wake: tokio::sync::Notify::new(),
             history_read: tokio::sync::Notify::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             idle_wakeups: Mutex::new(Vec::new()),
         }
     }

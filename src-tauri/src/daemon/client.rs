@@ -26,9 +26,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 #[cfg(test)]
 use std::sync::atomic::AtomicBool;
+#[cfg(test)]
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
+#[cfg(test)]
+use tokio::io::AsyncWriteExt;
 #[cfg(test)]
 use tokio::sync::mpsc;
 #[cfg(test)]
