@@ -47,6 +47,7 @@ use crate::remote::browser_backend::{
 };
 use crate::remote::browser_protocol::BrowserSubscribeOptions;
 use ferryx_foundation::ipc_error::IpcError;
+pub use ferryx_daemon_client::remote::headless_browser_backend::HEADLESS_BROWSER_CAPABILITY;
 
 /// The engine profile of headless tabs, and the name of its data directory.
 pub const HEADLESS_PROFILE_ID: &str = "remote-headless";
@@ -61,10 +62,6 @@ pub const ENGINE_INSTALL_PROGRESS_EVENT: &str = "browserEngineInstallProgress";
 /// Emitted on the events socket when an engine install ends: `{ok: true}`, or
 /// `{ok: false, code, message, details}` with the typed `engine_install::InstallError`.
 pub const ENGINE_INSTALL_FINISHED_EVENT: &str = "browserEngineInstallFinished";
-
-/// Advertised in `/api/v1/capabilities` to a Control device of a host that opens headless tabs
-/// (`POST /api/v1/browser/sessions`) and installs their engine.
-pub const HEADLESS_BROWSER_CAPABILITY: &str = "browserHeadlessV1";
 
 /// The viewport a headless tab opens with when the caller names none.
 pub const DEFAULT_VIEWPORT: (u32, u32) = (1280, 800);

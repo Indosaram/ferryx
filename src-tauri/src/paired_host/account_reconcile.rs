@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use super::service::{PairedHostService, RedeemGrantRequest, Secret};
+pub use ferryx_daemon_client::paired_host::account_reconcile::{ReconcileReport, ReconcileSkip};
 
 const RECONCILE_CONCURRENCY: usize = 4;
 
@@ -101,26 +102,6 @@ fn machine_list_of(body: &serde_json::Value) -> MachineList {
 #[cfg(test)]
 fn machines_of(body: &serde_json::Value) -> Vec<AccountMachine> {
     machine_list_of(body).machines
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReconcileSkip {
-    pub machine_id: String,
-    pub code: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReconcileReport {
-    pub paired: Vec<String>,
-    pub already_usable: Vec<String>,
-    pub skipped: Vec<ReconcileSkip>,
-    pub blocked: Option<String>,
-    /// Inventory hosts the pass forgot because the account no longer lists their machine.
-    /// Always serialized (never skipped): the renderer counts on every key being present.
-    #[serde(default)]
-    pub forgotten: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

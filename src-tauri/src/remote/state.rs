@@ -14,68 +14,14 @@ use std::sync::Arc;
 #[cfg(test)]
 use tokio::sync::Notify;
 use tokio::sync::{broadcast, watch};
+pub use ferryx_daemon_client::remote::state::{REMOTE_GATEWAY_PORT, RemoteGatewayConfig, RemoteNetworkMode, RemoteRestartPolicy};
+use ferryx_daemon_client::remote::state::PersistedRemoteGatewayConfig;
 
 pub type DesktopEventSink = Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
 pub const REMOTE_ACTIVE_SELECTION_CHANGED_EVENT: &str = "remote_active_selection_changed";
 pub const DEFAULT_RELAY_URL: &str = "https://relay.ferryx.dev";
-#[cfg(not(test))]
-pub const REMOTE_GATEWAY_PORT: u16 = 43821;
 #[cfg(test)]
 pub const REMOTE_GATEWAY_PORT: u16 = 0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum RemoteNetworkMode {
-    Off,
-    LocalNetwork,
-    Tailscale,
-    Relay,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub enum RemoteRestartPolicy {
-    SessionOnly,
-    #[default]
-    RestoreListener,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteGatewayConfig {
-    pub mode: RemoteNetworkMode,
-    pub port: u16,
-    pub allow_control: bool,
-    #[serde(default)]
-    pub relay_url: Option<String>,
-}
-
-impl Default for RemoteGatewayConfig {
-    fn default() -> Self {
-        Self {
-            mode: RemoteNetworkMode::Off,
-            port: REMOTE_GATEWAY_PORT,
-            allow_control: true,
-            relay_url: None,
-        }
-    }
-}
-
-impl RemoteGatewayConfig {
-    pub fn restart_policy(&self) -> RemoteRestartPolicy {
-        RemoteRestartPolicy::RestoreListener
-    }
-
-    fn persisted_snapshot(&self) -> PersistedRemoteGatewayConfig {
-        PersistedRemoteGatewayConfig {
-            mode: self.mode,
-            port: self.port,
-            allow_control: self.allow_control,
-            restart_policy: self.restart_policy(),
-            relay_url: self.relay_url.clone(),
-        }
-    }
-}
 
 /// Resolves the network interface address a `RemoteNetworkMode` should bind
 /// to, beyond the always-on loopback listener.
@@ -721,18 +667,6 @@ impl InterfaceResolver for SystemInterfaceResolver {
             .find(|addr| is_tailscale_cgnat_address(addr) && verify_active_trusted_overlay(addr))
             .ok_or_else(|| "no active Tailscale IPv4 interface found".into())
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PersistedRemoteGatewayConfig {
-    mode: RemoteNetworkMode,
-    port: u16,
-    allow_control: bool,
-    #[serde(default)]
-    restart_policy: RemoteRestartPolicy,
-    #[serde(default)]
-    relay_url: Option<String>,
 }
 
 #[derive(Debug, Clone)]

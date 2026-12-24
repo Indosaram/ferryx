@@ -12,34 +12,11 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
+pub use ferryx_daemon_client::terminal::remote::{RemoteConnectionState, RemoteReplayGap, RemoteSessionConfig, RemoteSessionDescriptor, RemoteSessionDetails};
+pub(crate) use ferryx_daemon_client::terminal::remote::TransportQaOwnerEvent;
 
 type Rpc<'a, T> = Pin<Box<dyn Future<Output = Result<T, BridgeError>> + Send + 'a>>;
 pub type RemoteOperation = Pin<Box<dyn Future<Output = Result<(), RemoteFailure>> + Send>>;
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteSessionConfig {
-    pub host: SshHost,
-    pub environment: RemoteEnvironment,
-    pub helper: HelperLocation,
-    pub project_id: String,
-    pub project_path: String,
-    pub worktree: Option<String>,
-    /// Opaque launcher identity; never interpreted as an agent resume command.
-    pub agent_identity: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteSessionDescriptor {
-    pub backend_session_id: String,
-    pub target: TargetRef,
-    pub config: RemoteSessionConfig,
-    pub client_request_id: String,
-    pub remote_cursor: RemoteCursor,
-    pub cols: u16,
-    pub rows: u16,
-}
 
 pub use ferryx_terminal::{RemoteFailure, RemoteFailureKind};
 
@@ -108,32 +85,6 @@ fn ssh_stderr_failure_kind(stderr: &str) -> RemoteFailureKind {
         RemoteFailureKind::Transport
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum RemoteConnectionState {
-    Connected,
-    Reconnecting,
-    Disconnected,
-    Expired,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteReplayGap {
-    pub requested_after_cursor: RemoteCursor,
-    pub available_from_cursor: RemoteCursor,
-}
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RemoteSessionDetails {
-    pub descriptor: RemoteSessionDescriptor,
-    pub state: RemoteConnectionState,
-    pub generation: u64,
-    pub attempts: u32,
-    pub failure: Option<RemoteFailure>,
-    pub replay_gap: Option<RemoteReplayGap>,
-    pub pid: Option<RemotePid>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteExportState {
@@ -405,17 +356,6 @@ pub struct RemoteRuntime {
     transport_qa_audit: Arc<parking_lot::Mutex<HashMap<String, Vec<TransportQaOwnerEvent>>>>,
 }
 
-#[cfg(feature = "local-split-qa")]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct TransportQaOwnerEvent {
-    pub sequence: u64,
-    pub operation: String,
-    pub outcome: String,
-    pub backend_session_id: String,
-    pub target: TargetRef,
-    pub generation: Option<u64>,
-}
 /// Transport outages are retried with a bounded backoff (250 ms doubling up to
 /// 2^MAX_BACKOFF_SHIFT, i.e. 32 s) until the host answers, the user closes the session, a
 /// non-transport failure pauses recovery. Transport failures never prove process death, so

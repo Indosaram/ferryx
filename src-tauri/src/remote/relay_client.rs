@@ -29,6 +29,7 @@ use rand::Rng;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
+pub use ferryx_daemon_client::remote::relay_client::RelayControlHealth;
 
 type ControlSocket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
@@ -598,17 +599,6 @@ struct SessionRequest {
     opaque: bool,
     #[serde(default)]
     ws_bridge: bool,
-}
-
-/// Control-link history for this client lifetime. Times are Unix milliseconds.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct RelayControlHealth {
-    /// Reconnection attempts, excluding the initial connection attempt.
-    pub relay_reconnect_count: u64,
-    pub relay_last_disconnect_at: Option<u64>,
-    pub relay_last_error: Option<String>,
-    pub relay_connected_since: Option<u64>,
 }
 
 fn control_timestamp_ms() -> u64 {

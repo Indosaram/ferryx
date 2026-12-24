@@ -9,20 +9,8 @@ use std::{
     sync::{Mutex, OnceLock},
     time::Duration,
 };
+pub use ferryx_daemon_client::ssh::password::Password;
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-#[serde(transparent)]
-pub struct Password(String);
-impl std::fmt::Debug for Password {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("[REDACTED]")
-    }
-}
-impl Password {
-    pub fn new(value: String) -> Self {
-        Self(value)
-    }
-}
 struct Credential {
     password: Password,
     token: String,

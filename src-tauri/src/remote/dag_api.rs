@@ -19,11 +19,8 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+pub use ferryx_daemon_client::remote::dag_api::{DAG_SOCKET_TARGET, DAG_STREAM_CAPABILITY};
 
-/// Socket route a DAG ticket may be minted against.
-pub const DAG_SOCKET_TARGET: &str = "/api/v1/workspace/dag";
-/// Capability a host advertises once it can stream DAG frames.
-pub const DAG_STREAM_CAPABILITY: &str = "dagStreamingV1";
 /// Per-frame ceiling. An oversized snapshot is reported and the stream closed,
 /// never truncated: a trimmed graph is indistinguishable from a corrupt one.
 pub const MAX_DAG_FRAME_BYTES: usize = 512 * 1024;

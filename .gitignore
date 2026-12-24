@@ -14,6 +14,10 @@ Cargo.lock
 !/crates/ferryx-agent-detect/Cargo.lock
 !/crates/ferryx-terminal-types/Cargo.lock
 !/crates/ferryx-native-vt/Cargo.lock
+!/crates/ferryx-daemon-protocol/Cargo.lock
+!/crates/ferryx-daemon-client/Cargo.lock
+!/crates/ferryx-paired-host/Cargo.lock
+!/crates/ferryx-remote-core/Cargo.lock
 
 # Keeper release state: the ledger is tracked deliberately, but the in-flight publish intent and
 # the atomic-write temp files are per-machine and must never be committed (see

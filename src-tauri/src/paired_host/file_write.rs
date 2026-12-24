@@ -10,8 +10,8 @@ use base64::Engine as _;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+pub use ferryx_daemon_client::paired_host::file_write::PAIRED_FILE_WRITE_CAPABILITY;
 
-pub const PAIRED_FILE_WRITE_CAPABILITY: &str = "pairedFileWriteV1";
 /// Advertised by a local daemon whose protocol carries [crate::paired_host::client::Operation::FileWrite].
 pub const PAIRED_FILE_WRITE_PROXY_CAPABILITY: &str = "pairedFileWriteProxyV1";
 

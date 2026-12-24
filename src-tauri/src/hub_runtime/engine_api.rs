@@ -1,4 +1,5 @@
 use super::*;
+pub(crate) use ferryx_daemon_client::hub_runtime::engine_api::{lifecycle_writes, request_writes};
 
 /// Capability a daemon advertises once it serves `DaemonRequest::SupervisorGoal`.
 pub const SUPERVISOR_GOAL_CAPABILITY: &str = "supervisorGoalV1";
@@ -294,15 +295,6 @@ pub(super) async fn supervisor_service(
     Ok((hub.pool.clone(), owner, Some(Arc::clone(&hub.control))))
 }
 
-/// Whether a request envelope's action changes stored state; the two lists only read.
-pub(super) fn request_writes(envelope: &Value) -> bool {
-    use ferryx_hub::supervisor::request::Action;
-    envelope["action"]
-        .as_str()
-        .and_then(Action::parse)
-        .is_some_and(|action| !matches!(action, Action::LessonsList | Action::ReportRulesList))
-}
-
 /// Serves one supervisor request envelope through the hub's shared service, the same one MCP
 /// `supervisor.request` uses. A mutation tells the Supervisor views to refetch.
 pub async fn supervisor_request(
@@ -558,14 +550,6 @@ pub async fn supervisor_memory(
 
 /// Capability a daemon advertises once it serves `DaemonRequest::SupervisorReadV1`.
 pub const SUPERVISOR_READ_CAPABILITY: &str = "supervisorReadV1";
-
-/// Whether a lane-lifecycle operation changes stored rows when it answers 200.
-pub(super) fn lifecycle_writes(operation: &str) -> bool {
-    matches!(
-        operation,
-        "apply" | "order" | "pin-tabs" | "identities" | "import"
-    )
-}
 
 /// Lifecycle storage on this daemon's own hub only (never forwards). Used by remote
 /// endpoints (`POST /api/v1/supervisor/lane-lifecycle`, `GET /api/v1/workspace/sidebar`) so a

@@ -5,6 +5,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
 };
+pub use ferryx_daemon_client::remote::workspace_catalog::{CatalogProject, DesktopLocalProject};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -12,21 +13,6 @@ pub struct CatalogRow {
     pub repo_root: PathBuf,
     pub mirror_exposed: bool,
     pub availability: Availability,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct DesktopLocalProject {
-    pub workspace_id: String,
-    pub repo_root: PathBuf,
-}
-
-/// One registered workspace as `ListCatalogProjects` reports it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CatalogProject {
-    pub workspace_id: String,
-    pub repo_root: PathBuf,
 }
 
 impl Catalog {

@@ -26,11 +26,9 @@ use std::{
     },
     time::{Duration, Instant},
 };
+pub use ferryx_daemon_client::remote::repo_discovery::{MAX_DEPTH, REPO_DISCOVERY_CAPABILITY};
 
-/// Advertised under the same Machine+Control condition as `directoryBrowseV1`.
-pub const REPO_DISCOVERY_CAPABILITY: &str = "repoDiscoveryV1";
 pub const DEFAULT_DEPTH: u8 = 3;
-pub const MAX_DEPTH: u8 = 4;
 /// Directory names never descended into, hidden or not.
 const SKIPPED_DIRS: &[&str] = &[
     "node_modules",

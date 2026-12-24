@@ -1,6 +1,7 @@
 //! Browser session and headless browser routes.
 
 use super::*;
+pub use ferryx_daemon_client::remote::server::browser_routes::BROWSER_REMOTE_CAPABILITY;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -342,11 +343,6 @@ pub(super) struct BrowserCommandBody {
     #[serde(default)]
     pub(super) connection_id: Option<String>,
 }
-
-/// One browser command per request on a paired host. A peer must advertise it before a
-/// `browser/command` request is written, so an older host never receives a route it cannot
-/// serve.
-pub const BROWSER_REMOTE_CAPABILITY: &str = "browserRemoteV1";
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]

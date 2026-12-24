@@ -22,9 +22,8 @@ use tokio::sync::mpsc;
 
 use super::auth::{DeviceAccessScope, DevicePermission};
 use super::state::RemoteGatewayState;
+pub use ferryx_daemon_client::remote::exec_api::{EXEC_CAPABILITY, EXEC_SOCKET_TARGET};
 
-pub const EXEC_CAPABILITY: &str = "execV1";
-pub const EXEC_SOCKET_TARGET: &str = "/api/v1/exec/stream";
 pub const EXEC_CHUNK_MAX_BYTES: usize = 32 * 1024;
 pub const EXEC_FRAME_STDIN: u8 = 0x01;
 pub const EXEC_FRAME_STDOUT: u8 = 0x01;

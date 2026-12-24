@@ -28,9 +28,7 @@ use super::{
     auth::{DeviceAccessScope, DeviceInfo, DevicePermission},
     state::RemoteGatewayState,
 };
-
-/// Socket route a mail-events ticket must be minted against.
-pub const MAIL_EVENTS_SOCKET_TARGET: &str = "/api/v1/mail/events";
+pub use ferryx_daemon_client::remote::mail_api::MAIL_EVENTS_SOCKET_TARGET;
 
 /// Body ceiling for `POST /api/v1/mail/call` (accommodates MIME attachments up to 25 MB base64).
 pub const MAIL_CALL_BODY_MAX: usize = 32 * 1024 * 1024;

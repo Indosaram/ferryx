@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 use tokio_tungstenite::tungstenite::Message;
 use {crate::paired_host::secure_http::PairedStream, tokio_tungstenite::MaybeTlsStream};
+pub use ferryx_daemon_client::terminal::paired_daemon::{Descriptor, PairedRouteReceipt};
 type Result<T> = std::result::Result<T, ClientError>;
 /// Bound on one relay->direct upgrade. Input queued in the owner mailbox while
 /// it runs must still be answered well inside the 30s operation deadline.
@@ -68,15 +69,6 @@ fn invalid_response(session_id: &str, reason: &'static str, sample: &str) -> Cli
     error("PAIRED_HOST_INVALID_RESPONSE")
 }
 
-/// Credential-free durable identity. Local output cursors are never remote cursors.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Descriptor {
-    pub host_id: String,
-    pub generation: Epoch,
-    pub target: m::RemoteTerminalTarget,
-    pub after_sequence: Option<Epoch>,
-}
 pub struct Transport {
     pub(crate) socket: crate::paired_host::secure_http::PairedSocket,
     pub(crate) lease: CredentialLease,
@@ -184,18 +176,6 @@ impl Backfill {
         };
         target.extend_from_slice(bytes);
     }
-}
-#[cfg(feature = "local-split-qa")]
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PairedRouteReceipt {
-    pub selected: String,
-    pub websocket: bool,
-    pub target: m::RemoteTerminalTarget,
-    pub generation: Option<Epoch>,
-    pub direct_epoch: Option<u64>,
-    pub loopback: bool,
-    pub after_sequence: Option<Epoch>,
 }
 impl Proxy {
     pub fn new(mut descriptor: Descriptor, hub: Arc<TerminalOutputHub>) -> Result<Self> {
