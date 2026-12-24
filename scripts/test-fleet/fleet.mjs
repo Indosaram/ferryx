@@ -44,8 +44,9 @@ const GATE = {
 const CRATES = ["crates/ferryx-hub/Cargo.toml", "crates/ferryx-rd/Cargo.toml", "crates/ferryx-core/Cargo.toml"];
 const CRATE_ALSO = { "crates/ferryx-rd/Cargo.toml": "cargo test --manifest-path crates/ferryx-rd/ferryx-rd-app/Cargo.toml --features agent --lib dispatch_contract" };
 
-// ferryx-rd's virtual-mic tests need a PipeWire session, which a hosted runner does not run.
-const CRATE_UNDER = { "crates/ferryx-rd/Cargo.toml": "bash crates/ferryx-rd/ferryx-rd-host/tests/support/with-pipewire.sh " };
+// ferryx-rd's virtual-mic tests need a PipeWire session, which a hosted runner does not run. A
+// machine without PipeWire still runs the other tests, and the mic tests fail there by name.
+const CRATE_UNDER = { "crates/ferryx-rd/Cargo.toml": "$(command -v wireplumber >/dev/null && echo bash crates/ferryx-rd/ferryx-rd-host/tests/support/with-pipewire.sh) " };
 
 function crateCommand(manifest) {
   const lock = manifest.replace(/Cargo\.toml$/, "Cargo.lock");
