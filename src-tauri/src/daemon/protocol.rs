@@ -34,10 +34,10 @@ pub const DAEMON_PROTOCOL_VERSION: u32 = 7;
 #[cfg(feature = "qa-protocol-next")]
 pub const DAEMON_PROTOCOL_VERSION: u32 = 7;
 
-pub use ferryx_daemon_protocol::protocol::*;
 pub use ferryx_agent_control_proto::{
     INBOX_ASK_V1, RESOURCE_PRESSURE_V1, SCHEDULED_SEND_V1, SESSION_TRIAGE_V1,
 };
+pub use ferryx_daemon_protocol::protocol::*;
 pub use ferryx_foundation::agent_session::{
     uses_omo_store, AgentLauncher, AgentProviderSession, AgentProviderSessionKey,
     TERMINAL_CONTINUE_CAPABILITY,

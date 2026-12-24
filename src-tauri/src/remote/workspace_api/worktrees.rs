@@ -931,10 +931,7 @@ pub async fn mutate_worktree(
                                     .unwrap_or(branch)
                                     .to_string(),
                                 None => manager
-                                    .branch_name_for(
-                                        &payload.workspace_id,
-                                        &payload.worktree.slug,
-                                    )
+                                    .branch_name_for(&payload.workspace_id, &payload.worktree.slug)
                                     .map_err(domain)?,
                             };
                             let mut partial =

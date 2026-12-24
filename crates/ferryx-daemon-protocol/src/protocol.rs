@@ -1,11 +1,13 @@
 //! Daemon wire models, capability names and helpers that need nothing from the backend.
 //! `ferryx`'s `daemon::protocol` re-exports them beside its requests and responses.
 
-use ferryx_foundation::agent_session::{AgentProviderSession};
-use bytes::{Bytes, BytesMut};
 use crate::tunnel::{TunnelHostIdentity, TunnelSpec, TunnelView};
-use ferryx_agent_control_proto::{INBOX_ASK_V1, RESOURCE_PRESSURE_V1, SCHEDULED_SEND_V1, SESSION_TRIAGE_V1};
-use serde::{Serialize, Deserialize};
+use bytes::{Bytes, BytesMut};
+use ferryx_agent_control_proto::{
+    INBOX_ASK_V1, RESOURCE_PRESSURE_V1, SCHEDULED_SEND_V1, SESSION_TRIAGE_V1,
+};
+use ferryx_foundation::agent_session::AgentProviderSession;
+use serde::{Deserialize, Serialize};
 
 /// Local owner sockets serve `SubscribeGrid` frames from the daemon's shared screen mirror.
 pub const GRID_FRAMES_CAPABILITY: &str = "gridFramesV1";
@@ -1372,13 +1374,8 @@ mod tests {
             LiveSessionKind::Paired,
             LiveSessionKind::Local,
         ] {
-            let info = LiveSessionInfo::remote(
-                kind,
-                "r".into(),
-                Some(crate::RemotePid(1234)),
-                true,
-                true,
-            );
+            let info =
+                LiveSessionInfo::remote(kind, "r".into(), Some(crate::RemotePid(1234)), true, true);
             assert_eq!(info.local_child_pid, None);
             assert_eq!(info.local_child_start_time, None);
             assert_eq!(info.remote_pid, Some(1234));

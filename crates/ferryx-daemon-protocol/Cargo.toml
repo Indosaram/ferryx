@@ -12,13 +12,19 @@ publish = false
 ferryx-agent-control-proto = { path = "../ferryx-agent-control-proto" }
 ferryx-core = { path = "../ferryx-core" }
 ferryx-foundation = { path = "../ferryx-foundation" }
+ferryx-hub = { path = "../ferryx-hub" }
 ferryx-remote-chat = { path = "../ferryx-remote-chat" }
 base64 = "0.23"
 bytes = "1.12"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
+tokio = { version = "1.53", features = ["fs", "io-util", "net"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3.17"
+tokio = { version = "1.53", features = ["macros", "rt"] }
 
 [workspace]

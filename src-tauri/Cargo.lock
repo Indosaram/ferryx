@@ -3689,9 +3689,12 @@ dependencies = [
  "ferryx-agent-control-proto",
  "ferryx-core",
  "ferryx-foundation",
+ "ferryx-hub",
  "ferryx-remote-chat",
+ "libc",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
