@@ -5312,53 +5312,47 @@ mod tests {
     }
 
     /// A fake paired host that advertises agent control and serves `extra`, paired through the
-    /// real service. The relay and the host are one axum server on loopback.
+    /// real service and reached only over the end-to-end encrypted relay.
     async fn fake_paired_host(
         extra: axum::Router,
     ) -> (
         tempfile::TempDir,
         crate::paired_host::service::PairedHostService,
         crate::paired_host::inventory::HostView,
-        tokio::task::JoinHandle<()>,
+        crate::paired_host::test_e2e_relay::MockE2eRelay,
     ) {
-        use axum::routing::{get, post};
+        use axum::routing::get;
         let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
             .await
             .unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        let router = axum::Router::new()
+        let gateway = axum::Router::new()
             .route(
-                "/api/v1/pair/exchange",
-                post(|| async {
-                    axum::Json(serde_json::json!({"token":"fixture-secret","machineId":"a","device":{"id":"d","name":"d","permission":"control","accessScope":"machine","createdAt":1,"lastSeenAt":1}}))
-                }),
-            )
-            .route(
-                "/host/a/api/v1/capabilities",
+                "/api/v1/capabilities",
                 get(|| async {
                     axum::Json(serde_json::json!({"apiVersion":1,"machineId":"a","daemonEpoch":"1","platform":"linux","accessScope":"machine","permission":"control","capabilities":["directoryBrowseV1","machineWorkspaceV1","agentControlRemoteV1"],"limits":{"directoryEntries":1000,"terminalSessions":64}}))
                 }),
             )
             .merge(extra);
-        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let relay = crate::paired_host::test_e2e_relay::MockE2eRelay::spawn("a", gateway).await;
         let service = crate::paired_host::service::PairedHostService::open_test_loopback(
             root.path().join("data"),
         );
         let host = service
             .pair(crate::paired_host::service::PairRequest {
-                relay_origin: origin,
+                relay_origin: relay.origin.clone(),
                 pin: crate::paired_host::service::Secret("fixture".into()),
                 display_label: "fixture".into(),
             })
             .await
             .unwrap();
-        (root, service, host, task)
+        (root, service, host, relay)
     }
 
-    async fn close_fake_host(root: tempfile::TempDir, task: tokio::task::JoinHandle<()>) {
-        task.abort();
-        let _ = task.await;
+    async fn close_fake_host(
+        root: tempfile::TempDir,
+        relay: crate::paired_host::test_e2e_relay::MockE2eRelay,
+    ) {
+        relay.shutdown().await;
         crate::ipc::run_blocking(move || {
             root.close().unwrap();
             Ok(())
@@ -5378,7 +5372,7 @@ mod tests {
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = Arc::clone(&hits);
         let host = axum::Router::new().route(
-            "/host/a/api/v1/agent-control/sessions/s-1/stop",
+            "/api/v1/agent-control/sessions/s-1/stop",
             axum::routing::post(move || {
                 let counted = Arc::clone(&counted);
                 async move {
@@ -5387,7 +5381,7 @@ mod tests {
                 }
             }),
         );
-        let (root, service, view, task) = fake_paired_host(host).await;
+        let (root, service, view, relay) = fake_paired_host(host).await;
         let (_backend, state) = pane("agent-control-lost-reply", CLAUDE_APPROVAL);
         state.set_paired_hosts(service);
 
@@ -5431,7 +5425,7 @@ mod tests {
                 crate::remote::reference_chat::types::REFERENCE_OUTCOME_UNKNOWN_CODE
             )
         );
-        close_fake_host(root, task).await;
+        close_fake_host(root, relay).await;
     }
 
     struct SilentControl;
@@ -5560,13 +5554,13 @@ mod tests {
     async fn a_forwarded_owner_tap_is_recorded_only_when_the_paired_host_accepted_it() {
         use axum::routing::post;
         let answers = axum::Router::new().route(
-            "/host/a/api/v1/agent-control/sessions/s-1/answer",
+            "/api/v1/agent-control/sessions/s-1/answer",
             post(|| async {
                 axum::Json(serde_json::json!({"receipt": {"stage": "accepted", "target": {"hostId": "local", "backendSessionId": "s-1"}}}))
             }),
         );
         let conflict = axum::Router::new().route(
-            "/host/a/api/v1/agent-control/sessions/s-2/answer",
+            "/api/v1/agent-control/sessions/s-2/answer",
             post(|| async {
                 (
                     axum::http::StatusCode::CONFLICT,
@@ -5575,10 +5569,10 @@ mod tests {
             }),
         );
         let lost = axum::Router::new().route(
-            "/host/a/api/v1/agent-control/sessions/s-3/answer",
+            "/api/v1/agent-control/sessions/s-3/answer",
             post(|| async { (axum::http::StatusCode::OK, "not json") }),
         );
-        let (root, service, view, task) =
+        let (root, service, view, relay) =
             fake_paired_host(answers.merge(conflict).merge(lost)).await;
         let (_backend, state) = pane("agent-control-forward-history", CLAUDE_APPROVAL);
         state.set_paired_hosts(service);
@@ -5679,7 +5673,7 @@ mod tests {
                 "a refused or lost tap recorded an owner choice"
             );
         }
-        close_fake_host(root, task).await;
+        close_fake_host(root, relay).await;
     }
 
     #[tokio::test]
