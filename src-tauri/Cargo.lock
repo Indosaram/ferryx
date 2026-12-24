@@ -3370,6 +3370,7 @@ dependencies = [
  "ferryx-calendar",
  "ferryx-cloud-host",
  "ferryx-core",
+ "ferryx-daemon-client",
  "ferryx-daemon-protocol",
  "ferryx-foundation",
  "ferryx-hub",
@@ -3643,6 +3644,31 @@ name = "ferryx-core"
 version = "0.1.0"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "ferryx-daemon-client"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "ferryx-agent-control-proto",
+ "ferryx-core",
+ "ferryx-daemon-protocol",
+ "ferryx-foundation",
+ "ferryx-hub",
+ "ferryx-mail",
+ "ferryx-paired-host",
+ "ferryx-remote-core",
+ "ferryx-terminal",
+ "ferryx-terminal-types",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
