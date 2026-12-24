@@ -186,7 +186,8 @@ else
   mkdir -p "$RPQ_WORK/client"
   # `localhost` must mean the relay's address. Only `hosts: files` is certain to read the
   # bind-mounted file: resolver daemons answer from outside this mount namespace.
-  printf '%s localhost\n' "$RPQ_RELAY_IP" >"$RPQ_WORK/hosts"
+  # The STUN names mean the bench's own STUN server there.
+  printf '%s localhost stun.l.google.com stun.cloudflare.com\n' "$RPQ_RELAY_IP" >"$RPQ_WORK/hosts"
   {
     sed '/^[[:space:]]*hosts:/d' /etc/nsswitch.conf
     echo 'hosts: files'

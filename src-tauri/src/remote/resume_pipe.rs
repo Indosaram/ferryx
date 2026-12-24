@@ -21,7 +21,8 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 const RESUME_ID_LEN: usize = 32;
-const RING_CAPACITY: usize = 1024 * 1024;
+/// Bounds a transfer to one ring per round trip; allocated only as it fills.
+const RING_CAPACITY: usize = 4 * 1024 * 1024;
 const UNSENT_LIMIT: usize = 64 * 1024;
 const CLIENT_DETACH_LIMIT: Duration = Duration::from_secs(25);
 const HOST_DETACH_LIMIT: Duration = Duration::from_secs(45);
@@ -1452,7 +1453,7 @@ mod tests {
         let reply = timeout(Duration::from_millis(100), recv(&mut peer))
             .await
             .expect("acknowledged in time");
-        assert_eq!(reply, Frame::Ack(position(1, 1024 * 1024 - 1)));
+        assert_eq!(reply, Frame::Ack(position(1, RING_CAPACITY as u32 - 1)));
     }
 
     #[tokio::test(start_paused = true)]

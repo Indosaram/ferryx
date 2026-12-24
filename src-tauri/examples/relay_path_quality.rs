@@ -5,8 +5,10 @@
 //! mount namespace resolves to the relay's veth address.
 //!
 //! The host role is the real token-mode `RelayClient` in front of the real gateway router, with
-//! two test routes: an `execV1` stream that echoes stdin or sends a patterned 8 MiB body, and a
-//! media stream on the remote desktop route. The client role pairs through the relay and drives
+//! three test routes: an `execV1` stream that sends a patterned 8 MiB body, a browser tab stream
+//! that echoes or ticks (a build with a separate mux for transfers keeps it off that mux, as it
+//! does a terminal), and a media stream on the remote desktop route. The forwarder also answers
+//! STUN, so a direct path can form without leaving the namespaces. The client role pairs through the relay and drives
 //! the paired-host client. Only library API present at b8360fa86 is used, so the same file
 //! measures the base revision and later ones.
 //!
@@ -51,14 +53,14 @@ use ferryx_lib::remote::exec_api::{
     EXEC_FRAME_STDIN, EXEC_FRAME_STDOUT,
 };
 use ferryx_lib::remote::relay_client::{set_allow_insecure_relay, RelayClient};
-use ferryx_lib::remote::server::create_remote_router;
+use ferryx_lib::remote::server::{create_remote_router, BROWSER_REMOTE_CAPABILITY};
 use ferryx_lib::remote::state::RemoteGatewayState;
 use ferryx_lib::terminal::TerminalService;
 use ferryx_lib::worktree::WorkspaceRegistry;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, MissedTickBehavior};
@@ -67,6 +69,10 @@ use tokio_tungstenite::tungstenite::Message;
 /// Where the client dials: the hop in front of the relay, whose dropped connections are `close`.
 const FORWARD_PORT: u16 = 8787;
 const RELAY_PORT: u16 = 8788;
+/// The ports of the library's STUN servers, whose names netem.sh resolves to the relay.
+const STUN_PORTS: [u16; 2] = [19302, 3478];
+/// The tab id of the interactive stream.
+const TAB: &str = "bench";
 /// A keystroke (15 digits and a newline) and an output record (`seq u64 | sent_us u64`).
 const RECORD: usize = 16;
 const KEYSTROKE_EVERY: Duration = Duration::from_millis(50);
@@ -213,6 +219,7 @@ async fn host(args: &[String]) -> Result<(), String> {
     let real = create_remote_router(Arc::clone(&state)).layer(middleware::from_fn(advertise_exec));
     let router = Router::new()
         .route("/api/v1/exec/stream", get(exec_route))
+        .route(&format!("/api/v1/browser/{TAB}"), get(exec_route))
         .route("/api/v1/remote-desktop/stream", get(media_route))
         .fallback_service(real);
     let server = tokio::spawn(async move {
@@ -274,8 +281,8 @@ async fn host(args: &[String]) -> Result<(), String> {
     }
 }
 
-/// The real capability document plus `execV1`: the library offers no public way to give the
-/// real gateway the machine services its own exec route needs.
+/// The real capability document plus those of the test routes: the library offers no public way to
+/// give the real gateway the machine services its own routes need.
 async fn advertise_exec(request: Request, next: Next) -> Response {
     let capabilities = request.uri().path() == "/api/v1/capabilities";
     let response = next.run(request).await;
@@ -294,7 +301,7 @@ async fn advertise_exec(request: Request, next: Next) -> Response {
     let Some(list) = document["capabilities"].as_array_mut() else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "no capability list").into_response();
     };
-    list.push(json!(EXEC_CAPABILITY));
+    list.extend([json!(EXEC_CAPABILITY), json!(BROWSER_REMOTE_CAPABILITY)]);
     parts.headers.remove(CONTENT_LENGTH);
     Response::from_parts(parts, Body::from(document.to_string()))
 }
@@ -561,6 +568,39 @@ impl Plan {
     }
 }
 
+fn accept_ip(listen: &str) -> Result<std::net::IpAddr, String> {
+    listen
+        .parse::<SocketAddr>()
+        .map(|address| address.ip())
+        .map_err(|error| format!("--listen {listen}: {error}"))
+}
+
+/// Answers each STUN binding request with the IPv4 address it came from.
+async fn serve_stun(socket: UdpSocket) {
+    let mut request = [0u8; 512];
+    loop {
+        let (length, from) = match socket.recv_from(&mut request).await {
+            Ok(received) => received,
+            Err(error) => return eprintln!("STUN: {error}"),
+        };
+        let SocketAddr::V4(mapped) = from else {
+            continue;
+        };
+        if length < 20 {
+            continue;
+        }
+        let cookie = 0x2112_a442_u32;
+        let mut response = vec![0x01, 0x01, 0, 12];
+        response.extend_from_slice(&request[4..20]);
+        response.extend_from_slice(&[0x00, 0x20, 0, 8, 0, 1]);
+        response.extend_from_slice(&(mapped.port() ^ (cookie >> 16) as u16).to_be_bytes());
+        response.extend_from_slice(&(u32::from(*mapped.ip()) ^ cookie).to_be_bytes());
+        if let Err(error) = socket.send_to(&response, from).await {
+            eprintln!("STUN: {error}");
+        }
+    }
+}
+
 /// The `forward` role: pipes `--listen` to `--to`; a `cut` line on stdin drops every
 /// connection open at that moment.
 async fn forward(args: &[String]) -> Result<(), String> {
@@ -595,6 +635,13 @@ async fn forward(args: &[String]) -> Result<(), String> {
             });
         }
     });
+    let ip = accept_ip(listen)?;
+    for port in STUN_PORTS {
+        let socket = UdpSocket::bind((ip, port))
+            .await
+            .map_err(|error| format!("cannot bind STUN port {port}: {error}"))?;
+        tokio::spawn(serve_stun(socket));
+    }
     println!("ready");
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     while let Some(line) = lines
@@ -929,19 +976,19 @@ fn summarize(plan: &Plan, documents: &[Value]) -> (Value, Verdict) {
             );
         }
     }
-    let (mut downloads, mut busy_secs) = (0u64, 0f64);
+    let (mut bytes, mut busy_secs) = (0u64, 0f64);
     for document in documents {
-        downloads += document["bulk"]["downloads"].as_u64().unwrap_or(0);
+        bytes += document["bulk"]["bytes"].as_u64().unwrap_or(0);
         busy_secs += document["bulk"]["busySecs"].as_f64().unwrap_or(0.0);
     }
-    let mib = (downloads * BULK_BYTES as u64) as f64 / (1024.0 * 1024.0);
+    let mib = bytes as f64 / (1024.0 * 1024.0);
     let summary = json!({
         "summary": true,
         "runsRequested": plan.runs,
         "runsCompleted": documents.len(),
         "runsFailed": failed,
         "recovery": recovery,
-        "bulkMibPerSec": (downloads > 0).then(|| mib / busy_secs),
+        "bulkMibPerSec": (bytes > 0).then(|| mib / busy_secs),
         "verdict": verdict.name(),
     });
     (summary, verdict)
@@ -1046,6 +1093,7 @@ impl Series {
 #[derive(Default)]
 struct Bulk {
     downloads: u64,
+    bytes: u64,
     busy: Duration,
     bytes_lost: u64,
     bytes_repeated: u64,
@@ -1054,11 +1102,12 @@ struct Bulk {
 
 impl Bulk {
     fn report(&self) -> Value {
-        let mib = (self.downloads * BULK_BYTES as u64) as f64 / (1024.0 * 1024.0);
+        let mib = self.bytes as f64 / (1024.0 * 1024.0);
         json!({
             "downloads": self.downloads,
+            "bytes": self.bytes,
             "busySecs": self.busy.as_secs_f64(),
-            "mibPerSec": (self.downloads > 0).then(|| mib / self.busy.as_secs_f64()),
+            "mibPerSec": (self.bytes > 0).then(|| mib / self.busy.as_secs_f64()),
             "bytesLost": self.bytes_lost,
             "bytesRepeated": self.bytes_repeated,
             "error": self.error,
@@ -1072,10 +1121,20 @@ async fn open_exec(
     host: &HostView,
     command: &str,
 ) -> Result<PairedExecStream, String> {
-    let mut stream = client
-        .attach_exec(service, host.host_id.clone(), host.generation)
-        .await
-        .map_err(|error| format!("exec attach failed: {error:?}"))?;
+    let attached = if command == "bulk" {
+        client
+            .attach_exec(service, host.host_id.clone(), host.generation)
+            .await
+    } else {
+        client
+            .attach_browser(service, host.host_id.clone(), host.generation, TAB)
+            .await
+            .map(|tab| PairedExecStream {
+                socket: tab.socket,
+                lease: tab.lease,
+            })
+    };
+    let mut stream = attached.map_err(|error| format!("{command} attach failed: {error:?}"))?;
     let start = ExecStartRequest {
         command: command.into(),
         args: Vec::new(),
@@ -1165,9 +1224,9 @@ async fn download(
     client: &MachineClient,
     service: &PairedHostService,
     host: &HostView,
-) -> Result<usize, String> {
+    received: &mut usize,
+) -> Result<(), String> {
     let mut exec = open_exec(client, service, host, "bulk").await?;
-    let mut received = 0usize;
     loop {
         match exec.socket.next().await {
             Some(Ok(Message::Binary(data))) if data.first() == Some(&EXEC_FRAME_STDOUT) => {
@@ -1175,17 +1234,17 @@ async fn download(
                 if body
                     .iter()
                     .enumerate()
-                    .any(|(index, byte)| *byte != pattern(received + index))
+                    .any(|(index, byte)| *byte != pattern(*received + index))
                 {
                     return Err(format!("download is corrupted at byte {received}"));
                 }
-                received += body.len();
+                *received += body.len();
             }
             Some(Ok(Message::Text(text))) => {
                 return match serde_json::from_str::<ExecServerControl>(&text) {
                     Ok(ExecServerControl::Exit {
                         exit_code: Some(0), ..
-                    }) => Ok(received),
+                    }) => Ok(()),
                     _ => Err(format!("download ended with {text}")),
                 }
             }
@@ -1196,7 +1255,7 @@ async fn download(
     }
 }
 
-/// Downloads back to back until `stop`; a download cut short by `stop` is not counted.
+/// Downloads back to back until `stop`; one cut short by `stop` counts the bytes that arrived.
 async fn download_repeatedly(
     client: &MachineClient,
     service: &PairedHostService,
@@ -1206,22 +1265,23 @@ async fn download_repeatedly(
     let mut bulk = Bulk::default();
     while !*stop.borrow() {
         let started = Instant::now();
+        let mut received = 0usize;
         let result = tokio::select! {
-            result = download(client, service, host) => result,
-            _ = stop.changed() => break,
+            result = download(client, service, host, &mut received) => Some(result),
+            _ = stop.changed() => None,
         };
+        bulk.bytes += received as u64;
+        bulk.busy += started.elapsed();
         match result {
-            Ok(received) if received == BULK_BYTES => {
-                bulk.downloads += 1;
-                bulk.busy += started.elapsed();
-            }
-            Ok(received) => {
+            None => break,
+            Some(Ok(())) if received == BULK_BYTES => bulk.downloads += 1,
+            Some(Ok(())) => {
                 bulk.bytes_lost = BULK_BYTES.saturating_sub(received) as u64;
                 bulk.bytes_repeated = received.saturating_sub(BULK_BYTES) as u64;
                 bulk.error = Some(format!("download returned {received} bytes"));
                 break;
             }
-            Err(error) => {
+            Some(Err(error)) => {
                 bulk.error = Some(error);
                 break;
             }
@@ -1581,8 +1641,8 @@ async fn run_once(bench: &mut Bench, plan: &Plan) -> Value {
     }
     if let Some(bulk) = &bulk {
         errors.extend(bulk.error.iter().map(|error| format!("bulk: {error}")));
-        if bulk.downloads == 0 {
-            errors.push("bulk: no download finished".into());
+        if bulk.bytes == 0 {
+            errors.push("bulk: nothing arrived".into());
         }
         lost += bulk.bytes_lost;
         repeated += bulk.bytes_repeated;
