@@ -3,6 +3,7 @@ use super::*;
 use crate::paired_host::{
     direct_route::{DirectGuard, RouteState, GLOBAL_DIRECT_ROUTES},
     service::{PairRequest, PairedHostService, Secret},
+    test_e2e_relay::{AllocationHook, MockE2eDirect, MockE2eRelay},
 };
 use crate::remote::{
     machine_protocol::RemoteTerminalTarget,
@@ -15,7 +16,10 @@ use axum::{
     Json, Router,
 };
 use serde_json::json;
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    OnceLock,
+};
 
 const BOUND: Duration = Duration::from_secs(10);
 
@@ -41,7 +45,8 @@ fn output(sequence: u64, bytes: &[u8]) -> Message {
 enum DirectMode {
     /// Accepts after the test releases the gate, replays 13, streams 14, records input.
     Gated,
-    /// Upgrades the socket, then drops it before the attached boundary.
+    /// Upgrades the socket, then cuts the direct link before the attached boundary once
+    /// the test releases the gate.
     DropAfterUpgrade,
 }
 
@@ -56,8 +61,20 @@ struct Fixture {
     relay_attaches: Arc<AtomicUsize>,
     direct_attaches: Arc<AtomicUsize>,
     creates: Arc<AtomicUsize>,
-    servers: Vec<tokio::task::JoinHandle<()>>,
+    /// Refuses new relay sessions, so only the direct candidate can win an attach.
+    relay_down: Arc<AtomicBool>,
+    /// The route state seen by each relay session the mock accepted.
+    relay_dials: Arc<std::sync::Mutex<Vec<RouteState>>>,
+    relay: MockE2eRelay,
+    direct: MockE2eDirect,
     _root: tempfile::TempDir,
+}
+
+impl Fixture {
+    async fn close(self) {
+        self.direct.shutdown().await;
+        self.relay.shutdown().await;
+    }
 }
 
 async fn fixture(mode: DirectMode) -> Fixture {
@@ -76,31 +93,35 @@ async fn fixture(mode: DirectMode) -> Fixture {
     let direct_attaches = Arc::new(AtomicUsize::new(0));
     let (arrival_tx, direct_arrivals) = mpsc::channel(8);
     let (direct_input_tx, direct_inputs) = mpsc::channel(32);
-    let direct_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let direct_origin = format!("http://{}", direct_listener.local_addr().unwrap());
     let attaches = direct_attaches.clone();
+    let direct_link: Arc<OnceLock<tokio::sync::watch::Sender<bool>>> = Arc::default();
+    let link = direct_link.clone();
     let direct_router = Router::new()
         .route("/api/v1/capabilities", get(caps))
         .route("/api/v1/sessions/s", get(session))
         .route(
             "/api/v1/terminal/s",
             get(move |ws: WebSocketUpgrade, uri: axum::http::Uri| {
-                let (attaches, arrival_tx, direct_input_tx) = (
+                let (attaches, arrival_tx, direct_input_tx, link) = (
                     attaches.clone(),
                     arrival_tx.clone(),
                     direct_input_tx.clone(),
+                    link.clone(),
                 );
                 async move {
                     attaches.fetch_add(1, SeqCst);
                     let query = uri.query().map(str::to_owned);
                     ws.on_upgrade(move |mut socket| async move {
-                        if mode == DirectMode::DropAfterUpgrade {
-                            return;
-                        }
                         let (gate_tx, gate) = oneshot::channel();
                         arrival_tx.send((query, gate_tx)).await.unwrap();
                         if gate.await.is_err() {
                             return;
+                        }
+                        if mode == DirectMode::DropAfterUpgrade {
+                            // One channel closing leaves the multiplexed link, and so the
+                            // route, alive: the whole link has to go.
+                            link.get().unwrap().send(true).unwrap();
+                            return std::future::pending().await;
                         }
                         socket.send(attached("8")).await.unwrap();
                         socket
@@ -129,28 +150,21 @@ async fn fixture(mode: DirectMode) -> Fixture {
                 }
             }),
         );
-    let direct =
-        tokio::spawn(async move { axum::serve(direct_listener, direct_router).await.unwrap() });
-
     // Relay: one stream; the test drives its output, input is recorded.
     let relay_attaches = Arc::new(AtomicUsize::new(0));
     let creates = Arc::new(AtomicUsize::new(0));
     let (relay_output, relay_output_rx) = mpsc::channel::<u64>(32);
     let relay_output_rx = Arc::new(tokio::sync::Mutex::new(Some(relay_output_rx)));
     let (relay_input_tx, relay_inputs) = mpsc::channel(32);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
     let (attaches, created) = (relay_attaches.clone(), creates.clone());
-    let router = Router::new()
-        .route("/api/v1/pair/exchange", post(|| async { Json(json!({"token":"fixture-secret","machineId":"a","device":{"id":"d","name":"d","permission":"control","accessScope":"machine","createdAt":1,"lastSeenAt":1}})) }))
-        .route("/host/a/api/v1/capabilities", get(caps))
-        .route("/host/a/api/v1/sessions", post(move || {
+    let gateway = Router::new()
+        .route("/api/v1/capabilities", get(caps))
+        .route("/api/v1/sessions", post(move || {
             let created = created.clone();
             async move { created.fetch_add(1, SeqCst); axum::http::StatusCode::INTERNAL_SERVER_ERROR }
         }))
-        .route("/host/a/api/v1/sessions/s", get(session))
-        .route("/host/a/api/v1/socket-ticket", post(|| async { Json(json!({"ticket":"fixture-ticket"})) }))
-        .route("/host/a/api/v1/terminal/s", get(move |ws: WebSocketUpgrade| {
+        .route("/api/v1/sessions/s", get(session))
+        .route("/api/v1/terminal/s", get(move |ws: WebSocketUpgrade| {
             let (attaches, relay_output_rx, relay_input_tx) = (attaches.clone(), relay_output_rx.clone(), relay_input_tx.clone());
             async move {
                 attaches.fetch_add(1, SeqCst);
@@ -173,19 +187,40 @@ async fn fixture(mode: DirectMode) -> Fixture {
                 })
             }
         }));
-    let relay = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    // The gateway is reached only over the end-to-end encrypted relay.
+    let relay_down = Arc::new(AtomicBool::new(false));
+    let relay_dials = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let paired_host = Arc::new(OnceLock::<String>::new());
+    let (down, dials, dialed_host) = (relay_down.clone(), relay_dials.clone(), paired_host.clone());
+    let allocation: AllocationHook = Arc::new(move |_| {
+        if down.load(SeqCst) {
+            return Some((axum::http::StatusCode::SERVICE_UNAVAILABLE, None));
+        }
+        if let Some(host) = dialed_host.get() {
+            dials
+                .lock()
+                .unwrap()
+                .push(GLOBAL_DIRECT_ROUTES.state(host));
+        }
+        None
+    });
+    let relay = MockE2eRelay::spawn_with_allocation_hook("a", gateway, allocation).await;
+    let direct = relay.spawn_direct(direct_router).await;
+    let direct_origin = direct.origin.clone();
+    direct_link.set(direct.shutdown.clone()).unwrap();
 
     let root = tempfile::tempdir().unwrap();
     let service = PairedHostService::open_test_loopback(root.path().join("data"));
     let host = service
         .pair(PairRequest {
-            relay_origin: format!("http://{address}"),
+            relay_origin: relay.origin.clone(),
             pin: Secret("fixture".into()),
             display_label: "fixture".into(),
         })
         .await
         .unwrap();
     GLOBAL_DIRECT_ROUTES.reset(&host.host_id);
+    paired_host.set(host.host_id.clone()).unwrap();
     let descriptor = Descriptor {
         host_id: host.host_id.clone(),
         generation: host.generation,
@@ -207,7 +242,10 @@ async fn fixture(mode: DirectMode) -> Fixture {
         relay_attaches,
         direct_attaches,
         creates,
-        servers: vec![direct, relay],
+        relay_down,
+        relay_dials,
+        relay,
+        direct,
         _root: root,
     }
 }
@@ -389,7 +427,7 @@ async fn relay_stream_moves_to_published_direct_route_from_cursor() {
         (1, 1, 0)
     );
     GLOBAL_DIRECT_ROUTES.reset(&fx.descriptor.host_id);
-    fx.servers.iter().for_each(|server| server.abort());
+    fx.close().await;
 }
 
 #[tokio::test]
@@ -399,7 +437,13 @@ async fn failed_direct_upgrade_keeps_stream_on_relay() {
     let hub = Arc::new(TerminalOutputHub::new(64));
     let (id, mut output, mut seen) = relay_stream(&fx, &runtime, &hub).await;
     let mut events = runtime.subscribe_recovery_events(&id).await;
+    fx.relay_down.store(true, SeqCst);
     let epoch = publish(&fx.descriptor.host_id, &fx.direct_origin, Duration::ZERO);
+    let (_, gate) = tokio::time::timeout(BOUND, fx.direct_arrivals.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    gate.send(()).unwrap();
     assert_eq!(upgraded(&mut events).await, (epoch, false));
     assert_eq!(
         GLOBAL_DIRECT_ROUTES.state(&fx.descriptor.host_id),
@@ -434,7 +478,7 @@ async fn failed_direct_upgrade_keeps_stream_on_relay() {
     );
     runtime.detach(&id).await.unwrap();
     GLOBAL_DIRECT_ROUTES.reset(&fx.descriptor.host_id);
-    fx.servers.iter().for_each(|server| server.abort());
+    fx.close().await;
 }
 
 /// A recovery attempt whose direct route upgrades and then dies retires that route, so the
@@ -442,8 +486,9 @@ async fn failed_direct_upgrade_keeps_stream_on_relay() {
 /// published.
 #[tokio::test]
 async fn recovery_retires_a_dead_direct_route_and_attaches_over_the_relay() {
-    let fx = fixture(DirectMode::DropAfterUpgrade).await;
+    let mut fx = fixture(DirectMode::DropAfterUpgrade).await;
     let host = fx.descriptor.host_id.clone();
+    fx.relay_down.store(true, SeqCst);
     let epoch = publish(&host, &fx.direct_origin, Duration::ZERO);
     let runtime = Runtime::default();
     let hub = Arc::new(TerminalOutputHub::new(64));
@@ -451,6 +496,12 @@ async fn recovery_retires_a_dead_direct_route_and_attaches_over_the_relay() {
         .get_or_rearm(fx.descriptor.clone(), hub, fx.service.clone(), None)
         .unwrap();
     let mut outcome = runtime.subscribe_recovery_outcome(&id).unwrap();
+    let (_, gate) = tokio::time::timeout(BOUND, fx.direct_arrivals.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    fx.relay_down.store(false, SeqCst);
+    gate.send(()).unwrap();
     tokio::time::timeout(
         BOUND,
         outcome.wait_for(|outcome| outcome.state == "proxy_attached"),
@@ -462,7 +513,12 @@ async fn recovery_retires_a_dead_direct_route_and_attaches_over_the_relay() {
         status(&runtime, &id).await,
         ("proxy_attached".into(), Some(Epoch(7)))
     );
-    assert_eq!(GLOBAL_DIRECT_ROUTES.state(&host), RouteState::Disconnected);
+    // The route was retired before the relay was dialed; the relay attach then reports itself.
+    assert_eq!(
+        fx.relay_dials.lock().unwrap().first(),
+        Some(&RouteState::Disconnected)
+    );
+    assert_eq!(GLOBAL_DIRECT_ROUTES.state(&host), RouteState::Relay);
     assert_ne!(
         GLOBAL_DIRECT_ROUTES.direct_for(&host).map(|(_, live)| live),
         Some(epoch)
@@ -477,7 +533,7 @@ async fn recovery_retires_a_dead_direct_route_and_attaches_over_the_relay() {
     );
     runtime.detach(&id).await.unwrap();
     GLOBAL_DIRECT_ROUTES.reset(&host);
-    fx.servers.iter().for_each(|server| server.abort());
+    fx.close().await;
 }
 
 /// While the actor is busy the route flaps far past the event buffer; the lag
@@ -538,13 +594,14 @@ async fn flapping_direct_route_costs_one_attach_per_live_epoch() {
     assert!(fx.direct_arrivals.try_recv().is_err());
     runtime.detach(&id).await.unwrap();
     GLOBAL_DIRECT_ROUTES.reset(&host);
-    fx.servers.iter().for_each(|server| server.abort());
+    fx.close().await;
 }
 
 #[tokio::test]
 async fn direct_or_exited_proxy_is_not_upgraded() {
     let mut fx = fixture(DirectMode::Gated).await;
     let host = fx.descriptor.host_id.clone();
+    fx.relay_down.store(true, SeqCst);
     let epoch = publish(&host, &fx.direct_origin, Duration::ZERO);
     let hub = Arc::new(TerminalOutputHub::new(64));
     let mut proxy = Proxy::new(fx.descriptor.clone(), hub).unwrap();
@@ -585,5 +642,5 @@ async fn direct_or_exited_proxy_is_not_upgraded() {
         (0, 1, 0)
     );
     GLOBAL_DIRECT_ROUTES.reset(&host);
-    fx.servers.iter().for_each(|server| server.abort());
+    fx.close().await;
 }
