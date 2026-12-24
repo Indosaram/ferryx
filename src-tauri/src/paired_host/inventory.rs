@@ -51,27 +51,7 @@ pub enum AuthStatus {
     Unknown,
 }
 
-/// A route by which a host's gateway can be reached without the relay.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum PublishedOriginKind {
-    Lan,
-    Tailscale,
-    Direct,
-    SshForward,
-}
-
-/// One candidate origin published by the host itself, with the moment it was observed.
-///
-/// `observed_at` is an opaque marker from the publishing side; a client uses it only to prefer
-/// the freshest record of the same origin, never to judge reachability.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PublishedOrigin {
-    pub kind: PublishedOriginKind,
-    pub origin: String,
-    pub observed_at: u64,
-}
+pub use ferryx_paired_host::{PublishedOrigin, PublishedOriginKind};
 
 /// The only serializable outward host projection; it cannot contain a credential.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

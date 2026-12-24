@@ -1,6 +1,9 @@
 //! Silent loss of a published direct path: the liveness watch closes the connection, the route
 //! falls back, and an in-flight idempotent request is answered by the relay within 3 s.
-use super::*;
+use crate::paired_host::direct::cert::generate_ephemeral_cert;
+use crate::paired_host::direct::datagram::{spawn_datagram_reader, DatagramMux};
+use crate::paired_host::direct::quic::create_quic_endpoint;
+use crate::paired_host::direct_connect::*;
 use crate::paired_host::client::{MachineClient, Operation, OperationRequest, OperationResult};
 use crate::paired_host::direct::bridge::bridge_quic_connection_to_tcp;
 use crate::paired_host::direct::quic::LIVENESS_DEADLINE;
@@ -8,8 +11,10 @@ use crate::paired_host::direct_route::{RouteState, GLOBAL_DIRECT_ROUTES};
 use crate::paired_host::service::{PairRequest, PairedHostService, Secret};
 use axum::{routing::get, Json, Router};
 use serde_json::json;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 
 /// Upper bound on every wait, so a regression fails instead of hanging.

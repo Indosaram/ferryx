@@ -295,7 +295,7 @@ impl DirectPathMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::paired_host::direct_route::{DirectGuard, DirectRoutes};
+    use crate::direct_route::{DirectGuard, DirectRoutes};
     use std::time::Instant;
 
     fn peer<'a>(

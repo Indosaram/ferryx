@@ -253,7 +253,7 @@ pub fn verify_answer(
     answer.verify(key)
 }
 
-pub(crate) mod base64_bytes_32 {
+pub mod base64_bytes_32 {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use serde::{de::Error, Deserialize, Deserializer, Serializer};
 
@@ -275,7 +275,7 @@ pub(crate) mod base64_bytes_32 {
     }
 }
 
-pub(crate) mod base64_bytes_64 {
+pub mod base64_bytes_64 {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use serde::{de::Error, Deserialize, Deserializer, Serializer};
 

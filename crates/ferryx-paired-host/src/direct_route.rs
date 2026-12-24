@@ -220,7 +220,7 @@ pub async fn wait_network_change(seen: &mut u64) {
     *seen = network_epoch();
 }
 
-pub(crate) fn backoff(failures: u32) -> Duration {
+pub fn backoff(failures: u32) -> Duration {
     let shift = failures.saturating_sub(1).min(6);
     (RETRY_BASE * (1u32 << shift)).min(RETRY_MAX)
 }

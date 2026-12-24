@@ -37,7 +37,7 @@ pub fn sort_candidates(candidates: &mut Vec<SocketAddr>) {
 /// machine), exactly as v1's `endpoint_is_routable` allows `127.0.0.1`.
 pub fn candidate_is_routable(addr: &SocketAddr) -> bool {
     match addr {
-        SocketAddr::V4(v4) => crate::paired_host::direct_wire::endpoint_is_routable(*v4),
+        SocketAddr::V4(v4) => crate::direct_wire::endpoint_is_routable(*v4),
         SocketAddr::V6(v6) => {
             let ip = v6.ip();
             v6.port() != 0
