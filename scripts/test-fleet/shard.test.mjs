@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { hostEnv, hostScript, plan } from "./fleet.mjs";
 import { chunk, lastStarted, merge, parseList, parseRun, shardOf } from "./shard.mjs";
 
@@ -318,4 +318,24 @@ test("a named test host is the only candidate and is still claimed", () => {
   expect(named).toMatchObject({ code: 0, host: "a", claim: `pid ${process.pid}` });
   expect(pick({ ...two, a: ["", 8, 32] }, { FERRYX_BUILD_ONLY_HOST: "a" }).code).toBe(3);
   expect(pick(two, { FERRYX_BUILD_ONLY_HOST: "nowhere" }).code).toBe(2);
+});
+
+test("run refuses binaries of another revision or with another test list", async () => {
+  const root = resolve(import.meta.dir, "../..");
+  const head = Bun.spawn(["git", "rev-parse", "HEAD"], { cwd: root, stdout: "pipe" });
+  const commit = (await new Response(head.stdout).text()).trim();
+  const dir = mkdtempSync(join(tmpdir(), "shard-test-"));
+  try {
+    const exe = join(dir, "exe");
+    writeFileSync(exe, '#!/bin/sh\necho "a::one: test"\n');
+    chmodSync(exe, 0o755);
+    for (const [built, message] of [[{ commit: "0".repeat(40) }, "were built from"], [{ commit, listSha: "other" }, "lists other tests"]]) {
+      writeFileSync(join(dir, "bins.json"), JSON.stringify({ exe, ...built }));
+      const run = Bun.spawn(["bun", "scripts/test-fleet/shard.mjs", "run", "--from", dir, "--shards", "1", "--index", "0", "--out", join(dir, "out")], { cwd: root, stdout: "ignore", stderr: "pipe" });
+      expect(await new Response(run.stderr).text()).toContain(message);
+      expect(await run.exited).not.toBe(0);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

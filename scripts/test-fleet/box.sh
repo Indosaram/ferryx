@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runs test shards of a bundle made by shard.mjs on a disposable Linux machine, without compiling.
-# sandbox.mjs sends it with: REV SHARDS INDEX BUNDLE_URL RESULT_URL FLEET_MACHINE (presigned URLs, no keys).
+# sandbox.mjs sends it with REV SHARDS INDEX FLEET_MACHINE set, and writes BUNDLE_URL and RESULT_URL
+# (presigned URLs, no keys) to ENVFILE, so that they are never on a command line.
 # Whatever happens, one result.tgz (result.json, shard JSON and logs) is PUT to RESULT_URL.
 set -euo pipefail
 
@@ -11,6 +12,7 @@ DISTRO="ubuntu 24.04"
 ROOTFS_URL=https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-amd64.tar.gz
 ROOTFS=/ubuntu2404
 SELF=/tmp/fleet-box.sh
+ENVFILE=/tmp/fleet-box.env
 
 distro() { (. /etc/os-release && echo "$ID $VERSION_ID"); }
 
@@ -21,7 +23,7 @@ fetch() { printf 'url = "%s"\n' "$1" | curl -fsS --retry 3 -K - "${@:2}"; }
 enter_rootfs() {
   if [ "$(id -u)" != 0 ]; then
     sudo -n true || { echo "box: image is $(distro), not $DISTRO, and there is no root for a chroot" >&2; exit 1; }
-    exec sudo bash "$SELF" bootstrap
+    exec sudo -E bash "$SELF" bootstrap
   fi
   echo "box: image is $(distro), not $DISTRO, using a chroot"
   mkdir -p "$ROOTFS"
@@ -55,6 +57,12 @@ bootstrap() {
 }
 
 phase() { echo "box: phase $1 at ${SECONDS}s"; }
+
+# Unpacked as it arrives, so the disk never holds the archive too.
+unpack_bundle() {
+  fetch "$BUNDLE_URL" | tar -xz
+  echo "box: R2 get ok"
+}
 
 run() {
   sudo apt-get update -qq
@@ -93,8 +101,7 @@ run() {
   ensure_tauri_linux_deps
   ensure_ferryx_linux_deps
   phase bundle
-  # Unpacked as it arrives, so the disk never holds the archive too.
-  fetch "$BUNDLE_URL" -w '%{stderr}box: R2 get ok, %{size_download} bytes\n' | tar -xz
+  unpack_bundle
   git config --global user.name ferryx-ci
   git config --global user.email ferryx-ci@users.noreply.github.com
   git config --global init.defaultBranch main
@@ -107,20 +114,30 @@ run() {
 
 # The outermost process: whatever the inner stages did, report it.
 main() {
-  local rc=0 out=/tmp/fleet-result root=""
+  local rc=0 out=${FLEET_OUT:-/tmp/fleet-result} root=""
+  # Exported, so the chroot and the runner user inherit the URLs.
+  if [ -f "$ENVFILE" ]; then
+    set -a
+    # shellcheck source=/dev/null
+    . "$ENVFILE"
+    set +a
+  fi
   rm -rf "$out" /tmp/fleet-root
   mkdir -p "$out"
   bash "$SELF" bootstrap >"$out/box.log" 2>&1 || rc=$?
   [ -f /tmp/fleet-root ] && root=$(cat /tmp/fleet-root)
-  cp "$root$CHECKOUT"/fleet-results/shard-* "$out/" 2>/dev/null || true
+  if ! cp "$root$CHECKOUT"/fleet-results/shard-* "$out/" 2>>"$out/box.log"; then
+    echo "box: there is no shard result" >>"$out/box.log"
+    [ "$rc" != 0 ] || rc=1
+  fi
   local rss
   rss=$(tail -n 1 "$root$CHECKOUT/fleet-peak-rss" 2>/dev/null || true)
   printf '{"rc":%d,"seconds":%d,"peakRssKb":%d,"image":"%s","glibc":"%s","chroot":%s,"cpus":%d,"memKb":%d,"diskFreeKb":%d}\n' \
     "$rc" "$SECONDS" "${rss:-0}" "$(distro)" "$(getconf GNU_LIBC_VERSION 2>/dev/null || echo musl)" \
     "$([ -n "$root" ] && echo true || echo false)" "$(nproc)" \
     "$(awk '/^MemTotal/{print $2}' /proc/meminfo)" "$(df -Pk /tmp | awk 'NR==2{print $4}')" >"$out/result.json"
-  tar -czf /tmp/fleet-result.tgz -C "$out" .
-  fetch "$RESULT_URL" -T /tmp/fleet-result.tgz
+  tar -czf "$out.tgz" -C "$out" .
+  fetch "$RESULT_URL" -T "$out.tgz"
   echo "box: result uploaded, rc=$rc"
 }
 
