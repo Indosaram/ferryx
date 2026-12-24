@@ -306,9 +306,10 @@ impl AudioQueue {
     }
 }
 
-/// Far-end tap ring: mono samples at the output rate (~680 ms at 48 kHz).
+/// Far-end tap ring: mono samples at the output rate (~2.7 s at 48 kHz, enough to hold what plays
+/// while a microphone opens).
 #[cfg(feature = "voice-processing")]
-const TAP_RING_SAMPLES: usize = 1 << 15;
+pub(crate) const TAP_RING_SAMPLES: usize = 1 << 17;
 
 /// State the renderer holding the tap shares with the tap's reader.
 #[cfg(feature = "voice-processing")]
@@ -375,8 +376,8 @@ impl Drop for TapSlot {
 pub(crate) enum TapRead {
     /// Samples of the current output stream, possibly none, were appended.
     Samples,
-    /// Another output stream (a device switch) feeds the tap from now on, at
-    /// `sample_rate`; whatever the previous stream left queued was discarded.
+    /// Another output stream (the first one, or a device switch) feeds the tap from now on, at
+    /// `sample_rate`; whatever a previous stream left queued was discarded.
     StreamChanged { sample_rate: u32 },
     /// The renderer had to drop samples because the reader fell behind. The
     /// stale backlog in front of the gap was discarded too, so what follows is
@@ -403,8 +404,11 @@ impl FarEndTap {
         let generation = self.shared.generation.load(Ordering::Acquire);
         if generation != self.generation {
             // Everything the previous stream pushed happened before the new
-            // one bumped the generation, so it is all queued now.
-            self.discard_queued();
+            // one bumped the generation, so it is all queued now. The first stream
+            // has none before it: what it played so far stays.
+            if (self.generation, generation) != (0, 1) {
+                self.discard_queued();
+            }
             self.generation = generation;
             return TapRead::StreamChanged {
                 sample_rate: self.shared.sample_rate.load(Ordering::Relaxed),
@@ -2745,7 +2749,11 @@ mod tests {
         queue.push_samples([0.4, 0.4].repeat(480)).unwrap();
         first.render(&mut [0.0; 960]);
         assert_eq!(tap.read(&mut played), TapRead::Samples);
-        assert_eq!(played.len(), 480);
+        assert_eq!(
+            played.len(),
+            960,
+            "what the first stream played before the first read is kept"
+        );
         assert!(
             played.iter().all(|sample| (sample - 0.2).abs() < 1e-6),
             "the tap carries post-volume mono"
