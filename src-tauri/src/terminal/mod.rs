@@ -1,3 +1,5 @@
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
+use serde_json::json;
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -68,6 +70,55 @@ impl PtyError {
                 Self::AdmissionStoreUnusable(error.to_string())
             }
         }
+    }
+}
+
+impl From<PtyError> for IpcError {
+    fn from(error: PtyError) -> Self {
+        if let PtyError::InputError {
+            bytes_written,
+            message,
+        } = error
+        {
+            return Self::new(IpcErrorCode::PtyIoError, message).with_details(json!({
+                "inputWritten": bytes_written > 0,
+                "bytesWritten": bytes_written,
+                "partial": bytes_written > 0,
+            }));
+        }
+        // The pane the user asked for was refused, not a transport failure: it keeps its own code
+        // so the UI can say why, with the limit in details. The message is the PTY error's own, so
+        // the code and the sentence a log reader greps for cannot drift apart.
+        if let PtyError::SessionCapacityExhausted {
+            limit,
+            budget_bytes,
+            min_session_bytes,
+        } = &error
+        {
+            return Self::new(IpcErrorCode::SessionCapacityExhausted, error.to_string())
+                .with_details(json!({
+                    "limit": limit,
+                    "budgetBytes": budget_bytes,
+                    "minSessionHistoryBytes": min_session_bytes,
+                }));
+        }
+        if let PtyError::AdmissionStoreUnusable(detail) = &error {
+            return Self::new(IpcErrorCode::AdmissionStoreUnusable, error.to_string())
+                .with_details(json!({ "detail": detail }));
+        }
+        let code = match error {
+            PtyError::SessionNotFound(_) => IpcErrorCode::SessionNotFound,
+            PtyError::PtyCreationError(_) => IpcErrorCode::PtyCreationError,
+            PtyError::SpawnError(_) => IpcErrorCode::PtySpawnError,
+            PtyError::IoError(_) | PtyError::InputError { .. } => IpcErrorCode::PtyIoError,
+            PtyError::ResizeError(_) => IpcErrorCode::PtyResizeError,
+            PtyError::KillError(_) => IpcErrorCode::PtyKillError,
+            PtyError::ChannelError(_) => IpcErrorCode::ChannelError,
+            PtyError::SessionCapacityExhausted { .. } => IpcErrorCode::SessionCapacityExhausted,
+            PtyError::AdmissionStoreUnusable(_) => IpcErrorCode::AdmissionStoreUnusable,
+            PtyError::Other(_) | PtyError::RemoteInput(_) => IpcErrorCode::InternalError,
+        };
+        Self::new(code, error.to_string())
     }
 }
 
