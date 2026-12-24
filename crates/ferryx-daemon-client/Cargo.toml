@@ -27,6 +27,7 @@ ferryx-paired-host = { path = "../ferryx-paired-host" }
 ferryx-remote-core = { path = "../ferryx-remote-core" }
 ferryx-terminal = { path = "../ferryx-terminal" }
 ferryx-terminal-types = { path = "../ferryx-terminal-types" }
+parking_lot = "0.12"
 base64 = "0.23"
 bytes = "1.12"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
@@ -36,6 +37,9 @@ sha2 = "0.10"
 thiserror = "2.0"
 tokio = { version = "1.53", features = ["full"] }
 uuid = { version = "1.26", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3.17"

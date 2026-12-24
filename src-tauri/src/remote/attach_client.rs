@@ -6,15 +6,7 @@ use std::path::Path;
 pub use ferryx_attach_core::client::attach_opaque_session;
 
 use super::attach_identity::AttachIdentity;
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct AttachSession {
-    pub session_id: String,
-    pub machine_id: String,
-    pub machine_attach_public_key: String,
-    pub enrollment_epoch: String,
-    pub relay_origin: String,
-}
+pub use ferryx_daemon_client::remote::attach_client::AttachSession;
 
 pub fn load_or_generate_client_attach_identity(base_dir: &Path) -> Result<AttachIdentity, String> {
     super::attach_identity::load_or_generate_attach_identity(base_dir)

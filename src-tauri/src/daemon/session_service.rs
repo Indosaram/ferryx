@@ -37,6 +37,7 @@ mod session_metadata_events;
 mod session_metadata_forward;
 #[path = "session_metadata_provider.rs"]
 mod session_metadata_provider;
+pub(crate) use ferryx_daemon_client::daemon::session_service::SpawnOptions;
 pub(crate) use session_metadata_provider::AgentReportObservation;
 
 const SPAWN_REQUEST_TTL: Duration = Duration::from_secs(30);
@@ -186,14 +187,6 @@ mod layout_store_tests;
 #[path = "session_service_machine_tests.rs"]
 mod machine_tests;
 
-pub(crate) struct SpawnOptions {
-    pub worktree: Option<WorktreeIdentity>,
-    pub cwd: Option<String>,
-    pub cols: u16,
-    pub rows: u16,
-    pub shell: Option<String>,
-}
-
 pub(crate) type WorktreeCustodyCallback = Arc<dyn Fn(&str, &Path) + Send + Sync>;
 
 /// The managed account home a manual agent launch names (`AgentLaunch.account_id`). The
@@ -253,11 +246,13 @@ pub(crate) struct PaneSpawnOptions {
     pub on_worktree_exit: Option<WorktreeCustodyCallback>,
 }
 
-impl SpawnOptions {
-    pub(crate) fn with_pane_env(self, pane: PaneSpawnOptions) -> (Self, PaneSpawnOptions) {
+/// Pairs wire spawn options with the daemon's pane extension, which wire callers never build.
+pub(crate) trait WithPaneEnv: Sized {
+    fn with_pane_env(self, pane: PaneSpawnOptions) -> (Self, PaneSpawnOptions) {
         (self, pane)
     }
 }
+impl WithPaneEnv for SpawnOptions {}
 
 /// Names this daemon runtime in the pane custody ledger: its socket path, shared by every
 /// handover generation of one runtime and distinct for a development build.

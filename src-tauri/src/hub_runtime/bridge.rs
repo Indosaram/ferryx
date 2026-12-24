@@ -1,4 +1,5 @@
 use super::*;
+use crate::daemon::session_service::WithPaneEnv as _;
 
 /// Maps a hub operation onto the daemon's agent-control request.
 /// The request id is the one the caller supplied. A lost answer is not given a new id.

@@ -14,6 +14,7 @@ use crate::terminal::shell::ShellCommandPlan;
 use base64::prelude::*;
 pub use ferryx_daemon_client::ssh::bridge::RemoteCursor;
 pub use ferryx_daemon_client::ssh::bridge::SpawnParams;
+pub(crate) use ferryx_daemon_client::ssh::bridge::DEFAULT_RPC_TIMEOUT;
 use ferryx_foundation::ipc_error::IpcError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -34,7 +35,6 @@ use tokio::sync::Mutex;
 
 pub const MAX_FRAME: usize = 1024 * 1024;
 pub const PROTOCOL_VERSION: u32 = 1;
-pub(crate) const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 /// Interval at which an otherwise idle control connection sends a no-op request.
 ///
 /// The remote `bridge --stdio` exits after 180 s without a request, which is what reaps bridges

@@ -256,6 +256,7 @@ use super::reachability::{
     now_ms, HostReachability, ReachabilityBook, ReachabilitySink, ReachabilityState,
 };
 use crate::scoped_contracts::Epoch;
+pub use ferryx_daemon_client::paired_host::service::Result;
 pub use ferryx_daemon_client::paired_host::service::{
     MigrationRequest, RedeemGrantRequest, Secret, ServiceError,
 };
@@ -265,8 +266,6 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-
-pub type Result<T> = std::result::Result<T, ServiceError>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

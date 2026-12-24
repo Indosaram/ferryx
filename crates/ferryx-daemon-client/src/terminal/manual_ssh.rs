@@ -21,3 +21,12 @@ pub struct ManualSshProcess {
     pub executable: Option<String>,
     pub cwd: Option<String>,
 }
+
+pub const CODE_AMBIGUOUS: &str = "MANUAL_SSH_AMBIGUOUS";
+
+pub const CODE_UNSUPPORTED: &str = "MANUAL_SSH_UNSUPPORTED";
+
+pub const CODE_CHANGED: &str = "MANUAL_SSH_CHANGED";
+
+/// Inspection itself failed (syscall/snapshot error); distinct from an old daemon's uncoded error.
+pub const CODE_IO: &str = "MANUAL_SSH_IO";

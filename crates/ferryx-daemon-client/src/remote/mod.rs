@@ -1,3 +1,4 @@
+pub mod attach_client;
 pub mod auth;
 pub mod cloud_socket;
 pub mod dag_api;
