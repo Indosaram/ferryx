@@ -3812,6 +3812,9 @@ pub struct HostServer {
     /// received input is recorded here instead of reaching a platform injector.
     #[cfg(feature = "testing")]
     synthetic: Option<Arc<SyntheticHostObserver>>,
+    /// Capabilities a test keeps this host from advertising.
+    #[cfg(feature = "testing")]
+    withheld_capabilities: Capabilities,
     #[cfg(test)]
     synthetic_starts: Option<Arc<std::sync::atomic::AtomicUsize>>,
     lockout: Arc<Mutex<BootstrapLockout>>,
@@ -3848,6 +3851,7 @@ fn host_guest_capabilities() -> Capabilities {
         | Capabilities::AUDIO_OPUS
         | Capabilities::CLOCK_CORRELATION
         | Capabilities::DIRECT_PATH
+        | Capabilities::DIRECT_PATH_ECHO
         | Capabilities::INPUT_ECHO
         | Capabilities::UNICODE_TEXT
         | Capabilities::WHEEL_UNIT
@@ -4117,6 +4121,12 @@ impl HostServer {
                 .with_file_name(DISPLAY_MODE_RESTORE_FILE),
         ));
         Ok((server, observer))
+    }
+
+    /// Keeps this host from advertising `capabilities`, standing in for a build without them.
+    #[cfg(feature = "testing")]
+    pub fn withhold_capabilities_for_test(&mut self, capabilities: Capabilities) {
+        self.withheld_capabilities = capabilities;
     }
 
     #[cfg(target_os = "macos")]
@@ -4422,6 +4432,8 @@ impl HostServer {
             restart_factory,
             #[cfg(feature = "testing")]
             synthetic: None,
+            #[cfg(feature = "testing")]
+            withheld_capabilities: Capabilities::empty(),
             #[cfg(test)]
             synthetic_starts: None,
             lockout,
@@ -4757,6 +4769,9 @@ impl HostServer {
         let mut active_guest = None;
         // Platform probes (uinput, clipboard tools) are costly; resolve once per connection.
         let host_caps = host_guest_capabilities();
+        #[cfg(feature = "testing")]
+        let host_caps =
+            Capabilities::from_bits_retain(host_caps.bits() & !self.withheld_capabilities.bits());
         let mut grant_permissions = self.permission_ceiling(host_caps, true);
         let mut effective_permissions = self.permission_ceiling(host_caps, false);
         let audio_allowed = Arc::new(AtomicBool::new(false));
@@ -5065,7 +5080,8 @@ impl HostServer {
                         read_frame_nonblocking(&mut stream)
                     } else {
                         let udp_lane = (peer_caps.contains(Capabilities::FEC_NACK)
-                            || peer_caps.contains(Capabilities::UDP_INPUT))
+                            || peer_caps.contains(Capabilities::UDP_INPUT)
+                            || direct_path::echo_negotiated(host_caps, peer_caps))
                             && udp_peer.is_some()
                             && c2h_cipher.is_some();
                         if stream.read_needs_write()
@@ -5494,27 +5510,16 @@ impl HostServer {
                             )?;
                         }
                     }
-                    if let (Some(tunnel), Some(cipher)) = (udp_peer, c2h_cipher.as_mut()) {
-                        if let Some((direct, candidate_index)) =
-                            self.discover_direct_path(&direct_path, cipher, Instant::now())?
+                    if let (Some(_), Some(cipher)) = (udp_peer, c2h_cipher.as_mut()) {
+                        if let Some(choice) =
+                            self.discover_direct_path(&mut direct_path, cipher, Instant::now())?
                         {
-                            self.udp_recovery
-                                .lock()
-                                .expect("UDP recovery routes poisoned")
-                                .register(direct);
-                            udp_peer = Some(direct);
-                            if let Some(shared) = &sender_peer {
-                                *shared.lock().expect("sender peer poisoned") = direct;
-                            }
-                            let token = direct_path.switched(tunnel);
-                            info!(%tunnel, %direct, "media moved to a direct UDP path");
-                            send_tcp_control(
+                            self.switch_to_direct_path(
                                 &mut stream,
-                                ControlMessage::DirectPathSwitch(DirectPathSwitch {
-                                    token,
-                                    direct: true,
-                                    candidate_index,
-                                }),
+                                &mut direct_path,
+                                &mut udp_peer,
+                                sender_peer.as_ref(),
+                                choice,
                             )?;
                         }
                     }
@@ -5523,7 +5528,9 @@ impl HostServer {
                     // other's packets or advance the replay window separately.
                     let recovery = peer_caps.contains(Capabilities::FEC_NACK);
                     let input_lane = peer_caps.contains(Capabilities::UDP_INPUT);
-                    if recovery || input_lane {
+                    // Echo requests arrive from the registered peer once media moved there.
+                    let echo = direct_path::echo_negotiated(host_caps, peer_caps);
+                    if recovery || input_lane || echo {
                         if let (Some(peer), Some(cipher)) = (udp_peer, c2h_cipher.as_mut()) {
                             self.receive_udp_datagrams(
                                 peer,
@@ -5535,6 +5542,7 @@ impl HostServer {
                                     echo: peer_caps.contains(Capabilities::INPUT_ECHO),
                                     permissions: effective_permissions,
                                 }),
+                                echo.then_some(&mut direct_path),
                             )?;
                         }
                     }
@@ -6413,15 +6421,35 @@ impl HostServer {
                             ControlMessage::DirectPathOffer(offer) => {
                                 // Starts resolving the STUN servers before the answer needs them.
                                 let _ = ferryx_rd_net::direct_path::stun_servers_nonblocking();
-                                if let Some(refused) =
-                                    direct_path.offer(offer, &self.udp_socket, Instant::now())
-                                {
+                                if let Some(refused) = direct_path.offer(
+                                    offer,
+                                    &self.udp_socket,
+                                    Instant::now(),
+                                    direct_path::echo_negotiated(host_caps, peer_caps),
+                                ) {
                                     send_tcp_control(
                                         &mut stream,
                                         ControlMessage::DirectPathCandidates(refused),
                                     )?
                                 }
                             }
+                            ControlMessage::DirectPathSwitch(DirectPathSwitch {
+                                token,
+                                direct: true,
+                                candidate_index,
+                            }) => match direct_path.chosen(token, candidate_index) {
+                                Some(direct) => self.switch_to_direct_path(
+                                    &mut stream,
+                                    &mut direct_path,
+                                    &mut udp_peer,
+                                    sender_peer.as_ref(),
+                                    (direct, candidate_index),
+                                )?,
+                                None => debug!(
+                                    candidate_index,
+                                    "ignoring a direct path choice for an unprobed candidate"
+                                ),
+                            },
                             ControlMessage::DirectPathSwitch(DirectPathSwitch {
                                 token,
                                 direct: false,
@@ -7139,11 +7167,11 @@ impl HostServer {
         result
     }
 
-    /// The first authenticated probe for the current direct path offer, from an offered client
-    /// IP, with the host candidate index it names.
+    /// Reads datagrams from the current offer's client IPs: answers echo requests, and returns
+    /// the first authenticated probe's address with the host candidate index it names.
     fn discover_direct_path(
         &self,
-        direct: &direct_path::DirectPathHost,
+        direct: &mut direct_path::DirectPathHost,
         cipher: &mut DatagramCipher,
         now: Instant,
     ) -> Result<Option<(SocketAddr, u8)>, SessionError> {
@@ -7167,9 +7195,47 @@ impl HostServer {
                 if let Some(index) = direct.accept_probe(header.packet_type, &payload) {
                     return Ok(Some((peer, index)));
                 }
+                if let Some(reply) = direct.answer_echo(peer, header.packet_type, &payload, now) {
+                    direct_path::send_echo_reply(&self.udp_socket, peer, reply);
+                }
             }
         }
         Ok(None)
+    }
+
+    /// Moves media from the registered tunnel endpoint to `choice` (the client's address and the
+    /// host candidate it reached) and reports the switch.
+    fn switch_to_direct_path(
+        &self,
+        stream: &mut ferryx_rd_net::TlsPskStream<TcpStream>,
+        direct_path: &mut direct_path::DirectPathHost,
+        udp_peer: &mut Option<SocketAddr>,
+        sender_peer: Option<&Arc<Mutex<SocketAddr>>>,
+        choice: (SocketAddr, u8),
+    ) -> Result<(), SessionError> {
+        let (direct, candidate_index) = choice;
+        let Some(tunnel) = *udp_peer else {
+            debug!("ignoring a direct path choice before the tunnel endpoint registered");
+            return Ok(());
+        };
+        self.udp_recovery
+            .lock()
+            .expect("UDP recovery routes poisoned")
+            .register(direct);
+        *udp_peer = Some(direct);
+        if let Some(shared) = sender_peer {
+            *shared.lock().expect("sender peer poisoned") = direct;
+        }
+        let token = direct_path.switched(tunnel);
+        info!(%tunnel, %direct, candidate_index, "media moved to a direct UDP path");
+        send_tcp_control(
+            stream,
+            ControlMessage::DirectPathSwitch(DirectPathSwitch {
+                token,
+                direct: true,
+                candidate_index,
+            }),
+        )
     }
 
     fn discover_udp_peer(
@@ -9690,6 +9756,7 @@ mod tests {
                     echo: false,
                     permissions,
                 }),
+                None,
             )
             .unwrap();
         // Reliable barrier recovers a later lost move before the button job.

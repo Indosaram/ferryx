@@ -11,14 +11,20 @@
 //! client IP that opens with the session's client-to-host key and carries this attempt's token
 //! moves the media to that address. Only the offered IPs and this attempt's STUN replies are
 //! taken from the shared admission inbox, so other sessions' datagrams are never consumed.
+//!
+//! With `DIRECT_PATH_ECHO` negotiated, the client measures instead: the host answers each
+//! authenticated echo request from an offered client IP with its nonce, remembers where the
+//! request came from, and moves media only when the client names a candidate.
 
+use std::collections::VecDeque;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use ferryx_rd_net::direct_path::{stun_mapped_address, stun_request, stun_transaction_id};
 use ferryx_rd_proto::{
-    DirectPathCandidates, DirectPathProbe, PacketType, WireCodec, DIRECT_PATH_PUNCH,
+    Capabilities, DirectPathCandidates, DirectPathEchoReply, DirectPathEchoRequest,
+    DirectPathProbe, PacketType, WireCodec, DIRECT_PATH_PUNCH,
 };
 
 use super::udp_recovery::UdpRecoveryRoutes;
@@ -36,6 +42,32 @@ pub(super) const STUN_WAIT: Duration = Duration::from_millis(700);
 const FILTER_VERDICT_WAIT: Duration = Duration::from_millis(150);
 /// How long the punch check waits for the datagram it sends itself over loopback.
 const LOOPBACK_WAIT: Duration = Duration::from_millis(100);
+/// Echo replies one offered candidate gets within [`ECHO_RATE_WINDOW`].
+const ECHO_REPLIES_PER_WINDOW: usize = 10;
+const ECHO_RATE_WINDOW: Duration = Duration::from_secs(1);
+
+/// Whether the client measures the host's candidates by echo: both peers implement the upgrade
+/// and the echo.
+pub(super) fn echo_negotiated(host: Capabilities, peer: Capabilities) -> bool {
+    let both = Capabilities::DIRECT_PATH | Capabilities::DIRECT_PATH_ECHO;
+    host.contains(both) && peer.contains(both)
+}
+
+/// Sends `reply` from the media socket. A lost reply only costs the client one sample.
+pub(super) fn send_echo_reply(socket: &UdpSocket, to: SocketAddr, reply: DirectPathEchoReply) {
+    if let Err(error) = socket.send_to(&reply.encode(), to) {
+        tracing::debug!(%error, "direct path echo reply not sent");
+    }
+}
+
+/// What echo requests for one offered host candidate showed.
+#[derive(Default)]
+struct EchoRoute {
+    /// Where the latest request came from.
+    peer: Option<SocketAddr>,
+    /// When the replies of the last [`ECHO_RATE_WINDOW`] went out.
+    replies: VecDeque<Instant>,
+}
 
 /// An accepted offer whose answer waits for the STUN reply.
 struct PendingAnswer {
@@ -57,18 +89,23 @@ pub(super) struct DirectPathHost {
     answer: Option<PendingAnswer>,
     /// The tunnel endpoint media left, kept registered so the client can ask to return.
     tunnel: Option<SocketAddr>,
+    /// The current offer's client measures by echo and chooses; its probes never switch.
+    echo: bool,
+    /// One per host candidate the answer offered.
+    echo_routes: Vec<EchoRoute>,
 }
 
 impl DirectPathHost {
     /// Records `offer` and punches toward its addresses from `socket`. A refused offer (an
     /// exhausted or already direct session, a host bound to one address, no usable client
     /// address) is answered at once with no candidates, which ends the client's attempt; an
-    /// accepted one is answered by [`Self::poll_answer`].
+    /// accepted one is answered by [`Self::poll_answer`]. `echo` is [`echo_negotiated`].
     pub(super) fn offer(
         &mut self,
         offer: DirectPathCandidates,
         socket: &UdpSocket,
         now: Instant,
+        echo: bool,
     ) -> Option<DirectPathCandidates> {
         let empty = Some(DirectPathCandidates {
             token: offer.token,
@@ -104,6 +141,8 @@ impl DirectPathHost {
         self.token = Some(offer.token);
         self.client_ips = client.iter().map(SocketAddr::ip).collect();
         self.offered_at = Some(now);
+        self.echo = echo;
+        self.echo_routes.clear();
         self.answer = Some(PendingAnswer {
             token: offer.token,
             port: local.port(),
@@ -163,9 +202,11 @@ impl DirectPathHost {
                 .map(|ip| SocketAddr::new(IpAddr::V4(ip), pending.port))
                 .collect()
         };
+        let candidates = ferryx_rd_net::direct_path::with_reflexive(local, reflexive);
+        self.echo_routes = candidates.iter().map(|_| EchoRoute::default()).collect();
         Ok(Some(DirectPathCandidates {
             token: pending.token,
-            candidates: ferryx_rd_net::direct_path::with_reflexive(local, reflexive),
+            candidates,
         }))
     }
 
@@ -187,13 +228,61 @@ impl DirectPathHost {
         &self.client_ips
     }
 
-    /// The host candidate index an authenticated datagram names, when it is this attempt's probe.
+    /// The host candidate index an authenticated datagram names, when it is this attempt's probe
+    /// from a client without the echo.
     pub(super) fn accept_probe(&self, packet_type: PacketType, payload: &[u8]) -> Option<u8> {
-        if packet_type != PacketType::Ping {
+        if self.echo || packet_type != PacketType::Ping {
             return None;
         }
         let probe = DirectPathProbe::decode(payload).ok()?;
         (Some(probe.token) == self.token).then_some(probe.candidate_index)
+    }
+
+    /// The reply owed to an authenticated datagram from `from`, when it is an echo request for
+    /// the current offer from an offered client IP within the candidate's rate limit. Remembers
+    /// `from` as the address that candidate is reached from.
+    pub(super) fn answer_echo(
+        &mut self,
+        from: SocketAddr,
+        packet_type: PacketType,
+        payload: &[u8],
+        now: Instant,
+    ) -> Option<DirectPathEchoReply> {
+        if !self.echo || packet_type != PacketType::Ping || !self.client_ips.contains(&from.ip()) {
+            return None;
+        }
+        let request = DirectPathEchoRequest::decode(payload).ok()?;
+        if Some(request.token) != self.token {
+            return None;
+        }
+        let route = self
+            .echo_routes
+            .get_mut(usize::from(request.candidate_index))?;
+        route.peer = Some(from);
+        while route
+            .replies
+            .front()
+            .is_some_and(|sent| now.duration_since(*sent) >= ECHO_RATE_WINDOW)
+        {
+            route.replies.pop_front();
+        }
+        if route.replies.len() >= ECHO_REPLIES_PER_WINDOW {
+            return None;
+        }
+        route.replies.push_back(now);
+        Some(DirectPathEchoReply {
+            nonce: request.nonce,
+        })
+    }
+
+    /// Where media goes when the client chooses `candidate_index`: the address its echo requests
+    /// last came from. `None` without the echo, for another token, while already direct and for
+    /// a candidate no request named.
+    pub(super) fn chosen(&self, token: u64, candidate_index: u8) -> Option<SocketAddr> {
+        if !self.echo || self.tunnel.is_some() || self.token != Some(token) {
+            return None;
+        }
+        self.echo_routes.get(usize::from(candidate_index))?.peer
     }
 
     /// Media moved from `tunnel` to the direct path; returns the token to report.
@@ -211,6 +300,7 @@ impl DirectPathHost {
         self.token = None;
         self.client_ips.clear();
         self.answer = None;
+        self.echo_routes.clear();
         self.tunnel.take()
     }
 
@@ -285,6 +375,7 @@ fn usable(ip: IpAddr) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::*;
     use super::*;
 
     fn offer(token: u64, candidates: &[&str]) -> DirectPathCandidates {
@@ -354,7 +445,7 @@ mod tests {
     fn loopback_bound_host_offers_nothing_and_punches_nothing() {
         let host = UdpSocket::bind("127.0.0.1:0").unwrap();
         let mut direct = DirectPathHost::default();
-        let answer = direct.offer(offer(7, &["127.0.0.1:9"]), &host, Instant::now());
+        let answer = direct.offer(offer(7, &["127.0.0.1:9"]), &host, Instant::now(), false);
         assert!(answer.unwrap().candidates.is_empty());
         assert!(!direct.pending(Instant::now()));
     }
@@ -386,6 +477,7 @@ mod tests {
             },
             &host,
             now,
+            false,
         );
         assert!(staged.is_none(), "an accepted offer is answered later");
         let mut buffer = [0; 64];
@@ -445,7 +537,12 @@ mod tests {
         routes.admission.push_back((foreign, vec![1, 2, 3]));
         let mut direct = DirectPathHost::default();
         assert!(direct
-            .offer(offer(9, &["203.0.113.50:40000"]), &host, Instant::now())
+            .offer(
+                offer(9, &["203.0.113.50:40000"]),
+                &host,
+                Instant::now(),
+                false,
+            )
             .is_none());
         let answer = answer(&mut direct, &host, &mut routes, Some(vec![stun]));
         assert_eq!(answer.token, 9);
@@ -470,7 +567,7 @@ mod tests {
         let mut direct = DirectPathHost::default();
         let offered = Instant::now();
         assert!(direct
-            .offer(offer(3, &["203.0.113.50:40000"]), &host, offered)
+            .offer(offer(3, &["203.0.113.50:40000"]), &host, offered, false)
             .is_none());
         let servers = Some(vec![silent.local_addr().unwrap()]);
         let early = direct
@@ -479,7 +576,7 @@ mod tests {
         assert!(early.is_none(), "waits for the STUN reply");
         // Servers still resolving: nothing is sent and the wait still bounds the answer.
         let mut resolving = DirectPathHost::default();
-        resolving.offer(offer(4, &["203.0.113.50:40000"]), &host, offered);
+        resolving.offer(offer(4, &["203.0.113.50:40000"]), &host, offered, false);
         assert!(resolving
             .poll_answer(&host, &mut routes, || None, offered)
             .unwrap()
@@ -526,10 +623,240 @@ mod tests {
         let host = host_socket();
         let mut direct = DirectPathHost::default();
         for token in 0..u64::from(MAX_DIRECT_PATH_OFFERS) {
-            direct.offer(offer(token, &["10.255.255.1:9"]), &host, Instant::now());
+            direct.offer(
+                offer(token, &["10.255.255.1:9"]),
+                &host,
+                Instant::now(),
+                false,
+            );
         }
-        let late = direct.offer(offer(99, &["10.255.255.1:9"]), &host, Instant::now());
+        let late = direct.offer(
+            offer(99, &["10.255.255.1:9"]),
+            &host,
+            Instant::now(),
+            false,
+        );
         assert!(late.unwrap().candidates.is_empty());
         assert_ne!(direct.token, Some(99));
+    }
+
+    /// An accepted offer from a loopback client with two offered host candidates, as the session
+    /// holds it once answered (`offer` itself drops loopback addresses).
+    fn armed(echo: bool, now: Instant) -> DirectPathHost {
+        DirectPathHost {
+            token: Some(7),
+            client_ips: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            offered_at: Some(now),
+            echo,
+            echo_routes: vec![EchoRoute::default(), EchoRoute::default()],
+            ..DirectPathHost::default()
+        }
+    }
+
+    fn request(token: u64, candidate_index: u8, nonce: u8) -> Vec<u8> {
+        DirectPathEchoRequest {
+            token,
+            candidate_index,
+            nonce: [nonce; 16],
+        }
+        .encode()
+    }
+
+    fn probe() -> Vec<u8> {
+        DirectPathProbe {
+            token: 7,
+            candidate_index: 1,
+        }
+        .encode()
+        .unwrap()
+    }
+
+    #[test]
+    fn echo_needs_both_peers_to_advertise_it_with_the_upgrade() {
+        let both = Capabilities::DIRECT_PATH | Capabilities::DIRECT_PATH_ECHO;
+        assert!(echo_negotiated(both, both));
+        assert!(!echo_negotiated(both, Capabilities::DIRECT_PATH));
+        assert!(!echo_negotiated(Capabilities::DIRECT_PATH, both));
+        assert!(!echo_negotiated(Capabilities::DIRECT_PATH_ECHO, both));
+    }
+
+    #[test]
+    fn only_a_valid_echo_from_an_offered_ip_is_answered_and_can_be_chosen() {
+        let now = Instant::now();
+        let from: SocketAddr = "127.0.0.1:2000".parse().unwrap();
+        let ping = PacketType::Ping;
+        let mut without = armed(false, now);
+        assert_eq!(
+            without.answer_echo(from, ping, &request(7, 0, 1), now),
+            None
+        );
+        assert_eq!(without.chosen(7, 0), None);
+
+        let mut direct = armed(true, now);
+        let stranger: SocketAddr = "10.0.0.9:2000".parse().unwrap();
+        for (sender, packet_type, payload) in [
+            (stranger, ping, request(7, 0, 1)),
+            (from, PacketType::Control, request(7, 0, 1)),
+            (from, ping, request(6, 0, 1)),
+            (from, ping, request(7, 2, 1)),
+            (from, ping, probe()),
+        ] {
+            assert_eq!(direct.answer_echo(sender, packet_type, &payload, now), None);
+        }
+        assert_eq!(direct.chosen(7, 0), None, "no request named this candidate");
+
+        assert_eq!(
+            direct.answer_echo(from, ping, &request(7, 0, 1), now),
+            Some(DirectPathEchoReply { nonce: [1; 16] })
+        );
+        assert_eq!(direct.chosen(7, 0), Some(from));
+        assert_eq!(direct.chosen(7, 1), None, "unprobed candidate");
+        assert_eq!(direct.chosen(6, 0), None, "another token");
+        let moved: SocketAddr = "127.0.0.1:2001".parse().unwrap();
+        direct.answer_echo(moved, ping, &request(7, 0, 2), now);
+        assert_eq!(direct.chosen(7, 0), Some(moved), "latest source");
+        direct.switched("127.0.0.1:5000".parse().unwrap());
+        assert_eq!(direct.chosen(7, 0), None, "already direct");
+    }
+
+    #[test]
+    fn echo_replies_are_limited_to_ten_a_second_for_each_candidate() {
+        let now = Instant::now();
+        let from: SocketAddr = "127.0.0.1:2000".parse().unwrap();
+        let mut direct = armed(true, now);
+        let mut answered = |index, at| {
+            direct
+                .answer_echo(from, PacketType::Ping, &request(7, index, 1), at)
+                .is_some()
+        };
+        for _ in 0..10 {
+            assert!(answered(0, now));
+        }
+        assert!(!answered(0, now + Duration::from_millis(999)));
+        assert!(answered(1, now + Duration::from_millis(999)));
+        assert!(answered(0, now + Duration::from_secs(1)));
+    }
+
+    fn server(directory: &tempfile::TempDir) -> HostServer {
+        let (consent, _) = mpsc::channel();
+        let config = HostConfig {
+            tcp_addr: "127.0.0.1:0".parse().unwrap(),
+            udp_addr: "127.0.0.1:0".parse().unwrap(),
+            bootstrap_pin: Some("12345678".into()),
+            pairing_window: Duration::from_secs(5),
+            pairing_store: PairingStore::new(directory.path().join("pairing.json")),
+            host_name: "echo".into(),
+            display: DisplayInfo {
+                desktop_x: 0,
+                desktop_y: 0,
+                logical_width: 2,
+                logical_height: 2,
+                pixel_width: 2,
+                pixel_height: 2,
+                scale_factor_milli: 1000,
+            },
+            frames_per_second: 60,
+            bitrate: 12_000_000,
+            capture_audio: false,
+            output_name: None,
+            consent_sender: Some(consent),
+            allow_input: Arc::new(AtomicBool::new(true)),
+            allow_clipboard: Arc::new(AtomicBool::new(true)),
+            max_udp_payload_bytes: DEFAULT_MAX_UDP_PAYLOAD_BYTES,
+        };
+        HostServer::bind_synthetic(config, 1).unwrap()
+    }
+
+    /// A client media socket and both ends of the session's client-to-host cipher.
+    fn client() -> (UdpSocket, DatagramCipher, DatagramCipher) {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let cipher = || {
+            DatagramCipher::derive(&[3; 32], &[4; 16], Direction::ClientToHost).unwrap()
+        };
+        (socket, cipher(), cipher())
+    }
+
+    fn sealed(cipher: &mut DatagramCipher, sequence: u32, payload: &[u8]) -> Vec<u8> {
+        let header = PacketHeader::new(PacketType::Ping, sequence, 0, 0);
+        cipher.seal_datagram(&header, payload).unwrap()
+    }
+
+    /// Sends `datagram` and waits until the host's media socket holds it.
+    fn deliver(server: &HostServer, client: &UdpSocket, datagram: &[u8]) {
+        client
+            .send_to(datagram, server.udp_addr().unwrap())
+            .unwrap();
+        server.udp_socket.set_nonblocking(false).unwrap();
+        server
+            .udp_socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        server.udp_socket.peek_from(&mut [0; 2048]).unwrap();
+        server.udp_socket.set_nonblocking(true).unwrap();
+    }
+
+    fn reply(client: &UdpSocket) -> Vec<u8> {
+        let mut buffer = [0; 128];
+        let (length, _) = client.recv_from(&mut buffer).unwrap();
+        buffer[..length].to_vec()
+    }
+
+    fn replied(nonce: u8) -> Vec<u8> {
+        DirectPathEchoReply { nonce: [nonce; 16] }.encode()
+    }
+
+    #[test]
+    fn echoes_never_move_media_and_a_replay_gets_no_second_reply() {
+        let directory = tempfile::tempdir().unwrap();
+        let server = server(&directory);
+        let (client, mut send, mut receive) = client();
+        let now = Instant::now();
+        let mut direct = armed(true, now);
+        let first = sealed(&mut send, 1, &request(7, 1, 1));
+        let probed = sealed(&mut send, 2, &probe());
+        let second = sealed(&mut send, 3, &request(7, 1, 2));
+        for datagram in [&first, &first, &probed, &second] {
+            deliver(&server, &client, datagram);
+            let switch = server
+                .discover_direct_path(&mut direct, &mut receive, now)
+                .unwrap();
+            assert_eq!(switch, None);
+        }
+        assert_eq!(reply(&client), replied(1));
+        assert_eq!(reply(&client), replied(2), "the replay got no reply");
+        assert_eq!(direct.chosen(7, 1), Some(client.local_addr().unwrap()));
+    }
+
+    #[test]
+    fn a_client_without_the_echo_still_switches_on_its_probe() {
+        let directory = tempfile::tempdir().unwrap();
+        let server = server(&directory);
+        let (client, mut send, mut receive) = client();
+        let now = Instant::now();
+        let mut direct = armed(false, now);
+        deliver(&server, &client, &sealed(&mut send, 1, &probe()));
+        let switch = server
+            .discover_direct_path(&mut direct, &mut receive, now)
+            .unwrap();
+        assert_eq!(switch, Some((client.local_addr().unwrap(), 1)));
+    }
+
+    #[test]
+    fn echoes_from_the_registered_direct_peer_are_answered_after_the_switch() {
+        let directory = tempfile::tempdir().unwrap();
+        let server = server(&directory);
+        let (client, mut send, mut receive) = client();
+        let mut direct = armed(true, Instant::now());
+        direct.switched("127.0.0.1:5000".parse().unwrap());
+        let peer = client.local_addr().unwrap();
+        server.udp_recovery.lock().unwrap().register(peer);
+        deliver(&server, &client, &sealed(&mut send, 1, &request(7, 0, 9)));
+        server
+            .receive_udp_datagrams(peer, &mut receive, None, None, Some(&mut direct))
+            .unwrap();
+        assert_eq!(reply(&client), replied(9));
     }
 }
