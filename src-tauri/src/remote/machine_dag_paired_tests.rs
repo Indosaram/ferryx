@@ -16,10 +16,7 @@ use crate::paired_host::{
     client::{MachineClient, Operation, OperationRequest, OperationResult, PairedDagStream},
     service::PairedHostService,
 };
-use crate::remote::{
-    dag_api::DagFrame,
-    machine_protocol as m,
-};
+use crate::remote::{dag_api::DagFrame, machine_protocol as m};
 use futures_util::StreamExt;
 use std::{path::Path, sync::Arc, time::Duration};
 

@@ -20,6 +20,10 @@ struct Fixture {
     tasks: tokio::task::JoinSet<()>,
     addresses: Vec<std::net::SocketAddr>,
     directory_entered: Arc<tokio::sync::Notify>,
+    /// Whether a directory answer is withheld forever, to keep a read in flight.
+    hold_directories: bool,
+    /// Drops the answer to the next worktree mutation after the gateway has applied it.
+    lose_worktree_reply: Arc<std::sync::atomic::AtomicBool>,
 }
 impl Fixture {
     fn new() -> Self {
@@ -27,6 +31,8 @@ impl Fixture {
             tasks: tokio::task::JoinSet::new(),
             addresses: vec![],
             directory_entered: Arc::new(tokio::sync::Notify::new()),
+            hold_directories: true,
+            lose_worktree_reply: Arc::default(),
         }
     }
     async fn serve(&mut self, router: axum::Router) -> anyhow::Result<String> {
@@ -91,14 +97,31 @@ impl Fixture {
         // Only the test capability projection changes. Every request still passes
         // production authentication, extraction, journal and workspace handlers.
         let entered = self.directory_entered.clone();
+        let hold_directories = self.hold_directories;
+        let lose_worktree_reply = self.lose_worktree_reply.clone();
         let router = crate::remote::server::create_remote_router(state.clone()).layer(
             axum::middleware::from_fn(
                 move |request: axum::extract::Request, next: axum::middleware::Next| {
                     let entered = entered.clone();
+                    let lose_worktree_reply = lose_worktree_reply.clone();
                     async move {
                         let capability = request.uri().path() == "/api/v1/capabilities";
-                        let directory = request.uri().path() == "/api/v1/fs/directories";
+                        let directory = hold_directories
+                            && request.uri().path() == "/api/v1/fs/directories";
+                        let worktree_mutation = request.method() != axum::http::Method::GET
+                            && request.uri().path() == "/api/v1/workspace/worktrees";
                         let response = next.run(request).await;
+                        if worktree_mutation
+                            && lose_worktree_reply.swap(false, std::sync::atomic::Ordering::SeqCst)
+                        {
+                            assert!(response.status().is_success());
+                            let cut = futures_util::stream::iter([Err::<Vec<u8>, _>(
+                                std::io::Error::other("reply lost"),
+                            )]);
+                            return axum::response::Response::new(axum::body::Body::from_stream(
+                                cut,
+                            ));
+                        }
                         if directory {
                             entered.notify_one();
                             std::future::pending::<()>().await;
@@ -192,22 +215,43 @@ async fn operation(
 /// Serves the daemon's request loop in process, whose unoptimized poll frame overflowed tokio's
 /// 2 MiB worker stack on Linux; the daemon itself runs it on
 /// [`crate::cli::DAEMON_WORKER_STACK_BYTES`] workers, so the test does too.
-#[test]
-fn native_operations_force_relay_equal_paths_restart() {
+fn run_on_daemon_stack(test: impl std::future::Future<Output = ()>) {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .thread_stack_size(crate::cli::DAEMON_WORKER_STACK_BYTES)
         .enable_all()
         .build()
         .unwrap()
-        .block_on(native_operations_force_relay_equal_paths_restart_body());
+        .block_on(test);
 }
 
-async fn native_operations_force_relay_equal_paths_restart_body() {
+#[test]
+fn native_operations_force_relay_equal_paths_restart() {
+    run_on_daemon_stack(run_owned(Fixture::new(), async |root, fixture| {
+        exercise(root, fixture).await
+    }));
+}
+
+/// A worktree is created, inspected and deleted in the owning repository through the relay, a
+/// lost reply is settled by repeating the same request, and a U+FFFD path survives the trip.
+#[test]
+fn worktrees_and_lost_replies_over_the_relay() {
+    let fixture = Fixture {
+        hold_directories: false,
+        ..Fixture::new()
+    };
+    run_on_daemon_stack(run_owned(fixture, async |root, fixture| {
+        exercise_worktrees(root, fixture).await
+    }));
+}
+
+async fn run_owned(
+    mut fixture: Fixture,
+    exercise: impl AsyncFnOnce(&Path, &mut Fixture) -> anyhow::Result<()>,
+) {
     let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
         .await
         .unwrap();
-    let mut fixture = Fixture::new();
     let result = tokio::time::timeout(
         Duration::from_secs(120),
         exercise(root.path(), &mut fixture),
@@ -382,5 +426,195 @@ async fn exercise(root: &Path, fixture: &mut Fixture) -> anyhow::Result<()> {
         "proxy not advertised"
     );
     eprintln!("A14 real_uds=true forced_relay=true independent_gateways=2 equal_paths=true distinct_ids=true native_credentials=true all_owners_restarted=true stale_generation_rejected=true proxy=true");
+    Ok(())
+}
+
+async fn git(path: &Path, args: &[&str]) -> Result<String, String> {
+    let path = path.to_owned();
+    let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    crate::ipc::run_blocking(move || {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        Ok(crate::worktree::run_git(path, &args).map_err(|e| e.to_string()))
+    })
+    .await
+    .unwrap()
+}
+
+async fn exercise_worktrees(root: &Path, fixture: &mut Fixture) -> anyhow::Result<()> {
+    use crate::remote::machine_protocol as m;
+    let relay_path = root.join("relay.json");
+    let repo = root.join("repo");
+    let odd = root.join("replacement-\u{fffd}");
+    let (made_repo, made_odd) = (repo.clone(), odd.clone());
+    let relay = crate::ipc::run_blocking(move || {
+        fs::create_dir(made_repo).unwrap();
+        fs::create_dir_all(made_odd.join("child")).unwrap();
+        crate::remote::relay_server::RelayState::new_with_key_store(vec![], relay_path)
+            .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let author = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+    git(&repo, &["init", "--quiet"]).await.unwrap();
+    git(
+        &repo,
+        &[&author[..], &["commit", "--allow-empty", "-m", "base"]].concat(),
+    )
+    .await
+    .unwrap();
+    let head = git(&repo, &["rev-parse", "HEAD"]).await.unwrap();
+    let origin = fixture
+        .serve(crate::remote::relay_server::relay_router(relay))
+        .await?;
+    let gateway = fixture.gateway(root.join("a"), origin.clone()).await?;
+    let (client, service) = fixture.native(root.to_owned()).await?;
+    let host = pair(&service, &origin, &gateway).await?;
+
+    let odd = tokio::fs::canonicalize(&odd).await?;
+    let listed = operation(
+        &client,
+        &host,
+        Operation::Directories {
+            path: Some(odd.to_str().unwrap().into()),
+            include_hidden: false,
+        },
+    )
+    .await?;
+    let OperationResult::Directories(listed) = listed.result else {
+        anyhow::bail!("wrong variant")
+    };
+    ensure!(listed.path == odd.to_str().unwrap(), "path changed: {listed:?}");
+    ensure!(
+        listed.entries.len() == 1 && listed.entries[0].name == "child",
+        "wrong directory: {listed:?}"
+    );
+
+    let registered = operation(
+        &client,
+        &host,
+        Operation::RegisterProject {
+            request: m::RegisterRequest {
+                request_id: uuid::Uuid::new_v4().to_string(),
+                repo_path: repo.to_str().unwrap().into(),
+            },
+        },
+    )
+    .await?;
+    let OperationResult::RegisterProject(project) = registered.result else {
+        anyhow::bail!("wrong variant")
+    };
+    let ws = project.remote_workspace_id;
+    let checkouts = tokio::fs::canonicalize(&repo)
+        .await?
+        .join(".ferryx-worktrees")
+        .join(&ws);
+    for (slug, delete_branch, lost) in [("keep", false, false), ("delete", true, true)] {
+        let worktree = m::WorktreeIdentity {
+            ws_id: ws.clone(),
+            slug: slug.into(),
+        };
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let create = Operation::CreateWorktree {
+            request: m::CreateWorktreeRequest {
+                request_id: request_id.clone(),
+                workspace_id: ws.clone(),
+                worktree: worktree.clone(),
+                base_ref: Some("HEAD".into()),
+            },
+        };
+        if lost {
+            fixture
+                .lose_worktree_reply
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let error = client
+                .paired_host_operation(OperationRequest {
+                    host_id: host.host_id.clone(),
+                    generation: host.generation,
+                    operation: create.clone(),
+                })
+                .await
+                .unwrap_err();
+            ensure!(
+                error.ambiguous && error.request_id.as_ref() == Some(&request_id),
+                "lost reply must stay ambiguous: {error:?}"
+            );
+        }
+        // After a lost reply this repeats the applied request, which must return its result.
+        let OperationResult::CreateWorktree(created) =
+            operation(&client, &host, create).await?.result
+        else {
+            anyhow::bail!("wrong variant")
+        };
+        let path = checkouts.join(slug);
+        ensure!(Path::new(&created.path) == path, "wrong target: {created:?}");
+        ensure!(created.head == head.trim(), "wrong head: {created:?}");
+        ensure!(
+            git(&path, &["branch", "--show-current"]).await.unwrap().trim()
+                == format!("ferryx/{ws}/{slug}"),
+            "wrong branch"
+        );
+        let journal = operation(&client, &host, Operation::Operation { request_id }).await?;
+        let OperationResult::Operation(m::Operation::Completed { outcome, .. }) = journal.result
+        else {
+            anyhow::bail!("creation not journaled")
+        };
+        ensure!(
+            *outcome
+                == m::OperationOutcome::Worktree {
+                    worktree: created.clone()
+                },
+            "journal differs: {outcome:?}"
+        );
+        let OperationResult::Worktrees(rows) = operation(
+            &client,
+            &host,
+            Operation::Worktrees {
+                workspace_id: ws.clone(),
+            },
+        )
+        .await?
+        .result
+        else {
+            anyhow::bail!("wrong variant")
+        };
+        ensure!(
+            rows.worktrees.iter().filter(|row| row.path == created.path).count() == 1,
+            "created more or less than once: {rows:?}"
+        );
+        let OperationResult::WorktreeStatus(status) = operation(
+            &client,
+            &host,
+            Operation::WorktreeStatus {
+                workspace_id: ws.clone(),
+                worktree: worktree.clone(),
+            },
+        )
+        .await?
+        .result
+        else {
+            anyhow::bail!("wrong variant")
+        };
+        ensure!(status.dirty_count == 0, "unexpected changes: {status:?}");
+        operation(
+            &client,
+            &host,
+            Operation::DeleteWorktree {
+                request: m::DeleteWorktreeRequest {
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    workspace_id: ws.clone(),
+                    worktree,
+                    delete_branch,
+                    expected_revision: status.revision,
+                },
+            },
+        )
+        .await?;
+        ensure!(!tokio::fs::try_exists(&path).await?, "worktree survived");
+        let branch = format!("refs/heads/ferryx/{ws}/{slug}");
+        ensure!(
+            git(&repo, &["show-ref", "--verify", &branch]).await.is_ok() != delete_branch,
+            "wrong branch handling"
+        );
+    }
     Ok(())
 }

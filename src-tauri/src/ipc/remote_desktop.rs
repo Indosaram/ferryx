@@ -6279,7 +6279,10 @@ mod transport {
                 RD_UNSUPPORTED,
                 "That machine's Ferryx does not offer remote desktop",
             ),
-            ("REPAIR_REQUIRED", _) => (RD_REPAIR_REQUIRED, crate::paired_host::service::ADD_AGAIN_MESSAGE),
+            ("REPAIR_REQUIRED", _) => (
+                RD_REPAIR_REQUIRED,
+                crate::paired_host::service::ADD_AGAIN_MESSAGE,
+            ),
             ("MACHINE_ACCESS_REQUIRED", _)
             | ("PERMISSION_DENIED", _)
             | ("UNAUTHORIZED", _)

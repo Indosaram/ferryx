@@ -2,8 +2,8 @@
 //! Does not open a desktop window, contact the daemon, or persist pairing data.
 use anyhow::{anyhow, Context, Result};
 use ferryx_lib::remote::{
-    create_remote_router, DeviceAccessScope, DevicePermission, RemoteActiveDesktopSelection, RemoteGatewayState,
-    RemoteTerminalTabInfo,
+    create_remote_router, DeviceAccessScope, DevicePermission, RemoteActiveDesktopSelection,
+    RemoteGatewayState, RemoteTerminalTabInfo,
 };
 use ferryx_lib::terminal::{PtyManager, TerminalOutputHub, TerminalService};
 use ferryx_lib::worktree::WorkspaceRegistry;

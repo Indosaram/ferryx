@@ -9,6 +9,18 @@ fn target() -> TargetRef {
         backend_session_id: "registered".into(),
     }
 }
+/// A redeemable mirror grant. `tests/scoped_control.rs` compiles these modules outside the crate, so
+/// it comes from the public account-grant API.
+pub(super) fn mirror_grant(
+    auth: &crate::remote::AuthManager,
+    permission: crate::remote::DevicePermission,
+) -> String {
+    let grant = uuid::Uuid::new_v4().to_string();
+    let scope = crate::remote::DeviceAccessScope::Mirror;
+    auth.register_account_machine_capability(&grant, permission, scope, None, None)
+        .unwrap();
+    grant
+}
 struct Backend;
 impl ControlBackend for Backend {
     fn create(&self, _: Value) -> futures_util::future::BoxFuture<'_, Result<Agent>> {
@@ -36,13 +48,13 @@ async fn roles_dedupe_wait_and_revoke() {
     let auth = crate::remote::AuthManager::new();
     let (token, d) = auth
         .exchange_pairing_code(
-            &auth.issue_mirror_test_grant(crate::remote::DevicePermission::Control),
+            &mirror_grant(&auth, crate::remote::DevicePermission::Control),
             "qa",
         )
         .unwrap();
     let (view, vd) = auth
         .exchange_pairing_code(
-            &auth.issue_mirror_test_grant(crate::remote::DevicePermission::View),
+            &mirror_grant(&auth, crate::remote::DevicePermission::View),
             "view",
         )
         .unwrap();

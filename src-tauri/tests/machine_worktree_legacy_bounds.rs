@@ -1,5 +1,9 @@
 use ferryx_lib::{
-    remote::{auth::{DeviceAccessScope, DevicePermission}, server::create_remote_router, state::RemoteGatewayState},
+    remote::{
+        auth::{DeviceAccessScope, DevicePermission},
+        server::create_remote_router,
+        state::RemoteGatewayState,
+    },
     terminal::TerminalService,
     worktree::WorkspaceRegistry,
 };

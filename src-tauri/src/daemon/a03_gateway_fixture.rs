@@ -195,7 +195,7 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
 }
 
 async fn scenario(root: &Path, machine: bool) -> anyhow::Result<()> {
-    use crate::remote::auth::DeviceAccessScope;
+    use crate::remote::auth::{DeviceAccessScope, DevicePermission};
     let runtime = root.join("runtime");
     for path in [&runtime, &root.join("home"), &root.join("data/remote")] {
         std::fs::create_dir_all(path)?;

@@ -442,7 +442,13 @@ async fn scenario(root: &Path, log: &Log) -> Result<()> {
         let grant = format!("r9-{scope:?}");
         state
             .auth_manager
-            .register_account_machine_capability(&grant, DevicePermission::Control, scope, None, None)
+            .register_account_machine_capability(
+                &grant,
+                DevicePermission::Control,
+                scope,
+                None,
+                None,
+            )
             .map_err(|e| anyhow!("{e:?}"))?;
         let (token, device) = state
             .auth_manager

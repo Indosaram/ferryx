@@ -42,7 +42,7 @@ async fn loopback_router_maps_missing_sessions_and_auth_on_every_platform() {
     let auth = crate::remote::AuthManager::new();
     let (token, device) = auth
         .exchange_pairing_code(
-            &auth.issue_mirror_test_grant(crate::remote::DevicePermission::Control),
+            &service_tests::mirror_grant(&auth, crate::remote::DevicePermission::Control),
             "fixture",
         )
         .unwrap();
@@ -199,7 +199,7 @@ async fn loopback_router_delivers_exactly_once_to_real_disposable_pty() {
     let auth = crate::remote::AuthManager::new();
     let (token, device) = auth
         .exchange_pairing_code(
-            &auth.issue_mirror_test_grant(crate::remote::DevicePermission::Control),
+            &service_tests::mirror_grant(&auth, crate::remote::DevicePermission::Control),
             "fixture",
         )
         .unwrap();
