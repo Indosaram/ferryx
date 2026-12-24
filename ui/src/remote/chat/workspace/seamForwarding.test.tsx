@@ -170,7 +170,7 @@ describe("MobileChatWorkspace seam forwarding", () => {
             content: "working",
             timestamp: 3,
             isStreaming: true,
-            activityState: "tool",
+            activityState: "running_tool",
             activityLabel: "Running tests",
           },
         ]}
