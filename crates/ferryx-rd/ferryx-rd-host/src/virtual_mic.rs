@@ -7,7 +7,7 @@
 
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     Arc,
 };
 use std::time::Duration;
@@ -26,8 +26,8 @@ pub trait VirtualMicSink: Send {
     fn write_10ms(&mut self, pcm: &[f32; MIC_BLOCK_SAMPLES]);
     /// Current state; anything but `Ready` means host programs hear nothing.
     fn state(&self) -> MicSinkState;
-    /// Audio written but not yet handed to host programs: how long the next
-    /// block waits in the sink. Zero for a sink that cannot tell (the Windows
+    /// How long the next block waits in the sink before host programs get it.
+    /// Zero for a sink that cannot tell (the Windows
     /// driver does not report its ring).
     fn queued(&self) -> Duration {
         Duration::ZERO
@@ -54,6 +54,19 @@ pub(crate) fn discard_backlog(consumer: &mut rtrb::Consumer<f32>, requested: usi
     }
     if let Ok(stale) = consumer.read_chunk(queued - requested - MIC_BLOCK_SAMPLES) {
         stale.commit_all();
+    }
+}
+
+/// How long a block written behind `queued` samples waits for a device that
+/// takes `cycle` samples at a time. What [`discard_backlog`] will drop is no
+/// wait: while nothing records, the ring stands full, yet a recording that
+/// starts then hears the newest audio.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+pub(crate) fn queue_wait(queued: usize, cycle: usize) -> Duration {
+    if queued > cycle + MIC_BLOCK_SAMPLES {
+        samples_duration(cycle)
+    } else {
+        samples_duration(queued)
     }
 }
 
@@ -90,6 +103,7 @@ pub(crate) struct SinkFeed {
     /// Silent samples since `last`, saturating at the end of the fade.
     faded_out: usize,
     underruns: Arc<AtomicU64>,
+    cycle: Arc<AtomicUsize>,
     /// Set by [`write_block`] when it had to drop a block.
     overflowed: Arc<AtomicBool>,
 }
@@ -106,6 +120,11 @@ impl SinkFeed {
         self.underruns.clone()
     }
 
+    /// Samples the device took in its last cycle; zero before the first.
+    pub(crate) fn cycle(&self) -> Arc<AtomicUsize> {
+        self.cycle.clone()
+    }
+
     /// Puts exactly `frames` samples for one device cycle. Allocates nothing
     /// and takes no lock.
     pub(crate) fn fill(
@@ -114,6 +133,7 @@ impl SinkFeed {
         frames: usize,
         mut put: impl FnMut(f32),
     ) {
+        self.cycle.store(frames, Ordering::Relaxed);
         // A full ring means this callback had stopped: what is queued is from
         // before the writer started dropping, so none of it is played.
         if self.overflowed.swap(false, Ordering::AcqRel) {
@@ -467,8 +487,8 @@ impl std::error::Error for MicInstallError {}
 #[cfg(test)]
 mod tests {
     use super::{
-        discard_backlog, reported_sink_state, samples_duration, write_block, MicInstallError,
-        MicSinkState, SinkFeed, MIC_BLOCK_SAMPLES, RING_SAMPLES,
+        discard_backlog, queue_wait, reported_sink_state, samples_duration, write_block,
+        MicInstallError, MicSinkState, SinkFeed, MIC_BLOCK_SAMPLES, RING_SAMPLES,
     };
     use std::sync::atomic::Ordering;
 
@@ -579,6 +599,23 @@ mod tests {
         // Past the margin and the fade in, only audio written since.
         assert!(resumed[96..].iter().all(|&s| s == 0.5), "{resumed:?}");
         assert_eq!(feed.underruns().load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn mic_sink_wait_ignores_audio_no_recording_will_hear() {
+        let (mut producer, mut consumer) = rtrb::RingBuffer::new(RING_SAMPLES);
+        let mut feed = SinkFeed::default();
+        let (cycle, overflowed) = (feed.cycle(), feed.overflowed());
+        write_block(&mut producer, &[0.5; MIC_BLOCK_SAMPLES], &overflowed);
+        cycle_of(&mut feed, &mut consumer);
+        let wait = |queued| queue_wait(queued, cycle.load(Ordering::Relaxed));
+        // While the device runs, everything queued is played first.
+        assert_eq!(wait(consumer.slots()), samples_duration(consumer.slots()));
+        // The device stops and the ring fills: only its next cycle is a wait.
+        while !overflowed.load(Ordering::Relaxed) {
+            write_block(&mut producer, &[0.5; MIC_BLOCK_SAMPLES], &overflowed);
+        }
+        assert_eq!(wait(consumer.slots()), samples_duration(256));
     }
 
     #[test]
