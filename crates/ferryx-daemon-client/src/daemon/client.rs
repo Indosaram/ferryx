@@ -459,7 +459,7 @@ fn handshake_error_for_response(message: String, code: Option<&str>) -> IpcError
 }
 
 #[derive(Debug)]
-struct RequestAttemptError {
+pub struct RequestAttemptError {
     error: Box<IpcError>,
     may_have_been_delivered: bool,
     /// The peer closed before any reply byte arrived. Delivery is still ambiguous:
