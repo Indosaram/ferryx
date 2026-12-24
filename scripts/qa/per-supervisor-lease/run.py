@@ -961,9 +961,9 @@ def finish(rig):
 
 
 def slow_syncs(rig, machine, millis):
-    """Every fsync of the daemon takes longer, as on a busy disk, so saves that may overlap do. Needs strace; it ends with the daemon."""
+    """Every fsync and rename of the daemon takes longer, as on a busy disk, so saves that may overlap do. Needs strace; it ends with the daemon."""
     pid = json.loads(machine.host("exec", argv=["cat", machine.host.root + "/procs.json"], timeout=20)["out"])[machine.name]["pid"]
-    trace = "setsid strace -f -qq -o /dev/null -e trace=fsync -e inject=fsync:delay_enter=%d -p %d >/dev/null 2>&1 &" % (millis * 1000, pid)
+    trace = "setsid strace -f -qq -o /dev/null -e trace=fsync,rename -e inject=fsync,rename:delay_enter=%d -p %d >/dev/null 2>&1 &" % (millis * 1000, pid)
     machine.host("exec", argv=["bash", "-c", trace], timeout=20)
     rig.until("the syncs of %s are slowed by %d ms" % (machine.name, millis), lambda: re.search(r"TracerPid:\s+[1-9]", machine.host("exec", argv=["cat", "/proc/%d/status" % pid], timeout=20)["out"]), 20)
 
@@ -1008,7 +1008,7 @@ def main():
     parser.add_argument("--only", help="run these steps only, by name; the others are reported as not run")
     parser.add_argument("--keep", action="store_true", help="leave the machines running for a look; the next run stops them")
     parser.add_argument("--first-moves", type=int, metavar="N", help="only repeats the first move of `default` to c, N times from a fresh start")
-    parser.add_argument("--slow-sync", type=int, metavar="MS", help="with --first-moves: every fsync of c takes this much longer")
+    parser.add_argument("--slow-sync", type=int, metavar="MS", help="with --first-moves: every fsync and rename of c takes this much longer")
     args = parser.parse_args()
     if args.first_moves:
         sys.exit(first_moves(args))
