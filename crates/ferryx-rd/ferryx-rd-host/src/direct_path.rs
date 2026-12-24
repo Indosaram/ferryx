@@ -55,6 +55,10 @@ pub(super) struct DirectPathHost {
     offered_at: Option<Instant>,
     offers: u8,
     answer: Option<PendingAnswer>,
+    /// The candidates answered, in the order a probe's index names them.
+    candidates: Vec<SocketAddr>,
+    /// The addresses among `candidates` that belong to this machine's interfaces.
+    local_ips: Vec<IpAddr>,
     /// The tunnel endpoint media left, kept registered so the client can ask to return.
     tunnel: Option<SocketAddr>,
 }
@@ -163,9 +167,11 @@ impl DirectPathHost {
                 .map(|ip| SocketAddr::new(IpAddr::V4(ip), pending.port))
                 .collect()
         };
+        self.local_ips = local.iter().map(SocketAddr::ip).collect();
+        self.candidates = ferryx_rd_net::direct_path::with_reflexive(local, reflexive);
         Ok(Some(DirectPathCandidates {
             token: pending.token,
-            candidates: ferryx_rd_net::direct_path::with_reflexive(local, reflexive),
+            candidates: self.candidates.clone(),
         }))
     }
 
@@ -197,6 +203,19 @@ impl DirectPathHost {
     }
 
     /// Media moved from `tunnel` to the direct path; returns the token to report.
+    /// Whether the client can receive what this socket sends to `peer`, the sender of an accepted
+    /// probe of candidate `index`. The client takes media only from the address it probed, while
+    /// this socket is bound to every interface and its datagrams leave from the address the route
+    /// to `peer` picks. The two differ when another of this machine's addresses reaches `peer`
+    /// (two interfaces on one network), or when NAT rewrote the probe's source. A candidate that
+    /// is not one of this machine's addresses is mapped back by the NAT that owns it.
+    pub(super) fn replies_from_candidate(&self, index: u8, peer: SocketAddr) -> bool {
+        let Some(probed) = self.candidates.get(usize::from(index)).map(SocketAddr::ip) else {
+            return false;
+        };
+        !self.local_ips.contains(&probed) || reply_source(peer) == Some(probed)
+    }
+
     pub(super) fn switched(&mut self, tunnel: SocketAddr) -> u64 {
         self.tunnel = Some(tunnel);
         self.token.expect("switch follows an accepted offer")
@@ -211,12 +230,21 @@ impl DirectPathHost {
         self.token = None;
         self.client_ips.clear();
         self.answer = None;
+        self.candidates.clear();
+        self.local_ips.clear();
         self.tunnel.take()
     }
 
     pub(super) fn tunnel(&self) -> Option<SocketAddr> {
         self.tunnel
     }
+}
+
+/// The source address the route to `peer` gives a socket bound to every interface.
+fn reply_source(peer: SocketAddr) -> Option<IpAddr> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect(peer).ok()?;
+    socket.local_addr().ok().map(|address| address.ip())
 }
 
 fn punch(socket: &UdpSocket, client: &[SocketAddr]) {
@@ -432,6 +460,25 @@ mod tests {
         assert_eq!(direct.revert(42), Some(tunnel));
         assert_eq!(direct.tunnel(), None);
         assert!(!direct.pending(now));
+    }
+
+    #[test]
+    fn a_probe_is_usable_only_when_replies_leave_from_the_probed_address() {
+        let candidates: Vec<SocketAddr> = ["10.255.0.1:9", "127.0.0.1:9", "198.51.100.20:61000"]
+            .iter()
+            .map(|c| c.parse().unwrap())
+            .collect();
+        let direct = DirectPathHost {
+            local_ips: candidates[..2].iter().map(SocketAddr::ip).collect(),
+            candidates,
+            ..DirectPathHost::default()
+        };
+        // The route to a loopback peer always leaves from the loopback address.
+        let peer: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        assert!(!direct.replies_from_candidate(0, peer), "another local address");
+        assert!(direct.replies_from_candidate(1, peer), "the probed address");
+        assert!(direct.replies_from_candidate(2, peer), "mapped back by NAT");
+        assert!(!direct.replies_from_candidate(3, peer), "never answered");
     }
 
     #[test]

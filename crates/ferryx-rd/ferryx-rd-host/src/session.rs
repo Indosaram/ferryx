@@ -7140,7 +7140,7 @@ impl HostServer {
     }
 
     /// The first authenticated probe for the current direct path offer, from an offered client
-    /// IP, with the host candidate index it names.
+    /// IP, whose reply the client can receive, with the host candidate index it names.
     fn discover_direct_path(
         &self,
         direct: &direct_path::DirectPathHost,
@@ -7165,7 +7165,10 @@ impl HostServer {
             }
             if let Ok((header, payload)) = cipher.open_datagram(&packet) {
                 if let Some(index) = direct.accept_probe(header.packet_type, &payload) {
-                    return Ok(Some((peer, index)));
+                    // An unusable one is passed over: the client probes its other candidates.
+                    if direct.replies_from_candidate(index, peer) {
+                        return Ok(Some((peer, index)));
+                    }
                 }
             }
         }
