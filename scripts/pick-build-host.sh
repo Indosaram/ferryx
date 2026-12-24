@@ -285,7 +285,9 @@ while read -r h transport target f4 f5 _rest; do
   # for clarity. `_rest` is never re-split by read, so it stays one field.
   fx_roster_fields ${f4:-} ${f5:-} ${_rest:-}
   md=$MD; mr=$MR; prio=$PRIO; nslots=$SLOTS
-  [ "$mr" -ge "$RAM_FLOOR" ] || mr=$RAM_FLOOR
+  # With no floor, mr stays exactly as written. MIN_FREE_GB may be 32.5 or 32G, which only
+  # awk can compare.
+  [ "$RAM_FLOOR" -eq 0 ] || mr=$(awk -v m="$mr" -v f="$RAM_FLOOR" 'BEGIN{print (m+0>f+0)?m+0:f}')
   if [ "$NO_CLOUD" = 1 ] && [ "$transport" = cloud ]; then
     echo "$h: cloud line skipped (FERRYX_BUILD_NO_CLOUD=1)" >&2
     continue
