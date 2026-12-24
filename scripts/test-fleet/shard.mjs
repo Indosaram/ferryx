@@ -11,6 +11,7 @@
 // shard number has to be agreed on. merge proves it: all shards must report the same list hash.
 import { createHash } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { totalmem } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 import { metadata, packageOf } from "../lib/crate-features.mjs";
@@ -189,7 +190,10 @@ async function runNames(bin, tests, env) {
 async function integration({ index, of }) {
   const all = integrationTargets(metadata(), Bun.TOML.parse(readFileSync("src-tauri/Cargo.toml", "utf8")));
   const mine = shardOf(all, of, index), runnable = mine.filter(t => !t.missing.length);
-  const exe = await cargo("test", "--manifest-path", "src-tauri/Cargo.toml", "--no-run", ...runnable.flatMap(t => ["--test", t.name]));
+  // Each target links all of ferryx_lib. Four links at once starved 16 GB GitHub runners until they
+  // stopped answering, so a small machine builds two things at a time.
+  const jobs = totalmem() < 32 * 2 ** 30 ? ["--jobs", "2"] : [];
+  const exe = await cargo("test", "--manifest-path", "src-tauri/Cargo.toml", "--no-run", ...jobs, ...runnable.flatMap(t => ["--test", t.name]));
   const env = { ...process.env, CARGO_MANIFEST_DIR: resolve("src-tauri") };
   for (const m of exe.built.filter(m => m.target.kind.includes("bin") && !m.profile.test)) env[`CARGO_BIN_EXE_${m.target.name}`] = m.executable;
   if (process.platform !== "win32") env.FERRYX_PTY_KEEPER_BIN = (await cargo("build", "--manifest-path", "crates/ferryx-ptykeeper/Cargo.toml"))("ferryx-ptykeeper", "bin");
