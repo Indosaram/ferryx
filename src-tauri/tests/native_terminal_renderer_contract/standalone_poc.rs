@@ -7,8 +7,16 @@ fn poc_binary_path() -> &'static std::path::Path {
     BINARY.get_or_init(|| {
         let mut cargo = std::process::Command::new(env!("CARGO"));
         cargo
-            .args(["build", "--locked", "--message-format=json-render-diagnostics"])
-            .args(["--example", "native_terminal_renderer_poc", "--manifest-path"])
+            .args([
+                "build",
+                "--locked",
+                "--message-format=json-render-diagnostics",
+            ])
+            .args([
+                "--example",
+                "native_terminal_renderer_poc",
+                "--manifest-path",
+            ])
             .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
             .stderr(std::process::Stdio::inherit());
         if !cfg!(debug_assertions) {
