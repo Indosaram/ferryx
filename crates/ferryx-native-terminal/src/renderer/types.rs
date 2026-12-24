@@ -3,8 +3,8 @@
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 
-use crate::native_terminal::cursor::CursorVisualStyle;
-use crate::native_terminal::error::NativeTerminalError;
+use crate::cursor::CursorVisualStyle;
+use crate::error::NativeTerminalError;
 use ferryx_terminal_types::preferences::{TerminalPreferences, TerminalThemeColors};
 
 pub const DEFAULT_RENDERER_BACKGROUND: [f32; 4] = [0.07, 0.07, 0.09, 1.0];

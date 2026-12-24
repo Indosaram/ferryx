@@ -4,8 +4,8 @@ use super::atlas::{GlyphAtlas, PreparedGlyphs};
 use super::instances::{build_row_instances, compute_row_hash, RowCacheEntry};
 use super::pipeline::{GlyphInstance, RectInstance};
 use super::types::{RendererConfig, SelectionSnapshot};
-use crate::native_terminal::error::NativeTerminalError;
-use crate::native_terminal::snapshot::RenderSnapshot;
+use crate::error::NativeTerminalError;
+use crate::snapshot::RenderSnapshot;
 
 #[derive(Default)]
 pub struct RowCacheManager {

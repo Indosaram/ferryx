@@ -12,3 +12,4 @@ crates/ferryx-daemon-client/Cargo.toml
 crates/ferryx-terminal/Cargo.toml
 crates/ferryx-paired-host/Cargo.toml
 crates/ferryx-remote-core/Cargo.toml
+crates/ferryx-native-terminal/Cargo.toml

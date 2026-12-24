@@ -14,7 +14,7 @@ pub mod macos {
     };
     use objc2_core_text::{CTFont, CTFontSymbolicTraits};
 
-    use crate::native_terminal::composition::CellMetrics;
+    use crate::composition::CellMetrics;
     use ferryx_terminal_types::preferences::DEFAULT_TERMINAL_FONT_SIZE;
 
     #[repr(C)]
@@ -173,7 +173,7 @@ pub mod macos {
     /// geometry tests resolve the same faces on every Mac (as `freetype_raster` does on Linux)
     /// instead of falling back to system fonts. An installed copy wins so two faces never share
     /// the family name.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn register_fixture_fonts() {
         extern "C" {
             fn CFURLCreateFromFileSystemRepresentation(
@@ -189,7 +189,7 @@ pub mod macos {
             ) -> bool;
         }
         const K_CT_FONT_MANAGER_SCOPE_PROCESS: u32 = 1;
-        const FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fonts");
+        const FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../src-tauri/tests/fixtures/fonts");
         static REGISTERED: std::sync::Once = std::sync::Once::new();
         REGISTERED.call_once(|| {
             let entries = std::fs::read_dir(FIXTURE_DIR)
@@ -544,7 +544,7 @@ pub mod macos {
                 .filter(|name| !name.is_empty())
                 .collect();
 
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             register_fixture_fonts();
             let fs = font_size as f64;
             let (primary_name, configured_fallbacks) =

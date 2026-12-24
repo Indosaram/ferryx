@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::font_manager::FontManager;
 use super::rasterizer::{rasterize_glyph_with_scale, RasterizedGlyph};
 use super::types::{GlyphAtlasStats, RendererConfig};
-use crate::native_terminal::error::NativeTerminalError;
-use crate::native_terminal::snapshot::CellText;
+use crate::error::NativeTerminalError;
+use crate::snapshot::CellText;
 
 const BASE_DIMENSION: u32 = 1024;
 /// Maximum number of array layers allocated in the `D2Array` glyph atlas.
@@ -41,13 +41,13 @@ fn next_generation() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static RASTERIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Glyph rasterizations performed on the calling thread.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn rasterization_count() -> usize {
     RASTERIZATIONS.with(std::cell::Cell::get)
 }
@@ -161,7 +161,7 @@ impl PreparedGlyph {
         let raster = if key.text.is_empty() || key.text.chars().all(char::is_whitespace) {
             None
         } else {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             RASTERIZATIONS.with(|count| count.set(count.get() + 1));
             let raster = rasterize_glyph_with_scale(
                 &key.text,
@@ -286,9 +286,9 @@ pub struct GlyphAtlas {
     pub dimension: u32,
     pub max_dimension: u32,
     upload_scratch: Vec<u8>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub growth_count: usize,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fail_after_insertions: Option<usize>,
 }
 
@@ -308,7 +308,7 @@ impl GlyphAtlas {
         )
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn new_with_layers(device: &wgpu::Device, dimension: u32, layer_count: u32) -> Self {
         Self::with_dimension_and_layers(
             device,
@@ -319,7 +319,7 @@ impl GlyphAtlas {
         )
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn reset_layers_for_test(
         &mut self,
         device: &wgpu::Device,
@@ -380,9 +380,9 @@ impl GlyphAtlas {
             dimension,
             max_dimension: device.limits().max_texture_dimension_2d,
             upload_scratch: Vec::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             growth_count: 0,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             fail_after_insertions: None,
         }
     }
@@ -400,12 +400,12 @@ impl GlyphAtlas {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn page_last_used_frame(&self, layer: u32) -> Option<u64> {
         self.pages.get(layer as usize).map(|p| p.last_used_frame)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn page_entry_count(&self, layer: u32) -> Option<usize> {
         self.pages.get(layer as usize).map(|p| p.entries.len())
     }
@@ -442,7 +442,7 @@ impl GlyphAtlas {
             replacement.max_dimension = self.max_dimension;
             replacement.current_frame = self.current_frame;
             replacement.upload_scratch = std::mem::take(&mut self.upload_scratch);
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             {
                 replacement.growth_count = self.growth_count + 1;
                 replacement.fail_after_insertions = self.fail_after_insertions;
@@ -495,7 +495,7 @@ impl GlyphAtlas {
         let Some(rasterized) = &glyph.raster else {
             return Ok(None);
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Some(remaining) = &mut self.fail_after_insertions {
             if *remaining == 0 {
                 return Err(NativeTerminalError::LimitExceeded);
@@ -728,7 +728,7 @@ impl SharedGlyphAtlas {
             self.bind_group = atlas_bind_group(device, layout, &self.atlas);
         }
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn reset_layers_for_test(
         &mut self,
         device: &wgpu::Device,
@@ -771,8 +771,8 @@ fn atlas_bind_group(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_terminal::renderer::gpu_context::GpuContext;
-    use crate::native_terminal::renderer::types::RendererTheme;
+    use crate::renderer::gpu_context::GpuContext;
+    use crate::renderer::types::RendererTheme;
 
     #[test]
     fn test_atlas_color_and_mask_coexist() {

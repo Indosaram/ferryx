@@ -3,7 +3,7 @@ use super::{
     pipeline::{GlyphInstance, RectInstance, RenderPipelines},
     types::{RendererConfig, SelectionSnapshot},
 };
-use crate::native_terminal::{NativeTerminalError, RenderSnapshot};
+use crate::{NativeTerminalError, RenderSnapshot};
 use std::collections::{HashMap, HashSet};
 use wgpu::util::DeviceExt;
 
@@ -11,9 +11,9 @@ use wgpu::util::DeviceExt;
 pub struct ImageTextures {
     textures: HashMap<u64, wgpu::BindGroup>,
     sampler: Option<wgpu::Sampler>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub upload_count: usize,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub sampler_create_count: usize,
 }
 
@@ -122,7 +122,7 @@ impl ImageTextures {
                     ..Default::default()
                 });
                 let sampler = self.sampler.get_or_insert_with(|| {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-support"))]
                     {
                         self.sampler_create_count += 1;
                     }
@@ -152,7 +152,7 @@ impl ImageTextures {
                     ],
                 });
                 entry.insert(binding);
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 {
                     self.upload_count += 1;
                 }

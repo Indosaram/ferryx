@@ -100,6 +100,7 @@ local-split-qa = [
     "ferryx-foundation/local-split-qa",
     "ferryx-terminal/local-split-qa",
     "ferryx-daemon-client/local-split-qa",
+    "ferryx-native-terminal?/local-split-qa",
 ]
 # Gates the relay/account server binaries (`ferryx-relay`, `ferryx-account`). Off by default so
 # tauri-cli, which skips bins whose required features are off, keeps them out of the desktop
@@ -118,6 +119,7 @@ qa-protocol-next = ["ferryx-daemon-client/qa-protocol-next"]
 apple-web-browser-entitlement = []
 native-terminal = [
     "ferryx-terminal/native-terminal",
+    "dep:ferryx-native-terminal",
     "dep:dpi",
     "dep:wgpu",
     "dep:raw-window-handle",
@@ -170,6 +172,8 @@ ferryx-attach-core = { path = "../crates/ferryx-attach-core" }
 ferryx-agent-control-proto = { path = "../crates/ferryx-agent-control-proto" }
 ferryx-agent-detect = { path = "../crates/ferryx-agent-detect" }
 ferryx-native-vt = { path = "../crates/ferryx-native-vt" }
+# The renderer core (`native_terminal` re-exports it).
+ferryx-native-terminal = { path = "../crates/ferryx-native-terminal", optional = true }
 ferryx-terminal-types = { path = "../crates/ferryx-terminal-types" }
 ferryx-terminal = { path = "../crates/ferryx-terminal" }
 ferryx-calendar = { path = "../crates/ferryx-calendar" }
@@ -448,6 +452,7 @@ zbus = { version = "5.19", default-features = false, features = ["async-io", "bl
 [dev-dependencies]
 # Test-only hooks of the split terminal crates.
 ferryx-native-vt = { path = "../crates/ferryx-native-vt", features = ["test-support"] }
+ferryx-native-terminal = { path = "../crates/ferryx-native-terminal", features = ["test-support"] }
 ferryx-terminal-types = { path = "../crates/ferryx-terminal-types", features = ["test-support"] }
 ferryx-terminal = { path = "../crates/ferryx-terminal", features = ["test-support"] }
 ferryx-browser = { path = "../crates/ferryx-browser", features = ["test-support"] }

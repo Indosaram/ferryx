@@ -1,7 +1,7 @@
 //! Offscreen texture render target and staging buffer readback logic.
 
 use super::types::OffscreenFrame;
-use crate::native_terminal::error::NativeTerminalError;
+use crate::error::NativeTerminalError;
 
 pub const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 

@@ -5,9 +5,9 @@ use std::hash::{Hash, Hasher};
 use super::atlas::{glyph_key_hash, GlyphAtlas, GlyphKey, PreparedGlyphs};
 use super::pipeline::{GlyphInstance, RectInstance};
 use super::types::{RendererConfig, SelectionSnapshot};
-use crate::native_terminal::cursor::CursorVisualStyle;
-use crate::native_terminal::error::NativeTerminalError;
-use crate::native_terminal::snapshot::{CellSnapshot, CellWide, RenderSnapshot};
+use crate::cursor::CursorVisualStyle;
+use crate::error::NativeTerminalError;
+use crate::snapshot::{CellSnapshot, CellWide, RenderSnapshot};
 
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME: u64 = 0x0100_0000_01b3;
@@ -367,11 +367,11 @@ fn append_cursor_decorations(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_terminal::color::ColorRgb;
-    use crate::native_terminal::renderer::gpu_context::GpuContext;
-    use crate::native_terminal::renderer::scenario::single_cell_scenario;
-    use crate::native_terminal::renderer::types::RendererTheme;
-    use crate::native_terminal::snapshot::CellSnapshot;
+    use crate::color::ColorRgb;
+    use crate::renderer::gpu_context::GpuContext;
+    use crate::renderer::scenario::single_cell_scenario;
+    use crate::renderer::types::RendererTheme;
+    use crate::snapshot::CellSnapshot;
 
     fn test_config() -> RendererConfig {
         RendererConfig {
@@ -759,7 +759,7 @@ mod tests {
         let snapshot = RenderSnapshot {
             cols: 8,
             rows: 1,
-            cursor: crate::native_terminal::cursor::CursorSnapshot {
+            cursor: crate::cursor::CursorSnapshot {
                 x: 0,
                 y: 0,
                 visible: true,

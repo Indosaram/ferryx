@@ -18,13 +18,13 @@ use super::pipeline::{RectInstance, RenderPipelines, ScreenUniform};
 use super::render_target::{RenderTarget, TARGET_FORMAT};
 use super::row_cache::RowCacheManager;
 use super::types::{GlyphAtlasStats, OffscreenFrame, RendererConfig, SelectionSnapshot};
-use crate::native_terminal::composition::PhysicalBounds;
-use crate::native_terminal::error::NativeTerminalError;
-use crate::native_terminal::scroll::{
+use crate::composition::PhysicalBounds;
+use crate::error::NativeTerminalError;
+use crate::scroll::{
     compute_attention_frame_rects, compute_scrollbar_overlay_rect, ScrollbarOverlayState,
     ATTENTION_FRAME_THICKNESS_LOGICAL_PX,
 };
-use crate::native_terminal::snapshot::RenderSnapshot;
+use crate::snapshot::RenderSnapshot;
 
 pub struct SurfaceViewportOptions<'a> {
     pub view: &'a wgpu::TextureView,
@@ -60,9 +60,9 @@ pub struct NativeTerminalRenderer {
     vertex_buffers: FrameVertexBuffers,
     viewport_bg_scratch: Vec<RectInstance>,
     overlay_scratch: Vec<RectInstance>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     preparation_attempts: usize,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fail_rebuild_after: Option<usize>,
     // Keep the instance owner alive until all renderer GPU resources have dropped.
     gpu: GpuContext,
@@ -76,7 +76,7 @@ impl NativeTerminalRenderer {
         Self::with_gpu(config, gpu)
     }
 
-    pub(crate) fn with_shared_surface_gpu(
+    pub fn with_shared_surface_gpu(
         config: RendererConfig,
     ) -> Result<Self, NativeTerminalError> {
         config.validate()?;
@@ -124,9 +124,9 @@ impl NativeTerminalRenderer {
             vertex_buffers: FrameVertexBuffers::default(),
             viewport_bg_scratch: Vec::new(),
             overlay_scratch: Vec::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             preparation_attempts: 0,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             fail_rebuild_after: None,
         })
     }
@@ -148,7 +148,7 @@ impl NativeTerminalRenderer {
         snapshot: &RenderSnapshot,
         selection: Option<&SelectionSnapshot>,
     ) -> Result<(u16, u16), NativeTerminalError> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             self.preparation_attempts = 1;
         }
@@ -180,7 +180,7 @@ impl NativeTerminalRenderer {
         let prepared = prepare_visible_glyphs(snapshot, &self.config);
         let dimension = atlas.rebuild_dimension(self.atlas_holder, &prepared, &self.config)?;
         atlas.reset_for_rebuild(&self.gpu.device, &self.pipelines.atlas_layout, dimension);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         {
             self.preparation_attempts = 2;
             atlas.atlas.fail_after_insertions = self.fail_rebuild_after;
@@ -670,7 +670,7 @@ impl NativeTerminalRenderer {
         Ok(frame)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn reset_atlas_layers_for_test(&mut self, dimension: u32, layer_count: u32) {
         self.atlas.lock().reset_layers_for_test(
             &self.gpu.device,
@@ -680,7 +680,7 @@ impl NativeTerminalRenderer {
         );
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn atlas(&self) -> parking_lot::MappedMutexGuard<'_, super::atlas::GlyphAtlas> {
         parking_lot::MutexGuard::map(self.atlas.lock(), |shared| &mut shared.atlas)
     }
@@ -727,10 +727,10 @@ impl Drop for NativeTerminalRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_terminal::cursor::{CursorSnapshot, CursorVisualStyle};
-    use crate::native_terminal::renderer::atlas::rasterization_count;
-    use crate::native_terminal::renderer::rasterizer::rasterize_glyph_with_scale;
-    use crate::native_terminal::snapshot::{CellSnapshot, CellWide};
+    use crate::cursor::{CursorSnapshot, CursorVisualStyle};
+    use crate::renderer::atlas::rasterization_count;
+    use crate::renderer::rasterizer::rasterize_glyph_with_scale;
+    use crate::snapshot::{CellSnapshot, CellWide};
 
     #[test]
     fn surface_renderers_share_the_gpu_device_and_queue() {
@@ -1439,7 +1439,7 @@ mod tests {
 
     #[test]
     fn kitty_images_reach_each_surface_entry_and_reuse_texture_uploads() {
-        use crate::native_terminal::{NativeTerminal, TerminalEngine};
+        use crate::{NativeTerminal, TerminalEngine};
         let config = RendererConfig {
             cell_width_px: 8,
             cell_height_px: 8,
@@ -1524,7 +1524,7 @@ mod tests {
 
     #[test]
     fn kitty_z_layers_preserve_explicit_background_and_text() {
-        use crate::native_terminal::{NativeTerminal, TerminalEngine};
+        use crate::{NativeTerminal, TerminalEngine};
         let config = RendererConfig {
             cell_width_px: 8,
             cell_height_px: 16,

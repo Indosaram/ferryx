@@ -1,9 +1,9 @@
 //! Canonical test scenario generator for native terminal renderer verification.
 
-use crate::native_terminal::color::ColorRgb;
-use crate::native_terminal::cursor::{CursorSnapshot, CursorVisualStyle};
-use crate::native_terminal::renderer::types::SelectionSnapshot;
-use crate::native_terminal::snapshot::{CellSnapshot, CellWide, RenderSnapshot};
+use crate::color::ColorRgb;
+use crate::cursor::{CursorSnapshot, CursorVisualStyle};
+use crate::renderer::types::SelectionSnapshot;
+use crate::snapshot::{CellSnapshot, CellWide, RenderSnapshot};
 
 fn cell_wide(i: usize) -> CellWide {
     match i {

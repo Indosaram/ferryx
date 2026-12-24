@@ -20,7 +20,7 @@ pub struct BrowserKeyEventDto {
     pub utf8: Option<String>,
 }
 
-pub(crate) fn parse_browser_key(key: &str) -> Result<KeyCode, NativeTerminalError> {
+pub fn parse_browser_key(key: &str) -> Result<KeyCode, NativeTerminalError> {
     match key {
         "Enter" => Ok(KeyCode::Enter),
         "Tab" => Ok(KeyCode::Tab),
@@ -129,7 +129,7 @@ fn natural_text_editing_bytes(event: &KeyEvent, macos: bool) -> Option<&'static 
 }
 
 impl NativeTerminalInput {
-    pub(crate) fn encoded(
+    pub fn encoded(
         &self,
         terminal: &NativeTerminal,
     ) -> Result<Vec<u8>, NativeTerminalError> {
@@ -191,7 +191,7 @@ impl NativeTerminalInputState {
         Ok(snapshot)
     }
 
-    pub(crate) fn snapshot(&self) -> Result<Option<RenderSnapshot>, NativeTerminalError> {
+    pub fn snapshot(&self) -> Result<Option<RenderSnapshot>, NativeTerminalError> {
         let Some(terminal) = &self.terminal else {
             return Ok(None);
         };
@@ -200,7 +200,7 @@ impl NativeTerminalInputState {
         Ok(Some(snapshot))
     }
 
-    pub(crate) fn snapshot_for_layout(
+    pub fn snapshot_for_layout(
         &mut self,
         layout: SurfaceCompositionLayout,
         cell_metrics: CellMetrics,
@@ -257,7 +257,7 @@ thread_local! {
 }
 
 #[allow(dead_code)]
-pub(crate) fn with_local_input_state<T>(
+pub fn with_local_input_state<T>(
     session_id: &str,
     action: impl FnOnce(&mut NativeTerminalInputState) -> Result<T, NativeTerminalError>,
 ) -> Result<T, NativeTerminalError> {
@@ -278,7 +278,7 @@ pub(crate) fn with_local_input_state<T>(
     })
 }
 
-pub(crate) fn cursor_style_for_focus(focused: bool) -> CursorVisualStyle {
+pub fn cursor_style_for_focus(focused: bool) -> CursorVisualStyle {
     if focused {
         CursorVisualStyle::Block
     } else {
@@ -289,11 +289,11 @@ pub(crate) fn cursor_style_for_focus(focused: bool) -> CursorVisualStyle {
 #[cfg(test)]
 mod tests {
     use super::{NativeTerminalInput, NativeTerminalInputState};
-    use crate::native_terminal::composition::{
+    use crate::composition::{
         CellMetrics, LogicalBounds, SurfaceCompositionLayout,
     };
-    use crate::native_terminal::key::{KeyAction, KeyCode, KeyEvent, KeyModifiers};
-    use crate::native_terminal::{CellWide, CursorVisualStyle};
+    use crate::key::{KeyAction, KeyCode, KeyEvent, KeyModifiers};
+    use crate::{CellWide, CursorVisualStyle};
 
     fn test_layout(metrics: &CellMetrics) -> SurfaceCompositionLayout {
         SurfaceCompositionLayout::compute(
@@ -312,7 +312,7 @@ mod tests {
     #[test]
     fn natural_text_editing_chords_emit_ghostty_legacy_bytes() {
         use super::natural_text_editing_bytes;
-        use crate::native_terminal::key::KeyEvent;
+        use crate::key::KeyEvent;
 
         let chord = |key: KeyCode, alt: bool, super_key: bool| KeyEvent {
             key,
@@ -350,7 +350,7 @@ mod tests {
     #[test]
     fn non_natural_text_editing_chords_stay_on_the_encoder_path() {
         use super::natural_text_editing_bytes;
-        use crate::native_terminal::key::KeyEvent;
+        use crate::key::KeyEvent;
 
         let event = |key: KeyCode, modifiers: KeyModifiers, action: KeyAction| KeyEvent {
             key,
@@ -432,7 +432,7 @@ mod tests {
     #[test]
     fn encoded_routes_natural_text_editing_chords_past_the_key_encoder() {
         use super::BrowserKeyEventDto;
-        use crate::native_terminal::terminal::NativeTerminal;
+        use crate::terminal::NativeTerminal;
 
         let terminal = NativeTerminal::new(80, 24).expect("terminal for encoding boundary");
         let encode = |key: &str, modifiers: KeyModifiers| {

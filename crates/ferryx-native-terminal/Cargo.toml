@@ -1,0 +1,37 @@
+[package]
+name = "ferryx-native-terminal"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Native terminal renderer core: composition, input, scrolling and the wgpu renderer"
+license = "MIT"
+publish = false
+
+[features]
+# Forwarded from the backend's feature of the same name.
+local-split-qa = []
+# The GPU failure seams and thread counters the backend's tests use.
+test-support = ["ferryx-native-vt/test-support", "ferryx-terminal-types/test-support"]
+
+[dependencies]
+# Same versions and features src-tauri already resolves.
+ferryx-native-vt = { path = "../ferryx-native-vt" }
+ferryx-terminal-types = { path = "../ferryx-terminal-types" }
+bytemuck = { version = "1", features = ["derive"] }
+parking_lot = "0.12"
+pollster = { version = "1" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+tokio = { version = "1.53", features = ["full"] }
+tracing = "0.1"
+wgpu = { version = "30" }
+
+[dev-dependencies]
+tempfile = "3.17"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFString", "CFURL", "CFBase", "CFAttributedString", "CFDictionary", "CFArray", "CFNumber"] }
+objc2-core-text = { version = "0.3", default-features = false, features = ["std", "CTFont", "CTFontDescriptor", "CTFontTraits", "CTLine", "CTStringAttributes"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGGeometry"] }
+
+[workspace]

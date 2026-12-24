@@ -6,14 +6,14 @@
 use parking_lot::Mutex;
 use std::sync::Arc;
 
-use crate::native_terminal::composition::CellMetrics;
-use crate::native_terminal::renderer::rasterizer::RasterizedGlyph;
+use crate::composition::CellMetrics;
+use crate::renderer::rasterizer::RasterizedGlyph;
 use ferryx_terminal_types::preferences::{
     cached_terminal_preferences, TerminalPreferences, DEFAULT_TERMINAL_FONT_SIZE,
 };
 
 #[cfg(target_os = "macos")]
-use crate::native_terminal::renderer::coretext_font::macos::CoreTextFontSystem;
+use crate::renderer::coretext_font::macos::CoreTextFontSystem;
 
 /// Fallback advance ratio (cell width / font size) for a face whose real advance is NOT measured.
 ///
@@ -245,7 +245,7 @@ impl FontManager {
         // Step 1: Primary emoji color candidate path
         if is_color_glyph_candidate(text) {
             if let Some(color_bytes) =
-                crate::native_terminal::renderer::color_glyph::rasterize_color_glyph(
+                crate::renderer::color_glyph::rasterize_color_glyph(
                     text,
                     width,
                     height,
@@ -275,13 +275,13 @@ impl FontManager {
                 let char_count = text.chars().count();
                 let all_in_first = char_count > 1
                     && text.chars().all(|c| {
-                        crate::native_terminal::renderer::coretext_font::macos::font_has_glyph(
+                        crate::renderer::coretext_font::macos::font_has_glyph(
                             font, c,
                         )
                     });
 
                 if all_in_first {
-                    rendered_base = crate::native_terminal::renderer::coretext_raster::macos::rasterize_to_subpixel_buffer(
+                    rendered_base = crate::renderer::coretext_raster::macos::rasterize_to_subpixel_buffer(
                         font,
                         text,
                         &mut subpixel_buffer,
@@ -295,7 +295,7 @@ impl FontManager {
                 } else {
                     let mut first_buf = [0u8; 4];
                     let first_str = first_ch.encode_utf8(&mut first_buf);
-                    rendered_base = crate::native_terminal::renderer::coretext_raster::macos::rasterize_to_subpixel_buffer(
+                    rendered_base = crate::renderer::coretext_raster::macos::rasterize_to_subpixel_buffer(
                         font,
                         first_str,
                         &mut subpixel_buffer,
@@ -314,7 +314,7 @@ impl FontManager {
                             if let Some(ref comb_font) = comb_font_opt {
                                 let mut comb_buf = [0u8; 4];
                                 let comb_str = comb_ch.encode_utf8(&mut comb_buf);
-                                let _ = crate::native_terminal::renderer::coretext_raster::macos::rasterize_to_subpixel_buffer(
+                                let _ = crate::renderer::coretext_raster::macos::rasterize_to_subpixel_buffer(
                                     comb_font,
                                     comb_str,
                                     &mut subpixel_buffer,
@@ -335,7 +335,7 @@ impl FontManager {
             // Step 3: Secondary candidate fallback if alpha path produced no ink
             if !rendered_base && is_secondary_color_candidate(first_ch) {
                 if let Some(color_bytes) =
-                    crate::native_terminal::renderer::color_glyph::rasterize_color_glyph(
+                    crate::renderer::color_glyph::rasterize_color_glyph(
                         text,
                         width,
                         height,
@@ -357,8 +357,8 @@ impl FontManager {
         {
             let mut buffer = vec![0u8; total_pixels];
             let family = self.font_family.clone();
-            crate::native_terminal::renderer::directwrite_raster::rasterize_to_alpha_buffer(
-                &crate::native_terminal::renderer::directwrite_raster::AlphaGlyphRequest {
+            crate::renderer::directwrite_raster::rasterize_to_alpha_buffer(
+                &crate::renderer::directwrite_raster::AlphaGlyphRequest {
                     family: &family,
                     width,
                     height,
@@ -376,7 +376,7 @@ impl FontManager {
         {
             let mut buffer = vec![0u8; total_pixels];
             let family = self.font_family.clone();
-            crate::native_terminal::renderer::freetype_raster::rasterize_to_alpha_buffer(
+            crate::renderer::freetype_raster::rasterize_to_alpha_buffer(
                 &family,
                 text,
                 &mut buffer,
@@ -624,11 +624,11 @@ mod tests {
                 .resolve_font_for_char('실', false, false, 1.0)
                 .expect("must resolve '실'");
             let var_dict = unsafe {
-                crate::native_terminal::renderer::coretext_font::macos::CTFontCopyVariation(&font)
+                crate::renderer::coretext_font::macos::CTFontCopyVariation(&font)
             };
             if !var_dict.is_null() {
                 unsafe {
-                    crate::native_terminal::renderer::coretext_font::macos::CFRelease(var_dict);
+                    crate::renderer::coretext_font::macos::CFRelease(var_dict);
                 }
             }
         }
@@ -759,7 +759,7 @@ mod tests {
 
         #[cfg(target_os = "windows")]
         let has_pua =
-            crate::native_terminal::renderer::directwrite_raster::family_installed("MesloLGS NF");
+            crate::renderer::directwrite_raster::family_installed("MesloLGS NF");
         #[cfg(not(target_os = "windows"))]
         let has_pua = true;
 
@@ -855,7 +855,7 @@ mod resolution_tests {
             // glyph must render from the Windows system fallback stack.
             #[cfg(target_os = "windows")]
             if matches!(ch, "\u{e0b0}" | "\u{f418}")
-                && !crate::native_terminal::renderer::directwrite_raster::family_installed(
+                && !crate::renderer::directwrite_raster::family_installed(
                     "MesloLGS NF",
                 )
             {

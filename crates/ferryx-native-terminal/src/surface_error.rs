@@ -1,7 +1,7 @@
 use super::error::NativeTerminalError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SurfaceFrameAction {
+pub enum SurfaceFrameAction {
     /// The drawable was not ready in time. Try again on the next paced frame.
     Retry,
     /// The surface is not visible. Stop until visibility returns: retrying an occluded
@@ -10,7 +10,7 @@ pub(crate) enum SurfaceFrameAction {
     Suspend,
 }
 
-pub(crate) fn classify_surface_error(
+pub fn classify_surface_error(
     status: &wgpu::CurrentSurfaceTexture,
 ) -> Result<SurfaceFrameAction, NativeTerminalError> {
     match status {

@@ -2,13 +2,13 @@
 
 use super::images::ImageDraw;
 use super::pipeline::{GlyphInstance, RectInstance, RenderPipelines, ScreenUniform};
-use crate::native_terminal::composition::PhysicalBounds;
+use crate::composition::PhysicalBounds;
 
 #[derive(Default)]
 struct GrowableVertexBuffer {
     buffer: Option<wgpu::Buffer>,
     capacity_bytes: u64,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     allocations: usize,
 }
 
@@ -37,7 +37,7 @@ impl GrowableVertexBuffer {
                 mapped_at_creation: false,
             }));
             self.capacity_bytes = aligned_capacity;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             {
                 self.allocations += 1;
             }
@@ -65,9 +65,9 @@ pub struct FrameVertexBuffers {
     occluder: GrowableVertexBuffer,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl FrameVertexBuffers {
-    pub(crate) fn allocation_counts(&self) -> (usize, usize, usize, usize) {
+    pub fn allocation_counts(&self) -> (usize, usize, usize, usize) {
         (
             self.bg.allocations,
             self.glyph.allocations,

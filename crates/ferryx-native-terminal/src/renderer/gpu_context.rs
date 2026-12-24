@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use super::atlas::{GlyphAtlasKey, SharedGlyphAtlas};
 use super::launch_guard::{self, LaunchAdapterPolicy};
 use super::pipeline::RenderPipelines;
-use crate::native_terminal::error::NativeTerminalError;
+use crate::error::NativeTerminalError;
 
 // Serialize wgpu instance create/destroy and adapter/device acquisition.
 // The Vulkan loader is not thread-safe until its first call returns. Parallel
@@ -18,17 +18,17 @@ use crate::native_terminal::error::NativeTerminalError;
 // already holds the lock.
 static INSTANCE_LIFECYCLE: ReentrantMutex<()> = ReentrantMutex::new(());
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static FORCE_ADAPTER_UNAVAILABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Test seam: while the returned guard lives, adapter requests on this thread fail as if the
 /// machine had no GPU adapter.
-#[cfg(test)]
-pub(crate) struct ForcedAdapterFailure(());
+#[cfg(any(test, feature = "test-support"))]
+pub struct ForcedAdapterFailure(());
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Drop for ForcedAdapterFailure {
     fn drop(&mut self) {
         FORCE_ADAPTER_UNAVAILABLE.with(|forced| forced.set(false));
@@ -38,7 +38,7 @@ impl Drop for ForcedAdapterFailure {
 /// Debug builds honor `FERRYX_FORCE_NO_GPU_ADAPTER` so the DOM fallback can be exercised on a
 /// machine that does have a GPU. Release builds ignore it.
 fn adapter_forced_unavailable() -> bool {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if FORCE_ADAPTER_UNAVAILABLE.with(|forced| forced.get()) {
         return true;
     }
@@ -54,43 +54,43 @@ fn forced_adapter_error() -> NativeTerminalError {
 // Latched the first time a window surface reports no usable format for the shared adapter.
 // The shared adapter is cached for the process lifetime, so the result holds for this launch.
 // Tests keep the latch per thread, cleared by a guard, so one test cannot affect another.
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 static SURFACE_PRESENTATION_UNSUPPORTED: OnceLock<String> = OnceLock::new();
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static SURFACE_PRESENTATION_UNSUPPORTED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Test seam: clears this thread's surface-presentation latch when dropped.
-#[cfg(test)]
-pub(crate) struct SurfacePresentationLatchReset(());
+#[cfg(any(test, feature = "test-support"))]
+pub struct SurfacePresentationLatchReset(());
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Drop for SurfacePresentationLatchReset {
     fn drop(&mut self) {
         SURFACE_PRESENTATION_UNSUPPORTED.with(|latch| latch.borrow_mut().take());
     }
 }
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 fn latch_surface_presentation_unsupported(message: &str) {
     let _ = SURFACE_PRESENTATION_UNSUPPORTED.set(message.to_owned());
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn latch_surface_presentation_unsupported(message: &str) {
     SURFACE_PRESENTATION_UNSUPPORTED.with(|latch| {
         latch.borrow_mut().get_or_insert_with(|| message.to_owned());
     });
 }
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 fn surface_presentation_unsupported() -> Option<String> {
     SURFACE_PRESENTATION_UNSUPPORTED.get().cloned()
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 fn surface_presentation_unsupported() -> Option<String> {
     SURFACE_PRESENTATION_UNSUPPORTED.with(|latch| latch.borrow().clone())
 }
@@ -210,14 +210,14 @@ pub struct GpuContext {
 }
 
 impl GpuContext {
-    #[cfg(test)]
-    pub(crate) fn force_adapter_unavailable_for_test() -> ForcedAdapterFailure {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn force_adapter_unavailable_for_test() -> ForcedAdapterFailure {
         FORCE_ADAPTER_UNAVAILABLE.with(|forced| forced.set(true));
         ForcedAdapterFailure(())
     }
 
     /// Reports a forced adapter failure (test seam or debug env override) on the calling thread.
-    pub(crate) fn check_forced_adapter_failure() -> Result<(), NativeTerminalError> {
+    pub fn check_forced_adapter_failure() -> Result<(), NativeTerminalError> {
         if adapter_forced_unavailable() {
             Err(forced_adapter_error())
         } else {
@@ -229,7 +229,7 @@ impl GpuContext {
     ///
     /// Checked by the attach probe and by bounds updates, so the pane that hit the failure and
     /// every later pane receive `NATIVE_RENDERER_UNAVAILABLE` instead of a blank surface.
-    pub(crate) fn check_surface_presentation() -> Result<(), NativeTerminalError> {
+    pub fn check_surface_presentation() -> Result<(), NativeTerminalError> {
         match surface_presentation_unsupported() {
             Some(message) => Err(NativeTerminalError::GpuSurfaceUnsupported(message)),
             None => Ok(()),
@@ -238,8 +238,8 @@ impl GpuContext {
 
     /// Test seam: latches "surface cannot present" on this thread, as a format-less surface
     /// would, until the returned guard drops.
-    #[cfg(test)]
-    pub(crate) fn latch_surface_unsupported_for_test(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn latch_surface_unsupported_for_test(
         formats: &[wgpu::TextureFormat],
         adapter_info: &wgpu::AdapterInfo,
     ) -> (NativeTerminalError, SurfacePresentationLatchReset) {
@@ -251,7 +251,7 @@ impl GpuContext {
 
     // Share one process-lifetime instance across production surfaces only.
     // Independent contexts use separate instances so they do not share one EGL context.
-    pub(crate) fn shared_surface_instance() -> wgpu::Instance {
+    pub fn shared_surface_instance() -> wgpu::Instance {
         static INSTANCE: OnceLock<wgpu::Instance> = OnceLock::new();
         if let Some(instance) = INSTANCE.get() {
             return instance.clone();
@@ -269,7 +269,7 @@ impl GpuContext {
             .clone()
     }
 
-    pub(crate) fn shared_surface_context() -> Result<Self, NativeTerminalError> {
+    pub fn shared_surface_context() -> Result<Self, NativeTerminalError> {
         if adapter_forced_unavailable() {
             return Err(forced_adapter_error());
         }
@@ -304,12 +304,12 @@ impl GpuContext {
         Self::with_owned_instance(Some(owner), instance, policy)
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_instance(instance: wgpu::Instance) -> Result<Self, NativeTerminalError> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_instance(instance: wgpu::Instance) -> Result<Self, NativeTerminalError> {
         Self::with_owned_instance(None, instance, &LaunchAdapterPolicy::default())
     }
 
-    pub(crate) fn with_instance_and_policy(
+    pub fn with_instance_and_policy(
         instance: wgpu::Instance,
         policy: &LaunchAdapterPolicy,
     ) -> Result<Self, NativeTerminalError> {
@@ -418,7 +418,7 @@ impl GpuContext {
     }
 
     /// Returns the cached terminal render pipelines for this GPU device, compiling them once.
-    pub(crate) fn render_pipelines(&self) -> Arc<RenderPipelines> {
+    pub fn render_pipelines(&self) -> Arc<RenderPipelines> {
         Arc::clone(
             self.pipelines
                 .get_or_init(|| Arc::new(RenderPipelines::new(&self.device))),
@@ -427,7 +427,7 @@ impl GpuContext {
 
     /// Returns the glyph atlas every renderer on this device with `key` shares, creating it
     /// when no live renderer holds one.
-    pub(crate) fn shared_glyph_atlas(&self, key: GlyphAtlasKey) -> Arc<Mutex<SharedGlyphAtlas>> {
+    pub fn shared_glyph_atlas(&self, key: GlyphAtlasKey) -> Arc<Mutex<SharedGlyphAtlas>> {
         let mut atlases = self.glyph_atlases.lock();
         atlases.retain(|_, atlas| atlas.strong_count() > 0);
         if let Some(atlas) = atlases.get(&key).and_then(Weak::upgrade) {
