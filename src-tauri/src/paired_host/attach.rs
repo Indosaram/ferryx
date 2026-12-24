@@ -808,29 +808,23 @@ mod tests {
             None,
             Some("machine-a".into()),
         );
-        assert!(
-            super::candidate_names_expected_machine_for_test(
-                &candidate,
-                "machine-a"
-            )
-        );
-        assert!(
-            !super::candidate_names_expected_machine_for_test(
-                &candidate,
-                "machine-b"
-            )
-        );
+        assert!(super::candidate_names_expected_machine_for_test(
+            &candidate,
+            "machine-a"
+        ));
+        assert!(!super::candidate_names_expected_machine_for_test(
+            &candidate,
+            "machine-b"
+        ));
     }
 
     #[test]
     fn a_candidate_without_an_identity_claim_is_still_eligible() {
         let candidate = CandidatePath::new(AttachPath::Relay, "https://relay.test", None);
-        assert!(
-            super::candidate_names_expected_machine_for_test(
-                &candidate,
-                "any-machine"
-            )
-        );
+        assert!(super::candidate_names_expected_machine_for_test(
+            &candidate,
+            "any-machine"
+        ));
     }
 
     #[test]

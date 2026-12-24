@@ -529,11 +529,9 @@ async fn negotiate_v1(
     phase: &Phase,
 ) -> Result<(String, quinn::Connection, DirectGuard), DirectConnectError> {
     phase.enter("bind");
-    let socket = crate::direct::bind_direct_socket(
-        crate::direct::preferred_local_port(),
-    )
-    .await
-    .map_err(transport)?;
+    let socket = crate::direct::bind_direct_socket(crate::direct::preferred_local_port())
+        .await
+        .map_err(transport)?;
     phase.enter("stun");
     let public_endpoint = discover_public_endpoint(&socket, &stun_servers().await)
         .await
@@ -597,11 +595,9 @@ async fn negotiate_v2(
     phase: &Phase,
 ) -> Result<(String, quinn::Connection, DirectGuard), DirectConnectError> {
     phase.enter("bind");
-    let socket = crate::direct::bind_direct_socket(
-        crate::direct::preferred_local_port(),
-    )
-    .await
-    .map_err(transport)?;
+    let socket = crate::direct::bind_direct_socket(crate::direct::preferred_local_port())
+        .await
+        .map_err(transport)?;
     let socket_v6 = bind_v6_socket().await;
     let stun: Vec<String> = DEFAULT_STUN_SERVERS
         .iter()
