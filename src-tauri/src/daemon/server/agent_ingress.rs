@@ -452,9 +452,9 @@ pub(super) struct MachineIdentityProbe {
     pub(super) finished: bool,
 }
 
+pub use ferryx_terminal::pty::get_agent_state_rendezvous_path;
 #[cfg(any(not(unix), test))]
 pub(super) use ferryx_terminal::pty::AGENT_STATE_RENDEZVOUS_FILE;
-pub use ferryx_terminal::pty::get_agent_state_rendezvous_path;
 
 /// Publishes the ingress endpoint as one record renamed into place: a reader can never observe
 /// this boot's port beside a previous boot's token, or the reverse.

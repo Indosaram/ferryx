@@ -1832,8 +1832,7 @@ async fn test_push_auth() {
 
     let unsubscribe_result =
         push_apns_unsubscribe(State(Arc::clone(&state)), HeaderMap::new()).await;
-    let (status, _) =
-        unsubscribe_result.expect_err("unauthenticated unsubscribe must be rejected");
+    let (status, _) = unsubscribe_result.expect_err("unauthenticated unsubscribe must be rejected");
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     assert!(

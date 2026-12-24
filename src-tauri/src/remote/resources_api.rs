@@ -35,7 +35,8 @@ pub(super) async fn read(
     let probes = probes(&state);
     let sampler = Arc::clone(&SAMPLER);
     let disk = crate::daemon::server::get_runtime_dir();
-    let Ok(snapshot) = ferryx_foundation::blocking::run_blocking(move || Ok(sampler.sample(&probes, &disk))).await
+    let Ok(snapshot) =
+        ferryx_foundation::blocking::run_blocking(move || Ok(sampler.sample(&probes, &disk))).await
     else {
         return super::session_api::failure("MACHINE_SERVICE_UNAVAILABLE", &id);
     };
@@ -205,10 +206,12 @@ pub(crate) fn placement_value(snapshot: HostResourceSnapshot) -> serde_json::Val
 }
 
 /// This machine's host-wide reading (no process table) for `AgentControlOp::HostResources`.
-pub(crate) async fn host_resources() -> Result<serde_json::Value, ferryx_foundation::ipc_error::IpcError> {
+pub(crate) async fn host_resources(
+) -> Result<serde_json::Value, ferryx_foundation::ipc_error::IpcError> {
     let sampler = Arc::clone(&SAMPLER);
     let disk = crate::daemon::server::get_runtime_dir();
-    let snapshot = ferryx_foundation::blocking::run_blocking(move || Ok(sampler.sample_host(&disk))).await?;
+    let snapshot =
+        ferryx_foundation::blocking::run_blocking(move || Ok(sampler.sample_host(&disk))).await?;
     Ok(placement_value(snapshot))
 }
 

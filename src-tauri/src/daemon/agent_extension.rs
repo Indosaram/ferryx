@@ -1508,8 +1508,8 @@ mod p09_tests {
     #[tokio::test]
     async fn disabled_integration_skips_env_injection() {
         let setting = std::sync::Arc::new(AgentIntegration::in_memory(false));
-        let manager = crate::terminal::pty::PtyManager::new()
-            .with_agent_integration(setting.clone());
+        let manager =
+            crate::terminal::pty::PtyManager::new().with_agent_integration(setting.clone());
         let env = pane_env(&manager).await;
         assert!(
             env.contains("FERRYX_SESSION_ID="),

@@ -623,13 +623,15 @@ impl PushService {
             return cached.clone();
         }
         let service = Arc::clone(self);
-        let probed = match ferryx_foundation::blocking::run_blocking(move || Ok(service.probe_apns())).await {
-            Ok(sender) => sender,
-            Err(error) => {
-                tracing::warn!("APNs probe failed: {}", error.message);
-                None
-            }
-        };
+        let probed =
+            match ferryx_foundation::blocking::run_blocking(move || Ok(service.probe_apns())).await
+            {
+                Ok(sender) => sender,
+                Err(error) => {
+                    tracing::warn!("APNs probe failed: {}", error.message);
+                    None
+                }
+            };
         self.apns.get_or_init(|| probed).clone()
     }
 
