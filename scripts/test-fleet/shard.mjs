@@ -174,7 +174,8 @@ async function build(out, bundle) {
   if (!bundle) return;
   // Paths stay relative to the checkout: the binary embeds absolute source paths, so it only
   // runs in a checkout at the same place, which hosted runners of one OS share.
-  const sdk = [...new Bun.Glob("src-tauri/resources/ffmpeg/sdk/{bin,lib}/*.{dylib,dll}").scanSync(".")];
+  // Symlinks too: a binary loads libavcodec.63.dylib, which is a link to the versioned file.
+  const sdk = [...new Bun.Glob("src-tauri/resources/ffmpeg/sdk/{bin,lib}/*.{dylib,dll}").scanSync({ onlyFiles: false })];
   writeFileSync(join(out, "bundle.txt"), [...Object.values(bins), join(out, "bins.json")].map(f => relative(process.cwd(), resolve(f))).concat("ui/dist", libs.map(f => relative(process.cwd(), f)), sdk).map(f => f.replaceAll("\\", "/")).join("\n"));
   const packed = await capture(["tar", "-czf", bundle, "-T", join(out, "bundle.txt")]);
   if (packed.code) throw new Error(`tar exited ${packed.code}`);
