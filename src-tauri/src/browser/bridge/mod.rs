@@ -83,6 +83,7 @@ use macos as platform;
 #[cfg(all(feature = "desktop", target_os = "windows"))]
 use windows as platform;
 
+#[cfg(feature = "desktop")]
 use crate::browser::security::BrowserError;
 #[cfg(feature = "desktop")]
 use std::time::Duration;
