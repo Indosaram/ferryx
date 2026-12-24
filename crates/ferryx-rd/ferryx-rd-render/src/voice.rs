@@ -38,10 +38,9 @@ const ECHO_DELAY_FRAMES: usize = 50;
 const QUIET_FRAMES: u8 = 10;
 
 /// A noise gate leaves few quiet frames, only the edges of words: this many rule an echo delay out
-/// if [`GATED_GAPS`] gaps agree. The digital silence of a gap alone proves nothing, a muted
-/// microphone delivers the same.
-const GATED_QUIET_FRAMES: u8 = 2;
-const GATED_GAPS: u8 = 3;
+/// if there was no echo in a gap either. The digital silence of a gap alone proves nothing, a
+/// muted microphone delivers the same.
+const GATED_QUIET_FRAMES: u8 = 3;
 
 /// Digital silence shorter than this is a dropout, not a gap, in 10 ms frames.
 const GAP_FRAMES: u32 = 3;
@@ -126,8 +125,6 @@ struct EchoPathCheck {
     floor: f32,
     /// Frames of digital silence since the microphone last picked something up.
     silenced: u32,
-    /// Gaps of digital silence so far.
-    gaps: u32,
     /// Per echo delay, what frames in which an echo that late would have been heard say about it.
     delays: [EchoDelay; ECHO_DELAY_FRAMES],
 }
@@ -136,10 +133,8 @@ struct EchoPathCheck {
 struct EchoDelay {
     /// Frames without such an echo.
     quiet: u8,
-    /// Gaps of digital silence without such an echo.
-    gaps: u8,
-    /// The latest of those, by number.
-    latest_gap: u32,
+    /// Whether there was digital silence instead of such an echo.
+    gap: bool,
     /// Frames since the last one of those.
     heard: u8,
     /// The most echo the quietest frame leaves room for: power gain.
@@ -156,11 +151,9 @@ impl EchoPathCheck {
             active_reference: 0,
             floor: f32::INFINITY,
             silenced: 0,
-            gaps: 0,
             delays: [EchoDelay {
                 quiet: 0,
-                gaps: 0,
-                latest_gap: 0,
+                gap: false,
                 heard: 0,
                 bound: f32::INFINITY,
             }; ECHO_DELAY_FRAMES],
@@ -194,7 +187,6 @@ impl EchoPathCheck {
             if self.silenced < GAP_FRAMES {
                 return;
             }
-            self.gaps += u32::from(self.silenced == GAP_FRAMES);
         } else {
             self.silenced = 0;
             self.floor = self.floor.min(power);
@@ -211,11 +203,8 @@ impl EchoPathCheck {
                 continue;
             }
             if silenced {
-                if echo.latest_gap != self.gaps {
-                    echo.latest_gap = self.gaps;
-                    echo.gaps = echo.gaps.saturating_add(1);
-                    echo.heard = 0;
-                }
+                echo.gap = true;
+                echo.heard = 0;
             } else if power < weak_echo {
                 echo.quiet = echo.quiet.saturating_add(1);
                 echo.heard = 0;
@@ -229,8 +218,7 @@ impl EchoPathCheck {
     /// The echo path gain to assume, once every echo is known to be weak.
     fn weak_gain(&self) -> Option<f32> {
         let ruled_out = |echo: &EchoDelay| {
-            echo.quiet >= QUIET_FRAMES
-                || (echo.quiet >= GATED_QUIET_FRAMES && echo.gaps >= GATED_GAPS)
+            echo.quiet >= QUIET_FRAMES || (echo.gap && echo.quiet >= GATED_QUIET_FRAMES)
         };
         if !self.delays.iter().all(ruled_out) {
             return None;
@@ -882,43 +870,47 @@ mod tests {
 
     #[test]
     fn speech_through_a_noise_gate_is_kept_while_the_host_plays_into_a_headset() {
-        let tone = (0..at(4.0))
+        let tone = (0..at(9.0))
             .map(|i| 0.14 * (2.0 * PI * 700.0 * i as f32 / RATE as f32).sin())
             .collect::<Vec<f32>>();
-        for (name, host) in [("voice", host_audio(4.0)), ("tone", tone)] {
+        for (name, host) in [("voice", host_audio(9.0)), ("tone", tone)] {
             let start = |config| {
-                let mut room = Room::new(config, 4.0, DEVICE_48K, false, Some((0.2, 4.0)));
+                let mut room = Room::new(config, 9.0, DEVICE_48K, false, Some((0.0, 9.0)));
                 room.host.clone_from(&host);
                 room.echo = 0.0;
                 room.gated = true;
                 room.play_before_the_mic_delivers(0.6);
-                room.run_until(4.0);
+                room.run_until(9.0);
                 room
             };
             let room = start(voice_config());
             room.report(&format!("gated headset, host {name}"));
             assert!(room.capture.contains(&0.0));
             let baseline = start(without_aec());
-            for (from, to) in [(2.0, 3.0), (3.0, 4.0)] {
-                let drop = level_db(&baseline.output, from, to) - level_db(&room.output, from, to);
-                assert!(
-                    drop < 6.0,
-                    "host {name}: AEC lowered the talker by {drop:.1} dB from {from} to {to} s"
-                );
-            }
+            let drops: Vec<f64> = (2..36)
+                .map(|quarter| {
+                    let (from, to) = (quarter as f32 / 4.0, (quarter + 1) as f32 / 4.0);
+                    level_db(&baseline.output, from, to) - level_db(&room.output, from, to)
+                })
+                .collect();
+            let worst = drops.iter().copied().fold(0.0, f64::max);
+            assert!(
+                worst < 6.0,
+                "host {name}: AEC lowered the talker by {worst:.1} dB, per 250 ms from 0.5 s: {drops:.0?}"
+            );
             assert!(room.voice.stats().weak_echo_path, "host {name}");
         }
     }
 
     #[test]
     fn a_silenced_microphone_never_passes_for_a_headset() {
-        let silenced: [(&str, fn(f32) -> bool); 4] = [
-            ("late device", |t| t < 1.5),
+        let late: fn(f32) -> bool = |t| t < 1.5;
+        for (name, silenced) in [
+            ("late device", late),
             ("muted", |t| t >= 0.5),
             ("muted now and then", |t| t % 0.5 >= 0.25),
             ("dropouts", |t| t % 0.1 >= 0.08),
-        ];
-        for (name, silenced) in silenced {
+        ] {
             for echo in [1.0, 0.5] {
                 let mut room = Room::new(voice_config(), 4.0, DEVICE_48K, false, None);
                 room.echo = echo;
