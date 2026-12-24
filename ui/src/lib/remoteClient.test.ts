@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { deferred } from "../mail/app/test/deferred";
+import type { TunnelWebSocket } from "../remote/attachTunnel";
 import { registerRelayE2E } from "../remote/relayE2E";
 import {
   clearRemoteAuthToken,
@@ -60,8 +61,8 @@ describe("RemoteClient on a relay host", () => {
     const plainFetch = vi.fn();
     vi.stubGlobal("fetch", plainFetch);
     const opened = deferred<void>();
-    const socket = { readyState: 1, binaryType: "arraybuffer", send: vi.fn(), close: vi.fn(),
-      onopen: null, onmessage: null as ((event: { data: string }) => void) | null, onerror: null, onclose: null };
+    const socket: TunnelWebSocket = { readyState: 1, binaryType: "arraybuffer", send: vi.fn(), close: vi.fn(),
+      onopen: null, onmessage: null, onerror: null, onclose: null };
     const transport = {
       fetchLike: vi.fn(async () => ({ status: 200, headers: {}, body: new TextEncoder().encode('{"ok":true}') })),
       openWebSocket: vi.fn(async () => {

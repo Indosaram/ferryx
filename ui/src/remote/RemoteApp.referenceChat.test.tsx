@@ -1925,7 +1925,7 @@ describe("reference chat lane review fixes", () => {
       await screen.findByTestId("attachment-preview-att-1");
       const openedBeforeDeparture = tunnels.open.mock.calls.length;
 
-      // The record now names another relay, so the same page is a plain gateway: the relay
+      // The record drops its relay origin, so the same page is now a plain gateway: the relay
       // host's tunnel closes and another owner answers, which departs the lane target.
       ownerId = "owner-pub-2";
       act(() => {
@@ -1934,7 +1934,6 @@ describe("reference chat lane review fixes", () => {
           name: "mach-1",
           address: window.location.origin,
           machineId: "mach-1",
-          relayOrigin: "https://other-relay.example",
         } as unknown as Parameters<typeof remoteHostStore.upsertHost>[0]);
       });
 
