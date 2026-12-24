@@ -16,12 +16,12 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tokio::sync::Notify;
 
-use ferryx_native_vt::{
-    CompressionScheduler, CompressionStep, NativeTerminal, NativeTerminalError, TerminalEngine,
-};
 use crate::terminal::program_status::{ProgramStatusRecords, ProgramStatusSummary};
 use crate::terminal::program_status_ingest::{
     apply_event, next_revision, ProgramStatusChange, ProgramStatusIngest,
+};
+use ferryx_native_vt::{
+    CompressionScheduler, CompressionStep, NativeTerminal, NativeTerminalError, TerminalEngine,
 };
 
 /// Rows of history the mirror keeps above the screen. Bounds both memory and the size of the

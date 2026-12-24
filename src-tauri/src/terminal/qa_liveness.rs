@@ -1413,7 +1413,8 @@ pub fn run_exact_pid_probe(pid: u32) -> i32 {
         }
     };
     match runtime.block_on(ferryx_foundation::blocking::run_blocking(move || {
-        owned_process_identity::capture(pid).map_err(ferryx_foundation::ipc_error::IpcError::internal)
+        owned_process_identity::capture(pid)
+            .map_err(ferryx_foundation::ipc_error::IpcError::internal)
     })) {
         Ok(identity) => {
             println!(

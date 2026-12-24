@@ -242,10 +242,11 @@ async fn scenario(root: &Path, injection: Injection) -> anyhow::Result<()> {
                 details["session"]["cwd"] == project.to_str().unwrap(),
                 "IPC cwd mismatch"
             );
-            let process_cwd =
-                ferryx_foundation::blocking::run_blocking(move || Ok(crate::ipc::terminal::process_cwd(pid)))
-                    .await
-                    .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            let process_cwd = ferryx_foundation::blocking::run_blocking(move || {
+                Ok(crate::ipc::terminal::process_cwd(pid))
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
             ensure!(
                 process_cwd.as_ref() == Some(&project),
                 "OS process cwd mismatch"
@@ -387,12 +388,17 @@ async fn scenario(root: &Path, injection: Injection) -> anyhow::Result<()> {
         );
     }
     let owned_socket = socket.clone();
-    if let Err(error) = ferryx_foundation::blocking::run_blocking(move || match std::fs::remove_file(owned_socket) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(ferryx_foundation::ipc_error::IpcError::internal(error.to_string())),
-    })
-    .await
+    if let Err(error) =
+        ferryx_foundation::blocking::run_blocking(move || {
+            match std::fs::remove_file(owned_socket) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(ferryx_foundation::ipc_error::IpcError::internal(
+                    error.to_string(),
+                )),
+            }
+        })
+        .await
     {
         errors.push(format!("socket removal: {error}"));
     }

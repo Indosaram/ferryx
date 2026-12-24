@@ -1,8 +1,8 @@
 //! Durable remote identities, separate from the local workspace/Git registry.
 // allow: SIZE_OK — inline memo cache and tests mandated in single-file scope
 use super::{direct, SshHost};
-use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use crate::ipc::ssh::SshHostStore;
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};

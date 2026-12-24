@@ -4652,14 +4652,18 @@ async fn healthz_handler(State(state): State<RelayState>) -> Response {
     // `is_read_only` touches the filesystem: run it off the async worker and without holding
     // the account-state lock every `/host/...` request also takes.
     let role = match state.account_state() {
-        Some(account) => match ferryx_foundation::blocking::run_blocking(move || Ok(account.is_read_only())).await {
-            Ok(true) => "standby",
-            Ok(false) => "primary",
-            Err(error) => {
-                tracing::warn!(%error, "healthz could not read the account store role");
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        Some(account) => {
+            match ferryx_foundation::blocking::run_blocking(move || Ok(account.is_read_only()))
+                .await
+            {
+                Ok(true) => "standby",
+                Ok(false) => "primary",
+                Err(error) => {
+                    tracing::warn!(%error, "healthz could not read the account store role");
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
             }
-        },
+        }
         None => "relay",
     };
     let mut response = Json(serde_json::json!({ "ok": true, "role": role })).into_response();
@@ -5454,10 +5458,11 @@ async fn authenticate_control_socket(
         credential_failure = false;
         let auth_for_bind = auth.clone();
         let state_for_bind = state.clone();
-        let bound =
-            ferryx_foundation::blocking::run_blocking(move || Ok(state_for_bind.bind_machine_key(&auth_for_bind)))
-                .await
-                .map_err(|error| error.to_string())?;
+        let bound = ferryx_foundation::blocking::run_blocking(move || {
+            Ok(state_for_bind.bind_machine_key(&auth_for_bind))
+        })
+        .await
+        .map_err(|error| error.to_string())?;
         if let Err(error) = bound {
             // Only a key or enrollment-token mismatch is the daemon's own credential problem;
             // billing, suspension and persistence refusals are not.

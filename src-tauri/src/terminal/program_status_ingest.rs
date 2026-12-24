@@ -11,11 +11,11 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ferryx_native_vt::{
-    ProgramStatusEvent, ProgramStatusKind, ProgramStatusReport as NativeReport, ProgramStatusState,
-};
 use crate::terminal::program_status::{
     BlockedKind, ProgramState, ProgramStatusRecords, ProgramStatusReport, ProgramStatusSummary,
+};
+use ferryx_native_vt::{
+    ProgramStatusEvent, ProgramStatusKind, ProgramStatusReport as NativeReport, ProgramStatusState,
 };
 
 /// What one live feed of the mirror produced for program status.

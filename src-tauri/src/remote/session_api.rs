@@ -96,9 +96,11 @@ async fn reconcile(
     device: String,
     request: String,
 ) -> Result<Option<super::machine_operation_journal::Record>, String> {
-    ferryx_foundation::blocking::run_blocking(move || Ok(workspaces.journal.reconcile(&device, &request)))
-        .await
-        .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE".to_string())?
+    ferryx_foundation::blocking::run_blocking(move || {
+        Ok(workspaces.journal.reconcile(&device, &request))
+    })
+    .await
+    .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE".to_string())?
 }
 fn keys(value: &serde_json::Value, allowed: &[&str]) -> Result<(), String> {
     if value

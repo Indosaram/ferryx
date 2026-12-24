@@ -1,7 +1,7 @@
 //! Direct OpenSSH transport. Remote paths never enter local filesystem APIs.
 use super::{SshAuthMethod, SshHost};
-use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use crate::terminal::shell::ShellCommandPlan;
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 pub use ferryx_foundation::util::quote_posix;
 use std::process::Stdio;
 use std::time::Duration;

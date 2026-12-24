@@ -16,12 +16,12 @@ use std::time::Duration;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::Value;
 
-use ferryx_agent_control_proto::inbox::SealedSecretEnvelope;
 use crate::agent_control::secret_seal::{self, RecipientKey};
 use crate::agent_control::{
     exit_code_for, AgentControlOp, AskHold, AskPayload, AskSecretRequest, TeamMachineOp,
     UsageError, EXIT_OK,
 };
+use ferryx_agent_control_proto::inbox::SealedSecretEnvelope;
 
 pub const ASK_USAGE: &str = "usage: ferryx ask \"<question>\" [--option <text> ...] [--no-wait] [--key <replace_key>] [--timeout <secs>] [--json]\n       ferryx ask --secret <name> [--reason <text>] [--timeout <secs>] [--raw]";
 

@@ -1009,9 +1009,7 @@ mod tests {
     use crate::compression::CompressionStep;
     use crate::engine::TerminalEngine;
     use crate::terminal::full_palette;
-    use crate::{
-        MouseAction, MouseButton, MouseEvent, MousePosition, MouseRendererSize,
-    };
+    use crate::{MouseAction, MouseButton, MouseEvent, MousePosition, MouseRendererSize};
     use ferryx_terminal_types::preferences::TerminalThemeColors;
 
     /// A looping two-frame 1x1 Kitty animation (red, then green), 100 ms per frame, image id 7.

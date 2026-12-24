@@ -42,8 +42,8 @@
 //!   recorded at bind before unlinking: removing by name alone would delete the newer forward's
 //!   entry and leave its listener alive on an inode no caller can name.
 
-use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use crate::ssh::{SshAuthMethod, SshHost, SshHostSource};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use std::ffi::CString;
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};

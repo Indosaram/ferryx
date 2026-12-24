@@ -826,7 +826,9 @@ pub(super) async fn automatic_account_pane(
     let loaded = {
         let store = store.clone();
         ferryx_foundation::blocking::run_blocking(move || {
-            store.load().map_err(ferryx_foundation::ipc_error::IpcError::internal)
+            store
+                .load()
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await
     };

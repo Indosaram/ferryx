@@ -366,15 +366,16 @@ impl CliIdentityLookup for SystemCliIdentity {
                     }
                 }
             }
-            let identity: Option<CliIdentity> = ferryx_foundation::blocking::run_blocking(move || {
-                Ok(verified_cli_identity(
-                    &provider,
-                    launch_program.as_deref(),
-                    &search,
-                ))
-            })
-            .await
-            .unwrap_or_default();
+            let identity: Option<CliIdentity> =
+                ferryx_foundation::blocking::run_blocking(move || {
+                    Ok(verified_cli_identity(
+                        &provider,
+                        launch_program.as_deref(),
+                        &search,
+                    ))
+                })
+                .await
+                .unwrap_or_default();
             identity
         })
     }

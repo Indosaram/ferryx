@@ -1890,9 +1890,9 @@ impl TeamMachine {
     async fn refresh_asks(&self) {
         let companion = Arc::clone(&self.companion);
         let read = ferryx_foundation::blocking::run_blocking(move || {
-            companion
-                .snapshot()
-                .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))
+            companion.snapshot().map_err(|error| {
+                ferryx_foundation::ipc_error::IpcError::internal(error.to_string())
+            })
         })
         .await;
         let state = match read {
@@ -1999,11 +1999,14 @@ pub(crate) async fn team_machine(
     let opened = {
         let path = path.clone();
         ferryx_foundation::blocking::run_blocking(move || {
-            let store = crate::remote::companion_state::CompanionStateStore::open(path)
-                .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))?;
+            let store = crate::remote::companion_state::CompanionStateStore::open(path).map_err(
+                |error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()),
+            )?;
             let triage = store
                 .snapshot()
-                .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))?
+                .map_err(|error| {
+                    ferryx_foundation::ipc_error::IpcError::internal(error.to_string())
+                })?
                 .session_triage;
             Ok((Arc::new(store), triage))
         })
@@ -2715,7 +2718,9 @@ async fn team_triage(
                 state,
                 &crate::remote::machine_protocol::MutationFailedEvent {
                     request_id: payload.request_id,
-                    kind: ferryx_agent_control_proto::TeamMachineOp::Triage.op_name().into(),
+                    kind: ferryx_agent_control_proto::TeamMachineOp::Triage
+                        .op_name()
+                        .into(),
                     code: "REQUEST_CONFLICT".into(),
                     message: message.into(),
                     rollback_revision: Some(

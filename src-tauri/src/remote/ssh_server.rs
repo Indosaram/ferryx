@@ -123,7 +123,8 @@ async fn server_config() -> Result<Arc<russh::server::Config>, String> {
                         "no per-user data directory for the SSH host key",
                     )
                 })?;
-                load_or_create_host_key(&path).map_err(ferryx_foundation::ipc_error::IpcError::internal)
+                load_or_create_host_key(&path)
+                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)
             })
             .await
             .map_err(|error| error.to_string())?;
