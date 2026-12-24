@@ -2843,7 +2843,10 @@ mod tests {
         drop(dead);
 
         for (latency, expected) in [
-            (Some(Duration::from_millis(35)), Some(Duration::from_millis(35))),
+            (
+                Some(Duration::from_millis(35)),
+                Some(Duration::from_millis(35)),
+            ),
             // A device that reports no latency must not inherit the previous one's.
             (None, None),
         ] {

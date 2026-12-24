@@ -5094,7 +5094,10 @@ pub mod commands {
     ) -> Result<(), IpcError> {
         let entry = session_or_not_found(&rd_session_id)?;
         crate::ipc::run_blocking(move || {
-            RdAudioPlayer::set_output_device(&entry.shared.audio, device_name)
+            crate::ipc::remote_desktop_media::RdAudioPlayer::set_output_device(
+                &entry.shared.audio,
+                device_name,
+            )
                 .map_err(|error| rd_error(RD_INVALID_OPTIONS, error.to_string()))
         })
         .await

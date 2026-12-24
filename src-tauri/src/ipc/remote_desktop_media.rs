@@ -127,7 +127,6 @@ type Opened = Option<Result<Box<dyn SpeakerOutput>, AudioError>>;
 /// while its audio service restarts, and the callers are the session's receive loop and the UI.
 /// An output that is lost is reopened until it plays again, on the selected device or, with none
 /// selected, on whatever is the default by then.
-
 pub struct RdAudioPlayer {
     queue: AudioQueue,
     source: Arc<dyn SpeakerSource>,
