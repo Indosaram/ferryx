@@ -53,6 +53,9 @@ impl Capabilities {
     pub const HOST_OS_MACOS: Self = Self(1 << 29);
     pub const HOST_OS_WINDOWS: Self = Self(1 << 30);
     pub const HOST_OS_LINUX: Self = Self(1 << 31);
+    /// The client measures direct path candidates with echo datagrams and names the one media
+    /// moves to; used only together with `DIRECT_PATH`. Bits 32 and 33 belong to other features.
+    pub const DIRECT_PATH_ECHO: Self = Self(1 << 34);
 
     pub const fn empty() -> Self {
         Self(0)
@@ -117,6 +120,7 @@ impl Capabilities {
                 | Self::CLOCK_CORRELATION.0
                 | Self::CURSOR_METADATA.0
                 | Self::DIRECT_PATH.0
+                | Self::DIRECT_PATH_ECHO.0
                 | Self::DISPLAY_MODE.0
                 | Self::INPUT_ECHO.0
                 | Self::CLIPBOARD_TEXT_CHUNK.0
