@@ -325,15 +325,20 @@ export type SupervisorBots = {
   /** Null before the first answer, and for a backend without bots. */
   readonly view: BotsView | null;
   readonly loading: boolean;
+  /** Whether `directory` itself answered with a list; false while `view` is only what is remembered. */
+  readonly read: boolean;
+  /** Failed reads of `directory` since its last answer. */
+  readonly failures: number;
   readonly reload: () => void;
 };
 
 /** The bot list of `directory`, read again whenever it says so. Only the newest read lands. */
 export function useSupervisorBots(directory: BotDirectory | null): SupervisorBots {
-  const [state, setState] = useState<{ directory: BotDirectory | null; view: BotsView | null; loading: boolean; failed: string | null; askedAt: number }>({
+  const [state, setState] = useState<{ directory: BotDirectory | null; view: BotsView | null; loading: boolean; failed: string | null; failures: number; askedAt: number }>({
     directory,
     view: null,
     failed: null,
+    failures: 0,
     askedAt: 0,
     loading: directory !== null,
   });
@@ -342,18 +347,21 @@ export function useSupervisorBots(directory: BotDirectory | null): SupervisorBot
     const mine = (seq.current += 1);
     const askedAt = choices;
     if (!directory) {
-      setState({ directory, view: null, loading: false, failed: null, askedAt });
+      setState({ directory, view: null, loading: false, failed: null, failures: 0, askedAt });
       return;
     }
     directory.list().then(
       (view) => {
-        if (seq.current === mine) setState({ directory, view, loading: false, failed: null, askedAt });
+        if (seq.current === mine) setState({ directory, view, loading: false, failed: null, failures: 0, askedAt });
       },
       (error: unknown) => {
         // A failed read keeps what this same source answered before.
         if (seq.current !== mine) return;
         const failed = `The bot list could not be read: ${error instanceof Error ? error.message : String(error)}`;
-        setState((current) => ({ directory, view: current.directory === directory ? current.view : null, loading: false, failed, askedAt: current.askedAt }));
+        setState((current) => {
+          const same = current.directory === directory;
+          return { directory, view: same ? current.view : null, loading: false, failed, failures: (same ? current.failures : 0) + 1, askedAt: current.askedAt };
+        });
       },
     );
   }, [directory]);
@@ -373,5 +381,5 @@ export function useSupervisorBots(directory: BotDirectory | null): SupervisorBot
   const failed = current ? state.failed : null;
   const readBeforeChoice = state.askedAt < choices;
   const view = useMemo(() => (loading ? listed : settledView(listed, failed, selected, readBeforeChoice)), [loading, listed, failed, selected, readBeforeChoice]);
-  return { view, loading, reload };
+  return { view, loading, read: listed !== null, failures: current ? state.failures : 0, reload };
 }

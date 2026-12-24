@@ -1,7 +1,7 @@
 // An account machine's sidebar section says "can't reach" only when the machine is offline or
 // its connect failed; an online machine whose tunnel is merely closed keeps listing worktrees.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { RemoteApp } from "./RemoteApp";
 import { openWorkspacePicker } from "./home/phoneHomeTestUtils";
 import { requireSidebarRow } from "./remoteSidebarTestUtils";
@@ -10,6 +10,7 @@ import * as accountSessionModule from "./accountSession";
 import * as attachTunnelModule from "./attachTunnel";
 import * as accountAttachModule from "./accountAttach";
 import type { FetchLikeInit, TunnelResponse, TunnelTransport, TunnelWebSocket } from "./attachTunnel";
+import { resetSelectedBotForTest } from "../lib/supervisorBots";
 import { remoteHostStore } from "../state/remoteHostStore";
 
 vi.mock("./RemoteTerminal", () => ({
@@ -19,7 +20,8 @@ vi.mock("./RemoteTerminal", () => ({
 const OFFLINE_TEXT = "Can't reach this computer right now.";
 
 /** `sidebarNeverAnswers`: the machine's sidebar read hangs, so only discovery has listed it. */
-type Machine = { machineId: string; workspaceId: string; online: boolean; sidebarNeverAnswers?: boolean };
+type Machine = { machineId: string; workspaceId: string; online: boolean; sidebarNeverAnswers?: boolean; supervisor?: SupervisorAnswer; grant?: () => Promise<Response> | null };
+type SupervisorAnswer = (path: string) => Promise<TunnelResponse> | TunnelResponse;
 const A: Machine = { machineId: "mach-a", workspaceId: "ws-a", online: true };
 const B: Machine = { machineId: "mach-b", workspaceId: "ws-b", online: true };
 
@@ -48,6 +50,7 @@ function machineTransport(machine: Machine): FakeTransport {
     isClosed: false,
     fetchLike: vi.fn(async (path: string, init?: FetchLikeInit): Promise<TunnelResponse> => {
       if (transport.isClosed) throw new Error("STREAM_CLOSED: cannot write to closed stream");
+      if (machine.supervisor && path.startsWith("/api/v1/supervisor")) return machine.supervisor(path);
       if (path === "/api/v1/workspace/sidebar" && machine.sidebarNeverAnswers) return new Promise<TunnelResponse>(() => {});
       if (path.startsWith("/api/v1/pair/exchange")) {
         return respond({ token: `token-${machine.machineId}`, device: { id: "dev", name: "Phone" }, machineId: machine.machineId });
@@ -104,6 +107,8 @@ function mountAccount(machines: Machine[]) {
     }
     const grant = url.match(/\/machines\/rec-([^/]+)\/grants/);
     if (grant) {
+      const refused = machines.find((machine) => machine.machineId === grant[1])?.grant?.();
+      if (refused) return refused;
       return new Response(JSON.stringify({
         grantId: `grant-${grant[1]}`, machineId: grant[1], relayOrigin: window.location.origin, pairingToken: "pairing-token",
         machineAttachPublicKey: "machine-attach-key", grantScope: "machine", expiresAt: Date.now() + 600_000,
@@ -208,5 +213,84 @@ describe("account sidebar presence", () => {
     const sectionB = machineSection(picker, B.machineId);
     expect(within(sectionB).getByRole("status")).toHaveTextContent(/^Offline$/);
     expect(machineSection(picker, A.machineId)).not.toHaveTextContent(OFFLINE_TEXT);
+  }, 20000);
+});
+
+// A browser that just signed in, at desktop width: `work`'s computer is dead but still counts as
+// online, so its link is refused, and one reachable computer cannot answer the bot list.
+describe("supervisor bots of a fresh browser at desktop width", () => {
+  const dead: Machine = { machineId: "mach-dead", workspaceId: "ws-dead", online: true, grant: async () => new Response("{}", { status: 503 }) };
+  const bots = [
+    { supervisorId: "default", name: "default", holder: { machineId: "mach-a", label: "mach-a" }, hostedBy: ["mach-a"], hostedHere: false },
+    { supervisorId: "work", name: "work", holder: null, hostedBy: ["mach-dead"], hostedHere: false },
+  ];
+  const idleHub = { hub: { available: false, running: false, error: null }, lanes: [], watched: [], actions: [], supervisor: null, setup: null };
+  const answers = (list: SupervisorAnswer): SupervisorAnswer => (path) =>
+    path === "/api/v1/supervisor" ? respond(idleHub) : path === "/api/v1/supervisor/bots" ? list(path) : respond({}, 404);
+  const setupCard = () => screen.queryByText(/Turn on the supervisor/);
+
+  beforeEach(() => {
+    localStorage.clear();
+    resetSelectedBotForTest();
+    remoteHostStore.reset();
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === "(min-width: 768px)", media: query, onchange: null,
+      addEventListener() {}, removeEventListener() {}, dispatchEvent: () => false,
+    }));
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    clearStoredAccountSessionToken();
+    localStorage.clear();
+    resetSelectedBotForTest();
+    remoteHostStore.reset();
+  });
+
+  it("asks the next computer for the list, and offers no setup before it is read", async () => {
+    let answerList!: (response: TunnelResponse) => void;
+    const list = new Promise<TunnelResponse>((resolve) => (answerList = resolve));
+    let asked!: () => void;
+    const nextAsked = new Promise<void>((resolve) => (asked = resolve));
+    const broken: Machine = { machineId: "mach-c", workspaceId: "ws-c", online: true, supervisor: answers(() => respond({}, 500)) };
+    const next: Machine = {
+      machineId: "mach-d", workspaceId: "ws-d", online: true,
+      supervisor: answers(() => {
+        asked();
+        return list;
+      }),
+    };
+    mountAccount([dead, broken, next]);
+
+    await act(async () => nextAsked);
+    expect(setupCard()).toBeNull();
+    expect(screen.queryByTestId("supervisor-bot-switcher")).toBeNull();
+    await act(async () => answerList(respond({ machineId: "mach-d", hostedBot: null, bots })));
+    expect(await screen.findByTestId("supervisor-bot-switcher")).toHaveTextContent("default");
+    expect(setupCard()).toBeNull();
+  }, 20000);
+
+  it("links a computer again soon after its link failed, while another one hangs", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let grants = 0;
+    const first: Machine = { ...A, grant: () => ((grants += 1) === 1 ? Promise.resolve(new Response("{}", { status: 503 })) : null) };
+    const hanging: Machine = { ...dead, grant: () => ((hangs += 1) === 1 ? Promise.resolve(new Response("{}", { status: 503 })) : new Promise<Response>(() => {})) };
+    let hangs = 0;
+    const late: Machine = { ...B, grant: () => ((lates += 1) <= 2 ? Promise.resolve(new Response("{}", { status: 503 })) : null) };
+    let lates = 0;
+    const opened = mountAccount([first, hanging, late]);
+    await vi.waitFor(() => expect([grants, hangs, lates]).toEqual([1, 1, 1]));
+    expect(setupCard()).toBeNull();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(16_000);
+    });
+    expect(hangs).toBe(2);
+    expect(opened[A.machineId]?.some((transport) => !transport.isClosed)).toBe(true);
+    // Its second try fell in the round that still waits for the hanging computer.
+    expect(opened[B.machineId]?.some((transport) => !transport.isClosed)).toBe(true);
   }, 20000);
 });
