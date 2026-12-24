@@ -439,6 +439,10 @@ impl SupervisorBotsAction {
 }
 
 #[cfg(test)]
+#[path = "protocol_golden_tests.rs"]
+mod golden_tests;
+
+#[cfg(test)]
 mod tunnel_wire_tests {
     use super::*;
     use crate::ssh::tunnel::{TunnelFailureCode, TunnelState};
