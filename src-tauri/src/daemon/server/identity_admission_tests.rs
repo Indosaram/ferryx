@@ -178,7 +178,7 @@ async fn await_mhc_running(server: &DaemonServer, session_id: &str) {
             .any(|window| window == MHC_RUNNING.as_bytes())
         {
             let chunk = live.recv().await.expect("the pane stays open");
-            output.extend_from_slice(&chunk.data);
+            output.extend_from_slice(&chunk.bytes);
         }
     })
     .await
