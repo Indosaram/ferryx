@@ -554,7 +554,10 @@ before `bump-lease-epoch` succeeded.
 
 - The nodes and the machine routes are in the account database, so they move with it. Nodes connect to
   `publicHostname` and follow DNS; nothing is changed on them. `bump-lease-epoch` also reissues every route,
-  so that a daemon never prefers a route from before the promotion.
+  so that a daemon never prefers a route from before the promotion. DNS can lead a node to the old host for
+  a while, so the promoted relay waits 150 s for the first heartbeat of each node, instead of the usual 45 s,
+  before it calls the node `down` and takes its machines back to `node-0`. The same holds after every start
+  of control.
 - The admin token of `ferryx-relay node` and `route` is `<dataDir>/relay-admin-token` and is not
   replicated. A promoted host creates its own at its first start. To rotate it, replace the file and
   restart the relay; relay-scaling.md, "Rotate the admin token", has the commands.

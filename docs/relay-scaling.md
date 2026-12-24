@@ -23,8 +23,9 @@ so change both together.
   clients follow the highest one. A daemon opens the new path before it leaves the old one, so new
   sessions work throughout; a session that is open stays on the old node until it ends.
 - Only an operator sends machines to a node. Control does one thing by itself: a node without a
-  heartbeat for 45 s becomes `down` and its machines go back to `node-0`. When the node returns it
-  is `active` again, without them.
+  heartbeat for 45 s becomes `down` and its machines go back to `node-0`. After control itself started, a
+  node has 150 s for its first heartbeat. When the node returns it is `active` again, or still `draining`
+  if you had ordered that, without its machines.
 - When control is down, nodes keep live sessions and accept known clients for 10 minutes. After that,
   new connections are refused until control returns.
 

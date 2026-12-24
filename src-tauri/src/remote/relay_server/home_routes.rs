@@ -437,6 +437,31 @@ impl RelayState {
         }
     }
 
+    /// Whether the daemon reported that it serves `machine_id` under `route_epoch` or a newer one.
+    pub(crate) fn reported_home(&self, machine_id: &str, route_epoch: u64) -> bool {
+        self.inner
+            .home_routes
+            .reports
+            .lock()
+            .get(machine_id)
+            .is_some_and(|report| {
+                report.state == HomeRelayState::Home && report.route_epoch >= route_epoch
+            })
+    }
+
+    /// Stands for the report of a daemon on its directory channel.
+    #[cfg(test)]
+    pub(crate) fn report_home(&self, machine_id: &str, route_epoch: u64) {
+        self.inner.home_routes.reports.lock().insert(
+            machine_id.to_string(),
+            StateReport {
+                generation: 0,
+                route_epoch,
+                state: HomeRelayState::Home,
+            },
+        );
+    }
+
     pub(super) fn close_home_channel(&self, channel: Option<HomeChannel>) {
         let Some(channel) = channel else { return };
         let mut reports = self.inner.home_routes.reports.lock();
