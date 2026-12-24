@@ -2311,7 +2311,7 @@ impl PtySession {
         }
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(all(any(test, feature = "test-support"), unix))]
     pub fn wait_and_reap(&self) -> Result<Option<i32>, PtyError> {
         let mut child_slot = self.child.lock();
         let Some(mut process) = child_slot.take() else {

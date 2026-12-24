@@ -52,7 +52,7 @@ use super::service::auto_resume_suspension;
 use super::suspension::{classify_stop_source, resume_owned, SuspensionSource, SuspensionTarget};
 use super::{PtySession, TerminalService};
 use ferryx_terminal::qa_liveness::owned_process_identity;
-pub(crate) use ferryx_terminal::qa_liveness::{capture_owned_identity, OwnedProcessIdentity};
+pub(crate) use ferryx_terminal::qa_liveness::OwnedProcessIdentity;
 use crate::ipc::qa_barrier::{self, write_json_atomic, QaBarrierChannel};
 
 pub(crate) const MARKER_OUTPUT_RECEIPT: &str = "marker-output";
