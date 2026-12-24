@@ -5,6 +5,7 @@ use crate::ipc::{run_blocking, IpcError, IpcErrorCode};
 use crate::terminal::TerminalSignal;
 use crate::worktree::{WorkspaceRegistry, WorktreeError, WorktreeIdentity};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+pub(crate) use ferryx_daemon_client::ipc::terminal::remote_control_result;
 pub use ferryx_daemon_client::ipc::terminal::SpawnTerminalRequest;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -3947,6 +3948,7 @@ mod qa_split_producers {
                 continue;
             }
             triggered = true;
+            use crate::daemon::client::DaemonUpdateControl as _;
             if let Err(error) = daemon_client.upgrade_binary().await {
                 eprintln!("FERRYX_QA_HANDOVER_TRIGGER_FAILED: {}", error.message);
             }
@@ -6408,22 +6410,6 @@ pub async fn cmd_terminal_remote_resize(
     daemon_client
         .resize_terminal_at_generation(&session_id, Some(generation), cols, rows)
         .await
-}
-
-pub(crate) fn remote_control_result(
-    reply: crate::daemon::protocol::DaemonResponse,
-) -> Result<(), IpcError> {
-    use crate::daemon::protocol::DaemonResponse;
-    match reply {
-        DaemonResponse::WriteOk | DaemonResponse::ResizeOk => Ok(()),
-        DaemonResponse::RemoteSessionError { failure } => {
-            Err(IpcError::internal(failure.to_string()).with_details(
-                serde_json::to_value(failure).map_err(|e| IpcError::internal(e.to_string()))?,
-            ))
-        }
-        DaemonResponse::Error { message, .. } => Err(IpcError::internal(message)),
-        _ => Err(IpcError::internal("Unexpected remote control response")),
-    }
 }
 
 #[cfg(feature = "desktop")]

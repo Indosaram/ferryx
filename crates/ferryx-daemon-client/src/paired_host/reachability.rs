@@ -35,3 +35,6 @@ impl HostReachability {
         }
     }
 }
+
+/// Daemon capability that gates `DaemonRequest::PairedHostReachabilityList`.
+pub const PAIRED_HOST_REACHABILITY_CAPABILITY: &str = "pairedHostReachabilityV1";

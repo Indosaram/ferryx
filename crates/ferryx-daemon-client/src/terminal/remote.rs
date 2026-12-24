@@ -8,6 +8,7 @@ use crate::ssh::SshHost;
 pub use ferryx_terminal::{RemoteFailure, RemoteFailureKind};
 use serde::Deserialize;
 use serde::Serialize;
+use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -73,3 +74,5 @@ pub struct TransportQaOwnerEvent {
     pub target: TargetRef,
     pub generation: Option<u64>,
 }
+
+pub const INPUT_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);

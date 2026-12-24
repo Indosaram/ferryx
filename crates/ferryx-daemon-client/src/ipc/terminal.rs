@@ -36,3 +36,21 @@ pub struct SpawnTerminalRequest {
     #[serde(default)]
     pub session_id: Option<String>,
 }
+
+use ferryx_foundation::ipc_error::IpcError;
+
+pub fn remote_control_result(
+    reply: crate::daemon::protocol::DaemonResponse,
+) -> Result<(), IpcError> {
+    use crate::daemon::protocol::DaemonResponse;
+    match reply {
+        DaemonResponse::WriteOk | DaemonResponse::ResizeOk => Ok(()),
+        DaemonResponse::RemoteSessionError { failure } => {
+            Err(IpcError::internal(failure.to_string()).with_details(
+                serde_json::to_value(failure).map_err(|e| IpcError::internal(e.to_string()))?,
+            ))
+        }
+        DaemonResponse::Error { message, .. } => Err(IpcError::internal(message)),
+        _ => Err(IpcError::internal("Unexpected remote control response")),
+    }
+}

@@ -1340,3 +1340,10 @@ pub fn agent_control_body(
     }
     body
 }
+
+/// Budget for one vault sync exchange. A snapshot of a full vault is up to
+/// `MAX_SYNC_ITEMS` records across several batches, so this is wider than the supervisor budget.
+pub const VAULT_SYNC_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Largest browser message, the gateway's own limit: one encoded frame plus its metadata.
+pub const BROWSER_MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;

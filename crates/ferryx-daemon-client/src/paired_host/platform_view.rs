@@ -13,3 +13,5 @@ pub struct HostPlatformView {
     pub platform: Platform,
     pub updated_at_ms: u64,
 }
+
+pub const PAIRED_HOST_PLATFORM_CAPABILITY: &str = "pairedHostPlatformV1";

@@ -6,6 +6,7 @@ use crate::ssh::bridge::*;
 use crate::ssh::{helper_setup::HelperLocation, runtime::RemoteEnvironment, SshHost};
 #[cfg(feature = "local-split-qa")]
 pub(crate) use ferryx_daemon_client::terminal::remote::TransportQaOwnerEvent;
+pub(crate) use ferryx_daemon_client::terminal::remote::INPUT_QUEUE_TIMEOUT;
 pub use ferryx_daemon_client::terminal::remote::{
     RemoteConnectionState, RemoteReplayGap, RemoteSessionConfig, RemoteSessionDescriptor,
     RemoteSessionDetails,
@@ -288,8 +289,6 @@ pub(crate) struct Session {
 }
 const MAX_PENDING_OPERATIONS: usize = 17;
 const MAX_PENDING_BYTES: usize = 256 * 1024;
-pub(crate) const INPUT_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
-
 struct QueuePermits {
     allocated_entries: usize,
     allocated_bytes: usize,

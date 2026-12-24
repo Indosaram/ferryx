@@ -1277,6 +1277,8 @@ dependencies = [
  "ferryx-remote-core",
  "ferryx-terminal",
  "ferryx-terminal-types",
+ "libc",
+ "parking_lot",
  "reqwest",
  "serde",
  "serde_json",
