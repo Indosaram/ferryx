@@ -24,6 +24,7 @@ import {
 import {
   createAccountConnection,
   listMachines,
+  openAccountDirectLink,
   openAccountWebSocket,
   requestGrant,
   type AccountMachineView,
@@ -31,8 +32,10 @@ import {
 } from "./accountSession";
 import * as attachTunnelModule from "./attachTunnel";
 import { TunnelError, type TunnelTransport, type TunnelWebSocket } from "./attachTunnel";
-import { openRelayE2ETransport, RELAY_E2E_AWARE_HEADER, registerRelayE2E, relayE2EState, REPAIR_REQUIRED } from "./relayE2E";
+import { E2E_ALLOCATION_BACKOFF_INITIAL_MS, openRelayE2ETransport, RELAY_E2E_AWARE_HEADER, registerRelayE2E, relayE2EState, REPAIR_REQUIRED } from "./relayE2E";
 import { hostTransportUrl, remoteFetch, remoteOpenSocket } from "./remoteClient";
+import * as tunnelMuxModule from "./tunnelMux";
+import * as webrtcCarrierModule from "./webrtcCarrier";
 
 const RELAY = "https://relay.example.test";
 const NODE = "https://node-1.relay.example.test";
@@ -111,6 +114,7 @@ function tunnels(serve: (path: string) => Promise<void> = async () => {}, open: 
   const closers: (() => void)[] = [];
   const signals: (AbortSignal | undefined)[] = [];
   const silences: ((() => void) | undefined)[] = [];
+  const closed: string[] = [];
   const openTunnel = vi.fn(async (
     { relayOrigin, sessionId, signal, onSilent }: Pick<OpenTunnelParams, "relayOrigin" | "sessionId" | "signal" | "onSilent">,
   ) => {
@@ -132,9 +136,9 @@ function tunnels(serve: (path: string) => Promise<void> = async () => {}, open: 
       isClosed: false,
     };
     closers.push(() => { transport.isClosed = true; });
-    return { transport: transport as TunnelTransport, close: vi.fn() };
+    return { transport: transport as TunnelTransport, close: () => void closed.push(relayOrigin) };
   });
-  return { opened, paths, signals, silences, openTunnel, dropAll: () => closers.splice(0).forEach((close) => close()) };
+  return { opened, paths, signals, silences, closed, openTunnel, dropAll: () => closers.splice(0).forEach((close) => close()) };
 }
 
 describe("a home node is a relay", () => {
@@ -169,6 +173,27 @@ describe("a home node is a relay", () => {
       deps: { fetch: relay.fetch, openTunnel: tunnel.openTunnel },
     });
     cleanup.push(registerRelayE2E(BASE, connection), () => connection.close());
+  }
+
+  /** Dials an account machine as `connect` and `remoteOpenSocket` dial a paired host. */
+  function accountDial(relay: ReturnType<typeof relays>, tunnel: ReturnType<typeof tunnels>) {
+    vi.stubGlobal("fetch", relay.fetch);
+    vi.spyOn(attachTunnelModule, "openAccountTunnel").mockImplementation(({ socketUrl, sessionId, signal, onSilent }) =>
+      tunnel.openTunnel({ relayOrigin: new URL(socketUrl!).origin.replace(/^ws/, "http"), sessionId, signal, onSilent }));
+    return () => openAccountWebSocket({
+      relayUrl: RELAY, accountSessionToken: "account-session", machine: accountMachine(), deviceToken: TOKEN,
+      pathAndQuery: "/api/v1/events", attachKey: { publicKey: "k1", privateKey: "k2" },
+    });
+  }
+
+  /** Dials a machine of either kind with `home` as its route. */
+  function dialer(kind: "paired" | "account", home: HomeRelay | null, relay: ReturnType<typeof relays>, tunnel: ReturnType<typeof tunnels>) {
+    if (kind === "account") {
+      accountHomeRelayRoute(RELAY, dialed).answered(home);
+      return accountDial(relay, tunnel);
+    }
+    connect(memoryRoute(home), relay, tunnel);
+    return () => remoteOpenSocket(BASE, "/api/v1/events", TOKEN);
   }
 
   it("accepts the canonical relay and the current home, and nothing that resembles them", () => {
@@ -319,6 +344,119 @@ describe("a home node is a relay", () => {
     await dial();
     expect(tunnel.opened.map(({ origin }) => origin)).toEqual([NODE, RELAY]);
     expect(tunnel.silences[1]).toBeUndefined();
+  });
+
+  const unreachable: Answer = () => { throw new TypeError("Failed to fetch"); };
+
+  it.each<["paired" | "account", string, Answer]>([
+    ["paired", "cannot be reached", unreachable],
+    ["paired", "is dead behind its proxy", () => new Response("bad gateway", { status: 502 })],
+    ["account", "cannot be reached", unreachable],
+  ])("lets a %s client back to its home at the next dial when the canonical relay %s", async (kind, _name, canonical) => {
+    let nodeAlive = false;
+    const relay = relays({
+      [NODE]: (init) => nodeAlive ? json(200, { sessionId: "n" }) : unreachable(init),
+      [RELAY]: canonical,
+    });
+    const tunnel = tunnels();
+    const dial = dialer(kind, HOME, relay, tunnel);
+
+    // Two dead relays are each asked once in a dial, however often the caller dials.
+    await expect(dial()).rejects.toThrow();
+    await expect(dial()).rejects.toThrow();
+    expect(relay.origins()).toEqual([NODE, RELAY, NODE, RELAY]);
+    nodeAlive = true;
+    await dial();
+    expect(relay.origins().slice(4)).toEqual([NODE]);
+    expect(tunnel.opened).toEqual([{ origin: NODE, sessionId: "n" }]);
+  });
+
+  it("goes back to a home whose connection went silent once the canonical relay gave no answer in time", async () => {
+    fakeClock();
+    const relay = relays({ [NODE]: () => json(200, { sessionId: "n" }), [RELAY]: silent });
+    const tunnel = tunnels();
+    const dial = dialer("paired", HOME, relay, tunnel);
+    await dial();
+    tunnel.silences[0]!();
+
+    const refused = expect(dial()).rejects.toMatchObject({ code: "RELAY_TIMEOUT" });
+    await vi.advanceTimersByTimeAsync(15_000);
+    await refused;
+    await dial();
+    expect(relay.origins()).toEqual([NODE, RELAY, NODE]);
+  });
+
+  it("keeps passing a home over while the canonical relay answers, and takes that answer", async () => {
+    fakeClock();
+    const relay = relays({ [NODE]: refusal(503, "ACCOUNT_UNAVAILABLE"), [RELAY]: refusal(503, "MACHINE_OFFLINE") });
+    const dial = dialer("paired", HOME, relay, tunnels());
+    await expect(dial()).rejects.toMatchObject({ code: "MACHINE_OFFLINE" });
+    // The transport repeats this answer for a while without asking.
+    await vi.advanceTimersByTimeAsync(E2E_ALLOCATION_BACKOFF_INITIAL_MS);
+    await expect(dial()).rejects.toMatchObject({ code: "MACHINE_OFFLINE" });
+    expect(relay.origins()).toEqual([NODE, RELAY, RELAY]);
+  });
+
+  it.each(["paired", "account"] as const)("tells a %s client that its account cannot be checked when only the node says so", async (kind) => {
+    const relay = relays({ [NODE]: refusal(503, "ACCOUNT_UNAVAILABLE"), [RELAY]: unreachable });
+    const dial = dialer(kind, HOME, relay, tunnels());
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await expect(dial()).rejects.toMatchObject({ code: "ACCOUNT_UNAVAILABLE", status: 503 });
+    }
+  });
+
+  it.each(["paired", "account"] as const)("closes a home tunnel that opens for a %s client after its time", async (kind) => {
+    fakeClock();
+    const relay = relays({ [NODE]: () => json(200, { sessionId: "n" }), [RELAY]: () => json(200, { sessionId: "c" }) });
+    let shaking = () => {};
+    const handshake = new Promise<void>((resolve) => { shaking = resolve; });
+    let finish = () => {};
+    const tunnel = tunnels(undefined, (origin) => {
+      if (origin !== NODE) return;
+      shaking();
+      return new Promise<void>((resolve) => { finish = resolve; });
+    });
+    const opened = dialer(kind, HOME, relay, tunnel)();
+    await handshake;
+    await vi.advanceTimersByTimeAsync(HOME_ATTEMPT_MS);
+    await opened;
+    expect(tunnel.closed).toEqual([]);
+
+    finish();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(tunnel.closed).toEqual([NODE]);
+    expect(tunnel.opened.map(({ origin }) => origin)).toEqual([NODE, RELAY]);
+  });
+
+  it.each(["paired", "account"] as const)("watches no connection of a %s client whose machine has one relay", async (kind) => {
+    const relay = relays({ [RELAY]: () => json(200, { sessionId: "c" }) });
+    const tunnel = tunnels();
+    await dialer(kind, null, relay, tunnel)();
+    if (kind === "paired") await remoteFetch(BASE, "/api/v1/sessions");
+    expect(new Set(tunnel.opened.map(({ origin }) => origin))).toEqual(new Set([RELAY]));
+    expect(new Set(tunnel.silences)).toEqual(new Set([undefined]));
+  });
+
+  it("watches no connection of the direct path", async () => {
+    vi.spyOn(webrtcCarrierModule, "negotiateWebRtcCarrier").mockResolvedValue(
+      { sessionId: "direct", carrier: {}, closed: new Promise(() => {}), close: vi.fn() } as never,
+    );
+    vi.spyOn(tunnelMuxModule, "openTunnelMux").mockResolvedValue(
+      { openChannel: () => ({}), closed: new Promise(() => {}), close: vi.fn(), isClosed: false } as never,
+    );
+    const openTunnel = vi.spyOn(attachTunnelModule, "openAccountTunnel").mockResolvedValue({ stream: {} } as never);
+    const createTransport = vi.spyOn(attachTunnelModule, "createTunnelTransport").mockReturnValue(
+      { openWebSocket: async () => fakeSocket() } as never,
+    );
+    const link = await openAccountDirectLink({
+      relay: { fetchLike: vi.fn() }, deviceToken: TOKEN, machine: accountMachine(),
+      attachKey: { publicKey: "k1", privateKey: "k2" }, stunServers: [],
+    });
+    await link.openWebSocket("/api/v1/events");
+
+    expect(openTunnel.mock.calls.map(([params]) => params.onSilent)).toEqual([undefined]);
+    // One for requests and one for the socket.
+    expect(createTransport.mock.calls.map(([, onSilent]) => onSilent)).toEqual([undefined, undefined]);
   });
 
   it("tries a passed over home at once when its route changes", async () => {

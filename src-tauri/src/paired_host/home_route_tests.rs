@@ -682,6 +682,94 @@ fn only_a_relay_session_ends_with_its_route() {
     assert!(DialedVia::from(AttachPath::Relay).is_current(host));
 }
 
+#[tokio::test]
+async fn a_failing_home_is_paused_longer_each_time_until_it_serves_or_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    let host = "https://route-pauses.example/host/a";
+    let home = |route_epoch| HomeRelay {
+        home_origin: format!("https://node-{route_epoch}.route-pauses.example"),
+        route_epoch,
+    };
+    let attempt = |route_epoch| DialAttempt::start(host, Some(home(route_epoch)), None);
+    let paused_until = || ROUTES.lock()[host].paused_until;
+    let canonical = DialedVia::from(AttachPath::Relay);
+    open(directory.path(), host);
+    learn(host, Some(home(1))).await;
+    assert!(!canonical.is_current(host), "a published home is taken");
+
+    for seconds in [30, 60, 120, 240, 300, 300] {
+        let pause = Duration::from_secs(seconds);
+        let concurrent = attempt(1);
+        let before = Instant::now();
+        drop(attempt(1));
+        let until = paused_until().unwrap();
+        assert!(before + pause <= until && until <= Instant::now() + pause);
+        drop(concurrent);
+        assert_eq!(paused_until(), Some(until), "both failed at one time");
+        end_pause(host);
+        assert_eq!(dialed_home(host), Some(home(1)));
+        assert!(canonical.is_current(host), "it outlives the pause");
+    }
+
+    attempt(1).served();
+    assert!(!canonical.is_current(host), "the home works again");
+    drop(attempt(1));
+    assert!(paused_until().unwrap() <= Instant::now() + HOME_PAUSE);
+
+    learn(host, Some(home(2))).await;
+    assert_eq!(dialed_home(host), Some(home(2)));
+    assert!(!canonical.is_current(host));
+}
+
+#[tokio::test]
+async fn a_home_that_only_this_client_cannot_reach_does_not_cost_the_canonical_connection() {
+    let machine = Machine::start().await;
+    let canonical = Relay::start(&machine).await;
+    let desktop = Desktop::paired(&canonical, &machine).await;
+    let host_id = desktop.host.host_id.as_str();
+    let (_stopped, home) = stopped_node(4);
+    desktop.learn(Some(home.clone())).await;
+    canonical.answer(Answer::Serve(Some(home.clone())));
+    desktop.request("GET").await.unwrap();
+    assert_eq!(canonical.take_seen(), [ATTACH]);
+
+    // The pause is over, but the connection is still good.
+    end_pause(host_id);
+    desktop.request("GET").await.unwrap();
+    assert!(canonical.take_seen().is_empty());
+    assert_eq!(dialed_home(host_id), Some(home), "the home was not tried");
+
+    // A new connection tries the home first.
+    relay_mux::evict_host(host_id);
+    desktop.request("GET").await.unwrap();
+    assert_eq!(canonical.take_seen(), [ATTACH]);
+    assert_eq!(dialed_home(host_id), None);
+
+    // The machine moves to a node that this client can reach.
+    let node = Relay::start(&machine).await;
+    desktop.learn(Some(node.home(5))).await;
+    desktop.request("GET").await.unwrap();
+    assert_eq!(node.take_seen(), [ATTACH]);
+    assert!(canonical.take_seen().is_empty());
+}
+
+#[tokio::test]
+async fn a_home_that_recovers_serves_again_while_the_canonical_relay_is_down() {
+    let machine = Machine::start().await;
+    let canonical = Relay::start(&machine).await;
+    let home = Relay::start(&machine).await;
+    let desktop = Desktop::paired(&canonical, &machine).await;
+    desktop.learn(Some(home.home(4))).await;
+    let down = Answer::Refuse(StatusCode::BAD_GATEWAY, json!({}));
+    canonical.answer(down.clone());
+    home.answer(down);
+    desktop.request("GET").await.unwrap_err();
+
+    home.answer(Answer::Serve(None));
+    desktop.request("GET").await.unwrap();
+    assert_eq!(dialed_home(&desktop.host.host_id), Some(home.home(4)));
+}
+
 /// A home that takes connections in the listener's backlog and answers none.
 async fn silent_node(route_epoch: u64) -> (TcpListener, HomeRelay) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

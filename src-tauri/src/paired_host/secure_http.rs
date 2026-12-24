@@ -10,7 +10,7 @@
 use super::{
     attach::RelayAttachedStream,
     client::ClientError,
-    home_route::{self, DialOrigin, DialedVia, HomeAttempt},
+    home_route::{self, DialAttempt, DialOrigin, DialedVia},
     inventory::{HostAttach, PublishedOrigin},
     path_select::{AttachPath, CandidatePath},
     relay_mux::{self, MuxKey, OpenChannelOutcome},
@@ -803,10 +803,17 @@ where
     Fut: std::future::Future<Output = Result<T, ClientError>>,
 {
     let dial = home_route::dial_origin(host_id, relay_origin);
-    let (Some(host_id), Some(home)) = (host_id, dial.home.clone()) else {
+    let Some(host_id) = host_id else {
         return open(dial).await.map(|leg| (leg, None));
     };
-    let attempt = HomeAttempt::start(host_id, home.clone(), overtaken);
+    let attempt = DialAttempt::start(host_id, dial.home.clone(), overtaken);
+    let Some(home) = dial.home.clone() else {
+        let leg = open(dial).await;
+        if !matches!(&leg, Err(error) if home_route::canonical_failed(&error.code)) {
+            attempt.served();
+        }
+        return leg.map(|leg| (leg, None));
+    };
     let error = match tokio::time::timeout(home_route::HOME_DIAL_BUDGET, open(dial)).await {
         Ok(Ok(leg)) => {
             attempt.served();
@@ -2746,6 +2753,52 @@ mod tests {
             drop(leg);
             let dialed = home_route::dial_origin(Some(&host_id), relay).home;
             assert_eq!(dialed, won.then_some(home), "{machine}");
+        }
+    }
+
+    /// During a pause every dial depends on the canonical relay. When that fails too, the next dial
+    /// tries the home again instead of waiting for the end of the pause.
+    #[tokio::test]
+    async fn a_canonical_relay_out_of_reach_ends_the_pause_of_the_home() {
+        let directory = tempfile::tempdir().unwrap();
+        for (machine, answer, overtaken, ends) in [
+            ("unreachable", Some("HOST_UNAVAILABLE"), false, true),
+            ("timeout", Some("TIMEOUT"), false, true),
+            ("bad-gateway", Some("PAIRED_HOST_REMOTE_ERROR"), false, true),
+            ("given-up", None, false, true),
+            ("overtaken", None, true, false),
+            ("suspended", Some("REMOTE_SUSPENDED"), false, false),
+        ] {
+            let relay = "https://ended-pause.example";
+            let host_id = format!("{relay}/host/{machine}");
+            let home = HomeRelay {
+                home_origin: "https://node-1.ended-pause.example".into(),
+                route_epoch: 1,
+            };
+            home_route::open(directory.path(), &host_id);
+            home_route::learn(&host_id, Some(home.clone())).await;
+            let dialed = || home_route::dial_origin(Some(&host_id), relay).home;
+
+            let first = over_relay(Some(&host_id), relay, None, |dial| async move {
+                match dial.home {
+                    Some(_) => Err(ClientError::local("HOST_UNAVAILABLE")),
+                    None => Ok(()),
+                }
+            });
+            assert_eq!(first.await.unwrap(), ((), None));
+            assert_eq!(dialed(), None, "{machine}");
+
+            let overtaken = Arc::new(AtomicBool::new(overtaken));
+            let leg = over_relay(Some(&host_id), relay, Some(overtaken), |_| async move {
+                match answer {
+                    Some(code) => Err::<(), _>(ClientError::local(code)),
+                    None => std::future::pending().await,
+                }
+            });
+            let mut leg = Box::pin(leg);
+            assert_eq!(futures_util::poll!(&mut leg).is_ready(), answer.is_some());
+            drop(leg);
+            assert_eq!(dialed(), ends.then_some(home), "{machine}");
         }
     }
 }

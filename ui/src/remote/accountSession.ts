@@ -1552,7 +1552,7 @@ function openMachineTunnel<T>(
     },
     open: async (origin, sessionId, signal, onSilent) => {
       if (!alive()) throw connectionClosed();
-      return onOpen(await openTunnel({
+      const tunnel = await openTunnel({
         relayOrigin: origin === relayUrl ? machine.relayOrigin || relayUrl : origin,
         machineId: machine.machineId,
         enrollmentEpoch: machine.enrollmentEpoch,
@@ -1561,7 +1561,13 @@ function openMachineTunnel<T>(
         sessionId,
         signal,
         onSilent,
-      }));
+      });
+      // The dial went on without this tunnel, so its owner must never hear of it.
+      if (signal?.aborted) {
+        tunnel.close();
+        throw connectionClosed();
+      }
+      return onOpen(tunnel);
     },
   });
 }

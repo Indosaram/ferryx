@@ -119,6 +119,16 @@ function resolvesAtCanonicalRelay(error: unknown): boolean {
   return RESOLVE_CODES.has(code) || (typeof status === "number" && status >= 500);
 }
 
+/** What a dial fails with when nothing answered it at all. */
+const UNREACHABLE_CODES: ReadonlySet<unknown> = new Set(["RELAY_UNREACHABLE", "RELAY_TIMEOUT", "REQUEST_TIMEOUT"]);
+
+/** Whether the canonical relay is out of reach: no answer, or only a 5xx that is not about the machine. */
+function isOutOfReach(error: unknown): boolean {
+  if (error instanceof TypeError) return true;
+  const { code, status } = (error ?? {}) as { code?: unknown; status?: unknown };
+  return UNREACHABLE_CODES.has(code) || (code !== "MACHINE_OFFLINE" && typeof status === "number" && status >= 500);
+}
+
 /** A transport origin that is neither a relay of the host nor its verified direct route. */
 export class RelayOriginRefusedError extends Error {
   readonly code = "RELAY_ORIGIN_REFUSED";
@@ -189,6 +199,8 @@ interface RelayDial<T> {
    * there any more and the connection is closed for that, so that the next dial avoids the home.
    */
   open(origin: string, sessionId: string, signal?: AbortSignal, onSilent?: () => void): T | Promise<T>;
+  /** Releases what `open` gave after `signal` had aborted. Absent when there is nothing to release. */
+  close?(late: T): void;
 }
 
 async function dialHome<T>(dial: RelayDial<T>, origin: string, onSilent: () => void): Promise<T> {
@@ -203,7 +215,10 @@ async function dialHome<T>(dial: RelayDial<T>, origin: string, onSilent: () => v
   const opened = async () => {
     const { sessionId } = await dial.allocate(origin, attempt.signal);
     attempt.signal.throwIfAborted();
-    return dial.open(origin, sessionId, attempt.signal, onSilent);
+    const session = await dial.open(origin, sessionId, attempt.signal, onSilent);
+    // The caller has moved on, so nobody else would close it.
+    if (attempt.signal.aborted) dial.close?.(session);
+    return session;
   };
   try {
     return await Promise.race([opened(), timedOut]);
@@ -217,12 +232,15 @@ async function dialHome<T>(dial: RelayDial<T>, origin: string, onSilent: () => v
  * node fails to give a session, the canonical relay is asked once: its answer replaces or clears
  * the route, and its session is used, because it belongs to the relay that was asked. The failed
  * home is then passed over until the route changes or, once HOME_HOLD_MS are over, a canonical
- * answer names it again. Only the dial is repeated. A request that ran on an opened session never is.
+ * answer names it again. A canonical relay that is out of reach cannot serve instead, so then the
+ * next dial tries the home again. Only the dial is repeated. A request that ran on an opened
+ * session never is.
  */
 export async function dialRelay<T>(dial: RelayDial<T>): Promise<T> {
   const key = `${dial.relayOrigin}\u0000${dial.machineId}`;
   const home = dial.route.current();
   const passedOver = failedHomes.get(key);
+  let homeError: unknown;
   if (home && !(passedOver && isSameHome(passedOver.home, home))) {
     const passOver = () => void failedHomes.set(key, { home, until: Date.now() + HOME_HOLD_MS });
     try {
@@ -230,9 +248,15 @@ export async function dialRelay<T>(dial: RelayDial<T>): Promise<T> {
     } catch (error) {
       if (!resolvesAtCanonicalRelay(error)) throw error;
       passOver();
+      homeError = error;
     }
   }
-  const session = await dial.allocate(dial.relayOrigin);
+  const session = await dial.allocate(dial.relayOrigin).catch((error: unknown) => {
+    if (!isOutOfReach(error)) throw error;
+    failedHomes.delete(key);
+    // The node did answer: it has been without its control relay for too long to admit anyone.
+    throw (homeError as { code?: unknown } | undefined)?.code === "ACCOUNT_UNAVAILABLE" ? homeError : error;
+  });
   dial.route.answered(homeRelayOf(session, dial.relayOrigin));
   const failed = failedHomes.get(key);
   if (failed && (Date.now() >= failed.until || !isSameHome(failed.home, dial.route.current()))) failedHomes.delete(key);

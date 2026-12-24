@@ -73,6 +73,8 @@ const ALLOCATION: &Head = b"POST /api/v1/att";
 #[derive(Clone, Copy, PartialEq)]
 enum Loss {
     Nothing,
+    /// New connections are closed at once. The open ones lose nothing.
+    Dials,
     Daemons,
     Everything,
 }
@@ -97,6 +99,9 @@ impl Wire {
         connections.spawn(async move {
             let mut carried = JoinSet::new();
             while let Ok((near, _)) = listener.accept().await {
+                if *lost.borrow() == Loss::Dials {
+                    continue;
+                }
                 carried.spawn(carry(near, port, lost.clone(), Arc::clone(&seen)));
             }
         });
@@ -135,7 +140,7 @@ async fn carry(
     };
     let is_daemon = [CONTROL_CHANNEL, DATA_CHANNEL].contains(&&head);
     let is_lost = |loss: &Loss| match loss {
-        Loss::Nothing => false,
+        Loss::Nothing | Loss::Dials => false,
         Loss::Daemons => is_daemon,
         Loss::Everything => true,
     };
@@ -415,7 +420,8 @@ impl World {
 
     /// Starts this build's web client with `m1` and returns once its terminal is open at the home.
     /// It writes RECOVERED when it has a working terminal again after that one ended.
-    async fn web_client(&self) -> Process {
+    /// `env` selects another variant of the check.
+    async fn web_client(&self, env: &[(&str, &str)]) -> Process {
         let machine = &self.m1.phone.machine;
         let mut bun = Command::new("bun");
         bun.args(["run", "src/remote/relayHomeLoss.check.ts"])
@@ -427,6 +433,7 @@ impl World {
             .env("CHECK_ENROLLMENT_EPOCH", &machine.enrollment_epoch)
             .env("CHECK_NUMBERS_PORT", self.numbers.port.to_string())
             .env("CHECK_PIN", pin(&self.m1.client).await)
+            .envs(env.iter().copied())
             .kill_on_drop(true);
         Process::start("web", bun, "OPEN").await
     }
@@ -654,7 +661,7 @@ async fn lose_the_home(silently: bool) -> Value {
     let desktop = world.desktop().await;
     let mut on_desktop = desktop.open(world.numbers.port).await.unwrap();
     on_desktop.advance(50).await.unwrap();
-    let mut web = world.web_client().await;
+    let mut web = world.web_client(&[]).await;
     let mut neighbour = world.dial(&world.m2, &world.node2.front.origin).await;
     let neighbour = neighbour.as_mut().unwrap();
     let connections = |world: &World| {
@@ -740,9 +747,15 @@ async fn a_control_outage_of_two_minutes_keeps_sessions_and_cached_access() {
     let mut session = signed_in(&world).await.unwrap();
     let desktop = world.desktop().await;
     let mut on_desktop = desktop.open(world.numbers.port).await.unwrap();
+    let mut web = world.web_client(&[("CHECK_WITHOUT_CONTROL", "1")]).await;
 
+    // The first dial of the web client without control fails at its home too, a later one works.
+    world.node1.front.lose(Loss::Dials);
     world.control.stop().await;
     let stopped = Instant::now();
+    web.said("dial 1: ", WAIT).await;
+    world.node1.front.lose(Loss::Nothing);
+    web.said("RECOVERED", RECOVERY).await;
     while stopped.elapsed() < Duration::from_secs(120) {
         session.advance(250).await.unwrap();
     }

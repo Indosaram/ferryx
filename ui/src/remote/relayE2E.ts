@@ -465,6 +465,7 @@ export function openRelayE2ETransport(params: OpenRelayE2ETransportParams): Rela
             onSilent,
           });
         },
+        close: (tunnel) => tunnel.close(),
       });
     } catch (error) {
       if (isPermanentRelayE2EFailure(error)) {

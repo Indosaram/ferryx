@@ -522,6 +522,8 @@ describe("useAccountWorktrees machine discovery and plan limits", () => {
       ["https://node-1.relay.test", "from https://node-1.relay.test"],
       ["https://relay.test", "from https://relay.test"],
     ]);
+    // Only the connection to the home is watched for silence.
+    expect(vi.mocked(openTunnel).mock.calls.slice(0, 2).map(([params]) => typeof params.onSilent)).toEqual(["function", "undefined"]);
     // The canonical answer named no home.
     expect(route.current()).toBeNull();
     unmount();

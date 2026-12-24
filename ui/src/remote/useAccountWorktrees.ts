@@ -438,6 +438,7 @@ export function useAccountWorktrees(
             onSilent,
           })
           : null,
+        close: (late) => late?.close(),
       });
       if (!tunnel) return null;
       if (!isAlive()) {

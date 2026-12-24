@@ -1,6 +1,8 @@
 /**
  * This build's web client while a machine loses its home node. src-tauri/tests/relay_two_node.rs
  * starts it, takes the node away once this has written OPEN, and wants RECOVERED within its limit.
+ * With CHECK_WITHOUT_CONTROL it takes the canonical relay away instead. The terminal then stays
+ * open, so this ends it itself and has to dial.
  * The terminal is a port forward that counts up from 1, so a lost or repeated byte shows.
  */
 import { accountHomeRelayRoute, homeRelayOf } from "../lib/homeRelay";
@@ -89,6 +91,7 @@ interface Terminal {
   readonly live: Promise<void>;
   /** Resolves with the reason once the socket has closed. */
   readonly ended: Promise<string>;
+  close(): void;
 }
 
 function terminal(socket: TunnelWebSocket): Terminal {
@@ -112,7 +115,7 @@ function terminal(socket: TunnelWebSocket): Terminal {
     }
     if (last >= 10) opened();
   };
-  return { live, ended };
+  return { live, ended, close: () => socket.close() };
 }
 
 /** One dial of a terminal. A socket that opens after its time is closed. */
@@ -146,6 +149,12 @@ async function dial(): Promise<Terminal> {
 
 const first = await dial();
 console.log("OPEN");
+if (process.env.CHECK_WITHOUT_CONTROL) {
+  while (await fetch(`${relayOrigin}/healthz`).then(() => true, () => false)) {
+    await new Promise((resolve) => setTimeout(resolve, REDIAL_MS));
+  }
+  first.close();
+}
 console.log(`the terminal closed: ${await first.ended}`);
 for (let attempt = 1; ; attempt += 1) {
   const pause = new Promise((resolve) => setTimeout(resolve, REDIAL_MS));

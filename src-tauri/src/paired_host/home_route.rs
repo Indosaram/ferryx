@@ -8,7 +8,9 @@
 //!
 //! [`dial_origin`] is the only place that picks the origin. A home that does not answer for its
 //! machine is paused, so the retry and the dials after it go to the canonical relay, which reaches
-//! every machine wherever it is homed.
+//! every machine wherever it is homed. A canonical connection made because the home failed serves
+//! for as long as it lives: only new connections try the home again. A canonical relay that fails
+//! during a pause ends it, because the home may be the one that still serves.
 use super::path_select::AttachPath;
 use crate::{
     account::relay_routes::validate_node_origin,
@@ -34,8 +36,10 @@ pub(crate) const FILE_NAME: &str = "paired-routes.v1.json";
 /// Bound on one attempt at a home node that can be made again on the canonical relay. The shortest
 /// callers, the fleet calls, have 5 s in all.
 pub(crate) const HOME_DIAL_BUDGET: Duration = Duration::from_secs(3);
-/// How long a home that did not answer for its machine is left alone. A changed route ends it.
+/// How long a home that did not answer for its machine is left alone after its first failure. The
+/// pause doubles with each failure after that, and a changed route ends it.
 const HOME_PAUSE: Duration = Duration::from_secs(30);
+const HOME_PAUSE_MAX: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Disk {
@@ -62,16 +66,27 @@ struct Slot {
     path: PathBuf,
     route: Option<Route>,
     paused_until: Option<Instant>,
+    /// How many times the home failed since it last served.
+    failures: u32,
 }
 
 impl Slot {
-    /// A pause belongs to the home that did not answer, so it ends only when the home changes.
+    /// Failures belong to the home that did not answer, so a changed home starts without them.
     fn set(&mut self, route: Option<Route>) {
         let home = |route: &Option<Route>| route.as_ref().map(|route| route.home.clone());
         if home(&self.route) != home(&route) {
-            self.paused_until = None;
+            self.clear_failures();
         }
         self.route = route;
+    }
+
+    fn clear_failures(&mut self) {
+        self.paused_until = None;
+        self.failures = 0;
+    }
+
+    fn is_paused(&self, now: Instant) -> bool {
+        self.paused_until.is_some_and(|until| now < until)
     }
 }
 
@@ -130,6 +145,7 @@ pub(crate) fn open(directory: &Path, host_id: &str) {
                 path,
                 route,
                 paused_until: None,
+                failures: 0,
             },
         );
     }
@@ -240,10 +256,7 @@ impl DialOrigin {
 fn dialed_home(host_id: &str) -> Option<HomeRelay> {
     let routes = ROUTES.lock();
     let slot = routes.get(host_id)?;
-    if slot
-        .paused_until
-        .is_some_and(|until| Instant::now() < until)
-    {
+    if slot.is_paused(Instant::now()) {
         return None;
     }
     slot.route.as_ref().map(|route| route.home.clone())
@@ -261,30 +274,51 @@ pub(crate) fn dial_origin(host_id: Option<&str>, relay_origin: &str) -> DialOrig
     }
 }
 
-/// Leaves `home` alone for a while: it did not answer for this machine.
+/// Leaves `home` alone for a while: it did not answer for this machine. Attempts that fail during
+/// a pause began before it, so they count as one failure with the attempt that caused it.
 fn pause(host_id: &str, home: &HomeRelay) {
+    let now = Instant::now();
     if let Some(slot) = ROUTES.lock().get_mut(host_id) {
-        if slot.route.as_ref().is_some_and(|route| route.home == *home) {
-            slot.paused_until = Some(Instant::now() + HOME_PAUSE);
-            tracing::info!(%host_id, home = %home.home_origin, "home relay did not answer for its machine; using the canonical relay");
+        if slot.route.as_ref().is_some_and(|route| route.home == *home) && !slot.is_paused(now) {
+            let pause = (HOME_PAUSE * (1 << slot.failures.min(4))).min(HOME_PAUSE_MAX);
+            slot.paused_until = Some(now + pause);
+            slot.failures = slot.failures.saturating_add(1);
+            tracing::info!(%host_id, home = %home.home_origin, pause_secs = pause.as_secs(), "home relay did not answer for its machine; using the canonical relay");
         }
     }
 }
 
-/// One attempt at a home node. Unless the node served it, the home is paused when the attempt ends,
-/// also when the caller gave up and dropped it.
-pub(crate) struct HomeAttempt {
+/// Lets the next dial try the home again. Its failures still count.
+fn end_pause(host_id: &str) {
+    if let Some(slot) = ROUTES.lock().get_mut(host_id) {
+        slot.paused_until = None;
+    }
+}
+
+fn home_served(host_id: &str, home: &HomeRelay) {
+    if let Some(slot) = ROUTES.lock().get_mut(host_id) {
+        if slot.route.as_ref().is_some_and(|route| route.home == *home) {
+            slot.clear_failures();
+        }
+    }
+}
+
+/// One attempt at the relay that [`dial_origin`] picked. Unless the relay served it, a home is
+/// paused when the attempt ends, and a pause ends when the canonical relay was tried because of it.
+/// An attempt also ends when the caller gives up and drops it.
+pub(crate) struct DialAttempt {
     host_id: String,
-    home: HomeRelay,
+    /// `None` for the canonical relay.
+    home: Option<HomeRelay>,
     /// Set when another path reached the machine first: then an unfinished attempt says nothing.
     overtaken: Option<Arc<AtomicBool>>,
     served: bool,
 }
 
-impl HomeAttempt {
+impl DialAttempt {
     pub(crate) fn start(
         host_id: &str,
-        home: HomeRelay,
+        home: Option<HomeRelay>,
         overtaken: Option<Arc<AtomicBool>>,
     ) -> Self {
         Self {
@@ -300,14 +334,17 @@ impl HomeAttempt {
     }
 }
 
-impl Drop for HomeAttempt {
+impl Drop for DialAttempt {
     fn drop(&mut self) {
         let overtaken = self
             .overtaken
             .as_ref()
             .is_some_and(|overtaken| overtaken.load(Ordering::SeqCst));
-        if !self.served && !overtaken {
-            pause(&self.host_id, &self.home);
+        match &self.home {
+            Some(home) if self.served => home_served(&self.host_id, home),
+            Some(home) if !overtaken => pause(&self.host_id, home),
+            None if !self.served && !overtaken => end_pause(&self.host_id),
+            _ => {}
         }
     }
 }
@@ -327,9 +364,18 @@ impl From<AttachPath> for DialedVia {
 }
 
 impl DialedVia {
-    /// Whether a new request may still use the session. A direct path outlives a relay move.
+    /// Whether a new request may still use the session. A direct path outlives a relay move, and a
+    /// canonical session outlives the pause of a home that has not served since it failed.
     pub(crate) fn is_current(&self, host_id: &str) -> bool {
-        self.path != AttachPath::Relay || self.home == dialed_home(host_id)
+        if self.path != AttachPath::Relay {
+            return true;
+        }
+        if self.home.is_some() {
+            return self.home == dialed_home(host_id);
+        }
+        let routes = ROUTES.lock();
+        let slot = routes.get(host_id);
+        slot.is_none_or(|slot| slot.route.is_none() || slot.failures > 0)
     }
 }
 
@@ -347,6 +393,15 @@ pub(crate) fn home_failed(code: &str) -> bool {
             | "PAIRED_HOST_WRONG_MACHINE"
             | "PAIRED_HOST_INVALID_RESPONSE"
             | "PAIRED_HOST_REMOTE_ERROR"
+    )
+}
+
+/// Whether `code` can mean that the canonical relay is out of reach. It also stands for a machine
+/// that is offline there, which may still be on its home.
+pub(crate) fn canonical_failed(code: &str) -> bool {
+    matches!(
+        code,
+        "HOST_UNAVAILABLE" | "TIMEOUT" | "PAIRED_HOST_REMOTE_ERROR"
     )
 }
 
