@@ -980,45 +980,48 @@ async fn establish_stream_with_path(
                         let (identity, pub_key, epoch) = (&identity, &pub_key, &epoch);
                         let failures = failures.as_ref();
                         let overtaken = Some(direct_attached);
-                        let leg = over_relay(host_id, &relay_origin, overtaken, |dial| async move {
-                            let session_id = allocate_e2e_session(
-                                http, &dial, host_id, bearer, machine_id, kind,
-                            )
-                            .await
-                            .inspect_err(|error| {
-                                record_candidate_failure(failures, path, &error.code);
-                            })?;
-                            let ws_base = dial
-                                .origin
-                                .replacen("https://", "wss://", 1)
-                                .replacen("http://", "ws://", 1);
-                            let url = format!(
-                                "{}/tunnel/opaque/{session_id}",
-                                ws_base.trim_end_matches('/')
-                            );
-                            let unavailable = |cause: String| {
-                                record_candidate_failure(failures, path, cause);
-                                ClientError::local("HOST_UNAVAILABLE")
-                            };
-                            let (ws, _, _) =
-                                crate::remote::tcp_keepalive::connect_relay_websocket(url, None)
+                        let leg =
+                            over_relay(host_id, &relay_origin, overtaken, |dial| async move {
+                                let session_id = allocate_e2e_session(
+                                    http, &dial, host_id, bearer, machine_id, kind,
+                                )
+                                .await
+                                .inspect_err(|error| {
+                                    record_candidate_failure(failures, path, &error.code);
+                                })?;
+                                let ws_base = dial
+                                    .origin
+                                    .replacen("https://", "wss://", 1)
+                                    .replacen("http://", "ws://", 1);
+                                let url = format!(
+                                    "{}/tunnel/opaque/{session_id}",
+                                    ws_base.trim_end_matches('/')
+                                );
+                                let unavailable = |cause: String| {
+                                    record_candidate_failure(failures, path, cause);
+                                    ClientError::local("HOST_UNAVAILABLE")
+                                };
+                                let (ws, _, _) =
+                                    crate::remote::tcp_keepalive::connect_relay_websocket(
+                                        url, None,
+                                    )
                                     .await
                                     .map_err(|error| {
                                         unavailable(format!("relay tunnel dial failed: {error}"))
                                     })?;
-                            super::attach::attach_handshake(
-                                ws,
-                                identity,
-                                pub_key,
-                                machine_id,
-                                &session_id,
-                                epoch,
-                            )
-                            .await
-                            .map_err(|error| {
-                                unavailable(format!("relay attach handshake failed: {error}"))
-                            })
-                        });
+                                super::attach::attach_handshake(
+                                    ws,
+                                    identity,
+                                    pub_key,
+                                    machine_id,
+                                    &session_id,
+                                    epoch,
+                                )
+                                .await
+                                .map_err(|error| {
+                                    unavailable(format!("relay attach handshake failed: {error}"))
+                                })
+                            });
                         return Box::pin(leg)
                             .await
                             .map(|leg| (leg, start.elapsed()))

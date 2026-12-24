@@ -203,7 +203,9 @@ async fn a_streamed_body_of_eight_mebibytes_passes_both_ways_without_being_colle
 
 async fn stream_body(from: &mut TestSocket, to: &mut TestSocket) {
     let piece = |index: usize| {
-        let bytes: Vec<u8> = (0..CHUNK).map(|at| ((index * 31 + at) % 251) as u8).collect();
+        let bytes: Vec<u8> = (0..CHUNK)
+            .map(|at| ((index * 31 + at) % 251) as u8)
+            .collect();
         TMessage::Binary(bytes.into())
     };
     // The first piece arrives although the rest was not even sent.
@@ -226,7 +228,10 @@ async fn stream_body(from: &mut TestSocket, to: &mut TestSocket) {
 async fn a_paired_device_is_judged_by_the_machine_over_its_node() {
     let mut homed = Homed::start(DeploymentMode::SelfHost).await;
     let request = reqwest::Client::new()
-        .post(format!("{}/api/v1/attach/session?e2e=1", homed.world.origin))
+        .post(format!(
+            "{}/api/v1/attach/session?e2e=1",
+            homed.world.origin
+        ))
         .bearer_auth(DEVICE_TOKEN)
         .json(&json!({ "machineId": "m1" }))
         .send();
@@ -263,7 +268,9 @@ async fn a_suspension_ends_a_forwarded_session_mid_stream_with_its_reason() {
     // The owner has more machines than the free plan and the grace period is over. The node does
     // not follow control's events here, so only control can end the session.
     for index in 0..FREE_HOSTS {
-        homed.world.enroll(&format!("filler-{index}"), 100 + index as u8);
+        homed
+            .world
+            .enroll(&format!("filler-{index}"), 100 + index as u8);
     }
     let now = current_time_secs();
     homed
@@ -325,10 +332,16 @@ fn only_control_names_the_address_of_a_client() {
         key.verify(value, &method, path, now)
     };
     assert_eq!(check(&key, &signed, Method::POST, path, now), Some(peer));
-    assert_eq!(check(&key, &signed, Method::POST, path, now + 120), Some(peer));
+    assert_eq!(
+        check(&key, &signed, Method::POST, path, now + 120),
+        Some(peer)
+    );
     assert_eq!(check(&key, &signed, Method::POST, path, now + 121), None);
     assert_eq!(check(&key, &signed, Method::GET, path, now), None);
-    assert_eq!(check(&key, &signed, Method::POST, "/tunnel/opaque/x", now), None);
+    assert_eq!(
+        check(&key, &signed, Method::POST, "/tunnel/opaque/x", now),
+        None
+    );
     for other in [("node-2", "hash-1"), ("node-1", "hash-2")] {
         let other = ForwardKey::new(other.0.into(), other.1.into());
         assert_eq!(check(&other, &signed, Method::POST, path, now), None);
@@ -346,10 +359,7 @@ fn only_control_names_the_address_of_a_client() {
     }
 }
 
-async fn who(
-    peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
-    headers: HeaderMap,
-) -> String {
+async fn who(peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>, headers: HeaderMap) -> String {
     format!("{} {}", peer_ip(peer), headers.contains_key(FORWARD_HEADER))
 }
 
@@ -498,12 +508,12 @@ async fn the_kill_switch_returns_every_machine_and_forwards_nothing() {
     assert_eq!(listed_home(&world.list().await).0, homed.node.origin);
 
     // What a start with FERRYX_RELAY_HOME_ROUTING=0 does.
-    world.relay.set_home_route_refresh(Duration::from_millis(10));
-    world.relay.open_home_route_store(
-        world.account.data_dir.clone(),
-        world.origin.clone(),
-        false,
-    );
+    world
+        .relay
+        .set_home_route_refresh(Duration::from_millis(10));
+    world
+        .relay
+        .open_home_route_store(world.account.data_dir.clone(), world.origin.clone(), false);
     for machine_id in ["m1", "m2"] {
         let route = crate::account::relay_routes::get_route_in(&world.account.data_dir, machine_id);
         assert_eq!(route.unwrap().unwrap().node_id, "node-0");

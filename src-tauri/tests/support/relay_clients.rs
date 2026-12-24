@@ -9,7 +9,9 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use ferryx_lib::paired_host::inventory::HostAttach;
-use ferryx_lib::paired_host::secure_http::{client_attach_dir, open_secure_websocket, SecureTarget};
+use ferryx_lib::paired_host::secure_http::{
+    client_attach_dir, open_secure_websocket, SecureTarget,
+};
 use ferryx_lib::paired_host::service::{PairRequest, PairedHostService, Secret};
 use ferryx_lib::remote::attach_client::{
     attach_opaque_session, load_or_generate_client_attach_identity,
@@ -230,7 +232,11 @@ impl Numbers {
                     let mut pace = tokio::time::interval(Duration::from_millis(20));
                     for number in 1_u64.. {
                         pace.tick().await;
-                        if tcp.write_all(format!("{number}\n").as_bytes()).await.is_err() {
+                        if tcp
+                            .write_all(format!("{number}\n").as_bytes())
+                            .await
+                            .is_err()
+                        {
                             return;
                         }
                     }

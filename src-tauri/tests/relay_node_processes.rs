@@ -583,7 +583,9 @@ async fn a_node_killed_midway_aborts_the_response_and_no_request_is_repeated() {
 
     world.node_process.kill().await.unwrap();
     println!("QA: the node was killed");
-    let rest = timeout(WAIT, client.next()).await.expect("no hanging client");
+    let rest = timeout(WAIT, client.next())
+        .await
+        .expect("no hanging client");
     println!("QA: the client's response ended with {rest:?}");
     assert!(
         matches!(rest, None | Some(Err(_))),
@@ -594,7 +596,10 @@ async fn a_node_killed_midway_aborts_the_response_and_no_request_is_repeated() {
     let status = response.status().as_u16();
     let refused: Value = response.json().await.unwrap();
     println!("QA: the POST got {status} {}", refused["code"]);
-    assert_eq!((status, &refused["code"]), (502, &json!("HOST_UNAVAILABLE")));
+    assert_eq!(
+        (status, &refused["code"]),
+        (502, &json!("HOST_UNAVAILABLE"))
+    );
     hears_nothing(&mut world.directory).await;
     println!("QA: the machine did not get the POST a second time");
 

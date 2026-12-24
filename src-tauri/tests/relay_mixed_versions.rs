@@ -214,7 +214,9 @@ impl<'a> Site<'a> {
         let assign = ["route", "assign", self.machine_id.as_str(), "node-1"];
         self.control.admin(&assign).await?;
         let home = Some(origin.as_str());
-        self.control.homed(&self.login, &self.machine_id, home).await;
+        self.control
+            .homed(&self.login, &self.machine_id, home)
+            .await;
         Ok(node)
     }
 
@@ -274,7 +276,9 @@ impl<'a> Site<'a> {
         let record_id = machine["machineRecordId"].as_str().ok_or("no record id")?;
         let epoch = machine["enrollmentEpoch"].to_string();
         let grant = http()
-            .post(format!("{origin}/api/account/v1/machines/{record_id}/grants"))
+            .post(format!(
+                "{origin}/api/account/v1/machines/{record_id}/grants"
+            ))
             .bearer_auth(&self.login)
             .json(&json!({
                 "machineRecordId": record_id,

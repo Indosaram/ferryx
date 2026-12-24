@@ -877,8 +877,7 @@ impl HomeNode {
 /// The data node `machine_id` is routed to, unless that is control itself or a node that is down
 /// or revoked. A draining node still serves the machines it has.
 fn home_node(conn: &Connection, machine_id: &str) -> Result<Option<HomeNode>, RouteError> {
-    let Some(route) =
-        get_route(conn, machine_id)?.filter(|route| route.node_id != CONTROL_NODE_ID)
+    let Some(route) = get_route(conn, machine_id)?.filter(|route| route.node_id != CONTROL_NODE_ID)
     else {
         return Ok(None);
     };
