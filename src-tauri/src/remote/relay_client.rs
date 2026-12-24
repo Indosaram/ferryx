@@ -1755,7 +1755,11 @@ impl RelayClient {
         // Each gateway connection is registered with the attached device's key for as long as it
         // is open, so the gateway can tell it from a plain loopback caller.
         let registry = crate::remote::session_transport::AttachPeerRegistry::process();
-        crate::remote::session_transport::serve_secure_gateway(secure, move || {
+        let owner = crate::remote::resume_pipe::ResumeOwner {
+            device_key,
+            enrollment_epoch,
+        };
+        crate::remote::session_transport::serve_resumable_gateway(secure, owner, move || {
             let gateway_addr = gateway_addr.clone();
             let registry = Arc::clone(&registry);
             async move {

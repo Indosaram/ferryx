@@ -17,8 +17,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::remote::discovery::tailscale::{is_tailnet_ip, verify_tailscale_peer};
 use crate::remote::relay_client::DATA_HANDSHAKE_TIMEOUT;
+use crate::remote::resume_pipe::ResumeOwner;
 use crate::remote::session_transport::{
-    connect_registered_gateway, establish_session, serve_secure_gateway, AttachPeerRegistry,
+    connect_registered_gateway, establish_session, serve_resumable_gateway, AttachPeerRegistry,
     SessionTransport,
 };
 
@@ -118,7 +119,11 @@ async fn serve_direct_attach(socket: axum::extract::ws::WebSocket, deps: Arc<Att
     };
     let gateway_addr = deps.gateway_addr.clone();
     let registry = Arc::clone(&deps.attach_peers);
-    let _ = serve_secure_gateway(secure, move || {
+    let owner = ResumeOwner {
+        device_key,
+        enrollment_epoch,
+    };
+    let _ = serve_resumable_gateway(secure, owner, move || {
         let gateway_addr = gateway_addr.clone();
         let registry = Arc::clone(&registry);
         async move { connect_registered_gateway(gateway_addr, device_key, &registry).await }

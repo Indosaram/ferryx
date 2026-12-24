@@ -1,13 +1,19 @@
-//! Multiplexes many gateway streams over one Noise-encrypted `SecureStream`.
+//! Multiplexes many gateway streams over one encrypted attach session.
 //!
 //! Both relay opaque sessions (`remote/relay_client.rs`) and direct/SSH-forwarded attach sessions
 //! (`remote/attach_router.rs`) pass their completed `SecureStream` through
-//! `session_transport::serve_secure_gateway`. If the first decrypted frame equals
+//! `session_transport::serve_resumable_gateway` (WebRTC, which offers no FXMUX2, through
+//! `serve_secure_gateway`). If the first decrypted frame equals
 //! [`RELAY_MUX_HELLO`], the daemon answers [`RELAY_MUX_HELLO_OK`] and runs [`serve_mux`], opening
 //! a fresh loopback TCP connection to the local gateway for each mux channel. Any other first
 //! frame is treated as a legacy single-stream HTTP/1.1 connection and proxied unchanged.
 //!
-//! Wire format inside each decrypted Noise message:
+//! A first frame starting with [`RELAY_MUX_RESUME_HELLO`] (FXMUX2) asks for a mux that outlives
+//! the attach session: it runs on a resumable stream ([`ResumePipe`]) which one attach session
+//! after another carries (relay-path-quality D8, D9).
+//!
+//! Wire format of one mux frame, which is one Noise message under FXMUX1 and follows a
+//! `u32 BE` length on the resumable stream under FXMUX2:
 //!
 //! ```text
 //! u32 BE channel_id | u8 kind | payload
@@ -21,19 +27,35 @@
 use crate::remote::attach_crypto::{
     read_frame_or_end, write_frame, AttachError, SecureStream, MAX_ATTACH_FRAME,
 };
+use crate::remote::resume_pipe::{
+    is_valid_resume_id, Attachment, AttachmentExit, ResumeIo, ResumeOwner, ResumePipe,
+    ResumeRefusal, ResumeRegistry,
+};
+use crate::remote::session_transport::proxy_secure_to_gateway;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::sync::{broadcast, mpsc, watch, Notify};
+use tokio::task::JoinHandle;
 
 pub const RELAY_MUX_HELLO: &[u8] = b"FXMUX1\r\n";
 pub const RELAY_MUX_HELLO_OK: &[u8] = b"FXMUX1OK\r\n";
+/// FXMUX2 hello prefix: it is followed by the [`ResumeOp`] byte and the 32-digit stream id.
+pub const RELAY_MUX_RESUME_HELLO: &[u8] = b"FXMUX2\r\n";
+pub const RELAY_MUX_RESUME_OK: &[u8] = b"FXMUX2OK\r\n";
+/// FXMUX2 refusal prefix: it is followed by the [`ResumeDenial`] byte.
+pub const RELAY_MUX_RESUME_NO: &[u8] = b"FXMUX2NO\r\n";
+/// Plaintext in flight between an attach session and the resumable stream it carries. Small, so a
+/// keystroke does not queue behind bulk output here (D13).
+const RESUME_SPLICE_BUFFER: usize = 32 * 1024;
+/// How long a finished attachment may take to push its last frames onto the network.
+const RESUME_FLUSH_LIMIT: Duration = Duration::from_secs(1);
 pub const RELAY_MUX_SEGMENT: usize = 32 * 1024;
 pub const RELAY_MUX_MAX_CHANNELS: usize = 1024;
 pub const RELAY_MUX_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -105,6 +127,264 @@ pub fn decode_mux_frame(bytes: &[u8]) -> Option<(u32, MuxKind, &[u8])> {
     let channel = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     let kind = MuxKind::from_u8(bytes[4])?;
     Some((channel, kind, &bytes[5..]))
+}
+
+/// What a FXMUX2 hello asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ResumeOp {
+    Open = 0,
+    Resume = 1,
+}
+
+/// Why a host answers `FXMUX2NO`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ResumeDenial {
+    Unknown = 1,
+    Limit = 2,
+    Disabled = 3,
+}
+
+impl From<ResumeRefusal> for ResumeDenial {
+    fn from(refusal: ResumeRefusal) -> Self {
+        match refusal {
+            ResumeRefusal::Unknown => Self::Unknown,
+            ResumeRefusal::Limit => Self::Limit,
+        }
+    }
+}
+
+/// The host's answer to a FXMUX2 hello.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumeReply {
+    Accepted,
+    Denied(ResumeDenial),
+    /// Anything else: a host without FXMUX2 passed the hello to its HTTP gateway.
+    Unsupported,
+}
+
+pub fn resume_hello(op: ResumeOp, id: &str) -> Vec<u8> {
+    [RELAY_MUX_RESUME_HELLO, &[op as u8][..], id.as_bytes()].concat()
+}
+
+fn parse_resume_hello(frame: &[u8]) -> Option<(ResumeOp, &str)> {
+    let (&op, id) = frame.strip_prefix(RELAY_MUX_RESUME_HELLO)?.split_first()?;
+    let op = match op {
+        0 => ResumeOp::Open,
+        1 => ResumeOp::Resume,
+        _ => return None,
+    };
+    let id = std::str::from_utf8(id).ok()?;
+    is_valid_resume_id(id).then_some((op, id))
+}
+
+pub fn parse_resume_reply(frame: &[u8]) -> ResumeReply {
+    if frame == RELAY_MUX_RESUME_OK {
+        return ResumeReply::Accepted;
+    }
+    match frame.strip_prefix(RELAY_MUX_RESUME_NO) {
+        Some([1]) => ResumeReply::Denied(ResumeDenial::Unknown),
+        Some([2]) => ResumeReply::Denied(ResumeDenial::Limit),
+        Some([3]) => ResumeReply::Denied(ResumeDenial::Disabled),
+        _ => ResumeReply::Unsupported,
+    }
+}
+
+/// Whether this process offers and serves resumable muxes; `FERRYX_RELAY_MUX_RESUME=0` turns
+/// them off.
+pub fn mux_resume_enabled() -> bool {
+    !matches!(
+        std::env::var("FERRYX_RELAY_MUX_RESUME").as_deref(),
+        Ok("0" | "false" | "FALSE")
+    )
+}
+
+/// The resumable streams this process serves and whether it accepts FXMUX2 at all.
+pub(crate) struct ResumeHost {
+    pub(crate) streams: ResumeRegistry,
+    pub(crate) enabled: bool,
+}
+
+impl ResumeHost {
+    /// The one of this process, so the registry limits hold across every session (D15).
+    pub(crate) fn process() -> Arc<Self> {
+        static HOST: LazyLock<Arc<ResumeHost>> = LazyLock::new(|| {
+            Arc::new(ResumeHost {
+                streams: ResumeRegistry::default(),
+                enabled: mux_resume_enabled(),
+            })
+        });
+        Arc::clone(&HOST)
+    }
+}
+
+/// An attach session that has taken over a resumable stream.
+pub(crate) struct SecureAttachment {
+    attachment: Attachment<DuplexStream>,
+    splice: JoinHandle<Result<(), AttachError>>,
+    _splice_abort: AbortOnDrop,
+}
+
+impl SecureAttachment {
+    /// Exchanges positions over `secure` and takes `pipe` over from its previous attachment,
+    /// which keeps serving until then. The stream's bytes are spliced through a small in-memory
+    /// pipe, so they cross the session encrypted like any other payload.
+    pub(crate) async fn attach<S>(
+        secure: SecureStream<S>,
+        pipe: &ResumePipe,
+    ) -> Result<Self, AttachmentExit>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let (near, far) = tokio::io::duplex(RESUME_SPLICE_BUFFER);
+        let splice = tokio::spawn(proxy_secure_to_gateway(secure, far));
+        let splice_abort = AbortOnDrop(splice.abort_handle());
+        let attachment = pipe.attach(near).await?;
+        Ok(Self {
+            attachment,
+            splice,
+            _splice_abort: splice_abort,
+        })
+    }
+
+    /// Carries the stream until this session stops doing so. Dropping the future detaches it.
+    pub(crate) async fn run(mut self) -> AttachmentExit {
+        let exit = self.attachment.run().await;
+        // The attachment's end of the pipe is closed now; the splice forwards what is left.
+        match tokio::time::timeout(RESUME_FLUSH_LIMIT, &mut self.splice).await {
+            Ok(Ok(Err(error))) => tracing::debug!(%error, "resume attachment: session ended"),
+            Ok(Err(error)) => tracing::warn!(%error, "resume attachment: session task failed"),
+            Ok(Ok(Ok(()))) => {}
+            Err(_) => tracing::debug!("resume attachment: session did not flush in time"),
+        }
+        exit
+    }
+}
+
+/// Answers a FXMUX2 hello and carries the stream it names over this session until the session or
+/// the stream ends. The mux itself runs in a task of its own, so ending this session, including by
+/// dropping this future, only detaches it.
+pub(crate) async fn serve_resumable_session<S, G, F, Fut>(
+    mut secure: SecureStream<S>,
+    hello: &[u8],
+    host: &ResumeHost,
+    owner: ResumeOwner,
+    connect_gateway: F,
+) -> Result<(), AttachError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    G: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = io::Result<G>> + Send + 'static,
+{
+    let opened = match parse_resume_hello(hello) {
+        None => Err(ResumeDenial::Unknown),
+        Some(_) if !host.enabled => Err(ResumeDenial::Disabled),
+        Some((ResumeOp::Open, id)) => host
+            .streams
+            .open(id, owner)
+            .map(|(pipe, io)| {
+                tokio::spawn(serve_stream_mux(io, connect_gateway));
+                (ResumeOp::Open, pipe)
+            })
+            .map_err(ResumeDenial::from),
+        Some((ResumeOp::Resume, id)) => host
+            .streams
+            .resume(id, &owner)
+            .map(|pipe| (ResumeOp::Resume, pipe))
+            .map_err(ResumeDenial::from),
+    };
+    let (op, pipe) = match opened {
+        Ok(opened) => opened,
+        Err(denial) => {
+            tracing::info!(reason = denial as u8, "resumable relay mux refused");
+            return secure
+                .send_frame(&[RELAY_MUX_RESUME_NO, &[denial as u8][..]].concat())
+                .await;
+        }
+    };
+    secure.send_frame(RELAY_MUX_RESUME_OK).await?;
+    let attached = SecureAttachment::attach(secure, &pipe).await;
+    let exit = match attached {
+        Ok(attachment) => {
+            if op == ResumeOp::Resume {
+                tracing::info!("resumable relay mux resumed on a new attach session");
+            }
+            attachment.run().await
+        }
+        Err(exit) => exit,
+    };
+    if !matches!(exit, AttachmentExit::Ended(_)) {
+        tracing::info!(?exit, "resumable relay mux detached");
+    }
+    Ok(())
+}
+
+/// Serves the mux on a resumable stream until that stream ends. Attach sessions come and go
+/// underneath, so no idle timeout applies: the stream's own limits end it (D15).
+async fn serve_stream_mux<G, F, Fut>(io: ResumeIo, connect_gateway: F)
+where
+    G: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = io::Result<G>> + Send + 'static,
+{
+    let (stream_rx, stream_tx) = tokio::io::split(io);
+    if let Err(error) =
+        serve_frames(stream_rx, stream_tx, MuxCipher::Stream, connect_gateway, None).await
+    {
+        tracing::debug!(%error, "resumable relay mux ended");
+    }
+}
+
+/// How mux frames travel, each behind a `u32 BE` length: as one Noise message of an attach session
+/// (FXMUX1), or as they are on a resumable stream whose attachments are encrypted (FXMUX2).
+#[derive(Clone)]
+enum MuxCipher {
+    Noise(Arc<Mutex<snow::TransportState>>),
+    Stream,
+}
+
+impl MuxCipher {
+    fn noise(transport: snow::TransportState) -> Self {
+        Self::Noise(Arc::new(Mutex::new(transport)))
+    }
+
+    /// The longest frame the peer may send.
+    fn max_wire(&self) -> usize {
+        match self {
+            Self::Noise(_) => MAX_ATTACH_FRAME + 16,
+            Self::Stream => MAX_ATTACH_FRAME,
+        }
+    }
+
+    fn seal(&self, plaintext: Vec<u8>) -> Result<Vec<u8>, snow::Error> {
+        match self {
+            Self::Noise(transport) => {
+                let mut wire = vec![0u8; plaintext.len() + 16];
+                let mut state = transport.lock().unwrap_or_else(|p| p.into_inner());
+                let written = state.write_message(&plaintext, &mut wire)?;
+                wire.truncate(written);
+                Ok(wire)
+            }
+            Self::Stream => Ok(plaintext),
+        }
+    }
+
+    fn open(&self, wire: Vec<u8>) -> Result<Vec<u8>, AttachError> {
+        match self {
+            Self::Noise(transport) => {
+                let mut plaintext = vec![0u8; wire.len().max(1)];
+                let mut state = transport.lock().unwrap_or_else(|p| p.into_inner());
+                let read = state
+                    .read_message(&wire, &mut plaintext)
+                    .map_err(|error| AttachError::DecryptFailed(error.to_string()))?;
+                plaintext.truncate(read);
+                Ok(plaintext)
+            }
+            Self::Stream => Ok(wire),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -272,7 +552,7 @@ impl FairQueue {
 
 async fn run_writer<W: AsyncWrite + Unpin>(
     mut writer: W,
-    transport: Arc<Mutex<snow::TransportState>>,
+    cipher: MuxCipher,
     queue: Arc<FairQueue>,
 ) {
     while let Some(plaintext) = queue.pop_next().await {
@@ -280,21 +560,11 @@ async fn run_writer<W: AsyncWrite + Unpin>(
             queue.mark_dead();
             return;
         }
-        let encrypted = {
-            let mut cipher = vec![0u8; plaintext.len() + 16];
-            let mut state = transport.lock().unwrap_or_else(|p| p.into_inner());
-            match state.write_message(&plaintext, &mut cipher) {
-                Ok(written) => {
-                    cipher.truncate(written);
-                    cipher
-                }
-                Err(_) => {
-                    queue.mark_dead();
-                    return;
-                }
-            }
+        let Ok(wire) = cipher.seal(plaintext) else {
+            queue.mark_dead();
+            return;
         };
-        if write_frame(&mut writer, &encrypted).await.is_err() {
+        if write_frame(&mut writer, &wire).await.is_err() {
             queue.mark_dead();
             return;
         }
@@ -421,14 +691,35 @@ where
     F: Fn() -> Fut + Send + Sync + 'static,
     Fut: Future<Output = io::Result<G>> + Send + 'static,
 {
-    let (mut stream_rx, stream_tx) = tokio::io::split(secure.inner);
-    let transport = Arc::new(Mutex::new(secure.transport));
-    let queue = FairQueue::new();
-    let writer_task = tokio::spawn(run_writer(
+    let (stream_rx, stream_tx) = tokio::io::split(secure.inner);
+    let cipher = MuxCipher::noise(secure.transport);
+    serve_frames(
+        stream_rx,
         stream_tx,
-        Arc::clone(&transport),
-        Arc::clone(&queue),
-    ));
+        cipher,
+        connect_gateway,
+        Some(idle_timeout),
+    )
+    .await
+}
+
+/// The mux itself, on any carrier of mux frames. `idle_timeout` ends a mux that hears nothing.
+async fn serve_frames<R, W, G, F, Fut>(
+    mut stream_rx: R,
+    stream_tx: W,
+    cipher: MuxCipher,
+    connect_gateway: F,
+    idle_timeout: Option<Duration>,
+) -> Result<(), AttachError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+    G: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = io::Result<G>> + Send + 'static,
+{
+    let queue = FairQueue::new();
+    let writer_task = tokio::spawn(run_writer(stream_tx, cipher.clone(), Arc::clone(&queue)));
     let _writer_abort = AbortOnDrop(writer_task.abort_handle());
 
     let channels: InboundChannels = Arc::new(Mutex::new(HashMap::new()));
@@ -442,27 +733,22 @@ where
     let mut channel_tasks = tokio::task::JoinSet::new();
 
     let read_result = loop {
-        let raw = match tokio::time::timeout(
-            idle_timeout,
-            read_frame_or_end(&mut stream_rx, MAX_ATTACH_FRAME + 16),
-        )
-        .await
-        {
-            Ok(Ok(Some(frame))) => frame,
-            Ok(Ok(None)) => break Ok(()),
-            Ok(Err(error)) => break Err(error),
-            Err(_) => break Ok(()),
+        let read = read_frame_or_end(&mut stream_rx, cipher.max_wire());
+        let received = match idle_timeout {
+            Some(limit) => match tokio::time::timeout(limit, read).await {
+                Ok(received) => received,
+                Err(_) => break Ok(()),
+            },
+            None => read.await,
         };
-        let plaintext = {
-            let mut buf = vec![0u8; raw.len().max(1)];
-            let mut state = transport.lock().unwrap_or_else(|p| p.into_inner());
-            match state.read_message(&raw, &mut buf) {
-                Ok(n) => {
-                    buf.truncate(n);
-                    buf
-                }
-                Err(error) => break Err(AttachError::DecryptFailed(error.to_string())),
-            }
+        let raw = match received {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break Ok(()),
+            Err(error) => break Err(error),
+        };
+        let plaintext = match cipher.open(raw) {
+            Ok(plaintext) => plaintext,
+            Err(error) => break Err(error),
         };
         let Some((channel, kind, payload)) = decode_mux_frame(&plaintext) else {
             break Err(AttachError::DecryptFailed("malformed mux frame".into()));
@@ -651,7 +937,7 @@ impl RelayMuxClient {
         }
 
         let (stream_rx, stream_tx) = tokio::io::split(secure.inner);
-        let transport = Arc::new(Mutex::new(secure.transport));
+        let cipher = MuxCipher::noise(secure.transport);
         let queue = FairQueue::new();
         let probe_now = Arc::new(Notify::new());
         let client = Arc::new(Self {
@@ -672,13 +958,13 @@ impl RelayMuxClient {
 
         let writer_handle = tokio::spawn(run_writer(
             stream_tx,
-            Arc::clone(&transport),
+            cipher.clone(),
             Arc::clone(&queue),
         ))
         .abort_handle();
         let reader_handle = tokio::spawn(client_read_task(
             stream_rx,
-            Arc::clone(&transport),
+            cipher,
             Arc::downgrade(&client),
         ))
         .abort_handle();
@@ -854,27 +1140,19 @@ impl RelayMuxClient {
 
 async fn client_read_task<R: AsyncRead + Unpin>(
     mut reader: R,
-    transport: Arc<Mutex<snow::TransportState>>,
+    cipher: MuxCipher,
     mux: std::sync::Weak<RelayMuxClient>,
 ) {
     loop {
-        let raw = match read_frame_or_end(&mut reader, MAX_ATTACH_FRAME + 16).await {
+        let raw = match read_frame_or_end(&mut reader, cipher.max_wire()).await {
             Ok(Some(frame)) => frame,
             Ok(None) | Err(_) => break,
         };
         let Some(mux) = mux.upgrade() else {
             return;
         };
-        let plaintext = {
-            let mut buf = vec![0u8; raw.len().max(1)];
-            let mut state = transport.lock().unwrap_or_else(|p| p.into_inner());
-            match state.read_message(&raw, &mut buf) {
-                Ok(n) => {
-                    buf.truncate(n);
-                    buf
-                }
-                Err(_) => break,
-            }
+        let Ok(plaintext) = cipher.open(raw) else {
+            break;
         };
         let Some((channel, kind, payload)) = decode_mux_frame(&plaintext) else {
             break;
