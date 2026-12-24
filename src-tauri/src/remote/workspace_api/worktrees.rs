@@ -904,7 +904,10 @@ pub async fn mutate_worktree(
                         context.check()?;
                         authorize(state, headers)?;
                         side_effect_started = true;
-                        let removal = manager.safe_delete(&path);
+                        // Retirement keeps the branch checked out; the manager detaches it
+                        // before deleting the branch.
+                        let delete_branch = payload.delete_branch == Some(true);
+                        let removal = manager.delete_worktree_and_branch(&path, delete_branch);
                         if matches!(
                             removal,
                             Err(WorktreeError::WorktreeRemovedPruneFailed { .. })
@@ -920,47 +923,35 @@ pub async fn mutate_worktree(
                                 .details
                                 .insert("branchDeleted".into(), serde_json::json!(false));
                             OperationOutcome::Error { error: partial }
+                        } else if delete_branch && removal.is_err() && !path.exists() {
+                            // The branch the removed row was on, legacy or current.
+                            let branch = match event_row.branch.as_deref() {
+                                Some(branch) => branch
+                                    .strip_prefix("refs/heads/")
+                                    .unwrap_or(branch)
+                                    .to_string(),
+                                None => manager
+                                    .branch_name_for(
+                                        &payload.workspace_id,
+                                        &payload.worktree.slug,
+                                    )
+                                    .map_err(domain)?,
+                            };
+                            let mut partial =
+                                error("WORKTREE_REMOVED_BRANCH_RETAINED", &request_id);
+                            partial
+                                .details
+                                .insert("worktreeRemoved".into(), serde_json::json!(true));
+                            partial
+                                .details
+                                .insert("branchDeleted".into(), serde_json::json!(false));
+                            partial
+                                .details
+                                .insert("branch".into(), serde_json::json!(branch));
+                            OperationOutcome::Error { error: partial }
                         } else {
                             removal.map_err(domain)?;
-                            if payload.delete_branch == Some(true) {
-                                // Delete the branch the removed row was on, legacy or current.
-                                let branch = match event_row.branch.as_deref() {
-                                    Some(branch) => branch
-                                        .strip_prefix("refs/heads/")
-                                        .unwrap_or(branch)
-                                        .to_string(),
-                                    None => manager
-                                        .branch_name_for(
-                                            &payload.workspace_id,
-                                            &payload.worktree.slug,
-                                        )
-                                        .map_err(domain)?,
-                                };
-                                if crate::worktree::git_branch_delete(
-                                    manager.repo_root(),
-                                    &branch,
-                                    false,
-                                )
-                                .is_err()
-                                {
-                                    let mut partial =
-                                        error("WORKTREE_REMOVED_BRANCH_RETAINED", &request_id);
-                                    partial
-                                        .details
-                                        .insert("worktreeRemoved".into(), serde_json::json!(true));
-                                    partial
-                                        .details
-                                        .insert("branchDeleted".into(), serde_json::json!(false));
-                                    partial
-                                        .details
-                                        .insert("branch".into(), serde_json::json!(branch));
-                                    OperationOutcome::Error { error: partial }
-                                } else {
-                                    OperationOutcome::NoContent
-                                }
-                            } else {
-                                OperationOutcome::NoContent
-                            }
+                            OperationOutcome::NoContent
                         }
                     } else {
                         if !manager.is_git_backed() {
