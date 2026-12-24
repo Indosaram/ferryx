@@ -580,24 +580,26 @@ async fn a_machine_without_a_channel_is_still_watched() {
 }
 
 #[tokio::test]
-async fn control_learns_of_a_daemon_whose_admission_a_snapshot_crossed() {
-    let mut node = Node::start(DeploymentMode::SelfHost, QUIET).await;
-    node.follow().await;
-    until(|| node.gateway.memory.lock().control_answers).await;
+async fn control_keeps_a_daemon_it_admitted_while_the_node_made_its_list() {
+    let node = Node::start(DeploymentMode::SelfHost, QUIET).await;
     let known = || node.control.relay.nodes().admitted("m1").is_some();
-
     node.way.set(Line::HoldsAdmission);
     let crossed = async {
         until(|| node.way.asked("held") == 1).await;
-        let asked = node.way.asked("snapshot");
-        node.gateway.resync.notify_one();
-        // It does not name the machine, so control forgets the admission.
-        until(|| node.way.asked("snapshot") > asked && !known()).await;
+        // The node has no answer for m1 yet, so its list does not name it.
+        node.gateway.snapshot(&node.relay).await.unwrap();
+        assert!(known(), "a client can come right after the admission");
         node.way.set(Line::Up);
     };
     let (daemon, ()) = tokio::join!(node.daemon(), crossed);
     let _daemon = daemon.unwrap();
-    until(known).await;
+    node.gateway.snapshot(&node.relay).await.unwrap();
+    assert!(known());
+
+    // The admission has ended, so now a list without m1 means that it is gone.
+    node.gateway.memory.lock().machines.clear();
+    node.gateway.snapshot(&node.relay).await.unwrap();
+    assert!(!known());
 }
 
 #[tokio::test]

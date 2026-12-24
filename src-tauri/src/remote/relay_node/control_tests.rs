@@ -318,6 +318,7 @@ impl Control {
                 channel_generation: Some(1),
             }],
             sessions: vec![token_hash("session-1")],
+            settled: None,
         };
         self.ok("snapshot", serde_json::to_value(body).unwrap())
             .await

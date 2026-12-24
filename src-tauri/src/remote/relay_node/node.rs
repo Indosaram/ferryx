@@ -3,7 +3,7 @@
 //!
 //! A node has no account store and no signing key. What it cannot learn from control it refuses.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -136,8 +136,8 @@ struct Memory {
     /// Counts admissions; also the source of channel generations. It starts at the time of day, so
     /// that a restarted node goes on above the generations control may still know.
     admissions: u64,
-    /// Counts the snapshots that were asked for, so an admission knows whether one crossed it.
-    snapshots: u64,
+    /// The channel generations of the admissions that control has not answered yet.
+    admitting: BTreeSet<u64>,
     /// Whether the last request got an answer from the node API.
     control_answers: bool,
     failed_at: Option<Instant>,
@@ -564,8 +564,11 @@ impl RemoteAccountGateway {
             let request = SnapshotRequest {
                 machines,
                 sessions: sessions.into_iter().collect(),
+                settled: memory
+                    .admitting
+                    .first()
+                    .map_or(Some(memory.admissions), |oldest| oldest.checked_sub(1)),
             };
-            memory.snapshots += 1;
             (request, memory.admissions, memory.evictions)
         };
         let answer: SnapshotAnswer = match self.ask("snapshot", &request, REQUEST_TIMEOUT).await? {
@@ -844,10 +847,12 @@ impl AccountGateway for RemoteAccountGateway {
         let route_epoch = request
             .route_epoch
             .ok_or_else(|| no_answer("the daemon named no route epoch"))?;
-        let (channel_generation, snapshots) = {
+        let channel_generation = {
             let mut memory = self.memory.lock();
             memory.admissions += 1;
-            (memory.admissions, memory.snapshots)
+            let generation = memory.admissions;
+            memory.admitting.insert(generation);
+            generation
         };
         let key = GrantKey::Admission {
             machine_id: request.machine_id.clone(),
@@ -860,26 +865,23 @@ impl AccountGateway for RemoteAccountGateway {
             route_epoch,
             channel_generation,
         };
-        let grant = self
+        let granted = self
             .permit(key, "admit", &body, |answer: AdmitAnswer| {
                 match answer.public_key == request.public_key {
                     true => Ok((answer.ends_in_secs, answer.enrollment_id)),
                     false => Err(()),
                 }
             })
-            .await?
-            .map_err(|()| no_answer("control answered for another key"))?;
+            .await;
         let mut memory = self.memory.lock();
+        memory.admitting.remove(&channel_generation);
+        let grant = granted?.map_err(|()| no_answer("control answered for another key"))?;
         // An admission its daemon gave up can end after the next one.
         let is_latest = memory
             .machines
             .get(&request.machine_id)
             .is_none_or(|held| held.channel_generation < Some(channel_generation));
         if is_latest {
-            // That snapshot did not name the machine, so control may have forgotten it again.
-            if memory.snapshots != snapshots {
-                self.resync.notify_one();
-            }
             memory.machines.insert(
                 request.machine_id,
                 Admitted {

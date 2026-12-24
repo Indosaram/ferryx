@@ -613,6 +613,7 @@ async fn snapshot(
     body: Bytes,
 ) -> NodeResult<SnapshotAnswer> {
     let request: SnapshotRequest = parse(body).await?;
+    let settled = request.settled;
     let link = api.link(&node);
     let _turn = link.turn.write().await;
 
@@ -659,6 +660,10 @@ async fn snapshot(
         sessions.remove(session);
     }
     view.sessions = sessions;
+    let crossed: HashMap<String, Held> = std::mem::take(&mut view.machines)
+        .into_iter()
+        .filter(|(_, held)| settled.is_some_and(|settled| held.channel_generation > Some(settled)))
+        .collect();
     view.machines = standings
         .iter()
         .filter(|standing| standing.access != MachineAccess::Revoked)
@@ -674,6 +679,7 @@ async fn snapshot(
             (standing.machine_id.clone(), held)
         })
         .collect();
+    view.machines.extend(crossed);
     view.recheck.clear();
     view.state = Some(store.node.state);
     answer(SnapshotAnswer {

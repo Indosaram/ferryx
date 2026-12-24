@@ -136,6 +136,10 @@ pub struct SnapshotRequest {
     /// SHA-256 (lowercase hex) of every account session the node holds an answer for.
     #[serde(default)]
     pub sessions: Vec<String>,
+    /// Every admission up to this channel generation had ended when the node made this list. A
+    /// later one may be missing in it, so control keeps what it admitted since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
