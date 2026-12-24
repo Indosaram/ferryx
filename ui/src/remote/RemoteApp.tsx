@@ -60,7 +60,7 @@ import {
 import { BUILD_STAMP } from "../lib/buildStamp";
 import { stripTabs } from "./RemoteTerminalTabStrip";
 import { sidebarAttentionByMachine } from "./remoteSidebarLive";
-import { isMobileCompanion } from "../lib/clientRuntime";
+import { isIosCompanion, isMobileCompanion } from "../lib/clientRuntime";
 import { MobileTopBar, type MobileTopBarActivityState } from "./chat/MobileTopBar";
 import {
   harnessDescriptor,
@@ -93,6 +93,7 @@ import {
   type FileViewerTarget,
 } from "./RemoteFileViewerSheet";
 import { listedWorktreeSessions, type RemoteSidebarTarget } from "./RemoteSidebar";
+import { PhoneAlertsSettings } from "../components/settings/NotificationsSection";
 import { useApplyAppearanceSettings } from "../lib/appearanceSettings";
 import { RemoteAppearanceButton, RemoteAppearanceSheet } from "./appearance/RemoteAppearanceSheet";
 import { muteSessionPush, type PushRequest } from "../lib/pushSubscription";
@@ -2110,6 +2111,7 @@ export const RemoteHostConnection: React.FC<{
   const [menuOpen, setMenuOpen] = useState(false);
   /** Where the open Actions sheet shows the terminal's own options. */
   const [terminalOptionsSlot, setTerminalOptionsSlot] = useState<HTMLDivElement | null>(null);
+  const [phoneAlertsOpen, setPhoneAlertsOpen] = useState(false);
   const [appearanceOpen, setAppearanceOpen] = useState(false);
   const [chatPreferencesOpen, setChatPreferencesOpen] = useState(false);
   const [creationError, setCreationError] = useState<string | null>(null);
@@ -8303,6 +8305,8 @@ export const RemoteHostConnection: React.FC<{
     : null;
   const headlessBrowserSupported = chatGateway?.capabilities.includes(HEADLESS_BROWSER_CAPABILITY) === true;
   const canOpenBrowser = canOpenBrowserView(Boolean(token), browserSessions.length, chatGateway?.capabilities);
+  /* Only the iOS shell registers a push token (`request_push_permission` answers null elsewhere). */
+  const phoneAlertsSupported = isIosCompanion();
   const CONNECTION_SHORT: Record<string, string> = {
     relay: "Relay",
     lan: "LAN",
@@ -9743,6 +9747,7 @@ export const RemoteHostConnection: React.FC<{
         onNewWorktree={phoneHome ? undefined : createWorktree}
         onOpenMachines={phoneHome || isAccountMode ? undefined : () => setHostDrawerOpen(true)}
         onOpenBrowser={phoneHome ? undefined : (canOpenBrowser ? () => setViewMode("browser") : undefined)}
+        onOpenPhoneAlerts={phoneHome ? undefined : token && phoneAlertsSupported ? () => setPhoneAlertsOpen(true) : undefined}
         onOpenPreview={phoneHome ? undefined : (token ? () => setPreviewOpen(true) : undefined)}
         onOpenAppearance={phoneHome ? undefined : () => setAppearanceOpen(true)}
         onOpenChatPreferences={phoneHome ? undefined : () => setChatPreferencesOpen(true)}
@@ -9860,6 +9865,20 @@ export const RemoteHostConnection: React.FC<{
         </label>
       </MobileSheet>
 
+      {token ? (
+        <MobileSheet
+          open={phoneAlertsOpen}
+          onOpenChange={setPhoneAlertsOpen}
+          title="Phone alerts"
+          ariaLabel="Phone alerts"
+          testId="phone-alerts-sheet"
+        >
+          <div className="px-2 pb-3">
+            <PhoneAlertsSettings request={phonePushRequest} />
+          </div>
+        </MobileSheet>
+      ) : null}
+
       <MobileSheet
         open={newWorktreeOpen}
         onOpenChange={setNewWorktreeOpen}
@@ -9936,6 +9955,7 @@ export const RemoteHostConnection: React.FC<{
           onOpenChange={setAccountSheetOpen}
           email={accountEmail}
           onOpenAppearance={() => setAppearanceOpen(true)}
+          onOpenPhoneAlerts={token && phoneAlertsSupported ? () => setPhoneAlertsOpen(true) : undefined}
           onSignOut={handleSignOut}
           onDelete={(confirmEmail) =>
             deleteAccount(getStoredAccountTokenOrigin() || relayUrl, accountSessionToken ?? "", confirmEmail)
