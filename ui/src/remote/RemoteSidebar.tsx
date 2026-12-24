@@ -1000,8 +1000,14 @@ export function RemoteSidebar(sidebar: RemoteSidebarProps) {
   const hasExternalFilter = sidebar.externalFilter !== undefined;
   const query = sidebar.externalFilter ? sidebar.externalFilter.query : ownQuery;
   const selectedMachineId = sidebar.externalFilter ? sidebar.externalFilter.selectedMachineId : ownSelectedMachineId;
-  const allSections = sidebar.view === "worktrees" ? sidebar.sections : sidebar.sections.slice(0, 1);
   const touch = sidebar.density === "touch";
+  // At desktop width the tabs and the panel belong to no computer: the panel already reads whichever
+  // host serves the supervisor, so one computer going off or coming back must not take it away or
+  // remount an open chat. With no list at all, the first computer's message shows instead.
+  const sharedPanel = !touch && sidebar.supervisor && sidebar.onViewChange && sidebar.sections.some((section) => section.model && section.signals)
+    ? { content: sidebar.supervisor.content, onViewChange: sidebar.onViewChange }
+    : null;
+  const allSections = sidebar.view === "worktrees" || sharedPanel ? sidebar.sections : sidebar.sections.slice(0, 1);
   const groupedTouch = touch && sidebar.groupedTouch === true;
   const onlineSectionCount = allSections.filter((section) => section.state !== "offline").length;
   const showInlineFilterControls = !groupedTouch && !hasExternalFilter;
@@ -1029,12 +1035,6 @@ export function RemoteSidebar(sidebar: RemoteSidebarProps) {
       </SidebarHoverCardProvider>
     );
   }
-  // At desktop width the tabs and the panel belong to no computer: the panel already reads whichever
-  // host serves the supervisor, so one computer going off or coming back must not take it away or
-  // remount an open chat. With no list at all, the first computer's message shows instead.
-  const sharedPanel = !touch && sidebar.supervisor && sidebar.onViewChange && sidebar.sections.some((section) => section.model && section.signals)
-    ? { content: sidebar.supervisor.content, onViewChange: sidebar.onViewChange }
-    : null;
   const list = visibleSections.map((section, index) => (
     <MachineSection
       key={section.machineId}
@@ -1052,7 +1052,8 @@ export function RemoteSidebar(sidebar: RemoteSidebarProps) {
         {sidebar.status}
         <SidebarViewTabs view={sidebar.view} onViewChange={sharedPanel.onViewChange} padTop />
         <SidebarSupervisorRegion active={supervising}>{sharedPanel.content}</SidebarSupervisorRegion>
-        {supervising ? null : list}
+        {/* Hidden, not unmounted: each computer's filter survives a look at the panel. */}
+        <div hidden={supervising || undefined} className={supervising ? "hidden" : "contents"}>{list}</div>
       </SidebarHoverCardProvider>
     );
   }
