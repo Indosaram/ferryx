@@ -5,6 +5,7 @@ use crate::ssh::bridge::*;
 use crate::ssh::helper_setup::HelperLocation;
 use crate::ssh::runtime::RemoteEnvironment;
 use crate::ssh::SshHost;
+use std::time::Duration;
 pub use ferryx_terminal::{RemoteFailure, RemoteFailureKind};
 use serde::Deserialize;
 use serde::Serialize;

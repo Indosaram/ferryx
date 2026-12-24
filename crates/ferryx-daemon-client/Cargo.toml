@@ -27,6 +27,7 @@ ferryx-paired-host = { path = "../ferryx-paired-host" }
 ferryx-remote-core = { path = "../ferryx-remote-core" }
 ferryx-terminal = { path = "../ferryx-terminal" }
 ferryx-terminal-types = { path = "../ferryx-terminal-types" }
+parking_lot = "0.12"
 base64 = "0.23"
 bytes = "1.12"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
