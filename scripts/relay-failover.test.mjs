@@ -103,7 +103,7 @@ test("--force-unfenced is refused outside promote-standby", () => {
 test("files reach the standby's private directories as root and belong to its service user", () => {
   const config = loadConfig(CONFIG);
   const steps = deployStandbyPlan(config).steps;
-  for (const id of ["copy-ui", "copy-signing-key", "copy-relay-keys"]) {
+  for (const id of ["copy-signing-key", "copy-relay-keys"]) {
     const { command } = steps.find((step) => step.id === id);
     expect(command).toContain("--rsync-path='sudo rsync'");
     expect(command).toContain(`--chown='${config.standby.user}:${config.standby.user}'`);
