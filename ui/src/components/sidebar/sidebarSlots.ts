@@ -167,20 +167,3 @@ export function summarizeProjectActivity(
   });
   return combineActivitySummaries(summaries, hasUnread);
 }
-
-/**
- * Footer aggregate (ui/DESIGN.md section 4 rule 10): each worktree counts once, needs input
- * outranking running as in the row state slot. Zero parts are omitted; both zero is empty.
- */
-export function sidebarFooterSummary(activities: Iterable<ActivitySummary | undefined>): string {
-  let running = 0;
-  let waiting = 0;
-  for (const activity of activities) {
-    if (activity?.hasWaiting) waiting += 1;
-    else if (activity?.hasWorking) running += 1;
-  }
-  return [
-    running > 0 ? `${running} running` : null,
-    waiting > 0 ? `${waiting} needs input` : null,
-  ].filter(Boolean).join(" · ");
-}

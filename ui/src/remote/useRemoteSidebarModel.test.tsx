@@ -405,7 +405,7 @@ describe("useRemoteSidebarModel", () => {
     cleanup();
     draw(plain!.model!);
     expect(screen.queryByTestId("sidebar-sync-status")).toBeNull();
-    expect(screen.getByTestId("sidebar-status-footer")).toBeTruthy();
+    expect(screen.queryByTestId("sidebar-status-footer")).toBeNull();
     expect(screen.getAllByText("ferryx").length).toBeGreaterThan(0);
   });
 
@@ -480,7 +480,7 @@ describe("useRemoteSidebarModel", () => {
     };
     const working = { workingCount: 1, waitingCount: 0, doneCount: 0, runningCount: 1, hasWorking: true, hasWaiting: false, hasDone: false, hasUnread: false };
     const signals = { activityByWorktreeKey: { "daemon:pro-ferryx\u0000/pro/ferryx": working } };
-    expect(sidebarLiveState(model, signals, "").footer).toBe("1 running");
+    expect(sidebarLiveState(model, signals, "").projects.ferryx).toMatchObject({ kind: "working", state: "working" });
 
     const kept = dropMembersShownElsewhere(model, "m-air", new Set(["m-air", "m-pro"]));
     expect(kept.projects).toHaveLength(1);
@@ -493,7 +493,6 @@ describe("useRemoteSidebarModel", () => {
     expect(project.filterLabels).toEqual(["ferryx"]);
     expect(project.worktrees.map((row) => row.path)).toEqual(["/air/ferryx"]);
     const live = sidebarLiveState(kept, signals, "");
-    expect(live.footer).toBe("");
     expect(live.projects.ferryx).toEqual({ kind: "none" });
     // The filter no longer finds this project by the dropped member's host.
     expect(sidebarLiveState(kept, signals, "Pro").projects).toEqual({});
