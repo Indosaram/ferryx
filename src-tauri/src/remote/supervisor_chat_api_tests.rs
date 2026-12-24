@@ -83,7 +83,7 @@ impl Gateway {
     fn token(&self, permission: DevicePermission, scope: DeviceAccessScope) -> String {
         let auth = &self.state().auth_manager;
         let pin = auth
-            .create_scoped_pairing_code(permission, scope)
+            .issue_test_grant(permission, scope)
             .expect("pin");
         auth.exchange_pairing_code(&pin, "supervisor chat fixture")
             .expect("token")

@@ -29,7 +29,7 @@ async fn fixture() -> Fixture {
     let state = server.remote_state().clone();
     let pin = state
         .auth_manager
-        .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+        .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
         .unwrap();
     let (control, _) = state
         .auth_manager

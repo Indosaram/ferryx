@@ -14,7 +14,7 @@
 use crate::daemon::server::DaemonServer;
 use crate::paired_host::{
     client::{MachineClient, Operation, OperationRequest, OperationResult, PairedDagStream},
-    service::{PairRequest, PairedHostService, Secret},
+    service::PairedHostService,
 };
 use crate::remote::{
     auth::{DeviceAccessScope, DevicePermission},
@@ -36,7 +36,6 @@ struct Fixture {
     tasks: tokio::task::JoinSet<()>,
     host: Arc<DaemonServer>,
     host_state: Arc<crate::remote::state::RemoteGatewayState>,
-    coordinator: crate::remote::relay_client::PairingCoordinator,
     origin: String,
     paired_service: PairedHostService,
 }
@@ -88,12 +87,6 @@ impl Fixture {
         })
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let coordinator = host_state
-            .relay_pairing
-            .read()
-            .as_ref()
-            .map(|pairing| pairing.coordinator.clone())
-            .ok_or_else(|| anyhow::anyhow!("relay coordinator not published"))?;
 
         let paired_service = PairedHostService::open_test_loopback(desktop_data);
 
@@ -101,30 +94,18 @@ impl Fixture {
             tasks,
             host,
             host_state,
-            coordinator,
             origin,
             paired_service,
         })
     }
 
     async fn pair(&self) -> anyhow::Result<crate::paired_host::inventory::HostView> {
-        let issued = self
-            .coordinator
-            .generate_scoped_pairing(
-                Duration::from_secs(60),
-                DevicePermission::Control,
-                DeviceAccessScope::Machine,
-            )
-            .await
-            .map_err(anyhow::Error::msg)?;
-        self.paired_service
-            .pair(PairRequest {
-                relay_origin: self.origin.clone(),
-                pin: Secret(issued.pin),
-                display_label: "dag fixture host".into(),
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!(e.code))
+        crate::paired_host::test_e2e_relay::pair_gateway(
+            &self.paired_service,
+            &self.host_state,
+            &self.origin,
+        )
+        .await
     }
 
     async fn close(mut self) {

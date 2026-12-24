@@ -4,9 +4,14 @@ use crate::daemon::client::DaemonClient;
 use crate::paired_host::{
     client::{Operation, OperationRequest, OperationResult},
     inventory::HostView,
-    service::{PairRequest, Secret},
+    service::PairedHostService,
+    test_e2e_relay::{pair_running_host, relay_ready},
 };
+use crate::remote::{auth::AuthManager, relay_client::RelayClient};
 use anyhow::{ensure, Context};
+
+/// A running gateway's own relay link and device grants.
+type Gateway = (RelayClient, AuthManager);
 
 struct Fixture {
     tasks: tokio::task::JoinSet<()>,
@@ -42,7 +47,10 @@ impl Fixture {
         });
         Ok(format!("http://{address}"))
     }
-    async fn native(&mut self, root: PathBuf) -> anyhow::Result<DaemonClient> {
+    async fn native(
+        &mut self,
+        root: PathBuf,
+    ) -> anyhow::Result<(DaemonClient, PairedHostService)> {
         let data = root.join("native");
         let server = crate::ipc::run_blocking(move || {
             let mut server =
@@ -53,6 +61,7 @@ impl Fixture {
         })
         .await
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let service = server.paired_hosts.clone();
         let socket = root.join(format!(
             "n-{}.sock",
             &uuid::Uuid::new_v4().simple().to_string()[..8]
@@ -66,13 +75,9 @@ impl Fixture {
                 clients.spawn(async move { server.handle_client(stream).await });
             }
         });
-        Ok(DaemonClient::new_with_socket(socket))
+        Ok((DaemonClient::new_with_socket(socket), service))
     }
-    async fn gateway(
-        &mut self,
-        data: PathBuf,
-        origin: String,
-    ) -> anyhow::Result<crate::remote::relay_client::PairingCoordinator> {
+    async fn gateway(&mut self, data: PathBuf, origin: String) -> anyhow::Result<Gateway> {
         let (server, identity) = crate::ipc::run_blocking(move || {
             let server =
                 DaemonServer::new_with_paths(Some(data.join("config")), Some(data.join("auth")));
@@ -127,12 +132,12 @@ impl Fixture {
             gateway.trim_start_matches("http://"),
         )
         .with_auth_manager((*state.auth_manager).clone());
-        let coordinator = relay.pairing_coordinator();
+        let running = relay.clone();
         self.tasks.spawn(async move {
             let _owner = server;
-            relay.run().await;
+            running.run().await;
         });
-        Ok(coordinator)
+        Ok((relay, (*state.auth_manager).clone()))
     }
     async fn close(mut self) -> anyhow::Result<()> {
         tokio::time::timeout(Duration::from_secs(10), self.tasks.shutdown()).await?;
@@ -159,26 +164,11 @@ impl Fixture {
     }
 }
 async fn pair(
-    client: &DaemonClient,
+    service: &PairedHostService,
     origin: &str,
-    coordinator: &crate::remote::relay_client::PairingCoordinator,
+    (relay, auth): &Gateway,
 ) -> anyhow::Result<HostView> {
-    let pin = coordinator
-        .generate_scoped_pairing(
-            Duration::from_secs(30),
-            DevicePermission::Control,
-            crate::remote::auth::DeviceAccessScope::Machine,
-        )
-        .await
-        .map_err(anyhow::Error::msg)?;
-    client
-        .paired_host_pair(PairRequest {
-            relay_origin: origin.into(),
-            pin: Secret(pin.pin),
-            display_label: "isolated gateway".into(),
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!(e.code))
+    pair_running_host(service, relay, auth, origin, DeviceAccessScope::Machine).await
 }
 async fn operation(
     client: &DaemonClient,
@@ -252,9 +242,9 @@ async fn exercise(root: &Path, fixture: &mut Fixture) -> anyhow::Result<()> {
     )?;
     let a = fixture.gateway(root.join("a"), origin.clone()).await?;
     let b = fixture.gateway(root.join("b"), origin.clone()).await?;
-    let client = fixture.native(root.to_owned()).await?;
-    let host_a = pair(&client, &origin, &a).await?;
-    let host_b = pair(&client, &origin, &b).await?;
+    let (client, service) = fixture.native(root.to_owned()).await?;
+    let host_a = pair(&service, &origin, &a).await?;
+    let host_b = pair(&service, &origin, &b).await?;
     ensure!(host_a.host_id != host_b.host_id, "hosts aliased");
     let plain = root.join("same-path");
     let path = plain.clone();
@@ -330,17 +320,9 @@ async fn exercise(root: &Path, fixture: &mut Fixture) -> anyhow::Result<()> {
     );
     let a = fixture.gateway(root.join("a"), origin.clone()).await?;
     let b = fixture.gateway(root.join("b"), origin.clone()).await?;
-    let client = fixture.native(root.to_owned()).await?;
-    // Issuance completion is an event-driven control-channel readiness barrier.
-    for coordinator in [&a, &b] {
-        coordinator
-            .generate_scoped_pairing(
-                Duration::from_secs(30),
-                DevicePermission::Control,
-                crate::remote::auth::DeviceAccessScope::Machine,
-            )
-            .await
-            .map_err(anyhow::Error::msg)?;
+    let (client, _) = fixture.native(root.to_owned()).await?;
+    for (relay, _) in [&a, &b] {
+        relay_ready(relay).await?;
     }
     for (host, expected) in [&host_a, &host_b].into_iter().zip(&mapped) {
         let response = operation(&client, host, Operation::Projects).await?;

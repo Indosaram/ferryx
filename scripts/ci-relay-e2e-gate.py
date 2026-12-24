@@ -13,8 +13,6 @@ import sys
 
 TARGETS = (
     "attach_handshake_hides_sentinel_from_relay",
-    "relay_pairing_generation_regression",
-
 )
 SGR = re.compile(r"\x1b\[[0-9;]*m")
 RUNNING = re.compile(r"^\s*Running tests[/\\](?P<name>[A-Za-z0-9_]+)\.rs\b")

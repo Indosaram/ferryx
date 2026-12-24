@@ -1,7 +1,6 @@
-//! In-crate owner CLI surface fixture. Wire under daemon::server with cfg(test, unix).
-//! The outer test launches a dedicated test-binary process with private roots.
-//! Cargo builds the CLI alongside the integration targets; no canonical daemon
-//! discovery is permitted.
+//! In-crate gateway surface fixture. Wire under daemon::server with cfg(test, unix).
+//! The outer test launches a dedicated test-binary process with private roots; no canonical
+//! daemon discovery is permitted.
 use super::*;
 use anyhow::{ensure, Context};
 use serde::Deserialize;
@@ -12,21 +11,12 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
-#[path = "a13_issuer_repeat_fixture.rs"]
-mod issuer_repeat;
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Exchange {
     token: String,
     device: crate::remote::auth::DeviceInfo,
     machine_id: String,
-}
-
-// Deliberately no Debug: a failed assertion must not print issued credentials.
-struct CliOutput {
-    pin: String,
-    authority: String,
 }
 
 // `kill` lives at `/bin/kill` on macOS and `/usr/bin/kill` on Linux
@@ -80,68 +70,6 @@ impl Drop for OwnedGroup {
     }
 }
 
-async fn owner_cli(
-    binary: &Path,
-    root: &Path,
-    machine: bool,
-    auth: &crate::remote::auth::AuthManager,
-) -> anyhow::Result<CliOutput> {
-    let mut command = tokio::process::Command::new(binary);
-    command.arg("pair").arg("generate");
-    if machine {
-        command.args(["--access", "machine"]);
-    }
-    command
-        .env("HOME", root.join("home"))
-        .env("FERRYX_DATA_DIR", root.join("data"))
-        .env("FERRYX_RUNTIME_DIR", root.join("runtime"))
-        .env_remove("FERRYX_MACHINE_TOKEN")
-        .env_remove("FERRYX_RELAY_URL")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let child = command.spawn().context("launch private owner CLI")?;
-    let pid = child.id().context("owned CLI PID")?;
-    let output = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output()).await;
-
-    let output = output.context("bounded CLI completion")??;
-    ensure!(
-        output.status.code() == Some(2),
-        "owner CLI must exit with status 2 when PIN issuance is retired"
-    );
-    let stderr = String::from_utf8(output.stderr).context("CLI stderr encoding")?;
-    ensure!(
-        stderr.contains("ACCOUNT_LOGIN_REQUIRED"),
-        "owner CLI must output ACCOUNT_LOGIN_REQUIRED"
-    );
-    let expected = if machine {
-        crate::remote::auth::DeviceAccessScope::Machine
-    } else {
-        crate::remote::auth::DeviceAccessScope::Mirror
-    };
-    let token = format!(
-        "account-grant-token-{}-{}",
-        if machine { "machine" } else { "mirror" },
-        rand::random::<u64>()
-    );
-    auth.register_scoped_pairing_capability(
-        &token,
-        crate::remote::auth::DevicePermission::Control,
-        expected,
-    )
-    .expect("register scoped pairing capability");
-    let authority = if machine {
-        "Access: machine (account grant)"
-    } else {
-        "Access: mirror (account grant)"
-    };
-    println!("A03 CLI pid={pid} exited=2 reaped=true");
-    Ok(CliOutput {
-        pin: token,
-        authority: authority.into(),
-    })
-}
-
 async fn handshake(socket: &Path, expected_capabilities: &[&str]) -> anyhow::Result<()> {
     let stream = tokio::net::UnixStream::connect(socket).await?;
     let (read, mut write) = stream.into_split();
@@ -186,7 +114,6 @@ async fn handshake(socket: &Path, expected_capabilities: &[&str]) -> anyhow::Res
 
 async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str> {
     let mut capabilities = vec![
-        "machinePairingV1",
         "sshPasswordV1",
         "dagStreamingV1",
         crate::daemon::protocol::BINARY_STREAM_CAPABILITY,
@@ -265,7 +192,7 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     capabilities
 }
 
-async fn scenario(binary: &Path, root: &Path, machine: bool) -> anyhow::Result<()> {
+async fn scenario(root: &Path, machine: bool) -> anyhow::Result<()> {
     use crate::remote::auth::DeviceAccessScope;
     let runtime = root.join("runtime");
     for path in [&runtime, &root.join("home"), &root.join("data/remote")] {
@@ -336,13 +263,10 @@ async fn scenario(binary: &Path, root: &Path, machine: bool) -> anyhow::Result<(
             "vaultBrokerV1 expectation disagrees with broker readiness"
         );
         handshake(&socket, &local_capabilities).await?;
-        let issued = owner_cli(binary, root, machine, &server.remote_state.auth_manager).await?;
         let expected = if machine { DeviceAccessScope::Machine } else { DeviceAccessScope::Mirror };
-        // Prose is captured for human review, not pinned by a wording assertion.
-        ensure!(!issued.authority.contains(&issued.pin), "authority output leaks PIN");
-        let authority = issued.authority.lines().find(|line| line.starts_with("Access:"))
-            .context("CLI authority display missing")?;
-        println!("A03 AUTHORITY {authority}");
+        let grant = server.remote_state.auth_manager
+            .issue_test_grant(DevicePermission::Control, expected)
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
         let client = reqwest::Client::builder().no_proxy()
             .redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(8)).build()?;
         let address = server.remote_state.bound_address.read().clone().context("gateway bound address")?;
@@ -350,9 +274,8 @@ async fn scenario(binary: &Path, root: &Path, machine: bool) -> anyhow::Result<(
         let response = client.post(format!("{gateway}/api/v1/pair/exchange"))
             .header("content-type", "application/json")
             .body(serde_json::to_vec(&serde_json::json!({
-                "code": issued.pin,
-                "pin": issued.pin,
-                "deviceName": "A03 owner CLI",
+                "code": grant,
+                "deviceName": "A03 owner",
                 "accessScope": "machine",
                 "permission": "control",
                 "clientType": "desktop"
@@ -362,13 +285,6 @@ async fn scenario(binary: &Path, root: &Path, machine: bool) -> anyhow::Result<(
         let exchange: Exchange = serde_json::from_slice(&response.bytes().await?)?;
         ensure!(exchange.device.access_scope == expected, "exchange scope upgraded");
         ensure!(exchange.device.permission == DevicePermission::Control, "permission mismatch");
-        issuer_repeat::repeat_after_redemption(
-            binary,
-            root,
-            &gateway,
-            &server.remote_state.auth_manager,
-        )
-        .await?;
         let capability_url = format!("{gateway}/api/v1/capabilities");
         ensure!(client.get(&capability_url).send().await?.status() == 401, "anonymous capability admitted");
         let caps = client.get(&capability_url).bearer_auth(&exchange.token).send().await?;
@@ -427,7 +343,7 @@ async fn scenario(binary: &Path, root: &Path, machine: bool) -> anyhow::Result<(
                 capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_CAPABILITY);
             }
             capabilities.extend(crate::daemon::protocol::TEAM_MACHINE_CAPABILITIES);
-            // The owner CLI pairs the host owner (Machine+Control, no account machine id), so mail is offered.
+            // The grant pairs the host owner (Machine+Control, no account machine id), so mail is offered.
             capabilities.push(crate::daemon::mail_service::MAIL_CAPABILITY);
             serde_json::json!(capabilities)
         } else if machine_terminal_ready {
@@ -506,12 +422,12 @@ async fn scenario(binary: &Path, root: &Path, machine: bool) -> anyhow::Result<(
 }
 
 #[test]
-fn a03_private_owner_cli_surface() -> anyhow::Result<()> {
+fn a03_private_gateway_surface() -> anyhow::Result<()> {
     // This entry must be explicitly invoked in an isolated process, not skipped
     // into a falsely green normal suite when fixture prerequisites are absent.
     let Some(root) = std::env::var_os("A03_PRIVATE_ROOT") else {
         let root = tempfile::Builder::new()
-            .prefix("a03-cli-")
+            .prefix("a03-gw-")
             .tempdir_in("/tmp")?;
         let private_root = root.path().canonicalize()?;
         for directory in [
@@ -527,7 +443,6 @@ fn a03_private_owner_cli_surface() -> anyhow::Result<()> {
             std::fs::create_dir(private_root.join(directory))?;
         }
         let exe = std::env::current_exe()?;
-        let binary = crate::test_support::ferryx_cli_binary();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -535,14 +450,13 @@ fn a03_private_owner_cli_surface() -> anyhow::Result<()> {
             let mut command = tokio::process::Command::new(exe);
             command
                 .args([
-                    "daemon::server::a03_owner_cli_fixture::a03_private_owner_cli_surface",
+                    "daemon::server::a03_gateway_fixture::a03_private_gateway_surface",
                     "--exact",
                     "--nocapture",
                 ])
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
                 .env("A03_PRIVATE_ROOT", &private_root)
-                .env("A03_CLI_BINARY", binary)
                 .env("FERRYX_SESSION_DIR", private_root.join("sessions"))
                 .env(
                     "FERRYX_AGENT_STATE_SOCKET",
@@ -604,7 +518,7 @@ fn a03_private_owner_cli_surface() -> anyhow::Result<()> {
             println!("A03 CLEANUP exact_fixture_pid={pid} reaped=true exit={status}");
             ensure!(
                 status.success(),
-                "isolated owner CLI scenario failed ({status})\n--- child stdout ---\n{child_stdout}\n--- child stderr ---\n{child_stderr}"
+                "isolated gateway scenario failed ({status})\n--- child stdout ---\n{child_stdout}\n--- child stderr ---\n{child_stderr}"
             );
             Ok::<_, anyhow::Error>(())
         });
@@ -624,14 +538,12 @@ fn a03_private_owner_cli_surface() -> anyhow::Result<()> {
         std::env::var_os("FERRYX_MACHINE_TOKEN").is_none(),
         "ambient relay credential refused"
     );
-    let binary =
-        PathBuf::from(std::env::var_os("A03_CLI_BINARY").context("fresh CLI binary required")?);
     for machine in [false, true] {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()?;
-        let result = runtime.block_on(scenario(&binary, &root, machine));
+        let result = runtime.block_on(scenario(&root, machine));
         // Drops all otherwise detached gateway tasks before removing private data.
         runtime.shutdown_timeout(Duration::from_secs(5));
         result?;

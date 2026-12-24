@@ -227,7 +227,7 @@ async fn permission_change_ends_live_sockets_and_keeps_machine_control() {
     assert!(auth.device_revocation(&device.id).is_ok());
 
     let machine = auth
-        .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+        .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
         .unwrap();
     let (_, machine_device) = auth.exchange_pairing_code(&machine, "host").unwrap();
     assert!(matches!(

@@ -275,7 +275,7 @@ impl MachineTestFixture {
 
                 let pin = state
                     .auth_manager
-                    .create_scoped_pairing_code(
+                    .issue_test_grant(
                         DevicePermission::Control,
                         DeviceAccessScope::Machine,
                     )
@@ -287,7 +287,7 @@ impl MachineTestFixture {
 
                 let other_pin = state
                     .auth_manager
-                    .create_scoped_pairing_code(
+                    .issue_test_grant(
                         DevicePermission::Control,
                         DeviceAccessScope::Machine,
                     )

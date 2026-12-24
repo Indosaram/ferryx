@@ -2931,14 +2931,14 @@ async fn test_daemon_remote_worktree_selection_then_grid_terminal_control() {
         .parse()
         .expect("parse bound address");
 
-    let machine_pair_code = match daemon_client
-        .send_request(crate::daemon::protocol::DaemonRequest::RemoteCreateMachinePairingCode)
-        .await
-        .expect("create machine control pairing code")
-    {
-        crate::daemon::protocol::DaemonResponse::RemotePairingCodeOk { code, .. } => code,
-        response => panic!("expected machine pairing code response, got {response:?}"),
-    };
+    let machine_pair_code = server
+        .remote_state()
+        .auth_manager
+        .issue_test_grant(
+            DevicePermission::Control,
+            crate::remote::auth::DeviceAccessScope::Machine,
+        )
+        .expect("issue a machine grant");
     let (machine_pair_status, machine_pair_body) = http_request(
         bound_addr,
         "POST",

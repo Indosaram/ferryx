@@ -619,7 +619,7 @@ mod tests {
     fn a_revoked_token_fails_the_next_authorization_check() {
         let auth = AuthManager::new();
         let pin = auth
-            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
             .expect("machine control pin");
         let (token, device) = auth.exchange_pairing_code(&pin, "hub").expect("exchange");
         let check = || {

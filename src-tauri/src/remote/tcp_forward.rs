@@ -269,7 +269,7 @@ mod tests {
             let pin = fixture
                 .state
                 .auth_manager
-                .create_scoped_pairing_code(permission, scope)
+                .issue_test_grant(permission, scope)
                 .unwrap();
             let (token, _) = fixture
                 .state

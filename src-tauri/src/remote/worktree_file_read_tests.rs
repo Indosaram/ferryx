@@ -720,7 +720,7 @@ async fn a_machine_only_session_reads_as_unknown_to_a_mirror_phone() {
     let pin = fixture
         .state
         .auth_manager
-        .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+        .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
         .unwrap();
     let (machine, _) = fixture
         .state
@@ -937,7 +937,7 @@ async fn headless_machine_catalog_worktree_reads_work_for_machine_devices_and_hi
     let pin = fixture
         .state
         .auth_manager
-        .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+        .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
         .unwrap();
     let (machine, _) = fixture
         .state

@@ -21,7 +21,7 @@ use crate::daemon::{
 use crate::paired_host::{
     client::{MachineClient, Operation, OperationRequest, OperationResult},
     inventory::HostView,
-    service::{PairRequest, PairedHostService, Secret},
+    service::PairedHostService,
 };
 use crate::remote::{
     auth::{DeviceAccessScope, DevicePermission},
@@ -188,30 +188,13 @@ impl Machines {
         })
         .await
         .unwrap();
-        let coordinator = a
-            .remote_state()
-            .relay_pairing
-            .read()
-            .as_ref()
-            .map(|pairing| pairing.coordinator.clone())
-            .expect("A published its relay pairing coordinator");
-        let issued = coordinator
-            .generate_scoped_pairing(
-                Duration::from_secs(60),
-                DevicePermission::Control,
-                DeviceAccessScope::Machine,
-            )
-            .await
-            .unwrap();
-        let host = b
-            .paired_hosts
-            .pair(PairRequest {
-                relay_origin: link.origin.clone(),
-                pin: Secret(issued.pin),
-                display_label: "Machine A".into(),
-            })
-            .await
-            .unwrap_or_else(|error| panic!("B pairs with A: {}", error.code));
+        let host = crate::paired_host::test_e2e_relay::pair_gateway(
+            &b.paired_hosts,
+            a.remote_state(),
+            &link.origin,
+        )
+        .await
+        .expect("B pairs with A");
         assert!(host.online, "pairing reached A");
 
         let workspaces = Arc::clone(
@@ -414,7 +397,7 @@ async fn a_standby_machine_sees_paired_agent_state_changes_live() {
         |_| true,
     )
     .await;
-    assert_eq!(seeded["hostLabel"], "Machine A", "{seeded}");
+    assert_eq!(seeded["hostLabel"], "Fixture host", "{seeded}");
     eprintln!(
         "T4 seeded state={} after_ms={}",
         seeded["state"],

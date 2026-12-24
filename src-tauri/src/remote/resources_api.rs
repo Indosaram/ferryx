@@ -367,7 +367,7 @@ mod tests {
         let auth = Arc::clone(&state.auth_manager);
         let (machine, mirror) = crate::ipc::run_blocking(move || {
             let pin = auth
-                .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+                .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
                 .unwrap();
             let machine = auth.exchange_pairing_code(&pin, "resources").unwrap().0;
             let pin = auth.create_pairing_code(DevicePermission::Control);
@@ -469,12 +469,12 @@ mod tests {
         let auth = Arc::clone(&state.auth_manager);
         let (machine, mirror_view, mirror) = crate::ipc::run_blocking(move || {
             let pin = auth
-                .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+                .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
                 .unwrap();
             let machine = auth.exchange_pairing_code(&pin, "resources").unwrap().0;
             // Machine scope only permits Control permission; View is rejected at pairing time.
             assert!(auth
-                .create_scoped_pairing_code(DevicePermission::View, DeviceAccessScope::Machine)
+                .issue_test_grant(DevicePermission::View, DeviceAccessScope::Machine)
                 .is_err());
             let pin = auth.create_pairing_code(DevicePermission::View);
             let mirror_view = auth.exchange_pairing_code(&pin, "mirror-viewer").unwrap().0;

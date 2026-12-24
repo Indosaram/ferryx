@@ -7218,7 +7218,7 @@ mod transport {
 
             let code = state
                 .auth_manager
-                .create_scoped_pairing_code(
+                .issue_test_grant(
                     DevicePermission::Control,
                     crate::remote::auth::DeviceAccessScope::Machine,
                 )

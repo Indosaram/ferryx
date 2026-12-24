@@ -2842,7 +2842,6 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         crate::ipc::paired_host::cmd_paired_desktop_workspace_id,
         crate::ipc::paired_host::paired_host_capabilities,
         crate::ipc::paired_host::paired_host_read,
-        crate::ipc::paired_host::paired_host_pair,
         crate::ipc::paired_host::paired_host_migrate_legacy,
         crate::ipc::paired_host::paired_host_redeem_grant,
         crate::ipc::paired_host::paired_host_reconcile,
@@ -4191,8 +4190,8 @@ mod tests {
         let config_path = dir.path().join("remote-config.json");
         let auth_path = dir.path().join("remote-auth.json");
 
-        // Pairing from Off now auto-configures Relay. Use the real relay protocol
-        // locally so persistence coverage never depends on the production service.
+        // Use the real relay protocol locally so persistence coverage never depends on the
+        // production service.
         let relay_state = remote::relay_server::RelayState::new_with_key_store(
             vec![],
             dir.path().join("relay-keys.json"),
@@ -4218,12 +4217,19 @@ mod tests {
             Some(config_path.clone()),
             Some(auth_path.clone()),
         ));
-        {
-            let mut config = server.remote_state().config.write();
-            assert_eq!(config.mode, remote::RemoteNetworkMode::Off);
-            config.port = 0;
-            config.relay_url = Some(relay_url.clone());
-        }
+        assert_eq!(
+            server.remote_state().config.read().mode,
+            remote::RemoteNetworkMode::Off
+        );
+        server
+            .configure_gateway(remote::RemoteGatewayConfig {
+                mode: remote::RemoteNetworkMode::Relay,
+                port: 0,
+                relay_url: Some(relay_url.clone()),
+                ..Default::default()
+            })
+            .await
+            .expect("configure relay");
         let server_clone = Arc::clone(&server);
         let server_task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
@@ -4235,14 +4241,11 @@ mod tests {
         });
 
         let client = Arc::new(DaemonClient::new_with_socket(socket_path));
-        let (code, pairing_token, machine_id, effective_relay_url) = client
-            .remote_create_pairing_code_detailed(Some(DevicePermission::Control))
+        let code = client
+            .remote_create_pairing_code(Some(DevicePermission::Control))
             .await
             .expect("create code");
         assert_eq!(code.len(), 6);
-        assert!(pairing_token.is_some());
-        assert!(machine_id.is_some());
-        assert_eq!(effective_relay_url, Some(relay_url.clone()));
         let status = client.remote_get_status().await.expect("configured status");
         assert_eq!(status.mode, remote::RemoteNetworkMode::Relay);
         assert!(status.is_running);

@@ -230,12 +230,6 @@ pub struct EnableRemoteGatewayRequest {
 pub struct CreatePairingCodeResponse {
     pub code: String,
     pub expires_in_seconds: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pairing_token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub machine_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub relay_url: Option<String>,
 }
 
 #[cfg(feature = "desktop")]
@@ -438,73 +432,25 @@ pub async fn cmd_remote_disable(
     cmd_remote_status(manager).await
 }
 
+/// Mints the short-lived code a browser on the local network types into this machine's own page.
 #[cfg(feature = "desktop")]
 #[tauri::command]
 pub async fn cmd_remote_pairing_create(
     manager: State<'_, Arc<RemoteGatewayManager>>,
     permission: Option<DevicePermission>,
 ) -> Result<CreatePairingCodeResponse, IpcError> {
-    let perm = permission.unwrap_or(DevicePermission::Control);
-    match &manager.inner {
+    let code = match &manager.inner {
         RemoteGatewayManagerInner::Daemon(client) => {
-            let (code, pairing_token, machine_id, relay_url) = client
-                .remote_create_pairing_code_detailed(Some(perm))
-                .await?;
-            Ok(CreatePairingCodeResponse {
-                code,
-                expires_in_seconds: 60,
-                pairing_token,
-                machine_id,
-                relay_url,
-            })
+            client.remote_create_pairing_code(permission).await?
         }
-        RemoteGatewayManagerInner::State { state, .. } => {
-            let coordinator = state
-                .relay_pairing
-                .read()
-                .as_ref()
-                .map(|published| published.coordinator.clone());
-            if let Some(coordinator) = coordinator {
-                let info = coordinator
-                    .generate_pairing_with_permission(std::time::Duration::from_secs(60), perm)
-                    .await
-                    .map_err(IpcError::internal)?;
-                let effective_relay = state
-                    .config
-                    .read()
-                    .relay_url
-                    .clone()
-                    .or_else(|| {
-                        std::env::var("FERRYX_RELAY_URL")
-                            .ok()
-                            .filter(|s| !s.trim().is_empty())
-                    })
-                    .or_else(|| Some(crate::remote::relay_server::DEFAULT_RELAY_URL.to_string()));
-                Ok(CreatePairingCodeResponse {
-                    code: info.pin,
-                    expires_in_seconds: 60,
-                    pairing_token: Some(info.pairing_token),
-                    machine_id: Some(info.machine_id),
-                    relay_url: effective_relay,
-                })
-            } else {
-                let code = state.auth_manager.create_pairing_code(perm);
-                let machine_id = crate::remote::auth::canonical_identity_dir()
-                    .ok()
-                    .and_then(|dir| {
-                        crate::remote::auth::load_or_generate_machine_identity(&dir).ok()
-                    })
-                    .map(|id| id.machine_id);
-                Ok(CreatePairingCodeResponse {
-                    code,
-                    expires_in_seconds: 60,
-                    pairing_token: None,
-                    machine_id,
-                    relay_url: None,
-                })
-            }
-        }
-    }
+        RemoteGatewayManagerInner::State { state, .. } => state
+            .auth_manager
+            .create_pairing_code(permission.unwrap_or(DevicePermission::Control)),
+    };
+    Ok(CreatePairingCodeResponse {
+        code,
+        expires_in_seconds: 60,
+    })
 }
 
 #[cfg(feature = "desktop")]

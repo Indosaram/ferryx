@@ -2248,9 +2248,6 @@ pub enum DaemonRequest {
     SshInstallProgress {
         host_id: String,
     },
-    PairedHostPair {
-        request: crate::paired_host::service::PairRequest,
-    },
     PairedHostMigrateLegacy {
         request: crate::paired_host::service::MigrationRequest,
     },
@@ -2276,9 +2273,6 @@ pub enum DaemonRequest {
         host_id: String,
         generation: crate::scoped_contracts::Epoch,
     },
-    /// Separate variant: an old daemon rejects machine issuance instead of
-    /// ignoring an unknown scope field and accidentally issuing a mirror PIN.
-    RemoteCreateMachinePairingCode,
     /// Owner socket only: a machine grant for the SSH login that ran `ferryx-cli remote
     /// ssh-grant`, bound to that client's attach key (`AuthManager::issue_ssh_login_grant`).
     #[serde(rename_all = "camelCase")]
@@ -2290,6 +2284,7 @@ pub enum DaemonRequest {
     RemoteConfigure {
         config: RemoteGatewayConfig,
     },
+    /// The code a browser on this machine's own network types to open its direct gateway.
     #[serde(rename_all = "camelCase")]
     RemoteCreatePairingCode {
         permission: Option<DevicePermission>,
@@ -3457,12 +3452,6 @@ pub enum DaemonResponse {
     #[serde(rename_all = "camelCase")]
     RemotePairingCodeOk {
         code: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pairing_token: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        machine_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        relay_url: Option<String>,
     },
     #[serde(rename_all = "camelCase")]
     RemoteListDevicesOk {
@@ -6567,9 +6556,6 @@ mod tests {
 
         let pair_resp = DaemonResponse::RemotePairingCodeOk {
             code: "123456".to_string(),
-            pairing_token: None,
-            machine_id: None,
-            relay_url: None,
         };
         let pair_json = serde_json::to_string(&pair_resp).expect("serialize pair code");
         assert!(pair_json.contains(r#""code":"123456""#));

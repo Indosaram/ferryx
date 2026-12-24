@@ -12,8 +12,8 @@ use super::{
     parse_open_cli, parse_pair_cli, parse_remote_cli, print_browser_cli_error,
     run_browser_adapter_cli, run_browser_cli, run_browser_cli_on_daemon, run_browser_cli_on_host,
     run_browser_controllers_cli, run_browser_driver_on_host, run_daemon_crash_supervisor,
-    run_daemon_headless, run_daemon_supervisor, run_direct_trust_cli, run_open_cli, run_pair_cli,
-    run_rd_bridge_cli, run_remote_cli, LaunchMode, PairCliOutcome,
+    run_daemon_headless, run_daemon_supervisor, run_direct_trust_cli, run_open_cli,
+    run_pair_list_cli, run_rd_bridge_cli, run_remote_cli, LaunchMode,
 };
 
 /// Which executable is running. Used only where a message names the program.
@@ -136,16 +136,8 @@ fn run_open(args: &[String]) -> i32 {
 }
 
 fn run_pair(args: &[String]) -> i32 {
-    match parse_pair_cli(args).and_then(run_pair_cli) {
-        Ok(PairCliOutcome::Done) => 0,
-        Ok(PairCliOutcome::AccountLoginRequired) => {
-            eprintln!(
-                "ACCOUNT_LOGIN_REQUIRED: PIN issuance was retired. Sign in to the Ferryx account on the \
-                 desktop, issue an enrollment code, and run `ferryx-cli account enroll --code <code>` \
-                 on the machine that should join. The enrollment code expires 10 minutes after issue."
-            );
-            2
-        }
+    match parse_pair_cli(args).and_then(|()| run_pair_list_cli()) {
+        Ok(()) => 0,
         Err(error) => {
             eprintln!("{error}");
             1

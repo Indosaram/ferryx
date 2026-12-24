@@ -47,7 +47,7 @@ async fn followthrough_prune_partial_replays_after_restart() {
                 .unwrap();
             let pin = state
                 .auth_manager
-                .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+                .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
                 .unwrap();
             let token = state
                 .auth_manager
@@ -158,7 +158,7 @@ async fn followthrough_write_failures_non_head_and_prunable_preview() {
                     .unwrap();
                 let pin = state
                     .auth_manager
-                    .create_scoped_pairing_code(
+                    .issue_test_grant(
                         DevicePermission::Control,
                         DeviceAccessScope::Machine,
                     )
@@ -346,7 +346,7 @@ async fn followthrough_delete_publication_blocks_spawn() {
 
     let pin = state
         .auth_manager
-        .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+        .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
         .unwrap();
     let token = state
         .auth_manager
@@ -941,7 +941,7 @@ async fn owner_http_gate_and_eight_admissions() {
             .unwrap();
         let pin = state
             .auth_manager
-            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
             .unwrap();
         let (token, device) = state
             .auth_manager
@@ -997,7 +997,7 @@ async fn owner_http_gate_and_eight_admissions() {
     #[cfg(unix)] {
         let auth = state.auth_manager.clone();
         let fresh = tokio::task::spawn_blocking(move || {
-            let pin = auth.create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine).unwrap();
+            let pin = auth.issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine).unwrap();
             auth.exchange_pairing_code(&pin, "replacement").unwrap().0
         }).await.unwrap();
         for managed_child in [false, true] {
@@ -1130,7 +1130,7 @@ fn interrupted_worktree_owner_child() {
             .unwrap();
         let pin = state
             .auth_manager
-            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
             .unwrap();
         let (token, _) = state
             .auth_manager

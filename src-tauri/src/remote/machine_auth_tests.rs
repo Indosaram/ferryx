@@ -132,7 +132,7 @@ fn a03_owner_machine_purpose_survives_persistence_and_exchange() {
     let path = dir.path().join("auth.json");
     let owner = AuthManager::with_persistence(Some(path.clone()));
     let pin = owner
-        .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+        .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
         .unwrap();
     drop(owner);
     let gateway = AuthManager::with_persistence(Some(path.clone()));
@@ -159,73 +159,10 @@ fn a03_old_persisted_grants_remain_mirror() {
 }
 
 #[test]
-fn a03_cli_requires_explicit_machine_purpose() {
-    use crate::cli::{parse_pair_cli, PairCliCommand};
-    assert_eq!(
-        parse_pair_cli(["ferryx", "pair", "generate"]).unwrap(),
-        PairCliCommand::GeneratePin
-    );
-    assert_eq!(
-        parse_pair_cli(["ferryx", "pair", "generate", "--access", "machine"]).unwrap(),
-        PairCliCommand::GenerateMachinePin
-    );
-    assert!(parse_pair_cli(["ferryx", "pair", "generate", "--access", "invalid"]).is_err());
-}
-
-#[tokio::test]
-async fn a03_rejected_generation_cannot_redeem_machine_authority() {
-    use crate::remote::auth::DeviceAccessScope;
-    use crate::remote::protocol::RegisterPairingPinAck;
-    use crate::remote::relay_client::{PairingCoordinator, RegisterPairingPinRequest};
-    use std::time::Duration;
-    for stale in [true, false] {
-        let auth = AuthManager::new();
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<RegisterPairingPinRequest>(1);
-        let coordinator = PairingCoordinator::new_with_auth("fixture", tx, auth.clone());
-        let generator = tokio::spawn(async move {
-            coordinator
-                .generate_scoped_pairing(
-                    Duration::from_secs(60),
-                    DevicePermission::Control,
-                    DeviceAccessScope::Machine,
-                )
-                .await
-        });
-        let request = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let pin = request.registration.pin.clone();
-        let capability = request.registration.pairing_token.clone();
-        request
-            .ack
-            .send(Ok(RegisterPairingPinAck {
-                generation: if stale {
-                    Some(0)
-                } else {
-                    request.registration.generation
-                },
-                pin: pin.clone(),
-                machine_id: "fixture".into(),
-                status: if stale { "ready" } else { "rejected" }.into(),
-            }))
-            .unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(5), generator)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(result.is_err());
-        assert!(auth.exchange_pairing_code(&pin, "attacker").is_err());
-        assert!(auth.exchange_pairing_code(&capability, "attacker").is_err());
-        assert!(auth.list_devices().is_empty());
-    }
-}
-
-#[test]
 fn a03_machine_view_pin_cannot_issue_a_device() {
     use crate::remote::auth::DeviceAccessScope;
     let auth = AuthManager::new();
-    let pin = auth.create_scoped_pairing_code(DevicePermission::View, DeviceAccessScope::Machine);
+    let pin = auth.issue_test_grant(DevicePermission::View, DeviceAccessScope::Machine);
     let exchange = pin.and_then(|pin| {
         auth.exchange_pairing_code(&pin, "view machine")
             .map_err(|_| crate::remote::auth::MachineGrantError)
@@ -253,28 +190,6 @@ fn a03_machine_view_capability_cannot_issue_a_device() {
             .is_err(),
         "Machine View must not produce a device grant"
     );
-}
-
-#[tokio::test]
-async fn a03_owner_coordinator_rejects_machine_view_without_publication() {
-    use crate::remote::auth::DeviceAccessScope;
-    use crate::remote::relay_client::{PairingCoordinator, RegisterPairingPinRequest};
-    let auth = AuthManager::new();
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<RegisterPairingPinRequest>(1);
-    let coordinator = PairingCoordinator::new_with_auth("fixture", tx, auth.clone());
-    assert!(coordinator
-        .generate_scoped_pairing(
-            std::time::Duration::from_secs(60),
-            DevicePermission::View,
-            DeviceAccessScope::Machine
-        )
-        .await
-        .is_err());
-    assert!(matches!(
-        rx.try_recv(),
-        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
-    ));
-    assert!(auth.list_devices().is_empty());
 }
 
 #[test]

@@ -391,7 +391,7 @@ mod paired_host_compatibility_tests {
     async fn legacy_partial_handshake_capabilities_fall_back_to_get_capabilities() {
         use futures_util::FutureExt;
         let partial_handshake = vec![
-            "machinePairingV1".to_string(),
+            "sshPasswordV1".to_string(),
             LOCAL_SPLIT_LIFECYCLE_CAPABILITY.to_string(),
             "controlV1".to_string(),
         ];
@@ -952,10 +952,14 @@ mod paired_host_compatibility_tests {
             );
         };
         let client = DaemonClient::new_with_socket(socket);
-        let action = client.paired_host_pair(crate::paired_host::service::PairRequest {
+        let action = client.paired_host_redeem_grant(crate::paired_host::service::RedeemGrantRequest {
             relay_origin: "https://relay.example".into(),
-            pin: crate::paired_host::service::Secret("private-pin".into()),
+            machine_id: "machine".into(),
             display_label: "host".into(),
+            pairing_token: crate::paired_host::service::Secret("private-grant".into()),
+            machine_attach_public_key: "key".into(),
+            enrollment_epoch: String::new(),
+            account_session_token: crate::paired_host::service::Secret("private-session".into()),
         });
         let (_, result) =
             tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(peer, action) })
@@ -2178,7 +2182,6 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::PairedHostRead { .. } => "pairedHostRead",
         DaemonRequest::PairedHostSshRoute { .. } => "pairedHostSshRoute",
         DaemonRequest::SshInstallProgress { .. } => "sshInstallProgress",
-        DaemonRequest::PairedHostPair { .. } => "pairedHostPair",
         DaemonRequest::PairedHostMigrateLegacy { .. } => "pairedHostMigrateLegacy",
         DaemonRequest::PairedHostRedeemGrant { .. } => "pairedHostRedeemGrant",
         DaemonRequest::PairedHostClientAttachKey => "pairedHostClientAttachKey",
@@ -2186,7 +2189,6 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::PairedHostAdoptAccountSession { .. } => "pairedHostAdoptAccountSession",
         DaemonRequest::PairedHostForget { .. } => "pairedHostForget",
         DaemonRequest::PairedHostRevoke { .. } => "pairedHostRevoke",
-        DaemonRequest::RemoteCreateMachinePairingCode => "remoteCreateMachinePairingCode",
         DaemonRequest::RemoteIssueSshGrant { .. } => "remoteIssueSshGrant",
         DaemonRequest::RemoteConfigure { .. } => "remoteConfigure",
         DaemonRequest::RemoteCreatePairingCode { .. } => "remoteCreatePairingCode",
@@ -5164,18 +5166,6 @@ impl DaemonClient {
             _ => Err(IpcError::internal(
                 "Daemon does not report SSH install progress",
             )),
-        }
-    }
-    pub async fn paired_host_pair(
-        &self,
-        request: crate::paired_host::service::PairRequest,
-    ) -> crate::paired_host::service::Result<crate::paired_host::inventory::HostView> {
-        match self
-            .paired_host_request(DaemonRequest::PairedHostPair { request })
-            .await?
-        {
-            DaemonResponse::PairedHostPairOk { host } => Ok(host),
-            _ => Err(crate::paired_host::service::ServiceError::unavailable()),
         }
     }
     pub async fn paired_host_migrate_legacy(
@@ -8941,31 +8931,7 @@ impl DaemonClient {
             .send_request(DaemonRequest::RemoteCreatePairingCode { permission })
             .await?;
         match resp {
-            DaemonResponse::RemotePairingCodeOk { code, .. } => Ok(code),
-            DaemonResponse::Error { message, .. } => {
-                Err(IpcError::new(IpcErrorCode::InternalError, message))
-            }
-            _ => Err(IpcError::new(
-                IpcErrorCode::InternalError,
-                "Unexpected daemon response",
-            )),
-        }
-    }
-
-    pub async fn remote_create_pairing_code_detailed(
-        &self,
-        permission: Option<DevicePermission>,
-    ) -> Result<(String, Option<String>, Option<String>, Option<String>), IpcError> {
-        let resp = self
-            .send_request(DaemonRequest::RemoteCreatePairingCode { permission })
-            .await?;
-        match resp {
-            DaemonResponse::RemotePairingCodeOk {
-                code,
-                pairing_token,
-                machine_id,
-                relay_url,
-            } => Ok((code, pairing_token, machine_id, relay_url)),
+            DaemonResponse::RemotePairingCodeOk { code } => Ok(code),
             DaemonResponse::Error { message, .. } => {
                 Err(IpcError::new(IpcErrorCode::InternalError, message))
             }
@@ -9999,7 +9965,7 @@ mod tests {
                     .any(|c| c == crate::daemon::protocol::SSH_TUNNEL_CAPABILITY),
                 expected
             );
-            for prior in ["machinePairingV1", "sshPasswordV1", "dagStreamingV1"] {
+            for prior in ["sshPasswordV1", "dagStreamingV1"] {
                 assert!(capabilities.iter().any(|c| c == prior), "missing {prior}");
             }
         }

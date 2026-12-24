@@ -2021,7 +2021,7 @@ mod tests {
             );
             let code = state
                 .auth_manager
-                .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+                .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
                 .expect("machine pairing code");
             let (token, device) = state
                 .auth_manager

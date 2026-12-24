@@ -311,7 +311,7 @@ async fn fixture() -> ReferenceRouteFixture {
     };
     let control_pin = state
         .auth_manager
-        .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+        .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
         .expect("control pin");
     let (control, _) = state
         .auth_manager
@@ -767,7 +767,10 @@ impl ReferenceRouteFixture {
 #[tokio::test]
 async fn a_reference_chat_submit_through_the_relay_reaches_the_real_pane() {
     use crate::paired_host::inventory::HostAttach;
-    use crate::paired_host::secure_http::{client_attach_public_key, SecureHttpSession};
+    use crate::paired_host::{
+        secure_http::SecureHttpSession, service::PairedHostService,
+        test_e2e_relay::pair_running_host,
+    };
     use crate::remote::relay_client::RelayClient;
     use crate::remote::relay_server::{relay_router, RelayState};
     use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -806,51 +809,30 @@ async fn a_reference_chat_submit_through_the_relay_reaches_the_real_pane() {
         (*fixture.state.auth_manager).clone(),
     )
     .with_enrollment_token("reference-route-enrollment");
-    let coordinator = client.pairing_coordinator();
-    tasks.spawn(async move { client.run().await });
+    let running = client.clone();
+    tasks.spawn(async move { running.run().await });
     let outcome = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(async {
-        // The registration ACK is the readiness barrier; no sleeps or polling.
-        let pin = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            coordinator.generate_pairing(std::time::Duration::from_secs(60)),
+        let service = PairedHostService::open_test_loopback(fixture._root.path().join("desktop"));
+        let host = pair_running_host(
+            &service,
+            &client,
+            &fixture.state.auth_manager,
+            &format!("http://{addr}"),
+            crate::remote::auth::DeviceAccessScope::Machine,
         )
         .await
-        .expect("relay ready deadline")
-        .expect("relay registration ACK");
-        let client_pubkey = crate::ipc::run_blocking(|| {
-            client_attach_public_key().map_err(|error| crate::ipc::IpcError::internal(error.code))
-        })
-        .await
-        .expect("client attach public key");
+        .expect("pair over the relay");
+        let lease = service
+            .test_capture(host.host_id, host.generation)
+            .await
+            .expect("paired credential");
+        let token = lease.token().expect("live credential").to_owned();
+        let attach = lease.attach().expect("attach identity").clone();
         let http = reqwest::Client::builder()
             .no_proxy()
             .timeout(std::time::Duration::from_secs(15))
             .build()
             .expect("http client");
-        let exchange: serde_json::Value = http
-            .post(format!("http://{addr}/api/v1/pair/exchange"))
-            .json(&serde_json::json!({
-                "pin": pin.pin,
-                "deviceName": "reference-e2e-test",
-                "attachPublicKey": client_pubkey,
-            }))
-            .send()
-            .await
-            .expect("pair exchange")
-            .json()
-            .await
-            .expect("pair exchange json");
-        let token = exchange["token"].as_str().expect("token").to_owned();
-        let attach = HostAttach {
-            machine_attach_public_key: exchange["machineAttachPublicKey"]
-                .as_str()
-                .expect("machineAttachPublicKey")
-                .to_owned(),
-            enrollment_epoch: exchange["enrollmentEpoch"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned(),
-        };
         let marker = "RELAY_REFERENCE_ROUTE_MARKER";
         let attachment = fixture
             .state
@@ -5556,7 +5538,7 @@ async fn durable_phone_pane(
     let state = Arc::new(gateway);
     let pin = state
         .auth_manager
-        .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+        .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
         .expect("control pin");
     let (control, _) = state
         .auth_manager

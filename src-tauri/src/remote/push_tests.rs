@@ -776,7 +776,7 @@ async fn fan_out_follows_session_visibility_per_access_scope() {
     let mirror = paired_device(&state);
     let pin = state
         .auth_manager
-        .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+        .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
         .unwrap();
     let (_, machine) = state
         .auth_manager

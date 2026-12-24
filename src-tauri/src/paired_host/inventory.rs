@@ -577,12 +577,13 @@ impl Inventory {
             .collect()
     }
     /// The host ids whose row carries an account attach binding. Only those may ever be
-    /// forgotten by the account reconcile: a manual PIN pairing has no attach and is kept.
+    /// forgotten by the account reconcile: a machine that is enrolled nowhere has no
+    /// enrollment epoch, so its row came from an SSH login or an earlier PIN and is kept.
     pub fn account_sourced_host_ids(&self) -> Vec<String> {
         self.disk
             .hosts
             .iter()
-            .filter(|(_, row)| row.attach.is_some())
+            .filter(|(_, row)| row.attach.as_ref().is_some_and(HostAttach::is_valid))
             .map(|(host_id, _)| host_id.clone())
             .collect()
     }
