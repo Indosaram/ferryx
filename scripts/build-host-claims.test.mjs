@@ -412,31 +412,43 @@ test("release and acquire racing on one host never lose the installed claim", as
   assert.deepEqual(readdirSync(dir).filter(n => n.startsWith(".racer")), []);
 });
 
-// The interleaving behind a guard left installed by the race above, step by step: the
-// holder releases and exits after its pid was read, and another run takes the guard.
-// The liveness check is where this run stands at that moment, and where the other run
-// releases: it must still find its own guard there.
-test("a guard taken over between the read and the takeover stays its holder's to drop", async t => {
-  const { dir } = sandbox(t);
-  mkdirSync(dir, { recursive: true });
-  const guard = join(dir, ".raced.guard");
-  writeFileSync(guard, `${DEAD_PID}\n`);
-  const r = await run(dir, `
+// The interleavings behind a guard left installed by the race above, step by step: the holder
+// drops its guard while this run is deciding whether it is abandoned, and another run takes
+// the name. That run releases at the liveness check, which is where this run stands at that
+// moment, so it must still find its own guard there.
+for (const [when, firstLook] of [
+  ["before its pid is read", `
+    eval "real_$(declare -f fx_guard_pid)"
+    fx_guard_pid() {
+      [ -e "$g.seen" ] || { : >"$g.seen"; takeover; return 0; }
+      real_fx_guard_pid "$1"
+    }`],
+  ["before its pid is checked", ""],
+]) {
+  test(`a guard taken over ${when} stays its holder's to drop`, async t => {
+    const { dir } = sandbox(t);
+    mkdirSync(dir, { recursive: true });
+    const guard = join(dir, ".raced.guard");
+    writeFileSync(guard, `${DEAD_PID}\n`);
+    const r = await run(dir, `
     g=${sq(guard)}
+    takeover() { rm -f "$g"; printf '%s\\n' ${process.pid} >"$g"; }
     eval "real_$(declare -f fx_pid_alive)"
     fx_pid_alive() {
       case "$1" in
-        ${DEAD_PID}) rm -f "$g"; printf '%s\\n' ${process.pid} >"$g"; return 1 ;;
+        ${DEAD_PID}) takeover; return 1 ;;
         ${process.pid}) # it releases once, and keeps running
           [ -n "\${released:-}" ] || { released=1; [ "$(fx_guard_pid "$g")" != "$1" ] || rm -f "$g"; }
           return 0 ;;
       esac
       real_fx_pid_alive "$1"
-    }
-    fx_claim_guard raced; echo "rc=$?"`);
-  assert.equal(r.out.trim(), "rc=1", "the other run holds the guard");
-  assert.deepEqual(readdirSync(dir), [], "the guard its holder dropped does not come back");
-});
+    }${firstLook}
+    fx_claim_guard raced; echo "rc=$?"
+    rm -f "$g.seen"`);
+    assert.equal(r.out.trim(), "rc=1", "the other run holds the guard");
+    assert.deepEqual(readdirSync(dir), [], "the guard its holder dropped does not come back");
+  });
+}
 
 test("a breaker that died does not wedge the guard", async t => {
   const { dir } = sandbox(t);
