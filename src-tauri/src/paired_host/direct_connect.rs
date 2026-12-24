@@ -846,9 +846,9 @@ where
         MAX_DIRECT_BODY_BYTES,
     )
     .await?;
-    let status = response.status;
+    let status = reqwest::StatusCode::from_u16(response.status).map_err(transport)?;
     // Older hosts/relays reject the unknown route: treat as "no direct", not an error.
-    if matches!(status, 403..=405) {
+    if matches!(status.as_u16(), 403..=405) {
         return Err(DirectConnectError::Unsupported);
     }
     // 402 is the relay refusing this account's direct offer (no paid plan / suspended), not a
@@ -862,7 +862,7 @@ where
         // with the plan and grace deadline. Dropping it left the operator with a bare status code
         // and no way to tell a suspended account from an exhausted plan.
         tracing::warn!(
-            status,
+            %status,
             detail = %String::from_utf8_lossy(&response.body).chars().take(512).collect::<String>(),
             "relay refused the direct offer; staying on relay"
         );
@@ -888,7 +888,7 @@ where
             code.unwrap_or_default()
         )));
     }
-    if !(200..300).contains(&status) {
+    if !status.is_success() {
         return Err(transport(format!("offer rejected: {status}")));
     }
     serde_json::from_slice(&response.body).map_err(|_| DirectConnectError::Untrusted)

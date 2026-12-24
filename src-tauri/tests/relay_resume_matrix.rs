@@ -55,6 +55,8 @@ const STREAM_LINES: u64 = 1_000_000;
 const EXIT_TRANSPORT: i32 = 255;
 const DEVICES: usize = 4;
 const STREAMS_PER_DEVICE: usize = 8;
+/// The relay's limit on one host's pairing codes.
+const PAIRINGS_PER_RELAY: usize = 5;
 /// Age of the detached streams when the host is measured, below its 45 s detach limit.
 const DETACHED_FOR: Duration = Duration::from_secs(40);
 /// Bound on the host having dropped every detached stream: it notices a lost attachment within
@@ -641,6 +643,24 @@ impl Rig {
             DaemonResponse::PairedTerminalReattachOk { session_id, .. } => session_id,
             other => panic!("terminal attach answered {other:?}"),
         };
+        // The reattach answers before the pane has reached its host, and until then input is
+        // refused: ask until a resize is accepted.
+        timeout(LIMIT, async {
+            let mut retry = tokio::time::interval(Duration::from_millis(100));
+            loop {
+                retry.tick().await;
+                let resize = DaemonRequest::Resize {
+                    session_id: session_id.clone(),
+                    cols: 80,
+                    rows: 24,
+                };
+                if matches!(ask(&self.client, resize).await, DaemonResponse::ResizeOk) {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("the pane reached its host");
         let attachment = timeout(LIMIT, self.client.attach(&session_id, None))
             .await
             .expect("attached in time")
@@ -1021,7 +1041,7 @@ async fn running(parent: u32, marker: &str) -> usize {
 /// then ends their commands and gives the memory back.
 async fn check_detached_resources(current: &Set, logs: &Path) {
     const STREAMS: usize = DEVICES * STREAMS_PER_DEVICE;
-    let rig = Rig::start(current, current, current, logs, None).await;
+    let mut rig = Rig::start(current, current, current, logs, None).await;
     // One relay origin is one paired host, so this many origins give a device as many streams.
     let upstream = SocketAddr::from((Ipv4Addr::LOCALHOST, rig.relay_process.port));
     let mut proxies = Vec::new();
@@ -1036,6 +1056,10 @@ async fn check_detached_resources(current: &Set, logs: &Path) {
         daemons.push(start_daemon(&current.daemon, &home, None, &log).await);
         let client = daemon_client(&home);
         for proxy in &proxies {
+            // The relay counts used codes too, for ten minutes; only a restart forgets them.
+            if (paired.len() + 1) % PAIRINGS_PER_RELAY == 0 {
+                rig.inject(Fault::RelayRestart).await;
+            }
             let host = pair(&rig.host, &client, proxy.origin()).await;
             paired.push((home.clone(), host.host_id));
         }
