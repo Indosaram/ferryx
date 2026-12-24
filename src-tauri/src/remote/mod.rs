@@ -49,6 +49,7 @@ pub mod relay_tls;
 pub mod remote_desktop;
 pub(crate) mod repo_discovery;
 pub(crate) mod resources_api;
+pub mod resume_pipe;
 pub mod sealed_offer;
 pub mod security_settings;
 pub mod server;
