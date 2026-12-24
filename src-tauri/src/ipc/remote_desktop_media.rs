@@ -2156,6 +2156,7 @@ pub(crate) mod tests {
         let before = hear(50);
         assert_eq!(before.playback_streams, 1);
 
+        player.poll(now);
         watch(&mut player, now, now + OUTPUT_STALL, || {});
         assert_eq!(
             speaker.log(),
