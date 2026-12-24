@@ -19,7 +19,7 @@ export function PhoneRelayNotice({ relayUrl, disabled, onSwitch }: {
   return (
     <div data-testid="phone-relay-notice" className="space-y-2">
       <p className="text-[12px] text-foreground">
-        Phones reach this computer only through a relay, and it is not using one now. Switch to {name} to add a phone. Direct connections to this computer&apos;s local network or Tailscale address stop when you switch.
+        Phones reach this computer only through a relay, and it is not using one now. Switch to {name} to add a phone. After you switch, this computer accepts no new direct connections at its local network or Tailscale address; open ones may stay until they are closed.
       </p>
       <Button type="button" size="sm" disabled={disabled} onClick={onSwitch}>
         Switch to {name}

@@ -14473,7 +14473,12 @@ impl DaemonServer {
                 Arc::clone(&self.remote_state),
             )
             .await;
-            self.configure_gateway_locked(config).await.err()?
+            // Not a configure: the saved mode is started as it is, so nothing is saved, and a
+            // data directory that cannot be written never costs this host its gateway.
+            let saved = self.remote_state.config.read().clone();
+            let error = self.start_gateway(config).await.err()?;
+            *self.remote_state.config.write() = saved;
+            error
         };
         drop(configure);
         if gateway_port_held(port).await {
@@ -14696,7 +14701,12 @@ impl DaemonServer {
             return Ok(());
         }
 
-        let Err(error) = self.start_gateway(config).await else {
+        let started = self.start_gateway(config).await.and_then(|()| {
+            self.remote_state
+                .persist_config()
+                .map_err(|error| format!("Failed to persist remote gateway config: {error}"))
+        });
+        let Err(error) = started else {
             return Ok(());
         };
         self.release_gateway().await;
@@ -14707,7 +14717,9 @@ impl DaemonServer {
         };
         crate::remote::server::wait_until_released(&addresses).await;
         match self.start_gateway(prev_config).await {
-            Ok(()) => Err(error),
+            Ok(()) => Err(format!(
+                "{error}. The previous remote access mode is running again"
+            )),
             Err(restore) => Err(format!(
                 "{error}. The previous remote access mode could not be restarted: {restore}"
             )),
@@ -14724,14 +14736,12 @@ impl DaemonServer {
         Some(addresses)
     }
 
-    /// Starts the gateway `config` asks for and saves it. The previous one is released already.
+    /// Starts the gateway `config` asks for, without saving it. The previous one is released.
     async fn start_gateway(&self, config: RemoteGatewayConfig) -> Result<(), String> {
         *self.remote_state.config.write() = config;
         let (handle, _address) = start_remote_server(Arc::clone(&self.remote_state)).await?;
         *self.remote_server_handle.lock() = Some(handle);
-        self.remote_state
-            .persist_config()
-            .map_err(|error| format!("Failed to persist remote gateway config: {error}"))
+        Ok(())
     }
 
     pub async fn pump_sequenced_stream<W>(

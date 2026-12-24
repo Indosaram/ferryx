@@ -301,5 +301,6 @@ async fn a_config_that_cannot_be_saved_never_stops_a_restored_gateway() {
         .expect_err("the new mode cannot be saved");
 
     assert!(error.contains("Failed to persist"), "{error}");
+    assert!(error.contains("previous remote access mode is running"), "{error}");
     gateway.assert_live(RemoteNetworkMode::Relay).await;
 }
