@@ -124,7 +124,6 @@ export const TEAM_MACHINE_CAPABILITIES = [
   "resourcePressureV1",
   "worktreeCustodyV1",
   "worktreeLandV1",
-  "webLoginCookieV1",
   "previewLoopbackV1",
 ] as const;
 export type TeamMachineCapability = (typeof TEAM_MACHINE_CAPABILITIES)[number];
