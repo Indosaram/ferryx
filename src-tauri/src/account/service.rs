@@ -2109,12 +2109,14 @@ pub async fn get_peer_record(
 
 pub(crate) fn owner_stopped_at(state: &AccountState, user_id: &str) -> Option<u64> {
     state
-        .read(|store| {
-            let key = owner_key_for_user(store, user_id);
-            Ok(store.billing_states.get(&key).and_then(|b| b.stopped_at))
-        })
+        .read(|store| Ok(owner_stopped_at_in_store(store, user_id)))
         .ok()
         .flatten()
+}
+
+pub(crate) fn owner_stopped_at_in_store(store: &AccountStore, user_id: &str) -> Option<u64> {
+    let key = owner_key_for_user(store, user_id);
+    store.billing_states.get(&key).and_then(|b| b.stopped_at)
 }
 
 pub async fn enroll_challenge(

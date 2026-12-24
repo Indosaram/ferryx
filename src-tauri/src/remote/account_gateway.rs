@@ -370,33 +370,43 @@ fn remote_entitlement_gate(
     let entitlement =
         crate::account::billing::routes::entitlement_for_user(account, owner_user_id, now)
             .map_err(refused)?;
+    remote_access(&entitlement, || {
+        crate::account::service::owner_stopped_at(account, owner_user_id)
+    })
+    .map_err(AccountGatewayError::Refused)
+}
+
+/// [`remote_entitlement_gate`] for an evaluated owner.
+fn remote_access(
+    entitlement: &crate::account::billing::entitlement::Entitlement,
+    stopped_at: impl FnOnce() -> Option<u64>,
+) -> Result<Option<u64>, AccountRefusal> {
     if entitlement.remote_allowed {
         return Ok(entitlement.grace_ends_at);
     }
-    Err(refused(
-        ApiError::new(
-            StatusCode::PAYMENT_REQUIRED,
-            "REMOTE_SUSPENDED",
-            "remote access is suspended for this account",
-        )
-        .with_details(serde_json::json!({
-            "plan": match entitlement.effective_plan {
-                crate::account::billing::entitlement::PlanKey::Free => "free",
-                crate::account::billing::entitlement::PlanKey::ProMonthly => "pro_monthly",
-                crate::account::billing::entitlement::PlanKey::ProAnnual => "pro_annual",
-                crate::account::billing::entitlement::PlanKey::TeamMonthly => "team_monthly",
-                crate::account::billing::entitlement::PlanKey::TeamAnnual => "team_annual",
-            },
-            "status": match entitlement.status {
-                crate::account::billing::entitlement::EntitlementStatus::Ok => "ok",
-                crate::account::billing::entitlement::EntitlementStatus::OverLimit => "over_limit",
-                crate::account::billing::entitlement::EntitlementStatus::PastDue => "past_due",
-                crate::account::billing::entitlement::EntitlementStatus::Stopped => "stopped",
-            },
-            "graceEndsAt": entitlement.grace_ends_at,
-            "stoppedAt": crate::account::service::owner_stopped_at(account, owner_user_id),
-        })),
-    ))
+    let refusal = ApiError::new(
+        StatusCode::PAYMENT_REQUIRED,
+        "REMOTE_SUSPENDED",
+        "remote access is suspended for this account",
+    )
+    .with_details(serde_json::json!({
+        "plan": match entitlement.effective_plan {
+            crate::account::billing::entitlement::PlanKey::Free => "free",
+            crate::account::billing::entitlement::PlanKey::ProMonthly => "pro_monthly",
+            crate::account::billing::entitlement::PlanKey::ProAnnual => "pro_annual",
+            crate::account::billing::entitlement::PlanKey::TeamMonthly => "team_monthly",
+            crate::account::billing::entitlement::PlanKey::TeamAnnual => "team_annual",
+        },
+        "status": match entitlement.status {
+            crate::account::billing::entitlement::EntitlementStatus::Ok => "ok",
+            crate::account::billing::entitlement::EntitlementStatus::OverLimit => "over_limit",
+            crate::account::billing::entitlement::EntitlementStatus::PastDue => "past_due",
+            crate::account::billing::entitlement::EntitlementStatus::Stopped => "stopped",
+        },
+        "graceEndsAt": entitlement.grace_ends_at,
+        "stoppedAt": stopped_at(),
+    }));
+    Err(refusal.into())
 }
 
 fn machine_not_found_on_account() -> AccountGatewayError {
@@ -662,7 +672,7 @@ impl LocalAccountGateway {
         &self,
         owner_user_ids: HashSet<String>,
     ) -> Result<HashMap<String, OwnerAccess>, AccountGatewayError> {
-        if !self.account.deployment_mode.is_billing_enabled() {
+        if owner_user_ids.is_empty() || !self.account.deployment_mode.is_billing_enabled() {
             return Ok(owner_user_ids
                 .into_iter()
                 .map(|owner| (owner, Ok(None)))
@@ -670,19 +680,23 @@ impl LocalAccountGateway {
         }
         let account = Arc::clone(&self.account);
         store_task(move || {
-            owner_user_ids
-                .into_iter()
-                .map(|owner| {
-                    let access = match remote_entitlement_gate(&account, &owner) {
-                        Ok(grace_ends_at) => Ok(grace_left(grace_ends_at)),
-                        Err(AccountGatewayError::Refused(refusal)) if refusal.status < 500 => {
-                            Err(refusal)
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    Ok((owner, access))
-                })
-                .collect()
+            let now = crate::account::billing::routes::billing_now();
+            crate::account::billing::routes::evaluate_in_store(&account, |store| {
+                owner_user_ids
+                    .into_iter()
+                    .map(|owner| {
+                        let entitlement =
+                            crate::account::billing::routes::entitlement_for_user_in_store(
+                                store, &owner, now,
+                            );
+                        let access = remote_access(&entitlement, || {
+                            crate::account::service::owner_stopped_at_in_store(store, &owner)
+                        });
+                        (owner, access.map(grace_left))
+                    })
+                    .collect()
+            })
+            .map_err(refused)
         })
         .await
     }
@@ -1661,31 +1675,37 @@ fn answer_supervisor_bot(account: &AccountState, call: &SupervisorBotCall) -> Su
 
 /// Blocking half of [`AccountGateway::suspension_targets`]: resolves every candidate machine
 /// to its account record, evaluates each distinct owner once at `now`, and returns the
-/// machines owned by an owner whose grace period has ended.
+/// machines owned by an owner whose grace period has ended. All of it is one store transaction,
+/// however many machines this relay and its data nodes hold.
 ///
-/// A store read error is never defaulted to healthy, but it also does not abort the pass: the
-/// failing machine or owner is logged and retried on the next tick while every other owner is
-/// still enforced.
+/// A store read error is never defaulted to healthy: the next tick retries.
 fn suspension_targets(
     account: &crate::account::service::AccountState,
     candidates: &[String],
     now: u64,
 ) -> Result<SuspensionTargets, crate::account::service::ApiError> {
-    Ok(suspension_targets_with(
-        candidates,
-        |machine_id| {
-            crate::account::service::try_enrolled_machine_by_id(account, machine_id)
-                .map(|record| record.map(|record| (record.machine_id, record.owner_user_id)))
-        },
-        |owner_user_id| {
-            crate::account::billing::routes::entitlement_for_user(account, owner_user_id, now).map(
-                |entitlement| {
-                    entitlement.status
-                        == crate::account::billing::entitlement::EntitlementStatus::Stopped
-                },
-            )
-        },
-    ))
+    crate::account::billing::routes::evaluate_in_store(account, |store| {
+        let store = std::cell::RefCell::new(store);
+        suspension_targets_with(
+            candidates,
+            |machine_id| {
+                let store = store.borrow();
+                let mut records = store.machines.values();
+                Ok(records
+                    .find(|record| record.machine_id == machine_id)
+                    .map(|record| (record.machine_id.clone(), record.owner_user_id.clone())))
+            },
+            |owner_user_id| {
+                let entitlement = crate::account::billing::routes::entitlement_for_user_in_store(
+                    &mut store.borrow_mut(),
+                    owner_user_id,
+                    now,
+                );
+                Ok(entitlement.status
+                    == crate::account::billing::entitlement::EntitlementStatus::Stopped)
+            },
+        )
+    })
 }
 
 /// [`suspension_targets`] over injected reads: `machine` resolves a candidate to its
