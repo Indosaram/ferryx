@@ -10,11 +10,13 @@
 use super::{
     attach::RelayAttachedStream,
     client::ClientError,
+    home_route::{self, DialOrigin, DialedVia},
     inventory::{HostAttach, PublishedOrigin},
     path_select::{AttachPath, CandidatePath},
     relay_mux::{self, MuxKey, OpenChannelOutcome},
 };
 use crate::remote::attach_crypto::MAX_ATTACH_FRAME;
+use crate::remote::protocol::HomeRelay;
 use crate::remote::relay_mux::RelayMuxStream;
 use crate::remote::relay_server::SessionKind;
 use std::{
@@ -313,16 +315,19 @@ fn allocation_error(status: u16, body: &[u8]) -> ClientError {
     })
 }
 
-/// `POST {relay_origin}/api/v1/attach/session?e2e=1`; answers the opaque session id. A
-/// non-default `kind` is declared so the relay applies that kind's session lifetime.
-pub async fn allocate_e2e_session(
+/// `POST {dial.origin}/api/v1/attach/session?e2e=1`; answers the opaque session id, which only
+/// that origin knows. A non-default `kind` is declared so the relay applies that kind's session
+/// lifetime. What the canonical relay or a refusing home node says about the home of `host_id` is
+/// kept for the next dial.
+async fn allocate_e2e_session(
     http: &reqwest::Client,
-    relay_origin: &str,
+    dial: &DialOrigin,
+    host_id: Option<&str>,
     bearer: &str,
     machine_id: &str,
     kind: SessionKind,
 ) -> Result<String, ClientError> {
-    let origin = relay_origin.trim_end_matches('/');
+    let origin = dial.origin.trim_end_matches('/');
     if rate_limit_active(origin, std::time::Instant::now()) {
         return Err(ClientError::local("RATE_LIMITED"));
     }
@@ -422,6 +427,9 @@ pub async fn allocate_e2e_session(
                 "relay refused the egress session allocation"
             );
         }
+        if let (Some(host_id), Some(_)) = (host_id, &dial.home) {
+            home_route::refused(host_id, &bytes).await;
+        }
         return Err(allocation_error(status.as_u16(), &bytes));
     }
     // The relay answered the allocation, so the offline streak for this machine is over.
@@ -433,6 +441,8 @@ pub async fn allocate_e2e_session(
         machine_id: String,
         #[serde(default)]
         opaque: bool,
+        #[serde(flatten)]
+        home: Option<HomeRelay>,
     }
     let allocated: Allocated = serde_json::from_slice(&bytes)
         .map_err(|_| ClientError::local("PAIRED_HOST_INVALID_RESPONSE"))?;
@@ -442,6 +452,9 @@ pub async fn allocate_e2e_session(
         || !session_id_valid(&allocated.session_id)
     {
         return Err(ClientError::local("PAIRED_HOST_INVALID_RESPONSE"));
+    }
+    if let (Some(host_id), None) = (host_id, &dial.home) {
+        home_route::learn(host_id, allocated.home).await;
     }
     Ok(allocated.session_id)
 }
@@ -603,6 +616,7 @@ fn encode_request(
 /// An HTTP/1.1 conversation with the machine's loopback gateway inside one opaque session.
 pub struct SecureHttpSession {
     stream: RelayAttachedStream,
+    via: DialedVia,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -725,7 +739,7 @@ async fn establish_stream(
     machine_id: &str,
     target: StreamTarget<'_>,
     published_origins: &[PublishedOrigin],
-) -> Result<RelayAttachedStream, ClientError> {
+) -> Result<SecureHttpSession, ClientError> {
     establish_stream_with_path(
         http,
         host_id,
@@ -736,7 +750,7 @@ async fn establish_stream(
         published_origins,
     )
     .await
-    .map(|(stream, _)| stream)
+    .map(|(stream, via)| SecureHttpSession { stream, via })
 }
 
 /// Records why one attach candidate lost the race. The race used to answer `()`, so a
@@ -772,6 +786,35 @@ fn describe_candidate_failures(sink: &Mutex<Vec<(AttachPath, String)>>) -> Strin
         .join(" | ")
 }
 
+/// Opens the relay leg of an attach at the host's home node, and once more at the canonical relay
+/// when the home did not serve the machine. Neither attempt carries a byte of the request yet, so
+/// the second one repeats nothing. Answers the home the leg ends at.
+async fn over_relay<T, Fut>(
+    host_id: Option<&str>,
+    relay_origin: &str,
+    open: impl Fn(DialOrigin) -> Fut,
+) -> Result<(T, Option<HomeRelay>), ClientError>
+where
+    Fut: std::future::Future<Output = Result<T, ClientError>>,
+{
+    let dial = home_route::dial_origin(host_id, relay_origin);
+    let (Some(host_id), Some(home)) = (host_id, dial.home.clone()) else {
+        return open(dial).await.map(|leg| (leg, None));
+    };
+    let error = match tokio::time::timeout(home_route::HOME_DIAL_BUDGET, open(dial)).await {
+        Ok(Ok(leg)) => return Ok((leg, Some(home))),
+        Ok(Err(error)) => error,
+        Err(_) => ClientError::local("TIMEOUT"),
+    };
+    if !home_route::home_failed(&error.code) {
+        return Err(error);
+    }
+    home_route::pause(host_id, &home);
+    open(DialOrigin::canonical(relay_origin))
+        .await
+        .map(|leg| (leg, None))
+}
+
 async fn establish_stream_with_path(
     http: &reqwest::Client,
     host_id: Option<&str>,
@@ -780,7 +823,7 @@ async fn establish_stream_with_path(
     machine_id: &str,
     target: StreamTarget<'_>,
     published_origins: &[PublishedOrigin],
-) -> Result<(RelayAttachedStream, AttachPath), ClientError> {
+) -> Result<(RelayAttachedStream, DialedVia), ClientError> {
     let StreamTarget {
         attach,
         kind,
@@ -794,7 +837,7 @@ async fn establish_stream_with_path(
     if tokio::time::Instant::now() >= deadline {
         return Err(ClientError::local("TIMEOUT"));
     }
-    let relay_origin = crate::remote::relay_client::live_relay_url(relay_origin).into_owned();
+    let relay_origin = DialOrigin::canonical(relay_origin).origin;
     let dir = client_attach_dir()?;
     tokio::time::timeout_at(deadline, async {
         let mut candidates = attach_candidates_for_scope(
@@ -827,28 +870,33 @@ async fn establish_stream_with_path(
             if scope != CandidateScope::All {
                 return Err(ClientError::local("HOST_UNAVAILABLE"));
             }
-            let session_id =
-                allocate_e2e_session(http, &relay_origin, allocation_bearer, machine_id, kind)
-                    .await?;
-            let attached = super::attach::attach_relay_session(
-                &relay_origin,
-                &session_id,
-                machine_id,
-                &attach.machine_attach_public_key,
-                &attach.enrollment_epoch,
-                &dir,
-            )
-            .await;
-            super::path_select::release_attach_origin(&session_id);
-            let stream = attached.map_err(|error| {
-                tracing::warn!("paired host e2e attach failed: {error}");
-                ClientError::local("HOST_UNAVAILABLE")
-            })?;
+            let dir = &dir;
+            let leg = over_relay(host_id, &relay_origin, |dial| async move {
+                let session_id =
+                    allocate_e2e_session(http, &dial, host_id, allocation_bearer, machine_id, kind)
+                        .await?;
+                let attached = super::attach::attach_relay_session(
+                    &dial.origin,
+                    &session_id,
+                    machine_id,
+                    &attach.machine_attach_public_key,
+                    &attach.enrollment_epoch,
+                    dir,
+                )
+                .await;
+                super::path_select::release_attach_origin(&session_id);
+                attached.map_err(|error| {
+                    tracing::warn!("paired host e2e attach failed: {error}");
+                    ClientError::local("HOST_UNAVAILABLE")
+                })
+            });
+            let (stream, home) = Box::pin(leg).await?;
             if let Some(host_id) = host_id {
                 super::direct_route::GLOBAL_DIRECT_ROUTES
                     .record_active_transport(host_id, AttachPath::Relay);
             }
-            return Ok((stream, AttachPath::Relay));
+            let path = AttachPath::Relay;
+            return Ok((stream, DialedVia { path, home }));
         }
 
         for candidate in &mut candidates {
@@ -871,6 +919,7 @@ async fn establish_stream_with_path(
         let pub_key_arc = Arc::new(attach.machine_attach_public_key.clone());
         let epoch_arc = Arc::new(attach.enrollment_epoch.clone());
         let relay_origin_arc = Arc::new(relay_origin.clone());
+        let host_id_arc = Arc::new(host_id.map(str::to_owned));
         let relay_error_bg = Arc::clone(&relay_error);
 
         let selected = super::path_select::select_and_reuse_channel(
@@ -884,6 +933,7 @@ async fn establish_stream_with_path(
                 let pub_key = Arc::clone(&pub_key_arc);
                 let epoch = Arc::clone(&epoch_arc);
                 let relay_origin = Arc::clone(&relay_origin_arc);
+                let host_id = Arc::clone(&host_id_arc);
                 let relay_error = Arc::clone(&relay_error_bg);
                 let failures = Arc::clone(&candidate_failures_bg);
                 let path = candidate.path;
@@ -900,55 +950,56 @@ async fn establish_stream_with_path(
                     }
                     let start = std::time::Instant::now();
                     if candidate.path == AttachPath::Relay {
-                        let session_id = match allocate_e2e_session(
-                            &http,
-                            &relay_origin,
-                            &bearer,
-                            &machine_id,
-                            kind,
-                        )
-                        .await
-                        {
-                            Ok(id) => id,
-                            Err(err) => {
-                                record_candidate_failure(failures.as_ref(), path, &err.code);
-                                *relay_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(err);
-                                return Err(());
-                            }
-                        };
-                        let ws_base = relay_origin
-                            .replacen("https://", "wss://", 1)
-                            .replacen("http://", "ws://", 1);
-                        let url = format!(
-                            "{}/tunnel/opaque/{session_id}",
-                            ws_base.trim_end_matches('/')
-                        );
-                        let (ws, _) = tokio_tungstenite::connect_async_with_config(url, None, true)
+                        let host_id = host_id.as_deref();
+                        let (http, bearer, machine_id) = (&http, &bearer, &machine_id);
+                        let (identity, pub_key, epoch) = (&identity, &pub_key, &epoch);
+                        let failures = failures.as_ref();
+                        let leg = over_relay(host_id, &relay_origin, |dial| async move {
+                            let session_id = allocate_e2e_session(
+                                http, &dial, host_id, bearer, machine_id, kind,
+                            )
+                            .await
+                            .inspect_err(|error| {
+                                record_candidate_failure(failures, path, &error.code);
+                            })?;
+                            let ws_base = dial
+                                .origin
+                                .replacen("https://", "wss://", 1)
+                                .replacen("http://", "ws://", 1);
+                            let url = format!(
+                                "{}/tunnel/opaque/{session_id}",
+                                ws_base.trim_end_matches('/')
+                            );
+                            let unavailable = |cause: String| {
+                                record_candidate_failure(failures, path, cause);
+                                ClientError::local("HOST_UNAVAILABLE")
+                            };
+                            let (ws, _) =
+                                tokio_tungstenite::connect_async_with_config(url, None, true)
+                                    .await
+                                    .map_err(|error| {
+                                        unavailable(format!("relay tunnel dial failed: {error}"))
+                                    })?;
+                            super::attach::attach_handshake(
+                                ws,
+                                identity,
+                                pub_key,
+                                machine_id,
+                                &session_id,
+                                epoch,
+                            )
                             .await
                             .map_err(|error| {
-                                record_candidate_failure(
-                                    failures.as_ref(),
-                                    path,
-                                    format!("relay tunnel dial failed: {error}"),
-                                );
-                            })?;
-                        let attached = super::attach::attach_handshake(
-                            ws,
-                            &identity,
-                            &pub_key,
-                            &machine_id,
-                            &session_id,
-                            &epoch,
-                        )
-                        .await
-                        .map_err(|error| {
-                            record_candidate_failure(
-                                failures.as_ref(),
-                                path,
-                                format!("relay attach handshake failed: {error}"),
-                            );
-                        })?;
-                        return Ok((attached, start.elapsed()));
+                                unavailable(format!("relay attach handshake failed: {error}"))
+                            })
+                        });
+                        return Box::pin(leg)
+                            .await
+                            .map(|leg| (leg, start.elapsed()))
+                            .map_err(|error| {
+                                *relay_error.lock().unwrap_or_else(|p| p.into_inner()) =
+                                    Some(error);
+                            });
                     }
                     let attached = dial_direct_attach(
                         &candidate.base_origin,
@@ -959,7 +1010,7 @@ async fn establish_stream_with_path(
                     )
                     .await
                     .map_err(|cause| record_candidate_failure(failures.as_ref(), path, cause))?;
-                    Ok((attached, start.elapsed()))
+                    Ok(((attached, None), start.elapsed()))
                 }
             },
         )
@@ -973,7 +1024,9 @@ async fn establish_stream_with_path(
                 super::direct_route::GLOBAL_DIRECT_ROUTES
                     .record_active_transport(host_id, winner.path);
             }
-            return Ok((winner.channel, winner.path));
+            let (stream, home) = winner.channel;
+            let path = winner.path;
+            return Ok((stream, DialedVia { path, home }));
         }
         if let Some(err) = relay_error.lock().unwrap_or_else(|p| p.into_inner()).take() {
             tracing::warn!(
@@ -981,6 +1034,7 @@ async fn establish_stream_with_path(
                 machine_id = %machine_id,
                 code = %err.code,
                 cause = %describe_client_error(&err),
+                failures = %describe_candidate_failures(candidate_failures.as_ref()),
                 "paired host egress unavailable: relay candidate reported the cause"
             );
             return Err(err);
@@ -1037,10 +1091,13 @@ impl SecureHttpSession {
         )
         .await
         .map_err(|_| ClientError::local("TIMEOUT"))?;
-        attached.map(|stream| Self { stream }).map_err(|cause| {
-            tracing::warn!(machine_id = %machine_id, "forwarded attach failed: {cause}");
-            ClientError::local("HOST_UNAVAILABLE")
-        })
+        let via = AttachPath::SshForward.into();
+        attached
+            .map(|stream| Self { stream, via })
+            .map_err(|cause| {
+                tracing::warn!(machine_id = %machine_id, "forwarded attach failed: {cause}");
+                ClientError::local("HOST_UNAVAILABLE")
+            })
     }
 
     pub async fn establish(
@@ -1069,7 +1126,6 @@ impl SecureHttpSession {
             published_origins,
         )
         .await
-        .map(|stream| Self { stream })
     }
 
     /// Sends one request and reads one complete response. On failure the second value says
@@ -1230,7 +1286,7 @@ fn maybe_spawn_relay_promotion(target: &SecureTarget<'_>, key: &MuxKey) {
         )
         .await
         {
-            Ok((secure, path)) if path != AttachPath::Relay => {
+            Ok((secure, DialedVia { path, .. })) if path != AttachPath::Relay => {
                 let handshake = relay_mux::handshake_stream(secure);
                 match tokio::time::timeout_at(deadline, handshake).await {
                     Ok(Ok(mux)) => Some((mux, path)),
@@ -1282,7 +1338,7 @@ async fn open_mux_channel(
         generation: target.generation,
     };
     let open = relay_mux::open_channel_with(key.clone(), || async {
-        let (secure, path) = establish_stream_with_path(
+        let (secure, via) = establish_stream_with_path(
             target.http,
             Some(target.host_id),
             target.relay_origin,
@@ -1304,7 +1360,7 @@ async fn open_mux_channel(
             .await
             .map_err(|_| Err(ClientError::local("TIMEOUT")))?
             .map_err(Ok)?;
-        Ok((mux, path))
+        Ok((mux, via))
     });
     let outcome = tokio::time::timeout_at(deadline, open)
         .await
@@ -1361,7 +1417,7 @@ async fn dial_direct_promotion_mux(
     )
     .await
     {
-        Ok((secure, path)) if path == AttachPath::Direct => {
+        Ok((secure, DialedVia { path, .. })) if path == AttachPath::Direct => {
             let handshake = relay_mux::handshake_stream(secure);
             match tokio::time::timeout_at(deadline, handshake).await {
                 Ok(Ok(mux)) => Some((mux, path)),
@@ -1650,9 +1706,11 @@ pub async fn shared_request(
             target.published_origins,
         )
         .await
-        .map(|stream| SecureHttpSession { stream })
     };
-    let (mut session, reused) = match guard.take() {
+    let live = guard
+        .take()
+        .filter(|session| session.via.is_current(target.host_id));
+    let (mut session, reused) = match live {
         Some(session) => (session, true),
         None => (establish().await?, false),
     };
@@ -1770,7 +1828,7 @@ pub async fn open_secure_websocket_with_path(
         }
     }
 
-    let (secure, path) = establish_stream_with_path(
+    let (secure, DialedVia { path, .. }) = establish_stream_with_path(
         target.http,
         Some(target.host_id),
         target.relay_origin,
@@ -1869,8 +1927,9 @@ mod tests {
     async fn only_a_remote_desktop_allocation_declares_its_session_kind() {
         let (origin, bodies) = allocation_relay().await;
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let relay = DialOrigin::canonical(&origin);
         for kind in [SessionKind::Http, SessionKind::RemoteDesktop] {
-            let id = allocate_e2e_session(&http, &origin, "token", "machine-a", kind)
+            let id = allocate_e2e_session(&http, &relay, None, "token", "machine-a", kind)
                 .await
                 .unwrap();
             assert_eq!(id, "rd-session-1");
@@ -2023,8 +2082,9 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
 
+        let relay = DialOrigin::canonical(&origin);
         for _ in 0..3 {
-            let error = allocate_e2e_session(&http, &origin, "token", "m1", SessionKind::Http)
+            let error = allocate_e2e_session(&http, &relay, None, "token", "m1", SessionKind::Http)
                 .await
                 .unwrap_err();
             assert_eq!(error.code, "RATE_LIMITED");
@@ -2088,7 +2148,8 @@ mod tests {
         for _ in 0..3 {
             let error = allocate_e2e_session(
                 &http,
-                &origin,
+                &DialOrigin::canonical(&origin),
+                None,
                 "token",
                 "sleeping-machine",
                 SessionKind::Http,
@@ -2217,7 +2278,8 @@ mod tests {
             std::time::Instant::now()
         ));
 
-        allocate_e2e_session(&http, &origin, "token", machine, SessionKind::Http)
+        let relay = DialOrigin::canonical(&origin);
+        allocate_e2e_session(&http, &relay, None, "token", machine, SessionKind::Http)
             .await
             .unwrap();
         assert!(!MACHINE_OFFLINE_UNTIL
@@ -2479,10 +2541,11 @@ mod tests {
 
         // Seed a live SshForward mux into GLOBAL_RELAY_MUXES.
         let (mux, srv) = relay_mux::tests::make_mux_pair().await;
-        let seeded =
-            relay_mux::open_channel_with(key, || async move { Ok((mux, AttachPath::SshForward)) })
-                .await
-                .unwrap();
+        let seeded = relay_mux::open_channel_with(key, || async move {
+            Ok((mux, AttachPath::SshForward.into()))
+        })
+        .await
+        .unwrap();
         assert!(matches!(
             seeded,
             OpenChannelOutcome::Stream {

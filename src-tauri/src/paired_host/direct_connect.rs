@@ -461,10 +461,12 @@ async fn host_direct_capabilities(
     http: &reqwest::Client,
     attempt: &DirectAttempt,
 ) -> Option<HostDirectCapabilities> {
-    let mut response = http
+    let request = http
         .get(api_url(&attempt.base_url, &["capabilities"]).ok()?)
         .bearer_auth(&attempt.bearer)
-        .send()
+        .build()
+        .ok()?;
+    let (mut response, _) = super::home_route::execute(http, &attempt.host_id, request, true)
         .await
         .ok()?;
     if !response.status().is_success() {
@@ -685,11 +687,13 @@ where
     Offer: Serialize,
     Answer: serde::de::DeserializeOwned,
 {
-    let mut response = http
+    let request = http
         .post(offer_url(&attempt.base_url)?)
         .bearer_auth(&attempt.bearer)
         .json(envelope)
-        .send()
+        .build()
+        .map_err(transport)?;
+    let (mut response, _) = super::home_route::execute(http, &attempt.host_id, request, false)
         .await
         .map_err(transport)?;
     let status = response.status();

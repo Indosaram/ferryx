@@ -6,7 +6,9 @@
 //! `(host_id, generation)` and falls back to the legacy one-session-per-stream path.
 
 use super::client::ClientError;
+use super::home_route::DialedVia;
 use super::path_select::AttachPath;
+use crate::remote::protocol::HomeRelay;
 use crate::remote::relay_mux::{
     MuxHandshakeError, RelayMuxClient, RelayMuxStream, RELAY_MUX_PING_INTERVAL,
     RELAY_MUX_SILENCE_LIMIT,
@@ -42,6 +44,19 @@ pub struct MuxKey {
 pub struct MuxEntry {
     pub client: Arc<RelayMuxClient>,
     pub path: AttachPath,
+    /// The home node a `Relay` tunnel was dialed on; `None` for the canonical relay.
+    pub home: Option<HomeRelay>,
+}
+
+impl MuxEntry {
+    /// Whether a relay tunnel still ends at the origin and epoch its host is dialed on now.
+    fn is_current(&self, host_id: &str) -> bool {
+        DialedVia {
+            path: self.path,
+            home: self.home.clone(),
+        }
+        .is_current(host_id)
+    }
 }
 
 #[derive(Clone)]
@@ -192,7 +207,11 @@ impl PromotePermit {
                     let old = reg.live.insert(
                         self.key.clone(),
                         LiveSlot {
-                            entry: MuxEntry { client, path },
+                            entry: MuxEntry {
+                                client,
+                                path,
+                                home: None,
+                            },
                             id: new_id,
                         },
                     );
@@ -601,7 +620,7 @@ pub async fn open_channel_with<F, Fut>(
 where
     F: FnOnce() -> Fut,
     Fut: Future<
-        Output = Result<(Arc<RelayMuxClient>, AttachPath), Result<MuxHandshakeError, ClientError>>,
+        Output = Result<(Arc<RelayMuxClient>, DialedVia), Result<MuxHandshakeError, ClientError>>,
     >,
 {
     open_channel_in(&GLOBAL_RELAY_MUXES, key, mux_enabled(), dial).await
@@ -622,7 +641,7 @@ async fn open_channel_in<F, Fut>(
 where
     F: FnOnce() -> Fut,
     Fut: Future<
-        Output = Result<(Arc<RelayMuxClient>, AttachPath), Result<MuxHandshakeError, ClientError>>,
+        Output = Result<(Arc<RelayMuxClient>, DialedVia), Result<MuxHandshakeError, ClientError>>,
     >,
 {
     open_channel_in_inner(registry, key, enabled, None, dial).await
@@ -639,7 +658,7 @@ async fn open_channel_in_at<F, Fut>(
 where
     F: FnOnce() -> Fut,
     Fut: Future<
-        Output = Result<(Arc<RelayMuxClient>, AttachPath), Result<MuxHandshakeError, ClientError>>,
+        Output = Result<(Arc<RelayMuxClient>, DialedVia), Result<MuxHandshakeError, ClientError>>,
     >,
 {
     open_channel_in_inner(registry, key, enabled, Some(now), dial).await
@@ -655,7 +674,7 @@ async fn open_channel_in_inner<F, Fut>(
 where
     F: FnOnce() -> Fut,
     Fut: Future<
-        Output = Result<(Arc<RelayMuxClient>, AttachPath), Result<MuxHandshakeError, ClientError>>,
+        Output = Result<(Arc<RelayMuxClient>, DialedVia), Result<MuxHandshakeError, ClientError>>,
     >,
 {
     if !enabled {
@@ -667,7 +686,10 @@ where
         let reg = &mut *guard;
         reg.live.retain(|k, slot| {
             k.host_id != key.host_id
-                || (k.generation == key.generation && slot.entry.client.is_live())
+                || (k.generation == key.generation
+                    && slot.entry.client.is_live()
+                    // Streams that are open on a tunnel to a former home keep it until they end.
+                    && slot.entry.is_current(&k.host_id))
         });
         if !reg.promote.is_empty() {
             let live = &reg.live;
@@ -771,7 +793,7 @@ async fn run_dial<F, Fut>(
 where
     F: FnOnce() -> Fut,
     Fut: Future<
-        Output = Result<(Arc<RelayMuxClient>, AttachPath), Result<MuxHandshakeError, ClientError>>,
+        Output = Result<(Arc<RelayMuxClient>, DialedVia), Result<MuxHandshakeError, ClientError>>,
     >,
 {
     let mut cleanup = DialCleanup {
@@ -780,8 +802,8 @@ where
         tx: Some(tx),
     };
     let outcome = match dial().await {
-        Ok((client, path)) => {
-            let entry = MuxEntry { client, path };
+        Ok((client, DialedVia { path, home })) => {
+            let entry = MuxEntry { client, path, home };
             let settled_at = now_override.unwrap_or_else(Instant::now);
             let mut reg = registry.lock().unwrap_or_else(|p| p.into_inner());
             let slot_id = reg.alloc_slot_id();

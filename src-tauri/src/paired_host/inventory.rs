@@ -499,6 +499,10 @@ fn same_authority(old: &Record, new: &Record) -> bool {
 }
 
 impl Inventory {
+    /// The private directory holding the inventory file.
+    pub(crate) fn directory(&self) -> &Path {
+        self.path.parent().unwrap_or(Path::new(""))
+    }
     pub fn open(private_data_dir: &Path) -> Result<Self> {
         Self::open_policy(
             private_data_dir,

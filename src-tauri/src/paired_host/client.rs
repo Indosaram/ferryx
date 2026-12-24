@@ -5,7 +5,10 @@ use super::{
     reachability::ReachabilityState,
     service::{PairedHostService, ServiceError},
 };
-use crate::{remote::machine_protocol as m, scoped_contracts::Epoch};
+use crate::{
+    remote::{machine_protocol as m, protocol::HomeRelay},
+    scoped_contracts::Epoch,
+};
 use reqwest::{Method, Url};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::time::Duration;
@@ -2826,7 +2829,15 @@ impl MachineClient {
             return Ok((socket, direct_epoch));
         }
         let first = self
-            .open_socket_at(&base.url, lease, segments, query, ticket_target, max_frame)
+            .open_socket_at(
+                &host.host_id,
+                &base.url,
+                lease,
+                segments,
+                query,
+                ticket_target,
+                max_frame,
+            )
             .await;
         match (first, base.direct_epoch) {
             (Err(error), Some(epoch)) if super::direct_client::is_transport_failure(&error) => {
@@ -2872,7 +2883,15 @@ impl MachineClient {
         let Some(attach) = lease.attach() else {
             super::secure_http::warn_repair_required(&host.host_id, lease.generation().0);
             return self
-                .open_socket_at(relay, lease, segments, query, ticket_target, max_frame)
+                .open_socket_at(
+                    &host.host_id,
+                    relay,
+                    lease,
+                    segments,
+                    query,
+                    ticket_target,
+                    max_frame,
+                )
                 .await
                 .map(|socket| (socket, super::path_select::AttachPath::Relay));
         };
@@ -2907,8 +2926,12 @@ impl MachineClient {
         }
     }
 
+    /// Opens an unencrypted socket. A home relay that issued the ticket but does not carry the
+    /// socket is left for the canonical relay once, with a ticket of its own.
+    #[allow(clippy::too_many_arguments)]
     async fn open_socket_at(
         &self,
+        host_id: &str,
         base: &Url,
         lease: &CredentialLease,
         segments: &[String],
@@ -2916,15 +2939,56 @@ impl MachineClient {
         ticket_target: &str,
         max_frame: usize,
     ) -> Result<super::secure_http::PairedSocket> {
+        let open = || async {
+            // Mint a single-use socket ticket if the endpoint supports it (relay requires one).
+            let (ticket, home) = self
+                .socket_ticket(host_id, base, lease, ticket_target)
+                .await?;
+            let socket = self
+                .dial_socket(
+                    base,
+                    home.as_ref(),
+                    lease,
+                    segments,
+                    query,
+                    ticket,
+                    max_frame,
+                )
+                .await;
+            Ok::<_, ClientError>((socket, home))
+        };
+        match Box::pin(open()).await? {
+            (Err(error), Some(home)) if super::home_route::home_failed(&error.code) => {
+                super::home_route::pause(host_id, &home);
+                Box::pin(open()).await?.0
+            }
+            (socket, _) => socket,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dial_socket(
+        &self,
+        base: &Url,
+        home: Option<&HomeRelay>,
+        lease: &CredentialLease,
+        segments: &[String],
+        query: &[(String, String)],
+        ticket: Option<String>,
+        max_frame: usize,
+    ) -> Result<super::secure_http::PairedSocket> {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-        let mut url = base.clone();
+        let mut url = match home {
+            Some(home) => super::home_route::at_origin(base, &home.home_origin)
+                .ok_or_else(|| ClientError::local("INVALID_REQUEST"))?,
+            None => base.clone(),
+        };
         url.path_segments_mut()
             .map_err(|_| ClientError::local("INVALID_REQUEST"))?
             .extend(segments.iter().map(String::as_str));
         url.query_pairs_mut()
             .extend_pairs(query.iter().map(|(k, v)| (k, v)));
-        // Mint a single-use socket ticket if the endpoint supports it (relay requires one).
-        if let Some(ticket) = self.socket_ticket(base, lease, ticket_target).await? {
+        if let Some(ticket) = ticket {
             url.query_pairs_mut().append_pair("ticket", &ticket);
         }
         let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
@@ -2964,15 +3028,17 @@ impl MachineClient {
         Ok(socket)
     }
 
-    /// Mints a single-use socket ticket for `target`, mirroring terminal attachment.
+    /// Mints a single-use socket ticket for `target`, mirroring terminal attachment, and answers
+    /// the home relay that issued it: only that relay takes the ticket back.
     /// A direct (non-relay) host that predates tickets answers 404 and is allowed to
     /// fall back to the Authorization header; a relay never is.
     async fn socket_ticket(
         &self,
+        host_id: &str,
         base: &Url,
         lease: &CredentialLease,
         target: &str,
-    ) -> Result<Option<String>> {
+    ) -> Result<(Option<String>, Option<HomeRelay>)> {
         let is_relay = is_relay_transport(base);
         let mut url = base.clone();
         url.path_segments_mut()
@@ -2991,7 +3057,19 @@ impl MachineClient {
                 super::secure_http::CLIENT_BUILD,
             );
         }
-        let response = request.send().await.map_err(|error| {
+        let sent = if is_relay {
+            let request = request
+                .build()
+                .map_err(|_| ClientError::local("INVALID_REQUEST"))?;
+            // An unused ticket expires by itself, so minting a second one is harmless.
+            Box::pin(super::home_route::execute(
+                &self.http, host_id, request, true,
+            ))
+            .await
+        } else {
+            request.send().await.map(|response| (response, None))
+        };
+        let (response, home) = sent.map_err(|error| {
             ClientError::local(if error.is_timeout() {
                 "TIMEOUT"
             } else {
@@ -3019,10 +3097,10 @@ impl MachineClient {
             if parsed.ticket.is_empty() || parsed.ticket.len() > 1024 {
                 return Err(ClientError::local("PAIRED_HOST_INVALID_RESPONSE"));
             }
-            return Ok(Some(parsed.ticket));
+            return Ok((Some(parsed.ticket), home));
         }
         if !is_relay && status == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
+            return Ok((None, None));
         }
         let mut bytes = Vec::new();
         let mut response = response;
@@ -3081,7 +3159,7 @@ impl MachineClient {
         // The relay retry spends only what the direct attempt left of the route's budget, so
         // both attempts together stay inside the budget the caller's outer deadline counts.
         let deadline = tokio::time::Instant::now() + route.budget();
-        let first = self.http_at(base.url, lease, route, directory).await;
+        let first = self.http_at(host, base.url, lease, route, directory).await;
         match (first, base.direct_epoch) {
             (Err(error), Some(epoch)) if super::direct_client::is_transport_failure(&error) => {
                 super::direct_client::report_direct_loss(host, epoch);
@@ -3121,7 +3199,7 @@ impl MachineClient {
             None if route.e2e_only => Err(ClientError::local("REPAIR_REQUIRED")),
             None => {
                 super::secure_http::warn_repair_required(&host.host_id, lease.generation().0);
-                self.http_at(relay, lease, route, directory).await
+                self.http_at(host, relay, lease, route, directory).await
             }
         }
     }
@@ -3227,6 +3305,7 @@ impl MachineClient {
 
     async fn http_at(
         &self,
+        host: &HostView,
         base: Url,
         lease: &CredentialLease,
         route: &Route,
@@ -3266,7 +3345,13 @@ impl MachineClient {
         tokio::select! { biased;
             _=cancellation.changed()=>Err(ClientError::local("PAIRED_HOST_STALE_GENERATION")),
             result=tokio::time::timeout(budget,async {
-                let mut response=request.send().await.map_err(|e| ClientError::transport_unavailable(format!("request send failed: {e}")))?;
+                let sent=if is_relay {
+                    let request=request.build().map_err(|_| ClientError::local("INVALID_REQUEST"))?;
+                    Box::pin(super::home_route::execute(&self.http, &host.host_id, request, route.idempotent)).await.map(|(response, _)| response)
+                } else {
+                    request.send().await
+                };
+                let mut response=sent.map_err(|e| ClientError::transport_unavailable(format!("request send failed: {e}")))?;
                 let status=response.status();
                 if status.is_redirection() { return Err(ClientError::local("PAIRED_HOST_REDIRECT_REJECTED")); }
                 let limit=if directory {m::DIRECTORY_JSON_MAX_BYTES} else {route.response_limit};
