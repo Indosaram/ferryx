@@ -42,8 +42,12 @@ const QUIET_FRAMES: u8 = 10;
 /// muted microphone delivers the same.
 const GATED_QUIET_FRAMES: u8 = 3;
 
+/// Gaps that rule an echo delay out without any quiet frame, for a gate that cuts words off hard:
+/// nobody mutes a microphone that often within [`ECHO_PATH_CHECK_FRAMES`].
+const GATED_GAPS: u8 = 3;
+
 /// Digital silence shorter than this is a dropout, not a gap, in 10 ms frames.
-const GAP_FRAMES: u32 = 3;
+const GAP_FRAMES: u32 = 10;
 
 /// This many zero samples in a row are digital silence, not the microphone's own noise (2.5 ms).
 const SILENCED_SAMPLES: usize = MIC_FRAME_SAMPLES / 4;
@@ -125,6 +129,8 @@ struct EchoPathCheck {
     floor: f32,
     /// Frames of digital silence since the microphone last picked something up.
     silenced: u32,
+    /// Gaps of digital silence so far.
+    gaps: u32,
     /// Per echo delay, what frames in which an echo that late would have been heard say about it.
     delays: [EchoDelay; ECHO_DELAY_FRAMES],
 }
@@ -133,8 +139,10 @@ struct EchoPathCheck {
 struct EchoDelay {
     /// Frames without such an echo.
     quiet: u8,
-    /// Whether there was digital silence instead of such an echo.
-    gap: bool,
+    /// Gaps of digital silence without such an echo.
+    gaps: u8,
+    /// The latest of those, by number.
+    latest_gap: u32,
     /// Frames since the last one of those.
     heard: u8,
     /// The most echo the quietest frame leaves room for: power gain.
@@ -151,9 +159,11 @@ impl EchoPathCheck {
             active_reference: 0,
             floor: f32::INFINITY,
             silenced: 0,
+            gaps: 0,
             delays: [EchoDelay {
                 quiet: 0,
-                gap: false,
+                gaps: 0,
+                latest_gap: 0,
                 heard: 0,
                 bound: f32::INFINITY,
             }; ECHO_DELAY_FRAMES],
@@ -187,6 +197,7 @@ impl EchoPathCheck {
             if self.silenced < GAP_FRAMES {
                 return;
             }
+            self.gaps += u32::from(self.silenced == GAP_FRAMES);
         } else {
             self.silenced = 0;
             self.floor = self.floor.min(power);
@@ -203,8 +214,11 @@ impl EchoPathCheck {
                 continue;
             }
             if silenced {
-                echo.gap = true;
-                echo.heard = 0;
+                if echo.latest_gap != self.gaps {
+                    echo.latest_gap = self.gaps;
+                    echo.gaps = echo.gaps.saturating_add(1);
+                    echo.heard = 0;
+                }
             } else if power < weak_echo {
                 echo.quiet = echo.quiet.saturating_add(1);
                 echo.heard = 0;
@@ -218,7 +232,9 @@ impl EchoPathCheck {
     /// The echo path gain to assume, once every echo is known to be weak.
     fn weak_gain(&self) -> Option<f32> {
         let ruled_out = |echo: &EchoDelay| {
-            echo.quiet >= QUIET_FRAMES || (echo.gap && echo.quiet >= GATED_QUIET_FRAMES)
+            echo.quiet >= QUIET_FRAMES
+                || (echo.gaps > 0 && echo.quiet >= GATED_QUIET_FRAMES)
+                || echo.gaps >= GATED_GAPS
         };
         if !self.delays.iter().all(ruled_out) {
             return None;
