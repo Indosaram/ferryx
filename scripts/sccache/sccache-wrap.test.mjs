@@ -210,13 +210,15 @@ test("a run keeps its wrapper when another checkout replaces the host's shared o
   const tar = spawnSync("tar", ["-czf", "-", "-C", payload, "."]);
   assert.equal(tar.status, 0, String(tar.stderr));
 
-  const ensureHost = readFileSync(join(dirname(WRAP), "ensure-host.sh"), "utf8");
-  const script = `fx_scc_payload='${tar.stdout.toString("base64")}'\n${ensureHost}\nprintf 'RUN_WRAPPER=%s\\n' "$RUSTC_WRAPPER"\n`;
   const env = { PATH: process.env.PATH, HOME: home, FERRYX_SCCACHE_MODE: "local", FERRYX_INSTALL_JANITOR: "0" };
-  const res = spawnSync("sh", ["-c", script], { env, encoding: "utf8" });
-  assert.equal(res.status, 0, res.stderr);
-  const run = res.stdout.match(/^RUN_WRAPPER=(.+)$/m)[1];
+  // As build-remote.sh sends them: the setup and the build environment run in separate shells.
+  const script = name => readFileSync(join(dirname(WRAP), name), "utf8");
+  const setup = spawnSync("sh", ["-c", `fx_scc_payload='${tar.stdout.toString("base64")}'\n${script("ensure-host.sh")}`], { env, encoding: "utf8" });
+  assert.equal(setup.status, 0, setup.stderr);
 
   writeFileSync(shared, "#!/bin/sh\nexit 99\n");
-  assert.deepEqual(readFileSync(run), wrapper);
+  const sum = spawnSync("sh", ["-c", "cksum <\"$1\" | tr ' ' -", "sum", WRAP], { encoding: "utf8" }).stdout.trim();
+  const build = spawnSync("sh", ["-c", `fx_scc_sum=${sum}\n${script("build-env.sh")}\nprintf 'RUN_WRAPPER=%s\\n' "$RUSTC_WRAPPER"\n`], { env, encoding: "utf8" });
+  assert.equal(build.status, 0, build.stderr);
+  assert.deepEqual(readFileSync(build.stdout.match(/^RUN_WRAPPER=(.+)$/m)[1]), wrapper);
 });

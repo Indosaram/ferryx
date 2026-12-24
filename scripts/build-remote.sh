@@ -5,6 +5,9 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib/build-host-claims.sh" || { echo "build-remote: claim library missing: $HERE/lib/build-host-claims.sh" >&2; exit 2; }
 prune_target=$(cat "$HERE/lib/prune-shared-target.sh") || { echo "build-remote: target pruning missing: $HERE/lib/prune-shared-target.sh" >&2; exit 2; }
 scc_build_env=$(cat "$HERE/sccache/build-env.sh") || { echo "build-remote: sccache build env missing: $HERE/sccache/build-env.sh" >&2; exit 2; }
+# Names the copy of this checkout's wrapper that ensure-host.sh keeps on the host.
+scc_build_env="fx_scc_sum=$(cksum <"$HERE/sccache/sccache-wrap" | tr ' ' -)
+$scc_build_env"
 # The revision the local daemon's handshake must name: DAEMON_PROTOCOL_VERSION in
 # src-tauri/src/daemon/protocol.rs. Change both together.
 FX_DAEMON_PROTOCOL_VERSION=6

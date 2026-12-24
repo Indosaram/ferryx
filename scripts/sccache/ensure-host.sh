@@ -56,7 +56,7 @@ if [ ! -x "$fx_scc_pin" ]; then
     || fx_scc_fail "could not copy the wrapper for this run"
 fi
 # The wrapper decides S3 or local disk itself; ask it, then make sure that server answers.
-fx_scc_env=$(sh "$fx_scc_pin" --fx-env) || fx_scc_fail "sccache-wrap --fx-env failed"
+fx_scc_env=$(sh "$fx_scc_wrap" --fx-env) || fx_scc_fail "sccache-wrap --fx-env failed"
 eval "$fx_scc_env"
 if command -v timeout >/dev/null 2>&1; then fx_scc_to="timeout 60"; else fx_scc_to=; fi
 fx_scc_stats=$($fx_scc_to sh "$fx_scc_wrap" --show-stats 2>&1) \
