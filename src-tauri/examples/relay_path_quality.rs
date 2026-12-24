@@ -1,6 +1,8 @@
 //! Bad-network benchmark of the paired relay path (plan relay-path-quality, todo 6).
 //! `scripts/relay-perf/netem.sh` runs it inside its client network namespace; it starts a real
-//! `ferryx-relay` in the relay namespace and, in the host namespace, itself as `host`.
+//! `ferryx-relay` and, as `forward`, a TCP hop in the relay namespace and, as `host`, itself
+//! in the host namespace. The client dials the hop as `localhost`, which the script's private
+//! mount namespace resolves to the relay's veth address.
 //!
 //! The host role is the real token-mode `RelayClient` in front of the real gateway router, with
 //! two test routes: an `execV1` stream that echoes stdin or sends a patterned 8 MiB body, and a
@@ -10,13 +12,15 @@
 //!
 //! Flags: `--workload echo|echo+bulk|media|direct` (default echo), `--fault none|close|
 //! blackhole SECS|address-change|relay-restart` (default none), `--runs N` (20), `--secs N` (10),
-//! `--out DIR`. One JSON document per run; a run that lost or repeated a byte, ended early or did
-//! not recover is `"ok": false` and makes the process exit 1.
+//! `--out DIR`. One JSON document per run, then a summary JSON with the verdict;
+//! `compare BASE NEW` checks two `echo+bulk` summaries for bulk speed.
 //!
-//! `recoveryMs` counts from the fault, from the path being restored for `blackhole`, and from
-//! the host's control link being admitted again for `relay-restart` (that link's own reconnect
-//! is `linkReconnectMs`). Fault runs also hold a silent stream across the fault and probe it
-//! afterwards.
+//! A fault run holds a typing stream, an output-only stream and a silent stream across the fault
+//! (`media` holds its datagram stream) and reports each one's recovery. Recovery counts from the
+//! fault, from the path being restored for `blackhole`, and from the host's control link being
+//! admitted again for `relay-restart` (that link's own reconnect is `linkReconnectMs`).
+//!
+//! Exit: 0 pass, 1 fail, 3 not decided, 64 usage.
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
@@ -43,8 +47,8 @@ use ferryx_lib::remote::auth::{
     load_or_generate_machine_identity, DeviceAccessScope, DevicePermission,
 };
 use ferryx_lib::remote::exec_api::{
-    ExecServerControl, ExecStartRequest, EXEC_CAPABILITY, EXEC_CHUNK_MAX_BYTES, EXEC_FRAME_STDIN,
-    EXEC_FRAME_STDOUT,
+    ExecClientControl, ExecServerControl, ExecStartRequest, EXEC_CAPABILITY, EXEC_CHUNK_MAX_BYTES,
+    EXEC_FRAME_STDIN, EXEC_FRAME_STDOUT,
 };
 use ferryx_lib::remote::relay_client::{set_allow_insecure_relay, RelayClient};
 use ferryx_lib::remote::server::create_remote_router;
@@ -53,15 +57,17 @@ use ferryx_lib::terminal::TerminalService;
 use ferryx_lib::worktree::WorkspaceRegistry;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::process::{Child, Command};
-use tokio::sync::{mpsc, watch};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::Message;
 
-const RELAY_PORT: u16 = 8787;
-/// One keystroke record: a 15-digit sequence number and a newline.
+/// Where the client dials: the hop in front of the relay, whose dropped connections are `close`.
+const FORWARD_PORT: u16 = 8787;
+const RELAY_PORT: u16 = 8788;
+/// A keystroke (15 digits and a newline) and an output record (`seq u64 | sent_us u64`).
 const RECORD: usize = 16;
 const KEYSTROKE_EVERY: Duration = Duration::from_millis(50);
 const BULK_BYTES: usize = 8 * 1024 * 1024;
@@ -74,7 +80,28 @@ const DRAIN: Duration = Duration::from_secs(30);
 /// (`HEALTHY_SESSION_UPTIME`), so relay restarts are spaced by it: otherwise the host's backoff
 /// grows from run to run and the runs do not measure the same thing.
 const HEALTHY_LINK: Duration = Duration::from_secs(31);
+/// Fewer runs than this do not decide a p95 or a bulk comparison.
+const MIN_RUNS: u64 = 20;
+const EXIT_FAIL: i32 = 1;
+const EXIT_UNDECIDED: i32 = 3;
 const EXIT_USAGE: i32 = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Pass,
+    Fail,
+    Undecided,
+}
+
+impl Verdict {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Fail => "fail",
+            Self::Undecided => "not decided",
+        }
+    }
+}
 
 #[tokio::main]
 async fn main() {
@@ -84,23 +111,31 @@ async fn main() {
         .init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let outcome = match args.first().map(String::as_str) {
-        Some("host") => host(&args[1..]).await.map(|()| true),
+        Some("host") => host(&args[1..]).await.map(|()| Verdict::Pass),
+        Some("forward") => forward(&args[1..]).await.map(|()| Verdict::Pass),
+        Some("compare") => match &args[1..] {
+            [base, new] => Ok(compare(Path::new(base), Path::new(new))),
+            _ => usage("compare needs a base and a new summary JSON"),
+        },
         _ => match Plan::parse(&args) {
             Ok(plan) => bench(plan).await,
-            Err(error) => {
-                eprintln!("relay_path_quality: {error}");
-                std::process::exit(EXIT_USAGE);
-            }
+            Err(error) => usage(&error),
         },
     };
     match outcome {
-        Ok(true) => {}
-        Ok(false) => std::process::exit(1),
+        Ok(Verdict::Pass) => {}
+        Ok(Verdict::Fail) => std::process::exit(EXIT_FAIL),
+        Ok(Verdict::Undecided) => std::process::exit(EXIT_UNDECIDED),
         Err(error) => {
             eprintln!("relay_path_quality: {error}");
-            std::process::exit(1);
+            std::process::exit(EXIT_FAIL);
         }
     }
+}
+
+fn usage(error: &str) -> ! {
+    eprintln!("relay_path_quality: {error}");
+    std::process::exit(EXIT_USAGE);
 }
 
 fn now_us() -> u64 {
@@ -268,7 +303,8 @@ async fn exec_route(ws: WebSocketUpgrade) -> Response {
     ws.on_upgrade(serve_exec)
 }
 
-/// `echo` returns stdin as stdout until stdin ends; `bulk` sends [`BULK_BYTES`] of pattern.
+/// `echo` returns stdin as stdout until stdin ends; `bulk` sends [`BULK_BYTES`] of pattern;
+/// `tick` sends timed records until stdin ends, then one with `sent_us` 0 carrying the total.
 async fn serve_exec(mut socket: WebSocket) {
     let Some(Ok(GatewayMessage::Text(start))) = socket.recv().await else {
         eprintln!("exec route: no start frame");
@@ -302,6 +338,29 @@ async fn serve_exec(mut socket: WebSocket) {
                 Some(Ok(_)) => {}
             }
         },
+        "tick" => {
+            let mut tick = tokio::time::interval(KEYSTROKE_EVERY);
+            tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            let mut seq = 0u64;
+            loop {
+                tokio::select! {
+                    _ = tick.tick() => {
+                        if send_record(&mut socket, seq, now_us()).await.is_err() {
+                            return;
+                        }
+                        seq += 1;
+                    }
+                    message = socket.recv() => match message {
+                        Some(Ok(GatewayMessage::Text(_))) => break,
+                        Some(Ok(GatewayMessage::Close(_))) | Some(Err(_)) | None => return,
+                        Some(Ok(_)) => {}
+                    },
+                }
+            }
+            if send_record(&mut socket, seq, 0).await.is_err() {
+                return;
+            }
+        }
         "bulk" => {
             for start in (0..BULK_BYTES).step_by(EXEC_CHUNK_MAX_BYTES) {
                 let end = (start + EXEC_CHUNK_MAX_BYTES).min(BULK_BYTES);
@@ -332,6 +391,13 @@ async fn serve_exec(mut socket: WebSocket) {
     if let Err(error) = sent {
         eprintln!("exec route: cannot send exit: {error}");
     }
+}
+
+async fn send_record(socket: &mut WebSocket, seq: u64, sent_us: u64) -> Result<(), axum::Error> {
+    let mut out = vec![EXEC_FRAME_STDOUT];
+    out.extend_from_slice(&seq.to_be_bytes());
+    out.extend_from_slice(&sent_us.to_be_bytes());
+    socket.send(GatewayMessage::Binary(out.into())).await
 }
 
 async fn media_route(ws: WebSocketUpgrade) -> Response {
@@ -394,6 +460,16 @@ enum Fault {
 }
 
 impl Fault {
+    /// The plan's bound on the p95 recovery time.
+    fn recovery_limit_ms(self) -> Option<f64> {
+        match self {
+            Self::None => None,
+            Self::Close | Self::RelayRestart => Some(2000.0),
+            Self::AddressChange => Some(5000.0),
+            Self::Blackhole(_) => Some(8000.0),
+        }
+    }
+
     fn name(self) -> String {
         match self {
             Self::None => "none".into(),
@@ -414,6 +490,16 @@ struct Plan {
 }
 
 impl Plan {
+    /// The streams whose recovery a fault run measures; none without a fault.
+    fn channels(&self) -> &'static [&'static str] {
+        match (self.fault, self.workload) {
+            (Fault::None, _) => &[],
+            (_, Workload::Echo | Workload::EchoBulk) => &["typing", "output", "idle"],
+            (_, Workload::Media) => &["media"],
+            (_, Workload::Direct) => &["typing", "output", "idle", "media"],
+        }
+    }
+
     fn parse(args: &[String]) -> Result<Self, String> {
         let mut plan = Self {
             workload: Workload::Echo,
@@ -475,23 +561,16 @@ impl Plan {
     }
 }
 
-/// The client namespace's loopback hop to the relay. Pairing accepts plain HTTP only on
-/// loopback, and dropping the piped connections is the `close` fault.
-struct Forwarder {
-    port: u16,
-    cut: watch::Sender<u64>,
-}
-
-async fn forwarder(upstream: String) -> Result<Forwarder, String> {
-    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+/// The `forward` role: pipes `--listen` to `--to`; a `cut` line on stdin drops every
+/// connection open at that moment.
+async fn forward(args: &[String]) -> Result<(), String> {
+    let listen = flag(args, "--listen").ok_or("forward needs --listen")?;
+    let upstream = flag(args, "--to").ok_or("forward needs --to")?.to_owned();
+    let listener = TcpListener::bind(listen)
         .await
-        .map_err(|error| format!("cannot bind the forwarder: {error}"))?;
-    let port = listener
-        .local_addr()
-        .map_err(|error| format!("forwarder address: {error}"))?
-        .port();
+        .map_err(|error| format!("cannot bind {listen}: {error}"))?;
     let (cut, cuts) = watch::channel(0u64);
-    tokio::spawn(async move {
+    let accept = tokio::spawn(async move {
         loop {
             let mut inbound = match listener.accept().await {
                 Ok((inbound, _)) => inbound,
@@ -516,20 +595,34 @@ async fn forwarder(upstream: String) -> Result<Forwarder, String> {
             });
         }
     });
-    Ok(Forwarder { port, cut })
+    println!("ready");
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    while let Some(line) = lines
+        .next_line()
+        .await
+        .map_err(|error| format!("forwarder stdin: {error}"))?
+    {
+        match line.as_str() {
+            "cut" => cut.send_modify(|cuts| *cuts += 1),
+            other => return Err(format!("unknown forwarder command {other:?}")),
+        }
+    }
+    accept.abort();
+    Ok(())
 }
 
 struct Bench {
     client: MachineClient,
     service: PairedHostService,
     host: HostView,
-    forwarder: Forwarder,
+    forwarder: ChildStdin,
     relay: Child,
     relay_command: RelayCommand,
     host_events: mpsc::UnboundedReceiver<Value>,
     link_up_since_us: u64,
-    /// Kept so the host process lives as long as the bench.
+    /// Kept so the host and forwarder processes live as long as the bench.
     _host_process: Child,
+    _forwarder_process: Child,
 }
 
 struct RelayCommand {
@@ -637,11 +730,42 @@ async fn setup(plan: &Plan) -> Result<Bench, String> {
             .ok_or_else(|| format!("the host's ready line has no {key}"))
     };
 
-    let forwarder = forwarder(format!("{}:{RELAY_PORT}", env("RPQ_RELAY_IP")?)).await?;
+    let relay_ip = env("RPQ_RELAY_IP")?;
+    let mut forwarder_process = in_netns(&relay_command.netns, &exe)
+        .arg("forward")
+        .args(["--listen", &format!("{relay_ip}:{FORWARD_PORT}")])
+        .args(["--to", &format!("127.0.0.1:{RELAY_PORT}")])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("cannot start the forwarder: {error}"))?;
+    let forwarder = forwarder_process
+        .stdin
+        .take()
+        .ok_or("the forwarder has no stdin")?;
+    let announced = forwarder_process
+        .stdout
+        .take()
+        .ok_or("the forwarder has no stdout")?;
+    let mut announced = BufReader::new(announced).lines();
+    match tokio::time::timeout(Duration::from_secs(30), announced.next_line()).await {
+        Ok(Ok(Some(line))) if line == "ready" => {}
+        other => return Err(format!("the forwarder was not ready: {other:?}")),
+    }
+    // A client dialing anything else would keep a loopback source address through `ip addr`.
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host(("localhost", FORWARD_PORT))
+        .await
+        .map_err(|error| format!("cannot resolve localhost: {error}"))?
+        .collect();
+    if resolved.is_empty() || resolved.iter().any(|addr| addr.ip().to_string() != relay_ip) {
+        return Err(format!(
+            "localhost resolves to {resolved:?}, not to {relay_ip}; run this through netem.sh"
+        ));
+    }
     let service = PairedHostService::open(work.join("client/paired"));
     let host = service
         .pair(PairRequest {
-            relay_origin: format!("http://127.0.0.1:{}", forwarder.port),
+            relay_origin: format!("http://localhost:{FORWARD_PORT}"),
             pin: Secret(text("pin")?),
             display_label: "netem-host".into(),
         })
@@ -669,6 +793,7 @@ async fn setup(plan: &Plan) -> Result<Bench, String> {
         host_events,
         link_up_since_us: ready["atUs"].as_u64().unwrap_or_else(now_us),
         _host_process: host_process,
+        _forwarder_process: forwarder_process,
     })
 }
 
@@ -699,7 +824,14 @@ async fn establish_direct(
     }
 }
 
-async fn bench(plan: Plan) -> Result<bool, String> {
+fn write_json(path: &Path, document: &Value) -> Result<(), String> {
+    let partial = path.with_extension("partial");
+    std::fs::write(&partial, format!("{document:#}\n"))
+        .and_then(|()| std::fs::rename(&partial, path))
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))
+}
+
+async fn bench(plan: Plan) -> Result<Verdict, String> {
     let loss: u64 = env("RPQ_LOSS")?
         .parse()
         .map_err(|_| "RPQ_LOSS is not a number")?;
@@ -708,8 +840,17 @@ async fn bench(plan: Plan) -> Result<bool, String> {
         .map_err(|error| format!("cannot read the kernel release: {error}"))?;
     std::fs::create_dir_all(&plan.out)
         .map_err(|error| format!("cannot create {}: {error}", plan.out.display()))?;
+    let prefix = format!("{}-loss{loss}-{}", plan.workload.name(), plan.fault.name());
+    // An interrupted invocation must not leave an earlier one's verdict behind.
+    let summary_path = plan.out.join(format!("{prefix}-summary.json"));
+    match std::fs::remove_file(&summary_path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("cannot remove {}: {error}", summary_path.display()))
+        }
+        _ => {}
+    }
     let mut bench = setup(&plan).await?;
-    let mut all_passed = true;
+    let mut documents = Vec::new();
     for run in 1..=plan.runs {
         let mut document = run_once(&mut bench, &plan).await;
         document["workload"] = json!(plan.workload.name());
@@ -718,19 +859,143 @@ async fn bench(plan: Plan) -> Result<bool, String> {
         document["run"] = json!(run);
         document["revision"] = json!(revision);
         document["kernel"] = json!(kernel.trim());
-        all_passed &= document["ok"] == json!(true);
-        let path = plan.out.join(format!(
-            "{}-loss{loss}-{}-run{run:02}.json",
-            plan.workload.name(),
-            plan.fault.name()
-        ));
-        let partial = path.with_extension("partial");
-        std::fs::write(&partial, format!("{document:#}\n"))
-            .and_then(|()| std::fs::rename(&partial, &path))
-            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+        write_json(&plan.out.join(format!("{prefix}-run{run:02}.json")), &document)?;
         println!("{document}");
+        documents.push(document);
     }
-    Ok(all_passed)
+    let (mut summary, verdict) = summarize(&plan, &documents);
+    summary["workload"] = json!(plan.workload.name());
+    summary["fault"] = json!(plan.fault.name());
+    summary["lossPct"] = json!(loss);
+    summary["revision"] = json!(revision);
+    summary["kernel"] = json!(kernel.trim());
+    write_json(&summary_path, &summary)?;
+    println!("{summary}");
+    Ok(verdict)
+}
+
+/// Nearest-rank percentile of an ascending slice.
+fn percentile(sorted: &[f64], quantile: f64) -> Option<f64> {
+    let rank = (quantile * sorted.len() as f64).ceil() as usize;
+    sorted.get(rank.saturating_sub(1)).copied()
+}
+
+fn summarize(plan: &Plan, documents: &[Value]) -> (Value, Verdict) {
+    let failed = documents
+        .iter()
+        .filter(|document| document["ok"] != true)
+        .count();
+    let mut verdict = if failed > 0 {
+        Verdict::Fail
+    } else {
+        Verdict::Pass
+    };
+    let mut recovery = serde_json::Map::new();
+    if let Some(limit) = plan.fault.recovery_limit_ms() {
+        for channel in plan.channels() {
+            let mut values: Vec<f64> = documents
+                .iter()
+                .filter_map(|document| document["recovery"][*channel].as_f64())
+                .collect();
+            values.sort_by(f64::total_cmp);
+            let p95 = percentile(&values, 0.95);
+            let channel_verdict = if (plan.runs as u64) < MIN_RUNS {
+                Verdict::Undecided
+            } else if values.len() < plan.runs || p95.is_none_or(|p95| p95 > limit) {
+                Verdict::Fail
+            } else {
+                Verdict::Pass
+            };
+            verdict = match (verdict, channel_verdict) {
+                (Verdict::Fail, _) | (_, Verdict::Fail) => Verdict::Fail,
+                (Verdict::Undecided, _) | (_, Verdict::Undecided) => Verdict::Undecided,
+                (Verdict::Pass, Verdict::Pass) => Verdict::Pass,
+            };
+            recovery.insert(
+                (*channel).to_owned(),
+                json!({
+                    "n": values.len(),
+                    "p95Ms": p95,
+                    "limitMs": limit,
+                    "verdict": channel_verdict.name(),
+                }),
+            );
+        }
+    }
+    let (mut downloads, mut busy_secs) = (0u64, 0f64);
+    for document in documents {
+        downloads += document["bulk"]["downloads"].as_u64().unwrap_or(0);
+        busy_secs += document["bulk"]["busySecs"].as_f64().unwrap_or(0.0);
+    }
+    let mib = (downloads * BULK_BYTES as u64) as f64 / (1024.0 * 1024.0);
+    let summary = json!({
+        "summary": true,
+        "runsRequested": plan.runs,
+        "runsCompleted": documents.len(),
+        "runsFailed": failed,
+        "recovery": recovery,
+        "bulkMibPerSec": (downloads > 0).then(|| mib / busy_secs),
+        "verdict": verdict.name(),
+    });
+    (summary, verdict)
+}
+
+/// The bulk speed and revision of a complete `echo+bulk` summary without loss or fault.
+fn bulk_speed(path: &Path) -> Result<(f64, String), String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let summary: Value = serde_json::from_str(&text)
+        .map_err(|error| format!("{} is partial or not JSON: {error}", path.display()))?;
+    let runs = summary["runsRequested"].as_u64().unwrap_or(0);
+    let complete = summary["summary"] == true
+        && runs >= MIN_RUNS
+        && summary["runsCompleted"].as_u64() == Some(runs)
+        && summary["runsFailed"] == 0
+        && summary["workload"] == "echo+bulk"
+        && summary["fault"] == "none"
+        && summary["lossPct"] == 0;
+    match (
+        summary["bulkMibPerSec"].as_f64(),
+        summary["revision"].as_str(),
+    ) {
+        (Some(speed), Some(revision)) if complete && speed > 0.0 => {
+            Ok((speed, revision.to_owned()))
+        }
+        _ => Err(format!(
+            "{} is not a complete echo+bulk summary of {MIN_RUNS} passing runs at 0% loss",
+            path.display()
+        )),
+    }
+}
+
+/// A resumable build's bulk download must reach 0.9 times the base revision's speed.
+fn compare(base: &Path, new: &Path) -> Verdict {
+    let (verdict, mut report) = match (bulk_speed(base), bulk_speed(new)) {
+        (Ok((base_speed, base_revision)), Ok((new_speed, new_revision))) => {
+            let ratio = new_speed / base_speed;
+            let verdict = if ratio >= 0.9 {
+                Verdict::Pass
+            } else {
+                Verdict::Fail
+            };
+            let report = json!({
+                "baseRevision": base_revision,
+                "newRevision": new_revision,
+                "baseMibPerSec": base_speed,
+                "newMibPerSec": new_speed,
+                "ratio": ratio,
+                "required": 0.9,
+            });
+            (verdict, report)
+        }
+        (base, new) => {
+            let reasons: Vec<String> = [base.err(), new.err()].into_iter().flatten().collect();
+            (Verdict::Undecided, json!({ "reasons": reasons }))
+        }
+    };
+    report["verdict"] = json!(verdict.name());
+    println!("{report}");
+    verdict
 }
 
 /// One direction of timed records: `(sent_us, received_us)` per record that arrived.
@@ -758,11 +1023,7 @@ impl Series {
             .map(|(sent, received)| received.saturating_sub(*sent) as f64 / 1000.0)
             .collect();
         latencies.sort_by(f64::total_cmp);
-        // Nearest-rank percentile.
-        let at = |quantile: f64| {
-            let rank = (quantile * latencies.len() as f64).ceil() as usize;
-            latencies.get(rank.saturating_sub(1)).copied()
-        };
+        let at = |quantile: f64| percentile(&latencies, quantile);
         json!({
             "n": latencies.len(),
             "p50Ms": at(0.50),
@@ -789,6 +1050,7 @@ impl Bulk {
         let mib = (self.downloads * BULK_BYTES as u64) as f64 / (1024.0 * 1024.0);
         json!({
             "downloads": self.downloads,
+            "busySecs": self.busy.as_secs_f64(),
             "mibPerSec": (self.downloads > 0).then(|| mib / self.busy.as_secs_f64()),
             "bytesLost": self.bytes_lost,
             "bytesRepeated": self.bytes_repeated,
@@ -961,6 +1223,79 @@ async fn download_repeatedly(
     bulk
 }
 
+fn be_u64(data: &[u8], from: usize) -> u64 {
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&data[from..from + 8]);
+    u64::from_be_bytes(bytes)
+}
+
+/// Output only: the far end sends timed records and this end writes nothing until `end`.
+async fn watch_output(
+    client: &MachineClient,
+    service: &PairedHostService,
+    host: &HostView,
+    end: Instant,
+) -> Series {
+    let mut series = Series::default();
+    let exec = match open_exec(client, service, host, "tick").await {
+        Ok(exec) => exec,
+        Err(error) => {
+            series.error = Some(error);
+            return series;
+        }
+    };
+    let stop = match serde_json::to_string(&ExecClientControl::StdinEof) {
+        Ok(stop) => stop,
+        Err(error) => {
+            series.error = Some(format!("cannot encode stdin eof: {error}"));
+            return series;
+        }
+    };
+    let _lease = exec.lease;
+    let (mut sink, mut source) = exec.socket.split();
+    let mut stopped = false;
+    let mut buffered = Vec::new();
+    let mut next = 0u64;
+    series.error = 'run: loop {
+        tokio::select! {
+            message = source.next() => match message {
+                Some(Ok(Message::Binary(data))) if data.first() == Some(&EXEC_FRAME_STDOUT) => {
+                    buffered.extend_from_slice(&data[1..]);
+                    while buffered.len() >= RECORD {
+                        let record: Vec<u8> = buffered.drain(..RECORD).collect();
+                        let (seq, sent) = (be_u64(&record, 0), be_u64(&record, 8));
+                        if seq < next {
+                            series.bytes_repeated += RECORD as u64;
+                            continue;
+                        }
+                        series.bytes_lost += (seq - next) * RECORD as u64;
+                        // The last record carries the total, so a lost tail counts too.
+                        if sent == 0 {
+                            break 'run None;
+                        }
+                        series.samples.push((sent, now_us()));
+                        next = seq + 1;
+                    }
+                }
+                Some(Ok(Message::Text(text))) => break Some(format!("exec ended early: {text}")),
+                Some(Ok(_)) => {}
+                Some(Err(error)) => break Some(format!("exec failed: {error}")),
+                None => break Some("exec failed: the stream closed".into()),
+            },
+            _ = tokio::time::sleep_until(end), if !stopped => {
+                stopped = true;
+                if let Err(error) = sink.send(Message::Text(stop.clone().into())).await {
+                    break Some(format!("exec failed while writing: {error}"));
+                }
+            }
+            _ = tokio::time::sleep_until(end + DRAIN) => {
+                break Some("the output stream never finished".into());
+            }
+        }
+    };
+    series
+}
+
 async fn watch_media(
     client: &MachineClient,
     service: &PairedHostService,
@@ -991,12 +1326,7 @@ async fn watch_media(
         };
         match message {
             Some(Ok(Message::Binary(data))) if data.len() == DATAGRAM => {
-                let field = |from: usize| {
-                    let mut bytes = [0u8; 8];
-                    bytes.copy_from_slice(&data[from..from + 8]);
-                    u64::from_be_bytes(bytes)
-                };
-                let (seq, sent) = (field(0), field(8));
+                let (seq, sent) = (be_u64(&data, 0), be_u64(&data, 8));
                 if seq < next {
                     series.bytes_repeated += DATAGRAM as u64;
                     continue;
@@ -1022,9 +1352,10 @@ async fn watch_media(
 async fn inject(
     fault: Fault,
     at: Instant,
-    forwarder: &Forwarder,
+    forwarder: &mut ChildStdin,
     relay: &mut Child,
     relay_command: &RelayCommand,
+    fault_over: oneshot::Sender<()>,
 ) -> Result<Option<(u64, u64)>, String> {
     if fault == Fault::None {
         return Ok(None);
@@ -1034,7 +1365,10 @@ async fn inject(
     let mut restored = injected;
     match fault {
         Fault::None => {}
-        Fault::Close => forwarder.cut.send_modify(|cuts| *cuts += 1),
+        Fault::Close => forwarder
+            .write_all(b"cut\n")
+            .await
+            .map_err(|error| format!("cannot cut the connections: {error}"))?,
         Fault::Blackhole(secs) => {
             control("blackhole-on").await?;
             tokio::time::sleep(Duration::from_secs(secs)).await;
@@ -1050,14 +1384,21 @@ async fn inject(
             *relay = relay_command.spawn()?;
         }
     }
+    // Nobody listens when the run has no silent stream.
+    let _ = fault_over.send(());
     Ok(Some((injected, restored)))
 }
 
-async fn probe_idle(mut exec: PairedExecStream) -> Result<f64, String> {
+/// One keystroke on a stream that stayed silent across the fault, sent once the fault is over.
+/// Returns when the echo arrived.
+async fn probe_idle(
+    mut exec: PairedExecStream,
+    fault_over: oneshot::Receiver<()>,
+) -> Result<u64, String> {
+    fault_over.await.map_err(|_| "the fault was not injected")?;
     let record = b"000000000000000\n";
     let mut frame = vec![EXEC_FRAME_STDIN];
     frame.extend_from_slice(record);
-    let sent = Instant::now();
     let probe = async {
         exec.socket
             .send(Message::Binary(frame.into()))
@@ -1078,7 +1419,7 @@ async fn probe_idle(mut exec: PairedExecStream) -> Result<f64, String> {
         if echoed != record {
             return Err("the echo differs from what was sent".into());
         }
-        Ok::<_, String>(sent.elapsed().as_secs_f64() * 1000.0)
+        Ok::<_, String>(now_us())
     };
     tokio::time::timeout(DRAIN, probe)
         .await
@@ -1104,11 +1445,12 @@ async fn run_once(bench: &mut Bench, plan: &Plan) -> Value {
         tokio::time::sleep(HEALTHY_LINK.saturating_sub(age)).await;
     }
     while bench.host_events.try_recv().is_ok() {}
-    let idle = if plan.fault == Fault::None {
-        None
-    } else {
+    let idle = if plan.channels().contains(&"idle") {
         Some(open_exec(&bench.client, &bench.service, &bench.host, "echo").await)
+    } else {
+        None
     };
+    let (fault_over, after_fault) = oneshot::channel();
     let (fault_at, length) = plan.timing();
     let started = Instant::now();
     let end = started + length;
@@ -1148,11 +1490,34 @@ async fn run_once(bench: &mut Bench, plan: &Plan) -> Value {
             None
         }
     };
-    let (echo, media, bulk, fault) = tokio::join!(
+    let watching = async {
+        if plan.channels().contains(&"output") {
+            Some(watch_output(client, service, host, end).await)
+        } else {
+            None
+        }
+    };
+    let probing = async {
+        match idle {
+            Some(Ok(exec)) => Some(probe_idle(exec, after_fault).await),
+            Some(Err(error)) => Some(Err(error)),
+            None => None,
+        }
+    };
+    let (typed, media, output, bulk, idle, fault) = tokio::join!(
         typing,
         viewing,
+        watching,
         downloading,
-        inject(plan.fault, started + fault_at, forwarder, relay, relay_command),
+        probing,
+        inject(
+            plan.fault,
+            started + fault_at,
+            forwarder,
+            relay,
+            relay_command,
+            fault_over,
+        ),
     );
 
     let mut errors: Vec<String> = Vec::new();
@@ -1161,11 +1526,6 @@ async fn run_once(bench: &mut Bench, plan: &Plan) -> Value {
         None
     });
     let fault_us = fault_times.map(|(injected, _)| injected);
-    let idle = match idle {
-        Some(Ok(exec)) => Some(probe_idle(exec).await),
-        Some(Err(error)) => Some(Err(error)),
-        None => None,
-    };
     // A restarted relay is measured from the host's control link being admitted again.
     let mut link_up = None;
     while let Ok(event) = bench.host_events.try_recv() {
@@ -1184,9 +1544,9 @@ async fn run_once(bench: &mut Bench, plan: &Plan) -> Value {
     }
 
     let mut document = json!({ "route": if direct { "direct" } else { "relay" } });
-    let mut recoveries = Vec::new();
+    let mut recovery = serde_json::Map::new();
     let (mut lost, mut repeated) = (0u64, 0u64);
-    for (name, series) in [("echo", &echo), ("media", &media)] {
+    for (name, series) in [("typing", &typed), ("media", &media), ("output", &output)] {
         let Some(series) = series else { continue };
         let report = series.report();
         // The first section (keystrokes when there are any) gives the run's headline numbers.
@@ -1200,13 +1560,13 @@ async fn run_once(bench: &mut Bench, plan: &Plan) -> Value {
             errors.push(format!("{name}: nothing arrived"));
         }
         if plan.fault != Fault::None {
-            match fault_us
+            let recovered = fault_us
                 .zip(reference_us)
-                .and_then(|(fault, reference)| series.recovery_ms(fault, reference))
-            {
-                Some(recovery) => recoveries.push(recovery),
-                None => errors.push(format!("{name}: did not recover after the fault")),
+                .and_then(|(fault, reference)| series.recovery_ms(fault, reference));
+            if recovered.is_none() {
+                errors.push(format!("{name}: did not recover after the fault"));
             }
+            recovery.insert(name.to_owned(), json!(recovered));
         }
         lost += series.bytes_lost;
         repeated += series.bytes_repeated;
@@ -1221,16 +1581,23 @@ async fn run_once(bench: &mut Bench, plan: &Plan) -> Value {
         repeated += bulk.bytes_repeated;
         document["bulk"] = bulk.report();
     }
-    if let Some(idle) = idle {
-        match idle {
-            Ok(probe_ms) => document["idleProbeMs"] = json!(probe_ms),
-            Err(error) => errors.push(format!("idle: {error}")),
+    match idle {
+        Some(Ok(echoed_us)) => {
+            let recovered =
+                reference_us.map(|reference| echoed_us.saturating_sub(reference) as f64 / 1000.0);
+            if recovered.is_none() {
+                errors.push("idle: did not recover after the fault".into());
+            }
+            recovery.insert("idle".to_owned(), json!(recovered));
         }
+        Some(Err(error)) => errors.push(format!("idle: {error}")),
+        None => {}
     }
     if lost > 0 || repeated > 0 {
         errors.push(format!("{lost} bytes lost, {repeated} bytes repeated"));
     }
-    document["recoveryMs"] = json!(recoveries.iter().copied().reduce(f64::max));
+    document["recoveryMs"] = json!(recovery.values().filter_map(Value::as_f64).reduce(f64::max));
+    document["recovery"] = Value::Object(recovery);
     document["linkReconnectMs"] = json!(fault_us
         .zip(link_up)
         .map(|(fault, up)| up.saturating_sub(fault) as f64 / 1000.0));

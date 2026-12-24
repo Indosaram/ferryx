@@ -4,21 +4,30 @@
 # Builds client, relay and host network namespaces inside `unshare -Urnm` (no root needed),
 # links client<->relay and relay<->host through veth pairs and applies `tc netem` of 30 ms each
 # way per leg (120 ms round trip), with the requested loss on the client leg. Nothing has a route
-# outside these namespaces, so the production relay cannot be reached.
+# outside these namespaces, so the production relay cannot be reached. A bench's private mount
+# namespace resolves `localhost` to the relay's veth address: the client pairs over the plain
+# HTTP the product allows for that name, yet reaches it from its own non-loopback address, which
+# `address-change` replaces.
 #
 # Usage:
 #   netem.sh [--loss 0|2|5|10] [--bin-dir DIR] [--workload echo|echo+bulk|media|direct]
 #            [--fault none|close|blackhole SECS|address-change|relay-restart]
 #            [--runs N] [--secs N] [--out DIR]
 #   netem.sh exec -- COMMAND [ARGS...]   run COMMAND in the client namespace (loss 0)
+#   netem.sh [--bin-dir DIR] compare BASE_SUMMARY.json NEW_SUMMARY.json
+#       bulk speed of the new echo+bulk summary at least 0.9 times the base one
 #   netem.sh ctl blackhole-on|blackhole-off|address-change   (used by the bench and the tests)
 #
 # Binaries, built beforehand from the revision being measured:
 #   cargo build --release --manifest-path src-tauri/Cargo.toml --no-default-features \
 #     --features server --bin ferryx-relay --example relay_path_quality
 #
-# Exit: 0 all runs passed, 1 a run or the setup failed, 2 sch_netem or user namespaces are
-# missing, 64 usage.
+# Every bench writes <workload>-loss<N>-<fault>-summary.json with its verdict: all runs ok, and for
+# a fault the p95 recovery of each channel within 2 s (close, relay-restart), 5 s (address-change)
+# or 8 s (blackhole) over at least 20 runs.
+#
+# Exit: 0 pass, 1 a run, a limit or the setup failed, 2 sch_netem or user namespaces are missing,
+# 3 not decided (fewer than 20 runs, or a summary is missing, partial or incomplete), 64 usage.
 set -euo pipefail
 
 SELF=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")
@@ -85,6 +94,13 @@ else
         BIN_DIR=${2:-}
         shift 2 || usage
         ;;
+      compare)
+        # Compares two files: no namespaces are needed.
+        (($# == 3)) || usage
+        [[ -x $BIN_DIR/examples/relay_path_quality ]] ||
+          die "missing $BIN_DIR/examples/relay_path_quality (see the build command in this script)"
+        exec "$BIN_DIR/examples/relay_path_quality" compare "$2" "$3"
+        ;;
       -h | --help) usage ;;
       *)
         REST+=("$1")
@@ -95,7 +111,7 @@ else
 fi
 case $LOSS in 0 | 2 | 5 | 10) ;; *) usage ;; esac
 
-for tool in unshare nsenter ip tc awk git mktemp; do
+for tool in unshare nsenter ip tc awk git mktemp mount sed; do
   command -v "$tool" >/dev/null || unsupported "$tool is not installed"
 done
 
@@ -168,6 +184,15 @@ else
   fi
   export RPQ_REVISION RPQ_RELAY_BIN=$BIN_DIR/ferryx-relay
   mkdir -p "$RPQ_WORK/client"
+  # `localhost` must mean the relay's address. Only `hosts: files` is certain to read the
+  # bind-mounted file: resolver daemons answer from outside this mount namespace.
+  printf '%s localhost\n' "$RPQ_RELAY_IP" >"$RPQ_WORK/hosts"
+  {
+    sed '/^[[:space:]]*hosts:/d' /etc/nsswitch.conf
+    echo 'hosts: files'
+  } >"$RPQ_WORK/nsswitch.conf"
+  mount --bind "$RPQ_WORK/hosts" /etc/hosts
+  mount --bind "$RPQ_WORK/nsswitch.conf" /etc/nsswitch.conf
   HOME=$RPQ_WORK/client FERRYX_DATA_DIR=$RPQ_WORK/client/data \
     nsenter -t "$client_pid" -n "$BIN_DIR/examples/relay_path_quality" "${REST[@]}" || status=$?
 fi
