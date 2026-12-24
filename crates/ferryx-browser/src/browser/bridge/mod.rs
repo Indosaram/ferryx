@@ -12,7 +12,7 @@ use crate::browser::manager::BrowserManager;
 use crate::browser::security::BrowserError;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Whether this guest has an unforgeable guest -> host channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
