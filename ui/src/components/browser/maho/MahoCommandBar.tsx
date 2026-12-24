@@ -18,7 +18,7 @@
 //
 // Geometry maps to maho_command_overlay_view.cc and maho_command_result_row_view.cc.
 
-import { ChevronRight, Globe, Sparkles } from "lucide-react";
+import { Bookmark as BookmarkIcon, ChevronRight, Globe, History, Search, Sparkles, Terminal } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -188,6 +188,17 @@ const ENGINE_LABELS: Readonly<Record<BrowserSearchEngine, string>> = {
   bing: "Bing",
   brave: "Brave",
 };
+
+function resultFallbackIcon(row: MahoCommandBarResult) {
+  if (row.id === "action:ask-agent") return <Sparkles />;
+  if (row.source === "bookmark") return <BookmarkIcon />;
+  if (row.source === "history") return <History />;
+  if (row.source === "action") {
+    if (row.commandId) return <Terminal />;
+    if (row.isSearch) return <Search />;
+  }
+  return <Globe />;
+}
 
 /** Address as a reader thinks of it: no scheme, no `www.`, no trailing slash. */
 function compactUrl(url: string): string {
@@ -661,8 +672,18 @@ export function MahoCommandBar({
         onMouseDown={(event) => event.stopPropagation()}
       >
         <div className="maho-command-search-row">
-          <span className="maho-command-glyph" aria-hidden="true">
-            {askMode ? <Sparkles /> : query ? contextFavicon ? <img src={contextFavicon} alt="" /> : <Globe /> : null}
+          <span
+            className="maho-command-glyph"
+            data-mode={askMode ? "ask" : commandsMode ? "commands" : undefined}
+            aria-hidden="true"
+          >
+            {askMode
+              ? <Sparkles />
+              : commandsMode
+                ? <Terminal />
+                : query
+                  ? contextFavicon ? <img src={contextFavicon} alt="" /> : <Globe />
+                  : <Search />}
           </span>
           <input
             ref={inputRef}
@@ -688,17 +709,39 @@ export function MahoCommandBar({
             className="maho-command-input"
           />
           {askMode || commandsMode || activeSite || mode === "all-tabs" ? (
-            <span className="maho-command-mode-chip"><i />{askMode ? "Ask Agent" : commandsMode ? "Commands" : activeSite?.name ?? "Tabs"}</span>
+            <span
+              className="maho-command-mode-chip"
+              data-mode={askMode ? "ask" : commandsMode ? "commands" : activeSite ? "site" : "tabs"}
+            >
+              <i />
+              {askMode ? "Ask Agent" : commandsMode ? "Commands" : activeSite?.name ?? "Tabs"}
+            </span>
           ) : null}
           <button type="button" className="maho-command-picker-button" aria-label="Choose search mode or engine"
             aria-expanded={pickerOpen} onClick={() => setPickerOpen((current) => !current)}>{askMode ? "Ask" : "Search"}</button>
         </div>
         {pickerOpen ? (
           <div className="maho-command-picker" role="group" aria-label="Search modes and engines">
-            {onAskPage ? <button type="button" onClick={enterAskMode}>Ask Agent</button> : null}
-            <button type="button" onClick={() => { setAskSubmode(false); setSiteSearch(null); setQuery(">"); setPickerOpen(false); inputRef.current?.focus(); }}>Commands</button>
-            {siteSearches.map((engine) => <button type="button" key={engine.keyword}
-              onClick={() => enterSiteSearch(engine)}>{engine.name}</button>)}
+            {onAskPage ? (
+              <button type="button" data-active={askMode ? "true" : undefined} onClick={enterAskMode}>Ask Agent</button>
+            ) : null}
+            <button
+              type="button"
+              data-active={commandsMode ? "true" : undefined}
+              onClick={() => { setAskSubmode(false); setSiteSearch(null); setQuery(">"); setPickerOpen(false); inputRef.current?.focus(); }}
+            >
+              Commands
+            </button>
+            {siteSearches.map((engine) => (
+              <button
+                type="button"
+                key={engine.keyword}
+                data-active={activeSite?.keyword === engine.keyword ? "true" : undefined}
+                onClick={() => enterSiteSearch(engine)}
+              >
+                {engine.name}
+              </button>
+            ))}
           </div>
         ) : null}
 
@@ -711,6 +754,7 @@ export function MahoCommandBar({
         >
           {results.map((row, index) => {
             const selected = index === boundedIndex;
+            const showMetadata = Boolean(row.subtitle && row.subtitle !== row.title);
             return (
               <div
                 key={row.id}
@@ -719,6 +763,7 @@ export function MahoCommandBar({
                 aria-selected={selected}
                 data-testid={`maho-command-bar-option-${index}`}
                 data-source={row.source}
+                data-action={row.id === "action:ask-agent" ? "ask" : undefined}
                 data-browser-id={row.browserId}
                 onMouseEnter={() => setSelectedIndex(index)}
                 onClick={() => commit(row, "current")}
@@ -726,17 +771,27 @@ export function MahoCommandBar({
               >
                 <span className="maho-command-result-content">
                   <span className="maho-command-glyph" aria-hidden="true">
-                    {row.faviconUrl ? <img src={row.faviconUrl} alt="" /> : <Globe />}
+                    {row.faviconUrl ? <img src={row.faviconUrl} alt="" /> : resultFallbackIcon(row)}
                   </span>
                   <span className="maho-command-result-text">
                     <span className="maho-command-result-title">{row.title}</span>
-                    {query.trim() && row.subtitle ? (
+                    {showMetadata ? (
                       <span className="maho-command-result-metadata">— {row.subtitle}</span>
                     ) : null}
                   </span>
                   {row.source === "tab" ? (
                     <span className="maho-command-switch-tab">
-                      <span>Switch to Tab</span>
+                      {row.spaceName ? (
+                        <span className="maho-command-space-pill" title={row.spaceName}>
+                          <span
+                            className="maho-command-space-dot"
+                            style={row.spaceColor ? { backgroundColor: row.spaceColor } : undefined}
+                            aria-hidden="true"
+                          />
+                          <span className="maho-command-space-name">{row.spaceName}</span>
+                        </span>
+                      ) : null}
+                      <span className="maho-command-switch-label">Switch to Tab</span>
                       <span className="maho-command-chevron"><ChevronRight aria-hidden="true" /></span>
                     </span>
                   ) : null}

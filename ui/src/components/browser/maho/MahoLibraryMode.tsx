@@ -974,6 +974,7 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
               </li>
             );
           }
+          const monogram = historyTileMonogram(mark.title, mark.url);
           return (
             <li key={mark.id}>
               <div className="maho-library-row">
@@ -983,7 +984,7 @@ function BookmarksPanel({ onOpenUrl }: { onOpenUrl?: (url: string) => void }) {
                   className="maho-library-row__open"
                 >
                   <span className="maho-library-tile" aria-hidden="true">
-                    <Globe aria-hidden="true" />
+                    {monogram ?? <Globe aria-hidden="true" />}
                   </span>
                   <span className="min-w-0 flex-1">
                     <span className="maho-library-row__title">{mark.title}</span>

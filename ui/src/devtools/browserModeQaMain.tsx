@@ -2,9 +2,9 @@
 // Supports legacy params (`?state=empty|page`, `?theme=light|dark`, `?open=command|agent`)
 // plus `?view=<surface>` for comprehensive OpenGestalt multi-surface visual auditing:
 //   sidebar | create-space | canvas-split | canvas-empty | canvas-error |
-//   command-bar | command-bar-ask | tab-switcher |
+//   command-bar | command-bar-multi | command-bar-ask | tab-switcher |
 //   library-archive | library-downloads | library-bookmarks | library-history | library-spaces |
-//   agent-surfaces | mini-media
+//   agent-surfaces | agent-chat | mini-media | mini-compact
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import React, { useEffect } from "react";
 import ReactDOM from "react-dom/client";
@@ -175,7 +175,7 @@ function seedFullBrowserStore() {
       title: "feat(browser): refine Maho surfaces & focus rings",
       canGoBack: true,
       canGoForward: false,
-      agentControlled: view === "agent-surfaces",
+      agentControlled: view === "agent-surfaces" || view === "agent-chat",
       worktreeTag: { workspaceId: "ws-1", worktreePath: "/Volumes/T9-Mac/project/ferryx", label: "main" },
     },
     {
@@ -285,7 +285,7 @@ function seedFullBrowserStore() {
     browserStore.touch("gh");
   }
 
-  if (view === "mini-media") {
+  if (view === "mini-media" || view === "mini-compact") {
     browserStore.upsertTab({
       browserId: "mini:peek-1",
       url: "https://docs.rs/tauri/latest/tauri/webview/struct.Webview.html",
@@ -417,7 +417,7 @@ const activeAgentActivity: BrowserAgentActivity = {
   resolveApproval: async () => undefined,
 };
 
-const activity = view === "agent-surfaces" ? activeAgentActivity : idleActivity;
+const activity = view === "agent-surfaces" || view === "agent-chat" ? activeAgentActivity : idleActivity;
 
 function libraryCategoryForView(v: string): MahoLibraryCategory | null {
   if (v === "library-archive") return "archive";
@@ -446,6 +446,10 @@ function Harness() {
       schedule(() => {
         window.dispatchEvent(new CustomEvent(BROWSER_MODE_SHORTCUT_EVENT, { detail: { action: "command-bar" } }));
       });
+    } else if (view === "command-bar-multi") {
+      schedule(() => {
+        window.dispatchEvent(new CustomEvent(BROWSER_MODE_SHORTCUT_EVENT, { detail: { action: "new-tab" } }));
+      });
     } else if (view === "command-bar-ask") {
       schedule(() => {
         window.dispatchEvent(new CustomEvent(BROWSER_MODE_SHORTCUT_EVENT, { detail: { action: "command-bar" } }));
@@ -455,6 +459,9 @@ function Harness() {
           schedule(() => {
             const buttons = Array.from(document.querySelectorAll<HTMLButtonElement>(".maho-command-picker button"));
             buttons.find((b) => b.textContent?.includes("Ask Agent"))?.click();
+            schedule(() => {
+              document.querySelector<HTMLButtonElement>('button[aria-label="Choose search mode or engine"]')?.click();
+            }, 60);
           }, 60);
         }, 80);
       });
@@ -477,6 +484,21 @@ function Harness() {
       schedule(() => {
         document.querySelector<HTMLButtonElement>('button[aria-label="Ask agent on this page"]')?.click();
       });
+    } else if (view === "agent-chat") {
+      schedule(() => {
+        document.querySelector<HTMLButtonElement>('button[aria-label="Ask agent on this page"]')?.click();
+        schedule(() => {
+          const chips = Array.from(document.querySelectorAll<HTMLButtonElement>(".maho-page-agent__starter"));
+          chips[0]?.click();
+          schedule(() => {
+            document.querySelector<HTMLButtonElement>('button[aria-label="Send to page agent"]')?.click();
+          }, 80);
+        }, 120);
+      });
+    } else if (view === "mini-compact") {
+      schedule(() => {
+        document.querySelector<HTMLButtonElement>('button[aria-label="Compact Mini window"]')?.click();
+      }, 120);
     }
 
     return () => {

@@ -30,10 +30,13 @@
 .maho-mini-pane .maho-mini-bar {
   display: flex;
   flex-shrink: 0;
+  width: 100%;
   height: 44px;
   align-items: center;
   gap: 4px;
   padding: 0 6px;
+  container-type: inline-size;
+  container-name: maho-mini-bar;
   font-family: "Geist", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   font-size: 12px;
   background: var(--maho-space-surface, var(--card));
@@ -54,7 +57,7 @@
   height: 30px;
   align-items: center;
   gap: 3px;
-  padding: 0 2px 0 4px;
+  padding: 0 3px;
   border-radius: 9px;
   background: color-mix(in srgb, var(--maho-space-surface-hover, var(--muted)) 85%, transparent);
   border: 1px solid color-mix(in srgb, var(--maho-space-outline, var(--border)) 20%, transparent);
@@ -66,14 +69,17 @@
 }
 
 .maho-mini-pane .maho-mini-space {
+  position: relative;
   display: inline-flex;
   flex: 0 1 auto;
-  min-width: 24px;
-  max-width: 84px;
+  min-width: 22px;
+  max-width: 92px;
+  height: 22px;
   align-items: center;
-  gap: 3px;
-  padding: 2px 4px;
+  gap: 4px;
+  padding: 0 6px 0 5px;
   border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--maho-space-outline, var(--border)) 14%, transparent);
   font-size: 11px;
   font-weight: 500;
   line-height: 1.25;
@@ -85,6 +91,33 @@
   width: 12px;
   height: 12px;
   flex-shrink: 0;
+}
+
+/* Below 430px bar width (including the default 380px Peek card), render the Space chip
+ * as a crisp 22x22 icon badge while keeping the Space name accessible in the DOM. */
+@container maho-mini-bar (max-width: 429px) {
+  .maho-mini-pane .maho-mini-space {
+    flex: 0 0 22px;
+    width: 22px;
+    max-width: 22px;
+    height: 22px;
+    justify-content: center;
+    gap: 0;
+    padding: 0;
+    border-radius: 6px;
+  }
+
+  .maho-mini-pane .maho-mini-space > span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
 }
 
 .maho-mini-pane .maho-mini-address {
@@ -329,20 +362,38 @@
   opacity: 1;
 }
 
+.maho-mini-pane.maho-mini-card[data-compact="true"] {
+  height: auto !important;
+  min-height: 0;
+  box-shadow:
+    0 12px 28px -8px rgb(0 0 0 / 0.48),
+    0 4px 12px -4px rgb(0 0 0 / 0.28),
+    inset 0 1px 0 color-mix(in srgb, var(--maho-space-foreground, var(--foreground)) 8%, transparent);
+}
+
+:root[data-theme="light"] .maho-mini-pane.maho-mini-card[data-compact="true"] {
+  box-shadow:
+    0 10px 26px -8px rgb(15 23 42 / 0.16),
+    0 3px 10px -4px rgb(15 23 42 / 0.08),
+    inset 0 1px 0 rgb(255 255 255 / 0.6);
+}
+
 .maho-mini-pane[data-compact="true"] .maho-mini-space,
 .maho-mini-pane[data-compact="true"] .maho-mini-copy,
 .maho-mini-pane[data-compact="true"] .maho-mini-copy.maho-top-bar__button,
 .maho-mini-pane[data-compact="true"] .maho-mini-promote-control,
-.maho-mini-pane[data-compact="true"] .maho-mini-page {
+.maho-mini-pane[data-compact="true"] .maho-mini-page,
+.maho-mini-pane[data-compact="true"] .maho-mini-resize {
   display: none;
 }
 
 .maho-mini-pane[data-compact="true"] .maho-mini-bar {
-  border-bottom-color: transparent;
+  border-bottom: 0;
 }
 
 .maho-mini-pane[data-compact="true"] .maho-mini-address {
   max-width: none;
+  padding: 0 7px;
 }
 
 /* ---- Maho Now Playing Card ---------------------------------------------- */
@@ -358,8 +409,8 @@
   background: color-mix(in srgb, var(--maho-space-surface-hover, var(--muted)) 92%, var(--maho-space-surface, var(--sidebar)));
   border: 1px solid color-mix(in srgb, var(--maho-space-outline, var(--border)) 22%, transparent);
   box-shadow:
-    0 2px 8px -2px rgb(0 0 0 / 0.14),
-    inset 0 1px 0 color-mix(in srgb, var(--maho-space-foreground, var(--foreground)) 6%, transparent);
+    inset 0 1px 0 color-mix(in srgb, #ffffff 8%, transparent),
+    0 2px 8px -2px rgb(0 0 0 / 0.16);
   transition: border-color 150ms ease, background-color 150ms ease, box-shadow 150ms ease;
 }
 
@@ -368,21 +419,21 @@
   border-color: color-mix(in srgb, var(--maho-space-outline, var(--border)) 34%, transparent);
   background: var(--maho-space-surface-hover, var(--muted));
   box-shadow:
-    0 6px 16px -4px rgb(0 0 0 / 0.2),
-    inset 0 1px 0 color-mix(in srgb, var(--maho-space-foreground, var(--foreground)) 8%, transparent);
+    inset 0 1px 0 color-mix(in srgb, #ffffff 10%, transparent),
+    0 6px 16px -4px rgb(0 0 0 / 0.22);
 }
 
 :root[data-theme="light"] .maho-now-playing[role="group"] {
   box-shadow:
-    0 2px 8px -2px rgb(15 23 42 / 0.08),
-    inset 0 1px 0 rgb(255 255 255 / 0.45);
+    inset 0 1px 0 rgb(255 255 255 / 60%),
+    0 1px 3px rgb(15 23 42 / 5%);
 }
 
 :root[data-theme="light"] .maho-now-playing[role="group"]:hover,
 :root[data-theme="light"] .maho-now-playing[role="group"]:focus-within {
   box-shadow:
-    0 6px 16px -4px rgb(15 23 42 / 0.12),
-    inset 0 1px 0 rgb(255 255 255 / 0.6);
+    inset 0 1px 0 rgb(255 255 255 / 72%),
+    0 4px 12px -2px rgb(15 23 42 / 9%);
 }
 
 .maho-now-playing .maho-now-playing__title-row {
@@ -481,16 +532,20 @@
 .maho-now-playing .maho-now-playing__seek::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
-  width: 10px;
-  height: 10px;
-  margin-top: -3px;
-  border: 0;
+  box-sizing: border-box;
+  width: 12px;
+  height: 12px;
+  margin-top: -4px;
+  border: 1.5px solid var(--maho-space-surface-hover, var(--muted));
   border-radius: 9999px;
   background: var(--maho-space-accent, var(--primary));
-  box-shadow:
-    0 0 0 2px var(--maho-space-surface-hover, var(--muted)),
-    0 1px 3px rgb(0 0 0 / 0.28);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 0.3);
   transition: transform 140ms ease, box-shadow 140ms ease;
+}
+
+:root[data-theme="light"] .maho-now-playing .maho-now-playing__seek::-webkit-slider-thumb {
+  border: 1.5px solid var(--maho-space-surface, var(--sidebar));
+  box-shadow: 0 1px 3px rgb(15 23 42 / 0.22);
 }
 
 .maho-now-playing .maho-now-playing__seek:hover::-webkit-slider-thumb,
@@ -512,15 +567,19 @@
 }
 
 .maho-now-playing .maho-now-playing__seek::-moz-range-thumb {
-  width: 10px;
-  height: 10px;
-  border: 0;
+  box-sizing: border-box;
+  width: 12px;
+  height: 12px;
+  border: 1.5px solid var(--maho-space-surface-hover, var(--muted));
   border-radius: 9999px;
   background: var(--maho-space-accent, var(--primary));
-  box-shadow:
-    0 0 0 2px var(--maho-space-surface-hover, var(--muted)),
-    0 1px 3px rgb(0 0 0 / 0.28);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 0.3);
   transition: transform 140ms ease, box-shadow 140ms ease;
+}
+
+:root[data-theme="light"] .maho-now-playing .maho-now-playing__seek::-moz-range-thumb {
+  border: 1.5px solid var(--maho-space-surface, var(--sidebar));
+  box-shadow: 0 1px 3px rgb(15 23 42 / 0.22);
 }
 
 .maho-now-playing .maho-now-playing__seek:hover::-moz-range-thumb,

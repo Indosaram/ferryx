@@ -13,7 +13,7 @@ import {
   type BrowserStore,
   type BrowserStoreTab,
 } from "../../../state/browserStore";
-import { activateMahoTab, displayUrl, mahoDragId, moveTabToToday, tabErrorText } from "./mahoBrowserTabActions";
+import { activateMahoTab, displayHost, displayUrl, mahoDragId, moveTabToToday, tabErrorText } from "./mahoBrowserTabActions";
 import { toast } from "sonner";
 import { MAHO_LAYOUT_TOKENS } from "./mahoTokens";
 
@@ -39,6 +39,19 @@ function favoriteTileStyle(): CSSProperties {
   };
 }
 
+function firstAlphanumeric(value: string): string | null {
+  const match = /[\p{L}\p{N}]/u.exec(value);
+  return match ? match[0].toLocaleUpperCase() : null;
+}
+
+function favoriteMonogram(tab: Pick<BrowserStoreTab, "title" | "url">): string | null {
+  const fromTitle = firstAlphanumeric(tab.title.trim());
+  if (fromTitle) return fromTitle;
+  const host = displayHost(tab.url);
+  if (host === "New Tab") return null;
+  return firstAlphanumeric(host);
+}
+
 function FavoriteTile({
   tab,
   active,
@@ -56,6 +69,7 @@ function FavoriteTile({
     id: mahoDragId({ kind: "tab", tabId: tab.browserId }),
   });
   const label = tab.title.trim() || displayUrl(tab.url);
+  const monogram = tab.faviconUrl ? null : favoriteMonogram(tab);
   const errorText = tabErrorText(tab);
   const errorTextId = useId();
   return (
@@ -90,9 +104,11 @@ function FavoriteTile({
         data-browser-id={tab.browserId}
         onClick={() => onActivate(tab.browserId)}
       >
-        <span className="maho-favorite-tile__glyph">
+        <span className="maho-favorite-tile__glyph" data-monogram={monogram ? "true" : undefined}>
           {tab.faviconUrl ? (
             <img src={tab.faviconUrl} alt="" width={FAVORITES.glyphSize} height={FAVORITES.glyphSize} />
+          ) : monogram ? (
+            <span className="maho-favorite-tile__monogram" aria-hidden="true">{monogram}</span>
           ) : (
             <Globe aria-hidden="true" />
           )}

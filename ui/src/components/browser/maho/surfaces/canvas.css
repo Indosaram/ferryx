@@ -46,13 +46,23 @@
 /* Inactive split pane header recedes calmly instead of brightening over the
    active Space surface, while keeping `muted-foreground` at >= 4.5:1 contrast. */
 .maho-canvas .maho-contents-header[data-active="false"] {
-  background-color: color-mix(in srgb, var(--maho-space-surface) 64%, rgb(0 0 0));
+  background-color: color-mix(in srgb, var(--maho-space-surface) 60%, rgb(0 0 0));
+  border-bottom-color: color-mix(in srgb, var(--maho-space-outline, var(--border)) 18%, transparent);
   color: var(--maho-space-muted-foreground);
 }
 
 .maho-canvas[data-maho-scheme="light"] .maho-contents-header[data-active="false"] {
-  background-color: color-mix(in srgb, var(--maho-space-surface) 90%, rgb(15 23 42));
+  background-color: var(--maho-space-row-active);
+  border-bottom-color: color-mix(in srgb, var(--maho-space-outline, var(--border)) 24%, transparent);
   color: var(--maho-space-muted-foreground);
+}
+
+.maho-canvas[data-split="true"] .maho-contents-header[data-active="true"] .maho-contents-header__host {
+  font-weight: 500;
+}
+
+.maho-canvas[data-split="true"] .maho-contents-header[data-active="false"] .maho-contents-header__host {
+  font-weight: 400;
 }
 
 .maho-contents-header__button {
@@ -103,8 +113,8 @@
 }
 
 .maho-contents-header__button:focus-visible {
-  outline: 1.5px solid var(--maho-space-accent);
-  outline-offset: -1px;
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--maho-space-accent);
   color: var(--maho-space-foreground);
 }
 
@@ -161,11 +171,11 @@
 }
 
 .maho-contents-header__host:focus-visible {
+  outline: none;
   background-color: var(--maho-space-surface-hover);
   border-color: color-mix(in srgb, var(--maho-space-accent) 44%, transparent);
   color: var(--maho-space-foreground);
-  outline: 1.5px solid var(--maho-space-accent);
-  outline-offset: -1px;
+  box-shadow: inset 0 0 0 1.5px var(--maho-space-accent);
 }
 
 .maho-contents-header__host svg {
@@ -199,6 +209,22 @@
   box-shadow: inset 0 1px 0 rgb(255 255 255 / 55%);
 }
 
+/* Active split pane gets a crisp, restrained Space-accent top hairline so focus
+   between primary and secondary panes reads immediately in both dark and light. */
+.maho-canvas[data-split="true"] [data-role="primary"] .maho-canvas__page {
+  border-top-color: color-mix(in srgb, var(--maho-space-accent) 42%, transparent);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--maho-space-accent) 18%, transparent);
+}
+
+.maho-canvas[data-maho-scheme="light"][data-split="true"] [data-role="primary"] .maho-canvas__page {
+  border-top-color: color-mix(in srgb, var(--maho-space-accent) 42%, transparent);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--maho-space-accent) 22%, transparent);
+}
+
+.maho-canvas[data-split="true"] [data-role="secondary"] .maho-canvas__page {
+  border-top-color: color-mix(in srgb, var(--maho-space-outline, var(--border)) 12%, transparent);
+}
+
 /* ---- Empty Space canvas & elevated search pill -------------------------- */
 
 .maho-canvas__empty {
@@ -207,9 +233,9 @@
   flex: 1 1 auto;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
+  justify-content: flex-start;
   min-height: 0;
-  padding: 32px 24px 56px;
+  padding: clamp(96px, 26vh, 228px) 24px 56px;
   font-family: "Geist", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   background-color: color-mix(in srgb, var(--maho-space-surface) 94%, var(--background));
   background-image: none;
@@ -223,7 +249,8 @@
 }
 
 .maho-canvas__empty--error {
-  padding-bottom: 40px;
+  justify-content: center;
+  padding: 32px 24px 56px;
 }
 
 .maho-canvas__empty-stage {
@@ -340,10 +367,20 @@
 }
 
 .maho-search-pill.maho-canvas__empty-pill:focus-visible {
+  outline: none;
   border-color: var(--maho-space-accent);
   color: var(--maho-space-foreground);
-  outline: 1.5px solid var(--maho-space-accent);
-  outline-offset: -1px;
+  box-shadow:
+    inset 0 0 0 1.5px var(--maho-space-accent),
+    0 6px 24px rgb(0 0 0 / 16%),
+    0 1px 2px rgb(0 0 0 / 20%);
+}
+
+.maho-canvas[data-maho-scheme="light"] .maho-search-pill.maho-canvas__empty-pill:focus-visible {
+  box-shadow:
+    inset 0 0 0 1.5px var(--maho-space-accent),
+    0 6px 20px rgb(15 23 42 / 8%),
+    0 1px 2px rgb(15 23 42 / 6%);
 }
 
 .maho-canvas__empty-pill-icon {
@@ -393,6 +430,56 @@
   color: color-mix(in srgb, var(--maho-space-foreground) 78%, var(--maho-space-muted-foreground));
 }
 
+.maho-canvas__empty-hints {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px 10px;
+  max-width: 100%;
+  margin-top: -2px;
+  color: var(--maho-space-muted-foreground);
+  font-size: 12px;
+  font-weight: 400;
+  letter-spacing: -0.005em;
+  line-height: 1.4;
+}
+
+.maho-canvas__empty-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.maho-canvas__empty-hint-sep {
+  margin-inline-end: 4px;
+  color: inherit;
+}
+
+.maho-canvas__empty-hint-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 5px;
+  border: 1px solid color-mix(in srgb, var(--maho-space-outline, var(--border)) 26%, transparent);
+  background: color-mix(in srgb, var(--maho-space-surface-hover) 62%, transparent);
+  color: var(--maho-space-muted-foreground);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+.maho-canvas[data-maho-scheme="light"] .maho-canvas__empty-hint-kbd {
+  border-color: color-mix(in srgb, var(--maho-space-outline, var(--border)) 28%, transparent);
+  background: color-mix(in srgb, var(--card) 72%, var(--maho-space-surface));
+}
+
 /* ---- Session error recovery card ---------------------------------------- */
 
 .maho-canvas__session-error {
@@ -400,26 +487,27 @@
   flex-direction: column;
   align-items: center;
   gap: 16px;
-  width: min(380px, 100%);
-  max-width: 380px;
-  padding: 24px 28px;
+  width: min(400px, 100%);
+  max-width: 400px;
+  padding: 28px 30px;
   border-radius: 16px;
   border: 1px solid color-mix(in srgb, var(--maho-space-outline, var(--border)) 24%, transparent);
-  background: color-mix(in srgb, var(--maho-space-surface) 80%, var(--card));
+  background: color-mix(in srgb, var(--maho-space-surface) 74%, var(--card));
   color: var(--maho-space-foreground);
   text-align: center;
   box-shadow:
-    0 12px 32px rgb(0 0 0 / 18%),
-    0 2px 6px rgb(0 0 0 / 14%),
-    inset 0 1px 0 rgb(255 255 255 / 5%);
+    0 16px 40px rgb(0 0 0 / 24%),
+    0 2px 8px rgb(0 0 0 / 16%),
+    inset 0 1px 0 rgb(255 255 255 / 6%);
 }
 
 .maho-canvas[data-maho-scheme="light"] .maho-canvas__session-error {
-  background: color-mix(in srgb, var(--card) 82%, var(--maho-space-surface));
+  border-color: color-mix(in srgb, var(--maho-space-outline, var(--border)) 28%, transparent);
+  background: color-mix(in srgb, var(--card) 92%, var(--maho-space-surface));
   box-shadow:
-    0 12px 32px rgb(15 23 42 / 10%),
-    0 2px 6px rgb(15 23 42 / 6%),
-    inset 0 1px 0 rgb(255 255 255 / 75%);
+    0 14px 36px rgb(15 23 42 / 9%),
+    0 2px 6px rgb(15 23 42 / 5%),
+    inset 0 1px 0 rgb(255 255 255 / 85%);
 }
 
 .maho-canvas__session-error-icon {
@@ -430,8 +518,15 @@
   height: 40px;
   border-radius: 12px;
   background: color-mix(in srgb, var(--destructive) 14%, transparent);
-  border: 1px solid color-mix(in srgb, var(--destructive) 22%, transparent);
+  border: 1px solid color-mix(in srgb, var(--destructive) 24%, transparent);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
   color: var(--destructive);
+}
+
+.maho-canvas[data-maho-scheme="light"] .maho-canvas__session-error-icon {
+  background: color-mix(in srgb, var(--destructive) 10%, var(--card));
+  border-color: color-mix(in srgb, var(--destructive) 22%, transparent);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 70%);
 }
 
 .maho-canvas__session-error-icon svg {
@@ -444,25 +539,50 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
 }
 
 .maho-canvas__session-error-title {
   margin: 0;
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 600;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.015em;
   line-height: 1.35;
   color: var(--maho-space-foreground);
 }
 
 .maho-canvas__session-error-description {
   margin: 0;
-  max-width: 30ch;
-  font-size: 12.5px;
+  max-width: 34ch;
+  font-size: 13px;
   line-height: 1.5;
   color: var(--maho-space-muted-foreground);
   overflow-wrap: anywhere;
+}
+
+.maho-canvas__session-error-code {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  min-height: 22px;
+  margin-top: 2px;
+  padding: 2px 9px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--maho-space-outline, var(--border)) 22%, transparent);
+  background: color-mix(in srgb, var(--maho-space-surface-hover) 72%, transparent);
+  color: var(--maho-space-muted-foreground);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.03em;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+
+.maho-canvas[data-maho-scheme="light"] .maho-canvas__session-error-code {
+  border-color: color-mix(in srgb, var(--maho-space-outline, var(--border)) 26%, transparent);
+  background: color-mix(in srgb, var(--maho-space-surface) 88%, var(--card));
 }
 
 .maho-canvas__session-error .maho-search-pill.maho-canvas__session-error-action {
@@ -471,8 +591,8 @@
   justify-content: center;
   gap: 7px;
   height: 36px;
-  margin-top: 2px;
-  padding: 0 16px;
+  margin-top: 4px;
+  padding: 0 18px;
   border: 1px solid transparent;
   border-radius: 10px;
   background: var(--maho-space-foreground);
@@ -483,6 +603,11 @@
   cursor: pointer;
   box-shadow: 0 1px 2px rgb(0 0 0 / 16%);
   transition: opacity 150ms ease, transform 150ms ease, box-shadow 150ms ease;
+}
+
+.maho-canvas[data-maho-scheme="light"] .maho-canvas__session-error .maho-search-pill.maho-canvas__session-error-action {
+  color: var(--card, var(--maho-space-surface));
+  box-shadow: 0 1px 3px rgb(15 23 42 / 14%);
 }
 
 .maho-canvas__session-error .maho-search-pill.maho-canvas__session-error-action svg {
@@ -496,6 +621,10 @@
   box-shadow: 0 4px 12px rgb(0 0 0 / 20%);
 }
 
+.maho-canvas[data-maho-scheme="light"] .maho-canvas__session-error .maho-search-pill.maho-canvas__session-error-action:hover {
+  box-shadow: 0 4px 12px rgb(15 23 42 / 16%);
+}
+
 .maho-canvas__session-error .maho-search-pill.maho-canvas__session-error-action:active {
   opacity: 0.86;
   transform: translateY(0);
@@ -506,8 +635,19 @@
 }
 
 .maho-canvas__session-error .maho-search-pill.maho-canvas__session-error-action:focus-visible {
-  outline: 1.5px solid var(--maho-space-accent);
-  outline-offset: 2px;
+  outline: none;
+  box-shadow:
+    inset 0 0 0 2px var(--maho-space-accent),
+    inset 0 0 0 3.5px var(--maho-space-surface),
+    0 1px 2px rgb(0 0 0 / 16%);
+}
+
+.maho-canvas[data-maho-scheme="light"] .maho-canvas__session-error .maho-search-pill.maho-canvas__session-error-action:focus-visible {
+  outline: none;
+  box-shadow:
+    inset 0 0 0 2px var(--maho-space-accent),
+    inset 0 0 0 3.5px var(--card, var(--maho-space-surface)),
+    0 1px 3px rgb(15 23 42 / 14%);
 }
 
 /* ---- 2-way split view divider ------------------------------------------- */
@@ -574,8 +714,8 @@
 }
 
 .maho-canvas__divider:focus-visible {
-  outline: 1.5px solid var(--maho-space-accent);
-  outline-offset: -1px;
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--maho-space-accent);
 }
 
 /* ---- Reduced motion ----------------------------------------------------- */

@@ -57,13 +57,27 @@ function clampIndex(index: number, length: number): number {
   return Math.min(Math.max(Math.trunc(index), 0), length - 1);
 }
 
+// Generic second-level namespace labels where the preceding label identifies the service
+// (e.g. `staging.internal.dev` -> `staging` -> `S`, while `v2.tauri.app` keeps `tauri` -> `T`).
+const GENERIC_SECOND_LEVEL_HOSTS = new Set([
+  "internal",
+  "local",
+  "corp",
+  "intranet",
+  "lan",
+  "home",
+  "svc",
+  "cluster",
+]);
+
 function switcherHostInfo(url: string): { host: string; initial: string | null } {
   try {
     const parsed = new URL(url);
     if (parsed.protocol === "http:" || parsed.protocol === "https:") {
       const host = parsed.hostname.replace(/^www\./i, "");
       const parts = host.split(".").filter(Boolean);
-      const primary = parts.length >= 3 && parts[parts.length - 2].length <= 3
+      const secondLevel = parts.length >= 2 ? parts[parts.length - 2].toLowerCase() : "";
+      const primary = parts.length >= 3 && (secondLevel.length <= 3 || GENERIC_SECOND_LEVEL_HOSTS.has(secondLevel))
         ? parts[parts.length - 3]
         : parts.length >= 2
           ? parts[parts.length - 2]

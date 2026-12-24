@@ -188,7 +188,19 @@ export function BrowserModeCanvas({
     () => (spaceColor ? (spacePaletteStyle(spaceColor, scheme) as CSSProperties) : undefined),
     [scheme, spaceColor],
   );
-  const addressShortcutLabel = isMacShortcutPlatform() ? "⌘L" : "Ctrl+L";
+  const isMac = isMacShortcutPlatform();
+  const addressShortcutLabel = isMac ? "⌘L" : "Ctrl+L";
+  const emptyShortcutHints = isMac
+    ? [
+        { keys: "⌘T", label: "New tab" },
+        { keys: "⌘L", label: "Command bar" },
+        { keys: "⌃Tab", label: "Switch tabs" },
+      ]
+    : [
+        { keys: "Ctrl+T", label: "New tab" },
+        { keys: "Ctrl+L", label: "Command bar" },
+        { keys: "Ctrl+Tab", label: "Switch tabs" },
+      ];
 
   const [secondaryBrowserId, setSecondaryBrowserId] = useState<string | null>(null);
   const [ratio, setRatio] = useState<number>(() => readStoredSplitRatio());
@@ -334,6 +346,15 @@ export function BrowserModeCanvas({
                   <span className="maho-canvas__empty-pill-label">{MAHO_SEARCH_PLACEHOLDER}</span>
                   <kbd className="maho-canvas__empty-pill-kbd" aria-hidden="true">{addressShortcutLabel}</kbd>
                 </button>
+                <div className="maho-canvas__empty-hints" aria-hidden="true">
+                  {emptyShortcutHints.map((hint, index) => (
+                    <span key={hint.label} className="maho-canvas__empty-hint">
+                      {index > 0 ? <span className="maho-canvas__empty-hint-sep">·</span> : null}
+                      <kbd className="maho-canvas__empty-hint-kbd">{hint.keys}</kbd>
+                      <span>{hint.label}</span>
+                    </span>
+                  ))}
+                </div>
               </div>
             </div>
           </div>
@@ -370,7 +391,11 @@ export function BrowserModeCanvas({
       {banner}
       <div className="flex min-h-0 flex-1">
         <div ref={splitRowRef} className="flex min-h-0 min-w-0 flex-1" data-testid="browser-canvas-panes">
-          {panes.map((pane, index) => (
+          {panes.map((pane, index) => {
+            const hydrationError = pane.tab.hydrationError;
+            const errorDetail = hydrationError ? browserErrorText(hydrationError) : null;
+            const isRawErrorCode = errorDetail !== null && /^[A-Z][A-Z0-9_]+$/.test(errorDetail);
+            return (
             <div
               // Keyed by the browser it draws, never by the pane slot: swapping the panes then
               // moves two mounted `BrowserPane`s instead of unmounting both, and an unmount
@@ -435,14 +460,14 @@ export function BrowserModeCanvas({
                 }
               />
               <div className="maho-canvas__page">
-                {pane.tab.hydrationError ? (
+                {hydrationError && errorDetail !== null ? (
                   // No live session backs this tab, so a mounted BrowserPane would claim a surface
                   // nothing draws; offer the same recreate a click on its row performs instead.
                   <div
                     className="maho-canvas__empty maho-canvas__empty--error"
                     role="alert"
                     data-testid="browser-canvas-session-error"
-                    data-error-code={pane.tab.hydrationError}
+                    data-error-code={hydrationError}
                   >
                     <div className="maho-canvas__session-error">
                       <div className="maho-canvas__session-error-icon" aria-hidden="true">
@@ -451,8 +476,13 @@ export function BrowserModeCanvas({
                       <div className="maho-canvas__session-error-copy">
                         <h2 className="maho-canvas__session-error-title">Tab session unavailable</h2>
                         <p className="maho-canvas__session-error-description">
-                          {browserErrorText(pane.tab.hydrationError)}
+                          {isRawErrorCode
+                            ? "This tab's page process stopped unexpectedly. Reopen it to restore the session."
+                            : errorDetail}
                         </p>
+                        {isRawErrorCode ? (
+                          <code className="maho-canvas__session-error-code">{errorDetail}</code>
+                        ) : null}
                       </div>
                       <button
                         type="button"
@@ -476,7 +506,8 @@ export function BrowserModeCanvas({
                 )}
               </div>
             </div>
-          ))}
+            );
+          })}
           {panes.length === 2 ? (
             <div
               role="separator"

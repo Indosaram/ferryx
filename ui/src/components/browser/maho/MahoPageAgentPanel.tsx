@@ -1,4 +1,4 @@
-import { Bot, LoaderCircle, Power, Send, Sparkles, Square, Unplug, X } from "lucide-react";
+import { Bot, ChevronDown, CircleAlert, LoaderCircle, Power, Send, Sparkles, Square, Unplug, X } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -492,18 +492,24 @@ export function MahoPageAgentPanel({
           ) : null}
           {tab ? (
             <div className="maho-page-agent__attach-controls">
-              <select
-                aria-label="Agent to attach"
-                value={agentId}
-                onChange={(event) => setAgentId(event.target.value)}
-                className="maho-page-agent__select"
-              >
-                {agentOptions.map((option) => (
-                  <option key={option.id} value={option.id}>
-                    {option.label}
-                  </option>
-                ))}
-              </select>
+              <div className="maho-page-agent__select-wrap">
+                <select
+                  aria-label="Agent to attach"
+                  value={agentId}
+                  onChange={(event) => setAgentId(event.target.value)}
+                  className="maho-page-agent__select"
+                >
+                  {agentOptions.map((option) => (
+                    <option key={option.id} value={option.id}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown
+                  className="maho-page-agent__select-chevron pointer-events-none size-3.5 text-muted-foreground"
+                  aria-hidden="true"
+                />
+              </div>
               <button
                 type="button"
                 disabled={busy}
@@ -540,7 +546,7 @@ export function MahoPageAgentPanel({
                     type="button"
                     disabled={busy}
                     onClick={() => handleSuggestionClick(prompt)}
-                    className="maho-page-agent__suggestion"
+                    className="maho-page-agent__suggestion maho-page-agent__starter"
                   >
                     {prompt}
                   </button>
@@ -556,55 +562,67 @@ export function MahoPageAgentPanel({
               data-status={entry.status}
               className="maho-page-agent__entry"
             >
-              <p className="maho-page-agent__entry-prompt">{entry.prompt}</p>
-              {entry.mentions && entry.mentions.length > 0 ? (
-                <p className="maho-page-agent__entry-mentions" data-testid="maho-page-agent-entry-mentions">
-                  {`With ${entry.mentions.map((mention) => mentionToken(mention)).join(", ")}`}
-                </p>
-              ) : null}
-              <p
-                role={entry.status === "error" ? "alert" : "status"}
-                className={
-                  entry.status === "error"
-                    ? "maho-page-agent__entry-summary maho-page-agent__entry-summary--error"
-                    : "maho-page-agent__entry-summary"
-                }
-              >
-                {entry.status === "submitting" ? (
-                  <span className="inline-flex items-center gap-1.5">
-                    <LoaderCircle className="size-3 animate-spin" aria-hidden="true" />
-                    {entry.summary}
-                  </span>
-                ) : entry.errorCode ? (
-                  `${entry.errorCode}: ${entry.summary}`
-                ) : (
-                  entry.summary
-                )}
-              </p>
-              {entry.canEnableSupervisor ? (
-                <div className="maho-page-agent__recovery">
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void handleEnableAndRetry(entry)}
-                    className="maho-page-agent__recovery-btn maho-page-agent__recovery-btn--primary"
+              <div className="maho-page-agent__entry-header">
+                <p className="maho-page-agent__entry-prompt">{entry.prompt}</p>
+                {entry.mentions && entry.mentions.length > 0 ? (
+                  <p className="maho-page-agent__entry-mentions" data-testid="maho-page-agent-entry-mentions">
+                    {`With ${entry.mentions.map((mention) => mentionToken(mention)).join(", ")}`}
+                  </p>
+                ) : null}
+              </div>
+              <div className="maho-page-agent__entry-response">
+                <div className="maho-page-agent__entry-reply">
+                  <span
+                    className="maho-page-agent__entry-status-icon"
+                    data-status={entry.status}
+                    aria-hidden="true"
                   >
-                    <Power className="size-3" aria-hidden="true" />
-                    {enabling ? "Starting supervisor…" : "Turn on Supervisor & retry"}
-                  </button>
-                  {tab ? (
+                    {entry.status === "submitting" ? (
+                      <LoaderCircle className="size-3 animate-spin" />
+                    ) : entry.status === "error" ? (
+                      <CircleAlert className="size-3" />
+                    ) : (
+                      <span className="maho-page-agent__entry-status-dot" />
+                    )}
+                  </span>
+                  <p
+                    role={entry.status === "error" ? "alert" : "status"}
+                    className={
+                      entry.status === "error"
+                        ? "maho-page-agent__entry-summary maho-page-agent__entry-summary--error"
+                        : entry.status === "submitting"
+                          ? "maho-page-agent__entry-summary maho-page-agent__entry-summary--submitting"
+                          : "maho-page-agent__entry-summary"
+                    }
+                  >
+                    {entry.errorCode ? `${entry.errorCode}: ${entry.summary}` : entry.summary}
+                  </p>
+                </div>
+                {entry.canEnableSupervisor ? (
+                  <div className="maho-page-agent__recovery">
                     <button
                       type="button"
                       disabled={busy}
-                      onClick={() => void attachNewAgent(entry.prompt, entry.mentions ?? [])}
-                      className="maho-page-agent__recovery-btn"
+                      onClick={() => void handleEnableAndRetry(entry)}
+                      className="maho-page-agent__recovery-btn maho-page-agent__recovery-btn--primary"
                     >
-                      <Bot className="size-3" aria-hidden="true" />
-                      Spawn a new agent
+                      <Power className="size-3" aria-hidden="true" />
+                      {enabling ? "Starting supervisor…" : "Turn on Supervisor & retry"}
                     </button>
-                  ) : null}
-                </div>
-              ) : null}
+                    {tab ? (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void attachNewAgent(entry.prompt, entry.mentions ?? [])}
+                        className="maho-page-agent__recovery-btn"
+                      >
+                        <Bot className="size-3" aria-hidden="true" />
+                        Spawn a new agent
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
             </div>
           ))
         )}
