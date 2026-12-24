@@ -15,10 +15,7 @@ use crate::daemon::resource_usage::{
     HostResourceSnapshot, KillProcessError, ResourceSampler, SessionProbe,
 };
 use crate::remote::state::RemoteGatewayState;
-
-pub const RESOURCE_USAGE_CAPABILITY: &str = "resourceUsageV1";
-pub const RESOURCE_PROCESSES_CAPABILITY: &str =
-    crate::daemon::protocol::RESOURCE_PROCESSES_CAPABILITY;
+pub use ferryx_daemon_client::remote::resources_api::{RESOURCE_PROCESSES_CAPABILITY, RESOURCE_USAGE_CAPABILITY};
 
 /// Shared so CPU utilization is differenced against the previous remote read.
 static SAMPLER: LazyLock<Arc<ResourceSampler>> = LazyLock::new(|| Arc::new(ResourceSampler::new()));

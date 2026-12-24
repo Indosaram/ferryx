@@ -17,15 +17,7 @@ use super::{
     start_generation, supervisor_launch, supervisor_view, Generation, HubStartError, HUB_TASKS,
 };
 use crate::remote::state::RemoteGatewayState;
-
-/// One project the owner asked setup to map: a display name and a local checkout path.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SetupProject {
-    #[serde(default)]
-    pub name: String,
-    pub path: String,
-}
+pub use ferryx_daemon_client::hub_runtime::setup::SetupProject;
 
 /// What one setup run does besides the steps it always takes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -58,6 +58,7 @@ pub use revocation::{
     REVOCATION_RING_CAPACITY,
 };
 pub use seal::{open_lease_payload, seal_lease_payload, SealedLeasePayload, LEASE_SEAL_PREFIX};
+pub use ferryx_daemon_client::vault::remote_lease::{VAULT_REMOTE_LEASE_CAPABILITY, VaultLeaseGrantV1, VaultLeaseRequestV1, VaultRevokeV1};
 
 /// One unsealed remote lease held solely in zeroizing memory.
 pub struct ZeroizingRemoteGrant {
@@ -113,69 +114,10 @@ pub struct PinnedExecOutcome {
     pub uses: u32,
 }
 
-/// Capability advertised only while this peer supports sealed remote vault leases.
-pub const VAULT_REMOTE_LEASE_CAPABILITY: &str = "vaultRemoteLeaseV1";
 /// Stable error code returned before any payload is sent to a peer lacking the capability.
 pub const VAULT_REMOTE_UNSUPPORTED_CODE: &str = "VAULT_REMOTE_UNSUPPORTED";
 /// Stable error code returned when a remote machine requests an HTTP lease.
 pub const HTTP_EXECUTED_ON_MASTER_ONLY_CODE: &str = "HTTP_EXECUTED_ON_MASTER_ONLY";
-
-/// Request sent by a remote machine over the E2E attach/paired channel to the vault master.
-///
-/// The requester names an owner-authored pin rather than describing a program, so nothing about
-/// what will run is decided by the machine asking.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct VaultLeaseRequestV1 {
-    /// Vault item UUID string.
-    pub item: String,
-    /// Name of the owner's remote exec pin authorizing this lease.
-    pub pin: String,
-    /// Human-readable reason recorded in the master's audit trail.
-    pub reason: String,
-    /// Identifier of the remote machine receiving the sealed grant.
-    pub remote_machine_id: String,
-    /// Base64-encoded 32-byte X25519 attach public key of the remote machine.
-    pub remote_attach_pubkey_b64: String,
-}
-
-/// Sealed grant returned by the vault master. Never carries plaintext secrets or tokens.
-///
-/// The sealed payload is not echoed to the requesting agent: the remote broker unseals it into
-/// `Zeroizing` memory and hands back only the lease id, which is all `exec` needs.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VaultLeaseGrantV1 {
-    pub lease_id: Uuid,
-    pub sealed_payload_b64: String,
-    pub expires_at: i64,
-}
-
-/// Revocation message broadcast by the vault master to connected remote brokers.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VaultRevokeV1 {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lease_id: Option<Uuid>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub principal: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub item_id: Option<Uuid>,
-    pub revoke_all: bool,
-}
-
-impl VaultRevokeV1 {
-    /// Fail-closed revocation clearing every cached grant on a remote broker.
-    #[must_use]
-    pub const fn all() -> Self {
-        Self {
-            lease_id: None,
-            principal: None,
-            item_id: None,
-            revoke_all: true,
-        }
-    }
-}
 
 /// Typed errors for remote sealed leases. Messages never contain secret values or tokens.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]

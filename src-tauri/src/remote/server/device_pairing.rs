@@ -1,6 +1,7 @@
 //! Request credentials, socket tickets, pairing and paired-device management.
 
 use super::*;
+pub(crate) use ferryx_daemon_client::remote::server::device_pairing::valid_socket_target;
 
 #[derive(Serialize)]
 pub(super) struct HealthResponse {
@@ -120,30 +121,6 @@ pub(super) fn unix_now_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
-}
-
-/// A ticket may only name a socket route on this gateway.
-pub(crate) fn valid_socket_target(target: &str) -> bool {
-    target == "/api/v1/events"
-        || target.strip_prefix("/api/v1/terminal/").is_some_and(|id| {
-            !id.is_empty()
-                && id.bytes().all(|b| {
-                    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b':')
-                })
-        })
-        || target.strip_prefix("/api/v1/browser/").is_some_and(|id| {
-            !id.is_empty()
-                && id.bytes().all(|b| {
-                    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b':')
-                })
-        })
-        || target == crate::remote::dag_api::DAG_SOCKET_TARGET
-        || target == crate::remote::mail_api::MAIL_EVENTS_SOCKET_TARGET
-        || target == crate::remote::cloud_socket::SOCKET_FORWARD_TARGET
-        || target == crate::remote::exec_api::EXEC_SOCKET_TARGET
-        || target == crate::remote::tcp_forward::TCP_FORWARD_TARGET
-        || target == crate::remote::tcp_forward::PREVIEW_FORWARD_TARGET
-        || target == crate::remote::ssh_server::SSH_TARGET
 }
 
 /// Mints a single-use ticket for one WebSocket upgrade.

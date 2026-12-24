@@ -9,26 +9,13 @@ use serde::{Deserialize, Serialize};
 pub use ferryx_terminal::foreground::parse_procargs2;
 #[cfg(target_os = "macos")]
 use ferryx_terminal::foreground::procargs;
+pub use ferryx_daemon_client::terminal::manual_ssh::ManualSshProcess;
 
 pub const CODE_AMBIGUOUS: &str = "MANUAL_SSH_AMBIGUOUS";
 pub const CODE_UNSUPPORTED: &str = "MANUAL_SSH_UNSUPPORTED";
 pub const CODE_CHANGED: &str = "MANUAL_SSH_CHANGED";
 /// Inspection itself failed (syscall/snapshot error); distinct from an old daemon's uncoded error.
 pub const CODE_IO: &str = "MANUAL_SSH_IO";
-
-/// The detected foreground SSH client. Compared field-for-field before and after an upload,
-/// so an ssh that exited or was replaced mid-transfer never yields a path.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ManualSshProcess {
-    pub pid: u32,
-    pub foreground_group: u32,
-    pub argv: Vec<String>,
-    /// The binary the kernel actually executed; argv[0] may be a bare or relative name that
-    /// the GUI's PATH/cwd would resolve to a different ssh.
-    pub executable: Option<String>,
-    pub cwd: Option<String>,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DetectError {

@@ -17,98 +17,10 @@ use crate::daemon::protocol::{
 };
 use crate::hub_runtime::SupervisorCaller;
 use ferryx_agent_control_proto::AgentControlOp;
+pub(crate) use ferryx_daemon_client::remote::server::supervisor_api::peer::SupervisorPeerControl;
 
 /// The wire code for a pane host this holder has no paired host for.
 pub(crate) const REMOTE_HOST_UNMAPPED_CODE: &str = "REMOTE_HOST_UNMAPPED";
-
-/// One panel control a standby desktop sends its holder (`POST supervisor/peer/control`).
-/// `hostId` is the holder's own name for the pane's machine: absent or `local` is the holder.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(
-    tag = "action",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-pub(crate) enum SupervisorPeerControl {
-    SetPaused {
-        lane_key: String,
-        paused: bool,
-    },
-    GlobalPause {
-        paused: bool,
-    },
-    Goal {
-        request: SupervisorGoalAction,
-    },
-    HandOver {
-        host_id: String,
-        session_id: String,
-        instruction: String,
-    },
-    /// The owner's tap on one option of a decision card.
-    Answer {
-        #[serde(default)]
-        host_id: Option<String>,
-        session_id: String,
-        prompt_id: String,
-        screen_revision: String,
-        option_index: u32,
-        #[serde(default)]
-        request_id: Option<String>,
-    },
-    Stop {
-        #[serde(default)]
-        host_id: Option<String>,
-        session_id: String,
-        #[serde(default)]
-        request_id: Option<String>,
-    },
-    /// Any other agent-control operation the desktop's panel runs on a pane.
-    Team {
-        #[serde(default)]
-        host_id: Option<String>,
-        operation: AgentControlOp,
-    },
-    Undo {
-        id: i64,
-    },
-    Setup {
-        request: SupervisorSetupAction,
-    },
-    Settings {
-        #[serde(default)]
-        enabled: Option<bool>,
-    },
-    Engine {
-        request: SupervisorEngineAction,
-    },
-    Dispatch {
-        request: SupervisorDispatchAction,
-    },
-}
-
-impl SupervisorPeerControl {
-    /// Whether the control changes stored state or types into a pane.
-    pub(crate) fn mutates(&self) -> bool {
-        match self {
-            Self::SetPaused { .. }
-            | Self::GlobalPause { .. }
-            | Self::HandOver { .. }
-            | Self::Answer { .. }
-            | Self::Stop { .. }
-            | Self::Undo { .. } => true,
-            Self::Goal { request } => request.mutates(),
-            Self::Team { operation, .. } => operation.mutates(),
-            Self::Setup { request } => !matches!(
-                request,
-                SupervisorSetupAction::Status | SupervisorSetupAction::ProjectMemory
-            ),
-            Self::Settings { enabled } => enabled.is_some(),
-            Self::Engine { request } => !matches!(request, SupervisorEngineAction::Status),
-            Self::Dispatch { request } => request.mutates(),
-        }
-    }
-}
 
 /// The admitted caller machine and its audit actor, or the refusal: the same-account machine
 /// rule first (before any body is read), then `SUPERVISOR_STANDBY` when this daemon is not

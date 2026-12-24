@@ -12,8 +12,8 @@ use std::future::Future;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+pub use ferryx_daemon_client::paired_host::file_read::PAIRED_FILE_READ_CAPABILITY;
 
-pub const PAIRED_FILE_READ_CAPABILITY: &str = "pairedFileReadV1";
 /// Advertised by a local daemon whose protocol carries [Operation::FileRead].
 pub const PAIRED_FILE_READ_PROXY_CAPABILITY: &str = "pairedFileReadProxyV1";
 const MAX_PATH_CHARS: usize = 4096;

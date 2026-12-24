@@ -59,7 +59,7 @@ fn legacy_valid_ssh_targets_roundtrip_without_normalization() {
 #[test]
 fn expanded_shared_parity_fixtures() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../docs/evidence/paired-daemon/fixtures");
+        .join("../../docs/evidence/paired-daemon/fixtures");
     let valid: Vec<Value> =
         serde_json::from_slice(&std::fs::read(root.join("parity-valid.json")).unwrap()).unwrap();
     for fixture in valid {
@@ -97,7 +97,7 @@ fn roundtrip<T: serde::de::DeserializeOwned + Serialize>(value: &Value, limit: u
 #[test]
 fn shared_fixtures_roundtrip_through_public_decoder() {
     let fixtures: Vec<Value> = serde_json::from_str(include_str!(
-        "../../../docs/evidence/paired-daemon/fixtures/contracts.json"
+        "../../../../docs/evidence/paired-daemon/fixtures/contracts.json"
     ))
     .unwrap();
     for fixture in fixtures {
@@ -181,7 +181,7 @@ fn identity_is_host_qualified_and_preserves_large_epoch() {
 #[test]
 fn lifecycle_and_descriptor_fixtures_roundtrip() {
     let fixtures: Vec<Value> = serde_json::from_str(include_str!(
-        "../../../docs/evidence/paired-daemon/fixtures/lifecycle.json"
+        "../../../../docs/evidence/paired-daemon/fixtures/lifecycle.json"
     ))
     .unwrap();
     for fixture in fixtures {
@@ -205,7 +205,7 @@ fn lifecycle_and_descriptor_fixtures_roundtrip() {
         }
     }
     let descriptor: Value = serde_json::from_str(include_str!(
-        "../../../docs/evidence/paired-daemon/fixtures/descriptor.json"
+        "../../../../docs/evidence/paired-daemon/fixtures/descriptor.json"
     ))
     .unwrap();
     roundtrip::<ProxyDescriptor>(&descriptor, MACHINE_JSON_MAX_BYTES);
@@ -220,7 +220,7 @@ fn lifecycle_and_descriptor_fixtures_roundtrip() {
 #[test]
 fn known_answer_full_hashes_match_shared_fixtures() {
     let fixtures: Vec<Value> = serde_json::from_str(include_str!(
-        "../../../docs/evidence/paired-daemon/fixtures/identities.json"
+        "../../../../docs/evidence/paired-daemon/fixtures/identities.json"
     ))
     .unwrap();
     for v in fixtures {
@@ -243,11 +243,11 @@ fn known_answer_full_hashes_match_shared_fixtures() {
 #[test]
 fn shared_invalid_fixtures_are_rejected() {
     let valid: Vec<Value> = serde_json::from_str(include_str!(
-        "../../../docs/evidence/paired-daemon/fixtures/contracts.json"
+        "../../../../docs/evidence/paired-daemon/fixtures/contracts.json"
     ))
     .unwrap();
     let invalid: Vec<Value> = serde_json::from_str(include_str!(
-        "../../../docs/evidence/paired-daemon/fixtures/invalid.json"
+        "../../../../docs/evidence/paired-daemon/fixtures/invalid.json"
     ))
     .unwrap();
     let mut accepted = Vec::new();
@@ -504,7 +504,7 @@ fn agent_continue_roundtrips_and_refuses_unknown_keys_and_client_argv() {
     assert!(serde_json::from_value::<Startup>(mode).is_err());
 }
 
-const TM_WIRE_GOLDEN: &str = include_str!("fixtures/tm_wire_golden.json");
+const TM_WIRE_GOLDEN: &str = include_str!("../../../../src-tauri/src/remote/fixtures/tm_wire_golden.json");
 
 fn tm_golden() -> Value {
     serde_json::from_str(TM_WIRE_GOLDEN).expect("the golden wire fixture is JSON")

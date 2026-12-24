@@ -2,18 +2,10 @@
 use crate::{remote::machine_protocol::Platform, scoped_contracts::Epoch};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc};
+pub use ferryx_daemon_client::paired_host::platform_view::HostPlatformView;
 
 pub const PAIRED_HOST_PLATFORM_CHANGED_EVENT: &str = "paired_host_platform_changed";
 pub const PAIRED_HOST_PLATFORM_CAPABILITY: &str = "pairedHostPlatformV1";
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HostPlatformView {
-    pub host_id: String,
-    pub generation: Epoch,
-    pub platform: Platform,
-    pub updated_at_ms: u64,
-}
 
 pub type PlatformSink = Arc<dyn Fn(HostPlatformView) + Send + Sync>;
 

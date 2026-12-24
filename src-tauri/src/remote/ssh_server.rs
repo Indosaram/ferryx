@@ -37,9 +37,8 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use super::auth::{DeviceAccessScope, DevicePermission};
 use super::state::RemoteGatewayState;
+pub use ferryx_daemon_client::remote::ssh_server::{SSH_CAPABILITY, SSH_TARGET};
 
-pub const SSH_CAPABILITY: &str = "ssh_v1";
-pub const SSH_TARGET: &str = "/api/v1/tunnel/ssh";
 /// File name of the persistent host key inside the remote data directory.
 pub const SSH_HOST_KEY_FILE: &str = "ssh_host_ed25519";
 /// The user name every paired client may always log in as; it maps to the daemon's account.

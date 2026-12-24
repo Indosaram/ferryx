@@ -17,9 +17,8 @@ use keyferryx_core::service::protocol::{Envelope, Principal};
 use keyferryx_core::service::{device_id, identity_store, Broker, BrokerConfig};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
+pub use ferryx_daemon_client::vault::broker_host::{VAULT_BROKER_CAPABILITY, VaultBrokerErrorCode, VaultBrokerStatus};
 
-/// Capability advertised only while this daemon holds the broker writer lock.
-pub const VAULT_BROKER_CAPABILITY: &str = "vaultBrokerV1";
 /// Unix rendezvous of the broker's agent surface, beside `daemon.sock`.
 pub const VAULT_AGENT_SOCKET_FILE: &str = "vault-agent.sock";
 /// Windows rendezvous of the broker's loopback agent surface.
@@ -57,42 +56,6 @@ const REVOCATION_DRAIN_TIMEOUT: Duration = Duration::from_millis(750);
 /// holds `broker.lock` next honors whatever survives. An unflushed revocation therefore has to
 /// outlive the process that failed it instead of being logged and forgotten.
 pub const PENDING_REVOCATIONS_FILE: &str = "vault-pending-revocations.json";
-
-/// Degraded-start reasons. A broker failure never stops the Ferryx daemon.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum VaultBrokerErrorCode {
-    KeychainUnavailable,
-    BrokerBusy,
-    BrokerUnavailable,
-}
-
-/// Observable broker state, also carried by `VaultStatusV1`.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VaultBrokerStatus {
-    pub ready: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub code: Option<VaultBrokerErrorCode>,
-    pub writer_epoch: u64,
-    /// When a remote lease surface stopped itself for a security reason, its stable stop code.
-    /// `None` for normal local-broker status or healthy remote mode.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remote_stop_reason: Option<String>,
-}
-
-impl VaultBrokerStatus {
-    /// The state of a daemon whose broker is not (or no longer) running.
-    #[must_use]
-    pub const fn unavailable() -> Self {
-        Self {
-            ready: false,
-            code: Some(VaultBrokerErrorCode::BrokerUnavailable),
-            writer_epoch: 0,
-            remote_stop_reason: None,
-        }
-    }
-}
 
 /// Host errors are typed at the IPC boundary; their messages never carry secrets.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
