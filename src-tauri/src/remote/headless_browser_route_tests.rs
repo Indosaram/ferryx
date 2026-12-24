@@ -37,8 +37,6 @@ impl Gateway {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let base = format!("http://{addr}");
-        // The loopback browser session cookie is checked against the listener's port and peer.
-        state.config.write().port = addr.port();
         let router = create_remote_router(Arc::clone(&state));
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         tokio::spawn(async move {
@@ -211,70 +209,16 @@ async fn a_headless_tab_is_shared_without_a_desktop_and_holds_the_lease_while_op
     assert!(gateway.list(&control).await.is_empty());
 }
 
-/// Only a paired device's tab keeps the host awake: a tab the loopback browser session opens
-/// holds no lease, while a remote bearer's tab does.
+/// A paired device's tab keeps the host awake.
 #[tokio::test]
-async fn only_a_remote_devices_headless_tab_holds_the_awake_lease() {
-    use crate::remote::web_login::{session_cookie_name, CSRF_HEADER, WEB_EXCHANGE_PATH};
-    let dir = tempfile::tempdir().unwrap();
-    let service = crate::remote::server::install_test_web_login_service(dir.path());
+async fn a_remote_devices_headless_tab_holds_the_awake_lease() {
     let gateway = Gateway::start(Some(FakeEngine::ready())).await;
-    let pin = gateway
-        .state
-        .auth_manager
-        .create_pairing_code(DevicePermission::Control);
-    let (control, device) = gateway
-        .state
-        .auth_manager
-        .exchange_pairing_code(&pin, "Browser")
-        .unwrap();
-    let port = gateway.state.config.read().port;
-    let minted = service.mint_ticket(&device.id, port).unwrap();
-    let exchanged = gateway
-        .client
-        .post(format!("{}{WEB_EXCHANGE_PATH}", gateway.base))
-        .header(reqwest::header::ORIGIN, &gateway.base)
-        .json(&serde_json::json!({ "ticket": minted.ticket }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(exchanged.status().as_u16(), 200);
-    let cookie_prefix = format!("{}=", session_cookie_name(port));
-    let cookie = exchanged
-        .headers()
-        .get_all(reqwest::header::SET_COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .find(|value| value.starts_with(&cookie_prefix))
-        .and_then(|value| value.split(';').next())
-        .expect("port-named session cookie")
-        .to_owned();
-    let session: serde_json::Value = exchanged.json().await.unwrap();
-    let csrf = session["csrfToken"].as_str().unwrap().to_owned();
-
-    let by_cookie = gateway
-        .client
-        .post(format!("{}/api/v1/browser/sessions", gateway.base))
-        .header(reqwest::header::COOKIE, &cookie)
-        .header(reqwest::header::ORIGIN, &gateway.base)
-        .header(CSRF_HEADER, &csrf)
-        .json(&serde_json::json!({ "url": "https://example.com" }))
-        .send()
-        .await
-        .unwrap();
-    let status = by_cookie.status().as_u16();
-    let body = by_cookie.text().await.unwrap();
-    assert_eq!(status, 201, "{body}");
-    assert_eq!(gateway.list(&control).await.len(), 1);
-    assert_eq!(
-        gateway.state.activity_lease.sockets(),
-        0,
-        "the loopback browser session's tab must not keep the host awake"
-    );
+    let control = gateway.token(DevicePermission::Control);
+    assert_eq!(gateway.state.activity_lease.sockets(), 0);
 
     let (status, body) = gateway.open(Some(&control), "https://example.com").await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
-    assert_eq!(gateway.list(&control).await.len(), 2);
+    assert_eq!(gateway.list(&control).await.len(), 1);
     assert_eq!(gateway.state.activity_lease.sockets(), 1);
 }
 

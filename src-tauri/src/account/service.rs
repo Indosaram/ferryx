@@ -617,6 +617,19 @@ pub struct LoginConsumeBody {
     pub code: String,
 }
 
+/// The code an emailed sign-in link carries, as its query and as the confirmation form.
+#[derive(Deserialize)]
+pub struct LoginLinkQuery {
+    #[serde(default)]
+    pub code: String,
+}
+
+#[derive(Deserialize)]
+pub struct ApproveGuideQuery {
+    #[serde(default)]
+    pub code: String,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoginConsumeResponse {
@@ -913,10 +926,6 @@ pub async fn device_request(
     }
     let user_code = format!("{part1}-{part2}");
     let origin = state.origin.trim_end_matches('/');
-    // `/approve` is the SPA's approval route. `/device` had no route at all, so it fell through
-    // to the remote web client's index.html: a phone opening it loaded the whole remote app
-    // (measured on the live relay: 200 text/html, byte-identical to `/login`) instead of an
-    // approval surface.
     let verification_uri = format!("{origin}/approve");
     let email_token = random_token();
     let email_token_hash = token_hash(&email_token);
@@ -1343,6 +1352,116 @@ fn approval_confirm_page(user_code: &str, token: &str) -> String {
     approval_document("Approve this computer?", "success", key, &body)
 }
 
+/// `GET /login?code=...`, the emailed sign-in link. It only shows a button that `POST`s the
+/// confirmation: mail scanners and link previews open links on their own, so a plain `GET` must
+/// never use up the code.
+pub async fn login_link_page(
+    State(state): State<Arc<AccountState>>,
+    axum::extract::Query(query): axum::extract::Query<LoginLinkQuery>,
+) -> Response {
+    let code = query.code.trim().to_owned();
+    let key = token_hash(&code);
+    let live = run_account_blocking(move || {
+        let now = now_secs();
+        state.read(|store| {
+            Ok(store
+                .login_codes
+                .get(&key)
+                .is_some_and(|record| record.consumed_at.is_none() && record.expires_at > now))
+        })
+    })
+    .await;
+    match live {
+        // The code matched a stored hash of our own hex token, so it carries no markup.
+        Ok(true) => axum::response::Html(login_confirm_page(&code)).into_response(),
+        Ok(false) => login_link_dead_response(StatusCode::UNAUTHORIZED),
+        Err(error) => login_link_dead_response(error.status),
+    }
+}
+
+/// `POST` handler behind the sign-in button. It confirms the code for the app that is polling and
+/// mints nothing for the browser: Ferryx has no web version to sign in to.
+pub async fn login_link_submit(
+    State(state): State<Arc<AccountState>>,
+    form: Result<axum::extract::Form<LoginLinkQuery>, axum::extract::rejection::FormRejection>,
+) -> Response {
+    let Ok(axum::extract::Form(query)) = form else {
+        return login_link_dead_response(StatusCode::BAD_REQUEST);
+    };
+    let confirmed = run_account_blocking(move || {
+        state.mutate(|store| consume_login_code(store, query.code.trim(), now_secs()))
+    })
+    .await;
+    match confirmed {
+        Ok(_) => axum::response::Html(login_success_page()).into_response(),
+        Err(error) => login_link_dead_response(error.status),
+    }
+}
+
+fn login_confirm_page(code: &str) -> String {
+    let key = r#"<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>"#;
+    let body = format!(
+        r#"<p>This signs in the Ferryx app that asked for this link.</p>
+<form method="post" action="login"><input type="hidden" name="code" value="{code}"/><button type="submit">Sign in to the app</button></form>
+<p class="hint">If you did not ask to sign in, close this tab.</p>"#
+    );
+    approval_document("Sign in to Ferryx?", "success", key, &body)
+}
+
+fn login_success_page() -> String {
+    let check = r#"<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>"#;
+    approval_document(
+        "You're signed in",
+        "success",
+        check,
+        "<p>Go back to the Ferryx app. It finishes signing in on its own. You can close this tab.</p>",
+    )
+}
+
+fn login_link_dead_response(status: StatusCode) -> Response {
+    let cross = r#"<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg>"#;
+    let page = approval_document(
+        "This link no longer works",
+        "warning",
+        cross,
+        "<p>Sign-in links work once and expire after 10 minutes. If the app is not signed in yet, ask for a new link there.</p>",
+    );
+    (status, axum::response::Html(page)).into_response()
+}
+
+/// `GET /approve?code=XXXX-XXXX`, the address a computer prints while it waits to be added.
+/// Approving needs a signed-in owner, so the page only says where in the app to do it.
+pub async fn approve_guide_page(
+    axum::extract::Query(query): axum::extract::Query<ApproveGuideQuery>,
+) -> axum::response::Html<String> {
+    // Anyone can put anything in this link: only the characters of a user code reach the page.
+    let code: String = query
+        .code
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(16)
+        .collect();
+    let shown = if code.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<p><span class="code">{}</span></p>"#,
+            code.to_ascii_uppercase()
+        )
+    };
+    let key = r#"<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>"#;
+    let body = format!(
+        r#"{shown}<p>Open Ferryx on a computer where you are signed in and go to Settings, Remote. The new computer is listed under Waiting for approval.</p>
+<p class="hint">Approve it only if the code there matches the one on the new computer.</p>"#
+    );
+    axum::response::Html(approval_document(
+        "Approve this computer in Ferryx",
+        "success",
+        key,
+        &body,
+    ))
+}
+
 fn approval_error_page(error: &ApiError) -> String {
     let (heading, body) = match error.code {
         "EMAIL_TOKEN_REQUIRED" | "BAD_REQUEST" => (
@@ -1426,14 +1545,13 @@ pub async fn login_request(
 
 /// Polls for completion of a magic link sign-in request.
 ///
-/// When the user opens the emailed link in a browser, that browser hits `/login?code=...`
-/// which calls `login_consume`, minting a session for the browser and marking the code
-/// as consumed (`consumed_at = Some(now)`).
+/// The button on the emailed link's page (`/login?code=...`, [`login_link_submit`]) marks the code
+/// as consumed (`consumed_at = Some(now)`), and so does [`login_consume`] for a code pasted into
+/// the desktop app.
 ///
 /// That consumption serves as the approval signal for this endpoint: while `consumed_at`
 /// is none, `login_poll` returns `{ status: "pending" }`. Once consumed, `login_poll`
-/// mints a session for the requesting app and removes the record so both sides
-/// (browser and app) mint at most one session each, and subsequent polls fail.
+/// mints a session for the requesting app and removes the record, so subsequent polls fail.
 pub async fn login_poll(
     State(state): State<Arc<AccountState>>,
     body: Bytes,
@@ -1524,6 +1642,42 @@ fn login_poll_blocking(
     })
 }
 
+/// Marks an emailed sign-in code as used, which is what the polling app waits for, and returns
+/// the address it was mailed to.
+fn consume_login_code(store: &mut AccountStore, code: &str, now: u64) -> Result<String, ApiError> {
+    let key = token_hash(code);
+    let (expires_at, consumed_at) = match store.login_codes.get(&key) {
+        Some(record) => (record.expires_at, record.consumed_at),
+        None => {
+            return Err(ApiError::unauthorized(
+                "LOGIN_CODE_USED",
+                "login code is unknown or already used",
+            ));
+        }
+    };
+    if consumed_at.is_some() {
+        return Err(ApiError::unauthorized(
+            "LOGIN_CODE_USED",
+            "login code is unknown or already used",
+        ));
+    }
+    if expires_at <= now {
+        store.login_codes.remove(&key);
+        return Err(ApiError::unauthorized(
+            "LOGIN_CODE_EXPIRED",
+            "login code has expired",
+        ));
+    }
+    let Some(record) = store.login_codes.get_mut(&key) else {
+        return Err(ApiError::unauthorized(
+            "LOGIN_CODE_USED",
+            "login code is unknown or already used",
+        ));
+    };
+    record.consumed_at = Some(now);
+    Ok(record.email.clone())
+}
+
 pub async fn login_consume(
     State(state): State<Arc<AccountState>>,
     body: Bytes,
@@ -1532,34 +1686,7 @@ pub async fn login_consume(
     let now = now_secs();
     let (bearer_token, user) = run_account_blocking(move || {
         state.mutate(|store| {
-            let key = token_hash(&request.code);
-            let (email, expires_at, consumed_at) = match store.login_codes.get(&key) {
-                Some(r) => (r.email.clone(), r.expires_at, r.consumed_at),
-                None => {
-                    return Err(ApiError::unauthorized(
-                        "LOGIN_CODE_USED",
-                        "login code is unknown or already used",
-                    ));
-                }
-            };
-            if consumed_at.is_some() {
-                return Err(ApiError::unauthorized(
-                    "LOGIN_CODE_USED",
-                    "login code is unknown or already used",
-                ));
-            }
-            if expires_at <= now {
-                store.login_codes.remove(&key);
-                return Err(ApiError::unauthorized(
-                    "LOGIN_CODE_EXPIRED",
-                    "login code has expired",
-                ));
-            }
-
-            if let Some(record) = store.login_codes.get_mut(&key) {
-                record.consumed_at = Some(now);
-            }
-
+            let email = consume_login_code(store, &request.code, now)?;
             let user = store
                 .user_by_email(&email)
                 .cloned()
@@ -2738,6 +2865,8 @@ pub async fn issue_grant(
 pub fn router(state: Arc<AccountState>) -> Router {
     let limit = state.max_body_bytes;
     let mut router = Router::new()
+        .route("/login", get(login_link_page).post(login_link_submit))
+        .route("/approve", get(approve_guide_page))
         .route("/api/account/v1/public-key", get(get_public_key))
         .route("/api/account/v1/login/request", post(login_request))
         .route("/api/account/v1/login/poll", post(login_poll))
@@ -2867,7 +2996,7 @@ async fn standby_write_guard(
 }
 
 /// The account router as the standalone `ferryx-account` binary serves it. The desktop app
-/// (`tauri://localhost`) and the remote web client call the account API cross-origin, so it
+/// (`tauri://localhost`) and the mobile app call the account API cross-origin, so it
 /// answers preflights and carries the same CORS headers the relay adds when it embeds
 /// [`router`] (`relay_router_with_account`). The relay applies its own layer instead of this one.
 pub fn standalone_router(state: Arc<AccountState>) -> Router {
@@ -3315,6 +3444,82 @@ mod tests {
             .unwrap_err();
         assert_eq!(second_consume_err.status, StatusCode::UNAUTHORIZED);
         assert_eq!(second_consume_err.code, "LOGIN_CODE_USED");
+    }
+
+    #[tokio::test]
+    async fn the_emailed_link_signs_in_only_the_polling_app() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mail_dir = tmp.path().join("mail");
+        let mailer = Arc::new(crate::account::mailer::FileMailer::with_dir(
+            mail_dir.clone(),
+        ));
+        let state = Arc::new(AccountState::new(tmp.path(), "https://relay.test", mailer));
+        let body = serde_json::to_vec(&serde_json::json!({ "email": "user@test.local" })).unwrap();
+        let (_, requested) = login_request(State(state.clone()), Bytes::from(body))
+            .await
+            .unwrap();
+        let code = read_magic_link(&mail_dir)
+            .split("code=")
+            .nth(1)
+            .expect("code in mail url")
+            .to_string();
+        let query = |code: &str| LoginLinkQuery { code: code.into() };
+        let poll = || {
+            let body =
+                serde_json::to_vec(&serde_json::json!({ "loginHandle": requested.login_handle }))
+                    .unwrap();
+            login_poll(State(state.clone()), Bytes::from(body))
+        };
+
+        // Opening the link, as a mail scanner does, changes nothing.
+        for _ in 0..2 {
+            let page =
+                login_link_page(State(state.clone()), axum::extract::Query(query(&code))).await;
+            assert_eq!(page.status(), StatusCode::OK);
+            let html = axum::body::to_bytes(page.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let html = String::from_utf8(html.to_vec()).unwrap();
+            assert!(html.contains(&format!(r#"name="code" value="{code}""#)));
+        }
+        assert_eq!(poll().await.unwrap().0.status, "pending");
+
+        let submitted =
+            login_link_submit(State(state.clone()), Ok(axum::extract::Form(query(&code)))).await;
+        assert_eq!(submitted.status(), StatusCode::OK);
+        assert_eq!(
+            state.read(|store| Ok(store.sessions.len())).unwrap(),
+            0,
+            "the browser gets no session"
+        );
+        assert!(poll().await.unwrap().0.token.is_some());
+
+        // A used, unknown or marked-up code answers the dead-link page and is never echoed.
+        for dead in [code.as_str(), "<script>x</script>", ""] {
+            let page =
+                login_link_page(State(state.clone()), axum::extract::Query(query(dead))).await;
+            assert_eq!(page.status(), StatusCode::UNAUTHORIZED);
+            let html = axum::body::to_bytes(page.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            assert!(!String::from_utf8(html.to_vec())
+                .unwrap()
+                .contains("<script>"));
+            let submitted =
+                login_link_submit(State(state.clone()), Ok(axum::extract::Form(query(dead)))).await;
+            assert_eq!(submitted.status(), StatusCode::UNAUTHORIZED);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_approve_page_shows_only_the_characters_of_a_user_code() {
+        let page = approve_guide_page(axum::extract::Query(ApproveGuideQuery {
+            code: "abcd-2345\"><script>x</script>".into(),
+        }))
+        .await
+        .0;
+        assert!(page.contains(r#"<span class="code">ABCD-2345SCRIPTX</span>"#));
+        assert!(!page.contains("<script>"));
     }
 
     #[tokio::test]

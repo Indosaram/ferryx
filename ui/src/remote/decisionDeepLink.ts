@@ -2,8 +2,7 @@
 // `/?panel=decision&session=<sessionRef>`, a finished/error push `/?panel=session&session=<sessionRef>`
 // and a supervisor chat reply `/?panel=chat&thread=<threadId>` (see ferryx-hub
 // supervisor::push_policy::{decision_deep_link, session_deep_link, supervisor_chat_deep_link} and the
-// APNs payload, which carries the same link). The service worker either opens a window on that URL or, when a window
-// is already open, posts `ferryx:open-url` to it; the native iOS/Android shell forwards a tapped
+// APNs payload, which carries the same link). The native iOS/Android shell forwards a tapped
 // notification as a `ferryx:native-open-url` window event (and queues cold-launch links in
 // `window.__ferryxPendingOpenUrls`). All of them land here: the link becomes one `DecisionFocus`
 // that navigation consumes exactly once, after the exact row is on screen.
@@ -49,9 +48,6 @@ function focusFor(target: DecisionLinkTarget, seq: number): DecisionFocus {
 export const NATIVE_OPEN_URL_EVENT = "ferryx:native-open-url";
 /** Where the native shell queues links tapped before the page listened (cold launch). */
 export const NATIVE_PENDING_OPEN_URLS_KEY = "__ferryxPendingOpenUrls";
-/** The service-worker message for an alert that arrived while this page was in front. */
-export const FOREGROUND_ALERT_MESSAGE = "ferryx:alert-chip";
-
 /** How long an unclaimed focus stays before it is dropped. */
 export const DECISION_FOCUS_TTL_MS = 10_000;
 
@@ -134,9 +130,8 @@ export function useDecisionFocus(): DecisionFocusApi {
 }
 
 /**
- * Listens for decision deep links: the one this page was opened on, and `ferryx:open-url`
- * messages from the service worker. `onLink` runs once per link with the fresh focus, after the
- * hook has recorded it.
+ * Listens for decision deep links: the one this page was opened on, and the taps the native shell
+ * forwards. `onLink` runs once per link with the fresh focus, after the hook has recorded it.
  */
 export function useDecisionDeepLink(
   onLink?: (focus: DecisionFocus) => void,
@@ -175,13 +170,7 @@ export function useDecisionDeepLink(
       setFocus(next);
       onLinkRef.current?.(next);
     };
-    const worker = navigator.serviceWorker;
-    const onMessage = (event: MessageEvent) => {
-      const data = event.data as { type?: unknown; url?: unknown } | null;
-      if (data?.type === "ferryx:open-url") follow(data.url);
-    };
     const onNative = (event: Event) => follow((event as CustomEvent<{ url?: unknown } | null>).detail?.url);
-    worker?.addEventListener("message", onMessage);
     // Listen before draining the native cold-launch queue, so a link forwarded in between is
     // neither lost nor read twice.
     window.addEventListener(NATIVE_OPEN_URL_EVENT, onNative);
@@ -204,14 +193,13 @@ export function useDecisionDeepLink(
     }
     return () => {
       cancelled = true;
-      worker?.removeEventListener("message", onMessage);
       window.removeEventListener(NATIVE_OPEN_URL_EVENT, onNative);
     };
   }, []);
 
   // The link this page opened on is reported once, at mount. Mount-only on purpose: an effect
   // keyed on `focus` would also fire for the first warm link and report it a second time (the
-  // message handler already reports every warm link itself).
+  // event handler already reports every warm link itself).
   const reportedInitial = useRef(false);
   useEffect(() => {
     if (reportedInitial.current) return;
@@ -297,38 +285,4 @@ export function useFocusedDecision(
       return true;
     },
   };
-}
-
-/** An alert the service worker showed in-app instead of as an OS notification. */
-export type ForegroundAlert = {
-  readonly title: string;
-  readonly body: string;
-  readonly state: string;
-  readonly url: string | null;
-};
-
-/** Reads a `ferryx:alert-chip` message; null for anything else. */
-export function parseForegroundAlert(data: unknown): ForegroundAlert | null {
-  if (!data || typeof data !== "object") return null;
-  const message = data as Record<string, unknown>;
-  if (message.type !== FOREGROUND_ALERT_MESSAGE) return null;
-  const text = (value: unknown) => (typeof value === "string" ? value : "");
-  const url = typeof message.url === "string" && parseDecisionLink(message.url) ? message.url : null;
-  return { title: text(message.title), body: text(message.body), state: text(message.state), url };
-}
-
-/** Calls `onAlert` for each alert the service worker turned into an in-app chip. */
-export function useForegroundAlerts(onAlert: (alert: ForegroundAlert) => void): void {
-  const onAlertRef = useRef(onAlert);
-  onAlertRef.current = onAlert;
-  useEffect(() => {
-    const worker = navigator.serviceWorker;
-    if (!worker) return;
-    const onMessage = (event: MessageEvent) => {
-      const alert = parseForegroundAlert(event.data);
-      if (alert) onAlertRef.current(alert);
-    };
-    worker.addEventListener("message", onMessage);
-    return () => worker.removeEventListener("message", onMessage);
-  }, []);
 }

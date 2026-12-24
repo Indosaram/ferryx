@@ -4,7 +4,8 @@ Remote desktop engine absorbed from MahoRD (MIT, Copyright (c) 2026 Indosaram an
 MahoRD contributors). Crates: protocol (`ferryx-rd-proto`), transport
 (`ferryx-rd-net`), FFmpeg decoding (`ferryx-rd-decode`), audio and cursor
 presentation (`ferryx-rd-render`), screen capture, encoding and input host
-(`ferryx-rd-host`), client session (`ferryx-rd-app`), the iOS/Android client
+(`ferryx-rd-host`), client session (`ferryx-rd-app`), the microphone uplink's
+Opus voice codec and jitter buffer (`ferryx-rd-voice`), the iOS/Android client
 bridge (`ferryx-rd-mobile`) and the legacy relay (`ferryx-rd-relay`).
 
 Build against FFmpeg 9.0.2 made by `scripts/build-ffmpeg-lgpl.sh`:

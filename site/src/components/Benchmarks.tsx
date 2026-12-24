@@ -33,7 +33,7 @@ function ThroughputFigure({ data, locale }: { data: PtyThroughput; locale: Landi
       </figcaption>
       <TerminalFrame label="pty throughput">
         <div role="img" aria-label={summary} className="px-5 pb-4 pt-3 font-mono">
-          <div className="relative h-5 text-[11px] text-white/85">
+          <div className="relative h-5 text-[12px] text-white/85">
             <span className="absolute -translate-x-1/2 whitespace-nowrap" style={{ left: pct(data.medianMiBps) }}>
               {t.median} {mibps(data.medianMiBps)}
             </span>
@@ -53,14 +53,14 @@ function ThroughputFigure({ data, locale }: { data: PtyThroughput; locale: Landi
             />
             <circle cx={pct(data.medianMiBps)} cy="12" r="5" className="fill-emerald-300" />
           </svg>
-          <div className="relative mt-1 h-4 text-[10px] text-white/50">
+          <div className="relative mt-1 h-4 text-[12px] text-white/65">
             <span className="absolute left-0">0</span>
             <span className="absolute -translate-x-1/2" style={{ left: pct(axisMax / 2) }}>
               {axisMax / 2}
             </span>
             <span className="absolute right-0">{axisMax} MiB/s</span>
           </div>
-          <div className="mt-2 text-[11px] text-white/60">
+          <div className="mt-2 text-[12px] text-white/65">
             p5–p95 {mibps(data.p5MiBps)}–{mibps(data.p95MiBps)} MiB/s
           </div>
         </div>
@@ -87,7 +87,7 @@ export function Benchmarks({ locale, throughput }: { locale: LandingLocale; thro
   ];
 
   return (
-    <section id="architecture" className="py-24 sm:py-28 border-t border-line bg-page relative">
+    <section id="architecture" className="py-24 sm:py-28 border-t border-line bg-page-raised relative">
       <div className="mx-auto max-w-6xl px-4 sm:px-6">
         <div className="text-center max-w-2xl mx-auto mb-16">
           <h2 className="text-[clamp(2rem,4vw,3rem)] font-medium tracking-[-0.035em] leading-[1.05] text-ink text-balance">

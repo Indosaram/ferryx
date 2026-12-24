@@ -1,46 +1,15 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
-import { DEFAULT_RELAY_ORIGIN } from "../lib/pairedHostInventory";
 import { getOrCreateInstallationId } from "../lib/storageKeys";
-import { normalizeAccountOrigin } from "./accountSession";
 import { suggestDeviceName } from "./deviceIdentity";
 import { CrossfadeSlot, SUCCESS_CHECK_DRAW_MS, SuccessCheck } from "./motionPrimitives";
 import { userFacingError } from "./userFacingError";
 
-/** Path of the phone pairing entry; the desktop's QR code opens it. */
+/** Path of the phone pairing entry. */
 export const PAIR_ROUTE_PATH = "/pair";
-
-/** The account API's health route; the same path `resolveAccountOrigin` probes. */
-export const ACCOUNT_ORIGIN_HEALTH_PATH = "/api/account/v1/health";
 
 export function isPairRoute(pathname: string): boolean {
   return pathname.replace(/\/+$/, "") === PAIR_ROUTE_PATH;
-}
-
-/** `?relay=1` marks a link the desktop generated for a relay; a direct gateway never adds it. */
-export function relayEntryRequested(search: string): boolean {
-  return new URLSearchParams(search).get("relay") === "1";
-}
-
-/** True only for the product relay origin: a desktop's own gateway origin is never the relay. */
-export function isDefaultRelayOrigin(origin: string): boolean {
-  return normalizeAccountOrigin(origin) === DEFAULT_RELAY_ORIGIN;
-}
-
-/**
- * Positive relay classification of a page origin: a relay serves the account API and answers its
- * health route with JSON. A 404 (the desktop gateway's SPA fallback), an HTML answer, or a network
- * failure all mean "not a relay" - a transient probe failure must never reclassify the page.
- */
-export async function servesAccountApi(origin: string): Promise<boolean> {
-  try {
-    const res = await fetch(`${origin}${ACCOUNT_ORIGIN_HEALTH_PATH}`, { headers: { Accept: "application/json" } });
-    if (!res.ok) return false;
-    const contentType = (res.headers.get("content-type") ?? "").split(";")[0] ?? "";
-    return contentType.trim().toLowerCase() === "application/json";
-  } catch {
-    return false;
-  }
 }
 
 /** A 2xx exchange that answered without the host identity this origin needs to store a host. */

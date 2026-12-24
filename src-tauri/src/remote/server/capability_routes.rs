@@ -6,15 +6,14 @@ pub(super) async fn get_terminal_preferences(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Result<Json<crate::terminal::TerminalPreferences>, (StatusCode, String)> {
-    // Read on this task: the browser session the middleware verified is not visible on the
-    // blocking worker.
-    let credential = RequestCredential::of(&headers)
-        .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
+    let token =
+        extract_token(&headers).ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
     crate::ipc::run_blocking(move || {
         Ok((|| {
-            credential
-                .device(&state.auth_manager)
-                .ok_or((StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
+            state
+                .auth_manager
+                .validate_token(&token)
+                .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
             let preferences = crate::terminal::load_terminal_preferences();
             // This legacy display endpoint is not machine execution configuration.
             let remote = crate::terminal::TerminalPreferences {
@@ -22,9 +21,10 @@ pub(super) async fn get_terminal_preferences(
                 default_shell: None,
                 ..preferences
             };
-            credential
-                .device(&state.auth_manager)
-                .ok_or((StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
+            state
+                .auth_manager
+                .validate_token(&token)
+                .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
             Ok(Json(remote))
         })())
     })
@@ -338,21 +338,18 @@ pub(super) async fn list_sessions(
     uri: axum::http::Uri,
 ) -> Result<Response, Refusal> {
     let auth_state = state.clone();
-    // Read on this task: the browser session the middleware verified is not visible on the
-    // blocking worker.
-    let credential = RequestCredential::of(&headers);
+    let token = extract_token(&headers);
     // This is an existing legacy route: until a grant selects the machine
     // projection, retain its original missing/invalid-credential response.
     let device = crate::ipc::run_blocking(move || {
         Ok((|| -> Result<DeviceInfo, Refusal> {
-            credential
-                .ok_or_else(|| (StatusCode::UNAUTHORIZED, "Missing auth token").into_response())?
-                .device(&auth_state.auth_manager)
-                .ok_or_else(|| {
-                    (StatusCode::UNAUTHORIZED, "Invalid or revoked token")
-                        .into_response()
-                        .into()
-                })
+            let token = token
+                .ok_or_else(|| (StatusCode::UNAUTHORIZED, "Missing auth token").into_response())?;
+            auth_state.auth_manager.validate_token(&token).map_err(|_| {
+                (StatusCode::UNAUTHORIZED, "Invalid or revoked token")
+                    .into_response()
+                    .into()
+            })
         })())
     })
     .await

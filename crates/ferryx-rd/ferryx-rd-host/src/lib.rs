@@ -1,6 +1,8 @@
 #[cfg(target_os = "linux")]
 pub mod audio_linux;
 pub mod audio_opus;
+#[cfg(any(target_os = "macos", test))]
+mod audio_stall;
 #[cfg(target_os = "windows")]
 pub mod audio_windows;
 #[cfg(target_os = "linux")]
@@ -44,6 +46,7 @@ pub mod inject_macos;
 pub mod inject_windows;
 #[cfg(any(target_os = "windows", test))]
 mod mf_encoder_policy;
+pub mod mic_hub;
 #[cfg(any(target_os = "windows", test))]
 mod mmcss;
 /// Command-line front end of the host, run as `ferryx rd-host`.
@@ -58,6 +61,16 @@ pub mod relay;
 pub mod service_windows;
 pub mod session;
 mod sleep_inhibit;
+pub mod virtual_mic;
+pub mod virtual_mic_default;
+#[cfg(target_os = "linux")]
+pub mod virtual_mic_linux;
+#[cfg(target_os = "macos")]
+pub mod virtual_mic_macos;
+// The driver contract and its tests build everywhere; SetupAPI and the IOCTL
+// client inside are Windows-only.
+#[cfg(any(target_os = "windows", test))]
+pub mod virtual_mic_windows;
 pub mod windows_logic;
 pub mod windows_session;
 pub mod worker_control;

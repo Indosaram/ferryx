@@ -103,7 +103,11 @@ pub mod remote_desktop_codec;
 #[cfg(all(feature = "desktop", feature = "remote-desktop"))]
 pub mod remote_desktop_host;
 #[cfg(all(feature = "desktop", feature = "remote-desktop"))]
+pub mod remote_desktop_host_mic;
+#[cfg(all(feature = "desktop", feature = "remote-desktop"))]
 pub mod remote_desktop_media;
+#[cfg(all(feature = "desktop", feature = "remote-desktop"))]
+pub mod remote_desktop_mic;
 #[cfg(feature = "remote-desktop")]
 pub mod remote_desktop_stats;
 #[cfg(all(feature = "desktop", feature = "remote-desktop"))]
@@ -133,7 +137,6 @@ pub mod vault_mcp;
 #[cfg(feature = "desktop")]
 pub mod vault_owner;
 pub mod voice_call;
-pub mod web_login;
 #[cfg(feature = "desktop")]
 pub mod window;
 pub mod worktree;

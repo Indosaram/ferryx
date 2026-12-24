@@ -1787,13 +1787,19 @@ pub enum DaemonRequest {
     },
     /// The remote desktop host's settings and live state. Gated by `remoteDesktopV1`.
     RemoteDesktopHostGet,
-    /// Turns the remote desktop host on or off and sets its input/clipboard policy.
+    /// Turns the remote desktop host on or off and sets its input/clipboard/microphone policy.
     #[serde(rename_all = "camelCase")]
     RemoteDesktopHostSet {
         enabled: bool,
         allow_input: bool,
         allow_clipboard: bool,
+        /// Sent only to a daemon with `remoteDesktopMicV1`; absent means not granted.
+        #[serde(default)]
+        allow_microphone: bool,
     },
+    /// Probes the host's virtual microphone again, after the GUI installed, updated or removed
+    /// it. Gated by `remoteDesktopMicV1`; answered `RemoteDesktopHostState`.
+    RemoteDesktopHostMicRefresh,
     /// Answers a pending remote desktop consent prompt.
     #[serde(rename_all = "camelCase")]
     RemoteDesktopHostRespond {
@@ -5898,9 +5904,37 @@ mod tests {
             DaemonRequest::RemoteDesktopHostSet {
                 enabled: true,
                 allow_input: false,
-                allow_clipboard: true
+                allow_clipboard: true,
+                // An older GUI never sends it: the microphone stays ungranted.
+                allow_microphone: false,
             }
         ));
+        let set_mic: DaemonRequest = serde_json::from_str(
+            r#"{"type":"remoteDesktopHostSet","enabled":true,"allowInput":true,"allowClipboard":true,"allowMicrophone":true}"#,
+        )
+        .expect("parse RemoteDesktopHostSet with allowMicrophone");
+        assert!(matches!(
+            set_mic,
+            DaemonRequest::RemoteDesktopHostSet {
+                allow_microphone: true,
+                ..
+            }
+        ));
+        assert_eq!(
+            serde_json::to_string(&DaemonRequest::RemoteDesktopHostMicRefresh).expect("serialize"),
+            r#"{"type":"remoteDesktopHostMicRefresh"}"#
+        );
+        // A state from a daemon without `remoteDesktopMicV1` has no microphone fields.
+        let old_state: RdHostState = serde_json::from_str(
+            r#"{"enabled":true,"running":true,"allowInput":true,"allowClipboard":true,"sessions":[],"pending":[],"error":null}"#,
+        )
+        .expect("parse an older RdHostState");
+        assert!(!old_state.allow_microphone);
+        assert_eq!(old_state.mic, None);
+        let mic_state: RdHostMicState =
+            serde_json::from_str(r#"{"sink":"notInstalled"}"#).expect("parse a sparse mic state");
+        assert_eq!(mic_state.sink, RdHostMicSink::NotInstalled);
+        assert!(mic_state.active_guests.is_empty() && !mic_state.installable);
         let respond: DaemonRequest = serde_json::from_str(
             r#"{"type":"remoteDesktopHostRespond","requestId":"r-1","approve":false}"#,
         )
@@ -5925,12 +5959,26 @@ mod tests {
                     client_name: "Laptop".into(),
                 }],
                 error: Some("capture denied".into()),
+                allow_microphone: false,
+                mic: Some(RdHostMicState {
+                    sink: RdHostMicSink::Ready,
+                    active_guests: vec!["Laptop".into()],
+                    installed_version: Some(1),
+                    bundled_version: Some(1),
+                    installable: true,
+                    notice: None,
+                    daemon_outdated: false,
+                }),
             },
         };
         let rd_json: serde_json::Value =
             serde_json::to_value(&rd_state).expect("serialize RD state");
         assert_eq!(rd_json["type"], "remoteDesktopHostState");
         assert_eq!(rd_json["state"]["allowClipboard"], false);
+        assert_eq!(rd_json["state"]["allowMicrophone"], false);
+        assert_eq!(rd_json["state"]["mic"]["sink"], "ready");
+        assert_eq!(rd_json["state"]["mic"]["activeGuests"][0], "Laptop");
+        assert_eq!(rd_json["state"]["mic"]["installedVersion"], 1);
         assert_eq!(rd_json["state"]["pending"][0]["clientName"], "Laptop");
 
         let snapshot = crate::dag::journal::DagRunSnapshot {

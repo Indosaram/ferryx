@@ -1,4 +1,4 @@
-//! Phone push: VAPID keys, subscriptions persisted per paired device, and the sender.
+//! Phone push: APNs registrations persisted per paired device, and the sender.
 //!
 //! The payload names the agent, its worktree and the state. Terminal content never enters it:
 //! no screen text, transcript, command, secret or host path ([`AgentStateNotification::public`]
@@ -24,24 +24,11 @@ pub use ferryx_hub::supervisor::push_policy::{
 };
 /// Stored next to the auth store.
 pub const PUSH_SUBSCRIPTIONS_FILE: &str = "push-subscriptions.json";
-pub const PUSH_VAPID_FILE: &str = "push-vapid.json";
 /// A turn at least this long counts as long for `FinishedMode::LongTurns`.
 pub const LONG_TURN: Duration = Duration::from_secs(60);
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
-/// Seconds a push service keeps an undelivered message.
-const PUSH_TTL_SECS: u32 = 60 * 60;
-/// VAPID `sub` contact claim. Apple's push service rejects a JWT without one.
-const VAPID_SUBJECT: &str = "https://ferryx.app";
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct PushSubscriptionKeys {
-    pub p256dh: String,
-    pub auth: String,
-}
-
-/// The push payload, the shape the phone's service worker reads. `agent_id` is the backend
-/// session id (the notification tag and the session opened on tap). Nothing from the terminal
-/// screen is carried: only the agent name, the worktree name and the state.
+/// The push payload. `agent_id` is the backend session id (the session opened on tap). Nothing
+/// from the terminal screen is carried: only the agent name, the worktree name and the state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentStateNotification {
     pub agent_id: String,
@@ -163,12 +150,7 @@ pub fn scrub_push_text(raw: &str) -> String {
     }
 }
 
-pub fn format_agent_push_payload(notif: &AgentStateNotification) -> Result<String, String> {
-    serde_json::to_string(notif).map_err(|e| e.to_string())
-}
-
-/// The Web Push body: the notification plus its `loudness`, which the service worker maps to
-/// `silent` / `requireInteraction`.
+/// The notification plus its `loudness`, the plaintext a sealed envelope carries.
 pub fn format_agent_push_payload_with_loudness(
     notif: &AgentStateNotification,
     loudness: AlertLoudness,
@@ -242,18 +224,6 @@ impl LoudnessOverrides {
     }
 }
 
-/// Body of `POST /api/push/subscribe`: the browser subscription plus the alert preferences.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct PushSubscribeRequest {
-    pub endpoint: String,
-    pub keys: PushSubscriptionKeys,
-    #[serde(default = "default_true")]
-    pub phone_needs_input: bool,
-    #[serde(default)]
-    pub phone_finished_mode: FinishedMode,
-}
-
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PushApnsSubscribeRequest {
@@ -279,25 +249,10 @@ pub struct PushPreferences {
     pub phone_loudness: Option<LoudnessOverrides>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct StoredSubscription {
-    pub device_id: String,
-    pub endpoint: String,
-    pub keys: PushSubscriptionKeys,
-    pub needs_input: bool,
-    pub finished_mode: FinishedMode,
-    /// Error alerts are on unless the owner turned them off.
-    #[serde(default = "default_true")]
-    pub error_enabled: bool,
-    #[serde(default)]
-    pub loudness: LoudnessOverrides,
-}
-
+/// Unknown fields are ignored on load, so a file that still carries the retired browser
+/// `subscriptions` list loads and drops it at the next write.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct PersistedPushStore {
-    #[serde(default)]
-    subscriptions: Vec<StoredSubscription>,
     /// iOS devices registered through APNs, keyed by device token.
     #[serde(default)]
     apns: Vec<crate::remote::apns::ApnsSubscription>,
@@ -314,28 +269,26 @@ struct PersistedPushStore {
 
 #[derive(Debug, thiserror::Error)]
 pub enum PushStoreError {
-    #[error("endpoint is not an accepted push service URL")]
+    #[error("push token or seal key is not valid")]
     InvalidEndpoint,
-    #[error("endpoint belongs to another device")]
+    #[error("push token belongs to another device")]
     ForeignEndpoint,
     #[error("push store write failed: {0}")]
     Storage(#[from] std::io::Error),
 }
 
-/// Subscriptions keyed by endpoint, each owned by one paired device id.
+/// APNs registrations, each owned by one paired device id.
 #[derive(Debug, Default)]
 pub struct PushStore {
-    subscriptions: Mutex<HashMap<String, StoredSubscription>>,
     /// iOS tokens, keyed by the token itself so one device cannot register twice.
     apns: Mutex<HashMap<String, crate::remote::apns::ApnsSubscription>>,
-    /// Locked only while `subscriptions` is held or alone, never the other way round.
+    /// Locked only while `apns` is held or alone, never the other way round.
     muted: Mutex<BTreeSet<String>>,
     /// Per-device E2EE push seal keys keyed by `device_id`.
     seal_keys: Mutex<HashMap<String, String>>,
     /// Per-grant monotonic sequence counters for sealed push envelopes.
     seal_seqs: Mutex<HashMap<String, u64>>,
     path: Option<PathBuf>,
-    allow_loopback: std::sync::atomic::AtomicBool,
 }
 
 impl PushStore {
@@ -355,10 +308,9 @@ impl PushStore {
                 None
             }
         });
-        let (stored, apns, muted, seal_keys, seal_seqs) = persisted
+        let (apns, muted, seal_keys, seal_seqs) = persisted
             .map(|store| {
                 (
-                    store.subscriptions,
                     store.apns,
                     store.muted_sessions,
                     store.seal_keys,
@@ -366,43 +318,27 @@ impl PushStore {
                 )
             })
             .unwrap_or_default();
-        let subscriptions = stored
-            .into_iter()
-            .map(|sub| (sub.endpoint.clone(), sub))
-            .collect();
         let apns = apns
             .into_iter()
             .map(|sub| (sub.token.clone(), sub))
             .collect();
         Self {
-            subscriptions: Mutex::new(subscriptions),
             apns: Mutex::new(apns),
             muted: Mutex::new(muted),
             seal_keys: Mutex::new(seal_keys),
             seal_seqs: Mutex::new(seal_seqs),
             path,
-            allow_loopback: std::sync::atomic::AtomicBool::new(loopback_endpoints_allowed()),
         }
-    }
-
-    /// Lets tests subscribe a plain-http loopback endpoint: a local mock push service.
-    #[cfg(test)]
-    pub(crate) fn allow_loopback_endpoints(&self) {
-        self.allow_loopback
-            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn persist(
         &self,
-        subs: &HashMap<String, StoredSubscription>,
         apns: &HashMap<String, crate::remote::apns::ApnsSubscription>,
         muted: &BTreeSet<String>,
     ) -> std::io::Result<()> {
         let Some(path) = self.path.as_deref() else {
             return Ok(());
         };
-        let mut subscriptions: Vec<_> = subs.values().cloned().collect();
-        subscriptions.sort_by(|a, b| a.endpoint.cmp(&b.endpoint));
         let mut apns: Vec<_> = apns.values().cloned().collect();
         apns.sort_by(|a, b| a.token.cmp(&b.token));
         let seal_keys = self.seal_keys.lock().clone();
@@ -410,7 +346,6 @@ impl PushStore {
         crate::remote::auth::write_private_json(
             path,
             &PersistedPushStore {
-                subscriptions,
                 apns,
                 muted_sessions: muted.clone(),
                 seal_keys,
@@ -430,7 +365,6 @@ impl PushStore {
             crate::remote::push_seal::decode_key_b64(key)
                 .map_err(|_| PushStoreError::InvalidEndpoint)?;
         }
-        let subs = self.subscriptions.lock();
         let apns = self.apns.lock();
         let muted = self.muted.lock();
         {
@@ -447,7 +381,7 @@ impl PushStore {
                 }
             }
         }
-        self.persist(&subs, &apns, &muted)?;
+        self.persist(&apns, &muted)?;
         Ok(())
     }
 
@@ -464,23 +398,6 @@ impl PushStore {
         *entry
     }
 
-    /// Mutates under the lock and persists; a failed write rolls the change back.
-    fn mutate<T>(
-        &self,
-        change: impl FnOnce(&mut HashMap<String, StoredSubscription>) -> Result<T, PushStoreError>,
-    ) -> Result<T, PushStoreError> {
-        let mut subs = self.subscriptions.lock();
-        let before = subs.clone();
-        let result = change(&mut subs)?;
-        if *subs != before {
-            if let Err(error) = self.persist(&subs, &self.apns.lock(), &self.muted.lock()) {
-                *subs = before;
-                return Err(error.into());
-            }
-        }
-        Ok(result)
-    }
-
     /// Mutes or unmutes one session and persists; a failed write rolls the change back.
     /// Returns whether the set changed.
     pub fn set_session_muted(
@@ -488,7 +405,7 @@ impl PushStore {
         session_ref: &str,
         muted: bool,
     ) -> Result<bool, PushStoreError> {
-        let subs = self.subscriptions.lock();
+        let apns = self.apns.lock();
         let mut set = self.muted.lock();
         let changed = if muted {
             set.insert(session_ref.to_string())
@@ -496,7 +413,7 @@ impl PushStore {
             set.remove(session_ref)
         };
         if changed {
-            if let Err(error) = self.persist(&subs, &self.apns.lock(), &set) {
+            if let Err(error) = self.persist(&apns, &set) {
                 if muted {
                     set.remove(session_ref);
                 } else {
@@ -512,83 +429,14 @@ impl PushStore {
         self.muted.lock().contains(session_ref)
     }
 
-    pub fn subscribe(
-        &self,
-        device_id: &str,
-        request: PushSubscribeRequest,
-    ) -> Result<(), PushStoreError> {
-        validate_endpoint(
-            &request.endpoint,
-            self.allow_loopback
-                .load(std::sync::atomic::Ordering::SeqCst),
-        )?;
-        self.mutate(|subs| {
-            if subs
-                .get(&request.endpoint)
-                .is_some_and(|stored| stored.device_id != device_id)
-            {
-                return Err(PushStoreError::ForeignEndpoint);
-            }
-            // A re-subscribe refreshes keys; the error switch and loudness it does not carry stay.
-            let previous = subs.get(&request.endpoint).cloned();
-            subs.insert(
-                request.endpoint.clone(),
-                StoredSubscription {
-                    device_id: device_id.to_string(),
-                    endpoint: request.endpoint,
-                    keys: request.keys,
-                    needs_input: request.phone_needs_input,
-                    finished_mode: request.phone_finished_mode,
-                    error_enabled: previous.as_ref().is_none_or(|stored| stored.error_enabled),
-                    loudness: previous.map(|stored| stored.loudness).unwrap_or_default(),
-                },
-            );
-            Ok(())
-        })
-    }
-
-    pub fn unsubscribe(&self, device_id: &str, endpoint: &str) -> Result<(), PushStoreError> {
-        self.mutate(|subs| {
-            if subs
-                .get(endpoint)
-                .is_some_and(|stored| stored.device_id != device_id)
-            {
-                return Err(PushStoreError::ForeignEndpoint);
-            }
-            subs.remove(endpoint);
-            Ok(())
-        })
-    }
-
-    /// Applies preferences to every subscription the device owns, Web Push and APNs; returns how
-    /// many it has. One write: the two maps are what one owner action changes.
+    /// Applies preferences to every registration the device owns; returns how many it has.
     pub fn set_preferences(
         &self,
         device_id: &str,
         prefs: &PushPreferences,
     ) -> Result<usize, PushStoreError> {
-        self.mutate_both(|subs, apns| {
+        self.mutate_apns(|apns| {
             let mut count = 0;
-            for stored in subs
-                .values_mut()
-                .filter(|stored| stored.device_id == device_id)
-            {
-                if let Some(needs_input) = prefs.phone_needs_input {
-                    stored.needs_input = needs_input;
-                }
-                if let Some(mode) = prefs.phone_finished_mode {
-                    stored.finished_mode = mode;
-                }
-                if let Some(error_enabled) = prefs.phone_error_enabled {
-                    stored.error_enabled = error_enabled;
-                }
-                if let Some(loudness) = &prefs.phone_loudness {
-                    stored.loudness.merge(loudness);
-                }
-                count += 1;
-            }
-            // An iOS install has no Web Push subscription, so its only row is the APNs token,
-            // and the same preferences apply to it.
             for stored in apns
                 .values_mut()
                 .filter(|stored| stored.device_id == device_id)
@@ -611,14 +459,6 @@ impl PushStore {
         })
     }
 
-    /// Drops every Web Push subscription the device owns, after the device itself was revoked.
-    pub fn revoke_device(&self, device_id: &str) -> Result<(), PushStoreError> {
-        self.mutate(|subs| {
-            subs.retain(|_, stored| stored.device_id != device_id);
-            Ok(())
-        })
-    }
-
     /// Drops every APNs token the device owns, after the device itself was revoked. Apple has no
     /// push endpoint to delete, so this row is the only record that the install is gone.
     pub fn revoke_apns_device(&self, device_id: &str) -> Result<(), PushStoreError> {
@@ -628,77 +468,28 @@ impl PushStore {
         })
     }
 
-    /// Drops every subscription whose device `is_live` rejects (unpaired, revoked or expired).
-    pub fn retain_devices(&self, is_live: impl Fn(&str) -> bool) -> Result<(), PushStoreError> {
-        self.mutate(|subs| {
-            subs.retain(|_, stored| is_live(&stored.device_id));
-            Ok(())
-        })
-    }
-
-    /// Drops a subscription the push service reported gone (404/410).
-    pub fn remove_gone(&self, endpoint: &str) -> Result<(), PushStoreError> {
-        self.mutate(|subs| {
-            subs.remove(endpoint);
-            Ok(())
-        })
-    }
-
-    pub fn list_subscriptions(&self) -> Vec<StoredSubscription> {
-        let mut subs: Vec<_> = self.subscriptions.lock().values().cloned().collect();
-        subs.sort_by(|a, b| a.endpoint.cmp(&b.endpoint));
-        subs
-    }
-
-    pub fn for_device(&self, device_id: &str) -> Vec<StoredSubscription> {
-        self.list_subscriptions()
-            .into_iter()
-            .filter(|stored| stored.device_id == device_id)
-            .collect()
-    }
-
-    /// Registers an APNs token for `device_id`. Re-registering the same token refreshes it
-    /// instead of duplicating, and a token owned by another device is refused: a phone must not
-    /// be able to steal another phone's alerts.
-    ///
-    /// Every path here takes `subscriptions` before `apns`; taking `apns` first would invert that
-    /// order and deadlock against a concurrent Web Push write, which is what
-    /// `concurrent_web_push_and_apns_writes_do_not_deadlock` guards. [`Self::mutate_both`] holds
-    /// the order in one place so a new caller cannot pick a different one.
+    /// Mutates the APNs map under its lock and persists; a failed write rolls the change back.
     fn mutate_apns<T>(
         &self,
         change: impl FnOnce(
             &mut HashMap<String, crate::remote::apns::ApnsSubscription>,
         ) -> Result<T, PushStoreError>,
     ) -> Result<T, PushStoreError> {
-        self.mutate_both(|_, apns| change(apns))
-    }
-
-    /// Mutates the Web Push and APNs maps together, in the same lock order as [`Self::mutate`],
-    /// and persists both in one write. Used where one owner action changes both transports; a
-    /// failed write rolls both maps back, so the file never describes half the change.
-    fn mutate_both<T>(
-        &self,
-        change: impl FnOnce(
-            &mut HashMap<String, StoredSubscription>,
-            &mut HashMap<String, crate::remote::apns::ApnsSubscription>,
-        ) -> Result<T, PushStoreError>,
-    ) -> Result<T, PushStoreError> {
-        let mut subs = self.subscriptions.lock();
         let mut apns = self.apns.lock();
-        let subs_before = subs.clone();
-        let apns_before = apns.clone();
-        let result = change(&mut subs, &mut apns)?;
-        if *subs != subs_before || *apns != apns_before {
-            if let Err(error) = self.persist(&subs, &apns, &self.muted.lock()) {
-                *subs = subs_before;
-                *apns = apns_before;
+        let before = apns.clone();
+        let result = change(&mut apns)?;
+        if *apns != before {
+            if let Err(error) = self.persist(&apns, &self.muted.lock()) {
+                *apns = before;
                 return Err(error.into());
             }
         }
         Ok(result)
     }
 
+    /// Registers an APNs token for `device_id`. Re-registering the same token refreshes it
+    /// instead of duplicating, and a token owned by another device is refused: a phone must not
+    /// be able to steal another phone's alerts.
     pub fn subscribe_apns(
         &self,
         device_id: &str,
@@ -783,111 +574,18 @@ impl PushStore {
     }
 }
 
-/// `FERRYX_PUSH_ALLOW_LOOPBACK_ENDPOINT=1`, honored only in debug builds.
-fn loopback_endpoints_allowed() -> bool {
-    let set = std::env::var("FERRYX_PUSH_ALLOW_LOOPBACK_ENDPOINT")
-        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
-    crate::remote::security_settings::insecure_env_effective(set, cfg!(debug_assertions), || false)
-}
-
-/// A push endpoint must be an https URL on a known browser push service, with no credentials,
-/// fragment or custom port, so a paired device cannot point the daemon at internal services.
-pub fn validate_endpoint(endpoint: &str, allow_loopback: bool) -> Result<url::Url, PushStoreError> {
-    let url = url::Url::parse(endpoint).map_err(|_| PushStoreError::InvalidEndpoint)?;
-    if endpoint.len() > 2048
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(PushStoreError::InvalidEndpoint);
-    }
-    let loopback_mock = allow_loopback
-        && url.scheme() == "http"
-        && matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback());
-    if loopback_mock {
-        return Ok(url);
-    }
-    let known_service = match url.host() {
-        Some(url::Host::Domain(host)) => {
-            let host = host.to_ascii_lowercase();
-            PUSH_SERVICE_HOSTS
-                .iter()
-                .any(|service| host == *service || host.ends_with(&format!(".{service}")))
-        }
-        _ => false,
-    };
-    if url.scheme() != "https" || !known_service || url.port().is_some_and(|port| port != 443) {
-        return Err(PushStoreError::InvalidEndpoint);
-    }
-    Ok(url)
-}
-
-/// Browser push services. An allowlist, not "any public name": a name can resolve to an
-/// internal address, and the daemon must never be a request proxy for a paired device.
-const PUSH_SERVICE_HOSTS: &[&str] = &[
-    "fcm.googleapis.com",
-    "push.apple.com",
-    "push.services.mozilla.com",
-    "notify.windows.com",
-];
-
-/// The VAPID private key, raw P-256 scalar in unpadded base64url, the form web-push expects.
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VapidKeys {
-    private_key: String,
-    public_key: String,
-}
-
-impl VapidKeys {
-    pub fn generate() -> Self {
-        use base64::Engine;
-        use jwt_simple::prelude::*;
-        let pair = ES256KeyPair::generate();
-        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        Self {
-            private_key: b64.encode(pair.to_bytes()),
-            public_key: b64.encode(pair.public_key().public_key().to_bytes_uncompressed()),
-        }
-    }
-
-    /// Reads the key pair at `path`, or creates it there with owner-only permissions.
-    pub fn load_or_create(path: Option<&std::path::Path>) -> std::io::Result<Self> {
-        let Some(path) = path else {
-            return Ok(Self::generate());
-        };
-        match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let keys = Self::generate();
-                crate::remote::auth::write_private_json(path, &keys)?;
-                Ok(keys)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    /// Unpadded base64url uncompressed point: the `applicationServerKey` a browser subscribes with.
-    pub fn public_key(&self) -> &str {
-        &self.public_key
-    }
-}
-
 /// How one send ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendOutcome {
     Delivered,
-    /// 404 or 410: the subscription is dead and has been deleted.
+    /// APNs reported the token dead; it has been deleted.
     Gone,
     Failed(String),
 }
 
-/// Keys, subscriptions and the async HTTP client.
+/// Registrations and the async HTTP client.
 pub struct PushService {
     pub store: PushStore,
-    vapid_path: Option<PathBuf>,
-    vapid: OnceLock<VapidKeys>,
     /// `None` means APNs is unconfigured; the flag stops a repeated env probe.
     apns: OnceLock<Option<crate::remote::apns::SharedApns>>,
     client: reqwest::Client,
@@ -896,13 +594,12 @@ pub struct PushService {
 impl PushService {
     /// `dir` is the auth store directory; `None` keeps everything in memory.
     pub fn new(dir: Option<&std::path::Path>) -> Self {
-        Self::with_store(
-            PushStore::load(dir.map(|dir| dir.join(PUSH_SUBSCRIPTIONS_FILE))),
-            dir.map(|dir| dir.join(PUSH_VAPID_FILE)),
-        )
+        Self::with_store(PushStore::load(
+            dir.map(|dir| dir.join(PUSH_SUBSCRIPTIONS_FILE)),
+        ))
     }
 
-    pub fn with_store(store: PushStore, vapid_path: Option<PathBuf>) -> Self {
+    pub fn with_store(store: PushStore) -> Self {
         let client = reqwest::Client::builder()
             .timeout(SEND_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
@@ -913,110 +610,31 @@ impl PushService {
             });
         Self {
             store,
-            vapid_path,
-            vapid: OnceLock::new(),
             apns: OnceLock::new(),
             client,
         }
     }
 
-    /// The key pair, created on first use. Call from a blocking worker: it may touch disk.
-    pub fn vapid_blocking(&self) -> std::io::Result<VapidKeys> {
-        if let Some(keys) = self.vapid.get() {
-            return Ok(keys.clone());
-        }
-        let keys = VapidKeys::load_or_create(self.vapid_path.as_deref())?;
-        Ok(self.vapid.get_or_init(|| keys).clone())
-    }
-
-    pub async fn vapid(self: &Arc<Self>) -> Result<VapidKeys, String> {
-        if let Some(keys) = self.vapid.get() {
-            return Ok(keys.clone());
-        }
-        let service = Arc::clone(self);
-        ferryx_foundation::blocking::run_blocking(move || {
-            service.vapid_blocking().map_err(|error| {
-                ferryx_foundation::ipc_error::IpcError::internal(format!(
-                    "VAPID key unavailable: {error}"
-                ))
-            })
-        })
-        .await
-        .map_err(|error| error.message)
-    }
-
-    /// Encrypts and posts one message, deleting the subscription on 404/410. The payload passes
-    /// the allowlist ([`AgentStateNotification::public`]) and carries the subscription's loudness.
-    /// When the device has a registered E2EE seal key, the JSON body is sealed with AES-256-GCM
-    /// and accompanied only by a generic scrubbed outer alert.
-    pub async fn send(
-        self: &Arc<Self>,
-        sub: &StoredSubscription,
-        notif: &AgentStateNotification,
-    ) -> SendOutcome {
-        let notif = notif.public();
-        let loudness = notif.loudness(&sub.loudness);
-        let sealed_payload = self.store.device_seal_key(&sub.device_id).map(|key_b64| {
-            let seq = self.store.next_seal_seq(&sub.device_id);
-            format_sealed_push_payload(&sub.device_id, &key_b64, seq, &notif, loudness)
-        });
-        let outcome = match self.vapid().await {
-            Ok(vapid) => {
-                let payload_result = match sealed_payload {
-                    Some(res) => res,
-                    None => format_agent_push_payload_with_loudness(&notif, loudness),
-                };
-                match payload_result
-                    .and_then(|payload| encrypt_request_payload(&vapid, sub, &payload))
-                {
-                    Ok(request) => self.post(request).await,
-                    Err(error) => SendOutcome::Failed(error),
-                }
-            }
-            Err(error) => SendOutcome::Failed(error),
-        };
-        if outcome == SendOutcome::Gone {
-            let service = Arc::clone(self);
-            let endpoint = sub.endpoint.clone();
-            let removed = ferryx_foundation::blocking::run_blocking(move || {
-                service
-                    .store
-                    .remove_gone(&endpoint)
-                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)
-            })
-            .await;
-            if let Err(error) = removed {
-                tracing::warn!(
-                    "dropping a gone push subscription failed: {}",
-                    error.message
-                );
-            }
-        }
-        outcome
-    }
-
-    /// The APNs sender for `FERRYX_APNS_*`, probed once. `None` leaves web push as the only
-    /// route, which is what every build without an Apple key does. Reading the configured `.p8`
+    /// The APNs sender for `FERRYX_APNS_*`, probed once. `None` means no phone alert can be
+    /// sent, which is what every build without an Apple key does. Reading the configured `.p8`
     /// touches disk, so the probe runs on a blocking worker; the result is cached either way.
     pub async fn apns(self: &Arc<Self>) -> Option<crate::remote::apns::SharedApns> {
         if let Some(cached) = self.apns.get() {
             return cached.clone();
         }
         let service = Arc::clone(self);
-        let probed =
-            match ferryx_foundation::blocking::run_blocking(move || Ok(service.probe_apns())).await
-            {
-                Ok(sender) => sender,
-                Err(error) => {
-                    tracing::warn!("APNs probe failed: {}", error.message);
-                    None
-                }
-            };
+        let probed = match ferryx_foundation::blocking::run_blocking(move || Ok(service.probe_apns())).await {
+            Ok(sender) => sender,
+            Err(error) => {
+                tracing::warn!("APNs probe failed: {}", error.message);
+                None
+            }
+        };
         self.apns.get_or_init(|| probed).clone()
     }
 
     /// Whether APNs is set up on this install: `Unconfigured` without `FERRYX_APNS_*`, which is
-    /// the normal state of a third-party install (Web Push still works).
+    /// the normal state of a third-party install.
     pub async fn apns_status(self: &Arc<Self>) -> ApnsStatus {
         if self.apns().await.is_some() {
             ApnsStatus::Configured
@@ -1087,28 +705,6 @@ impl PushService {
             crate::remote::apns::ApnsOutcome::Failed(error) => SendOutcome::Failed(error),
         }
     }
-
-    async fn post(&self, request: EncryptedRequest) -> SendOutcome {
-        let mut builder = self.client.post(request.endpoint);
-        for (name, value) in request.headers {
-            builder = builder.header(name, value);
-        }
-        match builder.body(request.body).send().await {
-            Ok(response) => match response.status().as_u16() {
-                200..=299 => SendOutcome::Delivered,
-                404 | 410 => SendOutcome::Gone,
-                status => SendOutcome::Failed(format!("push service answered {status}")),
-            },
-            Err(error) => SendOutcome::Failed(format!("push request failed: {error}")),
-        }
-    }
-}
-
-/// The request web-push built, detached from its `http` crate version.
-struct EncryptedRequest {
-    endpoint: String,
-    headers: Vec<(String, Vec<u8>)>,
-    body: Vec<u8>,
 }
 
 /// Seals a scrubbed notification payload under `seal_key_b64` with AES-256-GCM + AAD,
@@ -1162,56 +758,6 @@ pub fn format_sealed_push_payload(
     .map_err(|e| e.to_string())
 }
 
-/// The aes128gcm-encrypted, VAPID-signed request web-push builds for a pre-formatted payload.
-fn encrypt_request_payload(
-    vapid: &VapidKeys,
-    sub: &StoredSubscription,
-    payload: &str,
-) -> Result<EncryptedRequest, String> {
-    let info = web_push::SubscriptionInfo::new(
-        sub.endpoint.as_str(),
-        sub.keys.p256dh.as_str(),
-        sub.keys.auth.as_str(),
-    );
-    let signature = web_push::VapidSignatureBuilder::from_base64(&vapid.private_key, &info)
-        .and_then(|mut builder| {
-            builder.add_claim("sub", VAPID_SUBJECT);
-            builder.build()
-        })
-        .map_err(|error| format!("VAPID signature failed: {error}"))?;
-    let mut message = web_push::WebPushMessageBuilder::new(&info);
-    message.set_ttl(PUSH_TTL_SECS);
-    message.set_vapid_signature(signature);
-    message.set_payload(web_push::ContentEncoding::Aes128Gcm, payload.as_bytes());
-    let message = message
-        .build()
-        .map_err(|error| format!("push encryption failed: {error}"))?;
-    let (parts, body) = web_push::request_builder::build_request::<Vec<u8>>(message).into_parts();
-    Ok(EncryptedRequest {
-        endpoint: parts.uri.to_string(),
-        headers: parts
-            .headers
-            .iter()
-            // reqwest sets the length of the body it sends itself.
-            .filter(|(name, _)| name.as_str() != "content-length")
-            .map(|(name, value)| (name.as_str().to_string(), value.as_bytes().to_vec()))
-            .collect(),
-        body,
-    })
-}
-
-/// The aes128gcm-encrypted, VAPID-signed request web-push builds for this subscription.
-#[cfg_attr(not(test), allow(dead_code))]
-fn encrypt_request(
-    vapid: &VapidKeys,
-    sub: &StoredSubscription,
-    notif: &AgentStateNotification,
-    loudness: AlertLoudness,
-) -> Result<EncryptedRequest, String> {
-    let payload = format_agent_push_payload_with_loudness(notif, loudness)?;
-    encrypt_request_payload(vapid, sub, &payload)
-}
-
 /// Whether APNs can send on this install.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1238,45 +784,20 @@ pub enum PushKind {
 }
 
 impl PushKind {
-    /// Whether a Web Push subscription wants this kind. `turn_duration_ms` is the daemon-measured
+    /// Whether an APNs registration wants this kind. `turn_duration_ms` is the daemon-measured
     /// length of the turn a `Finished` alert is for; an unknown length is not a long turn.
-    pub fn wanted_by(self, sub: &StoredSubscription, turn_duration_ms: Option<u64>) -> bool {
-        self.wanted(
-            sub.needs_input,
-            sub.finished_mode,
-            sub.error_enabled,
-            turn_duration_ms,
-        )
-    }
-
-    /// [`Self::wanted_by`] for an APNs registration.
     pub fn wanted_by_apns(
         self,
         sub: &crate::remote::apns::ApnsSubscription,
         turn_duration_ms: Option<u64>,
     ) -> bool {
-        self.wanted(
-            sub.needs_input,
-            sub.finished_mode,
-            sub.error_enabled,
-            turn_duration_ms,
-        )
-    }
-
-    fn wanted(
-        self,
-        needs_input: bool,
-        finished_mode: FinishedMode,
-        error_enabled: bool,
-        turn_duration_ms: Option<u64>,
-    ) -> bool {
         match self {
-            PushKind::Decision => needs_input,
+            PushKind::Decision => sub.needs_input,
             PushKind::Finished => match turn_duration_ms {
-                Some(ms) => finished_mode.allows(Duration::from_millis(ms)),
-                None => finished_mode == FinishedMode::EveryTurn,
+                Some(ms) => sub.finished_mode.allows(Duration::from_millis(ms)),
+                None => sub.finished_mode == FinishedMode::EveryTurn,
             },
-            PushKind::Error => error_enabled,
+            PushKind::Error => sub.error_enabled,
         }
     }
 

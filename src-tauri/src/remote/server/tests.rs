@@ -781,9 +781,9 @@ async fn only_user_writes_and_socket_attach_from_a_remote_device_extend_the_awak
 }
 
 /// Only a device bearer starts an awake turn: the desktop's own chat (in-process under
-/// DESKTOP_REFERENCE_TRUST) and the loopback browser session are local use.
+/// DESKTOP_REFERENCE_TRUST) is local use.
 #[tokio::test]
-async fn the_desktop_bridge_and_the_loopback_session_never_start_an_awake_turn() {
+async fn the_desktop_bridge_never_starts_an_awake_turn() {
     let mut bearer = HeaderMap::new();
     bearer.insert(
         header::AUTHORIZATION,
@@ -800,13 +800,6 @@ async fn the_desktop_bridge_and_the_loopback_session_never_start_an_awake_turn()
         !desktop,
         "the desktop bridge is local use even with a bearer"
     );
-    let cookie = COOKIE_AUTHENTICATED_DEVICE
-        .scope(
-            CookieAuthenticatedDevice(desktop_reference_device()),
-            async { request_is_remote_device(&HeaderMap::new()) },
-        )
-        .await;
-    assert!(!cookie, "the loopback browser session is local use");
 }
 
 /// R4-3: the desktop scope is derived server-side from the authenticated
@@ -1810,10 +1803,9 @@ async fn test_listener_bind_loopback() {
     handle.stop();
 }
 
-/// Push subscribe/unsubscribe endpoints must require a valid Bearer
-/// device token, matching every other authenticated remote route, and
-/// must reject unauthenticated requests with 401 rather than silently
-/// registering/removing push subscriptions.
+/// Push register/unregister endpoints must require a valid Bearer device token, matching
+/// every other authenticated remote route, and must reject unauthenticated requests with 401
+/// rather than silently registering or removing registrations.
 #[tokio::test]
 async fn test_push_auth() {
     let pty = Arc::new(crate::terminal::PtyManager::new());
@@ -1825,37 +1817,28 @@ async fn test_push_auth() {
         registry.clone(),
     ));
 
-    let subscribe_result = push_subscribe(
+    let subscribe_result = push_apns_subscribe(
         State(Arc::clone(&state)),
         HeaderMap::new(),
-        Json(crate::remote::push::PushSubscribeRequest {
-            endpoint: "https://fcm.googleapis.com/fcm/send/unauth".to_string(),
-            keys: crate::remote::push::PushSubscriptionKeys {
-                p256dh: "p256dh-key".to_string(),
-                auth: "auth-key".to_string(),
-            },
+        Json(crate::remote::push::PushApnsSubscribeRequest {
+            token: "a".repeat(64),
             phone_needs_input: true,
-            phone_finished_mode: crate::remote::push::FinishedMode::LongTurns,
+            sandbox: true,
         }),
     )
     .await;
     let (status, _) = subscribe_result.expect_err("unauthenticated subscribe must be rejected");
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    let unsubscribe_result = push_unsubscribe(
-        State(Arc::clone(&state)),
-        HeaderMap::new(),
-        Json(PushUnsubscribeRequest {
-            endpoint: "https://fcm.googleapis.com/fcm/send/unauth".to_string(),
-        }),
-    )
-    .await;
-    let (status, _) = unsubscribe_result.expect_err("unauthenticated unsubscribe must be rejected");
+    let unsubscribe_result =
+        push_apns_unsubscribe(State(Arc::clone(&state)), HeaderMap::new()).await;
+    let (status, _) =
+        unsubscribe_result.expect_err("unauthenticated unsubscribe must be rejected");
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     assert!(
-        state.push.store.list_subscriptions().is_empty(),
-        "unauthenticated request must not have registered a subscription"
+        state.push.store.list_apns().is_empty(),
+        "unauthenticated request must not have registered a token"
     );
 }
 
@@ -1881,15 +1864,10 @@ async fn push_routes_answer_under_api_v1_like_their_aliases() {
         async move { axum::serve(listener, router).await.unwrap() }
     });
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
-    let endpoint = "https://fcm.googleapis.com/fcm/send/route-test";
     let routes = [
-        ("vapid-public-key", None, StatusCode::OK),
         (
-            "subscribe",
-            Some(serde_json::json!({
-                "endpoint": endpoint,
-                "keys": { "p256dh": "p256dh-key", "auth": "auth-key" },
-            })),
+            "apns",
+            Some(serde_json::json!({ "token": "a".repeat(64), "sandbox": true })),
             StatusCode::NO_CONTENT,
         ),
         (
@@ -1897,21 +1875,16 @@ async fn push_routes_answer_under_api_v1_like_their_aliases() {
             Some(serde_json::json!({ "phoneNeedsInput": false })),
             StatusCode::NO_CONTENT,
         ),
-        (
-            "unsubscribe",
-            Some(serde_json::json!({ "endpoint": endpoint })),
-            StatusCode::NO_CONTENT,
-        ),
+        ("apns/unsubscribe", None, StatusCode::NO_CONTENT),
     ];
     for prefix in ["/api/v1/push", "/api/push"] {
         for (route, body, authorized) in &routes {
             let path = format!("{prefix}/{route}");
             let request = |bearer: Option<&str>| {
-                let url = format!("http://{addr}{path}");
-                let mut request = match body {
-                    Some(body) => http.post(url).json(body),
-                    None => http.get(url),
-                };
+                let mut request = http.post(format!("http://{addr}{path}"));
+                if let Some(body) = body {
+                    request = request.json(body);
+                }
                 if let Some(bearer) = bearer {
                     request = request.bearer_auth(bearer);
                 }
@@ -4855,199 +4828,6 @@ async fn prepare_and_replace_relay_preserves_listener_continuity() {
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
 
-/// A browser session cookie authenticates ordinary handlers as its live device: no bearer is
-/// needed for a read, a write still needs the CSRF header, and revoking the device ends it.
-#[tokio::test]
-async fn web_login_cookie_authenticates_handlers_as_its_live_device() {
-    use crate::remote::web_login::{session_cookie_name, WEB_EXCHANGE_PATH};
-    let dir = tempfile::tempdir().unwrap();
-    let service = install_test_web_login_service(dir.path());
-    let state = Arc::new(RemoteGatewayState::new_with_paths(
-        Arc::new(TerminalService::default()),
-        WorkspaceRegistry::new(),
-        Some(dir.path().join("remote-config.json")),
-        Some(dir.path().join("remote-auth.json")),
-    ));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    state.config.write().port = addr.port();
-    let router = create_remote_router(Arc::clone(&state));
-    let server = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .unwrap();
-    });
-
-    let pin = state
-        .auth_manager
-        .create_pairing_code(DevicePermission::Control);
-    let (_token, device) = state
-        .auth_manager
-        .exchange_pairing_code(&pin, "Browser")
-        .unwrap();
-    let minted = service.mint_ticket(&device.id, addr.port()).unwrap();
-    let base = format!("http://{addr}");
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
-
-    let exchanged = client
-        .post(format!("{base}{WEB_EXCHANGE_PATH}"))
-        .header(reqwest::header::ORIGIN, &base)
-        .json(&serde_json::json!({ "ticket": minted.ticket }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(exchanged.status(), reqwest::StatusCode::OK);
-    let session_prefix = format!("{}=", session_cookie_name(addr.port()));
-    let set_cookie = exchanged
-        .headers()
-        .get_all(reqwest::header::SET_COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .find(|value| value.starts_with(&session_prefix))
-        .expect("port-named session cookie")
-        .to_owned();
-    assert!(
-        set_cookie.contains("HttpOnly"),
-        "session cookie must be HttpOnly"
-    );
-    assert!(
-        set_cookie.contains("SameSite=Strict"),
-        "session cookie must be SameSite=Strict"
-    );
-    let cookie = set_cookie.split(';').next().unwrap().to_owned();
-    let session: serde_json::Value = exchanged.json().await.unwrap();
-    assert!(session["csrfToken"]
-        .as_str()
-        .is_some_and(|csrf| !csrf.is_empty()));
-
-    let capabilities = |cookie: &str| {
-        client
-            .get(format!("{base}/api/v1/capabilities"))
-            .header(reqwest::header::COOKIE, cookie)
-            .send()
-    };
-    assert_eq!(
-        capabilities(&cookie).await.unwrap().status(),
-        reqwest::StatusCode::OK,
-        "a cookie-authenticated read needs no bearer"
-    );
-
-    let without_csrf = client
-        .post(format!("{base}/api/v1/socket-ticket"))
-        .header(reqwest::header::COOKIE, &cookie)
-        .header(reqwest::header::ORIGIN, &base)
-        .json(&serde_json::json!({ "target": "/api/v1/events" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(without_csrf.status(), reqwest::StatusCode::FORBIDDEN);
-
-    let csrf = session["csrfToken"].as_str().unwrap().to_owned();
-    let with_csrf = client
-        .post(format!("{base}/api/v1/socket-ticket"))
-        .header(reqwest::header::COOKIE, &cookie)
-        .header(reqwest::header::ORIGIN, &base)
-        .header(crate::remote::web_login::CSRF_HEADER, &csrf)
-        .json(&serde_json::json!({ "target": "/api/v1/events" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        with_csrf.status(),
-        reqwest::StatusCode::OK,
-        "a browser session with its CSRF value mints a socket ticket without a bearer"
-    );
-    let minted_socket: serde_json::Value = with_csrf.json().await.unwrap();
-    let socket_ticket = minted_socket["ticket"].as_str().expect("socket ticket");
-    let redeemed = consume_socket_ticket(&state, socket_ticket, "/api/v1/events")
-        .map(RequestCredential::from_ticket_value)
-        .and_then(|credential| credential.device(&state.auth_manager))
-        .expect("the ticket redeems as the session's live device");
-    assert_eq!(redeemed.id, device.id);
-
-    // The loopback browser session is desktop use: neither its writes nor its sockets keep
-    // the host awake.
-    state.set_active_selection(RemoteActiveDesktopSelection {
-        workspace_id: Some("ws1".into()),
-        worktree_slug: Some("main".into()),
-        ..Default::default()
-    });
-    let cookie_write = client
-        .post(format!("{base}/api/v1/workspace/select"))
-        .header(reqwest::header::COOKIE, &cookie)
-        .header(reqwest::header::ORIGIN, &base)
-        .header(crate::remote::web_login::CSRF_HEADER, &csrf)
-        .json(&serde_json::json!({ "workspaceId": "ws1", "worktreeSlug": "main" }))
-        .send()
-        .await
-        .unwrap();
-    assert!(!matches!(
-        cookie_write.status(),
-        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
-    ));
-    let events_ticket: serde_json::Value = client
-        .post(format!("{base}/api/v1/socket-ticket"))
-        .header(reqwest::header::COOKIE, &cookie)
-        .header(reqwest::header::ORIGIN, &base)
-        .header(crate::remote::web_login::CSRF_HEADER, &csrf)
-        .json(&serde_json::json!({ "target": "/api/v1/events" }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let events_ticket = events_ticket["ticket"].as_str().expect("events ticket");
-    let (mut events, _) = tokio_tungstenite::connect_async(format!(
-        "ws://{addr}/api/v1/events?ticket={events_ticket}"
-    ))
-    .await
-    .expect("cookie session events upgrade");
-    futures_util::StreamExt::next(&mut events)
-        .await
-        .expect("snapshot")
-        .expect("snapshot frame");
-    assert_eq!(state.activity_lease.sockets(), 0);
-    assert!(
-        !state.activity_lease.wanted(),
-        "the loopback browser session must not keep the host awake"
-    );
-    drop(events);
-
-    let cookie_mint = client
-        .post(format!(
-            "{base}{}",
-            crate::remote::web_login::WEB_LOGIN_TICKET_PATH
-        ))
-        .header(reqwest::header::COOKIE, &cookie)
-        .header(reqwest::header::ORIGIN, &base)
-        .header(crate::remote::web_login::CSRF_HEADER, &csrf)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        cookie_mint.status(),
-        reqwest::StatusCode::UNAUTHORIZED,
-        "a browser session cannot mint itself a browser login ticket"
-    );
-
-    state.auth_manager.revoke_device(&device.id).unwrap();
-    assert_eq!(
-        capabilities(&cookie).await.unwrap().status(),
-        reqwest::StatusCode::UNAUTHORIZED,
-        "a revoked device's cookie is refused"
-    );
-
-    server.abort();
-}
-
 fn merge_confirmation() -> crate::ipc::github_pr_write::WriteConfirmation {
     let mut confirmation = crate::ipc::github_pr_write::WriteConfirmation {
         repo_id: "ws1/ws1/feat".into(),
@@ -5245,14 +5025,12 @@ async fn approval_receipts_are_issued_bound_and_single_use() {
     server.abort();
 }
 
-/// IS-21: a browser session (cookie + CSRF) mints a socket ticket that every machine socket
-/// route redeems as the session's live device, exactly once, and an approval receipt with the
-/// same credentials; a revoked device's ticket fails closed.
+/// IS-21: a device bearer mints a socket ticket that every machine socket route redeems as the
+/// live device, exactly once, and an approval receipt with the same bearer; a revoked
+/// device's ticket fails closed.
 #[tokio::test]
-async fn web_session_socket_tickets_redeem_on_machine_sockets_as_the_live_device() {
-    use crate::remote::web_login::{session_cookie_name, CSRF_HEADER, WEB_EXCHANGE_PATH};
+async fn socket_tickets_redeem_on_machine_sockets_as_the_live_device() {
     let dir = tempfile::tempdir().unwrap();
-    let service = install_test_web_login_service(dir.path());
     let state = Arc::new(RemoteGatewayState::new_with_paths(
         Arc::new(TerminalService::default()),
         WorkspaceRegistry::new(),
@@ -5275,51 +5053,21 @@ async fn web_session_socket_tickets_redeem_on_machine_sockets_as_the_live_device
     let pin = state
         .auth_manager
         .create_pairing_code(DevicePermission::Control);
-    let (_token, device) = state
+    let (token, device) = state
         .auth_manager
-        .exchange_pairing_code(&pin, "Browser")
+        .exchange_pairing_code(&pin, "Phone")
         .unwrap();
-    let minted = service.mint_ticket(&device.id, addr.port()).unwrap();
     let base = format!("http://{addr}");
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
-    let exchanged = client
-        .post(format!("{base}{WEB_EXCHANGE_PATH}"))
-        .header(reqwest::header::ORIGIN, &base)
-        .json(&serde_json::json!({ "ticket": minted.ticket }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(exchanged.status(), reqwest::StatusCode::OK);
-    let session_prefix = format!("{}=", session_cookie_name(addr.port()));
-    let cookie = exchanged
-        .headers()
-        .get_all(reqwest::header::SET_COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .find(|value| value.starts_with(&session_prefix))
-        .expect("port-named session cookie")
-        .split(';')
-        .next()
-        .unwrap()
-        .to_owned();
-    let session: serde_json::Value = exchanged.json().await.unwrap();
-    let csrf = session["csrfToken"]
-        .as_str()
-        .expect("csrf token")
-        .to_owned();
 
-    let post = |path: &str, body: serde_json::Value, with_csrf: bool| {
-        let request = client
-            .post(format!("{base}{path}"))
-            .header(reqwest::header::COOKIE, &cookie)
-            .header(reqwest::header::ORIGIN, &base)
-            .json(&body);
-        let request = if with_csrf {
-            request.header(CSRF_HEADER, &csrf)
+    let post = |path: &str, body: serde_json::Value, bearer: bool| {
+        let request = client.post(format!("{base}{path}")).json(&body);
+        let request = if bearer {
+            request.bearer_auth(&token)
         } else {
             request
         };
@@ -5339,7 +5087,7 @@ async fn web_session_socket_tickets_redeem_on_machine_sockets_as_the_live_device
         }
     };
 
-    // An approval receipt needs the session's CSRF value like any other cookie write.
+    // An approval receipt needs the bearer like any other write.
     let digest = "a".repeat(64);
     let approval = serde_json::json!({ "op": "land", "targetDigest": digest });
     assert_eq!(
@@ -5347,7 +5095,7 @@ async fn web_session_socket_tickets_redeem_on_machine_sockets_as_the_live_device
             .await
             .unwrap()
             .status(),
-        reqwest::StatusCode::FORBIDDEN
+        reqwest::StatusCode::UNAUTHORIZED
     );
     assert_eq!(
         post("/api/v1/approvals/issue", approval, true)
@@ -5373,7 +5121,7 @@ async fn web_session_socket_tickets_redeem_on_machine_sockets_as_the_live_device
             target,
         )
         .await
-        .expect("a browser-session ticket redeems as its live device");
+        .expect("a ticket redeems as its live device");
         assert_eq!(redeemed.id, device.id, "{target}");
         let replayed = machine_socket_device(
             &state,

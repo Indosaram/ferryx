@@ -124,7 +124,7 @@ fn acquire_shared_gpu() -> Result<GpuContext, RdSurfaceUnavailable> {
     GpuContext::shared_surface_context()
         .map_err(|error| RdSurfaceUnavailable::GpuAdapterUnavailable(error.to_string()))
 }
-
+#[cfg(not(target_os = "windows"))]
 fn create_target<R: tauri::Runtime>(
     window: &tauri::Window<R>,
 ) -> Result<PlatformCompositorTarget, RdSurfaceUnavailable> {
@@ -238,7 +238,7 @@ impl RdNativeSurface {
             wgpu::PresentMode::Fifo,
         ]
         .into_iter()
-        .find(|mode| capabilities.present_modes.contains(mode))
+        .find(|mode| capabilities.present_modes.contains(mode) && covers_page(&gpu, *mode))
         .ok_or_else(|| {
             RdSurfaceUnavailable::CompositionUnsupported(
                 "Surface supports none of Mailbox, Immediate or Fifo presentation".into(),
@@ -482,6 +482,10 @@ impl RdNativeSurface {
                 .expect("live native target")
                 .reveal_after_present();
             self.revealed = true;
+            // X11 drops what is presented to an unmapped window, so show this frame once more:
+            // a host with a still screen may send no other.
+            #[cfg(target_os = "linux")]
+            return self.present_frame(decoded);
         }
         Ok(dimensions)
     }
@@ -704,6 +708,29 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     return vec4<f32>(yuv_to_rgb(y, chroma.r, chroma.g), 1.0);
 }
 "#;
+
+/// NVIDIA's Vulkan driver draws Mailbox and Immediate frames into the parent's own bitmap, which
+/// Windows composites below the WebView2 page, so the video never shows. Fifo frames get their own
+/// layer above it, like the terminal's.
+fn covers_page(gpu: &GpuContext, mode: wgpu::PresentMode) -> bool {
+    !cfg!(target_os = "windows")
+        || gpu.adapter_info.backend != wgpu::Backend::Vulkan
+        || mode == wgpu::PresentMode::Fifo
+}
+
+/// The window must belong to the main thread, which pumps its messages; attach runs on a worker
+/// and holds no lock here.
+#[cfg(target_os = "windows")]
+fn create_target<R: tauri::Runtime>(
+    window: &tauri::Window<R>,
+) -> Result<PlatformCompositorTarget, RdSurfaceUnavailable> {
+    let parent = window.clone();
+    crate::native_terminal::platform::windows::create_on_main_thread(
+        |task| window.run_on_main_thread(task),
+        move || PlatformCompositorTarget::new(&parent),
+    )
+    .map_err(|error| RdSurfaceUnavailable::SurfaceCreationFailed(error.to_string()))
+}
 
 #[cfg(test)]
 mod tests {

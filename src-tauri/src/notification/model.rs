@@ -119,6 +119,9 @@ pub enum NotificationSource {
     MailReminder,
     #[serde(alias = "mail-snooze")]
     MailSnooze,
+    /// A remote desktop guest started talking into this host's virtual microphone;
+    /// `agent_label` carries the guest's device name.
+    RemoteMicrophone,
     #[default]
     Test,
 }
@@ -615,6 +618,13 @@ pub fn format_notification(request: &DispatchNotificationRequest) -> Notificatio
                 }
             }
         }
+        NotificationSource::RemoteMicrophone => (
+            "Microphone in use".to_string(),
+            format!(
+                "{} is talking into Ferryx Microphone",
+                agent.as_deref().unwrap_or("A remote desktop guest")
+            ),
+        ),
         NotificationSource::Test => (
             "Ferryx notifications are working".to_string(),
             "Test notification".to_string(),

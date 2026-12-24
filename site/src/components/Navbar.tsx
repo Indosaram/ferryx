@@ -18,9 +18,9 @@ export function Navbar({ basePath, locale }: { basePath: string; locale: Landing
       {/* The pill is a single flex row, so the brand must be the only shrinking track:
           without min-w-0 + truncate the wordmark keeps its min-content width, overflows
           its own track, and paints underneath the control cluster on narrow phones. */}
-      <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-2 sm:gap-3 rounded-full border border-line bg-nav-fill/85 px-3 sm:px-5 backdrop-blur-xl shadow-nav">
+      <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-2 sm:gap-3 rounded-full border border-line bg-nav-fill/85 px-2.5 sm:px-5 backdrop-blur-xl shadow-nav">
         <div className="flex min-w-0 items-center gap-2 sm:gap-3">
-          <a href={locale.basePath} className="flex h-11 min-w-0 items-center gap-2 sm:gap-2.5 group">
+          <a href={locale.basePath} className="flex h-11 min-w-[36px] items-center justify-center gap-2 sm:gap-2.5 group">
             <picture>
               <source srcSet={`${basePath}ferryx-icon-64.avif`} type="image/avif" />
               <source srcSet={`${basePath}ferryx-icon-64.webp`} type="image/webp" />
@@ -42,22 +42,22 @@ export function Navbar({ basePath, locale }: { basePath: string; locale: Landing
             href={`${GITHUB_REPO_URL}/releases/latest`}
             target="_blank"
             rel="noreferrer"
-            className="hidden lg:inline-flex shrink-0"
+            className="hidden lg:inline-flex h-11 items-center shrink-0"
           >
-            <Badge variant="secondary" className="text-[10px] px-2 py-0.5 border-line bg-surface text-ink-soft hover:text-ink">
+            <Badge variant="secondary" className="text-[12px] px-2.5 py-0.5 border-line bg-surface text-ink-soft hover:text-ink">
               {locale.nav.release}
             </Badge>
           </a>
         </div>
 
-        <nav className="hidden md:flex items-center gap-7 text-[14px] font-medium text-ink-soft">
-          <a href={`${basePath}docs/introduction/`} className="hover:text-ink transition-colors">
+        <nav className="hidden md:flex items-center gap-4 text-[14px] font-medium text-ink-soft">
+          <a href={`${basePath}docs/introduction/`} className="inline-flex h-11 min-w-[40px] items-center justify-center px-1.5 hover:text-ink transition-colors">
             {locale.nav.docs}
           </a>
-          <a href={`${locale.basePath}#features`} className="hover:text-ink transition-colors">
+          <a href={`${locale.basePath}#features`} className="inline-flex h-11 min-w-[40px] items-center justify-center px-1.5 hover:text-ink transition-colors">
             {locale.nav.features}
           </a>
-          <a href={`${locale.basePath}#architecture`} className="hover:text-ink transition-colors">
+          <a href={`${locale.basePath}#architecture`} className="inline-flex h-11 min-w-[40px] items-center justify-center px-1.5 hover:text-ink transition-colors">
             {locale.nav.architecture}
           </a>
         </nav>
@@ -66,14 +66,14 @@ export function Navbar({ basePath, locale }: { basePath: string; locale: Landing
             where they would push the download control past the viewport edge. Both keep a
             persistent home in the footer. */}
         <div className="flex shrink-0 items-center gap-0.5 sm:gap-2">
-          <a data-ferryx-language href={locale.switchPath} lang={locale.code === 'en' ? 'zh-CN' : 'en'} aria-label={locale.nav.language} className="inline-flex h-9 items-center justify-center rounded-full px-2 text-xs font-medium text-ink-soft transition-colors hover:bg-ink/[0.04] hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30">{locale.nav.language}</a>
+          <a data-ferryx-language href={locale.switchPath} lang={locale.code === 'en' ? 'zh-CN' : 'en'} aria-label={locale.nav.language} className="inline-flex h-11 min-w-[40px] items-center justify-center rounded-full px-2.5 text-xs font-medium text-ink-soft transition-colors hover:bg-ink/[0.04] hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30">{locale.nav.language}</a>
           <ThemeToggle locale={locale} />
           <a
             href={DISCORD_INVITE_URL}
             target="_blank"
             rel="noreferrer"
             aria-label={locale.nav.discord}
-            className="hidden sm:inline-flex h-9 w-9 items-center justify-center rounded-full text-ink-soft transition-colors hover:bg-ink/[0.04] hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30"
+            className="hidden sm:inline-flex h-11 w-11 items-center justify-center rounded-full text-ink-soft transition-colors hover:bg-ink/[0.04] hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30"
           >
             <DiscordIcon className="h-4 w-4" />
           </a>
@@ -82,7 +82,7 @@ export function Navbar({ basePath, locale }: { basePath: string; locale: Landing
             target="_blank"
             rel="noreferrer"
             aria-label={locale.nav.github}
-            className="hidden sm:inline-flex h-9 w-9 items-center justify-center rounded-full text-ink-soft transition-colors hover:bg-ink/[0.04] hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30"
+            className="hidden sm:inline-flex h-11 w-11 items-center justify-center rounded-full text-ink-soft transition-colors hover:bg-ink/[0.04] hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30"
           >
             <Github className="h-4 w-4" />
           </a>

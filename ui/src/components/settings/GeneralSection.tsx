@@ -89,7 +89,7 @@ type ExternallyManagedHost = "windows" | "linux" | "unknown";
  * Host platform of the running desktop shell. `updatesManagedExternally()` answers with one
  * boolean for two different owners — the Microsoft Store on Windows and the distribution
  * package manager on a Linux deb/rpm install — so the card has to name the owner this host
- * actually has. The remote web client never reaches that branch: outside the desktop runtime
+ * actually has. The mobile app never reaches that branch: outside the desktop runtime
  * the probe fails and reports `false`, so the webview platform is the host platform here.
  */
 function externallyManagedHost(): ExternallyManagedHost {

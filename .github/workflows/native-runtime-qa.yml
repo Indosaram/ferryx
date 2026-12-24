@@ -37,6 +37,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.1 # rust-toolchain.toml
+          # rust-objcopy for the bundled WebRTC audio processing (src-tauri desktop feature).
+          components: llvm-tools
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: './src-tauri -> target'
@@ -60,7 +62,8 @@ jobs:
             clang libclang-dev libpipewire-0.3-dev libspa-0.2-dev libdbus-1-dev \
             libva-dev libdrm-dev libgbm-dev libegl-dev libgl-dev libxcb1-dev libxcb-shm0-dev \
             libxcb-randr0-dev libxcb-xfixes0-dev libx11-dev libxext-dev libxrandr-dev \
-            libxfixes-dev libxtst-dev libxi-dev libevdev-dev libudev-dev
+            libxfixes-dev libxtst-dev libxi-dev libevdev-dev libudev-dev \
+            meson ninja-build
       - name: Verify runtime isolation guards
         run: python3 -m unittest discover -s scripts/qa -p 'pr24_native_smoke_test.py'
       - name: Build actual desktop assets and executable (not a release bundle)

@@ -240,6 +240,24 @@ fn terminal_bell_without_any_label_still_has_a_body() {
 }
 
 #[test]
+fn remote_microphone_notification_names_the_guest() {
+    let content = format_notification(&DispatchNotificationRequest {
+        source: NotificationSource::RemoteMicrophone,
+        agent_label: Some("MacBook Air".into()),
+        ..Default::default()
+    });
+    assert_eq!(content.title, "Microphone in use");
+    assert_eq!(
+        content.body,
+        "MacBook Air is talking into Ferryx Microphone"
+    );
+    assert_eq!(
+        serde_json::to_value(NotificationSource::RemoteMicrophone).unwrap(),
+        serde_json::json!("remoteMicrophone")
+    );
+}
+
+#[test]
 fn test_notification_has_fixed_content() {
     let content = format_notification(&request(NotificationSource::Test));
 

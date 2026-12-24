@@ -68,9 +68,7 @@ pub(super) async fn worktree_file_read_boundary(
     use crate::remote::worktree_file_read::{self as wfr, ReadRoot, WorktreeFileReadError as E};
     let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
     let gateway_timeout = || machine_error(StatusCode::GATEWAY_TIMEOUT, "TIMEOUT");
-    // Read on this task: the browser session the middleware verified is not visible on the
-    // blocking workers below.
-    let credential = RequestCredential::of(&headers);
+    let token = extract_token(&headers);
     let permit = crate::remote::workspace_api::AUTH_SLOTS
         .clone()
         .try_acquire_owned()
@@ -80,8 +78,8 @@ pub(super) async fn worktree_file_read_boundary(
         deadline,
         crate::ipc::run_blocking(move || {
             let _permit = permit;
-            Ok(credential
-                .and_then(|credential| credential.device(&auth_state.auth_manager))
+            Ok(token
+                .and_then(|token| auth_state.auth_manager.validate_token(&token).ok())
                 .and_then(|device| {
                     let revoked = auth_state.auth_manager.device_revocation(&device.id).ok()?;
                     Some((device, revoked))

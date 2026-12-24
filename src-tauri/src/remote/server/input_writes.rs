@@ -206,7 +206,6 @@ pub(super) async fn local_remote_write(
     state: &RemoteGatewayState,
     session_id: &str,
     control: &ClientControlMessage,
-    remote: bool,
 ) -> Option<Message> {
     use crate::remote::input_ack::RemoteWriteRoute;
     let (data, sequenced) = match crate::remote::input_ack::route_remote_write(control, session_id)?
@@ -241,7 +240,7 @@ pub(super) async fn local_remote_write(
     };
     agent_control_service::note_raw_write(&state.agent_events, session_id);
     agent_control_service::note_human_keystrokes_bytes(session_id, data.as_bytes());
-    note_remote_input(state, remote, data.as_bytes());
+    note_remote_input(state, data.as_bytes());
     let answer = match &sequenced {
         None => {
             let _ = state

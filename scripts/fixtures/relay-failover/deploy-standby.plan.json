@@ -69,7 +69,7 @@
       "host": "root@standby.example.net",
       "kind": "run",
       "description": "service user and private data directories",
-      "command": "id -u 'ferryx' >/dev/null 2>&1 || sudo useradd -r -s /usr/sbin/nologin -d /var/lib/ferryx 'ferryx'; sudo install -d -m 0700 -o 'ferryx' -g 'ferryx' '/var/lib/ferryx/account-data' '/var/lib/ferryx/relay' && sudo install -d -m 0755 -o 'ferryx' -g 'ferryx' '/var/lib/ferryx/ui-dist'"
+      "command": "id -u 'ferryx' >/dev/null 2>&1 || sudo useradd -r -s /usr/sbin/nologin -d /var/lib/ferryx 'ferryx'; sudo install -d -m 0700 -o 'ferryx' -g 'ferryx' '/var/lib/ferryx/account-data' '/var/lib/ferryx/relay'"
     },
     {
       "id": "standby-marker",
@@ -77,13 +77,6 @@
       "kind": "run",
       "description": "mark the data directory read-only before any database exists",
       "command": "sudo -u 'ferryx' touch '/var/lib/ferryx/account-data/standby.readonly'"
-    },
-    {
-      "id": "copy-ui",
-      "host": "omarchy",
-      "kind": "run",
-      "description": "copy the served remote web client from the primary",
-      "command": "rsync -a --rsync-path='sudo rsync' --chown='ferryx:ferryx' --delete '/home/indo/ferryx-relay-web/dist/' 'root@standby.example.net:/var/lib/ferryx/ui-dist/'"
     },
     {
       "id": "copy-signing-key",
@@ -145,7 +138,7 @@
       "description": "write /etc/systemd/system/ferryx-relay.service",
       "path": "/etc/systemd/system/ferryx-relay.service",
       "mode": "0644",
-      "content": "# Same unit name as the primary on omarchy (`ferryx-relay.service`). The deploy plan installs it\n# on the warm standby together with the `standby.conf` drop-in; environment that differs per host\n# lives in drop-ins and private EnvironmentFiles, never in this file.\n[Unit]\nDescription=Ferryx Relay & Account Service\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nUser=ferryx\nWorkingDirectory=/\nEnvironment=FERRYX_DEPLOYMENT_MODE=commercial\nEnvironment=FERRYX_ACCOUNT_ORIGIN=https://relay.ferryx.dev\nEnvironment=FERRYX_ACCOUNT_RELAY_ORIGIN=https://relay.ferryx.dev\nEnvironment=FERRYX_ACCOUNT_DATA_DIR=/var/lib/ferryx/account-data\nEnvironment=FERRYX_RELAY_DATA_DIR=/var/lib/ferryx/relay\nEnvironment=FERRYX_UI_DIST_DIR=/var/lib/ferryx/ui-dist\n# Cloudflare (the Tunnel on the primary, Load Balancing on failover) is the only ingress, so\n# account per-address limits key on the cf-connecting-ip it sets; without this every client\n# would share the tunnel's loopback peer address.\nEnvironment=FERRYX_ACCOUNT_TRUST_PROXY_HEADERS=cloudflare\nEnvironmentFile=-/etc/ferryx/relay.env\nExecStart=/usr/local/bin/ferryx-relay --port 8787\nRestart=always\nRestartSec=3s\nLimitNOFILE=65535\n\n[Install]\nWantedBy=multi-user.target\n"
+      "content": "# Same unit name as the primary on omarchy (`ferryx-relay.service`). The deploy plan installs it\n# on the warm standby together with the `standby.conf` drop-in; environment that differs per host\n# lives in drop-ins and private EnvironmentFiles, never in this file.\n[Unit]\nDescription=Ferryx Relay & Account Service\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nUser=ferryx\nWorkingDirectory=/\nEnvironment=FERRYX_DEPLOYMENT_MODE=commercial\nEnvironment=FERRYX_ACCOUNT_ORIGIN=https://relay.ferryx.dev\nEnvironment=FERRYX_ACCOUNT_RELAY_ORIGIN=https://relay.ferryx.dev\nEnvironment=FERRYX_ACCOUNT_DATA_DIR=/var/lib/ferryx/account-data\nEnvironment=FERRYX_RELAY_DATA_DIR=/var/lib/ferryx/relay\n# Cloudflare (the Tunnel on the primary, Load Balancing on failover) is the only ingress, so\n# account per-address limits key on the cf-connecting-ip it sets; without this every client\n# would share the tunnel's loopback peer address.\nEnvironment=FERRYX_ACCOUNT_TRUST_PROXY_HEADERS=cloudflare\nEnvironmentFile=-/etc/ferryx/relay.env\nExecStart=/usr/local/bin/ferryx-relay --port 8787\nRestart=always\nRestartSec=3s\nLimitNOFILE=65535\n\n[Install]\nWantedBy=multi-user.target\n"
     },
     {
       "id": "standby-restore-unit",

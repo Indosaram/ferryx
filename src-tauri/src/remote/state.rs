@@ -814,7 +814,7 @@ pub struct RemoteGatewayState {
     /// Highest supervisor lease fence seen per account (`supervisor-fence.json`, beside the
     /// auth store); a fenced agent-control request below it is refused.
     pub supervisor_fence: Arc<crate::agent_control::fence::FenceRatchet>,
-    /// Phone push: VAPID keys and subscriptions keyed by paired device, beside the auth store.
+    /// Phone push: APNs registrations and mutes keyed by paired device, beside the auth store.
     pub push: Arc<crate::remote::push::PushService>,
     /// Last desktop window-focus report from the GUI and when it arrived. Selection is not
     /// focus: this is the native window's own focus, and a stale report counts as unfocused.
@@ -1186,14 +1186,7 @@ impl RemoteGatewayState {
             identity_dir.as_deref(),
         ));
         // A device pruned while the daemon was down (idle expiry, revocation journal) must not
-        // keep receiving pushes after a restart. Both transports are pruned: an iOS install has
-        // only an APNs row, so pruning the Web Push map alone leaves its token live forever.
-        if let Err(error) = push
-            .store
-            .retain_devices(|device_id| auth_manager.live_device(device_id).is_some())
-        {
-            tracing::warn!("dropping push subscriptions of unpaired devices failed: {error}");
-        }
+        // keep receiving pushes after a restart.
         if let Err(error) = push
             .store
             .retain_apns_devices(|device_id| auth_manager.live_device(device_id).is_some())
@@ -1203,11 +1196,6 @@ impl RemoteGatewayState {
         {
             let push = Arc::clone(&push);
             auth_manager.on_device_revoked(Arc::new(move |device_id: &str| {
-                if let Err(error) = push.store.revoke_device(device_id) {
-                    tracing::warn!(
-                        "dropping a revoked device's push subscriptions failed: {error}"
-                    );
-                }
                 if let Err(error) = push.store.revoke_apns_device(device_id) {
                     tracing::warn!("dropping a revoked device's APNs tokens failed: {error}");
                 }
@@ -1807,15 +1795,9 @@ impl RemoteGatewayState {
             body: report.body,
             url: Some(report.url.to_string()),
         };
-        let subs: Vec<_> = self
-            .push
-            .store
-            .list_subscriptions()
-            .into_iter()
-            .filter(|sub| crate::remote::push::PushKind::Decision.wanted_by(sub, None))
-            .filter(|sub| self.auth_manager.live_device(&sub.device_id).is_some())
-            .collect();
-        let apns = self.push.apns().await;
+        let Some(sender) = self.push.apns().await else {
+            return 0;
+        };
         let apns_subs: Vec<_> = self
             .push
             .store
@@ -1825,24 +1807,9 @@ impl RemoteGatewayState {
                 sub.needs_input && self.auth_manager.live_device(&sub.device_id).is_some()
             })
             .collect();
-        let mut sends: Vec<
-            std::pin::Pin<
-                Box<dyn std::future::Future<Output = crate::remote::push::SendOutcome> + Send + '_>,
-            >,
-        > = Vec::new();
-        for sub in &subs {
-            let notification = &notification;
-            sends.push(Box::pin(
-                async move { self.push.send(sub, notification).await },
-            ));
-        }
-        if let Some(sender) = &apns {
-            for sub in &apns_subs {
-                let notification = &notification;
-                sends.push(Box::pin(async move {
-                    self.push.send_apns(sender, sub, notification).await
-                }));
-            }
+        let mut sends = Vec::new();
+        for sub in &apns_subs {
+            sends.push(self.push.send_apns(&sender, sub, &notification));
         }
         let outcomes = futures_util::future::join_all(sends).await;
         for outcome in &outcomes {
@@ -1853,8 +1820,8 @@ impl RemoteGatewayState {
         outcomes.len()
     }
 
-    /// Whether any client shows the panel: the focused desktop window, or a phone or browser
-    /// whose panel is in the foreground.
+    /// Whether any client shows the panel: the focused desktop window, or a paired client whose
+    /// panel is in the foreground.
     pub fn panel_shown(&self, now: std::time::Instant) -> bool {
         self.desktop_window_focus_suppresses_push() || self.panel_presence.shown(now)
     }
@@ -1914,19 +1881,6 @@ impl RemoteGatewayState {
         let desktop_focused = self.desktop_window_focus_suppresses_push();
         let machine_owned = self.ref_is_machine_owned(&edge.session_ref);
         let mut chips = 0usize;
-        let mut web = Vec::new();
-        for sub in self.push.store.list_subscriptions() {
-            if !kind.wanted_by(&sub, edge.turn_duration_ms) {
-                continue;
-            }
-            let Some(device) = self.auth_manager.live_device(&sub.device_id) else {
-                continue;
-            };
-            if !device_sees_session(&device, machine_owned) {
-                continue;
-            }
-            web.push(sub);
-        }
         let apns = self.push.apns().await;
         let mut apns_subs = Vec::new();
         if apns.is_some() {
@@ -1948,40 +1902,11 @@ impl RemoteGatewayState {
             kind: edge.kind,
             turn_duration_ms: edge.turn_duration_ms,
         };
-        let mut web_now = Vec::new();
         let mut apns_now = Vec::new();
         let mut flushes = Vec::new();
-        // One chip per device: a device holding both a Web Push and an APNs subscription still
-        // shows the episode once in its open app.
+        // One chip per device: a device with several registrations still shows the episode once in
+        // its open app.
         let mut chipped = std::collections::HashSet::new();
-        for sub in web {
-            let key = web_alert_key(&sub.endpoint);
-            let presence =
-                self.recipient_presence(&sub.device_id, muted, sub.loudness.get(kind), now);
-            match self.decision_gate.claim_alert_surface(
-                &edge.episode_id,
-                &key,
-                &presence,
-                desktop_focused,
-                edge.kind,
-            ) {
-                AlertSurface::Suppress { .. } => {}
-                AlertSurface::ForegroundChip => {
-                    if chipped.insert(sub.device_id.clone()) {
-                        self.publish_alert_chip(&sub.device_id, kind, &edge.session_ref);
-                        chips += 1;
-                    }
-                }
-                AlertSurface::BackgroundPush { .. } => {
-                    match self.decision_gate.alert_window(&key, held(), now) {
-                        WindowVerdict::Send => web_now.push(sub),
-                        WindowVerdict::Held { flush_in } => {
-                            flushes.extend(flush_in.map(|wait| (key, wait)))
-                        }
-                    }
-                }
-            }
-        }
         for sub in apns_subs {
             let key = apns_alert_key(&sub.token);
             let presence =
@@ -2024,9 +1949,6 @@ impl RemoteGatewayState {
         tracing::debug!(chips, kind = kind.state(), "attention alert arbitrated");
         let refs = [edge.session_ref.clone()];
         let mut sends = 0;
-        for sub in &web_now {
-            sends += self.send_attention_web(sub, kind, &refs).await;
-        }
         if let Some(sender) = &apns {
             for sub in &apns_now {
                 sends += self.send_attention_apns(sender, sub, kind, &refs).await;
@@ -2045,26 +1967,16 @@ impl RemoteGatewayState {
         if held.is_empty() {
             return 0;
         }
-        let web = self
-            .push
-            .store
-            .list_subscriptions()
-            .into_iter()
-            .find(|sub| web_alert_key(&sub.endpoint) == key);
-        let apns = self
+        let Some(sub) = self
             .push
             .store
             .list_apns()
             .into_iter()
-            .find(|sub| apns_alert_key(&sub.token) == key);
-        let Some(device_id) = web
-            .as_ref()
-            .map(|sub| sub.device_id.clone())
-            .or_else(|| apns.as_ref().map(|sub| sub.device_id.clone()))
+            .find(|sub| apns_alert_key(&sub.token) == key)
         else {
             return 0;
         };
-        let presence = self.recipient_presence(&device_id, false, None, now);
+        let presence = self.recipient_presence(&sub.device_id, false, None, now);
         if presence.foreground || presence.screen_captured || presence.privacy_silence {
             return 0;
         }
@@ -2075,27 +1987,17 @@ impl RemoteGatewayState {
         // One notification per kind: errors and finished turns keep their own severity.
         let mut sends = 0;
         for kind in [PushKind::Error, PushKind::Finished] {
-            let refs = |wanted: &dyn Fn(Option<u64>) -> bool| -> Vec<String> {
-                held.iter()
-                    .filter(|alert| {
-                        PushKind::from_alert_kind(alert.kind) == kind
-                            && wanted(alert.turn_duration_ms)
-                    })
-                    .map(|alert| alert.session_ref.clone())
-                    .collect()
-            };
-            if let Some(sub) = &web {
-                let refs = refs(&|ms| kind.wanted_by(sub, ms));
-                if !refs.is_empty() {
-                    sends += self.send_attention_web(sub, kind, &refs).await;
-                }
-            }
-            if let Some(sub) = &apns {
-                let refs = refs(&|ms| kind.wanted_by_apns(sub, ms));
-                if !refs.is_empty() {
-                    if let Some(sender) = self.push.apns().await {
-                        sends += self.send_attention_apns(&sender, sub, kind, &refs).await;
-                    }
+            let refs: Vec<String> = held
+                .iter()
+                .filter(|alert| {
+                    PushKind::from_alert_kind(alert.kind) == kind
+                        && kind.wanted_by_apns(&sub, alert.turn_duration_ms)
+                })
+                .map(|alert| alert.session_ref.clone())
+                .collect();
+            if !refs.is_empty() {
+                if let Some(sender) = self.push.apns().await {
+                    sends += self.send_attention_apns(&sender, &sub, kind, &refs).await;
                 }
             }
         }
@@ -2113,23 +2015,6 @@ impl RemoteGatewayState {
             }
             _ => (String::new(), None),
         }
-    }
-
-    async fn send_attention_web(
-        &self,
-        sub: &crate::remote::push::StoredSubscription,
-        kind: crate::remote::push::PushKind,
-        refs: &[String],
-    ) -> usize {
-        let (agent, worktree) = self.attention_labels(refs).await;
-        let notification =
-            crate::remote::push::attention_notification(kind, refs, &agent, worktree.as_deref());
-        if let crate::remote::push::SendOutcome::Failed(error) =
-            self.push.send(sub, &notification).await
-        {
-            tracing::warn!("attention push failed: {error}");
-        }
-        1
     }
 
     async fn send_attention_apns(
@@ -2260,12 +2145,9 @@ impl RemoteGatewayState {
         .await
     }
 
-    /// Sends the decision push for `session_refs` to every subscription that wants it, each
-    /// seeing only the sessions its device may see. Returns how many sends were made.
-    /// Sends one decision card to every device that may see it, over both transports, and returns
-    /// how many device sends were attempted. A device reachable over Web Push and APNs counts
-    /// once per transport, so this is a send count, not a distinct-notification count; tests that
-    /// assert it are asserting fan-out width.
+    /// Sends one decision card to every registration that wants it, each seeing only the sessions
+    /// its device may see. Returns how many sends were attempted; tests that assert it are
+    /// asserting fan-out width.
     pub(crate) async fn dispatch_decision_push(&self, session_refs: &[String]) -> usize {
         use ferryx_hub::supervisor::panel_contract::SessionRef;
         let visible: Vec<(&String, bool)> = session_refs
@@ -2278,25 +2160,6 @@ impl RemoteGatewayState {
                 (session_ref, machine_owned)
             })
             .collect();
-        let mut targets = Vec::new();
-        for sub in self.push.store.list_subscriptions() {
-            if !crate::remote::push::PushKind::Decision.wanted_by(&sub, None) {
-                continue;
-            }
-            let Some(device) = self.auth_manager.live_device(&sub.device_id) else {
-                continue;
-            };
-            let refs: Vec<String> = visible
-                .iter()
-                .filter(|(_, machine_owned)| device_sees_session(&device, *machine_owned))
-                .map(|(session_ref, _)| (*session_ref).clone())
-                .collect();
-            if !refs.is_empty() {
-                targets.push((sub, refs));
-            }
-        }
-        // iOS installs have no PushManager, so they register an APNs token instead of a web
-        // push subscription. They get the same decision alerts through the same visibility rule.
         let apns_targets: Vec<(crate::remote::apns::ApnsSubscription, Vec<String>)> = self
             .push
             .store
@@ -2313,17 +2176,11 @@ impl RemoteGatewayState {
                 (!refs.is_empty()).then_some((sub, refs))
             })
             .collect();
-        let apns = self.push.apns().await;
-        if targets.is_empty() && (apns_targets.is_empty() || apns.is_none()) {
+        let Some(sender) = self.push.apns().await else {
             return 0;
-        }
-        // The two senders return different futures, so the fan-out joins them as one boxed type.
-        let mut sends: Vec<
-            std::pin::Pin<
-                Box<dyn std::future::Future<Output = crate::remote::push::SendOutcome> + Send>,
-            >,
-        > = Vec::new();
-        for (sub, refs) in &targets {
+        };
+        let mut sends = Vec::new();
+        for (sub, refs) in &apns_targets {
             let (agent, worktree) = match refs.as_slice() {
                 [only] => {
                     let backend = SessionRef::parse(only)
@@ -2335,27 +2192,8 @@ impl RemoteGatewayState {
             };
             let notification =
                 crate::remote::push::decision_notification(refs, &agent, worktree.as_deref());
-            sends.push(Box::pin(
-                async move { self.push.send(sub, &notification).await },
-            ));
-        }
-        if let Some(sender) = &apns {
-            for (sub, refs) in &apns_targets {
-                let (agent, worktree) = match refs.as_slice() {
-                    [only] => {
-                        let backend = SessionRef::parse(only)
-                            .map(|parsed| parsed.backend_session_id().to_string())
-                            .unwrap_or_else(|_| only.clone());
-                        self.push_labels(&backend).await
-                    }
-                    _ => (String::new(), None),
-                };
-                let notification =
-                    crate::remote::push::decision_notification(refs, &agent, worktree.as_deref());
-                sends.push(Box::pin(async move {
-                    self.push.send_apns(sender, sub, &notification).await
-                }));
-            }
+            let sender = &sender;
+            sends.push(async move { self.push.send_apns(sender, sub, &notification).await });
         }
         let outcomes = futures_util::future::join_all(sends).await;
         for outcome in &outcomes {
@@ -2692,11 +2530,6 @@ fn install_agent_stamp_persistence(
 #[cfg(test)]
 #[path = "agent_observation_journal_tests.rs"]
 mod agent_observation_journal_tests;
-
-/// The batch-window and surface key of a Web Push subscription.
-fn web_alert_key(endpoint: &str) -> String {
-    format!("web:{endpoint}")
-}
 
 /// The batch-window and surface key of an APNs registration.
 fn apns_alert_key(token: &str) -> String {

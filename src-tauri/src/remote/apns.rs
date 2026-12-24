@@ -1,9 +1,7 @@
 //! Native iOS push (APNs) for the Ferryx companion app.
 //!
-//! The Safari home-screen PWA can use Web Push, but an app installed from the App Store or
-//! TestFlight runs in WKWebView, which has no `PushManager` at all, so `pushSubscription.ts`
-//! reports `unsupported` there. The only way an installed app can be alerted is APNs, which is
-//! what this module sends.
+//! The only way an app installed from the App Store or TestFlight can be alerted is APNs, which
+//! is what this module sends.
 //!
 //! A **token** (`.p8`) key is the only supported credential: it authenticates with an ES256 JWT
 //! whose `kid` is the key id and whose `iss` is the ten-character team id. A certificate
@@ -207,7 +205,7 @@ impl ApnsEnvironment {
     }
 }
 
-/// A registered iOS device: the APNs device token, never a Web Push endpoint.
+/// A registered iOS device: the APNs device token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApnsSubscription {
@@ -248,7 +246,7 @@ pub enum ApnsOutcome {
     Failed(String),
 }
 
-/// `url` is the same deep link the Web Push payload carries, so one client path serves both.
+/// `url` is the panel deep link a tap opens.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApnsPayload {
     pub aps: Aps,
@@ -301,7 +299,7 @@ impl ApnsPayload {
         )
     }
 
-    /// Any alert at `loudness`. `url` is the canonical deep link the Web Push payload carries.
+    /// Any alert at `loudness`. `url` is the canonical panel deep link.
     pub fn alert(
         title: &str,
         body: &str,
@@ -592,7 +590,7 @@ mod tests {
         assert_eq!(json["aps"]["alert"]["body"], "claude in ferryx/pane");
         assert_eq!(json["aps"]["sound"], "default");
         assert_eq!(json["aps"]["interruption-level"], "time-sensitive");
-        // The same canonical link the Web Push payload carries, so one client parser reads both.
+        // The canonical panel link, so the client parser reads it as it stands.
         assert_eq!(json["url"], "/?panel=decision&session=mac%3As1");
         assert_eq!(json["agent_id"], "mac:s1");
     }

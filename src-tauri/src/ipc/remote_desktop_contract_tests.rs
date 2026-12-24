@@ -111,6 +111,10 @@ impl Harness {
     /// listens on every interface as the daemon-embedded host's does, so the session can move
     /// its media to a direct UDP path.
     fn with(direct: bool, relay: bool) -> Self {
+        Self::build(direct, relay, false)
+    }
+
+    fn build(direct: bool, relay: bool, refuses_input: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
@@ -180,6 +184,7 @@ impl Harness {
             output_name: None,
             allow_input: Arc::new(AtomicBool::new(true)),
             allow_clipboard: Arc::new(AtomicBool::new(false)),
+            allow_microphone: Arc::new(AtomicBool::new(false)),
             max_udp_payload_bytes: QUIC_TUNNEL_MAX_UDP_PAYLOAD_BYTES,
         };
         let (host, observer) = HostServer::bind_synthetic_for_test(
@@ -194,13 +199,15 @@ impl Harness {
                 height: 16,
                 // Media cadence is stimulus, not a synchronization delay.
                 frame_interval: Duration::from_secs(1) / 60,
+                refuses_input,
             },
         )
         .unwrap();
         let host_tcp = host.tcp_addr().unwrap();
-        state
-            .remote_desktop
-            .set_test_endpoints(host_tcp, host.udp_addr().unwrap());
+        // The gateway dials loopback whatever the host bound, as `endpoints()` reports it:
+        // Windows refuses to connect to the unspecified address a relay host listens on.
+        let host_udp = SocketAddr::from(([127, 0, 0, 1], host.udp_addr().unwrap().port()));
+        state.remote_desktop.set_test_endpoints(host_tcp, host_udp);
         let host_stop = Arc::new(AtomicBool::new(false));
         let (host_tx, host_done) = mpsc::channel();
         let host_thread = std::thread::spawn({
@@ -554,6 +561,28 @@ fn unregistered_peer_decodes_video_on_ws_direct_fallback() {
     h.shutdown();
 }
 
+/// The session loop itself watches the output: nothing else in a session would notice that an
+/// audio service restart left it silent.
+#[test]
+fn a_dead_audio_output_is_reopened_while_video_goes_on() {
+    let mut h = Harness::new(true);
+    let speaker = crate::ipc::remote_desktop_media::tests::FakeSpeaker::default();
+    let opens = speaker.watch_opens();
+    // This device opens and then never asks for audio, like one whose service just died.
+    *h.shared.audio.lock() = RdAudioPlayer::with_source(Arc::new(speaker));
+    assert_eq!(opens.recv_timeout(BOUND), Ok(1));
+    // Discards what arrived before the output opened.
+    while h.frames.try_recv().is_ok() {}
+    assert_eq!(opens.recv_timeout(BOUND), Ok(2));
+    let videos = h
+        .frames
+        .try_iter()
+        .filter(|bytes| bytes[0] == wire::FRAME_KIND_VIDEO)
+        .count();
+    assert!(videos > 0, "no picture while the output was dead");
+    h.shutdown();
+}
+
 #[test]
 fn live_refresh_change_requests_75_fps_and_updates_stats() {
     let mut h = Harness::new(true);
@@ -585,6 +614,54 @@ fn relative_move_reaches_the_host_input_observer() {
             && ev.scroll_dy == -5.0,
         BOUND
     ));
+    h.shutdown();
+}
+
+impl Harness {
+    /// The next meta message the viewer sends its UI that satisfies `wanted`.
+    fn meta(&self, wanted: impl Fn(&serde_json::Value) -> bool) -> serde_json::Value {
+        let deadline = Instant::now() + BOUND;
+        loop {
+            let bytes = self
+                .frames
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("meta within bound");
+            if bytes[0] == wire::FRAME_KIND_META {
+                let meta: serde_json::Value = serde_json::from_slice(&bytes[1..]).unwrap();
+                if wanted(&meta) {
+                    return meta;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_healthy_host_is_never_reported_as_refusing_input_before_its_grant_arrives() {
+    let mut h = Harness::new(true);
+    // The first meta is sent before the viewer has read the host's permissions.
+    let first = h.meta(|_| true);
+    assert_eq!(first["inputAllowed"], true, "{first}");
+    assert_eq!(first["inputUnavailable"], false, "{first}");
+    h.shutdown();
+}
+
+#[test]
+fn a_host_without_input_injection_is_reported_to_the_ui_as_view_only() {
+    let mut h = Harness::build(true, false, true);
+    let meta = h.meta(|meta| meta["inputUnavailable"] == true);
+    assert_eq!(meta["inputAllowed"], false, "{meta}");
+    // Secure Attention is input too. Only Windows hosts advertise it.
+    #[cfg(target_os = "windows")]
+    {
+        let answer = h.shared.begin_sas().unwrap();
+        let id = h.session.request_secure_attention().unwrap();
+        h.shared.bind_sas_request_id(id);
+        assert_eq!(
+            answer.recv_timeout(BOUND).unwrap(),
+            ferryx_rd_proto::SecureAttentionResult::PermissionDenied
+        );
+    }
     h.shutdown();
 }
 

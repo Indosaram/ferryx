@@ -16,7 +16,7 @@ pub(super) async fn agent_accounts_list_route(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err((status, _)) = authenticate_bearer_or_cookie(&state, &headers).await {
+    if let Err((status, _)) = authenticate_bearer(&state, &headers).await {
         return machine_error(status, "UNAUTHORIZED");
     }
     let listed = crate::ipc::run_blocking(|| {

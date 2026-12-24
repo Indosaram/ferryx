@@ -38,10 +38,8 @@ pub(super) async fn worktree_mutation_boundary(
 ) -> Result<Response, Refusal> {
     let deadline = std::time::Instant::now() + Duration::from_secs(40);
     let auth_state = state.clone();
-    // Read on this task: the browser session the middleware verified is not visible on the
-    // blocking workers below.
-    let credential = RequestCredential::of(&headers);
-    let auth_credential = credential.clone();
+    let token = extract_token(&headers);
+    let auth_token = token.clone();
     let permit = crate::remote::workspace_api::AUTH_SLOTS
         .clone()
         .try_acquire_owned()
@@ -50,8 +48,8 @@ pub(super) async fn worktree_mutation_boundary(
         Duration::from_secs(10),
         crate::ipc::run_blocking(move || {
             let _permit = permit;
-            Ok(auth_credential
-                .and_then(|credential| credential.device(&auth_state.auth_manager))
+            Ok(auth_token
+                .and_then(|token| auth_state.auth_manager.validate_token(&token).ok())
                 .ok_or_else(|| machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED")))
         }),
     )
@@ -126,22 +124,21 @@ pub(super) async fn worktree_mutation_boundary(
             budget,
             || -> Result<Response, Refusal> {
                 let auth_state = state.clone();
-                let credential = credential
-                    .ok_or_else(|| machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED"))?;
+                let token =
+                    token.ok_or_else(|| machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED"))?;
                 let response = if delete {
                     let payload = serde_json::from_slice::<RemoteDeleteWorktreeRequest>(&body)
                         .map_err(|_| machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST"))?;
-                    delete_worktree_blocking(State(state), &credential, Json(payload))
-                        .into_response()
+                    delete_worktree_blocking(State(state), &token, Json(payload)).into_response()
                 } else {
                     let payload = serde_json::from_slice::<RemoteCreateWorktreeRequest>(&body)
                         .map_err(|_| machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST"))?;
-                    create_worktree_blocking(State(state), &credential, Json(payload))
-                        .into_response()
+                    create_worktree_blocking(State(state), &token, Json(payload)).into_response()
                 };
-                credential
-                    .device(&auth_state.auth_manager)
-                    .ok_or_else(|| machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED"))?;
+                auth_state
+                    .auth_manager
+                    .validate_token(&token)
+                    .map_err(|_| machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED"))?;
                 Ok(response)
             },
         ))
@@ -170,7 +167,7 @@ pub(super) async fn worktree_list_boundary(
     headers: HeaderMap,
     uri: axum::http::Uri,
 ) -> Response {
-    let Ok(device) = authenticate_bearer_or_cookie(&state, &headers).await else {
+    let Ok(device) = authenticate_bearer(&state, &headers).await else {
         return machine_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED");
     };
 

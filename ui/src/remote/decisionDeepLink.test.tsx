@@ -7,16 +7,13 @@ import {
   DecisionFocusContext,
   backendSessionId,
   decisionForFocus,
-  FOREGROUND_ALERT_MESSAGE,
   NATIVE_OPEN_URL_EVENT,
   NATIVE_PENDING_OPEN_URLS_KEY,
   isSessionRef,
   isSessionRefRendered,
   parseDecisionLink,
-  parseForegroundAlert,
   useDecisionDeepLink,
   useFocusedDecision,
-  useForegroundAlerts,
   withFocusedRowFirst,
   withoutDecisionParams,
 } from "./decisionDeepLink";
@@ -33,7 +30,7 @@ describe("parseDecisionLink", () => {
     expect(parseDecisionLink("/?panel=decision&session=win%3Aa%3Ab", ORIGIN)).toEqual({ sessionRef: "win:a:b", panel: "decision" });
   });
 
-  it("reads the session link finished and error alerts carry, APNs and Web Push alike", () => {
+  it("reads the session link finished and error alerts carry, as the APNs payload does", () => {
     expect(parseDecisionLink("/?panel=session&session=mac%3As1", ORIGIN)).toEqual({ sessionRef: "mac:s1", panel: "session" });
     expect(parseDecisionLink("/?panel=session", ORIGIN)).toEqual({ sessionRef: null, panel: "session" });
   });
@@ -88,19 +85,11 @@ describe("decisionForFocus", () => {
   });
 });
 
-type Listener = (event: MessageEvent) => void;
-
-function installWorker() {
-  const listeners = new Set<Listener>();
-  const worker = {
-    addEventListener: (_: string, listener: Listener) => listeners.add(listener),
-    removeEventListener: (_: string, listener: Listener) => listeners.delete(listener),
-  };
-  Object.defineProperty(navigator, "serviceWorker", { configurable: true, value: worker });
-  return {
-    post: (data: unknown) => act(() => listeners.forEach((listener) => listener({ data } as MessageEvent))),
-    count: () => listeners.size,
-  };
+/** A notification tap as the native shell forwards it to a page that is already listening. */
+function tap(url: unknown) {
+  act(() => {
+    window.dispatchEvent(new CustomEvent(NATIVE_OPEN_URL_EVENT, { detail: { url } }));
+  });
 }
 
 describe("useDecisionDeepLink", () => {
@@ -110,14 +99,12 @@ describe("useDecisionDeepLink", () => {
   });
   afterEach(() => {
     vi.useRealTimers();
-    Reflect.deleteProperty(navigator, "serviceWorker");
     window.history.replaceState(null, "", "/");
   });
 
   it("focuses the card a cold start opened on, reports it once and strips the link", () => {
     window.history.replaceState(null, "", "/?panel=decision&session=mac%3As1&keep=1#h");
     const onLink = vi.fn();
-    installWorker();
     const { result } = renderHook(() => useDecisionDeepLink(onLink));
     expect(result.current.focus).toEqual({ sessionRef: "mac:s1", seq: 1, panel: "decision" });
     expect(onLink).toHaveBeenCalledTimes(1);
@@ -128,48 +115,38 @@ describe("useDecisionDeepLink", () => {
 
   it("does nothing on a normal start", () => {
     const onLink = vi.fn();
-    installWorker();
     const { result } = renderHook(() => useDecisionDeepLink(onLink));
     expect(result.current.focus).toBeNull();
     expect(onLink).not.toHaveBeenCalled();
   });
 
-  it("follows ferryx:open-url from a warm window, newest link wins, same card twice focuses twice", () => {
-    const worker = installWorker();
+  it("follows taps into a warm window, newest link wins, same card twice focuses twice", () => {
     const onLink = vi.fn();
     const { result } = renderHook(() => useDecisionDeepLink(onLink));
-    worker.post({ type: "ferryx:open-url", url: "/?panel=decision&session=mac%3As1" });
+    tap("/?panel=decision&session=mac%3As1");
     expect(result.current.focus).toEqual({ sessionRef: "mac:s1", seq: 1, panel: "decision" });
-    worker.post({ type: "ferryx:open-url", url: "/?panel=decision&session=win%3As2" });
+    tap("/?panel=decision&session=win%3As2");
     expect(result.current.focus).toEqual({ sessionRef: "win:s2", seq: 2, panel: "decision" });
-    worker.post({ type: "ferryx:open-url", url: "/?panel=decision&session=win%3As2" });
+    tap("/?panel=decision&session=win%3As2");
     expect(result.current.focus?.seq).toBe(3);
     expect(onLink).toHaveBeenCalledTimes(3);
   });
 
-  it("ignores foreign, malformed and other message types", () => {
-    const worker = installWorker();
+  it("ignores foreign and malformed taps", () => {
     const onLink = vi.fn();
     const { result } = renderHook(() => useDecisionDeepLink(onLink));
-    for (const data of [
-      { type: "ferryx:open-url", url: "https://evil.example/?panel=decision&session=mac%3As1" },
-      { type: "ferryx:open-url", url: "/?panel=inbox" },
-      { type: "ferryx:open-url", url: 5 },
-      { type: "ferryx:open-session", sessionId: "s1" },
-      null,
-    ]) {
-      worker.post(data);
+    for (const url of ["https://evil.example/?panel=decision&session=mac%3As1", "/?panel=inbox", 5, undefined]) {
+      tap(url);
     }
     expect(result.current.focus).toBeNull();
     expect(onLink).not.toHaveBeenCalled();
   });
 
   it("spends a focus on acknowledge, but only the focus it was acknowledged for", () => {
-    const worker = installWorker();
     const { result } = renderHook(() => useDecisionDeepLink());
-    worker.post({ type: "ferryx:open-url", url: "/?panel=decision&session=mac%3As1" });
+    tap("/?panel=decision&session=mac%3As1");
     const stale = result.current.focus!.seq;
-    worker.post({ type: "ferryx:open-url", url: "/?panel=decision&session=mac%3As2" });
+    tap("/?panel=decision&session=mac%3As2");
     act(() => result.current.acknowledge(stale));
     expect(result.current.focus?.sessionRef).toBe("mac:s2");
     act(() => result.current.acknowledge(result.current.focus!.seq));
@@ -177,12 +154,11 @@ describe("useDecisionDeepLink", () => {
   });
 
   it("drops an unclaimed focus after the ttl and says so once, but not while signed out", () => {
-    const worker = installWorker();
     const onExpire = vi.fn();
     const { result, rerender } = renderHook(({ armed }) => useDecisionDeepLink(undefined, onExpire, armed), {
       initialProps: { armed: false },
     });
-    worker.post({ type: "ferryx:open-url", url: "/?panel=decision&session=mac%3As1" });
+    tap("/?panel=decision&session=mac%3As1");
     act(() => void vi.advanceTimersByTime(DECISION_FOCUS_TTL_MS * 3));
     expect(result.current.focus?.sessionRef, "signed out: the link waits for the login").toBe("mac:s1");
     expect(onExpire).not.toHaveBeenCalled();
@@ -197,21 +173,12 @@ describe("useDecisionDeepLink", () => {
   });
 
   it("restarts the ttl for a newer link instead of expiring it early", () => {
-    const worker = installWorker();
     const { result } = renderHook(() => useDecisionDeepLink());
-    worker.post({ type: "ferryx:open-url", url: "/?panel=decision&session=mac%3As1" });
+    tap("/?panel=decision&session=mac%3As1");
     act(() => void vi.advanceTimersByTime(DECISION_FOCUS_TTL_MS - 1000));
-    worker.post({ type: "ferryx:open-url", url: "/?panel=decision&session=mac%3As2" });
+    tap("/?panel=decision&session=mac%3As2");
     act(() => void vi.advanceTimersByTime(2000));
     expect(result.current.focus?.sessionRef).toBe("mac:s2");
-  });
-
-  it("stops listening on unmount", () => {
-    const worker = installWorker();
-    const { unmount } = renderHook(() => useDecisionDeepLink());
-    expect(worker.count()).toBe(1);
-    unmount();
-    expect(worker.count()).toBe(0);
   });
 });
 
@@ -257,14 +224,12 @@ describe("useDecisionDeepLink with session and native links", () => {
   });
   afterEach(() => {
     vi.useRealTimers();
-    Reflect.deleteProperty(navigator, "serviceWorker");
     Reflect.deleteProperty(host, NATIVE_PENDING_OPEN_URLS_KEY);
     window.history.replaceState(null, "", "/");
   });
 
   it("focuses the session row a finished alert opened on and strips the link", () => {
     window.history.replaceState(null, "", "/?panel=session&session=mac%3As1");
-    installWorker();
     const { result } = renderHook(() => useDecisionDeepLink());
     expect(result.current.focus).toEqual({ sessionRef: "mac:s1", seq: 1, panel: "session" });
     expect(window.location.search).toBe("");
@@ -272,7 +237,6 @@ describe("useDecisionDeepLink with session and native links", () => {
 
   it("reads and strips a legacy supervisor hash on a cold start", () => {
     window.history.replaceState(null, "", "/?keep=1#/supervisor?session=mac%3As1");
-    installWorker();
     const { result } = renderHook(() => useDecisionDeepLink());
     expect(result.current.focus).toEqual({ sessionRef: "mac:s1", seq: 1, panel: "decision" });
     expect(window.location.search).toBe("?keep=1");
@@ -358,36 +322,6 @@ describe("focused row consumption", () => {
   });
 });
 
-describe("foreground alerts", () => {
-  afterEach(() => {
-    Reflect.deleteProperty(navigator, "serviceWorker");
-  });
-
-  it("reads only well-formed chip messages and drops foreign links", () => {
-    expect(
-      parseForegroundAlert({ type: FOREGROUND_ALERT_MESSAGE, title: "Turn finished", body: "Claude", state: "finished", url: "/?panel=session&session=mac%3As1" }),
-    ).toEqual({ title: "Turn finished", body: "Claude", state: "finished", url: "/?panel=session&session=mac%3As1" });
-    expect(parseForegroundAlert({ type: FOREGROUND_ALERT_MESSAGE, url: "https://evil.example/?panel=decision" })).toEqual({
-      title: "",
-      body: "",
-      state: "",
-      url: null,
-    });
-    expect(parseForegroundAlert({ type: "ferryx:open-url", url: "/?panel=decision" })).toBeNull();
-    expect(parseForegroundAlert(null)).toBeNull();
-  });
-
-  it("hands each chip message to the listener", () => {
-    const worker = installWorker();
-    const onAlert = vi.fn();
-    renderHook(() => useForegroundAlerts(onAlert));
-    worker.post({ type: FOREGROUND_ALERT_MESSAGE, title: "t", body: "b", state: "error", url: "/?panel=session&session=mac%3As1" });
-    worker.post({ type: "ferryx:open-url", url: "/?panel=decision" });
-    expect(onAlert).toHaveBeenCalledTimes(1);
-    expect(onAlert).toHaveBeenCalledWith({ title: "t", body: "b", state: "error", url: "/?panel=session&session=mac%3As1" });
-  });
-});
-
 describe("supervisor chat links", () => {
   const CHAT = "/?panel=chat&thread=thr-123";
   const host = window as unknown as Record<string, unknown>;
@@ -395,7 +329,6 @@ describe("supervisor chat links", () => {
     window.history.replaceState(null, "", "/");
   });
   afterEach(() => {
-    Reflect.deleteProperty(navigator, "serviceWorker");
     Reflect.deleteProperty(host, NATIVE_PENDING_OPEN_URLS_KEY);
     Reflect.deleteProperty(host, "__TAURI_INTERNALS__");
     tauriCore.invoke.mockReset();
@@ -428,7 +361,6 @@ describe("supervisor chat links", () => {
 
   it("opens the thread a cold start was launched on from the tapped URL and strips the link", () => {
     window.history.replaceState(null, "", `${CHAT}&keep=1`);
-    installWorker();
     const onLink = vi.fn();
     const { result } = renderHook(() => useDecisionDeepLink(onLink));
     const focus = { sessionRef: null, seq: 1, panel: "chat", threadId: "thr-123" };
@@ -468,18 +400,15 @@ describe("supervisor chat links", () => {
     expect(result.current.focus).toEqual(focus);
   });
 
-  it("follows a warm tap from the native shell and the service worker through the one listener", () => {
+  it("follows each warm tap from the native shell through one listener", () => {
     const added = vi.spyOn(window, "addEventListener");
-    const worker = installWorker();
     const onLink = vi.fn();
     const { result } = renderHook(() => useDecisionDeepLink(onLink));
     expect(added.mock.calls.filter(([type]) => type === NATIVE_OPEN_URL_EVENT)).toHaveLength(1);
 
-    act(() => {
-      window.dispatchEvent(new CustomEvent(NATIVE_OPEN_URL_EVENT, { detail: { url: CHAT } }));
-    });
+    tap(CHAT);
     expect(result.current.focus).toEqual({ sessionRef: null, seq: 1, panel: "chat", threadId: "thr-123" });
-    worker.post({ type: "ferryx:open-url", url: "/?panel=chat&thread=thr-456" });
+    tap("/?panel=chat&thread=thr-456");
     expect(result.current.focus).toEqual({ sessionRef: null, seq: 2, panel: "chat", threadId: "thr-456" });
     expect(onLink).toHaveBeenCalledTimes(2);
   });
@@ -492,9 +421,5 @@ describe("supervisor chat links", () => {
     const { result } = renderHook(() => useFocusedDecision(["mac:s1"]), { wrapper });
     expect(result.current).toBeNull();
     expect(acknowledge).not.toHaveBeenCalled();
-  });
-
-  it("keeps a chat link on an in-app alert chip", () => {
-    expect(parseForegroundAlert({ type: FOREGROUND_ALERT_MESSAGE, title: "Supervisor replied", body: "b", state: "finished", url: CHAT })?.url).toBe(CHAT);
   });
 });

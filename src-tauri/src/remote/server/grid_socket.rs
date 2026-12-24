@@ -56,11 +56,7 @@ pub(super) async fn handle_terminal_grid_socket(
     recovery_state: Arc<parking_lot::RwLock<Option<RemoteRecoveryStatus>>>,
     options: TerminalSocketOptions,
 ) {
-    let GatewaySocketContext {
-        device,
-        state,
-        remote,
-    } = context;
+    let GatewaySocketContext { device, state } = context;
     let TerminalSocketOptions {
         input_ack, resized, ..
     } = options;
@@ -502,7 +498,7 @@ pub(super) async fn handle_terminal_grid_socket(
                         )
                     });
                     if can_control && !is_outage && !is_ssh {
-                        note_remote_input(&read_state, remote, &bytes);
+                        note_remote_input(&read_state, &bytes);
                         agent_control_service::note_raw_write(&input_marks, &session_id_clone);
                         agent_control_service::note_human_keystrokes_bytes(
                             &session_id_clone,
@@ -521,7 +517,7 @@ pub(super) async fn handle_terminal_grid_socket(
                         if is_ssh {
                             if let ClientControlMessage::RemoteWrite { data, .. } = &ctrl {
                                 if can_control {
-                                    note_remote_input(&read_state, remote, data.as_bytes());
+                                    note_remote_input(&read_state, data.as_bytes());
                                     agent_control_service::note_raw_write(
                                         &input_marks,
                                         &session_id_clone,
@@ -597,8 +593,7 @@ pub(super) async fn handle_terminal_grid_socket(
                             && matches!(ctrl, ClientControlMessage::RemoteWrite { .. })
                         {
                             if let Some(answer) =
-                                local_remote_write(&read_state, &session_id_clone, &ctrl, remote)
-                                    .await
+                                local_remote_write(&read_state, &session_id_clone, &ctrl).await
                             {
                                 if !send_bounded_grid_message(&recv_tx, answer).await {
                                     break;

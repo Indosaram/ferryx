@@ -221,7 +221,7 @@ impl AlertKind {
 }
 
 /// How hard an alert interrupts, decoupled from its severity. Maps onto APNs
-/// `aps.interruption-level` and the Web Push notification's `silent`/`requireInteraction`.
+/// `aps.interruption-level`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AlertLoudness {

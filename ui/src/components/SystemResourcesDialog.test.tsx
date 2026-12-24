@@ -1188,4 +1188,141 @@ describe("SystemResourcesDialog process viewer and kill", () => {
       expect(killSshProcess).toHaveBeenCalledWith({ id: "ssh-box" }, 333, 20261223120000),
     );
   });
+
+  it("guards backdrop, deduplicates rapid kill clicks, prioritizes modal Escape over search input, and refreshes processes on Refresh now", async () => {
+    let finishKill!: () => void;
+    fetchSystemResources.mockResolvedValue(snapshot);
+    fetchSystemProcesses.mockResolvedValue(localProcs);
+    killSystemProcess.mockImplementation(
+      () => new Promise<void>((resolve) => {
+        finishKill = resolve;
+      }),
+    );
+    const onClose = vi.fn();
+    render(<SystemResourcesDialog onClose={onClose} />);
+    await screen.findAllByTestId("resource-session-row");
+
+    fireEvent.click(screen.getByRole("tab", { name: /Processes/ }));
+    await screen.findAllByTestId("resource-process-row");
+
+    // Header "Refresh now" must refresh the active Processes tab too.
+    const processCallsBeforeRefresh = fetchSystemProcesses.mock.calls.length;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh now" }));
+    await waitFor(() => expect(fetchSystemProcesses.mock.calls.length).toBeGreaterThan(processCallsBeforeRefresh));
+
+    // Type into process search, then open Kill process modal and press Escape from the search input.
+    const search = screen.getByRole("searchbox", { name: "Filter processes" }) as HTMLInputElement;
+    fireEvent.change(search, { target: { value: "cargo" } });
+    fireEvent.click(screen.getByRole("button", { name: "Kill process cargo (4299)" }));
+    const confirm = screen.getByRole("alertdialog", { name: "Kill process" });
+    expect(document.activeElement).toBe(within(confirm).getByRole("button", { name: "Cancel" }));
+
+    // Clicking the outer backdrop while modal is open dismisses ONLY the modal, not the parent dialog.
+    const dialog = screen.getByRole("dialog", { name: "System resources" });
+    fireEvent.mouseDown(dialog.parentElement!);
+    expect(screen.queryByRole("alertdialog", { name: "Kill process" })).not.toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Open modal again, dispatch Escape targeting the non-empty search box: modal must close first.
+    fireEvent.click(screen.getByRole("button", { name: "Kill process cargo (4299)" }));
+    expect(screen.getByRole("alertdialog", { name: "Kill process" })).toBeInTheDocument();
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(screen.queryByRole("alertdialog", { name: "Kill process" })).not.toBeInTheDocument();
+    expect(search.value).toBe("cargo");
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Rapid double-click on confirm must only invoke killSystemProcess once, and backdrop is ignored while killing.
+    fireEvent.click(screen.getByRole("button", { name: "Kill process cargo (4299)" }));
+    const confirm2 = screen.getByRole("alertdialog", { name: "Kill process" });
+    const confirmButton = within(confirm2).getByRole("button", { name: "Kill process" });
+    fireEvent.click(confirmButton);
+    fireEvent.click(confirmButton);
+    expect(killSystemProcess).toHaveBeenCalledTimes(1);
+
+    fireEvent.mouseDown(dialog.parentElement!);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole("alertdialog", { name: "Kill process" })).toBeInTheDocument();
+
+    await act(async () => {
+      finishKill();
+    });
+    await waitFor(() => expect(screen.queryByRole("alertdialog", { name: "Kill process" })).not.toBeInTheDocument());
+  });
+
+  it("shows repair-required notice for paired hosts and stops resource polling for terminal statuses", async () => {
+    vi.useFakeTimers();
+    try {
+      fetchSystemResources.mockResolvedValue(snapshot);
+      withHosts([pairedHost("h-legacy", "legacy-box")]);
+      fetchPairedResources.mockResolvedValue({ status: "repair-required" });
+
+      render(<SystemResourcesDialog onClose={() => undefined} />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      const machines = screen.getAllByTestId("resource-machine");
+      expect(machines[1]).toHaveTextContent(
+        "Re-pair legacy-box over end-to-end encryption to see its resources.",
+      );
+      expect(fetchPairedResources).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(6000);
+      });
+      expect(fetchPairedResources).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("attributes SSH session tree kills to the owning terminal session", async () => {
+    fetchSystemResources.mockResolvedValue(snapshot);
+    listSshHosts.mockResolvedValue([
+      { id: "ssh-box", label: "build-ssh", hostname: "100.65.1.1", source: "manual", authMethod: "agent" },
+    ]);
+    fetchSshResources.mockResolvedValue({
+      status: "sampled",
+      snapshot: {
+        ...snapshot,
+        platform: "posix",
+        sessions: [
+          {
+            sessionId: "ssh-sess-1",
+            pid: 500,
+            worktreePath: "/home/dev/repo",
+            cpuPercent: 25,
+            residentBytes: 100 * 1024 ** 2,
+            processCount: 2,
+            processName: "cargo",
+          },
+        ],
+      },
+    });
+    fetchSshProcesses.mockResolvedValue({
+      status: "sampled",
+      snapshot: {
+        sampledAtMs: 1,
+        platform: "posix",
+        totalCount: 2,
+        truncated: false,
+        processes: [
+          { pid: 500, parentPid: 1, name: "bash", startedAt: 10, cpuPercent: 0.1, residentBytes: 10 * 1024 ** 2 },
+          { pid: 501, parentPid: 500, name: "cargo", startedAt: 11, cpuPercent: 24.9, residentBytes: 90 * 1024 ** 2 },
+        ],
+        unavailable: [],
+      },
+    });
+
+    render(<SystemResourcesDialog onClose={() => undefined} />);
+    await waitFor(() => expect(screen.getAllByTestId("resource-machine")).toHaveLength(2));
+
+    const sshCard = screen.getAllByTestId("resource-machine")[1]!;
+    fireEvent.click(within(sshCard).getByRole("button", { name: "Show processes for cargo" }));
+    await within(sshCard).findAllByTestId("resource-session-process");
+
+    fireEvent.click(within(sshCard).getByRole("button", { name: "Kill process cargo (501)" }));
+    const confirm = screen.getByRole("alertdialog", { name: "Kill process" });
+    expect(confirm).toHaveTextContent("Belongs to terminal session ssh-sess-1.");
+  });
 });

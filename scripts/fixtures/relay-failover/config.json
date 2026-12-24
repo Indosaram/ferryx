@@ -10,7 +10,6 @@
     "binary": "/home/indo/bin/ferryx-relay",
     "dataDir": "/home/indo/.ferryx/account-data",
     "relayDataDir": "/home/indo/.ferryx/relay",
-    "uiDistDir": "/home/indo/ferryx-relay-web/dist",
     "directHostname": "relay-1.ferryx.dev",
     "originAddress": "tunnel-id.cfargotunnel.com"
   },
@@ -21,7 +20,6 @@
     "binary": "/usr/local/bin/ferryx-relay",
     "dataDir": "/var/lib/ferryx/account-data",
     "relayDataDir": "/var/lib/ferryx/relay",
-    "uiDistDir": "/var/lib/ferryx/ui-dist",
     "directHostname": "relay-2.ferryx.dev",
     "originAddress": null
   },

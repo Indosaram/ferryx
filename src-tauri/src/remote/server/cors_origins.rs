@@ -35,11 +35,8 @@ pub(crate) fn cors_origin_allowed(
         || path == "/api/v1/health"
         || matches!(
             path,
-            "/api/v1/push/vapid-public-key"
-                | "/api/v1/push/subscribe"
-                | "/api/v1/push/apns"
+            "/api/v1/push/apns"
                 | "/api/v1/push/apns/unsubscribe"
-                | "/api/v1/push/unsubscribe"
                 | "/api/v1/push/preferences"
                 | "/api/v1/push/session-mute"
                 | "/api/v1/push/panel-presence"

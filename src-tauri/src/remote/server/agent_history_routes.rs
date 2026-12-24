@@ -225,14 +225,12 @@ pub(super) async fn get_agent_history(
     Query(query): Query<AgentHistoryQuery>,
     headers: HeaderMap,
 ) -> Result<Json<AgentHistoryResponse>, (StatusCode, Json<serde_json::Value>)> {
-    authenticate_bearer_or_cookie(&state, &headers)
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({ "error": "UNAUTHORIZED" })),
-            )
-        })?;
+    authenticate_bearer(&state, &headers).await.map_err(|_| {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "UNAUTHORIZED" })),
+        )
+    })?;
 
     if !crate::agent_transcript::is_valid_session_id(&session_id) {
         return Err((

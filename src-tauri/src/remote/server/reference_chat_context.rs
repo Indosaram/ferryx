@@ -682,14 +682,14 @@ pub(super) fn reference_chat_authorize(
     headers: &HeaderMap,
     target: &reference_types::ReferenceTargetRef,
 ) -> Arc<dyn reference_input::ReferenceAuthorizer> {
-    let credential = RequestCredential::of(headers);
+    let token = extract_token(headers);
     let auth = Arc::clone(&state.auth_manager);
     let state = Arc::clone(state);
     let target = target.clone();
     // Captured now: the submit and answer transactions run on spawned tasks the scope does not reach.
     let desktop_trusted = DESKTOP_REFERENCE_TRUST.try_with(|_| ()).is_ok();
     Arc::new(reference_input::AsyncReferenceAuthorizer(move || {
-        let credential = credential.clone();
+        let token = token.clone();
         let auth = Arc::clone(&auth);
         let state = Arc::clone(&state);
         let target = target.clone();
@@ -697,10 +697,10 @@ pub(super) fn reference_chat_authorize(
             if desktop_trusted {
                 return reference_chat_ensure_provider(&state, &target);
             }
-            let credential = credential.ok_or_else(|| {
+            let token = token.ok_or_else(|| {
                 reference_chat_scope(ScopeErrorCode::Unauthorized, "the caller's token is gone")
             })?;
-            let device = credential.device_async(&auth).await.ok_or_else(|| {
+            let device = auth.validate_token_async(&token).await.map_err(|_| {
                 reference_chat_scope(
                     ScopeErrorCode::Unauthorized,
                     "the caller's device is no longer authorized",

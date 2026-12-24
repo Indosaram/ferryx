@@ -78,101 +78,18 @@ pub(in crate::remote) fn extract_token(headers: &HeaderMap) -> Option<String> {
         .map(|token| token.trim().to_string())
 }
 
-/// What authenticated an HTTP request: the bearer in its `Authorization` header or, without one,
-/// the loopback browser session [`token_lifetime_middleware`] verified for this very request.
-///
-/// It is read on the request's own task, where the middleware's task-local is set, so it can be
-/// carried onto a blocking worker or a spawned transaction and checked again there. A Bearer
-/// header always wins: an invalid one is refused, never retried as the cookie.
-#[derive(Clone)]
-pub(super) enum RequestCredential {
-    Bearer(String),
-    WebSession { device_id: String },
-}
-
-/// Marks a socket ticket minted from a browser session: the ticket map holds this prefix and the
-/// device id where a ticket minted from a bearer holds the bearer. No device bearer has this
-/// form; every socket consumer redeems tickets through [`socket_credential`] or
-/// [`machine_socket_device`], which resolve it to the live device it names.
-pub(super) const WEB_SESSION_TICKET_PREFIX: &str = "web-session-device:";
-
-impl RequestCredential {
-    pub(super) fn of(headers: &HeaderMap) -> Option<Self> {
-        match extract_token(headers) {
-            Some(token) => Some(Self::Bearer(token)),
-            None => COOKIE_AUTHENTICATED_DEVICE
-                .try_with(|cookie| Self::WebSession {
-                    device_id: cookie.0.id.clone(),
-                })
-                .ok(),
-        }
-    }
-
-    /// The live device the credential names now; `None` once it is revoked, expired or unknown.
-    pub(super) fn device(&self, auth: &crate::remote::auth::AuthManager) -> Option<DeviceInfo> {
-        match self {
-            Self::Bearer(token) => auth.validate_token(token).ok(),
-            Self::WebSession { device_id } => auth.live_device(device_id),
-        }
-    }
-
-    /// [`Self::device`] without blocking a runtime worker: a Bearer is validated off the runtime.
-    pub(super) async fn device_async(
-        &self,
-        auth: &Arc<crate::remote::auth::AuthManager>,
-    ) -> Option<DeviceInfo> {
-        match self {
-            Self::Bearer(token) => auth.validate_token_async(token).await.ok(),
-            Self::WebSession { device_id } => auth.live_device(device_id),
-        }
-    }
-
-    /// The device bearer, which only a Bearer credential has.
-    pub(super) fn into_bearer(self) -> Option<String> {
-        match self {
-            Self::Bearer(token) => Some(token),
-            Self::WebSession { .. } => None,
-        }
-    }
-
-    /// Whether a paired device's bearer sent this, as opposed to the loopback browser session
-    /// (`web_login.rs`), which only a browser on this machine can hold. Only a remote client keeps
-    /// the host awake, so the awake lease asks this before it counts a request or socket.
-    pub(super) fn is_remote_device(&self) -> bool {
-        matches!(self, Self::Bearer(_))
-    }
-
-    pub(super) fn into_ticket_value(self) -> String {
-        match self {
-            Self::Bearer(token) => token,
-            Self::WebSession { device_id } => format!("{WEB_SESSION_TICKET_PREFIX}{device_id}"),
-        }
-    }
-
-    pub(super) fn from_ticket_value(value: String) -> Self {
-        match value.strip_prefix(WEB_SESSION_TICKET_PREFIX) {
-            Some(device_id) => Self::WebSession {
-                device_id: device_id.to_owned(),
-            },
-            None => Self::Bearer(value),
-        }
-    }
-}
-
-/// The device that sent a web-client request, by its bearer or its verified loopback browser
-/// session cookie, or the 401 these routes answer without one.
-///
-/// Pairing, the browser-login ticket mint and device administration do not use it: they stay
-/// Bearer-only, so a browser session can never mint itself another credential.
-pub(super) async fn authenticate_bearer_or_cookie(
+/// The device whose bearer sent a request, or the 401 these routes answer without one.
+pub(super) async fn authenticate_bearer(
     state: &RemoteGatewayState,
     headers: &HeaderMap,
 ) -> Result<DeviceInfo, (StatusCode, String)> {
-    RequestCredential::of(headers)
-        .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?
-        .device_async(&state.auth_manager)
+    let token =
+        extract_token(headers).ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".into()))?;
+    state
+        .auth_manager
+        .validate_token_async(&token)
         .await
-        .ok_or((StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))
+        .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))
 }
 
 /// How long a direct-gateway socket ticket stays redeemable.
@@ -231,23 +148,23 @@ pub(crate) fn valid_socket_target(target: &str) -> bool {
 
 /// Mints a single-use ticket for one WebSocket upgrade.
 ///
-/// The bearer is presented in the `Authorization` header and never appears in a URL; a loopback
-/// browser session presents its cookie and `X-Ferryx-Csrf` instead. The returned ticket is what
-/// the browser puts in the socket query string, so a leaked URL exposes only a one-shot
-/// credential that expires in seconds.
+/// The bearer is presented in the `Authorization` header and never appears in a URL. The returned
+/// ticket is what the client puts in the socket query string, so a leaked URL exposes only a
+/// one-shot credential that expires in seconds.
 pub(super) async fn issue_socket_ticket(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
     Json(request): Json<SocketTicketRequest>,
 ) -> Result<Json<SocketTicketResponse>, (StatusCode, String)> {
-    let credential = RequestCredential::of(&headers)
+    let token = extract_token(&headers)
         .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".to_string()))?;
-    // Authorize with the real device store, so a revoked or unknown credential cannot
+    // Authorize with the real device store, so a revoked or unknown token cannot
     // trade itself for a working ticket.
-    credential.device_async(&state.auth_manager).await.ok_or((
-        StatusCode::UNAUTHORIZED,
-        "Invalid or revoked token".to_string(),
-    ))?;
+    state
+        .auth_manager
+        .validate_token_async(&token)
+        .await
+        .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
     if !valid_socket_target(&request.target) {
         return Err((StatusCode::BAD_REQUEST, "Unsupported socket target".into()));
     }
@@ -264,10 +181,7 @@ pub(super) async fn issue_socket_ticket(
                 "Too many pending socket tickets".into(),
             ));
         }
-        tickets.insert(
-            ticket.clone(),
-            (credential.into_ticket_value(), request.target, expires_at),
-        );
+        tickets.insert(ticket.clone(), (token, request.target, expires_at));
     }
     Ok(Json(SocketTicketResponse { ticket, expires_at }))
 }
@@ -286,34 +200,31 @@ pub(in crate::remote) fn consume_socket_ticket(
     Some(token)
 }
 
-/// Resolves the credential authorizing a WebSocket upgrade.
+/// Resolves the bearer authorizing a WebSocket upgrade.
 ///
 /// A `ticket` is preferred and is single-use: presenting one consumes it, so a
-/// replayed URL cannot open a second socket. The `Authorization` header and a verified
-/// loopback browser session remain accepted so existing clients keep working.
-pub(super) fn socket_credential(
+/// replayed URL cannot open a second socket. The `Authorization` header remains
+/// accepted so existing clients keep working.
+pub(super) fn socket_token(
     state: &RemoteGatewayState,
     headers: &HeaderMap,
     query: &AuthQuery,
     target: &str,
-) -> Option<RequestCredential> {
+) -> Option<String> {
     if let Some(ticket) = query.ticket.as_deref() {
         // A supplied ticket must stand on its own; falling back to another
         // credential here would let an invalid ticket be ignored rather than refused.
-        return consume_socket_ticket(state, ticket, target)
-            .map(RequestCredential::from_ticket_value);
+        return consume_socket_ticket(state, ticket, target);
     }
-    RequestCredential::of(headers)
+    extract_token(headers)
 }
 
 /// The live device authorizing a machine socket upgrade (DAG stream, exec, TCP forward, cloud
 /// socket), or the 401 such a route answers.
 ///
-/// A `ticket` is redeemed exactly like [`socket_credential`] redeems one, so a ticket minted from a
-/// verified browser session (`web-session-device:<id>`) is accepted as that session's device
-/// rather than refused as an unknown bearer. Without a ticket the `Authorization` bearer, then a
-/// verified loopback browser session, then the route's legacy query `token` are tried. Whatever
-/// the credential, the device must still be live: a revoked or unknown one fails closed.
+/// A `ticket` is redeemed exactly like [`socket_token`] redeems one. Without a ticket the
+/// `Authorization` bearer, then the route's legacy query `token` are tried. Either way the device
+/// must still be live: a revoked or unknown one fails closed.
 pub(in crate::remote) async fn machine_socket_device(
     state: &RemoteGatewayState,
     headers: &HeaderMap,
@@ -321,18 +232,16 @@ pub(in crate::remote) async fn machine_socket_device(
     legacy_token: Option<&str>,
     target: &str,
 ) -> Result<DeviceInfo, (StatusCode, String)> {
-    let credential = match ticket {
-        Some(ticket) => {
-            consume_socket_ticket(state, ticket, target).map(RequestCredential::from_ticket_value)
-        }
-        None => RequestCredential::of(headers)
-            .or_else(|| legacy_token.map(|token| RequestCredential::Bearer(token.to_owned()))),
+    let token = match ticket {
+        Some(ticket) => consume_socket_ticket(state, ticket, target),
+        None => extract_token(headers).or_else(|| legacy_token.map(str::to_owned)),
     }
     .ok_or((StatusCode::UNAUTHORIZED, "Missing auth token".to_string()))?;
-    credential.device_async(&state.auth_manager).await.ok_or((
-        StatusCode::UNAUTHORIZED,
-        "Invalid or revoked token".to_string(),
-    ))
+    state
+        .auth_manager
+        .validate_token_async(&token)
+        .await
+        .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))
 }
 
 pub(super) async fn health_check() -> Json<HealthResponse> {
@@ -438,14 +347,23 @@ pub(super) async fn pair_exchange(
                 .into_response(),
         })?;
 
+    // Both `attach_router::serve_direct_attach` and `RelayClient::handle_session` authenticate
+    // incoming Noise IK handshakes with the canonical attach identity and enrollment record, so
+    // `pair_exchange` must advertise the exact same pair.
     let (machine_attach_public_key, enrollment_epoch) = crate::ipc::run_blocking(|| {
         let attach = crate::remote::attach_identity::load_or_generate_canonical_attach_identity()
             .ok()
             .map(|id| id.public_key);
-        let epoch = crate::account::enroll_client::load_enrollment_record()
-            .map(|record| record.enrollment_epoch)
-            .unwrap_or_default();
-        Ok((attach, Some(epoch)))
+        let epoch = if attach.is_some() {
+            Some(
+                crate::account::enroll_client::load_enrollment_record()
+                    .map(|record| record.enrollment_epoch)
+                    .unwrap_or_default(),
+            )
+        } else {
+            None
+        };
+        Ok((attach, epoch))
     })
     .await
     .unwrap_or((None, None));
@@ -469,8 +387,6 @@ pub fn machine_token_configured() -> bool {
     std::env::var("FERRYX_MACHINE_TOKEN").is_ok_and(|token| !token.trim().is_empty())
 }
 
-// Device administration stays Bearer-only: a browser session cannot list, revoke or re-role
-// paired devices.
 pub(super) async fn list_devices(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,

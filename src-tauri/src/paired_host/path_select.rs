@@ -68,6 +68,9 @@ pub struct CandidatePath {
     /// takes longer. Without a per-candidate budget the short probe deadline applied to both, so a
     /// stale direct route could make a host unattachable over a relay that would have answered.
     pub probe_budget: Option<Duration>,
+    /// Direct-route epoch from `DirectRoutes::direct_for`, captured atomically alongside
+    /// `base_origin` so a stale dial failure can never disconnect a newer direct route.
+    pub direct_epoch: Option<u64>,
 }
 
 impl CandidatePath {
@@ -82,6 +85,7 @@ impl CandidatePath {
             auth_token,
             expected_machine_id: None,
             probe_budget: None,
+            direct_epoch: None,
         }
     }
 
@@ -97,6 +101,7 @@ impl CandidatePath {
             auth_token,
             expected_machine_id,
             probe_budget: None,
+            direct_epoch: None,
         }
     }
 }
@@ -107,6 +112,7 @@ pub struct SelectedChannel<T> {
     pub base_origin: String,
     pub channel: T,
     pub rtt: Duration,
+    pub direct_epoch: Option<u64>,
 }
 
 pub async fn select_and_reuse_channel<T, F, Fut>(
@@ -127,6 +133,7 @@ where
     for candidate in candidates.iter().cloned() {
         let fut = connect(candidate.clone());
         let path = candidate.path;
+        let direct_epoch = candidate.direct_epoch;
         let budget = candidate.probe_budget.unwrap_or(deadline);
         set.spawn(async move {
             // A candidate with a longer budget is allowed to outlive the shared probe deadline;
@@ -141,6 +148,7 @@ where
                     base_origin: candidate.base_origin,
                     channel,
                     rtt,
+                    direct_epoch,
                 }),
                 Err(_) => None,
             }
@@ -236,13 +244,15 @@ pub fn direct_candidate(
     auth_token: Option<String>,
     expected_machine_id: Option<String>,
 ) -> Option<CandidatePath> {
-    routes.origin_for(host_id).map(|origin| {
-        CandidatePath::with_expected_machine_id(
+    routes.direct_for(host_id).map(|(origin, epoch)| {
+        let mut candidate = CandidatePath::with_expected_machine_id(
             AttachPath::Direct,
             origin,
             auth_token,
             expected_machine_id,
-        )
+        );
+        candidate.direct_epoch = Some(epoch);
+        candidate
     })
 }
 

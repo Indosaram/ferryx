@@ -9,7 +9,7 @@ pub(super) async fn select_workspace(
     headers: HeaderMap,
     Json(payload): Json<RemoteSelectWorkspaceRequest>,
 ) -> Result<Json<RemoteSelectionRequestPayload>, (StatusCode, String)> {
-    let device = authenticate_bearer_or_cookie(&state, &headers).await?;
+    let device = authenticate_bearer(&state, &headers).await?;
 
     if device.permission != DevicePermission::Control {
         return Err((
@@ -175,12 +175,13 @@ pub(super) async fn select_workspace(
 
 pub(super) fn create_worktree_blocking(
     State(state): State<Arc<RemoteGatewayState>>,
-    credential: &RequestCredential,
+    token: &str,
     Json(payload): Json<RemoteCreateWorktreeRequest>,
 ) -> Result<Json<RemoteWorktreeInfo>, (StatusCode, String)> {
-    let device = credential
-        .device(&state.auth_manager)
-        .ok_or((StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
+    let device = state
+        .auth_manager
+        .validate_token(token)
+        .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
 
     if device.permission != DevicePermission::Control {
         return Err((
@@ -218,12 +219,13 @@ pub(super) fn create_worktree_blocking(
 
 pub(super) fn delete_worktree_blocking(
     State(state): State<Arc<RemoteGatewayState>>,
-    credential: &RequestCredential,
+    token: &str,
     Json(payload): Json<RemoteDeleteWorktreeRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let device = credential
-        .device(&state.auth_manager)
-        .ok_or((StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
+    let device = state
+        .auth_manager
+        .validate_token(token)
+        .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
 
     if device.permission != DevicePermission::Control {
         return Err((

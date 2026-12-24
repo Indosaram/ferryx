@@ -8,15 +8,13 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 const SERVER_RS: &str = include_str!("server.rs");
-const WEB_LOGIN_RS: &str = include_str!("web_login.rs");
 const ATTACH_ROUTER_RS: &str = include_str!("attach_router.rs");
 #[cfg(feature = "remote-desktop")]
 const REMOTE_DESKTOP_RS: &str = include_str!("remote_desktop.rs");
 
 /// Routers `create_remote_router` merges; each one's `.route(` calls are read from its source.
-const MERGED_ROUTERS: [&str; 3] = [
+const MERGED_ROUTERS: [&str; 2] = [
     "super::remote_desktop::router",
-    "super::web_login::web_login_router",
     "crate::remote::attach_router::attach_router",
 ];
 
@@ -81,30 +79,6 @@ fn resolve_path(argument: &str) -> String {
         (
             "super::device_logs::DEVICE_LOGS_PATH",
             crate::remote::device_logs::DEVICE_LOGS_PATH,
-        ),
-        (
-            "WEB_LOGIN_TICKET_PATH",
-            crate::remote::web_login::WEB_LOGIN_TICKET_PATH,
-        ),
-        (
-            "WEB_BOOTSTRAP_PATH",
-            crate::remote::web_login::WEB_BOOTSTRAP_PATH,
-        ),
-        (
-            "WEB_EXCHANGE_PATH",
-            crate::remote::web_login::WEB_EXCHANGE_PATH,
-        ),
-        (
-            "WEB_LOGIN_SESSION_PATH",
-            crate::remote::web_login::WEB_LOGIN_SESSION_PATH,
-        ),
-        (
-            "WEB_LOGIN_ROTATE_PATH",
-            crate::remote::web_login::WEB_LOGIN_ROTATE_PATH,
-        ),
-        (
-            "WEB_LOGIN_LOGOUT_PATH",
-            crate::remote::web_login::WEB_LOGIN_LOGOUT_PATH,
         ),
         #[cfg(feature = "remote-desktop")]
         ("PAIR_ROUTE", crate::remote::remote_desktop::PAIR_ROUTE),
@@ -180,7 +154,6 @@ fn router_and_catalog_mount_the_same_routes() {
     );
 
     let mut mounted = mounted_routes(&body);
-    mounted.extend(mounted_routes(WEB_LOGIN_RS));
     mounted.extend(mounted_routes(ATTACH_ROUTER_RS));
     #[cfg(feature = "remote-desktop")]
     mounted.extend(mounted_routes(REMOTE_DESKTOP_RS));

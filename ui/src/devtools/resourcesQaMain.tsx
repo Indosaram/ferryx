@@ -114,7 +114,7 @@ const remoteProcessRows: ProcessResourceInfo[] = [
 
 const sshProcessRows: ProcessResourceInfo[] = [
   { pid: 1, parentPid: 0, name: "systemd", startedAt: 300, cpuPercent: 0.1, residentBytes: 12 * 1024 ** 2, protected: true },
-  { pid: 11507, parentPid: 1, name: "cargo-clippy", startedAt: 3001, cpuPercent: 84.2, residentBytes: 3400 * 1024 ** 2 },
+  { pid: 11644, parentPid: 1, name: "cargo-clippy", startedAt: 3001, cpuPercent: 84.2, residentBytes: 3400 * 1024 ** 2 },
 ];
 
 mockIPC((command, args) => {
