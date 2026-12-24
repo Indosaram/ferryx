@@ -53,6 +53,7 @@ fn a_bot_other_than_default_sees_the_machine_and_nothing_of_default() {
     let mhc = home.join("bin").join("mhc");
     // Before any thread of this process reads the environment.
     std::env::set_var("HOME", &home);
+    std::env::set_var("FERRYX_HUB_ISOLATED_HOME", &home);
     std::env::set_var("FERRYX_HUB_MHC_BIN", &mhc);
     for key in OF_MACHINE {
         std::env::set_var(key, home.join(key));
