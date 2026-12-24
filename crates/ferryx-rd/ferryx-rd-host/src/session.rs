@@ -4909,7 +4909,6 @@ impl HostServer {
         #[cfg(target_os = "windows")]
         let mut probes = ProbeWorker::spawn(self.display_probe())?;
         // The last TLS read returned a frame, so more may already be buffered.
-        #[cfg(unix)]
         let mut control_read_backlog = false;
         let mut peer_has_stream_options = false;
         let mut last_sent_policy = self.config.host_policy();
@@ -5076,7 +5075,6 @@ impl HostServer {
                 let read = if state == SessionState::Authenticated {
                     // Wait on the control socket and the UDP lane together, so input and
                     // NACKs drained below never sit behind a 5 ms blocking TLS read.
-                    #[cfg(unix)]
                     let read = if control_read_backlog {
                         read_frame_nonblocking(&mut stream)
                     } else {
@@ -5098,12 +5096,7 @@ impl HostServer {
                             Ok(None)
                         }
                     };
-                    #[cfg(unix)]
-                    {
-                        control_read_backlog = matches!(read, Ok(Some(_)));
-                    }
-                    #[cfg(not(unix))]
-                    let read = stream.read_frame_step();
+                    control_read_backlog = matches!(read, Ok(Some(_)));
                     read
                 } else {
                     stream.read_frame_until(admission_deadline)
@@ -8742,7 +8735,6 @@ fn send_tcp_control(
 }
 
 /// Longest the authenticated control loop waits for TCP or UDP readiness.
-#[cfg(unix)]
 const CONTROL_READ_WAIT: Duration = Duration::from_millis(5);
 
 /// Waits up to `timeout` for the control socket or, when given, the shared UDP
@@ -8750,7 +8742,6 @@ const CONTROL_READ_WAIT: Duration = Duration::from_millis(5);
 /// readable (or hung up), or `poll` failed and the read falls back to the
 /// socket's own timeout. UDP readiness alone returns `false`, so the loop
 /// drains datagrams without first blocking in a TLS read.
-#[cfg(unix)]
 fn control_socket_ready(tcp: &TcpStream, udp: Option<&UdpSocket>, timeout: Duration) -> bool {
     use rustix::event::{poll, PollFd, PollFlags, Timespec};
     let Ok(timeout) = Timespec::try_from(timeout) else {
@@ -8776,7 +8767,6 @@ fn control_socket_ready(tcp: &TcpStream, udp: Option<&UdpSocket>, timeout: Durat
 /// One TLS read step that never waits. After a read returned a frame, more may
 /// be buffered above the socket where `poll` cannot see them; this drains them
 /// without blocking for the read timeout once none remain.
-#[cfg(unix)]
 fn read_frame_nonblocking(
     stream: &mut ferryx_rd_net::TlsPskStream<TcpStream>,
 ) -> Result<Option<Vec<u8>>, TlsPskError> {
