@@ -1,6 +1,5 @@
 use super::*;
 use portable_pty::CommandBuilder;
-use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::timeout;
 

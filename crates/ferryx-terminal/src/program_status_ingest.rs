@@ -117,7 +117,6 @@ mod tests {
     const WORKING_REPORT: &[u8] =
         b"\x1b]7501;state=working:app=claude:msg=UnVubmluZyB0ZXN0cw==\x1b\\";
     const DONE_REPORT: &[u8] = b"\x1b]7501;state=done:app=claude\x1b\\";
-    const PROMPT_START: &[u8] = b"\x1b]133;A\x07";
 
     fn replies(hub: &TerminalOutputHub, bytes: &[u8]) -> Vec<Vec<u8>> {
         hub.publish_with_replies("s", bytes.to_vec(), None)

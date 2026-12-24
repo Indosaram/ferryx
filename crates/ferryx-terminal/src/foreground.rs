@@ -883,7 +883,7 @@ pub fn inspect(session: &PtySession) -> std::io::Result<Option<Foreground>> {
     inspect_with_snapshot(session, &capture_process_snapshot()?)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(any(test, feature = "test-support"), unix))]
 pub fn inspect_with_snapshot(
     session: &PtySession,
     snapshot: &ProcessSnapshot,
