@@ -177,16 +177,23 @@ test("a create that fails after the provider made the box, even late, still has 
   expect(late.destroyed).toHaveLength(1);
 });
 
-test("a signal waits for a pending create, also one that finishes while other boxes are deleted", async () => {
-  const launched = Promise.withResolvers(), creating = Promise.withResolvers(), release = Promise.withResolvers();
+test("a signal does not end the run before a pending create has finished and its box is deleted", async () => {
+  const launched = Promise.withResolvers(), creating = Promise.withResolvers(), release = Promise.withResolvers(), firstGone = Promise.withResolvers();
   const first = fakeCloud({
     silent: true,
-    hooks: { launched: launched.resolve, destroy: async (id, drop) => { release.resolve(); drop(); } },
+    hooks: { launched: launched.resolve, destroy: async (id, drop) => { drop(); firstGone.resolve(); } },
   });
   const second = fakeCloud({ hooks: { create: async (name, add) => { creating.resolve(); await release.promise; add(); } } });
   const run = fleet({ first, second });
+  let ended = false;
+  run.code.then(() => { ended = true; });
   await Promise.all([launched.promise, creating.promise]);
   run.signals.emit("SIGTERM");
+  await firstGone.promise;
+  // Everything left of cleaning the first box is promise work, so one turn of the event loop ends it.
+  await new Promise(resolve => setImmediate(resolve));
+  expect(ended).toBe(false);
+  release.resolve();
   expect(await run.code).toBe(130);
   expect([...first.boxes.keys()]).toEqual(["foreign"]);
   expect([...second.boxes.keys()]).toEqual(["foreign"]);

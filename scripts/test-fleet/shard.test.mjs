@@ -60,7 +60,8 @@ test("run refuses binaries of another revision or with another test list", async
     const exe = join(dir, "exe");
     writeFileSync(exe, '#!/bin/sh\necho "a::one: test"\n');
     chmodSync(exe, 0o755);
-    for (const [built, message] of [[{ commit: "0".repeat(40) }, "were built from"], [{ commit, listSha: "other" }, "lists other tests"]]) {
+    // Bun prints the source around a throw, so the reported error line is matched, not any mention.
+    for (const [built, message] of [[{ commit: "0".repeat(40) }, "error: the binaries were built from"], [{ commit, listSha: "other" }, "error: the binary lists other tests"]]) {
       writeFileSync(join(dir, "bins.json"), JSON.stringify({ exe, ...built }));
       const run = Bun.spawn(["bun", "scripts/test-fleet/shard.mjs", "run", "--from", dir, "--shards", "1", "--index", "0", "--out", join(dir, "out")], { cwd: root, stdout: "ignore", stderr: "pipe" });
       expect(await new Response(run.stderr).text()).toContain(message);
