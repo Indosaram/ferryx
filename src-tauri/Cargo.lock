@@ -3420,6 +3420,7 @@ dependencies = [
  "ferryx-rd-proto",
  "ferryx-rd-render",
  "ferryx-remote-chat",
+ "ferryx-remote-core",
  "ferryx-terminal-types",
  "ferryx-vault",
  "flate2",
@@ -3849,8 +3850,10 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "ed25519-dalek 2.2.0",
+ "ferryx-attach-core",
  "ferryx-daemon-protocol",
  "ferryx-foundation",
+ "ferryx-remote-core",
  "futures-util",
  "if-addrs",
  "parking_lot",
@@ -3867,6 +3870,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "x25519-dalek 2.0.1",
 ]
 
 [[package]]
@@ -4023,6 +4027,20 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "ferryx-remote-core"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "ferryx-attach-core",
+ "rand 0.8.7",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "x25519-dalek 2.0.1",
 ]
 
 [[package]]

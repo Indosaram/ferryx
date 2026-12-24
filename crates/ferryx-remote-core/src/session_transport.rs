@@ -8,8 +8,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpStream, ToSocketAddrs};
 use tokio::sync::watch;
 
-use super::attach_crypto::{AttachError, AttachResponder, SecureStream};
-use super::attach_identity::AttachIdentity;
+use ferryx_attach_core::crypto::{AttachError, AttachResponder, SecureStream};
+use ferryx_attach_core::identity::AttachIdentity;
 
 /// What a relay data session turned out to be: the raw stream (legacy HTTP proxy
 /// traffic) or a stream that already completed the attach handshake.
@@ -183,14 +183,14 @@ where
         Err(AttachError::StreamClosed) => return Ok(()),
         Err(error) => return Err(error),
     };
-    if first.as_slice() == crate::remote::relay_mux::RELAY_MUX_HELLO {
+    if first.as_slice() == crate::relay_mux::RELAY_MUX_HELLO {
         secure
-            .send_frame(crate::remote::relay_mux::RELAY_MUX_HELLO_OK)
+            .send_frame(crate::relay_mux::RELAY_MUX_HELLO_OK)
             .await?;
-        return crate::remote::relay_mux::serve_mux(
+        return crate::relay_mux::serve_mux(
             secure,
             connect_gateway,
-            crate::remote::relay_mux::RELAY_MUX_IDLE_TIMEOUT,
+            crate::relay_mux::RELAY_MUX_IDLE_TIMEOUT,
         )
         .await;
     }
@@ -227,9 +227,9 @@ where
     // distinct session).
     let to_gateway = async move {
         let mut plaintext = Vec::with_capacity(16 * 1024);
-        while let Some(frame) = crate::remote::attach_crypto::read_frame_or_end(
+        while let Some(frame) = ferryx_attach_core::crypto::read_frame_or_end(
             &mut stream_rx,
-            crate::remote::attach_crypto::MAX_ATTACH_FRAME + 16,
+            ferryx_attach_core::crypto::MAX_ATTACH_FRAME + 16,
         )
         .await
         .inspect_err(|error| tracing::debug!(%error, "e2e splice: peer read failed"))?
@@ -280,7 +280,7 @@ where
                 t.write_message(plaintext, &mut cipher[..needed])
                     .map_err(|e| AttachError::DecryptFailed(e.to_string()))?
             };
-            crate::remote::attach_crypto::write_frame(&mut stream_tx, &cipher[..written])
+            ferryx_attach_core::crypto::write_frame(&mut stream_tx, &cipher[..written])
                 .await
                 .inspect_err(|error| tracing::debug!(%error, "e2e splice: peer write failed"))?;
             if cipher.capacity() > SCRATCH_RETAIN_BYTES {
@@ -300,7 +300,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::attach_crypto::AttachInitiator;
+    use ferryx_attach_core::crypto::AttachInitiator;
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use std::time::Duration;
 
@@ -528,13 +528,13 @@ mod tests {
             .expect("partial frame");
         drop(client);
         assert_eq!(
-            crate::remote::attach_crypto::read_frame_or_end(&mut server, 64).await,
+            ferryx_attach_core::crypto::read_frame_or_end(&mut server, 64).await,
             Err(AttachError::StreamClosed)
         );
         let (client, mut server) = tokio::io::duplex(64);
         drop(client);
         assert_eq!(
-            crate::remote::attach_crypto::read_frame_or_end(&mut server, 64).await,
+            ferryx_attach_core::crypto::read_frame_or_end(&mut server, 64).await,
             Ok(None)
         );
     }
@@ -614,7 +614,7 @@ mod tests {
     /// session's device key until that channel's connection closes (D1.12).
     #[tokio::test]
     async fn mux_streams_each_registered_until_close() {
-        use crate::remote::relay_mux::RelayMuxClient;
+        use crate::relay_mux::RelayMuxClient;
 
         let registry = Arc::new(AttachPeerRegistry::default());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

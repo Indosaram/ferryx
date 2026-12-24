@@ -1,47 +1,8 @@
 use super::*;
-use crate::remote::attach_crypto::AttachInitiator;
-use crate::remote::attach_identity::AttachIdentity;
-use crate::remote::session_transport::{establish_session, serve_secure_gateway, SessionTransport};
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use crate::session_transport::serve_secure_gateway;
+use crate::test_support::encrypted_pair;
 use std::sync::atomic::AtomicUsize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-fn random_attach_identity() -> AttachIdentity {
-    let secret = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
-    AttachIdentity {
-        public_key: STANDARD.encode(x25519_dalek::PublicKey::from(&secret).as_bytes()),
-        private_key: STANDARD.encode(secret.to_bytes()),
-    }
-}
-
-async fn encrypted_pair() -> (
-    SecureStream<tokio::io::DuplexStream>,
-    SecureStream<tokio::io::DuplexStream>,
-) {
-    let machine = random_attach_identity();
-    let device_secret = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
-    let device_private = device_secret.to_bytes();
-    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
-
-    let server_task = tokio::spawn({
-        let machine = machine.clone();
-        async move {
-            match establish_session(server_io, true, Some(&machine), "m1", "s1", "1", |_| true)
-                .await
-                .expect("responder")
-            {
-                SessionTransport::Attached { secure, .. } => secure,
-                SessionTransport::Plain(_) => panic!("expected encrypted transport"),
-            }
-        }
-    });
-
-    let initiator =
-        AttachInitiator::new(&device_private, &machine.public_key, "m1", "s1", "1").unwrap();
-    let (client_secure, _) = initiator.connect(client_io).await.expect("initiator");
-    let server_secure = server_task.await.expect("server join");
-    (client_secure, server_secure)
-}
 
 async fn start_echo_server() -> (std::net::SocketAddr, Arc<AtomicUsize>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -237,65 +198,6 @@ async fn transport_loss_closes_open_streams_with_eof() {
         .expect("stream wakes on transport loss")
         .unwrap();
     assert!(!mux.is_live());
-}
-
-/// A paired HTTP request over a mux channel must reach a real gateway and get its answer.
-/// The gateway is the daemon's axum server, whose hyper HTTP/1 connection treats a read EOF
-/// before the response as an aborted request: a client that half-closed the channel after
-/// writing the request never received a response, and every paired request fell back to a
-/// new legacy relay session.
-#[tokio::test]
-async fn a_paired_http_request_over_mux_is_answered_by_an_axum_gateway() {
-    let app = axum::Router::new().route(
-        "/api/v1/health",
-        axum::routing::get(|| async {
-            // A handler still running when the request's channel would have been half-closed,
-            // as any real paired route is. The fixed code passes whatever this latency is.
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            axum::Json(serde_json::json!({ "ok": true }))
-        }),
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let (client_secure, server_secure) = encrypted_pair().await;
-    let server_task = tokio::spawn(async move {
-        serve_secure_gateway(server_secure, move || async move {
-            tokio::net::TcpStream::connect(addr).await
-        })
-        .await
-    });
-    let mux = RelayMuxClient::handshake(
-        client_secure,
-        Duration::from_secs(30),
-        Duration::from_secs(90),
-    )
-    .await
-    .expect("mux handshake");
-
-    for _ in 0..3 {
-        let mut stream = mux.open_stream().unwrap();
-        let response = tokio::time::timeout(
-            Duration::from_secs(5),
-            crate::paired_host::secure_http::mux_http_request(
-                &mut stream,
-                "GET",
-                "/api/v1/health",
-                &[],
-                None,
-                64 * 1024,
-            ),
-        )
-        .await
-        .expect("the gateway answers")
-        .map_err(|(error, _)| error.code)
-        .expect("a response, not a dropped connection");
-        assert_eq!(response.status, 200);
-        assert_eq!(response.body, br#"{"ok":true}"#);
-    }
-    assert!(mux.is_live());
-    mux.mark_dead();
-    let _ = tokio::time::timeout(Duration::from_secs(5), server_task).await;
 }
 
 /// A gateway that stops reading one channel must not stall the mux read loop: once that

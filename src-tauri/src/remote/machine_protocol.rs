@@ -1,5 +1,7 @@
 //! Machine DTOs only. Admission and persistence are owned by later packets.
 use crate::scoped_contracts::{Epoch, RunTarget};
+use ferryx_remote_core::machine_error::{request_id, required};
+pub use ferryx_remote_core::machine_error::{is_hyphenated_uuid, ErrorEnvelope, MachineError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -127,13 +129,6 @@ pub fn decode_json<T: serde::de::DeserializeOwned>(
     Ok(serde_json::from_slice(bytes)?)
 }
 
-fn required<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
-    let s = String::deserialize(d)?;
-    if s.trim().is_empty() {
-        return Err(serde::de::Error::custom("identity is required"));
-    }
-    Ok(s)
-}
 
 fn explicit_null<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
 where
@@ -156,21 +151,6 @@ fn text_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::E
     }
     Ok(value)
 }
-/// The host wire contract for request ids: a bare hyphenated UUID (36 chars,
-/// hyphens at 8/13/18/23, hex elsewhere). Callers may carry richer local ids
-/// (for example `shell-replacement-<uuid>` or `restart-<session>-<uuid>`), so
-/// every submit boundary must normalize through [`host_request_id`] before a
-/// machine request is serialized.
-pub fn is_hyphenated_uuid(s: &str) -> bool {
-    s.len() == 36
-        && s.bytes().enumerate().all(|(i, b)| {
-            if [8, 13, 18, 23].contains(&i) {
-                b == b'-'
-            } else {
-                b.is_ascii_hexdigit()
-            }
-        })
-}
 
 /// Maps a caller-owned request id onto the host wire contract. Valid bare
 /// UUIDs pass through unchanged so journal reconciliation keeps matching;
@@ -185,13 +165,6 @@ pub fn host_request_id(candidate: &str) -> String {
     }
 }
 
-fn request_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
-    let s = required(d)?;
-    if !is_hyphenated_uuid(&s) {
-        return Err(serde::de::Error::custom("hyphenated UUID required"));
-    }
-    Ok(s)
-}
 fn optional_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     required(d).map(Some)
 }
@@ -556,22 +529,6 @@ impl Capabilities {
             schema_major: self.schema_major,
         }
     }
-}
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MachineError {
-    #[serde(deserialize_with = "required")]
-    pub code: String,
-    #[serde(deserialize_with = "required")]
-    pub message: String,
-    pub retryable: bool,
-    #[serde(deserialize_with = "request_id")]
-    pub request_id: String,
-    pub details: serde_json::Map<String, serde_json::Value>,
-}
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ErrorEnvelope {
-    pub error: MachineError,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
