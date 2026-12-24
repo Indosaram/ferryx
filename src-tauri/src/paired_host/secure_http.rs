@@ -15,7 +15,7 @@ use super::{
     relay_mux::{self, MuxKey, OpenChannelOutcome},
 };
 use crate::remote::attach_crypto::MAX_ATTACH_PLAINTEXT;
-use crate::remote::relay_mux::RelayMuxStream;
+use crate::remote::relay_mux::{MuxHandshakeError, RelayMuxClient, RelayMuxStream};
 use crate::remote::relay_server::SessionKind;
 use std::{
     collections::HashMap,
@@ -1095,6 +1095,12 @@ impl SecureHttpSession {
         )
         .await
         .map(|stream| Self { stream })
+    }
+
+    /// Turns a session that carried no request into a mux to the same host, so that its round
+    /// trip can be measured with [`RelayMuxClient::measure_rtt`].
+    pub async fn into_mux(self) -> Result<Arc<RelayMuxClient>, MuxHandshakeError> {
+        relay_mux::handshake_stream(self.stream).await
     }
 
     /// Sends one request and reads one complete response. On failure the second value says
