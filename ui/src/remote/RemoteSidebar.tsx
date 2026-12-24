@@ -10,8 +10,8 @@ import { SIDEBAR_EMPTY_TEXT } from "../components/sidebar/sidebarLabels";
 import { filterSidebarModel, sidebarLiveState } from "../components/sidebar/sidebarModel";
 import type { SidebarModel, SidebarProjectNode, SidebarRowLive, SidebarWorktreeNode } from "../components/sidebar/sidebarModel";
 import { SidebarFilter } from "../components/sidebar/SidebarFilter";
-import { SidebarView } from "../components/sidebar/SidebarView";
-import type { SidebarViewId } from "../components/sidebar/SidebarViewTabs";
+import { SidebarSupervisorRegion, SidebarView } from "../components/sidebar/SidebarView";
+import { SidebarViewTabs, type SidebarViewId } from "../components/sidebar/SidebarViewTabs";
 import { SidebarWorktreeRow, type SidebarDensity } from "../components/sidebar/SidebarWorktreeRow";
 import { WorktreeActionsButton } from "../components/sidebar/WorktreeActionsButton";
 import { copyTextToClipboard } from "../lib/clipboard";
@@ -989,7 +989,8 @@ function MachineSection({ section, sidebar, first, heading, sharedQuery }: Secti
 }
 
 /**
- * One SidebarView per machine; the view tabs and the Supervisor panel ride on the first section.
+ * One SidebarView per machine. At desktop width the view tabs and the Supervisor panel stand above
+ * the machines; on touch they ride on the first section.
  * Touch (the phone): one filter for the page and one scroller with sticky machine headings,
  * instead of a filter and a scroller per machine.
  */
@@ -1028,16 +1029,33 @@ export function RemoteSidebar(sidebar: RemoteSidebarProps) {
       </SidebarHoverCardProvider>
     );
   }
+  // At desktop width the tabs and the panel belong to no computer: the panel already reads whichever
+  // host serves the supervisor, so one computer going off or coming back must not take it away or
+  // remount an open chat. With no list at all, the first computer's message shows instead.
+  const sharedPanel = !touch && sidebar.supervisor && sidebar.onViewChange && sidebar.sections.some((section) => section.model && section.signals)
+    ? { content: sidebar.supervisor.content, onViewChange: sidebar.onViewChange }
+    : null;
   const list = visibleSections.map((section, index) => (
     <MachineSection
       key={section.machineId}
       section={section}
       sidebar={sidebar}
-      first={index === 0}
+      first={index === 0 && !sharedPanel}
       heading={heading}
       {...(touch ? { sharedQuery: query } : {})}
     />
   ));
+  if (sharedPanel) {
+    const supervising = sidebar.view === "supervisor";
+    return (
+      <SidebarHoverCardProvider>
+        {sidebar.status}
+        <SidebarViewTabs view={sidebar.view} onViewChange={sharedPanel.onViewChange} padTop />
+        <SidebarSupervisorRegion active={supervising}>{sharedPanel.content}</SidebarSupervisorRegion>
+        {supervising ? null : list}
+      </SidebarHoverCardProvider>
+    );
+  }
   if (!touch) return <SidebarHoverCardProvider>{list}</SidebarHoverCardProvider>;
   return (
     <SidebarHoverCardProvider>
