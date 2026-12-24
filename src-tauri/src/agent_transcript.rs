@@ -1,9 +1,9 @@
+pub use ferryx_daemon_client::agent_transcript::is_valid_session_id;
 use serde::Deserialize;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-pub use ferryx_daemon_client::agent_transcript::is_valid_session_id;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]

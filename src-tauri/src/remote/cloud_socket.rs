@@ -30,9 +30,11 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::Response,
 };
+pub use ferryx_daemon_client::remote::cloud_socket::{
+    SOCKET_FORWARD_CAPABILITY, SOCKET_FORWARD_TARGET,
+};
 use serde::Deserialize;
 use std::sync::Arc;
-pub use ferryx_daemon_client::remote::cloud_socket::{SOCKET_FORWARD_CAPABILITY, SOCKET_FORWARD_TARGET};
 
 /// The box-side socket, relative to the host's home directory.
 ///

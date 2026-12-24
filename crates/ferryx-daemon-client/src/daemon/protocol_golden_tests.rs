@@ -28,14 +28,27 @@ fn response(line: &str) -> serde_json::Result<String> {
 #[test]
 fn protocol_v6_wire_bytes_are_unchanged() {
     let mut failures = Vec::new();
-    roundtrip("request", include_str!("protocol_golden/requests.jsonl"), request, &mut failures);
-    roundtrip("response", include_str!("protocol_golden/responses.jsonl"), response, &mut failures);
+    roundtrip(
+        "request",
+        include_str!("protocol_golden/requests.jsonl"),
+        request,
+        &mut failures,
+    );
+    roundtrip(
+        "response",
+        include_str!("protocol_golden/responses.jsonl"),
+        response,
+        &mut failures,
+    );
     roundtrip(
         "stream",
         include_str!("protocol_golden/stream.jsonl"),
         |line| {
             let frame = encode_daemon_stream_frame(&decode_daemon_stream_frame(line)?)?;
-            Ok(frame.strip_suffix('\n').unwrap_or("unterminated frame").to_owned())
+            Ok(frame
+                .strip_suffix('\n')
+                .unwrap_or("unterminated frame")
+                .to_owned())
         },
         &mut failures,
     );
@@ -46,7 +59,17 @@ fn protocol_v6_wire_bytes_are_unchanged() {
 #[test]
 fn protocol_v6_qa_wire_bytes_are_unchanged() {
     let mut failures = Vec::new();
-    roundtrip("request", include_str!("protocol_golden/qa_requests.jsonl"), request, &mut failures);
-    roundtrip("response", include_str!("protocol_golden/qa_responses.jsonl"), response, &mut failures);
+    roundtrip(
+        "request",
+        include_str!("protocol_golden/qa_requests.jsonl"),
+        request,
+        &mut failures,
+    );
+    roundtrip(
+        "response",
+        include_str!("protocol_golden/qa_responses.jsonl"),
+        response,
+        &mut failures,
+    );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

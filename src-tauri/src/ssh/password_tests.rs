@@ -70,7 +70,13 @@ fn candidate_restores_saved_credential_when_probe_fails() {
     assert!(result.is_err());
     assert_eq!(generation(&host).unwrap(), saved);
     assert_eq!(
-        store().lock().unwrap().get(&key(&host)).unwrap().password.0,
+        store()
+            .lock()
+            .unwrap()
+            .get(&key(&host))
+            .unwrap()
+            .password
+            .expose(),
         "saved"
     );
     clear(&host).unwrap();
@@ -109,7 +115,13 @@ fn candidate_restores_same_endpoint_when_duplicate_host_is_dropped() {
     // Then: the endpoint's saved credential remains usable.
     assert_eq!(generation(&host).unwrap(), saved);
     assert_eq!(
-        store().lock().unwrap().get(&key(&host)).unwrap().password.0,
+        store()
+            .lock()
+            .unwrap()
+            .get(&key(&host))
+            .unwrap()
+            .password
+            .expose(),
         "saved"
     );
     clear(&host).unwrap();

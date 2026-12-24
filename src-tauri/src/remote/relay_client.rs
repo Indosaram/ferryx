@@ -23,13 +23,13 @@ use crate::remote::protocol::{
     WsBridgeOpen, WsBridgeReady, DAEMON_CAPABILITIES_HEADER, DAEMON_WS_BRIDGE_CAPABILITIES,
     SUPERVISOR_LEASE_CAPABILITY, SUPERVISOR_LEASE_V2_CAPABILITY, WS_BRIDGE_VERSION,
 };
+pub use ferryx_daemon_client::remote::relay_client::RelayControlHealth;
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::RwLock;
 use rand::Rng;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
-pub use ferryx_daemon_client::remote::relay_client::RelayControlHealth;
 
 type ControlSocket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;

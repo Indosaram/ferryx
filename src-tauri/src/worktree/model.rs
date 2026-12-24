@@ -1,9 +1,9 @@
+pub use ferryx_daemon_client::worktree::model::{OrcaWorktreeInfo, Worktree, WorktreeIdentity};
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::PathBuf;
 use thiserror::Error;
-pub use ferryx_daemon_client::worktree::model::{OrcaWorktreeInfo, Worktree, WorktreeIdentity};
 
 /// A linked worktree of a registered repository that lives outside its root jail.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

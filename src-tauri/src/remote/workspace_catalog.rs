@@ -1,11 +1,11 @@
 //! Private durable registration state, independent of GUI and SSH snapshots.
 use crate::{remote::machine_protocol::Availability, scoped_contracts::Epoch};
+pub use ferryx_daemon_client::remote::workspace_catalog::{CatalogProject, DesktopLocalProject};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
 };
-pub use ferryx_daemon_client::remote::workspace_catalog::{CatalogProject, DesktopLocalProject};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

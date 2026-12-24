@@ -17,9 +17,9 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::Response,
 };
+pub use ferryx_daemon_client::remote::dag_api::{DAG_SOCKET_TARGET, DAG_STREAM_CAPABILITY};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-pub use ferryx_daemon_client::remote::dag_api::{DAG_SOCKET_TARGET, DAG_STREAM_CAPABILITY};
 
 /// Per-frame ceiling. An oversized snapshot is reported and the stream closed,
 /// never truncated: a trimmed graph is indistinguishable from a corrupt one.

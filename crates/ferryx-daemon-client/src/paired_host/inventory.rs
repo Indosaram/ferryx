@@ -3,9 +3,9 @@
 //! No network calls, renderer state, or implicit process-global path resolution.
 
 use crate::scoped_contracts::Epoch;
+pub use ferryx_paired_host::PublishedOrigin;
 use serde::Deserialize;
 use serde::Serialize;
-pub use ferryx_paired_host::PublishedOrigin;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum InventoryError {

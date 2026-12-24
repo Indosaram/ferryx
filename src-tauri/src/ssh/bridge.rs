@@ -12,10 +12,11 @@ use crate::ssh::SshHost;
 #[cfg(any(unix, windows))]
 use crate::terminal::shell::ShellCommandPlan;
 use base64::prelude::*;
+pub use ferryx_daemon_client::ssh::bridge::RemoteCursor;
+pub use ferryx_daemon_client::ssh::bridge::SpawnParams;
 use ferryx_foundation::ipc_error::IpcError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
 #[cfg(windows)]
 use std::ffi::OsString;
 #[cfg(unix)]
@@ -26,8 +27,6 @@ use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
-pub use ferryx_daemon_client::ssh::bridge::SpawnParams;
-pub use ferryx_daemon_client::ssh::bridge::RemoteCursor;
 #[cfg(not(unix))]
 pub type RawFd = i32;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};

@@ -1,6 +1,7 @@
 //! Transient OpenSSH askpass credentials. Only a random capability crosses into
 //! child environment; passwords never enter argv, environment, or files.
 use super::{SshAuthMethod, SshHost};
+pub use ferryx_daemon_client::ssh::password::Password;
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use std::{
     collections::HashMap,
@@ -9,7 +10,6 @@ use std::{
     sync::{Mutex, OnceLock},
     time::Duration,
 };
-pub use ferryx_daemon_client::ssh::password::Password;
 
 struct Credential {
     password: Password,
@@ -44,9 +44,9 @@ fn error(message: &str) -> IpcError {
 fn validate_password(host: &SshHost, password: &Password) -> Result<(), IpcError> {
     super::direct::validate_host(host)?;
     if host.auth_method != SshAuthMethod::Password
-        || password.0.is_empty()
-        || password.0.len() > 4096
-        || password.0.contains(['\n', '\r', '\0'])
+        || password.expose().is_empty()
+        || password.expose().len() > 4096
+        || password.expose().contains(['\n', '\r', '\0'])
     {
         return Err(error("Enter a nonempty SSH password without line breaks"));
     }
@@ -199,7 +199,7 @@ fn serve(stream: &mut TcpStream) -> std::io::Result<()> {
         .find(|v| v.token.as_bytes() == token)
         .map(|v| v.password.clone());
     if let Some(password) = password {
-        stream.write_all(password.0.as_bytes())?;
+        stream.write_all(password.expose().as_bytes())?;
     }
     Ok(())
 }

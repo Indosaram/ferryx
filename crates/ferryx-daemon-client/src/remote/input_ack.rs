@@ -40,19 +40,19 @@ pub struct InputStreamKey {
 }
 
 impl InputStreamKey {
-    fn client_session(&self) -> (String, String) {
+    pub fn client_session(&self) -> (String, String) {
         (
             self.client_instance_id.clone(),
             self.backend_session_id.clone(),
         )
     }
 
-    fn snapshot_key(&self) -> String {
+    pub fn snapshot_key(&self) -> String {
         let json = serde_json::to_string(self).expect("InputStreamKey serializes to JSON");
         format!("{SNAPSHOT_KEY_PREFIX}{json}")
     }
 
-    fn from_snapshot_key(key: &str) -> Option<Self> {
+    pub fn from_snapshot_key(key: &str) -> Option<Self> {
         serde_json::from_str(key.strip_prefix(SNAPSHOT_KEY_PREFIX)?).ok()
     }
 }

@@ -29,7 +29,10 @@ use super::{AgentControlOp, TeamMachineOp};
 use crate::agent_detect::{
     refuse_unless_rollback_for, ProviderAdapter, ProviderCapability, ProviderRefusal,
 };
-pub use ferryx_daemon_client::agent_control::policy::{AUDIT_TEXT_MAX_CHARS, AgentControlSettings, AuditRecord, audit_op_name, audit_request, audit_session, audit_text};
+pub use ferryx_daemon_client::agent_control::policy::{
+    audit_op_name, audit_request, audit_session, audit_text, AgentControlSettings, AuditRecord,
+    AUDIT_TEXT_MAX_CHARS,
+};
 
 /// A person who typed in the pane inside this window blocks supervisor input.
 pub const HUMAN_TYPING_WINDOW_MS: u64 = 3_000;

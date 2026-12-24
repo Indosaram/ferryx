@@ -43,6 +43,9 @@ mod tests;
 
 pub use agent_surface::RemoteVaultAgentSurface;
 pub use broker::RemoteVaultBroker;
+pub use ferryx_daemon_client::vault::remote_lease::{
+    VaultLeaseGrantV1, VaultLeaseRequestV1, VaultRevokeV1, VAULT_REMOTE_LEASE_CAPABILITY,
+};
 pub use master::handle_remote_lease_request;
 pub use master_client::{MasterLeaseClient, PairedMasterLeaseClient};
 pub use pins::{
@@ -58,7 +61,6 @@ pub use revocation::{
     REVOCATION_RING_CAPACITY,
 };
 pub use seal::{open_lease_payload, seal_lease_payload, SealedLeasePayload, LEASE_SEAL_PREFIX};
-pub use ferryx_daemon_client::vault::remote_lease::{VAULT_REMOTE_LEASE_CAPABILITY, VaultLeaseGrantV1, VaultLeaseRequestV1, VaultRevokeV1};
 
 /// One unsealed remote lease held solely in zeroizing memory.
 pub struct ZeroizingRemoteGrant {

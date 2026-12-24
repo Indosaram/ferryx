@@ -49,7 +49,7 @@ impl RemoteGatewayConfig {
         RemoteRestartPolicy::RestoreListener
     }
 
-    fn persisted_snapshot(&self) -> PersistedRemoteGatewayConfig {
+    pub fn persisted_snapshot(&self) -> PersistedRemoteGatewayConfig {
         PersistedRemoteGatewayConfig {
             mode: self.mode,
             port: self.port,
@@ -63,11 +63,11 @@ impl RemoteGatewayConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedRemoteGatewayConfig {
-    mode: RemoteNetworkMode,
-    port: u16,
-    allow_control: bool,
+    pub mode: RemoteNetworkMode,
+    pub port: u16,
+    pub allow_control: bool,
     #[serde(default)]
-    restart_policy: RemoteRestartPolicy,
+    pub restart_policy: RemoteRestartPolicy,
     #[serde(default)]
-    relay_url: Option<String>,
+    pub relay_url: Option<String>,
 }

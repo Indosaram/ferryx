@@ -7,10 +7,9 @@ use crate::ssh::direct;
 use crate::ssh::helper_runtime::hygiene::drain;
 use crate::ssh::runtime::{self, RemoteEnvironment, RemoteExecutor, RemotePlatform};
 use crate::ssh::SshHost;
-use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
-use serde::{Deserialize, Serialize};
-use std::time::Duration;
 pub use ferryx_daemon_client::ssh::helper_setup::HelperLocation;
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
+use std::time::Duration;
 
 /// Budget for each drain script: the survey asks every live helper for `pty.list` (bounded per
 /// helper on the host), the action waits for each stopped helper to exit.

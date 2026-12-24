@@ -46,8 +46,8 @@ use crate::remote::browser_backend::{
     RemoteBrowserSessionSummary,
 };
 use crate::remote::browser_protocol::BrowserSubscribeOptions;
-use ferryx_foundation::ipc_error::IpcError;
 pub use ferryx_daemon_client::remote::headless_browser_backend::HEADLESS_BROWSER_CAPABILITY;
+use ferryx_foundation::ipc_error::IpcError;
 
 /// The engine profile of headless tabs, and the name of its data directory.
 pub const HEADLESS_PROFILE_ID: &str = "remote-headless";

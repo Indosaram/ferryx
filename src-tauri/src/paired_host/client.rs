@@ -3,15 +3,18 @@ use super::{
     inventory::{AuthStatus, CredentialLease, GrantScope, HostView},
     projects,
     reachability::ReachabilityState,
-    service::{PairedHostService, ServiceError},
+    service::PairedHostService,
 };
 use crate::{remote::machine_protocol as m, scoped_contracts::Epoch};
-use reqwest::{Method, Url};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::time::Duration;
-pub use ferryx_daemon_client::paired_host::client::{DiscoveredRepo, DiscoveredRepos, Operation, OperationRequest, OperationResponse, OperationResult};
-use ferryx_daemon_client::paired_host::client::{Result, Route};
 pub(crate) use ferryx_daemon_client::paired_host::client::CHAT_TURN_TOO_LARGE;
+pub use ferryx_daemon_client::paired_host::client::{
+    DiscoveredRepo, DiscoveredRepos, Operation, OperationRequest, OperationResponse,
+    OperationResult,
+};
+use ferryx_daemon_client::paired_host::client::{Result, Route};
+use reqwest::{Method, Url};
+use serde::{de::DeserializeOwned, Deserialize};
+use std::time::Duration;
 
 /// Rewrites host workspace ids into desktop ids. Rows are bounded by the host's caps.
 #[allow(clippy::result_large_err)]
@@ -44,16 +47,6 @@ pub(crate) fn discovered_repos(host: &str, rows: m::Repositories) -> Result<Disc
     })
 }
 pub use ferryx_paired_host::ClientError;
-impl From<ServiceError> for ClientError {
-    fn from(e: ServiceError) -> Self {
-        Self::local(&e.code)
-    }
-}
-impl From<super::inventory::InventoryError> for ClientError {
-    fn from(e: super::inventory::InventoryError) -> Self {
-        ServiceError::from(e).into()
-    }
-}
 /// `^[A-Z0-9_]{1,64}$`: the shape of every wire error code.
 fn is_wire_code(code: &str) -> bool {
     (1..=64).contains(&code.len())

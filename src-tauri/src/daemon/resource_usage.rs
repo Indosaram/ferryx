@@ -15,9 +15,11 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub use ferryx_daemon_client::daemon::resource_usage::{
+    HostResourceSnapshot, MemoryPressureLevel, ProcessListSnapshot, ProcessResourceInfo,
+    ProcessResourceUsage, SessionResourceUsage,
+};
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
-pub use ferryx_daemon_client::daemon::resource_usage::{HostResourceSnapshot, MemoryPressureLevel, ProcessListSnapshot, ProcessResourceInfo, ProcessResourceUsage, SessionResourceUsage};
 
 /// Maximum number of host-wide processes returned in one snapshot.
 pub const MAX_REPORTED_PROCESSES: usize = 1000;

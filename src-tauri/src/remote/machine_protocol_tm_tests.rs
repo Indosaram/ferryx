@@ -1,6 +1,7 @@
 // The team-machine golden wire fixture spans the machine protocol and the gateway's own messages,
 // so it is checked here, above both.
 use super::*;
+use serde::Serialize;
 use serde_json::{json, Value};
 
 const TM_WIRE_GOLDEN: &str = include_str!("fixtures/tm_wire_golden.json");
