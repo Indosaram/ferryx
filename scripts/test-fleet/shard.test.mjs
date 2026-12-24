@@ -223,6 +223,50 @@ test("hostScript fails when git reports success but leaves the submodule empty",
   }
 });
 
+test("hostScript checks out a submodule when the canonical clone's copy is shallow", () => {
+  const f = setupLocalMirrorFixture();
+  try {
+    // What scripts/provision-linux-build-host.sh leaves: a --depth 1 submodule and a remote URL.
+    const url = "https://fleet.invalid/ghostty.git";
+    const sub = join(f.canonical, "src-tauri", "vendor", "ghostty");
+    writeFileSync(join(f.upstream, "build.zig"), "// ghostty v2\n");
+    gitCmd(f.upstream, ["add", "-A"]);
+    gitCmd(f.upstream, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "ghostty v2"]);
+    rmSync(sub, { recursive: true, force: true });
+    gitCmd(f.canonical, ["clone", "-q", "--depth", "1", `file://${f.upstream}`, sub]);
+    expect(gitCmd(sub, ["rev-parse", "--is-shallow-repository"])).toBe("true");
+    gitCmd(f.canonical, ["config", "-f", ".gitmodules", "submodule.src-tauri/vendor/ghostty.url", url]);
+    gitCmd(f.canonical, ["config", "submodule.src-tauri/vendor/ghostty.url", url]);
+    gitCmd(f.canonical, ["add", ".gitmodules"]);
+    gitCmd(f.canonical, ["update-index", "--cacheinfo", `160000,${gitCmd(sub, ["rev-parse", "HEAD"])},src-tauri/vendor/ghostty`]);
+    gitCmd(f.canonical, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "remote submodule"]);
+
+    const s = hostScript({ sha: gitCmd(f.canonical, ["rev-parse", "HEAD"]), shards: 24, index: [0], slug: "fleet-test-shallow" });
+    const r = Bun.spawnSync(["bash", "-c", s], {
+      env: {
+        ...process.env,
+        HOME: f.home,
+        FERRYX_CANONICAL_ROOT: f.canonical,
+        PATH: `${f.bin}:${process.env.PATH}`,
+        BUN_CALLS: f.calls,
+        CHECKED_OUT: f.checkedOut,
+        FFMPEG_DIR: "",
+        // Serves the remote URL from the fixture, for this process tree only.
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: `url.file://${f.upstream}.insteadOf`,
+        GIT_CONFIG_VALUE_0: url,
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(r.stderr.toString()).not.toContain("fleet: ");
+    expect(r.exitCode).toBe(0);
+    expect(readFileSync(f.checkedOut, "utf8")).toContain("OK_SUBMODULE");
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
 // Runs the real picker against a roster in a private HOME, with ssh answering the probe.
 // hosts: name -> [roster floors, load, free RAM in GB]
 function pick(hosts, env = {}) {
@@ -256,6 +300,15 @@ test("a roster floor cannot lower the RAM a fleet host job needs", () => {
   expect(refused.err).toContain("freeRAM=12G/min=16G");
   expect(pick({ a: ["3 4", 0, 16] }, hostEnv({})).host).toBe("a");
   expect(pick({ a: ["3 24", 0, 20] }, hostEnv({})).code).toBe(3);
+});
+
+test("a MIN_FREE_GB that is not a whole number still holds as the minimum", () => {
+  const small = { a: ["", 0, 12] };
+  for (const MIN_FREE_GB of ["32.5", "32G"]) {
+    expect(pick(small, { MIN_FREE_GB }).code).toBe(3);
+    expect(pick({ a: ["", 0, 20] }, hostEnv({ MIN_FREE_GB })).code).toBe(3);
+  }
+  expect(pick({ a: ["", 0, 40] }, { MIN_FREE_GB: "32.5" }).host).toBe("a");
 });
 
 test("a named test host is the only candidate and is still claimed", () => {

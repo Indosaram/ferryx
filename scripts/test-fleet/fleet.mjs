@@ -61,8 +61,12 @@ async function onGha(groups, { sha, os, shards, dir, workflowRef, tag }) {
   return readResults(out);
 }
 
+// The submodule checkout the batch gate uses too.
+const SUBMODULE_LIB = readFileSync(join(import.meta.dir, "../lib/batch-setup.sh"), "utf8");
+
 export function hostScript({ sha, shards, index, slug }) {
   return `set -e
+${SUBMODULE_LIB}
 c=""
 for cand in "\${FERRYX_CANONICAL_ROOT:-}" "$HOME/code/ferryx" "$HOME/code/project/ferryx" "$HOME/ferryx"; do
   [ -n "$cand" ] && [ -d "$cand/.git" ] && { c="$cand"; break; }
@@ -89,30 +93,12 @@ if [ -f .gitmodules ]; then
           echo "fleet: missing submodule source for $p at $url" >&2
           exit 1
         fi
-        if ! git -c protocol.file.allow=always submodule update -q --init --recursive "$p"; then
-          if [ -n "$mod_url" ] && [ "$mod_url" != "$url" ]; then
-            gitdir="$(git rev-parse --absolute-git-dir)"
-            rm -rf "$gitdir/modules/$p" "$w/$p" && mkdir -p "$w/$p"
-            git -c protocol.file.allow=always -c "$key.url=$mod_url" \\
-              submodule update -q --init --recursive --depth 1 "$p" || {
-              echo "fleet: failed to check out submodule $p from $url or $mod_url" >&2
-              exit 1
-            }
-          else
-            echo "fleet: failed to check out submodule $p from $url" >&2
-            exit 1
-          fi
-        fi
-        ;;
-      *)
-        ref=""
-        [ ! -e "$c/$p/.git" ] || ref="--reference=$c/$p"
-        git -c protocol.file.allow=always submodule update -q --init --recursive --depth 1 \${ref:+"$ref"} "$p" || {
-          echo "fleet: failed to check out submodule $p from $url" >&2
-          exit 1
-        }
         ;;
     esac
+    fx_submodule_checkout "$c" "$p" || {
+      echo "fleet: failed to check out submodule $p from $url" >&2
+      exit 1
+    }
     [ -e "$w/$p/.git" ] || {
       echo "fleet: submodule $p was not checked out from $url" >&2
       exit 1
