@@ -8,7 +8,7 @@
 use std::{
     cell::Cell,
     sync::{
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
         mpsc, Arc,
     },
     thread::{self, JoinHandle},
@@ -20,7 +20,7 @@ use pipewire::{self as pw, properties::properties, spa};
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::virtual_mic::{
-    samples_duration, write_block, SinkFeed, UnderrunLog, VirtualMicSink, MIC_BLOCK_SAMPLES,
+    queue_wait, write_block, SinkFeed, UnderrunLog, VirtualMicSink, MIC_BLOCK_SAMPLES,
     MIC_SAMPLE_RATE, RING_SAMPLES,
 };
 
@@ -36,6 +36,7 @@ pub struct PipeWireMicSink {
     worker: Option<Worker>,
     underruns: UnderrunLog,
     overflowed: Arc<AtomicBool>,
+    cycle: Arc<AtomicUsize>,
 }
 
 struct Worker {
@@ -69,6 +70,7 @@ impl PipeWireMicSink {
         let feed = SinkFeed::default();
         let underruns = feed.underruns();
         let overflowed = feed.overflowed();
+        let cycle = feed.cycle();
         let state = Arc::new(AtomicU8::new(MicSinkState::Failed as u8));
         let (quit, quit_rx) = pw::channel::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
@@ -103,6 +105,7 @@ impl PipeWireMicSink {
                 worker: Some(worker),
                 underruns: UnderrunLog::new(underruns),
                 overflowed,
+                cycle,
             },
             Ok(reported) => {
                 worker.stop();
@@ -123,6 +126,7 @@ impl PipeWireMicSink {
             worker: None,
             underruns: UnderrunLog::default(),
             overflowed: Arc::default(),
+            cycle: Arc::default(),
         }
     }
 }
@@ -142,7 +146,10 @@ impl VirtualMicSink for PipeWireMicSink {
 
     fn queued(&self) -> Duration {
         self.producer.as_ref().map_or(Duration::ZERO, |producer| {
-            samples_duration(RING_SAMPLES - producer.slots())
+            queue_wait(
+                RING_SAMPLES - producer.slots(),
+                self.cycle.load(Ordering::Relaxed),
+            )
         })
     }
 }

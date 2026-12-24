@@ -410,6 +410,17 @@ fn pipewire_virtual_mic_lifecycle() {
 }
 
 #[test]
+fn pipewire_virtual_mic_reports_no_wait_while_nothing_records() {
+    let watcher = GraphWatcher::start();
+    let (mut sink, _) = open_ready(&watcher, &unique_node_name());
+    for _ in 0..100 {
+        sink.write_10ms(&[0.25; MIC_BLOCK_SAMPLES]);
+    }
+    let queued = sink.queued();
+    assert!(queued <= Duration::from_millis(20), "queued {queued:?}");
+}
+
+#[test]
 fn unreachable_pipewire_reports_unsupported_without_panicking() {
     const CHILD: &str = "FERRYX_VIRTUAL_MIC_UNREACHABLE_CHILD";
     if env::var_os(CHILD).is_some() {

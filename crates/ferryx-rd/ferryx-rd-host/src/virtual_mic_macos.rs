@@ -23,7 +23,7 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use tracing::warn;
 
 use crate::virtual_mic::{
-    samples_duration, write_block, SinkFeed, UnderrunLog, VirtualMicSink, MIC_BLOCK_SAMPLES,
+    queue_wait, write_block, SinkFeed, UnderrunLog, VirtualMicSink, MIC_BLOCK_SAMPLES,
     RING_SAMPLES,
 };
 use crate::virtual_mic_default::{AudioChange, AudioInputs};
@@ -394,6 +394,7 @@ pub struct HalMicSink {
     state: MicSinkState,
     underruns: UnderrunLog,
     overflowed: Arc<AtomicBool>,
+    cycle: Arc<AtomicUsize>,
 }
 
 impl HalMicSink {
@@ -426,6 +427,7 @@ impl HalMicSink {
         let feed = SinkFeed::default();
         let underruns = feed.underruns();
         let overflowed = feed.overflowed();
+        let cycle = feed.cycle();
         let consumer = Box::into_raw(Box::new((consumer, feed)));
         let mut proc_id = None;
         // SAFETY: `consumer` stays valid until `Running` (or the failure path
@@ -456,6 +458,7 @@ impl HalMicSink {
             state: MicSinkState::Ready,
             underruns: UnderrunLog::new(underruns),
             overflowed,
+            cycle,
         }
     }
 
@@ -466,6 +469,7 @@ impl HalMicSink {
             state,
             underruns: UnderrunLog::default(),
             overflowed: Arc::default(),
+            cycle: Arc::default(),
         }
     }
 }
@@ -497,7 +501,10 @@ impl VirtualMicSink for HalMicSink {
         self.producer
             .as_ref()
             .map_or(std::time::Duration::ZERO, |producer| {
-                samples_duration(RING_SAMPLES - producer.slots())
+                queue_wait(
+                    RING_SAMPLES - producer.slots(),
+                    self.cycle.load(Ordering::Relaxed),
+                )
             })
     }
 }
