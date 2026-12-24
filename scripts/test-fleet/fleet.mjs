@@ -364,7 +364,7 @@ async function cleanup(ctx, providers) {
       else console.log(`fleet: cannot list ${provider}: ${e.message}`);
     }
   }
-  if (!ctx.store) return leftovers;
+  if (!ctx.store) return ctx.built ? [...leftovers, `R2 object ${ctx.built.key} cannot be deleted without R2 keys`] : leftovers;
   try {
     const keys = async () => ((await ctx.store.list({ prefix: `${PREFIX}/${ctx.tag}` })).contents ?? []).map(o => o.key);
     for (const key of await keys()) await ctx.store.delete(key);
@@ -425,7 +425,8 @@ async function main() {
   const ctx = { sha, os: o.os, shards: o.shards, dir, tag, ttl: o.ttl, workflowRef: o["workflow-ref"], bundle: `${PREFIX}/${tag}/fleet.tgz`, seq: 0, runs: new Set(), boxes: new Map(), leftovers: [], sandboxRuns: new Set(), procs: new Set(), signals: new EventEmitter() };
   const needsBundle = jobs.some(j => j.kind === "build");
   let unusable;
-  if (needsBundle && providers.length) {
+  // A runner puts the bundle into R2 even without a sandbox lane, so the cleanup needs the store.
+  if (needsBundle) {
     try {
       ctx.store = r2();
     } catch (e) {
