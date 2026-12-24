@@ -3687,7 +3687,6 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "ferryx-agent-control-proto",
- "ferryx-core",
  "ferryx-foundation",
  "ferryx-hub",
  "ferryx-remote-chat",
