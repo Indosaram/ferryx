@@ -12,6 +12,7 @@ import * as attachTunnelModule from "./attachTunnel";
 import { TunnelError, type TunnelResponse, type TunnelTransport } from "./attachTunnel";
 import * as accountAttachModule from "./accountAttach";
 import { remoteHostStore } from "../state/remoteHostStore";
+import { ACCOUNT_ORIGIN_HEALTH_PATH } from "./PairingPage";
 import * as cookieAuthModule from "./cookieAuth";
 import { CSRF_HEADER, setActiveCookieSession, WEB_LOGIN_SESSION_PATH } from "./cookieAuth";
 
@@ -243,12 +244,14 @@ describe("RemoteApp computer drawer on a relay page", () => {
   });
 
   it.each([
-    { page: "a relay page", url: "/?relay=1", localOffered: false },
-    { page: "a direct gateway page", url: "/", localOffered: true },
-  ])("offers This computer in the drawer only when $page is not the relay", async ({ url, localOffered }) => {
+    { page: "a relay page", localOffered: false },
+    { page: "a direct gateway page", localOffered: true },
+  ])("offers This computer in the drawer only when $page is not the relay", async ({ localOffered }) => {
     // Given a paired shell opened on the page
-    window.history.replaceState(null, "", url);
-    vi.stubGlobal("fetch", ticketed(vi.fn<typeof fetch>().mockResolvedValue(jsonResponse(baseState))));
+    vi.stubGlobal("fetch", ticketed(vi.fn<typeof fetch>(async (input) => {
+      if (!String(input).endsWith(ACCOUNT_ORIGIN_HEALTH_PATH)) return jsonResponse(baseState);
+      return localOffered ? new Response("<!doctype html>", { status: 404 }) : Response.json({ status: "ok" });
+    })));
     render(<RemoteApp />);
     await screen.findByTestId("mobile-top-bar");
 
@@ -258,7 +261,7 @@ describe("RemoteApp computer drawer on a relay page", () => {
     await screen.findByTestId("mobile-host-drawer");
 
     // Then the page-origin computer is listed only where the page origin is a computer
-    expect(screen.queryByTestId("mobile-host-option-local") !== null).toBe(localOffered);
+    await waitFor(() => expect(screen.queryByTestId("mobile-host-option-local") !== null).toBe(localOffered));
   });
 });
 

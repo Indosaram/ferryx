@@ -118,10 +118,7 @@ describe("deviceIdentity", () => {
           }), { status: 200, headers: { "Content-Type": "application/json" } }));
           await completed;
         });
-        expect(onPaired).toHaveBeenCalledExactlyOnceWith("mock-token-xyz", {
-          machineId: "m-123",
-          displayName: "Host",
-        });
+        expect(onPaired).toHaveBeenCalledExactlyOnceWith("mock-token-xyz");
       } finally {
         clearTimeout(deadline);
         cleanup();

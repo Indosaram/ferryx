@@ -3,8 +3,8 @@ import { listen } from "@tauri-apps/api/event";
 import { bootTrace } from "./tauri";
 import { remoteHostKey, remoteHostStore, REMOTE_HOST_STORAGE_KEY, type HostEndpoint, type RemoteHostStore } from "../state/remoteHostStore";
 
-// The built-in relay is the product default: pairing must work with the PIN
-// alone. Existing legacy identities remain on their original relay.
+// The built-in relay is the product default. Existing legacy identities remain on their
+// original relay.
 export const DEFAULT_RELAY_ORIGIN = "https://relay.ferryx.dev";
 export const DEFAULT_MACHINE_LABEL = "Machine";
 
@@ -21,7 +21,6 @@ export interface HostView {
   publishedOrigins?: { kind: string; origin: string; observedAt: number }[];
 }
 export interface MigrationReceipt { hostId: string; generation: string }
-export interface PairHostRequest { relayOrigin: string; pin: string; displayLabel: string }
 export interface LegacyCredentialRequest { relayOrigin: string; machineId: string; displayLabel: string; deviceToken: string }
 /** Account grant redeemed inside the daemon's own encrypted tunnel; the device key never leaves Rust. */
 export interface RedeemGrantRequest {
@@ -47,10 +46,6 @@ export interface PairedHostError {
   retryable: boolean;
 }
 
-export type PairResult =
-  | { ok: true; host: HostEndpoint }
-  | { ok: false; error: PairedHostError };
-
 export interface InventoryChangeEvent {
   type: "update" | "forget" | "reset" | "reconnect" | "pair" | "migrate" | "revoke";
   host?: HostView;
@@ -66,7 +61,7 @@ export function extractPairedHostError(err: unknown): PairedHostError {
     if (typeof obj.code === "string") {
       const code = obj.code;
       const rawMessage = typeof obj.message === "string" ? obj.message : code;
-      // Sanitize: ensure credentials (PINs, tokens) are never leaked in message
+      // Sanitize: ensure credentials (pairing codes, tokens) are never leaked in message
       const message = rawMessage
         .replace(/[0-9a-fA-F]{32,}/g, "[REDACTED]")
         .replace(/\b[0-9]{6}\b/g, "[REDACTED]");
@@ -93,9 +88,6 @@ export function extractPairedHostError(err: unknown): PairedHostError {
 
 function isRetryableCode(code: string): boolean {
   switch (code) {
-    case "PIN_EXPIRED":
-    case "EXPIRED_PIN":
-    case "INVALID_PIN":
     case "WRONG_RELAY":
     case "INVALID_RELAY_ORIGIN":
     case "MACHINE_GRANT_REQUIRED":
@@ -127,7 +119,6 @@ function sanitizeErrorDetails(value: unknown): Record<string, string> | undefine
 export interface PairedHostCommands {
   list(): Promise<HostView[]>;
   capabilities(): Promise<PairedHostCapabilities>;
-  pair(request: PairHostRequest): Promise<HostView>;
   forget(request: MigrationReceipt): Promise<void>;
   migrate(request: LegacyCredentialRequest): Promise<MigrationReceipt>;
   read(request: MigrationReceipt): Promise<HostView>;
@@ -175,7 +166,6 @@ export const nativePairedHostCommands: PairedHostCommands = {
     const answer = await command<PairedHostCapabilities>("paired_host_capabilities");
     return { ...answer, pairedHostE2EV1: typeof answer.pairedHostE2EV1 === "boolean" ? answer.pairedHostE2EV1 : false };
   },
-  pair: request => command("paired_host_pair", request),
   forget: request => command("paired_host_forget", request),
   migrate: request => command("paired_host_migrate_legacy", request),
   read: request => command("paired_host_read", request),
@@ -221,73 +211,6 @@ export function normalizeRelayOrigin(value: string): string {
   } catch (err) {
     if (err instanceof Error && err.message === "INVALID_RELAY_ORIGIN") throw err;
     throw new Error("INVALID_RELAY_ORIGIN");
-  }
-}
-
-export interface ParsedPairingInvite {
-  pin?: string;
-  relayOrigin?: string;
-}
-
-function validPin(value: string | null): string | undefined {
-  return value !== null && /^[0-9]{6}$/.test(value) ? value : undefined;
-}
-
-export function parsePairingInvite(input: string): ParsedPairingInvite | null {
-  if (!input || typeof input !== "string") return null;
-  const trimmed = input.trim();
-  if (!trimmed.includes("://") && !trimmed.startsWith("#pair=")) return null;
-
-  try {
-    if (trimmed.startsWith("#pair=")) {
-      const hashParams = new URLSearchParams(trimmed.slice(1));
-      const pin = validPin(hashParams.get("pair"));
-      const relayParam = hashParams.get("relay");
-      let relayOrigin: string | undefined;
-      if (relayParam) {
-        try { relayOrigin = normalizeRelayOrigin(relayParam); } catch {}
-      }
-      return { pin, relayOrigin };
-    }
-
-    const url = new URL(trimmed);
-    const isLoopback = url.hostname === "localhost" || url.hostname === "127.0.0.1" || url.hostname === "::1" || url.hostname === "[::1]";
-    if (url.protocol !== "https:" && !(url.protocol === "http:" && isLoopback)) {
-      return null;
-    }
-
-    let pin: string | undefined;
-    let relayOrigin: string | undefined;
-
-    if (url.hash) {
-      const hash = url.hash.replace(/^#/, "");
-      const hashParams = new URLSearchParams(hash);
-      pin = validPin(hashParams.get("pair"));
-      const r = hashParams.get("relay");
-      if (r) {
-        try { relayOrigin = normalizeRelayOrigin(r); } catch {}
-      }
-    }
-
-    // The pairing PIN is accepted from the fragment only: a query string is sent to the
-    // server and lands in access logs, history and Referer headers.
-    if (url.search) {
-      const r = url.searchParams.get("relay");
-      if (r && !relayOrigin) {
-        try { relayOrigin = normalizeRelayOrigin(r); } catch {}
-      }
-    }
-
-    if (!relayOrigin) {
-      try {
-        relayOrigin = normalizeRelayOrigin(url.origin);
-      } catch {}
-    }
-
-    if (!pin && !relayOrigin) return null;
-    return { pin, relayOrigin };
-  } catch {
-    return null;
   }
 }
 
@@ -551,58 +474,6 @@ export function createPairedHostInventory(store: RemoteHostStore, commands = nat
     }
   }
 
-  async function pair(request: PairHostRequest, onPaired?: (host: HostEndpoint) => void): Promise<PairResult> {
-    const started = ++revision;
-    try {
-      const relayOrigin = origin(request.relayOrigin);
-      const host = endpoint(await commands.pair({ ...request, relayOrigin }));
-      if (host.relayOrigin !== relayOrigin) {
-        return {
-          ok: false,
-          error: {
-            code: "STALE_HOST_GENERATION",
-            message: "Credentials changed during this request. Refresh the inventory and retry.",
-            retryable: true,
-          },
-        };
-      }
-      if (started !== revision) {
-        // R3-N3: native event arrival during the IPC round-trip increments revision;
-        // if the store already reflects this exact host, active paired auth, and generation, accept it.
-        const current = store.getState().hosts[host.hostId];
-        const isSelfUpdate = current &&
-          current.generation === host.generation &&
-          current.authStatus === "paired" &&
-          current.machineId === host.machineId;
-        if (!isSelfUpdate) {
-          return {
-            ok: false,
-            error: {
-              code: "STALE_HOST_GENERATION",
-              message: "Credentials changed during this request. Refresh the inventory and retry.",
-              retryable: true,
-            },
-          };
-        }
-      }
-      fencedGenerations.set(host.hostId, BigInt(host.generation!));
-      tombstones.delete(host.hostId);
-      revokedGenerations.delete(host.hostId);
-      store.upsertHost(host);
-      onPaired?.(host);
-      return { ok: true, host };
-    } catch (err) {
-      const structured = extractPairedHostError(err);
-      return { ok: false, error: structured };
-    }
-  }
-
-  /** Deprecated boolean shim for backwards compatibility with external callers */
-  async function pairBoolean(request: PairHostRequest, onPaired?: (host: HostEndpoint) => void): Promise<boolean> {
-    const result = await pair(request, onPaired);
-    return result.ok;
-  }
-
   async function forget(hostId: string): Promise<boolean> {
     const host = store.getState().hosts[hostId];
     if (!host?.generation) return false;
@@ -677,8 +548,6 @@ export function createPairedHostInventory(store: RemoteHostStore, commands = nat
   }
   return {
     refresh,
-    pair,
-    pairBoolean,
     forget,
     capture,
     migrateLegacy,

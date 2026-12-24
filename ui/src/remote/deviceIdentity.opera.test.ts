@@ -83,9 +83,7 @@ describe("Windows Opera device suggestion", () => {
       });
 
       // Then: real JSON response processing completes and the request retains identity/edit.
-      expect(onPaired).toHaveBeenCalledExactlyOnceWith("p28-token", {
-        machineId: "p28-host", displayName: "P28 Host",
-      });
+      expect(onPaired).toHaveBeenCalledExactlyOnceWith("p28-token");
       expect(fetchMock).toHaveBeenCalledExactlyOnceWith("/api/v1/pair/exchange", {
         method: "POST",
         headers: { "Content-Type": "application/json" },

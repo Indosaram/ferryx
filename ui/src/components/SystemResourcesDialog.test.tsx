@@ -1137,7 +1137,7 @@ describe("SystemResourcesDialog process viewer and kill", () => {
 
     fireEvent.click(within(byLabel("box-legacy")).getByRole("tab", { name: /Processes/ }));
     expect(await within(byLabel("box-legacy")).findByTestId("process-list-notice")).toHaveTextContent(
-      "Re-pair box-legacy over end-to-end encryption to inspect and terminate processes.",
+      "box-legacy was added with a method Ferryx no longer supports. Add it again with your Ferryx account.",
     );
 
     fireEvent.click(within(byLabel("box-e2e")).getByRole("tab", { name: /Processes/ }));

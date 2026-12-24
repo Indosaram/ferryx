@@ -5797,6 +5797,8 @@ mod transport {
     pub const RD_HOST_OFFLINE: &str = "RD_HOST_OFFLINE";
     pub const RD_HOST_DISABLED: &str = "RD_HOST_DISABLED";
     pub const RD_PERMISSION_REQUIRED: &str = "RD_PERMISSION_REQUIRED";
+    /// The stored pairing predates end-to-end keys, so the machine has to be added again.
+    pub const RD_REPAIR_REQUIRED: &str = "RD_REPAIR_REQUIRED";
     pub const RD_NOT_FOUND: &str = "RD_NOT_FOUND";
     pub const RD_CONNECT_FAILED: &str = "RD_CONNECT_FAILED";
 
@@ -5824,10 +5826,10 @@ mod transport {
                 RD_UNSUPPORTED,
                 "That machine's Ferryx does not offer remote desktop",
             ),
+            ("REPAIR_REQUIRED", _) => (RD_REPAIR_REQUIRED, crate::paired_host::service::ADD_AGAIN_MESSAGE),
             ("MACHINE_ACCESS_REQUIRED", _)
             | ("PERMISSION_DENIED", _)
             | ("UNAUTHORIZED", _)
-            | ("REPAIR_REQUIRED", _)
             | ("PAIRED_HOST_STALE_GENERATION", _) => (
                 RD_PERMISSION_REQUIRED,
                 "Remote desktop needs a current Machine pairing with control access",

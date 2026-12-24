@@ -83,7 +83,6 @@ function createInventory() {
   const commands: PairedHostCommands = {
     list: vi.fn(async () => views),
     capabilities: vi.fn().mockResolvedValue({ pairedHostInventoryV1: true, pairedDaemonProxyV1: true }),
-    pair: vi.fn(),
     forget: vi.fn(async ({ hostId }: { hostId: string }) => {
       views = views.filter((view) => view.hostId !== hostId);
     }),

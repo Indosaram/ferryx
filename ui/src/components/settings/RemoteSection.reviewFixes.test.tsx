@@ -54,7 +54,6 @@ function createInventory(initialHosts: HostView[] = []) {
   const commands: PairedHostCommands = {
     list: vi.fn().mockResolvedValue(initialHosts),
     capabilities: vi.fn().mockResolvedValue({ pairedHostInventoryV1: true, pairedDaemonProxyV1: true }),
-    pair: vi.fn(),
     forget: vi.fn().mockResolvedValue(true),
     migrate: vi.fn(),
     read: vi.fn(),

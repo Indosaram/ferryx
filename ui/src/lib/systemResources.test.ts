@@ -328,7 +328,7 @@ describe("systemResources", () => {
     expect(formatProcessKillError({ code: "PERMISSION_DENIED" })).toContain("Permission denied");
     expect(formatProcessKillError({ code: "DAEMON_UPGRADE_REQUIRED" })).toContain("background service");
     expect(formatProcessKillError({ code: "PAIRED_HOST_CAPABILITY_UNAVAILABLE" })).toContain("Update Ferryx");
-    expect(formatProcessKillError({ code: "REPAIR_REQUIRED" })).toContain("Re-pair");
+    expect(formatProcessKillError({ code: "REPAIR_REQUIRED" })).toContain("Add it again");
     expect(formatProcessKillError({ code: "HOST_UNAVAILABLE" })).toContain("Could not reach");
     expect(formatProcessKillError({ code: "UNKNOWN_OTHER", message: "custom error" })).toBe("custom error");
     expect(formatProcessKillError(null)).toBe("Failed to terminate process.");

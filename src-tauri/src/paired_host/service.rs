@@ -358,6 +358,10 @@ type VerificationGate = Arc<
     >,
 >;
 
+/// Told to the owner of a machine whose stored pairing has no end-to-end key.
+pub const ADD_AGAIN_MESSAGE: &str =
+    "This machine was added with a method Ferryx no longer supports. Add it again with your account.";
+
 #[derive(Clone)]
 pub struct PairedHostService {
     inventory: Arc<Mutex<Owner>>,
@@ -825,7 +829,7 @@ impl PairedHostService {
     }
     /// Records what the host advertised about itself during a round-trip that just succeeded.
     ///
-    /// Best-effort by construction: the pairing or migration it follows has already been
+    /// Best-effort by construction: the pairing it follows has already been
     /// committed, so a refused publication (a concurrent re-pair bumped the generation) must
     /// not fail the caller. The origins are only a routing hint, and the relay still covers a
     /// host whose hints could not be stored.
@@ -942,7 +946,7 @@ impl PairedHostService {
     pub async fn migrate_legacy(&self, _request: MigrationRequest) -> Result<MigrationReceipt> {
         Err(ServiceError {
             code: "REPAIR_REQUIRED".into(),
-            message: "This machine was added with a method Ferryx no longer supports. Add it again with your account.".into(),
+            message: ADD_AGAIN_MESSAGE.into(),
             details: None,
             retryable: Some(false),
         })

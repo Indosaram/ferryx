@@ -7,7 +7,7 @@ import { suggestDeviceName } from "./deviceIdentity";
 import { CrossfadeSlot, SUCCESS_CHECK_DRAW_MS, SuccessCheck } from "./motionPrimitives";
 import { userFacingError } from "./userFacingError";
 
-/** Path of the phone pairing entry; the desktop's QR code opens it. */
+/** Path of the code entry a machine's own gateway serves; the desktop's local-network QR opens it. */
 export const PAIR_ROUTE_PATH = "/pair";
 
 /** The account API's health route; the same path `resolveAccountOrigin` probes. */
@@ -15,11 +15,6 @@ export const ACCOUNT_ORIGIN_HEALTH_PATH = "/api/account/v1/health";
 
 export function isPairRoute(pathname: string): boolean {
   return pathname.replace(/\/+$/, "") === PAIR_ROUTE_PATH;
-}
-
-/** `?relay=1` marks a link the desktop generated for a relay; a direct gateway never adds it. */
-export function relayEntryRequested(search: string): boolean {
-  return new URLSearchParams(search).get("relay") === "1";
 }
 
 /** True only for the product relay origin: a desktop's own gateway origin is never the relay. */
@@ -43,20 +38,6 @@ export async function servesAccountApi(origin: string): Promise<boolean> {
   }
 }
 
-/** A 2xx exchange that answered without the host identity this origin needs to store a host. */
-export class PairingCompletionError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "PairingCompletionError";
-  }
-}
-
-export const RELAY_CODE_UNKNOWN =
-  "That code didn't work. Check that Remote access is on in Ferryx on your computer, then get a new code.";
-
-export const RELAY_PAIRING_INCOMPLETE =
-  "That code paired, but the relay didn't say which computer it belongs to. Get a new code from Ferryx on your computer and try again.";
-
 /** The structured fields of a refused pair exchange: the machine `code` and `details.remainingAttempts`. */
 async function pairingFailure(res: Response): Promise<{ code: string | null; remainingAttempts: number | null }> {
   try {
@@ -79,9 +60,6 @@ function pairingRefusalMessage(status: number, code: string | null, remaining: n
     return "Too many attempts. Wait a minute, then get a new code from Ferryx on your computer.";
   }
   if (code === "PIN_EXPIRED") return "This code expired. Get a new code from Ferryx on your computer.";
-  // Only the relay answers 404: no computer registered this code with it, which is also what a
-  // computer with Remote access off (a code that only works on its own network) looks like.
-  if (status === 404) return RELAY_CODE_UNKNOWN;
   if (code === "INVALID_PIN" && remaining !== null) {
     return `Wrong code. ${remaining} ${remaining === 1 ? "attempt" : "attempts"} left.`;
   }
@@ -89,11 +67,10 @@ function pairingRefusalMessage(status: number, code: string | null, remaining: n
 }
 
 type PairingPageProps = {
-  /** Stores the paired host; throwing PairingCompletionError reports the answer as an error. */
-  onPaired: (token: string, metadata?: { machineId?: unknown; displayName?: unknown }) => void | Promise<void>;
+  /** Stores the device token this gateway issued. */
+  onPaired: (token: string) => void;
   /** Leaves the pairing page once the stored pairing has shown its success tick. */
   onContinue: () => void;
-  transportUrl?: string;
   /** Leaves the pairing entry for account sign-in. */
   onUseAccount?: () => void;
 };
@@ -104,7 +81,7 @@ export const PAIRED_HOLD_MS = SUCCESS_CHECK_DRAW_MS + 150;
 const FIELD_CLASS =
   "h-11 w-full rounded-lg border border-input bg-background px-3.5 text-base text-foreground placeholder:text-muted-foreground focus:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50";
 
-export const PairingPage: React.FC<PairingPageProps> = ({ onPaired, onContinue, transportUrl = window.location.origin, onUseAccount }) => {
+export const PairingPage: React.FC<PairingPageProps> = ({ onPaired, onContinue, onUseAccount }) => {
   const [code, setCode] = useState("");
   const [deviceName, setDeviceName] = useState(() => suggestDeviceName());
   const [error, setError] = useState<string | null>(null);
@@ -131,7 +108,7 @@ export const PairingPage: React.FC<PairingPageProps> = ({ onPaired, onContinue, 
 
     const installationId = getOrCreateInstallationId();
     try {
-      const res = await fetch(transportUrl === window.location.origin ? "/api/v1/pair/exchange" : `${transportUrl}/api/v1/pair/exchange`, {
+      const res = await fetch("/api/v1/pair/exchange", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -148,14 +125,9 @@ export const PairingPage: React.FC<PairingPageProps> = ({ onPaired, onContinue, 
       }
 
       const data = await res.json();
-      await onPaired(data.token, { machineId: data.machineId, displayName: data.displayName });
+      onPaired(data.token);
       setPaired(true);
     } catch (err: unknown) {
-      if (err instanceof PairingCompletionError) {
-        // The exchange itself succeeded; the answer just cannot become a stored host here.
-        setError(err.message);
-        return;
-      }
       console.warn("Pair exchange failed", err);
       setError(userFacingError(err, { action: "pair this phone" }));
     } finally {
@@ -169,7 +141,7 @@ export const PairingPage: React.FC<PairingPageProps> = ({ onPaired, onContinue, 
         <div className="space-y-2">
           <h1 className="text-xl font-semibold tracking-tight text-foreground">Pair this phone</h1>
           <p className="text-sm text-muted-foreground">
-            Enter the 6-digit pairing code shown in Ferryx Desktop settings.
+            Enter the 6-digit code from Settings &gt; Remote in Ferryx on this computer. It works only on this computer&apos;s own address.
           </p>
         </div>
 

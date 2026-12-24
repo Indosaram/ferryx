@@ -12,7 +12,7 @@ import {
 } from "./cookieAuth";
 import { fetchWithDeadline, remoteApiUrl, remoteSocketUrl, SocketTicketError } from "./remoteClient";
 
-/** Typed code for a relay host this client cannot encrypt to (no attach key, e.g. paired by PIN). */
+/** Typed code for a relay host this client cannot encrypt to (no attach key stored). */
 export const REPAIR_REQUIRED = "REPAIR_REQUIRED";
 /** The relay's refusal of a plaintext proxy request (HTTP 426). */
 export const E2E_REQUIRED = "E2E_REQUIRED";
@@ -23,7 +23,7 @@ export const E2E_REQUIRED = "E2E_REQUIRED";
 export const E2E_CHANNEL_REQUIRED = "E2E_CHANNEL_REQUIRED";
 
 export const RELAY_REPAIR_MESSAGE =
-  "This device was paired with a PIN, so relay traffic to this machine is not end-to-end encrypted. Re-pair it through your Ferryx account to encrypt it.";
+  "This machine was added with a method Ferryx no longer supports. Add it again with your Ferryx account.";
 
 export class RelayRepairRequiredError extends Error {
   readonly code = REPAIR_REQUIRED;

@@ -32,7 +32,6 @@ import {
 } from "../lib/remoteClient";
 import {
   getHostTransportPreference,
-  remoteHostKey,
   remoteHostStore,
   replaceHostPublishedOrigins,
   selectActiveHost,
@@ -215,10 +214,7 @@ import {
   isDefaultRelayOrigin,
   isPairRoute,
   PAIR_ROUTE_PATH,
-  PairingCompletionError,
   PairingPage,
-  relayEntryRequested,
-  RELAY_PAIRING_INCOMPLETE,
   servesAccountApi,
 } from "./PairingPage";
 import {
@@ -316,7 +312,6 @@ import {
   clearCarPlayCredentials,
   clearNativeMachineAttachPin,
   deleteAccount,
-  getConfiguredAccountOrigin,
   writeCarPlayCredentials,
 } from "./accountSession";
 import { paneSupervision } from "../lib/supervisorModel";
@@ -1917,12 +1912,12 @@ export const RemoteApp: React.FC = () => {
   }
   // Hooks stay above every early return. The /approve route is fixed for the page's lifetime.
   const [approveRoute] = useState(() => isApproveRoute(window.location.pathname));
-  // The /pair route is the desktop QR target: a phone exchanges a desktop pairing code there.
+  /* The /pair route belongs to a machine's own gateway: a browser on its network enters the local
+     code there. A relay page and the native companion have no code entry and open sign-in. */
   const [pairRoute, setPairRoute] = useState(() => isPairRoute(window.location.pathname));
-  /* A relay page is a page that serves the account API. Three positive signals, never a negative
-     one: the desktop's own link marker (`?relay=1`), the product relay origin itself, or a real
-     `application/json` health answer. A 404 (the desktop gateway's SPA fallback), an HTML body or
-     a failed probe mean "direct", so a transient network blip never reclassifies the page. */
+  /* A relay page is a page that serves the account API. Two positive signals, never a negative
+     one: the product relay origin itself, or a real `application/json` health answer. A 404 (the
+     desktop gateway's SPA fallback), an HTML body or a failed probe mean "direct", so a transient network blip never reclassifies the page. */
   const [servesAccountApiAtOrigin, setServesAccountApiAtOrigin] = useState(false);
   /* A direct local credential already proves this page is the gateway itself, so the mount probe
      would spend a request learning what the stored token already says. Read once, at entry: a
@@ -1932,16 +1927,12 @@ export const RemoteApp: React.FC = () => {
     localStorage.getItem(`ferryx_remote_token_local:${window.location.origin}`) !== null);
   /* A local-token page skips the mount probe; a surface that needs the classification asks for it. */
   const [probeOriginRequested, setProbeOriginRequested] = useState(false);
-  /* The marker is read once, when the page opens: leaving /pair rewrites the URL, and a page's
-     role does not change because its own query did. */
-  const [relayMarkerAtEntry] = useState(() => relayEntryRequested(window.location.search));
-  const pageIsRelay = relayMarkerAtEntry ||
-    isDefaultRelayOrigin(window.location.origin) || servesAccountApiAtOrigin;
+  const pageIsRelay = isDefaultRelayOrigin(window.location.origin) || servesAccountApiAtOrigin;
   /* A loopback browser the desktop opened holds no bearer: its credential is the HttpOnly cookie
      session, probed once at entry and kept in memory only. Its end (a 401) returns to sign-in. */
   const [cookieProbeWanted] = useState(() => !approveRoute && !pairRoute && shouldProbeCookieSession({
     hostname: currentPageHostname(),
-    pageIsRelay: relayMarkerAtEntry || isDefaultRelayOrigin(window.location.origin),
+    pageIsRelay: isDefaultRelayOrigin(window.location.origin),
     hasStoredDeviceToken: hasLocalDirectToken || Boolean(selectActiveHost(remoteHostStore.getState())?.deviceToken),
     hasStoredAccountToken: getStoredAccountSessionToken(window.location.origin) !== null,
   }));
@@ -1977,44 +1968,17 @@ export const RemoteApp: React.FC = () => {
     // The approval link points at the account origin itself, not at a saved host.
     return <ApprovePage relayUrl={window.location.origin} />;
   }
-  if (pairRoute) {
-    /* The native companion's page (tauri://localhost, a local preview) is never a gateway: its
-       code goes to the relay, which finds the machine that registered it (relay_server.rs
-       claim_pairing). A relay page exchanges at its own origin, a direct gateway page too. */
-    const viaRelay = pageIsRelay || isMobileCompanion();
-    const origin = !pageIsRelay && isMobileCompanion() ? getConfiguredAccountOrigin() : window.location.origin;
+  if (pairRoute && !pageIsRelay && !isMobileCompanion()) {
     return (
       <PairingPage
-        transportUrl={origin}
         onUseAccount={() => {
           window.history.replaceState(null, "", "/");
           setPairRoute(false);
         }}
-        onPaired={(token, metadata) => {
-          const machineId = optionalString(metadata?.machineId);
-          // displayName is cosmetic: default it rather than failing after the single-use code is spent.
-          const displayName = optionalString(metadata?.displayName);
-          if (viaRelay && !machineId) {
-            /* A relay host is addressed as /host/<machineId>: storing the token under a
-               page-origin slot would write a credential no host can ever use, so refuse and
-               let PairingPage report it instead. */
-            throw new PairingCompletionError(RELAY_PAIRING_INCOMPLETE);
-          }
-          if (viaRelay && machineId) {
-            remoteHostStore.upsertHost({
-              machineId,
-              displayName: displayName ?? machineId,
-              relayOrigin: origin,
-              deviceToken: token,
-              lastSeenAt: Date.now(),
-              directHints: [],
-            });
-            remoteHostStore.setActiveHost(remoteHostKey(origin, machineId));
-          } else {
-            // A direct gateway serves its API at the page origin: the same-origin connection reads this slot.
-            remoteHostStore.setActiveHost(null);
-            setRemoteAuthToken(token, `local:${origin}`);
-          }
+        onPaired={(token) => {
+          // A direct gateway serves its API at the page origin: the same-origin connection reads this slot.
+          remoteHostStore.setActiveHost(null);
+          setRemoteAuthToken(token, `local:${window.location.origin}`);
         }}
         onContinue={() => {
           // Leave the pairing route so a reload opens the paired host, not a fresh code form.
@@ -2053,10 +2017,8 @@ export const RemoteApp: React.FC = () => {
       initialMagicLinkRequested={magicLinkOverridden}
       pageIsRelay={pageIsRelay}
       onNeedRelayClassification={() => setProbeOriginRequested(true)}
-      onPairWithCode={() => {
-        // A relay history entry must keep the relay marker: a reload of a bare /pair would
-        // otherwise re-classify the page as a direct gateway.
-        window.history.pushState(null, "", pageIsRelay ? `${PAIR_ROUTE_PATH}?relay=1` : PAIR_ROUTE_PATH);
+      onPairWithCode={pageIsRelay || isMobileCompanion() ? undefined : () => {
+        window.history.pushState(null, "", PAIR_ROUTE_PATH);
         setPairRoute(true);
       }}
       onMagicLinkConsumed={() => {
@@ -3363,7 +3325,7 @@ export const RemoteHostConnection: React.FC<{
       });
       if (!response.ok) {
         if (response.status === 401 || response.status === 403) {
-          setSignedOutNotice("This phone was signed out of your computer. Pair it again or sign in to continue.");
+          setSignedOutNotice("This phone was signed out of your computer. Sign in to continue.");
           disconnect();
         }
         return null;
@@ -9488,8 +9450,8 @@ export const RemoteHostConnection: React.FC<{
             {relayRepairConfirming
               ? "Signing in again removes this phone's current pairing. You'll pick your computer again after you sign in."
               : relayRepairError
-                ? "Your relay requires encryption, and this phone can't connect until it's secured. Sign in to your Ferryx account to secure it."
-                : "This phone's connection to your computer isn't fully encrypted. Sign in to your account to secure it."}
+                ? "This computer was added in a way Ferryx no longer supports, so this phone can't connect to it. Sign in to your Ferryx account to add it again."
+                : "This computer was added in a way Ferryx no longer supports. Sign in to your Ferryx account to add it again."}
           </p>
           <div className="mt-2 flex flex-wrap gap-2">
             <button
@@ -9505,7 +9467,7 @@ export const RemoteHostConnection: React.FC<{
                 disconnect();
               }}
             >
-              {relayRepairConfirming ? "Sign in again" : "Secure this phone"}
+              {relayRepairConfirming ? "Sign in again" : "Sign in"}
             </button>
             {relayRepairConfirming ? (
               <button

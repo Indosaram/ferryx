@@ -1,11 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Check, Copy, KeyRound, Laptop, ShieldCheck, Users } from "lucide-react";
+import { Laptop, ShieldCheck, Users } from "lucide-react";
 import {
-  createPairingCode,
   listRemoteDevices,
   revokeRemoteDevice,
   toIpcError,
-  type CreatePairingCodeResponse,
   type DeviceInfo,
 } from "../../../lib/tauri";
 import {
@@ -51,12 +49,8 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
   const [state, setState] = useState<RdHostState | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [pairing, setPairing] = useState<CreatePairingCodeResponse | null>(null);
-  const [pairingBusy, setPairingBusy] = useState(false);
-  const [pinCopied, setPinCopied] = useState(false);
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
   const mountedRef = useRef(true);
-  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const refresh = useCallback(() => {
     rdHostState().then(
@@ -91,7 +85,6 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
       mountedRef.current = false;
       disposed = true;
       unlisten?.();
-      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     };
   }, [refresh]);
 
@@ -118,36 +111,6 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
       .finally(() => {
         if (mountedRef.current) setBusy(false);
       });
-  };
-
-  const handleGeneratePin = () => {
-    setPairingBusy(true);
-    setPinCopied(false);
-    setError(null);
-    createPairingCode("control")
-      .then(
-        (response) => {
-          if (mountedRef.current) setPairing(response);
-        },
-        (err: unknown) => {
-          if (mountedRef.current) setError(rdErrorMessage(toIpcError(err)));
-        },
-      )
-      .finally(() => {
-        if (mountedRef.current) setPairingBusy(false);
-      });
-  };
-
-  const handleCopyPin = () => {
-    if (!pairing?.code || !navigator.clipboard?.writeText) return;
-    void navigator.clipboard.writeText(pairing.code).then(() => {
-      if (!mountedRef.current) return;
-      setPinCopied(true);
-      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-      copyTimerRef.current = setTimeout(() => {
-        if (mountedRef.current) setPinCopied(false);
-      }, 2000);
-    }, () => undefined);
   };
 
   const handleRespondPending = (requestId: string, approve: boolean) => {
@@ -245,51 +208,6 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
             </div>
           );
         })}
-      </div>
-
-      <div
-        className={cn("space-y-2.5 py-3.5", !embedded && "px-4")}
-        data-testid="rd-host-pairing-pin"
-      >
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex min-w-0 items-center gap-1.5 text-[12.5px] font-medium text-foreground">
-            <KeyRound aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-            <span>Pairing PIN</span>
-          </div>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="h-7 px-2.5 text-[12px]"
-            disabled={pairingBusy}
-            onClick={handleGeneratePin}
-          >
-            {pairing ? "Regenerate PIN" : "Generate PIN"}
-          </Button>
-        </div>
-        {pairing ? (
-          <div className="flex items-center justify-between gap-2 rounded-lg bg-background/70 px-3 py-2">
-            <span
-              data-testid="rd-host-pin-code"
-              className="select-text font-mono text-[16px] font-semibold tracking-[0.2em] tabular-nums text-foreground"
-            >
-              {pairing.code}
-            </span>
-            <button
-              type="button"
-              aria-label="Copy pairing PIN"
-              onClick={handleCopyPin}
-              className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12px] font-medium text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            >
-              {pinCopied ? <Check aria-hidden="true" className="size-3.5 text-status-success" /> : <Copy aria-hidden="true" className="size-3.5" />}
-              <span>{pinCopied ? "Copied" : "Copy"}</span>
-            </button>
-          </div>
-        ) : (
-          <p className="text-pretty text-[12.5px] leading-snug text-muted-foreground">
-            Generate a one-time PIN to pair another device.
-          </p>
-        )}
       </div>
 
       {state && state.pending.length > 0 ? (
