@@ -31,7 +31,6 @@ use std::sync::{Arc, RwLock};
 use serde::{Deserialize, Serialize};
 
 use ferryx_agent_control_proto::fence::default_supervisor_id;
-pub(crate) use ferryx_agent_control_proto::fence::deserialize_optional_supervisor_id;
 pub use ferryx_agent_control_proto::fence::{
     wire, FenceRefusal, SupervisorFence, STALE_SUPERVISOR_FENCE, SUPERVISOR_BOTS_CAPABILITY,
     SUPERVISOR_FENCE_CAPABILITY, SUPERVISOR_FENCE_UNAVAILABLE, SUPERVISOR_NOT_HOLDER,
