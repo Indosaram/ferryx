@@ -286,7 +286,9 @@ inline config, plans, argv, or logs), together with `CLOUDFLARE_ZONE_ID` (or `cl
 Daemons follow `relay.ferryx.dev`, so DNS failover needs no client change. A daemon can also
 list extra relay origins in `FERRYX_RELAY_FALLBACK_URLS` (comma-separated, HTTPS only). After a
 failed control connection it tries the next origin; after a healthy session ends it returns to
-its configured relay. Control and data channels always use the same origin.
+its configured relay. The data channel of a session goes to the relay that announced the session. For a machine
+on a data node ([relay-scaling.md](relay-scaling.md)) that is normally the node: the daemon keeps a control
+channel there, next to the one to its configured relay.
 
 ## Failover drill
 

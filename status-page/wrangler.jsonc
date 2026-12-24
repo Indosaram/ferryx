@@ -12,8 +12,8 @@
     { "binding": "DB", "database_name": "ferryx-status", "database_id": "REPLACE_WITH_D1_DATABASE_ID" }
   ],
   "vars": {
-    // Both hosts are probed directly (bypassing the load balancer) plus the public name.
-    "HOSTS": "[{\"name\":\"relay.ferryx.dev\",\"url\":\"https://relay.ferryx.dev\"},{\"name\":\"primary (omarchy)\",\"url\":\"https://relay-1.ferryx.dev\"},{\"name\":\"standby\",\"url\":\"https://relay-2.ferryx.dev\"}]",
+    // The public name, which DNS points at the primary, and both hosts by their direct names.
+    "HOSTS": "[{\"name\":\"relay.ferryx.dev\",\"url\":\"https://relay.ferryx.dev\"},{\"name\":\"primary\",\"url\":\"https://relay-1.ferryx.dev\"},{\"name\":\"standby\",\"url\":\"https://relay-2.ferryx.dev\"}]",
     // The data nodes, as `ferryx-relay node list` prints them. Deploy again after a change
     // (docs/relay-scaling.md). Example:
     // "[{\"nodeId\":\"node-1\",\"origin\":\"https://node-1.relay.ferryx.dev\"}]"
