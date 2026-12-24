@@ -132,6 +132,18 @@ fn the_wire_form_is_the_documented_one() {
 }
 
 #[test]
+fn a_heartbeat_from_before_the_session_count_is_understood() {
+    let request: HeartbeatRequest = serde_json::from_value(json!({ "lost": [] })).unwrap();
+    assert_eq!(request, HeartbeatRequest::default());
+    assert_eq!(wire(&request), json!({ "lost": [] }));
+    let counted = HeartbeatRequest {
+        open_sessions: Some(3),
+        ..request
+    };
+    assert_eq!(wire(&counted), json!({ "lost": [], "openSessions": 3 }));
+}
+
+#[test]
 fn a_logged_request_never_shows_the_bearer() {
     let request = AuthorizeRequest::Caller(AuthorizeCallerRequest {
         bearer: Some("super-secret-session".into()),

@@ -801,7 +801,14 @@ describe("fence safety and CLI flags", () => {
       expect(error).not.toContain(line("promote-standby"));
       expect(error).not.toContain(line("resume-primary"));
     }
-    expect(await stop("enable-promoted")).toContain(line("dns standby"));
+    // The units start at boot only after enable-promoted, so a restarted host needs them started.
+    const noDns = { fail: [], executeApi: async () => Promise.reject(new Error("CLOUDFLARE_UNAVAILABLE: no answer")) };
+    for (const error of [await stop("enable-promoted"), await stop("update-dns", noDns)]) {
+      expect(error).toContain("start its units first");
+      const start = error.indexOf("restart litestream.service ferryx-relay.service'");
+      expect(start).toBeGreaterThan(-1);
+      expect(start).toBeLessThan(error.indexOf(line("dns standby")));
+    }
     const poweredOff = await stop("final-restore", { probe: UNREACHABLE, confirmPowerOff: true });
     expect(poweredOff).toContain(line(`promote-standby ${CONFIRM_POWER_OFF}`));
     expect(poweredOff).toContain(`to put the old primary back into service, start the old primary, then run: ${line("resume-primary")}`);
@@ -837,6 +844,12 @@ describe("fence safety and CLI flags", () => {
       expect(moved.error).not.toContain("resume-primary");
       expect(moved.ran).toEqual(["probe-standby", "verify-standby-silent"]);
     }
+    expect(generations).toEqual([3]);
+
+    const outage = await resume({ ...lost, persistGeneration, readDns: async () => Promise.reject(new Error("CLOUDFLARE_UNAVAILABLE: no answer")) });
+    expect(outage.error).toContain("CLOUDFLARE_UNAVAILABLE");
+    expect(outage.error).toContain(`rerun: bun scripts/relay-failover.mjs resume-primary ${CONFIRM_STANDBY_OFF} --config /tmp/f.json --apply`);
+    expect(outage.ran).toEqual(["probe-standby", "verify-standby-silent"]);
     expect(generations).toEqual([3]);
 
     // A standby that answers is asked, whatever the flag says.
@@ -1423,6 +1436,7 @@ describe("Cloudflare token loading and DNS API execution", () => {
       } catch (err) {
         errMsg = err.message;
       }
+      expect(errMsg).toContain("CLOUDFLARE_UNAVAILABLE");
       expect(errMsg).toContain("HTTP 500");
       expect(errMsg).not.toContain(tokenValue);
 
@@ -1449,6 +1463,10 @@ describe("Cloudflare token loading and DNS API execution", () => {
       } finally {
         badServer.stop(true);
       }
+
+      server.stop(true);
+      const unreachable = verifyDnsPreflight(config, { env });
+      await expect(unreachable).rejects.toThrow(/CLOUDFLARE_UNAVAILABLE.*Retry when it does.*docs\/relay-failover\.md/);
     } finally {
       server.stop(true);
       rmSync(dir, { recursive: true, force: true });

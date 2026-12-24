@@ -3,7 +3,8 @@ use crate::account::billing::entitlement::{FREE_HOSTS, GRACE_SECS};
 use crate::account::mailer::FileMailer;
 use crate::account::origin::DeploymentMode;
 use crate::account::relay_routes::{
-    assign_machine_in, list_nodes_in, register_node_in, revoke_node_in, set_node_state_in,
+    assign_machine_in, list_nodes_in, list_routes_in, register_node_in, revoke_node_in,
+    set_node_state_in,
 };
 use crate::account::service::AccountState;
 use crate::account::store::store_sqlite::{STANDBY_MARKER_FILENAME, STORE_SQLITE_FILENAME};
@@ -924,6 +925,29 @@ async fn store_changes_are_pushed_in_revision_order() {
             if standing.access == MachineAccess::Revoked && standing.machine_id == "m1"),
         "{event:?}"
     );
+}
+
+#[tokio::test]
+async fn a_machine_counts_once_and_only_on_the_node_that_serves_it() {
+    let control = Control::start(DeploymentMode::SelfHost, QUIET).await;
+    let relay = &control.relay;
+    let _directory = relay.register_control_channel("m1".into());
+    let _guest = relay.register_control_channel("operator".into());
+    assert!(relay.bind_control_alias("operator", "unenrolled".into()));
+    let routes = list_routes_in(control.dir()).unwrap();
+    let load = |node_id: &str| {
+        let load = relay.node_loads(&routes).get(node_id).copied();
+        load.map(|load| (load.machines, load.sessions))
+    };
+    assert_eq!(load("node-0"), Some((1, Some(0))), "m1 lives on node-1");
+    assert_eq!(load("node-1"), None, "it has not been heard");
+
+    control.admit(1).await;
+    let _: HeartbeatAnswer = control.ok("heartbeat", json!({ "openSessions": 3 })).await;
+    assert_eq!(load("node-1"), Some((1, Some(3))));
+    let lost = json!([{ "machineId": "m1", "routeEpoch": 1, "channelGeneration": 1 }]);
+    let _: HeartbeatAnswer = control.ok("heartbeat", json!({ "lost": lost })).await;
+    assert_eq!(load("node-1"), Some((0, None)), "an older release");
 }
 
 #[tokio::test]

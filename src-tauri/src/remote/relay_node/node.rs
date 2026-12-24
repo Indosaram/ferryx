@@ -477,8 +477,15 @@ impl RemoteAccountGateway {
         lost
     }
 
-    async fn heartbeat(&self, lost: Vec<LostChannel>) -> Result<HeartbeatAnswer, String> {
-        let request = HeartbeatRequest { lost };
+    async fn heartbeat(
+        &self,
+        lost: Vec<LostChannel>,
+        open_sessions: u64,
+    ) -> Result<HeartbeatAnswer, String> {
+        let request = HeartbeatRequest {
+            lost,
+            open_sessions: Some(open_sessions),
+        };
         let answer = match self.ask("heartbeat", &request).await {
             Ok(NodeAnswer::Ok(answer)) => answer,
             Ok(NodeAnswer::Refused(refusal)) => return Err(refusal.code),
@@ -694,7 +701,7 @@ impl RemoteAccountGateway {
             if lost.is_empty() && Instant::now() < next_beat {
                 continue;
             }
-            match self.heartbeat(lost).await {
+            match self.heartbeat(lost, relay.open_sessions()).await {
                 Ok(answer) => {
                     next_beat = Instant::now() + HEARTBEAT_INTERVAL;
                     let host = answer.origin.as_deref().and_then(origin_host);

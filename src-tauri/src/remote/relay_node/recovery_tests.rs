@@ -1,7 +1,8 @@
 use super::*;
 use crate::account::origin::DeploymentMode;
 use crate::account::relay_routes::{
-    get_route_in, list_nodes_in, register_node_in, revoke_node_in, set_node_state_in,
+    drain_node_in, get_route_in, list_nodes_in, register_node_in, revoke_node_in,
+    set_node_state_in, DRAIN_REPORT_AFTER_SECS,
 };
 use crate::account::store::store_sqlite::{STANDBY_MARKER_FILENAME, STORE_SQLITE_FILENAME};
 use crate::remote::relay_node::control::tests::{Control, QUIET};
@@ -198,15 +199,35 @@ async fn a_draining_node_gives_up_one_machine_at_a_time() {
     assert_eq!(left(), [false, false, false], "m2 was never connected");
     assert_eq!(state(&control, "node-1"), NodeState::Draining);
 
-    for _ in 0..70 {
-        beat(&control).await;
-        pass(Duration::from_secs(10)).await;
-        recovery.check().await;
-    }
+    assert!(!recovery.drains["node-1"].reported);
+    let ten_minutes_ago = now_secs() - DRAIN_REPORT_AFTER_SECS;
+    drain_node_in(control.dir(), "node-1", "node-0", ten_minutes_ago).unwrap();
+    recovery.check().await;
     assert!(recovery.drains["node-1"].reported);
     // A new node is unaffected.
     register_node_in(control.dir(), "node-3", "https://node-3.relay.test").unwrap();
     control.assign("m2", "node-3");
     recovery.check().await;
     assert_eq!(home(&control, "m2").0, "node-3");
+}
+
+#[tokio::test]
+async fn a_drain_moves_machines_to_the_named_node_while_that_takes_them() {
+    let (control, mut recovery) = start().await;
+    control.assign("m2", "node-1");
+    let last = control.assign("m3", "node-1");
+    drain_node_in(control.dir(), "node-1", "node-2", now_secs()).unwrap();
+    recovery.check().await;
+    assert_eq!(home(&control, "m1"), ("node-2".into(), last + 1));
+    assert_eq!(home(&control, "m2").0, "node-1", "one at a time");
+
+    set_node_state_in(control.dir(), "node-2", NodeState::Down).unwrap();
+    recovery.check().await;
+    assert_eq!(home(&control, "m2"), ("node-0".into(), last + 2));
+    assert_eq!(home(&control, "m1"), ("node-2".into(), last + 1));
+
+    set_node_state_in(control.dir(), "node-1", NodeState::Active).unwrap();
+    recovery.check().await;
+    assert_eq!(home(&control, "m3"), ("node-1".into(), last));
+    assert!(recovery.drains.is_empty());
 }

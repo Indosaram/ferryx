@@ -29,8 +29,8 @@ use tokio::time::{interval_at, timeout, MissedTickBehavior};
 
 use super::*;
 use crate::account::relay_routes::{
-    get_route, heartbeat_in, list_routes, verify_node_token, verify_route_epoch, RelayNodeRecord,
-    RouteError,
+    get_route, heartbeat_in, list_routes, verify_node_token, verify_route_epoch, NodeLoad,
+    RelayNodeRecord, RouteError,
 };
 use crate::account::service::{bearer, parse_json, ApiError};
 use crate::account::store::store_sqlite::{lease_read, READ_ONLY_ERROR_CODE};
@@ -91,6 +91,8 @@ struct NodeView {
     last_request: Instant,
     /// The last heartbeat that reached this process, whether or not the store took it.
     last_heartbeat: Option<tokio::time::Instant>,
+    /// Open relay sessions as of that heartbeat.
+    open_sessions: Option<u64>,
     revision: u64,
     state: Option<NodeState>,
     machines: HashMap<String, Held>,
@@ -126,6 +128,7 @@ impl NodeHub {
                 view: Mutex::new(NodeView {
                     last_request: Instant::now(),
                     last_heartbeat: None,
+                    open_sessions: None,
                     revision: 0,
                     state: None,
                     machines: HashMap::new(),
@@ -174,6 +177,28 @@ impl NodeHub {
         let link = self.link(node_id);
         let view = link.view.lock();
         view.machines.keys().cloned().collect()
+    }
+
+    /// The load of every node that talks to control. Control's own is not in it.
+    pub(crate) fn loads(&self) -> HashMap<String, NodeLoad> {
+        self.nodes
+            .lock()
+            .iter()
+            .filter_map(|(node_id, link)| {
+                let view = link.view.lock();
+                view.last_heartbeat?;
+                let machines = view
+                    .machines
+                    .values()
+                    .filter(|held| held.channel_generation.is_some())
+                    .count() as u64;
+                let load = NodeLoad {
+                    machines,
+                    sessions: view.open_sessions,
+                };
+                (view.last_request.elapsed() < NODE_SILENCE_LIMIT).then(|| (node_id.clone(), load))
+            })
+            .collect()
     }
 
     pub(super) fn last_heartbeat(&self, node_id: &str) -> Option<tokio::time::Instant> {
@@ -525,6 +550,7 @@ async fn heartbeat(
         let _turn = link.turn.read().await;
         let mut view = link.view.lock();
         view.last_heartbeat = Some(tokio::time::Instant::now());
+        view.open_sessions = request.open_sessions;
         for lost in request.lost {
             // A later admission of the same machine outlives a late loss report.
             if let Some(held) = view.machines.get_mut(&lost.machine_id).filter(|held| {

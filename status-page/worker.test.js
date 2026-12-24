@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import worker, { DAYS, loadStatus, parseHosts, probe, recordChecks, utcDay } from "./worker.js";
+import worker, { DAYS, loadStatus, parseHosts, probe, recordChecks, renderPage, utcDay } from "./worker.js";
 
 // A D1 stand-in over bun:sqlite with the subset of the binding API the worker uses.
 function fakeD1() {
@@ -75,6 +75,38 @@ test("checks aggregate per host per day and both hosts appear on the page", asyn
   }
 });
 
+const NODES = [1, 2].map((n) => ({ nodeId: `node-${n}`, origin: `https://node-${n}.relay.example.test` }));
+
+for (const count of [0, 1, 2]) {
+  test(`a relay with ${count} data nodes shows every configured host`, async () => {
+    const env = { DB: fakeD1(), HOSTS, NODES: JSON.stringify(NODES.slice(0, count)) };
+    const now = Date.UTC(2026, 11, 24, 12, 0, 0);
+    const states = {
+      "relay-1.example.test": "primary",
+      "relay-2.example.test": "standby",
+      "node-1.relay.example.test": "node",
+      "node-2.relay.example.test": "down",
+    };
+    await recordChecks(env, now, fakeFetch(states));
+    const status = await loadStatus(env, now);
+    const nodes = [
+      { name: "node-1", up: true, role: "node" },
+      { name: "node-2", up: false, role: null },
+    ].slice(0, count);
+    expect(status.map((host) => host.name)).toEqual(["primary", "standby", ...nodes.map((node) => node.name)]);
+    expect(status.slice(2).map(({ name, current }) => ({ name, up: current.up, role: current.role }))).toEqual(nodes);
+    expect(renderPage(status, now).match(/data-host="/g)).toHaveLength(2 + count);
+  });
+}
+
+test("a host list that would hide or mix hosts is refused", () => {
+  expect(parseHosts({ HOSTS })).toHaveLength(2);
+  expect(() => parseHosts({ NODES: JSON.stringify(NODES) })).toThrow("HOSTS");
+  expect(() => parseHosts({ HOSTS, NODES: "{}" })).toThrow("NODES");
+  expect(() => parseHosts({ HOSTS, NODES: JSON.stringify([{ nodeId: "node-1" }]) })).toThrow("origin");
+  expect(() => parseHosts({ HOSTS, NODES: JSON.stringify([NODES[0], NODES[0]]) })).toThrow("node-1 is listed twice");
+});
+
 test("days older than the window are excluded", async () => {
   const env = { DB: fakeD1(), HOSTS };
   const now = Date.UTC(2026, 9, 24);
@@ -85,10 +117,11 @@ test("days older than the window are excluded", async () => {
   expect(primary.uptime).toBeNull();
 });
 
-test("the shipped wrangler config lists both relay hosts and never the retired one", async () => {
+test("the shipped wrangler config lists the control hosts and never the retired one", async () => {
   const text = await Bun.file(new URL("./wrangler.jsonc", import.meta.url)).text();
-  const hostsLine = text.match(/"HOSTS":\s*("(?:[^"\\]|\\.)*")/)[1];
-  const hosts = parseHosts({ HOSTS: JSON.parse(hostsLine) });
+  const setting = (name) => JSON.parse(text.match(new RegExp(`"${name}":\\s*("(?:[^"\\\\]|\\\\.)*")`))[1]);
+  const env = { HOSTS: setting("HOSTS"), NODES: setting("NODES") };
+  const hosts = parseHosts(env).slice(0, JSON.parse(env.HOSTS).length);
   expect(hosts.map((h) => new URL(h.url).hostname)).toEqual(["relay.ferryx.dev", "relay-1.ferryx.dev", "relay-2.ferryx.dev"]);
   expect(text).toContain('"crons": ["* * * * *"]');
   expect(() => parseHosts({ HOSTS: JSON.stringify([{ name: "x", url: "https://relay.checka.cc" }]) })).toThrow();

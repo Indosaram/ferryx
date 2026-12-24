@@ -68,7 +68,7 @@ use std::time::Duration;
 const DEFAULT_HTTP_PORT: u16 = 8787;
 const DEFAULT_TLS_PORT: u16 = 443;
 const ADMIN_TOKEN_FILENAME: &str = "relay-admin-token";
-const ADMIN_USAGE: &str = "usage: ferryx-relay node <add <node-id> <origin>|list|drain <node-id>|activate <node-id>|revoke <node-id>>
+const ADMIN_USAGE: &str = "usage: ferryx-relay node <add <node-id> <origin>|list|drain <node-id> [<target-node-id>]|activate <node-id>|revoke <node-id>>
        ferryx-relay route <assign <machine-id> <node-id>|show <machine-id>|list>
 options: --control-origin <origin> --admin-token-file <path>";
 
@@ -136,7 +136,12 @@ enum AdminCommand {
         origin: String,
     },
     NodeList,
-    /// `action` is `drain`, `activate` or `revoke`.
+    /// Without a `target` the machines go to `node-0`.
+    NodeDrain {
+        node_id: String,
+        target: Option<String>,
+    },
+    /// `action` is `activate` or `revoke`.
     NodeChange {
         node_id: String,
         action: String,
@@ -466,12 +471,18 @@ where
                     origin: origin.to_string(),
                 },
                 ("node", "list", []) => AdminCommand::NodeList,
-                ("node", action @ ("drain" | "activate" | "revoke"), [node_id]) => {
-                    AdminCommand::NodeChange {
-                        node_id: node_id.to_string(),
-                        action: action.to_string(),
-                    }
-                }
+                ("node", "drain", [node_id]) => AdminCommand::NodeDrain {
+                    node_id: node_id.to_string(),
+                    target: None,
+                },
+                ("node", "drain", [node_id, target]) => AdminCommand::NodeDrain {
+                    node_id: node_id.to_string(),
+                    target: Some(target.to_string()),
+                },
+                ("node", action @ ("activate" | "revoke"), [node_id]) => AdminCommand::NodeChange {
+                    node_id: node_id.to_string(),
+                    action: action.to_string(),
+                },
                 ("route", "assign", [machine_id, node_id]) => AdminCommand::RouteAssign {
                     machine_id: machine_id.to_string(),
                     node_id: node_id.to_string(),
@@ -570,15 +581,18 @@ fn resolve_server_admin_auth(
     AdminAuth::from_plaintext_token(&read_non_empty_token_file(&path)?)
 }
 
-/// The admin API of this process: `route assign` asks the relay's live control channels.
+/// The admin API of this process: `route assign` asks the relay's live control channels, and
+/// `node list` and the metrics show what it and its nodes serve.
 fn relay_admin_state(
     account: &AccountState,
     auth: AdminAuth,
     relay: &RelayState,
 ) -> Arc<AdminState> {
-    let relay = relay.clone();
-    let probe = Arc::new(move |machine_id: &str| relay.home_relay_status(machine_id));
-    Arc::new(AdminState::new(account, auth, probe))
+    let (probed, loaded) = (relay.clone(), relay.clone());
+    let probe = Arc::new(move |machine_id: &str| probed.home_relay_status(machine_id));
+    let state = AdminState::new(account, auth, probe)
+        .with_load_probe(Arc::new(move |routes| loaded.node_loads(routes)));
+    Arc::new(state)
 }
 
 /// Writes through a rename, so a crash or a full disk never leaves an empty token file behind.
@@ -638,6 +652,13 @@ async fn execute_admin_command(
             Some(serde_json::json!({ "nodeId": node_id, "origin": origin })),
         ),
         AdminCommand::NodeList => (reqwest::Method::GET, vec!["nodes"], None),
+        AdminCommand::NodeDrain { node_id, target } => (
+            reqwest::Method::POST,
+            vec!["nodes", node_id, "drain"],
+            target
+                .as_ref()
+                .map(|target| serde_json::json!({ "targetNodeId": target })),
+        ),
         AdminCommand::NodeChange { node_id, action } => {
             (reqwest::Method::POST, vec!["nodes", node_id, action], None)
         }
@@ -1179,7 +1200,9 @@ mod tests {
             &["node", "add", "node-1", "https://a.example", "extra"],
             &["node", "list", "extra"],
             &["node", "drain"],
+            &["node", "drain", "node-1", "node-2", "extra"],
             &["node", "activate"],
+            &["node", "activate", "node-1", "node-2"],
             &["node", "revoke", ".."],
             &["route"],
             &["route", "bogus"],
@@ -1395,6 +1418,10 @@ mod tests {
         run(&["route", "assign", "mistyped", "node-0"])
             .await
             .expect("control itself needs no capability");
+        let listed = run(&["node", "list"]).await.unwrap();
+        let control = &listed["nodes"][0];
+        assert_eq!(control["nodeId"], "node-0");
+        assert_eq!(control["machines"], 0, "the running relay was asked");
 
         server.abort();
     }
@@ -1431,7 +1458,8 @@ mod tests {
         assert_eq!(added["node"]["nodeId"], "node-1");
         assert_eq!(added["token"].as_str().unwrap().len(), 64);
         let listed = run(&["node", "list"]).await.unwrap();
-        assert!(listed["nodes"][0].get("token").is_none());
+        assert_eq!(listed["nodes"][1]["nodeId"], "node-1");
+        assert!(listed["nodes"][1].get("token").is_none());
 
         let assigned = run(&["route", "assign", "m1", "node-1"]).await.unwrap();
         assert_eq!(assigned["route"]["routeEpoch"], 1);
@@ -1439,8 +1467,16 @@ mod tests {
         let assign = &["route", "assign", "m1", "node-1"];
         let unknown = run(&["route", "assign", "m1", "missing-node"]).await;
         assert_eq!(unknown.unwrap_err().0, "NODE_UNKNOWN");
-        run(&["node", "drain", "node-1"]).await.unwrap();
+        let drained = run(&["node", "drain", "node-1"]).await.unwrap();
+        assert_eq!(drained["node"]["drain"]["targetNodeId"], "node-0");
         assert_eq!(run(assign).await.unwrap_err().0, "NODE_DRAINING");
+        run(&["node", "add", "node-2", "https://node-2.example.com"])
+            .await
+            .expect("node add");
+        let drained = run(&["node", "drain", "node-1", "node-2"]).await.unwrap();
+        assert_eq!(drained["node"]["drain"]["targetNodeId"], "node-2");
+        let refused = run(&["node", "drain", "node-2", "node-1"]).await;
+        assert_eq!(refused.unwrap_err().0, "NODE_DRAINING");
         run(&["node", "revoke", "node-1"]).await.unwrap();
         assert_eq!(run(assign).await.unwrap_err().0, "NODE_REVOKED");
 

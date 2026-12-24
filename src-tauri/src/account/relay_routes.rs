@@ -8,6 +8,7 @@
 //! The account store's whole-store save only touches its own tables, so it cannot delete or revert
 //! the node and route records.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -19,7 +20,7 @@ use url::Url;
 use crate::account::service::ApiError;
 use crate::account::store::store_sqlite::codec::table_exists;
 use crate::account::store::store_sqlite::{lease_read, lease_transaction};
-use crate::account::store::{random_token, token_hash};
+use crate::account::store::{now_secs, random_token, token_hash};
 use crate::mcp::config::constant_time_eq;
 use crate::remote::relay_client::is_loopback_host;
 
@@ -31,6 +32,9 @@ pub const ROUTES_UNSUPPORTED: &str = "ROUTES_UNSUPPORTED";
 
 pub const MAX_SAFE_JS_INTEGER: u64 = (1u64 << 53) - 1;
 pub const MAX_SAFE_RELAY_EPOCH: u64 = MAX_SAFE_JS_INTEGER >> 32;
+
+/// How long a drain waits for the node's sessions before it reports what remains. It ends nothing.
+pub const DRAIN_REPORT_AFTER_SECS: u64 = 600;
 
 const NODES_TABLE: &str = "relay_nodes";
 const ROUTES_TABLE: &str = "machine_routes";
@@ -73,6 +77,23 @@ pub struct RelayNodeRecord {
     /// The node's token was revoked: its stored hash is empty and it stays `down`.
     pub revoked: bool,
     pub last_heartbeat: u64,
+    /// Set exactly while the node is `draining`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drain: Option<NodeDrain>,
+}
+
+/// An operator's order to empty a node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeDrain {
+    pub target_node_id: String,
+    pub started_at: u64,
+}
+
+impl NodeDrain {
+    pub fn is_overdue(&self, now: u64) -> bool {
+        now.saturating_sub(self.started_at) >= DRAIN_REPORT_AFTER_SECS
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,6 +132,21 @@ pub enum MachineCapabilityStatus {
 
 /// Asks the live directory channels whether a machine may be routed to a node.
 pub type MachineCapabilityProbe = Arc<dyn Fn(&str) -> MachineCapabilityStatus + Send + Sync>;
+
+/// What a node serves right now, as control knows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeLoad {
+    /// Machines with a live control channel on the node. For `node-0`, whose channels also carry
+    /// the directory, only the machines that are not routed to another node.
+    pub machines: u64,
+    /// Open relay sessions. `None` for a node whose release does not report them.
+    pub sessions: Option<u64>,
+}
+
+/// Asks the running relay for the load of every node it hears, `node-0` included, given the
+/// stored routes.
+pub type NodeLoadProbe =
+    Arc<dyn Fn(&[MachineRouteRecord]) -> HashMap<String, NodeLoad> + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouteError {
@@ -517,6 +553,16 @@ fn node_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(RelayNodeRecord, 
         rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(err))
     })?;
     let token_hash: String = row.get(2)?;
+    let drain = match (
+        row.get::<_, Option<String>>(5)?,
+        row.get::<_, Option<i64>>(6)?,
+    ) {
+        (Some(target_node_id), Some(started_at)) => Some(NodeDrain {
+            target_node_id,
+            started_at: started_at.max(0) as u64,
+        }),
+        _ => None,
+    };
     Ok((
         RelayNodeRecord {
             node_id: row.get(0)?,
@@ -524,6 +570,7 @@ fn node_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(RelayNodeRecord, 
             state,
             revoked: token_hash.is_empty(),
             last_heartbeat: row.get::<_, i64>(4)?.max(0) as u64,
+            drain,
         },
         token_hash,
     ))
@@ -534,8 +581,8 @@ fn fetch_node_with_hash(
     node_id: &str,
 ) -> Result<Option<(RelayNodeRecord, String)>, RouteError> {
     conn.query_row(
-        "SELECT node_id, origin, token_hash, state, last_heartbeat \
-         FROM relay_nodes WHERE node_id = ?1",
+        "SELECT node_id, origin, token_hash, state, last_heartbeat, drain_target, \
+         drain_started_at FROM relay_nodes WHERE node_id = ?1",
         params![node_id],
         node_from_row,
     )
@@ -598,6 +645,7 @@ pub fn register_node(
             state: NodeState::Active,
             revoked: false,
             last_heartbeat: 0,
+            drain: None,
         },
         token: raw_token,
     })
@@ -619,12 +667,14 @@ pub fn revoke_node(conn: &Connection, node_id: &str) -> Result<RelayNodeRecord, 
     ensure_route_tables(conn)?;
     let mut node = live_node(conn, node_id)?;
     conn.execute(
-        "UPDATE relay_nodes SET state = 'down', token_hash = '' WHERE node_id = ?1",
+        "UPDATE relay_nodes SET state = 'down', token_hash = '', drain_target = NULL, \
+         drain_started_at = NULL WHERE node_id = ?1",
         params![node_id],
     )
     .map_err(sql_error("Failed to revoke relay node"))?;
     node.state = NodeState::Down;
     node.revoked = true;
+    node.drain = None;
     Ok(node)
 }
 
@@ -648,19 +698,55 @@ pub fn heartbeat(
     Ok(node)
 }
 
+/// Sets the node's state. `draining` drains it to `node-0`; every other state ends its drain.
 pub fn set_state(
     conn: &Connection,
     node_id: &str,
     state: NodeState,
 ) -> Result<RelayNodeRecord, RouteError> {
+    if state == NodeState::Draining {
+        return drain_node(conn, node_id, CONTROL_NODE_ID, now_secs());
+    }
     ensure_route_tables(conn)?;
     let mut node = live_node(conn, node_id)?;
     conn.execute(
-        "UPDATE relay_nodes SET state = ?1 WHERE node_id = ?2",
+        "UPDATE relay_nodes SET state = ?1, drain_target = NULL, drain_started_at = NULL \
+         WHERE node_id = ?2",
         params![state.as_str(), node_id],
     )
     .map_err(sql_error("Failed to update node state"))?;
     node.state = state;
+    node.drain = None;
+    Ok(node)
+}
+
+/// Orders the node to give its machines to `target_node_id`. It takes no new assignment from now
+/// on. A repeated order replaces the target and starts the wait for its report again.
+pub fn drain_node(
+    conn: &Connection,
+    node_id: &str,
+    target_node_id: &str,
+    now: u64,
+) -> Result<RelayNodeRecord, RouteError> {
+    ensure_route_tables(conn)?;
+    let mut node = live_node(conn, node_id)?;
+    if target_node_id == node_id {
+        return Err(RouteError::InvalidNodeId(format!(
+            "relay node '{node_id}' cannot drain to itself"
+        )));
+    }
+    assignable_origin(conn, target_node_id)?;
+    conn.execute(
+        "UPDATE relay_nodes SET state = 'draining', drain_target = ?1, drain_started_at = ?2 \
+         WHERE node_id = ?3",
+        params![target_node_id, now as i64, node_id],
+    )
+    .map_err(sql_error("Failed to drain relay node"))?;
+    node.state = NodeState::Draining;
+    node.drain = Some(NodeDrain {
+        target_node_id: target_node_id.to_string(),
+        started_at: now,
+    });
     Ok(node)
 }
 
@@ -668,8 +754,8 @@ pub fn list_nodes(conn: &Connection) -> Result<Vec<RelayNodeRecord>, RouteError>
     ensure_route_tables(conn)?;
     let mut stmt = conn
         .prepare(
-            "SELECT node_id, origin, token_hash, state, last_heartbeat \
-             FROM relay_nodes ORDER BY node_id ASC",
+            "SELECT node_id, origin, token_hash, state, last_heartbeat, drain_target, \
+             drain_started_at FROM relay_nodes ORDER BY node_id ASC",
         )
         .map_err(sql_error("Failed to prepare list_nodes query"))?;
     let rows = stmt
@@ -706,6 +792,20 @@ pub fn verify_node_token(
     Ok(node)
 }
 
+/// The origin of a node that takes assignments; `None` for `node-0`, which always does.
+fn assignable_origin(conn: &Connection, node_id: &str) -> Result<Option<String>, RouteError> {
+    validate_assign_node_id(node_id)?;
+    if node_id == CONTROL_NODE_ID {
+        return Ok(None);
+    }
+    let node = live_node(conn, node_id)?;
+    match node.state {
+        NodeState::Active => Ok(Some(node.origin)),
+        NodeState::Draining => Err(RouteError::NodeDraining(node_id.to_string())),
+        NodeState::Down => Err(RouteError::NodeDown(node_id.to_string())),
+    }
+}
+
 pub fn assign_machine(
     conn: &Connection,
     machine_id: &str,
@@ -714,18 +814,7 @@ pub fn assign_machine(
 ) -> Result<MachineRouteRecord, RouteError> {
     ensure_route_tables(conn)?;
     validate_machine_id(machine_id)?;
-    validate_assign_node_id(node_id)?;
-
-    let node_origin = if node_id == CONTROL_NODE_ID {
-        None
-    } else {
-        let node = live_node(conn, node_id)?;
-        match node.state {
-            NodeState::Active => Some(node.origin),
-            NodeState::Draining => return Err(RouteError::NodeDraining(node_id.to_string())),
-            NodeState::Down => return Err(RouteError::NodeDown(node_id.to_string())),
-        }
-    };
+    let node_origin = assignable_origin(conn, node_id)?;
 
     let route_epoch = next_route_epoch(conn)?;
     conn.execute(
@@ -810,7 +899,8 @@ pub fn failover_node(
     validate_remote_node_id(node_id)?;
     let marked = conn
         .execute(
-            "UPDATE relay_nodes SET state = 'down' WHERE node_id = ?1",
+            "UPDATE relay_nodes SET state = 'down', drain_target = NULL, \
+             drain_started_at = NULL WHERE node_id = ?1",
             params![node_id],
         )
         .map_err(sql_error("Failed to mark node down during failover"))?;
@@ -906,6 +996,15 @@ pub fn set_node_state_in(
     state: NodeState,
 ) -> Result<RelayNodeRecord, RouteError> {
     lease_transaction(dir, |tx| set_state(tx, node_id, state))
+}
+
+pub fn drain_node_in(
+    dir: &Path,
+    node_id: &str,
+    target_node_id: &str,
+    now: u64,
+) -> Result<RelayNodeRecord, RouteError> {
+    lease_transaction(dir, |tx| drain_node(tx, node_id, target_node_id, now))
 }
 
 pub fn list_nodes_in(dir: &Path) -> Result<Vec<RelayNodeRecord>, RouteError> {
@@ -1123,6 +1222,52 @@ mod tests {
         // No refusal consumed an epoch.
         let next = assign_machine_in(dir.path(), "another", CONTROL_NODE_ID, T0 + 3).unwrap();
         assert_eq!(next.route_epoch, route.route_epoch + 1);
+    }
+
+    #[test]
+    fn a_drain_keeps_its_order_until_the_state_changes() {
+        let dir = seeded_dir();
+        for id in ["node-1", "node-2"] {
+            register_node_in(dir.path(), id, &format!("https://{id}.example.com")).unwrap();
+        }
+        let drain = |target: &str, now| drain_node_in(dir.path(), "node-1", target, now);
+        let stored = || list_nodes_in(dir.path()).unwrap().remove(0);
+        assert!(matches!(
+            drain("node-1", T0),
+            Err(RouteError::InvalidNodeId(_))
+        ));
+        let unknown = Err(RouteError::UnknownNode("node-3".into()));
+        assert_eq!(drain("node-3", T0), unknown);
+        assert_eq!(stored().state, NodeState::Active, "nothing changed");
+
+        let ordered = drain("node-2", T0).unwrap();
+        assert_eq!(ordered.state, NodeState::Draining);
+        let order = NodeDrain {
+            target_node_id: "node-2".into(),
+            started_at: T0,
+        };
+        assert_eq!(ordered.drain.as_ref(), Some(&order));
+        assert!(!order.is_overdue(T0 + DRAIN_REPORT_AFTER_SECS - 1));
+        assert!(order.is_overdue(T0 + DRAIN_REPORT_AFTER_SECS));
+        assert_eq!(
+            drain_node_in(dir.path(), "node-2", "node-1", T0),
+            Err(RouteError::NodeDraining("node-1".into())),
+            "two nodes cannot drain into each other"
+        );
+        heartbeat_in(dir.path(), "node-1", T0 + 5).unwrap();
+        assert_eq!(stored().drain, Some(order), "a heartbeat keeps the order");
+
+        let order = drain(CONTROL_NODE_ID, T0 + 9).unwrap().drain.unwrap();
+        assert_eq!(order.target_node_id, CONTROL_NODE_ID);
+        assert_eq!(order.started_at, T0 + 9);
+        set_node_state_in(dir.path(), "node-1", NodeState::Active).unwrap();
+        assert_eq!(stored().drain, None);
+        drain("node-2", T0).unwrap();
+        failover_node_in(dir.path(), "node-1", T0).unwrap();
+        assert_eq!((stored().state, stored().drain), (NodeState::Down, None));
+        drain("node-2", T0).unwrap();
+        assert_eq!(revoke_node_in(dir.path(), "node-1").unwrap().drain, None);
+        assert_eq!(stored().drain, None);
     }
 
     #[test]

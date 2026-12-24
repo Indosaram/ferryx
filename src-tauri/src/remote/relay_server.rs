@@ -27,7 +27,9 @@
 //! machine); paired sessions do not count. Pairing expires after 30 seconds; sends
 //! time out after 30 seconds and sessions after their kind's lifetime.
 
-use crate::account::relay_routes::MachineCapabilityStatus;
+use crate::account::relay_routes::{
+    MachineCapabilityStatus, MachineRouteRecord, NodeLoad, CONTROL_NODE_ID,
+};
 use crate::remote::account_gateway::{
     bot_ack, bot_reason, lease_ack, lease_reason, AccountGateway, AccountGatewayError,
     AccountRefusal, AccountRole, AuthorizeCallerRequest, BackfillDeviceKeyRequest,
@@ -2041,6 +2043,36 @@ impl RelayState {
             Some(_) => MachineCapabilityStatus::Unsupported,
             None => MachineCapabilityStatus::Offline,
         }
+    }
+
+    /// Relay sessions whose two halves are connected.
+    pub(crate) fn open_sessions(&self) -> u64 {
+        let sessions = self.inner.pending_sessions.lock();
+        sessions.values().filter(|session| session.active).count() as u64
+    }
+
+    /// The load of every node this control relay hears, itself included, given the stored routes.
+    pub fn node_loads(&self, routes: &[MachineRouteRecord]) -> HashMap<String, NodeLoad> {
+        let routed_away: HashSet<&str> = routes
+            .iter()
+            .filter(|route| route.node_id != CONTROL_NODE_ID)
+            .map(|route| route.machine_id.as_str())
+            .collect();
+        // One channel can be known under its machine token and under the machine's id.
+        let mut homed_here: HashMap<u64, bool> = HashMap::new();
+        for (name, channel) in self.inner.control_channels.lock().iter() {
+            if !channel.tx.is_closed() {
+                *homed_here.entry(channel.generation).or_insert(true) &=
+                    !routed_away.contains(name.as_str());
+            }
+        }
+        let own = NodeLoad {
+            machines: homed_here.values().filter(|here| **here).count() as u64,
+            sessions: Some(self.open_sessions()),
+        };
+        let mut loads = self.inner.nodes.loads();
+        loads.insert(CONTROL_NODE_ID.to_string(), own);
+        loads
     }
 
     /// The largest message the data half of `session_id` may send; the default for an unknown
