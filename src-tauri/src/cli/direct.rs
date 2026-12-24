@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::ipc::{IpcError, IpcErrorCode};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use crate::paired_host::direct_connect::{connect_once, diagnose_nat, DirectAttempt};
 use crate::paired_host::direct_metrics::percentiles;
 use crate::paired_host::inventory::{CredentialLease, HostView};

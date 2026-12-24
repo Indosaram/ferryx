@@ -3,7 +3,7 @@
 //! Bounded on every axis: at most one probe per profile at a time and per
 //! [`CODEX_PROBE_CADENCE_MS`], a [`CODEX_PROBE_TIMEOUT`] deadline after which the child is
 //! killed, and a missing binary reported as `ProbeError { code: "CODEX_NOT_FOUND" }`. Blocking;
-//! callers go through `crate::ipc::run_blocking`.
+//! callers go through `ferryx_foundation::blocking::run_blocking`.
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;

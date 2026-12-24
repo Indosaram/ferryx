@@ -38,7 +38,7 @@ struct Fixture {
 }
 
 async fn fixture(scope: DeviceAccessScope) -> (Fixture, String) {
-    let (root, owner, token) = crate::ipc::run_blocking(move || {
+    let (root, owner, token) = ferryx_foundation::blocking::run_blocking(move || {
         let root = tempfile::tempdir().unwrap();
         let owner = DaemonServer::new_with_paths(
             Some(root.path().join("config")),
@@ -111,7 +111,7 @@ impl Fixture {
         while self.tasks.join_next().await.is_some() {}
         let Fixture { root, owner, .. } = self;
         drop(owner);
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             root.close().unwrap();
             Ok(())
         })
@@ -161,12 +161,12 @@ async fn a_machine_only_session_prompt_is_never_pushed_to_a_mirror_socket() {
     };
     let resource = serde_json::to_string(&target).unwrap();
     let journal_services = services.clone();
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         journal_services
             .workspaces
             .journal
             .begin("device", "request", "createSession", "digest", &resource)
-            .map_err(crate::ipc::IpcError::internal)
+            .map_err(ferryx_foundation::ipc_error::IpcError::internal)
     })
     .await
     .unwrap();
@@ -840,12 +840,12 @@ async fn a_machine_only_history_frame_is_never_pushed_to_a_mirror_socket() {
     };
     let resource = serde_json::to_string(&target).unwrap();
     let journal_services = services.clone();
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         journal_services
             .workspaces
             .journal
             .begin("device", "request", "createSession", "digest", &resource)
-            .map_err(crate::ipc::IpcError::internal)
+            .map_err(ferryx_foundation::ipc_error::IpcError::internal)
     })
     .await
     .unwrap();

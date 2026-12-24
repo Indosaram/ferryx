@@ -1287,7 +1287,7 @@ mod tests {
         const APPROVAL_SCREEN: &str = include_str!(
             "../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen"
         );
-        let (directory, script) = crate::ipc::run_blocking(|| {
+        let (directory, script) = ferryx_foundation::blocking::run_blocking(|| {
             let directory = tempfile::tempdir().unwrap();
             let script = directory.path().join("fake-agent");
             std::fs::write(

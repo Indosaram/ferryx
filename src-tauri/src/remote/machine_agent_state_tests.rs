@@ -58,9 +58,9 @@ impl Fixture {
 
         let mut tasks = tokio::task::JoinSet::new();
         let relay_path = root.join("relay-keys.json");
-        let relay = crate::ipc::run_blocking(move || {
+        let relay = ferryx_foundation::blocking::run_blocking(move || {
             crate::remote::relay_server::RelayState::new_with_key_store(vec![], relay_path)
-                .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))
+                .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))
         })
         .await
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
@@ -76,7 +76,7 @@ impl Fixture {
             .unwrap();
         });
 
-        let host = crate::ipc::run_blocking({
+        let host = ferryx_foundation::blocking::run_blocking({
             let host_data = host_data.clone();
             move || {
                 Ok(Arc::new(DaemonServer::new_with_paths(
@@ -153,7 +153,7 @@ impl Fixture {
         // The host's agent-stamp writer writes into `host/` after a batching window; it must be
         // finished before the caller removes the directory.
         let host_state = Arc::clone(&self.host_state);
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             host_state.finish_agent_stamp_writer();
             Ok(())
         })
@@ -170,10 +170,10 @@ async fn register_workspace(
     let services = state.machine_services.as_ref().expect("machine services");
     let workspaces = Arc::clone(&services.workspaces);
     let root = root.to_string_lossy().into_owned();
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         workspaces
             .register_machine(&root)
-            .map_err(crate::ipc::IpcError::internal)
+            .map_err(ferryx_foundation::ipc_error::IpcError::internal)
     })
     .await
     .map_err(|e| anyhow::anyhow!("{e:?}"))

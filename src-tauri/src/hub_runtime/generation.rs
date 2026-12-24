@@ -1128,7 +1128,7 @@ pub(super) async fn spawn_generation(
                 }
                 None => None,
             };
-            match crate::ipc::run_blocking(|| Ok(crate::cli::calendar::open_registry())).await {
+            match ferryx_foundation::blocking::run_blocking(|| Ok(crate::cli::calendar::open_registry())).await {
                 Ok(Ok(registry)) => ferryx_hub::secretary::install(ferryx_hub::secretary::Deps {
                     calendar: Some(Arc::new(registry)),
                     phraser,

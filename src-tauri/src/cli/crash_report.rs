@@ -103,8 +103,8 @@ pub fn run_daemon_cli(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let outcome = runtime.block_on(crate::ipc::run_blocking(move || {
-        collect(command).map_err(crate::ipc::IpcError::internal)
+    let outcome = runtime.block_on(ferryx_foundation::blocking::run_blocking(move || {
+        collect(command).map_err(ferryx_foundation::ipc_error::IpcError::internal)
     }));
     match outcome {
         Ok(value) => {

@@ -135,13 +135,13 @@ struct Machines {
 impl Machines {
     /// A with one shell session and B paired to it; neither watcher is started yet.
     async fn new() -> Self {
-        let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+        let root = ferryx_foundation::blocking::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
             .await
             .unwrap();
         let relay_keys = root.path().join("relay-keys.json");
-        let relay_state = crate::ipc::run_blocking(move || {
+        let relay_state = ferryx_foundation::blocking::run_blocking(move || {
             crate::remote::relay_server::RelayState::new_with_key_store(vec![], relay_keys)
-                .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))
+                .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))
         })
         .await
         .unwrap();
@@ -163,9 +163,9 @@ impl Machines {
             root.path().join("b"),
             root.path().join("workspace"),
         );
-        let (a, b) = crate::ipc::run_blocking(move || {
+        let (a, b) = ferryx_foundation::blocking::run_blocking(move || {
             std::fs::create_dir_all(&workspace)
-                .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))?;
+                .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))?;
             let a =
                 DaemonServer::new_with_paths(Some(a_dir.join("config")), Some(a_dir.join("auth")));
             let mut b =
@@ -222,10 +222,10 @@ impl Machines {
                 .workspaces,
         );
         let workspace = root.path().join("workspace").to_string_lossy().into_owned();
-        let workspace_id = crate::ipc::run_blocking(move || {
+        let workspace_id = ferryx_foundation::blocking::run_blocking(move || {
             workspaces
                 .register_machine(&workspace)
-                .map_err(crate::ipc::IpcError::internal)
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await
         .unwrap();
@@ -332,7 +332,7 @@ impl Machines {
         }
         // A's agent-stamp writer writes into A's directory after a batching window.
         let state = Arc::clone(self.a.remote_state());
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             state.finish_agent_stamp_writer();
             Ok(())
         })

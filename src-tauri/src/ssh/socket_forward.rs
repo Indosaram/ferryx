@@ -42,7 +42,7 @@
 //!   recorded at bind before unlinking: removing by name alone would delete the newer forward's
 //!   entry and leave its listener alive on an inode no caller can name.
 
-use crate::ipc::{IpcError, IpcErrorCode};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use crate::ssh::{SshAuthMethod, SshHost, SshHostSource};
 use std::ffi::CString;
 use std::io::Write;
@@ -679,7 +679,7 @@ async fn establish(guard: &mut SocketForward, spec: &ForwardSpec) -> Result<(), 
     // Bound 2: the socket is ours alone. ssh creates it 0600 already; enforcing it means a
     // different umask or a system ssh cannot widen it behind our back.
     let to_secure = local.clone();
-    let secured = crate::ipc::run_blocking(move || -> Result<bool, IpcError> {
+    let secured = ferryx_foundation::blocking::run_blocking(move || -> Result<bool, IpcError> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&to_secure, std::fs::Permissions::from_mode(0o600))
             .map_err(|error| io_error(format!("Cannot secure {}: {error}", to_secure.display())))?;

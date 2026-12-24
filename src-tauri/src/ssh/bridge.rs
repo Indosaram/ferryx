@@ -2,7 +2,7 @@
 
 #[cfg(windows)]
 use super::transport_windows::{ChildSpec, TransportChild, TransportOwner, TransportStdout};
-use crate::ipc::IpcError;
+use ferryx_foundation::ipc_error::IpcError;
 use crate::scoped_contracts::{Epoch, TargetRef};
 use crate::ssh::direct;
 use crate::ssh::helper_setup::HelperLocation;

@@ -534,7 +534,7 @@ impl AccountGrants for AccountService {
             AccountGrantRequest, AccountGrantResponse, AccountGrantScope,
         };
         // Reads the enrollment record and the saved session: off the async threads.
-        let (origin, token) = crate::ipc::run_blocking(|| {
+        let (origin, token) = ferryx_foundation::blocking::run_blocking(|| {
             Ok(crate::remote::auth::canonical_remote_dir()
                 .ok_or_else(|| "cannot resolve the identity directory".to_owned())
                 .and_then(|dir| grant_bearer_in(&dir, |key| std::env::var(key).ok())))
@@ -542,7 +542,7 @@ impl AccountGrants for AccountService {
         .await
         .map_err(|error| error.to_string())??;
         // Both read (or create) files: off the async threads.
-        let (identity, attach_public_key) = crate::ipc::run_blocking(|| {
+        let (identity, attach_public_key) = ferryx_foundation::blocking::run_blocking(|| {
             Ok((
                 crate::remote::auth::canonical_identity_dir()
                     .and_then(|dir| crate::remote::auth::load_or_generate_machine_identity(&dir)),

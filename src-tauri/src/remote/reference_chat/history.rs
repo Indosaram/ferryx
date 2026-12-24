@@ -1031,7 +1031,7 @@ pub struct ReferenceHistoryWindow {
 }
 
 /// Read one bounded window of a store. Synchronous by design: every caller runs it through
-/// [`crate::ipc::run_blocking`].
+/// [`ferryx_foundation::blocking::run_blocking`].
 pub fn read_reference_history_window(
     path: &Path,
     kind: ReferenceNativeHistoryKind,
@@ -1126,7 +1126,7 @@ pub fn read_reference_history_window(
 
 /// The last `max` bytes of a store, read without holding the rest.
 ///
-/// Synchronous by design: every caller runs it through [`crate::ipc::run_blocking`].
+/// Synchronous by design: every caller runs it through [`ferryx_foundation::blocking::run_blocking`].
 pub fn read_reference_history_tail<R: Read + Seek>(
     reader: &mut R,
     max: usize,
@@ -2230,7 +2230,7 @@ fn global_reference_history_page_cache() -> &'static ReferenceHistoryPageCache {
 /// Read one page of a local store, off the async reactor.
 ///
 /// The read is synchronous file I/O and the paging parses the whole window, so both are handed
-/// to [`crate::ipc::run_blocking`]. Unchanged file-backed transcripts are served from a bounded
+/// to [`ferryx_foundation::blocking::run_blocking`]. Unchanged file-backed transcripts are served from a bounded
 /// [`HistoryFileStamp`]-keyed LRU cache so repeated polls skip reading and hashing megabytes.
 pub async fn read_reference_history_page(
     stream: &ReferenceHistoryStream,
@@ -2269,7 +2269,7 @@ pub async fn read_reference_history_page(
     let stream = stream.clone();
     let identity = identity.clone();
     let cursor = cursor.cloned();
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         let page = (|| -> Result<ReferenceHistoryPage, ScopeError> {
             let pre_stamp = HistoryFileStamp::read(&path);
             let cache_key = pre_stamp.map(|stamp| HistoryPageCacheKey {
@@ -2316,7 +2316,7 @@ pub async fn read_reference_history_page(
             }
             Ok(page)
         })();
-        Ok::<_, crate::ipc::error::IpcError>(page)
+        Ok::<_, ferryx_foundation::ipc_error::IpcError>(page)
     })
     .await
     .map_err(|error| {
@@ -2328,7 +2328,7 @@ pub async fn read_reference_history_page(
 }
 
 /// The projection of a whole-document or SQLite store, one JSON message per line.
-/// Synchronous: every caller runs it through [`crate::ipc::run_blocking`].
+/// Synchronous: every caller runs it through [`ferryx_foundation::blocking::run_blocking`].
 fn reference_history_file_projection(
     kind: ReferenceNativeHistoryKind,
     path: &Path,
@@ -2367,7 +2367,7 @@ where
     let stream = stream.clone();
     let identity = identity.clone();
     let cursor = cursor.cloned();
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         let page = match project() {
             Ok(projection) => reference_history_page_from_window(
                 &stream,
@@ -2380,7 +2380,7 @@ where
             Err(reason) => ensure_history_cursor_stream(&stream, cursor.as_ref())
                 .map(|()| unreadable_page(&stream, &reason)),
         };
-        Ok::<_, crate::ipc::error::IpcError>(page)
+        Ok::<_, ferryx_foundation::ipc_error::IpcError>(page)
     })
     .await
     .map_err(|error| {

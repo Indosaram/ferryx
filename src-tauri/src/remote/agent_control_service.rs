@@ -648,7 +648,7 @@ impl WorktreeBranchCache {
             }
         }
         let owned = path.to_path_buf();
-        let branch = crate::ipc::run_blocking(move || Ok(resolve(&owned)))
+        let branch = ferryx_foundation::blocking::run_blocking(move || Ok(resolve(&owned)))
             .await
             .ok()
             .flatten();
@@ -1662,7 +1662,7 @@ async fn spawn_agent(
     }
     // An agent that is not installed is refused before any pane exists.
     let probe = command.clone();
-    let installed = crate::ipc::run_blocking(move || {
+    let installed = ferryx_foundation::blocking::run_blocking(move || {
         Ok(launch_command_resolves(
             &probe,
             &crate::terminal::shell::legacy_search_paths(),
@@ -1889,10 +1889,10 @@ impl TeamMachine {
     /// Re-reads which sessions have open asks, and whether any of them blocks its caller.
     async fn refresh_asks(&self) {
         let companion = Arc::clone(&self.companion);
-        let read = crate::ipc::run_blocking(move || {
+        let read = ferryx_foundation::blocking::run_blocking(move || {
             companion
                 .snapshot()
-                .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))
+                .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))
         })
         .await;
         let state = match read {
@@ -1998,12 +1998,12 @@ pub(crate) async fn team_machine(
     }
     let opened = {
         let path = path.clone();
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             let store = crate::remote::companion_state::CompanionStateStore::open(path)
-                .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))?;
+                .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))?;
             let triage = store
                 .snapshot()
-                .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))?
+                .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))?
                 .session_triage;
             Ok((Arc::new(store), triage))
         })
@@ -2285,7 +2285,7 @@ fn queue_scope_error(error: crate::agent_control::send_queue::SendQueueError) ->
 async fn team_blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, ScopeError> + Send + 'static,
 ) -> Result<T, ScopeError> {
-    crate::ipc::run_blocking(move || Ok(work()))
+    ferryx_foundation::blocking::run_blocking(move || Ok(work()))
         .await
         .map_err(team_store_error)?
 }
@@ -5322,7 +5322,7 @@ mod tests {
         crate::paired_host::test_e2e_relay::MockE2eRelay,
     ) {
         use axum::routing::get;
-        let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+        let root = ferryx_foundation::blocking::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
             .await
             .unwrap();
         let gateway = axum::Router::new()
@@ -5353,7 +5353,7 @@ mod tests {
         relay: crate::paired_host::test_e2e_relay::MockE2eRelay,
     ) {
         relay.shutdown().await;
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             root.close().unwrap();
             Ok(())
         })
@@ -6025,7 +6025,7 @@ mod tests {
         );
         assert_eq!(fleet[0].outcome.as_deref(), Some("error"));
         assert_eq!(fleet[0].completed_at_ms, seen.state_since_ms);
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             drop(root);
             Ok(())
         })
@@ -8764,7 +8764,7 @@ mod tests {
         session_id: &str,
         screen: &str,
     ) -> (tempfile::TempDir, Arc<FixedPane>, Arc<RemoteGatewayState>) {
-        let (root, services) = crate::ipc::run_blocking(|| {
+        let (root, services) = ferryx_foundation::blocking::run_blocking(|| {
             let root = tempfile::tempdir().expect("temporary daemon root");
             let server = crate::daemon::server::DaemonServer::new_with_paths(
                 Some(root.path().join("config")),
@@ -8823,7 +8823,7 @@ mod tests {
         screen: &str,
     ) -> (Arc<FixedPane>, Arc<RemoteGatewayState>) {
         let root = root.to_path_buf();
-        let services = crate::ipc::run_blocking(move || {
+        let services = ferryx_foundation::blocking::run_blocking(move || {
             let server = crate::daemon::server::DaemonServer::new_with_paths(
                 Some(root.join("config")),
                 Some(root.join("auth")),
@@ -9684,7 +9684,7 @@ mod tests {
         crate::daemon::server::DaemonServer,
         String,
     ) {
-        crate::ipc::run_blocking(|| {
+        ferryx_foundation::blocking::run_blocking(|| {
             let root = tempfile::tempdir().unwrap();
             let project = root.path().join("project");
             std::fs::create_dir_all(&project).unwrap();
@@ -10085,7 +10085,7 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_resolves_headless_machine_catalog_workspace_and_classifies_missing() {
-        let (root_dir, server, cwd) = crate::ipc::run_blocking(|| {
+        let (root_dir, server, cwd) = ferryx_foundation::blocking::run_blocking(|| {
             let root = tempfile::tempdir().unwrap();
             let project = root.path().join("headless-proj");
             std::fs::create_dir_all(&project).unwrap();

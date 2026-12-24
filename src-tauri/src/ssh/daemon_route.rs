@@ -18,7 +18,7 @@ use std::future::Future;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::ipc::error::{IpcError, IpcErrorCode};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use crate::paired_host::inventory::HostView;
 use crate::paired_host::service::{PairedHostService, ServiceError};
 use crate::paired_host::ssh_forward::SshDaemonIdentity;

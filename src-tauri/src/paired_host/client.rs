@@ -4845,7 +4845,7 @@ mod websocket_upgrade_error_tests {
             machine_attach_public_key: relay.attach_public_key.clone(),
             enrollment_epoch: String::new(),
         };
-        let (root, host) = crate::ipc::run_blocking(move || {
+        let (root, host) = ferryx_foundation::blocking::run_blocking(move || {
             let root = tempfile::tempdir().unwrap();
             let mut inventory =
                 Inventory::open_test_loopback(&root.path().join("inventory")).unwrap();
@@ -4963,7 +4963,7 @@ mod websocket_upgrade_error_tests {
 
         GLOBAL_DIRECT_ROUTES.reset(&host.host_id);
         relay.shutdown().await;
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             root.close().unwrap();
             Ok(())
         })

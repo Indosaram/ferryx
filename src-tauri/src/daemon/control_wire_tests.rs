@@ -950,7 +950,7 @@ async fn control_close_parked_after_session_removal_defers_exit_until_its_guard_
 async fn control_hello_and_retirement_marker_carry_the_generation_key() {
     let mut fixture = ControlFixture::new();
     let key =
-        crate::ipc::run_blocking(|| Ok(crate::daemon::owner_admission::current_generation_key()))
+        ferryx_foundation::blocking::run_blocking(|| Ok(crate::daemon::owner_admission::current_generation_key()))
             .await
             .unwrap();
     match fixture.control(ControlRequest::Hello, None).await {

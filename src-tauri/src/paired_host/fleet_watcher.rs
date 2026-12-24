@@ -507,7 +507,7 @@ impl PairedFleetWatcher {
     }
 
     async fn restore(&self, path: PathBuf) {
-        let loaded = crate::ipc::run_blocking(move || match std::fs::read(&path) {
+        let loaded = ferryx_foundation::blocking::run_blocking(move || match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<PersistedFleet>(&bytes) {
                 Ok(persisted) => Ok(Some(persisted)),
                 Err(error) => {
@@ -516,7 +516,7 @@ impl PairedFleetWatcher {
                 }
             },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(crate::ipc::IpcError::internal(error.to_string())),
+            Err(error) => Err(ferryx_foundation::ipc_error::IpcError::internal(error.to_string())),
         })
         .await;
         let persisted = match loaded {
@@ -554,9 +554,9 @@ impl PairedFleetWatcher {
                     .collect(),
             };
             let target = path.clone();
-            let written = crate::ipc::run_blocking(move || {
+            let written = ferryx_foundation::blocking::run_blocking(move || {
                 crate::remote::auth::write_private_json(&target, &persisted)
-                    .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))
+                    .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))
             });
             if let Err(error) = written.await {
                 tracing::warn!(%error, "the paired fleet was not persisted");

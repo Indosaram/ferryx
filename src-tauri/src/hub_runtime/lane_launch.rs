@@ -104,7 +104,7 @@ pub(crate) struct DaemonResourceProbe {
 impl ResourceProbe for DaemonResourceProbe {
     async fn read(&self, cwd: &str) -> HostReadings {
         let path = std::path::PathBuf::from(cwd);
-        let host = crate::ipc::run_blocking(move || {
+        let host = ferryx_foundation::blocking::run_blocking(move || {
             Ok(crate::daemon::resource_usage::admission_reading(&path))
         })
         .await
@@ -369,7 +369,7 @@ pub(crate) async fn agent_trusts_repo(agent: &str, repo: &str) -> bool {
         return false;
     };
     let (agent, repo) = (agent.to_owned(), repo.to_owned());
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         let Ok(text) = std::fs::read_to_string(&path) else {
             return Ok(false);
         };

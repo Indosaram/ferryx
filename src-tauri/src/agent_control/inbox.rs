@@ -539,7 +539,7 @@ impl InboxStore {
             loop {
                 let inbox = self.clone();
                 let id = item_id.to_owned();
-                let item = crate::ipc::run_blocking(move || Ok(inbox.get(&id)))
+                let item = ferryx_foundation::blocking::run_blocking(move || Ok(inbox.get(&id)))
                     .await
                     .map_err(|_| InboxError::WorkerFailed)??;
                 match item.status {

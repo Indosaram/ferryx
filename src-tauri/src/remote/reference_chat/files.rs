@@ -103,11 +103,11 @@ impl ReferencePreviewLease {
         let weak = std::sync::Arc::downgrade(&lease);
         let task = tokio::spawn(async move {
             tokio::time::sleep_until(deadline).await;
-            let _ = crate::ipc::run_blocking(move || {
+            let _ = ferryx_foundation::blocking::run_blocking(move || {
                 if let Some(lease) = weak.upgrade() {
                     lease.retained.lock().take();
                 }
-                Ok::<_, crate::ipc::error::IpcError>(())
+                Ok::<_, ferryx_foundation::ipc_error::IpcError>(())
             })
             .await;
         });

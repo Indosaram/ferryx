@@ -325,7 +325,7 @@ impl PairedLaneHost for PairedLanes {
         }
         // This machine is never in its own paired list: it answers to its machine id and the
         // name it enrolled with (the identity's display name unless the owner chose another).
-        let this = crate::ipc::run_blocking(|| {
+        let this = ferryx_foundation::blocking::run_blocking(|| {
             Ok(crate::remote::auth::canonical_identity_dir()
                 .ok()
                 .and_then(|dir| crate::remote::auth::load_or_generate_machine_identity(&dir).ok()))

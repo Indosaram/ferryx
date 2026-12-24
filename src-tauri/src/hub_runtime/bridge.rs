@@ -178,10 +178,10 @@ impl DaemonBridge {
         };
         let workspaces = Arc::clone(&services.workspaces);
         let root = cwd.to_owned();
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             workspaces
                 .register_machine(&root)
-                .map_err(crate::ipc::error::IpcError::internal)
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await
         .map_err(|error| {
@@ -825,8 +825,8 @@ pub(super) async fn automatic_account_pane(
     let store = AgentAccountStore::from_env().ok()?;
     let loaded = {
         let store = store.clone();
-        crate::ipc::run_blocking(move || {
-            store.load().map_err(crate::ipc::error::IpcError::internal)
+        ferryx_foundation::blocking::run_blocking(move || {
+            store.load().map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await
     };
@@ -875,10 +875,10 @@ pub(super) async fn automatic_account_pane(
         }
     };
     let account_id = selected.account_id.clone();
-    let home = crate::ipc::run_blocking(move || {
+    let home = ferryx_foundation::blocking::run_blocking(move || {
         store
             .resolve_account_home(&account_id)
-            .map_err(crate::ipc::error::IpcError::internal)
+            .map_err(ferryx_foundation::ipc_error::IpcError::internal)
     })
     .await;
     let home = match home {

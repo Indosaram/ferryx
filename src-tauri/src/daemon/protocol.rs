@@ -289,7 +289,7 @@ pub enum SplitOperationResult<Epoch = u64> {
     Cancelled,
     Exited,
     Failed {
-        error: crate::ipc::IpcError,
+        error: ferryx_foundation::ipc_error::IpcError,
         no_child: SplitNoChild,
     },
     Unknown {
@@ -3148,7 +3148,7 @@ pub enum DaemonResponse {
     },
     #[serde(rename_all = "camelCase")]
     WorktreeError {
-        error: crate::ipc::IpcError,
+        error: ferryx_foundation::ipc_error::IpcError,
     },
     #[serde(rename_all = "camelCase")]
     SpawnOk {
@@ -4920,7 +4920,7 @@ mod tests {
             let wire = serde_json::json!({"code":code, "message":"failure", "details":{
                 "requestId":"550e8400-e29b-41d4-a716-446655440000", "originEpoch":"42",
                 "stage":"handshake", "delivery":"notSent", "operationState":"absent"}});
-            let error: crate::ipc::IpcError =
+            let error: ferryx_foundation::ipc_error::IpcError =
                 serde_json::from_value(wire.clone()).expect("structured error");
             assert_eq!(serde_json::to_value(error).expect("encode error"), wire);
             let details: SplitErrorDetails =

@@ -234,14 +234,14 @@ async fn launch_account_pane(
         return Ok(PaneSpawnOptions::default());
     };
     if crate::ssh::projects::is_remote(workspace_id) {
-        return Err(SpawnError::Structured(crate::ipc::IpcError::new(
-            crate::ipc::error::IpcErrorCode::Unsupported,
+        return Err(SpawnError::Structured(ferryx_foundation::ipc_error::IpcError::new(
+            ferryx_foundation::ipc_error::IpcErrorCode::Unsupported,
             "ACCOUNT_REMOTE_UNSUPPORTED: an account can be picked only for agents on this computer",
         )));
     }
     let account_id = account_id.clone();
     let program = vec![command.trim().to_string()];
-    let (account_id, home) = crate::ipc::run_blocking(move || {
+    let (account_id, home) = ferryx_foundation::blocking::run_blocking(move || {
         let store = crate::agent_accounts::AgentAccountStore::from_env()?;
         let profile = store.profile(&account_id)?;
         if crate::agent_accounts::AccountProvider::from_command(&program) != Some(profile.provider)
@@ -763,12 +763,12 @@ fn classify_spawn_failure(error: SpawnError) -> SpawnPaneFailure {
     };
     match error {
         SpawnError::Structured(error) => match error.code {
-            crate::ipc::IpcErrorCode::DaemonRetiring => failure(
+            ferryx_foundation::ipc_error::IpcErrorCode::DaemonRetiring => failure(
                 ScopeErrorCode::InventoryIncomplete,
                 "DAEMON_RETIRING",
                 error.message,
             ),
-            crate::ipc::IpcErrorCode::SessionIdConflict => failure(
+            ferryx_foundation::ipc_error::IpcErrorCode::SessionIdConflict => failure(
                 ScopeErrorCode::RequestConflict,
                 "REQUEST_CONFLICT",
                 error.message,
@@ -912,7 +912,7 @@ pub(crate) enum SpawnError {
     #[error("AGENT_CONTINUE_CONFLICT")]
     ContinueConflict { existing_session_id: String },
     #[error("{0}")]
-    Structured(crate::ipc::IpcError),
+    Structured(ferryx_foundation::ipc_error::IpcError),
     #[error("{0}")]
     Other(String),
 }
@@ -1488,36 +1488,36 @@ impl DaemonSessionService {
         origin_epoch: u64,
         current_epoch: u64,
         expires_at_unix_ms: u64,
-    ) -> Result<crate::daemon::protocol::SplitOperationResult, crate::ipc::IpcError> {
+    ) -> Result<crate::daemon::protocol::SplitOperationResult, ferryx_foundation::ipc_error::IpcError> {
         let root = self.split_root();
         let key = Self::split_key(request_id, origin_epoch);
         let now = self.admission_time_unix_ms();
-        let operation = crate::ipc::run_blocking(move || {
+        let operation = ferryx_foundation::blocking::run_blocking(move || {
             use crate::daemon::protocol::{SplitOperationResult as R, SplitUnknownReason};
             let cancellations = super::split_journal::SplitJournal::open(&root.join("cancelled"))
-                .map_err(crate::ipc::IpcError::internal)?;
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
             if cancellations
                 .load(&key)
-                .map_err(crate::ipc::IpcError::internal)?
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)?
                 .is_some()
             {
                 return Ok(R::Cancelled);
             }
             let mut reserved = false;
             if root.exists() {
-                for scope in fs::read_dir(&root).map_err(crate::ipc::IpcError::internal)? {
-                    let scope = scope.map_err(crate::ipc::IpcError::internal)?;
+                for scope in fs::read_dir(&root).map_err(ferryx_foundation::ipc_error::IpcError::internal)? {
+                    let scope = scope.map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
                     if !scope
                         .file_type()
-                        .map_err(crate::ipc::IpcError::internal)?
+                        .map_err(ferryx_foundation::ipc_error::IpcError::internal)?
                         .is_dir()
                     {
                         continue;
                     }
                     let journal = super::split_journal::SplitJournal::open(&scope.path())
-                        .map_err(crate::ipc::IpcError::internal)?;
+                        .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
                     if let Some(record) =
-                        journal.load(&key).map_err(crate::ipc::IpcError::internal)?
+                        journal.load(&key).map_err(ferryx_foundation::ipc_error::IpcError::internal)?
                     {
                         reserved = true;
                         if let Some(outcome) = record.outcome {
@@ -1564,35 +1564,35 @@ impl DaemonSessionService {
                     let root = self.split_root();
                     let key = Self::split_key(request_id, origin_epoch);
                     let outcome = rebound.clone();
-                    let cancelled = crate::ipc::run_blocking(move || {
+                    let cancelled = ferryx_foundation::blocking::run_blocking(move || {
                         let cancellations =
                             super::split_journal::SplitJournal::open(&root.join("cancelled"))
-                                .map_err(crate::ipc::IpcError::internal)?;
+                                .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
                         if cancellations
                             .load(&key)
-                            .map_err(crate::ipc::IpcError::internal)?
+                            .map_err(ferryx_foundation::ipc_error::IpcError::internal)?
                             .is_some()
                         {
                             return Ok(true);
                         }
-                        for scope in fs::read_dir(root).map_err(crate::ipc::IpcError::internal)? {
-                            let scope = scope.map_err(crate::ipc::IpcError::internal)?;
+                        for scope in fs::read_dir(root).map_err(ferryx_foundation::ipc_error::IpcError::internal)? {
+                            let scope = scope.map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
                             if !scope
                                 .file_type()
-                                .map_err(crate::ipc::IpcError::internal)?
+                                .map_err(ferryx_foundation::ipc_error::IpcError::internal)?
                                 .is_dir()
                             {
                                 continue;
                             }
                             let journal = super::split_journal::SplitJournal::open(&scope.path())
-                                .map_err(crate::ipc::IpcError::internal)?;
+                                .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
                             if let Some(mut record) =
-                                journal.load(&key).map_err(crate::ipc::IpcError::internal)?
+                                journal.load(&key).map_err(ferryx_foundation::ipc_error::IpcError::internal)?
                             {
                                 record.outcome = Some(outcome.clone());
                                 journal
                                     .upsert(&record)
-                                    .map_err(crate::ipc::IpcError::internal)?;
+                                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
                             }
                         }
                         Ok(false)
@@ -1636,7 +1636,7 @@ impl DaemonSessionService {
         options: SpawnOptions,
         envelope: crate::daemon::protocol::LocalSplitEnvelope,
         current_epoch: u64,
-    ) -> Result<crate::daemon::protocol::SplitOperationResult, crate::ipc::IpcError> {
+    ) -> Result<crate::daemon::protocol::SplitOperationResult, ferryx_foundation::ipc_error::IpcError> {
         let SpawnOptions {
             worktree,
             cwd,
@@ -1651,7 +1651,7 @@ impl DaemonSessionService {
             });
         }
         if crate::ssh::projects::is_remote(workspace) {
-            return Err(crate::ipc::IpcError::internal(
+            return Err(ferryx_foundation::ipc_error::IpcError::internal(
                 "Local split cannot target an SSH workspace",
             ));
         }
@@ -1665,22 +1665,22 @@ impl DaemonSessionService {
         let _guard = tokio::time::timeout_at(deadline, gate.lock())
             .await
             .map_err(|_| {
-                crate::ipc::IpcError::internal("Local split admission budget exhausted")
+                ferryx_foundation::ipc_error::IpcError::internal("Local split admission budget exhausted")
             })?;
         let fingerprint = serde_json::to_string(&(workspace, &worktree, &cwd, cols, rows, &shell))
-            .map_err(crate::ipc::IpcError::internal)?;
+            .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
         let request_directory = self.split_root().join("requests");
         let request_key = Self::split_key(request_id, current_epoch);
         let expected_fingerprint = fingerprint.clone();
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             let journal = super::split_journal::SplitJournal::open(&request_directory)
-                .map_err(crate::ipc::IpcError::internal)?;
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
             if let Some(previous) = journal
                 .load(&request_key)
-                .map_err(crate::ipc::IpcError::internal)?
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)?
             {
                 if previous.fingerprint != expected_fingerprint {
-                    return Err(crate::ipc::IpcError::spawn_request_conflict(
+                    return Err(ferryx_foundation::ipc_error::IpcError::spawn_request_conflict(
                         "Split request identity was reused with different parameters",
                     ));
                 }
@@ -1700,7 +1700,7 @@ impl DaemonSessionService {
             return Ok(previous);
         }
         if deadline <= tokio::time::Instant::now() {
-            return Err(crate::ipc::IpcError::internal(
+            return Err(ferryx_foundation::ipc_error::IpcError::internal(
                 "Local split create budget exhausted",
             ));
         }
@@ -1717,10 +1717,10 @@ impl DaemonSessionService {
         };
         let begin_dir = self.split_root().join("requests");
         let begin_entry = entry.clone();
-        let reserved = crate::ipc::run_blocking(move || {
+        let reserved = ferryx_foundation::blocking::run_blocking(move || {
             super::split_journal::SplitJournal::open(&begin_dir)
                 .and_then(|journal| journal.begin(&begin_entry))
-                .map_err(crate::ipc::IpcError::internal)
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await?;
         if !reserved {
@@ -1735,10 +1735,10 @@ impl DaemonSessionService {
         }
         let workspace_directory = directory.clone();
         let workspace_entry = entry.clone();
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             super::split_journal::SplitJournal::open(&workspace_directory)
                 .and_then(|journal| journal.upsert(&workspace_entry))
-                .map_err(crate::ipc::IpcError::internal)
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await?;
         let result = LOCAL_SPLIT_SPAWN
@@ -1783,19 +1783,19 @@ impl DaemonSessionService {
         let cancellation_root = self.split_root().join("cancelled");
         let request_root = self.split_root().join("requests");
         let publish = entry.clone();
-        let cancelled = crate::ipc::run_blocking(move || {
+        let cancelled = ferryx_foundation::blocking::run_blocking(move || {
             let journal = super::split_journal::SplitJournal::open(&directory)
-                .map_err(crate::ipc::IpcError::internal)?;
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
             journal
                 .upsert(&publish)
-                .map_err(crate::ipc::IpcError::internal)?;
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
             super::split_journal::SplitJournal::open(&request_root)
                 .and_then(|journal| journal.upsert(&publish))
-                .map_err(crate::ipc::IpcError::internal)?;
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
             let cancelled = super::split_journal::SplitJournal::open(&cancellation_root)
-                .map_err(crate::ipc::IpcError::internal)?
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)?
                 .load(&key)
-                .map_err(crate::ipc::IpcError::internal)?
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)?
                 .is_some();
             Ok(cancelled)
         })
@@ -1807,7 +1807,7 @@ impl DaemonSessionService {
         }
         entry
             .outcome
-            .ok_or_else(|| crate::ipc::IpcError::internal("Split outcome missing"))
+            .ok_or_else(|| ferryx_foundation::ipc_error::IpcError::internal("Split outcome missing"))
     }
 
     pub(crate) async fn cancel_split(
@@ -1815,7 +1815,7 @@ impl DaemonSessionService {
         request_id: &str,
         origin_epoch: u64,
         current_epoch: u64,
-    ) -> Result<crate::daemon::protocol::SplitOperationResult, crate::ipc::IpcError> {
+    ) -> Result<crate::daemon::protocol::SplitOperationResult, ferryx_foundation::ipc_error::IpcError> {
         if origin_epoch != current_epoch {
             let status = self
                 .split_status(request_id, origin_epoch, current_epoch, 0)
@@ -1832,31 +1832,31 @@ impl DaemonSessionService {
         let key = Self::split_key(request_id, origin_epoch);
         // Publish intent first, including cancel-before-create. Creation checks this
         // fence again after publication and closes only its own returned child.
-        let owned = crate::ipc::run_blocking(move || {
+        let owned = ferryx_foundation::blocking::run_blocking(move || {
             let cancellations = super::split_journal::SplitJournal::open(&root.join("cancelled"))
-                .map_err(crate::ipc::IpcError::internal)?;
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
             cancellations
                 .tombstone(&key, "")
-                .map_err(crate::ipc::IpcError::internal)?;
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
             let mut owned = Vec::new();
-            for scope in fs::read_dir(root).map_err(crate::ipc::IpcError::internal)? {
-                let scope = scope.map_err(crate::ipc::IpcError::internal)?;
+            for scope in fs::read_dir(root).map_err(ferryx_foundation::ipc_error::IpcError::internal)? {
+                let scope = scope.map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
                 if !scope
                     .file_type()
-                    .map_err(crate::ipc::IpcError::internal)?
+                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)?
                     .is_dir()
                 {
                     continue;
                 }
                 let journal = super::split_journal::SplitJournal::open(&scope.path())
-                    .map_err(crate::ipc::IpcError::internal)?;
-                if let Some(record) = journal.load(&key).map_err(crate::ipc::IpcError::internal)? {
+                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
+                if let Some(record) = journal.load(&key).map_err(ferryx_foundation::ipc_error::IpcError::internal)? {
                     if let Some(session) = record.session_id {
                         owned.push(session);
                     }
                     journal
                         .tombstone(&key, &record.fingerprint)
-                        .map_err(crate::ipc::IpcError::internal)?;
+                        .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
                 }
             }
             Ok(owned)
@@ -1874,7 +1874,7 @@ impl DaemonSessionService {
             {
                 self.handle_close(&session_id)
                     .await
-                    .map_err(crate::ipc::IpcError::internal)?;
+                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
             }
         }
         Ok(crate::daemon::protocol::SplitOperationResult::Cancelled)
@@ -3179,11 +3179,11 @@ impl DaemonSessionService {
         if result.is_err() {
             let workspaces = self.workspace_service.clone();
             let request_id = request.request_id.clone();
-            let ambiguous = crate::ipc::run_blocking(move || {
+            let ambiguous = ferryx_foundation::blocking::run_blocking(move || {
                 if workspaces
                     .journal
                     .reconcile(&device, &request_id)
-                    .map_err(crate::ipc::IpcError::internal)?
+                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)?
                     .is_some_and(|r| {
                         matches!(
                             r.operation,
@@ -3194,7 +3194,7 @@ impl DaemonSessionService {
                     workspaces
                         .journal
                         .mark_unknown(&device, &request_id)
-                        .map_err(crate::ipc::IpcError::internal)?;
+                        .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
                     return Ok(true);
                 }
                 Ok(false)
@@ -3372,8 +3372,8 @@ impl DaemonSessionService {
         let digest = digest.to_owned();
         let resource = serde_json::to_string(&record.session.target).expect("target");
         let check_begin = check.clone();
-        let begin = crate::ipc::run_blocking(move || {
-            check_begin().map_err(crate::ipc::IpcError::internal)?;
+        let begin = ferryx_foundation::blocking::run_blocking(move || {
+            check_begin().map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
             services
                 .journal
                 .begin(
@@ -3383,7 +3383,7 @@ impl DaemonSessionService {
                     &digest,
                     &resource,
                 )
-                .map_err(crate::ipc::IpcError::internal)
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await
         .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE")?;
@@ -3418,15 +3418,15 @@ impl DaemonSessionService {
         let device = device.to_owned();
         let request = request.to_owned();
         self.wait_machine_lifecycle(id).await?;
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             services
                 .journal
                 .save_session(record)
-                .map_err(crate::ipc::IpcError::internal)?;
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
             services
                 .journal
                 .complete(&device, &request, 204, OperationOutcome::NoContent)
-                .map_err(crate::ipc::IpcError::internal)?;
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
             Ok(())
         })
         .await
@@ -3461,7 +3461,7 @@ impl DaemonSessionService {
         &self,
         id: &str,
         data: Vec<u8>,
-    ) -> Result<(), crate::ipc::IpcError> {
+    ) -> Result<(), ferryx_foundation::ipc_error::IpcError> {
         self.validate_session_ssh_target(id).await?;
         let generation = self
             .terminal_service
@@ -3471,9 +3471,9 @@ impl DaemonSessionService {
             .unwrap_or(0);
         self.terminal_service
             .write_input_operation(id, generation, data)
-            .map_err(crate::ipc::IpcError::from)?
+            .map_err(ferryx_foundation::ipc_error::IpcError::from)?
             .await
-            .map_err(crate::ipc::IpcError::from)
+            .map_err(ferryx_foundation::ipc_error::IpcError::from)
     }
 
     /// One chunk of an identified, cancellable paste. Same target validation and generation
@@ -3484,7 +3484,7 @@ impl DaemonSessionService {
         paste_id: &str,
         data: Vec<u8>,
         final_chunk: bool,
-    ) -> Result<(), crate::ipc::IpcError> {
+    ) -> Result<(), ferryx_foundation::ipc_error::IpcError> {
         self.validate_session_ssh_target(id).await?;
         let generation = self
             .terminal_service
@@ -3495,7 +3495,7 @@ impl DaemonSessionService {
         self.terminal_service
             .write_paste_chunk(id, generation, paste_id, data, final_chunk)
             .await
-            .map_err(crate::ipc::IpcError::from)
+            .map_err(ferryx_foundation::ipc_error::IpcError::from)
     }
 
     pub(crate) async fn resize_session(
@@ -3552,9 +3552,9 @@ impl DaemonSessionService {
         // mutex cannot serialize across processes.
         let sidecar = path.with_extension("lock");
         let read_path = path.clone();
-        let (durable_records, _file_lock) = crate::ipc::run_blocking(move || {
+        let (durable_records, _file_lock) = ferryx_foundation::blocking::run_blocking(move || {
             let file_lock = RemoteSnapshotFileLock::acquire(&sidecar).map_err(|error| {
-                crate::ipc::IpcError::internal(format!(
+                ferryx_foundation::ipc_error::IpcError::internal(format!(
                     "Failed to lock durable remote snapshot: {error}"
                 ))
             })?;
@@ -3563,17 +3563,17 @@ impl DaemonSessionService {
                     return Ok((Vec::new(), file_lock));
                 };
                 let value = persisted.extra.remove("remoteSessions").ok_or_else(|| {
-                    crate::ipc::IpcError::internal(
+                    ferryx_foundation::ipc_error::IpcError::internal(
                         "durable remote snapshot is missing the remoteSessions key",
                     )
                 })?;
                 serde_json::from_value::<Vec<DurableRemoteSession>>(value).map_err(|error| {
-                    crate::ipc::IpcError::internal(format!(
+                    ferryx_foundation::ipc_error::IpcError::internal(format!(
                         "durable remote snapshot failed to decode: {error}"
                     ))
                 })?
             };
-            Ok::<_, crate::ipc::IpcError>((records, file_lock))
+            Ok::<_, ferryx_foundation::ipc_error::IpcError>((records, file_lock))
         })
         .await
         .map_err(|error| error.to_string())?;
@@ -3601,7 +3601,7 @@ impl DaemonSessionService {
             merged.insert(record.descriptor.backend_session_id.clone(), record);
         }
         let records: Vec<DurableRemoteSession> = merged.into_values().collect();
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             // Hold the cross-process lock (acquired above, moved in here) across
             // the write so no other daemon interleaves a snapshot replacement.
             let _held = _file_lock;
@@ -3612,7 +3612,7 @@ impl DaemonSessionService {
             session.extra.insert(
                 "remoteSessions".into(),
                 serde_json::to_value(records)
-                    .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))?,
+                    .map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(e.to_string()))?,
             );
             save_session_to_path(&path, &session)
         })
@@ -3628,16 +3628,16 @@ impl DaemonSessionService {
         descriptor: crate::terminal::remote::RemoteSessionDescriptor,
     ) -> Result<(), String> {
         let _guard = lock.lock().await;
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             let _file_lock = RemoteSnapshotFileLock::acquire(&path.with_extension("lock"))
-                .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))?;
+                .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))?;
             let mut persisted = load_session_from_path(&path)?.unwrap_or_default();
             let value = persisted
                 .extra
                 .remove("remoteSessions")
                 .unwrap_or_else(|| serde_json::json!([]));
             let mut records: Vec<DurableRemoteSession> = serde_json::from_value(value)
-                .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))?;
+                .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))?;
             if let Some(record) = records.iter_mut().find(|record| {
                 record.descriptor.backend_session_id == descriptor.backend_session_id
             }) {
@@ -3652,7 +3652,7 @@ impl DaemonSessionService {
             persisted.extra.insert(
                 "remoteSessions".into(),
                 serde_json::to_value(records)
-                    .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))?,
+                    .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))?,
             );
             save_session_to_path(&path, &persisted)
         })
@@ -3671,9 +3671,9 @@ impl DaemonSessionService {
     ) -> Result<(), String> {
         let _guard = lock.lock().await;
         let sidecar = path.with_extension("lock");
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             let _file_lock = RemoteSnapshotFileLock::acquire(&sidecar).map_err(|error| {
-                crate::ipc::IpcError::internal(format!(
+                ferryx_foundation::ipc_error::IpcError::internal(format!(
                     "Failed to lock durable remote snapshot: {error}"
                 ))
             })?;
@@ -3685,7 +3685,7 @@ impl DaemonSessionService {
             };
             let mut records: Vec<DurableRemoteSession> =
                 serde_json::from_value(value).map_err(|error| {
-                    crate::ipc::IpcError::internal(format!(
+                    ferryx_foundation::ipc_error::IpcError::internal(format!(
                         "durable remote snapshot failed to decode: {error}"
                     ))
                 })?;
@@ -3701,7 +3701,7 @@ impl DaemonSessionService {
             session.extra.insert(
                 "remoteSessions".into(),
                 serde_json::to_value(records)
-                    .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))?,
+                    .map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(e.to_string()))?,
             );
             save_session_to_path(&path, &session)
         })
@@ -3715,7 +3715,7 @@ impl DaemonSessionService {
         self.migrate_legacy_remote_persistence(&path).await?;
         if let Some(dir) = path.parent().map(Path::to_path_buf) {
             // Off the restore path: a large backlog of markers must not delay session recovery.
-            tokio::spawn(crate::ipc::run_blocking(move || {
+            tokio::spawn(ferryx_foundation::blocking::run_blocking(move || {
                 let removed =
                     sweep_stale_remote_requests(&dir, REMOTE_REQUEST_TTL, SystemTime::now());
                 if removed > 0 {
@@ -3727,11 +3727,11 @@ impl DaemonSessionService {
         let paired_path = path.with_file_name("paired_descriptors.json");
         self.terminal_service.paired().set_store_path(paired_path);
         let read_path = path.clone();
-        let records: Vec<DurableRemoteSession> = crate::ipc::run_blocking(move || {
+        let records: Vec<DurableRemoteSession> = ferryx_foundation::blocking::run_blocking(move || {
             let value = load_session_from_path(&read_path)?
                 .and_then(|mut s| s.extra.remove("remoteSessions"))
                 .unwrap_or_else(|| serde_json::json!([]));
-            serde_json::from_value(value).map_err(|e| crate::ipc::IpcError::internal(e.to_string()))
+            serde_json::from_value(value).map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(e.to_string()))
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -3846,11 +3846,11 @@ impl DaemonSessionService {
             ),
         ];
         let sidecar = path.with_extension("lock");
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             // The flock sidecar serializes against successor checkpoints that
             // publish valid snapshots concurrently (handover boot overlap).
             let sidecar_lock = RemoteSnapshotFileLock::acquire(&sidecar).map_err(|error| {
-                crate::ipc::IpcError::internal(format!(
+                ferryx_foundation::ipc_error::IpcError::internal(format!(
                     "Failed to lock durable remote persistence for migration: {error}"
                 ))
             })?;
@@ -3871,7 +3871,7 @@ impl DaemonSessionService {
                 }
                 if let Some(parent) = durable.parent() {
                     fs::create_dir_all(parent).map_err(|error| {
-                        crate::ipc::IpcError::internal(format!(
+                        ferryx_foundation::ipc_error::IpcError::internal(format!(
                             "Failed to create durable remote persistence directory {}: {error}",
                             parent.display()
                         ))
@@ -3903,7 +3903,7 @@ impl DaemonSessionService {
                 };
                 publish().map_err(|error| {
                     let _ = fs::remove_file(&staging);
-                    crate::ipc::IpcError::internal(format!(
+                    ferryx_foundation::ipc_error::IpcError::internal(format!(
                         "Failed to migrate {} to {}: {error}",
                         legacy.display(),
                         durable.display()
@@ -4383,9 +4383,9 @@ impl DaemonSessionService {
         // pane's project is also kept on disk; without it Remove Project could not find the pane.
         let panes = self.paired_ssh_panes_path();
         let (pane, workspace) = (id.clone(), project.workspace_id.clone());
-        if let Err(error) = crate::ipc::run_blocking(move || {
+        if let Err(error) = ferryx_foundation::blocking::run_blocking(move || {
             super::paired_ssh_panes::insert(&panes, &pane, &workspace)
-                .map_err(crate::ipc::IpcError::internal)
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await
         {
@@ -4410,8 +4410,8 @@ impl DaemonSessionService {
             return;
         }
         let (panes, pane) = (self.paired_ssh_panes_path(), session_id.to_owned());
-        if let Err(error) = crate::ipc::run_blocking(move || {
-            super::paired_ssh_panes::remove(&panes, &pane).map_err(crate::ipc::IpcError::internal)
+        if let Err(error) = ferryx_foundation::blocking::run_blocking(move || {
+            super::paired_ssh_panes::remove(&panes, &pane).map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await
         {
@@ -4443,10 +4443,10 @@ impl DaemonSessionService {
         if !crate::ssh::projects::is_remote(workspace_id) {
             let workspaces = Arc::clone(&self.workspace_service);
             let workspace = workspace_id.to_string();
-            crate::ipc::run_blocking(move || {
+            ferryx_foundation::blocking::run_blocking(move || {
                 workspaces
                     .unregister(&workspace)
-                    .map_err(crate::ipc::IpcError::internal)
+                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)
             })
             .await
             .map_err(|error| error.to_string())?;
@@ -4480,8 +4480,8 @@ impl DaemonSessionService {
         if crate::ssh::projects::is_remote(workspace_id) {
             // After a restart only the durable record still ties an SSH pane to its project.
             let panes = self.paired_ssh_panes_path();
-            match crate::ipc::run_blocking(move || {
-                super::paired_ssh_panes::load(&panes).map_err(crate::ipc::IpcError::internal)
+            match ferryx_foundation::blocking::run_blocking(move || {
+                super::paired_ssh_panes::load(&panes).map_err(ferryx_foundation::ipc_error::IpcError::internal)
             })
             .await
             {
@@ -4531,8 +4531,8 @@ impl DaemonSessionService {
                 .ok()
                 .is_none_or(|parsed| parsed.to_string() != *id)
             {
-                return Err(SpawnError::Structured(crate::ipc::IpcError::new(
-                    crate::ipc::IpcErrorCode::InvalidArgument,
+                return Err(SpawnError::Structured(ferryx_foundation::ipc_error::IpcError::new(
+                    ferryx_foundation::ipc_error::IpcErrorCode::InvalidArgument,
                     "sessionId must be a canonical lowercase UUID",
                 )));
             }
@@ -4629,7 +4629,7 @@ impl DaemonSessionService {
                 let path = self.ssh_store_path.clone();
                 let id = workspace_id.to_string();
                 Some(
-                    crate::ipc::run_blocking(move || crate::ssh::projects::resolve(&path, &id))
+                    ferryx_foundation::blocking::run_blocking(move || crate::ssh::projects::resolve(&path, &id))
                         .await
                         .map_err(|e| SpawnError::Other(e.to_string()))?,
                 )
@@ -4678,7 +4678,7 @@ impl DaemonSessionService {
             (machine.check)()?;
             let context = machine.clone();
             let workspaces = self.workspace_service.clone();
-            crate::ipc::run_blocking(move || {
+            ferryx_foundation::blocking::run_blocking(move || {
                 // The worker owns the spawn gate until the journal wait really drains.
                 let record = workspaces
                     .journal
@@ -4774,8 +4774,8 @@ impl DaemonSessionService {
                             || self.owns_machine_session(id)
                             || self.terminal_service.keeper_holds(id)
                         {
-                            return Err(SpawnError::Structured(crate::ipc::IpcError::new(
-                                crate::ipc::IpcErrorCode::SessionIdConflict,
+                            return Err(SpawnError::Structured(ferryx_foundation::ipc_error::IpcError::new(
+                                ferryx_foundation::ipc_error::IpcErrorCode::SessionIdConflict,
                                 "Requested session ID is already owned",
                             )));
                         }
@@ -4849,8 +4849,8 @@ impl DaemonSessionService {
                 // A retiring daemon (control-v1 RetireWhenIdle / Shutdown) refuses with the typed
                 // DAEMON_RETIRING code, carried in the response's code field rather than its text.
                 if message.starts_with(crate::daemon::control::CODE_DAEMON_RETIRING) {
-                    SpawnError::Structured(crate::ipc::IpcError::new(
-                        crate::ipc::IpcErrorCode::DaemonRetiring,
+                    SpawnError::Structured(ferryx_foundation::ipc_error::IpcError::new(
+                        ferryx_foundation::ipc_error::IpcErrorCode::DaemonRetiring,
                         "Daemon is retiring and does not accept new sessions",
                     ))
                 } else {
@@ -4880,14 +4880,14 @@ impl DaemonSessionService {
         }
         let resume_startup = startup.clone();
         let machine_resume = machine.is_some();
-        let resume_cwd = crate::ipc::run_blocking(move || {
+        let resume_cwd = ferryx_foundation::blocking::run_blocking(move || {
             if machine_resume {
                 return Ok(None);
             }
             crate::terminal::resume_cwd::resolve_agent_resume_cwd(resume_startup.as_ref()).map_err(
                 |error| {
-                    crate::ipc::IpcError::new(
-                        crate::ipc::IpcErrorCode::AgentResumeInvalid,
+                    ferryx_foundation::ipc_error::IpcError::new(
+                        ferryx_foundation::ipc_error::IpcErrorCode::AgentResumeInvalid,
                         error.to_string(),
                     )
                 },
@@ -4967,7 +4967,7 @@ impl DaemonSessionService {
         // over: a machine spawn mints for the peer-chosen target id, and a local spawn has no
         // session metadata yet, so the workspace segment would be missing.
         let minted_principal = vault_env.as_ref().map(|env| env.principal.clone());
-        let spawn_result = crate::ipc::run_blocking(move || {
+        let spawn_result = ferryx_foundation::blocking::run_blocking(move || {
             // Cancellation cannot release admission before PTY ownership is published.
             let _spawn_guard = _spawn_guard;
             let _admission = admission;
@@ -4982,7 +4982,7 @@ impl DaemonSessionService {
                 .unwrap_or_else(|| Instant::now() + LOCAL_SPAWN_GATE_BUDGET);
             let _workspace_gate = workspace_gate
                 .try_lock_until(deadline)
-                .ok_or_else(|| crate::ipc::IpcError::internal("TIMEOUT"))?;
+                .ok_or_else(|| ferryx_foundation::ipc_error::IpcError::internal("TIMEOUT"))?;
             let mut catalog_gate = if split_deadline.is_some() {
                 None
             } else {
@@ -4990,7 +4990,7 @@ impl DaemonSessionService {
                     workspace_service
                         .mutation_gate
                         .try_lock_until(deadline)
-                        .ok_or_else(|| crate::ipc::IpcError::internal("TIMEOUT"))?,
+                        .ok_or_else(|| ferryx_foundation::ipc_error::IpcError::internal("TIMEOUT"))?,
                 )
             };
             let result = (|| -> Result<_, SpawnError> {
@@ -5311,8 +5311,8 @@ impl DaemonSessionService {
                         return Err(SpawnError::ContinueUnsupported);
                     }
                     Err(crate::terminal::shell::AgentResumeError::InvalidSetupCommand(reason)) => {
-                        return Err(SpawnError::Structured(crate::ipc::IpcError::new(
-                            crate::ipc::IpcErrorCode::WorktreeSetupCommandInvalid,
+                        return Err(SpawnError::Structured(ferryx_foundation::ipc_error::IpcError::new(
+                            ferryx_foundation::ipc_error::IpcErrorCode::WorktreeSetupCommandInvalid,
                             reason,
                         )));
                     }
@@ -5648,7 +5648,7 @@ impl DaemonSessionService {
                     let on_worktree_exit = on_worktree_exit.filter(|_| !handed_over);
                     if let (Some(callback), Some(path)) = (on_worktree_exit, custody_path) {
                         let id = cleanup_session_id.clone();
-                        if let Err(error) = crate::ipc::run_blocking(move || {
+                        if let Err(error) = ferryx_foundation::blocking::run_blocking(move || {
                             callback(&id, &path);
                             Ok(())
                         }).await {
@@ -5677,17 +5677,17 @@ impl DaemonSessionService {
                             }),
                             signal: None,
                         });
-                        if let Err(error) = crate::ipc::run_blocking(move || {
+                        if let Err(error) = ferryx_foundation::blocking::run_blocking(move || {
                             lifecycle_workspaces
                                 .journal
                                 .save_session(record.clone())
-                                .map_err(crate::ipc::IpcError::internal)?;
+                                .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
                             let record = lifecycle_workspaces
                                 .journal
                                 .session(&record.session.target.session_id)
-                                .map_err(crate::ipc::IpcError::internal)?
+                                .map_err(ferryx_foundation::ipc_error::IpcError::internal)?
                                 .ok_or_else(|| {
-                                    crate::ipc::IpcError::internal("SESSION_NOT_FOUND")
+                                    ferryx_foundation::ipc_error::IpcError::internal("SESSION_NOT_FOUND")
                                 })?;
                             lifecycle_workspaces.machine_events.publish(
                                 "sessionExited",
@@ -5718,10 +5718,10 @@ impl DaemonSessionService {
                             let exit_workspaces = Arc::clone(&gui_exit_workspaces);
                             let workspace_id = meta.workspace_id.clone();
                             let event_session_id = cleanup_session_id.clone();
-                            if let Err(error) = crate::ipc::run_blocking(move || {
+                            if let Err(error) = ferryx_foundation::blocking::run_blocking(move || {
                                 let catalog = exit_workspaces
                                     .catalog()
-                                    .map_err(crate::ipc::IpcError::internal)?;
+                                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
                                 if catalog.workspaces.contains_key(&workspace_id)
                                     && !crate::ssh::projects::is_remote(&workspace_id)
                                     && !workspace_id.starts_with("ssh:")
@@ -5798,12 +5798,12 @@ impl DaemonSessionService {
     pub(crate) async fn validate_session_ssh_target(
         &self,
         session_id: &str,
-    ) -> Result<(), crate::ipc::IpcError> {
+    ) -> Result<(), ferryx_foundation::ipc_error::IpcError> {
         let meta = self.session_metadata.read().get(session_id).cloned();
         if let Some(meta) = meta {
             if crate::ssh::projects::is_remote(&meta.workspace_id) {
                 let path = self.ssh_store_path.clone();
-                crate::ipc::run_blocking(move || {
+                ferryx_foundation::blocking::run_blocking(move || {
                     crate::ssh::projects::resolve(&path, &meta.workspace_id)
                 })
                 .await?;
@@ -5871,8 +5871,8 @@ impl DaemonSessionService {
             return ssh_project.then_some(descriptor);
         }
         let panes = self.paired_ssh_panes_path();
-        let recorded = crate::ipc::run_blocking(move || {
-            super::paired_ssh_panes::load(&panes).map_err(crate::ipc::IpcError::internal)
+        let recorded = ferryx_foundation::blocking::run_blocking(move || {
+            super::paired_ssh_panes::load(&panes).map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await
         .is_ok_and(|panes| panes.contains_key(session_id));
@@ -6736,8 +6736,8 @@ mod tests {
             wire(SpawnError::Other("REQUEST_CONFLICT".into())).wire,
             "REQUEST_CONFLICT"
         );
-        let retiring = wire(SpawnError::Structured(crate::ipc::IpcError::new(
-            crate::ipc::IpcErrorCode::DaemonRetiring,
+        let retiring = wire(SpawnError::Structured(ferryx_foundation::ipc_error::IpcError::new(
+            ferryx_foundation::ipc_error::IpcErrorCode::DaemonRetiring,
             "retiring",
         )));
         assert_eq!(retiring.wire, "DAEMON_RETIRING");
@@ -6808,7 +6808,7 @@ mod tests {
 
         assert_eq!(
             error.code,
-            crate::ipc::error::IpcErrorCode::SpawnRequestConflict
+            ferryx_foundation::ipc_error::IpcErrorCode::SpawnRequestConflict
         );
         assert_eq!(
             service.split_admission.len(),
@@ -6994,7 +6994,7 @@ mod tests {
         server.set_test_shell_command(command);
         *server.local_spawn_hook.lock() = Some(hook);
         // The login PATH is a one-time cost the daemon pays at boot, not part of a spawn.
-        crate::ipc::run_blocking(|| Ok(crate::ipc::agents::search_paths().len()))
+        ferryx_foundation::blocking::run_blocking(|| Ok(crate::ipc::agents::search_paths().len()))
             .await
             .unwrap();
         (server, repos)
@@ -7332,7 +7332,7 @@ mod tests {
         assert!(
             errors.iter().all(|error| matches!(
                 error,
-                SpawnError::Structured(error) if error.code == crate::ipc::IpcErrorCode::SessionIdConflict
+                SpawnError::Structured(error) if error.code == ferryx_foundation::ipc_error::IpcErrorCode::SessionIdConflict
             )),
             "{errors:?}"
         );
@@ -7442,7 +7442,7 @@ const REMOTE_REQUEST_TTL: std::time::Duration = std::time::Duration::from_secs(7
 
 /// Removes request markers in `dir` (and their lock files) whose last write is older than `ttl`,
 /// plus lock files older than `ttl` whose marker is already gone. A marker whose lock someone
-/// holds right now is skipped. Blocking: call through `crate::ipc::run_blocking`. Returns how many
+/// holds right now is skipped. Blocking: call through `ferryx_foundation::blocking::run_blocking`. Returns how many
 /// files were removed.
 fn sweep_stale_remote_requests(dir: &Path, ttl: std::time::Duration, now: SystemTime) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {

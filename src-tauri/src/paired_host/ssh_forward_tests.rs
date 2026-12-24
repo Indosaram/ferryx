@@ -658,7 +658,7 @@ async fn cli_ssh_grant_line_joins_the_desk_grant_parser_for_enrolled_and_empty_e
 fn ssh_grant_exit_code_alone_names_an_absent_daemon() {
     let failed = |exit: i32| {
         IpcError::new(
-            crate::ipc::IpcErrorCode::IoError,
+            ferryx_foundation::ipc_error::IpcErrorCode::IoError,
             "SSH command failed: HOST_UNAVAILABLE: No daemon is running on this machine",
         )
         .with_details(serde_json::json!({ "stage": "execution", "exitCode": exit }))
@@ -670,7 +670,7 @@ fn ssh_grant_exit_code_alone_names_an_absent_daemon() {
         crate::cli::SSH_GRANT_EXIT_NO_DAEMON
     );
     assert_eq!(ssh_grant_error(failed(1)).code, "SSH_GRANT_FAILED");
-    let transport = IpcError::new(crate::ipc::IpcErrorCode::Timeout, "timed out");
+    let transport = IpcError::new(ferryx_foundation::ipc_error::IpcErrorCode::Timeout, "timed out");
     assert_eq!(ssh_grant_error(transport).code, "SSH_GRANT_FAILED");
 }
 
@@ -680,7 +680,7 @@ fn ssh_grant_exit_code_alone_names_an_absent_daemon() {
 fn ssh_grant_outdated_daemon_exit_names_both_versions() {
     let failed = |stderr: &str| {
         IpcError::new(
-            crate::ipc::IpcErrorCode::IoError,
+            ferryx_foundation::ipc_error::IpcErrorCode::IoError,
             "SSH command failed (exit 4)",
         )
         .with_details(serde_json::json!({

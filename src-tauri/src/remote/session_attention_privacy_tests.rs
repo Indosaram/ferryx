@@ -25,7 +25,7 @@ fn entry(session: &str, workspace: &str) -> RemoteSessionAttention {
 }
 
 async fn fixture() -> (tempfile::TempDir, DaemonServer, String, String) {
-    crate::ipc::run_blocking(|| {
+    ferryx_foundation::blocking::run_blocking(|| {
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("private-repo");
         std::fs::create_dir(&repo).unwrap();
@@ -77,12 +77,12 @@ async fn own_session(state: &Arc<RemoteGatewayState>, id: &str) {
     .unwrap();
     let journal = services.clone();
     let request = format!("req-{id}");
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         journal
             .workspaces
             .journal
             .begin("device", &request, "createSession", "digest", &resource)
-            .map_err(crate::ipc::IpcError::internal)
+            .map_err(ferryx_foundation::ipc_error::IpcError::internal)
     })
     .await
     .unwrap();
@@ -129,7 +129,7 @@ fn ids(body: &Value) -> Vec<String> {
 
 async fn teardown(root: tempfile::TempDir, owner: DaemonServer) {
     drop(owner);
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         root.close().unwrap();
         Ok(())
     })

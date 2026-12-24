@@ -1,5 +1,6 @@
 use super::state::RemoteGatewayState;
-use crate::ipc::{run_blocking, IpcError};
+use ferryx_foundation::blocking::run_blocking;
+use ferryx_foundation::ipc_error::IpcError;
 use crate::ssh::projects::{self, RemoteProject};
 use crate::ssh::SshHost;
 

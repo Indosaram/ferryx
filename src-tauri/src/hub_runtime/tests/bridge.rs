@@ -20,7 +20,7 @@ async fn a_configured_workspace_is_used_without_registering_one() {
 #[tokio::test]
 async fn an_unset_workspace_registers_the_lane_worktree_as_its_own_machine_root() {
     let (_root, bridge) = machine_bridge().await;
-    let (_repo, lane) = crate::ipc::run_blocking(|| Ok(repo_with_lane()))
+    let (_repo, lane) = ferryx_foundation::blocking::run_blocking(|| Ok(repo_with_lane()))
         .await
         .expect("repo");
     let canonical = std::fs::canonicalize(&lane).expect("canonical lane");

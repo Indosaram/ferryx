@@ -478,7 +478,7 @@ pub(crate) async fn owner_mutation(
         cancelled: cancelled.0.clone(),
         cancellation: cancelled.1.clone(),
     };
-    let worker = crate::ipc::run_blocking(move || {
+    let worker = ferryx_foundation::blocking::run_blocking(move || {
         Ok(crate::worktree::git::with_git_budget(
             budget(&context),
             || {
@@ -500,7 +500,7 @@ pub(crate) async fn owner_mutation(
                 context.check()?;
                 // Keep domain errors typed for Local callers; machine HTTP projection is separate.
                 let typed = |error| crate::daemon::protocol::DaemonResponse::WorktreeError {
-                    error: crate::ipc::IpcError::from(error),
+                    error: ferryx_foundation::ipc_error::IpcError::from(error),
                 };
                 if let Err(error) = WorkspaceRegistry::validate_workspace_id(&workspace) {
                     return Ok(typed(error));
@@ -648,7 +648,7 @@ pub async fn legacy(
     );
     let cancel = cancelled.0.clone();
     let cancellation = cancelled.1.clone();
-    let result = crate::ipc::run_blocking(move || {
+    let result = ferryx_foundation::blocking::run_blocking(move || {
         Ok((|| -> Result<Response, String> {
             let token = headers
                 .get("authorization")

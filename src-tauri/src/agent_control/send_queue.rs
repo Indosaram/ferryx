@@ -16,7 +16,7 @@
 //! (`mail_key`), and only after the item's delivery channel was claimed for the idle mailbox. A
 //! secret request never becomes a row.
 //!
-//! Every store method is blocking; async callers go through `crate::ipc::run_blocking`.
+//! Every store method is blocking; async callers go through `ferryx_foundation::blocking::run_blocking`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -890,7 +890,7 @@ impl SendQueueWorker {
         work: impl FnOnce(SendQueueStore) -> std::result::Result<T, SendQueueError> + Send + 'static,
     ) -> std::result::Result<T, SendQueueError> {
         let queue = self.queue.clone();
-        crate::ipc::run_blocking(move || Ok(work(queue)))
+        ferryx_foundation::blocking::run_blocking(move || Ok(work(queue)))
             .await
             .map_err(|_| SendQueueError::WorkerFailed)?
     }

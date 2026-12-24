@@ -28,7 +28,7 @@ async fn fixture_identity_capabilities(
     wrong: std::sync::Arc<std::sync::atomic::AtomicBool>,
     capabilities: Vec<&'static str>,
 ) -> (tempfile::TempDir, PairedHostService, HostView, MockE2eRelay) {
-    let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+    let root = ferryx_foundation::blocking::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
         .await
         .unwrap();
     let gateway = Router::new()
@@ -73,7 +73,7 @@ fn request(host: &HostView, operation: Operation) -> OperationRequest {
 }
 async fn cleanup(root: tempfile::TempDir, relay: MockE2eRelay) {
     relay.shutdown().await;
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         root.close().unwrap();
         Ok(())
     })
@@ -507,13 +507,13 @@ async fn another_bots_memory_sync_to_a_host_without_bots_is_refused_peer_too_old
     assert_eq!(work_route.bots_capability, Some("supervisorBotsV1"));
 
     // Unattached legacy pairing refuses before probing capabilities (E2E-only invariant).
-    let unattached_root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+    let unattached_root = ferryx_foundation::blocking::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
         .await
         .unwrap();
     let unattached_dir = unattached_root.path().join("data");
     let unattached_host = {
         let data_dir = unattached_dir.clone();
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             let mut store =
                 super::super::inventory::Inventory::open_test_loopback(&data_dir).unwrap();
             let view = store
@@ -549,7 +549,7 @@ async fn another_bots_memory_sync_to_a_host_without_bots_is_refused_peer_too_old
         .await
         .unwrap_err();
     assert_eq!(error.code, "REPAIR_REQUIRED");
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         unattached_root.close().unwrap();
         Ok(())
     })
@@ -557,7 +557,7 @@ async fn another_bots_memory_sync_to_a_host_without_bots_is_refused_peer_too_old
     .unwrap();
 
     // E2E-attached pairing without `supervisorBotsV1` refuses with `SUPERVISOR_PEER_TOO_OLD`.
-    let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+    let root = ferryx_foundation::blocking::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
         .await
         .unwrap();
     let service = PairedHostService::open_test_loopback(root.path().join("data"));
@@ -622,7 +622,7 @@ async fn another_bots_memory_sync_to_a_host_without_bots_is_refused_peer_too_old
         error.code,
         crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD
     );
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         root.close().unwrap();
         Ok(())
     })
@@ -665,7 +665,7 @@ async fn peer_memory_sync_route_refuses_bad_ids_and_default_runs_without_bots() 
         );
     }
 
-    let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+    let root = ferryx_foundation::blocking::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
         .await
         .unwrap();
     let alloc_hits = Arc::new(AtomicUsize::new(0));
@@ -805,7 +805,7 @@ async fn peer_memory_sync_route_refuses_bad_ids_and_default_runs_without_bots() 
     evict_capabilities_for_host(&host.host_id, host.generation);
     server_task.abort();
     let _ = server_task.await;
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         root.close().unwrap();
         Ok(())
     })
@@ -870,7 +870,7 @@ async fn real_machine_catalog_replay_checks_digest_and_preserves_metadata() {
             workspace_api,
         },
     };
-    let (root, plain, server) = crate::ipc::run_blocking(|| {
+    let (root, plain, server) = ferryx_foundation::blocking::run_blocking(|| {
         let root = tempfile::tempdir().unwrap();
         let plain = root.path().join("plain");
         std::fs::create_dir(&plain).unwrap();
@@ -884,7 +884,7 @@ async fn real_machine_catalog_replay_checks_digest_and_preserves_metadata() {
     .unwrap();
     let state = server.remote_state().clone();
     let auth = state.auth_manager.clone();
-    let (token, device) = crate::ipc::run_blocking(move || {
+    let (token, device) = ferryx_foundation::blocking::run_blocking(move || {
         let pin = auth
             .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
             .unwrap();
@@ -1055,7 +1055,7 @@ async fn response_provenance_is_fenced_over_http() {
 async fn provenance_fixture(
     extra: Router,
 ) -> (tempfile::TempDir, PairedHostService, HostView, MockE2eRelay) {
-    let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+    let root = ferryx_foundation::blocking::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
         .await
         .unwrap();
     let gateway = Router::new()
@@ -1678,7 +1678,7 @@ async fn gatefix_p06_relay_allocation_failure_surfaces_typed_error_without_ws_re
                 None
             }
         });
-        let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+        let root = ferryx_foundation::blocking::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
             .await
             .unwrap();
         let relay = MockE2eRelay::spawn_with_allocation_hook("a", gateway, hook).await;
@@ -1836,7 +1836,7 @@ async fn test_p05_response_body_mapping_table() {
     ];
 
     for (status, body, expected_code) in cases {
-        let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+        let root = ferryx_foundation::blocking::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
             .await
             .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1866,7 +1866,7 @@ async fn test_p05_response_body_mapping_table() {
 
     // Malformed response (200 OK with non-JSON body)
     {
-        let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+        let root = ferryx_foundation::blocking::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
             .await
             .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1895,7 +1895,7 @@ async fn test_p05_response_body_mapping_table() {
 
     // Transport failure (connection refused)
     {
-        let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+        let root = ferryx_foundation::blocking::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
             .await
             .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1920,7 +1920,7 @@ async fn test_p05_response_body_mapping_table() {
 
 #[tokio::test]
 async fn test_p14_inventory_mutation_emits_inventory_changed_event() {
-    let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+    let root = ferryx_foundation::blocking::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
         .await
         .unwrap();
     let gateway = Router::new().route("/api/v1/capabilities", get(|| async { Json(caps("a")) }));
@@ -1991,7 +1991,7 @@ async fn test_p14_inventory_mutation_emits_inventory_changed_event() {
 
 #[tokio::test]
 async fn test_r4_n1_migrate_legacy_refuses_with_repair_required_and_emits_no_event() {
-    let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+    let root = ferryx_foundation::blocking::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
         .await
         .unwrap();
     let mut service = PairedHostService::open_test_loopback(root.path().join("data"));
@@ -2016,7 +2016,7 @@ async fn test_r4_n1_migrate_legacy_refuses_with_repair_required_and_emits_no_eve
         rx.try_recv().is_err(),
         "rejected legacy migration must not emit an inventory event"
     );
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         root.close().unwrap();
         Ok(())
     })
@@ -2125,7 +2125,7 @@ async fn serve(router: Router) -> (String, tokio::task::JoinHandle<()>) {
 async fn fixture_direct_race(
     extra: Router,
 ) -> (tempfile::TempDir, PairedHostService, HostView, MockE2eRelay) {
-    let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+    let root = ferryx_foundation::blocking::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
         .await
         .unwrap();
     let gateway = Router::new()
@@ -3215,14 +3215,14 @@ async fn a_legacy_pairing_without_an_attach_key_is_refused_before_anything_is_se
         }
     }))
     .await;
-    let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+    let root = ferryx_foundation::blocking::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
         .await
         .unwrap();
     let data_dir = root.path().join("data");
     let host = {
         let data_dir = data_dir.clone();
         let origin = origin.clone();
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             let mut store =
                 super::super::inventory::Inventory::open_test_loopback(&data_dir).unwrap();
             let view = store
@@ -3258,7 +3258,7 @@ async fn a_legacy_pairing_without_an_attach_key_is_refused_before_anything_is_se
         assert_eq!(error.code, "REPAIR_REQUIRED");
     }
     server.abort();
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         root.close().unwrap();
         Ok(())
     })
@@ -3286,14 +3286,14 @@ async fn sockets_without_an_attach_key_open_no_socket() {
         }
     }))
     .await;
-    let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+    let root = ferryx_foundation::blocking::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
         .await
         .unwrap();
     let data_dir = root.path().join("data");
     let host = {
         let data_dir = data_dir.clone();
         let origin = origin.clone();
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             let mut store =
                 super::super::inventory::Inventory::open_test_loopback(&data_dir).unwrap();
             let view = store
@@ -3336,7 +3336,7 @@ async fn sockets_without_an_attach_key_open_no_socket() {
         Some("REPAIR_REQUIRED".to_owned())
     );
     server.abort();
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         root.close().unwrap();
         Ok(())
     })

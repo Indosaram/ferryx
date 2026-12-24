@@ -377,11 +377,11 @@ pub enum PasteChunkError {
     Failed(PtyError),
 }
 
-impl From<PasteChunkError> for crate::ipc::IpcError {
+impl From<PasteChunkError> for ferryx_foundation::ipc_error::IpcError {
     fn from(error: PasteChunkError) -> Self {
         match error {
             PasteChunkError::Cancelled { bytes_written } => Self::new(
-                crate::ipc::IpcErrorCode::Custom(
+                ferryx_foundation::ipc_error::IpcErrorCode::Custom(
                     crate::daemon::protocol::PASTE_CANCELLED_CODE.into(),
                 ),
                 "Paste cancelled",
@@ -394,7 +394,7 @@ impl From<PasteChunkError> for crate::ipc::IpcError {
                 "partial": bytes_written > 0,
             })),
             PasteChunkError::Unknown => Self::new(
-                crate::ipc::IpcErrorCode::Custom(
+                ferryx_foundation::ipc_error::IpcErrorCode::Custom(
                     crate::daemon::protocol::PASTE_UNKNOWN_CODE.into(),
                 ),
                 "Paste unknown to this daemon",
@@ -759,7 +759,7 @@ impl TerminalService {
         }
         let service = self.clone();
         let id = session_id.to_owned();
-        let settled = crate::ipc::run_blocking(move || {
+        let settled = ferryx_foundation::blocking::run_blocking(move || {
             service.revoke_keeper_vault_capability(&id);
             keeper.forget_ended_session(&id);
             Ok(())
@@ -850,10 +850,10 @@ impl TerminalService {
         if let Some(keeper) = self.keeper().filter(|_| self.keeper_owns(id)) {
             let id = id.to_string();
             return Ok(Box::pin(async move {
-                crate::ipc::run_blocking(move || {
+                ferryx_foundation::blocking::run_blocking(move || {
                     keeper
                         .write_input(&id, &data)
-                        .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))
+                        .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))
                 })
                 .await
                 .map_err(|error| PtyError::Other(error.to_string()))
@@ -1663,10 +1663,10 @@ impl TerminalService {
         let session = self
             .get_session(session_id)
             .ok_or_else(|| PtyError::SessionNotFound(session_id.into()))?;
-        let target = crate::ipc::run_blocking(move || {
+        let target = ferryx_foundation::blocking::run_blocking(move || {
             session
                 .suspension_target()
-                .map_err(crate::ipc::IpcError::internal)
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await
         .map_err(|error| PtyError::Other(error.to_string()))?;
@@ -1683,12 +1683,12 @@ impl TerminalService {
         let session = self
             .get_session(session_id)
             .ok_or_else(|| PtyError::SessionNotFound(session_id.into()))?;
-        let receipt = crate::ipc::run_blocking(move || {
+        let receipt = ferryx_foundation::blocking::run_blocking(move || {
             let actual = session
                 .suspension_target()
-                .map_err(crate::ipc::IpcError::internal)?;
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
             let receipt = actuate_suspension(&actual, &target, super::stop_for_owned_suspension)
-                .map_err(crate::ipc::IpcError::internal)?;
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
             session.set_suspension_receipt(Some(receipt.clone()));
             Ok(receipt)
         })
@@ -1706,17 +1706,17 @@ impl TerminalService {
         let session = self
             .get_session(session_id)
             .ok_or_else(|| PtyError::SessionNotFound(session_id.into()))?;
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             let actual = session
                 .suspension_target()
-                .map_err(crate::ipc::IpcError::internal)?;
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
             if actual != target {
-                return Err(crate::ipc::IpcError::internal(
+                return Err(ferryx_foundation::ipc_error::IpcError::internal(
                     super::SuspensionError::IdentityMismatch { pid: target.pid },
                 ));
             }
             auto_resume_suspension(&target, super::classify_stop_source, super::resume_owned)
-                .map_err(crate::ipc::IpcError::internal)?;
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
             session.set_suspension_receipt(None);
             Ok(())
         })
@@ -1739,10 +1739,10 @@ impl TerminalService {
         }
         let manager = self.pty_manager.clone();
         let id = session_id.to_owned();
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             manager
                 .signal(&id, TerminalSignal::Continue)
-                .map_err(crate::ipc::IpcError::internal)
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await
         .map_err(|error| PtyError::Other(error.to_string()))?;
@@ -1791,10 +1791,10 @@ impl TerminalService {
         authorize: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
     ) -> Result<(), PtyError> {
         let id = session_id.to_string();
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             keeper
                 .close_authorized(&id, &*authorize)
-                .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))
+                .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))
         })
         .await
         .map_err(|error| PtyError::Other(error.to_string()))?;
@@ -3015,7 +3015,7 @@ mod preparation_tests {
     async fn preparation_resolved_spawn_context_and_probe_permit_lifetime() {
         let service = TerminalService::default();
         let spawning = service.clone();
-        let (root, spawned) = crate::ipc::run_blocking(move || {
+        let (root, spawned) = ferryx_foundation::blocking::run_blocking(move || {
             let root = tempfile::tempdir().unwrap();
             let cwd = root.path().join("nested");
             std::fs::create_dir(&cwd).unwrap();
@@ -3099,7 +3099,7 @@ mod preparation_tests {
         let git_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let git_counted = git_calls.clone();
         let spawning = service.clone();
-        let setup = crate::ipc::run_blocking(move || {
+        let setup = ferryx_foundation::blocking::run_blocking(move || {
             let root = tempfile::tempdir().unwrap();
             let result = super::super::shell::with_path_discovery(
                 Arc::new(move || {

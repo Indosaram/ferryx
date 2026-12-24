@@ -11,7 +11,7 @@ use crate::daemon::protocol::{
     LOCAL_SPLIT_LIFECYCLE_CAPABILITY, LOCAL_SPLIT_VALIDITY_MS,
 };
 use crate::daemon::server::{get_socket_path, validate_runtime_socket_path};
-use crate::ipc::{IpcError, IpcErrorCode};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use crate::remote::auth::{DeviceInfo, DevicePermission};
 use crate::remote::protocol::RemoteActiveDesktopSelection;
 use crate::remote::state::RemoteGatewayConfig;
@@ -633,7 +633,7 @@ mod paired_host_compatibility_tests {
                 let err = work_res.unwrap_err();
                 assert_eq!(
                     err.code,
-                    crate::ipc::error::IpcErrorCode::Custom("SUPERVISOR_DAEMON_TOO_OLD".into())
+                    ferryx_foundation::ipc_error::IpcErrorCode::Custom("SUPERVISOR_DAEMON_TOO_OLD".into())
                 );
                 let wires = seen_wires.lock().clone();
                 assert_eq!(wires.len(), 1, "work request never hit the wire");
@@ -1315,7 +1315,7 @@ pub(crate) const DAEMON_CLIENT_BUSY_RECEIPT: &str = "daemon-client-busy";
 /// Alive or Unknown owner is busy, never replaced; only an Absent owner keeps the I/O error.
 async fn classify_silent_handshake(socket_path: &Path) -> IpcError {
     let paths = owner_admission::AdmissionPaths::for_endpoint(socket_path);
-    let state = crate::ipc::run_blocking(move || {
+    let state = ferryx_foundation::blocking::run_blocking(move || {
         Ok(owner_admission::classify_owner(
             &owner_admission::RuntimeProbe { paths: &paths },
         ))
@@ -1395,7 +1395,7 @@ async fn report_daemon_busy(error: &IpcError) {
     #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
     if error.code == IpcErrorCode::DaemonBusy {
         let error = error.clone();
-        let _ = crate::ipc::run_blocking(move || {
+        let _ = ferryx_foundation::blocking::run_blocking(move || {
             match crate::ipc::qa_barrier::active_channel() {
                 Some(channel) => record_daemon_busy(&channel, &error),
                 None => {
@@ -1494,7 +1494,7 @@ pub async fn endpoint_owner_pid() -> Option<u32> {
 #[cfg(not(unix))]
 pub async fn endpoint_owner_pid_at(port_path: &Path) -> Option<u32> {
     let port_path = port_path.to_path_buf();
-    let (port, token) = crate::ipc::run_blocking(move || {
+    let (port, token) = ferryx_foundation::blocking::run_blocking(move || {
         let endpoint = (|| {
             let port: u16 = fs::read_to_string(&port_path).ok()?.trim().parse().ok()?;
             let token = read_transport_token_for(&port_path)?;
@@ -3263,7 +3263,7 @@ async fn take_handover_abort_code(
 ) -> Result<Option<String>, IpcError> {
     let dir = std::sync::Arc::clone(runtime_dir);
     let key = std::sync::Arc::clone(generation_key);
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         Ok(
             crate::daemon::handover_request::take_outcome(&dir, &key, requested_at_unix_ms)
                 .map(|outcome| outcome.code),
@@ -3954,7 +3954,7 @@ impl DaemonClient {
             "connect",
             SplitDelivery::NotSent,
             async {
-                crate::ipc::run_blocking(move || {
+                ferryx_foundation::blocking::run_blocking(move || {
                     Self::validate_existing_socket_path(&path)?;
                     let credential = read_transport_token_for(&path);
                     #[cfg(unix)]
@@ -4705,7 +4705,7 @@ impl DaemonClient {
         use crate::paired_host::service::ServiceError;
         let socket_path = self.socket_path.clone();
         let reachable =
-            crate::ipc::run_blocking(move || Self::validate_existing_socket_path(&socket_path))
+            ferryx_foundation::blocking::run_blocking(move || Self::validate_existing_socket_path(&socket_path))
                 .await
                 .is_ok();
         let stream = if reachable {
@@ -5765,7 +5765,7 @@ impl DaemonClient {
         let paths = owner_admission::AdmissionPaths::for_endpoint(&self.socket_path);
         let admitted = {
             let paths = paths.clone();
-            crate::ipc::run_blocking(move || {
+            ferryx_foundation::blocking::run_blocking(move || {
                 owner_admission::admit(
                     &paths,
                     &owner_admission::RuntimeProbe { paths: &paths },
@@ -5805,7 +5805,7 @@ impl DaemonClient {
         #[cfg(not(feature = "local-split-qa"))]
         let supervised = crate::daemon::supervisor::supported();
         if supervised {
-            let agent = crate::ipc::run_blocking(|| {
+            let agent = ferryx_foundation::blocking::run_blocking(|| {
                 crate::daemon::supervisor::ensure()
                     .map_err(|error| IpcError::new(IpcErrorCode::InternalError, error))
             })
@@ -5842,7 +5842,7 @@ impl DaemonClient {
             // No start was issued, so this caller's pending-start marker is withdrawn and the
             // owner is classified again, immediately before the fallback spawn.
             let paths = paths.clone();
-            let state = crate::ipc::run_blocking(move || {
+            let state = ferryx_foundation::blocking::run_blocking(move || {
                 owner_admission::withdraw_pending_start(&paths)
                     .map_err(|error| IpcError::new(IpcErrorCode::InternalError, error))?;
                 let state = owner_admission::classify_owner(&owner_admission::RuntimeProbe {
@@ -5869,7 +5869,7 @@ impl DaemonClient {
         #[cfg(windows)]
         if crate::util::detach_keeps_child_in_job(crate::util::windows_detach_flags()) {
             let paths = paths.clone();
-            crate::ipc::run_blocking(move || {
+            ferryx_foundation::blocking::run_blocking(move || {
                 owner_admission::withdraw_pending_start(&paths)
                     .map_err(|error| IpcError::new(IpcErrorCode::InternalError, error))
             })

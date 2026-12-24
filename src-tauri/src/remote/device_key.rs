@@ -34,7 +34,7 @@ fn env_opts_out(env: impl Fn(&str) -> Option<String>) -> bool {
 /// Lowercase hex device key for `account_origin`, or `None` when this install must not send one.
 ///
 /// Blocking: it may read files, spawn `ioreg` or query the registry, so async callers wrap it
-/// in `crate::ipc::run_blocking`.
+/// in `ferryx_foundation::blocking::run_blocking`.
 pub fn device_key(account_origin: &str) -> Option<String> {
     let env = |name: &str| std::env::var(name).ok();
     device_key_from(

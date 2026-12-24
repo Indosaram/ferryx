@@ -391,9 +391,9 @@ impl FenceRatchet {
         next.insert(key, fence.fence.max(current));
         if let Some(path) = self.path.clone() {
             let saved = PersistedFences::from_keys(&next);
-            crate::ipc::run_blocking(move || {
+            ferryx_foundation::blocking::run_blocking(move || {
                 crate::remote::auth::write_private_json(&path, &saved)
-                    .map_err(crate::ipc::error::IpcError::internal)
+                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)
             })
             .await
             .map_err(|error| FenceRefusal::NotPersisted(error.to_string()))?;

@@ -296,9 +296,9 @@ async fn load_attempt_with_pinned(
         return None;
     }
     let identity_dir = dir.clone();
-    let identity = crate::ipc::run_blocking(move || {
+    let identity = ferryx_foundation::blocking::run_blocking(move || {
         crate::remote::auth::load_or_generate_machine_identity(&identity_dir)
-            .map_err(crate::ipc::IpcError::internal)
+            .map_err(ferryx_foundation::ipc_error::IpcError::internal)
     })
     .await
     .ok()?;
@@ -307,7 +307,7 @@ async fn load_attempt_with_pinned(
         None => {
             let (http, account_public_key) = auto_trust?;
             let enrollment_dir = dir.clone();
-            let enrollment = crate::ipc::run_blocking(move || {
+            let enrollment = ferryx_foundation::blocking::run_blocking(move || {
                 Ok(crate::remote::direct_lease::load_host_enrollment(Some(
                     &enrollment_dir,
                 )))
@@ -402,7 +402,7 @@ mod tests {
                 machine_attach_public_key: relay.attach_public_key.clone(),
                 enrollment_epoch: String::new(),
             };
-            let (root, host) = crate::ipc::run_blocking(move || {
+            let (root, host) = ferryx_foundation::blocking::run_blocking(move || {
                 let root = tempfile::tempdir().unwrap();
                 let dir = root.path().join("remote");
                 crate::remote::auth::load_or_generate_machine_identity(&dir).unwrap();
@@ -502,7 +502,7 @@ mod tests {
             GLOBAL_DIRECT_ROUTES.reset(&self.host.host_id);
             self.direct.shutdown().await;
             self.relay.shutdown().await;
-            crate::ipc::run_blocking(move || {
+            ferryx_foundation::blocking::run_blocking(move || {
                 self.root.close().unwrap();
                 Ok(())
             })
@@ -994,7 +994,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
         let relay_origin = origin.clone();
-        let (root, host) = crate::ipc::run_blocking(move || {
+        let (root, host) = ferryx_foundation::blocking::run_blocking(move || {
             let root = tempfile::tempdir().unwrap();
             let mut inventory =
                 Inventory::open_test_loopback(&root.path().join("inventory")).unwrap();
@@ -1058,7 +1058,7 @@ mod tests {
         GLOBAL_DIRECT_ROUTES.reset(&host.host_id);
         server.abort();
         let _ = server.await;
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             root.close().unwrap();
             Ok(())
         })

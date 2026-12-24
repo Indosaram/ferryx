@@ -54,7 +54,7 @@ struct Fixture {
 /// The host is paired while the relay answers, so the book starts at Online for its
 /// generation.
 async fn fixture() -> Fixture {
-    let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+    let root = ferryx_foundation::blocking::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
         .await
         .unwrap();
     let mode = Arc::new(AtomicU8::new(OK));
@@ -149,7 +149,7 @@ impl Fixture {
     }
     async fn finish(self) {
         self.relay.shutdown().await;
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             self.root.close().unwrap();
             Ok(())
         })

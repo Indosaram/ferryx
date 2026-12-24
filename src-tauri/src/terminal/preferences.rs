@@ -1277,7 +1277,7 @@ pub fn terminal_appearance() -> TerminalAppearance {
 ///
 /// Returns true only when the effective appearance changed; an unchanged appearance leaves the
 /// cache untouched. Reads the Ghostty config from disk on change, so callers on async runtimes
-/// must run it through `crate::ipc::run_blocking`.
+/// must run it through `ferryx_foundation::blocking::run_blocking`.
 pub fn set_terminal_appearance(appearance: TerminalAppearance) -> bool {
     // Import under the import lock (never under the cache lock) so an older disk read
     // cannot win, without blocking per-frame and per-keystroke cache readers.

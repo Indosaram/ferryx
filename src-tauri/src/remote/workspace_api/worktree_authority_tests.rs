@@ -516,7 +516,7 @@ async fn local_worktree_errors_survive_owner_wire_and_native_adapter() {
     )
     .await;
     let actual = crate::ipc::worktree::worktree_response(response).unwrap_err();
-    let expected = crate::ipc::IpcError::from(WorktreeError::DirtyWorktree {
+    let expected = ferryx_foundation::ipc_error::IpcError::from(WorktreeError::DirtyWorktree {
         path: path.clone(),
         count: 1,
         files: vec!["dirty.txt".into()],
@@ -535,7 +535,7 @@ async fn local_worktree_errors_survive_owner_wire_and_native_adapter() {
     )
     .await;
     let missing = crate::ipc::worktree::worktree_response(missing).unwrap_err();
-    let missing_expected = crate::ipc::IpcError::from(WorktreeError::WorktreeIdentityNotFound {
+    let missing_expected = ferryx_foundation::ipc_error::IpcError::from(WorktreeError::WorktreeIdentityNotFound {
         workspace_id: "local".into(),
         ws_id: "local".into(),
         slug: "missing".into(),
@@ -890,7 +890,7 @@ fn local_worktree_error_wire_roundtrip() {
             reason: "invalid slug".into(),
         },
     ] {
-        let expected = crate::ipc::IpcError::from(domain);
+        let expected = ferryx_foundation::ipc_error::IpcError::from(domain);
         let wire = serde_json::to_vec(&DaemonResponse::WorktreeError {
             error: expected.clone(),
         })

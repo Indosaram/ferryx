@@ -20,7 +20,7 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
-    crate::ipc::run_blocking(|| {
+    ferryx_foundation::blocking::run_blocking(|| {
         let root = tempfile::tempdir().unwrap();
         let server = Arc::new(DaemonServer::new_with_paths(
             Some(root.path().join("data/config")),
@@ -111,7 +111,7 @@ async fn get_sidebar(server: &Arc<DaemonServer>, token: Option<&str>) -> (u16, V
 }
 
 async fn close(fixture: Fixture) {
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         drop(fixture.server);
         fixture.root.close().unwrap();
         Ok(())
@@ -186,8 +186,8 @@ async fn sidebar_sync_rejects_oversize_and_bad_schema_with_structured_errors() {
                 assert_eq!(code.as_deref(), Some(expected));
                 assert!(!message.is_empty());
                 // The desktop parses the code into a typed IpcError, never the message.
-                let parsed = crate::ipc::IpcErrorCode::from_code_str(expected);
-                assert_ne!(parsed, crate::ipc::IpcErrorCode::InternalError);
+                let parsed = ferryx_foundation::ipc_error::IpcErrorCode::from_code_str(expected);
+                assert_ne!(parsed, ferryx_foundation::ipc_error::IpcErrorCode::InternalError);
             }
             other => panic!("expected a structured refusal for {expected}, got {other:?}"),
         }
@@ -240,7 +240,7 @@ async fn sidebar_changed_is_published_once_per_accepted_store() {
 
 #[tokio::test]
 async fn sidebar_snapshot_survives_reload_from_disk() {
-    crate::ipc::run_blocking(|| {
+    ferryx_foundation::blocking::run_blocking(|| {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("data/desktop-sidebar.v1.json");
         let store = SidebarSnapshotStore::load(path.clone());
@@ -268,7 +268,7 @@ async fn sidebar_snapshot_survives_reload_from_disk() {
 
 #[tokio::test]
 async fn sidebar_snapshot_ignores_a_corrupt_file() {
-    crate::ipc::run_blocking(|| {
+    ferryx_foundation::blocking::run_blocking(|| {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("desktop-sidebar.v1.json");
         std::fs::write(&path, b"{not json").unwrap();
@@ -293,7 +293,7 @@ fn live_model(label: &str) -> Value {
 
 #[tokio::test]
 async fn sidebar_snapshot_never_reloads_live_signals_from_disk() {
-    crate::ipc::run_blocking(|| {
+    ferryx_foundation::blocking::run_blocking(|| {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("data/desktop-sidebar.v1.json");
         let store = SidebarSnapshotStore::load(path.clone());
@@ -512,7 +512,7 @@ async fn sidebar_publish_cannot_restore_signals_after_final_close() {
             .unwrap()
             .workspaces,
     );
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         service
             .sidebar
             .desktop_stream_opened(&service.machine_events);
@@ -561,7 +561,7 @@ async fn sidebar_old_publish_cannot_replace_new_lifetime_snapshot() {
             .unwrap()
             .workspaces,
     );
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         service
             .sidebar
             .desktop_stream_opened(&service.machine_events);
@@ -628,7 +628,7 @@ async fn sidebar_old_publish_is_rejected_after_new_lifetime_opens() {
             .unwrap()
             .workspaces,
     );
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         service
             .sidebar
             .desktop_stream_opened(&service.machine_events);
@@ -689,7 +689,7 @@ async fn sidebar_final_close_invalidates_even_when_persistence_fails() {
             .unwrap()
             .workspaces,
     );
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         service
             .sidebar
             .desktop_stream_opened(&service.machine_events);
@@ -741,7 +741,7 @@ async fn sidebar_nonfinal_close_fences_old_admission_and_survivor_republishes() 
             .unwrap()
             .workspaces,
     );
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         service
             .sidebar
             .desktop_stream_opened(&service.machine_events);
@@ -806,7 +806,7 @@ async fn sidebar_open_during_publish_persistence_fences_memory_commit() {
             .unwrap()
             .workspaces,
     );
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         service
             .sidebar
             .desktop_stream_opened(&service.machine_events);
@@ -852,7 +852,7 @@ async fn sidebar_open_does_not_wait_for_stalled_close_persistence() {
             .unwrap()
             .workspaces,
     );
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         service
             .sidebar
             .desktop_stream_opened(&service.machine_events);
@@ -902,7 +902,7 @@ async fn sidebar_open_does_not_wait_for_stalled_close_persistence() {
 async fn list_catalog_projects_returns_every_catalog_workspace_with_its_root() {
     let fixture = fixture().await;
     let base = fixture.root.path().join("repos");
-    let roots = crate::ipc::run_blocking(move || {
+    let roots = ferryx_foundation::blocking::run_blocking(move || {
         let mut roots = Vec::new();
         for name in ["alpha", "beta"] {
             let dir = base.join(name);

@@ -425,7 +425,7 @@ async fn list(state: &Arc<RemoteGatewayState>) -> Result<Value, RequestFailure> 
         }
     }
     let home = home()?;
-    let settings = crate::ipc::run_blocking(move || {
+    let settings = ferryx_foundation::blocking::run_blocking(move || {
         Ok(ferryx_hub::supervisor_home::load_supervisors_in(&home))
     })
     .await

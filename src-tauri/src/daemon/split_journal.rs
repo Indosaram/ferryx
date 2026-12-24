@@ -40,7 +40,7 @@ pub enum SplitJournalError {
 /// Synchronous durable journal scoped to one workspace directory.
 ///
 /// All methods perform blocking filesystem I/O. Async callers must execute them
-/// through `crate::ipc::run_blocking` rather than on a Tokio runtime thread.
+/// through `ferryx_foundation::blocking::run_blocking` rather than on a Tokio runtime thread.
 pub struct SplitJournal {
     dir: PathBuf,
     process_lock: Mutex<()>,

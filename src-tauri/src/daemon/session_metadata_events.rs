@@ -47,10 +47,10 @@ impl MetadataOwner {
             move |title| {
                 let owner = Arc::clone(&owner);
                 let target = target.clone();
-                crate::ipc::run_blocking(move || {
+                ferryx_foundation::blocking::run_blocking(move || {
                     owner
                         .refresh(&target, title)
-                        .map_err(crate::ipc::IpcError::internal)
+                        .map_err(ferryx_foundation::ipc_error::IpcError::internal)
                 })
             },
         )))
@@ -154,7 +154,7 @@ async fn refresh_on_wakes<R>(
     mut title: Option<String>,
     mut refresh: impl FnMut(Option<String>) -> R,
 ) where
-    R: Future<Output = Result<(), crate::ipc::IpcError>>,
+    R: Future<Output = Result<(), ferryx_foundation::ipc_error::IpcError>>,
 {
     let mut open = true;
     loop {

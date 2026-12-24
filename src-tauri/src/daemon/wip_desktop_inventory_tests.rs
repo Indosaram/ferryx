@@ -88,9 +88,9 @@ async fn desktop_gui_session_inventory_and_attach_validation() {
     // The HTTP gateway and the session inventory must agree on the fixture's identity,
     // even when the ambient user data directory belongs to a different machine.
     let identity_dir = root.path().to_path_buf();
-    let expected_machine = crate::ipc::run_blocking(move || {
+    let expected_machine = ferryx_foundation::blocking::run_blocking(move || {
         crate::remote::auth::load_or_generate_machine_identity(&identity_dir)
-            .map(|identity| identity.machine_id).map_err(crate::ipc::IpcError::internal)
+            .map(|identity| identity.machine_id).map_err(ferryx_foundation::ipc_error::IpcError::internal)
     }).await.unwrap();
     assert_eq!(found.target.machine_id, expected_machine);
     assert_eq!(found.cwd, ".");
@@ -182,7 +182,7 @@ async fn desktop_gui_session_inventory_and_attach_validation() {
     drop(service);
     drop(owner);
     eprintln!("[inventory_test] cleaning root");
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         root.close().expect("tempdir root cleanup");
         Ok(())
     })
@@ -202,7 +202,7 @@ async fn desktop_gui_session_managed_worktree_projection() {
     let ws_id = request.workspace_id.clone();
     let wt_slug = "feature-task";
     eprintln!("[managed_test] create worktree");
-    let (wt_path, wt_identity) = crate::ipc::run_blocking(move || {
+    let (wt_path, wt_identity) = ferryx_foundation::blocking::run_blocking(move || {
         let manager = crate::worktree::WorktreeManager::new(&project_dir);
         let path = manager.worktree_path_for(&ws_id, wt_slug).unwrap();
         manager
@@ -272,7 +272,7 @@ async fn desktop_gui_session_managed_worktree_projection() {
     drop(service);
     drop(owner);
     eprintln!("[managed_test] clean root");
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         root.close().expect("tempdir root cleanup");
         Ok(())
     })
@@ -371,7 +371,7 @@ async fn desktop_gui_session_jail_and_missing_path_rejections() {
     drop(service);
     drop(owner);
     eprintln!("[jail_test] clean root");
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         root.close().expect("tempdir root cleanup");
         Ok(())
     })
@@ -440,7 +440,7 @@ async fn desktop_gui_session_lifecycle_machine_events() {
     drop(service);
     drop(owner);
     eprintln!("[events_test] clean root");
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         root.close().expect("tempdir root cleanup");
         Ok(())
     })

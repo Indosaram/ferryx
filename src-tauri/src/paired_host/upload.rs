@@ -1,5 +1,5 @@
 use crate::daemon::client::DaemonClient;
-use crate::ipc::{IpcError, IpcErrorCode};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use crate::paired_host::client::{ClientError, Operation, OperationRequest, OperationResult};
 use crate::paired_host::inventory::HostView;
 use crate::remote::machine_protocol as m;
@@ -43,7 +43,7 @@ pub async fn resolve_paired_host(
     workspace_id: &str,
 ) -> Result<HostView, IpcError> {
     let (dir, id) = (data_dir.to_path_buf(), workspace_id.to_string());
-    let stored = crate::ipc::run_blocking(move || {
+    let stored = ferryx_foundation::blocking::run_blocking(move || {
         Ok(crate::paired_host::projects::resolve_stored_project(
             &dir, &id,
         ))

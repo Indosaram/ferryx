@@ -4,7 +4,7 @@
 //! Windows tunnel commands refuse before reaching this module; no Windows lock
 //! primitive is implemented here.
 use super::tunnel::{validate_saved_spec, validate_specs_for_host, TunnelHostIdentity, TunnelSpec};
-use crate::ipc::{IpcError, IpcErrorCode};
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
