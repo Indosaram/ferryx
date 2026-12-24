@@ -61,8 +61,7 @@ const RESUME_BUILDERS: Readonly<Record<string, ResumeArgvBuilder>> = {
   devin: { key: "session_id", binary: "devin", args: (id) => ["--resume", id] },
   omp: { key: "session_id", binary: "omp", args: (id, _s, p) => ["--resume", p?.trim() || id] },
   omo: { key: "session_id", binary: "omo", args: (id) => ["--session", id] },
-  // maho code is its own agent: the native mhc binary owns its conversations
-  // (~/.maho/agent/sessions), so a resume spawns mhc rather than omo.
+  // mhc is omo's Rust rewrite and shares its store (~/.omo/agent/sessions); a resume spawns mhc.
   maho: { key: "session_id", binary: "mhc", args: (id) => ["--session", id] },
   kimi: { key: "session_id", binary: "kimi", args: (id) => ["--session", id] },
   gjc: { key: "session_id", binary: "gjc", args: (id) => ["--resume", id] },

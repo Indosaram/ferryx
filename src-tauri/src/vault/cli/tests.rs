@@ -323,7 +323,7 @@ fn vault_mcp_unparsable_config_exits_failed_without_backup() {
 fn vault_mcp_uninstall_all_prints_cleanups_and_still_fails_on_one_broken_config() {
     let home = TempDir::new().expect("tempdir");
     std::fs::write(home.path().join(".claude.json"), "{ not valid json").expect("seed broken");
-    let mhc_dir = home.path().join(".maho").join("agent");
+    let mhc_dir = home.path().join(".omo").join("agent");
     std::fs::create_dir_all(&mhc_dir).expect("create mhc dir");
     std::fs::write(mhc_dir.join("mcp.json"), "{}").expect("seed mhc config");
 

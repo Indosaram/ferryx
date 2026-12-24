@@ -84,7 +84,7 @@ export function sessionPersistenceKey(sessions: Record<string, TerminalSession>)
   return Object.entries(sessions)
     .map(
       ([id, session]) =>
-        `${id}:${session.backendSessionId ?? ""}:${session.lastBackendSessionId ?? ""}:${session.daemonEpoch ?? ""}:${session.incarnation ?? ""}:${getSessionProcessState(session)}:${session.lifecycle}:${session.agentType ?? ""}:${session.providerSession?.key ?? ""}:${session.providerSession?.id ?? ""}:${JSON.stringify(localSplitIntent(session) ?? null)}:${JSON.stringify(session.attachTuple ?? null)}`,
+        `${id}:${session.backendSessionId ?? ""}:${session.lastBackendSessionId ?? ""}:${session.daemonEpoch ?? ""}:${session.incarnation ?? ""}:${getSessionProcessState(session)}:${session.lifecycle}:${session.agentType ?? ""}:${session.providerSession?.key ?? ""}:${session.providerSession?.id ?? ""}:${session.providerSession?.launcher ?? ""}:${session.providerSession?.transcriptPath ?? ""}:${JSON.stringify(localSplitIntent(session) ?? null)}:${JSON.stringify(session.attachTuple ?? null)}`,
     )
     .join(",");
 }

@@ -1,0 +1,24 @@
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "dependencies": {
+        "computesdk": "^4.1.36",
+      },
+    },
+  },
+  "packages": {
+    "@benchsdk/api": ["@benchsdk/api@0.11.3", "", {}, "sha512-zmfPO/kRWq3kxwAiI0QObHUmd2EIzR9U5CrgSeiRiGUZNOeqo94AmACFtVUGFuDAX+qbFz6PyLDkiNSpskE5FA=="],
+
+    "@benchsdk/cli": ["@benchsdk/cli@0.9.5", "", { "dependencies": { "@benchsdk/api": "0.11.3" } }, "sha512-8k9dNtKmyb/AAnlUx47TKerwvJJb5mtpw+jywO3PsjgwZZdDJZ77thi2aLi8tbyoHSbmara/B2xidzDjNjco/w=="],
+
+    "@computesdk/cmd": ["@computesdk/cmd@0.4.3", "", {}, "sha512-zmZL/rS3897aPnoBRWO/CB1eQLicV+1toqkp4+fgyzhg7cZSCALSgd/nfzG1dUlf8zKr3WcSdq8TxnSckNoyzg=="],
+
+    "computesdk": ["computesdk@4.2.0", "", { "dependencies": { "@benchsdk/cli": "^0.9.3", "@computesdk/cmd": "0.4.3", "daemond": "0.1.12", "undici": "^7.30.5" } }, "sha512-imFVQaoG69+T/0fkbL0KHQJIFy8oiAGfjmXoDmMrxM0pgtoSR+UOHb3YquFomse/l65Vs05mlhlM61p36ma44w=="],
+
+    "daemond": ["daemond@0.1.12", "", { "os": [ "linux", "darwin", ] }, "sha512-/4rKyzDYvsqpXW1olTsu9tw98q5Cl1QpQpNoUJzI30e5sbrvVTC7q2Xzg1AwCmPb/pZcWgGWppdh1Tzc3xzixA=="],
+
+    "undici": ["undici@7.30.5", "", {}, "sha512-i3Q7zyqV+qOwVSWUtILr0mXTQt0oUevFobbyCKiQ2MZKgYufbel4+RtdTcfvFt89g0kIaLkTzuYsNZNrUNnwHA=="],
+  }
+}
