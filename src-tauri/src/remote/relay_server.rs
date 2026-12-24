@@ -74,6 +74,9 @@ const MAX_PENDING_SESSIONS: usize = 100;
 const MAX_PENDING_SESSIONS_PER_MACHINE: usize = 20;
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(30);
 const SESSION_TRANSFER_TIMEOUT: Duration = Duration::from_secs(3600);
+/// Seconds that replace [`SESSION_TRANSFER_TIMEOUT`] so the resume tests can cross the limit.
+/// Only debug builds read it: the release binaries that relays run cannot be shortened.
+const TEST_SESSION_LIMIT_ENV: &str = "FERRYX_TEST_RELAY_SESSION_SECS";
 /// Lifetime of a spliced remote desktop session. A viewer watches for hours, and the bytes stay
 /// end to end encrypted (TLS-PSK inside Noise), so only the one-day ceiling of the maho relay
 /// protocol applies.
@@ -98,6 +101,21 @@ impl SessionKind {
         }
     }
 }
+
+fn test_session_limit() -> Option<Duration> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    let value = std::env::var(TEST_SESSION_LIMIT_ENV).ok()?;
+    match value.parse::<u64>() {
+        Ok(seconds) if seconds > 0 => Some(Duration::from_secs(seconds)),
+        _ => {
+            tracing::warn!("{TEST_SESSION_LIMIT_ENV} is not a positive number of seconds");
+            None
+        }
+    }
+}
+
 const PAIRING_CLAIM_LEASE_DURATION: Duration = Duration::from_secs(45);
 const MAX_MESSAGE_SIZE: usize = 64 * 1024;
 /// Message limit on the daemon half of a ws-bridge session. The daemon forwards gateway
@@ -2623,12 +2641,16 @@ impl RelayState {
 
     /// The lifetime a splice of `session_id` gets; the default for an unknown session.
     fn session_lifetime(&self, session_id: &str) -> Duration {
-        self.inner
+        let kind = self
+            .inner
             .pending_sessions
             .lock()
             .get(session_id)
-            .map_or(SessionKind::Http, |waiting| waiting.session_kind)
-            .lifetime()
+            .map_or(SessionKind::Http, |waiting| waiting.session_kind);
+        match kind {
+            SessionKind::Http => test_session_limit().unwrap_or_else(|| kind.lifetime()),
+            SessionKind::RemoteDesktop => kind.lifetime(),
+        }
     }
 
     /// Reserve before upgrade so concurrent duplicates receive HTTP 409.
