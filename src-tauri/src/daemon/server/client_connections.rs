@@ -1,0 +1,172 @@
+//! Per-connection entry points: transports, peer admission and request framing.
+
+use super::*;
+
+/// Resolves once the connection's reader reaches EOF or an error, i.e. the client is gone. The
+/// probe only fills the buffer and never consumes bytes: when a pipelined request arrives
+/// instead it stays buffered for the next `read_line` and this future never resolves.
+pub(super) async fn wait_for_disconnect<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) {
+    let eof = std::future::poll_fn(|cx| {
+        std::pin::Pin::new(&mut *reader)
+            .poll_fill_buf(cx)
+            .map(|filled| filled.map_or(true, |buf| buf.is_empty()))
+    })
+    .await;
+    if !eof {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Uncertain-write fixture (QA builds only): after a remote write reached the remote PTY,
+/// park before WriteOk while QaWriteAckHold is armed for the session. The park ends on
+/// release (returns true: send WriteOk) or when the connection's reader reaches EOF/error
+/// (returns false: the client is gone and the WriteOk is dropped), so a disconnected client
+/// never leaves the connection task parked. The EOF probe only fills the buffer and never
+/// consumes bytes; a pipelined request keeps the park waiting on release alone.
+#[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
+pub(super) async fn qa_hold_write_ack<R: tokio::io::AsyncBufRead + Unpin>(
+    session_id: &str,
+    reader: &mut R,
+) -> bool {
+    let Some(release) = crate::ipc::qa_barrier::write_ack_hold().applied(session_id) else {
+        return true;
+    };
+    tokio::select! {
+        _ = release.notified() => true,
+        _ = wait_for_disconnect(reader) => false,
+    }
+}
+
+#[cfg(not(all(feature = "local-split-qa", feature = "native-terminal")))]
+pub(super) async fn qa_hold_write_ack<R>(_session_id: &str, _reader: &mut R) -> bool {
+    true
+}
+
+/// Capacity a connection keeps in its request line and response buffers between requests. One
+/// large frame (a paste, a big snapshot) must not pin its peak allocation for the connection's
+/// whole life; ordinary frames still reuse the buffers without reallocating.
+pub(super) const CONNECTION_BUFFER_RETAIN: usize = 64 * 1024;
+
+impl DaemonServer {
+    pub async fn handle_client<S>(self: Arc<Self>, stream: S)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        // A transport without a peer pid: on unix that is an in-process pair; on the loopback
+        // TCP transport the token check below admits the connection. Neither may change the
+        // supervisor (supervisor_peer::refusal).
+        #[cfg(unix)]
+        let origin = crate::daemon::supervisor_peer::PeerOrigin::Unknown;
+        #[cfg(not(unix))]
+        let origin = crate::daemon::supervisor_peer::PeerOrigin::TokenAuthenticated;
+        // Box::pin keeps the request-loop future out of callers' layout (rustc query depth in test/example crates).
+        Box::pin(self.handle_client_with_origin(stream, origin)).await
+    }
+
+    /// Serves one owner-socket connection whose peer pid the kernel reported, so supervisor
+    /// mutations from a process inside a worker pane are refused (`supervisor_peer`).
+    #[cfg(unix)]
+    pub async fn handle_unix_client(self: Arc<Self>, stream: tokio::net::UnixStream) {
+        use std::os::unix::io::AsRawFd;
+        let pid = crate::daemon::supervisor_peer::peer_pid(stream.as_raw_fd());
+        // The pid is bound to its process start time now, so a reused pid is noticed later.
+        let origin = tokio::task::spawn_blocking(move || crate::daemon::supervisor_peer::identify(pid))
+            .await
+            .unwrap_or(crate::daemon::supervisor_peer::PeerOrigin::Unknown);
+        // Box::pin keeps the request-loop future out of callers' layout (rustc query depth in test/example crates).
+        Box::pin(self.handle_client_with_origin(stream, origin)).await
+    }
+
+    /// Serves one loopback connection whose owning process the kernel's TCP table names, so the
+    /// desktop app may change the supervisor and a pane process may not (`supervisor_peer_win`).
+    /// An owner that cannot be resolved stays `TokenAuthenticated`, refused as before.
+    #[cfg(windows)]
+    pub async fn handle_tcp_client(self: Arc<Self>, stream: tokio::net::TcpStream) {
+        let addresses = stream.peer_addr().ok().zip(stream.local_addr().ok());
+        let origin = match addresses {
+            Some((peer, listening)) => tokio::task::spawn_blocking(move || {
+                crate::daemon::supervisor_peer_win::sys::identify(peer, listening)
+            })
+            .await
+            .unwrap_or(crate::daemon::supervisor_peer::PeerOrigin::TokenAuthenticated),
+            None => crate::daemon::supervisor_peer::PeerOrigin::TokenAuthenticated,
+        };
+        // Box::pin keeps the request-loop future out of callers' layout (rustc query depth in test/example crates).
+        Box::pin(self.handle_client_with_origin(stream, origin)).await
+    }
+
+    /// Why this connection's peer may not change the supervisor, or `None`. The process-table
+    /// reads run on a blocking thread, never on a Tokio worker.
+    pub(super) async fn supervisor_peer_refusal(
+        &self,
+        origin: crate::daemon::supervisor_peer::PeerOrigin,
+    ) -> Option<String> {
+        use crate::daemon::supervisor_peer::PeerOrigin;
+        if matches!(origin, PeerOrigin::TokenAuthenticated | PeerOrigin::Unknown) {
+            return crate::daemon::supervisor_peer::refusal(
+                origin,
+                &crate::daemon::supervisor_peer::PaneSet::default(),
+                &crate::daemon::supervisor_peer::SystemProcs,
+            );
+        }
+        let pane_pids: Vec<u32> = self
+            .terminal_service
+            .list_sessions()
+            .into_iter()
+            .filter_map(|id| self.terminal_service.get_session(&id)?.pid())
+            .collect();
+        #[cfg(test)]
+        let pane_pids: Vec<u32> = pane_pids
+            .into_iter()
+            .chain(self.test_pane_pids.lock().iter().copied())
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            #[cfg(windows)]
+            {
+                let Some(table) = crate::daemon::supervisor_peer_win::sys::SystemWinProcs::snapshot() else {
+                    return Some("the process table could not be read; this connection may not change the supervisor".into());
+                };
+                let panes = crate::daemon::supervisor_peer::PaneSet::of(pane_pids, &table);
+                crate::daemon::supervisor_peer_win::classify(origin, &panes, &table)
+            }
+            #[cfg(not(windows))]
+            {
+                let table = crate::daemon::supervisor_peer::SystemProcs;
+                let panes = crate::daemon::supervisor_peer::PaneSet::of(pane_pids, &table);
+                crate::daemon::supervisor_peer::refusal(origin, &panes, &table)
+            }
+        })
+        .await
+        .unwrap_or_else(|error| Some(format!("the peer check failed: {error}")))
+    }
+
+    /// Raw daemon frames admitted over a paired/relay connection must never acquire
+    /// the owner socket's tunnel capability, even when the daemon also serves UDS.
+    pub async fn handle_paired_client<S>(self: Arc<Self>, stream: S)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        // Box::pin keeps the request-loop future out of callers' layout (rustc query depth in test/example crates).
+        crate::hub_runtime::with_admission(Box::pin(self.handle_client_on_transport(
+            stream,
+            crate::daemon::supervisor_peer::PeerOrigin::Unknown,
+            ConnectionTransport::Paired,
+        )))
+        .await;
+    }
+
+    pub async fn handle_client_with_origin<S>(
+        self: &Arc<Self>,
+        stream: S,
+        origin: crate::daemon::supervisor_peer::PeerOrigin,
+    ) where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        crate::hub_runtime::with_admission(Box::pin(self.handle_client_on_transport(
+            stream,
+            origin,
+            ConnectionTransport::Local,
+        )))
+        .await;
+    }
+}

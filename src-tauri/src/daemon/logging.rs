@@ -360,7 +360,7 @@ fn open_log() -> io::Result<(std::fs::File, std::path::PathBuf)> {
 /// Opens [`HANDOVER_LOG_FILE`] in the runtime dir the same way. A missing runtime dir is an error
 /// here, never created: the daemon creates it, with its own checks, before it can hand over.
 fn open_handover_log() -> io::Result<(std::fs::File, std::path::PathBuf)> {
-    open_private(crate::daemon::server::get_runtime_dir().join(HANDOVER_LOG_FILE))
+    open_private(ferryx_foundation::runtime_paths::get_runtime_dir().join(HANDOVER_LOG_FILE))
 }
 
 /// Opens [`HANDOVER_LOG_FILE`] at `path` as a successor's stdout: append-only, created 0600, and,

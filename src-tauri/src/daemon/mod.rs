@@ -15,6 +15,7 @@ pub(crate) mod gateway_restore;
 pub mod git_hook_install;
 pub mod git_shim_install;
 pub mod handover;
+pub(crate) mod instance_lock;
 pub mod pid1_init;
 // Predecessor-authored handover request that authorizes one HandoverCandidate start (todo 8).
 pub(crate) mod handover_request;
@@ -73,6 +74,7 @@ pub mod workload_window;
 // could not adopt), with the typed count, plus the plist-only switch that a successful rollback
 // performs. `service rollback` reaches this, and nothing here signals, stops or restarts a daemon.
 pub mod rollback;
+pub(crate) mod runtime_fs;
 // Immutable generation-keyed copies of the daemon runtime outside the GUI install; the OS job of
 // each generation runs its own copy, so replacing or moving the app never changes a live daemon.
 pub mod runtime_stage;
