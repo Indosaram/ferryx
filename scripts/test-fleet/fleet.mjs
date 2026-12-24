@@ -377,8 +377,11 @@ async function cleanup(ctx, providers) {
 }
 
 function report(table, dir) {
-  const v = verdict(table.jobs, { ...table, results: readResults(join(dir, "results")) });
-  for (const j of table.jobs) console.log(`fleet: ${j.id.padEnd(20)} ${j.state === "done" ? (j.ok ? "ok" : "FAILED") : j.state} ${j.machine ?? "-"} ${j.seconds === undefined ? "-" : `${j.seconds}s`}`);
+  const results = readResults(join(dir, "results"));
+  const v = verdict(table.jobs, { ...table, results });
+  const state = j => j.kind === "shard" && j.state === "done" && !results.some(r => r.index === j.index) ? "MISSING"
+    : j.state === "done" ? (j.ok ? "ok" : "FAILED") : j.state;
+  for (const j of table.jobs) console.log(`fleet: ${j.id.padEnd(20)} ${state(j)} ${j.machine ?? "-"} ${j.seconds === undefined ? "-" : `${j.seconds}s`}`);
   for (const p of v.problems) console.log(`fleet: ${p}`);
   for (const d of table.dropped ?? []) console.log(`fleet: unavailable ${d}`);
   if (v.lib) console.log(`fleet: ${v.lib.total} library tests, ${v.lib.passed} passed, ${v.lib.failed.length} failed, ${v.lib.ignored} ignored`);
