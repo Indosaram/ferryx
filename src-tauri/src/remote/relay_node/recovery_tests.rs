@@ -95,7 +95,7 @@ async fn a_control_outage_moves_no_machine_of_a_node_that_resumes() {
     pass(Duration::from_secs(300)).await;
     let restarted = RelayState::new(Vec::new());
     let mut recovery = Recovery::new(restarted, control.dir().to_path_buf());
-    watch(&mut recovery, Duration::from_secs(35)).await;
+    watch(&mut recovery, Duration::from_secs(140)).await;
     assert_eq!(home(&control, "m1"), before);
     watch(&mut recovery, Duration::from_secs(15)).await;
     assert_eq!(
@@ -108,6 +108,7 @@ async fn a_control_outage_moves_no_machine_of_a_node_that_resumes() {
 #[tokio::test]
 async fn a_store_outage_is_not_the_silence_of_a_node() {
     let (control, mut recovery) = start().await;
+    beat(&control).await;
     recovery.check().await;
     let before = home(&control, "m1");
     let (store, away) = (
@@ -135,15 +136,57 @@ async fn a_standby_moves_nothing_and_a_promotion_starts_the_wait() {
     watch(&mut recovery, Duration::from_secs(120)).await;
     assert_eq!(home(&control, "m1"), before);
     std::fs::remove_file(&marker).unwrap();
-    watch(&mut recovery, Duration::from_secs(35)).await;
-    assert_eq!(home(&control, "m1"), before);
+    watch(&mut recovery, Duration::from_secs(140)).await;
+    assert_eq!(
+        home(&control, "m1"),
+        before,
+        "DNS can still lead the node to the old host"
+    );
     watch(&mut recovery, Duration::from_secs(15)).await;
     assert_eq!(home(&control, "m1").0, "node-0");
 }
 
 #[tokio::test]
+async fn a_node_that_arrives_after_a_restart_has_the_short_limit_from_then_on() {
+    let (control, mut recovery) = start().await;
+    let before = home(&control, "m1");
+    watch(&mut recovery, Duration::from_secs(120)).await;
+    beat(&control).await;
+    watch(&mut recovery, Duration::from_secs(40)).await;
+    assert_eq!(home(&control, "m1"), before);
+    watch(&mut recovery, Duration::from_secs(10)).await;
+    assert_eq!(home(&control, "m1").0, "node-0");
+}
+
+#[tokio::test]
+async fn an_error_on_one_node_does_not_hold_up_the_others() {
+    let (control, mut recovery) = start().await;
+    register_node_in(control.dir(), "node-3", "https://node-3.relay.test").unwrap();
+    control.assign("m2", "node-2");
+    control.assign("m3", "node-3");
+    revoke_node_in(control.dir(), "node-1").unwrap();
+    lease_read(control.dir(), |conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER broken BEFORE UPDATE ON machine_routes WHEN OLD.node_id = 'node-1' \
+             BEGIN SELECT RAISE(ABORT, 'broken'); END;",
+        )
+        .map_err(|error| RouteError::Store(error.to_string()))
+    })
+    .unwrap();
+    drain_node_in(control.dir(), "node-2", "node-0", now_secs()).unwrap();
+
+    recovery.check().await;
+    assert_eq!(home(&control, "m1").0, "node-1", "its failover fails");
+    assert_eq!(home(&control, "m2").0, "node-0", "node-2 still drains");
+    watch(&mut recovery, Duration::from_secs(155)).await;
+    assert_eq!(home(&control, "m1").0, "node-1", "its failover still fails");
+    assert_eq!(home(&control, "m3").0, "node-0", "node-3 is still found silent");
+}
+
+#[tokio::test]
 async fn a_node_on_an_unsupported_contract_ages_out() {
     let (control, mut recovery) = start().await;
+    beat(&control).await;
     for _ in 0..5 {
         recovery.check().await;
         let refused = control
@@ -209,6 +252,26 @@ async fn a_draining_node_gives_up_one_machine_at_a_time() {
     control.assign("m2", "node-3");
     recovery.check().await;
     assert_eq!(home(&control, "m2").0, "node-3");
+}
+
+#[tokio::test]
+async fn a_drain_goes_on_once_the_daemon_uses_its_new_route() {
+    let (control, mut recovery) = start().await;
+    control.assign("m2", "node-1");
+    control.admit(1).await;
+    beat(&control).await;
+    drain_node_in(control.dir(), "node-1", "node-0", now_secs()).unwrap();
+    recovery.check().await;
+    let (new_home, route_epoch) = home(&control, "m1");
+    assert_eq!(new_home, "node-0");
+
+    // An open session keeps m1's channel on node-1.
+    control.relay.report_home("m1", route_epoch - 1);
+    recovery.check().await;
+    assert_eq!(home(&control, "m2").0, "node-1", "m1 is on its former route");
+    control.relay.report_home("m1", route_epoch);
+    recovery.check().await;
+    assert_eq!(home(&control, "m2").0, "node-0");
 }
 
 #[tokio::test]

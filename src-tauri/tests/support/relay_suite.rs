@@ -170,12 +170,13 @@ impl Control {
     /// The relay program with the settings of this control relay and `env`.
     fn command(&self, env: &[(&str, &str)]) -> Command {
         let (port, data) = (self.port.to_string(), self.dir.join("account"));
-        let mut command = command(&self.relay, &self.dir.join("control"), env);
+        let mut command = command(&self.relay, &self.dir.join("control"), &[]);
         command
             .env("FERRYX_RELAY_PORT", port)
             .env("FERRYX_DEPLOYMENT_MODE", "commercial")
             .env("FERRYX_ACCOUNT_DATA_DIR", data)
-            .env("FERRYX_ACCOUNT_ORIGIN", &self.origin);
+            .env("FERRYX_ACCOUNT_ORIGIN", &self.origin)
+            .envs(env.iter().copied());
         command
     }
 

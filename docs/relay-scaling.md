@@ -23,8 +23,9 @@ so change both together.
   clients follow the highest one. A daemon opens the new path before it leaves the old one, so new
   sessions work throughout; a session that is open stays on the old node until it ends.
 - Only an operator sends machines to a node. Control does one thing by itself: a node without a
-  heartbeat for 45 s becomes `down` and its machines go back to `node-0`. When the node returns it
-  is `active` again, without them.
+  heartbeat for 45 s becomes `down` and its machines go back to `node-0`. After control itself started, a
+  node has 150 s for its first heartbeat. When the node returns it is `active` again, or still `draining`
+  if you had ordered that, without its machines.
 - When control is down, nodes keep live sessions and accept known clients for 10 minutes. After that,
   new connections are refused until control returns.
 
@@ -39,6 +40,11 @@ so change both together.
 You need a Linux host with a public IPv4 address, `ferryx-relay` built from the same revision as the one
 on control ([release runbook](releases/LOCAL_RELEASE_RUNBOOK.md), "Production relay build"), and SSH to
 both hosts. A new server, a DNS change and a restart in production each need the owner's approval.
+
+Control and nodes need synchronised clocks: `timedatectl` must show `System clock synchronized: yes` on each.
+When a node's clock is more than 120 s off control's, the node ignores the client addresses that control
+sends along. Clients that control forwards then share the limits of control's address, and the node logs
+`ignored a forwarded address that control did not sign`.
 
 Set these in a `bash` on each host you use, with the values of your installation:
 

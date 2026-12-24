@@ -37,6 +37,8 @@ enum Line {
     Down,
     /// Another contract version answers.
     Version2,
+    /// Requests whose path starts like this are taken and never answered.
+    Hangs(&'static str),
 }
 
 /// The way to control's node API, which a test can cut. Counts what the node asked.
@@ -133,10 +135,13 @@ impl Node {
                 let front = front.clone();
                 async move {
                     let path = request.uri().path().rsplit('/').next().unwrap().to_string();
-                    *front.asked.lock().entry(path).or_default() += 1;
+                    *front.asked.lock().entry(path.clone()).or_default() += 1;
                     let line = *front.line.lock();
                     match line {
-                        Line::Up => next.run(request).await,
+                        Line::Hangs(start) if path.starts_with(start) => {
+                            std::future::pending().await
+                        }
+                        Line::Up | Line::Hangs(_) => next.run(request).await,
                         Line::OnlyStream | Line::Down => StatusCode::BAD_GATEWAY.into_response(),
                         Line::Version2 => (
                             StatusCode::CONFLICT,
@@ -190,6 +195,15 @@ impl Node {
             }
             Err(other) => panic!("the node is not there: {other}"),
         }
+    }
+
+    /// Takes m1's channel away and tells control, as the heartbeat does.
+    async fn lose(&self, daemon: Socket) {
+        drop(daemon);
+        until(|| !self.relay.has_control_channel("m1")).await;
+        let lost = self.gateway.lost_channels(&self.relay);
+        assert_eq!(lost.len(), 1);
+        self.gateway.heartbeat(lost, 0).await.unwrap();
     }
 
     /// Signs in as m1's daemon. The error is what the node told the daemon.
@@ -459,6 +473,127 @@ async fn an_outage_is_bridged_for_ten_minutes_and_no_longer() {
     assert!(refused.starts_with("ACCOUNT_UNAVAILABLE"), "{refused}");
     exchange(&mut client, &mut data).await;
     alive(&mut daemon).await;
+}
+
+#[tokio::test]
+async fn a_control_that_never_answers_delays_no_known_caller() {
+    let node = Node::start(DeploymentMode::SelfHost, QUIET).await;
+    let mut daemon = node.daemon().await.unwrap();
+    node.login().await.unwrap();
+    node.gateway.snapshot(&node.relay).await.unwrap();
+    pass_with(&mut daemon, 61).await;
+    drop(daemon);
+    until(|| !node.relay.has_control_channel("m1")).await;
+    node.way.set(Line::Hangs(""));
+
+    // The daemon itself waits 5 s. This admission is the first to find that control is stuck.
+    let started = Instant::now();
+    node.daemon().await.expect("the cached admission");
+    assert!(started.elapsed() < Duration::from_secs(4));
+
+    // Long after that failure, a known caller still waits for nothing and asks nothing.
+    let asked = || (node.way.asked("authorize"), node.way.asked("admit"));
+    let before = asked();
+    pass(RETRY_AFTER * 2).await;
+    tokio::time::pause();
+    let started = Instant::now();
+    node.login().await.expect("the cached session");
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(asked(), before, "the heartbeat asks whether control is back");
+    // A device token is not cached. A desktop gives its whole dial 3 s.
+    node.paired_device().await.expect("the cached entitlement");
+    assert!(started.elapsed() < Duration::from_millis(2500));
+    tokio::time::resume();
+    pass(RETRY_AFTER * 2).await;
+    node.daemon().await.expect("the cached admission");
+    assert_eq!(asked().1, before.1);
+}
+
+#[tokio::test]
+async fn nobody_waits_for_the_last_seen_time_of_a_machine() {
+    let node = Node::start(DeploymentMode::SelfHost, QUIET).await;
+    node.way.set(Line::Hangs("touch"));
+    let mut daemon = node.daemon().await.expect("admitted meanwhile");
+    until(|| node.way.asked("touch") == 1).await;
+    // The channel's own touch comes after two minutes. Control answers everything else.
+    pass_with(&mut daemon, 110).await;
+    node.gateway.heartbeat(vec![], 0).await.unwrap();
+    pass(Duration::from_secs(15)).await;
+    until(|| node.way.asked("touch") == 2).await;
+    timeout(REQUEST_TIMEOUT / 2, alive(&mut daemon))
+        .await
+        .expect("the channel goes on");
+}
+
+#[tokio::test]
+async fn a_machine_that_lost_its_channel_keeps_its_answers_for_ten_minutes() {
+    for minutes in [9, 11] {
+        let node = Node::start(DeploymentMode::SelfHost, QUIET).await;
+        let daemon = node.daemon().await.unwrap();
+        node.lose(daemon).await;
+        for _ in 0..minutes {
+            node.gateway.snapshot(&node.relay).await.unwrap();
+            pass(Duration::from_secs(60)).await;
+        }
+        let nodes = node.control.relay.nodes();
+        assert_eq!(nodes.admitted("m1"), None, "control does not send clients");
+        assert_eq!(nodes.held_machines().is_empty(), minutes > 10);
+        node.way.set(Line::Down);
+        assert_eq!(node.daemon().await.is_ok(), minutes < 10, "{minutes}");
+    }
+}
+
+#[tokio::test]
+async fn a_machine_without_a_channel_is_still_watched() {
+    for is_moved in [false, true] {
+        let node = Node::start(DeploymentMode::SelfHost, QUIET).await;
+        let daemon = node.daemon().await.unwrap();
+        node.lose(daemon).await;
+        node.gateway.snapshot(&node.relay).await.unwrap();
+        assert!(holds_grants(&node));
+        if is_moved {
+            node.control.assign("m1", "node-2");
+        } else {
+            node.control.unenroll("m1");
+        }
+        node.gateway.snapshot(&node.relay).await.unwrap();
+        assert!(!holds_grants(&node));
+        node.gateway.snapshot(&node.relay).await.unwrap();
+        assert!(node.control.relay.nodes().held_machines().is_empty());
+        node.way.set(Line::Down);
+        assert!(node.daemon().await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn an_admission_that_ends_late_does_not_replace_a_newer_one() {
+    let node = Node::start(DeploymentMode::SelfHost, QUIET).await;
+    let _daemon = node.daemon().await.unwrap();
+    let held = || node.gateway.memory.lock().machines["m1"].channel_generation;
+    let newer = {
+        let mut memory = node.gateway.memory.lock();
+        let newer = memory.admissions + 5;
+        let admitted = memory.machines.get_mut("m1").unwrap();
+        admitted.channel_generation = Some(newer);
+        newer
+    };
+    let admission = || {
+        node.gateway
+            .authorize_control_admission(ControlAdmissionRequest {
+                machine_id: "m1".into(),
+                public_key: key(1),
+                route_epoch: Some(node.control.epoch),
+            })
+    };
+    admission().await.unwrap();
+    assert_eq!(held(), Some(newer));
+    node.gateway.memory.lock().admissions = newer;
+    admission().await.unwrap();
+    assert_eq!(held(), Some(newer + 1));
+    // A restarted node goes on above the generations of its former process.
+    let restarted = gateway("http://127.0.0.1:1", "token");
+    let first = restarted.memory.lock().admissions;
+    assert!(first > 1_700_000_000_000, "{first}");
 }
 
 #[tokio::test]
@@ -738,11 +873,7 @@ async fn a_lost_channel_is_reported_to_control() {
         Some(("node-1".into(), node.control.epoch))
     );
     assert!(node.gateway.lost_channels(&node.relay).is_empty());
-    drop(daemon);
-    until(|| !node.relay.has_control_channel("m1")).await;
-    let lost = node.gateway.lost_channels(&node.relay);
-    assert_eq!(lost.len(), 1);
-    node.gateway.heartbeat(lost, 0).await.unwrap();
+    node.lose(daemon).await;
     assert_eq!(nodes.admitted("m1"), None);
     assert!(node.gateway.lost_channels(&node.relay).is_empty());
     let _daemon = node.daemon().await.unwrap();

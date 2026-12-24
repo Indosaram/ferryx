@@ -15,7 +15,7 @@ use tokio::time::{interval, timeout, Instant, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest as _, Message};
 
 use super::*;
-use crate::account::store::token_hash;
+use crate::account::store::{now_secs, token_hash};
 use crate::remote::account_gateway::*;
 use crate::remote::protocol::{SupervisorBotAck, SupervisorLeaseAck};
 use crate::remote::relay_server::{ForwardKey, RelayState, SUSPENSION_REASON};
@@ -30,6 +30,9 @@ const FRESH: Duration = Duration::from_secs(60);
 const OUTAGE_LIMIT: Duration = Duration::from_secs(600);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a caller or a daemon waits for control. They give the node less than control's own
+/// requests take: a desktop dial 3 s, a web dial 4 s, an admission 5 s.
+const PERMIT_LIMIT: Duration = Duration::from_secs(2);
 /// In an outage, how long one failed request answers for the next ones.
 const RETRY_AFTER: Duration = Duration::from_secs(5);
 const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(30);
@@ -118,6 +121,8 @@ struct Admitted {
     channel_generation: Option<u64>,
     admitted_at: Instant,
     registered: bool,
+    /// When the node found the channel gone.
+    lost_at: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -128,7 +133,8 @@ struct Memory {
     refusals: HashMap<String, AccountRefusal>,
     /// Counts evictions, so an answer that crossed one is not believed.
     evictions: u64,
-    /// Counts admissions; also the source of channel generations.
+    /// Counts admissions; also the source of channel generations. It starts at the time of day, so
+    /// that a restarted node goes on above the generations control may still know.
     admissions: u64,
     /// Whether the last request got an answer from the node API.
     control_answers: bool,
@@ -212,16 +218,21 @@ impl RemoteAccountGateway {
         Ok(Self {
             settings,
             http,
-            memory: Mutex::new(Memory::default()),
+            memory: Mutex::new(Memory {
+                admissions: now_secs() * 1000,
+                ..Memory::default()
+            }),
             resync: Notify::new(),
         })
     }
 
-    /// Asks control. Only an answer of the node API counts as one; everything else is an outage.
+    /// Asks control. Only an answer of the node API within `limit` counts as one; everything else is
+    /// an outage.
     async fn ask<T: DeserializeOwned>(
         &self,
         path: &str,
         body: &impl Serialize,
+        limit: Duration,
     ) -> Result<NodeAnswer<T>, AccountGatewayError> {
         let url = format!("{}/internal/node/v1/{path}", self.settings.control_origin);
         let sent = self
@@ -231,6 +242,7 @@ impl RemoteAccountGateway {
             .header(NODE_ID_HEADER, &self.settings.node_id)
             .header(NODE_CONTRACT_HEADER, NODE_CONTRACT_VERSION)
             .json(body)
+            .timeout(limit)
             .send()
             .await;
         let answered = sent
@@ -278,6 +290,7 @@ impl RemoteAccountGateway {
     ) -> Result<Result<Grant, R>, AccountGatewayError> {
         // An admission has to reach control, which then knows the new channel.
         let reuse = !matches!(key, GrantKey::Admission { .. });
+        let deadline = Instant::now() + PERMIT_LIMIT;
         for _ in 0..3 {
             let asked_at = Instant::now();
             let evictions = {
@@ -285,16 +298,26 @@ impl RemoteAccountGateway {
                 if let Some(grant) = memory.grant(&key, asked_at, FRESH).filter(|_| reuse) {
                     return Ok(Ok(grant));
                 }
-                let just_failed = memory
-                    .failed_at
-                    .is_some_and(|at| asked_at.duration_since(at) < RETRY_AFTER);
-                if just_failed && memory.is_outage() {
+                if memory.is_outage() {
                     let error = no_answer("control is unreachable");
-                    return memory.without_answer(&key, asked_at, error).map(Ok);
+                    let known = memory.without_answer(&key, asked_at, error);
+                    // The heartbeat finds out when control is back. Only a question that memory
+                    // cannot answer is worth a request, and not more than one in a while.
+                    let is_unknown = matches!(known, Err(AccountGatewayError::Unavailable { .. }));
+                    let just_failed = memory
+                        .failed_at
+                        .is_some_and(|at| asked_at.duration_since(at) < RETRY_AFTER);
+                    if just_failed || !is_unknown {
+                        return known.map(Ok);
+                    }
                 }
                 memory.evictions
             };
-            let answer = self.ask::<T>(path, body).await;
+            let limit = deadline.saturating_duration_since(asked_at);
+            if limit.is_zero() {
+                break;
+            }
+            let answer = self.ask::<T>(path, body, limit).await;
             let mut memory = self.memory.lock();
             let granted = match answer {
                 Err(error) => {
@@ -451,6 +474,7 @@ impl RemoteAccountGateway {
             } else if admitted.registered
                 || now.duration_since(admitted.admitted_at) > REGISTRATION_LIMIT
             {
+                admitted.lost_at.get_or_insert(now);
                 lost.push(LostChannel {
                     machine_id: machine_id.clone(),
                     route_epoch: admitted.route_epoch,
@@ -470,7 +494,7 @@ impl RemoteAccountGateway {
             lost,
             open_sessions: Some(open_sessions),
         };
-        let answer = match self.ask("heartbeat", &request).await {
+        let answer = match self.ask("heartbeat", &request, REQUEST_TIMEOUT).await {
             Ok(NodeAnswer::Ok(answer)) => answer,
             Ok(NodeAnswer::Refused(refusal)) => return Err(refusal.code),
             Err(error) => return Err(error.to_string()),
@@ -502,6 +526,16 @@ impl RemoteAccountGateway {
             memory
                 .grants
                 .retain(|_, grant| grant.holds(asked_at, OUTAGE_LIMIT));
+            // A machine without a channel can come back during an outage, so for as long as an
+            // outage is bridged its grants are kept, and control watches it. One that moved or was
+            // suspended has none.
+            let granted: HashSet<&str> = memory.grants.keys().map(GrantKey::machine_id).collect();
+            let may_return = |machine_id: &String, admitted: &Admitted| {
+                granted.contains(machine_id.as_str())
+                    && admitted
+                        .lost_at
+                        .is_some_and(|at| asked_at.duration_since(at) < OUTAGE_LIMIT)
+            };
             let machines = memory
                 .machines
                 .iter()
@@ -509,7 +543,9 @@ impl RemoteAccountGateway {
                     let channel_generation = admitted
                         .channel_generation
                         .filter(|_| !lost.contains(machine_id));
-                    let is_held = channel_generation.is_some() || in_use.contains(machine_id);
+                    let is_held = channel_generation.is_some()
+                        || in_use.contains(machine_id)
+                        || may_return(machine_id, admitted);
                     is_held.then(|| HeldMachine {
                         machine_id: machine_id.clone(),
                         enrollment_id: admitted.enrollment_id.clone(),
@@ -529,7 +565,7 @@ impl RemoteAccountGateway {
             };
             (request, memory.admissions, memory.evictions)
         };
-        let answer: SnapshotAnswer = match self.ask("snapshot", &request).await? {
+        let answer: SnapshotAnswer = match self.ask("snapshot", &request, REQUEST_TIMEOUT).await? {
             NodeAnswer::Ok(answer) => answer,
             NodeAnswer::Refused(refusal) => return Err(AccountGatewayError::Refused(refusal)),
         };
@@ -831,18 +867,27 @@ impl AccountGateway for RemoteAccountGateway {
             .await?
             .map_err(|()| no_answer("control answered for another key"))?;
         let mut memory = self.memory.lock();
-        memory.machines.insert(
-            request.machine_id,
-            Admitted {
-                enrollment_id: grant.subject.clone(),
-                route_epoch,
-                channel_generation: Some(channel_generation),
-                admitted_at: Instant::now(),
-                registered: false,
-            },
-        );
+        // An admission its daemon gave up can end after the next one.
+        let is_latest = memory
+            .machines
+            .get(&request.machine_id)
+            .is_none_or(|held| held.channel_generation < Some(channel_generation));
+        if is_latest {
+            memory.machines.insert(
+                request.machine_id,
+                Admitted {
+                    enrollment_id: grant.subject.clone(),
+                    route_epoch,
+                    channel_generation: Some(channel_generation),
+                    admitted_at: Instant::now(),
+                    registered: false,
+                    lost_at: None,
+                },
+            );
+        }
         Ok(ControlAdmissionOutcome {
             account_enrolled: grant.subject.is_some(),
+            enrollment_id: None,
             backfill_owner_user_id: None,
             binds_key: true,
         })
@@ -852,7 +897,10 @@ impl AccountGateway for RemoteAccountGateway {
         &self,
         request: TouchMachineRequest,
     ) -> Result<(), AccountGatewayError> {
-        match self.ask::<()>("touch", &request).await? {
+        if self.memory.lock().is_outage() {
+            return Err(no_answer("control is unreachable"));
+        }
+        match self.ask::<()>("touch", &request, REQUEST_TIMEOUT).await? {
             NodeAnswer::Ok(()) => Ok(()),
             NodeAnswer::Refused(refusal) => Err(AccountGatewayError::Refused(refusal)),
         }
@@ -872,6 +920,13 @@ impl AccountGateway for RemoteAccountGateway {
         _request: SuspensionTargetsRequest,
     ) -> Result<SuspensionTargets, AccountGatewayError> {
         Err(no_answer("a relay node does not judge owners"))
+    }
+
+    async fn held_access(
+        &self,
+        _request: HeldAccessRequest,
+    ) -> Result<HeldAccess, AccountGatewayError> {
+        Err(no_answer("a relay node hears this from control"))
     }
 
     /// Leases stay on the directory channel (D11), so a node offers none.

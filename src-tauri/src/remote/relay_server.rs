@@ -33,9 +33,9 @@ use crate::account::relay_routes::{
 use crate::remote::account_gateway::{
     bot_ack, bot_reason, lease_ack, lease_reason, AccountGateway, AccountGatewayError,
     AccountRefusal, AccountRole, AuthorizeCallerRequest, BackfillDeviceKeyRequest,
-    CallerAuthorization, ControlAdmissionRequest, LocalAccountGateway, MachineEntitlementRequest,
-    SupervisorBotCall, SupervisorLeaseCall, SuspensionTargetsRequest, TouchMachineRequest,
-    LEASE_UNSUPPORTED, MACHINE_TOUCH_INTERVAL,
+    CallerAuthorization, ControlAdmissionRequest, HeldAccessRequest, LocalAccountGateway,
+    MachineEntitlementRequest, SupervisorBotCall, SupervisorLeaseCall, SuspensionTargetsRequest,
+    TouchMachineRequest, LEASE_UNSUPPORTED, MACHINE_TOUCH_INTERVAL,
 };
 pub use crate::remote::account_gateway::{
     bump_supervisor_lease_epoch, lease_quarantine_end, LEASE_CONTACT_WINDOW_SECS,
@@ -53,6 +53,7 @@ use crate::remote::protocol::{
     SUPERVISOR_LEASE_CAPABILITY,
 };
 use crate::remote::relay_node::control::{self as relay_node, NodeHub};
+use crate::remote::relay_node::node::{MACHINE_REVOKED, SESSION_REVOKED};
 pub use crate::remote::state::DEFAULT_RELAY_URL;
 use axum::{
     body::{to_bytes, Body, Bytes},
@@ -415,11 +416,17 @@ struct WaitingHalf {
     /// splice watches this instead of vanishing when its socket is dropped, so the browser
     /// half still receives the exact reason.
     suspension: SuspensionSignal,
-    /// On a data node, the hash of the account session that opened this one.
+    /// The hash of the account session that opened this one.
     account_session: Option<String>,
     /// Largest message the data half may send: [`WS_BRIDGE_DATA_MAX_MESSAGE`] for a ws-bridge
     /// session, [`MAX_MESSAGE_SIZE`] for every other session.
     data_max_message: usize,
+}
+
+/// The account enrollment that a machine was admitted under, or that it got while connected.
+struct HeldEnrollment {
+    enrollment_id: String,
+    admitted_at: Instant,
 }
 
 /// A data channel whose last HTTP exchange completed cleanly on a keep-alive
@@ -731,6 +738,8 @@ struct RelayInner {
     /// Suspension signals keyed by control generation, so that every alias of one control
     /// tunnel resolves to the same live registration no matter which name the sweeper matched.
     control_suspensions: Mutex<HashMap<u64, SuspensionSignal>>,
+    /// By machine id, the account enrollment behind what the machine has open here.
+    enrollments: Mutex<HashMap<String, HeldEnrollment>>,
     /// Device tokens a machine recently refused, keyed by (machine, token), so a repeated bad
     /// bearer is answered without opening another data channel to the host.
     rejected_device_tokens: Mutex<HashMap<(String, String), Instant>>,
@@ -746,7 +755,7 @@ struct RelayInner {
     /// Overrides the periodic `last_seen_at` interval of control channels opened afterwards.
     #[cfg(test)]
     machine_touch_interval: Mutex<Option<Duration>>,
-    /// Counts finished periodic `last_seen_at` touches, so tests await one instead of sleeping.
+    /// Counts finished `last_seen_at` touches, so tests await one instead of sleeping.
     #[cfg(test)]
     machine_touches: watch::Sender<u64>,
     /// Counts finished control channel unregistrations.
@@ -895,6 +904,7 @@ impl RelayState {
                 next_generation: AtomicU64::new(1),
                 pending_sessions: Mutex::new(HashMap::new()),
                 control_suspensions: Mutex::new(HashMap::new()),
+                enrollments: Mutex::new(HashMap::new()),
                 rejected_device_tokens: Mutex::new(HashMap::new()),
                 data_pool: Mutex::new(HashMap::new()),
                 lease_quarantine_until: AtomicU64::new(
@@ -959,6 +969,7 @@ impl RelayState {
                 pairings: Mutex::new(HashMap::new()),
                 pending_sessions: Mutex::new(HashMap::new()),
                 control_suspensions: Mutex::new(HashMap::new()),
+                enrollments: Mutex::new(HashMap::new()),
                 rejected_device_tokens: Mutex::new(HashMap::new()),
                 data_pool: Mutex::new(HashMap::new()),
                 lease_quarantine_until: AtomicU64::new(lease_quarantine_end(current_time_secs())),
@@ -1386,10 +1397,25 @@ impl RelayState {
             .map_err(|error| error.to_string())??;
         }
 
+        if let Some(enrollment_id) = admission.as_ref().and_then(|it| it.enrollment_id.clone()) {
+            let admitted_at = Instant::now();
+            // An earlier enrollment stays: its sessions may still be open, and the sweep that ends
+            // them also forgets it.
+            self.inner
+                .enrollments
+                .lock()
+                .entry(auth.machine_id.clone())
+                .and_modify(|held| held.admitted_at = admitted_at)
+                .or_insert(HeldEnrollment {
+                    enrollment_id,
+                    admitted_at,
+                });
+        }
+
         // Admission is a sighting, including a reconnect of an already-bound key. It runs after
         // `machine_public_keys` is released: it is a disk write.
         if account_enrolled {
-            self.touch_account_machine_async(&auth.machine_id).await;
+            self.touch_account_machine(&auth.machine_id);
             if let (Some(owner_user_id), Some(device_key)) = (
                 admission
                     .as_ref()
@@ -1506,22 +1532,27 @@ impl RelayState {
         Ok(())
     }
 
-    /// Records that an account-enrolled machine is connected now (`last_seen_at`).
+    /// Records that an account-enrolled machine is connected now (`last_seen_at`). In a task of its
+    /// own, because on a data node this asks control, which may take long or never answer.
     /// Never called on close: a fresh `last_seen_at` reads as online for
     /// `MACHINE_ONLINE_FRESHNESS_WINDOW_SECS`, so a close-time touch would show a gone machine
     /// as online.
-    async fn touch_account_machine_async(&self, machine_id: &str) {
+    fn touch_account_machine(&self, machine_id: &str) {
         let Some(gateway) = self.account_gateway() else {
             return;
         };
-        if let Err(error) = gateway
-            .touch_machine_last_seen(TouchMachineRequest {
-                machine_id: machine_id.to_string(),
-            })
-            .await
-        {
-            tracing::warn!(%error, "relay could not record machine last_seen_at");
-        }
+        let request = TouchMachineRequest {
+            machine_id: machine_id.to_string(),
+        };
+        #[cfg(test)]
+        let state = self.clone();
+        tokio::spawn(async move {
+            if let Err(error) = gateway.touch_machine_last_seen(request).await {
+                tracing::warn!(%error, "relay could not record machine last_seen_at");
+            }
+            #[cfg(test)]
+            state.inner.machine_touches.send_modify(|count| *count += 1);
+        });
     }
 
     /// Backfills `device_key` for an account-enrolled machine whose record predates device keys
@@ -4029,10 +4060,10 @@ pub fn spawn_session_reaper(state: RelayState) {
 }
 
 /// Spawns the background task that ends remote access for account owners whose grace
-/// period has ended.
+/// period has ended, for machines that were revoked and for account sessions that are over.
 ///
-/// Only a commercial relay that serves an account service enforces suspension, and only
-/// against machines enrolled with that account: every other deployment is a no-op. The task
+/// Only a commercial relay enforces suspension; the rest applies to every relay that serves an
+/// account service. Machines that never enrolled with that account are left alone. The task
 /// closes relay streams; it never touches a daemon process, a PTY or a stored record.
 pub fn spawn_suspension_sweeper(state: RelayState) -> tokio::task::JoinHandle<()> {
     spawn_suspension_sweeper_with_interval(state, SUSPENSION_SWEEP_INTERVAL)
@@ -4058,6 +4089,13 @@ fn spawn_suspension_sweeper_with_interval(
                     message = %error.message(),
                     "suspension sweep failed; the next tick retries"
                 ),
+            }
+            if let Err(error) = state.sweep_ended_access().await {
+                tracing::error!(
+                    code = error.code(),
+                    message = %error.message(),
+                    "revocation sweep failed; the next tick retries"
+                );
             }
         }
     })
@@ -4171,9 +4209,9 @@ impl RelayState {
             .inner
             .pending_sessions
             .lock()
-            .iter()
-            .filter(|(_, entry)| stopped_keys.contains(&entry.owner))
-            .map(|(session_id, entry)| (session_id.clone(), Arc::clone(&entry.suspension)))
+            .values()
+            .filter(|entry| stopped_keys.contains(&entry.owner))
+            .map(|entry| (entry.owner.clone(), Arc::clone(&entry.suspension)))
             .collect();
         suspended_sessions.extend(self.inner.forwards.suspensions_of(&stopped_keys));
         let suspended_controls: Vec<SuspensionSignal> = {
@@ -4186,9 +4224,10 @@ impl RelayState {
 
         // Arm outside every lock: waking a splice task must never run while a relay map is
         // locked.
-        for (session_id, signal) in &suspended_sessions {
+        for (machine_id, signal) in &suspended_sessions {
+            // Not the session id: whoever knows it can use the session.
             tracing::warn!(
-                %session_id,
+                %machine_id,
                 reason,
                 "closing a relay session of a machine that may not go on"
             );
@@ -4249,6 +4288,64 @@ impl RelayState {
             closed_sessions,
             closed_controls,
         })
+    }
+
+    /// One pass over the machines and account sessions that this relay serves. Ends what belongs
+    /// to an enrollment or an account session that is over. Data nodes hear of theirs from
+    /// [`relay_node`].
+    async fn sweep_ended_access(&self) -> Result<(), AccountGatewayError> {
+        let Some(gateway) = self.account_gateway() else {
+            return Ok(());
+        };
+        let machine_ids = self.machines_in_use();
+        let held: HashMap<String, String> = {
+            let mut enrollments = self.inner.enrollments.lock();
+            // A machine is admitted shortly before its control channel is registered.
+            enrollments.retain(|machine_id, held| {
+                machine_ids.contains(machine_id)
+                    || held.admitted_at.elapsed() < SUSPENSION_SWEEP_INTERVAL
+            });
+            enrollments
+                .iter()
+                .map(|(machine_id, held)| (machine_id.clone(), held.enrollment_id.clone()))
+                .collect()
+        };
+        if machine_ids.is_empty() {
+            return Ok(());
+        }
+        let access = gateway
+            .held_access(HeldAccessRequest {
+                machine_ids: machine_ids.clone(),
+                account_sessions: self.account_sessions(),
+            })
+            .await?;
+
+        let mut revoked = HashSet::new();
+        {
+            let mut enrollments = self.inner.enrollments.lock();
+            for machine_id in machine_ids {
+                match (held.get(&machine_id), access.enrollments.get(&machine_id)) {
+                    (Some(held), current) if current != Some(held) => {
+                        enrollments.remove(&machine_id);
+                        revoked.insert(machine_id);
+                    }
+                    // It enrolled while it was connected.
+                    (None, Some(current)) => {
+                        let enrollment = HeldEnrollment {
+                            enrollment_id: current.clone(),
+                            admitted_at: Instant::now(),
+                        };
+                        enrollments.entry(machine_id).or_insert(enrollment);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.close_machines(revoked, MACHINE_REVOKED);
+        for account_session in access.ended_sessions {
+            self.close_account_session(&account_session, SESSION_REVOKED);
+        }
+        Ok(())
     }
 }
 
@@ -4948,9 +5045,7 @@ async fn handle_control_socket(
     loop {
         tokio::select! {
             _ = touch_ticks.tick(), if key_authenticated => {
-                state.touch_account_machine_async(&machine_token).await;
-                #[cfg(test)]
-                state.inner.machine_touches.send_modify(|count| *count += 1);
+                state.touch_account_machine(&machine_token);
             }
             _ = HomeChannel::refresh_due(&mut home) => {
                 let Some(channel) = home.as_mut() else { continue };
@@ -4971,8 +5066,8 @@ async fn handle_control_socket(
                 break;
             }
             reason = next_suspension_reason(&mut suspension) => {
-                // The owner's grace period ended: end the tunnel with the exact reason
-                // instead of leaving a live control channel behind for a stopped account.
+                // The owner's grace period ended or the machine was revoked: end the tunnel with
+                // the exact reason instead of leaving a live control channel behind.
                 let close_frame = axum::extract::ws::CloseFrame {
                     code: axum::extract::ws::close_code::POLICY,
                     reason: reason.into(),
@@ -5585,7 +5680,7 @@ pub(crate) mod tests {
     use crate::account::supervisor_lease as lease;
     use crate::remote::account_gateway::{
         supervisor_lease_capabilities, suspension_targets_with, ControlAdmissionOutcome,
-        SuspensionTargets, ACCOUNT_UNAVAILABLE_CODE, LEASE_READ_ONLY,
+        HeldAccess, SuspensionTargets, ACCOUNT_UNAVAILABLE_CODE, LEASE_READ_ONLY,
     };
     // `FERRYX_DOWNLOADS_DIR` is process-global and the harness runs tests in parallel
     // threads, so every test that sets it must hold this guard for the whole body.
@@ -14427,13 +14522,27 @@ pub(crate) mod tests {
         let (base, server) =
             spawn_test_relay_with_account_state(state.clone(), Some(account.clone())).await;
 
-        let (mut control, mut client, _data, _notice) = open_live_session(&base, &identity).await;
+        let (mut control, mut client, _data, notice) = open_live_session(&base, &identity).await;
 
         let virtual_now = now + crate::account::billing::entitlement::GRACE_SECS;
+        let log = tmp.path().join("log");
+        let logged = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(Arc::new(std::fs::File::create(&log).unwrap()))
+                .finish(),
+        );
         let sweep = state
             .sweep_suspended_owners(virtual_now)
             .await
             .expect("the sweep must evaluate the store");
+        drop(logged);
+        let log = std::fs::read_to_string(&log).unwrap();
+        assert!(log.contains(SUSPENSION_REASON), "{log}");
+        assert!(log.contains(machine_id), "{log}");
+        assert!(
+            !log.contains(&notice.session_id),
+            "whoever knows the id can use the session"
+        );
         assert_eq!(
             sweep.stopped_owners, 1,
             "the injected clock is past the grace deadline"
@@ -14703,6 +14812,81 @@ pub(crate) mod tests {
         server.abort();
     }
 
+    /// On a relay without billing too. What nobody ended goes on.
+    #[tokio::test]
+    async fn a_sweep_ends_revoked_machines_and_signed_out_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(vec![]);
+        let account = test_account_state(tmp.path(), "user-1", "session-token", "revoked", "kept");
+        let [revoked, kept, guest] =
+            [(210, "revoked"), (211, "kept"), (212, "guest")].map(|(seed, id)| identity(seed, id));
+        account
+            .mutate(|store| {
+                for (record_id, identity) in [("rec-owned", &revoked), ("rec-other", &kept)] {
+                    let record = store.machines.get_mut(record_id).unwrap();
+                    record.public_key = identity.public_key.clone();
+                }
+                Ok(())
+            })
+            .unwrap();
+        let (base, server) =
+            spawn_test_relay_with_account_state(state.clone(), Some(account.clone())).await;
+        let (mut control, mut client, _data, _notice) = open_live_session(&base, &revoked).await;
+        let (mut kept_control, _kept_client, _kept_data, by_device) =
+            open_live_session(&base, &kept).await;
+        let by_login = allocate(&mut kept_control).await;
+        let login = crate::account::store::token_hash("session-token");
+        state.note_account_session(&by_login.session_id, Some(login));
+        let (_guest_control, _guest_client, _guest_data, by_guest) =
+            open_live_session(&base, &guest).await;
+        let signals = [&by_login, &by_device, &by_guest]
+            .map(|notice| state.session_suspension_receiver(&notice.session_id));
+        let reasons = || signals.each_ref().map(|signal| signal.borrow().clone());
+
+        // No sweep has run yet, so the relay knows the enrollment from the admission alone.
+        let mut record = account
+            .mutate(|store| {
+                store.sessions.clear();
+                Ok(store.machines.remove("rec-owned").unwrap())
+            })
+            .unwrap();
+        state.sweep_ended_access().await.unwrap();
+        for socket in [&mut client, &mut control] {
+            match timeout(Duration::from_secs(5), socket.next()).await {
+                Ok(Some(Ok(TMessage::Close(Some(frame))))) => {
+                    assert_eq!(frame.reason.as_str(), MACHINE_REVOKED);
+                }
+                other => panic!("expected a close frame, got {other:?}"),
+            }
+        }
+        let signed_out = Some(SESSION_REVOKED.to_string());
+        assert_eq!(reasons(), [signed_out.clone(), None, None]);
+
+        // The daemon comes back without an account, and the guest joins one while connected.
+        let (_control, _client, _data, notice) = open_live_session(&base, &revoked).await;
+        let returned = state.session_suspension_receiver(&notice.session_id);
+        record.machine_id = guest.machine_id.clone();
+        record.public_key = guest.public_key.clone();
+        account
+            .mutate(|store| {
+                store.machines.insert("rec-owned".into(), record);
+                Ok(())
+            })
+            .unwrap();
+        state.sweep_ended_access().await.unwrap();
+        assert_eq!(reasons(), [signed_out.clone(), None, None]);
+
+        account
+            .mutate(|store| Ok(store.machines.remove("rec-owned")))
+            .unwrap();
+        state.sweep_ended_access().await.unwrap();
+        let revoked = Some(MACHINE_REVOKED.to_string());
+        assert_eq!(reasons(), [signed_out, None, revoked]);
+        assert_eq!(*returned.borrow(), None);
+
+        server.abort();
+    }
+
     #[tokio::test]
     async fn suspension_sweeper_ends_a_session_on_its_own_tick() {
         // Virtual time: the sweeper's own interval fires without a wall-clock sleep.
@@ -14731,6 +14915,13 @@ pub(crate) mod tests {
             "the control channel must accept a session"
         );
         let mut suspension = state.session_suspension_receiver(session_id);
+        // Nobody stopped this machine's owner, but the login behind its session signed out.
+        let (generation, _other_notices, _other_grants) =
+            state.register_control_channel("sweeper-tick-other".to_string());
+        let session_id = "sweeper-tick-login";
+        assert!(state.issue_session("sweeper-tick-other", session_id, Some(generation), false));
+        state.note_account_session(session_id, Some("signed-out".to_string()));
+        let mut signed_out = state.session_suspension_receiver(session_id);
 
         tokio::time::pause();
         let sweeper =
@@ -14749,6 +14940,13 @@ pub(crate) mod tests {
         .await
         .expect("the sweeper must end the session on its own interval");
         assert_eq!(reason, "REMOTE_SUSPENDED");
+        let reason = timeout(
+            Duration::from_secs(5),
+            next_suspension_reason(&mut signed_out),
+        )
+        .await
+        .expect("the same tick must end the session of a signed-out login");
+        assert_eq!(reason, SESSION_REVOKED);
         sweeper.abort();
     }
 
@@ -16604,6 +16802,21 @@ pub(crate) mod tests {
         relay.abort();
     }
 
+    /// Waits for a touch that leaves `last_seen_at` at `since` or later.
+    async fn touched_since(
+        account: &crate::account::service::AccountState,
+        touches: &mut watch::Receiver<u64>,
+        since: u64,
+    ) {
+        timeout(TOUCH_WAIT, async {
+            while owned_last_seen(account) < since {
+                touches.changed().await.expect("relay state alive");
+            }
+        })
+        .await
+        .expect("the machine is touched");
+    }
+
     /// Plan todo 2 (14): admission and an open channel refresh `last_seen_at`.
     #[tokio::test]
     async fn control_channel_refreshes_last_seen_on_admission_and_while_open() {
@@ -16625,23 +16838,10 @@ pub(crate) mod tests {
         let connected_at = crate::account::store::now_secs();
 
         let _control = connect_control(&base, &ident).await;
-        assert!(
-            owned_last_seen(&account) >= connected_at,
-            "admission records a sighting"
-        );
-
+        touched_since(&account, &mut touches, connected_at).await;
+        // The admission has one touch, so at least one of these two is periodic.
         set_owned_last_seen(&account, 5);
-        // Touches run one after another, so the second one counted after the reset started
-        // after the reset committed.
-        let after_reset = *touches.borrow_and_update();
-        timeout(
-            TOUCH_WAIT,
-            touches.wait_for(|count| *count >= after_reset + 2),
-        )
-        .await
-        .expect("an open channel is touched periodically")
-        .expect("relay state alive");
-        assert!(owned_last_seen(&account) >= connected_at);
+        touched_since(&account, &mut touches, connected_at).await;
         relay.abort();
     }
 
@@ -16661,20 +16861,21 @@ pub(crate) mod tests {
         pin_owned_record(&account, &ident, None);
         // The default 120 s interval: no periodic touch fires during this test.
         let state = RelayState::new_with_key_store(vec![], tmp.path().join("keys.json")).unwrap();
+        let mut touches = state.inner.machine_touches.subscribe();
         let (base, relay) =
             spawn_test_relay_with_account_state(state.clone(), Some(account.clone())).await;
+        let connected_at = crate::account::store::now_secs();
         let control = connect_control(&base, &ident).await;
+        touched_since(&account, &mut touches, connected_at).await;
         set_owned_last_seen(&account, 5);
 
         close_control(&state, control).await;
         assert_eq!(owned_last_seen(&account), 5, "a close is not a sighting");
 
+        // Re-admitting an already-bound key records a sighting.
         let reconnected_at = crate::account::store::now_secs();
         let _again = connect_control(&base, &ident).await;
-        assert!(
-            owned_last_seen(&account) >= reconnected_at,
-            "re-admitting an already-bound key records a sighting"
-        );
+        touched_since(&account, &mut touches, reconnected_at).await;
         relay.abort();
     }
 
@@ -16846,6 +17047,13 @@ pub(crate) mod tests {
             &self,
             _: SuspensionTargetsRequest,
         ) -> Result<SuspensionTargets, AccountGatewayError> {
+            Err(account_down())
+        }
+
+        async fn held_access(
+            &self,
+            _: HeldAccessRequest,
+        ) -> Result<HeldAccess, AccountGatewayError> {
             Err(account_down())
         }
 
@@ -17024,6 +17232,17 @@ pub(crate) mod tests {
             AccountGatewayError::Unavailable { ref code, .. }
                 if code == ACCOUNT_UNAVAILABLE_CODE
         ));
+
+        // Without an answer the machine is not taken for a revoked one.
+        let enrollment = HeldEnrollment {
+            enrollment_id: "enrolled".into(),
+            admitted_at: Instant::now(),
+        };
+        let held = &state.inner.enrollments;
+        held.lock().insert(machine_id.into(), enrollment);
+        assert!(state.sweep_ended_access().await.is_err());
+        let control = state.control_suspension_receiver(generation);
+        assert_eq!(*control.borrow(), None);
 
         relay.abort();
     }

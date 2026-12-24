@@ -478,6 +478,46 @@ async fn an_older_or_newer_node_is_refused_and_ages_out() {
     assert!(last_heartbeat(&control) > 0);
 }
 
+#[test]
+fn an_answer_has_the_contract_version_of_the_node() {
+    // Control one version ahead. A node accepts only its own version in an answer.
+    let served = |sent: &'static str| {
+        let headers = HeaderMap::from_iter([(
+            NODE_CONTRACT_HEADER.parse().unwrap(),
+            HeaderValue::from_static(sent),
+        )]);
+        served_contract(&headers, &[1, 2])
+    };
+    assert_eq!(served("1"), Some(1));
+    assert_eq!(served("2"), Some(2));
+    assert_eq!((served("3"), served("one")), (None, None));
+    assert_eq!(served_contract(&HeaderMap::new(), &[1, 2]), None);
+}
+
+#[tokio::test]
+async fn the_newest_admission_counts_under_the_stored_epoch() {
+    let control = Control::start(DeploymentMode::SelfHost, QUIET).await;
+    let nodes = control.relay.nodes();
+    let held = || nodes.link("node-1").view.lock().machines["m1"].channel_generation;
+    control.admit(7).await;
+    control.admit(6).await;
+    assert_eq!(held(), Some(7), "the older admission only ended later");
+
+    // Control went back to an older database than the daemon's route.
+    let mut ahead = control.admit_body(8);
+    ahead["routeEpoch"] = json!(control.epoch + 5);
+    let admitted: AdmitAnswer = control.ok("admit", ahead).await;
+    let stored = Some(("node-1".to_string(), control.epoch));
+    assert_eq!(nodes.admitted("m1"), stored);
+    let held_there = json!([{
+        "machineId": "m1", "enrollmentId": admitted.enrollment_id,
+        "routeEpoch": control.epoch + 5, "channelGeneration": 8,
+    }]);
+    let snapshot = json!({ "machines": held_there });
+    let _: SnapshotAnswer = control.ok("snapshot", snapshot).await;
+    assert_eq!(nodes.admitted("m1"), stored);
+}
+
 #[tokio::test]
 async fn account_refusals_reach_the_node_unchanged() {
     let control = Control::start(DeploymentMode::Commercial, QUIET).await;

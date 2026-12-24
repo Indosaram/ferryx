@@ -248,6 +248,10 @@ pub struct ControlAdmissionRequest {
 #[serde(rename_all = "camelCase")]
 pub struct ControlAdmissionOutcome {
     pub account_enrolled: bool,
+    /// Names that enrollment. Only the in-process account service gives it: a data node hears from
+    /// control when an enrollment ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrollment_id: Option<String>,
     /// Control has bound the machine to this key, so the relay keeps no binding of its own.
     #[serde(default)]
     pub binds_key: bool,
@@ -283,6 +287,23 @@ pub struct SuspensionTargetsRequest {
 pub struct SuspensionTargets {
     pub owners: HashSet<String>,
     pub machines: HashSet<String>,
+}
+
+/// What a relay serves: machines, and the token hashes of the account sessions behind its sessions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeldAccessRequest {
+    pub machine_ids: HashSet<String>,
+    pub account_sessions: HashSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeldAccess {
+    /// The current enrollment id of each of the machines that is enrolled.
+    pub enrollments: HashMap<String, String>,
+    /// The account sessions that signed out or expired.
+    pub ended_sessions: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -344,6 +365,12 @@ pub trait AccountGateway: Send + Sync {
         &self,
         request: SuspensionTargetsRequest,
     ) -> Result<SuspensionTargets, AccountGatewayError>;
+
+    /// What the account says today about the machines and account sessions a relay serves.
+    async fn held_access(
+        &self,
+        request: HeldAccessRequest,
+    ) -> Result<HeldAccess, AccountGatewayError>;
 
     async fn supervisor_lease_capabilities(&self) -> Result<Vec<String>, AccountGatewayError>;
 
@@ -491,6 +518,13 @@ struct EnrolledAdmission {
     grace_ends_at: Option<u64>,
 }
 
+impl EnrolledAdmission {
+    fn enrollment_id(&self) -> String {
+        let record = &self.record;
+        enrollment_id(&record.machine_record_id, &record.public_key)
+    }
+}
+
 /// Admits a control channel for the account that enrolled `record`; `None` when it enrolled no
 /// machine, or not with this key.
 fn authorize_admission(
@@ -549,19 +583,13 @@ pub(crate) struct Enrollment {
     pub(crate) owner_user_id: String,
 }
 
-impl Enrollment {
-    fn new(machine_record_id: &str, public_key: &str, owner_user_id: String) -> Self {
-        Self {
-            enrollment_id: token_hash(&format!("{machine_record_id}\n{public_key}")),
-            owner_user_id,
-        }
-    }
+fn enrollment_id(machine_record_id: &str, public_key: &str) -> String {
+    token_hash(&format!("{machine_record_id}\n{public_key}"))
+}
 
+impl Enrollment {
     /// Reads `machine_id`'s row alone instead of loading the whole store.
-    pub(crate) fn read(
-        conn: &rusqlite::Connection,
-        machine_id: &str,
-    ) -> Result<Option<Self>, String> {
+    fn read(conn: &rusqlite::Connection, machine_id: &str) -> Result<Option<Self>, String> {
         use rusqlite::OptionalExtension as _;
         conn.prepare_cached(
             "SELECT machine_record_id, public_key, user_id FROM machines WHERE machine_id = ?1",
@@ -570,7 +598,10 @@ impl Enrollment {
             statement
                 .query_row(rusqlite::params![machine_id], |row| {
                     let (record_id, public_key): (String, String) = (row.get(0)?, row.get(1)?);
-                    Ok(Self::new(&record_id, &public_key, row.get(2)?))
+                    Ok(Self {
+                        enrollment_id: enrollment_id(&record_id, &public_key),
+                        owner_user_id: row.get(2)?,
+                    })
                 })
                 .optional()
         })
@@ -579,7 +610,7 @@ impl Enrollment {
 }
 
 /// When the account session with this token hash expires; `None` when it no longer exists.
-pub(crate) fn session_expires_at(
+fn session_expires_at(
     conn: &rusqlite::Connection,
     session_hash: &str,
 ) -> Result<Option<u64>, String> {
@@ -592,6 +623,29 @@ pub(crate) fn session_expires_at(
         })
         .map(|expires_at| expires_at.map(|at| at.max(0) as u64))
         .map_err(|error| format!("Failed to read account session: {error}"))
+}
+
+/// The enrollment of each of these machines that has one, and those of the account sessions with
+/// these token hashes that signed out or expired.
+pub(crate) fn read_held_access(
+    conn: &rusqlite::Connection,
+    machine_ids: impl IntoIterator<Item = String>,
+    account_sessions: impl IntoIterator<Item = String>,
+) -> Result<(HashMap<String, Enrollment>, Vec<String>), String> {
+    let mut enrollments = HashMap::new();
+    for machine_id in machine_ids {
+        if let Some(enrollment) = Enrollment::read(conn, &machine_id)? {
+            enrollments.insert(machine_id, enrollment);
+        }
+    }
+    let now = now_secs();
+    let mut ended_sessions = Vec::new();
+    for session in account_sessions {
+        if session_expires_at(conn, &session)?.is_none_or(|at| at <= now) {
+            ended_sessions.push(session);
+        }
+    }
+    Ok((enrollments, ended_sessions))
 }
 
 /// An admission for a data node: the account enrollment behind it, when there is one.
@@ -673,14 +727,7 @@ impl LocalAccountGateway {
             let enrolled = authorize_admission(&account, record, &request.public_key)?;
             Ok(NodeAdmission {
                 ends_in_secs: grace_left(enrolled.as_ref().and_then(|e| e.grace_ends_at)),
-                enrollment_id: enrolled.map(|EnrolledAdmission { record, .. }| {
-                    Enrollment::new(
-                        &record.machine_record_id,
-                        &record.public_key,
-                        record.owner_user_id,
-                    )
-                    .enrollment_id
-                }),
+                enrollment_id: enrolled.as_ref().map(EnrolledAdmission::enrollment_id),
             })
         })
         .await
@@ -808,6 +855,7 @@ impl AccountGateway for LocalAccountGateway {
             let enrolled = authorize_admission(&account, record, &request.public_key)?;
             Ok(ControlAdmissionOutcome {
                 account_enrolled: enrolled.is_some(),
+                enrollment_id: enrolled.as_ref().map(EnrolledAdmission::enrollment_id),
                 binds_key: false,
                 backfill_owner_user_id: enrolled
                     .map(|enrolled| enrolled.record)
@@ -881,6 +929,27 @@ impl AccountGateway for LocalAccountGateway {
             .unwrap_or_else(crate::account::billing::routes::billing_now);
         store_task(move || suspension_targets(&account, &request.machine_ids, now).map_err(refused))
             .await
+    }
+
+    async fn held_access(
+        &self,
+        request: HeldAccessRequest,
+    ) -> Result<HeldAccess, AccountGatewayError> {
+        let account = Arc::clone(&self.account);
+        store_task(move || {
+            let (enrollments, ended_sessions) = lease::lease_read(&account.data_dir, |conn| {
+                read_held_access(conn, request.machine_ids, request.account_sessions)
+            })
+            .map_err(AccountGatewayError::unavailable)?;
+            Ok(HeldAccess {
+                enrollments: enrollments
+                    .into_iter()
+                    .map(|(machine_id, enrollment)| (machine_id, enrollment.enrollment_id))
+                    .collect(),
+                ended_sessions,
+            })
+        })
+        .await
     }
 
     async fn supervisor_lease_capabilities(&self) -> Result<Vec<String>, AccountGatewayError> {

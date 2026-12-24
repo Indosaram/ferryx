@@ -20,6 +20,9 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const DRAIN_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 /// A check this late means control itself stood still, so nobody could reach it either.
 const LATE_CHECK: Duration = Duration::from_secs(15);
+/// The silence limit of a node this process never heard. After a promotion DNS leads the nodes to
+/// the old host for a while, so they arrive later than a restart alone explains.
+const FIRST_CONTACT_LIMIT: Duration = Duration::from_secs(150);
 /// How long a draining node's next machine waits for the previous one to leave.
 const DRAIN_STEP_LIMIT: Duration = Duration::from_secs(30);
 
@@ -51,9 +54,15 @@ pub(super) struct Recovery {
 /// How far the current order of a draining node came.
 struct Drain {
     order: NodeDrain,
-    /// The machine that was moved last, and when.
-    moving: Option<(String, Instant)>,
+    moving: Option<Move>,
     reported: bool,
+}
+
+/// The machine that was moved last.
+struct Move {
+    machine_id: String,
+    route_epoch: u64,
+    at: Instant,
 }
 
 impl Recovery {
@@ -117,16 +126,24 @@ impl Recovery {
                 .push(route.machine_id);
         }
         for node in nodes {
-            let machines = machines.remove(&node.node_id).unwrap_or_default();
-            if node.revoked || self.is_silent(&node.node_id, now) {
-                self.drains.remove(&node.node_id);
+            let node_id = node.node_id;
+            let machines = machines.remove(&node_id).unwrap_or_default();
+            let step = if node.revoked || self.is_silent(&node_id, now) {
+                self.drains.remove(&node_id);
                 if node.state != NodeState::Down || !machines.is_empty() {
-                    self.fail_over(node.node_id).await?;
+                    self.fail_over(&node_id).await
+                } else {
+                    Ok(())
                 }
             } else if let Some(order) = node.drain {
-                self.drain(node.node_id, order, machines, now).await?;
+                self.drain(&node_id, order, machines, now).await
             } else {
-                self.drains.remove(&node.node_id);
+                self.drains.remove(&node_id);
+                Ok(())
+            };
+            // The next check repeats the step; the other nodes do not wait for it.
+            if let Err(error) = step {
+                tracing::error!(%node_id, %error, "could not move machines off a relay node");
             }
         }
         Ok(())
@@ -137,16 +154,15 @@ impl Recovery {
             .reachable_since
             .entry(node_id.to_string())
             .or_insert(now);
-        let heard = self
-            .relay
-            .nodes()
-            .last_heartbeat(node_id)
-            .map_or(reachable_since, |heartbeat| heartbeat.max(reachable_since));
-        now.saturating_duration_since(heard) >= NODE_SILENCE_LIMIT
+        let (heard, limit) = match self.relay.nodes().last_heartbeat(node_id) {
+            Some(heartbeat) => (heartbeat.max(reachable_since), NODE_SILENCE_LIMIT),
+            None => (reachable_since, FIRST_CONTACT_LIMIT),
+        };
+        now.saturating_duration_since(heard) >= limit
     }
 
-    async fn fail_over(&self, node_id: String) -> Result<(), RouteError> {
-        let failed = node_id.clone();
+    async fn fail_over(&self, node_id: &str) -> Result<(), RouteError> {
+        let failed = node_id.to_string();
         let moved = self
             .store(move |dir| failover_node_in(dir, &failed, now_secs()))
             .await?;
@@ -154,11 +170,11 @@ impl Recovery {
         Ok(())
     }
 
-    /// Moves the node's next machine once the previous one left the node or had its time. Sessions
-    /// that are open stay open: the operator decides when to stop the node's process.
+    /// Moves the node's next machine once the previous one uses its new route or had its time.
+    /// Sessions that are open stay open: the operator decides when to stop the node's process.
     async fn drain(
         &mut self,
-        node_id: String,
+        node_id: &str,
         order: NodeDrain,
         machines: Vec<String>,
         now: Instant,
@@ -168,34 +184,36 @@ impl Recovery {
             moving: None,
             reported: false,
         };
-        let drain = self.drains.entry(node_id.clone()).or_insert_with(begin);
+        let drain = self.drains.entry(node_id.to_string()).or_insert_with(begin);
         if drain.order != order {
             *drain = begin();
         }
-        let nodes = self.relay.nodes();
+        let relay = &self.relay;
+        let nodes = relay.nodes();
         if !drain.reported && order.is_overdue(now_secs()) {
             drain.reported = true;
-            let held = nodes.held_by(&node_id);
+            let held = nodes.held_by(node_id);
             if !machines.is_empty() || !held.is_empty() {
                 tracing::warn!(
                     %node_id,
                     not_moved = machines.len(),
                     still_held = ?held,
-                    sessions = nodes.loads().get(&node_id).and_then(|load| load.sessions),
+                    sessions = nodes.loads().get(node_id).and_then(|load| load.sessions),
                     "relay node is still draining"
                 );
             }
         }
-        let still_leaving = drain.moving.as_ref().is_some_and(|(machine_id, at)| {
-            now - *at < DRAIN_STEP_LIMIT
+        // The machine's old channel can outlast the move, for the sessions that are open on it.
+        let still_leaving = drain.moving.as_ref().is_some_and(|last| {
+            now - last.at < DRAIN_STEP_LIMIT
+                && !relay.reported_home(&last.machine_id, last.route_epoch)
                 && nodes
-                    .admitted(machine_id)
+                    .admitted(&last.machine_id)
                     .is_some_and(|(holder, _)| holder == node_id)
         });
         let Some(next) = machines.into_iter().next().filter(|_| !still_leaving) else {
             return Ok(());
         };
-        drain.moving = Some((next.clone(), now));
         let target = order.target_node_id;
         let moved = self
             .store(move |dir| {
@@ -219,6 +237,13 @@ impl Recovery {
             route_epoch = moved.route_epoch,
             "relay node drain moved a machine"
         );
+        if let Some(drain) = self.drains.get_mut(node_id) {
+            drain.moving = Some(Move {
+                machine_id: moved.machine_id,
+                route_epoch: moved.route_epoch,
+                at: now,
+            });
+        }
         Ok(())
     }
 }

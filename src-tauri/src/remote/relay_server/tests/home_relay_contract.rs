@@ -3,6 +3,7 @@ use super::*;
 use crate::account::relay_routes::{
     assign_machine_in, get_route_in, register_node_in, revoke_node_in, set_node_state_in, NodeState,
 };
+use crate::account::store::store_sqlite::{lease_read, lease_transaction};
 use crate::remote::protocol::{
     HomeRelayFrame, HomeRelayState, HomeRoute, PairingPinClaimed, DAEMON_WS_BRIDGE_CAPABILITIES,
 };
@@ -394,6 +395,64 @@ async fn a_saved_route_that_differs_is_replaced_by_a_higher_epoch() {
     send_frame(&mut control, &saved("node-1", epoch + 1000)).await;
     quiet_barrier(&mut control).await;
     assert_eq!(stored(&world).1, epoch);
+}
+
+#[tokio::test]
+async fn a_saved_route_is_compared_again_after_a_store_failure() {
+    let world = World::start().await;
+    let store = |sql: &str| {
+        lease_read(&world.account.data_dir, |conn| {
+            conn.execute_batch(sql).map_err(|error| error.to_string())
+        })
+        .unwrap();
+    };
+    assign(&world, "filler", "node-0");
+    assign(&world, "filler", "node-0");
+    let channel = ControlChannel {
+        generation: 1,
+        tx: mpsc::channel(1).0,
+        capabilities: Arc::from([HOME_RELAY_CAPABILITY.to_string()]),
+    };
+    let mut home = world.relay.open_home_channel("m1", &channel).await;
+
+    store(
+        "CREATE TRIGGER broken BEFORE INSERT ON machine_routes \
+         BEGIN SELECT RAISE(ABORT, 'broken'); END;",
+    );
+    let frame = serde_json::to_string(&saved("node-1", 1)).unwrap();
+    let answer = world.relay.receive_home_frame(&mut home, &frame).await;
+    assert_eq!(answer, Some(None));
+    let home = home.as_mut().unwrap();
+    assert_eq!(home.changed_route().await, None, "the store still fails");
+
+    store("DROP TRIGGER broken;");
+    let Some(HomeRelayFrame::Announce(route)) = home.changed_route().await else {
+        panic!("the daemon keeps a route that control does not have");
+    };
+    assert_eq!((route.node_id, route.route_epoch), stored(&world));
+    assert_eq!(stored(&world).0, "node-0");
+    assert_eq!(home.changed_route().await, None, "it is settled now");
+}
+
+#[tokio::test]
+async fn returning_a_machine_does_not_undo_an_assignment_made_meanwhile() {
+    let world = World::start().await;
+    Node::register(&world);
+    let give_back = || {
+        lease_transaction(&world.account.data_dir, |tx| {
+            home_routes::return_machine(tx, "m1")
+        })
+        .unwrap()
+    };
+    assign(&world, "m1", "node-1");
+    // An operator was faster than the channel that found the machine on node-1.
+    let assigned = assign(&world, "m1", "node-0");
+    assert_eq!(give_back(), None);
+    assert_eq!(stored(&world), ("node-0".into(), assigned));
+
+    assign(&world, "m1", "node-1");
+    let returned = give_back().unwrap();
+    assert_eq!(stored(&world), ("node-0".into(), returned.route_epoch));
 }
 
 #[tokio::test]

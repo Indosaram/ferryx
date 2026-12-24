@@ -779,6 +779,40 @@ async fn a_control_outage_of_two_minutes_keeps_sessions_and_cached_access() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_control_that_drops_packets_does_not_slow_down_cached_access() {
+    let mut world = World::start().await;
+    let home = world.node1.front.origin.clone();
+    let phone = &world.m1.phone;
+    let mut session = open(phone, &home, LOGIN, &world.numbers).await.unwrap();
+
+    world.node1.uplink.lose(Loss::Everything);
+    world.control.stop().await;
+    let lost = Instant::now();
+    // The node gives up a silent event stream after 45 s, and no answer is fresh after 60 s.
+    while lost.elapsed() < Duration::from_secs(70) {
+        session.advance(250).await.unwrap();
+    }
+    let mut slowest = Duration::ZERO;
+    while lost.elapsed() < Duration::from_secs(100) {
+        for bearer in [LOGIN, phone.token.as_str()] {
+            let asked = Instant::now();
+            let allocated = attach(&home, bearer, world.m1.id()).await;
+            allocated.expect("the node knows this caller");
+            slowest = slowest.max(asked.elapsed());
+        }
+        session.advance(250).await.unwrap();
+    }
+    println!("QA: the slowest allocation took {slowest:?}");
+    assert!(slowest < Duration::from_secs(3), "a desktop waits 3 s");
+
+    let asked = Instant::now();
+    let readmitted = sign_in(&home, &world.m1.identity, world.m1.route().route_epoch).await;
+    readmitted.expect("the node knows this machine");
+    assert!(asked.elapsed() < Duration::from_secs(5));
+    session.advance(50).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_suspension_closes_access_on_every_relay() {
     let world = World::start().await;
     let relays = [
@@ -864,15 +898,8 @@ async fn a_revocation_closes_access_on_every_relay() {
             refused(origin, LOGIN, machine, "404 MACHINE_NOT_FOUND").await;
             revoked.elapsed()
         };
-        let (machine_refused, machine_closed) = match name {
-            // It refuses new sessions of a revoked machine, but does not end the open ones.
-            "node-0" => (access.await, None),
-            _ => {
-                let closed = ended(&mut other, CLOSING, revoked);
-                let (refused, closed) = tokio::join!(access, closed);
-                (refused, Some(closed))
-            }
-        };
+        let closed = ended(&mut other, CLOSING, revoked);
+        let (machine_refused, machine_closed) = tokio::join!(access, closed);
         for closed in [device_refused, machine_refused] {
             assert!(closed <= CLOSING, "{name} took {closed:?}");
         }
@@ -884,6 +911,45 @@ async fn a_revocation_closes_access_on_every_relay() {
         });
     }
     evidence("revocation.json", &report);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_out_closes_its_sessions_on_every_relay() {
+    let mut world = World::start().await;
+    // Not a matter of billing.
+    let mode = ("FERRYX_DEPLOYMENT_MODE", "selfhost");
+    world.control.restart(&[mode]).await;
+    let relays = [
+        ("node-0", &world.m0, world.control.origin.as_str()),
+        ("node-1", &world.m1, world.node1.front.origin.as_str()),
+    ];
+    let (mut signed_in, mut paired) = (Vec::new(), Vec::new());
+    for (_, machine, relay) in relays {
+        let sign_in = async || open(&machine.phone, relay, LOGIN, &world.numbers).await;
+        let (session, _) = until("a session of the login", RECOVERY, sign_in).await;
+        signed_in.push(session);
+        paired.push(world.dial(machine, relay).await.unwrap());
+    }
+
+    let sign_out = format!("{}/api/account/v1/logout", world.control.origin);
+    let signed_out = Instant::now();
+    let answered = answer(http().post(sign_out).bearer_auth(LOGIN)).await;
+    answered.unwrap();
+    let mut report = json!({ "limitSecs": CLOSING.as_secs() });
+    let (on_0, on_1) = signed_in.split_at_mut(1);
+    let closed = tokio::join!(
+        ended(&mut on_0[0], CLOSING, signed_out),
+        ended(&mut on_1[0], CLOSING, signed_out)
+    );
+    for ((name, machine, relay), seconds) in relays.into_iter().zip([closed.0, closed.1]) {
+        refused(relay, LOGIN, machine, "401 UNAUTHORIZED").await;
+        report[name] = json!({ "sessionClosedSecs": seconds });
+    }
+    // The same phones go on with their own tokens.
+    for session in &mut paired {
+        session.advance(50).await.unwrap();
+    }
+    evidence("sign-out.json", &report);
 }
 
 #[tokio::test(flavor = "multi_thread")]

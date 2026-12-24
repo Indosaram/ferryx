@@ -130,7 +130,8 @@ pub struct HeartbeatAnswer {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SnapshotRequest {
-    /// Every machine with a control channel or a live session on the node.
+    /// Every machine with a control channel or a live session on the node, and every one that lost
+    /// its channel lately and could return to the node's cached answers.
     pub machines: Vec<HeldMachine>,
     /// SHA-256 (lowercase hex) of every account session the node holds an answer for.
     #[serde(default)]
@@ -144,7 +145,7 @@ pub struct HeldMachine {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enrollment_id: Option<String>,
     pub route_epoch: u64,
-    /// Absent when only sessions of the machine are left.
+    /// Absent when the machine has no channel any more.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel_generation: Option<u64>,
 }
