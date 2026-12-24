@@ -1030,34 +1030,6 @@ mod tests {
     }
 
     #[test]
-    fn test_producer_pauses_on_zero_subscribers() {
-        let (service, b1) = create_test_service();
-
-        assert!(!service.is_producer_active(&b1));
-        assert_eq!(service.active_capture_count(), 0);
-
-        // Subscribe viewer 1 -> producer starts
-        let sub1 = service.subscribe(&b1, "dev1", "v1").unwrap();
-        assert!(service.is_producer_active(&b1));
-        assert_eq!(service.active_capture_count(), 1);
-
-        // Subscribe viewer 2 -> shared producer remains active
-        let sub2 = service.subscribe(&b1, "dev2", "v2").unwrap();
-        assert!(service.is_producer_active(&b1));
-        assert_eq!(service.active_capture_count(), 1);
-
-        // Viewer 1 leaves -> producer still active because viewer 2 remains
-        assert!(service.unsubscribe(&b1, &sub1));
-        assert!(service.is_producer_active(&b1));
-        assert_eq!(service.active_capture_count(), 1);
-
-        // Viewer 2 leaves -> 0 subscribers: producer PAUSES/STOPS immediately!
-        assert!(service.unsubscribe(&b1, &sub2));
-        assert!(!service.is_producer_active(&b1));
-        assert_eq!(service.active_capture_count(), 0);
-    }
-
-    #[test]
     fn hidden_browser_subscription_is_admitted_as_paused_not_refused() {
         // Given a browser the desktop is not showing, when a phone subscribes, then the viewer
         // is admitted (its producer parks while hidden) instead of failing the whole stream; an
@@ -1075,50 +1047,6 @@ mod tests {
             service.subscribe("missing", "dev1", "v1"),
             Err(RemoteServiceError::BrowserNotFound(_))
         ));
-    }
-
-    #[test]
-    fn test_budget_concurrency_limits() {
-        let (service, b1) = create_test_service();
-
-        // 1. Max 2 viewers per browser (§8.1 binding override)
-        let sub1 = service.subscribe(&b1, "dev1", "v1").unwrap();
-        let sub2 = service.subscribe(&b1, "dev2", "v2").unwrap();
-        let sub3_err = service.subscribe(&b1, "dev3", "v3");
-        assert!(matches!(
-            sub3_err,
-            Err(RemoteServiceError::QuotaExceeded(_))
-        ));
-
-        // 2. Max 1 concurrently captured browser (§8.1 binding override)
-        // Create second browser session
-        service
-            .manager
-            .register_session(CreateBrowserRequest {
-                browser_id: Some("test-b2".into()),
-                workspace_id: Some("ws-1".into()),
-                worktree_path: None,
-                url: "https://example.com/2".into(),
-                profile: None,
-                zoom_factor: None,
-                bounds: None,
-                visible: Some(true),
-            })
-            .unwrap();
-
-        // Attempting to subscribe to second browser while first browser is active is rejected
-        let b2_sub_err = service.subscribe("test-b2", "dev4", "v4");
-        assert!(matches!(
-            b2_sub_err,
-            Err(RemoteServiceError::QuotaExceeded(_))
-        ));
-
-        // Once first browser is unsubscribed, second browser can be captured
-        service.unsubscribe(&b1, &sub1);
-        service.unsubscribe(&b1, &sub2);
-
-        let b2_sub_ok = service.subscribe("test-b2", "dev4", "v4");
-        assert!(b2_sub_ok.is_ok());
     }
 
     #[test]

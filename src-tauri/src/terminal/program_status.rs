@@ -636,24 +636,18 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_removes_zero_width_and_bom() {
-        assert_eq!(
-            sanitize("a\u{200B}b\u{200C}c\u{200D}d\u{200E}e\u{200F}f\u{FEFF}g\u{00AD}h"),
-            "abcdefgh"
-        );
-        assert_eq!(sanitize("tag\u{E0041}\u{E007F}"), "tag");
-    }
-
-    #[test]
     fn sanitize_removes_c0_and_c1_controls() {
         assert_eq!(
             sanitize("a\u{0000}b\u{001B}c\n\td\u{007F}e\u{0085}f\u{009F}g"),
             "abcdefg"
         );
-    }
-
-    #[test]
-    fn sanitize_keeps_cjk_emoji_and_accents() {
+        // Zero-width characters, the BOM, soft hyphen and tag characters go too.
+        assert_eq!(
+            sanitize("a\u{200B}b\u{200C}c\u{200D}d\u{200E}e\u{200F}f\u{FEFF}g\u{00AD}h"),
+            "abcdefgh"
+        );
+        assert_eq!(sanitize("tag\u{E0041}\u{E007F}"), "tag");
+        // Visible non-ASCII text is kept.
         let text = "\u{6784}\u{5EFA}\u{5B8C}\u{6210} \u{1F680} caf\u{00E9} \u{D55C}\u{AE00}";
         assert_eq!(sanitize(text), text);
     }

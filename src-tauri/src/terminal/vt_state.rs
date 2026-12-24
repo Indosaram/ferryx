@@ -492,12 +492,6 @@ mod tests {
     }
 
     #[test]
-    fn alt_screen_mode_is_emitted_before_other_private_modes() {
-        let prelude = prelude_of(b"\x1b[?7h\x1b[?1049h\x1b[?7l");
-        assert_eq!(prelude, b"\x1b[?1049h\x1b[?7l");
-    }
-
-    #[test]
     fn alt_screen_modes_47_1047_1049_replace_each_other_and_emit_first() {
         assert_eq!(
             prelude_of(b"\x1b[?7h\x1b[?1047h\x1b[?7l"),
@@ -510,6 +504,10 @@ mod tests {
         assert_eq!(prelude_of(b"\x1b[?1049h\x1b[?47l"), b"\x1b[?47l");
         assert_eq!(prelude_of(b"\x1b[?47h\x1b[?1047l"), b"\x1b[?1047l");
         assert_eq!(prelude_of(b"\x1b[?1047h\x1b[?1049l"), b"\x1b[?1049l");
+        assert_eq!(
+            prelude_of(b"\x1b[?7h\x1b[?1049h\x1b[?7l"),
+            b"\x1b[?1049h\x1b[?7l"
+        );
     }
 
     #[test]

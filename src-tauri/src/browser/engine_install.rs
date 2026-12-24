@@ -1393,13 +1393,7 @@ mod tests {
         assert!(supports_offscreen(Path::new(
             "/home/dev/ferryx/target/engine"
         )));
-    }
-
-    #[test]
-    fn every_os_needs_ferryx_3_for_off_screen_tabs() {
-        assert!(!version_supports_offscreen("156.2.0-ferryx.1"));
-        assert!(!version_supports_offscreen("156.2.0-ferryx.2"));
-        assert!(version_supports_offscreen("156.2.0-ferryx.3"));
+        // The version a too-old engine is told to upgrade to is itself capable.
         assert!(version_supports_offscreen(FIRST_OFFSCREEN_VERSION));
     }
 

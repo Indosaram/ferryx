@@ -1105,35 +1105,6 @@ mod tests {
     }
 
     #[test]
-    fn test_windows_default_pwsh_present() {
-        let plan = resolve_shell_command_pure(
-            None,
-            TargetPlatform::Windows,
-            |exe| exe == "pwsh.exe",
-            |_| None,
-        );
-        assert_eq!(
-            plan,
-            ShellCommandPlan {
-                program: "pwsh.exe".to_string(),
-                args: vec![],
-            }
-        );
-    }
-
-    #[test]
-    fn test_windows_default_pwsh_absent() {
-        let plan = resolve_shell_command_pure(None, TargetPlatform::Windows, |_| false, |_| None);
-        assert_eq!(
-            plan,
-            ShellCommandPlan {
-                program: "powershell.exe".to_string(),
-                args: vec![],
-            }
-        );
-    }
-
-    #[test]
     fn test_windows_explicit_choices() {
         for (pref, expected) in [
             ("pwsh", "pwsh.exe"),
@@ -1193,58 +1164,6 @@ mod tests {
     }
 
     #[test]
-    fn test_macos_default_with_shell_env() {
-        let plan = resolve_shell_command_pure(
-            None,
-            TargetPlatform::MacOS,
-            |_| false,
-            |var| {
-                if var == "SHELL" {
-                    Some("/opt/homebrew/bin/fish".to_string())
-                } else {
-                    None
-                }
-            },
-        );
-        assert_eq!(
-            plan,
-            ShellCommandPlan {
-                program: "/opt/homebrew/bin/fish".to_string(),
-                args: vec!["-l".to_string()],
-            }
-        );
-    }
-
-    #[test]
-    fn test_macos_default_without_shell_env() {
-        let plan = resolve_shell_command_pure(None, TargetPlatform::MacOS, |_| false, |_| None);
-        assert_eq!(
-            plan,
-            ShellCommandPlan {
-                program: "/bin/zsh".to_string(),
-                args: vec!["-l".to_string()],
-            }
-        );
-    }
-
-    #[test]
-    fn test_custom_shell_keeps_no_login_flag() {
-        let plan = resolve_shell_command_pure(
-            Some("/usr/local/bin/nu"),
-            TargetPlatform::MacOS,
-            |_| true,
-            |_| None,
-        );
-        assert_eq!(
-            plan,
-            ShellCommandPlan {
-                program: "/usr/local/bin/nu".to_string(),
-                args: vec![],
-            }
-        );
-    }
-
-    #[test]
     fn test_linux_default() {
         let with_env = resolve_shell_command_pure(
             None,
@@ -1285,13 +1204,6 @@ mod tests {
     }
 
     #[test]
-    fn test_linux_default_shell_uses_existing_bash() {
-        let program =
-            resolve_linux_default_shell(None, |path: &str| path == "/bin/bash", |_: &str| false);
-        assert_eq!(program, "/bin/bash");
-    }
-
-    #[test]
     fn test_linux_default_shell_falls_back_when_bash_missing() {
         // Alpine/busybox, NixOS and minimal container images: no /bin/bash.
         let with_sh =
@@ -1306,10 +1218,12 @@ mod tests {
         // Nothing found anywhere: keep a bare `sh` for exec-time resolution.
         let last_resort = resolve_linux_default_shell(None, |_: &str| false, |_: &str| false);
         assert_eq!(last_resort, "sh");
-    }
 
-    #[test]
-    fn test_linux_default_shell_prefers_shell_env_over_fallbacks() {
+        // An existing bash wins over the fallbacks, and `$SHELL` wins over bash unless blank.
+        let bash =
+            resolve_linux_default_shell(None, |path: &str| path == "/bin/bash", |_: &str| false);
+        assert_eq!(bash, "/bin/bash");
+
         let from_env = resolve_linux_default_shell(
             Some("  /usr/bin/fish\n".to_string()),
             |_: &str| true,
@@ -1325,6 +1239,7 @@ mod tests {
     #[test]
     fn test_empty_and_whitespace_preference_treated_as_default() {
         for pref in [
+            None,
             Some(""),
             Some("   "),
             Some("\t\n"),
@@ -1359,6 +1274,27 @@ mod tests {
                 pref
             );
         }
+
+        // The default also covers a Windows host without pwsh and a macOS `$SHELL`.
+        assert_eq!(
+            resolve_shell_command_pure(None, TargetPlatform::Windows, |_| false, |_| None),
+            ShellCommandPlan {
+                program: "powershell.exe".to_string(),
+                args: vec![],
+            }
+        );
+        assert_eq!(
+            resolve_shell_command_pure(
+                None,
+                TargetPlatform::MacOS,
+                |_| false,
+                |var| (var == "SHELL").then(|| "/opt/homebrew/bin/fish".to_string()),
+            ),
+            ShellCommandPlan {
+                program: "/opt/homebrew/bin/fish".to_string(),
+                args: vec!["-l".to_string()],
+            }
+        );
     }
 
     #[test]

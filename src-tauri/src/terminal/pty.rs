@@ -3735,19 +3735,10 @@ mod tests {
                 "explicit {set_key} must suppress the override"
             );
         }
-    }
 
-    #[test]
-    fn utf8_locale_override_treats_empty_locale_variables_as_unset() {
-        let lookup = |k: &str| {
-            if k == "LANG" {
-                Some(std::ffi::OsString::new())
-            } else {
-                None
-            }
-        };
+        let empty_lang = |k: &str| (k == "LANG").then(std::ffi::OsString::new);
         assert!(
-            utf8_locale_override(lookup).is_some(),
+            utf8_locale_override(empty_lang).is_some(),
             "empty LANG must not suppress the override"
         );
     }

@@ -2792,11 +2792,6 @@ impl Drop for PtySession {
 mod tests {
     use super::*;
 
-    #[test]
-    fn output_age_is_none_before_first_output() {
-        assert_eq!(last_output_age_from(0), None);
-    }
-
     /// Real PTY, Linux: a raw-mode program with ISIG on never reads and its line-discipline
     /// queue fills. The master can then still ACCEPT a lone 0x03 that the kernel never processes
     /// (measured, pty-ctrlc-after-drain.log). The bounded write must deliver SIGINT anyway.
@@ -2983,6 +2978,7 @@ mod tests {
 
     #[test]
     fn output_age_measures_elapsed_since_last_chunk() {
+        assert_eq!(last_output_age_from(0), None, "no output yet");
         let now_millis = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)

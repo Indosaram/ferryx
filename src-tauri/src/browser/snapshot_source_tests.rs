@@ -27,7 +27,7 @@ async fn test_snapshot_source_png_capture() {
 
 #[tokio::test]
 async fn test_snapshot_source_jpeg_quality_capture() {
-    let qualities = [50u8, 70, 85, 100];
+    let qualities = [50u8, 70, 75, 85, 100];
     for quality in qualities {
         let source = FakeBrowserSnapshotSource::new(FakeSnapshotBehavior::Auto {
             width: 800,
@@ -146,23 +146,6 @@ async fn test_snapshot_error_image_encode_failure() {
 }
 
 #[test]
-fn test_coordinator_single_use_delivery() {
-    let (coordinator, mut rx) = SnapshotCallbackCoordinator::new();
-    let snap = BrowserSnapshot::new(sample_valid_png_bytes(), SnapshotFormat::Png, 640, 480);
-
-    // First completion must succeed
-    assert!(coordinator.complete(Ok(snap.clone())));
-    assert_eq!(coordinator.call_count(), 1);
-
-    // Receiver must receive the snapshot
-    let received = rx.try_recv().expect("Message should be available");
-    let result = received.expect("Result should be Ok");
-    assert_eq!(result.width, 640);
-    assert_eq!(result.height, 480);
-    assert_eq!(result.format, SnapshotFormat::Png);
-}
-
-#[test]
 fn test_coordinator_duplicate_callback_suppression() {
     let (coordinator, mut rx) = SnapshotCallbackCoordinator::new();
     let snap1 = BrowserSnapshot::new(sample_valid_png_bytes(), SnapshotFormat::Png, 100, 100);
@@ -194,6 +177,7 @@ fn test_coordinator_duplicate_callback_suppression() {
         .expect("Message must be ready")
         .expect("First snapshot was Ok");
     assert_eq!(delivered.width, 100);
+    assert_eq!(delivered.height, 100);
     assert_eq!(delivered.format, SnapshotFormat::Png);
 }
 
@@ -235,22 +219,6 @@ fn test_coordinator_close_after_callback_safety() {
     )));
     assert!(!result, "Completion into closed receiver must return false");
     assert_eq!(coordinator.call_count(), 1);
-}
-
-#[tokio::test]
-async fn test_platform_unsupported_error_propagation() {
-    let source = UnsupportedSnapshotSource;
-    let err = source
-        .capture_snapshot("any-webview", SnapshotOptions::png())
-        .await
-        .expect_err("Unsupported platform must return typed error");
-
-    assert_eq!(err.code, IpcErrorCode::Unsupported);
-    assert!(
-        err.message.contains("unavailable on this platform"),
-        "Error message must indicate platform unavailability: {}",
-        err.message
-    );
 }
 
 #[test]

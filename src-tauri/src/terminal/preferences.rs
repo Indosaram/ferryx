@@ -1381,30 +1381,21 @@ mod tests {
                 "dark appearance of {raw:?}"
             );
         }
-    }
 
-    #[test]
-    fn single_sided_pair_uses_the_declared_side() {
+        // A single-sided pair applies to both appearances; a plain name is only trimmed.
         for appearance in [TerminalAppearance::Light, TerminalAppearance::Dark] {
-            assert_eq!(
-                theme_name_for_appearance("dark:Deep Night", appearance).as_deref(),
-                Some("Deep Night")
-            );
-            assert_eq!(
-                theme_name_for_appearance("light:Bright Day", appearance).as_deref(),
-                Some("Bright Day")
-            );
-        }
-    }
-
-    #[test]
-    fn plain_theme_name_is_unchanged_for_both_appearances() {
-        for appearance in [TerminalAppearance::Light, TerminalAppearance::Dark] {
-            assert_eq!(
-                theme_name_for_appearance("  tokyonight  ", appearance).as_deref(),
-                Some("tokyonight")
-            );
-            assert_eq!(theme_name_for_appearance("   ", appearance), None);
+            for (raw, expected) in [
+                ("dark:Deep Night", Some("Deep Night")),
+                ("light:Bright Day", Some("Bright Day")),
+                ("  tokyonight  ", Some("tokyonight")),
+                ("   ", None),
+            ] {
+                assert_eq!(
+                    theme_name_for_appearance(raw, appearance).as_deref(),
+                    expected,
+                    "{appearance:?} appearance of {raw:?}"
+                );
+            }
         }
         assert_eq!(TerminalAppearance::default(), TerminalAppearance::Dark);
     }

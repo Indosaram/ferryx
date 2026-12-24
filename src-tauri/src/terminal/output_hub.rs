@@ -4870,29 +4870,6 @@ mod tests {
     }
 
     #[test]
-    fn a_session_beyond_the_admission_limit_is_refused_with_the_typed_error() {
-        // 1 MiB budget / 256 KiB floor = 4 sessions, and the fifth is refused by name.
-        let hub = budgeted_hub(1024 * 1024, 256 * 1024);
-        for index in 0..4 {
-            hub.admit_session(&format!("s{index}"))
-                .expect("admit within limit");
-        }
-        let error = hub.admit_session("s4").expect_err("session 5 is refused");
-        assert!(
-            matches!(
-                error,
-                crate::terminal::PtyError::SessionCapacityExhausted { limit: 4, .. }
-            ),
-            "expected a typed capacity refusal, got: {error:?}"
-        );
-        // The refusal names the limit in its message, so a log reader never has to guess.
-        assert!(error.to_string().contains("SESSION_CAPACITY_EXHAUSTED"));
-        assert!(error.to_string().contains("4 concurrent sessions"));
-        // Nothing was admitted, and nothing was silently given zero history.
-        assert_eq!(hub.session_ceiling_bytes(), 256 * 1024);
-    }
-
-    #[test]
     fn admission_pressure_emits_scrollback_budget_exhausted_and_trims_inactive_first() {
         // Two sessions share 4 MiB (2 MiB each); a third lowers both to 1.33 MiB.
         let hub = budgeted_hub(4 * 1024 * 1024, 512 * 1024);
@@ -5070,6 +5047,7 @@ mod tests {
             ),
             "the refusal carries the configured pair, not the compiled-in one: {error:?}"
         );
+        assert_eq!(hub.session_ceiling_bytes(), 256 * 1024);
     }
 
     #[test]

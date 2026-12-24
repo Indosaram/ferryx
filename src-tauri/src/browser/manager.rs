@@ -2464,12 +2464,8 @@ mod tests {
             .collect();
 
         assert_eq!(listed, vec!["zzz-first", "aaa-second", "mmm-third"]);
-    }
 
-    #[test]
-    fn list_sessions_is_stable_across_repeated_calls() {
-        // Given several sessions, when the list is taken twice, then the index space the CLI's
-        // `tab switch` relies on is identical both times.
+        // The index space the CLI's `tab switch` relies on is identical on every listing.
         let manager = BrowserManager::new();
         for browser_id in ["b-1", "b-2", "b-3", "b-4", "b-5"] {
             manager
