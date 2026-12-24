@@ -526,7 +526,11 @@ mod tests {
             let crate_dir =
                 Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/ferryx-ptykeeper");
             let output = Command::new(env!("CARGO"))
-                .args(["build", "--locked", "--message-format=json-render-diagnostics"])
+                .args([
+                    "build",
+                    "--locked",
+                    "--message-format=json-render-diagnostics",
+                ])
                 .arg("--manifest-path")
                 .arg(crate_dir.join("Cargo.toml"))
                 .stderr(Stdio::inherit())
