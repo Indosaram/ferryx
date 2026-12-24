@@ -227,10 +227,13 @@ ensure_tauri_linux_deps() {
 # (the hosted image has none). Symlink multiarch headers into /usr/include.
 ensure_ferryx_linux_deps() {
   [ "$(os)" = linux ] || return 0
-  apt_install libpipewire-0.3-dev libspa-0.2-dev libclang-dev clang fonts-noto-cjk \
+  apt_install libpipewire-0.3-dev libspa-0.2-dev libclang-dev clang fonts-noto-cjk openssh-server \
     pipewire pipewire-bin wireplumber pipewire-pulse \
     libavutil-dev libavcodec-dev libavformat-dev libavfilter-dev \
     libswscale-dev libswresample-dev libavdevice-dev
+  # The password tunnel test runs sshd as root, which needs its privilege separation directory;
+  # Ubuntu creates it only when the ssh service starts.
+  as_root mkdir -p /run/sshd
   local d b
   for d in /usr/include/*-linux-gnu*/libav* /usr/include/*-linux-gnu*/libsw*; do
     [ -e "$d" ] || continue

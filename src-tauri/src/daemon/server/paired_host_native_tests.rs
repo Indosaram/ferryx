@@ -4,8 +4,21 @@ use crate::paired_host::{
     service::{PairRequest, Secret},
 };
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_daemon_relay_inventory_roundtrip() {
+/// Serves the daemon's request loop in process, whose unoptimized poll frame overflows a 2 MiB
+/// worker stack; like the daemon itself it runs on
+/// [`crate::cli::DAEMON_WORKER_STACK_BYTES`] workers, whatever `RUST_MIN_STACK` says.
+#[test]
+fn native_daemon_relay_inventory_roundtrip() {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_stack_size(crate::cli::DAEMON_WORKER_STACK_BYTES)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(native_daemon_relay_inventory_roundtrip_body());
+}
+
+async fn native_daemon_relay_inventory_roundtrip_body() {
     let root = tempfile::tempdir().unwrap();
     let outcome = tokio::time::timeout(Duration::from_secs(60), exercise(root.path())).await;
     let path = root.path().to_owned();
