@@ -340,7 +340,7 @@ test("a command past its deadline moves although its machine still answers, and 
   expect(await dispatch(jobs, [stuck, queued], { timer: time.timer })).toEqual(["stuck: over its deadline"]);
   expect(signal.aborted).toBe(true);
   expect(jobs.map(j => [j.state, j.ok, j.machine, j.attempts])).toEqual([["done", true, "queued", 1], ["done", true, "queued", 0]]);
-  expect(verdict(jobs, { sha: SHA, shards: 6, results: [] }).moves.join("\n")).toContain("over its deadline) on stuck-box");
+  expect(verdict(jobs, { sha: SHA, shards: 6, results: [] }).moves.join("\n")).toContain("fmt: lost (over its deadline) on box, then ok on queued");
 });
 
 test("a job that failed once and then passed is listed as unstable, and still passes", async () => {
