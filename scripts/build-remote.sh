@@ -123,7 +123,7 @@ PICK=$HERE/pick-build-host.sh
 # moment the picker exits. The picker has always honoured this variable.
 owner=$$
 export FERRYX_BUILD_OWNER_PID=$owner
-# FERRYX_BUILD_OS / FERRYX_BUILD_NO_CLOUD reach the picker through the inherited environment.
+# FERRYX_BUILD_OS / FERRYX_BUILD_NO_CLOUD / FERRYX_BUILD_NO_METERED reach the picker through the inherited environment.
 if [ -n "$pick_os" ]; then host=$("$PICK" --os "$pick_os"); else host=$("$PICK"); fi
 rc=$?
 case "$rc" in

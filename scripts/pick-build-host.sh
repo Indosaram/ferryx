@@ -17,6 +17,7 @@
 #     relay line `uname -s` asked through `ferryx-cli exec`. A line whose OS stays unknown
 #     (unknown transport, failed probe) is skipped. Unset, every line is a candidate.
 #   FERRYX_BUILD_NO_CLOUD=1   cloud lines are skipped (boxes are small and Linux only).
+#   FERRYX_BUILD_NO_METERED=1   instabox and codespace lines are skipped, for unattended runs.
 #   FERRYX_BUILD_RAM_FLOOR_GB=<n>   the least free RAM this job needs. A roster floor may raise
 #     it, never lower it; cloud lines are skipped because a box's RAM is not probed.
 #   FERRYX_BUILD_ONLY_HOST=<name>   for tests: consider only that roster line. It is still
@@ -69,6 +70,7 @@ fx_pid_alive "$OWNER" || {
   exit 2
 }
 NO_CLOUD=${FERRYX_BUILD_NO_CLOUD:-}
+NO_METERED=${FERRYX_BUILD_NO_METERED:-}
 RAM_FLOOR=${FERRYX_BUILD_RAM_FLOOR_GB:-0}
 case "$RAM_FLOOR" in *[!0-9]*) echo "picker: FERRYX_BUILD_RAM_FLOOR_GB must be a whole number of GB (got '$RAM_FLOOR')" >&2; exit 2 ;; esac
 ONLY_HOST=${FERRYX_BUILD_ONLY_HOST:-}; only_seen=0
@@ -290,6 +292,10 @@ while read -r h transport target f4 f5 _rest; do
   [ "$RAM_FLOOR" -eq 0 ] || mr=$(awk -v m="$mr" -v f="$RAM_FLOOR" 'BEGIN{print (m+0>f+0)?m+0:f}')
   if [ "$NO_CLOUD" = 1 ] && [ "$transport" = cloud ]; then
     echo "$h: cloud line skipped (FERRYX_BUILD_NO_CLOUD=1)" >&2
+    continue
+  fi
+  if [ "$NO_METERED" = 1 ] && { [ "$transport" = instabox ] || [ "$transport" = codespace ]; }; then
+    echo "$h: metered $transport line skipped (FERRYX_BUILD_NO_METERED=1)" >&2
     continue
   fi
   if [ "$RAM_FLOOR" -gt 0 ] && [ "$transport" = cloud ]; then
