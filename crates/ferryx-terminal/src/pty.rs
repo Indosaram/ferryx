@@ -287,8 +287,7 @@ pub fn apply_session_env(
 /// the extension enables TCP only when it has a usable port *and* a token.
 #[cfg(not(unix))]
 fn apply_agent_state_tcp_env(cmd: &mut CommandBuilder) {
-    let Ok(record) = std::fs::read_to_string(get_agent_state_rendezvous_path())
-    else {
+    let Ok(record) = std::fs::read_to_string(get_agent_state_rendezvous_path()) else {
         return;
     };
     let Some((port, token)) = parse_agent_state_rendezvous(&record) else {
@@ -411,9 +410,7 @@ pub struct ResolvedSpawnContext {
 #[cfg(any(test, feature = "test-support"))]
 impl ResolvedSpawnContext {
     fn apply(&self, command: &mut CommandBuilder, session_id: &str) {
-        command.cwd(normalize_process_cwd(
-            &self.cwd,
-        ));
+        command.cwd(normalize_process_cwd(&self.cwd));
         // A plain-root shell must not inherit the daemon's own managed identity.
         command.env_remove("FERRYX_WORKSPACE_ID");
         apply_session_env(
@@ -714,9 +711,7 @@ mod preparation_context_tests {
         context.apply(&mut command, "backend-id");
         assert_eq!(
             command.get_cwd().unwrap().to_str().unwrap(),
-            normalize_process_cwd(&cwd)
-                .to_str()
-                .unwrap()
+            normalize_process_cwd(&cwd).to_str().unwrap()
         );
         assert_eq!(
             command
@@ -724,9 +719,7 @@ mod preparation_context_tests {
                 .unwrap()
                 .to_str()
                 .unwrap(),
-            normalize_process_cwd(root.path())
-                .to_str()
-                .unwrap()
+            normalize_process_cwd(root.path()).to_str().unwrap()
         );
         assert_eq!(
             command.get_env("FERRYX_WORKSPACE_ID").unwrap(),
@@ -856,10 +849,7 @@ impl PtyManager {
     }
 
     /// Shares the daemon-held agent integration setting with every pane this manager spawns.
-    pub fn with_agent_integration(
-        mut self,
-        setting: Arc<dyn AgentIntegrationSetting>,
-    ) -> Self {
+    pub fn with_agent_integration(mut self, setting: Arc<dyn AgentIntegrationSetting>) -> Self {
         self.agent_integration = setting;
         self
     }
@@ -2389,10 +2379,7 @@ impl PtyManager {
     }
 
     /// The publish ack of `session_id`'s output channel, for the task that pumps it into the hub.
-    pub fn take_publish_ack(
-        &self,
-        session_id: &str,
-    ) -> Option<super::session::OutputPublishAck> {
+    pub fn take_publish_ack(&self, session_id: &str) -> Option<super::session::OutputPublishAck> {
         self.get_session(session_id)
             .map(|session| session.take_publish_ack())
     }
@@ -3161,10 +3148,7 @@ mod tests {
             .get_session(&session_id)
             .expect("session registered");
         // The reader runs at most the bounded queue (about 1 MiB) ahead of its output pump.
-        assert_eq!(
-            rx.max_capacity(),
-            crate::session::OUTPUT_QUEUE_CHUNKS
-        );
+        assert_eq!(rx.max_capacity(), crate::session::OUTPUT_QUEUE_CHUNKS);
 
         // `yes` fills the output channel and nothing receives from it, so the reader ends up blocked
         // in its send with the next chunk in hand. Only a receive frees a slot, so once the channel is

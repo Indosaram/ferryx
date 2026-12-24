@@ -21,13 +21,13 @@ pub(crate) mod resume_cwd;
 pub mod service;
 pub mod shell;
 
+#[cfg(windows)]
+pub use ferryx_terminal::install_ownership_verifier;
 pub use ferryx_terminal::{
     admission_store, output_hub, preferences, program_status, program_status_ingest, pty,
     screen_mirror, scrollback_budget, session, spawn_env, suspension, PtyError,
 };
 pub(crate) use ferryx_terminal::{foreground, metrics};
-#[cfg(windows)]
-pub use ferryx_terminal::install_ownership_verifier;
 
 pub use output_hub::*;
 pub use preferences::*;

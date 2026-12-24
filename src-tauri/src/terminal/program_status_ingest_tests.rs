@@ -13,8 +13,7 @@ const QUERY: &[u8] = b"\x1b]7501;?\x1b\\";
 const QUERY_REPLY: &[u8] = b"\x1b]7501;?:states=idle,working,done,blocked,error\
 :kinds=permission,question,auth\x1b\\";
 /// `msg` is base64 for "Running tests".
-const WORKING_REPORT: &[u8] =
-    b"\x1b]7501;state=working:app=claude:msg=UnVubmluZyB0ZXN0cw==\x1b\\";
+const WORKING_REPORT: &[u8] = b"\x1b]7501;state=working:app=claude:msg=UnVubmluZyB0ZXN0cw==\x1b\\";
 const DONE_REPORT: &[u8] = b"\x1b]7501;state=done:app=claude\x1b\\";
 const PROMPT_START: &[u8] = b"\x1b]133;A\x07";
 

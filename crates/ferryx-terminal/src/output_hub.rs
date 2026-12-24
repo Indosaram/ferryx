@@ -114,16 +114,11 @@ pub mod compact_bytes {
         use bytes::Bytes;
         use serde::{Deserializer, Serializer};
 
-        pub fn serialize<S: Serializer>(
-            bytes: &Bytes,
-            serializer: S,
-        ) -> Result<S::Ok, S::Error> {
+        pub fn serialize<S: Serializer>(bytes: &Bytes, serializer: S) -> Result<S::Ok, S::Error> {
             write(bytes, serializer)
         }
 
-        pub fn deserialize<'de, D: Deserializer<'de>>(
-            deserializer: D,
-        ) -> Result<Bytes, D::Error> {
+        pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Bytes, D::Error> {
             read(deserializer).map(Bytes::from)
         }
     }
@@ -2698,8 +2693,7 @@ impl TerminalOutputHub {
             None => {
                 let (mut history, ranges, first_sequence, _, _) =
                     buffer.snapshot_after_ranges_retained(None, &snapshot.resize_ledger);
-                let ranges =
-                    clean_replay_history(&mut history, first_sequence, ranges, None);
+                let ranges = clean_replay_history(&mut history, first_sequence, ranges, None);
                 let first_size = ranges
                     .first()
                     .and_then(|r| r.cols.zip(r.rows))
@@ -5323,11 +5317,9 @@ mod tests {
         );
         assert_eq!(
             ledger.store().state_of("pane-a"),
-            Some(
-                crate::admission_store::ReservationState::Abandoned {
-                    detail: "refused by the in-memory ceiling".to_string()
-                }
-            )
+            Some(crate::admission_store::ReservationState::Abandoned {
+                detail: "refused by the in-memory ceiling".to_string()
+            })
         );
     }
 
