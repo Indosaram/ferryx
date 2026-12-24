@@ -6,8 +6,8 @@
 //! machine it acts for, and the event stream.
 //!
 //! What control cannot see, it trusts the authenticated node to have checked: the daemon's
-//! signature over the node's challenge, the device tokens a machine accepted, one-use socket
-//! tickets and per-IP limits. A node acts only for the machines routed to it.
+//! signature over the node's challenge, the device tokens a machine accepted and per-IP limits. A
+//! node acts only for the machines routed to it.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
