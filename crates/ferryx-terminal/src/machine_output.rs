@@ -233,8 +233,7 @@ impl TerminalOutputHub {
                 // output still uses only the charged receiver installed above.
                 receiver: hub.sender.subscribe(),
             };
-            let history_ranges =
-                super::clean_replay(&mut replay, history_ranges, after);
+            let history_ranges = super::clean_replay(&mut replay, history_ranges, after);
             (replay.snapshot, history_ranges)
         };
         let build = || {

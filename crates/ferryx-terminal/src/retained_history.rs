@@ -596,10 +596,7 @@ impl ReplayCleanup {
 }
 
 /// Returns cleaned bytes and `(original_start, removed_len)` spans for offset remapping.
-pub fn clean_replay_bytes(
-    bytes: &[u8],
-    cleanup: ReplayCleanup,
-) -> (Vec<u8>, Vec<(usize, usize)>) {
+pub fn clean_replay_bytes(bytes: &[u8], cleanup: ReplayCleanup) -> (Vec<u8>, Vec<(usize, usize)>) {
     // A resumed parser owns the preceding bytes, including partial UTF-8 and VT sequences.
     if cleanup == ReplayCleanup::Delta {
         return (bytes.to_vec(), Vec::new());

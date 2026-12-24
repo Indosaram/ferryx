@@ -1,7 +1,7 @@
 //! The terminal core's error, its IPC mapping and the remote failure it can carry.
 
-use serde::{Deserialize, Serialize};
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
 
