@@ -150,6 +150,15 @@ describe("RemoteDesktopToolbar microphone", () => {
     expect(screen.queryByTestId("rd-mic-level")).toBeNull();
   });
 
+  it("is on but not live while the host confirms no audio", () => {
+    mount();
+    emit("on", { reachingHost: false });
+    expect(mic()).toHaveAttribute("aria-pressed", "true");
+    expect(mic()).toHaveAttribute("data-mic-live", "false");
+    expect(mic()).toHaveAccessibleDescription(/host has not confirmed any audio/);
+    expect(screen.queryByTestId("rd-mic-level")).toBeNull();
+  });
+
   it("does not stay pressed or live once the session is gone", () => {
     const view = mount();
     emit("on");

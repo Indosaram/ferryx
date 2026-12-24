@@ -78,6 +78,7 @@ function mic(enabled: boolean) {
     available: true,
     reason: null,
     enabled,
+    reachingHost: enabled,
     levelDb: -20,
     latencyMs: enabled ? 34.25 : null,
     stats: enabled ? { lossPermille: 52, fecFrames: 7, plcFrames: 2, bufferedMs: 30 } : null,
