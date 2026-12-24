@@ -1,11 +1,9 @@
+use dpi::PhysicalSize;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
-use tauri::{Manager, PhysicalSize, Runtime, Window};
-
-use crate::window_registry::{emit_to_session_owner, window_for_session};
 
 use super::composition::{
     CellMetrics, LogicalBounds, PhysicalBounds, PlatformCompositorDescriptor,
@@ -21,13 +19,15 @@ use super::renderer::{NativeTerminalRenderer, RendererConfig, RendererTheme, Sel
 use super::scroll::ScrollbarOverlayState;
 use super::snapshot::{CellSnapshot, CellWide, RenderSnapshot};
 use super::snapshot_slot::SnapshotSlot;
+pub use super::surface_adapter::dispatch_main_thread_receipt;
 use super::surface_error::{classify_surface_error, SurfaceFrameAction};
+use super::surface_shell::{SurfaceApp, SurfaceWindow};
 pub use super::surface_snapshot::snapshot_for_layout;
 use super::terminal::NativeTerminal;
 use super::thread_ownership::{GpuThread, GpuWorker, LentSlot};
 use crate::daemon::{DaemonAttachment, DaemonStreamMessage};
-use ferryx_terminal_types::session::HistorySegment;
 use ferryx_terminal_types::preferences::cached_terminal_preferences;
+use ferryx_terminal_types::session::HistorySegment;
 
 pub const NATIVE_TERMINAL_TITLE_EVENT: &str = "native_terminal_title";
 pub const NATIVE_TERMINAL_BELL_EVENT: &str = "native_terminal_bell";
@@ -1848,7 +1848,7 @@ fn schedule_native_frame_submitted_qa(
     );
     let dir = std::path::PathBuf::from(dir);
     let sess_id = session_id.to_string();
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::ipc::qa_barrier::run_off_runtime(move || {
         let _ = append_qa_frame_submission(&dir, &record);
 
         // Record physical frame presentation delivery on separate presentation channel (never marks mutation input delivered)
@@ -1884,7 +1884,7 @@ fn schedule_native_qa_receipt(
     let channel = Arc::clone(channel);
     let name = name.to_string();
     let operation_id = operation_id.to_string();
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::ipc::qa_barrier::run_off_runtime(move || {
         channel.append_receipt(&name, &operation_id, payload);
     });
 }
@@ -1937,8 +1937,8 @@ pub fn write_gui_presentation_audit_packet(
     Ok(packet)
 }
 
-fn dispatch_scheduled_render<R: Runtime>(
-    window: Window<R>,
+fn dispatch_scheduled_render<W: SurfaceWindow>(
+    window: W,
     hosts: SharedHosts,
     slot: Arc<SnapshotSlot>,
     session_id: String,
@@ -1957,8 +1957,8 @@ fn dispatch_scheduled_render<R: Runtime>(
     );
 }
 
-fn dispatch_owned_render<R: Runtime>(
-    window: Window<R>,
+fn dispatch_owned_render<W: SurfaceWindow>(
+    window: W,
     hosts: SharedHosts,
     slot: Arc<SnapshotSlot>,
     session_id: String,
@@ -1975,7 +1975,7 @@ fn dispatch_owned_render<R: Runtime>(
             // path (production, and every launch without an armed presentation
             // barrier) still dispatches inline below; the deferral is one task
             // hop, on the QA-armed path only.
-            tauri::async_runtime::spawn(dispatch_armed_presentation_barrier(
+            W::spawn(dispatch_armed_presentation_barrier(
                 window,
                 hosts,
                 slot,
@@ -2007,8 +2007,8 @@ fn dispatch_owned_render<R: Runtime>(
 /// frame; the body below is the armed branch moved out verbatim.
 #[cfg(feature = "local-split-qa")]
 #[allow(clippy::too_many_arguments)]
-async fn dispatch_armed_presentation_barrier<R: Runtime>(
-    window: Window<R>,
+async fn dispatch_armed_presentation_barrier<W: SurfaceWindow>(
+    window: W,
     hosts: SharedHosts,
     slot: Arc<SnapshotSlot>,
     session_id: String,
@@ -2136,7 +2136,7 @@ async fn dispatch_armed_presentation_barrier<R: Runtime>(
     let slot_settle = Arc::clone(&slot);
     let coordinator_held = Arc::clone(&coordinator);
 
-    tauri::async_runtime::spawn(async move {
+    W::spawn(async move {
         let channel_held = Arc::clone(&channel_clone);
         let spec_held = spec.clone();
         let session_held = session_id_clone.clone();
@@ -2280,8 +2280,8 @@ async fn dispatch_armed_presentation_barrier<R: Runtime>(
     });
 }
 
-fn dispatch_owned_render_inner<R: Runtime>(
-    window: Window<R>,
+fn dispatch_owned_render_inner<W: SurfaceWindow>(
+    window: W,
     hosts: SharedHosts,
     slot: Arc<SnapshotSlot>,
     session_id: String,
@@ -2293,7 +2293,7 @@ fn dispatch_owned_render_inner<R: Runtime>(
     let follow_up_window = window.clone();
     let failure_coordinator = Arc::clone(&coordinator);
     let failure_session_id = session_id.clone();
-    if let Err(err) = dispatch_render_on_main_thread(&window, move || {
+    if let Err(err) = window.dispatch_render(move || {
         let mut hosts_guard = hosts.lock();
         let owner = {
             let ownership = coordinator.ownership.lock();
@@ -2346,7 +2346,7 @@ fn dispatch_owned_render_inner<R: Runtime>(
         let leg_window = if leg_label == requested_label {
             Some(surface_window.clone())
         } else {
-            surface_window.app_handle().get_window(&leg_label)
+            surface_window.app().window(&leg_label)
         };
         let Some(surface_window) = leg_window else {
             drop(hosts_guard);
@@ -2418,7 +2418,7 @@ fn dispatch_owned_render_inner<R: Runtime>(
         // Fan the frame out to every other viewer window. Spawned, never inline: Wry may run a
         // main-thread dispatch inline, and the hosts guard is still held here.
         for label in other_viewers {
-            if let Some(viewer_window) = surface_window.app_handle().get_window(&label) {
+            if let Some(viewer_window) = surface_window.app().window(&label) {
                 spawn_viewer_render(
                     viewer_window,
                     Arc::clone(&hosts),
@@ -2512,7 +2512,7 @@ fn dispatch_owned_render_inner<R: Runtime>(
 
                     let dispatch_failure_coordinator = Arc::clone(&completion_coordinator);
                     let completion_window_for_closure = completion_window.clone();
-                    if let Err(err) = dispatch_render_on_main_thread(&completion_window, move || {
+                    if let Err(err) = completion_window.dispatch_render(move || {
                         let render_input = &render_frame.input;
                         if discard_retired_completion(&completion_slot) {
                             #[cfg(feature = "local-split-qa")]
@@ -2559,7 +2559,7 @@ fn dispatch_owned_render_inner<R: Runtime>(
                             }
                             if followup_scheduled {
                                 let follow_up_delay = completion_coordinator.delay_before_retry();
-                                tauri::async_runtime::spawn(async move {
+                                W::spawn(async move {
                                     tokio::time::sleep(follow_up_delay).await;
                                     dispatch_owned_render(
                                         follow_up_window,
@@ -2656,8 +2656,7 @@ fn dispatch_owned_render_inner<R: Runtime>(
                                     pane_liveness_presentation_receipt(frame_attach_tuple.clone(), true)
                                 {
                                     if completion_snapshot_slot.take_presentation_receipt_request() {
-                                        if let Err(error) = emit_to_session_owner(
-                                            completion_window_for_closure.app_handle(),
+                                        if let Err(error) = completion_window_for_closure.app().emit_to_session_owner(
                                             &completion_session_id,
                                             crate::ipc::native_terminal::NATIVE_TERMINAL_PRESENTATION_RECEIPT_EVENT,
                                             presentation_receipt.clone(),
@@ -2699,7 +2698,7 @@ fn dispatch_owned_render_inner<R: Runtime>(
 
                         if completion_coordinator.finish_owned_render(owner, retry) {
                             let follow_up_delay = completion_coordinator.delay_before_retry();
-                            tauri::async_runtime::spawn(async move {
+                            W::spawn(async move {
                                 tokio::time::sleep(follow_up_delay).await;
                                 dispatch_owned_render(
                                     follow_up_window,
@@ -2752,8 +2751,7 @@ fn dispatch_owned_render_inner<R: Runtime>(
                                 pane_liveness_presentation_receipt(frame_attach_tuple, true)
                                     .filter(|_| slot.take_presentation_receipt_request())
                             {
-                                if let Err(error) = emit_to_session_owner(
-                                    surface_window.app_handle(),
+                                if let Err(error) = surface_window.app().emit_to_session_owner(
                                     &session_id,
                                     crate::ipc::native_terminal::NATIVE_TERMINAL_PRESENTATION_RECEIPT_EVENT,
                                     receipt,
@@ -2772,7 +2770,7 @@ fn dispatch_owned_render_inner<R: Runtime>(
 
                 if coordinator.finish_owned_render(owner, retry) {
                     let follow_up_delay = coordinator.delay_before_retry();
-                    tauri::async_runtime::spawn(async move {
+                    W::spawn(async move {
                         tokio::time::sleep(follow_up_delay).await;
                         dispatch_owned_render(
                             follow_up_window,
@@ -2967,8 +2965,8 @@ mod frame_clock_tests {
 /// The session's render coordinator is owned by the leg chosen in `dispatch_owned_render_inner`;
 /// viewer legs never touch it. A viewer whose GPU leg is still busy skips the frame; its completion
 /// re-dispatches when a newer generation was published meanwhile, so the newest frame always lands.
-fn spawn_viewer_render<R: Runtime>(
-    window: Window<R>,
+fn spawn_viewer_render<W: SurfaceWindow>(
+    window: W,
     hosts: SharedHosts,
     slot: Arc<SnapshotSlot>,
     session_id: String,
@@ -2976,22 +2974,17 @@ fn spawn_viewer_render<R: Runtime>(
     gpu_worker: Arc<GpuWorker>,
     delay: std::time::Duration,
 ) {
-    #[cfg(test)]
-    let test_window = window.clone();
-    let _task = tauri::async_runtime::spawn(async move {
+    let shell = window.clone();
+    shell.spawn_render(async move {
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
         dispatch_viewer_frame(window, hosts, slot, session_id, coordinator, gpu_worker);
     });
-    #[cfg(test)]
-    if let Some(dispatch) = test_window.try_state::<tests::RenderDispatch>() {
-        dispatch.submissions.lock().push(_task);
-    }
 }
 
-fn dispatch_viewer_frame<R: Runtime>(
-    window: Window<R>,
+fn dispatch_viewer_frame<W: SurfaceWindow>(
+    window: W,
     hosts: SharedHosts,
     slot: Arc<SnapshotSlot>,
     session_id: String,
@@ -3001,7 +2994,7 @@ fn dispatch_viewer_frame<R: Runtime>(
     let surface_window = window.clone();
     let failure_session_id = session_id.clone();
     let rejected_session_id = session_id.clone();
-    if let Err(err) = dispatch_render_on_main_thread(&window, move || {
+    if let Err(err) = window.dispatch_render(move || {
         let label = surface_window.label().to_string();
         let mut hosts_guard = hosts.lock();
         // A busy session leaves the frame stale; the coordinating leg's follow-up rebuilds it and
@@ -3052,7 +3045,7 @@ fn dispatch_viewer_frame<R: Runtime>(
                     };
                     loan.return_to_slot();
                     let main_window = completion_window.clone();
-                    let _ = dispatch_render_on_main_thread(&main_window, move || {
+                    let _ = main_window.dispatch_render(move || {
                         if discard_retired_completion(&completion_slot) {
                             return;
                         }
@@ -3104,20 +3097,19 @@ fn dispatch_viewer_frame<R: Runtime>(
     }
 }
 
-fn defer_scheduled_render<R: Runtime>(
-    window: Window<R>,
+fn defer_scheduled_render<W: SurfaceWindow>(
+    window: W,
     hosts: SharedHosts,
     slot: Arc<SnapshotSlot>,
     session_id: String,
     coordinator: Arc<RenderScheduleCoordinator>,
     gpu_worker: Arc<GpuWorker>,
 ) {
-    #[cfg(test)]
-    let test_window = window.clone();
     let retry_delay = coordinator.delay_before_retry();
     let owner = *coordinator.ownership.lock();
     // Wry runs main-thread dispatch inline; enqueue off-thread to avoid recursive retries.
-    let _task = tauri::async_runtime::spawn(async move {
+    let shell = window.clone();
+    shell.spawn_render(async move {
         tokio::time::sleep(retry_delay).await;
         dispatch_owned_render(
             window,
@@ -3129,10 +3121,6 @@ fn defer_scheduled_render<R: Runtime>(
             owner,
         );
     });
-    #[cfg(test)]
-    if let Some(dispatch) = test_window.try_state::<tests::RenderDispatch>() {
-        dispatch.submissions.lock().push(_task);
-    }
 }
 
 #[cfg(test)]
@@ -3184,38 +3172,6 @@ mod kitty_animation_pump_tests {
             "a new attachment starts with unknown, not suspended, visibility"
         );
     }
-}
-
-pub fn dispatch_main_thread_receipt<R: Runtime>(
-    window: &Window<R>,
-    task: impl FnOnce() + Send + 'static,
-) -> tauri::Result<()> {
-    #[cfg(test)]
-    if let Some(dispatch) = window.try_state::<tests::RenderDispatch>() {
-        dispatch
-            .dispatch_windows
-            .lock()
-            .push(window.label().to_string());
-        dispatch.submit_receipt(Box::new(task));
-        return Ok(());
-    }
-    window.run_on_main_thread(task)
-}
-
-fn dispatch_render_on_main_thread<R: Runtime>(
-    window: &Window<R>,
-    task: impl FnOnce() + Send + 'static,
-) -> tauri::Result<()> {
-    #[cfg(test)]
-    if let Some(dispatch) = window.try_state::<tests::RenderDispatch>() {
-        dispatch
-            .dispatch_windows
-            .lock()
-            .push(window.label().to_string());
-        dispatch.submit(Box::new(task));
-        return Ok(());
-    }
-    window.run_on_main_thread(task)
 }
 
 impl Clone for NativeTerminalSurfaceHostState {
@@ -3810,7 +3766,7 @@ mod pane_liveness_native_binding_tests {
             .unwrap();
         let (new_attachment, _new_output) = attachment(&new.backend_session_id);
         state
-            .attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
+            .attach_daemon_attachment_with_client_and_token::<tauri::AppHandle<tauri::test::MockRuntime>>(
                 &new.backend_session_id,
                 new_attachment,
                 None,
@@ -3827,7 +3783,7 @@ mod pane_liveness_native_binding_tests {
             .id();
         let (old_attachment, _old_output) = attachment(&old.backend_session_id);
         assert!(state
-            .attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
+            .attach_daemon_attachment_with_client_and_token::<tauri::AppHandle<tauri::test::MockRuntime>>(
                 &old.backend_session_id,
                 old_attachment,
                 None,
@@ -3866,7 +3822,7 @@ mod pane_liveness_native_binding_tests {
             .unwrap();
         let (attachment, _output) = attachment(&new.backend_session_id);
         state
-            .attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
+            .attach_daemon_attachment_with_client_and_token::<tauri::AppHandle<tauri::test::MockRuntime>>(
                 &new.backend_session_id,
                 attachment,
                 None,
@@ -3967,7 +3923,7 @@ mod pane_liveness_native_binding_tests {
         let (mut offer, _output) = attachment(&new.backend_session_id);
         offer.epoch = 8;
         state
-            .attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
+            .attach_daemon_attachment_with_client_and_token::<tauri::AppHandle<tauri::test::MockRuntime>>(
                 &new.backend_session_id,
                 offer,
                 None,
@@ -4049,7 +4005,7 @@ mod pane_liveness_native_binding_tests {
             b"top line\r\nmiddle line\r\n",
         );
         state
-            .attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
+            .attach_daemon_attachment_with_client_and_token::<tauri::AppHandle<tauri::test::MockRuntime>>(
                 &old.backend_session_id,
                 offer,
                 None,
@@ -4076,7 +4032,7 @@ mod pane_liveness_native_binding_tests {
             b"\x1b[1A\rrewritten\x1b[K",
         );
         state
-            .attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
+            .attach_daemon_attachment_with_client_and_token::<tauri::AppHandle<tauri::test::MockRuntime>>(
                 &new.backend_session_id,
                 offer,
                 None,
@@ -4128,7 +4084,7 @@ mod pane_liveness_native_binding_tests {
                 .unwrap();
             let (offer, _output) = resident_offer(&id, serving, start, end, output);
             state
-                .attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
+                .attach_daemon_attachment_with_client_and_token::<tauri::AppHandle<tauri::test::MockRuntime>>(
                     &id,
                     offer,
                     None,
@@ -4179,7 +4135,7 @@ mod pane_liveness_native_binding_tests {
             .unwrap();
         let (offer, _output) = resident_offer(id, 7, 1, 2, b"warm\r\n");
         state
-            .attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
+            .attach_daemon_attachment_with_client_and_token::<tauri::AppHandle<tauri::test::MockRuntime>>(
                 id,
                 offer,
                 None,
@@ -4221,7 +4177,7 @@ mod pane_liveness_native_binding_tests {
                 .collect::<String>(),
         );
         state
-            .attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
+            .attach_daemon_attachment_with_client_and_token::<tauri::AppHandle<tauri::test::MockRuntime>>(
                 id,
                 offer,
                 None,
@@ -4238,7 +4194,7 @@ mod pane_liveness_native_binding_tests {
             available_from_sequence: 40,
         });
         state
-            .attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
+            .attach_daemon_attachment_with_client_and_token::<tauri::AppHandle<tauri::test::MockRuntime>>(
                 id,
                 offer,
                 None,
@@ -4277,7 +4233,7 @@ mod pane_liveness_native_binding_tests {
         let (offer, _first) =
             resident_offer(&old.backend_session_id, 7, 1, 10, b"stale output\r\n");
         state
-            .attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
+            .attach_daemon_attachment_with_client_and_token::<tauri::AppHandle<tauri::test::MockRuntime>>(
                 &old.backend_session_id,
                 offer,
                 None,
@@ -4299,7 +4255,7 @@ mod pane_liveness_native_binding_tests {
         assert!(!token.continues_pty_lifetime());
         let (offer, _second) = resident_offer(&new.backend_session_id, 8, 1, 3, b"fresh output");
         state
-            .attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
+            .attach_daemon_attachment_with_client_and_token::<tauri::AppHandle<tauri::test::MockRuntime>>(
                 &new.backend_session_id,
                 offer,
                 None,
@@ -4448,7 +4404,7 @@ mod pane_liveness_native_binding_tests {
             stream_task: tokio::spawn(std::future::pending()),
         };
         state
-            .attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
+            .attach_daemon_attachment_with_client_and_token::<tauri::AppHandle<tauri::test::MockRuntime>>(
                 session_id,
                 attachment,
                 None,
@@ -4515,7 +4471,7 @@ mod pane_liveness_native_binding_tests {
             stream_task: tokio::spawn(std::future::pending()),
         };
         state
-            .attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
+            .attach_daemon_attachment_with_client_and_token::<tauri::AppHandle<tauri::test::MockRuntime>>(
                 session_id, attachment, None, None, None,
             )
             .unwrap();
@@ -4593,33 +4549,25 @@ fn feed_attachment_history(
     Ok(())
 }
 
-fn emit_native_terminal_event<R: Runtime>(
-    app: Option<&tauri::AppHandle<R>>,
+fn emit_native_terminal_event<A: SurfaceApp>(
+    app: Option<&A>,
     event_sink: &RwLock<Option<NativeTerminalEventSink>>,
     event: NativeTerminalEvent,
 ) {
     if let Some(app) = app {
         let result = match &event {
-            NativeTerminalEvent::Title(payload) => emit_to_session_owner(
-                app,
-                &payload.session_id,
-                NATIVE_TERMINAL_TITLE_EVENT,
-                payload,
-            ),
-            NativeTerminalEvent::Bell(payload) => emit_to_session_owner(
-                app,
-                &payload.session_id,
-                NATIVE_TERMINAL_BELL_EVENT,
-                payload,
-            ),
-            NativeTerminalEvent::AgentState(payload) => emit_to_session_owner(
-                app,
+            NativeTerminalEvent::Title(payload) => {
+                app.emit_to_session_owner(&payload.session_id, NATIVE_TERMINAL_TITLE_EVENT, payload)
+            }
+            NativeTerminalEvent::Bell(payload) => {
+                app.emit_to_session_owner(&payload.session_id, NATIVE_TERMINAL_BELL_EVENT, payload)
+            }
+            NativeTerminalEvent::AgentState(payload) => app.emit_to_session_owner(
                 &payload.session_id,
                 NATIVE_TERMINAL_AGENT_STATE_EVENT,
                 payload,
             ),
-            NativeTerminalEvent::Scrollbar(payload) => emit_to_session_owner(
-                app,
+            NativeTerminalEvent::Scrollbar(payload) => app.emit_to_session_owner(
                 &payload.session_id,
                 NATIVE_TERMINAL_SCROLLBAR_EVENT,
                 payload,
@@ -4636,11 +4584,7 @@ fn emit_native_terminal_event<R: Runtime>(
 }
 
 impl NativeTerminalSurfaceHostState {
-    pub fn reset_agent_state<R: Runtime>(
-        &self,
-        session_id: &str,
-        app: Option<&tauri::AppHandle<R>>,
-    ) {
+    pub fn reset_agent_state<A: SurfaceApp>(&self, session_id: &str, app: Option<&A>) {
         let changed = {
             if let Some(handle) = self.session(session_id) {
                 let mut sess = handle.lock();
@@ -4866,7 +4810,10 @@ impl NativeTerminalSurfaceHostState {
     ///
     /// Holding each session's lock serializes this with that session's history replay, which runs
     /// under the same lock with PTY writes suppressed.
-    pub fn report_color_scheme_to_sessions(&self, appearance: ferryx_terminal_types::preferences::TerminalAppearance) {
+    pub fn report_color_scheme_to_sessions(
+        &self,
+        appearance: ferryx_terminal_types::preferences::TerminalAppearance,
+    ) {
         for (session_id, session) in self.session_handles() {
             let session = session.lock();
             if session.output_stream_ended {
@@ -4903,11 +4850,7 @@ impl NativeTerminalSurfaceHostState {
         Ok(hosts)
     }
 
-    pub fn emit_scrollbar_if_changed<R: Runtime>(
-        &self,
-        app: Option<&tauri::AppHandle<R>>,
-        session_id: &str,
-    ) {
+    pub fn emit_scrollbar_if_changed<A: SurfaceApp>(&self, app: Option<&A>, session_id: &str) {
         let event = {
             let Some(handle) = self.session(session_id) else {
                 return;
@@ -5095,11 +5038,11 @@ impl NativeTerminalSurfaceHostState {
             })
     }
 
-    pub fn attach_daemon_attachment_with_bounds<R: Runtime>(
+    pub fn attach_daemon_attachment_with_bounds<A: SurfaceApp>(
         &self,
         session_id: &str,
         attachment: DaemonAttachment,
-        app: Option<tauri::AppHandle<R>>,
+        app: Option<A>,
         bounds: Option<LogicalBounds>,
     ) -> Result<(), NativeTerminalError> {
         self.attach_daemon_attachment_with_bounds_and_client(
@@ -5107,11 +5050,11 @@ impl NativeTerminalSurfaceHostState {
         )
     }
 
-    pub fn attach_daemon_attachment_with_bounds_and_client<R: Runtime>(
+    pub fn attach_daemon_attachment_with_bounds_and_client<A: SurfaceApp>(
         &self,
         session_id: &str,
         attachment: DaemonAttachment,
-        app: Option<tauri::AppHandle<R>>,
+        app: Option<A>,
         bounds: Option<LogicalBounds>,
         daemon_client: Option<Arc<crate::daemon::DaemonClient>>,
     ) -> Result<(), NativeTerminalError> {
@@ -5125,11 +5068,11 @@ impl NativeTerminalSurfaceHostState {
         )
     }
 
-    pub fn attach_daemon_attachment_with_bounds_client_and_token<R: Runtime>(
+    pub fn attach_daemon_attachment_with_bounds_client_and_token<A: SurfaceApp>(
         &self,
         session_id: &str,
         attachment: DaemonAttachment,
-        app: Option<tauri::AppHandle<R>>,
+        app: Option<A>,
         bounds: Option<LogicalBounds>,
         daemon_client: Option<Arc<crate::daemon::DaemonClient>>,
         token: Option<ReplayRequestToken>,
@@ -5359,20 +5302,20 @@ impl NativeTerminalSurfaceHostState {
         Ok(true)
     }
 
-    pub fn attach_daemon_attachment<R: Runtime>(
+    pub fn attach_daemon_attachment<A: SurfaceApp>(
         &self,
         session_id: &str,
         attachment: DaemonAttachment,
-        app: Option<tauri::AppHandle<R>>,
+        app: Option<A>,
     ) -> Result<(), NativeTerminalError> {
         self.attach_daemon_attachment_with_client(session_id, attachment, app, None)
     }
 
-    pub fn attach_daemon_attachment_with_client<R: Runtime>(
+    pub fn attach_daemon_attachment_with_client<A: SurfaceApp>(
         &self,
         session_id: &str,
         attachment: DaemonAttachment,
-        app: Option<tauri::AppHandle<R>>,
+        app: Option<A>,
         daemon_client: Option<Arc<crate::daemon::DaemonClient>>,
     ) -> Result<(), NativeTerminalError> {
         self.attach_daemon_attachment_with_client_and_token(
@@ -5388,11 +5331,11 @@ impl NativeTerminalSurfaceHostState {
     /// attach refuses to install its stream unless the token still owns the session, so a replay
     /// fetched against a cursor that a newer attach has already superseded is dropped instead of
     /// being applied on top of the newer state.
-    pub fn attach_daemon_attachment_with_client_and_token<R: Runtime>(
+    pub fn attach_daemon_attachment_with_client_and_token<A: SurfaceApp>(
         &self,
         session_id: &str,
         attachment: DaemonAttachment,
-        app: Option<tauri::AppHandle<R>>,
+        app: Option<A>,
         daemon_client: Option<Arc<crate::daemon::DaemonClient>>,
         token: Option<ReplayRequestToken>,
     ) -> Result<(), NativeTerminalError> {
@@ -5851,7 +5794,7 @@ impl NativeTerminalSurfaceHostState {
                 if render_coordinator.schedule_render() {
                     if let Some(window) = app_handle
                         .as_ref()
-                        .and_then(|app| window_for_session(app, &session_id_owned))
+                        .and_then(|app| app.window_for_session(&session_id_owned))
                     {
                         dispatch_scheduled_render(
                             window,
@@ -6061,8 +6004,7 @@ impl NativeTerminalSurfaceHostState {
                         .is_some();
                         if owned_stream_ended {
                             if let Some(app) = app_handle.as_ref() {
-                                if let Err(error) = emit_to_session_owner(
-                                    app,
+                                if let Err(error) = app.emit_to_session_owner(
                                     &session_id_owned,
                                     "native_terminal_stream_ended",
                                     NativeTerminalStreamEndedPayload {
@@ -6611,8 +6553,7 @@ impl NativeTerminalSurfaceHostState {
                             ),
                         );
                         if let Some(app) = app_handle.as_ref().filter(|_| changed) {
-                            if let Err(error) = emit_to_session_owner(
-                                app,
+                            if let Err(error) = app.emit_to_session_owner(
                                 &session_id_owned,
                                 "terminal_remote_status",
                                 serde_json::json!({
@@ -6642,8 +6583,7 @@ impl NativeTerminalSurfaceHostState {
                         .is_some();
                         if owned_stream_ended {
                             if let Some(app) = app_handle.as_ref() {
-                                if let Err(error) = emit_to_session_owner(
-                                    app,
+                                if let Err(error) = app.emit_to_session_owner(
                                     &session_id_owned,
                                     "native_terminal_stream_ended",
                                     NativeTerminalStreamEndedPayload {
@@ -6774,8 +6714,7 @@ impl NativeTerminalSurfaceHostState {
                                         if let Some(app) =
                                             app_handle_for_writer.as_ref().filter(|_| changed)
                                         {
-                                            let _ = emit_to_session_owner(
-                                                app,
+                                            let _ = app.emit_to_session_owner(
                                                 &id,
                                                 "terminal_remote_status",
                                                 serde_json::json!({
@@ -7057,24 +6996,21 @@ impl NativeTerminalSurfaceHostState {
     /// Never re-attaches to the daemon, never fences the pump and never changes the attach tuple
     /// or attempt generation: the returned tuple is the active one, adopted verbatim by the
     /// viewer pane. Returns `None` when the session is not shareable (the caller attaches normally).
-    pub fn register_viewer<R: Runtime>(
+    pub fn register_viewer<W: SurfaceWindow>(
         &self,
-        window: &Window<R>,
+        window: &W,
         session_id: &str,
         bounds: Option<LogicalBounds>,
     ) -> Result<Option<Option<crate::daemon::protocol::PaneAttachTuple>>, NativeTerminalError> {
         self.register_viewer_with(window, session_id, bounds, NativeTerminalSurfaceHost::new)
     }
 
-    fn register_viewer_with<R: Runtime>(
+    fn register_viewer_with<W: SurfaceWindow>(
         &self,
-        window: &Window<R>,
+        window: &W,
         session_id: &str,
         bounds: Option<LogicalBounds>,
-        create_host: impl FnOnce(
-            &Window<R>,
-            f64,
-        ) -> Result<NativeTerminalSurfaceHost, NativeTerminalError>,
+        create_host: impl FnOnce(&W, f64) -> Result<NativeTerminalSurfaceHost, NativeTerminalError>,
     ) -> Result<Option<Option<crate::daemon::protocol::PaneAttachTuple>>, NativeTerminalError> {
         validate_session_id(session_id)?;
         if !self.session_is_shareable(session_id) {
@@ -7099,7 +7035,7 @@ impl NativeTerminalSurfaceHostState {
                 insert_viewer_host(&mut hosts, session_id, &label, host);
             }
         }
-        crate::window_registry::record_viewer(window.app_handle(), session_id, &label);
+        window.app().record_viewer(session_id, &label);
         if let Some((coordinator, slot)) = self.attached_render_target(session_id) {
             spawn_viewer_render(
                 window.clone(),
@@ -7830,9 +7766,9 @@ impl NativeTerminalSurfaceHostState {
         Ok(bytes)
     }
 
-    pub fn get_receipt<R: Runtime>(
+    pub fn get_receipt<W: SurfaceWindow>(
         &self,
-        _window: &Window<R>,
+        _window: &W,
         session_id: &str,
     ) -> Result<NativeTerminalSurfaceReceipt, NativeTerminalError> {
         validate_session_id(session_id)?;
@@ -7916,17 +7852,17 @@ impl NativeTerminalSurfaceHostState {
         }
     }
 
-    pub fn render<R: Runtime>(
+    pub fn render<W: SurfaceWindow>(
         &self,
-        window: &Window<R>,
+        window: &W,
         request: NativeTerminalBoundsRequest,
     ) -> Result<NativeTerminalSurfaceReceipt, NativeTerminalError> {
         self.render_fenced(window, request, None)
     }
 
-    pub fn render_fenced<R: Runtime>(
+    pub fn render_fenced<W: SurfaceWindow>(
         &self,
-        window: &Window<R>,
+        window: &W,
         mut request: NativeTerminalBoundsRequest,
         tuple: Option<&crate::daemon::protocol::PaneAttachTuple>,
     ) -> Result<NativeTerminalSurfaceReceipt, NativeTerminalError> {
@@ -7958,7 +7894,7 @@ impl NativeTerminalSurfaceHostState {
                         NativeTerminalSurfaceHost::new(window, request.bounds.scale_factor)?,
                     );
                     // Every window presenting a session is one of its viewers; the first one owns it.
-                    crate::window_registry::record_viewer(window.app_handle(), &session_id, &label);
+                    window.app().record_viewer(&session_id, &label);
                     host
                 }
             };
@@ -8047,35 +7983,35 @@ impl NativeTerminalSurfaceHostState {
         Ok(receipt)
     }
 
-    pub fn set_focus<R: Runtime>(
+    pub fn set_focus<W: SurfaceWindow>(
         &self,
-        window: &Window<R>,
+        window: &W,
         session_id: &str,
         focused: bool,
     ) -> Result<NativeTerminalSurfaceReceipt, NativeTerminalError> {
         self.render_current_with_focus(window, session_id, Some(focused), None)
     }
 
-    pub fn render_current<R: Runtime>(
+    pub fn render_current<W: SurfaceWindow>(
         &self,
-        window: &Window<R>,
+        window: &W,
         session_id: &str,
     ) -> Result<NativeTerminalSurfaceReceipt, NativeTerminalError> {
         self.render_current_with_focus(window, session_id, None, None)
     }
 
-    pub fn render_current_fenced<R: Runtime>(
+    pub fn render_current_fenced<W: SurfaceWindow>(
         &self,
-        window: &Window<R>,
+        window: &W,
         session_id: &str,
         tuple: Option<&crate::daemon::protocol::PaneAttachTuple>,
     ) -> Result<NativeTerminalSurfaceReceipt, NativeTerminalError> {
         self.render_current_with_focus(window, session_id, None, tuple)
     }
 
-    fn render_current_with_focus<R: Runtime>(
+    fn render_current_with_focus<W: SurfaceWindow>(
         &self,
-        window: &Window<R>,
+        window: &W,
         session_id: &str,
         focused: Option<bool>,
         tuple: Option<&crate::daemon::protocol::PaneAttachTuple>,
@@ -8169,9 +8105,9 @@ impl NativeTerminalSurfaceHostState {
         }
     }
 
-    fn rearm_dropped_direct_frame<R: Runtime>(
+    fn rearm_dropped_direct_frame<W: SurfaceWindow>(
         &self,
-        window: &Window<R>,
+        window: &W,
         session_id: &str,
         receipt: NativeTerminalSurfaceReceipt,
     ) {
@@ -8192,9 +8128,9 @@ impl NativeTerminalSurfaceHostState {
         }
     }
 
-    pub fn set_preedit<R: Runtime>(
+    pub fn set_preedit<W: SurfaceWindow>(
         &self,
-        window: &Window<R>,
+        window: &W,
         session_id: &str,
         preedit: Option<String>,
     ) -> Result<NativeTerminalSurfaceReceipt, NativeTerminalError> {
@@ -8264,7 +8200,7 @@ enum HostFrameTarget {
 }
 
 impl NativeTerminalSurfaceHost {
-    fn new<R: Runtime>(window: &Window<R>, scale_factor: f64) -> Result<Self, NativeTerminalError> {
+    fn new<W: SurfaceWindow>(window: &W, scale_factor: f64) -> Result<Self, NativeTerminalError> {
         Ok(Self {
             frame_target: HostFrameTarget::Native(NativeSurfaceFrameTarget::new(
                 window,
@@ -8316,7 +8252,7 @@ impl NativeTerminalSurfaceHost {
         }
     }
 
-    fn finish_presentation<R: Runtime>(&mut self, window: &Window<R>) {
+    fn finish_presentation<W: SurfaceWindow>(&mut self, window: &W) {
         match &mut self.frame_target {
             HostFrameTarget::Native(target) => target.finish_presentation(window),
             #[cfg(test)]
@@ -8345,9 +8281,9 @@ impl NativeTerminalSurfaceHost {
         }
     }
 
-    fn render_snapshot<R: Runtime>(
+    fn render_snapshot<W: SurfaceWindow>(
         &mut self,
-        _window: &Window<R>,
+        _window: &W,
         layout: SurfaceCompositionLayout,
         input: &SessionRenderInput,
     ) -> Result<NativeTerminalSurfaceReceipt, NativeTerminalError> {
@@ -8540,14 +8476,14 @@ impl Drop for NativeSurfaceFrameTarget {
 }
 
 impl NativeSurfaceFrameTarget {
-    fn new<R: Runtime>(window: &Window<R>, scale_factor: f64) -> Result<Self, NativeTerminalError> {
-        let target = PlatformCompositorTarget::new(window)?;
+    fn new<W: SurfaceWindow>(window: &W, scale_factor: f64) -> Result<Self, NativeTerminalError> {
+        let target = window.compositor_target()?;
         let descriptor = target.descriptor();
         descriptor.validate_desktop_composition()?;
 
         let window_clone = window.clone();
         let main_dispatcher: MainThreadDispatcher = Arc::new(move |task| {
-            if dispatch_render_on_main_thread(&window_clone, task).is_err() {
+            if window_clone.dispatch_render(task).is_err() {
                 tracing::warn!(
                     "Failed to dispatch native target drop to main thread during shutdown"
                 );
@@ -8630,7 +8566,7 @@ impl NativeSurfaceFrameTarget {
 
     // Runs only when a frame was actually presented: the no-frame path returns a receipt with
     // `presented` unset and must not touch AppKit, or a suspended surface would be revealed.
-    fn finish_presentation<R: Runtime>(&mut self, window: &Window<R>) {
+    fn finish_presentation<W: SurfaceWindow>(&mut self, window: &W) {
         #[cfg(feature = "local-split-qa")]
         if crate::ipc::qa_barrier::active_channel().is_some() {
             let has_target = self.target.is_some();
@@ -8641,7 +8577,7 @@ impl NativeSurfaceFrameTarget {
         }
         if let Some(target) = &mut self.target {
             target.reveal_after_present();
-            target.restore_first_responder(window);
+            window.restore_first_responder(target);
         }
     }
 }
@@ -8854,6 +8790,8 @@ impl NativeTerminalSurfaceHostState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::native_terminal::surface_adapter::{RenderDispatch, RenderTask};
+    use tauri::{Manager, Window};
 
     #[test]
     fn only_settled_daemon_identities_are_authoritative() {
@@ -9002,7 +8940,7 @@ mod tests {
         let id = "retired-bottom-lock";
         let (_tx, messages) = tokio::sync::mpsc::channel(1);
         state
-            .attach_daemon_attachment::<tauri::Wry>(
+            .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(
                 id,
                 DaemonAttachment {
                     session_id: id.into(),
@@ -9431,7 +9369,7 @@ mod tests {
         let session_id = "token-ownership-session";
         let (_tx, messages) = tokio::sync::mpsc::channel(1);
         state
-            .attach_daemon_attachment::<tauri::Wry>(
+            .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(
                 session_id,
                 DaemonAttachment {
                     session_id: session_id.to_string(),
@@ -9464,27 +9402,28 @@ mod tests {
 
         let (_stale_tx, stale_messages) = tokio::sync::mpsc::channel(1);
         let stale_stream = tokio::spawn(std::future::pending());
-        let result = state.attach_daemon_attachment_with_client_and_token::<tauri::Wry>(
-            session_id,
-            DaemonAttachment {
-                session_id: session_id.to_string(),
-                epoch: 1,
-                start_sequence: Some(5),
-                end_sequence: Some(6),
-                gap: None,
-                history: bytes::Bytes::from_static(b"stale-token-line\r\n"),
-                history_segments: Vec::new(),
-                pty_cols: None,
-                pty_rows: None,
-                remote_generation: None,
-                vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
-                messages: stale_messages,
-                stream_task: stale_stream,
-            },
-            None,
-            None,
-            Some(stale_token),
-        );
+        let result = state
+            .attach_daemon_attachment_with_client_and_token::<tauri::AppHandle<tauri::Wry>>(
+                session_id,
+                DaemonAttachment {
+                    session_id: session_id.to_string(),
+                    epoch: 1,
+                    start_sequence: Some(5),
+                    end_sequence: Some(6),
+                    gap: None,
+                    history: bytes::Bytes::from_static(b"stale-token-line\r\n"),
+                    history_segments: Vec::new(),
+                    pty_cols: None,
+                    pty_rows: None,
+                    remote_generation: None,
+                    vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
+                    messages: stale_messages,
+                    stream_task: stale_stream,
+                },
+                None,
+                None,
+                Some(stale_token),
+            );
 
         assert!(
             matches!(result, Err(NativeTerminalError::SessionDetached(_))),
@@ -9511,27 +9450,28 @@ mod tests {
             .expect("session still exists");
         state.close_session(session_id);
         let (_orphan_tx, orphan_messages) = tokio::sync::mpsc::channel(1);
-        let orphan_result = state.attach_daemon_attachment_with_client_and_token::<tauri::Wry>(
-            session_id,
-            DaemonAttachment {
-                session_id: session_id.to_string(),
-                epoch: 1,
-                start_sequence: Some(5),
-                end_sequence: Some(6),
-                gap: None,
-                history: bytes::Bytes::from_static(b"orphan-line\r\n"),
-                history_segments: Vec::new(),
-                pty_cols: None,
-                pty_rows: None,
-                remote_generation: None,
-                vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
-                messages: orphan_messages,
-                stream_task: tokio::spawn(std::future::pending()),
-            },
-            None,
-            None,
-            Some(orphan_token),
-        );
+        let orphan_result = state
+            .attach_daemon_attachment_with_client_and_token::<tauri::AppHandle<tauri::Wry>>(
+                session_id,
+                DaemonAttachment {
+                    session_id: session_id.to_string(),
+                    epoch: 1,
+                    start_sequence: Some(5),
+                    end_sequence: Some(6),
+                    gap: None,
+                    history: bytes::Bytes::from_static(b"orphan-line\r\n"),
+                    history_segments: Vec::new(),
+                    pty_cols: None,
+                    pty_rows: None,
+                    remote_generation: None,
+                    vt_query_ownership: crate::daemon::protocol::VtQueryOwnership::Client,
+                    messages: orphan_messages,
+                    stream_task: tokio::spawn(std::future::pending()),
+                },
+                None,
+                None,
+                Some(orphan_token),
+            );
         assert!(
             matches!(orphan_result, Err(NativeTerminalError::SessionDetached(_))),
             "a token attach against a closed session must be refused, not resurrect it"
@@ -9677,30 +9617,6 @@ mod tests {
         );
     }
 
-    type RenderTask = Box<dyn FnOnce() + Send>;
-    pub(super) struct RenderDispatch {
-        sender: tokio::sync::mpsc::UnboundedSender<RenderTask>,
-        owner_thread: std::thread::ThreadId,
-        require_deferred: std::sync::atomic::AtomicBool,
-        pub submissions: Mutex<Vec<tauri::async_runtime::JoinHandle<()>>>,
-        /// Label of the window each main-thread render was dispatched on.
-        pub dispatch_windows: Mutex<Vec<String>>,
-    }
-
-    impl RenderDispatch {
-        pub fn submit(&self, task: RenderTask) {
-            if self.require_deferred.load(Ordering::SeqCst) {
-                assert_ne!(std::thread::current().id(), self.owner_thread,
-                    "retry dispatch must cross the production off-thread boundary, not recurse inline");
-            }
-            self.sender.send(task).expect("dispatch receiver alive");
-        }
-
-        pub fn submit_receipt(&self, task: RenderTask) {
-            self.sender.send(task).expect("dispatch receiver alive");
-        }
-    }
-
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum FrameEvent {
         Acquire,
@@ -9809,7 +9725,7 @@ mod tests {
             };
             let (output, messages) = tokio::sync::mpsc::channel(1);
             state
-                .attach_daemon_attachment_with_bounds::<tauri::test::MockRuntime>(
+                .attach_daemon_attachment_with_bounds::<tauri::AppHandle<tauri::test::MockRuntime>>(
                     &request.session_id,
                     DaemonAttachment {
                         session_id: request.session_id.clone(),
@@ -12170,7 +12086,7 @@ mod tests {
 
         state.mark_pending_startup("fresh");
         state
-            .attach_daemon_attachment::<tauri::Wry>(
+            .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(
                 "fresh",
                 redraw_test_attachment("fresh", 1),
                 None,
@@ -12183,7 +12099,11 @@ mod tests {
 
         // Window restart: no resident grid, history replayed into a new one.
         state
-            .attach_daemon_attachment::<tauri::Wry>("cold", redraw_test_attachment("cold", 1), None)
+            .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(
+                "cold",
+                redraw_test_attachment("cold", 1),
+                None,
+            )
             .expect("cold attach");
         assert_eq!(*redraws.lock(), vec![("cold".to_string(), 80, 24)]);
 
@@ -12191,7 +12111,11 @@ mod tests {
         redraws.lock().clear();
         state.detach_session("cold");
         state
-            .attach_daemon_attachment::<tauri::Wry>("cold", redraw_test_attachment("cold", 2), None)
+            .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(
+                "cold",
+                redraw_test_attachment("cold", 2),
+                None,
+            )
             .expect("rebuild attach");
         assert_eq!(*redraws.lock(), vec![("cold".to_string(), 80, 24)]);
         state.teardown();
@@ -12210,7 +12134,7 @@ mod tests {
         };
         let (_tx, messages) = tokio::sync::mpsc::channel(1);
         state
-            .attach_daemon_attachment_with_bounds::<tauri::Wry>(
+            .attach_daemon_attachment_with_bounds::<tauri::AppHandle<tauri::Wry>>(
                 session_id,
                 DaemonAttachment {
                     session_id: session_id.into(),
@@ -12372,7 +12296,9 @@ mod tests {
             };
 
             state
-                .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+                .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(
+                    session_id, attachment, None,
+                )
                 .expect("attach replayed daemon history");
         }
 
@@ -12707,7 +12633,7 @@ mod tests {
 
         let (_output, messages) = tokio::sync::mpsc::channel(1);
         state
-            .attach_daemon_attachment_with_bounds::<tauri::test::MockRuntime>(
+            .attach_daemon_attachment_with_bounds::<tauri::AppHandle<tauri::test::MockRuntime>>(
                 session_id,
                 DaemonAttachment {
                     session_id: session_id.into(),
@@ -12759,7 +12685,7 @@ mod tests {
         let session_id = "ended-output-pump";
         let (output, messages) = tokio::sync::mpsc::channel(1);
         state
-            .attach_daemon_attachment_with_bounds::<tauri::test::MockRuntime>(
+            .attach_daemon_attachment_with_bounds::<tauri::AppHandle<tauri::test::MockRuntime>>(
                 session_id,
                 DaemonAttachment {
                     session_id: session_id.into(),
@@ -12855,7 +12781,7 @@ mod tests {
 
         let (_output, messages) = tokio::sync::mpsc::channel(1);
         state
-            .attach_daemon_attachment_with_bounds::<tauri::test::MockRuntime>(
+            .attach_daemon_attachment_with_bounds::<tauri::AppHandle<tauri::test::MockRuntime>>(
                 session_id,
                 DaemonAttachment {
                     session_id: session_id.into(),
@@ -12938,7 +12864,7 @@ mod tests {
 
         let (_output, messages) = tokio::sync::mpsc::channel(1);
         state
-            .attach_daemon_attachment_with_bounds::<tauri::test::MockRuntime>(
+            .attach_daemon_attachment_with_bounds::<tauri::AppHandle<tauri::test::MockRuntime>>(
                 session_id,
                 DaemonAttachment {
                     session_id: session_id.into(),
@@ -13049,7 +12975,7 @@ mod tests {
 
         let (_output, messages) = tokio::sync::mpsc::channel(1);
         state
-            .attach_daemon_attachment_with_bounds::<tauri::test::MockRuntime>(
+            .attach_daemon_attachment_with_bounds::<tauri::AppHandle<tauri::test::MockRuntime>>(
                 session_id,
                 DaemonAttachment {
                     session_id: session_id.into(),
@@ -13133,7 +13059,7 @@ mod tests {
 
         let (_output, messages) = tokio::sync::mpsc::channel(1);
         state
-            .attach_daemon_attachment_with_bounds::<tauri::test::MockRuntime>(
+            .attach_daemon_attachment_with_bounds::<tauri::AppHandle<tauri::test::MockRuntime>>(
                 session_id,
                 DaemonAttachment {
                     session_id: session_id.into(),
@@ -13512,7 +13438,7 @@ mod tests {
         let (tx, messages) = tokio::sync::mpsc::channel(8);
         // An agent-looking history: the pane infers nothing from its own grid any more.
         state
-            .attach_daemon_attachment::<tauri::Wry>(
+            .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(
                 session_id,
                 screen_test_attachment(session_id, b"Working (esc to interrupt)\r\n", messages),
                 None,
@@ -13561,7 +13487,7 @@ mod tests {
 
         let (tx, messages) = tokio::sync::mpsc::channel(4);
         state
-            .attach_daemon_attachment::<tauri::Wry>(
+            .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(
                 session_id,
                 screen_test_attachment(session_id, b"", messages),
                 None,
@@ -13629,7 +13555,7 @@ mod tests {
             stream_task: tokio::spawn(std::future::pending()),
         };
         state
-            .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+            .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, attachment, None)
             .expect("attach");
 
         tx.send(DaemonStreamMessage::AgentState {
@@ -13690,7 +13616,7 @@ mod tests {
 
         let (tx, messages) = tokio::sync::mpsc::channel(4);
         state
-            .attach_daemon_attachment::<tauri::Wry>(
+            .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(
                 session_id,
                 DaemonAttachment {
                     session_id: session_id.to_string(),
@@ -13771,7 +13697,7 @@ mod tests {
 
         let (tx, messages) = tokio::sync::mpsc::channel(4);
         state
-            .attach_daemon_attachment::<tauri::Wry>(
+            .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(
                 session_id,
                 DaemonAttachment {
                     session_id: session_id.to_string(),
@@ -13910,7 +13836,7 @@ mod tests {
             stream_task: tokio::spawn(std::future::pending()),
         };
         state
-            .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+            .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, attachment, None)
             .expect("attach");
 
         let report = |conversation: &'static str| DaemonStreamMessage::AgentState {
@@ -14016,7 +13942,7 @@ mod tests {
         };
 
         state
-            .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+            .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, attachment, None)
             .expect("attach daemon session");
 
         // Before selection is made, production render input selection must be None
@@ -14088,7 +14014,7 @@ mod tests {
         };
 
         state
-            .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+            .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, attachment, None)
             .expect("attach daemon session with reported pty size");
 
         let handle = state.test_session(session_id);
@@ -14133,7 +14059,7 @@ mod tests {
         };
 
         state
-            .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+            .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, attachment, None)
             .expect("attach daemon session with segmented history");
 
         let handle = state.test_session(session_id);
@@ -14167,7 +14093,7 @@ mod tests {
             stream_task: tokio::spawn(std::future::pending()),
         };
         state
-            .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+            .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, attachment, None)
             .expect("attach daemon session");
 
         // Initial attention frame should be false
@@ -14243,7 +14169,7 @@ mod tests {
             stream_task: tokio::spawn(std::future::pending()),
         };
         state
-            .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+            .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, attachment, None)
             .expect("attach daemon session");
 
         // Now scroll up to half of scrollback
@@ -14336,7 +14262,7 @@ mod tests {
             stream_task: tokio::spawn(std::future::pending()),
         };
         state
-            .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+            .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, attachment, None)
             .expect("attach daemon session");
 
         // Resize columns and rows (e.g. 80x24 -> 120x30, simulating closing a pane or widening window)
@@ -14462,7 +14388,7 @@ mod tests {
         }));
         let (tx, messages) = tokio::sync::mpsc::channel(64);
         state
-            .attach_daemon_attachment::<tauri::Wry>(
+            .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(
                 session_id,
                 screen_test_attachment(session_id, b"", messages),
                 None,
@@ -14556,7 +14482,7 @@ mod tests {
             stream_task: tokio::spawn(std::future::pending()),
         };
         state
-            .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+            .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, attachment, None)
             .expect("attach daemon session");
 
         let mut updates = state.subscribe_session_update(session_id).unwrap();
@@ -14646,7 +14572,7 @@ mod tests {
             scale_factor: 1.0,
         };
 
-        let result = state.attach_daemon_attachment_with_bounds::<tauri::Wry>(
+        let result = state.attach_daemon_attachment_with_bounds::<tauri::AppHandle<tauri::Wry>>(
             session_id,
             attachment,
             None,
@@ -14693,7 +14619,7 @@ mod tests {
         };
 
         state
-            .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+            .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, attachment, None)
             .expect("initial attach");
 
         // Reattach with invalid bounds (0 height/width)
@@ -14755,7 +14681,7 @@ mod tests {
 
         // Attach with bounds: prepare_session_layout runs first and pre-creates session
         state
-            .attach_daemon_attachment_with_bounds::<tauri::Wry>(
+            .attach_daemon_attachment_with_bounds::<tauri::AppHandle<tauri::Wry>>(
                 session_id,
                 attachment,
                 None,
@@ -14804,7 +14730,7 @@ mod tests {
         };
 
         state
-            .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+            .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, attachment, None)
             .expect("attach reconstruction");
 
         let buffered_writes = {
@@ -14846,7 +14772,7 @@ mod tests {
         };
 
         state
-            .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+            .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, attachment, None)
             .expect("attach client-live-only session");
 
         let mut update_rx = {
@@ -14912,7 +14838,7 @@ mod tests {
         };
 
         state
-            .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+            .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, attachment, None)
             .expect("attach host-owned session");
 
         let mut update_rx = {
@@ -15290,7 +15216,7 @@ mod tests {
             stream_task: tokio::spawn(std::future::pending()),
         };
         state
-            .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+            .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, attachment, None)
             .expect("attach session");
 
         let selection = {
@@ -15382,7 +15308,7 @@ mod tests {
             stream_task: tokio::spawn(std::future::pending()),
         };
         state
-            .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+            .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, attachment, None)
             .expect("attach session");
         tx
     }
@@ -15509,7 +15435,7 @@ mod tests {
         };
 
         state
-            .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+            .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, attachment, None)
             .expect("attach session");
 
         // Verify initial content and scrollback are present
@@ -15621,7 +15547,7 @@ mod tests {
         };
 
         state
-            .attach_daemon_attachment::<tauri::Wry>(session_id, attachment, None)
+            .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, attachment, None)
             .expect("attach session");
 
         // Verify initial content and scrollback are present
@@ -16020,7 +15946,7 @@ mod liveness_tests {
                 stream_task: tokio::spawn(std::future::pending()),
             };
             state
-                .attach_daemon_attachment_with_client_and_token::<tauri::test::MockRuntime>(
+                .attach_daemon_attachment_with_client_and_token::<tauri::AppHandle<tauri::test::MockRuntime>>(
                     &active.backend_session_id,
                     attachment,
                     None,

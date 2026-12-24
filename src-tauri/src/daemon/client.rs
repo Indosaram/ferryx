@@ -10953,7 +10953,7 @@ mod tests {
         let state = NativeTerminalSurfaceHostState::default();
         let (_tx, rx) = mpsc::channel(4);
         state
-            .attach_daemon_attachment::<tauri::test::MockRuntime>(
+            .attach_daemon_attachment::<tauri::AppHandle<tauri::test::MockRuntime>>(
                 "remote",
                 DaemonAttachment {
                     session_id: "remote".into(),

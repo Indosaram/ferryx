@@ -29,9 +29,13 @@ mod scroll;
 #[cfg(feature = "native-terminal")]
 pub mod snapshot_slot;
 #[cfg(feature = "native-terminal")]
+mod surface_adapter;
+#[cfg(feature = "native-terminal")]
 pub(crate) mod surface_error;
 #[cfg(feature = "native-terminal")]
 pub mod surface_host;
+#[cfg(feature = "native-terminal")]
+pub mod surface_shell;
 #[cfg(feature = "native-terminal")]
 mod surface_snapshot;
 #[cfg(feature = "native-terminal")]

@@ -2914,6 +2914,12 @@ pub(crate) async fn adopt_runner_bind_off_runtime(
     }
 }
 
+/// Runs QA evidence I/O on Tauri's blocking pool, which a caller outside any ambient runtime
+/// (the native terminal's main-thread completion) can also reach.
+pub(crate) fn run_off_runtime(task: impl FnOnce() + Send + 'static) {
+    tauri::async_runtime::spawn_blocking(task);
+}
+
 /// Off-runtime GUI `fixture-setup` settlement. The inventory and the creation
 /// audit are cloned into the blocking task because the caller still reports
 /// both after the settlement.
@@ -3254,7 +3260,7 @@ fn run_headless_stages(
         let _keep_output_tx = output_tx;
         let stream_task = tokio::spawn(std::future::pending());
         state
-            .attach_daemon_attachment_with_bounds::<tauri::test::MockRuntime>(
+            .attach_daemon_attachment_with_bounds::<tauri::AppHandle<tauri::test::MockRuntime>>(
                 write_session,
                 crate::daemon::DaemonAttachment {
                     session_id: write_session.to_string(),

@@ -1,5 +1,3 @@
-#[path = "native_terminal/build_ghostty.rs"]
-mod build_ghostty;
 mod build_platform;
 
 // Mirrors tauri-build 2.x's windows-app-manifest.xml. Embedded via the linker
@@ -26,6 +24,9 @@ fn main() {
         println!("cargo:rustc-link-arg-cdylib={arg}");
     }
     println!("cargo::rustc-check-cfg=cfg(a10_wire_red)");
+    // Without any rerun directive Cargo re-runs this script for every file in the package, which
+    // is what a build with neither `desktop` nor `remote-desktop` would otherwise do.
+    println!("cargo:rerun-if-changed=build.rs");
     remote_desktop_rpath();
     // Windows test binaries do not receive tauri-build's embedded application
     // manifest, so the loader binds comctl32 v5 from System32 and fails to
@@ -42,12 +43,6 @@ fn main() {
             "cargo:rustc-link-arg-tests=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' publicKeyToken='6595b64144ccf1df' language='*' processorArchitecture='*'"
         );
     }
-    // The remote gateway needs real VT parsing even without native GPU presentation.
-    if let Err(err) = build_ghostty::build_ghostty_vt() {
-        eprintln!("\n[ghostty build error] {err}\n");
-        std::process::exit(1);
-    }
-
     // tauri-build reads `DEP_TAURI_DEV`, which only exists when the `tauri` crate is linked, so
     // the desktop-free CLI build (`--no-default-features`) skips it entirely.
     if std::env::var_os("CARGO_FEATURE_DESKTOP").is_none() {
