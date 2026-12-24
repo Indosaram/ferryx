@@ -521,6 +521,9 @@ pub struct AudioRenderer {
     adjustment: f64,
     #[cfg(feature = "voice-processing")]
     output_sample_rate: u32,
+    /// Latest device callback-to-playback latency; 0 = unknown.
+    #[cfg(feature = "voice-processing")]
+    playback_latency_us: u32,
     /// The far-end tap while this renderer feeds it.
     #[cfg(feature = "voice-processing")]
     tap: Option<Box<TapProducer>>,
@@ -543,6 +546,8 @@ impl AudioRenderer {
             adjustment: 0.0,
             #[cfg(feature = "voice-processing")]
             output_sample_rate,
+            #[cfg(feature = "voice-processing")]
+            playback_latency_us: 0,
             #[cfg(feature = "voice-processing")]
             tap: None,
         }
@@ -682,11 +687,12 @@ impl AudioRenderer {
 impl AudioRenderer {
     /// Callback-to-playback latency reported by the device, forwarded to the
     /// tap as part of the echo canceller's delay hint.
-    pub(crate) fn note_playback_latency(&self, latency: Duration) {
+    pub(crate) fn note_playback_latency(&mut self, latency: Duration) {
+        self.playback_latency_us = micros_u32(latency);
         if let Some(tap) = &self.tap {
             tap.shared
                 .playback_latency_us
-                .store(micros_u32(latency), Ordering::Relaxed);
+                .store(self.playback_latency_us, Ordering::Relaxed);
         }
     }
 
@@ -715,6 +721,10 @@ impl AudioRenderer {
             tap.shared
                 .sample_rate
                 .store(self.output_sample_rate, Ordering::Relaxed);
+            // The previous stream's latency says nothing about this one.
+            tap.shared
+                .playback_latency_us
+                .store(self.playback_latency_us, Ordering::Relaxed);
             tap.shared.generation.fetch_add(1, Ordering::Release);
             self.tap = Some(tap);
         }
@@ -957,6 +967,9 @@ pub struct AudioOutputStatus {
     pub underrun_samples: u64,
     pub error_count: u64,
     pub last_error: Option<String>,
+    /// True once the device went away; the stream must be rebuilt. Some audio servers go away
+    /// without this or any error, so a consumer also watches that `callback_count` moves.
+    pub disconnected: bool,
     /// Negotiated device rate / channels (0 until a stream is configured).
     pub output_sample_rate: u32,
     pub output_channels: u16,
@@ -977,6 +990,15 @@ pub struct AudioOutputStatus {
     pub playback_latency_us: u32,
 }
 
+/// Whether a stream error means the device is gone, rather than a glitch the stream survives.
+#[cfg(feature = "cpal-output")]
+fn device_lost(error: &cpal::StreamError) -> bool {
+    matches!(
+        error,
+        cpal::StreamError::DeviceNotAvailable | cpal::StreamError::StreamInvalidated
+    )
+}
+
 /// Lock-free callback telemetry: everything the real-time callback writes is an
 /// atomic. Only the (non-real-time) stream error path takes `last_error`.
 #[cfg(any(feature = "cpal-output", test))]
@@ -986,6 +1008,7 @@ struct CallbackState {
     callback_count: AtomicU64,
     consumed_samples: AtomicU64,
     error_count: AtomicU64,
+    disconnected: AtomicBool,
     interval_sum_us: AtomicU64,
     interval_max_us: AtomicU64,
     duration_max_us: AtomicU64,
@@ -1007,6 +1030,7 @@ impl CallbackState {
             callback_count: AtomicU64::new(0),
             consumed_samples: AtomicU64::new(0),
             error_count: AtomicU64::new(0),
+            disconnected: AtomicBool::new(false),
             interval_sum_us: AtomicU64::new(0),
             interval_max_us: AtomicU64::new(0),
             duration_max_us: AtomicU64::new(0),
@@ -1040,6 +1064,14 @@ impl CallbackState {
             *last = Some(error.clone());
         }
         self.notify(AudioOutputEvent::Error(error));
+    }
+
+    #[cfg(feature = "cpal-output")]
+    fn record_stream_error(&self, error: cpal::StreamError) {
+        if device_lost(&error) {
+            self.disconnected.store(true, Ordering::Relaxed);
+        }
+        self.record_error(error.to_string());
     }
 
     fn render(&self, renderer: &mut AudioRenderer, output: &mut [f32]) {
@@ -1076,6 +1108,7 @@ impl CallbackState {
             underrun_samples: queue.underrun_samples().unwrap_or(0),
             error_count: self.error_count.load(Ordering::Relaxed),
             last_error: self.last_error.lock().ok().and_then(|last| last.clone()),
+            disconnected: self.disconnected.load(Ordering::Relaxed),
             output_sample_rate: self.output_sample_rate.load(Ordering::Relaxed),
             output_channels: self.output_channels.load(Ordering::Relaxed) as u16,
             buffer_frames: self.buffer_frames.load(Ordering::Relaxed),
@@ -1127,7 +1160,7 @@ where
                 }
             }
         },
-        move |error| error_callbacks.record_error(error.to_string()),
+        move |error| error_callbacks.record_stream_error(error),
         None,
     )
 }
@@ -1423,9 +1456,7 @@ impl InputState {
     fn record_stream_error(&self, error: cpal::StreamError) {
         let message = error.to_string();
         self.record(match error {
-            cpal::StreamError::DeviceNotAvailable | cpal::StreamError::StreamInvalidated => {
-                AudioInputEvent::Disconnected(message)
-            }
+            _ if device_lost(&error) => AudioInputEvent::Disconnected(message),
             _ if microphone_refused(&message) => AudioInputEvent::PermissionDenied(message),
             _ => AudioInputEvent::Error(message),
         });
@@ -2143,6 +2174,25 @@ mod tests {
         assert_eq!(callbacks.snapshot(&queue).callback_count, 3);
     }
 
+    #[cfg(feature = "cpal-output")]
+    #[test]
+    fn only_a_lost_device_marks_the_output_disconnected() {
+        let queue = AudioQueue::default();
+        let callbacks = CallbackState::new(None);
+        callbacks.record_stream_error(cpal::StreamError::BufferUnderrun);
+        assert!(!callbacks.snapshot(&queue).disconnected);
+        for error in [
+            cpal::StreamError::DeviceNotAvailable,
+            cpal::StreamError::StreamInvalidated,
+        ] {
+            let callbacks = CallbackState::new(None);
+            callbacks.record_stream_error(error);
+            let status = callbacks.snapshot(&queue);
+            assert!(status.disconnected);
+            assert_eq!(status.error_count, 1);
+        }
+    }
+
     #[test]
     fn callback_records_timing_without_locking_status() {
         let callbacks = CallbackState::new(None);
@@ -2776,6 +2826,58 @@ mod tests {
         second.render(&mut [0.0; 882]);
         assert_eq!(tap.read(&mut played), TapRead::Samples);
         assert_eq!(played.len(), 441, "played silence is tapped too");
+    }
+
+    #[cfg(feature = "voice-processing")]
+    #[test]
+    fn far_end_tap_starts_over_with_the_stream_that_replaces_a_dead_one() {
+        let queue = AudioQueue::default();
+        let mut tap = queue.attach_far_end_tap();
+        let mut played = Vec::new();
+        let mut dead = AudioRenderer::new(queue.clone(), 48_000, 2);
+        dead.note_playback_latency(Duration::from_millis(20));
+        dead.render(&mut [0.0; 960]);
+        assert_eq!(
+            tap.read(&mut played),
+            TapRead::StreamChanged {
+                sample_rate: 48_000
+            }
+        );
+        assert_eq!(tap.playback_latency(), Some(Duration::from_millis(20)));
+
+        // The audio service dies: this last sound was rendered but not read yet.
+        queue.push_samples([0.4, 0.4].repeat(480)).unwrap();
+        dead.render(&mut [0.0; 960]);
+        drop(dead);
+
+        for (latency, expected) in [
+            (
+                Some(Duration::from_millis(35)),
+                Some(Duration::from_millis(35)),
+            ),
+            // A device that reports no latency must not inherit the previous one's.
+            (None, None),
+        ] {
+            let mut reopened = AudioRenderer::new(queue.clone(), 44_100, 2);
+            if let Some(latency) = latency {
+                reopened.note_playback_latency(latency);
+            }
+            reopened.render(&mut [0.0; 882]);
+            assert_eq!(
+                tap.read(&mut played),
+                TapRead::StreamChanged {
+                    sample_rate: 44_100
+                }
+            );
+            assert_eq!(tap.playback_latency(), expected);
+            queue.push_samples([0.25, 0.25].repeat(480)).unwrap();
+            reopened.render(&mut [0.0; 882]);
+            assert_eq!(tap.read(&mut played), TapRead::Samples);
+            assert_eq!(played.len(), 441, "nothing of the dead stream is left");
+            assert!(played.iter().all(|sample| (sample - 0.25).abs() < 1e-6));
+            played.clear();
+            queue.clear().unwrap();
+        }
     }
 
     #[cfg(feature = "voice-processing")]

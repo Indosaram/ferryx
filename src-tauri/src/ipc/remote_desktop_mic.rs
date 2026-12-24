@@ -36,7 +36,7 @@ const DEVICE_RETRY: Duration = Duration::from_secs(1);
 /// bounds how often a device that opens and stays dead is reopened.
 const CAPTURE_STALL: Duration = Duration::from_secs(3);
 /// Polls further apart than this mean nobody was watching (system sleep, a stalled session loop),
-/// so that time does not count towards [`CAPTURE_STALL`].
+/// so that time does not count as a stall.
 const STALL_WATCH_GAP: Duration = Duration::from_secs(1);
 /// Frames per level reading: 50 ms, so the meter updates at 20 Hz.
 const LEVEL_FRAMES: u32 = 5;
@@ -303,15 +303,42 @@ impl MicChain {
     }
 }
 
+/// Watches that an audio stream keeps running, by the count of what it delivered or played.
+pub(crate) struct StallWatch {
+    /// The count as of the last poll that saw it move.
+    seen: u64,
+    /// Since when a watching poll has seen no movement.
+    quiet_since: Instant,
+    polled_at: Instant,
+}
+
+impl StallWatch {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self {
+            seen: 0,
+            quiet_since: now,
+            polled_at: now,
+        }
+    }
+
+    /// `None` when `count` moved since the last poll, else for how long it has stood still.
+    pub(crate) fn poll(&mut self, count: u64, now: Instant) -> Option<Duration> {
+        let unwatched = now.saturating_duration_since(self.polled_at) > STALL_WATCH_GAP;
+        self.polled_at = now;
+        let moved = count != self.seen;
+        self.seen = count;
+        if moved || unwatched {
+            self.quiet_since = now;
+        }
+        (!moved).then(|| now.saturating_duration_since(self.quiet_since))
+    }
+}
+
 struct Capture {
     input: Box<dyn MicInput>,
     events: Receiver<AudioInputEvent>,
     delivered: Arc<AtomicU64>,
-    /// `delivered` as of the last poll that saw it move.
-    seen: u64,
-    /// Since when a watching uplink has seen no new frame.
-    quiet_since: Instant,
-    polled_at: Instant,
+    watch: StallWatch,
 }
 
 struct OpenFailure {
@@ -381,14 +408,11 @@ impl OpenJob {
             Box::new(move |pcm: &[f32; MIC_FRAME_SAMPLES]| chain.frame(pcm)),
             events_tx,
         )?;
-        let opened_at = Instant::now();
         Ok(Capture {
             input,
             events,
             delivered,
-            seen: 0,
-            quiet_since: opened_at,
-            polled_at: opened_at,
+            watch: StallWatch::new(Instant::now()),
         })
     }
 }
@@ -595,23 +619,22 @@ impl RdMicUplink {
                 Ordering::Relaxed,
             );
             let delivered = capture.delivered.load(Ordering::Relaxed);
-            if delivered != capture.seen {
-                capture.seen = delivered;
-                capture.quiet_since = now;
-                // Audio flows, so an earlier failure of this microphone is over.
-                self.failure = None;
-                self.retry_at = None;
-            } else if now.saturating_duration_since(capture.polled_at) > STALL_WATCH_GAP {
-                capture.quiet_since = now;
-            } else if now.saturating_duration_since(capture.quiet_since) >= CAPTURE_STALL {
-                lost.get_or_insert_with(|| {
-                    (
-                        MicUnavailable::DeviceError,
-                        "the device stopped delivering audio".to_owned(),
-                    )
-                });
+            match capture.watch.poll(delivered, now) {
+                None => {
+                    // Audio flows, so an earlier failure of this microphone is over.
+                    self.failure = None;
+                    self.retry_at = None;
+                }
+                Some(quiet) if quiet >= CAPTURE_STALL => {
+                    lost.get_or_insert_with(|| {
+                        (
+                            MicUnavailable::DeviceError,
+                            "the device stopped delivering audio".to_owned(),
+                        )
+                    });
+                }
+                Some(_) => {}
             }
-            capture.polled_at = now;
         }
         if let Some((reason, message)) = lost {
             tracing::warn!(%message, "remote desktop microphone disconnected");
@@ -742,8 +765,7 @@ impl RdMicUplink {
         match result {
             // A failure stays shown until the new capture delivers audio.
             Ok(mut capture) => {
-                capture.quiet_since = now;
-                capture.polled_at = now;
+                capture.watch = StallWatch::new(now);
                 self.capture = Some(capture);
             }
             Err(failure) => {
