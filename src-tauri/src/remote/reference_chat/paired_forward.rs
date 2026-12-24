@@ -101,6 +101,11 @@ impl PairedChatRoute {
             DesktopReferenceChatKind::Submit => "submit",
             DesktopReferenceChatKind::Stop => "stop",
             DesktopReferenceChatKind::Answer => "answer",
+            DesktopReferenceChatKind::Control => "control",
+            DesktopReferenceChatKind::ResolvePrompt => "prompt/resolve",
+            DesktopReferenceChatKind::Payload => "payload",
+            DesktopReferenceChatKind::Image => "image",
+            DesktopReferenceChatKind::WorkspaceFiles => "workspace-files",
         };
         format!("{}/{leaf}", self.session_path())
     }
@@ -379,13 +384,7 @@ pub(crate) fn mutation_body(
     request: &DesktopReferenceChatRequest,
     target: &TargetRef,
 ) -> Result<Vec<u8>, ScopeError> {
-    let envelope = serde_json::json!({
-        "requestId": request.request_id,
-        "target": target,
-        "providerSessionId": request.target.provider_session_id,
-        "registryId": request.registry_id,
-        "params": request.params,
-    });
+    let envelope = crate::remote::server::desktop_reference_mutation_envelope(request, target);
     serde_json::to_vec(&envelope).map_err(|error| ScopeError {
         code: ScopeErrorCode::InvalidRequest,
         message: format!("the mutation envelope is not writable: {error}"),
@@ -776,12 +775,81 @@ mod tests {
             (DesktopReferenceChatKind::Submit, "submit"),
             (DesktopReferenceChatKind::Stop, "stop"),
             (DesktopReferenceChatKind::Answer, "answer"),
+            (DesktopReferenceChatKind::Control, "control"),
+            (DesktopReferenceChatKind::ResolvePrompt, "prompt/resolve"),
+            (DesktopReferenceChatKind::Payload, "payload"),
+            (DesktopReferenceChatKind::Image, "image"),
+            (DesktopReferenceChatKind::WorkspaceFiles, "workspace-files"),
         ] {
             assert_eq!(
                 route.path(kind),
                 format!("/api/v1/reference-chat/owner-session-9/{leaf}")
             );
         }
+    }
+
+    #[test]
+    fn forwarded_v2_reads_and_mutations_preserve_their_wire_shapes() {
+        let bound = route().bind(&identity());
+
+        let payload_q = read_query_string(
+            &request(
+                DesktopReferenceChatKind::Payload,
+                serde_json::json!({ "payloadRef": "fp1.abc" }),
+            ),
+            &bound,
+        )
+        .expect("payload query");
+        assert!(payload_q.contains("ref=fp1.abc"), "{payload_q}");
+
+        let image_q = read_query_string(
+            &request(
+                DesktopReferenceChatKind::Image,
+                serde_json::json!({ "imageRef": "pi:call_1:0" }),
+            ),
+            &bound,
+        )
+        .expect("image query");
+        assert!(image_q.contains("ref=pi%3Acall_1%3A0"), "{image_q}");
+
+        let files_q = read_query_string(
+            &request(
+                DesktopReferenceChatKind::WorkspaceFiles,
+                serde_json::json!({ "q": "main", "limit": 20 }),
+            ),
+            &bound,
+        )
+        .expect("workspace-files query");
+        assert!(files_q.contains("q=main"), "{files_q}");
+        assert!(files_q.contains("limit=20"), "{files_q}");
+
+        let control_body = mutation_body(
+            &request(
+                DesktopReferenceChatKind::Control,
+                serde_json::json!({ "controlId": "model", "valueId": "sonnet" }),
+            ),
+            &bound,
+        )
+        .expect("control body");
+        let parsed_control: serde_json::Value = serde_json::from_slice(&control_body).unwrap();
+        assert_eq!(parsed_control["controlId"], "model");
+        assert_eq!(parsed_control["valueId"], "sonnet");
+        assert_eq!(parsed_control["registryId"], "claude");
+        assert_eq!(parsed_control["target"]["backendSessionId"], "owner-session-9");
+        assert!(parsed_control.get("params").is_none());
+
+        let resolve_body = mutation_body(
+            &request(
+                DesktopReferenceChatKind::ResolvePrompt,
+                serde_json::json!({ "promptId": "p-1", "screenRevision": "rev-7" }),
+            ),
+            &bound,
+        )
+        .expect("resolve prompt body");
+        let parsed_resolve: serde_json::Value = serde_json::from_slice(&resolve_body).unwrap();
+        assert_eq!(parsed_resolve["params"]["promptId"], "p-1");
+        assert_eq!(parsed_resolve["params"]["screenRevision"], "rev-7");
+        assert_eq!(parsed_resolve["requestId"], "req-1");
     }
 
     #[test]
