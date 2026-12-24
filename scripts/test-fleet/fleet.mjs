@@ -328,6 +328,7 @@ git -C "$c" cat-file -e "${sha}^{commit}" 2>/dev/null || git -C "$c" fetch -q or
 trap 'cd "$HOME" || true; git -C "$c" worktree remove --force "$w" >/dev/null 2>&1 || rm -rf -- "$w"; git -C "$c" worktree prune >/dev/null 2>&1 || true' EXIT
 git -C "$c" worktree add -q --detach "$w" ${sha}
 cd "$w"
+[ ! -f scripts/sccache/ci-profile.sh ] || sh scripts/sccache/ci-profile.sh
 if [ -f .gitmodules ]; then
   submods="$(git config -f .gitmodules --get-regexp '^submodule\\..*\\.path$' 2>/dev/null || true)"
   while read -r key p; do
