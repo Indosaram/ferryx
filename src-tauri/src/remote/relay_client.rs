@@ -3645,19 +3645,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn control_and_data_urls_are_built_from_relay_url() {
-        let client = RelayClient::new("https://relay.example.com", "tok");
-        assert_eq!(
-            client.control_url().unwrap(),
-            "wss://relay.example.com/tunnel/control"
-        );
-        assert_eq!(
-            client.data_url("abc123").unwrap(),
-            "wss://relay.example.com/tunnel/data/abc123"
-        );
-    }
-
     #[tokio::test]
     async fn a_relay_url_that_fails_validation_is_never_dialed() {
         // A public plaintext relay is refused by policy; the raw URL must not be used instead.

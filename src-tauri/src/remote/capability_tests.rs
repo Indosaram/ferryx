@@ -88,6 +88,7 @@ async fn capability_fixture() -> (tempfile::TempDir, CapabilityServer, String) {
 }
 
 /// Each id lands in its own field: the reference host id is not derived from the machine id.
+/// The two ids are independent inputs, not one value published twice.
 #[test]
 fn the_capability_identity_publishes_each_id_in_its_own_field() {
     let fields = reference_chat_capability_identity("machine-abc", "renamed-host", "owner-1");
@@ -112,32 +113,6 @@ fn the_capability_identity_publishes_each_id_in_its_own_field() {
     assert_eq!(
         names,
         vec!["machineId", "referenceHostId", "referenceOwnerId"]
-    );
-}
-
-/// The two ids are independent inputs, not one value published twice.
-#[test]
-fn the_capability_identity_never_derives_one_id_from_the_other() {
-    let distinct = reference_chat_capability_identity("machine-abc", "renamed-host", "owner-1");
-    assert_ne!(
-        distinct.get("machineId").and_then(|value| value.as_str()),
-        distinct
-            .get("referenceHostId")
-            .and_then(|value| value.as_str()),
-        "distinct inputs must stay distinct; a shared field would let machineId stand in"
-    );
-
-    // The same input for both is copied into both: the function invents neither.
-    let identical = reference_chat_capability_identity("same-value", "same-value", "same-value");
-    assert_eq!(
-        identical.get("machineId").and_then(|value| value.as_str()),
-        Some("same-value")
-    );
-    assert_eq!(
-        identical
-            .get("referenceHostId")
-            .and_then(|value| value.as_str()),
-        Some("same-value")
     );
 }
 

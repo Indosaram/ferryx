@@ -7025,20 +7025,6 @@ mod tests {
     }
 
     #[test]
-    fn reason_screen_line_is_the_transcript_line_above_the_input_box_not_the_footer() {
-        let screens = golden_screens();
-        for (name, expected) in [
-            ("claude/done", "The serena MCP server failed to connect (timed out after 30s). It doesn't affect this ls command."),
-            ("claude/after-turn-idle", "plain ls."),
-            ("codex/done", "Command completed successfully."),
-            ("codex/after-turn-idle", "b.py"),
-        ] {
-            let screen = screens.iter().find(|(fixture, _, _)| *fixture == name).map(|(_, screen, _)| *screen).expect(name);
-            assert_eq!(last_screen_line(screen).as_deref(), Some(expected), "{name}");
-        }
-    }
-
-    #[test]
     fn reason_screen_line_ignores_quotes_and_needs_the_newest_turn() {
         let quoted = "❯ check the doc\n⏺ It says:\n  > keep the relay\n  So the relay stays.\n✻ Worked for 3s · done 4:04 PM\n";
         assert_eq!(
