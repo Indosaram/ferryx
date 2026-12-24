@@ -208,7 +208,7 @@ mod tests {
             q.push_back(packet);
         }
         server
-            .receive_udp_datagrams(addr, &mut recv, Some(&tx), None)
+            .receive_udp_datagrams(addr, &mut recv, Some(&tx), None, None)
             .unwrap();
         let received_nack = rx.try_recv().unwrap();
         assert_eq!(received_nack, nack);

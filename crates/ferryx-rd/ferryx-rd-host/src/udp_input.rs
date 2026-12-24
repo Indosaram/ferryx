@@ -11,14 +11,16 @@ pub(super) struct UdpInputSink<'a> {
 impl HostServer {
     /// The only consumer of a registered peer's datagrams. Socket reads are
     /// owned by `UdpRecoveryRoutes::drain`; each packet is authenticated once
-    /// with the session c2h cipher and dispatched by type, so recovery NACKs
-    /// and input batches never consume or desynchronize each other.
+    /// with the session c2h cipher and dispatched by type, so recovery NACKs,
+    /// input batches and direct path echoes never consume or desynchronize
+    /// each other. `echo` is given when the peer measures by echo.
     pub(super) fn receive_udp_datagrams(
         &self,
         peer: SocketAddr,
         cipher: &mut DatagramCipher,
         nacks: Option<&mpsc::SyncSender<ferryx_rd_proto::FrameNack>>,
         mut input: Option<UdpInputSink<'_>>,
+        mut echo: Option<&mut super::direct_path::DirectPathHost>,
     ) -> Result<(), SessionError> {
         let packets = self
             .udp_recovery
@@ -30,6 +32,16 @@ impl HostServer {
                 continue;
             };
             match header.packet_type {
+                PacketType::Ping => {
+                    let Some(direct) = echo.as_deref_mut() else {
+                        continue;
+                    };
+                    if let Some(reply) =
+                        direct.answer_echo(peer, header.packet_type, &payload, Instant::now())
+                    {
+                        super::direct_path::send_echo_reply(&self.udp_socket, peer, reply);
+                    }
+                }
                 PacketType::FrameNack => {
                     let Some(tx) = nacks else { continue };
                     let Ok(nack) = ferryx_rd_proto::FrameNack::decode(&payload) else {
@@ -198,6 +210,7 @@ mod tests {
                     echo: false,
                     permissions,
                 }),
+                None,
             )
             .unwrap();
 
