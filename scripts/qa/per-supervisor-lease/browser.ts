@@ -3,11 +3,14 @@
 //   playwright  the playwright-core folder        chromium  the browser to run
 //   link        a one-time sign-in link
 //   origin      the relay that serves the client  out       where the screenshots go
+//   chat        a chat to keep open at desktop width: writes the file `opened`, waits for the file `back`
 //   tag         their prefix                      bots      by bot id, what its row must say
 import { createRequire } from "node:module";
+import { existsSync, watch, writeFileSync } from "node:fs";
+import { basename, dirname } from "node:path";
 import type { Page } from "playwright-core";
 
-type Input = { playwright: string; chromium: string; link: string; origin: string; out: string; tag: string; bots: Record<string, string> };
+type Input = { playwright: string; chromium: string; link: string; origin: string; out: string; tag: string; bots: Record<string, string>; chat?: { thread: string; says: string; opened: string; back: string } };
 const input: Input = JSON.parse(process.argv[2]);
 const { chromium } = createRequire(import.meta.url)(input.playwright) as typeof import("playwright-core");
 const WAIT = 60_000;
@@ -67,6 +70,68 @@ async function otherWaysIn(page: Page, shot: (what: string) => Promise<unknown>)
   return found;
 }
 
+/** When `path` is there, or after `limit` ms with an error. */
+function appears(path: string, limit: number) {
+  return new Promise<void>((resolve, reject) => {
+    const end = (error?: Error) => {
+      clearTimeout(timer);
+      watcher.close();
+      error ? reject(error) : resolve();
+    };
+    const timer = setTimeout(() => end(new Error(`${path} never came`)), limit);
+    const watcher = watch(dirname(path), (_, name) => name === basename(path) && existsSync(path) && end());
+    if (existsSync(path)) end();
+  });
+}
+
+/** Whether the switcher comes with more patience, or with Retry. */
+async function laterOrRetry(page: Page, shot: (what: string) => Promise<unknown>) {
+  const switcher = page.getByTestId("supervisor-bot-switcher").first();
+  const comes = (limit: number) => switcher.waitFor({ state: "visible", timeout: limit }).then(() => true, () => false);
+  const waited = await comes(120_000);
+  const retry = page.getByRole("button", { name: /retry|try again/i });
+  const retries = await retry.count();
+  let afterRetry: boolean | null = null;
+  if (!waited && retries > 0) {
+    await retry.first().click();
+    afterRetry = await comes(30_000);
+  }
+  await shot("later");
+  return { switcherAfter120sMore: waited, retryButtons: retries, switcherAfterRetry: afterRetry };
+}
+
+/** Opens one chat while a computer is off and stays in it while that computer comes back. */
+async function chatStaysOpen(page: Page, chat: NonNullable<Input["chat"]>, refused: string[], shot: (what: string) => Promise<unknown>) {
+  const surface = page.getByTestId("supervisor-chat-surface");
+  const row = surface.locator(`[data-testid="chat-thread-row"][data-thread-id="${chat.thread}"]`);
+  if (!(await row.isVisible())) await surface.getByRole("button", { name: /back|chats/i }).first().click({ timeout: WAIT });
+  await row.click({ timeout: WAIT });
+  const reply = surface.getByText(chat.says).first();
+  await reply.waitFor({ state: "visible", timeout: WAIT });
+  const draft = surface.locator("textarea").first();
+  await draft.fill("PSL draft");
+  await surface.evaluate((node) => node.setAttribute("data-psl-mark", "1"));
+  await reply.scrollIntoViewIfNeeded();
+  await shot("chat-while-off");
+  const grant = refused.map((line) => line.split(" ")[2]).find((path) => path.endsWith("/grants"));
+  const noticed = grant
+    ? page.waitForResponse((response) => response.status() < 400 && new URL(response.url()).pathname === grant, { timeout: 300_000 }).then(() => true, () => false)
+    : Promise.resolve(false);
+  writeFileSync(chat.opened, "");
+  await appears(chat.back, 300_000);
+  const seen = await noticed;
+  await page.waitForLoadState("networkidle").catch(() => undefined);
+  await shot("chat-after-return");
+  const result = {
+    browserNoticedTheReturn: seen,
+    sameSurface: (await surface.getAttribute("data-psl-mark")) === "1",
+    replyVisible: await reply.isVisible(),
+    draft: await draft.inputValue().catch(() => null),
+  };
+  if (!result.sameSurface || !result.replyVisible || result.draft !== "PSL draft") throw new Error(`the chat did not stay open: ${JSON.stringify(result)}`);
+  return result;
+}
+
 /** Until no animation that ends is still running. */
 async function stillness(page: Page) {
   await page.waitForFunction(() => document.getAnimations().every((one) => one.playState !== "running" || one.effect?.getTiming().iterations === Infinity), undefined, { timeout: WAIT });
@@ -88,6 +153,13 @@ try {
     const errors: string[] = [];
     page.on("pageerror", (error) => errors.push(String(error).slice(0, 300)));
     const refused: string[] = [];
+    const grants: string[] = [];
+    let computersOf: unknown = null;
+    page.on("response", async (response) => {
+      const path = new URL(response.url()).pathname;
+      if (path.endsWith("/grants")) grants.push(`${response.status()} ${path.split("/").at(-2)}`);
+      if (path === "/api/account/v1/machines" && response.ok()) computersOf = JSON.stringify(await response.json().catch(() => null)).match(/"(id|machineId|machineRecordId|label|displayName|name)":"[^"]*"/g);
+    });
     page.on("response", (response) => {
       if (response.status() >= 400) refused.push(`${response.status()} ${response.request().method()} ${new URL(response.url()).pathname}`);
     });
@@ -131,14 +203,25 @@ try {
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
       if (overflow > 0) throw new Error(`the page is ${overflow} px too wide`);
       if (errors.length > 0) throw new Error("the page threw");
-      console.log(JSON.stringify({ width: name, sidebar: await sidebar(page), opened }));
+      // The Supervisor view hides the computers; the Worktrees view lists them.
+      const computers = page.getByRole("tab", { name: /^Worktrees/ }).first();
+      const hidden = !options.isMobile && (await page.getByTestId("remote-sidebar-section").count()) === 0;
+      if (hidden) {
+        await computers.click({ timeout: WAIT });
+        await page.getByTestId("remote-sidebar-section").first().waitFor({ state: "visible", timeout: WAIT });
+      }
+      const bar = await sidebar(page);
+      if (hidden) await openSupervisor(page, false);
+      const chat = input.chat && !options.isMobile ? await chatStaysOpen(page, input.chat, refused, shot) : undefined;
+      console.log(JSON.stringify({ width: name, chat, sidebar: bar, opened }));
     } catch (error) {
       failed = true;
       await shot("failed").catch(() => undefined);
       const text = (await page.locator("body").innerText().catch(() => "")).slice(0, 600);
       const seen = await sidebar(page).catch(() => null);
+      const later = options.isMobile ? null : await laterOrRetry(page, shot).catch((problem) => ({ problem: String(problem).slice(0, 300) }));
       const others = options.isMobile ? [] : await otherWaysIn(page, shot).catch((problem) => [{ problem: String(problem).slice(0, 300) }]);
-      console.log(JSON.stringify({ width: name, error: String(error).slice(0, 400), sidebar: seen, otherWaysIn: others, refused: [...new Set(refused)].slice(0, 12), text, errors }));
+      console.log(JSON.stringify({ width: name, error: String(error).slice(0, 400), sidebar: seen, later, grants: grants.slice(0, 20), computers: computersOf, otherWaysIn: others, refused: [...new Set(refused)].slice(0, 12), text, errors }));
     }
     await context.close();
   }

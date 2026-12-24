@@ -7,7 +7,7 @@
       "ssh": "psl-linux",
       "ssh_config": "~/.cache/psl-t9/ssh_config",
       "root": "/home/user/code/ferryx-wt/.evidence/per-supervisor-lease/linux",
-      "bin_dir": "/home/user/code/ferryx-wt/.evidence/per-supervisor-lease/bin/862faa6fe",
+      "bin_dir": "/home/user/code/ferryx-wt/.evidence/per-supervisor-lease/bin/abd384f7f",
       "mhc_dir": "/home/user/code/ferryx-wt/.evidence/per-supervisor-lease/bin/mhc-c96c2bfe6",
       "bin": {
         "daemon": "{bin_dir}/ferryx-cli",
@@ -27,7 +27,7 @@
     "mac": {
       "os": "darwin",
       "root": "/Volumes/T9-Mac/project/ferryx-wt/.evidence/psl-mac",
-      "bin_dir": "/Volumes/T9-Mac/project/ferryx-wt/.evidence/per-supervisor-lease/bin/b66680589",
+      "bin_dir": "/Volumes/T9-Mac/project/ferryx-wt/.evidence/per-supervisor-lease/bin/abd384f7f",
       "mhc_dir": "/Volumes/T9-Mac/project/ferryx-wt/.evidence/per-supervisor-lease/bin/mhc-c96c2bfe6",
       "bin": {
         "daemon": "{bin_dir}/ferryx-cli",
@@ -39,24 +39,24 @@
   "machines": {
     "a": {
       "host": "linux",
-      "gateway_port": 43931,
+      "gateway_port": 28831,
       "gate_port": 28811,
       "tracker_port": 28950
     },
     "b": {
       "host": "mac",
-      "gateway_port": 43932,
+      "gateway_port": 28832,
       "tracker_port": 28951
     },
     "c": {
       "host": "linux",
-      "gateway_port": 43933,
+      "gateway_port": 28833,
       "gate_port": 28813,
       "tracker_port": 28952
     },
     "d": {
       "host": "linux",
-      "gateway_port": 43934,
+      "gateway_port": 28834,
       "gate_port": 28814,
       "tracker_port": 28953
     }

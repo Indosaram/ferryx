@@ -674,12 +674,33 @@ def steps(rig):
         first = browse(rig, "first-up", {"default": "Runs on"})[0]["sidebar"]["sections"][0]["machine"]
         machine = next(one for one in rig.machines.values() if one.id == first)
         rig.measured("the first computer of the side bar", {"machine": machine.name, "all, by id": sorted((one.id, name) for name, one in rig.machines.items())})
+        bot, name = (WORK, "b") if machine.name == "a" else ("default", "a")
+        chat = web_chat(rig, rig.machine(name), bot)
+        failure = []
+
+        def look():
+            try:
+                browse(rig, "first-down", {bot: "Runs on"}, chat)
+            except Exception as error:
+                failure.append(error)
+
+        def opened():
+            return failure or rig.relay_host("exec", argv=["test", "-f", chat["opened"]], timeout=20)["rc"] == 0
+
         machine.stop()
+        looking = threading.Thread(target=look)
         try:
-            browse(rig, "first-down", {WORK if machine.name == "a" else "default": "Runs on"})
+            looking.start()
+            rig.until("the browser has the chat open", opened, 200)
         finally:
             machine.start()
-        rig.until("%s is back" % machine.name, lambda: not machine.bots().get("registryError") and all(holder(rig.machine("a"), bot) == rig.machine(name).id for bot, name in (("default", "a"), (WORK, "b"))), 200)
+            try:
+                rig.until("%s is back" % machine.name, lambda: not machine.bots().get("registryError") and all(holder(rig.machine("a"), one) == rig.machine(at).id for one, at in (("default", "a"), (WORK, "b"))), 200)
+            finally:
+                rig.relay_host("exec", argv=["touch", chat["back"]], timeout=20)
+                looking.join()
+        if failure:
+            raise failure[0]
 
     @step("bot-switch", "a changes to another bot and back: each uses its own Slack and keeps its own files", ["chat"])
     def _(rig):
@@ -898,13 +919,28 @@ def settle(rig, name, topic, texts, machines):
     need(not any(counted.values()), "%s: conflicts are still reported: %s" % (name, counted))
 
 
-def browse(rig, label, places):
+def web_chat(rig, machine, bot):
+    """One answered chat of `bot` on its holder, for the browser to keep open."""
+    ask = lambda op: machine.ask({"type": "supervisorChatV1", "supervisorId": bot, "op": op})
+    program = {"id": "psl-web", "name": "PSL web", "kind": "claude_code", "command": machine.host.python, "args": [machine.host.beside("fake_harness.py"), machine.dir + "/home/web-turns.jsonl"], "defaultModel": "claude-opus-5-5", "enabled": True}
+    made = ask({"op": "upsertHarness", "input": program})
+    need(made.get("type") != "error", "the harness was refused: %s" % json.dumps(made)[:600])
+    thread = found(ask({"op": "createThread", "input": {"title": "PSL web chat", "harnessId": "psl-web"}}), "threadId")
+    need(thread, "no thread was made")
+    answer = json.dumps(ask({"op": "sendTurn", "threadId": thread, "input": {"prompt": "say something", "requestId": "psl-web-1", "harnessId": "psl-web", "recallMemories": False}}))
+    need("PSLREPLY" in answer, "the chat was not answered: %s" % answer[:600])
+    chat = {"thread": thread, "says": "PSLREPLY", "opened": rig.relay_host.root + "/chat-opened", "back": rig.relay_host.root + "/first-back"}
+    rig.relay_host("exec", argv=["rm", "-f", chat["opened"], chat["back"]], timeout=20)
+    return chat
+
+
+def browse(rig, label, places, chat=None):
     host = rig.relay_host
     for need_ in ("playwright", "chromium"):
         if need_ not in host.bin:
             raise NotRun("no %s is configured on %s" % (need_, host.name))
-    ask = {"playwright": host.bin["playwright"], "chromium": host.bin["chromium"], "link": rig.browser_link(), "origin": rig.origin, "out": host.root, "tag": label, "bots": places}
-    done = host("exec", argv=["bun", host.root + "/browser.ts", json.dumps(ask)], timeout=400, wait=460)
+    ask = {"playwright": host.bin["playwright"], "chromium": host.bin["chromium"], "link": rig.browser_link(), "origin": rig.origin, "out": host.root, "tag": label, "bots": places, **({"chat": chat} if chat else {})}
+    done = host("exec", argv=["bun", host.root + "/browser.ts", json.dumps(ask)], timeout=900, wait=960)
     for line in done["out"].splitlines():
         rig.measured("browser", line)
     rig.measured("screenshots", "%s:%s/%s-*.png" % (host.name, host.root, label))
@@ -924,6 +960,46 @@ def finish(rig):
             need(not work["crossed"], "%s: %s" % (host.name, work))
 
 
+def slow_syncs(rig, machine, millis):
+    """Every fsync and rename of the daemon takes longer, as on a busy disk, so saves that may overlap do. Needs strace; it ends with the daemon."""
+    pid = json.loads(machine.host("exec", argv=["cat", machine.host.root + "/procs.json"], timeout=20)["out"])[machine.name]["pid"]
+    trace = "setsid strace -f -qq -o /dev/null -e trace=fsync,rename -e inject=fsync,rename:delay_enter=%d -p %d >/dev/null 2>&1 &" % (millis * 1000, pid)
+    machine.host("exec", argv=["bash", "-c", trace], timeout=20)
+    rig.until("the syncs of %s are slowed by %d ms" % (machine.name, millis), lambda: re.search(r"TracerPid:\s+[1-9]", machine.host("exec", argv=["cat", "/proc/%d/status" % pid], timeout=20)["out"]), 20)
+
+
+def first_moves(args):
+    """The first move of `default` to c, each time from new homes and a new relay store."""
+    outcomes = []
+    for turn in range(1, args.first_moves + 1):
+        rig = Rig(load_config(args.config, args.set), args.log)
+        rig.say("FIRST MOVE %d of %d, %s" % (turn, args.first_moves, " ".join(sys.argv[1:])))
+        steps(rig)
+
+        @rig.step("first-move", "a gives `default` to c for the first time", ["sync-ready"])
+        def _(rig):
+            a, c = rig.machine("a"), rig.machine("c")
+            if args.slow_sync:
+                slow_syncs(rig, c, args.slow_sync)
+            started = time.monotonic()
+            moved = a.cli("supervisor", "bots", "move", "default", "--to", c.id, "--json", ok=False)
+            rig.measured("the first move answered after %.1f s" % (time.monotonic() - started), moved)
+            need(moved["_rc"] == 0, "the first move failed: %s" % moved)
+            rig.until("c holds default and runs it", lambda: holder(c, "default") == c.id and role(c) == ("holder", True), 200)
+
+        rig.step("unharmed", "the owner's daemons run on and his memory lost and gained nothing", ["baseline"])(finish)
+        try:
+            rig.run_steps({"binaries", "baseline", "relay", "enroll", "start", "host", "sync-ready", "first-move", "unharmed"})
+        finally:
+            rig.clean()
+        outcomes.append(" ".join(part for part in (rig.results["first-move"][0], rig.results["first-move"][2]) if part))
+    for turn, outcome in enumerate(outcomes, 1):
+        rig.say("  first move %d: %s" % (turn, outcome))
+    passed = sum(outcome == "PASS" for outcome in outcomes)
+    rig.say("FIRST MOVES %d of %d held" % (passed, len(outcomes)))
+    return 0 if passed == len(outcomes) else 1
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", required=True)
@@ -931,7 +1007,11 @@ def main():
     parser.add_argument("--log", required=True)
     parser.add_argument("--only", help="run these steps only, by name; the others are reported as not run")
     parser.add_argument("--keep", action="store_true", help="leave the machines running for a look; the next run stops them")
+    parser.add_argument("--first-moves", type=int, metavar="N", help="only repeats the first move of `default` to c, N times from a fresh start")
+    parser.add_argument("--slow-sync", type=int, metavar="MS", help="with --first-moves: every fsync and rename of c takes this much longer")
     args = parser.parse_args()
+    if args.first_moves:
+        sys.exit(first_moves(args))
     rig = Rig(load_config(args.config, args.set), args.log)
     rig.say("RUN %s of %s" % (rig.run, " ".join(sys.argv[1:])))
     steps(rig)
