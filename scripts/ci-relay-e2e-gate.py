@@ -14,7 +14,7 @@ import sys
 TARGETS = (
     "attach_handshake_hides_sentinel_from_relay",
     "relay_pairing_generation_regression",
-
+    "relay_two_node",
 )
 SGR = re.compile(r"\x1b\[[0-9;]*m")
 RUNNING = re.compile(r"^\s*Running tests[/\\](?P<name>[A-Za-z0-9_]+)\.rs\b")
@@ -25,7 +25,8 @@ RESULT = re.compile(
 
 
 def command(targets):
-    args = ["cargo", "test", "--manifest-path", "src-tauri/Cargo.toml", "--no-fail-fast"]
+    args = ["cargo", "test", "--manifest-path", "src-tauri/Cargo.toml", "--features", "server",
+            "--no-fail-fast"]
     for target in targets:
         args += ["--test", target]
     return args + ["--", "--test-threads=1"]

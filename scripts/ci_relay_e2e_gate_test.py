@@ -39,7 +39,8 @@ class RelayE2EGateTests(unittest.TestCase):
         result = self.run_gate([("a", summary(3)), ("b", summary(2))])
         self.assertEqual(result.returncode, 0, result.stderr)
         argv = json.loads(result.stdout.splitlines()[0])
-        self.assertEqual(argv[:5], ["test", "--manifest-path", "src-tauri/Cargo.toml", "--no-fail-fast", "--test"])
+        self.assertEqual(argv[:7], ["test", "--manifest-path", "src-tauri/Cargo.toml", "--features", "server",
+                                    "--no-fail-fast", "--test"])
         self.assertIn("a", argv)
         self.assertIn("b", argv)
         self.assertNotIn("--skip", argv)
