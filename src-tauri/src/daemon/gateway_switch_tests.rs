@@ -77,10 +77,15 @@ impl Gateway {
 
     /// `mode` is live, saved and serving an authorized device on the fixed port.
     async fn assert_serves(&self, mode: RemoteNetworkMode) {
+        assert_eq!(self.saved()["mode"], serde_json::to_value(mode).unwrap());
+        self.assert_live(mode).await;
+    }
+
+    /// `mode` is live and serving an authorized device on the fixed port.
+    async fn assert_live(&self, mode: RemoteNetworkMode) {
         let state = &self.server.remote_state;
         assert_eq!(state.config.read().mode, mode);
         assert_eq!(state.config.read().port, self.port);
-        assert_eq!(self.saved()["mode"], serde_json::to_value(mode).unwrap());
         assert!(*state.is_running.read());
         assert_eq!(
             state.bound_address.read().as_deref(),
@@ -266,4 +271,35 @@ async fn an_invalid_relay_is_refused_before_the_running_gateway_is_touched() {
         "the listener was not restarted"
     );
     gateway.assert_serves(RemoteNetworkMode::LocalNetwork).await;
+}
+
+/// A full or read-only data directory must not cost a headless host its gateway at boot. A
+/// switch the user asks for reports the save error and leaves the saved mode running.
+#[tokio::test]
+async fn a_config_that_cannot_be_saved_never_stops_a_restored_gateway() {
+    let _guard = DIRECT_GATE_TEST_MUTEX.lock().await;
+    let gateway = Gateway::new().await;
+    let state = &gateway.server.remote_state;
+    *state.config.write() = gateway.config(RemoteNetworkMode::Relay);
+    // No platform replaces a directory with the config file, not even for root.
+    let config_path = gateway.root.path().join("config.json");
+    let _ = std::fs::remove_file(&config_path);
+    std::fs::create_dir(&config_path).unwrap();
+    assert!(state.persist_config().is_err());
+
+    let restored = gateway
+        .server
+        .restore_remote_gateway_once(gateway.port)
+        .await;
+
+    assert_eq!(restored, None);
+    gateway.assert_live(RemoteNetworkMode::Relay).await;
+
+    let error = gateway
+        .switch(RemoteNetworkMode::LocalNetwork)
+        .await
+        .expect_err("the new mode cannot be saved");
+
+    assert!(error.contains("Failed to persist"), "{error}");
+    gateway.assert_live(RemoteNetworkMode::Relay).await;
 }
