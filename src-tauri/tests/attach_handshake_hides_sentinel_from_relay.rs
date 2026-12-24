@@ -1,3 +1,5 @@
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ferryx_lib::paired_host::attach::attach_relay_session;
 use ferryx_lib::remote::attach_crypto::WebSocketByteStream;

@@ -1,3 +1,6 @@
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
+
 #[cfg(target_os = "macos")]
 fn main() {
     use ferryx_lib::native_terminal::platform::macos::configure_window_background;

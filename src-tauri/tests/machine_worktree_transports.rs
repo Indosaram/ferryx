@@ -1,6 +1,8 @@
 //! Actual owning Git service through forced relay and DaemonClient UDS.
 //! The exact-selected child contains every async task in one owned runtime.
 #![cfg(unix)]
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 #[path = "support/e2e_device.rs"]
 mod e2e_device;
 use e2e_device::PairedDevice;

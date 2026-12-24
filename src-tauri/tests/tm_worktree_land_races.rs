@@ -6,6 +6,8 @@
 //! global git config, shell profiles or data directory. No test sleeps: ordering comes from
 //! sequential calls, injected millisecond clocks and the Land IO seam.
 
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use ferryx_lib::attribution::NOTES_REF;
 use ferryx_lib::daemon::git_shim_install::{
     bypass_log_path, classify_login_shell_git, git_shims_dir, install_git_shims, resolve_real_git,

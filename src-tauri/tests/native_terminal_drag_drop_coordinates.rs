@@ -5,6 +5,8 @@
 
 #![cfg(all(feature = "native-terminal", target_os = "macos"))]
 
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use ferryx_lib::native_terminal::platform::macos::FerryxNativeTerminalView;
 
 #[test]
