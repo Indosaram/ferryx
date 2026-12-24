@@ -835,7 +835,10 @@ mod tests {
         assert_eq!(parsed_control["controlId"], "model");
         assert_eq!(parsed_control["valueId"], "sonnet");
         assert_eq!(parsed_control["registryId"], "claude");
-        assert_eq!(parsed_control["target"]["backendSessionId"], "owner-session-9");
+        assert_eq!(
+            parsed_control["target"]["backendSessionId"],
+            "owner-session-9"
+        );
         assert!(parsed_control.get("params").is_none());
 
         let resolve_body = mutation_body(

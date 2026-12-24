@@ -61,15 +61,7 @@ async fn spawn_isolated_shell_in(state: &Arc<RemoteGatewayState>, dir: PathBuf) 
             .map_err(|err| crate::ipc::IpcError::internal(err.to_string()))?;
         let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
         cmd.cwd(&canonical);
-        Ok(terminal.spawn_in_worktree_resolved(
-            session_id,
-            cmd,
-            80,
-            24,
-            canonical,
-            None,
-            None,
-        )?)
+        Ok(terminal.spawn_in_worktree_resolved(session_id, cmd, 80, 24, canonical, None, None)?)
     })
     .await
     .expect("spawn isolated test pane in tempdir");
@@ -128,7 +120,10 @@ async fn desktop_local_file_stage_registers_in_daemon_and_submits_without_404() 
         .expect("mentionText")
         .to_string();
     assert!(
-        mention.starts_with(&format!("@{}/", reference_files::REFERENCE_STAGING_DIR_NAME)),
+        mention.starts_with(&format!(
+            "@{}/",
+            reference_files::REFERENCE_STAGING_DIR_NAME
+        )),
         "{mention}"
     );
 
@@ -347,7 +342,10 @@ fn search_workspace_files_uses_git_ls_files_and_respects_gitignore() {
         .status();
 
     let results = search_workspace_files(repo, ".rs", 40);
-    assert!(results.contains(&"src/tracked.rs".to_string()), "{results:?}");
+    assert!(
+        results.contains(&"src/tracked.rs".to_string()),
+        "{results:?}"
+    );
     assert!(
         results.contains(&"src/untracked.rs".to_string()),
         "{results:?}"

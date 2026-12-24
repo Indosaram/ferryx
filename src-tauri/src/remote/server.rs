@@ -11344,7 +11344,13 @@ fn git_ls_workspace_files(root: &Path) -> Option<Vec<String>> {
     let mut child = crate::util::no_window_command("git")
         .arg("-C")
         .arg(root)
-        .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -11440,8 +11446,7 @@ fn walk_workspace_files(root: &Path) -> Vec<String> {
 
 pub(crate) fn search_workspace_files(root: &Path, query: &str, limit: usize) -> Vec<String> {
     let cap = limit.clamp(1, REFERENCE_WORKSPACE_FILES_MAX_LIMIT);
-    let mut candidates =
-        git_ls_workspace_files(root).unwrap_or_else(|| walk_workspace_files(root));
+    let mut candidates = git_ls_workspace_files(root).unwrap_or_else(|| walk_workspace_files(root));
     candidates.sort();
     candidates.dedup();
     let needle = query.trim().to_ascii_lowercase();
@@ -12800,7 +12805,11 @@ pub(crate) async fn desktop_reference_chat_file(
     let response = DESKTOP_REFERENCE_TRUST
         .scope(
             desktop_reference_device(),
-            desktop_reference_chat_file_route(Arc::clone(state), session_id.to_string(), op.clone()),
+            desktop_reference_chat_file_route(
+                Arc::clone(state),
+                session_id.to_string(),
+                op.clone(),
+            ),
         )
         .await;
     let status = response.status().as_u16();

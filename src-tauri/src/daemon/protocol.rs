@@ -5726,7 +5726,10 @@ mod tests {
             );
             assert_eq!(kind.is_read(), expected_read, "{kind:?}");
         }
-        assert_eq!(DESKTOP_REFERENCE_CHAT_V2_CAPABILITY, "desktopReferenceChatV2");
+        assert_eq!(
+            DESKTOP_REFERENCE_CHAT_V2_CAPABILITY,
+            "desktopReferenceChatV2"
+        );
     }
 
     #[test]

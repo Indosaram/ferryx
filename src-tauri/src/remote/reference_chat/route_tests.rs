@@ -6427,7 +6427,8 @@ async fn reference_chat_image_route_decodes_claude_image_and_caps_at_10mib() {
 
     let small_png = b"\x89PNG\r\n\x1a\n";
     let small_b64 = base64::engine::general_purpose::STANDARD.encode(small_png);
-    let oversized_bytes = vec![0x42u8; crate::scoped_contracts::ATTACHMENT_MAX_FILE_BYTES as usize + 16];
+    let oversized_bytes =
+        vec![0x42u8; crate::scoped_contracts::ATTACHMENT_MAX_FILE_BYTES as usize + 16];
     let oversized_b64 = base64::engine::general_purpose::STANDARD.encode(&oversized_bytes);
     let jsonl = format!(
         concat!(
@@ -6558,7 +6559,9 @@ async fn reference_chat_workspace_files_route_searches_and_bounds_results() {
     let capped = crate::remote::server::search_workspace_files(&worktree, "", 200);
     assert_eq!(capped.len(), 40);
     assert!(capped.iter().all(|path| !path.contains("node_modules")));
-    assert!(capped.iter().all(|path| !path.contains(".ferryx-worktrees")));
+    assert!(capped
+        .iter()
+        .all(|path| !path.contains(".ferryx-worktrees")));
     assert!(capped.iter().all(|path| !path.contains("target/")));
 
     fixture.server.stop().await;
