@@ -29,7 +29,10 @@ fn poc_binary_path() -> &'static std::path::Path {
         let output = cargo.output().expect("run cargo build");
         let stderr = String::from_utf8_lossy(&output.stderr);
         let errors = stderr.find("\nerror").map_or(&*stderr, |at| &stderr[at..]);
-        assert!(output.status.success(), "cargo build of the POC failed:{errors}");
+        assert!(
+            output.status.success(),
+            "cargo build of the POC failed:{errors}"
+        );
         String::from_utf8(output.stdout)
             .expect("cargo messages are UTF-8")
             .lines()
