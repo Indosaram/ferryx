@@ -5,6 +5,10 @@ use ferryx_lib::account::service::AccountState;
 use ferryx_lib::account::store::{now_secs, token_hash, AccountStore, LoginCodeRecord};
 use serde_json::{json, Value};
 
+#[path = "support/account_store_scan.rs"]
+mod account_store_scan;
+use account_store_scan::persisted;
+
 struct FailingMailer;
 
 impl Mailer for FailingMailer {
@@ -70,20 +74,6 @@ fn code_from(text: &str) -> String {
         .expect("code param")
         .trim()
         .to_string()
-}
-
-/// Whether any file of the store (database, journal or lock) holds `needle`.
-fn persisted(data_dir: &std::path::Path, needle: &str) -> bool {
-    std::fs::read_dir(data_dir)
-        .expect("data dir")
-        .map(|entry| entry.expect("data dir entry").path())
-        .filter(|path| path.is_file())
-        .any(|path| {
-            std::fs::read(path)
-                .expect("store file")
-                .windows(needle.len())
-                .any(|window| window == needle.as_bytes())
-        })
 }
 
 #[tokio::test]
