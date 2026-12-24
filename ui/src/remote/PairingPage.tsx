@@ -90,7 +90,10 @@ function pairingRefusalMessage(status: number, code: string | null, remaining: n
 
 type PairingPageProps = {
   /** Stores the paired host; throwing PairingCompletionError reports the answer as an error. */
-  onPaired: (token: string, metadata?: { machineId?: unknown; displayName?: unknown }) => void | Promise<void>;
+  onPaired: (
+    token: string,
+    metadata?: { machineId?: unknown; displayName?: unknown; homeOrigin?: unknown; routeEpoch?: unknown },
+  ) => void | Promise<void>;
   /** Leaves the pairing page once the stored pairing has shown its success tick. */
   onContinue: () => void;
   transportUrl?: string;
@@ -148,7 +151,12 @@ export const PairingPage: React.FC<PairingPageProps> = ({ onPaired, onContinue, 
       }
 
       const data = await res.json();
-      await onPaired(data.token, { machineId: data.machineId, displayName: data.displayName });
+      await onPaired(data.token, {
+        machineId: data.machineId,
+        displayName: data.displayName,
+        homeOrigin: data.homeOrigin,
+        routeEpoch: data.routeEpoch,
+      });
       setPaired(true);
     } catch (err: unknown) {
       if (err instanceof PairingCompletionError) {

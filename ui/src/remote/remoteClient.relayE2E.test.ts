@@ -182,7 +182,7 @@ describe("relay end-to-end encryption", () => {
     };
     expect(relayE2EState(host, RELAY)).toBe(REPAIR_REQUIRED);
     expect(relayE2EState({ ...host, attachPublicKey: "key", enrollmentEpoch: "7" }, RELAY)).toBe("e2e");
-    expect(relayE2EState(host, "http://192.168.1.20:7777")).toBe("direct");
+    expect(relayE2EState(host, "http://192.168.1.20:7777", "http://192.168.1.20:7777")).toBe("direct");
   });
 
   it("rejects a plaintext 426 E2E_REQUIRED answer with RelayRepairRequiredError", async () => {

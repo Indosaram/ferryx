@@ -160,7 +160,9 @@ describe("RemoteApp pairing entry", () => {
     window.history.replaceState(null, "", "/pair?relay=1");
     const fetchMock = vi.fn<typeof fetch>(async (input) => {
       if (String(input).includes("/api/v1/pair/exchange")) {
-        return Response.json({ token: "relay-token", machineId: "m-9", displayName: "Desk" });
+        return Response.json({
+          token: "relay-token", machineId: "m-9", displayName: "Desk", homeOrigin: "https://node-1.relay.example.com", routeEpoch: 4,
+        });
       }
       return new Response("{}", { status: 404 });
     });
@@ -175,6 +177,8 @@ describe("RemoteApp pairing entry", () => {
     expect(fetchMock).toHaveBeenCalledWith("/api/v1/pair/exchange", expect.objectContaining({ method: "POST" }));
     expect(state.activeHostId).toBe(key);
     expect(state.hosts[key]?.deviceToken).toBe("relay-token");
+    // The home it named is kept beside the canonical identity.
+    expect(state.hosts[key]).toMatchObject({ relayOrigin: origin, homeOrigin: "https://node-1.relay.example.com", routeEpoch: 4 });
     expect(localStorage.getItem(`ferryx_remote_token_local:${origin}`)).toBeNull();
     await waitFor(() => expect(window.location.pathname).toBe("/"));
     expect(window.location.search).toBe("");

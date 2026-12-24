@@ -17,6 +17,7 @@ import { TunnelError, type TunnelResponse, type TunnelTransport } from "./attach
 import { suggestDeviceName } from "./deviceIdentity";
 import { HOST_UNKNOWN, isHostUnknownError, userFacingCode, userFacingError } from "./userFacingError";
 import { getOrCreateInstallationId } from "../lib/storageKeys";
+import { accountHomeRelayRoute, dialRelay } from "../lib/homeRelay";
 import { isOpaqueMachineId, machineDisplayLabel } from "../lib/machineLabel";
 import { type RemoteContextOption } from "./RemoteSessionList";
 import {
@@ -416,17 +417,23 @@ export function useAccountWorktrees(
         : await requestGrant(relayUrl, accountSessionToken!, machine, attachKey.publicKey, { grantScope: "machine" });
       if (!isAlive()) return null;
 
-      const session = await allocateSession(relayUrl, accountSessionToken!, machine.machineId);
-      if (!isAlive()) return null;
-
-      const tunnel = await openTunnel({
-        relayOrigin: (grant ? grant.relayOrigin : cached!.relayOrigin) || relayUrl,
-        machineId: machine.machineId,
-        enrollmentEpoch: machine.enrollmentEpoch,
-        machineAttachPublicKey: grant ? grant.machineAttachPublicKey : cached!.machineAttachPublicKey,
-        localKeyPair: attachKey,
-        sessionId: session.sessionId,
+      const canonicalOrigin = (grant ? grant.relayOrigin : cached!.relayOrigin) || relayUrl;
+      const tunnel = await dialRelay({
+        relayOrigin: relayUrl,
+        route: accountHomeRelayRoute(relayUrl, machine.machineId),
+        allocate: (origin) => allocateSession(origin, accountSessionToken!, machine.machineId),
+        open: (origin, sessionId) => isAlive()
+          ? openTunnel({
+            relayOrigin: origin === relayUrl ? canonicalOrigin : origin,
+            machineId: machine.machineId,
+            enrollmentEpoch: machine.enrollmentEpoch,
+            machineAttachPublicKey: grant ? grant.machineAttachPublicKey : cached!.machineAttachPublicKey,
+            localKeyPair: attachKey,
+            sessionId,
+          })
+          : null,
       });
+      if (!tunnel) return null;
       if (!isAlive()) {
         try {
           tunnel.close();

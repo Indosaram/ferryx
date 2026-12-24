@@ -14038,6 +14038,8 @@ pub(crate) mod tests {
         for (endpoint, send_origin) in [
             ("/api/v1/pair/exchange", false),
             ("/api/v1/pair/exchange", true),
+            // A home node is asked for this one from a page of the canonical relay.
+            ("/api/v1/attach/session", true),
             ("/host/m1/api/v1/workspace/state", false),
             ("/host/m1/api/v1/workspace/state", true),
         ] {
@@ -14115,6 +14117,25 @@ pub(crate) mod tests {
             Some("86400")
         );
 
+        server.abort();
+    }
+
+    /// The page dials home nodes, which are other origins (`https://` and `wss://` under
+    /// `*.ferryx.dev`). No content security policy means no limit; one added later has to
+    /// allow them.
+    #[tokio::test]
+    async fn the_relay_page_may_connect_to_a_home_node() {
+        let (base, server) = spawn_test_relay().await;
+        let page = reqwest::get(base.replace("ws://", "http://"))
+            .await
+            .expect("the relay serves its page");
+        assert_eq!(page.status(), reqwest::StatusCode::OK);
+        let headers = page.headers().clone();
+        let content_type = headers["content-type"].to_str().unwrap();
+        assert!(content_type.contains("text/html"));
+        assert!(headers.get("content-security-policy").is_none());
+        let html = page.text().await.unwrap().to_ascii_lowercase();
+        assert!(!html.contains("content-security-policy"));
         server.abort();
     }
 
