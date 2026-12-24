@@ -18,10 +18,6 @@ fn stop_takeover(at: &'static str) -> Arc<TakeoverStop> {
     stop
 }
 
-fn stop_no_takeover() {
-    TAKEOVER_STOP.with(|slot| *slot.borrow_mut() = None);
-}
-
 impl Leased {
     fn a_home(&self) -> std::path::PathBuf {
         self.machine.home.path().to_owned()
@@ -138,7 +134,6 @@ async fn a_bot_given_up_during_its_import_is_handed_on_as_it_was_received() {
             leased.host_until(&stop).await;
 
             leased.ask(next.clone()).await.unwrap();
-            stop_no_takeover();
             let release = leased.last_release_of_b();
             assert_eq!(release.checkpoint_id, Some(received), "{case}");
             let (ran, reason) = leased.next_machine_runs(b.path()).await;
@@ -159,7 +154,6 @@ async fn a_failed_import_never_turns_the_older_copy_into_the_newest_state() {
     leased.host_until(&stop).await;
     let staged = staged_database(&work_database(b.path())).unwrap();
     std::fs::write(&staged, "no database").unwrap();
-    stop_no_takeover();
     stop.go_on.notify_one();
     let mut followed = lease_followed().subscribe();
     let _ = tokio::time::timeout(LIMIT, followed.wait_for(|followed| *followed))
@@ -202,7 +196,6 @@ async fn a_takeover_cut_short_by_a_kill_is_finished_after_the_restart() {
         let stop = stop_takeover(at);
         leased.host_until(&stop).await;
         die_for_test().await;
-        stop_no_takeover();
 
         leased.start_again(b.path()).await;
         assert_eq!(ran_on(b.path()).as_deref(), Some("machine A"), "{at}");

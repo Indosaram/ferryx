@@ -644,7 +644,7 @@ async fn take_over_state(launch: HubLaunch) -> Option<HubLaunch> {
 
 #[cfg(test)]
 thread_local! {
-    /// Where a takeover on this test thread stops, until the test lets it go on.
+    /// Where the next takeover on this test thread stops, until the test lets it go on.
     pub(super) static TAKEOVER_STOP: std::cell::RefCell<Option<Arc<TakeoverStop>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -658,8 +658,9 @@ pub(super) struct TakeoverStop {
 
 #[cfg(test)]
 pub(crate) async fn takeover_reaches(point: &str) {
-    let stop = TAKEOVER_STOP.with(|stop| stop.borrow().clone());
-    if let Some(stop) = stop.filter(|stop| stop.at == point) {
+    // One takeover only: a later one, such as another bot's, has nobody to let it go on.
+    let stop = TAKEOVER_STOP.with(|stop| stop.borrow_mut().take_if(|stop| stop.at == point));
+    if let Some(stop) = stop {
         stop.reached.notify_one();
         stop.go_on.notified().await;
     }
