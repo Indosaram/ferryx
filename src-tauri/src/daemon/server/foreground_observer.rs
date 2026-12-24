@@ -167,7 +167,10 @@ impl DaemonServer {
     /// [`FOREGROUND_ACTIVITY_TRAIL`]; a marker change is listed at once, and the activity itself
     /// asks for one listing once it settles, at most one per [`FOREGROUND_LISTING_INTERVAL`] per
     /// pane (the only listings ConPTY gets). A pane that does nothing costs nothing.
-    pub(super) fn spawn_foreground_observer_with(self: &Arc<Self>, capture: ProcessSnapshotCapture) {
+    pub(super) fn spawn_foreground_observer_with(
+        self: &Arc<Self>,
+        capture: ProcessSnapshotCapture,
+    ) {
         let server = Arc::downgrade(self);
         let mut activity = self.terminal_service.output_hub().subscribe_activity();
         tokio::spawn(async move {

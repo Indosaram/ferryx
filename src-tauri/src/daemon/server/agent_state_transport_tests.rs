@@ -14,8 +14,7 @@ fn transport_token_matches_only_the_exact_credential() {
 #[test]
 fn transport_token_is_read_from_the_request_line() {
     assert_eq!(
-        transport_token_from_line(r#"{"type":"handshake","version":5,"token":"abc"}"#)
-            .as_deref(),
+        transport_token_from_line(r#"{"type":"handshake","version":5,"token":"abc"}"#).as_deref(),
         Some("abc")
     );
     assert_eq!(
@@ -294,8 +293,7 @@ fn rendezvous_publish_writes_the_port_and_the_token_as_one_file() {
     fs::create_dir_all(&runtime_dir).expect("create rendezvous dir");
     clear_stale_agent_state_rendezvous(&runtime_dir);
 
-    publish_agent_state_rendezvous(&runtime_dir, 41_234, "token-abc")
-        .expect("publish rendezvous");
+    publish_agent_state_rendezvous(&runtime_dir, 41_234, "token-abc").expect("publish rendezvous");
     let record = runtime_dir.join(AGENT_STATE_RENDEZVOUS_FILE);
     assert_eq!(
         fs::read_to_string(&record).expect("read published rendezvous"),

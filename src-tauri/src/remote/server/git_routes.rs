@@ -41,12 +41,13 @@ pub(super) fn checkout_write_target<T: serde::de::DeserializeOwned>(
     Ok((workspace_id, slug, request))
 }
 
-pub(super) async fn companion_store() -> Result<Arc<crate::remote::companion_state::CompanionStateStore>, Response> {
+pub(super) async fn companion_store(
+) -> Result<Arc<crate::remote::companion_state::CompanionStateStore>, Response> {
     let data_dir = ferryx_data_dir()?;
     crate::ipc::run_blocking(move || {
-        crate::remote::companion_state::CompanionStateStore::open(crate::attribution::companion_state_path(
-            &data_dir,
-        ))
+        crate::remote::companion_state::CompanionStateStore::open(
+            crate::attribution::companion_state_path(&data_dir),
+        )
         .map(Arc::new)
         .map_err(crate::ipc::IpcError::internal)
     })
@@ -289,7 +290,9 @@ pub(super) struct RemoteConfirmedWriteBody {
 }
 
 /// The paired phone as a write caller; a missing receipt id is an empty one, which never matches.
-pub(super) fn phone_origin(approval_receipt_id: Option<String>) -> crate::ipc::github_pr_write::CallerOrigin {
+pub(super) fn phone_origin(
+    approval_receipt_id: Option<String>,
+) -> crate::ipc::github_pr_write::CallerOrigin {
     crate::ipc::github_pr_write::CallerOrigin::PhoneE2e {
         approval_receipt_id: approval_receipt_id.unwrap_or_default(),
     }
@@ -310,11 +313,14 @@ pub(super) async fn worktree_land_route(
             Ok(target) => target,
             Err(response) => return response,
         };
-    let approvals =
-        match phone_approvals(&state, device, crate::remote::approval_receipts::ApprovalOp::Land) {
-            Ok(approvals) => approvals,
-            Err(response) => return response,
-        };
+    let approvals = match phone_approvals(
+        &state,
+        device,
+        crate::remote::approval_receipts::ApprovalOp::Land,
+    ) {
+        Ok(approvals) => approvals,
+        Err(response) => return response,
+    };
     let store = match companion_store().await {
         Ok(store) => store,
         Err(response) => return response,
