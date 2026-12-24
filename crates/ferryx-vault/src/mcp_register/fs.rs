@@ -57,17 +57,7 @@ fn resolve_mhc_config_path(home: &Path, isolated: bool) -> PathBuf {
             return PathBuf::from(dir).join("mcp.json");
         }
     }
-    let maho_dir = home.join(".maho").join("agent");
-    let maho_file = maho_dir.join("mcp.json");
-    if maho_file.exists() || maho_dir.is_dir() {
-        return maho_file;
-    }
-    let omo_dir = home.join(".omo").join("agent");
-    let omo_file = omo_dir.join("mcp.json");
-    if omo_file.exists() || omo_dir.is_dir() {
-        return omo_file;
-    }
-    maho_file
+    home.join(".omo").join("agent").join("mcp.json")
 }
 
 /// Resolves the stable `ferryx-cli` alias written into MCP configs.
