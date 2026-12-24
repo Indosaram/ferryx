@@ -1,141 +1,14 @@
-use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
-use serde_json::json;
-use thiserror::Error;
+//! The backend's terminal layer. The local core lives in `ferryx-terminal`; this module keeps the
+//! service, the paired and remote adapters and the agent startup policy, and connects them to it.
 
-#[derive(Error, Debug)]
-pub enum PtyError {
-    #[error("PTY session '{0}' not found")]
-    SessionNotFound(String),
+use std::path::{Path, PathBuf};
 
-    #[error("Failed to create PTY: {0}")]
-    PtyCreationError(String),
-
-    #[error("Failed to spawn process: {0}")]
-    SpawnError(String),
-
-    #[error("PTY I/O error: {0}")]
-    IoError(String),
-
-    #[error("PTY input failed after {bytes_written} bytes: {message}")]
-    InputError {
-        bytes_written: usize,
-        message: String,
-    },
-
-    #[error(transparent)]
-    RemoteInput(#[from] remote::RemoteFailure),
-
-    #[error("PTY resize error: {0}")]
-    ResizeError(String),
-
-    #[error("PTY kill error: {0}")]
-    KillError(String),
-
-    /// The daemon-wide scrollback budget admits no further session. `limit` is
-    /// `floor(budget_bytes / min_session_bytes)`: a session beyond it is refused rather than
-    /// admitted with a silent zero-history allotment.
-    #[error(
-        "SESSION_CAPACITY_EXHAUSTED: this daemon admits at most {limit} concurrent sessions \
-         (scrollback budget {budget_bytes} bytes / {min_session_bytes} bytes minimum history)"
-    )]
-    SessionCapacityExhausted {
-        limit: usize,
-        budget_bytes: usize,
-        min_session_bytes: usize,
-    },
-
-    /// The durable admission log cannot be trusted, so no create is admitted.
-    ///
-    /// This is a refusal, not a transient failure: a damaged log hides an unknown number of
-    /// reservations, so admitting would mean guessing the count.
-    #[error("ADMISSION_STORE_UNUSABLE: {0}")]
-    AdmissionStoreUnusable(String),
-
-    #[error("Channel error: {0}")]
-    ChannelError(String),
-
-    #[error("General error: {0}")]
-    Other(String),
-}
-
-impl PtyError {
-    /// A refused admission is either the budget's typed capacity error or an unusable store.
-    ///
-    /// The second arm is not retryable and is not "unknown": the daemon cannot know its own
-    /// reservation count, so the create is refused rather than admitted against a guess.
-    pub fn from_admission_refusal(refusal: admission_store::AdmissionRefusal) -> Self {
-        match refusal {
-            admission_store::AdmissionRefusal::Capacity(error) => error,
-            admission_store::AdmissionRefusal::StoreUnusable(error) => {
-                Self::AdmissionStoreUnusable(error.to_string())
-            }
-        }
-    }
-}
-
-impl From<PtyError> for IpcError {
-    fn from(error: PtyError) -> Self {
-        if let PtyError::InputError {
-            bytes_written,
-            message,
-        } = error
-        {
-            return Self::new(IpcErrorCode::PtyIoError, message).with_details(json!({
-                "inputWritten": bytes_written > 0,
-                "bytesWritten": bytes_written,
-                "partial": bytes_written > 0,
-            }));
-        }
-        // The pane the user asked for was refused, not a transport failure: it keeps its own code
-        // so the UI can say why, with the limit in details. The message is the PTY error's own, so
-        // the code and the sentence a log reader greps for cannot drift apart.
-        if let PtyError::SessionCapacityExhausted {
-            limit,
-            budget_bytes,
-            min_session_bytes,
-        } = &error
-        {
-            return Self::new(IpcErrorCode::SessionCapacityExhausted, error.to_string())
-                .with_details(json!({
-                    "limit": limit,
-                    "budgetBytes": budget_bytes,
-                    "minSessionHistoryBytes": min_session_bytes,
-                }));
-        }
-        if let PtyError::AdmissionStoreUnusable(detail) = &error {
-            return Self::new(IpcErrorCode::AdmissionStoreUnusable, error.to_string())
-                .with_details(json!({ "detail": detail }));
-        }
-        let code = match error {
-            PtyError::SessionNotFound(_) => IpcErrorCode::SessionNotFound,
-            PtyError::PtyCreationError(_) => IpcErrorCode::PtyCreationError,
-            PtyError::SpawnError(_) => IpcErrorCode::PtySpawnError,
-            PtyError::IoError(_) | PtyError::InputError { .. } => IpcErrorCode::PtyIoError,
-            PtyError::ResizeError(_) => IpcErrorCode::PtyResizeError,
-            PtyError::KillError(_) => IpcErrorCode::PtyKillError,
-            PtyError::ChannelError(_) => IpcErrorCode::ChannelError,
-            PtyError::SessionCapacityExhausted { .. } => IpcErrorCode::SessionCapacityExhausted,
-            PtyError::AdmissionStoreUnusable(_) => IpcErrorCode::AdmissionStoreUnusable,
-            PtyError::Other(_) | PtyError::RemoteInput(_) => IpcErrorCode::InternalError,
-        };
-        Self::new(code, error.to_string())
-    }
-}
-
-pub mod admission_store;
 pub(crate) mod continue_startup;
-pub(crate) mod foreground;
 pub mod launch_startup;
 pub mod manual_ssh;
-pub(crate) mod metrics;
-pub mod output_hub;
 pub mod paired_daemon;
 pub mod paired_runtime;
-pub mod preferences;
-pub mod program_status;
-pub mod program_status_ingest;
 pub mod protocol_dto;
-pub mod pty;
 #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
 pub(crate) mod qa_liveness;
 #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
@@ -145,15 +18,16 @@ pub mod remote;
 mod remote_runtime_tests;
 pub mod remote_status_key;
 pub(crate) mod resume_cwd;
-pub mod screen_mirror;
-pub mod scrollback_budget;
 pub mod service;
-pub mod session;
 pub mod shell;
-pub mod spawn_env;
-pub mod suspension;
+
+pub use ferryx_terminal::{
+    admission_store, output_hub, preferences, program_status, program_status_ingest, pty,
+    screen_mirror, scrollback_budget, session, spawn_env, suspension, PtyError,
+};
+pub(crate) use ferryx_terminal::{foreground, metrics};
 #[cfg(windows)]
-pub use suspension::windows::install_ownership_verifier;
+pub use ferryx_terminal::install_ownership_verifier;
 
 pub use output_hub::*;
 pub use preferences::*;
@@ -168,7 +42,50 @@ pub use suspension::{
     SuspensionError, SuspensionSource, SuspensionTarget,
 };
 
+impl program_status_ingest::ProgramStatusPublisher for crate::daemon::agent_state::AgentStateHub {
+    fn publish(&self, session_id: &str, change: &program_status_ingest::ProgramStatusChange) {
+        self.publish_protocol(session_id, change.revision, change.summary.as_ref());
+    }
+}
+
+impl output_hub::GridFrameSink for crate::remote::mirror::GridSubscriber {
+    type Frame = crate::remote::protocol::RemoteGridFrame;
+
+    fn scrollback(&self) -> usize {
+        self.scrollback()
+    }
+
+    fn frame(&mut self, frame: screen_mirror::MirrorFrame) -> Self::Frame {
+        self.frame(frame)
+    }
+}
+
+impl pty::AgentIntegrationSetting for crate::daemon::agent_extension::AgentIntegration {
+    fn enabled(&self) -> bool {
+        self.enabled()
+    }
+}
+
+impl pty::SpawnWorktrees for crate::worktree::manager::WorktreeManager {
+    fn canonical_allowed_path(&self, path: &Path) -> Result<PathBuf, PtyError> {
+        self.canonical_allowed_path(path)
+            .map_err(|error| PtyError::Other(error.to_string()))
+    }
+
+    fn workspace_id(&self, canonical_worktree: &Path) -> Option<String> {
+        self.find_worktree(canonical_worktree)
+            .ok()
+            .flatten()
+            .and_then(|w| w.orca_info())
+            .map(|info| info.ws_id)
+    }
+}
+
 #[cfg(test)]
-mod scrollback_budget_tests;
+mod foreground_tests;
+#[cfg(test)]
+mod program_status_ingest_tests;
+#[cfg(test)]
+mod screen_mirror_grid_tests;
 #[cfg(test)]
 mod tests;

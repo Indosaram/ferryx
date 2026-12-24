@@ -3,7 +3,7 @@ use super::PtySession;
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Foreground {
+pub enum Foreground {
     /// An agent process owns the PTY. `agent` is the canonical agent name the process was
     /// recognized by (see [`agent_identity`]), so a consumer can pick that agent's discovery
     /// adapter without re-reading the process table.
@@ -17,7 +17,7 @@ pub(crate) enum Foreground {
 
 /// The positive process evidence an observation carries about agent ownership of a PTY.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AgentProcessEdge {
+pub enum AgentProcessEdge {
     /// An agent process was observed where none was before: screen inference is meaningful again.
     Observed,
     /// The agent no longer owns the pane: the shell owns the foreground again, or a program that
@@ -39,7 +39,7 @@ pub(crate) enum AgentProcessEdge {
 const OTHER_RELEASE_LISTINGS: u8 = 2;
 
 #[derive(Default)]
-pub(crate) struct ProcessTransition {
+pub struct ProcessTransition {
     /// The canonical agent observed since the last release, `None` once no agent owns the pane.
     agent: Option<&'static str>,
     /// Consecutive listings that showed a non-agent, non-shell foreground while an agent was held.
@@ -51,10 +51,10 @@ pub(crate) struct ProcessTransition {
 /// `omo` and `maho` are the same `mhc` family across the binary split (a reloaded pane is
 /// relabelled between them by the server's own reconciliation), and every launcher alias resolves
 /// to its registry id (`cursor-agent` and `agent` are both `cursor`).
-pub(crate) fn same_agent_family(left: &str, right: &str) -> bool {
+pub fn same_agent_family(left: &str, right: &str) -> bool {
     let canonical = |name: &str| -> String {
         let name = name.trim();
-        let id = crate::agent_detect::registry::resolve(name)
+        let id = ferryx_agent_detect::registry::resolve(name)
             .map(|spec| spec.id)
             .unwrap_or(name);
         match id.to_ascii_lowercase().as_str() {
@@ -66,15 +66,15 @@ pub(crate) fn same_agent_family(left: &str, right: &str) -> bool {
 }
 
 /// The id an agent name is published under: the registry's canonical id for a known launcher name.
-pub(crate) fn published_agent_id(name: &str) -> String {
+pub fn published_agent_id(name: &str) -> String {
     let name = name.trim();
-    crate::agent_detect::registry::resolve(name)
+    ferryx_agent_detect::registry::resolve(name)
         .map(|spec| spec.id.to_string())
         .unwrap_or_else(|| name.to_ascii_lowercase())
 }
 
 impl ProcessTransition {
-    pub(crate) fn observe(&mut self, current: Option<Foreground>) -> Option<AgentProcessEdge> {
+    pub fn observe(&mut self, current: Option<Foreground>) -> Option<AgentProcessEdge> {
         // Unknown ownership is not evidence in either direction.
         let current = current?;
         match current {
@@ -137,7 +137,7 @@ impl ProcessTransition {
 /// after the shell already announced it would leave the shell believing paste is guarded while
 /// a multi-line paste executes line by line.
 #[derive(Default)]
-pub(crate) struct KeyboardModeTransition {
+pub struct KeyboardModeTransition {
     /// A program other than the shell has owned the foreground since the last shell sample.
     program_observed: bool,
 }
@@ -154,11 +154,11 @@ pub(crate) struct KeyboardModeTransition {
 /// later keys are encoded without drawing anything or disturbing scrollback. A full reset
 /// (`ESC c`) is deliberately not used here because it would erase the screen the user is
 /// still reading.
-pub(crate) const KEYBOARD_MODE_RESET: &[u8] = b"\x1b[<8u\x1b[>4;0m";
+pub const KEYBOARD_MODE_RESET: &[u8] = b"\x1b[<8u\x1b[>4;0m";
 
 /// The positive evidence that a program which may have changed input modes has exited.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum KeyboardModeEdge {
+pub enum KeyboardModeEdge {
     /// A program held the terminal and the shell owns it again now.
     ProgramExited,
 }
@@ -172,7 +172,7 @@ impl KeyboardModeTransition {
     /// controlling terminal and still expects its own encoding when resumed. `shell_alone` is
     /// not consulted because a leftover background child keeps it false for the rest of the
     /// pane's life, which would suppress the restore exactly when it is most needed.
-    pub(crate) fn observe(&mut self, current: Option<Foreground>) -> Option<KeyboardModeEdge> {
+    pub fn observe(&mut self, current: Option<Foreground>) -> Option<KeyboardModeEdge> {
         // Unknown ownership is not evidence in either direction.
         let current = current?;
         match current {
@@ -192,15 +192,15 @@ impl KeyboardModeTransition {
 
 /// One session's classification against a tick's process listing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Observation {
-    pub(crate) foreground: Foreground,
+pub struct Observation {
+    pub foreground: Foreground,
     /// The shell owns the foreground and the listing shows no other process that may belong to
     /// the pane: on Unix no child of the shell, no other member of the foreground group and no
     /// other process whose controlling terminal is the pane's; on Windows no descendant and no
     /// process orphaned since the shell started that may have come from this pane (see the
     /// Windows `Lineage`). Any program other than the shell that wrote to the pane before the
     /// listing was taken has exited.
-    pub(crate) shell_alone: bool,
+    pub shell_alone: bool,
 }
 
 /// Per session, whether the newest OSC 7501 summary change is a transient record (`working`,
@@ -241,7 +241,7 @@ pub(crate) struct Observation {
 /// stays, as do the shell's own reports, until a prompt start, a clear or a newer report.
 /// Neither path ever releases on elapsed time or on unknown ownership.
 #[derive(Default)]
-pub(crate) struct ProtocolReporters {
+pub struct ProtocolReporters {
     reports: parking_lot::Mutex<HashMap<String, Report>>,
     /// Per session, the foreground groups the observer has seen. Locked after `reports` when
     /// both are held.
@@ -272,7 +272,7 @@ struct SeenGroups {
 impl ProtocolReporters {
     /// The observer sampled the session's foreground `group`. Unknown (`None`) keeps the last
     /// known group.
-    pub(crate) fn sampled(&self, session_id: &str, group: Option<u32>) {
+    pub fn sampled(&self, session_id: &str, group: Option<u32>) {
         if let Some(group) = group {
             self.groups
                 .lock()
@@ -289,7 +289,7 @@ impl ProtocolReporters {
     /// Changes are published outside the mirror lock and may arrive out of order; one whose
     /// `revision` is not newer than the last applied is ignored, so a stale clear cannot erase
     /// the group of a newer transient report (nor a stale report revive a cleared one).
-    pub(crate) fn reported(
+    pub fn reported(
         &self,
         session_id: &str,
         revision: u64,
@@ -329,13 +329,13 @@ impl ProtocolReporters {
     /// gathered before it was applied keeps it; it stays pending under its own revision so a
     /// later observation that proves its program gone releases it. Delivered before the same
     /// feed's summary change, which carries the same revision and is then ignored.
-    pub(crate) fn transient_applied(&self, session_id: &str, revision: u64, group: Option<u32>) {
+    pub fn transient_applied(&self, session_id: &str, revision: u64, group: Option<u32>) {
         self.reported(session_id, revision, true, group);
     }
 
     /// The revision of the session's newest applied change, 0 before any. The observer reads it
     /// before it requests a process listing and hands it back with that listing's evidence.
-    pub(crate) fn newest(&self, session_id: &str) -> u64 {
+    pub fn newest(&self, session_id: &str) -> u64 {
         self.reports
             .lock()
             .get(session_id)
@@ -358,7 +358,7 @@ impl ProtocolReporters {
     /// that started and reported after `current` was observed owns the foreground now, so its
     /// fresh report is never mistaken for one the shell already took back. ConPTY has no group,
     /// so there both sides are `None` and the revision bound is the guard.
-    pub(crate) fn foreground_returned(
+    pub fn foreground_returned(
         &self,
         session_id: &str,
         current: Option<Foreground>,
@@ -407,7 +407,7 @@ impl ProtocolReporters {
     }
 
     /// Keeps only the sessions `live` accepts.
-    pub(crate) fn retain(&self, live: impl Fn(&str) -> bool) {
+    pub fn retain(&self, live: impl Fn(&str) -> bool) {
         self.reports.lock().retain(|id, _| live(id));
         self.groups.lock().retain(|id, _| live(id));
     }
@@ -540,7 +540,7 @@ fn package_agent(tokens: &[&str]) -> Option<&'static str> {
 /// Package directories that identify the agent behind a generic entry point, in table order:
 /// omo runs the senpi bundle with an `omo-ai` extension, so `omo-ai` must come before senpi.
 fn package_agents() -> Vec<(&'static str, &'static str)> {
-    crate::agent_detect::registry::AGENTS
+    ferryx_agent_detect::registry::AGENTS
         .iter()
         .flat_map(|spec| {
             spec.package_names
@@ -555,7 +555,7 @@ fn package_agents() -> Vec<(&'static str, &'static str)> {
 fn agent_names() -> Vec<&'static str> {
     // Only `command_names`: an `argv_only_names` entry is a binary the agent's CLI shares with an
     // unrelated program (cursor's editor), so a pane running it is not this agent.
-    crate::agent_detect::registry::AGENTS
+    ferryx_agent_detect::registry::AGENTS
         .iter()
         .flat_map(|spec| spec.command_names.iter().copied())
         .collect()
@@ -567,7 +567,7 @@ fn agent_names() -> Vec<&'static str> {
 fn canonical_agent_name(matched: &'static str) -> &'static str {
     match matched {
         "agent" => "cursor-agent",
-        other => crate::agent_detect::registry::resolve(other)
+        other => ferryx_agent_detect::registry::resolve(other)
             .map(|spec| spec.id)
             .unwrap_or(other),
     }
@@ -579,7 +579,7 @@ fn is_agent(command: &str) -> bool {
 }
 
 /// Which agent `command` launches, by its executable or interpreter entry point.
-pub(crate) fn agent_identity(command: &str) -> Option<&'static str> {
+pub fn agent_identity(command: &str) -> Option<&'static str> {
     let tokens = command_tokens(command);
     let program = tokens.first().copied()?;
     let candidate = if is_interpreter(executable_name(program)) {
@@ -786,7 +786,7 @@ impl Process {
 /// `NtQuerySystemInformation` on Windows), never by forking `ps` or `powershell.exe`. It is
 /// still a walk of the whole process table, so a pass captures it once and hands the same
 /// snapshot to every [`observe_with_snapshot`] call.
-pub(crate) struct ProcessSnapshot {
+pub struct ProcessSnapshot {
     /// Each Unix session filters it by its own foreground process group; a ConPTY session walks
     /// its shell's descendants.
     #[cfg(any(unix, windows))]
@@ -862,7 +862,7 @@ impl ListingIndex {
 ///
 /// A failed capture is unknown ownership for every session in that tick: report no
 /// foreground evidence rather than an absent agent.
-pub(crate) fn capture_process_snapshot() -> std::io::Result<ProcessSnapshot> {
+pub fn capture_process_snapshot() -> std::io::Result<ProcessSnapshot> {
     #[cfg(any(unix, windows))]
     {
         let processes = listing::sample()?;
@@ -878,13 +878,13 @@ pub(crate) fn capture_process_snapshot() -> std::io::Result<ProcessSnapshot> {
     }
 }
 
-#[cfg(all(test, unix))]
-pub(crate) fn inspect(session: &PtySession) -> std::io::Result<Option<Foreground>> {
+#[cfg(all(any(test, feature = "test-support"), unix))]
+pub fn inspect(session: &PtySession) -> std::io::Result<Option<Foreground>> {
     inspect_with_snapshot(session, &capture_process_snapshot()?)
 }
 
-#[cfg(all(test, unix))]
-pub(crate) fn inspect_with_snapshot(
+#[cfg(all(any(test, feature = "test-support"), unix))]
+pub fn inspect_with_snapshot(
     session: &PtySession,
     snapshot: &ProcessSnapshot,
 ) -> std::io::Result<Option<Foreground>> {
@@ -892,7 +892,7 @@ pub(crate) fn inspect_with_snapshot(
 }
 
 /// Observe one session against a process listing already captured for this tick.
-pub(crate) fn observe_with_snapshot(
+pub fn observe_with_snapshot(
     session: &PtySession,
     snapshot: &ProcessSnapshot,
 ) -> std::io::Result<Option<Observation>> {
@@ -936,17 +936,84 @@ fn program_label(command: &str) -> Option<String> {
     Some(label.chars().take(PROGRAM_LABEL_CHARS).collect())
 }
 
+/// Parses `KERN_PROCARGS2`: `argc` (i32 native-endian), exec path, NUL padding, then argv.
+/// Returns `(exec_path, argv)`.
+pub fn parse_procargs2(buffer: &[u8]) -> Option<(String, Vec<String>)> {
+    let argc = i32::from_ne_bytes(buffer.get(..4)?.try_into().ok()?);
+    if argc <= 0 {
+        return None;
+    }
+    let mut rest = &buffer[4..];
+    let end = rest.iter().position(|b| *b == 0)?;
+    let exec = String::from_utf8(rest[..end].to_vec()).ok()?;
+    rest = &rest[end..];
+    let start = rest.iter().position(|b| *b != 0)?;
+    rest = &rest[start..];
+    let mut argv = Vec::with_capacity(argc as usize);
+    for part in rest.split(|b| *b == 0).take(argc as usize) {
+        argv.push(String::from_utf8(part.to_vec()).ok()?);
+    }
+    (argv.len() == argc as usize).then_some((exec, argv))
+}
+
+/// A macOS process's exec path and argv (`KERN_PROCARGS2`), `None` when it is unreadable
+/// (another user's process, a zombie, or one that exited).
+#[cfg(target_os = "macos")]
+pub fn procargs(pid: libc::pid_t) -> Option<(String, Vec<String>)> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut len: libc::size_t = 0;
+    let ok = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            std::ptr::null_mut(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ok != 0 || len == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u8; len];
+    let ok = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            buffer.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ok != 0 {
+        return None;
+    }
+    buffer.truncate(len);
+    parse_procargs2(&buffer)
+}
+
+/// A pane's foreground program as the inventory labels it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForegroundProgram {
+    /// A short display name: the executable, plus a runner's task (`bun dev`, `cargo test`).
+    pub name: String,
+    /// The pane's own shell is at its prompt, so the cwd says more than the name does.
+    pub shell: bool,
+}
+
 /// What holds a pane's foreground, as the session inventory labels it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ForegroundLabel {
+pub enum ForegroundLabel {
     /// An agent, by the id it is published under: the pane is titled by its conversation.
     Agent(String),
-    Program(crate::remote::machine_protocol::ForegroundProgram),
+    Program(ForegroundProgram),
 }
 
 /// The program holding a pane's foreground, labelled for the session inventory. `None` when the
 /// listing cannot say.
-pub(crate) fn foreground_label(
+pub fn foreground_label(
     session: &PtySession,
     snapshot: &ProcessSnapshot,
 ) -> Option<ForegroundLabel> {
@@ -955,7 +1022,7 @@ pub(crate) fn foreground_label(
         return Some(ForegroundLabel::Agent(published_agent_id(agent)));
     }
     Some(ForegroundLabel::Program(
-        crate::remote::machine_protocol::ForegroundProgram {
+        ForegroundProgram {
             name: program_label(&command)?,
             shell: own_shell && is_shell(&command),
         },
@@ -1849,6 +1916,17 @@ mod platform {
 mod tests {
     use super::*;
 
+    #[test]
+    fn procargs2_keeps_spaces_inside_arguments() {
+        let mut buf = 3i32.to_ne_bytes().to_vec();
+        buf.extend_from_slice(b"/usr/bin/ssh\0\0\0ssh\0-i\0/Users/a b/key\0env=x\0");
+        let (exec, argv) = parse_procargs2(&buf).unwrap();
+        assert_eq!(exec, "/usr/bin/ssh");
+        assert_eq!(argv, vec!["ssh", "-i", "/Users/a b/key"]);
+        assert_eq!(parse_procargs2(&0i32.to_ne_bytes()), None);
+        assert_eq!(parse_procargs2(&[1, 0]), None);
+    }
+
     /// Waits for a marker the pane itself emits, so no assertion rests on a delay.
     #[cfg(unix)]
     async fn output_until(rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>, marker: &str) {
@@ -1864,99 +1942,6 @@ mod tests {
         })
         .await
         .expect("PTY protocol marker");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn real_pty_agent_exit_releases_without_further_agent_output() {
-        use crate::daemon::agent_state::{AgentState, AgentStateHub};
-        use portable_pty::CommandBuilder;
-        use std::sync::Arc;
-        use std::time::Duration;
-
-        let (directory, script) = ferryx_foundation::blocking::run_blocking(|| {
-            let directory = tempfile::tempdir().unwrap();
-            let script = directory.path().join("omo");
-            std::fs::write(&script, "printf 'AGENT_READY>'\nread answer\n").unwrap();
-            Ok((directory, script))
-        })
-        .await
-        .unwrap();
-        let manager = crate::terminal::PtyManager::new();
-        let mut command = CommandBuilder::new("/bin/bash");
-        command.args(["--noprofile", "--norc", "-i"]);
-        let (id, mut output) = manager.spawn(command, 80, 24).unwrap();
-        let session = manager.get_session(&id).unwrap();
-        // The output receiver exists before any action. Each marker is a protocol
-        // handshake, not a timing delay; the agent then blocks silently in read.
-        // The marker is split in the command so its echo (by the tty before `stty -echo`
-        // applies, or by readline) cannot match: only the prompt drawn after the line ran can.
-        session
-            .write_input(b"stty -echo; PS1='SHELL_''READY>'\n")
-            .unwrap();
-        output_until(&mut output, "SHELL_READY>").await;
-        session
-            .write_input(format!("/bin/sh '{}'\n", script.display()).as_bytes())
-            .unwrap();
-        output_until(&mut output, "AGENT_READY>").await;
-        let hub = Arc::new(AgentStateHub::default());
-        hub.publish_canonical(AgentState {
-            session_id: id.clone(),
-            state: "working".into(),
-            agent: Some("omo".into()),
-            provider_session: None,
-            detail: None,
-            origin: crate::daemon::protocol::AgentStateOrigin::Agent,
-            outcome: None,
-            kind: None,
-        });
-        let mut states = hub.subscribe(&id);
-        let mut transition = ProcessTransition::default();
-        for _ in 0..2 {
-            let session = Arc::clone(&session);
-            let observed =
-                ferryx_foundation::blocking::run_blocking(move || Ok(inspect(&session).unwrap()))
-                    .await
-                    .unwrap();
-            assert!(
-                matches!(observed, Some(Foreground::Agent { .. })),
-                "{observed:?}"
-            );
-            assert_ne!(
-                transition.observe(observed),
-                Some(AgentProcessEdge::Released)
-            );
-        }
-        assert!(matches!(
-            states.receiver.try_recv(),
-            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-        ));
-        session.write_input(b"done\n").unwrap();
-        output_until(&mut output, "SHELL_READY>").await;
-        let inspect_session = Arc::clone(&session);
-        let observed = ferryx_foundation::blocking::run_blocking(move || {
-            Ok(inspect(&inspect_session).unwrap())
-        })
-        .await
-        .unwrap();
-        assert_eq!(observed, Some(Foreground::Shell));
-        assert_eq!(
-            transition.observe(observed),
-            Some(AgentProcessEdge::Released)
-        );
-        hub.release_foreground(&id);
-        let released = tokio::time::timeout(Duration::from_secs(1), states.receiver.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(released.state.state, "idle");
-        session.write_input(b"exit\n").unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while output.recv().await.is_some() {}
-        })
-        .await
-        .unwrap();
-        drop(directory);
     }
 
     #[test]
@@ -2960,7 +2945,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let manager = crate::terminal::PtyManager::new();
+        let manager = crate::PtyManager::new();
         let mut agent_command = CommandBuilder::new("/bin/bash");
         agent_command.args(["--noprofile", "--norc", "-i"]);
         let (agent_id, mut agent_output) = manager.spawn(agent_command, 80, 24).unwrap();
@@ -2988,7 +2973,7 @@ mod tests {
             ferryx_foundation::blocking::run_blocking(|| Ok(capture_process_snapshot().unwrap()))
                 .await
                 .unwrap();
-        let classify = |session: &Arc<crate::terminal::PtySession>| {
+        let classify = |session: &Arc<crate::PtySession>| {
             inspect_with_snapshot(session, &snapshot).unwrap()
         };
         assert!(
@@ -3019,7 +3004,7 @@ mod tests {
     async fn the_native_listing_resolves_a_foreground_sleep_under_a_pty() {
         use portable_pty::CommandBuilder;
         use std::sync::Arc;
-        let manager = crate::terminal::PtyManager::new();
+        let manager = crate::PtyManager::new();
         let mut command = CommandBuilder::new("/bin/bash");
         command.args(["--noprofile", "--norc", "-i"]);
         let (id, mut output) = manager.spawn(command, 80, 24).unwrap();

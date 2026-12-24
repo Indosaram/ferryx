@@ -51,6 +51,8 @@ use tokio::sync::{broadcast, mpsc};
 use super::service::auto_resume_suspension;
 use super::suspension::{classify_stop_source, resume_owned, SuspensionSource, SuspensionTarget};
 use super::{PtySession, TerminalService};
+use ferryx_terminal::qa_liveness::owned_process_identity;
+pub(crate) use ferryx_terminal::qa_liveness::OwnedProcessIdentity;
 use crate::ipc::qa_barrier::{self, write_json_atomic, QaBarrierChannel};
 
 pub(crate) const MARKER_OUTPUT_RECEIPT: &str = "marker-output";
@@ -134,28 +136,6 @@ const MARKER_PRODUCER: &str = "terminal-qa-liveness";
 const SUSPENSION_PRODUCER: &str = "terminal-qa-suspension";
 const LOCAL_OWNER_COMPONENT: &str = "terminal-local-pty";
 const LOCAL_OWNER_PACKET_FILE: &str = "local-pty-owner-audit.json";
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OwnedProcessIdentity {
-    pub(crate) pid: u32,
-    pub(crate) incarnation: String,
-    pub(crate) executable: String,
-    pub(crate) process_start: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CapturedProcessIdentity {
-    pub(crate) executable: String,
-    pub(crate) process_start: String,
-}
-
-pub(crate) fn capture_owned_identity(pid: u32) -> Result<CapturedProcessIdentity, String> {
-    let identity = owned_process_identity::capture(pid).map_err(|error| error.to_string())?;
-    Ok(CapturedProcessIdentity {
-        executable: identity.executable,
-        process_start: identity.process_start,
-    })
-}
 
 #[derive(Clone)]
 struct LocalOwnerAudit {
@@ -1398,9 +1378,6 @@ pub(crate) fn record_owned_pty_creation(session: &Arc<PtySession>) {
     });
 }
 
-#[path = "qa_liveness/owned_process_identity.rs"]
-mod owned_process_identity;
-
 pub fn run_exact_pid_probe(pid: u32) -> i32 {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1557,6 +1534,20 @@ static STATE: OnceLock<QaLivenessState> = OnceLock::new();
 /// terminal-layer producers. Called from `TerminalService::new`, which the
 /// daemon builds inside its runtime; a normal launch or a test reaches no
 /// channel and starts nothing.
+/// Gives the PTY core the recorder it reports local PTYs to.
+pub(crate) fn install_pty_hooks() {
+    static HOOKS: ferryx_terminal::qa_liveness::PtyQaHooks =
+        ferryx_terminal::qa_liveness::PtyQaHooks {
+            ensure_local_owner_control,
+            record_local_pty_create_request,
+            record_owned_pty_creation,
+            record_local_pty_event,
+            record_local_pty_missing_session,
+            observe_published_output,
+        };
+    ferryx_terminal::qa_liveness::install_pty_hooks(&HOOKS);
+}
+
 pub(crate) fn start(service: TerminalService) {
     let channel = match qa_barrier::active_channel() {
         Some(channel) => channel,

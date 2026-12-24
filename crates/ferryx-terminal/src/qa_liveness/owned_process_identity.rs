@@ -1,11 +1,11 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct OwnedProcessIdentity {
-    pub(super) executable: String,
-    pub(super) process_start: String,
+pub struct OwnedProcessIdentity {
+    pub executable: String,
+    pub process_start: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum IdentityUnavailable {
+pub enum IdentityUnavailable {
     InvalidPid,
     UnsupportedPlatform,
     Platform(String),
@@ -222,7 +222,7 @@ mod platform {
     }
 }
 
-pub(super) fn capture(pid: u32) -> Result<OwnedProcessIdentity, IdentityUnavailable> {
+pub fn capture(pid: u32) -> Result<OwnedProcessIdentity, IdentityUnavailable> {
     capture_with(pid, platform::capture)
 }
 

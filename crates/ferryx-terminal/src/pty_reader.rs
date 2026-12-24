@@ -138,7 +138,7 @@ impl ReaderLoop {
         self.phase
             .store(PtyReaderPhase::AfterRead.as_raw(), Ordering::Release);
         record_output_millis(&self.last_output_at);
-        crate::terminal::metrics::record_pty_read(&self.session_id, n);
+        crate::metrics::record_pty_read(&self.session_id, n);
         self.in_flight.fetch_add(1, Ordering::AcqRel);
         self.phase
             .store(PtyReaderPhase::BeforeSend.as_raw(), Ordering::Release);
@@ -255,7 +255,7 @@ pub(super) fn drain_reader_wake(wake: Option<&mut std::os::unix::net::UnixStream
 #[cfg(unix)]
 mod reactor {
     use super::{drain_reader_wake, ReaderLoop, READ_BUFFER};
-    use crate::terminal::session::PtyReaderPhase;
+    use crate::session::PtyReaderPhase;
     use std::io::Read;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
@@ -466,7 +466,7 @@ mod tests {
     /// itself must wake it: output queued while it was parked is delivered after the resume.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_parked_reactor_reader_resumes_on_resume_alone() {
-        let manager = crate::terminal::PtyManager::new();
+        let manager = crate::PtyManager::new();
         let (id, mut output) = manager
             .spawn(sh("stty -echo; printf READY; exec cat"), 80, 24)
             .unwrap();
@@ -505,7 +505,7 @@ mod tests {
                 .map(|comm| comm.trim().to_string())
                 .collect()
         }
-        let manager = crate::terminal::PtyManager::new();
+        let manager = crate::PtyManager::new();
         let mut sessions = Vec::new();
         for index in 0..24 {
             let (id, output) = manager

@@ -137,7 +137,7 @@ fn process(record: &[u8]) -> Process {
 /// user's process, a zombie, or one that exited).
 pub(super) fn command_line(pid: u32) -> Option<String> {
     let pid = libc::pid_t::try_from(pid).ok()?;
-    crate::terminal::manual_ssh::procargs(pid)
+    super::procargs(pid)
         .map(|(_, argv)| argv.join(" "))
         .filter(|command| !command.is_empty())
 }

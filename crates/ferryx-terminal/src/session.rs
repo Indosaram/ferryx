@@ -1,5 +1,5 @@
-use crate::terminal::output_hub::{SessionHubSnapshot, TerminalOutputHub};
-use crate::terminal::PtyError;
+use crate::output_hub::{SessionHubSnapshot, TerminalOutputHub};
+use crate::PtyError;
 use parking_lot::{Mutex, RwLock};
 use portable_pty::{Child, MasterPty, PtySize, ReaderInterrupt};
 use std::io::{Read, Write};
@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 #[cfg(windows)]
 #[path = "windows_input.rs"]
-pub(crate) mod windows_input;
+pub mod windows_input;
 
 #[path = "pty_reader.rs"]
 mod pty_reader;
@@ -22,10 +22,10 @@ mod pty_reader;
 /// the reader's copy; a deeper queue only lets `cat bigfile` run further ahead of the screen, which
 /// Ctrl-C and a handover drain then wait out. At one `pty_reader::READ_BUFFER` read per chunk
 /// this bounds the queue at 1 MiB (64 chunks).
-pub(crate) const OUTPUT_QUEUE_CHUNKS: usize = 1024 * 1024 / pty_reader::READ_BUFFER;
+pub const OUTPUT_QUEUE_CHUNKS: usize = 1024 * 1024 / pty_reader::READ_BUFFER;
 
 #[cfg(windows)]
-pub(crate) mod windows_suspend {
+pub mod windows_suspend {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 
     const PROCESS_SUSPEND_RESUME: u32 = 0x0800;
@@ -235,7 +235,7 @@ fn session_process_groups(leader: u32) -> Vec<u32> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub(crate) fn all_process_ids() -> Vec<libc::pid_t> {
+pub fn all_process_ids() -> Vec<libc::pid_t> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };
@@ -269,31 +269,31 @@ fn all_process_ids() -> Vec<libc::pid_t> {
 
 /// How a session learns that its child exited.
 #[derive(Clone)]
-pub(crate) enum ChildExitWatch {
+pub enum ChildExitWatch {
     /// The OS signals the exit (pidfd, kqueue `NOTE_EXIT`, a registered process-handle wait).
-    Event(Arc<crate::util::process_exit::ExitWatch>),
+    Event(Arc<ferryx_foundation::util::process_exit::ExitWatch>),
     /// The child was already exiting when the watch was armed; only its reap is outstanding.
     Exited,
     /// No event source: poll.
     Poll,
 }
 
-pub(crate) enum ProcessHandle {
+pub enum ProcessHandle {
     Spawned(Box<dyn Child + Send + Sync>),
     #[cfg(unix)]
     Adopted(AdoptedProcess),
 }
 
 #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
-pub(crate) struct QaOwnedChild {
+pub struct QaOwnedChild {
     child: Arc<Mutex<Option<ProcessHandle>>>,
-    pub(crate) pid: u32,
-    pub(crate) incarnation: String,
+    pub pid: u32,
+    pub incarnation: String,
 }
 
 #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
 impl QaOwnedChild {
-    pub(crate) fn capture<T>(
+    pub fn capture<T>(
         &self,
         read: impl FnOnce(u32) -> Result<T, String>,
     ) -> Result<T, String> {
@@ -522,7 +522,7 @@ pub enum TerminalSignal {
     Continue,
 }
 
-pub(crate) struct PtySessionConfig {
+pub struct PtySessionConfig {
     #[cfg(windows)]
     pub input: windows_input::WindowsInput,
     #[cfg(unix)]
@@ -559,7 +559,7 @@ pub(crate) struct PtySessionConfig {
 /// the phase it was entering when it stopped, which is what locates a stall the boolean
 /// `reader_finished` cannot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PtyReaderPhase {
+pub enum PtyReaderPhase {
     Starting,
     BeforeRead,
     AfterRead,
@@ -569,7 +569,7 @@ pub(crate) enum PtyReaderPhase {
 }
 
 impl PtyReaderPhase {
-    pub(crate) fn as_raw(self) -> u64 {
+    pub fn as_raw(self) -> u64 {
         match self {
             PtyReaderPhase::Starting => 0,
             PtyReaderPhase::BeforeRead => 1,
@@ -580,7 +580,7 @@ impl PtyReaderPhase {
         }
     }
 
-    pub(crate) fn from_raw(raw: u64) -> Self {
+    pub fn from_raw(raw: u64) -> Self {
         match raw {
             1 => PtyReaderPhase::BeforeRead,
             2 => PtyReaderPhase::AfterRead,
@@ -591,8 +591,8 @@ impl PtyReaderPhase {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn as_str(self) -> &'static str {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn as_str(self) -> &'static str {
         match self {
             PtyReaderPhase::Starting => "starting",
             PtyReaderPhase::BeforeRead => "before-read",
@@ -605,13 +605,13 @@ impl PtyReaderPhase {
 }
 
 /// Held by the output pump of one session: one `published` per chunk it took from the output channel.
-pub(crate) struct OutputPublishAck {
+pub struct OutputPublishAck {
     in_flight: Arc<AtomicU64>,
     park: Arc<(Mutex<()>, parking_lot::Condvar)>,
 }
 
 impl OutputPublishAck {
-    pub(crate) fn published(&self) {
+    pub fn published(&self) {
         if self.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
             // Under the park mutex, so an export checking the count cannot miss this wake.
             let _park = self.park.0.lock();
@@ -626,7 +626,7 @@ impl OutputPublishAck {
 /// blocking pool, so this is the signal a close awaits instead of a pool task handle. `Err` means
 /// the loop ended without publishing - a panic inside it - and is reported, not read as a completed
 /// read.
-pub(crate) type ReaderCompletion = tokio::sync::oneshot::Receiver<()>;
+pub type ReaderCompletion = tokio::sync::oneshot::Receiver<()>;
 
 pub struct PtySession {
     #[cfg(windows)]
@@ -683,7 +683,7 @@ pub struct PtySession {
     cols: Arc<Mutex<u16>>,
     rows: Arc<Mutex<u16>>,
     output_hub: Arc<RwLock<Option<Arc<TerminalOutputHub>>>>,
-    exit_status: RwLock<Option<crate::terminal::output_hub::ExitStatusSlot>>,
+    exit_status: RwLock<Option<crate::output_hub::ExitStatusSlot>>,
     pause_requested: Arc<AtomicBool>,
     reader_paused: Arc<AtomicBool>,
     /// Set when a teardown releases a reader parked by `pause_reader`.
@@ -736,7 +736,7 @@ pub struct PtySession {
 /// tcgetattr/VEOF rule, same open file description as the master), and lets the session switch
 /// it off for a relinquish.
 #[cfg(unix)]
-pub(crate) struct PtyInputWriter {
+pub struct PtyInputWriter {
     file: std::fs::File,
     eof_on_drop: Arc<AtomicBool>,
 }
@@ -744,7 +744,7 @@ pub(crate) struct PtyInputWriter {
 #[cfg(unix)]
 impl PtyInputWriter {
     /// A writer on a duplicate of `raw` (the master), plus its EOF-on-drop switch.
-    pub(crate) fn from_master_fd(
+    pub fn from_master_fd(
         raw: std::os::fd::RawFd,
     ) -> Result<(Self, Arc<AtomicBool>), PtyError> {
         use std::os::fd::FromRawFd;
@@ -952,7 +952,7 @@ impl PtySession {
     /// `pthread_create` fails with EAGAIN, and a session whose reader never started is one whose
     /// output nobody can deliver. Reporting it here is what lets the spawn path fail cleanly instead
     /// of panicking on a host that is already out of resources.
-    pub(crate) fn new(config: PtySessionConfig) -> Result<Self, PtyError> {
+    pub fn new(config: PtySessionConfig) -> Result<Self, PtyError> {
         // Kills and reaps the child unless the session takes it over at the very end of this
         // function. The caller's own guard only covers the window before this call; from here on
         // the guard is what makes both the `Err` path *and* an unwind inside `new` leave no
@@ -1107,7 +1107,7 @@ impl PtySession {
     }
 
     #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
-    pub(crate) fn qa_owned_identity(
+    pub fn qa_owned_identity(
         &self,
     ) -> Result<super::qa_liveness::OwnedProcessIdentity, String> {
         let mut slot = self.child.lock();
@@ -1144,7 +1144,7 @@ impl PtySession {
         })
     }
 
-    pub(crate) fn set_suspension_receipt(&self, receipt: Option<super::ActuationReceipt>) {
+    pub fn set_suspension_receipt(&self, receipt: Option<super::ActuationReceipt>) {
         *self.suspension_receipt.lock() = receipt
             .filter(|receipt| {
                 receipt.source == super::SuspensionSource::FerryxOwned
@@ -1159,7 +1159,7 @@ impl PtySession {
             });
     }
 
-    pub(crate) fn suspension_receipt(&self) -> Option<super::ActuationReceipt> {
+    pub fn suspension_receipt(&self) -> Option<super::ActuationReceipt> {
         self.suspension_receipt
             .lock()
             .as_ref()
@@ -1168,7 +1168,7 @@ impl PtySession {
     }
 
     /// Blocking kernel identity lookup; callers must use `run_blocking`.
-    pub(crate) fn suspension_target(&self) -> Result<super::SuspensionTarget, PtyError> {
+    pub fn suspension_target(&self) -> Result<super::SuspensionTarget, PtyError> {
         let pid = self
             .pid()
             .ok_or_else(|| PtyError::Other("Missing suspension PID".into()))?;
@@ -1277,12 +1277,12 @@ impl PtySession {
     /// The slave tty device this session's master serves, if known. The foreground observer
     /// matches it against each process's controlling terminal.
     #[cfg(unix)]
-    pub(crate) fn slave_tty_name(&self) -> Option<PathBuf> {
+    pub fn slave_tty_name(&self) -> Option<PathBuf> {
         self.master.lock().as_ref().and_then(|m| m.tty_name())
     }
 
     #[cfg(unix)]
-    pub(crate) fn foreground_process_group(&self) -> std::io::Result<Option<u32>> {
+    pub fn foreground_process_group(&self) -> std::io::Result<Option<u32>> {
         let master = self.master.lock();
         let Some(fd) = master.as_ref().and_then(|m| m.as_raw_fd()) else {
             return Ok(None);
@@ -1296,7 +1296,7 @@ impl PtySession {
         }
     }
 
-    pub(crate) fn mark_running(&self) {
+    pub fn mark_running(&self) {
         let mut state = self.state.lock();
         if matches!(*state, PtySessionState::Starting) {
             *state = PtySessionState::Running;
@@ -1307,7 +1307,7 @@ impl PtySession {
     /// the child is signalled, so stopping here would truncate output the process has not written
     /// yet. The stop is requested by the close paths once the process that produced the output is
     /// dead, and by `Drop` when the session is simply let go.
-    pub(crate) fn begin_closing(&self) -> bool {
+    pub fn begin_closing(&self) -> bool {
         let mut state = self.state.lock();
         match *state {
             PtySessionState::Starting | PtySessionState::Running => {
@@ -1320,7 +1320,7 @@ impl PtySession {
         }
     }
 
-    pub(crate) fn mark_exited(&self, code: Option<i32>) {
+    pub fn mark_exited(&self, code: Option<i32>) {
         *self.state.lock() = PtySessionState::Exited { code };
         // Every caller closes the output channel after this, so the status is recorded before the
         // stream ends and the stream's Exit frame can carry it. `None` stays "unknown".
@@ -1329,7 +1329,7 @@ impl PtySession {
         }
     }
 
-    pub(crate) fn mark_failed(&self, reason: impl Into<String>) {
+    pub fn mark_failed(&self, reason: impl Into<String>) {
         *self.state.lock() = PtySessionState::Failed {
             reason: reason.into(),
         };
@@ -1340,7 +1340,7 @@ impl PtySession {
     }
 
     #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
-    pub(crate) fn qa_owned_child(&self) -> Result<QaOwnedChild, String> {
+    pub fn qa_owned_child(&self) -> Result<QaOwnedChild, String> {
         let slot = self.child.lock();
         let Some(ProcessHandle::Spawned(child)) = slot.as_ref() else {
             return Err("creation child is no longer owned".into());
@@ -1466,7 +1466,7 @@ impl PtySession {
 
     /// Lets this session go without ending the shell another daemon still serves: the writer
     /// this daemon drops on close then sends no EOF to the shared terminal.
-    pub(crate) fn keep_writer_from_sending_eof(&self) {
+    pub fn keep_writer_from_sending_eof(&self) {
         if let Some(eof) = &self.writer_eof {
             eof.store(false, Ordering::Release);
         }
@@ -1500,14 +1500,14 @@ impl PtySession {
     }
 
     /// A pause a handover export asked for and nothing has resumed yet.
-    pub(crate) fn is_pause_requested(&self) -> bool {
+    pub fn is_pause_requested(&self) -> bool {
         self.pause_requested.load(Ordering::Acquire)
     }
 
     /// Hands the task that publishes this session's output channel into the hub the ack it calls
     /// after each publish, so a handover export can wait until the hub holds every chunk the reader
     /// already took off the master.
-    pub(crate) fn take_publish_ack(&self) -> OutputPublishAck {
+    pub fn take_publish_ack(&self) -> OutputPublishAck {
         self.publish_ack_attached.store(true, Ordering::Release);
         OutputPublishAck {
             in_flight: Arc::clone(&self.output_in_flight),
@@ -1546,7 +1546,7 @@ impl PtySession {
     /// race: a concurrent close reads it to size its fence, and keeping the maximum means a later
     /// close's shorter grace can never shrink the bound an earlier, longer one needs. The closing
     /// phase is claimed at most once (`begin_closing`), so the maximum is the grace of that close.
-    pub(crate) fn note_close_grace(&self, grace: Duration) {
+    pub fn note_close_grace(&self, grace: Duration) {
         let mut recorded = self.close_grace.lock();
         *recorded = Some(match *recorded {
             Some(existing) => existing.max(grace),
@@ -1558,14 +1558,14 @@ impl PtySession {
     ///
     /// `None` until a close records one; a caller that gets `None` still holds the session open and is
     /// about to run a grace phase of its own, so it has nothing to wait on.
-    pub(crate) fn close_grace(&self) -> Option<Duration> {
+    pub fn close_grace(&self) -> Option<Duration> {
         *self.close_grace.lock()
     }
 
     /// A reader parked by `pause_reader` never reads again on its own, so tearing the session
     /// down must release it, or its blocking thread outlives the session and stalls runtime
     /// shutdown. Only a paused reader is touched, and it exits without reading.
-    pub(crate) fn release_paused_reader(&self) {
+    pub fn release_paused_reader(&self) {
         let _park = self.reader_park.0.lock();
         #[cfg(unix)]
         let relinquishing = self.relinquish_wake.is_some();
@@ -1634,16 +1634,16 @@ impl PtySession {
         self.vault_capability.as_deref()
     }
 
-    pub(crate) fn mark_relinquished(&self) {
+    pub fn mark_relinquished(&self) {
         self.relinquished.store(true, Ordering::Release);
     }
 
-    pub(crate) fn is_relinquished(&self) -> bool {
+    pub fn is_relinquished(&self) -> bool {
         self.relinquished.load(Ordering::Acquire)
     }
 
     /// Whether a predecessor daemon spawned this session's process and handed it over.
-    pub(crate) fn is_adopted(&self) -> bool {
+    pub fn is_adopted(&self) -> bool {
         #[cfg(unix)]
         return matches!(*self.child.lock(), Some(ProcessHandle::Adopted(_)));
         #[cfg(not(unix))]
@@ -1754,8 +1754,8 @@ impl PtySession {
 
     /// Test seam: replace the PTY writer so the WouldBlock stall path can be
     /// reproduced without depending on kernel input-queue limits.
-    #[cfg(test)]
-    pub(crate) fn set_writer_for_test(&self, writer: Box<dyn Write + Send>) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_writer_for_test(&self, writer: Box<dyn Write + Send>) {
         *self.writer.lock() = Some(writer);
     }
 
@@ -2269,7 +2269,7 @@ impl PtySession {
         }
     }
 
-    pub(crate) fn poll_exit_code(&self) -> Result<Option<i32>, PtyError> {
+    pub fn poll_exit_code(&self) -> Result<Option<i32>, PtyError> {
         let mut child_slot = self.child.lock();
         let Some(process) = child_slot.as_mut() else {
             return Ok(match self.state() {
@@ -2311,8 +2311,8 @@ impl PtySession {
         }
     }
 
-    #[cfg(all(test, unix))]
-    pub(crate) fn wait_and_reap(&self) -> Result<Option<i32>, PtyError> {
+    #[cfg(all(any(test, feature = "test-support"), unix))]
+    pub fn wait_and_reap(&self) -> Result<Option<i32>, PtyError> {
         let mut child_slot = self.child.lock();
         let Some(mut process) = child_slot.take() else {
             return Ok(match self.state() {
@@ -2349,8 +2349,8 @@ impl PtySession {
 
     /// The exit observation for this session's child, registered once and shared by every waiter.
     /// Registered under the child lock while the child is unreaped, so its PID cannot be reused.
-    pub(crate) fn child_exit_watch(&self) -> ChildExitWatch {
-        use crate::util::process_exit::{ExitObservation, ExitWatch};
+    pub fn child_exit_watch(&self) -> ChildExitWatch {
+        use ferryx_foundation::util::process_exit::{ExitObservation, ExitWatch};
         let mut slot = self.exit_watch.lock();
         if let Some(watch) = slot.as_ref() {
             return watch.clone();
@@ -2374,7 +2374,7 @@ impl PtySession {
     }
 
     /// A sender on this session's output channel, for awaiting `closed()`; `None` once closed.
-    pub(crate) fn output_sender(&self) -> Option<mpsc::Sender<Vec<u8>>> {
+    pub fn output_sender(&self) -> Option<mpsc::Sender<Vec<u8>>> {
         self.output_tx.lock().clone()
     }
 
@@ -2389,11 +2389,11 @@ impl PtySession {
     /// Woken, for every waiter registered at that moment, after the reader thread has set
     /// `reader_finished`. The flag is persistent, so a waiter enables its `Notified` before checking
     /// the flag and no waiter can consume another's wake.
-    pub(crate) fn reader_finished_notify(&self) -> Arc<tokio::sync::Notify> {
+    pub fn reader_finished_notify(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.reader_finished_notify)
     }
 
-    pub(crate) fn output_receiver_closed(&self) -> bool {
+    pub fn output_receiver_closed(&self) -> bool {
         self.output_tx
             .lock()
             .as_ref()
@@ -2407,7 +2407,7 @@ impl PtySession {
     /// Windows the master's cancellation event is what makes that read return. The flag alone
     /// cannot end a read the kernel still owns, and the event alone would leave the loop waiting
     /// for a read to answer it again.
-    pub(crate) fn request_reader_stop(&self) {
+    pub fn request_reader_stop(&self) {
         self.reader_stop_requested.store(true, Ordering::Release);
         // The retained handle, not the master: this must work on a session that has already given
         // its master up, which is exactly what a failed handover export leaves behind. Cloned out of
@@ -2431,7 +2431,7 @@ impl PtySession {
     /// Test-only. It blocks, so the tests drive it on a blocking thread; production never waits on
     /// this gauge.
     #[cfg(all(test, windows))]
-    pub(crate) fn await_outstanding_reader_for_test(&self, timeout: Duration) -> bool {
+    pub fn await_outstanding_reader_for_test(&self, timeout: Duration) -> bool {
         let interrupt = self.reader_interrupt.lock().clone();
         match interrupt {
             Some(interrupt) => interrupt.await_outstanding_read(timeout),
@@ -2439,17 +2439,17 @@ impl PtySession {
         }
     }
 
-    pub(crate) fn close_output(&self) {
+    pub fn close_output(&self) {
         self.output_tx.lock().take();
     }
 
     /// The reader's current phase, for diagnostics only.
-    #[cfg(test)]
-    pub(crate) fn reader_phase(&self) -> &'static str {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn reader_phase(&self) -> &'static str {
         PtyReaderPhase::from_raw(self.reader_phase.load(Ordering::Acquire)).as_str()
     }
 
-    pub(crate) fn close_io(&self) {
+    pub fn close_io(&self) {
         self.writer.lock().take();
         self.release_master();
         self.release_paused_reader();
@@ -2505,7 +2505,7 @@ impl PtySession {
     ///
     /// The handle is taken out of its slot, so two callers cannot wait on the same release and a
     /// release that was already observed is not waited on twice.
-    pub(crate) async fn observe_master_release(&self, timeout: Duration) -> Option<bool> {
+    pub async fn observe_master_release(&self, timeout: Duration) -> Option<bool> {
         let release = self.master_release.lock().take()?;
         match tokio::time::timeout(timeout, release).await {
             // The closure ran: the master was dropped on the pool's own thread.
@@ -2520,7 +2520,7 @@ impl PtySession {
         }
     }
 
-    pub(crate) fn take_reader_task(&self) -> Option<ReaderCompletion> {
+    pub fn take_reader_task(&self) -> Option<ReaderCompletion> {
         self.reader_task.lock().take()
     }
 
@@ -2813,7 +2813,7 @@ mod tests {
             .await
             .unwrap_or(false)
         }
-        let manager = crate::terminal::PtyManager::new();
+        let manager = crate::PtyManager::new();
         let mut cmd = portable_pty::CommandBuilder::new("python3");
         cmd.args(["-c", "import os,signal,termios,time\na=termios.tcgetattr(0)\na[3]=(a[3]&~(termios.ICANON|termios.ECHO))|termios.ISIG\ntermios.tcsetattr(0,termios.TCSANOW,a)\nsignal.signal(signal.SIGINT,lambda *_:(os.write(1,b'GOT_INT\\n'),os._exit(0)))\nos.write(1,b'READY\\n')\ntime.sleep(30)\n"]);
         let (id, mut output) = manager.spawn(cmd, 80, 24).unwrap();
@@ -3084,7 +3084,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().expect("create tokio runtime");
         let _guard = rt.enter();
 
-        let manager = crate::terminal::PtyManager::new();
+        let manager = crate::PtyManager::new();
         let mut cmd = CommandBuilder::new("/bin/sh");
         cmd.arg("-c");
         cmd.arg("sleep 30");
@@ -3149,7 +3149,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().expect("create tokio runtime");
         let _guard = rt.enter();
 
-        let manager = crate::terminal::PtyManager::new();
+        let manager = crate::PtyManager::new();
         let mut cmd = CommandBuilder::new("/bin/sh");
         cmd.arg("-c");
         cmd.arg("sleep 30");
@@ -3248,7 +3248,7 @@ mod windows_reader_tests {
     /// way for this reader to end - a legitimate EOF, not a failure of the seam.
     #[tokio::test]
     async fn a_session_whose_master_is_gone_can_still_end_its_reader() {
-        let manager = crate::terminal::PtyManager::new();
+        let manager = crate::PtyManager::new();
         let (session_id, mut rx) = manager
             .spawn(CommandBuilder::new("cmd.exe"), 80, 24)
             .expect("spawn a ConPTY session");
@@ -3290,7 +3290,7 @@ mod windows_reader_tests {
     /// rather than wait out a shutdown timeout, and the session must leave the registry.
     #[tokio::test]
     async fn closing_a_session_ends_its_reader_and_reports_no_timeout() {
-        let manager = crate::terminal::PtyManager::new();
+        let manager = crate::PtyManager::new();
         let (session_id, mut rx) = manager
             .spawn(CommandBuilder::new("cmd.exe"), 80, 24)
             .expect("spawn a ConPTY session");
@@ -3371,7 +3371,7 @@ mod windows_reader_tests {
     /// must end the grandchild too.
     #[tokio::test]
     async fn closing_a_session_ends_processes_the_shell_started() {
-        let manager = crate::terminal::PtyManager::new();
+        let manager = crate::PtyManager::new();
         let mut cmd = CommandBuilder::new("powershell.exe");
         cmd.args([
             "-NoLogo",

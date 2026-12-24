@@ -234,7 +234,7 @@ impl TerminalOutputHub {
                 receiver: hub.sender.subscribe(),
             };
             let history_ranges =
-                super::super::remote::clean_replay(&mut replay, history_ranges, after);
+                super::clean_replay(&mut replay, history_ranges, after);
             (replay.snapshot, history_ranges)
         };
         let build = || {

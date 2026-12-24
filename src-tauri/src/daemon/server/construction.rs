@@ -76,7 +76,7 @@ impl DaemonServer {
         let vault = Arc::new(crate::vault::VaultBrokerSlot::new());
         let pty_manager = Arc::new(
             PtyManager::new()
-                .with_agent_integration(Arc::clone(&agent_integration))
+                .with_agent_integration(agent_integration.clone())
                 .with_vault_revoker({
                     let vault = Arc::clone(&vault);
                     Arc::new(move |principal, session_id, capability| {

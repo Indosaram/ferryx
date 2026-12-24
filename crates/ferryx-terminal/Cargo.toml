@@ -1,0 +1,65 @@
+[package]
+name = "ferryx-terminal"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Local terminal core: PTY sessions, output hub, screen mirror, history, scrollback budget and foreground detection"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+# Forwarded from the backend; neither is enabled on its own here.
+native-terminal = []
+local-split-qa = ["ferryx-foundation/local-split-qa"]
+# Test-only seams for the crates that depend on this one.
+test-support = []
+
+[dependencies]
+# Same versions and features src-tauri already resolves.
+ferryx-agent-detect = { path = "../ferryx-agent-detect" }
+ferryx-core = { path = "../ferryx-core" }
+ferryx-foundation = { path = "../ferryx-foundation" }
+ferryx-native-vt = { path = "../ferryx-native-vt" }
+ferryx-ptykeeper = { path = "../ferryx-ptykeeper" }
+ferryx-terminal-types = { path = "../ferryx-terminal-types" }
+# The one vendored portable-pty in the graph.
+portable-pty = { version = "0.9", path = "../../src-tauri/vendor/portable-pty" }
+base64 = "0.23"
+bytes = "1.12"
+futures-util = "0.3"
+memchr = "2"
+parking_lot = "0.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+thiserror = "2.0"
+tokio = { version = "1.53", features = ["full"] }
+tokio-util = "0.7"
+tracing = "0.1"
+uuid = { version = "1.26", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+    "Wdk_System_SystemInformation",
+    "Wdk_System_Threading",
+] }
+
+[dev-dependencies]
+ferryx-native-vt = { path = "../ferryx-native-vt", features = ["test-support"] }
+ferryx-terminal-types = { path = "../ferryx-terminal-types", features = ["test-support"] }
+proptest = "1"
+regex = "1"
+tempfile = "3.17"
+tokio = { version = "1.53", features = ["test-util"] }
+
+[workspace]
