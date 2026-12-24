@@ -577,8 +577,12 @@ pub(super) async fn read_hosted_bot_for_home(home: Option<std::path::PathBuf>) -
 /// that bot's own lease file.
 pub(super) async fn boot_lease_facts() -> BootLeaseFacts {
     use crate::daemon::supervisor_lease_client::{lease_file_path_for, load_persisted};
-    let enrolled = crate::ipc::run_blocking(|| {
-        Ok(crate::account::enroll_client::load_enrollment_record().is_some())
+    // Resolved here, as the lease file below: both are read from the same directory.
+    let dir = crate::remote::auth::canonical_remote_dir();
+    let enrolled = crate::ipc::run_blocking(move || {
+        Ok(dir.is_some_and(|dir| {
+            crate::account::enroll_client::load_enrollment_record_in(&dir).is_some()
+        }))
     })
     .await
     .unwrap_or(false);

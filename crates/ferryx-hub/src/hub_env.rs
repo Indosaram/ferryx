@@ -613,30 +613,14 @@ pub fn write_merged(dest: &Path, incoming: &BTreeMap<String, String>) -> Result<
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|error| HubError::message(error.to_string()))?;
     }
-    let staged = dest.with_extension(format!("tmp-{}", std::process::id()));
-    {
-        use std::io::Write;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options
-            .open(&staged)
-            .map_err(|error| HubError::message(format!("{}: {error}", staged.display())))?;
-        file.write_all(render_env_file(&entries).as_bytes())
-            .and_then(|_| file.sync_all())
-            .map_err(|error| HubError::message(error.to_string()))?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))
-            .map_err(|error| HubError::message(error.to_string()))?;
-    }
-    std::fs::rename(&staged, dest).map_err(|error| HubError::message(error.to_string()))?;
+    // This write's own file: two settings may be saved at once in one process.
+    let staged = dest.with_extension(format!("tmp-{}", uuid::Uuid::new_v4().simple()));
+    crate::checkpoint_import::write_private_file(&staged, render_env_file(&entries).as_bytes())
+        .and_then(|()| std::fs::rename(&staged, dest))
+        .map_err(|error| {
+            let _ = std::fs::remove_file(&staged);
+            HubError::message(format!("{}: {error}", dest.display()))
+        })?;
     Ok(entries.keys().cloned().collect())
 }
 
@@ -894,6 +878,34 @@ mod tests {
             Some(PathBuf::from("C:\\Users\\me"))
         );
         assert_eq!(home_dir_from(env_of(&[])), None);
+    }
+
+    #[test]
+    fn overlapping_writes_all_succeed_and_leave_no_temporary_file() {
+        const WRITERS: usize = 8;
+        const ROUNDS: usize = 25;
+        let dir = scratch("overlap");
+        let dest = dir.join("env");
+        let entries = BTreeMap::from([("FERRYX_HUB_MHC_SUPERVISOR".to_owned(), "1".to_owned())]);
+        let start = std::sync::Barrier::new(WRITERS);
+        std::thread::scope(|scope| {
+            for _ in 0..WRITERS {
+                scope.spawn(|| {
+                    let results: Vec<_> = (0..ROUNDS)
+                        .map(|_| {
+                            start.wait();
+                            write_merged(&dest, &entries)
+                        })
+                        .collect();
+                    for result in results {
+                        result.unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(read_env_file_at(&dest), entries);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

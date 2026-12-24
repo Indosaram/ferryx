@@ -163,6 +163,7 @@ impl Generation {
                 slot_set(&FENCE_GATE, None);
             }
         }
+        #[cfg(feature = "hub-discord")]
         ferryx_hub::discord_voice::end_calls().await;
         #[cfg(feature = "hub-slack")]
         if let Some(mine) = &self.installed.slack_turns {

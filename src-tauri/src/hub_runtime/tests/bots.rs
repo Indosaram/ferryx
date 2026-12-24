@@ -337,6 +337,39 @@ async fn a_stop_that_parks_the_hub_ends_and_records_a_running_cron_job() {
     ended_and_recorded(dropped, &database).await;
 }
 
+/// On an enrolled machine, which may follow another holder, a stopped hub stays open, so a running
+/// cron job goes on and can still be recorded. It ends once the bot leaves this machine.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stop_that_keeps_the_hub_open_leaves_a_running_cron_job_alone() {
+    use crate::account::enroll_client::{AccountEnrollmentRecord, ACCOUNT_ENROLLMENT_FILE};
+    let leased = Leased::start().await;
+    leased.create("home").await;
+    leased.host("home").await.unwrap();
+    let home = leased.machine.home.path();
+    let enrolled = AccountEnrollmentRecord {
+        account_id: "acct".into(),
+        machine_record_id: "record".into(),
+        account_origin: "https://account.test".into(),
+        relay_origin: "https://relay.test".into(),
+        enrollment_epoch: "1".into(),
+        enrolled_at: 1,
+        device_key_omitted: false,
+    };
+    let record = home.join("data").join(ACCOUNT_ENROLLMENT_FILE);
+    crate::remote::auth::write_private_json(&record, &enrolled).unwrap();
+    let database = home.join(".ferryx/hubs/home/hub.sqlite");
+    let mut dropped = running_cron_job(&database);
+    assert!(stop_hub().await.contains("\"ok\""));
+    assert!(!hub_parked());
+    assert_eq!(
+        dropped.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    );
+    leased.ask(json!({"action": "unhost"})).await.unwrap();
+    ended_and_recorded(dropped, &database).await;
+}
+
 /// A new bot whose hub does not open gives the old one back, which takes its lease again.
 #[tokio::test]
 async fn a_rolled_back_switch_takes_the_previous_bots_lease_again() {

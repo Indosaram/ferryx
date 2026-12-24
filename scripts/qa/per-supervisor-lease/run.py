@@ -622,9 +622,10 @@ def steps(rig):
         try:
             rig.until("the killer watches c", lambda: c("glob", pattern="tmp/watching")["paths"], 20)
             moved = a.cli("supervisor", "bots", "move", "default", "--to", c.id, "--json", ok=False)
+            # Before the join: when the move fails by itself, the killer waits out its 100 s.
+            rig.measured("the move answered", moved)
         finally:
             watcher.join()
-        rig.measured("the move answered", moved)
         rig.measured("c was killed at", killed)
         if not killed.get("killed"):
             raise NotRun("the takeover was over before c could be killed")
