@@ -886,6 +886,8 @@ async fn an_overdue_drain_reports_the_open_session_and_leaves_it_alone() {
     };
     assert_eq!(loads["node-1"], remaining);
 
+    // Until the node hears of the move, it answers this caller from its cache.
+    node.gateway.snapshot(&node.relay).await.unwrap();
     let (status, body) = node.attach(LOGIN).await;
     assert_eq!((status, &body["code"]), (409, &json!(HOME_RELAY_MOVED)));
     exchange(&mut client, &mut data).await;
