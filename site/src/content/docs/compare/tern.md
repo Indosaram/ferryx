@@ -18,7 +18,7 @@ Facts as of 2026-12-08: checked on 2026-12-08 against the [Tern site](https://st
 | Agents | Any CLI agent; status detection ships for <!-- agents:count -->16<!-- /agents:count --> | Shows the omp agent drawn natively ([stencil.so/tern](https://stencil.so/tern)); support for other agent CLIs is not stated by the project |
 | Worktrees | Managed worktrees at `.ferryx-worktrees/<workspace-id>/<slug>`, jailed to the repository root | not stated by the project ([stencil.so/tern](https://stencil.so/tern)) |
 | After a restart | Closing the window keeps sessions; a daemon or host restart ends processes, and supported agents resume their conversation in a new pane | After a reboot every pane comes back in its directory over its old scrollback, with omp mid-conversation ([stencil.so/tern](https://stencil.so/tern)) |
-| Remote and mobile | Authenticated mobile web client; relay traffic end-to-end encrypted, plaintext refused by default | `tern remote serve` over QUIC, servers reachable with Tailscale; desktop, iPhone and browser tab share one session ([stencil.so/tern](https://stencil.so/tern)) |
+| Remote and mobile | Authenticated mobile app; relay traffic end-to-end encrypted, plaintext refused by default | `tern remote serve` over QUIC, servers reachable with Tailscale; desktop, iPhone and browser tab share one session ([stencil.so/tern](https://stencil.so/tern)) |
 | License | Ferryx License, source-available; free for individuals and companies under 50 people and USD 5M revenue | App license not stated by the project; the plugin SDK is MIT ([tern-sdk](https://github.com/stencil-hq/tern-sdk)) |
 
 ## Where the two actually differ

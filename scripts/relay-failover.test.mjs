@@ -144,7 +144,6 @@ function configOn(host, role) {
     dataDir: host.path("data"),
     relayDataDir: host.path("relay"),
     tlsCacheDir: host.path("tls"),
-    uiDistDir: host.path("ui"),
   });
   mkdirSync(config[role].dataDir, { recursive: true });
   return config;
@@ -656,12 +655,10 @@ exit ${exit}`,
     const cfg = baseConfig();
     cfg.litestream.generation = 3;
     const plan = deployStandbyPlan(validateConfig(cfg));
-    for (const id of ["copy-ui", "copy-signing-key"]) {
-      const command = plan.steps.find((step) => step.id === id).command;
-      expect(command).toContain("sudo rsync");
-      expect(command).toContain("--rsync-path='sudo rsync'");
-      expect(command).toContain("--chown='ferryx:ferryx'");
-    }
+    const copyKey = commandOf(plan, "copy-signing-key");
+    expect(copyKey).toContain("sudo rsync");
+    expect(copyKey).toContain("--rsync-path='sudo rsync'");
+    expect(copyKey).toContain("--chown='ferryx:ferryx'");
     expect(plan.steps.find((s) => s.id === "copy-relay-keys").command).toContain("sudo /usr/local/bin/ferryx-machine-keys-sync.sh");
     expect(plan.steps.find((s) => s.id === "primary-replica-exists").command).toContain("litestream.env");
     expect(plan.steps.find((s) => s.id === "primary-replicate").command).toContain("restart litestream.service");
@@ -1099,11 +1096,11 @@ describe("guards on the hosts", () => {
     try {
       const config = validateConfig(configOn(host, "primary"));
       const check = (options) => host.run(commandOf(deployStandbyPlan(config, options), "verify-primary-paths"));
-      for (const name of ["relay", "tls", "ui"]) mkdirSync(host.path(name));
-      const files = ["data/account-store.sqlite3", "data/account-signing-key.json", "ui/index.html", "tls/cached_cert", "relay/machine_keys.json"];
+      for (const name of ["relay", "tls"]) mkdirSync(host.path(name));
+      const files = ["data/account-store.sqlite3", "data/account-signing-key.json", "tls/cached_cert", "relay/machine_keys.json"];
       for (const file of files) writeFileSync(host.path(file), "x");
       expect(check().status).toBe(0);
-      for (const file of files.slice(0, 4)) {
+      for (const file of files.slice(0, 3)) {
         renameSync(host.path(file), host.path("aside"));
         expect(check({ newRelay: true }).stderr).toContain("PRIMARY_PATH_WRONG");
         renameSync(host.path("aside"), host.path(file));
@@ -1133,12 +1130,12 @@ describe("guards on the hosts", () => {
       expect(check().stderr).toContain("is a symbolic link");
       rmSync(host.path("tls"));
       symlinkSync(host.dir, host.path("alias"));
-      raw.standby.uiDistDir = host.path("alias", "ui");
+      raw.standby.tlsCacheDir = host.path("alias", "tls");
       expect(check().stderr).toContain("is a symbolic link");
-      raw.standby.uiDistDir = host.path("ui");
+      raw.standby.tlsCacheDir = host.path("tls");
       rmSync(host.path("data"), { recursive: true });
-      mkdirSync(host.path("ui", "accounts"), { recursive: true });
-      symlinkSync(host.path("ui", "accounts"), host.path("data"));
+      mkdirSync(host.path("tls", "accounts"), { recursive: true });
+      symlinkSync(host.path("tls", "accounts"), host.path("data"));
       expect(check().stderr).toContain("leads into");
     } finally {
       host.remove();
@@ -1190,12 +1187,10 @@ describe("config validation", () => {
     };
     const never = ["/etc", "/etc/ferryx", "/usr", "/usr/sbin", "/usr/share/ferryx", "/home", "/home/ferryx", "/root", "/var", "/var/lib", "/var/lib/dpkg", "/opt", "/run/ferryx"];
     const overlapping = ["/var/lib/ferryx", "/var/lib/ferryx/account-data", "/var/lib/ferryx/account-data/x", "/var/lib/ferryx/relay", TLS_STAGED_DIR, `${TLS_STAGED_DIR}/x`];
-    const unresolved = ["/var/lib/ferryx/ui/../account-data", "/var/lib/ferryx/./x", "/var/lib/ferryx/x/", "/var/lib//ferryx/x"];
-    for (const field of ["tlsCacheDir", "uiDistDir"]) {
-      for (const value of [...never, ...overlapping, ...unresolved]) expect(attempt(field, value)).toThrow(`standby.${field}`);
-      expect(attempt(field, "/srv/ferryx-relay/replaced")).not.toThrow();
-    }
-    expect(attempt("tlsCacheDir", "/var/lib/ferryx/ui-dist")).toThrow("must not contain standby.uiDistDir");
+    const unresolved = ["/var/lib/ferryx/tls/../account-data", "/var/lib/ferryx/./x", "/var/lib/ferryx/x/", "/var/lib//ferryx/x"];
+    for (const value of [...never, ...overlapping, ...unresolved]) expect(attempt("tlsCacheDir", value)).toThrow("standby.tlsCacheDir");
+    expect(attempt("tlsCacheDir", "/srv/ferryx-relay/replaced")).not.toThrow();
+    expect(attempt("tlsCacheDir", "/var/lib/ferryx/relay")).toThrow("must not contain standby.relayDataDir");
     // Deployment sets the owner and mode of these two.
     for (const field of ["dataDir", "relayDataDir"]) expect(attempt(field, "/var/lib")).toThrow("system or home directory");
   });

@@ -17,6 +17,7 @@ import {
 import { RemoteDesktopPane } from "../RemoteDesktopPane";
 import { remoteHostStore, selectHostList, type HostEndpoint } from "../../state/remoteHostStore";
 import { useSshHosts } from "../../lib/sshHosts";
+import { RdMicIndicator } from "./RdMicControls";
 import { mergeSshHostsForRemoteDesktop, PairedMachineRow } from "./RemoteDesktopActivitySidebar";
 import { RemoteDesktopHostSection } from "../settings/remote/RemoteDesktopHostSection";
 import { Input } from "../ui/input";
@@ -455,9 +456,14 @@ export function GlobalRemoteDesktopCanvas({
                 data-testid={`rd-tab-${session.hostId}`}
                 data-rd-tab-status={session.status}
                 onClick={() => onSelectHost(session.hostId)}
-                className="inline-flex h-7 max-w-[180px] items-center truncate rounded px-0.5 text-[12px] font-medium focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                className="inline-flex h-7 max-w-[180px] items-center gap-1 rounded px-0.5 text-[12px] font-medium focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               >
-                {name}
+                <span className="truncate">{name}</span>{" "}
+                <RdMicIndicator
+                  rdSessionId={session.rdSessionId}
+                  connected={session.status === "connected"}
+                  testId={`rd-tab-mic-${session.hostId}`}
+                />
               </button>
               {onOpenBesideTerminal ? (
                 <button

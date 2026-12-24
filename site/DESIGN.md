@@ -45,8 +45,8 @@ Container `mx-auto max-w-6xl px-4 sm:px-6` (narrow sections `max-w-5xl` / `max-w
 - Card: `rounded-2xl border border-line bg-surface p-6 sm:p-8 shadow-card`; hover only when the card is a link: `hover:border-line-strong`.
 - Chip: `rounded-full border border-line bg-surface px-3 py-1 text-[13px] text-ink-soft`.
 - TerminalChrome: FeatureVisuals `Chrome` (dark window, 3 dots, mono label).
-- TextLink: `inline-block py-2.5 underline underline-offset-4 hover:text-ink` in meta lines; `inline-flex min-h-11 items-center gap-1.5 font-medium text-ink hover:text-ink-soft` + a trailing Lucide `ArrowRight` icon (aria-hidden, h-4 w-4) for section CTAs. The label text never ends in an arrow glyph.
-- Touch targets: every link or button visible at 390px is at least 36px tall (44px preferred): footer links `min-h-11`, agent chips `min-h-9`, navbar controls `h-9`/`h-11`.
+- TextLink: `inline-flex min-h-11 items-center underline underline-offset-4 hover:text-ink` in meta lines; `inline-flex min-h-11 items-center gap-1.5 font-medium text-ink hover:text-ink-soft` + a trailing Lucide `ArrowRight` icon (aria-hidden, h-4 w-4) for section CTAs. The label text never ends in an arrow glyph.
+- Touch targets: every link or button visible at 390px meets the 44px floor (`min-h-11` / `h-11`): footer links `min-h-11`, agent chips `min-h-11`, hero meta links `min-h-11`, navbar controls `h-11`.
 - CodeSnippet: `rounded-xl bg-code-bg border border-code-border text-code-ink font-mono text-[13px] p-4 overflow-x-auto`.
 - SkipLink: sr-only until focus-visible; on focus becomes a Chip-styled link at the top-left of the section it skips (focus-visible:not-sr-only focus-visible:absolute focus-visible:z-30).
 States: hover = border or background shift only; never colored accent borders for selection; keyboard focus-visible ring is the only colored edge.
@@ -60,7 +60,7 @@ Mobile-first; verify 375 / 768 / 1280. Grids collapse to one column below `sm`/`
 ## 8. Accessibility constraints & accepted debt
 - One h1 (hero). Each section has an h2 and an `id` for in-page nav. Landmark `<main>`.
 - Contrast: body uses ink-soft (passes AA on page/surface in both themes); ink-faint only for meta text >= 11px.
-- The SSR-safe LazyLiveDemo wrapper dynamically imports the workspace preview on visibility, reserving 560px for its loading state.
+- The SSR-safe LazyLiveDemo wrapper mounts eagerly on client load (`client:load`), reserving a 560px dark-chrome fallback frame before hydration.
 - index.astro meta theme-color uses literal hex (#f6f4f1 / #0b0b0d) because the meta tag cannot read CSS variables; keep it equal to --page-rgb in each theme.
 - Inline arrows in text links are an aria-hidden Lucide `ArrowRight` icon or the → glyph inside <span aria-hidden="true">, never ASCII "->" and never part of the label text.
 - Decorative separators are drawn shapes (`h-4 w-px bg-line-strong`), not text glyphs, so they never count as low-contrast text.

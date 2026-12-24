@@ -77,6 +77,16 @@ struct Cli {
     #[arg(long)]
     service_run: bool,
 
+    /// Install or update the FerryxMic virtual microphone from this INF and exit
+    /// (Windows, elevated). Running it again updates the driver in place.
+    #[arg(long, value_name = "INF", conflicts_with = "uninstall_mic_driver")]
+    install_mic_driver: Option<std::path::PathBuf>,
+
+    /// Remove the FerryxMic devnode and driver package and exit (Windows,
+    /// elevated). Succeeds when nothing is installed.
+    #[arg(long)]
+    uninstall_mic_driver: bool,
+
     /// Mark this process as a service-spawned session worker.
     #[arg(long)]
     session_worker: bool,
@@ -119,6 +129,26 @@ where
         (None, Some("generate")) | (None, None) => Ok(generator()),
         (None, Some(other)) => bail!("--pin accepts only 'generate', got '{other}'"),
         (Some(_), Some(_)) => unreachable!("clap enforces conflicts"),
+    }
+}
+
+/// Ends a `--install-mic-driver` / `--uninstall-mic-driver` run. The process
+/// that asked for it usually started it elevated and can read nothing but the
+/// exit status, so a failure exits with its kind's
+/// [`crate::virtual_mic::MicInstallError::exit_code`].
+#[cfg(target_os = "windows")]
+fn finish_mic_driver_change(
+    outcome: std::result::Result<String, crate::virtual_mic::MicInstallError>,
+) -> ! {
+    match outcome {
+        Ok(text) => {
+            println!("{text}");
+            std::process::exit(0)
+        }
+        Err(error) => {
+            eprintln!("{} ({error})", error.code());
+            std::process::exit(error.exit_code())
+        }
     }
 }
 
@@ -174,6 +204,18 @@ where
             crate::service_windows::run_service_dispatcher()?;
             return Ok(());
         }
+        if let Some(inf) = cli.install_mic_driver.as_deref() {
+            finish_mic_driver_change(
+                crate::virtual_mic_windows::install_mic_driver(inf)
+                    .map(|outcome| outcome.describe()),
+            );
+        }
+        if cli.uninstall_mic_driver {
+            finish_mic_driver_change(
+                crate::virtual_mic_windows::uninstall_mic_driver()
+                    .map(|outcome| outcome.describe()),
+            );
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -192,6 +234,11 @@ where
         // name that promises a service, so they are refused instead.
         if cli.install_service || cli.uninstall_service || cli.service_run || cli.session_worker {
             bail!("service and session-worker modes are only supported on Windows");
+        }
+        // The FerryxMic driver is a Windows kernel driver; other hosts use
+        // their own virtual microphone.
+        if cli.install_mic_driver.is_some() || cli.uninstall_mic_driver {
+            bail!("--install-mic-driver and --uninstall-mic-driver are only supported on Windows");
         }
     }
 
@@ -322,6 +369,7 @@ where
             config.host_name.clone(),
             std::sync::Arc::clone(&config.allow_input),
             std::sync::Arc::clone(&config.allow_clipboard),
+            std::sync::Arc::clone(&config.allow_microphone),
         )
     });
 
@@ -350,6 +398,7 @@ where
         control_host_name,
         control_allow_input,
         control_allow_clipboard,
+        control_allow_microphone,
     )) = control_inputs
     {
         let session_id = crate::service_windows::current_process_session_id()
@@ -363,6 +412,10 @@ where
             server.guest_registry(),
             control_allow_input,
             control_allow_clipboard,
+            Some(crate::worker_control::WorkerControlMic {
+                allow_microphone: control_allow_microphone,
+                hub: std::sync::Arc::clone(server.mic_hub()),
+            }),
         )
         .context("binding session worker control server")?;
         let endpoint = control_server.endpoint();
@@ -694,6 +747,33 @@ mod tests {
         assert!(cli.uninstall_service);
         assert!(cli.service_run);
         assert!(cli.session_worker);
+    }
+
+    #[test]
+    fn mic_driver_flags_parse_and_conflict() {
+        let cli = Cli::parse_from([
+            "ferryx-rd-host",
+            "--install-mic-driver",
+            "C:\\drv\\FerryxMic.inf",
+        ]);
+        assert_eq!(
+            cli.install_mic_driver.as_deref(),
+            Some(std::path::Path::new("C:\\drv\\FerryxMic.inf"))
+        );
+        assert!(!cli.uninstall_mic_driver);
+
+        let cli = Cli::parse_from(["ferryx-rd-host", "--uninstall-mic-driver"]);
+        assert!(cli.uninstall_mic_driver);
+        assert!(cli.install_mic_driver.is_none());
+
+        assert!(Cli::try_parse_from([
+            "ferryx-rd-host",
+            "--install-mic-driver",
+            "x.inf",
+            "--uninstall-mic-driver",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from(["ferryx-rd-host", "--install-mic-driver"]).is_err());
     }
 
     #[test]

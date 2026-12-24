@@ -16,8 +16,8 @@ so change both together.
 
 - **Control** is the relay with the account database. It is also the node `node-0`: a machine without a
   route is on `node-0`. It is the only process that writes the database.
-- **A node** (`FERRYX_RELAY_ROLE=node`) serves tunnels only. It has no accounts, no web client and no
-  database, and asks control over HTTPS with its own token. Its address is
+- **A node** (`FERRYX_RELAY_ROLE=node`) serves tunnels only. It has no accounts and no database,
+  and asks control over HTTPS with its own token. Its address is
   `https://<node-id>.relay.ferryx.dev`.
 - **A route** sends one machine to one node. Every change gives it a higher route epoch, and daemons and
   clients follow the highest one. A daemon opens the new path before it leaves the old one, so new

@@ -655,13 +655,13 @@ describe("SettingsDialog", () => {
     }
   });
 
-  it("states that authorized browser profiles reconnect while Remote remains enabled and only require re-pairing when storage cleared, revoked, or profile changed", () => {
+  it("states that authorized devices reconnect while Remote remains enabled", () => {
     render(<SettingsDialog open onClose={vi.fn()} />);
     fireEvent.click(screen.getByRole("button", { name: "Remote" }));
     expect(screen.getByText("Access to This Machine", { selector: "summary" }).closest("details")).toHaveAttribute("open");
 
     const remote = screen.getByRole("region", { name: "Remote Access" });
-    expect(remote).toHaveTextContent(/authorized browsers reconnect automatically while this stays on/i);
+    expect(remote).toHaveTextContent(/authorized devices reconnect automatically while this stays on/i);
     expect(screen.queryByRole("button", { name: /generate qr|regenerate/i })).toBeNull();
   });
 

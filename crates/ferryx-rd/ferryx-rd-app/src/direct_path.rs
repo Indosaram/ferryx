@@ -392,4 +392,72 @@ mod tests {
         session.end_direct_path().unwrap();
         assert!(!session.direct_path_active());
     }
+
+    #[test]
+    fn mic_frame_seq_stays_contiguous_across_direct_path_switches() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = session(&dir);
+        let key = [0x21; 32];
+        let salt = [0x42; 16];
+        *session.udp_send.lock().unwrap() =
+            Some(DatagramCipher::derive(&key, &salt, Direction::ClientToHost).unwrap());
+        session.mic_lane.store(true, Ordering::Release);
+        let receiver = |socket: &UdpSocket| {
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+        };
+        let tunnel_host = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let direct_host = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver(&tunnel_host);
+        receiver(&direct_host);
+        let tunnel_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        tunnel_socket
+            .connect(tunnel_host.local_addr().unwrap())
+            .unwrap();
+        *session.udp.lock().unwrap() = Some(Arc::new(UdpTransport::new(tunnel_socket).unwrap()));
+        {
+            let mut direct = session.direct_path.lock().unwrap();
+            direct.token = 5;
+            direct.socket = Some(UdpSocket::bind("127.0.0.1:0").unwrap());
+            direct.host_candidates = vec![direct_host.local_addr().unwrap()];
+        }
+
+        let mut opener = DatagramCipher::derive(&key, &salt, Direction::ClientToHost).unwrap();
+        let mut next_seq = 0u32;
+        let mut send_and_collect = |host: &UdpSocket, count: u32| -> Vec<u32> {
+            let mut seen = Vec::new();
+            for _ in 0..count {
+                let frame = ferryx_rd_proto::MicFrame {
+                    frame_seq: next_seq,
+                    flags: 0,
+                    capture_us: u64::from(next_seq) * 10_000,
+                    opus: vec![0xf8, 0x01],
+                };
+                next_seq += 1;
+                session.send_mic_frame(&frame).unwrap();
+                let mut buffer = [0u8; 512];
+                let (len, _) = host.recv_from(&mut buffer).unwrap();
+                let (header, payload) = opener.open_datagram(&buffer[..len]).unwrap();
+                assert_eq!(header.packet_type, PacketType::MicFrame);
+                seen.push(
+                    ferryx_rd_proto::MicFrame::decode(&payload)
+                        .unwrap()
+                        .frame_seq,
+                );
+            }
+            seen
+        };
+
+        let mut delivered = send_and_collect(&tunnel_host, 3);
+        // The keyframe request fails without a control stream; the swap has happened by then.
+        let _ = session.on_direct_path_switch(switch(5));
+        assert!(session.direct_path_active());
+        delivered.extend(send_and_collect(&direct_host, 3));
+        let switched = std::time::Instant::now();
+        let _ = session.check_direct_path(switched + VERIFY_WINDOW + Duration::from_millis(10));
+        assert!(!session.direct_path_active(), "back on the tunnel");
+        delivered.extend(send_and_collect(&tunnel_host, 3));
+        assert_eq!(delivered, (0..9).collect::<Vec<_>>());
+    }
 }

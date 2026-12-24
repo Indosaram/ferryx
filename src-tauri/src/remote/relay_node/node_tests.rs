@@ -969,8 +969,6 @@ async fn a_node_serves_exactly_its_routes() {
         "/internal/node/v1/events",
         "/internal/node/v1/snapshot",
         "/internal/admin/v1/nodes",
-        "/host/m1",
-        "/host/m1/api/v2/sessions",
         "/tunnel",
         "/tunnel/other",
     ];
@@ -992,12 +990,15 @@ async fn a_node_serves_exactly_its_routes() {
         .await
         .unwrap();
     assert_eq!(health, json!({ "ok": true, "role": "node" }));
-    for path in [
-        "/api/v1/attach/session",
-        "/host/m1/api/v1/sessions",
-        "/tunnel/control",
-    ] {
+    for path in ["/api/v1/attach/session", "/tunnel/control"] {
         assert_ne!(get(&node.base, path).await, 404, "{path}");
+    }
+    for path in [
+        "/host/m1",
+        "/host/m1/api/v1/sessions",
+        "/host/m1/api/v2/sessions",
+    ] {
+        assert_eq!(get(&node.base, path).await, 426, "{path}");
     }
 
     // The canonical relay still serves the installer.

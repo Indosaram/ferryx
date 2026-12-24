@@ -16,7 +16,6 @@ Environment=FERRYX_ACCOUNT_RELAY_ORIGIN=https://@PUBLIC_HOSTNAME@
 Environment=FERRYX_ACCOUNT_DATA_DIR=@DATA_DIR@
 Environment=FERRYX_RELAY_DATA_DIR=@RELAY_DATA_DIR@
 Environment=FERRYX_RELAY_TLS_CACHE_DIR=@TLS_CACHE_DIR@
-Environment=FERRYX_UI_DIST_DIR=@UI_DIST_DIR@
 EnvironmentFile=-/etc/ferryx/relay.env
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 ExecStart=@BINARY@ --port @PORT@ --tls-domain @PUBLIC_HOSTNAME@

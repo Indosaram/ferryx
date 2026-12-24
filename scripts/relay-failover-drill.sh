@@ -474,7 +474,7 @@ host_config() {
 { "name": "$1", "provider": "drill", "region": "$1", "ssh": "drill-$1", "user": "$(id -un)",
   "binary": "$DRILL/$1/bin/ferryx-relay", "dataDir": "$lib/ferryx/account-data",
   "relayDataDir": "$lib/ferryx/relay", "tlsCacheDir": "$lib/ferryx/relay-tls",
-  "uiDistDir": "$lib/ferryx/ui-dist", "directHostname": "$2.ferryx.dev", "ip": "$3" }
+  "directHostname": "$2.ferryx.dev", "ip": "$3" }
 EOF
 }
 cat > "$CONFIG" <<EOF
@@ -493,9 +493,8 @@ export CLOUDFLARE_API_BASE_URL CLOUDFLARE_API_TOKEN=drill-placeholder
 dns_target() { bun -e 'console.log(JSON.parse(await Bun.file(process.argv[1]).text()).record.content)' "$DRILL/dns.json"; }
 
 LIB="$DRILL/primary/var/lib/ferryx"
-mkdir -p "$LIB/account-data" "$LIB/relay" "$LIB/relay-tls" "$LIB/ui-dist"
+mkdir -p "$LIB/account-data" "$LIB/relay" "$LIB/relay-tls"
 cp "$RELAY_BIN" "$DRILL/primary/bin/ferryx-relay"
-echo "<html></html>" > "$LIB/ui-dist/index.html"
 echo "certificate 1" > "$LIB/relay-tls/relay.ferryx.dev"
 failover demote primary | bun -e 'console.log(JSON.parse(await Bun.stdin.text()).steps.find((s) => s.id === "relay-unit").content)' \
   > "$DRILL/primary/etc/systemd/system/ferryx-relay.service"

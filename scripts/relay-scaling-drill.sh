@@ -487,12 +487,11 @@ CONTROL_ORIGIN="$(origin_of control)"
 DATA_DIR="$DRILL/control/var/lib/ferryx/account-data"
 export CONTROL_ORIGIN DATA_DIR
 
-mkdir -p "$DATA_DIR" "$DRILL/control/var/lib/ferryx/relay" "$DRILL/control/var/lib/ferryx/ui-dist" "$DRILL/control/etc/ferryx"
-echo "<html></html>" > "$DRILL/control/var/lib/ferryx/ui-dist/index.html"
+mkdir -p "$DATA_DIR" "$DRILL/control/var/lib/ferryx/relay" "$DRILL/control/etc/ferryx"
 cp "$OLD_RELAY_BIN" "$DRILL/control/usr/local/bin/ferryx-relay"
 sed -e "s#@USER@#$(id_name)#; s#@DEPLOYMENT_MODE@#selfhost#; s#@PUBLIC_HOSTNAME@#relay.ferryx.dev#; s#@PORT@#443#" \
   -e 's#@DATA_DIR@#/var/lib/ferryx/account-data#; s#@RELAY_DATA_DIR@#/var/lib/ferryx/relay#; s#@BINARY@#/usr/local/bin/ferryx-relay#' \
-  -e 's#@TLS_CACHE_DIR@#/var/lib/ferryx/relay-tls#; s#@UI_DIST_DIR@#/var/lib/ferryx/ui-dist#' \
+  -e 's#@TLS_CACHE_DIR@#/var/lib/ferryx/relay-tls#' \
   "$SCRIPTS/relay/ferryx-relay.service" > "$DRILL/control/etc/systemd/system/ferryx-relay.service"
 printf '[Service]\nExecStart=/bin/sleep infinity\n' > "$DRILL/control/etc/systemd/system/litestream.service"
 cat > "$DRILL/control/etc/ferryx/relay.env" <<EOF

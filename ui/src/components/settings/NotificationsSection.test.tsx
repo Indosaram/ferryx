@@ -9,6 +9,19 @@ import {
 } from "../../lib/notificationSettings";
 import { NotificationsSection, PhoneAlertsSettings } from "./NotificationsSection";
 
+const mockPushState = vi.hoisted(() => ({
+  mobile: true,
+  permission: (async () => ({ token: "ab".repeat(32), sandbox: true })) as () => Promise<{ token: string; sandbox: boolean } | null>,
+}));
+
+vi.mock("../../lib/clientRuntime", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../lib/clientRuntime")>();
+  return {
+    ...actual,
+    isMobileCompanion: () => mockPushState.mobile,
+  };
+});
+
 const native = vi.hoisted(() => ({
   getNotificationPermissionStatus: vi.fn(),
   openNotificationSystemSettings: vi.fn(),
@@ -25,6 +38,7 @@ vi.mock("../../lib/tauri", () => ({
   playNotificationSound: native.playNotificationSound,
   probeNotificationDelivery: native.probeNotificationDelivery,
   requestNotificationPermission: native.requestNotificationPermission,
+  requestNativePushPermission: () => mockPushState.permission(),
 }));
 
 describe("NotificationsSection", () => {
@@ -296,62 +310,39 @@ describe("NotificationsSection", () => {
 });
 
 describe("PhoneAlertsSettings", () => {
-  const restorers: Array<() => void> = [];
-  function stub(target: object, key: string, value: unknown) {
-    const original = Object.getOwnPropertyDescriptor(target, key);
-    Object.defineProperty(target, key, { value, configurable: true, writable: true });
-    restorers.push(() => (original ? Object.defineProperty(target, key, original) : Reflect.deleteProperty(target, key)));
-  }
-
-  function installBrowser(permission: NotificationPermission, answer: NotificationPermission = "granted") {
-    const notification = {
-      permission,
-      requestPermission: vi.fn(async () => { notification.permission = answer; return answer; }),
-    };
-    let current: unknown = null;
-    const subscription = {
-      endpoint: "https://fcm.googleapis.com/fcm/send/abc",
-      options: { applicationServerKey: new Uint8Array([1, 2, 3]).buffer },
-      toJSON: () => ({ endpoint: "https://fcm.googleapis.com/fcm/send/abc", keys: { p256dh: "p", auth: "a" } }),
-      unsubscribe: vi.fn(async () => { current = null; return true; }),
-    };
-    const pushManager = {
-      getSubscription: vi.fn(async () => current),
-      subscribe: vi.fn(async () => { current = subscription; return subscription; }),
-    };
-    stub(globalThis, "Notification", notification);
-    stub(window, "isSecureContext", true);
-    stub(window, "PushManager", class PushManager {});
-    stub(navigator, "serviceWorker", { ready: Promise.resolve({ pushManager }), register: vi.fn() });
-    return { notification, pushManager };
-  }
-
   function gateway() {
     return vi.fn(async (path: string, _init?: RequestInit) => {
-      if (path === "/api/v1/push/vapid-public-key") return new Response(JSON.stringify({ publicKey: "AQID" }), { status: 200 });
       if (path === "/api/v1/push/test") return new Response(JSON.stringify({ sent: 1, delivered: 1, removed: 0 }), { status: 200 });
       return new Response(null, { status: 204 });
     });
   }
 
-  beforeEach(() => resetNotificationSettings());
+  beforeEach(() => {
+    resetNotificationSettings();
+    localStorage.clear();
+    mockPushState.mobile = true;
+    mockPushState.permission = async () => ({ token: "ab".repeat(32), sandbox: true });
+  });
   afterEach(() => {
     cleanup();
-    while (restorers.length) restorers.pop()?.();
     resetNotificationSettings();
   });
 
-  it("asks for permission only on the Phone alerts tap, then subscribes and sends a test", async () => {
-    const { notification, pushManager } = installBrowser("default");
+  it("asks for native push permission only on the Phone alerts tap, then registers APNs and sends a test", async () => {
+    const requestPermission = vi.fn(async () => ({ token: "ab".repeat(32), sandbox: true }));
+    mockPushState.permission = requestPermission;
     const request = gateway();
-    await act(async () => { render(<PhoneAlertsSettings request={request} />); });
-    expect(notification.requestPermission).not.toHaveBeenCalled();
+    await act(async () => { render(<PhoneAlertsSettings hostId="host-a" request={request} />); });
+    expect(requestPermission).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: /send test to this phone/i })).toBeDisabled();
 
     await act(async () => { fireEvent.click(screen.getByRole("switch", { name: "Phone alerts" })); });
 
-    expect(notification.requestPermission).toHaveBeenCalledTimes(1);
-    expect(pushManager.subscribe).toHaveBeenCalledWith({ userVisibleOnly: true, applicationServerKey: new Uint8Array([1, 2, 3]) });
+    expect(requestPermission).toHaveBeenCalledTimes(1);
+    expect(request).toHaveBeenCalledWith("/api/v1/push/apns", expect.objectContaining({
+      method: "POST",
+      body: JSON.stringify({ token: "ab".repeat(32), sandbox: true, phoneNeedsInput: true, phoneFinishedMode: "longTurns" }),
+    }));
     expect(screen.getByRole("switch", { name: "Phone alerts" })).toHaveAttribute("data-state", "checked");
 
     await act(async () => {
@@ -367,16 +358,30 @@ describe("PhoneAlertsSettings", () => {
     expect(screen.getByText(/test alert sent/i)).toBeInTheDocument();
   });
 
-  it("explains a blocked browser and never subscribes", async () => {
-    const { notification, pushManager } = installBrowser("default", "denied");
+  it("still shows alerts on when the sheet is reopened, for that host only", async () => {
     const request = gateway();
-    await act(async () => { render(<PhoneAlertsSettings request={request} />); });
+    const first = await act(async () => render(<PhoneAlertsSettings hostId="host-a" request={request} />));
+    await act(async () => { fireEvent.click(screen.getByRole("switch", { name: "Phone alerts" })); });
+    first.unmount();
+
+    const reopened = await act(async () => render(<PhoneAlertsSettings hostId="host-a" request={request} />));
+    expect(screen.getByRole("switch", { name: "Phone alerts" })).toHaveAttribute("data-state", "checked");
+    reopened.unmount();
+
+    await act(async () => { render(<PhoneAlertsSettings hostId="host-b" request={request} />); });
+    expect(screen.getByRole("switch", { name: "Phone alerts" })).toHaveAttribute("data-state", "unchecked");
+  });
+
+  it("shows an error and never registers APNs when native push permission returns no token", async () => {
+    const requestPermission = vi.fn(async () => null);
+    mockPushState.permission = requestPermission;
+    const request = gateway();
+    await act(async () => { render(<PhoneAlertsSettings hostId="host-a" request={request} />); });
     await act(async () => { fireEvent.click(screen.getByRole("switch", { name: "Phone alerts" })); });
 
-    expect(notification.requestPermission).toHaveBeenCalledTimes(1);
-    expect(pushManager.subscribe).not.toHaveBeenCalled();
+    expect(requestPermission).toHaveBeenCalledTimes(1);
     expect(request).not.toHaveBeenCalled();
-    expect(screen.getByText("Notifications are blocked in this browser", { exact: false })).toBeInTheDocument();
+    expect(screen.getByText("Phone alerts could not be turned on. Try again.")).toBeInTheDocument();
   });
 });
 

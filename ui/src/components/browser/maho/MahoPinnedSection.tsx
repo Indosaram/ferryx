@@ -34,7 +34,7 @@ export type MahoPinnedSectionProps = {
   spaceId?: string;
   activeBrowserId?: string | null;
   onActivateTab?: (browserId: string) => void;
-  /** Absent on a host with no pane system (the remote web client); rows then omit the action. */
+  /** Absent on a host with no pane system (the mobile app); rows then omit the action. */
   onOpenBesideTerminal?: (browserId: string) => void;
   /** A row's x ended this tab's session; the host drops any pane that still shows it. */
   onSessionClosed?: (browserId: string) => void;

@@ -16,7 +16,7 @@ That's the practical difference. The rest of this page covers what Conductor act
 | Linux | AppImage and .deb (x86_64), plus a headless `ferryx-cli` | Not available yet |
 | Licensing | Source-available under the Ferryx License, free for individuals and small companies | Closed source; free tier plus paid plans from $50/mo |
 | Agents | Any command you can start in a shell; status detection ships for <!-- agents:count -->16<!-- /agents:count --> | Claude Code, Codex, Cursor, and OpenCode |
-| Mobile | Authenticated mobile web client, account sign-in | Conductor for iOS app; the mobile app is listed under Pro |
+| Mobile | Authenticated mobile app, account sign-in | Conductor for iOS app; the mobile app is listed under Pro |
 | Cloud service | None | Conductor Cloud, on paid plans |
 
 Verified 2026-10-24 against Ferryx v2026.10.11.1 and Conductor's [docs](https://www.conductor.build/docs), [pricing](https://www.conductor.build/pricing), and [changelog](https://www.conductor.build/changelog) (latest dated entry 0.91.0, 2026-10-15). Both products move quickly, so check the linked pages before you decide anything on them.
@@ -37,7 +37,7 @@ So the honest framing isn't local versus cloud. Both tools run agents locally by
 
 **Where worktrees live.** Conductor puts workspaces outside the repository, under `~/conductor/workspaces/`. Ferryx keeps managed worktrees inside it, at `.ferryx-worktrees/<workspace-id>/<slug>` on a branch named `ferryx/<workspace-id>/<slug>`, with worktree paths jailed to the repository root. Neither is better in the abstract; they trade a tidy home directory against a repository that carries its own worktrees.
 
-**Checking on a run from elsewhere.** Both tools now ship a phone path, and they work differently. Conductor released Conductor for iOS in 0.90.0 on 2026-10-02, for chatting with agents and merging PRs from your phone in cloud workspaces, and 0.91.2 added an experimental Remote control setting that lets the iOS app drive agents in your local workspaces ([changelog](https://www.conductor.build/changelog), checked 2026-10-24). Its pricing page lists the mobile app among the Pro features ([pricing](https://www.conductor.build/pricing)). Ferryx's mobile client is an authenticated web client rather than a native app: pairing uses account sign-in with an email magic link, the terminal renders through a custom DOM grid rather than xterm.js, it shows whatever process is in the pane rather than an agent chat, and an outbound relay covers machines that aren't on your LAN.
+**Checking on a run from elsewhere.** Both tools now ship a phone path, and they work differently. Conductor released Conductor for iOS in 0.90.0 on 2026-10-02, for chatting with agents and merging PRs from your phone in cloud workspaces, and 0.91.2 added an experimental Remote control setting that lets the iOS app drive agents in your local workspaces ([changelog](https://www.conductor.build/changelog), checked 2026-10-24). Its pricing page lists the mobile app among the Pro features ([pricing](https://www.conductor.build/pricing)). Ferryx's mobile client is the Ferryx mobile app: pairing uses account sign-in with an email magic link, the terminal renders through a custom DOM grid rather than xterm.js, it shows whatever process is in the pane rather than an agent chat, and an outbound relay covers machines that aren't on your LAN.
 
 ## When Conductor is the better choice
 

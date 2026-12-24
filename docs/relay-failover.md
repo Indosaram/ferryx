@@ -158,13 +158,13 @@ and `--apply` refuses to run. `bun test scripts/relay-failover.test.mjs` pins th
 on purpose.
 
 Paths must be absolute and written without `.`, `..` or a trailing slash. `tlsCacheDir` is replaced
-with `rm -rf` and `uiDistDir` is synced with `--delete`, so each needs a directory of its own whose
-path names `ferryx`: it may not contain, equal or sit inside another configured path, the staged TLS
-directory or a system directory, and no part of its path may be a symbolic link on the host.
+with `rm -rf`, so it needs a directory of its own whose path names `ferryx`: it may not contain, equal
+or sit inside another configured path, the staged TLS directory or a system directory, and no part of
+its path may be a symbolic link on the host.
 
 Secrets never enter a plan, argv, or log. SSH logins for `primary.ssh` and `standby.ssh`
 must be root or have passwordless `sudo`, because `deploy-standby` reads mode-`0700` `ferryx`
-directories via `sudo rsync` (`copy-ui`, `copy-signing-key`) and runs `ferryx-machine-keys-sync.sh` and
+directories via `sudo rsync` (`copy-signing-key`) and runs `ferryx-machine-keys-sync.sh` and
 `ferryx-tls-stage-sync.sh` as root (`copy-relay-keys`, `copy-tls-cache`) while managing systemd
 units. The copies and the sync timers run `ssh <standby.ssh>` as root on the primary, so root there
 needs a key and a known host entry for the standby. Both hosts need `sqlite3`, `curl`, `tar`, `rsync`
@@ -186,8 +186,8 @@ Before it changes anything, `deploy-standby` requires that:
 - the configured primary answers `"role":"primary"`, has no marker, and its `/etc/litestream.yml`, if it
   has one, names the replica path of this config. If you changed the bucket or path on purpose, move
   that file away first;
-- the configured paths on the primary hold the account database, the signing key, the web client, a
-  certificate and `machine_keys.json`. Pass `--new-relay` only if no machine has ever enrolled; the
+- the configured paths on the primary hold the account database, the signing key, a certificate
+  and `machine_keys.json`. Pass `--new-relay` only if no machine has ever enrolled; the
   key sync then fails each minute until the first machine does;
 - the relay binary is a Linux executable for the standby's architecture. It must also start on the
   standby before it replaces the installed one.
@@ -230,7 +230,7 @@ from the example config.
    ```
 
    Fill `user`, `binary`, `dataDir` (`FERRYX_ACCOUNT_DATA_DIR`), `relayDataDir` (`FERRYX_RELAY_DATA_DIR`),
-   `tlsCacheDir` (`FERRYX_RELAY_TLS_CACHE_DIR` or `--tls-cache-dir`), `uiDistDir` (`FERRYX_UI_DIST_DIR`),
+   `tlsCacheDir` (`FERRYX_RELAY_TLS_CACHE_DIR` or `--tls-cache-dir`),
    `publicHostname` and `port` from it. If `FERRYX_RELAY_KEY_FILE` is set, the key registry is outside
    `relayDataDir`; move it to `<relayDataDir>/machine_keys.json` and remove the variable first.
    `GET /healthz` must already answer `"role":"primary"`; upgrade an older relay before going on.

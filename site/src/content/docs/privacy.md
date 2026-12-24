@@ -1,7 +1,7 @@
 ---
 title: Ferryx Privacy Declaration
 description: "How Ferryx handles data: local-first storage, remote gateway traffic, pairing tokens, region-aware website analytics, and zero desktop telemetry."
-lastUpdated: 2026-10-29
+lastUpdated: 2026-12-24
 prev: false
 next: false
 ---
@@ -101,7 +101,7 @@ Client permissions govern available actions:
 
 Clients paired with View permission have input keystrokes discarded (`src-tauri/src/remote/server.rs:1477-1485,1850-1858`), but can still trigger terminal resizes and revoke their own tokens (`:1191-1197,1511-1516,1885-1895`). The gateway HTTP router exposes routes for session streaming and metadata without endpoints for repository tree browsing (`:2132-2162`), though Control sessions can execute arbitrary shell commands inside terminals.
 
-Remote gateway endpoints accept and store web push subscription payloads in memory (`src-tauri/src/remote/server.rs:2102-2129`, `src-tauri/src/remote/push.rs:16-63`). The codebase currently includes no dispatching caller to send push notifications to external notification services.
+The iOS app can register its Apple Push Notification service (APNs) device token with a paired host, which stores it on the host (`src-tauri/src/remote/push.rs`). Only when the host owner configures an Apple push key does the host send notifications through Apple's push service.
 
 ## Pairing codes, tokens, and credentials
 

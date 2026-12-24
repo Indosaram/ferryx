@@ -13,7 +13,6 @@
     "dataDir": "/var/lib/ferryx/account-data",
     "relayDataDir": "/var/lib/ferryx/relay",
     "tlsCacheDir": "/var/lib/ferryx/relay-tls",
-    "uiDistDir": "/var/lib/ferryx/ui-dist",
     "directHostname": "relay-1.ferryx.dev",
     "ip": "198.51.100.10"
   },
@@ -27,7 +26,6 @@
     "dataDir": "/var/lib/ferryx/account-data",
     "relayDataDir": "/var/lib/ferryx/relay",
     "tlsCacheDir": "/var/lib/ferryx/relay-tls",
-    "uiDistDir": "/var/lib/ferryx/ui-dist",
     "directHostname": "relay-2.ferryx.dev",
     "ip": "198.51.100.20"
   },

@@ -355,11 +355,17 @@ impl Drop for DialAttempt {
 pub struct DialedVia {
     pub(crate) path: AttachPath,
     pub(crate) home: Option<HomeRelay>,
+    /// The epoch of the direct route a `Direct` session was dialed on.
+    pub(crate) direct_epoch: Option<u64>,
 }
 
 impl From<AttachPath> for DialedVia {
     fn from(path: AttachPath) -> Self {
-        Self { path, home: None }
+        Self {
+            path,
+            home: None,
+            direct_epoch: None,
+        }
     }
 }
 

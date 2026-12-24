@@ -2,11 +2,10 @@
 // It replaces an inline <script> in index.html, so the desktop CSP needs no 'unsafe-inline'.
 import "./lib/uuid";
 import { installTauriEventUnlistenGuard } from "./lib/tauriEventGuard";
-import { isDesktopShell, isMobileCompanion } from "./lib/clientRuntime";
+import { isDesktopShell } from "./lib/clientRuntime";
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { BUILD_STAMP } from "./lib/buildStamp";
-import { SERVICE_WORKER_PATH } from "./lib/pushSubscription";
 import { installSettingsRuntimeBridge } from "./lib/settingsRuntimeBridge";
 import { installContextMenuGuard } from "./lib/contextMenuGuard";
 import { ContextMenuHost } from "./components/ui/ContextMenuHost";
@@ -200,11 +199,3 @@ boot().catch((error: unknown) => {
   screen.replaceChildren(message, reload, build);
   el.replaceChildren(screen);
 });
-
-if (typeof window !== "undefined" && "serviceWorker" in navigator && !isTauriApp && !isMobileCompanion()) {
-  const registerServiceWorker = () => {
-    navigator.serviceWorker.register(SERVICE_WORKER_PATH).catch(() => {});
-  };
-  window.addEventListener("load", registerServiceWorker);
-  import.meta.hot?.dispose(() => window.removeEventListener("load", registerServiceWorker));
-}

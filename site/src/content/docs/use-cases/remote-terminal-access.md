@@ -34,7 +34,7 @@ Ferryx (Ferryx License, Rust and Tauri v2) takes the same problem from the other
 - **Off-LAN access runs over your own relay.** The daemon holds an outbound tunnel to a relay, so reaching a machine behind NAT needs no inbound port and no public IP. The relay is the `ferryx-relay` binary in the same repository. [Self-hosting instructions](/docs/self-hosted-relay/) cover the server and both client settings.
 - **Any process, not any agent.** Whatever is in the pane is what you see: Claude Code, Codex, a test runner, a migration, a shell.
 
-In practice: start a run at your desk, leave, and open the paired web client on your phone to check progress or type the next command. The run never depended on the desktop window being open, and reconnecting after a while replays the output you missed.
+In practice: start a run at your desk, leave, and open the paired Ferryx app on your phone to check progress or type the next command. The run never depended on the desktop window being open, and reconnecting after a while replays the output you missed.
 
 The trade is honest. There's no push notification to your lock screen, no vendor keeping a transcript in sync for you, and no support contract. A self-hosted installation runs its own account authority for enrollment and login; it needs no public-service subscription and keeps the infrastructure under your control.
 

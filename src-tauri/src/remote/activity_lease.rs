@@ -9,8 +9,8 @@
 //!   heartbeats and other client-timed requests do not count; see the gateway's
 //!   `is_user_activity`).
 //!
-//! Only a paired device's bearer counts as remote. The loopback browser session and the desktop's
-//! own in-process chat are local use and never take the lease.
+//! Only a paired device's bearer counts as remote. The desktop's own in-process chat is local use
+//! and never takes the lease.
 //!
 //! The guard is released while the host runs on battery below [`BATTERY_FLOOR_PERCENT`] and
 //! taken again once it charges or climbs back above it.

@@ -64,7 +64,7 @@ function fileChatError(reply: FileReply, fallback: string): ReferenceFileError {
 }
 
 /**
- * The same POST/DELETE `/api/v1/reference-chat/{sessionId}/files` behaviour the remote web client
+ * The same POST/DELETE `/api/v1/reference-chat/{sessionId}/files` behaviour the mobile app
  * uses, carried by the desktop bridge instead of an HTTP bearer session. Nothing is staged in
  * the browser: the bytes go to the pane's own host and come back as a receipt whose mention is
  * the path the pane's agent can open.

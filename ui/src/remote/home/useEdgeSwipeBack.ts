@@ -1,7 +1,6 @@
 // iOS-style edge swipe back for the phone Session screen. A drag that starts within the left
 // edge follows the finger; released far enough (or flung fast enough) to the right it calls
-// onBack once, otherwise the screen springs back. Only installed where nothing else owns the
-// edge gesture: a plain Safari tab has its own back swipe, and the two would fight.
+// onBack once, otherwise the screen springs back.
 import { useEffect, useRef, useState } from "react";
 
 /** A drag counts only when it starts at or left of this clientX. */
@@ -17,15 +16,9 @@ const FLING_WINDOW_MS = 100;
 const SPRING_BACK = "transform 250ms cubic-bezier(0.2, 0.8, 0.2, 1)";
 const SPRING_BACK_FALLBACK_MS = 300;
 
-/**
- * True where the app owns the left-edge gesture: an installed standalone PWA (display-mode or
- * iOS `navigator.standalone`) or the Tauri mobile shell.
- */
+/** True where the app owns the left-edge gesture: the Tauri mobile shell. */
 export function edgeSwipeHostSupported(): boolean {
-  if (typeof window === "undefined") return false;
-  if ("__TAURI_INTERNALS__" in window) return true;
-  if ((navigator as Navigator & { standalone?: boolean }).standalone === true) return true;
-  return typeof window.matchMedia === "function" && window.matchMedia("(display-mode: standalone)").matches;
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
 export type EdgeSwipeBackOptions = {

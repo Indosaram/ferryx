@@ -873,3 +873,233 @@ fn capabilities_authenticated_udp_registration_round_trip() {
         .capabilities
         .contains(Capabilities::AUTHENTICATED_UDP_REGISTRATION));
 }
+
+#[test]
+fn packet_type_16_is_mic_frame() {
+    assert_eq!(PacketType::try_from(16).unwrap(), PacketType::MicFrame);
+    assert_eq!(PacketType::MicFrame as u8, 16);
+    assert!(matches!(
+        PacketType::try_from(17),
+        Err(CodecError::UnknownPacketType(17))
+    ));
+}
+
+#[test]
+fn mic_frame_round_trips_with_little_endian_layout() {
+    let frame = MicFrame {
+        frame_seq: 0x0102_0304,
+        flags: MIC_FLAG_TALKSPURT_START,
+        capture_us: 0x1122_3344_5566_7788,
+        opus: vec![0xaa, 0xbb, 0xcc],
+    };
+    let encoded = frame.encode().unwrap();
+    assert_eq!(
+        encoded,
+        [
+            0x04, 0x03, 0x02, 0x01, 0x01, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0xaa,
+            0xbb, 0xcc,
+        ]
+    );
+    assert_eq!(encoded.len(), MicFrame::HEADER_SIZE + 3);
+    assert_round_trip(&frame);
+
+    for len in [1, MAX_MIC_OPUS_BYTES] {
+        assert_round_trip(&MicFrame {
+            opus: vec![0x5a; len],
+            ..frame.clone()
+        });
+    }
+}
+
+#[test]
+fn mic_frame_rejects_empty_oversize_and_truncated_payloads() {
+    let empty = MicFrame {
+        frame_seq: 1,
+        flags: 0,
+        capture_us: 2,
+        opus: Vec::new(),
+    };
+    assert_eq!(
+        empty.encode(),
+        Err(CodecError::InvalidValue {
+            field: "mic opus length",
+            value: 0,
+        })
+    );
+    let oversize = MicFrame {
+        opus: vec![0; MAX_MIC_OPUS_BYTES + 1],
+        ..empty.clone()
+    };
+    let limit = CodecError::LengthLimit {
+        field: "mic opus data",
+        actual: 401,
+        max: 400,
+    };
+    assert_eq!(oversize.encode().unwrap_err(), limit);
+
+    let mut wire = MicFrame {
+        opus: vec![0; MAX_MIC_OPUS_BYTES],
+        ..empty
+    }
+    .encode()
+    .unwrap();
+    wire.push(0);
+    assert_eq!(MicFrame::decode(&wire).unwrap_err(), limit);
+    assert!(matches!(
+        MicFrame::decode(&wire[..MicFrame::HEADER_SIZE]),
+        Err(CodecError::InvalidValue {
+            field: "mic opus length",
+            ..
+        })
+    ));
+    for len in 0..MicFrame::HEADER_SIZE {
+        assert!(matches!(
+            MicFrame::decode(&wire[..len]),
+            Err(CodecError::Truncated { .. })
+        ));
+    }
+}
+
+fn sample_mic_control_messages() -> [ControlMessage; 3] {
+    [
+        ControlMessage::MicState(MicState { enabled: true }),
+        ControlMessage::MicStatus(MicStatus {
+            granted: true,
+            sink: MicSinkState::NeedsUpdate,
+            active_guests: 2,
+        }),
+        ControlMessage::MicStats(MicStats {
+            last_frame_seq: 0xfeed_beef,
+            last_capture_us: u64::MAX - 1,
+            host_playout_us: 123_456_789,
+            loss_permille: MicStats::MAX_LOSS_PERMILLE,
+            fec_frames: 7,
+            plc_frames: 3,
+            buffered_ms: 40,
+        }),
+    ]
+}
+
+#[test]
+fn mic_control_messages_round_trip_and_require_mic_uplink() {
+    let without_mic = Capabilities::from_bits_retain(
+        Capabilities::all().bits() & !Capabilities::MIC_UPLINK.bits(),
+    );
+    let expected = [
+        (ControlMessageType::MicState, 40, MicState::SIZE),
+        (ControlMessageType::MicStatus, 41, MicStatus::SIZE),
+        (ControlMessageType::MicStats, 42, MicStats::SIZE),
+    ];
+    for (message, (message_type, tag, size)) in
+        sample_mic_control_messages().into_iter().zip(expected)
+    {
+        assert_eq!(message.message_type(), message_type);
+        assert_eq!(ControlMessageType::try_from(tag).unwrap(), message_type);
+        assert_eq!(ControlMessageType::ALL[tag as usize], message_type);
+        let encoded = message.encode().unwrap();
+        assert_eq!(encoded[0], tag);
+        assert_eq!(encoded.len(), 1 + size);
+        assert_round_trip(&message);
+
+        assert_eq!(
+            message_type.required_capability(),
+            Some(Capabilities::MIC_UPLINK)
+        );
+        assert!(message_type.supported_by(Capabilities::all(), Capabilities::all()));
+        assert!(!message_type.supported_by(Capabilities::all(), without_mic));
+        assert!(!message_type.supported_by(without_mic, Capabilities::all()));
+        assert!(!message_type.supported_by(Capabilities::empty(), Capabilities::empty()));
+    }
+    assert_eq!(ControlMessageType::ALL.len(), 44);
+    assert!(matches!(
+        ControlMessage::decode(&[44]),
+        Err(CodecError::UnknownControlMessageType(44))
+    ));
+    assert_eq!(
+        ControlMessage::decode(&ControlMessage::InputUnavailable.encode().unwrap()).unwrap(),
+        ControlMessage::InputUnavailable
+    );
+    assert_eq!(
+        ControlMessageType::InputUnavailable.required_capability(),
+        Some(Capabilities::INPUT_STATUS)
+    );
+}
+
+#[test]
+fn mic_control_messages_reject_malformed_bodies() {
+    assert!(matches!(
+        ControlMessage::decode(&[ControlMessageType::MicState as u8, 2]),
+        Err(CodecError::InvalidValue {
+            field: "mic state enabled",
+            value: 2
+        })
+    ));
+    assert!(matches!(
+        ControlMessage::decode(&[ControlMessageType::MicStatus as u8, 1, 5, 0]),
+        Err(CodecError::InvalidValue {
+            field: "mic sink state",
+            value: 5
+        })
+    ));
+
+    let stats = MicStats {
+        last_frame_seq: 1,
+        last_capture_us: 2,
+        host_playout_us: 3,
+        loss_permille: MicStats::MAX_LOSS_PERMILLE + 1,
+        fec_frames: 4,
+        plc_frames: 5,
+        buffered_ms: 6,
+    };
+    let bad_loss = CodecError::InvalidValue {
+        field: "mic loss permille",
+        value: 1001,
+    };
+    assert_eq!(stats.encode().unwrap_err(), bad_loss);
+    let mut wire = MicStats {
+        loss_permille: 0,
+        ..stats
+    }
+    .encode()
+    .unwrap();
+    wire[20..22].copy_from_slice(&1001_u16.to_le_bytes());
+    assert_eq!(MicStats::decode(&wire).unwrap_err(), bad_loss);
+
+    for message in sample_mic_control_messages() {
+        let encoded = message.encode().unwrap();
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert!(matches!(
+            ControlMessage::decode(&trailing),
+            Err(CodecError::TrailingBytes { .. })
+        ));
+        for len in 1..encoded.len() {
+            assert!(matches!(
+                ControlMessage::decode(&encoded[..len]),
+                Err(CodecError::Truncated { .. })
+            ));
+        }
+    }
+}
+
+#[test]
+fn handshake_carries_mic_uplink_bit_32_for_old_decoders() {
+    let handshake = sample_handshake(Capabilities::STREAM_CONFIGURATION | Capabilities::MIC_UPLINK);
+    let encoded = handshake.encode().unwrap();
+    let caps_offset = 2 + "host-a".len() + 2 + 2 + 4 + 1;
+    let raw = u64::from_le_bytes(encoded[caps_offset..caps_offset + 8].try_into().unwrap());
+    assert_eq!(raw, (1 << 32) | 1);
+    assert_eq!(encoded[caps_offset + 4], 0x01);
+
+    // A decoder that predates MIC_UPLINK keeps the bit via from_bits_retain.
+    let old_style = Capabilities::from_bits_retain(raw);
+    assert!(old_style.contains(Capabilities::MIC_UPLINK));
+    assert_eq!(old_style.bits(), raw);
+    assert_eq!(Handshake::decode(&encoded).unwrap(), handshake);
+
+    let without = sample_handshake(Capabilities::STREAM_CONFIGURATION);
+    assert!(!Handshake::decode(&without.encode().unwrap())
+        .unwrap()
+        .capabilities
+        .contains(Capabilities::MIC_UPLINK));
+}

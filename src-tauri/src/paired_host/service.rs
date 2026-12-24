@@ -1157,13 +1157,16 @@ impl PairedHostService {
             return Err(ServiceError::invalid());
         }
         let snapshot = self.run(|store| store.generation_snapshot()).await?;
-        // This client's attach key goes with the PIN so a machine-scope grant can address sealed
-        // vault leases to it. A key that cannot be loaded only means no key is offered.
+        // Fail fast before spending the single-use PIN if the client's E2E attach key cannot be
+        // loaded: E2E pairing requires the client attach key to complete verification below.
         let attach_public_key =
             tokio::task::spawn_blocking(super::secure_http::client_attach_public_key)
                 .await
-                .ok()
-                .and_then(|loaded| loaded.ok());
+                .map_err(|_| ServiceError::unavailable())?
+                .map_err(|error| {
+                    ServiceError::new(error.code, "Client attach identity is unavailable")
+                        .with_retryable(false)
+                })?;
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Exchange {
@@ -1201,8 +1204,10 @@ impl PairedHostService {
                 retryable: Some(false),
             })?;
         // Verify the issued credential inside an end-to-end encrypted attach session — never
-        // over plaintext relay HTTP.
-        let mut session = super::secure_http::SecureHttpSession::establish(
+        // over plaintext relay HTTP. Direct loopback gateways expose `GET /api/v1/attach` rather
+        // than relay session allocation (`POST /api/v1/attach/session`), so loopback origins
+        // whose relay allocation returns `E2E_UNSUPPORTED` verify over direct `/api/v1/attach`.
+        let mut session = match super::secure_http::SecureHttpSession::establish(
             &self.http,
             None,
             &origin,
@@ -1212,13 +1217,37 @@ impl PairedHostService {
             &[],
         )
         .await
-        .map_err(|error| {
-            ServiceError::new(
-                error.code,
-                "Failed to establish end-to-end encrypted session with host",
-            )
-            .with_retryable(false)
-        })?;
+        {
+            Ok(session) => session,
+            Err(error)
+                if error.code == "E2E_UNSUPPORTED"
+                    && reqwest::Url::parse(&origin).ok().is_some_and(|u| {
+                        u.host_str()
+                            .is_some_and(|h| h == "127.0.0.1" || h == "localhost" || h == "[::1]")
+                    }) =>
+            {
+                super::secure_http::SecureHttpSession::establish_forward(
+                    &origin,
+                    &exchanged.machine_id,
+                    &attach,
+                )
+                .await
+                .map_err(|forward_err| {
+                    ServiceError::new(
+                        forward_err.code,
+                        "Failed to establish end-to-end encrypted session with host",
+                    )
+                    .with_retryable(false)
+                })?
+            }
+            Err(error) => {
+                return Err(ServiceError::new(
+                    error.code,
+                    "Failed to establish end-to-end encrypted session with host",
+                )
+                .with_retryable(false));
+            }
+        };
         const LIMIT: usize = 64 * 1024;
         let (caps_response, _) = session
             .request(

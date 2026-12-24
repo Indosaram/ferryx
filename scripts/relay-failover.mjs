@@ -106,9 +106,9 @@ function requireAbsolute(value, field) {
 const RESERVED_TREES = ["/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/proc", "/root", "/run", "/sbin", "/sys", "/usr", "/var/run"];
 /** Shared parents: a subdirectory can belong to the relay, the directory itself cannot. */
 const SHARED_DIRS = ["/data", "/home", "/media", "/mnt", "/opt", "/srv", "/tmp", "/var", "/var/cache", "/var/lib", "/var/log", "/var/spool", "/var/tmp"];
-const HOST_PATH_FIELDS = ["binary", "dataDir", "relayDataDir", "tlsCacheDir", "uiDistDir"];
-/** Promotion runs `rm -rf` on the first and deployment runs `rsync --delete` on the second. */
-const REPLACED_DIR_FIELDS = ["tlsCacheDir", "uiDistDir"];
+const HOST_PATH_FIELDS = ["binary", "dataDir", "relayDataDir", "tlsCacheDir"];
+/** Promotion runs `rm -rf` on these. */
+const REPLACED_DIR_FIELDS = ["tlsCacheDir"];
 
 const contains = (outer, inner) => `${inner}/`.startsWith(`${outer}/`);
 
@@ -417,7 +417,6 @@ function unitVars(config, host, extra = {}) {
     DATA_DIR: host.dataDir,
     RELAY_DATA_DIR: host.relayDataDir,
     TLS_CACHE_DIR: host.tlsCacheDir,
-    UI_DIST_DIR: host.uiDistDir,
     BINARY: host.binary,
     PORT: config.port,
     ...extra,
@@ -628,7 +627,7 @@ function verifyDeployTarget(config) {
 /** A wrong path on the primary must stop the deployment, not become an empty copy on the standby. */
 function verifyPrimaryPaths(config, newRelay) {
   const p = config.primary;
-  const required = [`${p.dataDir}/${DB_FILENAME}`, `${p.dataDir}/account-signing-key.json`, `${p.uiDistDir}/index.html`];
+  const required = [`${p.dataDir}/${DB_FILENAME}`, `${p.dataDir}/account-signing-key.json`];
   const registry = `${p.relayDataDir}/machine_keys.json`;
   return run(
     hostTarget(config, "primary"),
@@ -719,12 +718,10 @@ export function deployStandbyPlan(config, { relayBin = null, newRelay = false } 
         "service user, private data directories, and root-only TLS staging directory",
         `id -u ${q(s.user)} >/dev/null 2>&1 || sudo useradd -r -s /usr/sbin/nologin -d /var/lib/ferryx ${q(s.user)}; ` +
           `sudo install -d -m 0700 -o ${q(s.user)} -g ${q(s.user)} ${q(s.dataDir)} ${q(s.relayDataDir)} ${q(s.tlsCacheDir)} && ` +
-          `sudo install -d -m 0755 -o ${q(s.user)} -g ${q(s.user)} ${q(s.uiDistDir)} && ` +
           `sudo install -d -m 0755 -o root -g root /etc/systemd/system/ferryx-relay.service.d && ` +
           `sudo install -d -m 0700 -o root -g root ${q(TLS_STAGED_DIR)}`,
       ),
       run(sh, "standby-marker", "mark the data directory read-only before any database exists", `sudo -u ${q(s.user)} touch ${q(marker)}`),
-      run(ph, "copy-ui", "copy the served remote web client from the primary", `${pushToStandby} --delete ${q(`${p.uiDistDir}/`)} ${q(`${sh}:${s.uiDistDir}/`)}`),
       run(ph, "copy-signing-key", "same account signing key, so grants verify on both hosts", `${pushToStandby} ${q(`${p.dataDir}/account-signing-key.json`)} ${q(`${sh}:${s.dataDir}/account-signing-key.json`)}`),
       run(
         ph,

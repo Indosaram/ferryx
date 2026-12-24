@@ -23,14 +23,14 @@
       "host": "root@standby.example.net",
       "kind": "run",
       "description": "the directories this tool replaces are real directories, reached without symbolic links, and hold no other configured path",
-      "command": "sudo true || { echo 'SUDO_FAILED: the ssh login cannot use sudo' >&2; exit 1; }; for dir in '/var/lib/ferryx/relay-tls' '/var/lib/ferryx/ui-dist'; do path=\"$dir\"; while [ \"$path\" != / ]; do if sudo test -L \"$path\"; then echo \"DIRECTORY_UNSAFE: $path is a symbolic link\" >&2; exit 1; fi; path=$(dirname \"$path\"); done; if sudo test -e \"$dir\" && ! sudo test -d \"$dir\"; then echo \"DIRECTORY_UNSAFE: $dir is not a directory\" >&2; exit 1; fi; for other in '/usr/local/bin/ferryx-relay' '/var/lib/ferryx/account-data' '/var/lib/ferryx/relay' '/var/lib/ferryx-relay-tls-staged'; do real=$(sudo readlink -f \"$other\"); [ -n \"$real\" ] || continue; case \"$real/\" in \"$dir\"/*) echo \"DIRECTORY_UNSAFE: $other leads into $dir\" >&2; exit 1 ;; esac; case \"$dir/\" in \"$real\"/*) echo \"DIRECTORY_UNSAFE: $dir sits inside $other\" >&2; exit 1 ;; esac; done; done"
+      "command": "sudo true || { echo 'SUDO_FAILED: the ssh login cannot use sudo' >&2; exit 1; }; for dir in '/var/lib/ferryx/relay-tls'; do path=\"$dir\"; while [ \"$path\" != / ]; do if sudo test -L \"$path\"; then echo \"DIRECTORY_UNSAFE: $path is a symbolic link\" >&2; exit 1; fi; path=$(dirname \"$path\"); done; if sudo test -e \"$dir\" && ! sudo test -d \"$dir\"; then echo \"DIRECTORY_UNSAFE: $dir is not a directory\" >&2; exit 1; fi; for other in '/usr/local/bin/ferryx-relay' '/var/lib/ferryx/account-data' '/var/lib/ferryx/relay' '/var/lib/ferryx-relay-tls-staged'; do real=$(sudo readlink -f \"$other\"); [ -n \"$real\" ] || continue; case \"$real/\" in \"$dir\"/*) echo \"DIRECTORY_UNSAFE: $other leads into $dir\" >&2; exit 1 ;; esac; case \"$dir/\" in \"$real\"/*) echo \"DIRECTORY_UNSAFE: $dir sits inside $other\" >&2; exit 1 ;; esac; done; done"
     },
     {
       "id": "verify-primary-paths",
       "host": "root@primary.example.net",
       "kind": "run",
       "description": "the configured paths hold the running relay's data, and the tools are installed",
-      "command": "sudo true || { echo 'SUDO_FAILED: the ssh login cannot use sudo' >&2; exit 1; }; for tool in sqlite3 curl tar rsync sha256sum ssh; do command -v \"$tool\" >/dev/null || { echo \"TOOL_MISSING: install $tool on this host\" >&2; exit 1; }; done; for file in '/var/lib/ferryx/account-data/account-store.sqlite3' '/var/lib/ferryx/account-data/account-signing-key.json' '/var/lib/ferryx/ui-dist/index.html'; do sudo test -s \"$file\" || { echo \"PRIMARY_PATH_WRONG: $file is missing or empty\" >&2; exit 1; }; done; [ -n \"$(sudo find '/var/lib/ferryx/relay-tls' -type f -print -quit)\" ] || { echo 'PRIMARY_PATH_WRONG: /var/lib/ferryx/relay-tls holds no certificate' >&2; exit 1; }; sudo test -s '/var/lib/ferryx/relay/machine_keys.json' || { echo 'MACHINE_KEYS_MISSING: /var/lib/ferryx/relay/machine_keys.json is missing or empty; correct primary.relayDataDir, or pass --new-relay if no machine has ever enrolled' >&2; exit 1; }"
+      "command": "sudo true || { echo 'SUDO_FAILED: the ssh login cannot use sudo' >&2; exit 1; }; for tool in sqlite3 curl tar rsync sha256sum ssh; do command -v \"$tool\" >/dev/null || { echo \"TOOL_MISSING: install $tool on this host\" >&2; exit 1; }; done; for file in '/var/lib/ferryx/account-data/account-store.sqlite3' '/var/lib/ferryx/account-data/account-signing-key.json'; do sudo test -s \"$file\" || { echo \"PRIMARY_PATH_WRONG: $file is missing or empty\" >&2; exit 1; }; done; [ -n \"$(sudo find '/var/lib/ferryx/relay-tls' -type f -print -quit)\" ] || { echo 'PRIMARY_PATH_WRONG: /var/lib/ferryx/relay-tls holds no certificate' >&2; exit 1; }; sudo test -s '/var/lib/ferryx/relay/machine_keys.json' || { echo 'MACHINE_KEYS_MISSING: /var/lib/ferryx/relay/machine_keys.json is missing or empty; correct primary.relayDataDir, or pass --new-relay if no machine has ever enrolled' >&2; exit 1; }"
     },
     {
       "id": "primary-secrets-present",
@@ -194,7 +194,7 @@
       "host": "root@standby.example.net",
       "kind": "run",
       "description": "service user, private data directories, and root-only TLS staging directory",
-      "command": "id -u 'ferryx' >/dev/null 2>&1 || sudo useradd -r -s /usr/sbin/nologin -d /var/lib/ferryx 'ferryx'; sudo install -d -m 0700 -o 'ferryx' -g 'ferryx' '/var/lib/ferryx/account-data' '/var/lib/ferryx/relay' '/var/lib/ferryx/relay-tls' && sudo install -d -m 0755 -o 'ferryx' -g 'ferryx' '/var/lib/ferryx/ui-dist' && sudo install -d -m 0755 -o root -g root /etc/systemd/system/ferryx-relay.service.d && sudo install -d -m 0700 -o root -g root '/var/lib/ferryx-relay-tls-staged'"
+      "command": "id -u 'ferryx' >/dev/null 2>&1 || sudo useradd -r -s /usr/sbin/nologin -d /var/lib/ferryx 'ferryx'; sudo install -d -m 0700 -o 'ferryx' -g 'ferryx' '/var/lib/ferryx/account-data' '/var/lib/ferryx/relay' '/var/lib/ferryx/relay-tls' && sudo install -d -m 0755 -o root -g root /etc/systemd/system/ferryx-relay.service.d && sudo install -d -m 0700 -o root -g root '/var/lib/ferryx-relay-tls-staged'"
     },
     {
       "id": "standby-marker",
@@ -202,13 +202,6 @@
       "kind": "run",
       "description": "mark the data directory read-only before any database exists",
       "command": "sudo -u 'ferryx' touch '/var/lib/ferryx/account-data/standby.readonly'"
-    },
-    {
-      "id": "copy-ui",
-      "host": "root@primary.example.net",
-      "kind": "run",
-      "description": "copy the served remote web client from the primary",
-      "command": "sudo rsync -a --rsync-path='sudo rsync' --chown='ferryx:ferryx' --delete '/var/lib/ferryx/ui-dist/' 'root@standby.example.net:/var/lib/ferryx/ui-dist/'"
     },
     {
       "id": "copy-signing-key",
@@ -302,7 +295,7 @@
       "description": "write /etc/systemd/system/ferryx-relay.service",
       "path": "/etc/systemd/system/ferryx-relay.service",
       "mode": "0644",
-      "content": "# Systemd unit for ferryx-relay with direct TLS. Installed on the primary and the warm standby;\n# on the standby, the `standby.conf` drop-in overrides ExecStart to serve the standby's own\n# direct hostname until promotion.\n[Unit]\nDescription=Ferryx Relay & Account Service\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nUser=ferryx\nWorkingDirectory=/\nEnvironment=FERRYX_DEPLOYMENT_MODE=commercial\nEnvironment=FERRYX_ACCOUNT_ORIGIN=https://relay.ferryx.dev\nEnvironment=FERRYX_ACCOUNT_RELAY_ORIGIN=https://relay.ferryx.dev\nEnvironment=FERRYX_ACCOUNT_DATA_DIR=/var/lib/ferryx/account-data\nEnvironment=FERRYX_RELAY_DATA_DIR=/var/lib/ferryx/relay\nEnvironment=FERRYX_RELAY_TLS_CACHE_DIR=/var/lib/ferryx/relay-tls\nEnvironment=FERRYX_UI_DIST_DIR=/var/lib/ferryx/ui-dist\nEnvironmentFile=-/etc/ferryx/relay.env\nAmbientCapabilities=CAP_NET_BIND_SERVICE\nExecStart=/usr/local/bin/ferryx-relay --port 443 --tls-domain relay.ferryx.dev\nRestart=always\nRestartSec=3s\nLimitNOFILE=65535\n\n[Install]\nWantedBy=multi-user.target\n"
+      "content": "# Systemd unit for ferryx-relay with direct TLS. Installed on the primary and the warm standby;\n# on the standby, the `standby.conf` drop-in overrides ExecStart to serve the standby's own\n# direct hostname until promotion.\n[Unit]\nDescription=Ferryx Relay & Account Service\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nUser=ferryx\nWorkingDirectory=/\nEnvironment=FERRYX_DEPLOYMENT_MODE=commercial\nEnvironment=FERRYX_ACCOUNT_ORIGIN=https://relay.ferryx.dev\nEnvironment=FERRYX_ACCOUNT_RELAY_ORIGIN=https://relay.ferryx.dev\nEnvironment=FERRYX_ACCOUNT_DATA_DIR=/var/lib/ferryx/account-data\nEnvironment=FERRYX_RELAY_DATA_DIR=/var/lib/ferryx/relay\nEnvironment=FERRYX_RELAY_TLS_CACHE_DIR=/var/lib/ferryx/relay-tls\nEnvironmentFile=-/etc/ferryx/relay.env\nAmbientCapabilities=CAP_NET_BIND_SERVICE\nExecStart=/usr/local/bin/ferryx-relay --port 443 --tls-domain relay.ferryx.dev\nRestart=always\nRestartSec=3s\nLimitNOFILE=65535\n\n[Install]\nWantedBy=multi-user.target\n"
     },
     {
       "id": "standby-relay-dropin",

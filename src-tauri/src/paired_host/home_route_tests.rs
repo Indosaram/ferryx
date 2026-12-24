@@ -675,6 +675,7 @@ fn only_a_relay_session_ends_with_its_route() {
     let via = |path| DialedVia {
         path,
         home: Some(home.clone()),
+        direct_epoch: None,
     };
     assert!(!via(AttachPath::Relay).is_current(host));
     assert!(via(AttachPath::Direct).is_current(host));

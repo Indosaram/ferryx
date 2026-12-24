@@ -180,6 +180,20 @@ pub(crate) fn service_for<R: Runtime>(app: &AppHandle<R>) -> NotificationService
     )))
 }
 
+/// Raises the one OS notification for a remote desktop guest who started talking into this
+/// host's virtual microphone. Blocking, like every dispatch.
+#[cfg(feature = "remote-desktop")]
+pub(crate) fn notify_remote_microphone<R: Runtime>(
+    app: &AppHandle<R>,
+    guest: &str,
+) -> DispatchNotificationResult {
+    service_for(app).dispatch(&DispatchNotificationRequest {
+        source: crate::notification::NotificationSource::RemoteMicrophone,
+        agent_label: Some(guest.to_owned()),
+        ..Default::default()
+    })
+}
+
 /// The one ordering fence every dispatch and withdrawal shares.
 ///
 /// The sequence allocator and the per-pane watermarks have to be the same

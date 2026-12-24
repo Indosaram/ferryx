@@ -805,9 +805,9 @@ impl AuthManager {
     /// lock out another; a global ceiling still caps all sources together.
     /// `None` is an in-process caller without a peer.
     ///
-    /// `attach_public_key` is the client's attach key. It is kept only for a machine-scope code
-    /// that does not already carry one (an account grant binds its own), and only when it is a
-    /// well-formed 32-byte key.
+    /// `attach_public_key` is the client's attach key. It is kept for any pairing code that does
+    /// not already carry one (an account grant binds its own), and only when it is a well-formed
+    /// 32-byte key.
     pub fn exchange_pairing_code_from(
         &self,
         code: &str,
@@ -947,6 +947,9 @@ impl AuthManager {
                     if let Some(dev) = devices.get_mut(&dev_id) {
                         dev.name = effective_name;
                         dev.installation_id = effective_installation_id;
+                        if dev.attach_public_key.is_none() {
+                            dev.attach_public_key = pairing.attach_public_key.clone();
+                        }
                         dev.last_seen_at = now;
                         dev.clone()
                     } else {
@@ -3531,6 +3534,35 @@ mod persistence_tests {
         assert_eq!(
             reopened.validate_token(&token).unwrap().permission,
             DevicePermission::View
+        );
+    }
+
+    #[test]
+    fn cli_approved_pairing_code_binds_client_attach_public_key_on_exchange() {
+        let manager = AuthManager::new();
+        let code = manager.create_pairing_code(DevicePermission::Control);
+        let preapproved = manager
+            .approve_pairing_code_cli(&code)
+            .expect("CLI approval should succeed");
+        assert_eq!(preapproved.attach_public_key, None);
+
+        let key = STANDARD.encode([0x42u8; 32]);
+        let (token, exchanged) = manager
+            .exchange_pairing_code_from(&code, "Paired CLI Client", None, Some(&key), peer(2))
+            .expect("exchange of CLI-approved code must succeed");
+
+        assert_eq!(exchanged.attach_public_key.as_deref(), Some(key.as_str()));
+        assert_eq!(
+            manager
+                .validate_token(&token)
+                .unwrap()
+                .attach_public_key
+                .as_deref(),
+            Some(key.as_str())
+        );
+        assert!(
+            manager.authorizes_attach_key(&key),
+            "CLI-approved device must authorize Noise IK attach handshakes"
         );
     }
 }

@@ -793,6 +793,20 @@ mod tests {
             assert!(!message_type.supported_by(Capabilities::empty(), required));
             assert!(Capabilities::all().contains(required));
         }
+        for tag in 40..=42 {
+            let message_type = ControlMessageType::try_from(tag).unwrap();
+            assert_eq!(
+                message_type.required_capability(),
+                Some(Capabilities::MIC_UPLINK)
+            );
+            assert!(!message_type.supported_by(
+                Capabilities::all(),
+                Capabilities::from_bits_retain(Capabilities::all().bits() & !(1 << 32))
+            ));
+            assert!(message_type.supported_by(Capabilities::all(), Capabilities::all()));
+        }
+        assert_eq!(Capabilities::MIC_UPLINK.bits(), 1 << 32);
+        assert!(Capabilities::all().contains(Capabilities::MIC_UPLINK));
     }
 
     #[test]
