@@ -15,6 +15,7 @@ fn attempt(base_url: String) -> DirectAttempt {
         host_machine_id: "host-machine".into(),
         signing_key: SigningKey::from_bytes(&[1; 32]),
         host_key: SigningKey::from_bytes(&[2; 32]).verifying_key(),
+        tunnel: None,
     }
 }
 

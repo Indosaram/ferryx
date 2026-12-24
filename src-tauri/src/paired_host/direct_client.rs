@@ -67,7 +67,9 @@ impl Drop for KickClaimGuard {
 }
 
 use super::client::ClientError;
-use super::direct_connect::{ensure_direct as start_direct, is_running, DirectAttempt};
+use super::direct_connect::{
+    ensure_direct as start_direct, is_running, DirectAttempt, OfferTunnel,
+};
 use super::direct_route::{RouteState, GLOBAL_DIRECT_ROUTES};
 use super::direct_trust::{trusted_key, DirectTrustStore};
 use super::inventory::{CredentialLease, HostView};
@@ -209,9 +211,10 @@ pub(crate) fn kick(http: &reqwest::Client, host: &HostView, lease: &CredentialLe
     };
     let http = http.clone();
     let host = host.clone();
+    let tunnel = OfferTunnel::of(&host, lease);
     tokio::spawn(async move {
         let mut claim = claim;
-        let attempt = load_attempt(dir, &host, bearer).await;
+        let attempt = load_attempt(dir, &host, bearer, tunnel).await;
         if *cancelled.borrow_and_update() {
             return;
         }
@@ -243,12 +246,13 @@ pub(crate) async fn load_attempt(
     dir: std::path::PathBuf,
     host: &HostView,
     bearer: String,
+    tunnel: Option<OfferTunnel>,
 ) -> Option<DirectAttempt> {
     // Read direct-trust.json once; a pinned host proceeds immediately without
     // waiting on account availability.
     let pinned = trusted_key(DirectTrustStore::at(&dir), host.machine_id.clone()).await;
     if pinned.is_some() {
-        return load_attempt_with_pinned(dir, host, bearer, pinned, None).await;
+        return load_attempt_with_pinned(dir, host, bearer, pinned, None, tunnel).await;
     }
     let http = super::direct_autotrust::account_http();
     let account_key = if super::direct_trust::auto_trust_enabled() {
@@ -264,6 +268,7 @@ pub(crate) async fn load_attempt(
         bearer,
         None,
         account_key.as_deref().map(|key| (&http, key)),
+        tunnel,
     )
     .await
 }
@@ -282,7 +287,7 @@ pub(crate) async fn load_attempt_in(
     auto_trust: Option<(&reqwest::Client, &str)>,
 ) -> Option<DirectAttempt> {
     let pinned = trusted_key(DirectTrustStore::at(&dir), host.machine_id.clone()).await;
-    load_attempt_with_pinned(dir, host, bearer, pinned, auto_trust).await
+    load_attempt_with_pinned(dir, host, bearer, pinned, auto_trust, None).await
 }
 
 async fn load_attempt_with_pinned(
@@ -291,6 +296,7 @@ async fn load_attempt_with_pinned(
     bearer: String,
     pinned: Option<ed25519_dalek::VerifyingKey>,
     auto_trust: Option<(&reqwest::Client, &str)>,
+    tunnel: Option<OfferTunnel>,
 ) -> Option<DirectAttempt> {
     if pinned.is_none() && auto_trust.is_none() {
         return None;
@@ -355,6 +361,7 @@ async fn load_attempt_with_pinned(
         host_machine_id: host.machine_id.clone(),
         signing_key: ed25519_dalek::SigningKey::from_bytes(&seed),
         host_key,
+        tunnel,
     })
 }
 
@@ -390,6 +397,17 @@ mod tests {
             let relay_gateway = Router::new().route(
                 "/api/v1/remote-desktop/pair",
                 post(|| async { Json(serde_json::json!({ "transport": "relay" })) }),
+            )
+            .route(
+                "/api/v1/direct/offer",
+                post(|headers: axum::http::HeaderMap| async move {
+                    assert_eq!(headers["authorization"], "Bearer rd-bearer");
+                    let code = super::super::direct_connect::DIRECT_SYMMETRIC_NAT_CODE;
+                    (
+                        axum::http::StatusCode::CONFLICT,
+                        Json(serde_json::json!({ "error": { "code": code } })),
+                    )
+                }),
             );
             let relay = crate::paired_host::test_e2e_relay::MockE2eRelay::spawn_with_relay_delay(
                 "rd-host",
@@ -509,6 +527,38 @@ mod tests {
             .await
             .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn an_offer_reaches_the_host_through_its_encrypted_tunnel() {
+        use crate::paired_host::direct_connect::{post_offer, DirectConnectError};
+        use crate::paired_host::direct_trust::PinSource;
+        let fixture = DesktopFixture::new(Some(PinSource::Manual)).await;
+        let (host, lease) = fixture
+            .service
+            .capture_operation(fixture.host.host_id.clone(), fixture.host.generation)
+            .await
+            .unwrap();
+        let tunnel = OfferTunnel::of(&host, &lease);
+        assert!(tunnel.is_some());
+        let dir = fixture.root.path().join("remote");
+        let attempt = load_attempt(dir, &host, "rd-bearer".into(), tunnel)
+            .await
+            .expect("trusted attempt");
+        // The mock relay serves encrypted sessions only, as ferryx-relay does.
+        let refused = tokio::time::timeout(
+            LIMIT,
+            post_offer::<_, serde_json::Value>(
+                &reqwest::Client::new(),
+                &attempt,
+                &serde_json::json!({}),
+            ),
+        )
+        .await
+        .expect("bounded offer")
+        .unwrap_err();
+        assert_eq!(refused, DirectConnectError::SymmetricNat);
+        fixture.close().await;
     }
 
     #[tokio::test]

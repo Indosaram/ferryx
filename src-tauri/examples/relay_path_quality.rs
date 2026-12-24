@@ -903,7 +903,7 @@ async fn bench(plan: Plan) -> Result<Verdict, String> {
     let mut bench = setup(&plan).await?;
     let mut documents = Vec::new();
     for run in 1..=plan.runs {
-        let mut document = run_once(&mut bench, &plan).await;
+        let mut document = run_once(&mut bench, &plan, loss).await;
         document["workload"] = json!(plan.workload.name());
         document["fault"] = json!(plan.fault.name());
         document["lossPct"] = json!(loss);
@@ -1506,7 +1506,7 @@ async fn control(action: &str) -> Result<(), String> {
         .ok_or_else(|| format!("netem.sh ctl {action} exited with {status}"))
 }
 
-async fn run_once(bench: &mut Bench, plan: &Plan) -> Value {
+async fn run_once(bench: &mut Bench, plan: &Plan, loss: u64) -> Value {
     if plan.fault == Fault::RelayRestart {
         let age = Duration::from_micros(now_us().saturating_sub(bench.link_up_since_us));
         tokio::time::sleep(HEALTHY_LINK.saturating_sub(age)).await;
@@ -1641,7 +1641,8 @@ async fn run_once(bench: &mut Bench, plan: &Plan) -> Value {
     }
     if let Some(bulk) = &bulk {
         errors.extend(bulk.error.iter().map(|error| format!("bulk: {error}")));
-        if bulk.bytes == 0 {
+        // Under loss a run's transfer may still wait behind what the previous run left in flight.
+        if bulk.bytes == 0 && loss == 0 {
             errors.push("bulk: nothing arrived".into());
         }
         lost += bulk.bytes_lost;

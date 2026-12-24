@@ -491,8 +491,10 @@ async fn probe(
     match route {
         ProbeRoute::Relay => probe_relay(&http, &host, &lease, &bearer, samples).await,
         ProbeRoute::Direct => {
+            let tunnel = crate::paired_host::direct_connect::OfferTunnel::of(&host, &lease);
             let attempt =
-                crate::paired_host::direct_client::load_attempt(dir, &host, bearer.clone()).await;
+                crate::paired_host::direct_client::load_attempt(dir, &host, bearer.clone(), tunnel)
+                    .await;
             probe_direct(&http, attempt, &bearer, samples).await
         }
     }
