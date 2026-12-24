@@ -204,10 +204,9 @@ it("retains the machine prefix and grid geometry on the real encrypted terminal 
     "/api/v1/terminal/audit-terminal?render=grid&cols=80&rows=20&inputAck=1",
     { Authorization: "Bearer audit-device-a" },
   );
-  // Terminal preferences still load over plain fetch; every other host request is tunneled.
+  // Every host request is tunneled, terminal preferences included.
   const carried = tunnel.fetchLike.mock.calls.map(([path]) => `${window.location.origin}/host/audit-a${path}`);
-  const relayed = fetch.mock.calls.map(([url]) => url)
-    .filter((url) => url.includes("/host/") && !url.endsWith("/api/v1/terminal/preferences"));
+  const relayed = fetch.mock.calls.map(([url]) => url).filter((url) => url.includes("/host/"));
   expect(relayed.sort()).toEqual(carried.sort());
   expect(fetch.mock.calls.filter(([url]) => url.includes("socket-ticket"))).toEqual([]);
 });
