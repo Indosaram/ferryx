@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 /// The legacy runtime dir's `daemon.lock`, held while this daemon serves the legacy socket so a
 /// launcher from before the rename sees an owner instead of starting a second daemon.
 #[cfg(unix)]
-pub(super) static LEGACY_COMPAT_LOCK: Mutex<Option<DaemonLockFile>> = parking_lot::const_mutex(None);
+pub(super) static LEGACY_COMPAT_LOCK: Mutex<Option<DaemonLockFile>> =
+    parking_lot::const_mutex(None);
 
 /// Takes the legacy `daemon.lock`. Without `wait` a held lock is Ok(None); with `wait` the call
 /// blocks until a daemon from before the rename that still owns it exits.

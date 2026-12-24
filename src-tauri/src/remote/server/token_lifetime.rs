@@ -163,7 +163,10 @@ pub(super) fn web_session_cookie_device(
         return Ok(None);
     };
     let bound_port = resolved_gateway_port(state);
-    let cookie_prefix = format!("{}=", crate::remote::web_login::session_cookie_name(bound_port));
+    let cookie_prefix = format!(
+        "{}=",
+        crate::remote::web_login::session_cookie_name(bound_port)
+    );
     let carries_cookie = request
         .headers()
         .get_all(header::COOKIE)

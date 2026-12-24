@@ -18,11 +18,12 @@ pub(super) async fn file_read_boundary(
     )
     .await?;
     let body = project_body(request, &admission).await?;
-    let req: crate::remote::machine_protocol::FileReadRequest = crate::remote::machine_protocol::decode_json(
-        &body,
-        crate::remote::machine_protocol::MACHINE_JSON_MAX_BYTES,
-    )
-    .map_err(|_| machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST"))?;
+    let req: crate::remote::machine_protocol::FileReadRequest =
+        crate::remote::machine_protocol::decode_json(
+            &body,
+            crate::remote::machine_protocol::MACHINE_JSON_MAX_BYTES,
+        )
+        .map_err(|_| machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST"))?;
     ensure_file_read_session_is_host_local(state.session_backend.as_ref(), &req).await?;
     let mut req = req;
     let session_base = file_read_session_base(state.session_backend.as_ref(), &req).await?;
@@ -275,7 +276,11 @@ impl SessionRoots {
         }
     }
 
-    pub(super) fn registered_session_root(&self, workspace_id: Option<&str>, cwd: &Path) -> Option<PathBuf> {
+    pub(super) fn registered_session_root(
+        &self,
+        workspace_id: Option<&str>,
+        cwd: &Path,
+    ) -> Option<PathBuf> {
         let workspace_id = workspace_id?;
         let manager = match self.registry.manager(workspace_id) {
             Ok(manager) => manager,
@@ -405,11 +410,12 @@ pub(super) async fn file_write_boundary(
     )
     .await?;
     let body = project_body(request, &admission).await?;
-    let req: crate::remote::machine_protocol::FileWriteRequest = crate::remote::machine_protocol::decode_json(
-        &body,
-        crate::remote::machine_protocol::MACHINE_JSON_MAX_BYTES,
-    )
-    .map_err(|_| machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST"))?;
+    let req: crate::remote::machine_protocol::FileWriteRequest =
+        crate::remote::machine_protocol::decode_json(
+            &body,
+            crate::remote::machine_protocol::MACHINE_JSON_MAX_BYTES,
+        )
+        .map_err(|_| machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST"))?;
     let home =
         std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
     let outcome = crate::ipc::run_blocking(move || {
@@ -449,11 +455,12 @@ pub(super) async fn file_list_boundary(
     )
     .await?;
     let body = project_body(request, &admission).await?;
-    let req: crate::remote::machine_protocol::FileListRequest = crate::remote::machine_protocol::decode_json(
-        &body,
-        crate::remote::machine_protocol::MACHINE_JSON_MAX_BYTES,
-    )
-    .map_err(|_| machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST"))?;
+    let req: crate::remote::machine_protocol::FileListRequest =
+        crate::remote::machine_protocol::decode_json(
+            &body,
+            crate::remote::machine_protocol::MACHINE_JSON_MAX_BYTES,
+        )
+        .map_err(|_| machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST"))?;
     let home =
         std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
     let outcome = crate::ipc::run_blocking(move || {
@@ -493,11 +500,12 @@ pub(super) async fn file_mkdir_boundary(
     )
     .await?;
     let body = project_body(request, &admission).await?;
-    let req: crate::remote::machine_protocol::FileMkdirRequest = crate::remote::machine_protocol::decode_json(
-        &body,
-        crate::remote::machine_protocol::MACHINE_JSON_MAX_BYTES,
-    )
-    .map_err(|_| machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST"))?;
+    let req: crate::remote::machine_protocol::FileMkdirRequest =
+        crate::remote::machine_protocol::decode_json(
+            &body,
+            crate::remote::machine_protocol::MACHINE_JSON_MAX_BYTES,
+        )
+        .map_err(|_| machine_error(StatusCode::BAD_REQUEST, "INVALID_REQUEST"))?;
     let home =
         std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
     let outcome = crate::ipc::run_blocking(move || {

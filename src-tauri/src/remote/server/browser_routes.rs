@@ -122,7 +122,9 @@ pub(super) fn sanitize_session_summary(
 
 /// A backend error as the public surface names it (R4-17): the HTTP status, the typed code
 /// (`None` for an untyped fault) and the sanitized message.
-pub(super) fn browser_error_parts(err: RemoteBrowserError) -> (StatusCode, Option<&'static str>, String) {
+pub(super) fn browser_error_parts(
+    err: RemoteBrowserError,
+) -> (StatusCode, Option<&'static str>, String) {
     use RemoteBrowserError as E;
     match err {
         E::Unavailable(msg) => (

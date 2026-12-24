@@ -11,8 +11,6 @@ use crate::daemon::protocol::{
     LOCAL_SPLIT_LIFECYCLE_CAPABILITY, LOCAL_SPLIT_VALIDITY_MS,
 };
 use crate::daemon::runtime_fs::validate_runtime_socket_path;
-use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
-use ferryx_foundation::runtime_paths::get_socket_path;
 use crate::remote::auth::{DeviceInfo, DevicePermission};
 use crate::remote::protocol::RemoteActiveDesktopSelection;
 use crate::remote::state::RemoteGatewayConfig;
@@ -20,6 +18,8 @@ use crate::session::PersistedWorkspaceSession;
 use crate::terminal::output_hub::ReplayGap;
 use crate::terminal::TerminalSignal;
 use bytes::Bytes;
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
+use ferryx_foundation::runtime_paths::get_socket_path;
 use serde_json::json;
 use std::collections::HashMap;
 use std::fs;
@@ -11319,8 +11319,8 @@ mod tests {
             .truncate(false)
             .open(dir.path().join("daemon.lock"))
             .unwrap();
-        let _held =
-            crate::daemon::instance_lock::DaemonLockFile::try_lock(lock).expect("take the daemon lock");
+        let _held = crate::daemon::instance_lock::DaemonLockFile::try_lock(lock)
+            .expect("take the daemon lock");
         let pid = std::process::id();
         let start_time = owner_admission::process_start_time(pid).expect("own start time");
         owner_admission::write_record_atomic(

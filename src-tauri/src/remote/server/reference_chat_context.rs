@@ -1203,7 +1203,10 @@ pub(super) async fn reference_chat_mutation_body<P: serde::de::DeserializeOwned>
 // ---------------------------------------------------------------------------------------------
 
 /// A session whose live owner is a paired daemon. That owner emits its own history frame.
-pub(super) fn reference_chat_session_has_paired_owner(state: &RemoteGatewayState, session_id: &str) -> bool {
+pub(super) fn reference_chat_session_has_paired_owner(
+    state: &RemoteGatewayState,
+    session_id: &str,
+) -> bool {
     state.machine_services.as_ref().is_some_and(|services| {
         services
             .sessions

@@ -350,7 +350,10 @@ pub(crate) const PAIRING_PEER_HEADER: &str = "x-ferryx-pairing-peer";
 /// Relay traffic reaches the gateway through the daemon's loopback tunnel, so only
 /// a loopback peer may name the original client; a direct LAN peer is identified
 /// by its own socket address and cannot spoof another source.
-pub(super) fn pairing_peer(peer: Option<SocketAddr>, headers: &HeaderMap) -> Option<std::net::IpAddr> {
+pub(super) fn pairing_peer(
+    peer: Option<SocketAddr>,
+    headers: &HeaderMap,
+) -> Option<std::net::IpAddr> {
     let peer = peer?.ip();
     if peer.to_canonical().is_loopback() {
         if let Some(reported) = headers

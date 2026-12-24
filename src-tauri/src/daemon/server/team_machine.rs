@@ -31,9 +31,7 @@ fn wire_rule(rule: &GuardRule) -> AgentGuardRule {
         id: rule.id.clone(),
         pattern: rule.match_pattern.clone(),
         action: match rule.action {
-            GuardAction::Allow | GuardAction::Log | GuardAction::Warn => {
-                AgentGuardAction::Allow
-            }
+            GuardAction::Allow | GuardAction::Log | GuardAction::Warn => AgentGuardAction::Allow,
             GuardAction::Ask => AgentGuardAction::Ask,
             GuardAction::Deny => AgentGuardAction::Deny,
         },
@@ -175,9 +173,7 @@ pub(super) async fn commit_owner_resolve(
             provider_session_id: None,
             confidence: match candidate.source {
                 crate::attribution::AttributionSource::Trailer
-                | crate::attribution::AttributionSource::Note => {
-                    CommitOwnerConfidence::Recorded
-                }
+                | crate::attribution::AttributionSource::Note => CommitOwnerConfidence::Recorded,
                 crate::attribution::AttributionSource::FileOverlap => {
                     CommitOwnerConfidence::Inferred
                 }
@@ -338,9 +334,7 @@ pub(super) async fn account_profiles(request: DaemonRequest) -> DaemonResponse {
 }
 
 /// The input fence the host holds for one sequenced input stream.
-pub(super) fn input_ack_snapshot(
-    key: &crate::remote::input_ack::InputStreamKey,
-) -> DaemonResponse {
+pub(super) fn input_ack_snapshot(key: &crate::remote::input_ack::InputStreamKey) -> DaemonResponse {
     let authority = crate::remote::server::input_ack_authority().lock();
     DaemonResponse::TerminalInputAckSnapshotOk {
         snapshot: authority

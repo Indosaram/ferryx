@@ -526,7 +526,10 @@ pub(crate) async fn get_active_running_sessions(
 }
 
 /// A published desktop flag must not mark a backend the registry still has running as exited.
-pub(super) async fn published_session_is_registry_live(state: &RemoteGatewayState, session_id: &str) -> bool {
+pub(super) async fn published_session_is_registry_live(
+    state: &RemoteGatewayState,
+    session_id: &str,
+) -> bool {
     if let Ok(details) = state.session_backend.describe_session(session_id).await {
         if details.running {
             return true;
@@ -552,7 +555,11 @@ pub(super) async fn published_session_is_registry_live(state: &RemoteGatewayStat
 
 /// A Mirror credential may discover a remote-backed pane only when the desktop exposes it.
 /// Local pane inventory and the separate Machine projection keep their existing semantics.
-pub(super) fn mirror_lists_session(state: &RemoteGatewayState, id: &str, selected: Option<&str>) -> bool {
+pub(super) fn mirror_lists_session(
+    state: &RemoteGatewayState,
+    id: &str,
+    selected: Option<&str>,
+) -> bool {
     let id = parse_host_scoped_session_id(id).map_or(id, |(_, raw)| raw);
     selected == Some(id)
         || (state.terminal_service.remote().details(id).is_none()
@@ -593,12 +600,14 @@ pub(super) async fn get_workspace_state(
         .await
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))?;
 
-    let ssh_projects = crate::remote::ssh::labeled_projects(&state).await.map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "SSH inventory unavailable".into(),
-        )
-    })?;
+    let ssh_projects = crate::remote::ssh::labeled_projects(&state)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "SSH inventory unavailable".into(),
+            )
+        })?;
     let active_selection = state.active_selection.read().clone().filter(|selection| {
         selection.workspace_id.as_deref().is_none_or(|id| {
             !crate::ssh::projects::is_remote(id)

@@ -1,8 +1,8 @@
 //! Daemon runtime directory, socket-path validation and endpoint discovery shared by client and server.
 
-use ferryx_foundation::runtime_paths::{dirs_next, get_legacy_socket_path, get_socket_path};
 #[cfg(not(unix))]
 use ferryx_foundation::runtime_paths::get_runtime_dir;
+use ferryx_foundation::runtime_paths::{dirs_next, get_legacy_socket_path, get_socket_path};
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
 #[cfg(unix)]
@@ -124,7 +124,10 @@ pub(super) fn validate_safe_ownership_and_type_for_uid(
 }
 
 #[cfg(unix)]
-pub(super) fn validate_safe_ownership_and_type(path: &Path, kind: RuntimeNodeKind) -> Result<(), String> {
+pub(super) fn validate_safe_ownership_and_type(
+    path: &Path,
+    kind: RuntimeNodeKind,
+) -> Result<(), String> {
     // SAFETY:
     // Category: Foreign Function Interface (FFI).
     // Invariant: `libc::getuid` is a stateless, side-effect-free POSIX syscall wrapper that
@@ -133,7 +136,10 @@ pub(super) fn validate_safe_ownership_and_type(path: &Path, kind: RuntimeNodeKin
 }
 
 #[cfg(not(unix))]
-pub(super) fn validate_safe_ownership_and_type(path: &Path, kind: RuntimeNodeKind) -> Result<(), String> {
+pub(super) fn validate_safe_ownership_and_type(
+    path: &Path,
+    kind: RuntimeNodeKind,
+) -> Result<(), String> {
     validate_safe_ownership_and_type_for_uid(path, kind, 0)
 }
 

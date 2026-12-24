@@ -565,7 +565,9 @@ pub(super) fn ssh_input_incarnation(generation: u64) -> String {
     format!("ssh:{generation}")
 }
 
-pub(super) async fn next_recovery(stream: &mut Option<RecoveryStream>) -> Option<RemoteRecoveryStatus> {
+pub(super) async fn next_recovery(
+    stream: &mut Option<RecoveryStream>,
+) -> Option<RemoteRecoveryStatus> {
     match stream {
         Some(stream) => stream.next().await,
         None => std::future::pending().await,

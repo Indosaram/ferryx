@@ -338,8 +338,7 @@ async fn test_serve_dag_stream_inventory_and_unsubscribe() {
     .expect("read inventory timeout")
     .expect("read inventory line");
 
-    let inv_msg: DaemonStreamMessage =
-        serde_json::from_str(&inv_line).expect("parse inventory");
+    let inv_msg: DaemonStreamMessage = serde_json::from_str(&inv_line).expect("parse inventory");
     match inv_msg {
         DaemonStreamMessage::DagInventory {
             workspace_id,
@@ -866,8 +865,7 @@ async fn test_server_register_workspace_and_spawn_isolation() {
 
     // 4. Plain (non-git) directories register as terminal-only workspaces
     let non_git = tempdir().unwrap();
-    let plain_reg =
-        server.handle_register_workspace("ws-plain", non_git.path().to_str().unwrap());
+    let plain_reg = server.handle_register_workspace("ws-plain", non_git.path().to_str().unwrap());
     assert!(
         plain_reg.is_ok(),
         "plain folders register successfully (terminal-only)"
@@ -1164,20 +1162,19 @@ async fn test_agent_resume_identical_request_is_one_spawn() {
 async fn test_agent_resume_competing_claim_conflicts_and_releases() {
     let server = Arc::new(DaemonServer::new());
     let barrier = Arc::new(tokio::sync::Barrier::new(3));
-    let spawn = |request_id: &'static str,
-                 session_id: &'static str,
-                 barrier: Arc<tokio::sync::Barrier>| {
-        let server = Arc::clone(&server);
-        async move {
-            barrier.wait().await;
-            let _guard = server.spawn_lock.lock().await;
-            server.reserve_provider_claim_for_test(
-                request_id,
-                session_id,
-                &claude_resume_startup("provider-conflict"),
-            )
-        }
-    };
+    let spawn =
+        |request_id: &'static str, session_id: &'static str, barrier: Arc<tokio::sync::Barrier>| {
+            let server = Arc::clone(&server);
+            async move {
+                barrier.wait().await;
+                let _guard = server.spawn_lock.lock().await;
+                server.reserve_provider_claim_for_test(
+                    request_id,
+                    session_id,
+                    &claude_resume_startup("provider-conflict"),
+                )
+            }
+        };
     let first = spawn("resume-owner-a", "session-a", Arc::clone(&barrier));
     let second = spawn("resume-owner-b", "session-b", Arc::clone(&barrier));
     let (_, first, second) = tokio::join!(barrier.wait(), first, second);
@@ -1489,8 +1486,8 @@ fn test_daemon_exclusive_lock_semantics_rejects_duplicates_and_releases_on_drop(
     drop(third);
 
     // 7. Legacy-only lock acquisition succeeds after third is dropped
-    let fourth = acquire_daemon_locks(None, &legacy)
-        .expect("legacy-only acquisition after RAII release");
+    let fourth =
+        acquire_daemon_locks(None, &legacy).expect("legacy-only acquisition after RAII release");
     let fourth_collision = acquire_daemon_locks(None, &legacy);
     assert!(fourth_collision.is_err());
     assert_eq!(
@@ -1823,8 +1820,7 @@ async fn test_remote_create_pairing_code_relay_unreachable_returns_error() {
     match resp {
         DaemonResponse::Error { message, .. } => {
             assert!(
-                message.contains("Relay is unreachable")
-                    || message.contains("registration failed"),
+                message.contains("Relay is unreachable") || message.contains("registration failed"),
                 "unexpected error message: {message}"
             );
         }
@@ -3477,9 +3473,7 @@ async fn test_daemon_production_configure_gated_status_projection() {
             assert!(
                 matches!(
                     status.gate_status,
-                    Some(
-                        crate::remote::server::DirectGatewayGateStatus::InsecureLanGated { .. }
-                    )
+                    Some(crate::remote::server::DirectGatewayGateStatus::InsecureLanGated { .. })
                 ),
                 "expected InsecureLanGated in status response, got {:?}",
                 status.gate_status
@@ -3507,8 +3501,7 @@ async fn remote_get_status_follows_the_accepted_control_channel_not_pairing() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     let server = Arc::new(DaemonServer::new());
-    let client =
-        crate::remote::relay_client::RelayClient::new("https://relay.example", "token");
+    let client = crate::remote::relay_client::RelayClient::new("https://relay.example", "token");
     *server.remote_state.relay_pairing.write() = Some(crate::remote::state::PublishedPairing {
         coordinator: client.pairing_coordinator(),
         epoch: 1,
@@ -3858,9 +3851,9 @@ async fn binary_and_json_attaches_share_one_session_without_crossing_framing() {
                     DaemonStreamRead::Message(DaemonStreamMessage::Output { data, .. }) => {
                         output.extend_from_slice(&data)
                     }
-                    DaemonStreamRead::Message(DaemonStreamMessage::Exit {
-                        exit_code, ..
-                    }) => return (output, exit_code),
+                    DaemonStreamRead::Message(DaemonStreamMessage::Exit { exit_code, .. }) => {
+                        return (output, exit_code)
+                    }
                     DaemonStreamRead::Message(_) => {}
                     DaemonStreamRead::Unrecognized => {
                         panic!("binary={binary}: a frame this build cannot decode")
@@ -4193,8 +4186,7 @@ async fn attach_stream_carries_the_daemons_screen_readings() {
             format!("/bin/sh '{}'\n", script.display()).as_bytes(),
         )
         .expect("start the fake agent");
-    let (working, _) =
-        next_agent_frame(&mut reader, &mut decoder, screen_state("working")).await;
+    let (working, _) = next_agent_frame(&mut reader, &mut decoder, screen_state("working")).await;
     let screen_agent = match &working {
         DaemonStreamMessage::AgentScreen {
             agent: Some(agent), ..
@@ -4234,10 +4226,11 @@ async fn attach_stream_carries_the_daemons_screen_readings() {
         .terminal_service()
         .write_input(&session_id, b"\n")
         .expect("advance the fake agent");
-    let (blocked, _) =
-        next_agent_frame(&mut reader, &mut decoder, screen_state("blocked")).await;
+    let (blocked, _) = next_agent_frame(&mut reader, &mut decoder, screen_state("blocked")).await;
     let blocked_ms = stepped.elapsed().as_millis();
-    eprintln!("L27_DAEMON_BLOCKED_FRAME_MS={blocked_ms} screen_agent={screen_agent} frame={blocked:?}");
+    eprintln!(
+        "L27_DAEMON_BLOCKED_FRAME_MS={blocked_ms} screen_agent={screen_agent} frame={blocked:?}"
+    );
     assert!(blocked_ms < 500, "the blocked reading took {blocked_ms} ms");
 
     drop(reader);
@@ -4421,8 +4414,7 @@ async fn paste_identity_cancel_and_late_chunk_refusal_through_daemon_wire() {
             .await
             .unwrap()
             .unwrap();
-        let DaemonResponse::BeginPasteOk { paste_id } = serde_json::from_str(&line).unwrap()
-        else {
+        let DaemonResponse::BeginPasteOk { paste_id } = serde_json::from_str(&line).unwrap() else {
             panic!("begin response: {line}");
         };
         let request = DaemonRequest::PasteWrite {
@@ -4586,8 +4578,7 @@ async fn test_legacy_peer_attach_and_stream_client_eof_drops_legacy_connection()
         .prefix("fx-legacy")
         .tempdir_in("/tmp")
         .unwrap();
-    std::fs::set_permissions(socket_dir.path(), std::fs::Permissions::from_mode(0o700))
-        .unwrap();
+    std::fs::set_permissions(socket_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let socket_path = socket_dir.path().join("legacy.sock");
     let listener = UnixListener::bind(&socket_path).unwrap();
 
@@ -4680,8 +4671,7 @@ async fn test_legacy_peer_attach_session_receiver_drop_terminates_reader() {
         .prefix("fx-legacy")
         .tempdir_in("/tmp")
         .unwrap();
-    std::fs::set_permissions(socket_dir.path(), std::fs::Permissions::from_mode(0o700))
-        .unwrap();
+    std::fs::set_permissions(socket_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let socket_path = socket_dir.path().join("legacy_session.sock");
     let listener = UnixListener::bind(&socket_path).unwrap();
 

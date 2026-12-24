@@ -464,10 +464,7 @@ async fn paired_retry_for_a_session_retained_on_the_predecessor_is_answered_by_i
                             incarnation,
                             ..
                         } => {
-                            assert_eq!(
-                                (daemon_epoch.as_str(), incarnation.as_str()),
-                                ("7", "inc")
-                            );
+                            assert_eq!((daemon_epoch.as_str(), incarnation.as_str()), ("7", "inc"));
                             DaemonResponse::RetryPairedSessionResult {
                                 admitted: true,
                                 owner_unavailable: false,
@@ -925,8 +922,7 @@ async fn test_paired_recovery_outcome_preserves_typed_blocked_reason_on_wire() {
         target,
         after_sequence: None,
     };
-    let mut proxy =
-        crate::terminal::paired_daemon::Proxy::new(descriptor, hub.clone()).unwrap();
+    let mut proxy = crate::terminal::paired_daemon::Proxy::new(descriptor, hub.clone()).unwrap();
     proxy.recovery_failed(&crate::paired_host::client::ClientError::local(
         "PAIRED_HOST_UNAUTHORIZED",
     ));
@@ -991,12 +987,11 @@ async fn test_paired_recovery_outcome_preserves_typed_blocked_reason_on_wire() {
         .terminal_service
         .output_hub()
         .publish(&session_id, b"hello-paired".to_vec());
-    let output_frame =
-        tokio::time::timeout(std::time::Duration::from_secs(3), lines.next_line())
-            .await
-            .expect("timeout reading output frame")
-            .expect("read error")
-            .expect("eof");
+    let output_frame = tokio::time::timeout(std::time::Duration::from_secs(3), lines.next_line())
+        .await
+        .expect("timeout reading output frame")
+        .expect("read error")
+        .expect("eof");
     let output_msg: DaemonStreamMessage =
         serde_json::from_str(&output_frame).expect("valid output frame");
     match output_msg {

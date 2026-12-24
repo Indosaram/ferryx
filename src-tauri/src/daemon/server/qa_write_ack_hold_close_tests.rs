@@ -17,8 +17,7 @@ async fn held_ack_is_dropped_when_connection_closes() {
     hold.arm(session);
     let mut applied = hold.subscribe_applied();
     let (client, mut reader, _write_half) = connection();
-    let parked =
-        tokio::spawn(async move { super::qa_hold_write_ack(session, &mut reader).await });
+    let parked = tokio::spawn(async move { super::qa_hold_write_ack(session, &mut reader).await });
     // The write-applied event proves the task reached the park.
     loop {
         let event = tokio::time::timeout(Duration::from_secs(5), applied.recv())
@@ -52,8 +51,7 @@ async fn held_ack_is_delivered_on_release_while_connected() {
     hold.arm(session);
     let mut applied = hold.subscribe_applied();
     let (_client, mut reader, _write_half) = connection();
-    let parked =
-        tokio::spawn(async move { super::qa_hold_write_ack(session, &mut reader).await });
+    let parked = tokio::spawn(async move { super::qa_hold_write_ack(session, &mut reader).await });
     loop {
         let event = tokio::time::timeout(Duration::from_secs(5), applied.recv())
             .await
