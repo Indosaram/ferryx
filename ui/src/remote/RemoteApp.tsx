@@ -3236,7 +3236,12 @@ export const RemoteHostConnection: React.FC<{
         }
 
         const machineId = activeTunnelConnection.machine.machineId;
-        modelMachineIdRef.current = machineId;
+        if (modelMachineIdRef.current !== machineId) {
+          modelMachineIdRef.current = machineId;
+          // The chosen context may have rendered before its computer was known, and a ref does not
+          // re-render: the desktop follow that skipped it then runs now.
+          setDesktopSyncTick((tick) => tick + 1);
+        }
         noteSessionsPayload(machineId, sessData);
         const parsedInventory = parseSessionsPayload(machineId, sessData);
         const previousInventory = accountDiscoveryRef.current.sessionInventories[machineId] ?? null;
