@@ -234,7 +234,6 @@ export function DesktopChatPane({
             onQueueMessage={lane.queueMessage}
             onSteerMessage={lane.steerMessage}
             onCancelQueued={lane.cancelQueued}
-            onRemoveQueued={lane.cancelQueued}
             onEditQueued={lane.editQueued}
             onSendQueuedNow={lane.sendQueuedNow}
             onInterruptQueued={lane.interruptQueued}
