@@ -1,5 +1,5 @@
 use super::*;
-use crate::paired_host::direct_route::DirectGuard;
+use crate::direct_route::DirectGuard;
 use serde_json::json;
 use std::time::{Duration, Instant};
 
@@ -46,37 +46,6 @@ fn host_route_wire_shape_is_camel_case_and_never_carries_the_origin() {
         json!({"hostId": "h", "state": "direct", "origin": "x"})
     )
     .is_err());
-}
-
-#[test]
-fn route_list_request_and_response_round_trip() {
-    use crate::daemon::protocol::{DaemonRequest, DaemonResponse};
-    assert_eq!(
-        serde_json::to_value(DaemonRequest::PairedHostRouteList).unwrap(),
-        json!({"type": "pairedHostRouteList"})
-    );
-    let response: DaemonResponse = serde_json::from_value(json!({
-        "type": "pairedHostRouteListOk", "entries": [{"hostId": "h", "state": "attempting"}]
-    }))
-    .unwrap();
-    match response {
-        DaemonResponse::PairedHostRouteListOk { entries } => assert_eq!(
-            entries,
-            vec![HostRoute {
-                host_id: "h".into(),
-                state: HostRouteState::Attempting
-            }]
-        ),
-        other => panic!("unexpected response {other:?}"),
-    }
-    assert_ne!(
-        PAIRED_HOST_ROUTE_CHANGED_EVENT,
-        crate::ipc::paired_host::PAIRED_HOST_INVENTORY_CHANGED_EVENT
-    );
-    assert_ne!(
-        PAIRED_HOST_ROUTE_CHANGED_EVENT,
-        super::super::reachability::PAIRED_HOST_REACHABILITY_CHANGED_EVENT
-    );
 }
 
 #[tokio::test]

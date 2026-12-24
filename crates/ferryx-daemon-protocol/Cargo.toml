@@ -10,7 +10,6 @@ publish = false
 [dependencies]
 # Same versions and features src-tauri already resolves.
 ferryx-agent-control-proto = { path = "../ferryx-agent-control-proto" }
-ferryx-core = { path = "../ferryx-core" }
 ferryx-foundation = { path = "../ferryx-foundation" }
 ferryx-hub = { path = "../ferryx-hub" }
 ferryx-remote-chat = { path = "../ferryx-remote-chat" }

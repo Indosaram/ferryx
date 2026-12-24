@@ -1,5 +1,5 @@
 use super::*;
-use crate::paired_host::direct::NatClass;
+use crate::direct::NatClass;
 use ed25519_dalek::SigningKey;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 

@@ -799,4 +799,68 @@ mod tests {
         };
         assert_eq!(error.to_string(), ATTACH_IDENTITY_MISMATCH);
     }
+
+    #[test]
+    fn a_candidate_naming_another_machine_is_rejected_before_it_connects() {
+        let candidate = CandidatePath::with_expected_machine_id(
+            AttachPath::Direct,
+            "http://127.0.0.1:1",
+            None,
+            Some("machine-a".into()),
+        );
+        assert!(
+            super::candidate_names_expected_machine_for_test(
+                &candidate,
+                "machine-a"
+            )
+        );
+        assert!(
+            !super::candidate_names_expected_machine_for_test(
+                &candidate,
+                "machine-b"
+            )
+        );
+    }
+
+    #[test]
+    fn a_candidate_without_an_identity_claim_is_still_eligible() {
+        let candidate = CandidatePath::new(AttachPath::Relay, "https://relay.test", None);
+        assert!(
+            super::candidate_names_expected_machine_for_test(
+                &candidate,
+                "any-machine"
+            )
+        );
+    }
+
+    #[test]
+    fn candidates_naming_another_machine_are_dropped() {
+        let candidates = vec![
+            CandidatePath::with_expected_machine_id(
+                AttachPath::Direct,
+                "http://127.0.0.1:7",
+                Some("t".into()),
+                Some("other-machine".into()),
+            ),
+            CandidatePath::with_expected_machine_id(
+                AttachPath::Relay,
+                "https://relay.example.com",
+                Some("t".into()),
+                Some("this-machine".into()),
+            ),
+            CandidatePath::new(AttachPath::Lan, "http://192.168.1.9:7", Some("t".into())),
+        ];
+
+        let eligible = super::eligible_candidates(&candidates, "this-machine");
+
+        assert_eq!(eligible.len(), 2, "the foreign-machine route is dropped");
+        assert!(eligible
+            .iter()
+            .all(|c| c.expected_machine_id.as_deref() != Some("other-machine")));
+        assert!(eligible.iter().any(|c| c.path == AttachPath::Relay));
+        assert!(
+            eligible.iter().any(|c| c.path == AttachPath::Lan),
+            "a candidate with no pinned machine stays eligible"
+        );
+    }
 }

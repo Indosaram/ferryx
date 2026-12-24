@@ -244,10 +244,10 @@ impl LoopbackPeerRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::paired_host::direct::{
+    use crate::direct::{
         bridge_quic_connection_to_tcp_with_registry, create_quic_endpoint, generate_ephemeral_cert,
     };
-    use crate::paired_host::direct_route::{DirectGuard, DirectRoutes};
+    use crate::direct_route::{DirectGuard, DirectRoutes};
     use quinn::Endpoint;
     use std::time::{Duration, Instant};
     use tokio::io::AsyncWriteExt;
