@@ -6234,6 +6234,7 @@ mod transport {
     use crate::paired_host::direct_route::GLOBAL_DIRECT_ROUTES;
     use crate::paired_host::secure_http::PairedSocket;
     use crate::paired_host::service::PairedHostService;
+    use crate::remote::remote_desktop::LAST_MESSAGES_WAIT;
     use crate::scoped_contracts::Epoch;
 
     /// `RdSessionStats::transport_mode` vocabulary.
@@ -6348,14 +6349,93 @@ mod transport {
         pub on_route: Option<Arc<dyn Fn(RemoteDesktopRoute) + Send + Sync>>,
     }
 
-    /// One event out of the `pump` select. Handling happens after the select's futures are
-    /// dropped, so the datagram receiver can be replaced when its QUIC connection ends.
-    enum PumpEvent {
+    /// Most viewer datagrams that wait for the host stream while it takes no more. The oldest
+    /// goes first: the newest microphone and pointer datagrams are the ones worth sending.
+    const WAITING_DATAGRAMS: usize = 64;
+    /// A datagram that waited this long is dropped, so a link that recovers does not get a burst
+    /// of old audio.
+    const DATAGRAM_MAX_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+
+    /// Viewer datagrams on their way to a reliable host stream: bounded in number and in age.
+    #[derive(Default)]
+    struct FreshDatagrams {
+        waiting: Mutex<std::collections::VecDeque<(tokio::time::Instant, Bytes)>>,
+        added: tokio::sync::Notify,
+    }
+
+    impl FreshDatagrams {
+        fn push(&self, payload: Bytes) {
+            let mut waiting = self.waiting.lock();
+            if waiting.len() == WAITING_DATAGRAMS {
+                waiting.pop_front();
+            }
+            waiting.push_back((tokio::time::Instant::now(), payload));
+            self.added.notify_one();
+        }
+
+        /// The oldest datagram that is still fresh. Cancel safe.
+        async fn next(&self) -> Bytes {
+            loop {
+                {
+                    let mut waiting = self.waiting.lock();
+                    while let Some((since, payload)) = waiting.pop_front() {
+                        if since.elapsed() < DATAGRAM_MAX_WAIT {
+                            return payload;
+                        }
+                    }
+                }
+                self.added.notified().await;
+            }
+        }
+    }
+
+    /// Takes the viewer's datagrams off the loopback socket as they come, so none of them ages
+    /// unseen in the socket's own buffer. `send_now` answers whether it sent one; the others
+    /// wait in `waiting`. Never returns.
+    async fn collect_datagrams(
+        udp: &UdpSocket,
+        udp_peer: &Mutex<Option<SocketAddr>>,
+        waiting: &FreshDatagrams,
+        send_now: impl Fn(&[u8]) -> bool,
+    ) -> std::convert::Infallible {
+        let mut buf = vec![0_u8; 64 * 1024];
+        loop {
+            match udp.recv_from(&mut buf).await {
+                Ok((n, from)) => {
+                    *udp_peer.lock() = Some(from);
+                    if !send_now(&buf[..n]) {
+                        waiting.push(Bytes::copy_from_slice(&buf[..n]));
+                    }
+                }
+                // Windows reports an earlier send to a closed port here; the session goes on.
+                Err(error) => {
+                    tracing::debug!(%error, "remote desktop bridge: loopback UDP receive")
+                }
+            }
+        }
+    }
+
+    /// Hands one host datagram to the viewer's UDP socket, if it is known yet.
+    async fn deliver_datagram(
+        udp: &UdpSocket,
+        udp_peer: &Mutex<Option<SocketAddr>>,
+        payload: &[u8],
+    ) {
+        let peer = *udp_peer.lock();
+        if let Some(peer) = peer {
+            let _ = udp.send_to(payload, peer).await;
+        }
+    }
+
+    /// How long the end of a `pump` waits for the host stream to take the close frame.
+    const CLOSE_FRAME_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+    /// Why one `pump` ended.
+    enum PumpEnd {
         Stop,
-        Ws(Option<Result<Message, tokio_tungstenite::tungstenite::Error>>),
-        Tcp(std::io::Result<usize>),
-        Udp(std::io::Result<(usize, SocketAddr)>),
-        Datagram(Option<Bytes>),
+        /// The viewer closed its loopback TCP; the host stream still takes a close frame.
+        Viewer,
+        HostStream,
     }
 
     async fn recv_datagram(rx: &mut Option<mpsc::Receiver<Bytes>>) -> Option<Bytes> {
@@ -6402,7 +6482,7 @@ mod transport {
         }
 
         fn is_open(&self) -> bool {
-            self.rx.is_some()
+            self.connection.is_some()
         }
 
         /// Sends one loopback UDP payload as a QUIC datagram. `false` means the caller must
@@ -6727,49 +6807,48 @@ mod transport {
                 }
             }
         });
-        let mut tcp_buf = vec![0_u8; wire::MAX_TCP_CHUNK];
-        let mut udp_buf = vec![0_u8; 64 * 1024];
-        let mut ended_by_stop = false;
-        loop {
-            tokio::select! {
-                biased;
-                _ = stopped(stop) => {
-                    ended_by_stop = true;
-                    break;
+        let viewer_udp = Mutex::new(*udp_peer);
+        let waiting = FreshDatagrams::default();
+        let to_host = async {
+            let mut tcp_buf = vec![0_u8; wire::MAX_TCP_CHUNK];
+            loop {
+                let sent = tokio::select! {
+                    read = tcp_read.read(&mut tcp_buf) => match read {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            write_stdio_frame(&mut output, StreamChannel::Tcp, &tcp_buf[..n]).await
+                        }
+                    },
+                    payload = waiting.next() => {
+                        write_stdio_frame(&mut output, StreamChannel::Udp, &payload).await
+                    }
+                };
+                if sent.is_err() {
+                    tokio::time::sleep(LAST_MESSAGES_WAIT).await;
+                    return;
                 }
-                incoming = in_rx.recv() => match incoming {
-                    Some(Ok((StreamChannel::Tcp, payload))) => {
-                        if tcp_write.write_all(&payload).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Ok((StreamChannel::Udp, payload))) => {
-                        if let Some(peer) = *udp_peer {
-                            let _ = udp.send_to(&payload, peer).await;
-                        }
-                    }
-                    Some(Err(_)) | None => break,
-                },
-                read = tcp_read.read(&mut tcp_buf) => match read {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if write_stdio_frame(&mut output, StreamChannel::Tcp, &tcp_buf[..n]).await.is_err() {
-                            break;
-                        }
-                    }
-                },
-                received = udp.recv_from(&mut udp_buf) => match received {
-                    Ok((n, from)) => {
-                        *udp_peer = Some(from);
-                        if write_stdio_frame(&mut output, StreamChannel::Udp, &udp_buf[..n]).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => continue,
-                    Err(_) => break,
-                },
             }
-        }
+        };
+        let to_viewer = async {
+            while let Some(Ok((channel, payload))) = in_rx.recv().await {
+                match channel {
+                    StreamChannel::Tcp => {
+                        if tcp_write.write_all(&payload).await.is_err() {
+                            return;
+                        }
+                    }
+                    StreamChannel::Udp => deliver_datagram(udp, &viewer_udp, &payload).await,
+                }
+            }
+        };
+        // Not `biased`: whichever direction is polled first may use up the task's turn.
+        let ended_by_stop = tokio::select! {
+            _ = stopped(stop) => true,
+            _ = to_host => false,
+            _ = to_viewer => false,
+            never = collect_datagrams(udp, &viewer_udp, &waiting, |_| false) => match never {},
+        };
+        *udp_peer = viewer_udp.into_inner();
         reader_task.abort();
         ended_by_stop
     }
@@ -6976,6 +7055,10 @@ mod transport {
     /// Datagram registration is per invocation: `run_bridge_with` opens a fresh host stream
     /// on every reconnect, so this `pump` registers the channel id of *its* stream and the
     /// guard deregisters it when this `pump` returns.
+    ///
+    /// Each direction is a future of its own: video that never pauses, or a side that takes no
+    /// more bytes, must not hold up the other direction. The microphone, input and the keepalive
+    /// share the way to the host.
     async fn pump(
         tcp: TcpStream,
         connection: RdStreamConnection,
@@ -6989,8 +7072,6 @@ mod transport {
         let RdStreamConnection { socket, transport } = connection;
         let (mut tcp_read, mut tcp_write) = tcp.into_split();
         let (mut ws_tx, mut ws_rx) = socket.split();
-        let mut tcp_buf = vec![0_u8; wire::MAX_TCP_CHUNK];
-        let mut udp_buf = vec![0_u8; 64 * 1024];
 
         let mut arm = DatagramArm::open(host_id, transport);
         let mode = match (transport, arm.is_open()) {
@@ -7002,34 +7083,68 @@ mod transport {
             telemetry.lock().set_transport_mode(mode);
         }
 
-        loop {
-            let datagram_open = arm.is_open();
-            let event = tokio::select! {
-                biased;
-                _ = stopped(stop) => PumpEvent::Stop,
-                datagram = recv_datagram(&mut arm.rx), if datagram_open => {
-                    PumpEvent::Datagram(datagram)
-                },
-                message = ws_rx.next() => PumpEvent::Ws(message),
-                read = tcp_read.read(&mut tcp_buf) => PumpEvent::Tcp(read),
-                received = udp.recv_from(&mut udp_buf) => PumpEvent::Udp(received),
-            };
-            match event {
-                PumpEvent::Stop => {
-                    let _ = ws_tx.send(Message::Close(None)).await;
-                    return true;
-                }
-                PumpEvent::Datagram(Some(payload)) => {
-                    if let Some(peer) = *udp_peer {
-                        let _ = udp.send_to(&payload[..], peer).await;
+        let mut datagrams = arm.rx.take();
+        let viewer_udp = Mutex::new(*udp_peer);
+        let waiting = FreshDatagrams::default();
+        let to_host = async {
+            let mut tcp_buf = vec![0_u8; wire::MAX_TCP_CHUNK];
+            loop {
+                let (channel, frame) = tokio::select! {
+                    read = tcp_read.read(&mut tcp_buf) => match read {
+                        Ok(0) => {
+                            tracing::info!(
+                                host_id,
+                                mode,
+                                "remote desktop bridge: viewer closed loopback TCP"
+                            );
+                            return PumpEnd::Viewer;
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                host_id,
+                                mode,
+                                %error,
+                                "remote desktop bridge: loopback TCP read failed"
+                            );
+                            return PumpEnd::Viewer;
+                        }
+                        Ok(n) => (
+                            "TCP",
+                            wire::encode_bridge_frame(wire::BRIDGE_TCP, &tcp_buf[..n]),
+                        ),
+                    },
+                    payload = waiting.next() => {
+                        ("UDP", wire::encode_bridge_frame(wire::BRIDGE_UDP, &payload))
                     }
+                };
+                if let Err(error) = ws_tx.send(Message::Binary(frame.into())).await {
+                    tracing::warn!(
+                        host_id,
+                        mode,
+                        channel,
+                        %error,
+                        "remote desktop bridge: host stream send failed"
+                    );
+                    tokio::time::sleep(LAST_MESSAGES_WAIT).await;
+                    return PumpEnd::HostStream;
                 }
-                PumpEvent::Datagram(None) => {
-                    // The QUIC connection ended: keep the session on the WebSocket path
-                    // instead of tearing down a stream that still carries TCP.
-                    arm.rx = None;
-                }
-                PumpEvent::Ws(message) => match message {
+            }
+        };
+        let to_viewer = async {
+            loop {
+                let message = tokio::select! {
+                    datagram = recv_datagram(&mut datagrams) => {
+                        match datagram {
+                            Some(payload) => deliver_datagram(udp, &viewer_udp, &payload).await,
+                            // The QUIC connection ended: keep the session on the WebSocket path
+                            // instead of tearing down a stream that still carries TCP.
+                            None => datagrams = None,
+                        }
+                        continue;
+                    }
+                    message = ws_rx.next() => message,
+                };
+                match message {
                     Some(Ok(Message::Binary(data))) => match wire::decode_bridge_frame(&data) {
                         Some((wire::BRIDGE_TCP, payload)) => {
                             if let Err(error) = tcp_write.write_all(payload).await {
@@ -7039,14 +7154,10 @@ mod transport {
                                     %error,
                                     "remote desktop bridge: loopback TCP write failed"
                                 );
-                                return false;
+                                return PumpEnd::HostStream;
                             }
                         }
-                        Some((_, payload)) => {
-                            if let Some(peer) = *udp_peer {
-                                let _ = udp.send_to(payload, peer).await;
-                            }
-                        }
+                        Some((_, payload)) => deliver_datagram(udp, &viewer_udp, payload).await,
                         None => {
                             tracing::warn!(
                                 host_id,
@@ -7055,7 +7166,7 @@ mod transport {
                                 channel = data.first().copied(),
                                 "remote desktop bridge: undecodable host stream frame"
                             );
-                            return false;
+                            return PumpEnd::HostStream;
                         }
                     },
                     Some(Ok(Message::Close(frame))) => {
@@ -7065,7 +7176,7 @@ mod transport {
                             ?frame,
                             "remote desktop bridge: host stream closed"
                         );
-                        return false;
+                        return PumpEnd::HostStream;
                     }
                     Some(Err(error)) => {
                         tracing::warn!(
@@ -7074,7 +7185,7 @@ mod transport {
                             %error,
                             "remote desktop bridge: host stream failed"
                         );
-                        return false;
+                        return PumpEnd::HostStream;
                     }
                     None => {
                         tracing::warn!(
@@ -7082,69 +7193,34 @@ mod transport {
                             mode,
                             "remote desktop bridge: host stream ended without a close"
                         );
-                        return false;
+                        return PumpEnd::HostStream;
                     }
                     Some(Ok(_)) => {}
-                },
-                PumpEvent::Tcp(Ok(0)) => {
-                    tracing::info!(
-                        host_id,
-                        mode,
-                        "remote desktop bridge: viewer closed loopback TCP"
-                    );
-                    let _ = ws_tx.send(Message::Close(None)).await;
-                    return false;
-                }
-                PumpEvent::Tcp(Err(error)) => {
-                    tracing::warn!(
-                        host_id,
-                        mode,
-                        %error,
-                        "remote desktop bridge: loopback TCP read failed"
-                    );
-                    let _ = ws_tx.send(Message::Close(None)).await;
-                    return false;
-                }
-                PumpEvent::Tcp(Ok(n)) => {
-                    let frame = wire::encode_bridge_frame(wire::BRIDGE_TCP, &tcp_buf[..n]);
-                    if let Err(error) = ws_tx.send(Message::Binary(frame.into())).await {
-                        tracing::warn!(
-                            host_id,
-                            mode,
-                            %error,
-                            "remote desktop bridge: host stream TCP send failed"
-                        );
-                        return false;
-                    }
-                }
-                PumpEvent::Udp(received) => {
-                    if let Ok((n, from)) = received {
-                        *udp_peer = Some(from);
-                        let payload = &udp_buf[..n];
-                        // Per packet: only a datagram that was not sent takes the WS path.
-                        if !arm.send(payload) {
-                            let frame = wire::encode_bridge_frame(wire::BRIDGE_UDP, payload);
-                            if let Err(error) = ws_tx.send(Message::Binary(frame.into())).await {
-                                tracing::warn!(
-                                    host_id,
-                                    mode,
-                                    %error,
-                                    "remote desktop bridge: host stream UDP send failed"
-                                );
-                                return false;
-                            }
-                        }
-                    }
                 }
             }
+        };
+        // Per packet: only a datagram the direct path did not take uses the WebSocket.
+        let collect = collect_datagrams(udp, &viewer_udp, &waiting, |payload| arm.send(payload));
+        // Not `biased`: whichever direction is polled first may use up the task's turn.
+        let end = tokio::select! {
+            _ = stopped(stop) => PumpEnd::Stop,
+            end = to_host => end,
+            end = to_viewer => end,
+            never = collect => match never {},
+        };
+        *udp_peer = viewer_udp.into_inner();
+        if !matches!(end, PumpEnd::HostStream) {
+            // A link that takes no more bytes takes no close frame either.
+            let _ = tokio::time::timeout(CLOSE_FRAME_WAIT, ws_tx.send(Message::Close(None))).await;
         }
+        matches!(end, PumpEnd::Stop)
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
         use crate::paired_host::direct::datagram::{
-            decode_datagram_frame, spawn_datagram_reader, DatagramMux,
+            decode_datagram_frame, spawn_datagram_reader, DatagramMux, DATAGRAM_CHANNEL_CAPACITY,
         };
         use crate::paired_host::direct::{create_quic_endpoint, generate_ephemeral_cert};
         use crate::paired_host::direct_route::DirectGuard;
@@ -7387,6 +7463,437 @@ mod transport {
             })
             .await
             .expect("test bounded");
+        }
+
+        /// Incoming frames the host still has ready while the viewer's own traffic waits.
+        const INCOMING_FRAMES: usize = 50_000;
+        /// Incoming frames sent before the viewer speaks: more than every buffer in between holds,
+        /// so the pump already has a backlog.
+        const INCOMING_BACKLOG: usize = 2_000;
+        const INCOMING_PAYLOAD: usize = 1000;
+
+        /// Runs the pump and the host that feeds it on one thread, looking at the sockets every
+        /// turn. Which direction is served is then up to the pump, not to the machine's speed.
+        fn run_on_one_thread(test: impl std::future::Future<Output = ()>) {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .event_interval(1)
+                .build()
+                .expect("test runtime")
+                .block_on(async { tokio::time::timeout(BOUND, test).await })
+                .expect("the pump did not serve the viewer in time");
+        }
+
+        /// The incoming side of a test: how much the host has sent, and when that is a backlog.
+        #[derive(Default)]
+        struct Incoming {
+            sent: std::sync::atomic::AtomicUsize,
+            backlog: tokio::sync::Notify,
+        }
+
+        impl Incoming {
+            fn count(&self) {
+                let sent = self.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                if sent == INCOMING_BACKLOG {
+                    self.backlog.notify_one();
+                }
+            }
+
+            fn assert_unfinished(&self) {
+                let sent = self.sent.load(std::sync::atomic::Ordering::SeqCst);
+                assert!(
+                    sent < INCOMING_FRAMES,
+                    "the viewer's traffic waited until all {sent} incoming frames were through"
+                );
+            }
+        }
+
+        fn spawn_pump(
+            tcp: TcpStream,
+            connection: RdStreamConnection,
+            udp: &Arc<UdpSocket>,
+            mut stop: watch::Receiver<bool>,
+            host_id: &str,
+        ) -> tokio::task::JoinHandle<bool> {
+            let udp = Arc::clone(udp);
+            let host_id = host_id.to_owned();
+            tokio::spawn(async move {
+                let mut udp_peer = None;
+                pump(
+                    tcp,
+                    connection,
+                    &udp,
+                    &mut udp_peer,
+                    &mut stop,
+                    &host_id,
+                    None,
+                )
+                .await
+            })
+        }
+
+        /// Runs the SSH pump; returns what the host writes to and reads from.
+        fn spawn_ssh_pump(
+            tcp: TcpStream,
+            udp: &Arc<UdpSocket>,
+            mut stop: watch::Receiver<bool>,
+        ) -> (
+            tokio::io::DuplexStream,
+            tokio::io::DuplexStream,
+            tokio::task::JoinHandle<bool>,
+        ) {
+            let udp = Arc::clone(udp);
+            let (host_out, input) = tokio::io::duplex(256 * 1024);
+            let (output, host_in) = tokio::io::duplex(256 * 1024);
+            let pump = tokio::spawn(async move {
+                let mut udp_peer = None;
+                pump_ssh_stdio(tcp, &udp, &mut udp_peer, input, output, &mut stop).await
+            });
+            (host_out, host_in, pump)
+        }
+
+        /// The next frames on both channels carry the viewer's `mic` datagram and `ping` bytes.
+        async fn expect_mic_and_ping(host_ws: &mut (impl StreamExt<Item = WsItem> + Unpin)) {
+            let mut seen = [false; 2];
+            while seen != [true; 2] {
+                let data = host_ws
+                    .next()
+                    .await
+                    .expect("open")
+                    .expect("frame")
+                    .into_data();
+                match wire::decode_bridge_frame(&data).expect("bridge frame") {
+                    (wire::BRIDGE_UDP, payload) => {
+                        assert_eq!(payload, b"mic");
+                        seen[0] = true;
+                    }
+                    (_, payload) => {
+                        assert_eq!(payload, b"ping");
+                        seen[1] = true;
+                    }
+                }
+            }
+        }
+
+        type WsItem = Result<Message, tokio_tungstenite::tungstenite::Error>;
+
+        /// Microphone datagrams and the keepalive and input bytes of the control channel leave
+        /// while the relay stream always has another video frame ready.
+        #[test]
+        fn viewer_traffic_leaves_while_relayed_video_never_pauses() {
+            run_on_one_thread(async {
+                let (socket, host_ws) = ws_pair().await;
+                let (mut viewer, pump_tcp, udp, viewer_udp, _stop_tx, stop_rx) = parts().await;
+                let connection = RdStreamConnection {
+                    socket,
+                    transport: RdBridgeTransport::Relay,
+                };
+                let _pump = spawn_pump(pump_tcp, connection, &udp, stop_rx, "rd-saturated");
+                let pump_udp = udp.local_addr().expect("udp addr");
+                let (mut host_tx, mut host_rx) = host_ws.split();
+                viewer_udp.send_to(b"hello", pump_udp).await.expect("hello");
+                host_rx.next().await.expect("open").expect("hello frame");
+
+                let incoming = Arc::new(Incoming::default());
+                let _host = tokio::spawn({
+                    let incoming = Arc::clone(&incoming);
+                    async move {
+                        let frame: Bytes =
+                            wire::encode_bridge_frame(wire::BRIDGE_UDP, &[0_u8; INCOMING_PAYLOAD])
+                                .into();
+                        for _ in 0..INCOMING_FRAMES {
+                            host_tx
+                                .feed(Message::Binary(frame.clone()))
+                                .await
+                                .expect("host video");
+                            incoming.count();
+                        }
+                        host_tx.flush().await.expect("host flush");
+                        host_tx
+                    }
+                });
+                incoming.backlog.notified().await;
+                viewer_udp.send_to(b"mic", pump_udp).await.expect("mic");
+                viewer.write_all(b"ping").await.expect("ping");
+                expect_mic_and_ping(&mut host_rx).await;
+                incoming.assert_unfinished();
+            });
+        }
+
+        /// The same with the video on the direct QUIC datagram path.
+        #[test]
+        fn viewer_traffic_leaves_while_direct_video_never_pauses() {
+            run_on_one_thread(async {
+                let host_id = unique_host_id("saturated");
+                let quic = quic_pair().await;
+                let mux = DatagramMux::new();
+                let (epoch, reader) = publish_direct(&host_id, &quic, &mux);
+                let channel_id = 0x79_u64;
+                let (socket, mut host_ws) = ws_pair().await;
+                let (mut viewer, pump_tcp, udp, viewer_udp, _stop_tx, stop_rx) = parts().await;
+                let connection = RdStreamConnection {
+                    socket,
+                    transport: RdBridgeTransport::Direct {
+                        epoch,
+                        dgram_channel_id: Some(channel_id),
+                    },
+                };
+                let _pump = spawn_pump(pump_tcp, connection, &udp, stop_rx, &host_id);
+                let pump_udp = udp.local_addr().expect("udp addr");
+                viewer_udp.send_to(b"hello", pump_udp).await.expect("hello");
+                quic.host.read_datagram().await.expect("hello datagram");
+
+                let incoming = Arc::new(Incoming::default());
+                let _host = tokio::spawn({
+                    let (incoming, mux) = (Arc::clone(&incoming), Arc::clone(&mux));
+                    async move {
+                        for sent in 0..INCOMING_FRAMES {
+                            mux.dispatch(channel_id, Bytes::from_static(&[0_u8; INCOMING_PAYLOAD]));
+                            incoming.count();
+                            // Refills the whole channel each turn, so it is never empty when the
+                            // pump looks.
+                            if sent % DATAGRAM_CHANNEL_CAPACITY == 0 {
+                                tokio::task::yield_now().await;
+                            }
+                        }
+                    }
+                });
+                incoming.backlog.notified().await;
+                viewer_udp.send_to(b"mic", pump_udp).await.expect("mic");
+                viewer.write_all(b"ping").await.expect("ping");
+                let mic = quic.host.read_datagram().await.expect("mic datagram");
+                let (_, mic) = decode_datagram_frame(mic).expect("datagram frame");
+                assert_eq!(&mic[..], b"mic");
+                let ping = host_ws.next().await.expect("open").expect("frame");
+                assert_eq!(
+                    wire::decode_bridge_frame(&ping.into_data()),
+                    Some((wire::BRIDGE_TCP, &b"ping"[..]))
+                );
+                incoming.assert_unfinished();
+                GLOBAL_DIRECT_ROUTES.reset(&host_id);
+                reader.abort();
+            });
+        }
+
+        /// The same over an SSH stdio bridge.
+        #[test]
+        fn viewer_traffic_leaves_while_ssh_video_never_pauses() {
+            use crate::remote::remote_desktop::{
+                read_stdio_frame, write_stdio_frame, StreamChannel,
+            };
+            run_on_one_thread(async {
+                let (mut viewer, pump_tcp, udp, viewer_udp, _stop_tx, stop_rx) = parts().await;
+                let pump_udp = udp.local_addr().expect("udp addr");
+                let (mut ssh_out, mut ssh_in, _pump) = spawn_ssh_pump(pump_tcp, &udp, stop_rx);
+                viewer_udp.send_to(b"hello", pump_udp).await.expect("hello");
+                read_stdio_frame(&mut ssh_in).await.expect("hello frame");
+
+                let incoming = Arc::new(Incoming::default());
+                let _host = tokio::spawn({
+                    let incoming = Arc::clone(&incoming);
+                    async move {
+                        for _ in 0..INCOMING_FRAMES {
+                            write_stdio_frame(
+                                &mut ssh_out,
+                                StreamChannel::Udp,
+                                &[0_u8; INCOMING_PAYLOAD],
+                            )
+                            .await
+                            .expect("host video");
+                            incoming.count();
+                        }
+                        ssh_out
+                    }
+                });
+                incoming.backlog.notified().await;
+                viewer_udp.send_to(b"mic", pump_udp).await.expect("mic");
+                viewer.write_all(b"ping").await.expect("ping");
+                let mut seen = Vec::new();
+                while seen.len() < 2 {
+                    seen.extend(read_stdio_frame(&mut ssh_in).await.expect("viewer frame"));
+                }
+                seen.sort_by_key(|(channel, _)| *channel == StreamChannel::Tcp);
+                assert_eq!(
+                    seen,
+                    [
+                        (StreamChannel::Udp, b"mic".to_vec()),
+                        (StreamChannel::Tcp, b"ping".to_vec())
+                    ]
+                );
+                incoming.assert_unfinished();
+            });
+        }
+
+        /// The host's last control bytes, more than the pump moves in one turn.
+        const LAST_WORDS: usize = 2_000;
+
+        async fn expect_last_words(mut viewer: TcpStream) {
+            let mut received = Vec::new();
+            viewer.read_to_end(&mut received).await.expect("viewer tcp");
+            assert_eq!(received.len(), LAST_WORDS * 5 + 5);
+            assert!(received.ends_with(b"ended"));
+        }
+
+        /// The host said why it ends the session and went away; the viewer still had something to
+        /// send, which fails, and hears the reason all the same.
+        #[test]
+        fn the_last_words_of_the_host_outlive_a_failed_send() {
+            run_on_one_thread(async {
+                let (socket, mut host_ws) = ws_pair().await;
+                let (mut viewer, pump_tcp, udp, viewer_udp, _stop_tx, stop_rx) = parts().await;
+                let control = |bytes: &[u8]| {
+                    Message::Binary(wire::encode_bridge_frame(wire::BRIDGE_TCP, bytes).into())
+                };
+                for _ in 0..LAST_WORDS {
+                    host_ws.feed(control(b"video")).await.expect("host control");
+                }
+                host_ws.send(control(b"ended")).await.expect("host control");
+                drop(host_ws);
+                viewer.write_all(b"ping").await.expect("ping");
+                let pump_udp = udp.local_addr().expect("udp addr");
+                viewer_udp.send_to(b"mic", pump_udp).await.expect("mic");
+                let connection = RdStreamConnection {
+                    socket,
+                    transport: RdBridgeTransport::Relay,
+                };
+                let _pump = spawn_pump(pump_tcp, connection, &udp, stop_rx, "rd-last-words");
+                expect_last_words(viewer).await;
+            });
+        }
+
+        /// The same over an SSH stdio bridge.
+        #[test]
+        fn the_last_words_of_the_host_outlive_a_failed_ssh_send() {
+            use crate::remote::remote_desktop::{write_stdio_frame, StreamChannel};
+            run_on_one_thread(async {
+                let (mut viewer, pump_tcp, udp, _viewer_udp, _stop_tx, mut stop) = parts().await;
+                viewer.write_all(b"ping").await.expect("ping");
+                let (mut host_out, input) = tokio::io::duplex(256 * 1024);
+                let (output, host_in) = tokio::io::duplex(256 * 1024);
+                for _ in 0..LAST_WORDS {
+                    write_stdio_frame(&mut host_out, StreamChannel::Tcp, b"video")
+                        .await
+                        .expect("host control");
+                }
+                write_stdio_frame(&mut host_out, StreamChannel::Tcp, b"ended")
+                    .await
+                    .expect("host control");
+                drop((host_out, host_in));
+                let mut udp_peer = None;
+                tokio::join!(
+                    pump_ssh_stdio(pump_tcp, &udp, &mut udp_peer, input, output, &mut stop),
+                    expect_last_words(viewer),
+                );
+            });
+        }
+
+        /// Sends one microphone datagram after another, each only once the last one is out, until
+        /// the host has long stopped getting control bytes in: the viewer reads none of them.
+        async fn mic_until_the_host_is_stuck<F>(
+            sent: &std::sync::atomic::AtomicUsize,
+            mic: &UdpSocket,
+            pump_udp: SocketAddr,
+            mut host_receives: impl FnMut() -> F,
+        ) where
+            F: std::future::Future<Output = Vec<u8>>,
+        {
+            let (mut last, mut unchanged, mut seq) = (0, 0, 0_u32);
+            while last == 0 || unchanged < 200 {
+                seq += 1;
+                mic.send_to(&seq.to_be_bytes(), pump_udp)
+                    .await
+                    .expect("mic");
+                assert_eq!(host_receives().await, seq.to_be_bytes());
+                let now = sent.load(std::sync::atomic::Ordering::SeqCst);
+                unchanged = if now == last { unchanged + 1 } else { 0 };
+                last = now;
+            }
+        }
+
+        /// The microphone keeps going out while the viewer is too busy to read its control
+        /// channel, so a blocked write in one direction does not stop the other.
+        #[test]
+        fn mic_leaves_while_the_viewer_reads_no_control_bytes() {
+            run_on_one_thread(async {
+                let (socket, host_ws) = ws_pair().await;
+                let (_viewer, pump_tcp, udp, viewer_udp, _stop_tx, stop_rx) = parts().await;
+                let connection = RdStreamConnection {
+                    socket,
+                    transport: RdBridgeTransport::Relay,
+                };
+                let _pump = spawn_pump(pump_tcp, connection, &udp, stop_rx, "rd-unread");
+                let (mut host_tx, host_rx) = host_ws.split();
+                let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let _host = tokio::spawn({
+                    let sent = Arc::clone(&sent);
+                    async move {
+                        let frame: Bytes =
+                            wire::encode_bridge_frame(wire::BRIDGE_TCP, &[0; 16 * 1024]).into();
+                        while host_tx.send(Message::Binary(frame.clone())).await.is_ok() {
+                            sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                });
+                let host_rx = tokio::sync::Mutex::new(host_rx);
+                let pump_udp = udp.local_addr().expect("udp addr");
+                mic_until_the_host_is_stuck(&sent, &viewer_udp, pump_udp, || async {
+                    let frame = host_rx.lock().await.next().await;
+                    let data = frame.expect("open").expect("frame").into_data();
+                    data[1..].to_vec()
+                })
+                .await;
+            });
+        }
+
+        /// The same over an SSH stdio bridge.
+        #[test]
+        fn mic_leaves_over_ssh_while_the_viewer_reads_no_control_bytes() {
+            use crate::remote::remote_desktop::{
+                read_stdio_frame, write_stdio_frame, StreamChannel,
+            };
+            run_on_one_thread(async {
+                let (_viewer, pump_tcp, udp, viewer_udp, _stop_tx, stop_rx) = parts().await;
+                let (mut ssh_out, ssh_in, _pump) = spawn_ssh_pump(pump_tcp, &udp, stop_rx);
+                let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let _host = tokio::spawn({
+                    let sent = Arc::clone(&sent);
+                    async move {
+                        let chunk = [0_u8; 16 * 1024];
+                        while write_stdio_frame(&mut ssh_out, StreamChannel::Tcp, &chunk)
+                            .await
+                            .is_ok()
+                        {
+                            sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                });
+                let ssh_in = tokio::sync::Mutex::new(ssh_in);
+                let pump_udp = udp.local_addr().expect("udp addr");
+                mic_until_the_host_is_stuck(&sent, &viewer_udp, pump_udp, || async {
+                    let frame = read_stdio_frame(&mut *ssh_in.lock().await).await;
+                    frame.expect("frame").expect("open").1
+                })
+                .await;
+            });
+        }
+
+        /// What waited too long is dropped, and so is the oldest of more than fit, so a link that
+        /// recovers gets recent audio only.
+        #[tokio::test(start_paused = true)]
+        async fn waiting_datagrams_are_bounded_in_age_and_number() {
+            let waiting = FreshDatagrams::default();
+            waiting.push(Bytes::from_static(b"old"));
+            tokio::time::advance(DATAGRAM_MAX_WAIT).await;
+            waiting.push(Bytes::from_static(b"new"));
+            assert_eq!(waiting.next().await, &b"new"[..]);
+            for number in 0..=WAITING_DATAGRAMS {
+                waiting.push(Bytes::copy_from_slice(&number.to_be_bytes()));
+            }
+            for number in 1..=WAITING_DATAGRAMS {
+                assert_eq!(waiting.next().await, number.to_be_bytes()[..]);
+            }
+            let nothing_left = tokio::time::timeout(DATAGRAM_MAX_WAIT, waiting.next()).await;
+            assert!(nothing_left.is_err());
         }
 
         /// Each `pump` invocation owns its registration: channel 1 is deregistered when the

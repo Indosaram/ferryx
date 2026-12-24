@@ -38,6 +38,15 @@ const CAPTURE_STALL: Duration = Duration::from_secs(3);
 /// Polls further apart than this mean nobody was watching (system sleep, a stalled session loop),
 /// so that time does not count as a stall.
 const STALL_WATCH_GAP: Duration = Duration::from_secs(1);
+/// The host reports once a second which frame it played last. [`UNCONFIRMED_AUDIO`] it has not
+/// confirmed for this long is not reaching it.
+const DELIVERY_STALL: Duration = Duration::from_secs(3);
+/// Ticks of continuous audio (1 s) that the host must miss before it counts as unreached.
+const UNCONFIRMED_AUDIO: u64 = 100;
+/// The first ticks of every stretch of audio do not count as missed: the host never plays a
+/// stretch shorter than its jitter buffer (at most 120 ms), such as the single packets Opus sends
+/// in silence.
+const UNPLAYED_TICKS: u32 = 12;
 /// Frames per level reading: 50 ms, so the meter updates at 20 Hz.
 const LEVEL_FRAMES: u32 = 5;
 const LEVEL_FLOOR_DB: f32 = -100.0;
@@ -78,6 +87,8 @@ pub struct RdMicState {
     pub available: bool,
     pub reason: Option<MicUnavailable>,
     pub enabled: bool,
+    /// The host confirms that it receives this microphone's audio.
+    pub reaching_host: bool,
     /// Input level in dBFS, updated at 20 Hz while the microphone is capturing.
     pub level_db: Option<f32>,
     /// Capture-to-host-playout latency from the host's latest `MicStats`.
@@ -234,9 +245,20 @@ struct MicChain {
     gate: Arc<MicGate>,
     /// Frames this capture has delivered; what the stall watchdog reads.
     delivered: Arc<AtomicU64>,
+    outbox: Arc<Outbox>,
+    /// Ticks in a row that had audio for the host.
+    stretch: u32,
 }
 
 impl MicChain {
+    /// Counts a tick with audio for the host, whether it left or was lost on the way out.
+    fn count_audio(&mut self) {
+        self.stretch = self.stretch.saturating_add(1);
+        if self.stretch > UNPLAYED_TICKS {
+            self.outbox.unconfirmed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     fn frame(&mut self, pcm: &[f32; MIC_FRAME_SAMPLES]) {
         let gate = Arc::clone(&self.gate);
         let Some(_open) = gate.enter() else {
@@ -259,18 +281,23 @@ impl MicChain {
             // lost instead.
             tracing::debug!(%error, "microphone frame dropped: voice processing failed");
             self.encoder.lock().skip_tick();
+            self.count_audio();
             return;
         }
-        let tick = match self.encoder.lock().encode_10ms(&frame) {
+        let encoded = self.encoder.lock().encode_10ms(&frame);
+        let tick = match encoded {
             Ok(tick) => tick,
             Err(error) => {
                 tracing::debug!(%error, "microphone frame dropped: Opus encode failed");
+                self.count_audio();
                 return;
             }
         };
         let Some(opus) = tick.opus else {
+            self.stretch = 0;
             return;
         };
+        self.count_audio();
         let frame = MicFrame {
             frame_seq: tick.frame_seq,
             flags: tick.flags,
@@ -279,6 +306,9 @@ impl MicChain {
                 .as_micros() as u64,
             opus,
         };
+        self.outbox
+            .sent
+            .store(u64::from(frame.frame_seq) + 1, Ordering::Relaxed);
         if let Err(error) = self.transport.send_mic_frame(&frame) {
             tracing::debug!(%error, "microphone frame not sent");
         }
@@ -334,6 +364,60 @@ impl StallWatch {
     }
 }
 
+/// What the capture threads count for [`Delivery`].
+#[derive(Default)]
+struct Outbox {
+    /// `frame_seq` after the last frame handed to the transport.
+    sent: AtomicU64,
+    /// Ticks of continuous audio since the host last confirmed any.
+    unconfirmed: AtomicU64,
+}
+
+/// Whether the audio of the current capture arrives at the host, by the last frame it reports.
+struct Delivery {
+    outbox: Arc<Outbox>,
+    /// `sent` when the last capture closed: the host must report more than that.
+    sent_before: u64,
+    /// `frame_seq` after the last frame the host reported.
+    received: u64,
+    /// `received` as of the last poll.
+    seen: u64,
+    watch: StallWatch,
+    confirmed: bool,
+}
+
+impl Delivery {
+    fn new(now: Instant) -> Self {
+        Self {
+            outbox: Arc::default(),
+            sent_before: 0,
+            received: 0,
+            seen: 0,
+            watch: StallWatch::new(now),
+            confirmed: false,
+        }
+    }
+
+    fn poll(&mut self, now: Instant) {
+        if self.received != self.seen {
+            self.seen = self.received;
+            self.outbox.unconfirmed.store(0, Ordering::Relaxed);
+        }
+        if self.outbox.unconfirmed.load(Ordering::Relaxed) < UNCONFIRMED_AUDIO {
+            self.watch = StallWatch::new(now);
+        }
+        let quiet = self.watch.poll(self.received, now);
+        self.confirmed =
+            self.received > self.sent_before && quiet.is_none_or(|quiet| quiet < DELIVERY_STALL);
+    }
+
+    fn capture_closed(&mut self) {
+        self.sent_before = self.outbox.sent.load(Ordering::Relaxed);
+        self.outbox.unconfirmed.store(0, Ordering::Relaxed);
+        self.confirmed = false;
+    }
+}
+
 struct Capture {
     input: Box<dyn MicInput>,
     events: Receiver<AudioInputEvent>,
@@ -369,6 +453,7 @@ struct OpenJob {
     capture_latency_us: Arc<AtomicU32>,
     level: Arc<AtomicU32>,
     gate: Arc<MicGate>,
+    outbox: Arc<Outbox>,
 }
 
 impl OpenJob {
@@ -401,6 +486,8 @@ impl OpenJob {
             level_frames: 0,
             gate: self.gate,
             delivered: Arc::clone(&delivered),
+            outbox: self.outbox,
+            stretch: 0,
         };
         let (events_tx, events) = mpsc::sync_channel(INPUT_EVENT_CAPACITY);
         let input = self.source.open(
@@ -483,6 +570,7 @@ pub struct RdMicUplink {
     level: Arc<AtomicU32>,
     latency_us: Option<u64>,
     stats: Option<RdMicStats>,
+    delivery: Delivery,
 }
 
 impl RdMicUplink {
@@ -514,6 +602,7 @@ impl RdMicUplink {
             level: Arc::new(AtomicU32::new(f32::NAN.to_bits())),
             latency_us: None,
             stats: None,
+            delivery: Delivery::new(Instant::now()),
         })
     }
 
@@ -561,6 +650,10 @@ impl RdMicUplink {
 
     pub fn on_stats(&mut self, stats: &MicStats, latency_us: Option<u64>) {
         self.latency_us = latency_us;
+        // Before the host has played a frame it reports zeros.
+        if stats.last_capture_us > 0 {
+            self.delivery.received = u64::from(stats.last_frame_seq) + 1;
+        }
         self.stats = Some(RdMicStats {
             loss_permille: stats.loss_permille,
             fec_frames: stats.fec_frames,
@@ -635,6 +728,7 @@ impl RdMicUplink {
                 }
                 Some(_) => {}
             }
+            self.delivery.poll(now);
         }
         if let Some((reason, message)) = lost {
             tracing::warn!(%message, "remote desktop microphone disconnected");
@@ -657,6 +751,7 @@ impl RdMicUplink {
             available: reason.is_none(),
             reason,
             enabled: self.enabled,
+            reaching_host: self.capture.is_some() && self.delivery.confirmed,
             level_db: (self.capture.is_some() && !level.is_nan()).then_some(level),
             latency_ms: self
                 .latency_us
@@ -739,6 +834,7 @@ impl RdMicUplink {
             capture_latency_us: Arc::clone(&self.capture_latency_us),
             level: Arc::clone(&self.level),
             gate: Arc::clone(&gate),
+            outbox: Arc::clone(&self.delivery.outbox),
         };
         let (done, opening) = mpsc::sync_channel(1);
         let spawned = std::thread::Builder::new()
@@ -803,6 +899,7 @@ impl RdMicUplink {
         self.level.store(f32::NAN.to_bits(), Ordering::Relaxed);
         self.latency_us = None;
         self.stats = None;
+        self.delivery.capture_closed();
     }
 
     /// Stopping a stream joins its capture thread, which can take a while, so it never runs on
@@ -1294,6 +1391,8 @@ pub(crate) mod tests {
             level_frames: 0,
             gate: MicGate::new(),
             delivered: Arc::new(AtomicU64::new(0)),
+            outbox: Arc::default(),
+            stretch: 0,
         };
         for tick in 0..12 {
             chain.frame(&tone(tick));
@@ -1347,6 +1446,8 @@ pub(crate) mod tests {
             level_frames: 0,
             gate: Arc::clone(&gate),
             delivered: Arc::new(AtomicU64::new(0)),
+            outbox: Arc::default(),
+            stretch: 0,
         };
         let (finished_tx, finished) = mpsc::sync_channel(1);
         let capture = std::thread::spawn(move || {
@@ -1557,6 +1658,179 @@ pub(crate) mod tests {
         });
         assert_eq!(uplink.state().reason, None);
         assert_eq!(mic.opens(), 1);
+    }
+
+    /// A host that plays what arrives through the real jitter buffer and reports once a second.
+    struct PlayingHost {
+        decoder: VoiceDecoder,
+        /// Packets on their way: (arrival tick, arrival time in us, frame).
+        on_the_way: Vec<(u64, u64, MicFrame)>,
+        tick: u64,
+        start: Instant,
+    }
+
+    impl PlayingHost {
+        fn new(start: Instant) -> Self {
+            Self {
+                decoder: VoiceDecoder::new().unwrap(),
+                on_the_way: Vec::new(),
+                tick: 0,
+                start,
+            }
+        }
+
+        fn now(&self) -> Instant {
+            self.start + Duration::from_millis(self.tick * 10)
+        }
+
+        /// Captures `ticks` frames of `signal`, one every 10 ms; `arrives` decides about each
+        /// frame. Calls `each` with the shown state after every poll of the uplink.
+        fn run(
+            &mut self,
+            (uplink, host, mic): (&mut RdMicUplink, &LoopbackHost, &FakeMic),
+            ticks: u64,
+            signal: fn(usize) -> [f32; MIC_FRAME_SAMPLES],
+            mut arrives: impl FnMut(&MicFrame) -> bool,
+            mut each: impl FnMut(bool),
+        ) {
+            for _ in 0..ticks {
+                assert!(mic.push(self.tick as usize, 1, signal));
+                for frame in std::mem::take(&mut *host.frames.lock()) {
+                    if arrives(&frame) {
+                        // 0 to 17 ms of jitter.
+                        let late = u64::from(frame.frame_seq).wrapping_mul(7_919) % 18_000;
+                        let at = self.tick * 10_000 + late;
+                        self.on_the_way.push((at.div_ceil(10_000), at, frame));
+                    }
+                }
+                let tick = self.tick;
+                for (_, at, frame) in self.on_the_way.extract_if(.., |(due, ..)| *due <= tick) {
+                    self.decoder.push(
+                        frame.frame_seq,
+                        frame.flags,
+                        frame.capture_us.max(1),
+                        frame.opus,
+                        at,
+                    );
+                }
+                self.decoder.pull_10ms();
+                self.tick += 1;
+                if self.tick.is_multiple_of(100) {
+                    let stats = self.decoder.stats();
+                    uplink.on_stats(
+                        &MicStats {
+                            last_frame_seq: stats.last_frame_seq,
+                            last_capture_us: stats.last_capture_us,
+                            host_playout_us: 0,
+                            loss_permille: 0,
+                            fec_frames: 0,
+                            plc_frames: 0,
+                            buffered_ms: 0,
+                        },
+                        None,
+                    );
+                }
+                if self.tick.is_multiple_of(5) {
+                    uplink.poll(self.now());
+                    each(uplink.state().reaching_host);
+                }
+            }
+        }
+    }
+
+    fn silence(_: usize) -> [f32; MIC_FRAME_SAMPLES] {
+        [0.0; MIC_FRAME_SAMPLES]
+    }
+
+    #[test]
+    fn remote_desktop_mic_stays_live_through_a_long_silence() {
+        let (mut uplink, host, mic, start) = running();
+        let mut there = PlayingHost::new(start);
+        // The last packet of the speech gets lost.
+        let arrives = |frame: &MicFrame| frame.frame_seq != 299;
+        there.run((&mut uplink, &host, &mic), 300, speech, arrives, |_| {});
+        assert!(uplink.state().reaching_host);
+
+        let mut packets = 0;
+        let live = |live: bool| assert!(live, "the mark went although the link works");
+        there.run(
+            (&mut uplink, &host, &mic),
+            1500,
+            silence,
+            |_| {
+                packets += 1;
+                true
+            },
+            live,
+        );
+        assert!(packets > 25, "silence still sends packets, not {packets}");
+        there.run((&mut uplink, &host, &mic), 300, speech, |_| true, live);
+    }
+
+    #[test]
+    fn remote_desktop_mic_is_live_only_while_the_host_confirms_speech() {
+        let (mut uplink, host, mic, start) = running();
+        let mut there = PlayingHost::new(start);
+        let unconfirmed = |live: bool| assert!(!live, "nothing arrived");
+        let nothing = |_: &MicFrame| false;
+        there.run(
+            (&mut uplink, &host, &mic),
+            200,
+            speech,
+            nothing,
+            unconfirmed,
+        );
+        there.run((&mut uplink, &host, &mic), 300, speech, |_| true, |_| {});
+        assert!(uplink.state().reaching_host);
+
+        there.run((&mut uplink, &host, &mic), 600, speech, nothing, |_| {});
+        assert!(!uplink.state().reaching_host, "six seconds went missing");
+        assert_eq!(uplink.state().reason, None, "the microphone itself works");
+        there.run((&mut uplink, &host, &mic), 300, speech, |_| true, |_| {});
+        assert!(uplink.state().reaching_host, "the audio arrives again");
+    }
+
+    /// Fails every frame, as a broken echo canceller would.
+    struct RejectAll;
+
+    impl NearEndProcessor for RejectAll {
+        fn clean(
+            &mut self,
+            _frame: &mut [f32; MIC_FRAME_SAMPLES],
+            _capture_latency: Option<Duration>,
+        ) -> Result<(), AudioError> {
+            Err(AudioError::Device("echo canceller failed".to_owned()))
+        }
+    }
+
+    #[test]
+    fn remote_desktop_mic_is_not_live_while_every_frame_fails_before_it_is_sent() {
+        let host = LoopbackHost::new();
+        let start = Instant::now();
+        let mut delivery = Delivery::new(start);
+        delivery.received = 1;
+        delivery.poll(start);
+        assert!(delivery.confirmed);
+        let mut chain = MicChain {
+            transport: Arc::clone(&host) as Arc<dyn MicTransport>,
+            processor: Box::new(RejectAll),
+            encoder: Arc::new(Mutex::new(VoiceEncoder::new().unwrap())),
+            epoch: host.epoch,
+            capture_latency_us: Arc::new(AtomicU32::new(0)),
+            level: Arc::new(AtomicU32::new(f32::NAN.to_bits())),
+            level_energy: 0.0,
+            level_frames: 0,
+            gate: MicGate::new(),
+            delivered: Arc::new(AtomicU64::new(0)),
+            outbox: Arc::clone(&delivery.outbox),
+            stretch: 0,
+        };
+        for tick in 1..=600 {
+            chain.frame(&tone(tick));
+            delivery.poll(start + Duration::from_millis(tick as u64 * 10));
+        }
+        assert!(host.frames().is_empty());
+        assert!(!delivery.confirmed);
     }
 
     #[test]
