@@ -65,7 +65,7 @@ pub struct RemoteServerHandle {
     pub(super) _extra_shutdown_txs: Vec<tokio::sync::oneshot::Sender<()>>,
     /// State this handle published its relay client into, if any, plus that publication's
     /// epoch. Retained so stopping clears its own client and leaves a newer owner's in place.
-    published_relay: Option<(Arc<RemoteGatewayState>, u64)>,
+    pub(super) published_relay: Option<(Arc<RemoteGatewayState>, u64)>,
     /// Every socket this gateway listens on, closed by `stop` itself.
     pub(super) listeners: Vec<GatewayListener>,
     pub gate_status: DirectGatewayGateStatus,

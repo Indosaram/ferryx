@@ -1897,7 +1897,7 @@ mod tests {
     use crate::terminal::paired_daemon::Descriptor;
     use axum::{
         extract::ws::{Message, WebSocketUpgrade},
-        routing::get,
+        routing::{get, post},
         Json, Router,
     };
     use serde_json::json;
