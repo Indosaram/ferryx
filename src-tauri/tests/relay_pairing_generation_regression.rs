@@ -371,6 +371,10 @@ async fn a11_joint_fixture(inject_failure: bool) {
         assert_eq!(boundary["target"], *target);
         assert!(!boundary["replayGap"].is_null(), "real retained-history overflow must report a gap");
         assert_eq!(a11_marker(&mut real_gap, "A11_REAL_GAP_15:").await, "ok");
+        // Silence the shell before publishing synthetic output: its prompt and redraws would
+        // otherwise race into the replayed suffix. `exec` keeps the original pid.
+        real_gap.send(Message::Binary(b"printf '\\nA11_%s:ok:END\\n' QUIET; exec sleep 600\r".to_vec().into())).await.unwrap();
+        assert_eq!(a11_marker(&mut real_gap, "A11_QUIET:").await, "ok");
         assert_eq!(pty.pid(), Some(pid));
         real_gap.close(None).await.unwrap();
         real_replay.close(None).await.unwrap();
