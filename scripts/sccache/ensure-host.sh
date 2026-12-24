@@ -51,8 +51,8 @@ fi
 # compiles through its own copy, named by its content.
 fx_scc_pin=$fx_scc_dir/wrap-$(cksum <"$fx_scc_stage/sccache-wrap" | tr ' ' -)/sccache-wrap
 if [ ! -x "$fx_scc_pin" ]; then
-  mkdir -p "${fx_scc_pin%/*}" && cp "$fx_scc_stage/sccache-wrap" "$fx_scc_pin.$" \
-    && chmod +x "$fx_scc_pin.$" && mv -f "$fx_scc_pin.$" "$fx_scc_pin" \
+  mkdir -p "${fx_scc_pin%/*}" && cp "$fx_scc_stage/sccache-wrap" "$fx_scc_pin.$$" \
+    && chmod +x "$fx_scc_pin.$$" && mv -f "$fx_scc_pin.$$" "$fx_scc_pin" \
     || fx_scc_fail "could not copy the wrapper for this run"
 fi
 # The wrapper decides S3 or local disk itself; ask it, then make sure that server answers.
