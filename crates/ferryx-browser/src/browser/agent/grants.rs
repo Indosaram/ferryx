@@ -31,8 +31,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use super::origin::Origin;
 use super::catalog::{GrantScope, Scope, ToolId};
+use super::origin::Origin;
 use super::protocol::AuthorityError;
 
 /// How wide a grant is. Shown by the approval card and Settings so broad grants stand out.
