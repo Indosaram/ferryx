@@ -2,8 +2,7 @@
 //! (under its mutation gate) and offload disk operations to a blocking worker.
 //! No network calls, renderer state, or implicit process-global path resolution.
 
-pub use ferryx_paired_host::PublishedOrigin;
-use crate::scoped_contracts::Epoch;
+pub use crate::scoped_contracts::Epoch;
 use serde::Deserialize;
 use serde::Serialize;
 use ferryx_paired_host::PublishedOrigin;

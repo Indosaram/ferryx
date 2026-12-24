@@ -1,8 +1,10 @@
 use serde::Deserialize;
 use serde::Serialize;
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 pub const REMOTE_GATEWAY_PORT: u16 = 43821;
+#[cfg(any(test, feature = "test-support"))]
+pub const REMOTE_GATEWAY_PORT: u16 = 0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

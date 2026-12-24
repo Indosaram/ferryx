@@ -454,6 +454,7 @@ ferryx-browser = { path = "../crates/ferryx-browser", features = ["test-support"
 ferryx-vault = { path = "../crates/ferryx-vault", features = ["test-support"] }
 ferryx-paired-host = { path = "../crates/ferryx-paired-host", features = ["test-support"] }
 ferryx-remote-core = { path = "../crates/ferryx-remote-core", features = ["test-support"] }
+ferryx-daemon-client = { path = "../crates/ferryx-daemon-client", features = ["test-support"] }
 # Tests need the scripted OS-presence implementation without turning it on in production.
 keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74", features = ["scripted-presence"] }
 proptest = "1"

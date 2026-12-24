@@ -1,7 +1,6 @@
 //! Typed native machine HTTP. No arbitrary URL/method input or credential projection.
 
-pub use ferryx_paired_host::ClientError;
-use super::projects;
+pub use super::projects;
 use crate::remote::machine_protocol as m;
 use crate::scoped_contracts::Epoch;
 use reqwest::Method;

@@ -196,7 +196,7 @@ impl RetryOwnedResult {
             blocked_code: None,
         }
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn protocol_flags_valid(&self) -> bool {
         [
             self.admitted,
