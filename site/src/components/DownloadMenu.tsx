@@ -108,11 +108,11 @@ export function DownloadMenu({ variant = 'hero', className, locale = getLocale('
           </button>
         </div>
       ) : variant === 'navbar' ? (
-        <div className="inline-flex items-center rounded-lg bg-ink text-page hover:bg-ink-hover transition-colors shadow-sm">
+        <div className="inline-flex items-center rounded-full bg-ink text-page hover:bg-ink-hover transition-colors shadow-sm">
           <a
             href={primaryAsset.url}
             data-ferryx-location="navbar_primary"
-            className="inline-flex h-9 items-center gap-1.5 px-3 text-xs font-medium text-page rounded-l-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30"
+            className="inline-flex h-11 items-center gap-1.5 px-3 text-xs font-medium text-page rounded-l-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30"
           >
             <Download className="h-3.5 w-3.5" />
             <span>{locale.code === 'en' ? 'Download' : '下载'}</span>
@@ -122,7 +122,7 @@ export function DownloadMenu({ variant = 'hero', className, locale = getLocale('
             onClick={toggleMenu}
             aria-label={locale.download.platform}
             aria-expanded={expanded}
-            className="inline-flex h-9 items-center px-2 border-l border-page/15 text-page/80 hover:text-page rounded-r-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30"
+            className="inline-flex h-11 min-w-[40px] items-center justify-center px-2.5 border-l border-page/15 text-page/80 hover:text-page rounded-r-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30"
           >
             <ChevronDown className={cn('h-3.5 w-3.5 transition-transform motion-reduce:transition-none', expanded && 'rotate-180')} />
           </button>
@@ -163,7 +163,7 @@ export function DownloadMenu({ variant = 'hero', className, locale = getLocale('
           style={maxPanelHeight ? { maxHeight: `${maxPanelHeight}px` } : undefined}
         >
           <div className="px-2 py-1.5 border-b border-line mb-2 flex items-center justify-between">
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-ink-faint">
+            <span className="text-[12px] font-medium text-ink-faint">
               {locale.download.label}
             </span>
             {/* Releases are calendar-versioned and published often, so the label names the
