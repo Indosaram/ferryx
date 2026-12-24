@@ -293,7 +293,8 @@ async fn exercise(root: &Path, fixture: &mut Fixture) -> anyhow::Result<()> {
     );
     let private_path = root.join("native/paired-hosts.v1.json");
     let bytes = ferryx_foundation::blocking::run_blocking(move || {
-        fs::read(private_path).map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(e.to_string()))
+        fs::read(private_path)
+            .map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(e.to_string()))
     })
     .await
     .map_err(|e| anyhow::anyhow!("{e:?}"))?;

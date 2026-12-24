@@ -38,14 +38,13 @@ async fn r3_http_boundary_contract() {
                     assert!(matches!(size, 65_537 | 2_097_153));
                     request.headers_mut().remove(header::CONTENT_LENGTH);
                     let bytes = axum::body::Bytes::from(vec![b' '; size]);
-                    *request.body_mut() =
-                        if request.headers_mut().remove("x-r3-stream").is_some() {
-                            axum::body::Body::from_stream(futures_util::stream::once(
-                                async move { Ok::<_, std::convert::Infallible>(bytes) },
-                            ))
-                        } else {
-                            axum::body::Body::from(bytes)
-                        };
+                    *request.body_mut() = if request.headers_mut().remove("x-r3-stream").is_some() {
+                        axum::body::Body::from_stream(futures_util::stream::once(async move {
+                            Ok::<_, std::convert::Infallible>(bytes)
+                        }))
+                    } else {
+                        axum::body::Body::from(bytes)
+                    };
                 }
                 next.run(request).await
             },
@@ -628,10 +627,7 @@ async fn mint_browser_ticket(
         .post(format!("http://{addr}/api/v1/socket-ticket"))
         .header("Authorization", format!("Bearer {token}"))
         .header("Content-Type", "application/json")
-        .body(
-            serde_json::json!({ "target": format!("/api/v1/browser/{browser_id}") })
-                .to_string(),
-        )
+        .body(serde_json::json!({ "target": format!("/api/v1/browser/{browser_id}") }).to_string())
         .send()
         .await
         .unwrap();
@@ -745,9 +741,9 @@ async fn only_user_writes_and_socket_attach_from_a_remote_device_extend_the_awak
         .await
         .unwrap();
     assert_eq!(refused.status(), reqwest::StatusCode::FORBIDDEN);
-    state.auth_manager.set_test_clock(
-        unix_now_secs() + crate::remote::auth::TOKEN_ABSOLUTE_LIFETIME_SECS + 60,
-    );
+    state
+        .auth_manager
+        .set_test_clock(unix_now_secs() + crate::remote::auth::TOKEN_ABSOLUTE_LIFETIME_SECS + 60);
     let expired = client
         .post(format!("{base}/api/v1/workspace/select"))
         .header("Authorization", &bearer)
@@ -1007,11 +1003,10 @@ async fn test_r4_4_live_socket_terminates_on_device_revocation() {
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let ticket = mint_browser_ticket(&client, addr, &token, "b1").await;
 
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!(
-        "ws://{addr}/api/v1/browser/b1?ticket={ticket}"
-    ))
-    .await
-    .expect("ws upgrade");
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/api/v1/browser/b1?ticket={ticket}"))
+            .await
+            .expect("ws upgrade");
     let _hello = ws.next().await.expect("hello").expect("hello frame");
 
     // Subscribe to take a real viewer slot, then observe capture start.
@@ -1093,11 +1088,10 @@ async fn test_r4_6_receiver_attachment_is_passive_and_teardown_halts_capture() {
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
     let ticket = mint_browser_ticket(&client, addr, &token, "b1").await;
-    let (mut ws, _) = tokio_tungstenite::connect_async(format!(
-        "ws://{addr}/api/v1/browser/b1?ticket={ticket}"
-    ))
-    .await
-    .unwrap();
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/api/v1/browser/b1?ticket={ticket}"))
+            .await
+            .unwrap();
     let _hello = ws.next().await.unwrap().unwrap();
 
     // Attached but not subscribed: no frame receiver, no viewer slot, no capture.
@@ -1246,8 +1240,7 @@ async fn a03_identity_runs_offthread_and_revocation_fences_response() {
         response.headers().get(header::CACHE_CONTROL).unwrap(),
         "no-store"
     );
-    *state.identity_probe.write() =
-        Some(Arc::new(|| panic!("revoked request probed identity")));
+    *state.identity_probe.write() = Some(Arc::new(|| panic!("revoked request probed identity")));
     let mut headers = HeaderMap::new();
     headers.insert(
         header::AUTHORIZATION,
@@ -1465,10 +1458,7 @@ impl crate::terminal::remote::Connector for NeverAnswers {
         >,
     > {
         Box::pin(std::future::pending::<
-            Result<
-                Arc<dyn crate::terminal::remote::Transport>,
-                crate::ssh::bridge::BridgeError,
-            >,
+            Result<Arc<dyn crate::terminal::remote::Transport>, crate::ssh::bridge::BridgeError>,
         >())
     }
     fn delay(&self, _: u32) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
@@ -1592,11 +1582,9 @@ async fn restored_reconnecting_ssh_session_is_listed_as_running_for_every_select
     let projects = [ssh_project("ssh:project-a")];
     let mut rows_by_shape = Vec::new();
     for (shape, selection) in selection_shapes() {
-        state.set_active_selection_opt(selection.map(|session_id| {
-            RemoteActiveDesktopSelection {
-                session_id: session_id.map(str::to_string),
-                ..Default::default()
-            }
+        state.set_active_selection_opt(selection.map(|session_id| RemoteActiveDesktopSelection {
+            session_id: session_id.map(str::to_string),
+            ..Default::default()
         }));
         let sessions = get_active_running_sessions(&state, &cache, &projects).await;
         assert_eq!(
@@ -1862,8 +1850,7 @@ async fn test_push_auth() {
         }),
     )
     .await;
-    let (status, _) =
-        unsubscribe_result.expect_err("unauthenticated unsubscribe must be rejected");
+    let (status, _) = unsubscribe_result.expect_err("unauthenticated unsubscribe must be rejected");
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
     assert!(
@@ -2225,20 +2212,19 @@ async fn workspace_state_carries_exited_publication_and_live_registry_wins() {
     );
 
     let (live_id, _rx) = terminal_service.spawn_shell(80, 24).expect("live shell");
-    let live_selection: RemoteActiveDesktopSelection =
-        serde_json::from_value(serde_json::json!({
-            "workspaceId": "default",
+    let live_selection: RemoteActiveDesktopSelection = serde_json::from_value(serde_json::json!({
+        "workspaceId": "default",
+        "sessionId": live_id,
+        "terminalTabs": [{
+            "id": "tab-live",
+            "label": "claude",
             "sessionId": live_id,
-            "terminalTabs": [{
-                "id": "tab-live",
-                "label": "claude",
-                "sessionId": live_id,
-                "agentType": "claude",
-                "running": false,
-                "providerSession": { "key": "session_id", "id": "prov-live" }
-            }]
-        }))
-        .expect("live publication decodes");
+            "agentType": "claude",
+            "running": false,
+            "providerSession": { "key": "session_id", "id": "prov-live" }
+        }]
+    }))
+    .expect("live publication decodes");
     state.set_active_selection(live_selection);
     let live = get_workspace_state(State(Arc::clone(&state)), headers.clone())
         .await
@@ -2346,8 +2332,7 @@ async fn test_active_session_focus_watcher_ignores_transient_none() {
     tx.send(Some("other-session".to_string()))
         .expect("send other session");
 
-    let fired =
-        tokio::time::timeout(std::time::Duration::from_millis(500), close_rx.recv()).await;
+    let fired = tokio::time::timeout(std::time::Duration::from_millis(500), close_rx.recv()).await;
     assert_eq!(
         fired,
         Ok(Some(())),
@@ -3071,8 +3056,7 @@ async fn test_machine_terminal_client_close_acknowledges_and_preserves_pty() {
         tokio::time::timeout(
             Duration::from_secs(5),
             socket.close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
-                code:
-                    tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal,
+                code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal,
                 reason: "client clean close".into(),
             })),
         )
@@ -4229,8 +4213,7 @@ async fn test_remote_server_handle_prepare_and_replace_relay_contract() {
     let (active_supervision_tx, active_supervision_rx) = tokio::sync::oneshot::channel();
     let mock_server_task = tokio::spawn(async move {
         if let Ok((stream, _)) = listener.accept().await {
-            let has_auth_header =
-                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let has_auth_header = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let has_auth_header_cb = std::sync::Arc::clone(&has_auth_header);
             let callback = crate::remote::InspectHandshake(
                 move |req: &tokio_tungstenite::tungstenite::handshake::server::Request| {
@@ -4600,12 +4583,9 @@ async fn prepare_relay_failure_preserves_existing_supervisor_and_state() {
 
     let dummy_addr: SocketAddr = "127.0.0.1:8899".parse().unwrap();
     // Malformed URL must fail validation in prepare_relay
-    let result = RemoteServerHandle::prepare_relay(
-        Arc::clone(&state),
-        Some("not-a-valid-url"),
-        dummy_addr,
-    )
-    .await;
+    let result =
+        RemoteServerHandle::prepare_relay(Arc::clone(&state), Some("not-a-valid-url"), dummy_addr)
+            .await;
 
     assert!(
         result.is_err(),
@@ -4662,8 +4642,7 @@ async fn prepare_and_replace_relay_preserves_listener_continuity() {
     let fake_relay_url = format!("ws://{fake_relay_addr}");
 
     // Spawn mock relay accepting control WS and completing challenge handshake
-    let (handshake_completed_tx, handshake_completed_rx) =
-        tokio::sync::oneshot::channel::<()>();
+    let (handshake_completed_tx, handshake_completed_rx) = tokio::sync::oneshot::channel::<()>();
     let fake_relay_server = tokio::spawn(async move {
         let (tcp, _) = fake_relay_listener
             .accept()
@@ -4695,8 +4674,7 @@ async fn prepare_and_replace_relay_preserves_listener_continuity() {
             .expect("control auth frame exists")
             .expect("control auth frame ok");
         let auth: crate::remote::protocol::ControlAuth =
-            serde_json::from_str(frame.to_text().expect("auth text"))
-                .expect("deserialize auth");
+            serde_json::from_str(frame.to_text().expect("auth text")).expect("deserialize auth");
         assert!(!auth.machine_id.is_empty(), "machine_id must be populated");
         assert!(crate::remote::auth::verify_control_challenge(
             &auth.public_key,
@@ -4810,13 +4788,10 @@ async fn prepare_and_replace_relay_preserves_listener_continuity() {
     };
 
     // 2. Prepare new relay client targeting the local fake relay
-    let new_client = RemoteServerHandle::prepare_relay(
-        Arc::clone(&state),
-        Some(&fake_relay_url),
-        gateway_addr,
-    )
-    .await
-    .expect("prepare_relay should succeed for local fake relay");
+    let new_client =
+        RemoteServerHandle::prepare_relay(Arc::clone(&state), Some(&fake_relay_url), gateway_addr)
+            .await
+            .expect("prepare_relay should succeed for local fake relay");
 
     // Prior to replace, state pairing remains the initial one
     assert_eq!(

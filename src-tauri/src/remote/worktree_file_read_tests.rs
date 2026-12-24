@@ -184,7 +184,9 @@ async fn fixture_with_machine_services() -> Fixture {
 async fn fixture_with(
     daemon: Option<(tempfile::TempDir, crate::daemon::server::DaemonServer)>,
 ) -> Fixture {
-    let tree = ferryx_foundation::blocking::run_blocking(|| Ok(tree())).await.unwrap();
+    let tree = ferryx_foundation::blocking::run_blocking(|| Ok(tree()))
+        .await
+        .unwrap();
     let machine_workspace = Arc::new(parking_lot::Mutex::new(None));
     let live_cwd = Arc::new(parking_lot::Mutex::new(None));
     let mut state = Arc::new(RemoteGatewayState::new_with_paths_backend(
@@ -522,10 +524,11 @@ async fn a_machine_catalog_workspace_jails_its_session_reads() {
     let workspaces = Arc::clone(&fixture.state.machine_services.as_ref().unwrap().workspaces);
     // The session root becomes the machine workspace's own root.
     let root = host_path(&fixture.tree.root);
-    let workspace_id =
-        ferryx_foundation::blocking::run_blocking(move || Ok(workspaces.register_machine(&root).unwrap()))
-            .await
-            .unwrap();
+    let workspace_id = ferryx_foundation::blocking::run_blocking(move || {
+        Ok(workspaces.register_machine(&root).unwrap())
+    })
+    .await
+    .unwrap();
     assert!(
         fixture
             .state

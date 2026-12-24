@@ -380,10 +380,11 @@ impl PairedHostService {
     async fn reconcile_account_machines_with(&self, env: ReconcileEnv) -> ReconcileReport {
         let mut report = ReconcileReport::default();
         let cred_env = env.clone();
-        let Some(credential) = ferryx_foundation::blocking::run_blocking(move || Ok(cred_env.read_credential()))
-            .await
-            .ok()
-            .flatten()
+        let Some(credential) =
+            ferryx_foundation::blocking::run_blocking(move || Ok(cred_env.read_credential()))
+                .await
+                .ok()
+                .flatten()
         else {
             report.blocked = Some("NOT_SIGNED_IN".into());
             return report;
@@ -532,10 +533,12 @@ impl PairedHostService {
             return;
         }
         let record_env = env.clone();
-        let record = ferryx_foundation::blocking::run_blocking(move || Ok(record_env.load_enrollment_record()))
-            .await
-            .ok()
-            .flatten();
+        let record = ferryx_foundation::blocking::run_blocking(move || {
+            Ok(record_env.load_enrollment_record())
+        })
+        .await
+        .ok()
+        .flatten();
         let Some(record) = record
             .filter(|record| record.account_origin.trim_end_matches('/') == credential.origin)
         else {
@@ -739,11 +742,13 @@ impl PairedHostService {
     /// The same claim the periodic reconcile holds guards it, so a sign-in and a pass can never
     /// enroll this machine concurrently.
     async fn ensure_enrollment(&self, origin: &str, token: &str) -> Result<(), String> {
-        if ferryx_foundation::blocking::run_blocking(|| Ok(crate::account::enroll_client::load_enrollment_record()))
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|record| record.account_origin.trim_end_matches('/') == origin)
+        if ferryx_foundation::blocking::run_blocking(|| {
+            Ok(crate::account::enroll_client::load_enrollment_record())
+        })
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|record| record.account_origin.trim_end_matches('/') == origin)
         {
             return Ok(());
         }
@@ -758,11 +763,13 @@ impl PairedHostService {
             return Err("ENROLLMENT_IN_FLIGHT".to_owned());
         };
         // Re-check under the claim: the pass that held it a moment ago may have enrolled us.
-        if ferryx_foundation::blocking::run_blocking(|| Ok(crate::account::enroll_client::load_enrollment_record()))
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|record| record.account_origin.trim_end_matches('/') == origin)
+        if ferryx_foundation::blocking::run_blocking(|| {
+            Ok(crate::account::enroll_client::load_enrollment_record())
+        })
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|record| record.account_origin.trim_end_matches('/') == origin)
         {
             return Ok(());
         }
@@ -848,17 +855,19 @@ impl PairedHostService {
             return Err("ENROLLMENT_EPOCH_MISSING".into());
         };
         let key_env = env.clone();
-        let key = ferryx_foundation::blocking::run_blocking(move || Ok(key_env.attach_public_key()))
-            .await
-            .ok()
-            .flatten()
-            .ok_or("ATTACH_IDENTITY_UNAVAILABLE")?;
+        let key =
+            ferryx_foundation::blocking::run_blocking(move || Ok(key_env.attach_public_key()))
+                .await
+                .ok()
+                .flatten()
+                .ok_or("ATTACH_IDENTITY_UNAVAILABLE")?;
         let id_env = env.clone();
-        let installation = ferryx_foundation::blocking::run_blocking(move || Ok(id_env.installation_id()))
-            .await
-            .ok()
-            .flatten()
-            .ok_or("IDENTITY_UNAVAILABLE")?;
+        let installation =
+            ferryx_foundation::blocking::run_blocking(move || Ok(id_env.installation_id()))
+                .await
+                .ok()
+                .flatten()
+                .ok_or("IDENTITY_UNAVAILABLE")?;
         let label = machine
             .display_name
             .clone()

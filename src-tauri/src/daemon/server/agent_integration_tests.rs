@@ -205,10 +205,9 @@ async fn set_agent_integration_applies_to_new_panes_without_restart() {
     assert!(!env.contains("FERRYX_AGENT_STATE_SOCKET"), "{env}");
 
     // The opt-out sits beside remote-config.json and survives a restart.
-    let saved: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(data.path().join("agent-integration.json")).unwrap(),
-    )
-    .unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(data.path().join("agent-integration.json")).unwrap())
+            .unwrap();
     assert_eq!(saved, serde_json::json!({ "enabled": false }));
     assert!(!server_at(data.path()).agent_integration.enabled());
     task.abort();

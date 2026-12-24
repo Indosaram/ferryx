@@ -115,11 +115,13 @@ impl LegacyPeer {
         // refused connect; validating the missing node instead failed, and kept a dead predecessor
         // routed (and dialled on every session listing) for the life of this daemon.
         let path = self.socket_path().to_path_buf();
-        let present = ferryx_foundation::blocking::run_blocking(move || match std::fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-            _ => crate::daemon::server::validate_runtime_socket_path(&path)
-                .map(|()| true)
-                .map_err(ferryx_foundation::ipc_error::IpcError::internal),
+        let present = ferryx_foundation::blocking::run_blocking(move || {
+            match std::fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+                _ => crate::daemon::server::validate_runtime_socket_path(&path)
+                    .map(|()| true)
+                    .map_err(ferryx_foundation::ipc_error::IpcError::internal),
+            }
         })
         .await;
         match present {
@@ -140,13 +142,15 @@ impl LegacyPeer {
                 let value = match std::fs::read_to_string(path) {
                     Ok(value) => value,
                     Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-                    Err(error) => return Err(ferryx_foundation::ipc_error::IpcError::internal(error.to_string())),
+                    Err(error) => {
+                        return Err(ferryx_foundation::ipc_error::IpcError::internal(
+                            error.to_string(),
+                        ))
+                    }
                 };
-                value
-                    .trim()
-                    .parse::<u16>()
-                    .map(Some)
-                    .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))
+                value.trim().parse::<u16>().map(Some).map_err(|error| {
+                    ferryx_foundation::ipc_error::IpcError::internal(error.to_string())
+                })
             })
             .await;
             let port = match port {

@@ -132,11 +132,10 @@ async fn daemon_with_paired_host(
 
 async fn live_entry(socket: &Path, id: &str) -> crate::daemon::protocol::LiveSessionInfo {
     let client = crate::daemon::client::DaemonClient::new_with_socket(socket.to_owned());
-    let sessions =
-        tokio::time::timeout(Duration::from_secs(10), client.describe_live_sessions())
-            .await
-            .expect("describe_live_sessions timed out")
-            .expect("describe_live_sessions failed");
+    let sessions = tokio::time::timeout(Duration::from_secs(10), client.describe_live_sessions())
+        .await
+        .expect("describe_live_sessions timed out")
+        .expect("describe_live_sessions failed");
     sessions
         .into_iter()
         .find(|s| s.backend_id == id)
@@ -188,8 +187,7 @@ async fn teardown(
 async fn paired_session_keeps_backend_id_and_remote_pid_across_client_reconnect() {
     let root = tempfile::tempdir().unwrap();
     let host = mock_host().await;
-    let (daemon, socket, descriptor, accept) =
-        daemon_with_paired_host(root.path(), &host).await;
+    let (daemon, socket, descriptor, accept) = daemon_with_paired_host(root.path(), &host).await;
 
     // First client attaches, observes the session, then disconnects (GUI quit).
     let first = crate::daemon::client::DaemonClient::new_with_socket(socket.clone());
@@ -244,8 +242,7 @@ async fn retry_flags(
 async fn paired_identity_survives_daemon_replacement() {
     let host = mock_host().await;
     let old_root = tempfile::tempdir().unwrap();
-    let (old, socket, descriptor, accept) =
-        daemon_with_paired_host(old_root.path(), &host).await;
+    let (old, socket, descriptor, accept) = daemon_with_paired_host(old_root.path(), &host).await;
     let store = old_root.path().join("paired_descriptors.json");
     old.terminal_service.paired().set_store_path(store.clone());
     let client = crate::daemon::client::DaemonClient::new_with_socket(socket);
@@ -258,8 +255,7 @@ async fn paired_identity_survives_daemon_replacement() {
         .flush_descriptors()
         .await
         .unwrap();
-    let mut stored: serde_json::Value =
-        serde_json::from_slice(&fs::read(&store).unwrap()).unwrap();
+    let mut stored: serde_json::Value = serde_json::from_slice(&fs::read(&store).unwrap()).unwrap();
     old.terminal_service.paired().abort_actor(&id).await;
     accept.abort();
     let _ = accept.await;
@@ -273,8 +269,7 @@ async fn paired_identity_survives_daemon_replacement() {
     stored[&id]["afterSequence"] = json!("10");
 
     let new_root = tempfile::tempdir().unwrap();
-    let (new, socket, _descriptor, accept) =
-        daemon_with_paired_host(new_root.path(), &host).await;
+    let (new, socket, _descriptor, accept) = daemon_with_paired_host(new_root.path(), &host).await;
     let store = new_root.path().join("paired_descriptors.json");
     fs::write(&store, stored.to_string()).unwrap();
     new.terminal_service.paired().set_store_path(store);
@@ -329,10 +324,7 @@ async fn paired_identity_survives_daemon_replacement() {
 
 /// Makes daemon a committed predecessor that kept its paired session: prepared on a
 /// legacy socket inside root, then committed through the real v5 commit.
-async fn commit_predecessor_keeping_retained(
-    daemon: &Arc<DaemonServer>,
-    root: &Path,
-) -> PathBuf {
+async fn commit_predecessor_keeping_retained(daemon: &Arc<DaemonServer>, root: &Path) -> PathBuf {
     let legacy = root.join("legacy-a.sock");
     let listener = tokio::net::UnixListener::bind(&legacy).unwrap();
     Arc::clone(daemon).serve_legacy_handover_socket(listener);
@@ -359,8 +351,7 @@ async fn commit_predecessor_keeping_retained(
 async fn committed_predecessor_keeps_serving_its_paired_session_through_the_successor() {
     let root = tempfile::tempdir().unwrap();
     let host = mock_host().await;
-    let (daemon, socket, descriptor, accept) =
-        daemon_with_paired_host(root.path(), &host).await;
+    let (daemon, socket, descriptor, accept) = daemon_with_paired_host(root.path(), &host).await;
     let client = crate::daemon::client::DaemonClient::new_with_socket(socket.clone());
     let (id, generation) = reattach_attached(&daemon, &client, descriptor).await;
     let before = live_entry(&socket, &id).await;
@@ -468,8 +459,7 @@ async fn committed_predecessor_keeps_serving_its_paired_session_through_the_succ
 async fn transferred_local_answers_session_not_owned_and_retained_session_is_served() {
     let root = tempfile::tempdir().unwrap();
     let host = mock_host().await;
-    let (daemon, socket, descriptor, accept) =
-        daemon_with_paired_host(root.path(), &host).await;
+    let (daemon, socket, descriptor, accept) = daemon_with_paired_host(root.path(), &host).await;
     let client = crate::daemon::client::DaemonClient::new_with_socket(socket.clone());
     let (id, _generation) = reattach_attached(&daemon, &client, descriptor).await;
     daemon
@@ -504,8 +494,7 @@ async fn transferred_local_answers_session_not_owned_and_retained_session_is_ser
 async fn draining_predecessor_stops_its_paired_host_probe_loop() {
     let root = tempfile::tempdir().unwrap();
     let host = mock_host().await;
-    let (daemon, socket, descriptor, accept) =
-        daemon_with_paired_host(root.path(), &host).await;
+    let (daemon, socket, descriptor, accept) = daemon_with_paired_host(root.path(), &host).await;
     let client = crate::daemon::client::DaemonClient::new_with_socket(socket.clone());
     let (id, _generation) = reattach_attached(&daemon, &client, descriptor).await;
     let probe = daemon.spawn_paired_host_probe(crate::paired_host::client::ProbeCadence {
@@ -548,8 +537,7 @@ async fn chained_upgrade_routes_directly_to_the_generation_that_owns_the_session
     let remote_pid = live_entry(&socket_a, &id).await.remote_pid;
     let (a_retired_tx, mut a_retired) = tokio::sync::watch::channel(false);
     let legacy_a = root.path().join("legacy-a.sock");
-    Arc::clone(&a)
-        .serve_legacy_handover_socket(tokio::net::UnixListener::bind(&legacy_a).unwrap());
+    Arc::clone(&a).serve_legacy_handover_socket(tokio::net::UnixListener::bind(&legacy_a).unwrap());
     a.handover_manager.force_prepared_for_test(legacy_a.clone());
     a.handover_manager.set_retirement_action(move || {
         a_retired_tx.send_replace(true);
@@ -678,8 +666,7 @@ async fn chained_upgrade_routes_directly_to_the_generation_that_owns_the_session
 async fn held_write_ack_applies_marker_exactly_once_without_resend() {
     let root = tempfile::tempdir().unwrap();
     let host = mock_host().await;
-    let (daemon, socket, descriptor, accept) =
-        daemon_with_paired_host(root.path(), &host).await;
+    let (daemon, socket, descriptor, accept) = daemon_with_paired_host(root.path(), &host).await;
     let attach = crate::daemon::client::DaemonClient::new_with_socket(socket.clone());
     let (id, generation) = reattach_attached(&daemon, &attach, descriptor).await;
     drop(attach);

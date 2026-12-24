@@ -64,9 +64,11 @@ impl DaemonServer {
         }
         daemon_start_time_ms();
         // Resolve (and cache) the generation key off the workers; Hello reads it synchronously.
-        ferryx_foundation::blocking::run_blocking(|| Ok(crate::daemon::owner_admission::current_generation_key()))
-            .await
-            .map_err(|error| format!("Failed to resolve the generation key: {error}"))?;
+        ferryx_foundation::blocking::run_blocking(|| {
+            Ok(crate::daemon::owner_admission::current_generation_key())
+        })
+        .await
+        .map_err(|error| format!("Failed to resolve the generation key: {error}"))?;
         self.spawn_control_retirement_task_in(get_runtime_dir());
 
         #[cfg(unix)]
@@ -208,7 +210,8 @@ impl DaemonServer {
                 "generation_key": key,
             })
             .to_string();
-            fs::write(&marker, body).map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(e.to_string()))
+            fs::write(&marker, body)
+                .map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(e.to_string()))
         })
         .await
         {

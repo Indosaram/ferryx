@@ -159,7 +159,8 @@ pub(crate) async fn record_candidate_outcome(
         request_expires_at_unix_ms,
     };
     let written = ferryx_foundation::blocking::run_blocking(move || {
-        write_outcome(&runtime_dir, &outcome).map_err(ferryx_foundation::ipc_error::IpcError::internal)
+        write_outcome(&runtime_dir, &outcome)
+            .map_err(ferryx_foundation::ipc_error::IpcError::internal)
     })
     .await;
     if let Err(error) = written {

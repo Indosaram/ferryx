@@ -169,7 +169,9 @@ fn stat_file(path: &Path) -> Option<FileStamp> {
 async fn stat_aligned(paths: &[PathBuf]) -> Option<Vec<Option<FileStamp>>> {
     let paths = paths.to_vec();
     ferryx_foundation::blocking::run_blocking(move || {
-        Ok::<_, ferryx_foundation::ipc_error::IpcError>(paths.iter().map(|path| stat_file(path)).collect())
+        Ok::<_, ferryx_foundation::ipc_error::IpcError>(
+            paths.iter().map(|path| stat_file(path)).collect(),
+        )
     })
     .await
     .ok()

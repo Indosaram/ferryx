@@ -177,7 +177,9 @@ pub(super) async fn device_logs_route(
         Err(error) => {
             let code = match error {
                 crate::remote::device_logs::DeviceLogsError::InvalidDeviceId
-                | crate::remote::device_logs::DeviceLogsError::MalformedPayload => "INVALID_REQUEST",
+                | crate::remote::device_logs::DeviceLogsError::MalformedPayload => {
+                    "INVALID_REQUEST"
+                }
                 crate::remote::device_logs::DeviceLogsError::PayloadTooLarge => "PAYLOAD_TOO_LARGE",
                 crate::remote::device_logs::DeviceLogsError::Storage(_) => "INTERNAL_ERROR",
             };

@@ -202,7 +202,8 @@ impl DaemonServer {
         tokio::spawn(async move {
             // The successor's stdout goes to its handover log as well, so anything printed there is
             // kept next to its handover records rather than lost in `Stdio::null()`.
-            let successor_log = Some(get_runtime_dir().join(crate::daemon::logging::HANDOVER_LOG_FILE));
+            let successor_log =
+                Some(get_runtime_dir().join(crate::daemon::logging::HANDOVER_LOG_FILE));
             let successor_stdout = successor_log
                 .as_ref()
                 .and_then(|path| crate::daemon::logging::open_successor_stdout(path).ok())

@@ -38,7 +38,6 @@ use crate::browser::security::{validate_url_with_context, BrowserError, BrowserS
 use crate::browser::snapshot_source::{
     BrowserSnapshot, BrowserSnapshotSource, SnapshotFormat, SnapshotOptions, MAX_CAPTURE_EDGE,
 };
-use ferryx_foundation::ipc_error::IpcError;
 use crate::remote::activity_lease::{ActivityLease, SocketLease};
 use crate::remote::browser_backend::{
     BoxFuture, BrowserCapabilities, BrowserCommandContext, BrowserCommandResult,
@@ -47,6 +46,7 @@ use crate::remote::browser_backend::{
     RemoteBrowserSessionSummary,
 };
 use crate::remote::browser_protocol::BrowserSubscribeOptions;
+use ferryx_foundation::ipc_error::IpcError;
 
 /// The engine profile of headless tabs, and the name of its data directory.
 pub const HEADLESS_PROFILE_ID: &str = "remote-headless";

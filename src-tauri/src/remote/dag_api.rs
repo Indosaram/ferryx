@@ -234,11 +234,15 @@ pub(super) async fn serve(
         let manager = workspaces_for_scan
             .worktree_manager(&workspace_id_for_scan, false)
             .map_err(|e| {
-                ferryx_foundation::ipc_error::IpcError::internal(format!("Worktree authority unavailable: {e}"))
+                ferryx_foundation::ipc_error::IpcError::internal(format!(
+                    "Worktree authority unavailable: {e}"
+                ))
             })?;
-        let worktrees = manager
-            .list_worktrees()
-            .map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(format!("Worktree listing failed: {e}")))?;
+        let worktrees = manager.list_worktrees().map_err(|e| {
+            ferryx_foundation::ipc_error::IpcError::internal(format!(
+                "Worktree listing failed: {e}"
+            ))
+        })?;
         for wt in worktrees {
             let wt_path = std::path::PathBuf::from(&wt.path);
             if wt_path != scan_root && wt_path.is_dir() {

@@ -15,7 +15,6 @@
 //! re-fetched and replayed at most [`LAND_MAX_PUSH_RACE_RETRIES`] times; a push whose outcome is
 //! indeterminate is a terminal `OPERATION_OUTCOME_UNKNOWN` and is never retried.
 
-use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use crate::ipc::github_pr_write::{
     authorize_write, check_head_fence, claim_write, outcome_unknown, record_write, release_write,
     sha256_hex, ApprovalLedger, CallerOrigin, WriteAction, WriteConfirmation, WriteLedger,
@@ -24,6 +23,7 @@ use crate::ipc::worktree::GIT_HEAD_MOVED;
 use crate::remote::machine_protocol::{GitWriteOp, GitWriteReceipt, GitWriteStatus};
 use crate::worktree::git::normalize_path_for_git;
 use crate::worktree::naming::validate_setup_command;
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};

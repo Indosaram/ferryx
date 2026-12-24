@@ -2,7 +2,6 @@
 
 #[cfg(windows)]
 use super::transport_windows::{ChildSpec, TransportChild, TransportOwner, TransportStdout};
-use ferryx_foundation::ipc_error::IpcError;
 use crate::scoped_contracts::{Epoch, TargetRef};
 use crate::ssh::direct;
 use crate::ssh::helper_setup::HelperLocation;
@@ -13,6 +12,7 @@ use crate::ssh::SshHost;
 #[cfg(any(unix, windows))]
 use crate::terminal::shell::ShellCommandPlan;
 use base64::prelude::*;
+use ferryx_foundation::ipc_error::IpcError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;

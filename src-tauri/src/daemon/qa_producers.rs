@@ -73,7 +73,11 @@ pub async fn channel() -> Option<Arc<QaBarrierChannel>> {
     if let Some(channel) = qa_barrier::active_channel() {
         return Some(channel);
     }
-    let channel = match ferryx_foundation::blocking::run_blocking(|| Ok(QaBarrierChannel::from_env())).await {
+    let channel = match ferryx_foundation::blocking::run_blocking(|| {
+        Ok(QaBarrierChannel::from_env())
+    })
+    .await
+    {
         Ok(channel) => channel.ok()?,
         // A blocking hop that cannot complete leaves no channel installed,
         // exactly like an env that names no runner.
@@ -217,7 +221,9 @@ async fn run_daemon_owner_audit_watcher(channel: Arc<QaBarrierChannel>) {
                                 &format!("daemon-owner-open.ack.{cmd_seq}.json"),
                                 &ack,
                             )
-                            .map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(e.to_string()))
+                            .map_err(|e| {
+                                ferryx_foundation::ipc_error::IpcError::internal(e.to_string())
+                            })
                         })
                         .await;
                     }
@@ -289,7 +295,9 @@ async fn run_daemon_owner_audit_watcher(channel: Arc<QaBarrierChannel>) {
                                 &format!("daemon-owner-read.ack.{cmd_seq}.json"),
                                 &ack,
                             )
-                            .map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(e.to_string()))
+                            .map_err(|e| {
+                                ferryx_foundation::ipc_error::IpcError::internal(e.to_string())
+                            })
                         })
                         .await;
                     }
@@ -361,7 +369,9 @@ async fn run_daemon_owner_audit_watcher(channel: Arc<QaBarrierChannel>) {
                                 &format!("daemon-owner-close.ack.{cmd_seq}.json"),
                                 &ack,
                             )
-                            .map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(e.to_string()))
+                            .map_err(|e| {
+                                ferryx_foundation::ipc_error::IpcError::internal(e.to_string())
+                            })
                         })
                         .await;
                     }
@@ -776,10 +786,12 @@ fn read_handover_fault_request(dir: &Path, run_id: &str) -> Option<String> {
 async fn requested_handover_fault(channel: &Arc<QaBarrierChannel>) -> Option<String> {
     let dir = channel.dir().to_path_buf();
     let run_id = channel.run_id().to_string();
-    ferryx_foundation::blocking::run_blocking(move || Ok(read_handover_fault_request(&dir, &run_id)))
-        .await
-        .ok()
-        .flatten()
+    ferryx_foundation::blocking::run_blocking(move || {
+        Ok(read_handover_fault_request(&dir, &run_id))
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// The request this process saw when its QA channel was installed (the candidate's view).
@@ -1355,14 +1367,15 @@ async fn hold_unrelated_remote_rpc(
         // pool so this poll cadence never stalls a worker of the runtime serving it.
         let polled_dir = dir.to_path_buf();
         let polled_spec = spec.clone();
-        let present =
-            match ferryx_foundation::blocking::run_blocking(move || Ok(release_present(&polled_dir, &polled_spec)))
-                .await
-            {
-                Ok(present) => present,
-                // A blocking read that cannot complete is "no evidence observed yet", never a pass.
-                Err(_) => false,
-            };
+        let present = match ferryx_foundation::blocking::run_blocking(move || {
+            Ok(release_present(&polled_dir, &polled_spec))
+        })
+        .await
+        {
+            Ok(present) => present,
+            // A blocking read that cannot complete is "no evidence observed yet", never a pass.
+            Err(_) => false,
+        };
         if present {
             released = true;
             break;
@@ -1375,12 +1388,15 @@ async fn hold_unrelated_remote_rpc(
     // The split-settlement read is synchronous filesystem I/O; it runs on the
     // blocking pool like every other read in this producer.
     let polled_dir = dir.to_path_buf();
-    let split_settled_while_held =
-        match ferryx_foundation::blocking::run_blocking(move || Ok(local_split_settled(&polled_dir))).await {
-            Ok(settled) => settled,
-            // A blocking read that cannot complete is "no evidence observed yet", never a pass.
-            Err(_) => false,
-        };
+    let split_settled_while_held = match ferryx_foundation::blocking::run_blocking(move || {
+        Ok(local_split_settled(&polled_dir))
+    })
+    .await
+    {
+        Ok(settled) => settled,
+        // A blocking read that cannot complete is "no evidence observed yet", never a pass.
+        Err(_) => false,
+    };
 
     let mut response = Vec::new();
     let mut buffer = [0u8; 4096];

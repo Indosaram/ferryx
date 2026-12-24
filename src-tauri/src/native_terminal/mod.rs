@@ -46,6 +46,23 @@ pub use composition::{
     CellMetrics, CompositorTargetKind, LogicalBounds, PhysicalBounds, PlatformCompositorDescriptor,
     SurfaceCompositionLayout,
 };
+#[cfg(test)]
+pub(crate) use ferryx_native_vt::instances_created_on_this_thread;
+pub use ferryx_native_vt::{
+    classify_paste, decode_terminal_snapshot, encode_non_bracketed_multiline,
+    encode_terminal_snapshot, encode_terminal_snapshot_buf, encode_terminal_snapshot_to_writer,
+    ghostty_search_eligible, quote_url_for_prompt, render_visible_preview, sanitize_paste_text,
+    validate_snapshot_bounds, validate_snapshot_envelope, CellSnapshot, CellWide, ColorRgb,
+    CompressionScheduler, CompressionStep, CursorSnapshot, CursorState, CursorVisualStyle,
+    DecodedTerminal, ImagePlacementSnapshot, IncrementalSnapshotDecoder, KeyAction, KeyCode,
+    KeyEvent, KeyModifiers, MemoryUsage, MouseAction, MouseButton, MouseEvent, MousePosition,
+    MouseRendererSize, NativeTerminal, NativeTerminalError, PasteContext, PasteDecision,
+    PasteHazard, ProgramStatusEvent, ProgramStatusKind, ProgramStatusReport, ProgramStatusSink,
+    ProgramStatusState, PromptKind, RenderSnapshot, ScrollViewport, ScrollbarState,
+    SnapshotCodecOptions, TerminalEngine, TerminalImage, DEFAULT_MAX_SNAPSHOT_WIRE_BYTES,
+    KITTY_GRAPHICS_IN_SNAPSHOT_SUPPORTED, LARGE_PASTE_BYTES, SNAPSHOT_MAGIC,
+    SNAPSHOT_VERSION_CURRENT,
+};
 #[cfg(feature = "native-terminal")]
 pub use input::NativeTerminalInput;
 #[cfg(feature = "native-terminal")]
@@ -61,8 +78,3 @@ pub use scroll::{
 };
 #[cfg(feature = "native-terminal")]
 pub use wheel::{compute_wheel_outcome, TerminalWheelOutcome};
-pub use ferryx_native_vt::{
-    ColorRgb, CompressionScheduler, CompressionStep, MemoryUsage, CursorSnapshot, CursorState, CursorVisualStyle, TerminalEngine, NativeTerminalError, ImagePlacementSnapshot, TerminalImage, KeyAction, KeyCode, KeyEvent, KeyModifiers, MouseAction, MouseButton, MouseEvent, MousePosition, MouseRendererSize, classify_paste, encode_non_bracketed_multiline, quote_url_for_prompt, render_visible_preview, sanitize_paste_text, PasteContext, PasteDecision, PasteHazard, LARGE_PASTE_BYTES, ProgramStatusEvent, ProgramStatusKind, ProgramStatusReport, ProgramStatusSink, ProgramStatusState, PromptKind, ghostty_search_eligible, CellSnapshot, CellWide, RenderSnapshot, decode_terminal_snapshot, encode_terminal_snapshot, encode_terminal_snapshot_buf, encode_terminal_snapshot_to_writer, validate_snapshot_bounds, validate_snapshot_envelope, DecodedTerminal, IncrementalSnapshotDecoder, SnapshotCodecOptions, DEFAULT_MAX_SNAPSHOT_WIRE_BYTES, KITTY_GRAPHICS_IN_SNAPSHOT_SUPPORTED, SNAPSHOT_MAGIC, SNAPSHOT_VERSION_CURRENT, NativeTerminal, ScrollViewport, ScrollbarState,
-};
-#[cfg(test)]
-pub(crate) use ferryx_native_vt::instances_created_on_this_thread;

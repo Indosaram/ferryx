@@ -216,8 +216,7 @@ fn reloaded_omo_state(session_id: &str) -> crate::daemon::agent_state::AgentStat
 #[cfg(unix)]
 #[tokio::test]
 async fn a_reloaded_omo_pane_owned_by_mhc_is_corrected_and_keeps_its_conversation() {
-    let (server, _repo, _bin, session_id) =
-        server_with_mhc_owned_pane("reconcile-qa-mhc").await;
+    let (server, _repo, _bin, session_id) = server_with_mhc_owned_pane("reconcile-qa-mhc").await;
     let retained = reloaded_omo_state(&session_id);
     server.agent_states.publish_canonical(retained.clone());
 

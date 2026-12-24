@@ -862,7 +862,8 @@ async fn memory_block_on(
         }
     }
     let identity = async {
-        let read = ferryx_foundation::blocking::run_blocking(move || Ok(repo_identity_of_dir(&cwd)));
+        let read =
+            ferryx_foundation::blocking::run_blocking(move || Ok(repo_identity_of_dir(&cwd)));
         if notes_on {
             // The owner notes need the identity too and have always waited for it; the picture
             // checks its deadline once the identity is in.

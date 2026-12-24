@@ -392,7 +392,10 @@ impl DaemonServer {
     }
 
     /// [`Self::configure_gateway`] for a caller already holding `remote_configure_lock`.
-    pub(super) async fn configure_gateway_locked(&self, config: RemoteGatewayConfig) -> Result<(), String> {
+    pub(super) async fn configure_gateway_locked(
+        &self,
+        config: RemoteGatewayConfig,
+    ) -> Result<(), String> {
         let prev_config = self.remote_state.config.read().clone();
         let bound_address = self.remote_state.bound_address.read().clone();
         let bound_address = bound_address

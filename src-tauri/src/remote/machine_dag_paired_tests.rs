@@ -51,8 +51,9 @@ impl Fixture {
         let mut tasks = tokio::task::JoinSet::new();
         let relay_path = root.join("relay-keys.json");
         let relay = ferryx_foundation::blocking::run_blocking(move || {
-            crate::remote::relay_server::RelayState::new_with_key_store(vec![], relay_path)
-                .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))
+            crate::remote::relay_server::RelayState::new_with_key_store(vec![], relay_path).map_err(
+                |error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()),
+            )
         })
         .await
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;

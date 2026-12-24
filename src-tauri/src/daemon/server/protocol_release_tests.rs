@@ -531,11 +531,7 @@ async fn unified_status_inbox_badge_e2e_body() {
                 turn = IDLE_TURN_SCREEN.trim_end(),
             );
             std::fs::write(&driver_path, script).unwrap();
-            std::fs::write(
-                &omo_path,
-                "printf 'AGENT_PID=%s;PIDEND' $$\nread answer\n",
-            )
-            .unwrap();
+            std::fs::write(&omo_path, "printf 'AGENT_PID=%s;PIDEND' $$\nread answer\n").unwrap();
             Ok(())
         })
         .await
@@ -817,8 +813,7 @@ async fn unified_status_inbox_badge_e2e_body() {
     })
     .await
     .expect("timed out waiting for seen panel.session after matching ack");
-    let seen_fleet: FleetSession =
-        serde_json::from_value(seen_payload["session"].clone()).unwrap();
+    let seen_fleet: FleetSession = serde_json::from_value(seen_payload["session"].clone()).unwrap();
     assert_eq!(
         seen_fleet.attention.as_ref().map(|a| a.group),
         Some(AttentionGroup::Seen)
@@ -843,9 +838,10 @@ async fn unified_status_inbox_badge_e2e_body() {
     assert_eq!(session_stamps.last_seen_at_ms, Some(last_seen_at_ms));
     assert_eq!(session_stamps.completed_at_ms, Some(completed_at_ms));
     assert!(
-        session_stamps.read.as_ref().is_some_and(
-            |mark| mark.read && mark.episode.as_deref() == Some(episode_id.as_str())
-        ),
+        session_stamps
+            .read
+            .as_ref()
+            .is_some_and(|mark| mark.read && mark.episode.as_deref() == Some(episode_id.as_str())),
         "persisted read mark must retain episode and read=true: {session_stamps:?}"
     );
 

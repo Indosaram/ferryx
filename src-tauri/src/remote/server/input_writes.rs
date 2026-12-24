@@ -23,7 +23,10 @@ pub(super) fn live_pty_incarnation(state: &RemoteGatewayState, session_id: &str)
 
 /// On a socket with sequenced input on, a `remoteResize` at [`LOCAL_INPUT_GENERATION`] is the
 /// client's plain resize of the local PTY.
-pub(super) fn local_remote_resize(control: ClientControlMessage, input_ack: bool) -> ClientControlMessage {
+pub(super) fn local_remote_resize(
+    control: ClientControlMessage,
+    input_ack: bool,
+) -> ClientControlMessage {
     match control {
         ClientControlMessage::RemoteResize {
             generation,
@@ -51,7 +54,9 @@ impl PendingSequencedWrite<'_> {
         mut self,
         written: Option<usize>,
     ) -> Option<crate::remote::protocol::ServerControlMessage> {
-        use crate::remote::input_ack::{to_server_control_ack, to_server_control_reset, WriteCompletion};
+        use crate::remote::input_ack::{
+            to_server_control_ack, to_server_control_reset, WriteCompletion,
+        };
         self.settled = true;
         let mut authority = input_ack_authority().lock();
         let answer = match written {
@@ -204,7 +209,8 @@ pub(super) async fn local_remote_write(
     remote: bool,
 ) -> Option<Message> {
     use crate::remote::input_ack::RemoteWriteRoute;
-    let (data, sequenced) = match crate::remote::input_ack::route_remote_write(control, session_id)? {
+    let (data, sequenced) = match crate::remote::input_ack::route_remote_write(control, session_id)?
+    {
         Err(reason) => return Some(input_error_message(reason.as_str())),
         Ok(RemoteWriteRoute::Legacy { generation, data }) => {
             if generation != LOCAL_INPUT_GENERATION {
@@ -290,7 +296,8 @@ pub(crate) fn terminal_outcome_message(
 /// process and by the daemon's handover export and import.
 pub(crate) fn input_ack_authority(
 ) -> &'static parking_lot::Mutex<crate::remote::input_ack::InputAckAuthority> {
-    static AUTHORITY: std::sync::LazyLock<parking_lot::Mutex<crate::remote::input_ack::InputAckAuthority>> =
-        std::sync::LazyLock::new(Default::default);
+    static AUTHORITY: std::sync::LazyLock<
+        parking_lot::Mutex<crate::remote::input_ack::InputAckAuthority>,
+    > = std::sync::LazyLock::new(Default::default);
     &AUTHORITY
 }

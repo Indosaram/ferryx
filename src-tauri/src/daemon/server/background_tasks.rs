@@ -17,7 +17,9 @@ pub(super) const TRASH_SWEEP_INTERVAL: Duration = Duration::from_secs(24 * 60 * 
 /// Rewrite `~/.ferryx/ssh_config` from the saved paired hosts so OpenSSH clients reach every
 /// machine-scope host by alias. A failed read or write leaves the previous file in place. Unit
 /// tests run daemons under the developer's real HOME, so they never write it.
-pub(super) async fn refresh_ssh_config(paired_hosts: crate::paired_host::service::PairedHostService) {
+pub(super) async fn refresh_ssh_config(
+    paired_hosts: crate::paired_host::service::PairedHostService,
+) {
     if cfg!(test) {
         return;
     }
@@ -412,7 +414,9 @@ impl DaemonServer {
     /// Forwards direct/relay route transitions to the GUI under `paired_host_route_changed`.
     /// The subscription is taken here, synchronously, before the accept loop can serve a
     /// `PairedHostRouteList`, so a transition never falls between a list and its events.
-    pub(super) fn spawn_paired_host_route_forwarder(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+    pub(super) fn spawn_paired_host_route_forwarder(
+        self: &Arc<Self>,
+    ) -> tokio::task::JoinHandle<()> {
         let routes = crate::paired_host::direct_route::GLOBAL_DIRECT_ROUTES.clone();
         let events = routes.subscribe();
         let server = Arc::downgrade(self);

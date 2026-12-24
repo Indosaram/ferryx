@@ -81,7 +81,8 @@ pub(super) async fn await_commit_decision(
 ) -> Result<Option<crate::daemon::handover_transaction::HandoverState>, String> {
     let deadline = tokio::time::Instant::now()
         + if reply_lost {
-            crate::daemon::handover::COMMIT_DRAIN_DEADLINE + crate::daemon::handover::COMMIT_REPLY_DEADLINE
+            crate::daemon::handover::COMMIT_DRAIN_DEADLINE
+                + crate::daemon::handover::COMMIT_REPLY_DEADLINE
         } else {
             Duration::ZERO
         };
@@ -126,7 +127,10 @@ where
 /// Drops the ownership records a successor installed for sessions it handed back to the
 /// predecessor: a relinquished session must not leave this daemon claiming its workspace.
 #[cfg(any(unix, test))]
-pub(super) fn release_adopted_ownership(metadata: &RwLock<SessionMetaTable>, session_ids: &[String]) {
+pub(super) fn release_adopted_ownership(
+    metadata: &RwLock<SessionMetaTable>,
+    session_ids: &[String],
+) {
     let mut records = metadata.write();
     for session_id in session_ids {
         records.remove(session_id);

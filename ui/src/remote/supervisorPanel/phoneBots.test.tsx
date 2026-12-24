@@ -183,7 +183,7 @@ it("keeps a just-created bot chosen until a list asked for afterwards answers", 
   let bots = [bot("default", "mac", ["mac"])];
   const lists: (() => void)[] = [];
   let hold = false;
-  const fetchLike: SupervisorFetch = async (path, init) => {
+  const fetchLike: SupervisorFetch = async (_path, init) => {
     if (init?.method === "POST") {
       bots = [...bots, bot("ops", null, [])];
       return ok({ requestId: "r", outcome: "applied", bot: { supervisorId: "ops" }, bots });

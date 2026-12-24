@@ -31,10 +31,10 @@ mod tests {
     };
     use crate::daemon::tunnel_dispatch::{TunnelDispatch, TunnelPaths};
     use crate::ipc::ssh_tunnel::Refusal;
-    use ferryx_foundation::ipc_error::IpcErrorCode;
     use crate::ssh::master::{client_reuse_args, master_args, ConnectionKey};
     use crate::ssh::tunnel::{TunnelSpec, TunnelSpecId};
     use crate::ssh::{SshAuthMethod, SshHost, SshHostSource};
+    use ferryx_foundation::ipc_error::IpcErrorCode;
     use std::path::Path;
 
     fn host() -> SshHost {

@@ -12,10 +12,7 @@ impl Drop for Gateway {
 
 async fn fixture(root: &Path) -> (Gateway, std::net::SocketAddr, String) {
     let server = Gateway(
-        DaemonServer::new_with_paths(
-            Some(root.join("config.json")),
-            Some(root.join("auth.json")),
-        ),
+        DaemonServer::new_with_paths(Some(root.join("config.json")), Some(root.join("auth.json"))),
         [
             tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
             tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
@@ -265,11 +262,7 @@ async fn boot_restore_binds_the_gateway_once_the_held_port_is_released() {
     drop(holder);
     tokio::time::timeout(
         Duration::from_secs(10),
-        Arc::clone(&server.0).retry_remote_gateway_restore(
-            port,
-            error,
-            Duration::from_millis(20),
-        ),
+        Arc::clone(&server.0).retry_remote_gateway_restore(port, error, Duration::from_millis(20)),
     )
     .await
     .expect("the retry ends once the port is free");

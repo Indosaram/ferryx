@@ -993,13 +993,12 @@ impl RelayClient {
     /// Computes the per-install device key when this client is connecting to the relay for an
     /// enrolled account, so the relay can backfill a pre-upgrade keyless record on admission.
     async fn control_device_key(&self) -> Option<String> {
-        let record =
-            ferryx_foundation::blocking::run_blocking(
-                || Ok(crate::account::enroll_client::load_enrollment_record()),
-            )
-            .await
-            .ok()
-            .flatten()?;
+        let record = ferryx_foundation::blocking::run_blocking(|| {
+            Ok(crate::account::enroll_client::load_enrollment_record())
+        })
+        .await
+        .ok()
+        .flatten()?;
         self.control_device_key_for_record(&record, crate::remote::device_key::device_key)
             .await
     }

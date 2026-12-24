@@ -182,7 +182,9 @@ pub(super) fn grid_text_message(frame: RemoteGridFrame) -> Message {
     Message::Text(text.into())
 }
 
-pub(super) fn server_control_message(control: &crate::remote::protocol::ServerControlMessage) -> Message {
+pub(super) fn server_control_message(
+    control: &crate::remote::protocol::ServerControlMessage,
+) -> Message {
     Message::Text(
         serde_json::to_string(control)
             .expect("server control message serializes")

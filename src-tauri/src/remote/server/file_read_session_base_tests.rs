@@ -51,19 +51,10 @@ impl RemoteSessionBackend for LiveCwdBackend {
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
-    fn resize<'a>(
-        &'a self,
-        _id: &'a str,
-        _c: u16,
-        _r: u16,
-    ) -> BoxFuture<'a, Result<(), String>> {
+    fn resize<'a>(&'a self, _id: &'a str, _c: u16, _r: u16) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
-    fn signal<'a>(
-        &'a self,
-        _id: &'a str,
-        _s: TerminalSignal,
-    ) -> BoxFuture<'a, Result<(), String>> {
+    fn signal<'a>(&'a self, _id: &'a str, _s: TerminalSignal) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
 }
@@ -92,21 +83,13 @@ impl RemoteSessionBackend for SshWorkspace {
     ) -> BoxFuture<'a, Result<SessionAttachment, String>> {
         self.0.attach_with_sequence(session_id, after_sequence)
     }
-    fn write_input<'a>(
-        &'a self,
-        id: &'a str,
-        data: &'a [u8],
-    ) -> BoxFuture<'a, Result<(), String>> {
+    fn write_input<'a>(&'a self, id: &'a str, data: &'a [u8]) -> BoxFuture<'a, Result<(), String>> {
         self.0.write_input(id, data)
     }
     fn resize<'a>(&'a self, id: &'a str, c: u16, r: u16) -> BoxFuture<'a, Result<(), String>> {
         self.0.resize(id, c, r)
     }
-    fn signal<'a>(
-        &'a self,
-        id: &'a str,
-        s: TerminalSignal,
-    ) -> BoxFuture<'a, Result<(), String>> {
+    fn signal<'a>(&'a self, id: &'a str, s: TerminalSignal) -> BoxFuture<'a, Result<(), String>> {
         self.0.signal(id, s)
     }
 }
@@ -135,21 +118,13 @@ impl RemoteSessionBackend for SshWorkspaceNamed {
     ) -> BoxFuture<'a, Result<SessionAttachment, String>> {
         self.0.attach_with_sequence(session_id, after_sequence)
     }
-    fn write_input<'a>(
-        &'a self,
-        id: &'a str,
-        data: &'a [u8],
-    ) -> BoxFuture<'a, Result<(), String>> {
+    fn write_input<'a>(&'a self, id: &'a str, data: &'a [u8]) -> BoxFuture<'a, Result<(), String>> {
         self.0.write_input(id, data)
     }
     fn resize<'a>(&'a self, id: &'a str, c: u16, r: u16) -> BoxFuture<'a, Result<(), String>> {
         self.0.resize(id, c, r)
     }
-    fn signal<'a>(
-        &'a self,
-        id: &'a str,
-        s: TerminalSignal,
-    ) -> BoxFuture<'a, Result<(), String>> {
+    fn signal<'a>(&'a self, id: &'a str, s: TerminalSignal) -> BoxFuture<'a, Result<(), String>> {
         self.0.signal(id, s)
     }
 }
