@@ -66,7 +66,7 @@ export function PermissionsSection() {
   const [refreshing, setRefreshing] = useState(false);
   const [requestError, setRequestError] = useState<string | null>(null);
   const isMountedRef = useRef(true);
-  // Host platform, not the browser's: the remote web client can run on a Mac while the
+  // Host platform, not the browser's: the mobile app can run on a Mac while the
   // host it is paired to is Windows or Linux.
   const isMacHost = status?.platform === "macos";
 

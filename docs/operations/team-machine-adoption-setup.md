@@ -291,7 +291,7 @@ secret or host path.
 
 There is deliberately no "not recording" state (`notification/capture_guard`).
 
-What is wired today (`F-W78-13`): the gateway's `PanelPresenceRequest` and the web client's
+What is wired today (`F-W78-13`): the gateway's `PanelPresenceRequest` and the mobile app's
 `reportPanelVisible` accept optional `screenCaptured` and `privacySilence` fields, and the
 gateway forwards them into `state.set_panel_presence(..., CaptureGuard::from_report(...))`, so
 a report that carries them suppresses alerts. The phone sends those reports itself
@@ -299,23 +299,22 @@ a report that carries them suppresses alerts. The phone sends those reports itse
 shell's `get_screen_captured` command and carries `screenCaptured`; reports go out when the
 Supervisor panel becomes the screen, on a 45 s heartbeat and on window focus while it stays
 the screen, at once when the shell dispatches `ferryx:screen-capture-changed`, and a final one
-when the panel stops being the screen. The web app and PWA, and a failed or unsupported probe
-(Android), send `screenCaptured: false`; use the privacy toggle there.
+when the panel stops being the screen. A failed or unsupported probe (Android)
+sends `screenCaptured: false`; use the privacy toggle there.
 
 ---
 
-## 5. Mobile companion vs PWA
+## 5. Mobile app
 
-The native companion (`com.ferryx.mobile`, iOS and Android) and the HTTPS PWA share one UI but
-not the same capabilities. The PWA is honest about what it cannot do.
+The phone client is the native companion (`com.ferryx.mobile`, iOS and Android). Ferryx serves no
+web client.
 
-| Capability | Native companion | HTTPS PWA |
-|---|---|---|
-| Route | Authenticated race (Noise IK against the pinned machine attach key) across tailnet, mDNS `.local`, up to two LAN IPs and the relay; routes refresh from `GET /api/v1/capabilities` every 5 min while connected and visible | Relay only (`PWA_RELAY_ONLY_MIXED_CONTENT`): an HTTPS page cannot open plain `ws://` LAN sockets |
-| Pairing QR | Routes, pinned host key and invite token in the URL fragment; error correction `M`, version `<= 12`; optional routes dropped in a fixed order; core too large fails with `QR_PAYLOAD_TOO_LARGE` | Same QR |
-| Secret hand-off (`ferryx ask --secret`) | Saved once on the phone (iOS Keychain with `BiometryCurrentSet`, Android `BiometricPrompt`-gated Keystore); fresh biometric unlock; sealed in Rust, the webview sees only the envelope; no biometric store → `BIOMETRIC_UNAVAILABLE` | Manual type-once entry, sealed with WebCrypto, never persisted; no X25519 in WebCrypto → `WEBCRYPTO_UNAVAILABLE` and nothing is sent |
-| Dev-server preview | Loopback-only proxy on `127.0.0.1:0` per site, each connection over its own E2E Noise stream to `/api/v1/tunnel/tcp?preview=true` on the machine's own loopback; HTTP and WebSocket/HMR; `Host` must be exactly `127.0.0.1:<port>`; at most 32 connections, 32 MiB bodies, 10 min idle teardown | `PREVIEW_REQUIRES_NATIVE_COMPANION`; never a plaintext relay URL |
-| Stalled loads | Loaders turn into an actionable `stalled` state after 10 s | Same |
+| Capability | Native companion |
+|---|---|
+| Route | Authenticated race (Noise IK against the pinned machine attach key) across tailnet, mDNS `.local`, up to two LAN IPs and the relay; routes refresh from `GET /api/v1/capabilities` every 5 min while connected and visible |
+| Secret hand-off (`ferryx ask --secret`) | Saved once on the phone (iOS Keychain with `BiometryCurrentSet`, Android `BiometricPrompt`-gated Keystore); fresh biometric unlock; sealed in Rust, the webview sees only the envelope; no biometric store → `BIOMETRIC_UNAVAILABLE` |
+| Dev-server preview | Loopback-only proxy on `127.0.0.1:0` per site, each connection over its own E2E Noise stream to `/api/v1/tunnel/tcp?preview=true` on the machine's own loopback; HTTP and WebSocket/HMR; `Host` must be exactly `127.0.0.1:<port>`; at most 32 connections, 32 MiB bodies, 10 min idle teardown |
+| Stalled loads | Loaders turn into an actionable `stalled` state after 10 s |
 
 No plaintext relay fallback exists for inbox, secrets, search, device diagnostics, preview or
 git/GitHub writes: those travel only inside the authenticated E2E tunnel.
@@ -324,14 +323,13 @@ Where the phone reaches these:
 
 * **Dev-server preview:** a session's Actions sheet has *Preview dev server*. The companion
   allocates its attach session (or uses the direct route it won) and mints a single-use ticket
-  for `PREVIEW_FORWARD_TARGET`; the PWA shows the `PREVIEW_REQUIRES_NATIVE_COMPANION` card with
-  the `ferryx-cli tunnel` command instead.
+  for `PREVIEW_FORWARD_TARGET`.
 * **Git writes:** the same sheet has *Create pull request*, *Squash merge* and *Land* while the
   E2E channel is up and a managed worktree is selected (§11.5).
 * **Fleet:** the phone home has a *Fleet* tab next to Supervisor and Worktrees that reads each
   account computer's `GET /api/v1/resources` over that computer's own tunnel (§10). A computer
   that cannot answer is shown as offline or needing an update, never idle.
-* **Terminal input:** gateway terminal sockets from the web client and the companion ask for
+* **Terminal input:** gateway terminal sockets from the mobile app ask for
   sequenced, acknowledged input (`inputAck=1`, negotiated as `inputAckV1`). A host that does not
   offer it ignores the parameter and the client keeps the legacy input frames.
 

@@ -2996,7 +2996,7 @@ async fn standby_write_guard(
 }
 
 /// The account router as the standalone `ferryx-account` binary serves it. The desktop app
-/// (`tauri://localhost`) and the remote web client call the account API cross-origin, so it
+/// (`tauri://localhost`) and the mobile app call the account API cross-origin, so it
 /// answers preflights and carries the same CORS headers the relay adds when it embeds
 /// [`router`] (`relay_router_with_account`). The relay applies its own layer instead of this one.
 pub fn standalone_router(state: Arc<AccountState>) -> Router {

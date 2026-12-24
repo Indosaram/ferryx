@@ -25,7 +25,7 @@ export type MahoFavoritesGridProps = {
   store?: BrowserStore;
   activeBrowserId?: string | null;
   onActivateTab?: (browserId: string) => void;
-  /** Absent on a host with no pane system (the remote web client); tiles then omit the action. */
+  /** Absent on a host with no pane system (the mobile app); tiles then omit the action. */
   onOpenBesideTerminal?: (browserId: string) => void;
   onSessionClosed?: (browserId: string) => void;
 };

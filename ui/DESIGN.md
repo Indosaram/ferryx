@@ -477,7 +477,7 @@ sidebar slot also uses. The label is always text; color never carries status alo
 
 ## 13. Phone home (supervisor-first)
 
-Applies to the remote web client below 768px when signed in to an account
+Applies to the mobile app below 768px when signed in to an account
 (`ui/src/remote/home/`). Desktop (>= 768px) and paired-host mode are unchanged.
 
 ### Navigation

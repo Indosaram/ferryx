@@ -1,7 +1,7 @@
 # Ferryx remote gateway
 
 The remote gateway is the HTTP and WebSocket server a Ferryx host runs so that paired
-clients can reach it: the remote web and phone client, and other Ferryx machines paired to
+clients can reach it: the mobile app, and other Ferryx machines paired to
 this one. It serves terminals, workspaces and worktrees, agent control, reference chat,
 the remote browser, push registration and machine-to-machine operations.
 
@@ -194,7 +194,6 @@ Machine routes answer the error envelope with `Cache-Control: no-store`:
 | Most JSON request bodies | 64 KiB |
 | Socket ticket | single-use, 30 s, 256 pending |
 | Pairing PIN | 6 digits, 60 s; 5 failures per source, 50 overall |
-| Web-login ticket / session | 60 s / 1 h idle, 12 h absolute |
 | Terminal grid geometry | 512 columns x 256 rows |
 | Terminal frame | 1 MiB, metadata 16 KiB |
 | Terminal output ring buffer | 512 KiB per session |
