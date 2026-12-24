@@ -108,12 +108,10 @@ pub use binary_upgrade::*;
 pub(crate) use capabilities::*;
 use client_connections::*;
 use foreground_observer::*;
-use handover_authority::*;
 #[cfg(unix)]
-pub(crate) use handover_authority::{
-    handover_delivery_verdict, handover_delivery_verdict_owned, handover_effective_owned,
-    handover_restorable_unexported,
-};
+pub(crate) use handover_authority::*;
+#[cfg(not(unix))]
+use handover_authority::*;
 use paired_sessions::*;
 pub(crate) use panel_events::*;
 pub(crate) use remote_gateway::*;
