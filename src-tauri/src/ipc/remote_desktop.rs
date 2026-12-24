@@ -2080,7 +2080,7 @@ pub mod viewer {
         pub last_frame_size: Arc<Mutex<(u32, u32)>>,
         /// Frame id and picture last given to the native surface. The video window hides while
         /// the page covers it, and a host with a still screen may send no further frame.
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         pub last_picture: Arc<Mutex<Option<(u32, DecodedVideoFrame)>>>,
     }
 
@@ -2114,14 +2114,14 @@ pub mod viewer {
                 stretch_presentation: Arc::new(AtomicBool::new(false)),
                 retry_renderer: Arc::new(AtomicBool::new(false)),
                 last_frame_size: Arc::new(Mutex::new((0, 0))),
-                #[cfg(windows)]
+                #[cfg(not(target_os = "macos"))]
                 last_picture: Arc::new(Mutex::new(None)),
             }
         }
 
         /// Sends the last natively shown picture to the canvas. The lock is held through the
         /// send, so a newer frame on its way to the canvas cannot be overtaken by it.
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         pub fn send_last_picture(&self, frames: &Channel<Response>) {
             let mut last = self.last_picture.lock();
             let Some((frame_id, picture)) = last.take() else {
@@ -3354,7 +3354,7 @@ pub mod viewer {
                     }
                 }
             }
-            #[cfg(windows)]
+            #[cfg(not(target_os = "macos"))]
             if presented.is_none() {
                 // This frame goes to the canvas, so the older picture must not follow it.
                 shared.last_picture.lock().take();
@@ -3407,7 +3407,7 @@ pub mod viewer {
                     break;
                 }
             }
-            #[cfg(windows)]
+            #[cfg(not(target_os = "macos"))]
             if native_backend {
                 *shared.last_picture.lock() = Some((frame.header.frame_id, picture));
                 // The canvas took over during this frame and found only the one before.
@@ -3558,7 +3558,7 @@ pub mod viewer {
             assert!(slot.surface.is_none());
         }
 
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         #[test]
         fn the_last_native_picture_reaches_the_canvas_once() {
             let (sent, received) = mpsc::channel();
@@ -5004,7 +5004,7 @@ pub mod commands {
         }
         if let Some(canvas) = options.canvas_presentation {
             shared.canvas_presentation.store(canvas, Ordering::SeqCst);
-            #[cfg(windows)]
+            #[cfg(not(target_os = "macos"))]
             if canvas {
                 let entry = Arc::clone(&entry);
                 crate::ipc::run_blocking(move || {

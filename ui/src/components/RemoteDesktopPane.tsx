@@ -38,7 +38,7 @@ import {
 import { useNativeTerminalVisibilityState } from "../lib/nativeTerminalVisibility";
 import { isMacShortcutPlatform } from "../lib/shortcuts";
 import { toIpcError } from "../lib/tauri";
-import { isMacHost, isWindowsHost } from "../lib/platform";
+import { isMacHost } from "../lib/platform";
 import {
   classifyWheelEvent,
   domEventModifiersMask,
@@ -974,10 +974,10 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
     reportSurfaceGeometry();
   }, [surfaceVisible, presentBackend, dockControlsInFlow, reportSurfaceGeometry]);
 
-  // A menu or dialog over the Windows video window hides it and shows the canvas instead, whose
+  // A menu or dialog over the video window hides it (off macOS) and shows the canvas instead, whose
   // picture dates from before the window took over: drop it and ask for the current one.
   const canvasStandsIn =
-    isWindowsHost() && presentBackend === "wgpu" && isConnected && visible && !surfaceVisible;
+    !isMac && presentBackend === "wgpu" && isConnected && visible && !surfaceVisible;
   useEffect(() => {
     if (!rdSessionId || !canvasStandsIn) return;
     const present = (canvasPresentation: boolean) => {

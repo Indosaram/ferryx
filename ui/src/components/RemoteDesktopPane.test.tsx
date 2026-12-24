@@ -1,12 +1,11 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type * as PlatformModule from "../lib/platform";
 import type * as ShortcutsModule from "../lib/shortcuts";
 
 const { invoke, channels, platform, windowFullscreen } = vi.hoisted(() => ({
   invoke: vi.fn(),
   channels: [] as Array<{ onmessage: (payload: unknown) => void }>,
-  platform: { mac: false, windows: false },
+  platform: { mac: false },
   windowFullscreen: {
     active: false,
     isFullscreen: vi.fn(async () => false),
@@ -16,10 +15,6 @@ const { invoke, channels, platform, windowFullscreen } = vi.hoisted(() => ({
 vi.mock("../lib/shortcuts", async (importOriginal) => {
   const actual = (await importOriginal()) as typeof ShortcutsModule;
   return { ...actual, isMacShortcutPlatform: () => platform.mac };
-});
-vi.mock("../lib/platform", async (importOriginal) => {
-  const actual = (await importOriginal()) as typeof PlatformModule;
-  return { ...actual, isWindowsHost: () => platform.windows };
 });
 vi.mock("@tauri-apps/api/core", () => ({
   invoke,
@@ -262,7 +257,6 @@ function rdStatsFixture() {
 
 beforeEach(() => {
   platform.mac = false;
-  platform.windows = false;
   windowFullscreen.active = false;
   windowFullscreen.isFullscreen.mockReset().mockImplementation(async () => windowFullscreen.active);
   windowFullscreen.setFullscreen.mockReset().mockImplementation(async (next: boolean) => {
@@ -1223,6 +1217,16 @@ describe("RemoteDesktopPane modal yielding", () => {
     return dialog;
   }
 
+  /** A right-click menu as the app shell draws it, outside the pane. */
+  function openDomMenu() {
+    const menu = document.createElement("div");
+    menu.setAttribute("role", "menu");
+    menu.dataset.slot = "menu-popup";
+    menu.dataset.testModal = "true";
+    document.body.appendChild(menu);
+    return menu;
+  }
+
   async function connectedNativePane() {
     surfaceBackend("wgpu", null, "rd-wgpu");
     const view = render(<RemoteDesktopPane hostId="host-1" label="Studio" visible />);
@@ -1268,8 +1272,7 @@ describe("RemoteDesktopPane modal yielding", () => {
     expect(pane).toHaveAttribute("data-native-terminal-input-owner", "true");
   });
 
-  it("shows current canvas frames while a modal hides the Windows video window", async () => {
-    platform.windows = true;
+  it.each(["modal", "menu"])("shows current canvas frames while a %s hides the video window off macOS", async (kind) => {
     const clearRect = vi.fn();
     vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({ clearRect } as unknown as CanvasRenderingContext2D);
     const { pane } = await connectedNativePane();
@@ -1284,14 +1287,14 @@ describe("RemoteDesktopPane modal yielding", () => {
     act(() => channels[0].onmessage(nativePresentedFrame(1280, 720)));
     expect(canvasRequests()).toEqual([]);
 
-    const dialog = await act(async () => openModal());
+    const overlay = await act(async () => (kind === "menu" ? openDomMenu() : openModal()));
     await waitFor(() => expect(pane).toHaveAttribute("data-rd-surface-visible", "false"));
     // The picture from before the video window took over must not show through.
     expect(clearRect).toHaveBeenCalled();
     expect(canvasRequests()).toEqual([true]);
 
     await act(async () => {
-      dialog.remove();
+      overlay.remove();
     });
     await waitFor(() => expect(pane).toHaveAttribute("data-rd-surface-visible", "true"));
     expect(canvasRequests()).toEqual([true, false]);
@@ -1303,8 +1306,14 @@ describe("RemoteDesktopPane modal yielding", () => {
 
     await act(async () => {
       openModal();
+      openDomMenu();
     });
     await waitFor(() => expect(pane).toHaveAttribute("data-rd-interactive", "false"));
+    // The canvas has nothing to stand in for there.
+    expect(invoke).not.toHaveBeenCalledWith("cmd_rd_set_options", {
+      rdSessionId: "rd-wgpu",
+      options: { canvasPresentation: true },
+    });
     // WKWebView paints the dialog over the native view, so the surface may stay up.
     expect(pane).toHaveAttribute("data-rd-surface-visible", "true");
     // Staying painted is not owning input: the modal takes the keys, not this canvas.
