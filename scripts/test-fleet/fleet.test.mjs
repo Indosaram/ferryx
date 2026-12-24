@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { resolve } from "node:path";
 import { featureFlag } from "../lib/crate-features.mjs";
 import { dispatch, failedTests, jobList, select, splitCrates, verdict } from "./fleet.mjs";
-import { integrationTargets } from "./shard.mjs";
+import { inside, integrationTargets } from "./shard.mjs";
 
 const SHA = "a".repeat(40);
 const crates = ["crates/ferryx-browser/Cargo.toml", "crates/ferryx-new/Cargo.toml"];
@@ -351,4 +351,8 @@ test("a job that failed once and then passed is listed as unstable, and still pa
   expect([v.problems, v.moves]).toEqual([[], []]);
   expect(v.unstable).toEqual(["UNSTABLE fmt: failed (mod::flaky) on g1, then passed on g2"]);
   expect(failedTests("test a::b ... ok\ntest a::c ... FAILED\n(fail) suite > name [1.23ms]\n")).toEqual(["a::c", "suite > name"]);
+});
+
+test("a build output outside the checkout is recognised, so that it is copied before packing", () => {
+  expect([inside("src-tauri/target"), inside("."), inside(".."), inside("../t/debug"), inside("/t")]).toEqual([true, true, false, false, false]);
 });
