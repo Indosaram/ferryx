@@ -53,6 +53,21 @@ fn code(reply: &crate::daemon::protocol::DesktopReferenceChatReply) -> String {
         .to_string()
 }
 
+async fn spawn_isolated_shell_in(state: &Arc<RemoteGatewayState>, dir: PathBuf) -> String {
+    let terminal = state.terminal_service.clone();
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let (id, _exit) = crate::ipc::run_blocking(move || {
+        let mut cmd = crate::terminal::shell::resolve_startup_command(None, None)
+            .map_err(|err| crate::ipc::IpcError::internal(err.to_string()))?;
+        let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
+        cmd.cwd(&canonical);
+        Ok(terminal.spawn_in_worktree_resolved(session_id, cmd, 80, 24, canonical, None, None)?)
+    })
+    .await
+    .expect("spawn isolated test pane in tempdir");
+    id
+}
+
 #[tokio::test]
 async fn desktop_submit_reuses_a_live_pty_without_a_network_listener() {
     let (_root, state) = daemon_state();
@@ -61,7 +76,7 @@ async fn desktop_submit_reuses_a_live_pty_without_a_network_listener() {
         .await
         .expect("spawn isolated test pane");
     let mut submit = request(&state, DesktopReferenceChatKind::Submit, &session);
-    submit.registry_id = None;
+    submit.registry_id = Some("droid".into());
     submit.params = serde_json::json!({ "text": "echo desktop-chat-probe", "origin": "chat" });
     let first = desktop_reference_chat(&state, submit.clone()).await;
     let duplicate = desktop_reference_chat(&state, submit).await;
@@ -76,18 +91,289 @@ async fn desktop_submit_reuses_a_live_pty_without_a_network_listener() {
     assert_eq!(first.body, duplicate.body);
 }
 
+#[tokio::test]
+async fn desktop_local_file_stage_registers_in_daemon_and_submits_without_404() {
+    use base64::Engine as _;
+
+    let (root, state) = daemon_state();
+    let workdir = root.path().join("project");
+    std::fs::create_dir_all(&workdir).expect("create project dir");
+    let session = spawn_isolated_shell_in(&state, workdir.clone()).await;
+
+    let stage_params = serde_json::json!({
+        "name": "notes.txt",
+        "mediaType": "text/plain",
+        "sizeBytes": 5,
+        "contentBase64": base64::engine::general_purpose::STANDARD.encode(b"hello"),
+    });
+    let staged = desktop_reference_chat_file(
+        &state,
+        &session,
+        crate::daemon::protocol::ReferenceChatFileOp::Stage {
+            params: stage_params.clone(),
+        },
+    )
+    .await;
+    assert_eq!(staged.status, 200, "{:?}", staged.body);
+    let mention = staged.body["mentionText"]
+        .as_str()
+        .expect("mentionText")
+        .to_string();
+    assert!(
+        mention.starts_with(&format!(
+            "@{}/",
+            reference_files::REFERENCE_STAGING_DIR_NAME
+        )),
+        "{mention}"
+    );
+
+    let mut submit = request(&state, DesktopReferenceChatKind::Submit, &session);
+    submit.registry_id = Some("droid".into());
+    submit.params = serde_json::json!({ "text": format!("read {mention}"), "origin": "chat" });
+    let submitted = desktop_reference_chat(&state, submit).await;
+    assert_eq!(
+        submitted.status, 200,
+        "daemon-staged local file must submit without 404: {:?}",
+        submitted.body
+    );
+    assert_eq!(submitted.body["data"]["receipt"]["stage"], "accepted");
+
+    // Stage a second file, explicitly remove it via the daemon file bridge, and confirm submit
+    // refuses the removed mention with 404 NOT_FOUND.
+    let second = desktop_reference_chat_file(
+        &state,
+        &session,
+        crate::daemon::protocol::ReferenceChatFileOp::Stage {
+            params: stage_params,
+        },
+    )
+    .await;
+    assert_eq!(second.status, 200, "{:?}", second.body);
+    let second_id = second.body["receipt"]["attachmentId"]
+        .as_str()
+        .expect("attachmentId")
+        .to_string();
+    let second_mention = second.body["mentionText"]
+        .as_str()
+        .expect("mentionText")
+        .to_string();
+    let removed = desktop_reference_chat_file(
+        &state,
+        &session,
+        crate::daemon::protocol::ReferenceChatFileOp::Remove {
+            attachment_id: second_id,
+        },
+    )
+    .await;
+    assert_eq!(removed.status, 204, "{:?}", removed.body);
+
+    let mut removed_submit = request(&state, DesktopReferenceChatKind::Submit, &session);
+    removed_submit.registry_id = Some("droid".into());
+    removed_submit.params =
+        serde_json::json!({ "text": format!("read {second_mention}"), "origin": "chat" });
+    let refused = desktop_reference_chat(&state, removed_submit).await;
+    assert_eq!(refused.status, 404, "{:?}", refused.body);
+    assert_eq!(code(&refused), "NOT_FOUND");
+
+    state
+        .terminal_service
+        .close_session(&session)
+        .await
+        .expect("close owned test pane");
+}
+
+#[tokio::test]
+async fn desktop_plain_shell_submit_is_refused_until_an_agent_is_present() {
+    let (root, state) = daemon_state();
+    let workdir = root.path().join("shell-guard");
+    std::fs::create_dir_all(&workdir).expect("create project dir");
+    let session = spawn_isolated_shell_in(&state, workdir).await;
+
+    let mut bare = request(&state, DesktopReferenceChatKind::Submit, &session);
+    bare.registry_id = None;
+    bare.params = serde_json::json!({ "text": "hello", "origin": "chat" });
+    let refused = desktop_reference_chat(&state, bare).await;
+    assert_eq!(
+        (refused.status, code(&refused).as_str()),
+        (422, "UNSUPPORTED"),
+        "{:?}",
+        refused.body
+    );
+
+    let mut shell_reg = request(&state, DesktopReferenceChatKind::Submit, &session);
+    shell_reg.registry_id = Some("shell".into());
+    shell_reg.params = serde_json::json!({ "text": "hello", "origin": "chat" });
+    let refused_shell = desktop_reference_chat(&state, shell_reg).await;
+    assert_eq!(
+        (refused_shell.status, code(&refused_shell).as_str()),
+        (422, "UNSUPPORTED"),
+        "{:?}",
+        refused_shell.body
+    );
+
+    // After an agent exits back to a plain shell, submit is refused even with a stale registry id.
+    state
+        .machine_services
+        .as_ref()
+        .expect("machine services")
+        .sessions
+        .publish_agent_state_for_test(crate::daemon::agent_state::AgentState {
+            session_id: session.clone(),
+            state: "idle".into(),
+            agent: None,
+            provider_session: None,
+            detail: None,
+            origin: crate::daemon::protocol::AgentStateOrigin::ProcessReleased,
+            outcome: None,
+            kind: None,
+        });
+    let mut after_release = request(&state, DesktopReferenceChatKind::Submit, &session);
+    after_release.registry_id = Some("droid".into());
+    after_release.params = serde_json::json!({ "text": "hello", "origin": "chat" });
+    let refused_released = desktop_reference_chat(&state, after_release).await;
+    assert_eq!(
+        (refused_released.status, code(&refused_released).as_str()),
+        (422, "UNSUPPORTED"),
+        "{:?}",
+        refused_released.body
+    );
+
+    state
+        .terminal_service
+        .close_session(&session)
+        .await
+        .expect("close owned test pane");
+}
+
+#[tokio::test]
+async fn desktop_v2_kinds_route_workspace_files_image_payload_control_and_resolve_prompt() {
+    let (root, state) = daemon_state();
+    let workdir = root.path().join("v2-project");
+    std::fs::create_dir_all(workdir.join("src")).expect("src");
+    std::fs::create_dir_all(workdir.join("domain")).expect("domain");
+    std::fs::create_dir_all(workdir.join("node_modules/pkg")).expect("node_modules");
+    std::fs::write(workdir.join("src/main.rs"), b"fn main() {}").expect("main.rs");
+    std::fs::write(workdir.join("domain/main_helper.rs"), b"").expect("main_helper.rs");
+    std::fs::write(workdir.join("node_modules/pkg/main.js"), b"").expect("ignored");
+    let session = spawn_isolated_shell_in(&state, workdir).await;
+
+    let mut wf = request(&state, DesktopReferenceChatKind::WorkspaceFiles, &session);
+    wf.registry_id = None;
+    wf.params = serde_json::json!({ "q": "main", "limit": 10 });
+    let wf_reply = desktop_reference_chat(&state, wf).await;
+    assert_eq!(wf_reply.status, 200, "{:?}", wf_reply.body);
+    assert_eq!(
+        wf_reply.body["files"],
+        serde_json::json!(["src/main.rs", "domain/main_helper.rs"])
+    );
+
+    let mut image = request(&state, DesktopReferenceChatKind::Image, &session);
+    image.params = serde_json::json!({});
+    let image_reply = desktop_reference_chat(&state, image).await;
+    assert_eq!(
+        (image_reply.status, code(&image_reply).as_str()),
+        (400, "INVALID_REQUEST"),
+        "{:?}",
+        image_reply.body
+    );
+
+    let mut payload = request(&state, DesktopReferenceChatKind::Payload, &session);
+    payload.params = serde_json::json!({});
+    let payload_reply = desktop_reference_chat(&state, payload).await;
+    assert_eq!(
+        (payload_reply.status, code(&payload_reply).as_str()),
+        (400, "INVALID_REQUEST"),
+        "{:?}",
+        payload_reply.body
+    );
+
+    let mut control = request(&state, DesktopReferenceChatKind::Control, &session);
+    control.params = serde_json::json!({ "controlId": "model", "valueId": "nonexistent" });
+    let control_reply = desktop_reference_chat(&state, control).await;
+    assert_eq!(
+        control_reply.status, 200,
+        "control flattens controlId/valueId and settles cleanly: {:?}",
+        control_reply.body
+    );
+    assert_eq!(control_reply.body["ok"], true);
+    assert_eq!(control_reply.body["data"]["status"], "rejected");
+
+    let mut resolve = request(&state, DesktopReferenceChatKind::ResolvePrompt, &session);
+    resolve.params = serde_json::json!({ "promptId": "missing-id", "screenRevision": "rev-1" });
+    let resolve_reply = desktop_reference_chat(&state, resolve).await;
+    assert_eq!(
+        (resolve_reply.status, code(&resolve_reply).as_str()),
+        (409, "REQUEST_CONFLICT"),
+        "{:?}",
+        resolve_reply.body
+    );
+
+    state
+        .terminal_service
+        .close_session(&session)
+        .await
+        .expect("close owned test pane");
+}
+
+#[test]
+fn search_workspace_files_uses_git_ls_files_and_respects_gitignore() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let repo = root.path();
+    let initialized = crate::util::no_window_command("git")
+        .arg("-C")
+        .arg(repo)
+        .arg("init")
+        .status()
+        .is_ok_and(|status| status.success());
+    if !initialized {
+        return;
+    }
+    std::fs::create_dir_all(repo.join("src")).expect("src");
+    std::fs::write(repo.join(".gitignore"), b"ignored.rs\nbuild/\n").expect("gitignore");
+    std::fs::write(repo.join("src/tracked.rs"), b"").expect("tracked");
+    std::fs::write(repo.join("src/untracked.rs"), b"").expect("untracked");
+    std::fs::write(repo.join("ignored.rs"), b"").expect("ignored");
+    std::fs::create_dir_all(repo.join("build")).expect("build");
+    std::fs::write(repo.join("build/generated.rs"), b"").expect("generated");
+    let _ = crate::util::no_window_command("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["add", ".gitignore", "src/tracked.rs"])
+        .status();
+
+    let results = search_workspace_files(repo, ".rs", 40);
+    assert!(
+        results.contains(&"src/tracked.rs".to_string()),
+        "{results:?}"
+    );
+    assert!(
+        results.contains(&"src/untracked.rs".to_string()),
+        "{results:?}"
+    );
+    assert!(!results.contains(&"ignored.rs".to_string()), "{results:?}");
+    assert!(
+        !results.contains(&"build/generated.rs".to_string()),
+        "{results:?}"
+    );
+}
+
 #[test]
 fn only_allowlisted_kinds_deserialize() {
-    for kind in ["history", "prompt", "submit", "stop", "answer"] {
+    for kind in [
+        "history",
+        "prompt",
+        "submit",
+        "stop",
+        "answer",
+        "control",
+        "resolvePrompt",
+        "payload",
+        "image",
+        "workspaceFiles",
+    ] {
         serde_json::from_value::<DesktopReferenceChatKind>(serde_json::json!(kind)).expect(kind);
     }
-    for kind in [
-        "control",
-        "files",
-        "screen",
-        "payload",
-        "acknowledgeOutcome",
-    ] {
+    for kind in ["files", "screen", "acknowledgeOutcome"] {
         assert!(
             serde_json::from_value::<DesktopReferenceChatKind>(serde_json::json!(kind)).is_err(),
             "{kind} must not be reachable from the desktop bridge"

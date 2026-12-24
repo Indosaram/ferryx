@@ -97,7 +97,7 @@ same-origin only.
 | Workspaces and worktrees | `/api/v1/workspace/...`, `/api/v1/worktrees/...`, `/api/v1/fs/...`, `/api/v1/github/pr/...` |
 | Agents | `/api/v1/agent-control/...`, `/api/v1/agent-history/...`, `/api/v1/agent-accounts...`, `/api/v1/approvals/issue` |
 | Supervisor | `/api/v1/supervisor...`, `/api/v1/fleet/sessions` |
-| Chat | `/api/v1/reference-chat/...` |
+| Chat | `/api/v1/reference-chat/{sessionId}/{history,payload,image,workspace-files,screen,acknowledge-outcome,prompt,prompt/resolve,submit,stop,answer,control,files}` |
 | Browser | `/api/v1/browser/...` |
 | Machine channels | `/api/v1/attach`, `/api/v1/direct/offer`, `/api/v1/exec/stream`, `/api/v1/tunnel/tcp`, `/api/v1/tunnel/ssh`, `/api/v1/cloud/socket`, `/api/v1/workspace/dag` |
 | Vault | `/api/v1/vault/...` |
