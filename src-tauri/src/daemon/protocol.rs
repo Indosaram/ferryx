@@ -10,6 +10,7 @@ use crate::worktree::WorktreeIdentity;
 use bytes::{Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 /// Local owner sockets serve `SubscribeGrid` frames from the daemon's shared screen mirror.
@@ -729,6 +730,15 @@ impl DaemonSessionDetails {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub enum DirectGatewayGateStatus {
+    LoopbackOnly,
+    OverlaySecure { address: SocketAddr },
+    InsecureLanAllowed { address: SocketAddr },
+    InsecureLanGated { address: SocketAddr, reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DaemonRemoteStatus {
     pub mode: RemoteNetworkMode,
     pub port: u16,
@@ -746,7 +756,7 @@ pub struct DaemonRemoteStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_channel_connected: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gate_status: Option<crate::remote::server::DirectGatewayGateStatus>,
+    pub gate_status: Option<DirectGatewayGateStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_reason: Option<String>,
     /// Insecure transport modes in effect in the daemon process (`direct`, `relay`).
