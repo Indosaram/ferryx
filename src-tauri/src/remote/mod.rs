@@ -30,7 +30,7 @@ pub(crate) mod filesystem;
 pub mod headless_browser_backend;
 pub mod host_guard;
 pub mod input_ack;
-pub mod local_hostname;
+pub use ferryx_remote_core::local_hostname;
 pub mod machine_agent_state;
 pub mod machine_events;
 pub mod machine_operation_journal;
@@ -49,7 +49,7 @@ pub mod relay_tls;
 pub mod remote_desktop;
 pub(crate) mod repo_discovery;
 pub(crate) mod resources_api;
-pub mod sealed_offer;
+pub use ferryx_remote_core::sealed_offer;
 pub mod security_settings;
 pub mod server;
 pub(crate) mod session_api;
@@ -57,13 +57,13 @@ pub use ferryx_remote_core::session_transport;
 mod ssh;
 pub mod ssh_server;
 pub mod state;
-pub mod sync_gate;
+pub use ferryx_remote_core::sync_gate;
 pub mod tcp_forward;
-pub mod tcp_keepalive;
-pub mod terminal_wire;
+pub use ferryx_remote_core::tcp_keepalive;
+pub use ferryx_remote_core::terminal_wire;
 pub(crate) mod theme_api;
 pub(crate) mod vault_sync_api;
-pub mod viewer_outbox;
+pub use ferryx_remote_core::viewer_outbox;
 pub mod webrtc_direct;
 pub mod workspace_api;
 pub mod workspace_catalog;
@@ -95,7 +95,7 @@ pub use state::*;
 #[cfg(all(test, unix))]
 mod tests;
 
-pub mod design_mode;
+pub use ferryx_remote_core::design_mode;
 
 #[cfg(test)]
 mod relay_mux_gateway_tests;

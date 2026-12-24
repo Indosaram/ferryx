@@ -61,7 +61,7 @@ fn decode_key(value: &str) -> Result<Zeroizing<[u8; 32]>, SealError> {
 
 /// Seals `plaintext` so only the holder of `recipient_attach_public_key` can open it under
 /// an explicit domain-separated associated-data string.
-pub(crate) fn seal_with_aad(
+pub fn seal_with_aad(
     recipient_attach_public_key: &str,
     aad: &str,
     plaintext: &[u8],
@@ -98,8 +98,8 @@ pub(crate) fn seal_with_aad(
 }
 
 /// Opens bytes sealed by [`seal_with_aad`] under the matching associated-data string.
-pub(crate) fn open_with_aad(
-    recipient_attach_identity: &super::attach_identity::AttachIdentity,
+pub fn open_with_aad(
+    recipient_attach_identity: &ferryx_foundation::attach_identity::AttachIdentity,
     aad: &str,
     sealed: &[u8],
 ) -> Result<Vec<u8>, SealError> {
@@ -143,7 +143,7 @@ pub fn seal_offer(
 }
 
 pub fn open_offer(
-    recipient_attach_identity: &super::attach_identity::AttachIdentity,
+    recipient_attach_identity: &ferryx_foundation::attach_identity::AttachIdentity,
     machine_id: &str,
     enrollment_epoch: &str,
     sealed: &[u8],
@@ -155,7 +155,7 @@ pub fn open_offer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::attach_identity::AttachIdentity;
+    use ferryx_foundation::attach_identity::AttachIdentity;
 
     fn attach_identity() -> AttachIdentity {
         let secret = StaticSecret::random_from_rng(rand::rngs::OsRng);

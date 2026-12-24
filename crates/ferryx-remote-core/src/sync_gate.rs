@@ -12,7 +12,7 @@ use bytes::Bytes;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use crate::remote::terminal_wire::ReplayGap;
+use crate::terminal_wire::ReplayGap;
 
 /// Maximum number of live deltas held while awaiting a snapshot.
 pub const MAX_BUFFERED_FRAMES: usize = 4096;

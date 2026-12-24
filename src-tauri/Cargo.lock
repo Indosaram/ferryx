@@ -4013,15 +4013,23 @@ name = "ferryx-remote-core"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "blake2 0.10.6",
+ "bytes",
+ "chacha20poly1305 0.10.1",
  "ferryx-attach-core",
+ "ferryx-foundation",
+ "libc",
  "parking_lot",
  "rand 0.8.7",
  "serde",
  "serde_json",
  "snow",
+ "socket2 0.6.5",
  "tokio",
+ "tokio-tungstenite 0.29.0",
  "tracing",
  "x25519-dalek 2.0.1",
+ "zeroize",
 ]
 
 [[package]]

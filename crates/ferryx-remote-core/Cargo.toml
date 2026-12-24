@@ -2,26 +2,38 @@
 name = "ferryx-remote-core"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.89"
 publish = false
 
 [dependencies]
+# Same versions and features src-tauri already resolves.
 ferryx-attach-core = { path = "../ferryx-attach-core" }
+ferryx-foundation = { path = "../ferryx-foundation" }
+base64 = "0.23"
+blake2 = "0.10"
+bytes = "1.12"
+chacha20poly1305 = "0.10"
 parking_lot = "0.12"
+rand = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 snow = "0.9"
+socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1.53", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-tungstenite = { version = "0.29.0", features = ["rustls-tls-webpki-roots"] }
 tracing = "0.1"
-base64 = { version = "0.23", optional = true }
-rand = { version = "0.8", optional = true }
-x25519-dalek = { version = "2.0.1", features = ["static_secrets"], optional = true }
+x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }
+zeroize = { version = "1.9", features = ["zeroize_derive"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [features]
-test-support = ["dep:base64", "dep:rand", "dep:x25519-dalek"]
+# Loopback attach sessions for tests of this crate and of the crates that depend on it.
+test-support = []
 
 [dev-dependencies]
-base64 = "0.23"
 futures-util = "0.3"
-rand = "0.8"
 tokio = { version = "1.53", features = ["macros", "rt-multi-thread", "test-util"] }
-x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }
+
+[workspace]
