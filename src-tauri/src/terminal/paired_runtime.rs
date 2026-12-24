@@ -937,7 +937,7 @@ impl Runtime {
     }
 
     pub fn owns(id: &str) -> bool {
-        id.starts_with("daemon-session:")
+        ferryx_terminal_types::session::is_paired_session_id(id)
     }
     pub fn contains(&self, id: &str) -> bool {
         self.owners

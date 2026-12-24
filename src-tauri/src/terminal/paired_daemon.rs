@@ -38,9 +38,7 @@ const BACKFILL_PUBLISH_BYTES: usize = 64 * 1024;
 /// Live output kept while nobody has asked for the older history. Past this the history is
 /// fetched anyway, because a later rebuild needs all the output that followed the attach.
 const UNREQUESTED_LIVE_MAX_BYTES: usize = 4 * 1024 * 1024;
-/// Ends a rebuilt history: an OSC no terminal acts on, so a viewer knows the older rows are all
-/// in and can put its viewport back where the reader left it.
-pub(crate) const HISTORY_REBUILT: &[u8] = b"\x1b]6973;ferryx-history\x1b\\";
+pub(crate) use ferryx_terminal_types::session::HISTORY_REBUILT;
 /// The codes an owner without operation-tagged error frames answers a rejected
 /// acknowledgement with while its session lives. Such an owner admits its machine
 /// socket only for a local PTY (`machine_pty`), so its router takes the local
