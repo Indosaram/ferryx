@@ -3,10 +3,10 @@ import { resolve } from 'node:path';
 import { JSDOM } from 'jsdom';
 import { describe, expect, it } from 'vitest';
 
-// Executes the real element picker (src-tauri/src/browser/bridge/picker_arm.js) against a jsdom
+// Executes the real element picker (crates/ferryx-browser/src/browser/bridge/picker_arm.js) against a jsdom
 // page. jsdom marks every dispatched event untrusted, so the picker gets the document through a
 // wrapper that hands its listeners each event with `isTrusted` as the test dispatched it.
-const PICKER_PATH = resolve(__dirname, '../../../src-tauri/src/browser/bridge/picker_arm.js');
+const PICKER_PATH = resolve(__dirname, '../../../crates/ferryx-browser/src/browser/bridge/picker_arm.js');
 
 type Page = {
   document: Document;

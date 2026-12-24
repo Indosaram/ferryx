@@ -1,7 +1,7 @@
 ---- MODULE BrowserEngineInstall ----
 (*
  * Ferryx CEF Browser Engine Install / Rollback / Remove concurrency model.
- * Mirrors src-tauri/src/browser/engine_install.rs (post-#70/#80):
+ * Mirrors crates/ferryx-browser/src/browser/engine_install.rs (post-#70/#80):
  *   - install_archive + activate + prune (guarded by InstallGuard)
  *   - rollback (guarded by InstallGuard)
  *   - remove_all (guarded by InstallGuard)

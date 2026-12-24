@@ -117,13 +117,14 @@ static SERVER_CONFIG: tokio::sync::OnceCell<Arc<russh::server::Config>> =
 async fn server_config() -> Result<Arc<russh::server::Config>, String> {
     SERVER_CONFIG
         .get_or_try_init(|| async {
-            let key = crate::ipc::run_blocking(|| {
+            let key = ferryx_foundation::blocking::run_blocking(|| {
                 let path = host_key_path().ok_or_else(|| {
-                    crate::ipc::error::IpcError::internal(
+                    ferryx_foundation::ipc_error::IpcError::internal(
                         "no per-user data directory for the SSH host key",
                     )
                 })?;
-                load_or_create_host_key(&path).map_err(crate::ipc::error::IpcError::internal)
+                load_or_create_host_key(&path)
+                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)
             })
             .await
             .map_err(|error| error.to_string())?;

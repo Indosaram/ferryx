@@ -58,11 +58,11 @@ use super::{
     },
     server::{load_hosts_strict, StrictHosts},
 };
-use crate::ipc::{IpcError, IpcErrorCode};
 use crate::ssh::{
     tunnel::{validate_saved_spec, TunnelHostIdentity, TunnelRuntimeId, TunnelSpec},
     tunnel_store::{self, Clock, HostIdentityEntry, SystemClock, TunnelStore},
 };
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use serde_json::json;
 use std::{
     collections::{HashMap, HashSet},
@@ -465,7 +465,7 @@ impl TunnelDispatch {
                     let first = std::mem::take(&mut boot);
                     // The sweep takes the sidecar flock with a bounded retry and
                     // reads start times through `ps`: never on a runtime worker.
-                    let pending = crate::ipc::run_blocking(move || {
+                    let pending = ferryx_foundation::blocking::run_blocking(move || {
                         let pending = owner.sweep_once();
                         if first {
                             if let Ok(records) = owner.records() {
@@ -1290,7 +1290,7 @@ impl TunnelDispatch {
             // its own are removed; a live predecessor's must survive. Then its
             // instance lock goes too, or one file is left behind per daemon life.
             let records = self.runtime()?.records.clone();
-            let retired = crate::ipc::run_blocking(move || {
+            let retired = ferryx_foundation::blocking::run_blocking(move || {
                 let owner = records.owner().owner_instance_id.clone();
                 for record in records.load().unwrap_or_default().into_values() {
                     if record.owner.owner_instance_id == owner {

@@ -286,7 +286,7 @@ function pick(hosts, env = {}) {
   try {
     mkdirSync(join(root, ".config", "ferryx"), { recursive: true });
     mkdirSync(join(root, "bin"));
-    writeFileSync(join(root, ".config", "ferryx", "build-hosts"), Object.entries(hosts).map(([h, [floors]]) => `${h} ssh-unix ${h} ${floors}\n`).join(""));
+    writeFileSync(join(root, ".config", "ferryx", "build-hosts"), Object.entries(hosts).map(([h, [floors, , , transport = "ssh-unix"]]) => `${h} ${transport} ${h} ${floors}\n`).join(""));
     const answers = Object.entries(hosts).map(([h, [, load, ram]]) => `*" ${h} "*) echo "8 ${load} ${ram} 500 0 -" ;;`).join("\n");
     writeFileSync(join(root, "bin", "ssh"), `#!/usr/bin/env bash\ncase " $* " in\n${answers}\nesac\n`);
     chmodSync(join(root, "bin", "ssh"), 0o755);
@@ -312,6 +312,14 @@ test("a roster floor cannot lower the RAM a fleet host job needs", () => {
   expect(refused.err).toContain("freeRAM=12G/min=16G");
   expect(pick({ a: ["3 4", 0, 16] }, hostEnv({})).host).toBe("a");
   expect(pick({ a: ["3 24", 0, 20] }, hostEnv({})).code).toBe(3);
+});
+
+test("a fleet host job never lands on a metered line", () => {
+  for (const transport of ["instabox", "codespace"]) {
+    const refused = pick({ a: ["", 0, 32, transport] }, hostEnv({}));
+    expect(refused.code).toBe(3);
+    expect(refused.err).toContain(`metered ${transport} line skipped`);
+  }
 });
 
 test("a MIN_FREE_GB that is not a whole number still holds as the minimum", () => {

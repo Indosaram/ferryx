@@ -2,7 +2,6 @@
 
 #[cfg(windows)]
 use super::transport_windows::{ChildSpec, TransportChild, TransportOwner, TransportStdout};
-use crate::ipc::IpcError;
 use crate::scoped_contracts::{Epoch, TargetRef};
 use crate::ssh::direct;
 use crate::ssh::helper_setup::HelperLocation;
@@ -13,6 +12,7 @@ use crate::ssh::SshHost;
 #[cfg(any(unix, windows))]
 use crate::terminal::shell::ShellCommandPlan;
 use base64::prelude::*;
+use ferryx_foundation::ipc_error::IpcError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -41,26 +41,7 @@ pub(crate) const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 
-/// Remote process identifier on the SSH host.
-///
-/// Intentionally isolated: must NEVER be exposed or converted as a local POSIX
-/// pid or signal target. Remote lifecycle must be controlled exclusively via
-/// framed helper RPC (`pty.stop`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct RemotePid(pub u32);
-
-impl RemotePid {
-    pub fn as_u32(&self) -> u32 {
-        self.0
-    }
-}
-
-impl std::fmt::Display for RemotePid {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
+pub use ferryx_daemon_protocol::RemotePid;
 
 /// Canonical decimal u64 remote ring-buffer cursor.
 ///

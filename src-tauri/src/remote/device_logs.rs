@@ -249,7 +249,7 @@ fn storage_error(error: impl std::fmt::Display) -> DeviceLogsError {
 }
 
 /// The per-host device log directory. All methods do synchronous disk I/O: call them through
-/// `crate::ipc::run_blocking` (see [`ingest_device_logs`]).
+/// `ferryx_foundation::blocking::run_blocking` (see [`ingest_device_logs`]).
 #[derive(Debug, Clone)]
 pub struct DeviceLogStore {
     root: PathBuf,
@@ -448,9 +448,11 @@ pub async fn ingest_device_logs(
     let (events, dropped) = sanitize_upload(&body)?;
     let accepted = events.len();
     let store = DeviceLogStore::new(&data_dir);
-    crate::ipc::run_blocking(move || Ok(store.append(&device_id, &events, SystemTime::now())))
-        .await
-        .map_err(|_| DeviceLogsError::Storage("blocking task failed".into()))??;
+    ferryx_foundation::blocking::run_blocking(move || {
+        Ok(store.append(&device_id, &events, SystemTime::now()))
+    })
+    .await
+    .map_err(|_| DeviceLogsError::Storage("blocking task failed".into()))??;
     Ok(DeviceLogsReceipt { accepted, dropped })
 }
 

@@ -113,7 +113,7 @@ beforeEach(() => {
 });
 
 // History is recorded host-side from the same state change (private tabs are refused there, see
-// src-tauri/src/browser/library/recorder.rs); the pane itself must no longer persist visited
+// crates/ferryx-browser/src/browser/library/recorder.rs); the pane itself must no longer persist visited
 // pages in webview storage, where an isolated data dir could not separate them.
 describe("BrowserPane history privacy", () => {
   it("does not record history for a private-profile pane", async () => {

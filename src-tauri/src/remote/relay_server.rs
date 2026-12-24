@@ -320,7 +320,7 @@ fn agent_control_wait_budget(path: &str) -> Option<Duration> {
             .then(|| value.parse::<u64>().ok())
             .flatten()
     })?;
-    let clamped = timeout_ms.min(crate::agent_control::policy::AGENT_CONTROL_TIMEOUT_MAX_MS);
+    let clamped = timeout_ms.min(ferryx_agent_control_proto::policy::AGENT_CONTROL_TIMEOUT_MAX_MS);
     Some(Duration::from_millis(clamped) + Duration::from_secs(15))
 }
 
@@ -1627,7 +1627,7 @@ async fn send_supervisor_lease_ack(
     let request_id = request.request_id().to_string();
     let lease_state = state.clone();
     let machine = machine_id.to_string();
-    let ack = match crate::ipc::run_blocking(move || {
+    let ack = match ferryx_foundation::blocking::run_blocking(move || {
         Ok(lease_state.answer_supervisor_lease(&machine, &request, current_time_secs()))
     })
     .await
@@ -1805,7 +1805,7 @@ async fn send_supervisor_bot_ack(
     let request_id = request.request_id().to_string();
     let bot_state = state.clone();
     let machine = machine_id.to_string();
-    let ack = match crate::ipc::run_blocking(move || {
+    let ack = match ferryx_foundation::blocking::run_blocking(move || {
         Ok(bot_state.answer_supervisor_bot(&machine, &request, current_time_secs()))
     })
     .await
@@ -3170,7 +3170,7 @@ async fn enrolled_owner_entitlement_gate(
     account: Arc<crate::account::service::AccountState>,
     machine_id: String,
 ) -> Result<(), crate::account::service::ApiError> {
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         Ok(
             match crate::account::service::try_enrolled_machine_by_id(&account, &machine_id) {
                 Ok(Some(record)) => remote_entitlement_gate(&account, &record.owner_user_id),
@@ -3277,7 +3277,7 @@ async fn attach_session(
             let auth_headers = headers.clone();
             let auth_machine_id = request.machine_id.clone();
             let auth_res: Result<bool, crate::account::service::ApiError> =
-                crate::ipc::run_blocking(move || {
+                ferryx_foundation::blocking::run_blocking(move || {
                     Ok((|| -> Result<bool, crate::account::service::ApiError> {
                         let user = match crate::account::service::authenticate_user(
                             &account_state_clone,
@@ -4652,14 +4652,18 @@ async fn healthz_handler(State(state): State<RelayState>) -> Response {
     // `is_read_only` touches the filesystem: run it off the async worker and without holding
     // the account-state lock every `/host/...` request also takes.
     let role = match state.account_state() {
-        Some(account) => match crate::ipc::run_blocking(move || Ok(account.is_read_only())).await {
-            Ok(true) => "standby",
-            Ok(false) => "primary",
-            Err(error) => {
-                tracing::warn!(%error, "healthz could not read the account store role");
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        Some(account) => {
+            match ferryx_foundation::blocking::run_blocking(move || Ok(account.is_read_only()))
+                .await
+            {
+                Ok(true) => "standby",
+                Ok(false) => "primary",
+                Err(error) => {
+                    tracing::warn!(%error, "healthz could not read the account store role");
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
             }
-        },
+        }
         None => "relay",
     };
     let mut response = Json(serde_json::json!({ "ok": true, "role": role })).into_response();
@@ -4852,7 +4856,7 @@ impl RelayState {
             return Ok(SuspensionSweep::default());
         }
         let account_for_evaluation = Arc::clone(&account);
-        let targets = crate::ipc::run_blocking(move || {
+        let targets = ferryx_foundation::blocking::run_blocking(move || {
             Ok(suspension_targets(
                 &account_for_evaluation,
                 &candidates,
@@ -5399,7 +5403,7 @@ async fn authenticate_control_socket(
         // Only an account-enabled relay can answer lease requests; without account state a
         // daemon keeps today's single-machine behavior.
         capabilities: match state.account_state() {
-            Some(account) => crate::ipc::run_blocking(move || {
+            Some(account) => ferryx_foundation::blocking::run_blocking(move || {
                 Ok(supervisor_lease_capabilities(&account.data_dir))
             })
             .await
@@ -5454,10 +5458,11 @@ async fn authenticate_control_socket(
         credential_failure = false;
         let auth_for_bind = auth.clone();
         let state_for_bind = state.clone();
-        let bound =
-            crate::ipc::run_blocking(move || Ok(state_for_bind.bind_machine_key(&auth_for_bind)))
-                .await
-                .map_err(|error| error.to_string())?;
+        let bound = ferryx_foundation::blocking::run_blocking(move || {
+            Ok(state_for_bind.bind_machine_key(&auth_for_bind))
+        })
+        .await
+        .map_err(|error| error.to_string())?;
         if let Err(error) = bound {
             // Only a key or enrollment-token mismatch is the daemon's own credential problem;
             // billing, suspension and persistence refusals are not.
@@ -5590,7 +5595,7 @@ async fn handle_control_socket(
             _ = touch_ticks.tick(), if key_authenticated => {
                 let touch_state = state.clone();
                 let machine_id = machine_token.clone();
-                if let Err(error) = crate::ipc::run_blocking(move || {
+                if let Err(error) = ferryx_foundation::blocking::run_blocking(move || {
                     touch_state.touch_account_machine(&machine_id);
                     Ok(())
                 })
@@ -10012,9 +10017,9 @@ pub(crate) mod tests {
                 .timeout(Duration::from_secs(5))
                 .build()
                 .unwrap();
-            let client_pubkey = crate::ipc::run_blocking(|| {
+            let client_pubkey = ferryx_foundation::blocking::run_blocking(|| {
                 crate::paired_host::secure_http::client_attach_public_key()
-                    .map_err(|error| crate::ipc::IpcError::internal(error.code))
+                    .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.code))
             })
             .await
             .unwrap();

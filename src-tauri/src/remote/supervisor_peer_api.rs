@@ -11,12 +11,12 @@
 
 use super::*;
 
-use crate::agent_control::AgentControlOp;
 use crate::daemon::protocol::{
     SupervisorDispatchAction, SupervisorEngineAction, SupervisorGoalAction, SupervisorReadAction,
     SupervisorSetupAction,
 };
 use crate::hub_runtime::SupervisorCaller;
+use ferryx_agent_control_proto::AgentControlOp;
 
 /// The wire code for a pane host this holder has no paired host for.
 pub(crate) const REMOTE_HOST_UNMAPPED_CODE: &str = "REMOTE_HOST_UNMAPPED";

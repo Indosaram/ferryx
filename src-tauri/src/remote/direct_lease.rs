@@ -391,7 +391,7 @@ pub fn spawn_lease_cancellation_watch(
 /// Existence alone decides the gate: a damaged record still means "this host was enrolled", so a
 /// corrupt file can never silently reopen the account direct path.
 ///
-/// Blocking (filesystem): call through `crate::ipc::run_blocking`.
+/// Blocking (filesystem): call through `ferryx_foundation::blocking::run_blocking`.
 pub fn host_account_enrolled(identity_dir: Option<&Path>) -> bool {
     enrollment_path(identity_dir).is_some_and(|path| path.exists())
 }
@@ -487,7 +487,7 @@ pub async fn ensure_account_public_key(
     }
     let dir = identity_dir.map(Path::to_path_buf);
     let read_dir = dir.clone();
-    let (enrollment, pin) = crate::ipc::run_blocking(move || {
+    let (enrollment, pin) = ferryx_foundation::blocking::run_blocking(move || {
         Ok((
             load_host_enrollment(read_dir.as_deref()),
             load_account_key_pin(read_dir.as_deref()),
@@ -538,11 +538,12 @@ pub async fn ensure_account_public_key(
         public_key: body.public_key.clone(),
         pinned_at: unix_now_secs(),
     };
-    crate::ipc::run_blocking(move || {
-        let path = account_key_pin_path(dir.as_deref())
-            .ok_or_else(|| crate::ipc::IpcError::internal("cannot resolve remote dir"))?;
+    ferryx_foundation::blocking::run_blocking(move || {
+        let path = account_key_pin_path(dir.as_deref()).ok_or_else(|| {
+            ferryx_foundation::ipc_error::IpcError::internal("cannot resolve remote dir")
+        })?;
         crate::remote::auth::write_private_json(&path, &pin)
-            .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))
+            .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))
     })
     .await
     .map_err(|error| AccountKeyPinError::Save(error.to_string()))?;
@@ -580,7 +581,7 @@ impl HostLeaseWiring {
         }
     }
 
-    /// Blocking resolution, intended for `crate::ipc::run_blocking`.
+    /// Blocking resolution, intended for `ferryx_foundation::blocking::run_blocking`.
     ///
     /// Reads the enrollment record (and, only when enrolled, the machine identity). Hosts without
     /// an enrollment record never touch the machine identity here.

@@ -19,7 +19,6 @@
 //! worktrees of OTHER checkouts outside the root are intentionally not part
 //! of a workspace, consistent with the path jail.
 
-use crate::ipc::run_blocking;
 #[cfg(feature = "desktop")]
 use crate::ipc::worktree::emit_worktree_changed;
 use crate::ipc::worktree::WorktreeChangeKind;
@@ -27,6 +26,7 @@ use crate::ipc::worktree::WorktreeChangeKind;
 use crate::worktree::git::{with_git_budget, GitBudget};
 use crate::worktree::registry::WorkspaceRegistry;
 use crate::worktree::{Worktree, WorktreeIdentity, WorktreeManager};
+use ferryx_foundation::blocking::run_blocking;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;

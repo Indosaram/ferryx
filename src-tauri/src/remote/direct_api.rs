@@ -304,7 +304,7 @@ async fn authorize(
     headers: &HeaderMap,
 ) -> Result<DeviceInfo, Refusal> {
     let (state, headers) = (Arc::clone(state), headers.clone());
-    let device = crate::ipc::run_blocking(move || {
+    let device = ferryx_foundation::blocking::run_blocking(move || {
         Ok(authenticate_machine_request(&state, &headers).map_err(|response| *response))
     })
     .await
@@ -570,7 +570,7 @@ async fn account_auto_trust(
         Some(key) => key,
         None => {
             let dir = store_dir.to_path_buf();
-            crate::ipc::run_blocking(move || {
+            ferryx_foundation::blocking::run_blocking(move || {
                 Ok(crate::remote::direct_lease::pinned_account_public_key_in(
                     Some(&dir),
                 ))
@@ -592,7 +592,7 @@ async fn account_auto_trust(
         return None;
     }
     let enrollment_dir = store_dir.to_path_buf();
-    let enrollment = crate::ipc::run_blocking(move || {
+    let enrollment = ferryx_foundation::blocking::run_blocking(move || {
         Ok(crate::remote::direct_lease::load_host_enrollment(Some(
             &enrollment_dir,
         )))

@@ -38,7 +38,6 @@ use crate::browser::security::{validate_url_with_context, BrowserError, BrowserS
 use crate::browser::snapshot_source::{
     BrowserSnapshot, BrowserSnapshotSource, SnapshotFormat, SnapshotOptions, MAX_CAPTURE_EDGE,
 };
-use crate::ipc::error::IpcError;
 use crate::remote::activity_lease::{ActivityLease, SocketLease};
 use crate::remote::browser_backend::{
     BoxFuture, BrowserCapabilities, BrowserCommandContext, BrowserCommandResult,
@@ -47,6 +46,7 @@ use crate::remote::browser_backend::{
     RemoteBrowserSessionSummary,
 };
 use crate::remote::browser_protocol::BrowserSubscribeOptions;
+use ferryx_foundation::ipc_error::IpcError;
 
 /// The engine profile of headless tabs, and the name of its data directory.
 pub const HEADLESS_PROFILE_ID: &str = "remote-headless";
@@ -236,7 +236,7 @@ impl Shared {
         call: impl FnOnce(&dyn HeadlessEngine) -> Result<T, RemoteBrowserError> + Send + 'static,
     ) -> Result<T, RemoteBrowserError> {
         let engine = Arc::clone(&self.engine);
-        crate::ipc::run_blocking(move || Ok(call(engine.as_ref())))
+        ferryx_foundation::blocking::run_blocking(move || Ok(call(engine.as_ref())))
             .await
             .unwrap_or_else(|error| Err(RemoteBrowserError::ExecutionFailed(error.message)))
     }
@@ -339,7 +339,7 @@ impl Shared {
 
     async fn readiness(&self) -> Result<(), RemoteBrowserError> {
         let engine = Arc::clone(&self.engine);
-        crate::ipc::run_blocking(move || Ok(engine.readiness()))
+        ferryx_foundation::blocking::run_blocking(move || Ok(engine.readiness()))
             .await
             .unwrap_or_else(|error| Err(RemoteBrowserError::ExecutionFailed(error.message)))
     }
@@ -446,7 +446,7 @@ impl HeadlessBrowserBackend {
         let engine = Arc::clone(&self.shared.engine);
         let events = self.shared.events();
         let (open_tab, open_url) = (tab.clone(), url.clone());
-        let opened = crate::ipc::run_blocking(move || {
+        let opened = ferryx_foundation::blocking::run_blocking(move || {
             Ok(engine.open(&open_tab, &open_url, (width, height), events))
         })
         .await
@@ -590,7 +590,7 @@ impl BrowserSnapshotSource for HeadlessFrameSource {
                     "headless tab {webview_label} has painted no frame yet"
                 ))
             })?;
-            crate::ipc::run_blocking(move || encode_frame(&frame, options)).await
+            ferryx_foundation::blocking::run_blocking(move || encode_frame(&frame, options)).await
         })
     }
 }
@@ -886,7 +886,7 @@ mod cef {
                 )
                 .await?;
                 #[cfg(target_os = "windows")]
-                crate::ipc::run_blocking(move || {
+                ferryx_foundation::blocking::run_blocking(move || {
                     cef_engine::grant_sandbox_read(&dir)
                         .map_err(|error| IpcError::internal(error.to_string()))
                 })

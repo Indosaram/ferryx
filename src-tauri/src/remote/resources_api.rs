@@ -35,7 +35,8 @@ pub(super) async fn read(
     let probes = probes(&state);
     let sampler = Arc::clone(&SAMPLER);
     let disk = crate::daemon::server::get_runtime_dir();
-    let Ok(snapshot) = crate::ipc::run_blocking(move || Ok(sampler.sample(&probes, &disk))).await
+    let Ok(snapshot) =
+        ferryx_foundation::blocking::run_blocking(move || Ok(sampler.sample(&probes, &disk))).await
     else {
         return super::session_api::failure("MACHINE_SERVICE_UNAVAILABLE", &id);
     };
@@ -84,7 +85,7 @@ pub(super) async fn read_processes(
     let probes = probes(&state);
     let sampler = Arc::clone(&SAMPLER);
     let session_id = query.session_id;
-    let Ok(snapshot) = crate::ipc::run_blocking(move || {
+    let Ok(snapshot) = ferryx_foundation::blocking::run_blocking(move || {
         Ok(sampler.sample_processes(&probes, session_id.as_deref(), &[]))
     })
     .await
@@ -121,7 +122,7 @@ pub(super) async fn kill_process(
             return super::session_api::failure("INVALID_REQUEST", &id);
         }
     };
-    let result = crate::ipc::run_blocking(move || {
+    let result = ferryx_foundation::blocking::run_blocking(move || {
         Ok(crate::daemon::resource_usage::kill_process(
             req.pid,
             req.started_at,
@@ -166,10 +167,12 @@ pub(crate) fn placement_value(snapshot: HostResourceSnapshot) -> serde_json::Val
 }
 
 /// This machine's host-wide reading (no process table) for `AgentControlOp::HostResources`.
-pub(crate) async fn host_resources() -> Result<serde_json::Value, crate::ipc::error::IpcError> {
+pub(crate) async fn host_resources(
+) -> Result<serde_json::Value, ferryx_foundation::ipc_error::IpcError> {
     let sampler = Arc::clone(&SAMPLER);
     let disk = crate::daemon::server::get_runtime_dir();
-    let snapshot = crate::ipc::run_blocking(move || Ok(sampler.sample_host(&disk))).await?;
+    let snapshot =
+        ferryx_foundation::blocking::run_blocking(move || Ok(sampler.sample_host(&disk))).await?;
     Ok(placement_value(snapshot))
 }
 
@@ -353,7 +356,7 @@ mod tests {
         use futures_util::FutureExt;
         use std::time::Duration;
 
-        let (data, daemon) = crate::ipc::run_blocking(|| {
+        let (data, daemon) = ferryx_foundation::blocking::run_blocking(|| {
             let data = tempfile::tempdir().unwrap();
             let daemon = crate::daemon::server::DaemonServer::new_with_paths(
                 Some(data.path().join("config.json")),
@@ -365,7 +368,7 @@ mod tests {
         .unwrap();
         let state = Arc::clone(daemon.remote_state());
         let auth = Arc::clone(&state.auth_manager);
-        let (machine, mirror) = crate::ipc::run_blocking(move || {
+        let (machine, mirror) = ferryx_foundation::blocking::run_blocking(move || {
             let pin = auth
                 .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
                 .unwrap();
@@ -437,7 +440,7 @@ mod tests {
         stop_tx.send(()).unwrap();
         server.await.unwrap();
         drop(daemon);
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             data.close().unwrap();
             Ok(())
         })
@@ -455,7 +458,7 @@ mod tests {
         use futures_util::FutureExt;
         use std::time::Duration;
 
-        let (data, daemon) = crate::ipc::run_blocking(|| {
+        let (data, daemon) = ferryx_foundation::blocking::run_blocking(|| {
             let data = tempfile::tempdir().unwrap();
             let daemon = crate::daemon::server::DaemonServer::new_with_paths(
                 Some(data.path().join("config.json")),
@@ -467,7 +470,7 @@ mod tests {
         .unwrap();
         let state = Arc::clone(daemon.remote_state());
         let auth = Arc::clone(&state.auth_manager);
-        let (machine, mirror_view, mirror) = crate::ipc::run_blocking(move || {
+        let (machine, mirror_view, mirror) = ferryx_foundation::blocking::run_blocking(move || {
             let pin = auth
                 .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
                 .unwrap();
@@ -714,7 +717,7 @@ mod tests {
         stop_tx.send(()).unwrap();
         server.await.unwrap();
         drop(daemon);
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             data.close().unwrap();
             Ok(())
         })

@@ -36,7 +36,7 @@ use tauri::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tauri::tray::{TrayIcon, TrayIconBuilder};
 use tauri::{AppHandle, Manager, Runtime};
 
-use crate::ipc::IpcError;
+use ferryx_foundation::ipc_error::IpcError;
 
 pub const TRAY_ID: &str = "ferryx.tray";
 pub const MAIN_WINDOW_LABEL: &str = "main";
@@ -258,7 +258,7 @@ pub fn tray_status<R: Runtime>(app: &AppHandle<R>) -> TrayStatus {
 /// Feeds the attention count to the tray. Called only by `cmd_notification_set_badge_count`.
 ///
 /// Blocking: an installed tray marshals the update to the main thread and waits for it, so
-/// async callers run this through `crate::ipc::run_blocking`.
+/// async callers run this through `ferryx_foundation::blocking::run_blocking`.
 pub fn set_attention_count<R: Runtime>(app: &AppHandle<R>, count: u32) -> TrayStatus {
     controller(app).apply_count(count)
 }
@@ -422,8 +422,10 @@ pub async fn cmd_global_hotkey_set<R: Runtime>(
     app: AppHandle<R>,
     accelerator: Option<String>,
 ) -> Result<hotkey::HotkeyRegistrationStatus, IpcError> {
-    crate::ipc::run_blocking(move || Ok(hotkey::apply_summon_hotkey(&app, accelerator.as_deref())))
-        .await
+    ferryx_foundation::blocking::run_blocking(move || {
+        Ok(hotkey::apply_summon_hotkey(&app, accelerator.as_deref()))
+    })
+    .await
 }
 
 #[cfg(test)]

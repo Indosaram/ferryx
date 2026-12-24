@@ -13,25 +13,17 @@
 //! `AuthorityState::eval_blocks_vault`) instead of claiming general non-exfiltration.
 
 pub mod agent_fill;
-pub mod autofill;
-pub use ferryx_browser::browser::vault::crypto;
-pub use ferryx_browser::browser::vault::generator;
-pub mod grants;
-pub mod keystore;
-pub(crate) mod legacy;
-pub(crate) mod legacy_io;
+pub use ferryx_browser::browser::vault::{
+    autofill, crypto, generator, grants, keystore, origin, reauth, store,
+};
 pub mod migrate;
-pub use ferryx_browser::browser::vault::origin;
 pub mod owner_client;
 pub mod provider;
-pub mod reauth;
-pub mod store;
-pub(crate) mod unified;
 
 #[cfg(test)]
 mod migrate_tests;
 #[cfg(test)]
-pub(crate) mod test_broker;
+pub(crate) use ferryx_browser::browser::vault::test_broker;
 
 pub use agent_fill::{
     browser_fill_login, AgentFillContext, AgentFillError, LeaseVerification, VerifiedLease,
@@ -44,5 +36,4 @@ pub use migrate::{open_or_migrate, MigrationOutcome, MigrationStatus, MIGRATION_
 pub use origin::{credential_origin_matches, origin_of_page, CredentialOrigin};
 pub use store::{NewLogin, VaultError, VaultItemSummary, VaultStore};
 
-/// The vault's directory under the app data dir.
-pub const VAULT_DIR: &str = "browser-vault";
+pub use ferryx_browser::browser::vault::VAULT_DIR;

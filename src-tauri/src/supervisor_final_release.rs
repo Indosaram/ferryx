@@ -45,10 +45,10 @@ fn path_in(dir: &Path, bot: &SupervisorId) -> PathBuf {
 pub async fn keep(release: FinalRelease) -> Result<(), String> {
     let dir = crate::remote::auth::canonical_remote_dir()
         .ok_or("the Ferryx data directory cannot be resolved")?;
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         let path = path_in(&dir, &release.supervisor_id);
         crate::account::store::write_private_json(&path, &release)
-            .map_err(|error| crate::ipc::error::IpcError::internal(error.to_string()))
+            .map_err(|error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()))
     })
     .await
     .map_err(|error| error.message)

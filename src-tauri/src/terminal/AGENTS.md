@@ -8,6 +8,12 @@ reading output, sequencing it, keeping what a reattach or a restarted GUI needs,
 daemon-side parse of each session's screen.
 
 ## WHERE TO LOOK
+The local core (every file named below except `service.rs`) lives in `crates/ferryx-terminal/src/`;
+this module re-exports it and keeps the service, the paired and remote adapters and the agent
+startup policy. The core reaches the daemon only through `SpawnWorktrees`,
+`AgentIntegrationSetting`, `GridFrameSink`, `ProgramStatusPublisher`, the Windows pane adopter and
+the QA hooks, all connected here.
+
 | Task | Location | Notes |
 |---|---|---|
 | Session lifecycle, spawn/adopt, handover export | `session.rs`, `pty.rs`, `service.rs` | `PtySession` documents the reader contract |

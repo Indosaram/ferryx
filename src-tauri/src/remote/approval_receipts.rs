@@ -12,7 +12,7 @@
 //! not a field of `CompanionState`: that file is `deny_unknown_fields`, so a new field there would
 //! make an older daemon read the companion state as corrupt after a rollback.
 //!
-//! Every method is blocking. Async callers must dispatch through `crate::ipc::run_blocking`.
+//! Every method is blocking. Async callers must dispatch through `ferryx_foundation::blocking::run_blocking`.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};

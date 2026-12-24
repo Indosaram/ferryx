@@ -144,7 +144,8 @@ impl NativeTerminalInput {
                     }
                 }
                 let option_as_alt =
-                    crate::terminal::preferences::cached_terminal_preferences().macos_option_as_alt;
+                    ferryx_terminal_types::preferences::cached_terminal_preferences()
+                        .macos_option_as_alt;
                 terminal.encode_key_with_option_as_alt(&event, option_as_alt)
             }
             Self::Text { text } => {

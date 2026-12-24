@@ -5215,7 +5215,7 @@ mod tests {
         let (_output_tx, messages) = tokio::sync::mpsc::channel(1);
         let stream_task = tokio::spawn(std::future::pending());
         state
-            .attach_daemon_attachment_with_bounds::<tauri::test::MockRuntime>(
+            .attach_daemon_attachment_with_bounds::<tauri::AppHandle<tauri::test::MockRuntime>>(
                 "session-test-barrier",
                 crate::daemon::DaemonAttachment {
                     session_id: "session-test-barrier".into(),
@@ -6550,7 +6550,6 @@ mod tests {
         use crate::ipc::qa_barrier::{
             active_channel, deactivate, install, QaBarrierChannel, PRODUCER_ID, WRITE_BARRIER,
         };
-        use serde_json::Value;
 
         const RUN_ID: &str = "qa-run-writer";
         const OPERATION_ID: &str = "qa-op-writer";
@@ -6616,7 +6615,7 @@ mod tests {
             let (_output_tx, messages) = tokio::sync::mpsc::channel(1);
             let stream_task = tokio::spawn(std::future::pending());
             state
-                .attach_daemon_attachment_with_bounds::<tauri::test::MockRuntime>(
+                .attach_daemon_attachment_with_bounds::<tauri::AppHandle<tauri::test::MockRuntime>>(
                     "session-qa-writer",
                     crate::daemon::DaemonAttachment {
                         session_id: "session-qa-writer".into(),
@@ -6743,7 +6742,7 @@ mod tests {
             let (_output_tx, messages) = tokio::sync::mpsc::channel(1);
             let stream_task = tokio::spawn(std::future::pending());
             state
-                .attach_daemon_attachment_with_bounds::<tauri::test::MockRuntime>(
+                .attach_daemon_attachment_with_bounds::<tauri::AppHandle<tauri::test::MockRuntime>>(
                     "session-qa-wrong-op",
                     crate::daemon::DaemonAttachment {
                         session_id: "session-qa-wrong-op".into(),
@@ -6804,7 +6803,7 @@ mod tests {
             let (_output_tx, messages) = tokio::sync::mpsc::channel(1);
             let stream_task = tokio::spawn(std::future::pending());
             state
-                .attach_daemon_attachment_with_bounds::<tauri::test::MockRuntime>(
+                .attach_daemon_attachment_with_bounds::<tauri::AppHandle<tauri::test::MockRuntime>>(
                     "session-qa-no-channel",
                     crate::daemon::DaemonAttachment {
                         session_id: "session-qa-no-channel".into(),

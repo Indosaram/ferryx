@@ -108,7 +108,7 @@ impl Sink {
                     );
                 }
                 if !bytes.is_empty() {
-                    let written = crate::ipc::run_blocking(move || {
+                    let written = ferryx_foundation::blocking::run_blocking(move || {
                         let mut target = target;
                         let result = append_to(&mut target, open, &bytes);
                         Ok((target, result))
@@ -168,9 +168,11 @@ fn append_to(
 
 impl DaemonLogging {
     pub(crate) async fn start() -> anyhow::Result<Self> {
-        let opened = crate::ipc::run_blocking(|| {
+        let opened = ferryx_foundation::blocking::run_blocking(|| {
             open_log().map_err(|e| {
-                crate::ipc::error::IpcError::internal(format!("daemon log initialization: {e}"))
+                ferryx_foundation::ipc_error::IpcError::internal(format!(
+                    "daemon log initialization: {e}"
+                ))
             })
         })
         .await

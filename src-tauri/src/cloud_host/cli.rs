@@ -874,7 +874,8 @@ async fn run(command: CloudCliCommand) -> i32 {
     if let Err(error) = hydrate_vault_secrets().await {
         return fail(EXIT_FAILURE, &error);
     }
-    let registry = match crate::ipc::run_blocking(|| Ok(registry_from_env())).await {
+    let registry = match ferryx_foundation::blocking::run_blocking(|| Ok(registry_from_env())).await
+    {
         Ok(registry) => registry,
         Err(error) => return fail(EXIT_FAILURE, &error.message),
     };
@@ -1352,10 +1353,14 @@ async fn hydrate_vault_secrets() -> Result<(), String> {
 async fn list_providers(json: bool) -> i32 {
     let statuses = match vault_provider_statuses().await {
         Ok(Some(statuses)) => statuses,
-        Ok(None) => match crate::ipc::run_blocking(|| Ok(secrets::provider_statuses())).await {
-            Ok(statuses) => statuses,
-            Err(error) => return fail(EXIT_FAILURE, &error.message),
-        },
+        Ok(None) => {
+            match ferryx_foundation::blocking::run_blocking(|| Ok(secrets::provider_statuses()))
+                .await
+            {
+                Ok(statuses) => statuses,
+                Err(error) => return fail(EXIT_FAILURE, &error.message),
+            }
+        }
         Err(error) => return fail(EXIT_FAILURE, &error),
     };
     if json {
@@ -1404,9 +1409,9 @@ async fn vault_provider_statuses() -> Result<Option<Vec<secrets::ProviderStatus>
 }
 
 async fn cloud_vault_client() -> Result<Option<crate::daemon::client::DaemonClient>, String> {
-    crate::ipc::run_blocking(|| {
+    ferryx_foundation::blocking::run_blocking(|| {
         cloud_vault_client_at(&crate::vault::vault_home())
-            .map_err(crate::ipc::error::IpcError::internal)
+            .map_err(ferryx_foundation::ipc_error::IpcError::internal)
     })
     .await
     .map_err(|error| error.message)
@@ -2437,7 +2442,7 @@ async fn update_row_state(
     sandbox_id: &str,
     state: SandboxState,
     touched_at: Option<i64>,
-) -> Result<(), crate::ipc::IpcError> {
+) -> Result<(), ferryx_foundation::ipc_error::IpcError> {
     let name = name.to_string();
     let sandbox_id = sandbox_id.to_string();
     catalog
@@ -4400,7 +4405,7 @@ pub async fn cmd_cloud_host_providers() -> Result<Vec<secrets::ProviderStatus>, 
             serde_json::from_value(result).map_err(|error| error.to_string())
         }
         Ok(crate::daemon::protocol::DaemonResponse::Error { message, .. }) => Err(message),
-        Ok(_) | Err(_) => crate::ipc::run_blocking(|| {
+        Ok(_) | Err(_) => ferryx_foundation::blocking::run_blocking(|| {
             Ok(crate::vault::cloud_secrets::provider_statuses_from_sources())
         })
         .await
@@ -4439,9 +4444,9 @@ pub async fn cmd_cloud_host_set_secret(
             if code.as_deref() == Some(crate::vault::cloud_secrets::NO_VAULT_ITEM_CODE) =>
         {
             let _ = message;
-            crate::ipc::run_blocking(move || {
+            ferryx_foundation::blocking::run_blocking(move || {
                 secrets::save_var(&key, value.as_deref())
-                    .map_err(crate::ipc::error::IpcError::internal)?;
+                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
                 Ok(secrets::provider_statuses())
             })
             .await
@@ -4459,7 +4464,7 @@ pub async fn cmd_cloud_host_set_secret(
 #[tauri::command]
 pub async fn cmd_cloud_host_delete(name: String) -> Result<(), String> {
     validate_name(&name)?;
-    let registry = crate::ipc::run_blocking(|| Ok(registry_from_env()))
+    let registry = ferryx_foundation::blocking::run_blocking(|| Ok(registry_from_env()))
         .await
         .map_err(|error| error.message)?;
     let catalog = catalog_store()?;

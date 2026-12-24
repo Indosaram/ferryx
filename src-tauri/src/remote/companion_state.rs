@@ -1,6 +1,6 @@
 //! Versioned daemon companion to the strict step-55 machine journal.
 //!
-//! Every method is blocking. Async callers must dispatch through `crate::ipc::run_blocking`.
+//! Every method is blocking. Async callers must dispatch through `ferryx_foundation::blocking::run_blocking`.
 //! Lock order is machine journal, then companion; companion closures must not call the journal.
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};

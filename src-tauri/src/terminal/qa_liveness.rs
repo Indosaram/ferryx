@@ -51,6 +51,8 @@ use tokio::sync::{broadcast, mpsc};
 use super::service::auto_resume_suspension;
 use super::suspension::{classify_stop_source, resume_owned, SuspensionSource, SuspensionTarget};
 use super::{PtySession, TerminalService};
+use ferryx_terminal::qa_liveness::owned_process_identity;
+pub(crate) use ferryx_terminal::qa_liveness::OwnedProcessIdentity;
 use crate::ipc::qa_barrier::{self, write_json_atomic, QaBarrierChannel};
 
 pub(crate) const MARKER_OUTPUT_RECEIPT: &str = "marker-output";
@@ -134,28 +136,6 @@ const MARKER_PRODUCER: &str = "terminal-qa-liveness";
 const SUSPENSION_PRODUCER: &str = "terminal-qa-suspension";
 const LOCAL_OWNER_COMPONENT: &str = "terminal-local-pty";
 const LOCAL_OWNER_PACKET_FILE: &str = "local-pty-owner-audit.json";
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OwnedProcessIdentity {
-    pub(crate) pid: u32,
-    pub(crate) incarnation: String,
-    pub(crate) executable: String,
-    pub(crate) process_start: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CapturedProcessIdentity {
-    pub(crate) executable: String,
-    pub(crate) process_start: String,
-}
-
-pub(crate) fn capture_owned_identity(pid: u32) -> Result<CapturedProcessIdentity, String> {
-    let identity = owned_process_identity::capture(pid).map_err(|error| error.to_string())?;
-    Ok(CapturedProcessIdentity {
-        executable: identity.executable,
-        process_start: identity.process_start,
-    })
-}
 
 #[derive(Clone)]
 struct LocalOwnerAudit {
@@ -1365,7 +1345,7 @@ pub(crate) fn record_owned_pty_creation(session: &Arc<PtySession>) {
     let owned = session.qa_owned_child();
     let session = Arc::clone(session);
     handle.spawn(async move {
-        let result = crate::ipc::run_blocking(move || {
+        let result = ferryx_foundation::blocking::run_blocking(move || {
             let capture = owned.as_ref().map_err(Clone::clone).and_then(|owned| {
                 if session.incarnation() != Some(owned.incarnation.as_str()) {
                     return Err("session incarnation changed".into());
@@ -1398,9 +1378,6 @@ pub(crate) fn record_owned_pty_creation(session: &Arc<PtySession>) {
     });
 }
 
-#[path = "qa_liveness/owned_process_identity.rs"]
-mod owned_process_identity;
-
 pub fn run_exact_pid_probe(pid: u32) -> i32 {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1412,8 +1389,9 @@ pub fn run_exact_pid_probe(pid: u32) -> i32 {
             return 2;
         }
     };
-    match runtime.block_on(crate::ipc::run_blocking(move || {
-        owned_process_identity::capture(pid).map_err(crate::ipc::IpcError::internal)
+    match runtime.block_on(ferryx_foundation::blocking::run_blocking(move || {
+        owned_process_identity::capture(pid)
+            .map_err(ferryx_foundation::ipc_error::IpcError::internal)
     })) {
         Ok(identity) => {
             println!(
@@ -1556,6 +1534,20 @@ static STATE: OnceLock<QaLivenessState> = OnceLock::new();
 /// terminal-layer producers. Called from `TerminalService::new`, which the
 /// daemon builds inside its runtime; a normal launch or a test reaches no
 /// channel and starts nothing.
+/// Gives the PTY core the recorder it reports local PTYs to.
+pub(crate) fn install_pty_hooks() {
+    static HOOKS: ferryx_terminal::qa_liveness::PtyQaHooks =
+        ferryx_terminal::qa_liveness::PtyQaHooks {
+            ensure_local_owner_control,
+            record_local_pty_create_request,
+            record_owned_pty_creation,
+            record_local_pty_event,
+            record_local_pty_missing_session,
+            observe_published_output,
+        };
+    ferryx_terminal::qa_liveness::install_pty_hooks(&HOOKS);
+}
+
 pub(crate) fn start(service: TerminalService) {
     let channel = match qa_barrier::active_channel() {
         Some(channel) => channel,
@@ -1735,7 +1727,7 @@ async fn await_frame_evidence(
         // 25 ms poll cadence never stalls a worker of the runtime that serves it.
         let polled_channel = Arc::clone(channel);
         let polled_session = observation.session_id.clone();
-        let submitted = match crate::ipc::run_blocking(move || {
+        let submitted = match ferryx_foundation::blocking::run_blocking(move || {
             Ok(read_frame_submission(&polled_channel, &polled_session))
         })
         .await
@@ -1987,10 +1979,10 @@ async fn run_suspension_ownership_check(
 
 async fn blocking_suspension_target(session: &Arc<PtySession>) -> Result<SuspensionTarget, String> {
     let session = Arc::clone(session);
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         session
             .suspension_target()
-            .map_err(crate::ipc::IpcError::internal)
+            .map_err(ferryx_foundation::ipc_error::IpcError::internal)
     })
     .await
     .map_err(|error| error.to_string())
@@ -1998,8 +1990,8 @@ async fn blocking_suspension_target(session: &Arc<PtySession>) -> Result<Suspens
 
 async fn blocking_classification(target: &SuspensionTarget) -> Result<SuspensionSource, String> {
     let target = target.clone();
-    crate::ipc::run_blocking(move || {
-        classify_stop_source(&target).map_err(crate::ipc::IpcError::internal)
+    ferryx_foundation::blocking::run_blocking(move || {
+        classify_stop_source(&target).map_err(ferryx_foundation::ipc_error::IpcError::internal)
     })
     .await
     .map_err(|error| error.to_string())
@@ -2007,9 +1999,9 @@ async fn blocking_classification(target: &SuspensionTarget) -> Result<Suspension
 
 async fn blocking_auto_resume(target: &SuspensionTarget) -> Result<(), String> {
     let target = target.clone();
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         auto_resume_suspension(&target, classify_stop_source, resume_owned)
-            .map_err(crate::ipc::IpcError::internal)
+            .map_err(ferryx_foundation::ipc_error::IpcError::internal)
     })
     .await
     .map_err(|error| error.to_string())
@@ -2173,7 +2165,7 @@ async fn exercise_eof_watch_in(
             // the 25 ms cadence, so the synchronous sidecar read goes to the blocking pool.
             let polled_dir = dir.clone();
             let polled_channel = Arc::clone(&channel);
-            match crate::ipc::run_blocking(move || {
+            match ferryx_foundation::blocking::run_blocking(move || {
                 Ok(read_correlated_command(
                     &polled_dir,
                     EXERCISE_EOF_COMMAND,

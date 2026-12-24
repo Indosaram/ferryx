@@ -26,7 +26,7 @@ use crate::browser::sync::transport::{HttpSyncServer, KeySlot, OsKeySlot, VaultK
 use crate::browser::sync::{engine, now_ms, SyncContext, SyncError, SyncReport};
 use crate::browser::vault::owner_client::DaemonOwner;
 use crate::ipc::browser_library::{library, BROWSER_LIBRARY_CHANGED_EVENT};
-use crate::ipc::error::{IpcError, IpcErrorCode};
+use crate::ipc::error::IpcError;
 
 pub const BROWSER_SYNC_CHANGED_EVENT: &str = "browser_sync_changed";
 
@@ -47,16 +47,6 @@ fn wake() -> &'static Notify {
 /// Asks the background loop for a cycle soon (bookmark edit, new visit, tabs or settings change).
 pub fn poke() {
     wake().notify_one();
-}
-
-impl From<SyncError> for IpcError {
-    fn from(error: SyncError) -> Self {
-        IpcError::new(
-            IpcErrorCode::Custom(error.code().to_string()),
-            error.to_string(),
-        )
-        .with_details(json!({ "transient": error.is_transient() }))
-    }
 }
 
 /// The delay before the next attempt after `failures` transient failures in a row.
@@ -413,6 +403,7 @@ pub async fn cmd_browser_sync_remote_tabs<R: tauri::Runtime>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ipc::error::IpcErrorCode;
 
     #[test]
     fn backoff_doubles_from_thirty_seconds_and_caps_at_thirty_minutes() {

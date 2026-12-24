@@ -69,19 +69,22 @@ test("an unavailable machine class is reported and its jobs go elsewhere", async
   expect(ranOn("lib-0")).toEqual(["s1"]);
 });
 
-test("a lost job runs once more, a failed one does not", async () => {
+test("a lost or failed job runs once more, and two such machines end it", async () => {
   const jobs = list(), tries = {};
   const answer = j => {
-    tries[j.id] = (tries[j.id] ?? 0) + 1;
+    const again = (tries[j.id] = (tries[j.id] ?? 0) + 1) > 1;
     if (j.id === "fmt") return false;
-    if (j.id === "lib-1") return tries[j.id] > 1 ? true : undefined;
+    if (j.id === "ui") return again;
+    if (j.id === "lib-1") return again ? true : undefined;
     if (j.id === "lib-2") return undefined;
     return true;
   };
   await dispatch(jobs, fleet(all.map(([cls, name]) => [cls, name, answer])).lanes);
-  expect([tries.fmt, tries["lib-1"], tries["lib-2"]]).toEqual([1, 2, 2]);
-  expect(jobs.find(j => j.id === "lib-2").state).toBe("lost");
-  expect(jobs.find(j => j.id === "lib-1").state).toBe("done");
+  expect([tries.fmt, tries.ui, tries["lib-1"], tries["lib-2"], tries.clippy]).toEqual([2, 2, 2, 2, 1]);
+  const job = id => jobs.find(j => j.id === id);
+  expect([job("fmt").state, job("fmt").ok]).toEqual(["done", false]);
+  expect([job("ui").ok, job("lib-1").ok, job("lib-2").state]).toEqual([true, true, "lost"]);
+  expect(jobs.filter(j => j.moved).map(j => j.id).sort()).toEqual(["fmt", "lib-1", "lib-2", "ui"]);
 });
 
 test("without GitHub a host compiles the suite itself", async () => {
@@ -94,7 +97,7 @@ test("without GitHub a host compiles the suite itself", async () => {
 test("a bundle that does not build leaves the shards unrun", async () => {
   const jobs = select(list(), "lib"), { lanes, seen } = fleet([["gha", "g", j => j.id !== "lib-build"], ["sandbox", "box"], ["host", "h"]]);
   await dispatch(jobs, lanes);
-  expect(seen).toEqual([["g", ["lib-build"]]]);
+  expect(seen).toEqual([["g", ["lib-build"]], ["g", ["lib-build"]]]);
   expect(verdict(jobs, { sha: SHA, shards: 6, results: [] }).problems.join("\n")).toContain("lib-build");
 });
 
@@ -123,4 +126,110 @@ test("the verdict passes only a complete, single, agreeing, green and clean run"
   const lost = run.map(j => (j.id === "lib-build" ? { ...j, state: "lost" } : j));
   expect(judge({}, lost)).toBe("");
   expect(judge({ results: results.slice(1) }, lost)).toContain("job lib-build");
+});
+
+// Time passes only when a test says so.
+function clock() {
+  let now = 0;
+  const timers = new Set();
+  return {
+    timer(ms, fn) {
+      const t = { at: now + ms, fn };
+      timers.add(t);
+      return () => timers.delete(t);
+    },
+    advance(ms) {
+      now += ms;
+      for (const t of [...timers]) if (t.at <= now && timers.delete(t)) t.fn();
+    },
+  };
+}
+
+// A lane whose machine takes its jobs and then stops giving signs of life. It answers only if
+// told to, long after it was given up on.
+function dying(cls, name, time) {
+  const took = [];
+  let answer;
+  const late = new Promise(resolve => { answer = resolve; });
+  const run = (batch, alive) => {
+    took.push(...ids(batch));
+    alive(`${name}-box`);
+    queueMicrotask(() => time.advance(10));
+    return late;
+  };
+  return { lane: { cls, name, silence: 10, run }, took, answer: ok => answer(took.map(id => ({ id, ok, machine: `${name}-box`, seconds: 1, shard: id.startsWith("lib-") && id !== "lib-build" ? shard(Number(id.slice(4)), { machine: `${name}-box` }) : undefined }))) };
+}
+
+// Shard jobs answer with a shard report, as the real lanes do.
+const shardLane = (cls, name, over = () => ({}), before = () => {}) => ({
+  cls,
+  name,
+  run: async batch => {
+    await before(batch);
+    return batch.map(j => {
+      const report = j.kind === "shard" ? shard(j.index, { machine: name, ...over(j) }) : undefined;
+      return { id: j.id, ok: !report?.failed.length, machine: name, seconds: 1, shard: report };
+    });
+  },
+});
+
+const collect = into => results => into.push(...results.flatMap(r => (r.shard ? [r.shard] : [])));
+
+test("a silent machine loses its jobs to another one, and its late results do not count", async () => {
+  const time = clock(), jobs = list(), results = [];
+  const dead = dying("sandbox", "dead", time);
+  // The dead machine answers, with failures, just before the other one finishes its jobs.
+  const spare = shardLane("sandbox", "spare", undefined, batch => {
+    if (batch.some(j => dead.took.includes(j.id))) dead.answer(false);
+    return Promise.resolve();
+  });
+  const dropped = await dispatch(jobs, [dead.lane, shardLane("gha", "g"), spare], { record: collect(results), timer: time.timer });
+  expect(dead.took.length).toBeGreaterThan(0);
+  expect(dropped).toEqual(["dead: no heartbeat"]);
+  for (const id of dead.took) {
+    const j = jobs.find(j => j.id === id);
+    expect([j.state, j.ok, j.machine, j.reports, j.moved.from]).toEqual(["done", true, "spare", 1, "dead-box"]);
+  }
+  const v = verdict(jobs, { sha: SHA, shards: 6, results });
+  expect(v.problems).toEqual([]);
+  expect(v.moves).toHaveLength(dead.took.length);
+  for (const id of dead.took) expect(v.moves.join("\n")).toContain(`${id}:`);
+});
+
+test("a machine that keeps beating is not lost, however long it takes", async () => {
+  const time = clock(), jobs = select(list(), "fmt");
+  const run = async (batch, alive) => {
+    for (let i = 0; i < 5; i++) {
+      time.advance(8);
+      alive();
+    }
+    return batch.map(j => ({ id: j.id, ok: true, machine: "slow", seconds: 40 }));
+  };
+  expect(await dispatch(jobs, [{ cls: "gha", name: "slow", silence: 10, run }], { timer: time.timer })).toEqual([]);
+  expect([jobs[0].state, jobs[0].attempts]).toEqual(["done", 0]);
+});
+
+test("when every machine is lost the verdict fails with the unfinished jobs", async () => {
+  const time = clock(), jobs = list();
+  const machines = [dying("gha", "g1", time), dying("gha", "g2", time), dying("host", "h", time)];
+  // Resolves although no machine ever answers.
+  await dispatch(jobs, machines.map(m => m.lane), { timer: time.timer });
+  const v = verdict(jobs, { sha: SHA, shards: 6, results: [] });
+  for (const j of jobs) expect(j.state).not.toBe("done");
+  for (const j of jobs.filter(j => j.kind === "cmd")) expect(v.problems.join("\n")).toContain(`job ${j.id} did not finish`);
+  for (let i = 0; i < 6; i++) expect(v.problems.join("\n")).toContain(`shard ${i} has no result`);
+});
+
+test("a shard that fails on one machine counts only where it ran again", async () => {
+  for (const flaky of [true, false]) {
+    const jobs = list(), results = [];
+    let tries = 0;
+    const over = j => (j.id === "lib-3" && (++tries === 1 || !flaky) ? { passed: 0, failed: ["t3"] } : {});
+    await dispatch(jobs, [shardLane("gha", "g"), shardLane("gha-shard", "s1", over), shardLane("gha-shard", "s2", over)], { record: collect(results) });
+    expect(tries).toBe(2);
+    const v = verdict(jobs, { sha: SHA, shards: 6, results });
+    expect(v.problems).toHaveLength(flaky ? 0 : 1);
+    if (!flaky) expect(v.problems[0]).toContain("FAILED t3");
+    expect(v.moves.join("\n")).toContain("t3");
+  }
 });

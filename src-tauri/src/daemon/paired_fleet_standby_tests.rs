@@ -135,13 +135,14 @@ struct Machines {
 impl Machines {
     /// A with one shell session and B paired to it; neither watcher is started yet.
     async fn new() -> Self {
-        let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
+        let root = ferryx_foundation::blocking::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
             .await
             .unwrap();
         let relay_keys = root.path().join("relay-keys.json");
-        let relay_state = crate::ipc::run_blocking(move || {
-            crate::remote::relay_server::RelayState::new_with_key_store(vec![], relay_keys)
-                .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))
+        let relay_state = ferryx_foundation::blocking::run_blocking(move || {
+            crate::remote::relay_server::RelayState::new_with_key_store(vec![], relay_keys).map_err(
+                |error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()),
+            )
         })
         .await
         .unwrap();
@@ -163,9 +164,10 @@ impl Machines {
             root.path().join("b"),
             root.path().join("workspace"),
         );
-        let (a, b) = crate::ipc::run_blocking(move || {
-            std::fs::create_dir_all(&workspace)
-                .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))?;
+        let (a, b) = ferryx_foundation::blocking::run_blocking(move || {
+            std::fs::create_dir_all(&workspace).map_err(|error| {
+                ferryx_foundation::ipc_error::IpcError::internal(error.to_string())
+            })?;
             let a =
                 DaemonServer::new_with_paths(Some(a_dir.join("config")), Some(a_dir.join("auth")));
             let mut b =
@@ -222,10 +224,10 @@ impl Machines {
                 .workspaces,
         );
         let workspace = root.path().join("workspace").to_string_lossy().into_owned();
-        let workspace_id = crate::ipc::run_blocking(move || {
+        let workspace_id = ferryx_foundation::blocking::run_blocking(move || {
             workspaces
                 .register_machine(&workspace)
-                .map_err(crate::ipc::IpcError::internal)
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await
         .unwrap();
@@ -275,7 +277,7 @@ impl Machines {
 
     /// A's agent reports `state` (its extension's word) and A's observer records the transition
     /// the event socket carries. The report is what A's own read of the session answers with.
-    fn report(&self, state: &str, observed: crate::agent_control::AgentControlState) {
+    fn report(&self, state: &str, observed: ferryx_agent_control_proto::AgentControlState) {
         self.a
             .session_service()
             .publish_agent_state_for_test(AgentState {
@@ -292,8 +294,8 @@ impl Machines {
             crate::agent_control::events::ObservationDraft {
                 session_id: self.session.clone(),
                 state: observed,
-                state_source: crate::agent_control::AgentStateSource::Provider,
-                tier: crate::agent_control::AgentTier::Native,
+                state_source: ferryx_agent_control_proto::AgentStateSource::Provider,
+                tier: ferryx_agent_control_proto::AgentTier::Native,
                 prompt_id: None,
                 kind: None,
                 screen_revision: None,
@@ -332,7 +334,7 @@ impl Machines {
         }
         // A's agent-stamp writer writes into A's directory after a batching window.
         let state = Arc::clone(self.a.remote_state());
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             state.finish_agent_stamp_writer();
             Ok(())
         })
@@ -424,17 +426,17 @@ async fn a_standby_machine_sees_paired_agent_state_changes_live() {
     for (word, observed, shown) in [
         (
             "working",
-            crate::agent_control::AgentControlState::Working,
+            ferryx_agent_control_proto::AgentControlState::Working,
             "working",
         ),
         (
             "waiting",
-            crate::agent_control::AgentControlState::Blocked,
+            ferryx_agent_control_proto::AgentControlState::Blocked,
             "blocked",
         ),
         (
             "idle",
-            crate::agent_control::AgentControlState::Idle,
+            ferryx_agent_control_proto::AgentControlState::Idle,
             "idle",
         ),
     ] {
@@ -452,7 +454,10 @@ async fn a_standby_machine_sees_paired_agent_state_changes_live() {
     let before = machines.link.accepted();
     let since = Instant::now();
     machines.link.cut();
-    machines.report("working", crate::agent_control::AgentControlState::Working);
+    machines.report(
+        "working",
+        ferryx_agent_control_proto::AgentControlState::Working,
+    );
     let (session, took) = row_frame(
         &mut desktop,
         &reference,

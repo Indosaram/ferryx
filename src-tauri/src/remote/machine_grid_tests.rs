@@ -224,84 +224,96 @@ struct MachineTestFixture {
 impl MachineTestFixture {
     async fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
-        let (owner, token, device, other_token, workspace) = crate::ipc::run_blocking({
-            let root_path = root.path().to_path_buf();
-            move || {
-                let project = root_path.join("project");
-                std::fs::create_dir_all(&project)
-                    .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))?;
-                crate::worktree::run_git(&project, &["init", "--quiet"])
-                    .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))?;
-                crate::worktree::run_git(
-                    &project,
-                    &[
-                        "-c",
-                        "user.name=GridTester",
-                        "-c",
-                        "user.email=grid@example.invalid",
-                        "commit",
-                        "--allow-empty",
-                        "-m",
-                        "init",
-                    ],
-                )
-                .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))?;
-
-                let owner = Arc::new(DaemonServer::new_with_paths(
-                    Some(root_path.join("config")),
-                    Some(root_path.join("auth")),
-                ));
-                let state = owner.remote_state().clone();
-                let services = state.machine_services.as_ref().unwrap().clone();
-                let workspace = services
-                    .workspaces
-                    .register_machine(project.to_str().unwrap())
-                    .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))?;
-
-                let expected_root = std::fs::canonicalize(&project)
-                    .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))?;
-                let catalog = services
-                    .workspaces
-                    .catalog()
-                    .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))?;
-                let row = catalog
-                    .workspaces
-                    .get(&workspace)
-                    .ok_or_else(|| crate::ipc::IpcError::internal("workspace row missing"))?;
-                assert_eq!(
-                    row.repo_root, expected_root,
-                    "registered workspace repo_root must match isolated test project directory"
-                );
-
-                let pin = state
-                    .auth_manager
-                    .create_scoped_pairing_code(
-                        DevicePermission::Control,
-                        DeviceAccessScope::Machine,
+        let (owner, token, device, other_token, workspace) =
+            ferryx_foundation::blocking::run_blocking({
+                let root_path = root.path().to_path_buf();
+                move || {
+                    let project = root_path.join("project");
+                    std::fs::create_dir_all(&project).map_err(|e| {
+                        ferryx_foundation::ipc_error::IpcError::internal(e.to_string())
+                    })?;
+                    crate::worktree::run_git(&project, &["init", "--quiet"]).map_err(|e| {
+                        ferryx_foundation::ipc_error::IpcError::internal(e.to_string())
+                    })?;
+                    crate::worktree::run_git(
+                        &project,
+                        &[
+                            "-c",
+                            "user.name=GridTester",
+                            "-c",
+                            "user.email=grid@example.invalid",
+                            "commit",
+                            "--allow-empty",
+                            "-m",
+                            "init",
+                        ],
                     )
-                    .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))?;
-                let (token, device) = state
-                    .auth_manager
-                    .exchange_pairing_code(&pin, "grid-tester")
-                    .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))?;
+                    .map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(e.to_string()))?;
 
-                let other_pin = state
-                    .auth_manager
-                    .create_scoped_pairing_code(
-                        DevicePermission::Control,
-                        DeviceAccessScope::Machine,
-                    )
-                    .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))?;
-                let (other_token, _other_device) = state
-                    .auth_manager
-                    .exchange_pairing_code(&other_pin, "other-tester")
-                    .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))?;
+                    let owner = Arc::new(DaemonServer::new_with_paths(
+                        Some(root_path.join("config")),
+                        Some(root_path.join("auth")),
+                    ));
+                    let state = owner.remote_state().clone();
+                    let services = state.machine_services.as_ref().unwrap().clone();
+                    let workspace = services
+                        .workspaces
+                        .register_machine(project.to_str().unwrap())
+                        .map_err(|e| {
+                            ferryx_foundation::ipc_error::IpcError::internal(e.to_string())
+                        })?;
 
-                Ok((owner, token, device, other_token, workspace))
-            }
-        })
-        .await
-        .expect("run_blocking fixture setup");
+                    let expected_root = std::fs::canonicalize(&project).map_err(|e| {
+                        ferryx_foundation::ipc_error::IpcError::internal(e.to_string())
+                    })?;
+                    let catalog = services.workspaces.catalog().map_err(|e| {
+                        ferryx_foundation::ipc_error::IpcError::internal(e.to_string())
+                    })?;
+                    let row = catalog.workspaces.get(&workspace).ok_or_else(|| {
+                        ferryx_foundation::ipc_error::IpcError::internal("workspace row missing")
+                    })?;
+                    assert_eq!(
+                        row.repo_root, expected_root,
+                        "registered workspace repo_root must match isolated test project directory"
+                    );
+
+                    let pin = state
+                        .auth_manager
+                        .create_scoped_pairing_code(
+                            DevicePermission::Control,
+                            DeviceAccessScope::Machine,
+                        )
+                        .map_err(|e| {
+                            ferryx_foundation::ipc_error::IpcError::internal(e.to_string())
+                        })?;
+                    let (token, device) = state
+                        .auth_manager
+                        .exchange_pairing_code(&pin, "grid-tester")
+                        .map_err(|e| {
+                            ferryx_foundation::ipc_error::IpcError::internal(e.to_string())
+                        })?;
+
+                    let other_pin = state
+                        .auth_manager
+                        .create_scoped_pairing_code(
+                            DevicePermission::Control,
+                            DeviceAccessScope::Machine,
+                        )
+                        .map_err(|e| {
+                            ferryx_foundation::ipc_error::IpcError::internal(e.to_string())
+                        })?;
+                    let (other_token, _other_device) = state
+                        .auth_manager
+                        .exchange_pairing_code(&other_pin, "other-tester")
+                        .map_err(|e| {
+                            ferryx_foundation::ipc_error::IpcError::internal(e.to_string())
+                        })?;
+
+                    Ok((owner, token, device, other_token, workspace))
+                }
+            })
+            .await
+            .expect("run_blocking fixture setup");
 
         let state = owner.remote_state().clone();
         let server = TestServer::start(state.clone()).await;

@@ -3586,8 +3586,8 @@ fn live_status_from_daemon(status: &crate::daemon::DaemonRemoteStatus) -> Remote
 
 /// The `daemon` marker for a status request that `error` failed: `notRunning` only when no daemon
 /// owns the endpoint; any other failure (e.g. a retiring daemon's handover timeout) is `unreachable`.
-fn daemon_absence(error: &crate::ipc::IpcError) -> &'static str {
-    if error.code == crate::ipc::IpcErrorCode::HostUnavailable
+fn daemon_absence(error: &ferryx_foundation::ipc_error::IpcError) -> &'static str {
+    if error.code == ferryx_foundation::ipc_error::IpcErrorCode::HostUnavailable
         && error.message == crate::daemon::EXISTING_ONLY_NO_DAEMON_MESSAGE
     {
         "notRunning"
@@ -5616,8 +5616,8 @@ where
     }
 }
 
-fn session_error_from_ipc(error: crate::ipc::IpcError) -> SessionCliError {
-    use crate::ipc::IpcErrorCode;
+fn session_error_from_ipc(error: ferryx_foundation::ipc_error::IpcError) -> SessionCliError {
+    use ferryx_foundation::ipc_error::IpcErrorCode;
     let message = format!("{}: {}", error.code, error.message);
     match error.code {
         IpcErrorCode::HostUnavailable
@@ -8522,7 +8522,7 @@ mod tests {
 
     #[test]
     fn daemon_absence_is_not_running_only_when_no_daemon_owns_the_endpoint() {
-        use crate::ipc::{IpcError, IpcErrorCode};
+        use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
         let no_daemon = IpcError::new(
             IpcErrorCode::HostUnavailable,
             crate::daemon::EXISTING_ONLY_NO_DAEMON_MESSAGE,

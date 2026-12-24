@@ -197,10 +197,7 @@ async fn fixture(mode: DirectMode) -> Fixture {
             return Some((axum::http::StatusCode::SERVICE_UNAVAILABLE, None));
         }
         if let Some(host) = dialed_host.get() {
-            dials
-                .lock()
-                .unwrap()
-                .push(GLOBAL_DIRECT_ROUTES.state(host));
+            dials.lock().unwrap().push(GLOBAL_DIRECT_ROUTES.state(host));
         }
         None
     });

@@ -187,7 +187,7 @@ async fn a_recovery_card_answer_for_a_bot_held_elsewhere_reaches_its_holder() {
     hosts.hosts.replies.lock().push_back(Ok(json!({})));
     hosts.hosts.replies.lock().push_back(Ok(json!({})));
     let request = DaemonRequest::AgentControl {
-        request: crate::agent_control::AgentControlOp::Answer {
+        request: ferryx_agent_control_proto::AgentControlOp::Answer {
             session_id: "session".into(),
             prompt_id: format!("{}1", ferryx_hub::supervisor::recovery::CARD_PREFIX),
             screen_revision: "r1".into(),

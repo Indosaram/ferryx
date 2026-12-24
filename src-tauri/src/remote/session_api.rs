@@ -96,9 +96,11 @@ async fn reconcile(
     device: String,
     request: String,
 ) -> Result<Option<super::machine_operation_journal::Record>, String> {
-    crate::ipc::run_blocking(move || Ok(workspaces.journal.reconcile(&device, &request)))
-        .await
-        .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE".to_string())?
+    ferryx_foundation::blocking::run_blocking(move || {
+        Ok(workspaces.journal.reconcile(&device, &request))
+    })
+    .await
+    .map_err(|_| "MACHINE_SERVICE_UNAVAILABLE".to_string())?
 }
 fn keys(value: &serde_json::Value, allowed: &[&str]) -> Result<(), String> {
     if value
@@ -263,7 +265,7 @@ async fn mutation(
     let task = tokio::spawn(async move {
         let auth_state = state.clone();
         let auth_headers = headers.clone();
-        let device = crate::ipc::run_blocking(move || {
+        let device = ferryx_foundation::blocking::run_blocking(move || {
             Ok(
                 super::server::authenticate_machine_request(&auth_state, &auth_headers)
                     .map_err(|response| *response),
@@ -366,17 +368,17 @@ async fn mutation(
                 let workspaces = services.workspaces.clone();
                 let device = device.id.clone();
                 let request = id.clone();
-                crate::ipc::run_blocking(move || {
+                ferryx_foundation::blocking::run_blocking(move || {
                     if workspaces
                         .journal
                         .reconcile(&device, &request)
-                        .map_err(crate::ipc::IpcError::internal)?
+                        .map_err(ferryx_foundation::ipc_error::IpcError::internal)?
                         .is_some_and(|r| matches!(r.operation, Operation::Pending { .. }))
                     {
                         workspaces
                             .journal
                             .mark_unknown(&device, &request)
-                            .map_err(crate::ipc::IpcError::internal)?;
+                            .map_err(ferryx_foundation::ipc_error::IpcError::internal)?;
                     }
                     Ok(())
                 })
@@ -414,7 +416,7 @@ async fn mutation(
         {
             let probe = services.workspaces.transaction_probe.read().clone();
             if let Some(probe) = probe {
-                crate::ipc::run_blocking(move || {
+                ferryx_foundation::blocking::run_blocking(move || {
                     probe("sessionBeforeResponse");
                     Ok(())
                 })

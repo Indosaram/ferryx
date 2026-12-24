@@ -478,7 +478,7 @@ pub(crate) async fn owner_mutation(
         cancelled: cancelled.0.clone(),
         cancellation: cancelled.1.clone(),
     };
-    let worker = crate::ipc::run_blocking(move || {
+    let worker = ferryx_foundation::blocking::run_blocking(move || {
         Ok(crate::worktree::git::with_git_budget(
             budget(&context),
             || {
@@ -500,7 +500,7 @@ pub(crate) async fn owner_mutation(
                 context.check()?;
                 // Keep domain errors typed for Local callers; machine HTTP projection is separate.
                 let typed = |error| crate::daemon::protocol::DaemonResponse::WorktreeError {
-                    error: crate::ipc::IpcError::from(error),
+                    error: ferryx_foundation::ipc_error::IpcError::from(error),
                 };
                 if let Err(error) = WorkspaceRegistry::validate_workspace_id(&workspace) {
                     return Ok(typed(error));
@@ -648,7 +648,7 @@ pub async fn legacy(
     );
     let cancel = cancelled.0.clone();
     let cancellation = cancelled.1.clone();
-    let result = crate::ipc::run_blocking(move || {
+    let result = ferryx_foundation::blocking::run_blocking(move || {
         Ok((|| -> Result<Response, String> {
             let token = headers
                 .get("authorization")
@@ -904,7 +904,10 @@ pub async fn mutate_worktree(
                         context.check()?;
                         authorize(state, headers)?;
                         side_effect_started = true;
-                        let removal = manager.safe_delete(&path);
+                        // Retirement keeps the branch checked out; the manager detaches it
+                        // before deleting the branch.
+                        let delete_branch = payload.delete_branch == Some(true);
+                        let removal = manager.delete_worktree_and_branch(&path, delete_branch);
                         if matches!(
                             removal,
                             Err(WorktreeError::WorktreeRemovedPruneFailed { .. })
@@ -920,47 +923,32 @@ pub async fn mutate_worktree(
                                 .details
                                 .insert("branchDeleted".into(), serde_json::json!(false));
                             OperationOutcome::Error { error: partial }
+                        } else if delete_branch && removal.is_err() && !path.exists() {
+                            // The branch the removed row was on, legacy or current.
+                            let branch = match event_row.branch.as_deref() {
+                                Some(branch) => branch
+                                    .strip_prefix("refs/heads/")
+                                    .unwrap_or(branch)
+                                    .to_string(),
+                                None => manager
+                                    .branch_name_for(&payload.workspace_id, &payload.worktree.slug)
+                                    .map_err(domain)?,
+                            };
+                            let mut partial =
+                                error("WORKTREE_REMOVED_BRANCH_RETAINED", &request_id);
+                            partial
+                                .details
+                                .insert("worktreeRemoved".into(), serde_json::json!(true));
+                            partial
+                                .details
+                                .insert("branchDeleted".into(), serde_json::json!(false));
+                            partial
+                                .details
+                                .insert("branch".into(), serde_json::json!(branch));
+                            OperationOutcome::Error { error: partial }
                         } else {
                             removal.map_err(domain)?;
-                            if payload.delete_branch == Some(true) {
-                                // Delete the branch the removed row was on, legacy or current.
-                                let branch = match event_row.branch.as_deref() {
-                                    Some(branch) => branch
-                                        .strip_prefix("refs/heads/")
-                                        .unwrap_or(branch)
-                                        .to_string(),
-                                    None => manager
-                                        .branch_name_for(
-                                            &payload.workspace_id,
-                                            &payload.worktree.slug,
-                                        )
-                                        .map_err(domain)?,
-                                };
-                                if crate::worktree::git_branch_delete(
-                                    manager.repo_root(),
-                                    &branch,
-                                    false,
-                                )
-                                .is_err()
-                                {
-                                    let mut partial =
-                                        error("WORKTREE_REMOVED_BRANCH_RETAINED", &request_id);
-                                    partial
-                                        .details
-                                        .insert("worktreeRemoved".into(), serde_json::json!(true));
-                                    partial
-                                        .details
-                                        .insert("branchDeleted".into(), serde_json::json!(false));
-                                    partial
-                                        .details
-                                        .insert("branch".into(), serde_json::json!(branch));
-                                    OperationOutcome::Error { error: partial }
-                                } else {
-                                    OperationOutcome::NoContent
-                                }
-                            } else {
-                                OperationOutcome::NoContent
-                            }
+                            OperationOutcome::NoContent
                         }
                     } else {
                         if !manager.is_git_backed() {

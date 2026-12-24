@@ -20,8 +20,8 @@ use ferryx_hub::supervisor::session_control::AgentSessionControl;
 use ferryx_hub::supervisor::Admission;
 
 use super::HubLaunch;
-use crate::agent_control::AgentControlOp;
 use crate::remote::state::RemoteGatewayState;
+use ferryx_agent_control_proto::AgentControlOp;
 
 /// The autonomy service of one opened hub and everything built over its stores: the recovery
 /// scheduler and the engine's session tools. Held in the swappable
@@ -635,7 +635,7 @@ pub fn observed(
     let blocked = observation.prompt_id.is_some()
         || matches!(
             observation.state,
-            crate::agent_control::AgentControlState::Blocked
+            ferryx_agent_control_proto::AgentControlState::Blocked
         );
     if !blocked {
         let host = crate::remote::reference_chat::files::reference_host_id();

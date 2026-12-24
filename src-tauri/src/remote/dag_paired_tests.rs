@@ -45,9 +45,10 @@ impl Fixture {
 
         let mut tasks = tokio::task::JoinSet::new();
         let relay_path = root.join("relay-keys.json");
-        let relay = crate::ipc::run_blocking(move || {
-            crate::remote::relay_server::RelayState::new_with_key_store(vec![], relay_path)
-                .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))
+        let relay = ferryx_foundation::blocking::run_blocking(move || {
+            crate::remote::relay_server::RelayState::new_with_key_store(vec![], relay_path).map_err(
+                |error| ferryx_foundation::ipc_error::IpcError::internal(error.to_string()),
+            )
         })
         .await
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
@@ -63,7 +64,7 @@ impl Fixture {
             .unwrap();
         });
 
-        let host = crate::ipc::run_blocking({
+        let host = ferryx_foundation::blocking::run_blocking({
             let host_data = host_data.clone();
             move || {
                 Ok(Arc::new(DaemonServer::new_with_paths(
@@ -91,7 +92,7 @@ impl Fixture {
             .ok_or_else(|| anyhow::anyhow!("relay coordinator not published"))?;
 
         let desktop_data = root.join("desktop");
-        let desktop = crate::ipc::run_blocking({
+        let desktop = ferryx_foundation::blocking::run_blocking({
             let desktop_data = desktop_data.clone();
             move || {
                 let mut server = DaemonServer::new_with_paths(
@@ -172,10 +173,10 @@ async fn register(
     let services = state.machine_services.as_ref().expect("machine services");
     let workspaces = Arc::clone(&services.workspaces);
     let root = root.to_string_lossy().into_owned();
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         workspaces
             .register_machine(&root)
-            .map_err(crate::ipc::IpcError::internal)
+            .map_err(ferryx_foundation::ipc_error::IpcError::internal)
     })
     .await
     .map_err(|e| anyhow::anyhow!("{e:?}"))

@@ -304,7 +304,7 @@ pub fn is_launch_command_installed_in(command: &str, search_paths: &[PathBuf]) -
 
 /// Verifies that `plan.command` is installed on the host's resolved agent search paths.
 ///
-/// Must be called from a blocking worker (`crate::ipc::run_blocking`), never on an async Tokio
+/// Must be called from a blocking worker (`ferryx_foundation::blocking::run_blocking`), never on an async Tokio
 /// reactor thread, because `legacy_search_paths()` touches process PATH/login-shell caches and
 /// filesystem metadata.
 pub fn ensure_launch_installed(plan: &AgentLaunchPlan) -> Result<(), &'static str> {

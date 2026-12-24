@@ -68,7 +68,7 @@ pub fn to_agent_control_op(op: &AgentOp) -> Result<AgentControlOp, String> {
         },
         // A read; its request id only correlates the reply, so a fresh one is minted.
         AgentOp::HostResources => {
-            AgentControlOp::HostResources(crate::agent_control::HostResourcesPayload {
+            AgentControlOp::HostResources(ferryx_agent_control_proto::HostResourcesPayload {
                 request_id: uuid::Uuid::new_v4().to_string(),
             })
         }
@@ -178,10 +178,10 @@ impl DaemonBridge {
         };
         let workspaces = Arc::clone(&services.workspaces);
         let root = cwd.to_owned();
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             workspaces
                 .register_machine(&root)
-                .map_err(crate::ipc::error::IpcError::internal)
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await
         .map_err(|error| {
@@ -214,7 +214,7 @@ impl AgentControl for DaemonBridge {
         // A supervisor input carries this machine's lease fence, asked right before the send;
         // a machine that is not the lease holder now sends nothing.
         let (supervisor_fence, supervisor_account, supervisor_id) =
-            crate::agent_control::fence::wire(
+            ferryx_agent_control_proto::fence::wire(
                 crate::agent_control::fence::stamp_for(&request).map_err(|refusal| {
                     HubError::message(format!("{} {}", refusal.code(), refusal.message()))
                 })?,
@@ -281,7 +281,7 @@ impl AgentControl for DaemonBridge {
                 session_id,
                 text.to_owned(),
                 request_id.to_owned(),
-                crate::agent_control::delivery::turn_start_deadline(),
+                ferryx_agent_control_proto::delivery::turn_start_deadline(),
             )
             .await,
         )
@@ -326,7 +326,7 @@ impl DaemonBridge {
         send: &ferryx_hub::agent_control::WorkerSend,
     ) -> ferryx_hub::agent_control::Delivery {
         use ferryx_hub::agent_control::Delivery;
-        let deadline = crate::agent_control::delivery::turn_start_deadline();
+        let deadline = ferryx_agent_control_proto::delivery::turn_start_deadline();
         let op = AgentControlOp::Deliver {
             session_id: send.session_id.clone(),
             text: send.text.clone(),
@@ -374,7 +374,7 @@ impl DaemonBridge {
         };
         let (supervisor_fence, supervisor_account, supervisor_id) =
             match crate::agent_control::fence::stamp_for(&op) {
-                Ok(fence) => crate::agent_control::fence::wire(fence),
+                Ok(fence) => ferryx_agent_control_proto::fence::wire(fence),
                 Err(refusal) => {
                     return Delivery::from_error(
                         Some(refusal.code()),
@@ -605,7 +605,7 @@ impl TaskLauncher for DaemonBridge {
             request_id: hub_spawn_request_id(),
         };
         let (supervisor_fence, supervisor_account, supervisor_id) =
-            crate::agent_control::fence::wire(
+            ferryx_agent_control_proto::fence::wire(
                 crate::agent_control::fence::stamp_for(&request).map_err(|refusal| {
                     HubError::message(format!("{} {}", refusal.code(), refusal.message()))
                 })?,
@@ -825,8 +825,10 @@ pub(super) async fn automatic_account_pane(
     let store = AgentAccountStore::from_env().ok()?;
     let loaded = {
         let store = store.clone();
-        crate::ipc::run_blocking(move || {
-            store.load().map_err(crate::ipc::error::IpcError::internal)
+        ferryx_foundation::blocking::run_blocking(move || {
+            store
+                .load()
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await
     };
@@ -875,10 +877,10 @@ pub(super) async fn automatic_account_pane(
         }
     };
     let account_id = selected.account_id.clone();
-    let home = crate::ipc::run_blocking(move || {
+    let home = ferryx_foundation::blocking::run_blocking(move || {
         store
             .resolve_account_home(&account_id)
-            .map_err(crate::ipc::error::IpcError::internal)
+            .map_err(ferryx_foundation::ipc_error::IpcError::internal)
     })
     .await;
     let home = match home {

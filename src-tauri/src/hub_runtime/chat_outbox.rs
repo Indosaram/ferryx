@@ -1,7 +1,7 @@
 //! The offline chat outbox: sends a standby could not hand to the lease holder, kept in one
 //! owner-only file in the daemon data dir (`<data>/supervisor-chat/chat-outbox.json`), never
 //! under the hub dir a checkpoint import replaces, so a queued send survives a takeover. Every
-//! read and write goes through `crate::ipc::run_blocking`, and a write replaces the file
+//! read and write goes through `ferryx_foundation::blocking::run_blocking`, and a write replaces the file
 //! atomically (`remote::auth::write_private_json`: 0600 temp file, fsync, rename). The outbox is
 //! bounded to [`MAX_ENTRIES`] entries and [`MAX_BYTES`] bytes; a send past either bound is refused
 //! with `CHAT_OUTBOX_FULL` and nothing is queued.
@@ -159,8 +159,8 @@ impl Outbox {
 
     async fn load(&self) -> Result<Vec<Record>, RequestFailure> {
         let path = self.path.clone();
-        let file = crate::ipc::run_blocking(move || {
-            read_file(&path).map_err(crate::ipc::error::IpcError::internal)
+        let file = ferryx_foundation::blocking::run_blocking(move || {
+            read_file(&path).map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await
         .map_err(|error| storage_failure(error.message))?;
@@ -169,13 +169,13 @@ impl Outbox {
 
     async fn store(&self, records: Vec<Record>) -> Result<(), RequestFailure> {
         let path = self.path.clone();
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             let file = OutboxFile {
                 version: FILE_VERSION,
                 records,
             };
             crate::remote::auth::write_private_json(&path, &file)
-                .map_err(crate::ipc::error::IpcError::internal)
+                .map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await
         .map_err(|error| storage_failure(error.message))

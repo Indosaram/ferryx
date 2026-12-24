@@ -86,7 +86,7 @@ pub fn local_mdns_host_name_blocking() -> Option<String> {
 
 /// `<label>.local` for this machine, read off the async runtime. `None` on any failure.
 pub async fn local_mdns_host_name() -> Option<String> {
-    crate::ipc::run_blocking(|| Ok(local_mdns_host_name_blocking()))
+    ferryx_foundation::blocking::run_blocking(|| Ok(local_mdns_host_name_blocking()))
         .await
         .ok()
         .flatten()

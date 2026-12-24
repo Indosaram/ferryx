@@ -851,7 +851,7 @@ elif action == b'f':
 
     #[tokio::test]
     async fn local_budget_runs_existing_manager_create_delete() {
-        crate::ipc::run_blocking(|| {
+        ferryx_foundation::blocking::run_blocking(|| {
             let root = tempfile::tempdir().unwrap();
             run_git(root.path(), &["init", "--quiet"]).unwrap();
             run_git(
@@ -893,7 +893,7 @@ elif action == b'f':
 
     #[tokio::test]
     async fn bounded_git_rejects_large_output_and_expired_or_revoked_admission() {
-        crate::ipc::run_blocking(|| {
+        ferryx_foundation::blocking::run_blocking(|| {
             let root = tempfile::tempdir().unwrap();
             run_git(root.path(), &["init", "--quiet"]).unwrap();
             std::fs::write(root.path().join("large"), vec![b'x'; 262145]).unwrap();

@@ -121,6 +121,25 @@ test("FERRYX_SCCACHE_DISABLE=1 bypasses sccache unconditionally", t => {
   assert.equal(res.stdout.trim(), "FAKE_RUSTC:-vV");
 });
 
+test("run as cargo runs it, the compiler receives hyphenated CARGO_BIN_EXE variables", t => {
+  const { root } = makeSandbox(t);
+  const stub = join(root, "stub-sccache");
+  writeFileSync(stub, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+  // Spawned directly, so the wrapper's own shebang picks the shell.
+  const res = spawnSync(WRAP, ["env"], {
+    env: {
+      ...process.env,
+      "CARGO_BIN_EXE_ferryx-cli": "/target/debug/ferryx-cli",
+      FERRYX_SCCACHE_DISABLE: "1",
+      FERRYX_SCCACHE_BIN: stub,
+    },
+    encoding: "utf8",
+  });
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stdout, /^CARGO_BIN_EXE_ferryx-cli=\/target\/debug\/ferryx-cli$/m);
+});
+
 test("--fx-env names the wrapper itself as RUSTC_WRAPPER on Linux and macOS", t => {
   const { root } = makeSandbox(t);
   const stub = join(root, "stub-sccache");

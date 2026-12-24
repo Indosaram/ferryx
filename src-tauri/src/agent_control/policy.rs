@@ -17,6 +17,11 @@ use std::path::Path;
 use parking_lot::{Mutex, MutexGuard, RwLock};
 use serde::{Deserialize, Serialize};
 
+pub use ferryx_agent_control_proto::policy::{
+    is_agent_control_refusal, AGENT_CONTROL_HTTP_BODY_MAX, AGENT_CONTROL_REFUSAL,
+    AGENT_CONTROL_TIMEOUT_MAX_MS, REFUSAL_DETAIL,
+};
+
 use crate::remote::auth::{DeviceAccessScope, DeviceInfo, DevicePermission};
 use crate::scoped_contracts::{ScopeError, ScopeErrorCode};
 
@@ -25,14 +30,8 @@ use crate::agent_detect::{
     refuse_unless_rollback_for, ProviderAdapter, ProviderCapability, ProviderRefusal,
 };
 
-/// The largest JSON body an agent-control mutation route accepts.
-pub const AGENT_CONTROL_HTTP_BODY_MAX: usize = 64 * 1024;
-
 /// A person who typed in the pane inside this window blocks supervisor input.
 pub const HUMAN_TYPING_WINDOW_MS: u64 = 3_000;
-
-/// `wait` never blocks longer than this, whatever the caller asked.
-pub const AGENT_CONTROL_TIMEOUT_MAX_MS: u64 = 300_000;
 
 /// The file, beside the remote auth store, that holds the agent-control setting.
 pub const AGENT_CONTROL_FILE: &str = "agent-control.json";
@@ -278,19 +277,6 @@ pub fn authorize_agent_control(
         ));
     }
     Ok(())
-}
-
-/// The `details` key of a machine-peer route's agent-control access refusal, and its value.
-/// A same-account standby repairs its grant on the holder only on this refusal.
-pub const REFUSAL_DETAIL: &str = "refusal";
-pub const AGENT_CONTROL_REFUSAL: &str = "agentControl";
-
-/// True when a machine error's `details` mark it as the agent-control access refusal.
-pub fn is_agent_control_refusal(details: &serde_json::Map<String, serde_json::Value>) -> bool {
-    details
-        .get(REFUSAL_DETAIL)
-        .and_then(serde_json::Value::as_str)
-        == Some(AGENT_CONTROL_REFUSAL)
 }
 
 pub fn refusal(code: ScopeErrorCode, message: impl Into<String>) -> ScopeError {

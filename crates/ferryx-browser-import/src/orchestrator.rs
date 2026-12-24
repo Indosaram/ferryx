@@ -115,7 +115,7 @@ pub enum ImportProgress {
 
 /// Trait abstracting the destination for imported data.
 ///
-/// Ferryx implements it in `src-tauri/src/browser/import/run.rs`. For tests, use `MockDestination`.
+/// Ferryx implements it in `crates/ferryx-browser/src/browser/import/run.rs`. For tests, use `MockDestination`.
 pub trait ImportDestination: Send + Sync {
     /// Create a new space. Returns the new space ID, or None on failure.
     fn create_space(&self, name: &str, theme: &str, icon: &str) -> Option<String>;

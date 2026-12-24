@@ -13,39 +13,6 @@ use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-/// Local owner sockets serve `SubscribeGrid` frames from the daemon's shared screen mirror.
-pub const GRID_FRAMES_CAPABILITY: &str = "gridFramesV1";
-/// The daemon serves `PairedBrowserAttach`.
-pub const PAIRED_BROWSER_CAPABILITY: &str = "pairedBrowserV1";
-/// Batched terminal identities for listing without per-session requests.
-pub const LIST_SESSION_SUMMARIES_CAPABILITY: &str = "listSessionSummariesV1";
-/// On-demand process listing and force-termination in the Resource Viewer.
-pub const RESOURCE_PROCESSES_CAPABILITY: &str = "resourceProcessesV1";
-/// Advertised in `HandshakeOk.capabilities` (and `GetCapabilities`) by a daemon whose
-/// handshake already carries its full capability list, so clients skip a follow-up
-/// `GetCapabilities` round trip when a capability is absent.
-pub const HANDSHAKE_FULL_CAPABILITIES_V1: &str = "handshakeFullCapabilitiesV1";
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionSummaryEntry {
-    pub session_id: String,
-    pub cwd: Option<String>,
-    pub running: bool,
-    pub daemon_epoch: Option<String>,
-    pub incarnation: Option<String>,
-    /// See `DaemonSessionDetails::target_epoch`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_epoch: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct GridResize {
-    pub cols: u16,
-    pub rows: u16,
-}
-
 #[cfg(not(any(feature = "qa-protocol-bump", feature = "qa-protocol-next")))]
 pub const DAEMON_PROTOCOL_VERSION: u32 = 6;
 /// QA build only (feature qa-protocol-bump): a future protocol, to test the mismatch path.
@@ -66,149 +33,22 @@ pub const DAEMON_PROTOCOL_VERSION: u32 = 7;
 /// build speaks.
 #[cfg(feature = "qa-protocol-next")]
 pub const DAEMON_PROTOCOL_VERSION: u32 = 7;
-/// Advertised only by local transports with SSH tunnel support.
-pub const SSH_TUNNEL_CAPABILITY: &str = "sshTunnelV1";
-pub const LOCAL_SPLIT_LIFECYCLE_CAPABILITY: &str = "localSplitLifecycleV1";
-/// Advertised in `GetCapabilities` by a daemon that serves `PasteWrite`/`CancelPaste`.
-pub const PASTE_CANCEL_CAPABILITY: &str = "pasteCancelV1";
-/// The `Error` code of a `CloseWorkspaceSessions` that failed, so it is never mistaken for the
-/// code-less "Malformed request" of a daemon that predates the request.
-pub const CLOSE_WORKSPACE_SESSIONS_FAILED: &str = "CLOSE_WORKSPACE_SESSIONS_FAILED";
-/// Advertised in `GetCapabilities` by a daemon that serves `CloseWorkspaceSessions`.
-pub const CLOSE_WORKSPACE_SESSIONS_CAPABILITY: &str = "closeWorkspaceSessionsV1";
-/// Optional desktop lifecycle operations; never send them without negotiating this capability.
-pub const LANE_LIFECYCLE_CAPABILITY: &str = "laneLifecycleV1";
-/// Advertised in `GetCapabilities` by a daemon that serves `AgentPromptGet`/`AgentPromptAnswer`.
-pub const AGENT_PROMPT_CAPABILITY: &str = "agentPromptV1";
-/// Advertised in `GetCapabilities` by a daemon that serves `AgentPromptResolveAmbiguous`.
-///
-/// Additive to [`AGENT_PROMPT_CAPABILITY`], not a bump of it: a predecessor advertises
-/// `agentPromptV1` and answers prompt reads and answers, but it cannot decode this request at
-/// all. The caller therefore negotiates this name on the very connection that would carry the
-/// request, instead of inferring support from the older name.
-pub const AGENT_PROMPT_RESOLVE_AMBIGUOUS_CAPABILITY: &str = "agentPromptResolveAmbiguousV1";
-/// Advertised in `GetCapabilities` by a daemon that serves `ReferenceChatFile`, the request that
-/// forwards a pane's chat file operations to the paired host owning it.
-///
-/// A daemon older than the GUI cannot decode the request and answers it with a code-less
-/// `Malformed request`, so the GUI negotiates this name first and never sends one to it.
-pub const PANE_CHAT_FORWARD_CAPABILITY: &str = "paneChatForwardV1";
-/// Advertised in `GetCapabilities` by a daemon that spawns `TerminalStartup::AgentLaunch`.
-pub const AGENT_LAUNCH_CAPABILITY: &str = "agentLaunchV1";
-/// Advertised in `GetCapabilities` by a daemon that spawns `TerminalStartup::SetupCommand`.
-pub const SETUP_COMMAND_CAPABILITY: &str = "setupCommandV1";
-/// Advertised in `GetCapabilities` by a daemon that serves `AgentMemoryBlock`.
-pub const AGENT_MEMORY_BLOCK_CAPABILITY: &str = "agentMemoryBlockV1";
+
+pub use ferryx_agent_control_proto::{
+    INBOX_ASK_V1, RESOURCE_PRESSURE_V1, SCHEDULED_SEND_V1, SESSION_TRIAGE_V1,
+};
+pub use ferryx_daemon_protocol::protocol::*;
 pub use ferryx_foundation::agent_session::{
     uses_omo_store, AgentLauncher, AgentProviderSession, AgentProviderSessionKey,
     TERMINAL_CONTINUE_CAPABILITY,
 };
-/// Advertised in `GetCapabilities` by a daemon that honours `Attach { controlOnly: true }`.
-pub const CONTROL_STREAM_CAPABILITY: &str = "controlStreamV1";
-/// Advertised by a daemon that answers `Attach { binaryOutput: true }` with
-/// `AttachOk { binaryOutput: true }` and then writes the stream as binary frames (see
-/// [`encode_daemon_stream_message`]). The acknowledgement, not the advertisement, switches the
-/// framing: a route that cannot serve binary (a legacy peer, an older daemon that ignores the
-/// field) answers without it and keeps newline-delimited JSON.
-pub const BINARY_STREAM_CAPABILITY: &str = "binaryStreamV1";
-/// Advertised in `GetCapabilities` by a daemon built with the `remote-desktop` feature, which
-/// serves `RemoteDesktopHost{Get,Set,Respond}`. Consent prompts reach the GUI as the remote event
-/// `rd-host-consent` `{requestId, clientName}`.
-pub const REMOTE_DESKTOP_CAPABILITY: &str = "remoteDesktopV1";
 
 // Team-machine capabilities. Each is advertised in `GetCapabilities` only by a daemon that serves
 // the matching requests, so a client negotiates the name on the connection that would carry them
 // and never infers support from another capability. None of them bumps the protocol version.
 
-/// Supervisor chat ops (`DaemonRequest::SupervisorChatV1`).
-pub const SUPERVISOR_CHAT_CAPABILITY: &str = "supervisorChatV1";
-/// Agent guard rules (`AgentGuardRules{Get,Set}`) and the [`AgentGuardEvent`] stream.
-pub const AGENT_GUARD_V1: &str = "agentGuardV1";
-/// Inbox asks and answers (`agent_control::AskPayload`, `InboxAnswerPayload`, `InboxCancelPayload`).
-pub const INBOX_ASK_V1: &str = "inboxAskV1";
-/// Session triage state (`agent_control::TriagePayload`).
-pub const SESSION_TRIAGE_V1: &str = "sessionTriageV1";
-/// Scheduled and after-turn sends (`agent_control::ScheduledSendPayload`).
-pub const SCHEDULED_SEND_V1: &str = "scheduledSendV1";
-/// Sequenced terminal input with `InputAck` / `InputReset` control frames.
-pub const INPUT_ACK_V1: &str = "inputAckV1";
-/// Replay-safe input: a retried write with the same identity is applied at most once.
-pub const REPLAY_SAFE_V1: &str = "replaySafeV1";
-/// Peers exchange `schemaMajor` / `schemaFingerprint` and classify their skew.
-pub const SCHEMA_GATE_V1: &str = "schemaGateV1";
-/// Device log collection.
-pub const DEVICE_LOGS_V1: &str = "deviceLogsV1";
-/// History search across providers ([`HistorySearchCrossProviderReq`]).
-pub const HISTORY_SEARCH_V1: &str = "historySearchV1";
-/// Commit attribution ([`CommitOwnerResolveReq`]).
-pub const COMMIT_ATTRIBUTION_V1: &str = "commitAttributionV1";
-/// Provider account profiles and their fallback chain.
-pub const ACCOUNT_PROFILES_V1: &str = "accountProfilesV1";
-/// Resource-pressure workload windows ([`WorkloadWindowAcquireReq`]).
-pub const RESOURCE_PRESSURE_V1: &str = "resourcePressureV1";
-/// Worktree custody: who holds a managed worktree.
-pub const WORKTREE_CUSTODY_V1: &str = "worktreeCustodyV1";
-/// Worktree landing (merge back into the base branch).
-pub const WORKTREE_LAND_V1: &str = "worktreeLandV1";
-/// Browser login by cookie handoff.
-pub const WEB_LOGIN_COOKIE_V1: &str = "webLoginCookieV1";
-/// Loopback previews of a host's dev servers.
-pub const PREVIEW_LOOPBACK_V1: &str = "previewLoopbackV1";
-
-/// Every team-machine capability, in declaration order.
-pub const TEAM_MACHINE_CAPABILITIES: [&str; 16] = [
-    AGENT_GUARD_V1,
-    INBOX_ASK_V1,
-    SESSION_TRIAGE_V1,
-    SCHEDULED_SEND_V1,
-    INPUT_ACK_V1,
-    REPLAY_SAFE_V1,
-    SCHEMA_GATE_V1,
-    DEVICE_LOGS_V1,
-    HISTORY_SEARCH_V1,
-    COMMIT_ATTRIBUTION_V1,
-    ACCOUNT_PROFILES_V1,
-    RESOURCE_PRESSURE_V1,
-    WORKTREE_CUSTODY_V1,
-    WORKTREE_LAND_V1,
-    WEB_LOGIN_COOKIE_V1,
-    PREVIEW_LOOPBACK_V1,
-];
 /// Advertised only while this daemon owns the in-process keyferryx writer lock.
 pub const VAULT_BROKER_CAPABILITY: &str = crate::vault::VAULT_BROKER_CAPABILITY;
-/// Error code of a `PasteWrite` chunk that was refused or unwound by `CancelPaste`. Its
-/// details carry the exact `bytesWritten` of that chunk.
-pub const PASTE_CANCELLED_CODE: &str = "PASTE_CANCELLED";
-/// Error code of a `PasteWrite` chunk naming a paste this daemon does not hold (evicted,
-/// expired, or registered with a predecessor before a handover). Nothing was written, and
-/// unlike a cancellation no control path closes the paste's framing, so the writer must.
-pub const PASTE_UNKNOWN_CODE: &str = "PASTE_UNKNOWN";
-/// Error code a daemon that knows the agent integration requests puts on every failure of them,
-/// so a client can tell such a failure from an older daemon's untyped "malformed request" reply.
-pub const AGENT_INTEGRATION_ERROR_CODE: &str = "AGENT_INTEGRATION_FAILED";
-pub const LOCAL_SPLIT_VALIDITY_MS: u64 = 600_000;
-
-pub const ATTEMPT_TOTAL_BUDGET_MS: u64 = 15_000;
-pub const STAGE_CREATE_OR_STATUS_MAX_MS: u64 = 9_000;
-pub const STAGE_ATTACH_OR_LISTENER_MAX_MS: u64 = 4_000;
-pub const STAGE_PRESENTATION_MAX_MS: u64 = 2_000;
-pub const STAGE_CWD_PROBE_MAX_MS: u64 = 500;
-pub const CANCEL_ACK_MAX_MS: u64 = 3_000;
-pub const DAEMON_CANCEL_CLEANUP_MAX_MS: u64 = 2_500;
-pub const WARM_NATIVE_READY_TARGET_MS: u64 = 2_000;
-
-#[inline]
-pub fn clip_stage_budget(remaining_total_ms: u64, stage_cap_ms: u64) -> u64 {
-    remaining_total_ms.min(stage_cap_ms)
-}
-/// Tauri identity: epochs remain decimal strings across JavaScript boundaries.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SplitIdentity {
-    pub request_id: String,
-    pub origin_epoch: String,
-    pub expires_at_unix_ms: u64,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -220,51 +60,6 @@ pub struct PreparedLocalSplit {
     pub shell: Option<String>,
     pub cols: u16,
     pub rows: u16,
-}
-
-/// Daemon admission envelope. Attempt budget is deliberately not identity.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LocalSplitEnvelope {
-    pub origin_epoch: u64,
-    pub expires_at_unix_ms: u64,
-    pub remaining_ms: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum SplitOwnership {
-    Created,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum SplitUnknownReason {
-    EpochChanged,
-    PublicationUncertain,
-}
-
-/// A failed operation proves no child exists; false is not a legal wire value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "bool", into = "bool")]
-pub struct SplitNoChild;
-
-impl TryFrom<bool> for SplitNoChild {
-    type Error = &'static str;
-
-    fn try_from(value: bool) -> Result<Self, Self::Error> {
-        if value {
-            Ok(Self)
-        } else {
-            Err("noChild must be true")
-        }
-    }
-}
-
-impl From<SplitNoChild> for bool {
-    fn from(_: SplitNoChild) -> Self {
-        true
-    }
 }
 
 /// Daemon uses u64; Tauri uses SplitOperationResult<String>, preserving descriptor fields.
@@ -290,7 +85,7 @@ pub enum SplitOperationResult<Epoch = u64> {
     Cancelled,
     Exited,
     Failed {
-        error: crate::ipc::IpcError,
+        error: ferryx_foundation::ipc_error::IpcError,
         no_child: SplitNoChild,
     },
     Unknown {
@@ -340,23 +135,6 @@ pub enum SplitOperationResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SplitAttachAttempt {
-    pub identity: SplitIdentity,
-    pub frontend_session_id: String,
-    pub generation: u64,
-    pub remaining_ms: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum SplitDelivery {
-    NotSent,
-    Ambiguous,
-    Confirmed,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct SplitErrorDetails {
     pub request_id: String,
     pub origin_epoch: String,
@@ -367,223 +145,12 @@ pub struct SplitErrorDetails {
     pub prepared_local_split: Option<PreparedLocalSplit>,
 }
 
-/// The authoritative 7-field attach/presentation tuple connecting visual state to PTY backend:
-/// (backendSessionId, incarnation, daemonEpoch, frontendSessionId, paneIdentity, bindingKey, attemptGeneration)
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PaneAttachTuple {
-    pub backend_session_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub incarnation: Option<String>,
-    pub daemon_epoch: String,
-    pub frontend_session_id: String,
-    pub pane_identity: String,
-    pub binding_key: String,
-    pub attempt_generation: u64,
-}
-
-impl PaneAttachTuple {
-    pub fn is_recoverable_legacy(&self) -> bool {
-        self.incarnation.is_none()
-    }
-
-    pub fn matches_presentation(&self, other: &PaneAttachTuple) -> bool {
-        self.backend_session_id == other.backend_session_id
-            && self.incarnation == other.incarnation
-            && self.daemon_epoch == other.daemon_epoch
-            && self.frontend_session_id == other.frontend_session_id
-            && self.pane_identity == other.pane_identity
-            && self.binding_key == other.binding_key
-            && self.attempt_generation == other.attempt_generation
-    }
-}
-
-/// Emitted strictly upon positive render completion.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PanePresentationReceipt {
-    pub attach_tuple: PaneAttachTuple,
-    pub presented: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub presentation_time_unix_ms: Option<u64>,
-}
-/// IpcErrorCode::from_code_str maps these codes to typed Spawn variants.
-pub const SPAWN_REQUEST_CONFLICT: &str = "SPAWN_REQUEST_CONFLICT";
-pub const SPAWN_REQUEST_EXPIRED: &str = "SPAWN_REQUEST_EXPIRED";
-pub const SPAWN_EPOCH_CHANGED: &str = "SPAWN_EPOCH_CHANGED";
-pub const SPAWN_ATTEMPT_TIMEOUT: &str = "SPAWN_ATTEMPT_TIMEOUT";
-pub const SPAWN_CANCELLED: &str = "SPAWN_CANCELLED";
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HistorySegmentWire {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cols: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rows: Option<u16>,
-    #[serde(with = "base64_serde")]
-    pub bytes: Bytes,
-}
-
-/// Rebuilds the flat history of an answer to `Attach { historyAsSegments: true }` (an `AttachOk`
-/// or a `replayGap` frame), which leaves `history` empty when the segments tile it, and points
-/// each segment into the rebuilt buffer so the replay is held once. An answer that carries its
-/// flat history (an older daemon, a legacy peer) is left as it is.
-pub fn restore_segmented_history(history: &mut Bytes, segments: &mut [HistorySegmentWire]) {
-    if !history.is_empty() || segments.is_empty() {
-        return;
-    }
-    let mut flat = BytesMut::with_capacity(segments.iter().map(|s| s.bytes.len()).sum());
-    for segment in segments.iter() {
-        flat.extend_from_slice(&segment.bytes);
-    }
-    let flat = flat.freeze();
-    let mut start = 0;
-    for segment in segments.iter_mut() {
-        let end = start + segment.bytes.len();
-        segment.bytes = flat.slice(start..end);
-        start = end;
-    }
-    *history = flat;
-}
-
-fn deserialize_optional_provider_session<'de, D>(
-    deserializer: D,
-) -> Result<Option<AgentProviderSession>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(value.and_then(|candidate| serde_json::from_value(candidate).ok()))
-}
-
-/// Decodes an optional field added after the frame shipped, so a value this build does not know
-/// (a newer peer's variant) reads as absent instead of failing the whole frame.
-pub(crate) fn deserialize_lenient_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: serde::de::DeserializeOwned,
-{
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(value.and_then(|candidate| serde_json::from_value(candidate).ok()))
-}
-
 /// An origin this build cannot name decodes to the same conservative default as an absent one.
 fn deserialize_lenient_origin<'de, D>(deserializer: D) -> Result<AgentStateOrigin, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     Ok(deserialize_lenient_option(deserializer)?.unwrap_or_default())
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ContinueMode {
-    Fork,
-    Resume,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub enum TerminalStartup {
-    /// Compatibility field only: must equal the daemon-configured inventory location.
-    /// The daemon resolves the registered project and enabled host from disk.
-    #[serde(rename_all = "camelCase")]
-    RemoteSsh { host_store_path: std::path::PathBuf },
-    #[serde(rename_all = "camelCase")]
-    PairedDaemon {
-        host_id: String,
-        remote_workspace_id: String,
-    },
-    #[serde(rename_all = "camelCase")]
-    AgentResume {
-        agent_type: String,
-        provider_session: AgentProviderSession,
-    },
-    /// Host-validated continuation. The client names the source session and mode; the host
-    /// builds argv and never accepts a client argv array.
-    #[serde(rename_all = "camelCase")]
-    AgentContinue {
-        agent_type: String,
-        provider_session: AgentProviderSession,
-        mode: ContinueMode,
-    },
-    /// A fresh agent launch: the command and args the desktop agent settings resolved.
-    /// `account_id` is the account profile the person picked for this launch; the daemon
-    /// resolves its managed home (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`). Absent, the agent
-    /// starts on its default account. An older daemon ignores it.
-    #[serde(rename_all = "camelCase")]
-    AgentLaunch {
-        command: String,
-        args: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        account_id: Option<String>,
-    },
-    /// A repository's worktree setup command, typed by the user into its settings. The daemon
-    /// runs it under `/bin/sh -c` on macOS/Linux and under PowerShell on Windows, then leaves
-    /// the pane in the user's shell.
-    #[serde(rename_all = "camelCase")]
-    SetupCommand { command: String },
-}
-
-pub mod base64_serde {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
-    use serde::{de, Deserializer, Serializer};
-    use std::fmt;
-
-    pub fn serialize<S, T>(bytes: &T, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-        T: AsRef<[u8]>,
-    {
-        serializer.collect_str(&base64::display::Base64Display::new(
-            bytes.as_ref(),
-            &STANDARD,
-        ))
-    }
-
-    /// Decodes straight from the borrowed or transient input string; no owned copy first.
-    struct Base64Visitor;
-
-    impl<'de> de::Visitor<'de> for Base64Visitor {
-        type Value = Vec<u8>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-            formatter.write_str("a string")
-        }
-
-        fn visit_str<E: de::Error>(self, value: &str) -> Result<Vec<u8>, E> {
-            STANDARD.decode(value.as_bytes()).map_err(E::custom)
-        }
-
-        fn visit_borrowed_str<E: de::Error>(self, value: &'de str) -> Result<Vec<u8>, E> {
-            STANDARD.decode(value.as_bytes()).map_err(E::custom)
-        }
-    }
-
-    pub fn deserialize<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-    where
-        D: Deserializer<'de>,
-        T: From<Vec<u8>>,
-    {
-        deserializer.deserialize_str(Base64Visitor).map(T::from)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RecoveryAuthorityEvidence {
-    pub status: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exit_code: Option<i32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exit_reason: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub incarnation: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub daemon_epoch: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub is_paired_proxy: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -639,14 +206,6 @@ pub struct DaemonSessionDetails {
     /// The serving daemon's own epoch is a different value and changes when it is replaced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_epoch: Option<String>,
-}
-
-/// Live attach streams of one session as counted by the daemon serving it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StreamAttachmentCounts {
-    pub output: u32,
-    pub control: u32,
 }
 
 pub struct DaemonSessionDetailsParams {
@@ -774,114 +333,6 @@ pub struct DaemonRemoteStatus {
     pub published_origins: Vec<crate::paired_host::inventory::PublishedOrigin>,
 }
 
-/// One action on a lane's goal contract, as the desktop (`cmd_supervisor_goal`), the CLI
-/// (`ferryx-cli supervisor goal`) and the daemon wire carry it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(
-    tag = "action",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-pub enum SupervisorGoalAction {
-    /// Create or replace the lane's contract. Mode and turn limit keep their current values
-    /// (or the defaults for a new contract) when omitted.
-    Set {
-        lane_key: String,
-        requirements: Vec<ferryx_hub::goals::contract::RequirementSpec>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        mode: Option<ferryx_hub::goals::GoalMode>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        turn_limit: Option<u32>,
-    },
-    Show {
-        lane_key: String,
-    },
-    Mode {
-        lane_key: String,
-        mode: ferryx_hub::goals::GoalMode,
-    },
-    /// Send the lane's proposal awaiting approval, once. Nothing awaiting is REQUEST_CONFLICT.
-    Approve {
-        lane_key: String,
-    },
-    /// Drop the lane's proposal awaiting approval without sending it.
-    Discard {
-        lane_key: String,
-    },
-    AcceptRevision {
-        id: i64,
-    },
-    RejectRevision {
-        id: i64,
-    },
-}
-
-impl SupervisorGoalAction {
-    /// The lane the action names; revision actions name a revision id instead.
-    pub fn lane_key(&self) -> Option<&str> {
-        match self {
-            Self::Set { lane_key, .. }
-            | Self::Show { lane_key }
-            | Self::Mode { lane_key, .. }
-            | Self::Approve { lane_key }
-            | Self::Discard { lane_key } => Some(lane_key),
-            Self::AcceptRevision { .. } | Self::RejectRevision { .. } => None,
-        }
-    }
-
-    /// Show is the only action that changes nothing.
-    pub fn mutates(&self) -> bool {
-        !matches!(self, Self::Show { .. })
-    }
-}
-
-/// Submit owner work bound to an existing pane, or read one goal's dispatch status. Gated by
-/// `supervisorDispatchV1`; carried only on the local daemon socket, so any same-uid local
-/// process can send it. `status` writes nothing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(
-    tag = "action",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-pub enum SupervisorDispatchAction {
-    /// Admit `work` on behalf of the installation owner (adapter `cli`, dedupe id `message_id`). With
-    /// `session_id` the goal is bound at admission to that existing pane on `host_id`.
-    Submit {
-        message_id: String,
-        body: String,
-        host_id: Option<String>,
-        session_id: Option<String>,
-        work: Box<ferryx_hub::supervisor::admission::SubmitWork>,
-    },
-    /// The goal's state, binding and every dispatch with its receipts.
-    Status { goal_id: String },
-}
-
-impl SupervisorDispatchAction {
-    pub fn mutates(&self) -> bool {
-        matches!(self, Self::Submit { .. })
-    }
-}
-
-/// Read the retained mhc supervisor engine, or ask it for one structured judgment. Gated by
-/// `supervisorEngineV1`. Neither action writes goals or dispatches, nor types into a pane.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(
-    tag = "action",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-pub enum SupervisorEngineAction {
-    /// Engine health, persisted role bindings and the supervisor's recent pane input.
-    Status,
-    /// One structured judgment through the supervisor judge (a `judge_calls` row).
-    Assess { prompt: String },
-    /// The goal's real gap assessment (its contract, evidence and recent turns), attributed to
-    /// the goal and recorded like every engine call. Writes no goal, dispatch or contract.
-    AssessGoal { goal_id: String },
-}
-
 /// A read of the unified supervisor the desktop view needs besides the snapshot: one project's
 /// Automatic supervisor setup: read the shared SetupStatus, run setup, or adopt every adoptable
 /// legacy lane as the owner. Gated by `supervisorSetupV1`; only `status` writes nothing.
@@ -986,43 +437,6 @@ impl SupervisorBotsAction {
             _ => true,
         }
     }
-}
-
-/// A read of the unified supervisor the desktop view needs besides the snapshot: one project's
-/// owner-message conversation after a cursor, or the memory receipts. Gated by
-/// `supervisorReadV1`. Nothing is written.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(
-    tag = "view",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-pub enum SupervisorReadAction {
-    Conversation {
-        project_id: String,
-        #[serde(default)]
-        after: Option<i64>,
-    },
-    Memory,
-    /// The app transcript after a message-id cursor.
-    Transcript {
-        #[serde(default)]
-        cursor: Option<i64>,
-    },
-    /// The supervisor snapshot (`DaemonRequest::SupervisorSnapshot`'s answer): lanes, watched
-    /// panes, actions and the unified supervisor. A holder serving a standby's paired read adds
-    /// `selfHostIdOnHolder` and `hostMachines` to it.
-    Snapshot,
-    /// The panel snapshot (`PanelSnapshot`): sessions, handling, log, rules, decisions.
-    Panel,
-    /// The pull-request lane (`PrLane`): PRs ordered by who acts next, plus the `gh` outage.
-    Prs,
-    /// This computer's sessions as the fleet read maps them (`FleetSession[]`).
-    Fleet,
-    /// Whether this daemon serves the supervisor or stands by for a holder:
-    /// `{standby, holderMachineId, holderLabel}`. Read by `ferryx-cli mcp` before it opens
-    /// the hub database.
-    Role,
 }
 
 #[cfg(test)]
@@ -1331,195 +745,6 @@ mod tunnel_wire_tests {
         assert_eq!(encoded["views"][0]["failurePiece"], "config_alias");
         assert!(encoded["views"][0].get("failure_piece").is_none());
     }
-}
-
-/// Wire ids are bare strings; convert to registry newtypes at the daemon boundary.
-/// Exactly one of `spec` and `spec_id` must be present. A missing host revision is
-/// wire-compatible with older callers but MUST be refused as `host_revision_stale`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", try_from = "TunnelStartRequestWire")]
-pub struct TunnelStartRequest {
-    pub host_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub spec: Option<TunnelSpec>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub spec_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub host_revision: Option<u64>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct TunnelStartRequestWire {
-    host_id: String,
-    spec: Option<TunnelSpec>,
-    spec_id: Option<String>,
-    host_revision: Option<u64>,
-}
-
-impl TryFrom<TunnelStartRequestWire> for TunnelStartRequest {
-    type Error = &'static str;
-
-    fn try_from(wire: TunnelStartRequestWire) -> Result<Self, Self::Error> {
-        if wire.spec.is_some() == wire.spec_id.is_some() {
-            return Err("exactly one of spec or specId is required");
-        }
-        Ok(Self {
-            host_id: wire.host_id,
-            spec: wire.spec,
-            spec_id: wire.spec_id,
-            host_revision: wire.host_revision,
-        })
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TunnelStopRequest {
-    pub runtime_id: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TunnelListRequest {}
-
-/// Missing identity records no tuple for the bumped revision. A subsequent start
-/// accepts and records its host tuple, as for a pre-feature host record.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TunnelInvalidateHostRequest {
-    pub host_id: String,
-    pub host_revision: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub identity: Option<TunnelHostIdentity>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TunnelSpecsSaveRequest {
-    pub host_id: String,
-    pub specs: Vec<TunnelSpec>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_revision: Option<u64>,
-    #[serde(default)]
-    pub force: bool,
-    #[serde(default)]
-    pub discard_invalid: bool,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TunnelSpecsResetRequest {}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TunnelForgetHostRequest {
-    pub host_id: String,
-}
-
-/// Accepted starts return Ok even on first-attempt terminal runtime failures
-/// (port_in_use, credential_unavailable, unsupported_config, auth_failed,
-/// host_key_rejected): the view is Failed with its failure code. unsupported_config
-/// carries its qualifier only in view.failurePiece, never in an Err's details.
-/// Quick transient failure or the 10-second first-attempt deadline returns Ok with
-/// Reconnecting + host_unreachable, also recorded in the registry until listening.
-/// Refusals mean no tunnel was considered: host_revision_stale, host_disabled,
-/// host_not_found (NotFound + details.reason, after revision/store-health checks
-/// and a clean host-store read missing the id, with zero spawns),
-/// tunnel_spec_not_found, unsupported_platform,
-/// corrupt_store, unsupported_version, local_only, daemon_shutting_down,
-/// store_lock_unavailable (Unsupported), or empty_config_unwritable. GUI refusals
-/// UnsupportedCapability and remote_gateway_route remain Errs too.
-/// An unchanged listening start is idempotent. Saved spec ids identify entries;
-/// ad-hoc identity is (host_id, remote_host, remote_port), plus a supplied port
-/// compared to the current reported port, excluding id/label/enabled. Failed entries
-/// are retained and replaced in place (same runtime id, re-armed generation, cleared
-/// failure). Failed entries hold no live child or port after exit; a draining
-/// generation keeps its port reservation until the post-wait watch observes exit.
-/// Restore preserves an originally allocated port's allocation origin so
-/// port_in_use can reallocate once, even when Restore supplies the reported port.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TunnelStartResponse {
-    pub view: TunnelView,
-    pub accepted_revision: u64,
-}
-
-/// Idempotent: an unknown or already removed runtime returns Ok with stopped=false.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TunnelStopResponse {
-    pub stopped: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TunnelInvalidateHostResponse {
-    pub revision: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HostTunnelDefinitions {
-    pub host_id: String,
-    pub specs: Vec<TunnelSpec>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HostRevision {
-    pub host_id: String,
-    pub revision: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StoreStatusKind {
-    Ok,
-    Corrupt,
-    Partial,
-    UnsupportedVersion,
-}
-
-/// Partial exactly when invalid_hosts is nonempty. UnsupportedVersion denotes a
-/// valid newer file and must not offer reset/discard recovery controls.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StoreStatus {
-    pub kind: StoreStatusKind,
-    pub path: String,
-    pub invalid_hosts: Vec<String>,
-    pub quarantined_path: Option<String>,
-}
-
-/// Every list re-reads store health and includes saved-but-stopped definitions with
-/// their host ownership. Clients read revisions here, never invent them for start/save.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TunnelListResponse {
-    pub views: Vec<TunnelView>,
-    pub definitions: Vec<HostTunnelDefinitions>,
-    pub host_revisions: Vec<HostRevision>,
-    pub definitions_revision: u64,
-    pub store_status: StoreStatus,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TunnelSpecsSaveResponse {
-    pub definitions_revision: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TunnelSpecsResetResponse {
-    pub quarantined_path: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TunnelForgetHostResponse {
-    pub removed: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1869,7 +1094,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -1881,7 +1106,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -1893,7 +1118,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -1908,7 +1133,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -1919,7 +1144,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -1930,7 +1155,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -1943,7 +1168,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -1960,7 +1185,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -1981,7 +1206,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -1993,7 +1218,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -2005,7 +1230,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -2022,7 +1247,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -2035,7 +1260,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -2046,7 +1271,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -2447,7 +1672,7 @@ pub enum DaemonRequest {
     /// the bot whose lease issued the fence; absent = `default` (fences are per bot).
     #[serde(rename_all = "camelCase")]
     AgentControl {
-        request: crate::agent_control::AgentControlOp,
+        request: ferryx_agent_control_proto::AgentControlOp,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2457,7 +1682,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_optional_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_optional_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -2513,7 +1738,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -2526,7 +1751,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -2537,7 +1762,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -2556,7 +1781,7 @@ pub enum DaemonRequest {
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::agent_control::fence::deserialize_present_supervisor_id"
+            deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
         )]
         supervisor_id: Option<String>,
     },
@@ -2644,188 +1869,6 @@ pub enum DaemonRequest {
     TerminalInputAckSnapshot {
         key: crate::remote::input_ack::InputStreamKey,
     },
-}
-
-/// The allowlist: files, control, screen and payload kinds do not deserialize.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum DesktopReferenceChatKind {
-    History,
-    Prompt,
-    Submit,
-    Stop,
-    Answer,
-}
-
-impl DesktopReferenceChatKind {
-    pub fn is_read(self) -> bool {
-        matches!(self, Self::History | Self::Prompt)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DesktopReferenceChatRequest {
-    pub kind: DesktopReferenceChatKind,
-    pub request_id: String,
-    #[serde(deserialize_with = "deserialize_desktop_reference_target")]
-    pub target: crate::remote::reference_chat::types::ReferenceTargetRef,
-    #[serde(default)]
-    pub registry_id: Option<String>,
-    #[serde(default)]
-    pub params: serde_json::Value,
-}
-
-/// Accepts the frontend's nested `{target, providerSessionId}` and the flattened Rust wire.
-fn deserialize_desktop_reference_target<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<crate::remote::reference_chat::types::ReferenceTargetRef, D::Error> {
-    use crate::remote::reference_chat::types::ReferenceTargetRef;
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Nested {
-        target: crate::scoped_contracts::TargetRef,
-        #[serde(default)]
-        provider_session_id: Option<String>,
-    }
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Wire {
-        Nested(Nested),
-        Flat(ReferenceTargetRef),
-    }
-    Ok(match Wire::deserialize(deserializer)? {
-        Wire::Nested(Nested {
-            target,
-            provider_session_id: Some(provider),
-        }) if !provider.trim().is_empty() => {
-            ReferenceTargetRef::with_provider_session(target, provider)
-        }
-        Wire::Nested(Nested { target, .. }) => ReferenceTargetRef::without_provider_session(target),
-        Wire::Flat(target) => target,
-    })
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DesktopReferenceChatReply {
-    pub status: u16,
-    pub body: serde_json::Value,
-}
-
-/// One chat-file operation the desktop lens asks the daemon to forward for a proxy pane.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub enum ReferenceChatFileOp {
-    /// `params` is the frozen `ReferenceFileStagePayload`, validated where it is forwarded.
-    Stage { params: serde_json::Value },
-    #[serde(rename_all = "camelCase")]
-    Remove { attachment_id: String },
-}
-
-/// One file the desktop chat lens stages on the pane's own host.
-///
-/// The type mirrors the reply the HTTP `POST /api/v1/reference-chat/{sessionId}/files` route
-/// answers, so the GUI maps both transports through one path: a receipt, its display name and
-/// the editable `@path ` mention the submitted text carries. Bytes never reach the browser as
-/// a path the agent could not open — they are written into the pane's own working directory,
-/// on the host that owns the pane.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DesktopChatFileReply {
-    pub status: u16,
-    pub body: serde_json::Value,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DesktopReferenceChatIdentity {
-    pub host_id: String,
-    pub owner_id: String,
-    pub epoch: String,
-}
-
-/// One connected remote desktop viewer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RdHostSession {
-    pub session_id: String,
-    pub client_name: String,
-}
-
-/// One remote desktop consent prompt awaiting the owner.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RdHostPending {
-    pub request_id: String,
-    pub client_name: String,
-}
-
-/// The remote desktop host as the Settings section shows it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RdHostState {
-    pub enabled: bool,
-    pub running: bool,
-    pub allow_input: bool,
-    pub allow_clipboard: bool,
-    pub sessions: Vec<RdHostSession>,
-    pub pending: Vec<RdHostPending>,
-    pub error: Option<String>,
-}
-
-/// What a prompt asks for: pick one of its options, approve or reject an action, or type text.
-/// An approval answer changes what the agent may do, so a client confirms it first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum AgentPromptViewKind {
-    Choice,
-    Approval,
-    FreeText,
-}
-
-/// One option of a prompt. `key` is the option's index on the card, as the answer names it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentPromptViewOption {
-    pub key: String,
-    pub label: String,
-}
-
-/// The answer to an `AgentPromptView`: exactly one of an option's `key` or free `text`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentPromptAnswerInput {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
-}
-
-/// The prompt an agent pane is asking, and the screen revision it was read from.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentPromptView {
-    pub prompt_id: String,
-    pub screen_revision: String,
-    pub question: String,
-    pub options: Vec<AgentPromptViewOption>,
-    pub kind: AgentPromptViewKind,
-    /// Picking an option must be confirmed first (approval, plan and menu prompts), by the same
-    /// rule the remote chat applies.
-    pub needs_confirmation: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub answer_status: Option<String>,
-}
-
-/// Authenticated identity of a paired DAG subscription. The desktop names the host
-/// and the host's own workspace id; the remote resolves the root itself.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PairedDagBinding {
-    pub host_id: String,
-    pub generation: crate::scoped_contracts::Epoch,
-    pub remote_workspace_id: String,
 }
 
 impl DaemonRequest {
@@ -2923,27 +1966,9 @@ impl DaemonRequest {
     }
 }
 
-/// Who owns VT query replies (such as DSR/CPR, DA, DECRQM) for an attached session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum VtQueryOwnership {
-    /// Legacy or unspecified: the attaching native surface answers live queries and, on fresh
-    /// startup, also answers queries in the initial history snapshot.
-    #[default]
-    Client,
-    /// The daemon already answered every VT query in the attached history snapshot, and hands live
-    /// query ownership to the attaching native surface from `end_sequence` onward.
-    ClientLiveOnly,
-    /// The PTY-owning host answers both history and live VT queries; the attaching client must keep
-    /// PTY writes suppressed so it never emits duplicate replies.
-    Host,
-}
-
-impl VtQueryOwnership {
-    pub fn is_default(&self) -> bool {
-        matches!(self, Self::Client)
-    }
-}
+pub use ferryx_terminal_types::protocol::{
+    PaneAttachTuple, PanePresentationReceipt, VtQueryOwnership,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
@@ -3158,7 +2183,7 @@ pub enum DaemonResponse {
     },
     #[serde(rename_all = "camelCase")]
     WorktreeError {
-        error: crate::ipc::IpcError,
+        error: ferryx_foundation::ipc_error::IpcError,
     },
     #[serde(rename_all = "camelCase")]
     SpawnOk {
@@ -3600,14 +2625,6 @@ pub enum DaemonResponse {
     },
 }
 
-/// One desktop-directed remote event, streamed after `SubscribeRemoteEventsOk`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct DaemonRemoteEvent {
-    pub event: String,
-    pub payload: serde_json::Value,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum DaemonStreamMessage<'a> {
@@ -3749,321 +2766,8 @@ pub use ferryx_core::protocol_kernels::{
     AgentBlockedKind, AgentOutcome, AgentStateOrigin, AgentStateWireSource,
 };
 
-/// One state report from the Ferryx agent extension running inside a PTY session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentStateReport {
-    pub session_id: String,
-    pub state: String,
-    #[serde(default)]
-    pub agent: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_optional_provider_session")]
-    pub provider_session: Option<AgentProviderSession>,
-    /// Present when the agent can name what it is blocked on, so the inbox can show the question.
-    #[serde(default)]
-    pub detail: Option<String>,
-    /// Files the agent is touching, at most [`AGENT_STATE_REPORT_MAX_FILES`] entries of at most
-    /// [`AGENT_STATE_REPORT_MAX_FILE_CHARS`] characters each. Absent from older reporters.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub files: Option<Vec<String>>,
-    /// The agent's last action in one line, at most [`AGENT_STATE_REPORT_MAX_TEXT_CHARS`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_action: Option<String>,
-    /// Why the agent guard runs in a degraded policy for this session, when it does.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub degraded_policy_reason: Option<String>,
-    /// The model the agent said it started on (claude and codex SessionStart), so a supervisor
-    /// lane can read back a pinned model. Absent from older reporters.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-}
-
-/// Most `files` one [`AgentStateReport`] keeps.
-pub const AGENT_STATE_REPORT_MAX_FILES: usize = 32;
-/// Longest file entry, in characters, one [`AgentStateReport`] keeps.
-pub const AGENT_STATE_REPORT_MAX_FILE_CHARS: usize = 512;
-/// Longest `last_action` / `degraded_policy_reason`, in characters; the hook's detail cap.
-pub const AGENT_STATE_REPORT_MAX_TEXT_CHARS: usize = 500;
-
-fn truncate_chars(text: &mut String, max: usize) {
-    if let Some((index, _)) = text.char_indices().nth(max) {
-        text.truncate(index);
-    }
-}
-
-impl AgentStateReport {
-    /// Clamps the optional team-machine fields to their wire bounds. A report from an untrusted
-    /// reporter goes through this before it is stored or forwarded.
-    pub fn clamp_optional_fields(&mut self) {
-        if let Some(files) = self.files.as_mut() {
-            files.truncate(AGENT_STATE_REPORT_MAX_FILES);
-            for file in files.iter_mut() {
-                truncate_chars(file, AGENT_STATE_REPORT_MAX_FILE_CHARS);
-            }
-        }
-        for text in [
-            self.last_action.as_mut(),
-            self.degraded_policy_reason.as_mut(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            truncate_chars(text, AGENT_STATE_REPORT_MAX_TEXT_CHARS);
-        }
-    }
-}
-
-/// One line on the agent-state socket: an [`AgentStateReport`] plus the hook's guard decision.
-///
-/// `guardEvent` travels on the line rather than on the report because the report is also the
-/// `MachineSessionMetadata` payload, whose fields are pinned by the wire schema fingerprint.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentStateReportLine {
-    #[serde(flatten)]
-    pub report: AgentStateReport,
-    /// The guard decision on the action this report describes, in [`AgentGuardEvent`] shape. A
-    /// shape this build cannot read is dropped rather than failing the whole report.
-    #[serde(default, deserialize_with = "deserialize_lenient_option")]
-    pub guard_event: Option<AgentGuardEvent>,
-}
-
 // Team-machine request/response payloads. They are frozen here as standalone structs; the
 // `DaemonRequest` / `DaemonResponse` arms that carry them land together with their handlers.
-
-/// What an agent guard rule does with a matching action.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum AgentGuardAction {
-    Allow,
-    Ask,
-    Deny,
-}
-
-/// One agent guard rule: actions whose text matches `pattern` get `action`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentGuardRule {
-    pub id: String,
-    pub pattern: String,
-    pub action: AgentGuardAction,
-    /// Limits the rule to one provider; absent applies it to every provider.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentGuardRulesGetReq {
-    pub request_id: String,
-    /// The rules in effect for one session; absent reads the host-wide rules.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentGuardRulesSetReq {
-    pub request_id: String,
-    pub rules: Vec<AgentGuardRule>,
-    /// Compare-and-set: the write is refused when the stored revision differs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_revision: Option<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentGuardRulesResp {
-    pub request_id: String,
-    pub revision: u64,
-    pub rules: Vec<AgentGuardRule>,
-}
-
-/// One guard decision on one agent action.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentGuardEvent {
-    pub event_id: String,
-    pub session_id: String,
-    pub action: AgentGuardAction,
-    /// The rule that decided; absent when the default policy did.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rule_id: Option<String>,
-    /// The guarded action as the agent stated it, bounded like `AgentStateReport::last_action`.
-    pub summary: String,
-    pub decided_at_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub degraded_policy_reason: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CommitOwnerResolveReq {
-    pub request_id: String,
-    pub repo_id: String,
-    pub commit_sha: String,
-}
-
-/// How sure an attribution is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum CommitOwnerConfidence {
-    /// The commit was written through a receipted git write of this session.
-    Recorded,
-    /// Inferred from the session's working tree and timing.
-    Inferred,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CommitOwner {
-    pub session_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider_session_id: Option<String>,
-    pub confidence: CommitOwnerConfidence,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CommitOwnerResolveResp {
-    pub request_id: String,
-    pub commit_sha: String,
-    /// Absent when no session can be named.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner: Option<CommitOwner>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HistorySearchCrossProviderReq {
-    pub request_id: String,
-    pub query: String,
-    /// Providers to search; empty searches every indexed provider.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub providers: Vec<String>,
-    pub limit: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cursor: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HistorySearchHit {
-    pub provider: String,
-    pub session_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    pub snippet: String,
-    pub updated_at_ms: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HistorySearchCrossProviderResp {
-    pub request_id: String,
-    pub hits: Vec<HistorySearchHit>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_cursor: Option<String>,
-    /// Some provider could not be searched; `hits` covers the rest.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub partial: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkloadWindowAcquireReq {
-    pub request_id: String,
-    /// What the window is for (`build`, `test`, `agent`), as the caller names it.
-    pub workload: String,
-    pub weight: u32,
-    pub ttl_ms: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkloadWindowReleaseReq {
-    pub request_id: String,
-    pub window_id: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkloadWindowResp {
-    pub request_id: String,
-    pub granted: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub window_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retry_after_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
-/// One provider account profile. It names the account and never carries a credential.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AccountProfile {
-    pub id: String,
-    pub provider: String,
-    pub label: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub email_hint: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AccountProfilesListReq {
-    pub request_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AccountProfilesListResp {
-    pub request_id: String,
-    pub profiles: Vec<AccountProfile>,
-    /// Profile ids in fallback order.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub chain: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AccountProfilesUpsertReq {
-    pub request_id: String,
-    pub profile: AccountProfile,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AccountProfilesDeleteReq {
-    pub request_id: String,
-    pub profile_id: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AccountProfilesSetChainReq {
-    pub request_id: String,
-    pub provider: String,
-    /// Profile ids in fallback order.
-    pub chain: Vec<String>,
-}
-
-/// The input fence of one PTY as the host holds it: the last sequenced input it accepted and the
-/// last one the PTY writer committed, for the current incarnation and epoch.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TerminalInputAckSnapshotResp {
-    pub session_id: String,
-    pub pty_incarnation: String,
-    pub input_epoch: u64,
-    pub accepted_seq: u64,
-    pub committed_seq: u64,
-}
 
 /// Serialize one daemon streaming message using the production newline-delimited JSON frame.
 pub fn encode_daemon_stream_frame(message: &DaemonStreamMessage<'_>) -> serde_json::Result<String> {
@@ -4291,75 +2995,6 @@ impl DaemonStreamDecoder {
             if reader.read_buf(&mut self.frames).await? == 0 {
                 return Ok(DaemonStreamRead::End);
             }
-        }
-    }
-}
-
-/// Which runtime owns a live session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum LiveSessionKind {
-    Local,
-    Ssh,
-    Paired,
-}
-
-/// One session's live identity, as opposed to its registered ID.
-///
-/// local_child_* is set only for Local; remote_pid only for Ssh/Paired and is host-scoped
-/// (it names a process on the remote host, never a local pid).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LiveSessionInfo {
-    pub kind: LiveSessionKind,
-    pub backend_id: String,
-    pub local_child_pid: Option<u32>,
-    pub local_child_start_time: Option<u64>,
-    pub remote_pid: Option<u32>,
-    pub reader_open: bool,
-    pub connected: bool,
-}
-
-impl LiveSessionInfo {
-    /// A local PTY. It has no transport, so it is connected exactly while its reader runs.
-    pub fn local(
-        backend_id: String,
-        child_pid: Option<u32>,
-        child_start_time: Option<u64>,
-        reader_open: bool,
-    ) -> Self {
-        Self {
-            kind: LiveSessionKind::Local,
-            backend_id,
-            local_child_pid: child_pid,
-            local_child_start_time: child_start_time,
-            remote_pid: None,
-            reader_open,
-            connected: reader_open,
-        }
-    }
-
-    /// An SSH or paired session. Takes the typed RemotePid so a remote pid can never be
-    /// passed where a local pid is expected; a Local kind is coerced to Ssh.
-    pub fn remote(
-        kind: LiveSessionKind,
-        backend_id: String,
-        remote_pid: Option<crate::ssh::bridge::RemotePid>,
-        reader_open: bool,
-        connected: bool,
-    ) -> Self {
-        let kind = match kind {
-            LiveSessionKind::Local => LiveSessionKind::Ssh,
-            other => other,
-        };
-        Self {
-            kind,
-            backend_id,
-            local_child_pid: None,
-            local_child_start_time: None,
-            remote_pid: remote_pid.map(|pid| pid.0),
-            reader_open,
-            connected,
         }
     }
 }
@@ -4622,30 +3257,6 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
-    }
-
-    #[test]
-    fn remote_pid_is_never_placed_in_local_child_pid() {
-        for kind in [
-            LiveSessionKind::Ssh,
-            LiveSessionKind::Paired,
-            LiveSessionKind::Local,
-        ] {
-            let info = LiveSessionInfo::remote(
-                kind,
-                "r".into(),
-                Some(crate::ssh::bridge::RemotePid(1234)),
-                true,
-                true,
-            );
-            assert_eq!(info.local_child_pid, None);
-            assert_eq!(info.local_child_start_time, None);
-            assert_eq!(info.remote_pid, Some(1234));
-            assert_ne!(info.kind, LiveSessionKind::Local);
-        }
-        let local = LiveSessionInfo::local("l".into(), Some(55), None, true);
-        assert_eq!(local.remote_pid, None);
-        assert_eq!(local.local_child_pid, Some(55));
     }
 
     #[test]
@@ -4930,7 +3541,7 @@ mod tests {
             let wire = serde_json::json!({"code":code, "message":"failure", "details":{
                 "requestId":"550e8400-e29b-41d4-a716-446655440000", "originEpoch":"42",
                 "stage":"handshake", "delivery":"notSent", "operationState":"absent"}});
-            let error: crate::ipc::IpcError =
+            let error: ferryx_foundation::ipc_error::IpcError =
                 serde_json::from_value(wire.clone()).expect("structured error");
             assert_eq!(serde_json::to_value(error).expect("encode error"), wire);
             let details: SplitErrorDetails =
@@ -5543,7 +4154,7 @@ mod tests {
         assert_eq!(token.supervisor_bot_scope(), Some(None));
         let pane = |fence: Option<u64>| DaemonRequest::AgentControl {
             host_id: None,
-            request: crate::agent_control::AgentControlOp::List,
+            request: ferryx_agent_control_proto::AgentControlOp::List,
             supervisor_fence: fence,
             supervisor_account: fence.map(|_| "user-1".into()),
             supervisor_id: Some("work".into()),
@@ -5809,31 +4420,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn segmented_history_is_rebuilt_only_when_the_flat_history_was_left_out() {
-        let segment = |cols, bytes: &'static [u8]| HistorySegmentWire {
-            cols: Some(cols),
-            rows: Some(24),
-            bytes: Bytes::from_static(bytes),
-        };
-        let mut history = Bytes::new();
-        let mut segments = vec![segment(80, b"before "), segment(120, b"after")];
-        restore_segmented_history(&mut history, &mut segments);
-        assert_eq!(history.as_ref(), b"before after");
-        assert_eq!(
-            segments,
-            vec![segment(80, b"before "), segment(120, b"after")]
-        );
-        // Each segment is now a view of the rebuilt history, not a second copy.
-        assert_eq!(segments[1].bytes.as_ptr(), history[7..].as_ptr());
-
-        // A legacy answer carries both; its flat history is kept as sent.
-        let mut history = Bytes::from_static(b"flat");
-        let mut segments = vec![segment(80, b"flat")];
-        restore_segmented_history(&mut history, &mut segments);
-        assert_eq!(history.as_ref(), b"flat");
-    }
-
     fn decode_all(wire: &[u8], session_id: &str) -> Vec<DaemonStreamMessage<'static>> {
         let mut frames = BytesMut::from(wire);
         let mut messages = Vec::new();
@@ -6058,18 +4644,6 @@ mod tests {
             }
             _ => panic!("Expected Output variant"),
         }
-    }
-
-    #[test]
-    fn agent_state_report_treats_malformed_provider_session_as_absent() {
-        // Given: an otherwise valid extension report with an invalid provider key.
-        let report = r#"{"sessionId":"pty-1","state":"working","agent":"omo","providerSession":{"key":"invented","id":"provider-1"}}"#;
-
-        // When: the report crosses the daemon protocol boundary.
-        let decoded: AgentStateReport = serde_json::from_str(report).expect("decode report");
-
-        // Then: state delivery survives, but the malformed provider reference does not.
-        assert_eq!(decoded.provider_session, None);
     }
 
     #[test]

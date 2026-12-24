@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::native_terminal::composition::CellMetrics;
 use crate::native_terminal::renderer::rasterizer::RasterizedGlyph;
-use crate::terminal::preferences::{
+use ferryx_terminal_types::preferences::{
     cached_terminal_preferences, TerminalPreferences, DEFAULT_TERMINAL_FONT_SIZE,
 };
 
@@ -425,7 +425,7 @@ pub fn derived_cell_metrics_for_scale(scale_factor: f64) -> CellMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::terminal::preferences::DEFAULT_TERMINAL_FONT_FAMILY;
+    use ferryx_terminal_types::preferences::DEFAULT_TERMINAL_FONT_FAMILY;
 
     fn bytes_per_pixel(glyph: &RasterizedGlyph) -> usize {
         match glyph {

@@ -110,7 +110,7 @@ async fn read_memory_group() -> MemoryGroup {
     #[cfg(not(test))]
     let test_home: Option<PathBuf> = None;
 
-    let read = crate::ipc::run_blocking(move || {
+    let read = ferryx_foundation::blocking::run_blocking(move || {
         let home = test_home.or_else(ferryx_hub::hub_env::home_dir);
         Ok(match home {
             None => Ok(MachineSupervisors::default()),
@@ -703,9 +703,9 @@ fn store_path_for(bot: &SupervisorId) -> Option<PathBuf> {
 /// Opens (creating owner-only) the store file at `path`.
 pub(crate) async fn open_store_at(path: &Path) -> Result<MemoryStore, RequestFailure> {
     let file = path.to_owned();
-    crate::ipc::run_blocking(move || {
+    ferryx_foundation::blocking::run_blocking(move || {
         prepare_owner_only(&file).map_err(|error| {
-            crate::ipc::error::IpcError::internal(format!(
+            ferryx_foundation::ipc_error::IpcError::internal(format!(
                 "supervisor memory store {}: {error}",
                 file.display()
             ))
@@ -1416,7 +1416,8 @@ impl<L: ExchangeLedger> Driver<L> {
                 Ok(answer) => answer,
                 Err(failure)
                     if failure.code == ferryx_hub::holder::SUPERVISOR_HOLDER_OUTDATED
-                        || failure.code == crate::agent_control::fence::SUPERVISOR_PEER_TOO_OLD =>
+                        || failure.code
+                            == ferryx_agent_control_proto::fence::SUPERVISOR_PEER_TOO_OLD =>
                 {
                     tracing::warn!(
                         holder,

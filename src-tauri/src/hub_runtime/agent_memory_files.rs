@@ -48,7 +48,7 @@ pub(super) async fn blocking<P: Send + Sync + 'static, T: Send + 'static>(
     work: impl FnOnce(&P) -> Result<T, PortError> + Send + 'static,
 ) -> Result<T, PortError> {
     let port = Arc::clone(port);
-    crate::ipc::run_blocking(move || Ok(work(&port)))
+    ferryx_foundation::blocking::run_blocking(move || Ok(work(&port)))
         .await
         .map_err(|error| PortError::new("INTERNAL", error.message))?
 }

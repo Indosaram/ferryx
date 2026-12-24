@@ -98,7 +98,7 @@ describe("gen-site-agents", () => {
     // The CLI resolves every path from its own location, so run a copy inside a fake repo.
     const root = mkdtempSync(join(tmpdir(), "gen-site-agents-cli-"));
     try {
-      const manifestDir = join(root, "src-tauri/src/agent_detect/manifests");
+      const manifestDir = join(root, "crates/ferryx-agent-detect/src/manifests");
       mkdirSync(join(root, "scripts"), { recursive: true });
       mkdirSync(join(root, "site/src/content"), { recursive: true });
       cpSync(SCRIPT, join(root, "scripts/gen-site-agents.mjs"));

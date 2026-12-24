@@ -322,7 +322,7 @@ impl PairingCoordinator {
             return;
         }
         let auth = self.auth.clone();
-        let cancelled = crate::ipc::run_blocking(move || {
+        let cancelled = ferryx_foundation::blocking::run_blocking(move || {
             for token in &tokens {
                 auth.cancel_pairing_capability(token);
             }
@@ -418,7 +418,7 @@ impl PairingCoordinator {
         // with no coordinator lock held, retiring the previous offer before the new one.
         let auth = self.auth.clone();
         let (new_pin, new_token) = (pin.clone(), pairing_token.clone());
-        let registered = crate::ipc::run_blocking(move || {
+        let registered = ferryx_foundation::blocking::run_blocking(move || {
             for token in &retired {
                 auth.cancel_pairing_capability(token);
             }
@@ -993,13 +993,12 @@ impl RelayClient {
     /// Computes the per-install device key when this client is connecting to the relay for an
     /// enrolled account, so the relay can backfill a pre-upgrade keyless record on admission.
     async fn control_device_key(&self) -> Option<String> {
-        let record =
-            crate::ipc::run_blocking(
-                || Ok(crate::account::enroll_client::load_enrollment_record()),
-            )
-            .await
-            .ok()
-            .flatten()?;
+        let record = ferryx_foundation::blocking::run_blocking(|| {
+            Ok(crate::account::enroll_client::load_enrollment_record())
+        })
+        .await
+        .ok()
+        .flatten()?;
         self.control_device_key_for_record(&record, crate::remote::device_key::device_key)
             .await
     }
@@ -1488,7 +1487,7 @@ impl RelayClient {
                             let auth = self.pairing.auth.clone();
                             let envelope = delivery.envelope;
                             let signature = delivery.account_signature;
-                            let applied = crate::ipc::run_blocking(move || {
+                            let applied = ferryx_foundation::blocking::run_blocking(move || {
                                 Ok(crate::account::offer_sink::apply_envelope_for_this_machine(
                                     &auth,
                                     &envelope,
@@ -1638,7 +1637,7 @@ impl RelayClient {
                 return proxy_ws_to_tcp(ws, self.connect_gateway().await?).await;
             }
 
-            let (attach, enrollment_record) = crate::ipc::run_blocking(|| {
+            let (attach, enrollment_record) = ferryx_foundation::blocking::run_blocking(|| {
                 Ok((
                     crate::remote::attach_identity::load_or_generate_canonical_attach_identity(),
                     crate::account::enroll_client::load_enrollment_record(),

@@ -185,7 +185,7 @@ pub struct DispatchNotificationRequest {
     pub target: Option<NotificationTarget>,
     /// Optional structured prompt action attached to an agent attention notification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt_action: Option<crate::agent_control::events::PromptAction>,
+    pub prompt_action: Option<ferryx_agent_control_proto::events::PromptAction>,
 }
 
 /// `source` defaults to `test` so a malformed payload cannot silently
@@ -874,7 +874,7 @@ mod target_tests {
         let decoded: ChattyPrompt = serde_json::from_value(wire).unwrap();
         assert_eq!(decoded, prompt);
 
-        let action = crate::agent_control::events::PromptAction::ToolApproval {
+        let action = ferryx_agent_control_proto::events::PromptAction::ToolApproval {
             tool_name: "bash".into(),
             summary: "Run cargo test".into(),
         };

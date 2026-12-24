@@ -934,9 +934,11 @@ impl PushService {
             return Ok(keys.clone());
         }
         let service = Arc::clone(self);
-        crate::ipc::run_blocking(move || {
+        ferryx_foundation::blocking::run_blocking(move || {
             service.vapid_blocking().map_err(|error| {
-                crate::ipc::IpcError::internal(format!("VAPID key unavailable: {error}"))
+                ferryx_foundation::ipc_error::IpcError::internal(format!(
+                    "VAPID key unavailable: {error}"
+                ))
             })
         })
         .await
@@ -976,11 +978,11 @@ impl PushService {
         if outcome == SendOutcome::Gone {
             let service = Arc::clone(self);
             let endpoint = sub.endpoint.clone();
-            let removed = crate::ipc::run_blocking(move || {
+            let removed = ferryx_foundation::blocking::run_blocking(move || {
                 service
                     .store
                     .remove_gone(&endpoint)
-                    .map_err(crate::ipc::IpcError::internal)
+                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)
             })
             .await;
             if let Err(error) = removed {
@@ -1001,13 +1003,15 @@ impl PushService {
             return cached.clone();
         }
         let service = Arc::clone(self);
-        let probed = match crate::ipc::run_blocking(move || Ok(service.probe_apns())).await {
-            Ok(sender) => sender,
-            Err(error) => {
-                tracing::warn!("APNs probe failed: {}", error.message);
-                None
-            }
-        };
+        let probed =
+            match ferryx_foundation::blocking::run_blocking(move || Ok(service.probe_apns())).await
+            {
+                Ok(sender) => sender,
+                Err(error) => {
+                    tracing::warn!("APNs probe failed: {}", error.message);
+                    None
+                }
+            };
         self.apns.get_or_init(|| probed).clone()
     }
 
@@ -1065,11 +1069,11 @@ impl PushService {
         if outcome == crate::remote::apns::ApnsOutcome::Gone {
             let service = Arc::clone(self);
             let token = sub.token.clone();
-            let removed = crate::ipc::run_blocking(move || {
+            let removed = ferryx_foundation::blocking::run_blocking(move || {
                 service
                     .store
                     .remove_gone_apns(&token)
-                    .map_err(crate::ipc::IpcError::internal)
+                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)
             })
             .await;
             if let Err(error) = removed {

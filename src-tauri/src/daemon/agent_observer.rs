@@ -755,8 +755,8 @@ mod tests {
         let foreign = bus.publish(crate::agent_control::events::ObservationDraft {
             session_id: session.into(),
             state: AgentControlState::Working,
-            state_source: crate::agent_control::AgentStateSource::Screen,
-            tier: crate::agent_control::AgentTier::Screen,
+            state_source: ferryx_agent_control_proto::AgentStateSource::Screen,
+            tier: ferryx_agent_control_proto::AgentTier::Screen,
             prompt_id: None,
             kind: None,
             screen_revision: Some("foreign-rev".into()),
@@ -1151,7 +1151,7 @@ mod tests {
             (
                 concat!($agent, "/", $name),
                 include_str!(concat!(
-                    "../agent_detect/fixtures/screens/",
+                    "../../../crates/ferryx-agent-detect/src/fixtures/screens/",
                     $agent,
                     "/",
                     $name,
@@ -1287,7 +1287,7 @@ mod tests {
         const APPROVAL_SCREEN: &str = include_str!(
             "../../../crates/ferryx-remote-chat/src/fixtures/claude/prompt/approval-command.screen"
         );
-        let (directory, script) = crate::ipc::run_blocking(|| {
+        let (directory, script) = ferryx_foundation::blocking::run_blocking(|| {
             let directory = tempfile::tempdir().unwrap();
             let script = directory.path().join("fake-agent");
             std::fs::write(

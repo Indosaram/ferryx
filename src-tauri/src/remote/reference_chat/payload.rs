@@ -622,7 +622,7 @@ fn load_projected_text(stream: &ReferenceHistoryStream) -> Result<(u64, Vec<u8>)
 }
 
 /// Re-read the stream's native transcript and resolve `raw_ref`. Synchronous: the route runs this
-/// through [`crate::ipc::run_blocking`].
+/// through [`ferryx_foundation::blocking::run_blocking`].
 pub fn read_and_resolve_reference_payload(
     stream: &ReferenceHistoryStream,
     identity: &ReferenceHistoryIdentity,

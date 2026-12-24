@@ -180,9 +180,9 @@ async fn scenario(root: &Path, injection: Injection) -> anyhow::Result<()> {
             ensure!(denied["type"] == "error", "unregistered spawn admitted");
             let project = root.join("project");
             let directory = project.clone();
-            crate::ipc::run_blocking(move || {
+            ferryx_foundation::blocking::run_blocking(move || {
                 std::fs::create_dir(directory)
-                    .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))
+                    .map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(e.to_string()))
             })
             .await
             .map_err(|error| anyhow::anyhow!("{error:?}"))?;
@@ -242,10 +242,11 @@ async fn scenario(root: &Path, injection: Injection) -> anyhow::Result<()> {
                 details["session"]["cwd"] == project.to_str().unwrap(),
                 "IPC cwd mismatch"
             );
-            let process_cwd =
-                crate::ipc::run_blocking(move || Ok(crate::ipc::terminal::process_cwd(pid)))
-                    .await
-                    .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+            let process_cwd = ferryx_foundation::blocking::run_blocking(move || {
+                Ok(crate::ipc::terminal::process_cwd(pid))
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
             ensure!(
                 process_cwd.as_ref() == Some(&project),
                 "OS process cwd mismatch"
@@ -364,13 +365,13 @@ async fn scenario(root: &Path, injection: Injection) -> anyhow::Result<()> {
         if !session.is_reaped() {
             // Keep the original child handle, even if registry close failed.
             let owned = Arc::clone(&session);
-            if let Err(error) = crate::ipc::run_blocking(move || {
+            if let Err(error) = ferryx_foundation::blocking::run_blocking(move || {
                 owned
                     .kill()
-                    .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))?;
+                    .map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(e.to_string()))?;
                 owned
                     .wait_and_reap()
-                    .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))
+                    .map_err(|e| ferryx_foundation::ipc_error::IpcError::internal(e.to_string()))
             })
             .await
             {
@@ -387,12 +388,17 @@ async fn scenario(root: &Path, injection: Injection) -> anyhow::Result<()> {
         );
     }
     let owned_socket = socket.clone();
-    if let Err(error) = crate::ipc::run_blocking(move || match std::fs::remove_file(owned_socket) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(crate::ipc::IpcError::internal(error.to_string())),
-    })
-    .await
+    if let Err(error) =
+        ferryx_foundation::blocking::run_blocking(move || {
+            match std::fs::remove_file(owned_socket) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(ferryx_foundation::ipc_error::IpcError::internal(
+                    error.to_string(),
+                )),
+            }
+        })
+        .await
     {
         errors.push(format!("socket removal: {error}"));
     }

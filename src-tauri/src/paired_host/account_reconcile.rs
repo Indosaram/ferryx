@@ -380,10 +380,11 @@ impl PairedHostService {
     async fn reconcile_account_machines_with(&self, env: ReconcileEnv) -> ReconcileReport {
         let mut report = ReconcileReport::default();
         let cred_env = env.clone();
-        let Some(credential) = crate::ipc::run_blocking(move || Ok(cred_env.read_credential()))
-            .await
-            .ok()
-            .flatten()
+        let Some(credential) =
+            ferryx_foundation::blocking::run_blocking(move || Ok(cred_env.read_credential()))
+                .await
+                .ok()
+                .flatten()
         else {
             report.blocked = Some("NOT_SIGNED_IN".into());
             return report;
@@ -403,7 +404,7 @@ impl PairedHostService {
             }
         };
         let id_env = env.clone();
-        let local = crate::ipc::run_blocking(move || Ok(id_env.installation_id()))
+        let local = ferryx_foundation::blocking::run_blocking(move || Ok(id_env.installation_id()))
             .await
             .ok()
             .flatten();
@@ -532,10 +533,12 @@ impl PairedHostService {
             return;
         }
         let record_env = env.clone();
-        let record = crate::ipc::run_blocking(move || Ok(record_env.load_enrollment_record()))
-            .await
-            .ok()
-            .flatten();
+        let record = ferryx_foundation::blocking::run_blocking(move || {
+            Ok(record_env.load_enrollment_record())
+        })
+        .await
+        .ok()
+        .flatten();
         let Some(record) = record
             .filter(|record| record.account_origin.trim_end_matches('/') == credential.origin)
         else {
@@ -578,7 +581,7 @@ impl PairedHostService {
         let origin = credential.origin.clone();
         let remote_dir = env.remote_dir.clone();
         let device_key_reader = env.device_key_reader;
-        let enrolled = crate::ipc::run_blocking(move || {
+        let enrolled = ferryx_foundation::blocking::run_blocking(move || {
             use crate::account::enroll_client::{enroll_machine_named, enroll_machine_named_in};
             let handle = tokio::runtime::Handle::current();
             let result = match remote_dir.as_deref() {
@@ -684,10 +687,10 @@ impl PairedHostService {
                 let saved = {
                     let origin = origin.clone();
                     let token = token.trim().to_owned();
-                    crate::ipc::run_blocking(move || {
+                    ferryx_foundation::blocking::run_blocking(move || {
                         crate::account::enroll_client::save_account_session(&origin, &token)
                             .map_err(|error| {
-                                crate::ipc::error::IpcError::internal(format!(
+                                ferryx_foundation::ipc_error::IpcError::internal(format!(
                                     "account session was not saved: {error}"
                                 ))
                             })
@@ -711,9 +714,9 @@ impl PairedHostService {
                 }
             }
             _ => {
-                let cleared = crate::ipc::run_blocking(|| {
+                let cleared = ferryx_foundation::blocking::run_blocking(|| {
                     crate::account::enroll_client::clear_account_session().map_err(|error| {
-                        crate::ipc::error::IpcError::internal(format!(
+                        ferryx_foundation::ipc_error::IpcError::internal(format!(
                             "account session was not cleared: {error}"
                         ))
                     })
@@ -739,15 +742,17 @@ impl PairedHostService {
     /// The same claim the periodic reconcile holds guards it, so a sign-in and a pass can never
     /// enroll this machine concurrently.
     async fn ensure_enrollment(&self, origin: &str, token: &str) -> Result<(), String> {
-        if crate::ipc::run_blocking(|| Ok(crate::account::enroll_client::load_enrollment_record()))
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|record| record.account_origin.trim_end_matches('/') == origin)
+        if ferryx_foundation::blocking::run_blocking(|| {
+            Ok(crate::account::enroll_client::load_enrollment_record())
+        })
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|record| record.account_origin.trim_end_matches('/') == origin)
         {
             return Ok(());
         }
-        let Some(local) = crate::ipc::run_blocking(|| Ok(installation_id()))
+        let Some(local) = ferryx_foundation::blocking::run_blocking(|| Ok(installation_id()))
             .await
             .ok()
             .flatten()
@@ -758,17 +763,19 @@ impl PairedHostService {
             return Err("ENROLLMENT_IN_FLIGHT".to_owned());
         };
         // Re-check under the claim: the pass that held it a moment ago may have enrolled us.
-        if crate::ipc::run_blocking(|| Ok(crate::account::enroll_client::load_enrollment_record()))
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|record| record.account_origin.trim_end_matches('/') == origin)
+        if ferryx_foundation::blocking::run_blocking(|| {
+            Ok(crate::account::enroll_client::load_enrollment_record())
+        })
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|record| record.account_origin.trim_end_matches('/') == origin)
         {
             return Ok(());
         }
         let code = self.mint_enrollment_code(origin, token).await?;
         let origin_owned = origin.to_owned();
-        let enrolled = crate::ipc::run_blocking(move || {
+        let enrolled = ferryx_foundation::blocking::run_blocking(move || {
             let handle = tokio::runtime::Handle::current();
             Ok(handle
                 .block_on(crate::account::enroll_client::enroll_machine(
@@ -848,17 +855,19 @@ impl PairedHostService {
             return Err("ENROLLMENT_EPOCH_MISSING".into());
         };
         let key_env = env.clone();
-        let key = crate::ipc::run_blocking(move || Ok(key_env.attach_public_key()))
-            .await
-            .ok()
-            .flatten()
-            .ok_or("ATTACH_IDENTITY_UNAVAILABLE")?;
+        let key =
+            ferryx_foundation::blocking::run_blocking(move || Ok(key_env.attach_public_key()))
+                .await
+                .ok()
+                .flatten()
+                .ok_or("ATTACH_IDENTITY_UNAVAILABLE")?;
         let id_env = env.clone();
-        let installation = crate::ipc::run_blocking(move || Ok(id_env.installation_id()))
-            .await
-            .ok()
-            .flatten()
-            .ok_or("IDENTITY_UNAVAILABLE")?;
+        let installation =
+            ferryx_foundation::blocking::run_blocking(move || Ok(id_env.installation_id()))
+                .await
+                .ok()
+                .flatten()
+                .ok_or("IDENTITY_UNAVAILABLE")?;
         let label = machine
             .display_name
             .clone()

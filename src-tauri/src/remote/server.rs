@@ -109,11 +109,11 @@ pub(crate) use terminal_frames::*;
 pub(super) use terminal_socket::*;
 pub use token_lifetime::*;
 use vault_routes::*;
-use web_login_service::{ensure_web_login_service, WEB_LOGIN_SERVICE};
 #[cfg(test)]
 pub(crate) use web_login_service::install_test_web_login_service;
 #[cfg(feature = "desktop")]
 pub(crate) use web_login_service::shared_web_login_service;
+use web_login_service::{ensure_web_login_service, WEB_LOGIN_SERVICE};
 pub(super) use workspace_boundaries::*;
 pub use workspace_selection::*;
 pub(crate) use workspace_state::*;
@@ -510,8 +510,8 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             )),
         )
         // A standby desktop of the same account. End-to-end transport is enforced by the
-        // standby's client (`e2e_only`) and the relay's plaintext allowlist
-        // (`relay_server::E2E_ONLY_ROUTES`); this gateway does not check the transport.
+        // standby's client (`e2e_only`) and by the relay, which refuses every plaintext
+        // `/host/*` request (`E2E_REQUIRED`); this gateway does not check the transport.
         .route(
             "/api/v1/supervisor/peer/read",
             post(supervisor_api::peer::http_peer_read).layer(axum::extract::DefaultBodyLimit::max(
@@ -534,9 +534,9 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
                 ),
             ),
         )
-        // Supervisor chat (plan goat-supervisor-lease-chat-ui). The two peer routes are
-        // end-to-end only (`relay_server::E2E_ONLY_ROUTES`); the device routes below them are the
-        // phone's and CarPlay's.
+        // Supervisor chat (plan goat-supervisor-lease-chat-ui). The two peer routes are another
+        // machine's (the relay carries them only end to end); the device routes below them are
+        // the phone's and CarPlay's.
         .route(
             "/api/v1/supervisor/peer/chat",
             post(supervisor_chat_peer_api::http_peer_chat).layer(
@@ -816,9 +816,8 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             get(super::tcp_forward::ws_tcp_forward_handler),
         )
         .route("/api/v1/tunnel/ssh", get(super::ssh_server::ws_ssh_handler))
-        // Team-machine routes. Each is listed in `relay_server::E2E_ONLY_ROUTES`, so the relay's
-        // plaintext proxy never forwards it and it is reachable only inside a paired E2E channel
-        // or on this host's own listeners.
+        // Team-machine routes. The relay has no plaintext proxy, so they are reachable only
+        // inside a paired E2E channel or on this host's own listeners.
         .route(
             "/api/v1/agent-control/team/{opName}",
             post(agent_control_service::http_team)
