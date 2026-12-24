@@ -150,9 +150,9 @@ export async function dispatch(jobs, lanes, { options, record = () => {}, timer 
       // A job running twice keeps the first machine's name until one of the two wins.
       if (machine) for (const j of batch) if (!j.hedged) j.machine = machine;
       cancel();
-      if (lane.silence) cancel = timer(lane.silence, () => finish({ silent: "lost (no heartbeat)" }));
+      if (lane.silence) cancel = timer(lane.silence, () => finish({ silent: "no heartbeat" }));
       if (!working || expire) return;
-      expire = lane.deadline ? timer(lane.deadline * batch.length, () => finish({ silent: "lost (over its deadline)" })) : () => {};
+      expire = lane.deadline ? timer(lane.deadline * batch.length, () => finish({ silent: "over its deadline" })) : () => {};
       const [build] = batch;
       if (lane.hedge && build.kind === "build" && !build.hedged) {
         unhedge = timer(lane.hedge, () => {
@@ -217,15 +217,16 @@ export async function dispatch(jobs, lanes, { options, record = () => {}, timer 
         counted.push(r);
         console.log(`fleet: job ${j.id} ${r.ok ? "ok" : "FAILED"} on ${r.machine} ${r.seconds}s`);
       }
+      const lost = `lost (${silent ?? "no result"})`;
       for (const j of batch.filter(j => j.state === "running" && !results.some(r => r.id === j.id))) {
         const other = twin(j);
         if (other) {
           j.attempts++;
-          j.moved ??= { from: entry.machine, why: silent ?? "lost (no result)" };
+          j.moved ??= { from: entry.machine, why: lost };
           j.machine = other[1].machine;
           continue;
         }
-        if (move(j, silent ?? "lost (no result)")) continue;
+        if (move(j, lost)) continue;
         Object.assign(j, { state: "lost", overdue: false });
         console.log(`fleet: job ${j.id} lost a second machine, ${j.machine}`);
       }

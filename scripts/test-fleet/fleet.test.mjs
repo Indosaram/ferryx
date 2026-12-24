@@ -319,7 +319,7 @@ test("a build lost past its deadline with no second runner leaves the shards to 
   const time = clock(), jobs = select(list(), "lib"), results = [];
   const stuck = hung("g1", time, 20, { hedge: 10, deadline: 20 });
   const dropped = await dispatch(jobs, [stuck.lane, shardLane("host", "h")], { record: collect(results), timer: time.timer });
-  expect(dropped).toEqual(["g1: lost (over its deadline)"]);
+  expect(dropped).toEqual(["g1: over its deadline"]);
   expect(stuck.lane.signal.aborted).toBe(true);
   expect(verdict(jobs, { sha: SHA, shards: 6, results }).problems).toEqual([]);
 });
@@ -335,7 +335,7 @@ test("a command past its deadline moves although its machine still answers, and 
   let signal;
   const stuck = { cls: "gha", name: "stuck", silence: 10, deadline: 25, run: (batch, alive, s) => { signal = s; alive("stuck-box"); queueMicrotask(() => beat(alive, true)); return new Promise(() => {}); } };
   const queued = { cls: "gha", name: "queued", silence: 10, deadline: 25, run: async (batch, alive) => { beat(alive, false); return batch.map(j => ({ id: j.id, ok: true, machine: "queued", seconds: 1 })); } };
-  expect(await dispatch(jobs, [stuck, queued], { timer: time.timer })).toEqual(["stuck: lost (over its deadline)"]);
+  expect(await dispatch(jobs, [stuck, queued], { timer: time.timer })).toEqual(["stuck: over its deadline"]);
   expect(signal.aborted).toBe(true);
   expect(jobs.map(j => [j.state, j.ok, j.machine, j.attempts])).toEqual([["done", true, "queued", 1], ["done", true, "queued", 0]]);
   expect(verdict(jobs, { sha: SHA, shards: 6, results: [] }).moves.join("\n")).toContain("over its deadline) on stuck-box");
