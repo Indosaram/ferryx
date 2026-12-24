@@ -85,8 +85,8 @@ fn new_window_discards_expired_codes_and_restores_pairing() {
 }
 
 #[test]
-fn late_generated_pin_survives_failure_window_rollover() {
-    // Given a PIN generated 59 seconds into the preceding budget window.
+fn late_issued_grant_survives_failure_window_rollover() {
+    // Given a grant issued 59 seconds into the preceding budget window.
     let auth = AuthManager::new();
     let code = auth.issue_mirror_test_grant(DevicePermission::View);
     {
@@ -103,10 +103,10 @@ fn late_generated_pin_survives_failure_window_rollover() {
         window.refresh(now);
         assert_eq!(window.failures.total, 0);
     }
-    // Then the one-second-old PIN still pairs with its original permission.
+    // Then the one-second-old grant still pairs with its original permission.
     let (token, device) = auth
-        .exchange_pairing_code(&code, "late PIN")
-        .expect("PIN retains its full sixty-second lifetime");
+        .exchange_pairing_code(&code, "late grant")
+        .expect("the grant retains its full sixty-second lifetime");
     assert_eq!(device.permission, DevicePermission::View);
     assert_eq!(auth.validate_token(&token).unwrap().id, device.id);
     assert!(matches!(
@@ -116,7 +116,7 @@ fn late_generated_pin_survives_failure_window_rollover() {
 }
 
 #[test]
-fn expired_pin_is_consumed_and_never_issues_a_token() {
+fn expired_grant_is_consumed_and_never_issues_a_token() {
     let auth = AuthManager::new();
     let code = auth.issue_mirror_test_grant(DevicePermission::Control);
     auth.pairing_window
@@ -140,15 +140,13 @@ fn expired_pin_is_consumed_and_never_issues_a_token() {
 fn valid_pairing_is_single_use_under_concurrent_exchange() {
     let auth = AuthManager::new();
     let code = auth.issue_mirror_test_grant(DevicePermission::View);
-    assert_eq!(code.len(), 6);
-    assert!(code.bytes().all(|byte| byte.is_ascii_digit()));
     let start = std::sync::Barrier::new(4);
     let results = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..4)
             .map(|_| {
                 scope.spawn(|| {
                     start.wait();
-                    auth.exchange_pairing_code(&code, "same PIN")
+                    auth.exchange_pairing_code(&code, "same grant")
                 })
             })
             .collect();

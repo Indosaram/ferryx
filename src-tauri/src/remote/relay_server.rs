@@ -9035,7 +9035,7 @@ pub(crate) mod tests {
                 .register_scoped_pairing_capability_with_attach(
                     grant,
                     crate::remote::auth::DevicePermission::Control,
-                    crate::remote::auth::DeviceAccessScope::Machine,
+                    crate::remote::auth::DeviceAccessScope::Mirror,
                     Some(client_pubkey.clone()),
                 )
                 .unwrap();
