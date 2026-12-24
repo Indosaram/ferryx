@@ -6834,7 +6834,7 @@ mod tests {
                 (
                     $name,
                     include_str!(concat!(
-                        "../agent_detect/fixtures/screens/",
+                        "../../../crates/ferryx-agent-detect/src/fixtures/screens/",
                         $name,
                         ".screen"
                     )),
@@ -6957,7 +6957,7 @@ mod tests {
         let golden = golden_screens();
         let on_disk = std::fs::read_dir(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/src/agent_detect/fixtures/screens"
+            "/../crates/ferryx-agent-detect/src/fixtures/screens"
         ))
         .expect("the fixture directory")
         .flat_map(|agent| {

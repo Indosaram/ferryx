@@ -333,7 +333,7 @@ all = [
             let manifest = load_manifest_from_str(manifest_raw).expect("manifest must parse");
             assert_eq!(
                 manifest.capabilities,
-                crate::agent_detect::ProviderCapabilities::default(),
+                crate::ProviderCapabilities::default(),
                 "{}: a manifest with no [capabilities] table declares nothing",
                 manifest.id
             );
@@ -343,12 +343,12 @@ all = [
                 manifest.id
             );
         }
-        let adapters = crate::agent_detect::shipped_adapters();
+        let adapters = crate::shipped_adapters();
         assert_eq!(adapters.len(), SHIPPED_MANIFESTS.len());
         for adapter in adapters {
             assert!(adapter.capabilities.declares_nothing(), "{}", adapter.id);
             assert!(
-                crate::agent_detect::refuse_unless_rollback(adapter).is_err(),
+                crate::refuse_unless_rollback(adapter).is_err(),
                 "{}: a provider that declares nothing cannot be rolled back",
                 adapter.id
             );
@@ -381,13 +381,13 @@ contains = ["ready"]
         );
         assert!(!manifest.capabilities.stop);
         assert!(!manifest.capabilities.usage);
-        let adapter = crate::agent_detect::ProviderAdapter::from_manifest(&manifest);
-        assert!(crate::agent_detect::refuse_unless_rollback(&adapter).is_ok());
+        let adapter = crate::ProviderAdapter::from_manifest(&manifest);
+        assert!(crate::refuse_unless_rollback(&adapter).is_ok());
         assert_eq!(
             adapter.capabilities.declared(),
             vec![
-                crate::agent_detect::ProviderCapability::Prompt,
-                crate::agent_detect::ProviderCapability::RollbackConversation,
+                crate::ProviderCapability::Prompt,
+                crate::ProviderCapability::RollbackConversation,
             ]
         );
     }
@@ -395,15 +395,15 @@ contains = ["ready"]
     // 7c. an id no manifest answers to is refused rather than assumed capable.
     #[test]
     fn test_an_unknown_provider_is_refused() {
-        assert!(crate::agent_detect::provider_adapter("claude").is_some());
+        assert!(crate::provider_adapter("claude").is_some());
         assert!(
-            crate::agent_detect::provider_adapter("claude-code").is_some(),
+            crate::provider_adapter("claude-code").is_some(),
             "an alias resolves to the same manifest"
         );
-        assert!(crate::agent_detect::provider_adapter("no-such-agent").is_none());
+        assert!(crate::provider_adapter("no-such-agent").is_none());
         assert_eq!(
-            crate::agent_detect::refuse_unless_rollback_for("no-such-agent"),
-            Err(crate::agent_detect::ProviderRefusal::UnknownProvider(
+            crate::refuse_unless_rollback_for("no-such-agent"),
+            Err(crate::ProviderRefusal::UnknownProvider(
                 "no-such-agent".to_string()
             ))
         );

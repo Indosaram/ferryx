@@ -10,8 +10,8 @@
 //! when nothing but its own soft-wrapped rows follows it. A placeholder answer (`BLOCKED: none`,
 //! `n/a`, `-`, or nothing) is not a question.
 //!
-//! The chrome strings mirror `src-tauri/src/agent_detect/manifests/*.toml` (claude, codex, pi,
-//! omo, omp) and the measured screens under `src-tauri/src/agent_detect/fixtures/screens/`; the hub
+//! The chrome strings mirror `crates/ferryx-agent-detect/src/manifests/*.toml` (claude, codex, pi,
+//! omo, omp) and the measured screens under `crates/ferryx-agent-detect/src/fixtures/screens/`; the hub
 //! cannot depend on the desktop crate, so they are kept here as a small list. Screens of agents
 //! that are not supervisor worker backends (cline, copilot, opencode, and others whose replies sit
 //! inside their own frames) are not supported: no question is found there, so their runs are
@@ -356,7 +356,7 @@ mod tests {
     macro_rules! screen {
         ($name:literal) => {
             include_str!(concat!(
-                "../../../../src-tauri/src/agent_detect/fixtures/screens/",
+                "../../../../crates/ferryx-agent-detect/src/fixtures/screens/",
                 $name,
                 ".screen"
             ))

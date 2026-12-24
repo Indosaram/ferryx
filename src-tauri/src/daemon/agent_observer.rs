@@ -1151,7 +1151,7 @@ mod tests {
             (
                 concat!($agent, "/", $name),
                 include_str!(concat!(
-                    "../agent_detect/fixtures/screens/",
+                    "../../../crates/ferryx-agent-detect/src/fixtures/screens/",
                     $agent,
                     "/",
                     $name,

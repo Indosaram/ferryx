@@ -1,0 +1,22 @@
+[package]
+name = "ferryx-agent-detect"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Screen-based agent activity detection, the agent registry and provider adapters"
+license = "MIT"
+publish = false
+
+[dependencies]
+# Same versions and features src-tauri already resolves.
+ferryx-foundation = { path = "../ferryx-foundation" }
+regex = "1"
+serde = { version = "1.0", features = ["derive"] }
+thiserror = "2.0"
+toml = "0.9"
+
+[dev-dependencies]
+serde_json = { version = "1.0", features = ["preserve_order"] }
+tempfile = "3.17"
+
+[workspace]

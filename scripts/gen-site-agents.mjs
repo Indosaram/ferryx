@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 // Generates site/src/data/agents.json from the shipped status-detection manifests
-// (src-tauri/src/agent_detect/manifests/*.toml), then refreshes every generated region in the
+// (crates/ferryx-agent-detect/src/manifests/*.toml), then refreshes every generated region in the
 // site's markdown content. The manifests are the single source of truth: the site must never
 // hand-write the agent list or the agent count.
 //
@@ -15,7 +15,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-export const MANIFEST_DIR = join(REPO_ROOT, "src-tauri/src/agent_detect/manifests");
+export const MANIFEST_DIR = join(REPO_ROOT, "crates/ferryx-agent-detect/src/manifests");
 export const OUTPUT = join(REPO_ROOT, "site/src/data/agents.json");
 export const CONTENT_DIR = join(REPO_ROOT, "site/src/content");
 export const RESUME_SOURCE = join(REPO_ROOT, "ui/src/lib/agentResume.ts");

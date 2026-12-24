@@ -76,14 +76,14 @@ export function Benchmarks({ locale, throughput }: { locale: LandingLocale; thro
     { component: "PTY 生命周期", implementation: "无头 Rust 守护进程与顺序回放", evidence: "src-tauri/src/daemon/ · terminal/output_hub.rs" },
     { component: "嵌入式浏览器", implementation: "原生 WebView 分屏标签", evidence: "ui/src/components/BrowserPane.tsx" },
     { component: "移动终端", implementation: "无需依赖的 DOM 网格", evidence: "ui/src/remote/RemoteTerminal.tsx" },
-    { component: "智能体监控", implementation: "基于清单的状态检测", evidence: "src-tauri/src/agent_detect/" },
+    { component: "智能体监控", implementation: "基于清单的状态检测", evidence: "crates/ferryx-agent-detect/src/" },
   ] : [
     { component: "Terminal parser", implementation: "libghostty-vt", evidence: "src-tauri/src/native_terminal/sys/ffi.rs" },
     { component: "Desktop renderer", implementation: "WGPU native child surfaces", evidence: "src-tauri/src/native_terminal/renderer/" },
     { component: "PTY lifecycle", implementation: "Headless Rust daemon with sequenced replay", evidence: "src-tauri/src/daemon/ · terminal/output_hub.rs" },
     { component: "Embedded browser", implementation: "Native WebView split-tabs", evidence: "ui/src/components/BrowserPane.tsx" },
     { component: "Mobile terminal", implementation: "Dependency-free DOM grid", evidence: "ui/src/remote/RemoteTerminal.tsx" },
-    { component: "Agent supervision", implementation: "Manifest-driven status detection", evidence: "src-tauri/src/agent_detect/" },
+    { component: "Agent supervision", implementation: "Manifest-driven status detection", evidence: "crates/ferryx-agent-detect/src/" },
   ];
 
   return (

@@ -9,7 +9,7 @@ description: "Claude Code, Codex, Antigravity, OpenCode and others: status detec
 
 ## Per-agent support
 
-Every agent below ships a status-detection manifest, so its pane reports working, waiting on you, or idle. The table is generated from those manifests by `scripts/gen-site-agents.mjs`; the agent names, links, and count come straight from `src-tauri/src/agent_detect/manifests/`, so it cannot drift from what the app actually detects. Ferryx currently detects <!-- agents:count -->16<!-- /agents:count --> agents.
+Every agent below ships a status-detection manifest, so its pane reports working, waiting on you, or idle. The table is generated from those manifests by `scripts/gen-site-agents.mjs`; the agent names, links, and count come straight from `crates/ferryx-agent-detect/src/manifests/`, so it cannot drift from what the app actually detects. Ferryx currently detects <!-- agents:count -->16<!-- /agents:count --> agents.
 
 <!-- agents:matrix -->
 
