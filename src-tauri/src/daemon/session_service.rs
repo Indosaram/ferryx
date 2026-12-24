@@ -246,6 +246,14 @@ pub(crate) struct PaneSpawnOptions {
     pub on_worktree_exit: Option<WorktreeCustodyCallback>,
 }
 
+/// Pairs wire spawn options with the daemon's pane extension, which wire callers never build.
+pub(crate) trait WithPaneEnv: Sized {
+    fn with_pane_env(self, pane: PaneSpawnOptions) -> (Self, PaneSpawnOptions) {
+        (self, pane)
+    }
+}
+impl WithPaneEnv for SpawnOptions {}
+
 /// Names this daemon runtime in the pane custody ledger: its socket path, shared by every
 /// handover generation of one runtime and distinct for a development build.
 pub(crate) fn pane_custody_owner() -> String {

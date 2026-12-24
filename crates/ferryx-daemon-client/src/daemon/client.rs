@@ -137,7 +137,7 @@ pub const DAEMON_NOT_RUNNING: &str = "DAEMON_NOT_RUNNING";
 
 /// Message of the HostUnavailable error an existing-only client returns when a daemon endpoint
 /// exists but cannot be reached (untrusted socket, or access refused).
-const EXISTING_ONLY_UNREACHABLE_MESSAGE: &str =
+pub const EXISTING_ONLY_UNREACHABLE_MESSAGE: &str =
     "A daemon endpoint exists on this machine but could not be reached";
 
 /// An existing-only client found a daemon speaking another protocol and leaves it alone.
@@ -612,7 +612,7 @@ fn agent_prompt_failure(response: DaemonResponse) -> IpcError {
     }
 }
 
-fn tunnel_response_error(response: DaemonResponse) -> IpcError {
+pub fn tunnel_response_error(response: DaemonResponse) -> IpcError {
     match response {
         DaemonResponse::Error {
             message,
@@ -633,7 +633,7 @@ fn tunnel_response_error(response: DaemonResponse) -> IpcError {
     }
 }
 
-fn request_is_retry_safe(req: &DaemonRequest) -> bool {
+pub fn request_is_retry_safe(req: &DaemonRequest) -> bool {
     matches!(
         req,
         DaemonRequest::Handshake { .. }
@@ -762,7 +762,7 @@ fn close_workspace_sessions_reply(
     }
 }
 
-fn request_type_name(req: &DaemonRequest) -> &'static str {
+pub fn request_type_name(req: &DaemonRequest) -> &'static str {
     match req {
         DaemonRequest::SshPassword { .. } => "sshPassword",
         DaemonRequest::SshTunnelStart { .. } => "sshTunnelStart",
@@ -1195,7 +1195,7 @@ mod team_machine_request_kind_tests {
     }
 }
 
-fn ambiguous_delivery_error(req: &DaemonRequest, cause: &IpcError) -> IpcError {
+pub fn ambiguous_delivery_error(req: &DaemonRequest, cause: &IpcError) -> IpcError {
     IpcError::new(
         IpcErrorCode::IoError,
         format!(
@@ -1256,7 +1256,7 @@ fn daemon_socket_trust_error(message: String) -> IpcError {
     }))
 }
 
-fn daemon_protocol_mismatch_error(expected_version: u32, received_version: u32) -> IpcError {
+pub fn daemon_protocol_mismatch_error(expected_version: u32, received_version: u32) -> IpcError {
     IpcError::new(
         IpcErrorCode::DaemonProtocolMismatch,
         "Ferryx daemon protocol version mismatch",
@@ -1290,7 +1290,7 @@ fn split_transport_error(
     error.with_details(details)
 }
 
-async fn split_until<T>(
+pub async fn split_until<T>(
     deadline: tokio::time::Instant,
     identity: Option<&SplitIdentity>,
     stage: &str,
@@ -1328,7 +1328,7 @@ async fn split_until<T>(
 
 /// Every await uses the original deadline. The caller owns and drops the whole
 /// connection on error/cancellation; a partial line must never return to a pool.
-async fn split_exchange_until<R, W>(
+pub async fn split_exchange_until<R, W>(
     reader: &mut R,
     writer: &mut W,
     request: &DaemonRequest,
@@ -1421,10 +1421,10 @@ pub struct PairedBrowserMessages {
     pub incoming: mpsc::Receiver<Vec<u8>>,
 }
 
-struct ActiveConnection {
-    reader: BufReader<OwnedReadHalf>,
-    writer: OwnedWriteHalf,
-    capabilities: Vec<String>,
+pub struct ActiveConnection {
+    pub reader: BufReader<OwnedReadHalf>,
+    pub writer: OwnedWriteHalf,
+    pub capabilities: Vec<String>,
 }
 
 /// Default budget for one daemon request/response exchange.
@@ -1484,7 +1484,7 @@ fn answered_after_a_turn(request: &DaemonRequest) -> bool {
     }
 }
 
-fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
+pub fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
     match request {
         DaemonRequest::SupervisorGoal { request, .. } if request.mutates() => {
             SUPERVISOR_GOAL_REQUEST_TIMEOUT
@@ -1789,7 +1789,7 @@ fn is_handover_busy(response: &DaemonResponse) -> bool {
 
 /// Orders two CalVer strings (`YYYY.MDD.N`) numerically per dot-separated component.
 /// Returns `None` when either side is not fully numeric, so callers can pick their own fallback.
-fn compare_calver(left: &str, right: &str) -> Option<std::cmp::Ordering> {
+pub fn compare_calver(left: &str, right: &str) -> Option<std::cmp::Ordering> {
     let parse = |value: &str| -> Option<Vec<u64>> {
         value
             .split('.')
@@ -1857,33 +1857,33 @@ pub fn parse_attach_error_response(
     }
 }
 
-struct ClientQueuePermits {
-    allocated_entries: usize,
-    allocated_bytes: usize,
+pub struct ClientQueuePermits {
+    pub allocated_entries: usize,
+    pub allocated_bytes: usize,
 }
 
 const CLIENT_MAX_PENDING_OPERATIONS: usize = 17;
 const CLIENT_MAX_PENDING_BYTES: usize = 256 * 1024;
 
-struct RemoteSessionSlot {
-    connection: Mutex<Option<ActiveConnection>>,
-    permits: parking_lot::Mutex<ClientQueuePermits>,
-    active_refs: std::sync::atomic::AtomicUsize,
-    closed: std::sync::atomic::AtomicBool,
+pub struct RemoteSessionSlot {
+    pub connection: Mutex<Option<ActiveConnection>>,
+    pub permits: parking_lot::Mutex<ClientQueuePermits>,
+    pub active_refs: std::sync::atomic::AtomicUsize,
+    pub closed: std::sync::atomic::AtomicBool,
 }
 
-struct LocalSessionSlot {
-    connection: Mutex<Option<ActiveConnection>>,
-    active_refs: std::sync::atomic::AtomicUsize,
-    closed: std::sync::atomic::AtomicBool,
+pub struct LocalSessionSlot {
+    pub connection: Mutex<Option<ActiveConnection>>,
+    pub active_refs: std::sync::atomic::AtomicUsize,
+    pub closed: std::sync::atomic::AtomicBool,
 }
 
 const SPAWN_CONNECTION_POOL_SIZE: usize = 6;
 
-struct SpawnConnectionPool {
-    permits: tokio::sync::Semaphore,
-    idle: parking_lot::Mutex<Vec<ActiveConnection>>,
-    generation: std::sync::atomic::AtomicU64,
+pub struct SpawnConnectionPool {
+    pub permits: tokio::sync::Semaphore,
+    pub idle: parking_lot::Mutex<Vec<ActiveConnection>>,
+    pub generation: std::sync::atomic::AtomicU64,
 }
 
 impl SpawnConnectionPool {
@@ -1964,32 +1964,32 @@ pub trait DaemonLifecycle: Clone + Send + Sync + Sized + 'static {
 
 #[derive(Clone)]
 pub struct DaemonClient<L> {
-    socket_path: PathBuf,
-    connection: Arc<Mutex<Option<ActiveConnection>>>,
-    interactive_connection: Arc<Mutex<Option<ActiveConnection>>>,
+    pub socket_path: PathBuf,
+    pub connection: Arc<Mutex<Option<ActiveConnection>>>,
+    pub interactive_connection: Arc<Mutex<Option<ActiveConnection>>>,
     /// Bounded pool of spawn-only connections so concurrent terminal spawns (such as
     /// `cmd_terminal_spawn_batch`) execute in parallel without queuing behind slow
     /// general requests on `connection` or behind one another.
-    spawn_connections: Arc<SpawnConnectionPool>,
-    remote_connections: Arc<parking_lot::Mutex<HashMap<String, Arc<RemoteSessionSlot>>>>,
-    local_connections: Arc<parking_lot::Mutex<HashMap<String, Arc<LocalSessionSlot>>>>,
-    epoch: Arc<parking_lot::RwLock<Option<u64>>>,
+    pub spawn_connections: Arc<SpawnConnectionPool>,
+    pub remote_connections: Arc<parking_lot::Mutex<HashMap<String, Arc<RemoteSessionSlot>>>>,
+    pub local_connections: Arc<parking_lot::Mutex<HashMap<String, Arc<LocalSessionSlot>>>>,
+    pub epoch: Arc<parking_lot::RwLock<Option<u64>>>,
     /// The capability set of the daemon epoch this client last handshook with, as
     /// `(epoch, capabilities)`. A capability check answers from it without the shared
     /// `connection` lock, so a paste never queues behind an unrelated in-flight request.
     capability_cache: Arc<parking_lot::RwLock<Option<EpochCapabilities>>>,
-    upgrade_requested: Arc<AtomicBool>,
+    pub upgrade_requested: Arc<AtomicBool>,
     /// Set when an upgrade attempt ended transiently: the latch was released, and no new attempt
     /// is admitted before this instant.
-    upgrade_retry_after: Arc<parking_lot::Mutex<Option<std::time::Instant>>>,
+    pub upgrade_retry_after: Arc<parking_lot::Mutex<Option<std::time::Instant>>>,
     /// Sessions classified local, keyed by session id, with the daemon epoch they were classified
     /// under. An entry is valid only while the client still talks to that epoch.
     local_control_verified: Arc<parking_lot::Mutex<HashMap<String, u64>>>,
-    spawn_lock: Arc<Mutex<()>>,
+    pub spawn_lock: Arc<Mutex<()>>,
     /// `Some(wait)`: only talk to a daemon that already owns the endpoint, waiting up to `wait`
     /// for it to publish. Such a client never starts a daemon, never requests an upgrade and
     /// reports a protocol mismatch without acting on it (CLI probes such as `remote status`).
-    existing_only: Option<Duration>,
+    pub existing_only: Option<Duration>,
     lifecycle: std::marker::PhantomData<fn() -> L>,
 }
 
@@ -2005,7 +2005,7 @@ impl<L> DaemonClient<L> {
     /// operations. Covers the largest valid paired-host request body (`EXCHANGE_BODY_MAX` = 2 MiB
     /// for `SupervisorPeerMemorySync`, plus `MACHINE_JSON_MAX_BYTES` = 64 KiB for chunked uploads
     /// like `PasteUploadChunk` where 32 KiB raw bytes base64-encode to ~44 KiB) with envelope room.
-    const PAIRED_HOST_REQUEST_LIMIT: usize = ferryx_hub::sync::EXCHANGE_BODY_MAX + 64 * 1024;
+    pub const PAIRED_HOST_REQUEST_LIMIT: usize = ferryx_hub::sync::EXCHANGE_BODY_MAX + 64 * 1024;
 
     /// Upper bound on a single JSON-line `DaemonResponse` read back from the local daemon for
     /// paired-host operations. Covers both `SUPERVISOR_READ_JSON_MAX_BYTES` and
@@ -3432,7 +3432,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
 
     /// The runtime dir holding this client's data endpoint, where the owner's control endpoint
     /// lives (control-channel upgrade and the update-pending state).
-    fn control_runtime_dir(&self) -> PathBuf {
+    pub fn control_runtime_dir(&self) -> PathBuf {
         self.socket_path
             .parent()
             .map(Path::to_path_buf)
@@ -3443,7 +3443,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         *self.epoch.read()
     }
 
-    fn validate_existing_socket_path(path: &Path) -> Result<(), IpcError> {
+    pub fn validate_existing_socket_path(path: &Path) -> Result<(), IpcError> {
         #[cfg(feature = "local-split-qa")]
         {
             if let Some(forwarder) = Self::resolve_qa_forwarder_socket_path() {
@@ -3462,8 +3462,8 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         validate_runtime_socket_path(path).map_err(daemon_socket_trust_error)
     }
 
-    #[cfg(all(test, unix))]
-    fn validate_existing_socket_path_for_uid(
+    #[cfg(all(any(test, feature = "test-support"), unix))]
+    pub fn validate_existing_socket_path_for_uid(
         path: &Path,
         expected_uid: libc::uid_t,
     ) -> Result<(), IpcError> {
@@ -3472,12 +3472,12 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
     }
 
     #[cfg(unix)]
-    async fn connect_socket(path: &Path) -> Result<DaemonStream, std::io::Error> {
+    pub async fn connect_socket(path: &Path) -> Result<DaemonStream, std::io::Error> {
         DaemonStream::connect(path).await
     }
 
     #[cfg(not(unix))]
-    async fn connect_socket(path: &Path) -> Result<DaemonStream, std::io::Error> {
+    pub async fn connect_socket(path: &Path) -> Result<DaemonStream, std::io::Error> {
         let port_str = fs::read_to_string(path)?;
         let port: u16 = port_str
             .trim()
@@ -3564,7 +3564,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         get_socket_path()
     }
 
-    fn upgrade_rpc_client(&self) -> Self {
+    pub fn upgrade_rpc_client(&self) -> Self {
         Self {
             socket_path: self.socket_path.clone(),
             connection: Arc::new(Mutex::new(None)),
@@ -3586,7 +3586,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
     /// Why an existing-only client reached no endpoint. Only an absent socket or one nothing
     /// listens on (connection refused) means no daemon; a socket that fails the trust check or
     /// refuses access belongs to an owner this client cannot reach.
-    async fn existing_only_absence(&self) -> IpcError {
+    pub async fn existing_only_absence(&self) -> IpcError {
         let no_daemon = match fs::symlink_metadata(&self.socket_path) {
             Err(error) => error.kind() == std::io::ErrorKind::NotFound,
             Ok(_) if Self::validate_existing_socket_path(&self.socket_path).is_err() => false,
@@ -3603,7 +3603,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         IpcError::new(IpcErrorCode::HostUnavailable, message)
     }
 
-    async fn try_connect_existing_socket(&self) -> Result<DaemonStream, std::io::Error> {
+    pub async fn try_connect_existing_socket(&self) -> Result<DaemonStream, std::io::Error> {
         if fs::symlink_metadata(&self.socket_path).is_ok()
             && Self::validate_existing_socket_path(&self.socket_path).is_ok()
         {
@@ -3631,7 +3631,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
     /// A supervised daemon has no readiness pipe to read: the agent owns the process, so the socket
     /// becoming connectable is the only observable signal. The wait is bounded, so a refused or
     /// crashed agent reports an error instead of hanging the GUI.
-    async fn wait_for_supervised_daemon(
+    pub async fn wait_for_supervised_daemon(
         &self,
         timeout: Duration,
     ) -> Result<DaemonStream, IpcError> {
@@ -3658,7 +3658,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
     /// first and the port second either presents the credential that belongs to the port it
     /// connected to, or presents one that boot rejects. The rejected attempt is never reported as
     /// a request failure, because re-reading both halves is what makes the pair coherent again.
-    async fn connect_and_handshake(&self) -> Result<ActiveConnection, IpcError> {
+    pub async fn connect_and_handshake(&self) -> Result<ActiveConnection, IpcError> {
         let mut retirement_deadline = None;
         let mut refreshed_pair = false;
         loop {
@@ -4161,7 +4161,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         }
     }
 
-    fn local_connection_for_session(
+    pub fn local_connection_for_session(
         &self,
         session_id: &str,
     ) -> Result<Arc<LocalSessionSlot>, IpcError> {
@@ -4196,7 +4196,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         }
     }
 
-    async fn send_interactive_request(
+    pub async fn send_interactive_request(
         &self,
         req: DaemonRequest,
     ) -> Result<DaemonResponse, IpcError> {
@@ -5591,7 +5591,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
 
     // Never infer a remote generation after an await. Generation-less platform
     // callbacks are local-only; remote panes must supply their observed generation.
-    async fn require_local_control(&self, session_id: &str) -> Result<(), IpcError> {
+    pub async fn require_local_control(&self, session_id: &str) -> Result<(), IpcError> {
         // A session classified local stays local for the life of the daemon epoch that
         // classified it, so per-keystroke writes skip the classification round trip.
         let epoch = self.epoch();
