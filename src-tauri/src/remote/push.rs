@@ -705,6 +705,7 @@ impl PushService {
             crate::remote::apns::ApnsOutcome::Failed(error) => SendOutcome::Failed(error),
         }
     }
+}
 
 /// Seals a scrubbed notification payload under `seal_key_b64` with AES-256-GCM + AAD,
 /// returning a JSON envelope whose outer alert fields are strictly generic/scrubbed so push
