@@ -1,4 +1,5 @@
 import { openRemoteTerminalView } from "./testOpenTerminal";
+import { RELAY_ATTACH_INFO, stubRelayTunnels } from "../test/relayTunnel";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { RemoteApp } from "./RemoteApp";
@@ -177,8 +178,10 @@ it("migrates real scoped auth and loads only the selected host's preferences acr
   const a = gate(baseA);
   const b = gate(baseB);
   setRemoteAuthToken("legacy-device");
+  stubRelayTunnels();
   for (const machineId of ["machine-a", "machine-b"]) remoteHostStore.upsertHost({
     machineId, relayOrigin: relay, displayName: machineId, deviceToken: `${machineId}-device`, lastSeenAt: 1, directHints: [],
+    ...RELAY_ATTACH_INFO,
   });
   await act(async () => { render(<RemoteApp />); });
   // The terminal (and its preferences request) is only mounted once the terminal mode is chosen.

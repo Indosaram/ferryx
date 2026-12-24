@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { createRemoteHostStore, remoteHostKey, remoteHostStore, REMOTE_HOST_STORAGE_KEY } from "../state/remoteHostStore";
 import { hostTransportUrl, remoteSocketUrl, SocketTicketError } from "./remoteClient";
 import { RemoteApp } from "./RemoteApp";
+import { RELAY_ATTACH_INFO, stubRelayTunnels } from "../test/relayTunnel";
 
 vi.mock("./RemoteTerminal", () => ({
   RemoteTerminal: ({ transportUrl, onTransportFailure, daemonEpoch }: { transportUrl: string; onTransportFailure?: () => void; daemonEpoch?: string | number | null }) => (
@@ -122,35 +123,44 @@ it("switches API and event sockets to the selected host without reusing local cr
   expect(screen.getByTestId("terminal-transport").textContent).toBe("http://192.168.1.9:8787");
 });
 
-it("routes shared-relay hosts with isolated credentials and fresh event tickets", async () => {
+it("routes shared-relay hosts through isolated encrypted tunnels", async () => {
   const relayOrigin = "https://relay.example";
   for (const machineId of ["machine-a", "machine-b"]) remoteHostStore.upsertHost({
     machineId, relayOrigin, displayName: machineId, deviceToken: `${machineId}-token`, lastSeenAt: 1, directHints: [],
+    ...RELAY_ATTACH_INFO,
   });
-  const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
-    if (url.endsWith("socket-ticket")) {
-      const machine = url.includes("machine-a") ? "machine-a" : "machine-b";
-      expect(init?.headers).toEqual({ Authorization: `Bearer ${machine}-token`, "Content-Type": "application/json" });
-      expect(JSON.parse(init?.body as string)).toEqual({ target: "/api/v1/events" });
-      return new Response(JSON.stringify({ ticket: `${machine}-ticket` }));
-    }
-    return workspace();
-  });
+  const tunnels = stubRelayTunnels();
+  const fetcher = vi.fn(async (_url: string, _init?: RequestInit) => workspace());
   vi.stubGlobal("fetch", fetcher);
   vi.stubGlobal("WebSocket", EventSocket);
   remoteHostStore.setActiveHost(remoteHostKey(relayOrigin, "machine-a"));
   await act(async () => { render(<RemoteApp />); });
+  await act(async () => {});
   const first = EventSocket.instances[0];
-  expect(first.url).toBe("wss://relay.example/host/machine-a/api/v1/events?ticket=machine-a-ticket");
+  expect(first.url).toBe("wss://relay.example/host/machine-a/api/v1/events");
+  expect(tunnels.of("machine-a").openWebSocket).toHaveBeenCalledWith("/api/v1/events", { Authorization: "Bearer machine-a-token" });
   await act(async () => { remoteHostStore.setActiveHost(remoteHostKey(relayOrigin, "machine-b")); });
+  await act(async () => {});
   expect(first.close).toHaveBeenCalledOnce();
-  expect(fetcher).toHaveBeenCalledWith("https://relay.example/host/machine-b/api/v1/workspace/state", {
-    // Relay `/host/` requests carry the client build so the relay can count plaintext clients.
-    headers: { Authorization: "Bearer machine-b-token", "X-Ferryx-Client-Build": "dev" },
-    // Plaintext host requests are bounded by a deadline signal.
+  expect(tunnels.of("machine-b").fetchLike).toHaveBeenCalledWith("/api/v1/workspace/state", expect.objectContaining({
+    headers: { Authorization: "Bearer machine-b-token" },
+    // Host requests are bounded by a deadline signal.
     signal: expect.any(AbortSignal),
-  });
-  expect(EventSocket.instances.at(-1)?.url).toBe("wss://relay.example/host/machine-b/api/v1/events?ticket=machine-b-ticket");
+  }));
+  expect(EventSocket.instances.at(-1)?.url).toBe("wss://relay.example/host/machine-b/api/v1/events");
+  expect(tunnels.of("machine-b").openWebSocket).toHaveBeenCalledWith("/api/v1/events", { Authorization: "Bearer machine-b-token" });
+  for (const machineId of ["machine-a", "machine-b"]) {
+    expect(tunnels.open).toHaveBeenCalledWith(expect.objectContaining({
+      relayOrigin, machineId, bearer: `${machineId}-token`,
+    }));
+    for (const [, init] of tunnels.of(machineId).fetchLike.mock.calls) {
+      expect(init?.headers?.Authorization ?? init?.headers?.authorization).toBe(`Bearer ${machineId}-token`);
+    }
+  }
+  // Nothing reaches the relay outside a tunnel: no plaintext request and no socket ticket.
+  const tunneled = ["machine-a", "machine-b"].reduce((count, id) => count + tunnels.of(id).fetchLike.mock.calls.length, 0);
+  expect(fetcher.mock.calls.filter(([url]) => String(url).includes("/host/"))).toHaveLength(tunneled);
+  expect(fetcher.mock.calls.filter(([url]) => String(url).includes("socket-ticket"))).toEqual([]);
   const restored = createRemoteHostStore().getState();
   expect(restored.activeHostId).toBe(remoteHostKey(relayOrigin, "machine-b"));
   expect(restored.hosts[remoteHostKey(relayOrigin, "machine-a")].deviceToken).toBe("machine-a-token");

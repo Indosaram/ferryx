@@ -1,4 +1,5 @@
 import { openRemoteTerminalView } from "./testOpenTerminal";
+import { RELAY_ATTACH_INFO, stubRelayTunnels } from "../test/relayTunnel";
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useId } from "react";
@@ -2771,6 +2772,7 @@ describe("Remote UI Components", () => {
     const savedHostId = "https://saved-machine.example.com/host/m-123";
 
     // Seed saved remote host store with an active host and device token on a distinct origin
+    stubRelayTunnels();
     remoteHostStore.reset();
     remoteHostStore.upsertHost({
       hostId: savedHostId,
@@ -2782,6 +2784,7 @@ describe("Remote UI Components", () => {
       authStatus: "paired",
       online: true,
       deviceToken: "saved-device-token-abc",
+      ...RELAY_ATTACH_INFO,
     });
     remoteHostStore.setActiveHost(savedHostId);
 
