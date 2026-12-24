@@ -854,6 +854,32 @@ pub fn get_route(
     .map_err(sql_error("Failed to read machine route"))
 }
 
+/// The data node a machine is routed to.
+#[derive(Clone)]
+pub(crate) struct HomeNode {
+    pub(crate) node_id: String,
+    pub(crate) origin: String,
+    pub(crate) route_epoch: u64,
+}
+
+/// The data node `machine_id` is routed to, unless that is control itself or a node that is down
+/// or revoked. A draining node still serves the machines it has.
+fn home_node(conn: &Connection, machine_id: &str) -> Result<Option<HomeNode>, RouteError> {
+    let Some(route) =
+        get_route(conn, machine_id)?.filter(|route| route.node_id != CONTROL_NODE_ID)
+    else {
+        return Ok(None);
+    };
+    let node = fetch_node_with_hash(conn, &route.node_id)?;
+    Ok(node
+        .filter(|(node, _)| !node.revoked && node.state != NodeState::Down)
+        .map(|(node, _)| HomeNode {
+            node_id: node.node_id,
+            origin: node.origin,
+            route_epoch: route.route_epoch,
+        }))
+}
+
 pub fn list_routes(conn: &Connection) -> Result<Vec<MachineRouteRecord>, RouteError> {
     ensure_route_tables(conn)?;
     let mut stmt = conn
@@ -1025,6 +1051,10 @@ pub fn get_route_in(
     machine_id: &str,
 ) -> Result<Option<MachineRouteRecord>, RouteError> {
     lease_read(dir, |conn| get_route(conn, machine_id))
+}
+
+pub(crate) fn home_node_in(dir: &Path, machine_id: &str) -> Result<Option<HomeNode>, RouteError> {
+    lease_read(dir, |conn| home_node(conn, machine_id))
 }
 
 pub fn list_routes_in(dir: &Path) -> Result<Vec<MachineRouteRecord>, RouteError> {

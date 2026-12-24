@@ -267,6 +267,17 @@ impl From<AccountGatewayError> for NodeError {
     }
 }
 
+impl NodeError {
+    /// The refusal for a caller who has not shown a right to the machine: only the code tells it
+    /// to ask the canonical relay.
+    fn without_details(mut self) -> Self {
+        if let NodeError::Account(AccountGatewayError::Refused(refusal)) = &mut self {
+            refusal.details = None;
+        }
+        self
+    }
+}
+
 impl From<RouteError> for NodeError {
     fn from(error: RouteError) -> Self {
         match error {
@@ -445,11 +456,14 @@ async fn authorize(
 ) -> NodeResult<AuthorizeAnswer> {
     match parse(body).await? {
         AuthorizeRequest::Caller(request) => {
-            api.routed_here(&node, &request.machine_id, None).await?;
+            let machine_id = request.machine_id.clone();
             let session = token_hash(request.bearer.as_deref().unwrap_or_default().trim());
             let (caller, ends_in_secs) = api.gateway.authorize_node_caller(request).await?;
+            // The route is told only after that: a refusal names the machine's home.
+            let routed = api.routed_here(&node, &machine_id, None).await;
             answer(match caller {
                 CallerAuthorization::Session(caller) => {
+                    routed?;
                     let link = api.link(&node);
                     link.view.lock().sessions.insert(session, Instant::now());
                     AuthorizeAnswer::Session {
@@ -457,7 +471,11 @@ async fn authorize(
                         ends_in_secs,
                     }
                 }
-                CallerAuthorization::NotASession(refusal) => AuthorizeAnswer::NotASession(refusal),
+                // Perhaps a device token, which only the machine can judge.
+                CallerAuthorization::NotASession(refusal) => {
+                    routed.map_err(NodeError::without_details)?;
+                    AuthorizeAnswer::NotASession(refusal)
+                }
             })
         }
         AuthorizeRequest::Machine(request) => {
@@ -477,9 +495,6 @@ async fn admit(
     let request: AdmitRequest = parse(body).await?;
     let link = api.link(&node);
     let _turn = link.turn.read().await;
-    let route = api
-        .routed_here(&node, &request.machine_id, Some(request.route_epoch))
-        .await?;
     let admission = api
         .gateway
         .admit_node_machine(ControlAdmissionRequest {
@@ -505,6 +520,9 @@ async fn admit(
     if let Some(refusal) = refusal {
         return Err(AccountGatewayError::Refused(refusal).into());
     }
+    let route = api
+        .routed_here(&node, &request.machine_id, Some(request.route_epoch))
+        .await?;
     link.view.lock().machines.insert(
         request.machine_id.clone(),
         Held {

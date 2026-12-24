@@ -15,7 +15,6 @@ use tokio::time::{interval, timeout, Instant, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest as _, Message};
 
 use super::*;
-use crate::account::relay_routes::CONTROL_NODE_ID;
 use crate::account::store::token_hash;
 use crate::remote::account_gateway::*;
 use crate::remote::protocol::{SupervisorBotAck, SupervisorLeaseAck};
@@ -332,28 +331,6 @@ impl RemoteAccountGateway {
         Err(no_answer("control's answers keep changing"))
     }
 
-    /// The refusal for a machine that has another home now.
-    fn moved(&self, route: Option<&MachineRouteRecord>) -> AccountRefusal {
-        let origin = route
-            .and_then(|route| route.node_origin.as_deref())
-            .unwrap_or(&self.settings.control_origin);
-        let mut details = serde_json::json!({
-            "homeOrigin": origin,
-            "expectedNodeId": route.map_or(CONTROL_NODE_ID, |route| &route.node_id),
-            "presentedNodeId": self.settings.node_id,
-            "route": route,
-        });
-        if let Some(route) = route {
-            details["routeEpoch"] = route.route_epoch.into();
-        }
-        AccountRefusal::new(
-            StatusCode::CONFLICT,
-            HOME_RELAY_MOVED,
-            "the machine has moved to another relay",
-        )
-        .with_details(details)
-    }
-
     /// Takes control's word about a machine. `asked_at` is set when a snapshot carried it: only
     /// that renews grants.
     fn apply_standing(
@@ -381,7 +358,13 @@ impl RemoteAccountGateway {
             }
             MachineAccess::Allowed { .. } if !is_here => {
                 memory.evict_machine(&id);
-                let refusal = self.moved(standing.route.as_ref());
+                // Given while control gives no answer, so to callers nobody has authorized: it does
+                // not name the new home.
+                let refusal = AccountRefusal::new(
+                    StatusCode::CONFLICT,
+                    HOME_RELAY_MOVED,
+                    "the machine has moved to another relay",
+                );
                 memory.refusals.insert(id, refusal);
                 None
             }

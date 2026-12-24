@@ -674,23 +674,23 @@ async fn a_moved_machine_gets_the_new_home_and_keeps_its_sessions() {
     let node = Node::start(DeploymentMode::SelfHost, QUIET).await;
     let mut daemon = node.daemon().await.unwrap();
     let (mut client, mut data) = node.session(&mut daemon).await;
-    let epoch = node.control.assign("m1", "node-2");
+    node.control.assign("m1", "node-2");
     node.gateway.snapshot(&node.relay).await.unwrap();
     // Control's own refusal reaches the caller as it is.
     let expected = node.control.refusal("authorize", caller(LOGIN, "m1")).await;
     let (status, body) = node.attach(LOGIN).await;
     assert_eq!((status, &body["code"]), (409, &json!(expected.code)));
     assert_eq!(body["details"], expected.details.unwrap());
-    // In an outage the node says it itself.
+    // A bearer that control does not know hears only that the machine is not here.
+    let (status, body) = node.attach("a-device-token").await;
+    assert_eq!((status, &body["code"]), (409, &json!(HOME_RELAY_MOVED)));
+    assert!(body.get("details").is_none(), "{body}");
+    assert!(!body.to_string().contains("node-2"), "{body}");
+    // In an outage the node says it itself, and cannot tell who asks.
     node.way.set(Line::Down);
     let (status, body) = node.attach(LOGIN).await;
     assert_eq!((status, &body["code"]), (409, &json!(HOME_RELAY_MOVED)));
-    let details = &body["details"];
-    assert_eq!(details["homeOrigin"], "https://node-2.relay.test");
-    assert_eq!(details["routeEpoch"], epoch);
-    assert_eq!(details["expectedNodeId"], "node-2");
-    assert_eq!(details["presentedNodeId"], "node-1");
-    assert_eq!(details["route"]["nodeId"], "node-2");
+    assert!(body.get("details").is_none(), "{body}");
     exchange(&mut client, &mut data).await;
     alive(&mut daemon).await;
 }
