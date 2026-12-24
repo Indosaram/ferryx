@@ -14,4 +14,3 @@ pub mod registry;
 #[cfg(unix)]
 pub mod runtime_records;
 pub use ferryx_daemon_protocol::tunnel::*;
-use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
