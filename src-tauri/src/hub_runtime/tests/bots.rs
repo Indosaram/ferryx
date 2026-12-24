@@ -281,6 +281,8 @@ fn running_cron_job(database: &std::path::Path) -> tokio::sync::oneshot::Receive
             [i64::from(std::process::id())],
         )
         .unwrap();
+    // As the daemon's cron start does; these hubs only count theirs.
+    cron_runs().open();
     // Dropped with the run, which would otherwise wait for ever.
     let (held, dropped) = tokio::sync::oneshot::channel::<()>();
     cron_runs().start(|ended| async move {
