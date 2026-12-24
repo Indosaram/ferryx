@@ -44,12 +44,19 @@ pub const RELAY_MUX_SILENCE_LIMIT: Duration = Duration::from_secs(45);
 pub const RELAY_MUX_REPROBE_GRACE: Duration = Duration::from_secs(8);
 /// Bytes buffered toward one gateway connection before it counts as behind. A gateway that is
 /// behind keeps its channel while it still drains (a large paste into a slow reader); one that
-/// takes nothing for `CHANNEL_INBOUND_STALL`, or falls `CHANNEL_INBOUND_MAX` behind, has
-/// stopped reading and its channel is reset. The mux read loop never waits on either, so Pong
-/// and every other channel keep flowing.
+/// takes nothing for `CHANNEL_INBOUND_STALL` has stopped reading and its channel is reset. Below
+/// `CHANNEL_INBOUND_MAX` the mux read loop does not wait on it, so Pong and every other channel
+/// keep flowing.
 const CHANNEL_INBOUND_BUDGET: usize = 4 * 1024 * 1024;
-/// Hard per-channel bound on bytes queued toward a gateway; reaching it resets the channel.
+/// Hard per-channel bound on bytes queued toward a gateway. A request larger than this arrives
+/// faster than a busy gateway takes it, and the sender is never told to slow down, so at the bound
+/// the read loop waits for the gateway to get back under `CHANNEL_INBOUND_BUDGET`, which slows the
+/// whole tunnel down. The wait is short: a gateway that does not manage it resets its channel.
 const CHANNEL_INBOUND_MAX: usize = 2 * CHANNEL_INBOUND_BUDGET;
+/// The longest such wait, far under the peer's `RELAY_MUX_SILENCE_LIMIT`, and the longest part of
+/// it in which the gateway takes nothing.
+const CHANNEL_DRAIN_LIMIT: Duration = Duration::from_secs(5);
+const CHANNEL_DRAIN_STALL: Duration = Duration::from_secs(2);
 /// How long a gateway over `CHANNEL_INBOUND_BUDGET` may go without taking any bytes.
 const CHANNEL_INBOUND_STALL: Duration = Duration::from_secs(10);
 /// Bytes one channel may hold in the outbound queue before its gateway reader waits for the
@@ -312,6 +319,33 @@ struct InboundChannel {
 struct InboundLoad {
     queued: AtomicUsize,
     written: AtomicU64,
+    taken: Notify,
+}
+
+impl InboundLoad {
+    /// The gateway took `len` bytes.
+    fn took(&self, len: usize) {
+        self.queued.fetch_sub(len, Ordering::AcqRel);
+        self.written.fetch_add(len as u64, Ordering::AcqRel);
+        self.taken.notify_waiters();
+    }
+
+    /// Waits until the gateway is back under `CHANNEL_INBOUND_BUDGET`, within the drain limits.
+    async fn drain(&self) {
+        let limit = tokio::time::Instant::now() + CHANNEL_DRAIN_LIMIT;
+        loop {
+            // Registered before the check, so a write between the check and the await wakes it.
+            let mut taken = std::pin::pin!(self.taken.notified());
+            taken.as_mut().enable();
+            if self.queued.load(Ordering::Acquire) <= CHANNEL_INBOUND_BUDGET {
+                return;
+            }
+            let until = limit.min(tokio::time::Instant::now() + CHANNEL_DRAIN_STALL);
+            if tokio::time::timeout_at(until, taken).await.is_err() {
+                return;
+            }
+        }
+    }
 }
 
 impl InboundChannel {
@@ -324,13 +358,17 @@ impl InboundChannel {
         }
     }
 
+    fn is_full(&self, len: usize) -> bool {
+        self.load.queued.load(Ordering::Acquire) + len > CHANNEL_INBOUND_MAX
+    }
+
     /// Whether `len` more bytes may be queued at `now`; false means the gateway stopped
     /// reading and the channel must be reset.
     fn admit(&mut self, len: usize, now: Instant) -> bool {
-        let queued = self.load.queued.load(Ordering::Acquire) + len;
-        if queued > CHANNEL_INBOUND_MAX {
+        if self.is_full(len) {
             return false;
         }
+        let queued = self.load.queued.load(Ordering::Acquire) + len;
         if queued <= CHANNEL_INBOUND_BUDGET {
             self.behind_since = None;
             return true;
@@ -475,8 +513,7 @@ where
                                 if gw_tx.write_all(&bytes).await.is_err() {
                                     break;
                                 }
-                                load.queued.fetch_sub(bytes.len(), Ordering::AcqRel);
-                                load.written.fetch_add(bytes.len() as u64, Ordering::AcqRel);
+                                load.took(bytes.len());
                             }
                             let _ = gw_tx.shutdown().await;
                         })
@@ -514,6 +551,19 @@ where
                 }
             }
             MuxKind::Data => {
+                let full = {
+                    let map = channels.lock().unwrap_or_else(|p| p.into_inner());
+                    map.get(&channel)
+                        .filter(|entry| entry.is_full(payload.len()))
+                        .map(|entry| (entry.sender.clone(), Arc::clone(&entry.load)))
+                };
+                if let Some((gateway, load)) = full {
+                    // A gateway whose connection ended takes nothing more.
+                    tokio::select! {
+                        () = load.drain() => {}
+                        () = gateway.closed() => {}
+                    }
+                }
                 let mut map = channels.lock().unwrap_or_else(|p| p.into_inner());
                 let Some(entry) = map.get_mut(&channel) else {
                     continue;

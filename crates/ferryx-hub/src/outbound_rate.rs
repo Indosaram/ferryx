@@ -12,12 +12,15 @@
 //! [`keep`] (holding and progress lines, direct answers to the owner, posts whose `ts` the caller
 //! needs; they still count toward the cap) and posts into a conversation where the owner wrote
 //! within [`OWNER_REPLY_GRACE`].
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
 
 use chrono::{DateTime, Duration, Utc};
 use sqlx::SqlitePool;
 
 use crate::error::Result;
+use crate::running_bot::BotSlot;
 
 /// Plain posts one conversation may receive per [`WINDOW`].
 pub const CAP: usize = 12;
@@ -61,26 +64,25 @@ struct OwnerMessage {
     at: DateTime<Utc>,
 }
 
-static OWNER_MESSAGES: Mutex<Vec<OwnerMessage>> = Mutex::new(Vec::new());
+static OWNER_MESSAGES: BotSlot<Vec<OwnerMessage>> = BotSlot::new();
 const OWNER_MESSAGES_KEPT: usize = 64;
 
 /// Records an owner message (Slack `ts`, epoch seconds) so the bot's replies to it within
 /// [`OWNER_REPLY_GRACE`] are never held.
 pub fn note_owner_message(platform: &str, channel: &str, thread: Option<&str>, ts: &str) {
     let Some(at) = slack_ts_time(ts) else { return };
-    let mut messages = OWNER_MESSAGES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    messages.retain(|message| at - message.at <= WINDOW);
-    if messages.len() >= OWNER_MESSAGES_KEPT {
-        messages.remove(0);
-    }
-    messages.push(OwnerMessage {
-        platform: platform.to_owned(),
-        channel: channel.to_owned(),
-        thread: thread.map(str::to_owned),
-        ts: ts.to_owned(),
-        at,
+    OWNER_MESSAGES.with(|messages| {
+        messages.retain(|message| at - message.at <= WINDOW);
+        if messages.len() >= OWNER_MESSAGES_KEPT {
+            messages.remove(0);
+        }
+        messages.push(OwnerMessage {
+            platform: platform.to_owned(),
+            channel: channel.to_owned(),
+            thread: thread.map(str::to_owned),
+            ts: ts.to_owned(),
+            at,
+        });
     });
 }
 
@@ -90,10 +92,7 @@ fn slack_ts_time(ts: &str) -> Option<DateTime<Utc>> {
 }
 
 fn replies_to_owner(conversation: &Conversation, now: DateTime<Utc>) -> bool {
-    let messages = OWNER_MESSAGES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    messages.iter().any(|message| {
+    let replies = |message: &OwnerMessage| {
         message.platform == conversation.platform
             && message.channel == conversation.channel
             && (now - message.at).abs() <= OWNER_REPLY_GRACE
@@ -101,7 +100,8 @@ fn replies_to_owner(conversation: &Conversation, now: DateTime<Utc>) -> bool {
                 None => true,
                 Some(thread) => message.thread.as_deref() == Some(thread) || message.ts == thread,
             }
-    })
+    };
+    OWNER_MESSAGES.with(|messages| messages.iter().any(replies))
 }
 
 #[derive(Clone)]
@@ -307,7 +307,7 @@ pub fn collapse_text(texts: &[String]) -> String {
     text
 }
 
-static GLOBAL: Mutex<Option<Arc<RateCap>>> = Mutex::new(None);
+static GLOBAL: BotSlot<Arc<RateCap>> = BotSlot::new();
 
 #[cfg(all(test, feature = "hub-slack"))]
 tokio::task_local! {
@@ -324,10 +324,7 @@ fn current() -> Option<Arc<RateCap>> {
     }
     #[cfg(not(test))]
     {
-        GLOBAL
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        GLOBAL.get()
     }
 }
 
@@ -335,9 +332,7 @@ fn current() -> Option<Arc<RateCap>> {
 /// A later call (a new hub generation) replaces the cap; aborting the task stops the flushing.
 pub async fn serve(pool: SqlitePool) {
     let cap = Arc::new(RateCap::new(pool));
-    *GLOBAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cap.clone());
+    GLOBAL.set(cap.clone());
     let mut every = tokio::time::interval(FLUSH_EVERY);
     loop {
         every.tick().await;

@@ -14321,7 +14321,7 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         )
         // Supervisor chat (plan goat-supervisor-lease-chat-ui). The two peer routes are
         // end-to-end only (`relay_server::E2E_ONLY_ROUTES`); the device routes below them are the
-        // phone's and CarPlay's, admitted by the relay's `allowed_http_route`.
+        // phone's and CarPlay's.
         .route(
             "/api/v1/supervisor/peer/chat",
             post(supervisor_chat_peer_api::http_peer_chat).layer(

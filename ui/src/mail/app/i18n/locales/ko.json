@@ -45,6 +45,7 @@
     "newFolderPlaceholder": "새 폴더 이름",
     "folderActions": "{{name}} 작업",
     "deleteSavedSearch": "{{name}} 삭제",
+    "copyEmail": "{{email}} 복사",
     "views": "보기",
     "collapseItem": "{{name}} 접기",
     "expandItem": "{{name}} 펼치기",

@@ -13,7 +13,6 @@
 //! model id without running a turn (summary pricing, the mail brief's direct completion).
 use std::collections::BTreeMap;
 use std::process::Stdio;
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -45,7 +44,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long [`default_model`] reuses one probe answer.
 const DEFAULT_MODEL_TTL: Duration = Duration::from_secs(600);
 /// When [`default_model`] last probed, and what it found.
-type CachedModel = Option<(Instant, Option<String>)>;
+type CachedModel = (Instant, Option<String>);
 
 /// The retired model keys `env` still holds, in key order.
 pub fn retired_keys_in(env: &BTreeMap<String, String>) -> Vec<String> {
@@ -112,7 +111,7 @@ pub fn models_from(state: &Value, settings: &Value) -> Result<MhcModels, String>
 /// Asks the mhc the hub launches which model it resolves to, and reads the fallback chain it
 /// walks for that model. Launches mhc once; no model call is made.
 pub async fn probe() -> Result<MhcModels, String> {
-    let (binary, settings) = tokio::task::spawn_blocking(|| {
+    let (binary, settings) = crate::running_bot::spawn_blocking(|| {
         let settings = crate::meta::supervisor::agent_dir()
             .and_then(|dir| std::fs::read(dir.join("settings.json")).ok())
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -217,16 +216,10 @@ pub async fn recorded(pool: &SqlitePool) -> sqlx::Result<Option<ModelProbe>> {
 /// mhc's default model (`provider/model`), probed at most once per [`DEFAULT_MODEL_TTL`].
 /// `None` when mhc could not be asked; the failure is logged.
 pub async fn default_model() -> Option<String> {
-    static CACHE: OnceLock<Mutex<CachedModel>> = OnceLock::new();
-    let cache = CACHE.get_or_init(Mutex::default);
-    let lock = || {
-        cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    };
-    if let Some((at, model)) = lock().as_ref() {
+    static CACHE: crate::running_bot::BotSlot<CachedModel> = crate::running_bot::BotSlot::new();
+    if let Some((at, model)) = CACHE.get() {
         if at.elapsed() < DEFAULT_MODEL_TTL {
-            return model.clone();
+            return model;
         }
     }
     let model = match probe().await {
@@ -236,7 +229,7 @@ pub async fn default_model() -> Option<String> {
             None
         }
     };
-    *lock() = Some((Instant::now(), model.clone()));
+    CACHE.set((Instant::now(), model.clone()));
     model
 }
 

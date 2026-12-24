@@ -22,8 +22,12 @@ export type TranscriptSource = {
  * `load` null means there is no source yet (no host pinned): no rows. `version` changes whenever
  * the host heard the supervisor change, which reads what was stored since.
  */
+const NO_MESSAGES: readonly TranscriptMessage[] = [];
+
 export function useTranscript(load: TranscriptPageLoader | null, version?: unknown): TranscriptSource {
-  const [messages, setMessages] = useState<readonly TranscriptMessage[]>([]);
+  // Rows are tagged with their source, so another source's rows are never drawn, not even once.
+  const [held, setHeld] = useState<{ load: TranscriptPageLoader | null; messages: readonly TranscriptMessage[] }>({ load, messages: [] });
+  const messages = held.load === load ? held.messages : NO_MESSAGES;
   const loadRef = useRef(load);
   loadRef.current = load;
   const messagesRef = useRef<readonly TranscriptMessage[]>([]);
@@ -46,7 +50,7 @@ export function useTranscript(load: TranscriptPageLoader | null, version?: unkno
         const seen = new Set(messagesRef.current.map((message) => message.id));
         const next = [...messagesRef.current, ...got.messages.filter((message) => !seen.has(message.id))];
         messagesRef.current = next;
-        setMessages(next);
+        setHeld({ load: current, messages: next });
         return true;
       } catch {
         return false;
@@ -66,7 +70,6 @@ export function useTranscript(load: TranscriptPageLoader | null, version?: unkno
     generation.current += 1;
     cursorRef.current = 0;
     messagesRef.current = [];
-    setMessages((previous) => (previous.length === 0 ? previous : []));
   }, [load]);
 
   useEffect(() => {

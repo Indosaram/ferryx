@@ -122,13 +122,13 @@ fn memory_file_sessions(home: &Path, max_paragraphs: usize) -> Vec<ImportSession
 
 /// The owner turns of the most recent sessions across SESSION_PROVIDERS, newest first. A fork
 /// or child session (an entry with a parent), a sidechain stored under a `subagents`
-/// directory and a session run in the hub workspace (the legacy Slack bot's) are skipped:
+/// directory and a session run in a hub workspace (a bot's own, [`in_hub_workspace`]) are skipped:
 /// their user turns are another agent's or the hub's prompts, not the owner's.
 /// Each provider is read right after its own search, because a search replaces the history's
 /// entry locators and a later read of an earlier provider's entry would find nothing.
 fn recent_sessions(
     roots: Vec<(CanonicalProvider, PathBuf)>,
-    hub_workspace: &Path,
+    configured_workspace: Option<&Path>,
     max_sessions: usize,
 ) -> Vec<ImportSession> {
     let roots: Vec<_> = roots
@@ -144,7 +144,7 @@ fn recent_sessions(
         while let Ok(page) = history.search(wire, None, "", cursor.as_deref(), PAGE) {
             entries.extend(page.items.into_iter().filter(|entry| {
                 entry.parent_id.is_none()
-                    && !Path::new(&entry.cwd).starts_with(hub_workspace)
+                    && !in_hub_workspace(&entry.cwd, configured_workspace)
                     && !history.source_path(&entry.entry_key).is_some_and(|path| {
                         path.components()
                             .any(|part| part.as_os_str() == "subagents")
@@ -202,30 +202,11 @@ pub(crate) async fn seed_owner_memory(
     seed_with_roots(pool, principal, home, roots, None).await
 }
 
-/// The hub workspace where legacy Slack turns run, resolved by the same ungated rule the bot
-/// uses ([`ferryx_hub::hub_env::workspace_root_from`]): `configured_root`
-/// (`OMON_WORKSPACE_ROOT`), else `workspace` in the default bot's home. Every bot session runs
-/// under it, with or without a persona.
-///
-/// Without `hub-slack`/`hub-discord` the Slack connector is not compiled, so the same rule is
-/// applied here: seeding still has to know where the hub keeps its sessions.
-#[cfg(any(feature = "hub-slack", feature = "hub-discord"))]
-fn hub_workspace(configured_root: Option<String>, home: &Path) -> PathBuf {
-    ferryx_hub::hub_env::workspace_root_from(configured_root, Some(home))
-        .unwrap_or_else(|| default_workspace(home))
-}
-
-#[cfg(not(any(feature = "hub-slack", feature = "hub-discord")))]
-fn hub_workspace(configured_root: Option<String>, home: &Path) -> PathBuf {
-    configured_root
-        .filter(|value| !value.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| default_workspace(home))
-}
-
-fn default_workspace(home: &Path) -> PathBuf {
-    ferryx_hub::supervisor_home::supervisor_home_in(home, &super::hosted_bot_or_default())
-        .join(ferryx_hub::supervisor_home::WORKSPACE_DIR)
+/// Whether a session in `cwd` is a supervisor bot's own: under `configured` (the hosted bot's
+/// `OMON_WORKSPACE_ROOT`), or in the workspace of any bot this machine hosted.
+fn in_hub_workspace(cwd: &str, configured: Option<&Path>) -> bool {
+    configured.is_some_and(|root| Path::new(cwd).starts_with(root))
+        || ferryx_hub::supervisor_home::hub_workspace_span(&cwd.replace('\\', "/")).is_some()
 }
 
 /// The result of the blocking session read. A read that panicked or was cancelled is an error,
@@ -256,10 +237,12 @@ pub(crate) async fn seed_with_roots(
     let joined = tokio::task::spawn_blocking(move || {
         let configured_root =
             configured_root.unwrap_or_else(|| ferryx_hub::hub_env::var("OMON_WORKSPACE_ROOT").ok());
-        let hub_workspace = hub_workspace(configured_root, &home);
+        let configured_workspace = configured_root
+            .filter(|value| !value.trim().is_empty())
+            .map(PathBuf::from);
         (
             memory_file_sessions(&home, file_bounds.max_turns_per_session),
-            recent_sessions(roots, &hub_workspace, bounds.max_sessions),
+            recent_sessions(roots, configured_workspace.as_deref(), bounds.max_sessions),
         )
     })
     .await;
@@ -451,6 +434,12 @@ mod tests {
                 "default persona",
                 None,
                 default_root.join("agents").join("bot-ops"),
+            ),
+            (
+                "another bot of this machine",
+                None,
+                home.path()
+                    .join(".ferryx/hubs/work/workspace/agents/bot-ops"),
             ),
             (
                 "configured persona",

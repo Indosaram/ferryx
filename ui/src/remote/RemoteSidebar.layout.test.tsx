@@ -1,8 +1,16 @@
 // Phone widths stack one section per machine; an offline machine must not take an equal share of
 // the height from the machine the user can open.
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { BotSwitcher } from "../components/supervisorBots/BotSwitcher";
+import type { SidebarViewId } from "../components/sidebar/SidebarViewTabs";
+import { resetSelectedBotForTest, selectBot } from "../lib/supervisorBots";
+import { createSupervisorFrameBus } from "./home/machineSupervisorSources";
+import type { SupervisorMachineView } from "./home/phoneHomeModel";
+import type { SupervisorFetch } from "./remoteSupervisor";
+import { usePhoneBots } from "./supervisorPanel/phoneBots";
 import { assignSessionsToWorktrees, listedWorktreeSessions, RemoteSidebar } from "./RemoteSidebar";
 import { sidebarModelFixture } from "./remoteSidebarTestUtils";
 import type { RemoteSessionInventoryEntry } from "./remoteSessionInventory";
@@ -32,6 +40,74 @@ afterEach(() => {
   cleanup();
   // Folds persist per machine id in session storage; never let one test's fold reach the next.
   sessionStorage.clear();
+});
+
+describe("supervisor view with a computer off (desktop width)", () => {
+  type Phone = ReturnType<typeof usePhoneBots>;
+  const bots = [
+    { supervisorId: "default", name: "default", holder: null, hostedBy: [], hostedHere: false },
+    { supervisorId: "work", name: "work", holder: { machineId: "box", label: "box" }, hostedBy: ["box"], hostedHere: true },
+  ];
+  const machine = (machineId: string, on: boolean): SupervisorMachineView =>
+    ({ machineId, label: machineId, state: on ? "ok" : "offline", snapshot: null, error: null });
+  const boxFetch: SupervisorFetch = async () => ({ status: 200, body: JSON.stringify({ machineId: "box", hostedBot: "work", bots }) });
+  const bus = createSupervisorFrameBus();
+  let phone: Phone;
+
+  function Screen({ macOn, boxOn }: { readonly macOn: boolean; readonly boxOn: boolean }) {
+    const [view, setView] = useState<SidebarViewId>("supervisor");
+    phone = usePhoneBots({
+      enabled: true,
+      machines: [machine("mac", macOn), machine("box", boxOn)],
+      holderId: boxOn ? "box" : null,
+      fetchFor: (id) => (id === "box" && boxOn ? boxFetch : null),
+      bus,
+    });
+    const content = (
+      <>
+        {phone.view && phone.bot && phone.directory ? (
+          <BotSwitcher view={phone.view} shownId={phone.bot.id} directory={phone.directory} onChanged={phone.reload} here={phone.here} />
+        ) : null}
+        <input aria-label="Message" />
+      </>
+    );
+    return (
+      <RemoteSidebar
+        sections={[section("mac", macOn ? "ok" : "offline", macOn), section("box", boxOn ? "ok" : "offline", boxOn)]}
+        density="compact" pending={null} onSelect={() => undefined} onRetrySection={() => undefined}
+        view={view} onViewChange={setView} supervisor={{ content }}
+      />
+    );
+  }
+
+  afterEach(resetSelectedBotForTest);
+
+  it("keeps the tab, the bots and an open chat while the first computer is off and when it returns", async () => {
+    act(() => selectBot("work"));
+    const { rerender } = render(<Screen macOn={false} boxOn />);
+    expect(screen.getByRole("tab", { name: /Supervisor/ })).toHaveAttribute("aria-selected", "true");
+    expect(await screen.findByTestId("supervisor-bot-switcher")).toHaveTextContent("work");
+    await waitFor(() => expect(phone.servingId).toBe("box"));
+
+    const chat = screen.getByRole("textbox", { name: "Message" });
+    fireEvent.change(chat, { target: { value: "half a sentence" } });
+    rerender(<Screen macOn boxOn />);
+    expect(screen.getByRole("textbox", { name: "Message" })).toBe(chat);
+    expect(chat).toHaveValue("half a sentence");
+    expect(phone.servingId).toBe("box");
+
+    rerender(<Screen macOn={false} boxOn />);
+    fireEvent.click(screen.getByRole("tab", { name: /Worktrees/ }));
+    expect(screen.getByText("Can't reach this computer right now.")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeVisible();
+    expect(screen.getAllByTestId("remote-sidebar-section")).toHaveLength(2);
+  });
+
+  it("says the computer cannot be reached when all are off", () => {
+    render(<Screen macOn={false} boxOn={false} />);
+    expect(screen.queryByRole("tab")).toBeNull();
+    expect(screen.getByText("Can't reach this computer right now.")).toBeVisible();
+  });
 });
 
 describe("remote sidebar failure rows", () => {

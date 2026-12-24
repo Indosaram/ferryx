@@ -65,13 +65,14 @@ impl SummaryConfig {
     }
 }
 
-/// Whether the owner opted in right now: the process environment first, then the hub env file
-/// read again (not the cached [`crate::hub_env::file_env`]), so a switch written by
+/// Whether the owner opted in right now, as the active bot reads its settings
+/// ([`crate::hub_env::var_for`]), with the hub env file read again (not the cached [`crate::hub_env::file_env`]), so a switch written by
 /// [`set_enabled`] applies without a daemon restart. Blocking: reads the hub env file.
 pub fn enabled_now() -> bool {
-    let process = std::env::var(ENABLE_KEY).ok();
-    let raw = process.or_else(|| crate::hub_env::read_file_env().get(ENABLE_KEY).cloned());
-    enabled_from(raw.as_deref())
+    let bot = crate::hub_env::active_bot();
+    let file = crate::hub_env::read_file_env();
+    let raw = crate::hub_env::var_for(ENABLE_KEY, &bot, &file, |key| std::env::var(key));
+    enabled_from(raw.ok().as_deref())
 }
 
 /// Writes the opt-in switch to the hub env file (`1` or `0`). A process environment value still

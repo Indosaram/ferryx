@@ -1,0 +1,83 @@
+{
+  "relay_host": "linux",
+  "relay_port": 28787,
+  "chat_port": 28901,
+  "hosts": {
+    "linux": {
+      "ssh": "psl-linux",
+      "ssh_config": "~/.cache/psl-t9/ssh_config",
+      "root": "/home/user/code/ferryx-wt/.evidence/per-supervisor-lease/linux",
+      "bin_dir": "/home/user/code/ferryx-wt/.evidence/per-supervisor-lease/bin/862faa6fe",
+      "mhc_dir": "/home/user/code/ferryx-wt/.evidence/per-supervisor-lease/bin/mhc-c96c2bfe6",
+      "bin": {
+        "daemon": "{bin_dir}/ferryx-cli",
+        "cli": "{bin_dir}/ferryx-cli",
+        "relay": "{bin_dir}/ferryx-relay",
+        "ui_dist": "{bin_dir}/ui-dist",
+        "mhc": "{mhc_dir}/mhc",
+        "playwright": "/home/user/code/ferryx/ui/node_modules/playwright-core",
+        "chromium": "/home/user/.cache/ms-playwright/chromium-1255/chrome-linux64/chrome"
+      },
+      "wrap": [
+        "env",
+        "HOME=/home/user",
+        "PATH=/home/user/.bun/bin:/usr/local/bin:/usr/bin:/bin"
+      ]
+    },
+    "mac": {
+      "os": "darwin",
+      "root": "/Volumes/T9-Mac/project/ferryx-wt/.evidence/psl-mac",
+      "bin_dir": "/Volumes/T9-Mac/project/ferryx-wt/.evidence/per-supervisor-lease/bin/b66680589",
+      "mhc_dir": "/Volumes/T9-Mac/project/ferryx-wt/.evidence/per-supervisor-lease/bin/mhc-c96c2bfe6",
+      "bin": {
+        "daemon": "{bin_dir}/ferryx-cli",
+        "cli": "{bin_dir}/ferryx-cli",
+        "mhc": "{mhc_dir}/mhc"
+      }
+    },
+    "maho-win": {
+      "ssh": "maho-win",
+      "os": "windows",
+      "python": "python",
+      "root": "C:/Users/sook/ferryx-wt/.evidence/per-supervisor-lease/maho-win",
+      "bin_dir": "C:/Users/sook/ferryx-wt/.evidence/per-supervisor-lease/bin/844c56ea6",
+      "mhc_dir": "C:/Users/sook/ferryx-wt/.evidence/per-supervisor-lease/bin/mhc-c96c2bfe6",
+      "bin": {
+        "daemon": "{bin_dir}/ferryx-cli.exe",
+        "cli": "{bin_dir}/ferryx-cli.exe",
+        "mhc": "{mhc_dir}/mhc.exe"
+      }
+    }
+  },
+  "machines": {
+    "a": {
+      "host": "linux",
+      "gateway_port": 28831,
+      "gate_port": 28811,
+      "tracker_port": 28950
+    },
+    "b": {
+      "host": "mac",
+      "gateway_port": 28832,
+      "tracker_port": 28951
+    },
+    "c": {
+      "host": "linux",
+      "gateway_port": 28833,
+      "gate_port": 28813,
+      "tracker_port": 28952
+    },
+    "d": {
+      "host": "linux",
+      "gateway_port": 28834,
+      "gate_port": 28814,
+      "tracker_port": 28953
+    },
+    "w": {
+      "host": "maho-win",
+      "gateway_port": 43954,
+      "tracker_port": 28972,
+      "autocrlf": true
+    }
+  }
+}

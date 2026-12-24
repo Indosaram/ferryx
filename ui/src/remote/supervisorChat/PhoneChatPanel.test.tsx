@@ -117,27 +117,20 @@ describe("PhoneChatPanel", () => {
     expect(within(screen.getByTestId("phone-chat-harness-sheet")).queryByRole("textbox")).toBeNull();
   });
 
-  it("forwards bots, bot switch callback, and decision shelf items to SupervisorChatSurface", () => {
-    const onSelectBot = vi.fn();
+  it("hands SupervisorChatSurface the shown bot's client and the decision shelf items", () => {
     const onAction = vi.fn();
-    const bots = [{ supervisorId: "default", name: "Primary", hostLabel: "Studio", runningCount: 1, waitingCount: 2 }];
     const decisionItems = [createApprovalShelfItem("ap-1", "Allow command?", { onAction })];
 
     render(
       <PhoneChatPanel
-        chat={chatInputs([fakeMachine("mach-holder", "Studio", {})], "mach-holder")}
+        chat={{ ...chatInputs([fakeMachine("mach-holder", "Studio", {})], "mach-holder"), botId: "work" }}
         variant="phone"
-        bots={bots}
-        activeBotId="default"
-        onSelectBot={onSelectBot}
         decisionItems={decisionItems}
       />,
     );
 
     const props = lastSurface();
-    expect(props.bots).toEqual(bots);
-    expect(props.activeBotId).toBe("default");
-    expect(props.onSelectBot).toBe(onSelectBot);
+    expect(props.client.botId).toBe("work");
     expect(props.decisionItems).toEqual(decisionItems);
   });
 });

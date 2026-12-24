@@ -3,6 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, Notify};
@@ -12,6 +13,11 @@ use super::ops::{ActivityState, ChatEvent};
 /// Maximum number of finished (`completed` / `cancelled`) entries retained for idempotent
 /// `cancel_turn` lookups before the oldest finished entries are evicted.
 pub const MAX_FINISHED_ENTRIES: usize = 1024;
+
+/// How long, and how many, stops of turns that have not registered yet are kept: a send is still
+/// being forwarded or its attachments decoded when its stop arrives.
+const EARLY_STOP_TTL: Duration = Duration::from_secs(120);
+const MAX_EARLY_STOPS: usize = 256;
 
 /// Result of attempting to cancel an in-flight supervisor chat turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +56,19 @@ struct TurnEntry {
 struct RegistryState {
     entries: HashMap<(String, String), TurnEntry>,
     finished_order: VecDeque<(String, String)>,
+    /// Stops that arrived before their turn, oldest first.
+    early_stops: VecDeque<((String, String), Instant)>,
+}
+
+fn expire_early_stops_locked(state: &mut RegistryState) {
+    while state
+        .early_stops
+        .front()
+        .is_some_and(|(_, at)| at.elapsed() >= EARLY_STOP_TTL)
+        || state.early_stops.len() > MAX_EARLY_STOPS
+    {
+        state.early_stops.pop_front();
+    }
 }
 
 fn evict_finished_locked(state: &mut RegistryState) {
@@ -145,6 +164,27 @@ impl TurnCancelHandle {
     }
 }
 
+/// A turn registered on the process-wide registry for as long as it runs: dropping it, on any
+/// path out of the turn (a refusal, an error, a panic), marks the turn finished.
+pub(crate) struct RunningTurn(TurnCancelHandle);
+
+impl RunningTurn {
+    pub(crate) fn enter(thread_id: &str, request_id: &str) -> Self {
+        Self(registry().register(thread_id, request_id))
+    }
+
+    /// Resolves once the owner stopped this turn.
+    pub(crate) async fn stopped(&self) {
+        self.0.cancelled().await;
+    }
+}
+
+impl Drop for RunningTurn {
+    fn drop(&mut self) {
+        self.0.mark_completed();
+    }
+}
+
 /// Thread-safe in-memory registry tracking active and recently finished turns by
 /// `(thread_id, request_id)`.
 #[derive(Clone, Default)]
@@ -162,12 +202,22 @@ impl TurnCancellationRegistry {
         let flag = Arc::new(AtomicBool::new(false));
         let notify = Arc::new(Notify::new());
         let key = (thread_id.to_owned(), request_id.to_owned());
-        let entry = TurnEntry {
+        let mut entry = TurnEntry {
             lifecycle: TurnLifecycle::Running,
             flag: Arc::clone(&flag),
             notify: Arc::clone(&notify),
         };
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        expire_early_stops_locked(&mut state);
+        if let Some(index) = state
+            .early_stops
+            .iter()
+            .position(|(stopped, _)| *stopped == key)
+        {
+            state.early_stops.remove(index);
+            entry.lifecycle = TurnLifecycle::Cancelling;
+            flag.store(true, Ordering::SeqCst);
+        }
         state.entries.insert(key, entry);
         evict_finished_locked(&mut state);
         drop(state);
@@ -207,15 +257,23 @@ impl TurnCancellationRegistry {
     /// Idempotently requests cancellation for `(thread_id, request_id)`.
     ///
     /// - Running -> transitions to `cancelling`, wakes waiters, returns `{ cancelled: true, status: "cancelling" }`.
+    /// - A turn not registered yet is stopped when it registers within [`EARLY_STOP_TTL`]: the first
+    ///   call answers as for a running turn.
     /// - Repeated calls or calls after completion return `{ cancelled: false, status: ... }` without error.
     pub fn cancel_turn(&self, thread_id: &str, request_id: &str) -> CancelTurnResult {
         let key = (thread_id.to_owned(), request_id.to_owned());
         let notify = {
             let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            expire_early_stops_locked(&mut state);
             let Some(entry) = state.entries.get_mut(&key) else {
+                let first = !state.early_stops.iter().any(|(stopped, _)| *stopped == key);
+                if first {
+                    state.early_stops.push_back((key, Instant::now()));
+                    expire_early_stops_locked(&mut state);
+                }
                 return CancelTurnResult {
-                    cancelled: false,
-                    status: "not_running".to_owned(),
+                    cancelled: first,
+                    status: TurnLifecycle::Cancelling.as_str().to_owned(),
                 };
             };
             match entry.lifecycle {
@@ -310,15 +368,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cancel_unknown_turn_is_idempotent_not_running() {
+    fn a_stop_that_precedes_its_turn_stops_it_when_it_registers() {
         let reg = TurnCancellationRegistry::new();
+        let first = reg.cancel_turn("thr-1", "req-early");
         assert_eq!(
-            reg.cancel_turn("thr-1", "req-missing"),
-            CancelTurnResult {
-                cancelled: false,
-                status: "not_running".to_owned(),
-            }
+            (first.cancelled, first.status.as_str()),
+            (true, "cancelling")
         );
+        let again = reg.cancel_turn("thr-1", "req-early");
+        assert_eq!(
+            (again.cancelled, again.status.as_str()),
+            (false, "cancelling")
+        );
+
+        assert!(!reg.register("thr-1", "req-other").is_cancelled());
+        assert!(reg.register("thr-1", "req-early").is_cancelled());
+        reg.mark_completed("thr-1", "req-early");
+        assert_eq!(reg.cancel_turn("thr-1", "req-early").status, "cancelled");
     }
 
     #[test]

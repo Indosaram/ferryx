@@ -3,19 +3,20 @@
 // which groups this browser folded and which row is being attached right now.
 import { isTauri } from "@tauri-apps/api/core";
 import { ChevronDown, ChevronRight, Eye, GitBranch, LoaderCircle, SquarePen, Terminal } from "lucide-react";
-import { Fragment, useEffect, useId, useRef, useState, type ComponentProps, type ReactNode } from "react";
+import { Fragment, useEffect, useId, useRef, useState, type ComponentProps, type MouseEvent, type ReactNode } from "react";
 import { SidebarHoverCardProvider, sidebarActivityLabel, useSidebarHoverCardTrigger } from "../components/sidebar/SidebarHoverCard";
 
 import { SIDEBAR_EMPTY_TEXT } from "../components/sidebar/sidebarLabels";
 import { filterSidebarModel, sidebarLiveState } from "../components/sidebar/sidebarModel";
 import type { SidebarModel, SidebarProjectNode, SidebarRowLive, SidebarWorktreeNode } from "../components/sidebar/sidebarModel";
 import { SidebarFilter } from "../components/sidebar/SidebarFilter";
-import { SidebarView } from "../components/sidebar/SidebarView";
-import type { SidebarViewId } from "../components/sidebar/SidebarViewTabs";
+import { SidebarSupervisorRegion, SidebarView } from "../components/sidebar/SidebarView";
+import { SidebarViewTabs, type SidebarViewId } from "../components/sidebar/SidebarViewTabs";
 import { SidebarWorktreeRow, type SidebarDensity } from "../components/sidebar/SidebarWorktreeRow";
+import { WorktreeActionsButton } from "../components/sidebar/WorktreeActionsButton";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { cn } from "../lib/cn";
-import { openContextMenu, type NativeMenuEntry } from "../lib/contextMenu";
+import { openContextMenu, type NativeMenuEntry, type NativeMenuPoint } from "../lib/contextMenu";
 import { openExternalUrl } from "../lib/browserTauri";
 import { isMonochromeAgentLogo, resolveAgentLogo } from "../lib/agentIcon";
 import { isAbsoluteRemotePath, isPathWithinWorktree, normalizeRemotePath, type RemoteSessionInventoryEntry } from "./remoteSessionInventory";
@@ -843,6 +844,11 @@ function PhoneThreadList({ sections, sidebar, query }: {
   );
 }
 
+/** A project of one SSH member, which the desktop draws as one root row (`isStandaloneRemoteGroup`). */
+function isLoneSshProject(project: SidebarProjectNode): boolean {
+  return project.members.length === 1 && project.members[0]?.kind === "ssh";
+}
+
 function MachineSection({ section, sidebar, first, heading, sharedQuery }: SectionProps) {
   const [collapsed, setCollapsed] = useState<string[] | null>(() => readCollapsed(section.machineId));
   const [ownQuery, setQuery] = useState("");
@@ -862,6 +868,29 @@ function MachineSection({ section, sidebar, first, heading, sharedQuery }: Secti
   const locked = sidebar.pending !== null;
   const select = (project: SidebarProjectNode, node: SidebarWorktreeNode) => {
     if (!locked) sidebar.onSelect({ machineId: section.machineId, project, node });
+  };
+  const openRowMenu = (project: SidebarProjectNode, node: SidebarWorktreeNode, position: NativeMenuPoint) => {
+    menuAbortRef.current?.abort();
+    const controller = new AbortController();
+    menuAbortRef.current = controller;
+    const items: NativeMenuEntry[] = [
+      { kind: "item", id: "open", label: "Open Worktree", enabled: !locked && !node.stale },
+      { kind: "item", id: "copy-path", label: "Copy Path" },
+      ...(sidebar.onDeleteWorktree && node.worktreeSlug && node.worktreeSlug !== "main" && !node.stale
+        ? [{ kind: "separator" as const }, { kind: "item" as const, id: "delete", label: "Delete Worktree", enabled: !locked, destructive: true }]
+        : []),
+    ];
+    void openContextMenu(
+      "cmd_native_sidebar_context_menu",
+      items,
+      position,
+      (id) => {
+        if (id === "open" && !locked && !node.stale) select(project, node);
+        else if (id === "copy-path") void copyTextToClipboard(node.path);
+        else if (id === "delete" && !locked) sidebar.onDeleteWorktree?.({ machineId: section.machineId, project, node });
+      },
+      { signal: controller.signal, ariaLabel: `Worktree actions for ${node.label}` },
+    ).catch(() => undefined);
   };
   const notSynced = sidebarNotSynced(section.model);
   // The same derivation and filter the desktop Sidebar applies.
@@ -936,35 +965,19 @@ function MachineSection({ section, sidebar, first, heading, sharedQuery }: Secti
                   : {})}
                 hoverDetail={node.stale ? "Out of date: reconnect to open this worktree." : node.path}
                 onSelect={() => { if (locked || node.stale) return; select(project, node); }}
-                onContextMenu={
-                  touch
-                    ? undefined
-                    : (event) => {
+                {...(touch
+                  ? {}
+                  : {
+                      onContextMenu: (event: MouseEvent) => {
                         event.preventDefault();
                         event.stopPropagation();
-                        menuAbortRef.current?.abort();
-                        const controller = new AbortController();
-                        menuAbortRef.current = controller;
-                        const items: NativeMenuEntry[] = [
-                          { kind: "item", id: "open", label: "Open Worktree", enabled: !locked && !node.stale },
-                          { kind: "item", id: "copy-path", label: "Copy Path" },
-                          ...(sidebar.onDeleteWorktree && node.worktreeSlug && node.worktreeSlug !== "main" && !node.stale
-                            ? [{ kind: "separator" as const }, { kind: "item" as const, id: "delete", label: "Delete Worktree", enabled: !locked, destructive: true }]
-                            : []),
-                        ];
-                        void openContextMenu(
-                          "cmd_native_sidebar_context_menu",
-                          items,
-                          { x: event.clientX, y: event.clientY },
-                          (id) => {
-                            if (id === "open" && !locked && !node.stale) select(project, node);
-                            else if (id === "copy-path") void copyTextToClipboard(node.path);
-                            else if (id === "delete" && !locked) sidebar.onDeleteWorktree?.({ machineId: section.machineId, project, node });
-                          },
-                          { signal: controller.signal, ariaLabel: `Worktree actions for ${node.label}` },
-                        ).catch(() => undefined);
-                      }
-                }
+                        openRowMenu(project, node, { x: event.clientX, y: event.clientY });
+                      },
+                      // The desktop draws a lone SSH project as one plain row without actions.
+                      ...(isLoneSshProject(project)
+                        ? {}
+                        : { trailing: <WorktreeActionsButton onOpen={(position) => openRowMenu(project, node, position)} /> }),
+                    })}
               />
             </div>
           )}
@@ -976,7 +989,8 @@ function MachineSection({ section, sidebar, first, heading, sharedQuery }: Secti
 }
 
 /**
- * One SidebarView per machine; the view tabs and the Supervisor panel ride on the first section.
+ * One SidebarView per machine. At desktop width the view tabs and the Supervisor panel stand above
+ * the machines; on touch they ride on the first section.
  * Touch (the phone): one filter for the page and one scroller with sticky machine headings,
  * instead of a filter and a scroller per machine.
  */
@@ -986,8 +1000,14 @@ export function RemoteSidebar(sidebar: RemoteSidebarProps) {
   const hasExternalFilter = sidebar.externalFilter !== undefined;
   const query = sidebar.externalFilter ? sidebar.externalFilter.query : ownQuery;
   const selectedMachineId = sidebar.externalFilter ? sidebar.externalFilter.selectedMachineId : ownSelectedMachineId;
-  const allSections = sidebar.view === "worktrees" ? sidebar.sections : sidebar.sections.slice(0, 1);
   const touch = sidebar.density === "touch";
+  // At desktop width the tabs and the panel belong to no computer: the panel already reads whichever
+  // host serves the supervisor, so one computer going off or coming back must not take it away or
+  // remount an open chat. With no list at all, the first computer's message shows instead.
+  const sharedPanel = !touch && sidebar.supervisor && sidebar.onViewChange && sidebar.sections.some((section) => section.model && section.signals)
+    ? { content: sidebar.supervisor.content, onViewChange: sidebar.onViewChange }
+    : null;
+  const allSections = sidebar.view === "worktrees" || sharedPanel ? sidebar.sections : sidebar.sections.slice(0, 1);
   const groupedTouch = touch && sidebar.groupedTouch === true;
   const onlineSectionCount = allSections.filter((section) => section.state !== "offline").length;
   const showInlineFilterControls = !groupedTouch && !hasExternalFilter;
@@ -1020,11 +1040,23 @@ export function RemoteSidebar(sidebar: RemoteSidebarProps) {
       key={section.machineId}
       section={section}
       sidebar={sidebar}
-      first={index === 0}
+      first={index === 0 && !sharedPanel}
       heading={heading}
       {...(touch ? { sharedQuery: query } : {})}
     />
   ));
+  if (sharedPanel) {
+    const supervising = sidebar.view === "supervisor";
+    return (
+      <SidebarHoverCardProvider>
+        {sidebar.status}
+        <SidebarViewTabs view={sidebar.view} onViewChange={sharedPanel.onViewChange} padTop />
+        <SidebarSupervisorRegion active={supervising}>{sharedPanel.content}</SidebarSupervisorRegion>
+        {/* Hidden, not unmounted: each computer's filter survives a look at the panel. */}
+        <div hidden={supervising || undefined} className={supervising ? "hidden" : "contents"}>{list}</div>
+      </SidebarHoverCardProvider>
+    );
+  }
   if (!touch) return <SidebarHoverCardProvider>{list}</SidebarHoverCardProvider>;
   return (
     <SidebarHoverCardProvider>

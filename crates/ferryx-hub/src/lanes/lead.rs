@@ -1,22 +1,17 @@
 //! omo-gateway's lead: the owner's Slack DM session (`runtime_config::default_lead`, set at boot
 //! from `slack::home::owner_dm_key`). Lane events, the action loop and owner alerts address it,
 //! and routine events go to the home channel session (`slack::home::report_key`).
-use std::sync::OnceLock;
-
 use sqlx::SqlitePool;
 
 use crate::chat::session::SessionKey;
+use crate::running_bot::BotSlot;
 
-static DEFAULT_LEAD: OnceLock<String> = OnceLock::new();
+static DEFAULT_LEAD: BotSlot<String> = BotSlot::new();
 
-pub fn set_default_lead(lead: String) -> bool {
-    DEFAULT_LEAD.set(lead).is_ok()
-}
-
-/// The boot-resolved lead, then `OMON_LANE_DEFAULT_LEAD`, then `fallback`.
+/// The lead [`resolve`] found for the running bot, then `OMON_LANE_DEFAULT_LEAD`, then `fallback`.
 pub fn default_lead_or(fallback: &str) -> String {
     if let Some(lead) = DEFAULT_LEAD.get() {
-        return lead.clone();
+        return lead;
     }
     crate::hub_env::var("OMON_LANE_DEFAULT_LEAD")
         .ok()
@@ -61,7 +56,7 @@ pub async fn owner_dm_lead(
     known_owner_dm(pool, owner).await
 }
 
-/// Resolves the lead once per process like omo's boot (`set_default_lead`): the owner DM
+/// Resolves the lead once per running bot, as omo did at boot: the owner DM
 /// session, else `fallback`. Every caller after the first gets the same key. A Telegram
 /// `fallback` (a Telegram home: the owner's private chat) is the lead itself, unless
 /// `OMON_LANE_DEFAULT_LEAD` names another: there is no Slack DM to look up or open.
@@ -69,12 +64,12 @@ pub async fn resolve(pool: &SqlitePool, owner: &str, fallback: &str) -> String {
     static RESOLVING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _once = RESOLVING.lock().await;
     if let Some(lead) = DEFAULT_LEAD.get() {
-        return lead.clone();
+        return lead;
     }
     let configured = crate::hub_env::var("OMON_LANE_DEFAULT_LEAD").ok();
     if let Some(lead) = telegram_home_lead(fallback, configured.as_deref()) {
         tracing::info!(lead = %lead, "the owner's Telegram chat is the lead");
-        set_default_lead(lead.clone());
+        DEFAULT_LEAD.set(lead.clone());
         return lead;
     }
     #[cfg_attr(not(feature = "hub-slack"), allow(unused_mut))]
@@ -87,7 +82,7 @@ pub async fn resolve(pool: &SqlitePool, owner: &str, fallback: &str) -> String {
     match lead {
         Some(lead) => {
             tracing::info!(lead = %lead, "Slack owner DM is the lead");
-            set_default_lead(lead.clone());
+            DEFAULT_LEAD.set(lead.clone());
             lead
         }
         None => {

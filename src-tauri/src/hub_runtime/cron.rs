@@ -28,8 +28,7 @@ static CRON_POOL: std::sync::RwLock<Option<ferryx_hub::goals::SqlitePool>> =
     std::sync::RwLock::new(None);
 
 /// The newest pulled checkpoint whose definitions were merged, and when the holder created it.
-static MERGED_CHECKPOINT: std::sync::Mutex<Option<(String, Option<std::time::SystemTime>)>> =
-    std::sync::Mutex::new(None);
+static MERGED_CHECKPOINT: BotSlot<(String, Option<std::time::SystemTime>)> = BotSlot::new();
 
 /// How often a scheduler with unpinned jobs looks at the lease again while no holder is
 /// confirmed (besides every role change of the lease client).
@@ -346,11 +345,10 @@ impl HoldClock {
     }
 }
 
-static HOLD: std::sync::Mutex<Option<HoldClock>> = std::sync::Mutex::new(None);
+static HOLD: BotSlot<Option<HoldClock>> = BotSlot::new();
 
 fn with_hold<T>(f: impl FnOnce(&mut HoldClock) -> T) -> T {
-    let mut hold = HOLD.lock().unwrap_or_else(|e| e.into_inner());
-    f(hold.get_or_insert_with(|| HoldClock::armed(std::time::Instant::now())))
+    HOLD.with(|hold| f(hold.get_or_insert_with(|| HoldClock::armed(std::time::Instant::now()))))
 }
 
 /// Re-arms the claim hold (and wakes the scheduler) after this machine may have missed a
@@ -428,10 +426,7 @@ pub(super) async fn merge_pulled_definitions() {
     if !stored.pulled {
         return;
     }
-    let merged = MERGED_CHECKPOINT
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let merged = MERGED_CHECKPOINT.get();
     // Already merged: a re-armed hold still lifts if that checkpoint is fresh enough.
     if let Some((_, created)) = merged.filter(|(id, _)| *id == stored.id) {
         lift_hold_if_fresh(created);
@@ -444,8 +439,7 @@ pub(super) async fn merge_pulled_definitions() {
     let pinning = ferryx_hub::cron_pin::current();
     match ferryx_hub::cron_pin::merge_checkpoint(&pool, &archive, &pinning).await {
         Ok((changed, created)) => {
-            *MERGED_CHECKPOINT.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some((stored.id, created));
+            MERGED_CHECKPOINT.set((stored.id, created));
             if changed > 0 {
                 tracing::info!(changed, "the holder's cron job definitions were merged");
                 ferryx_hub::schedule::poke_scheduler();
@@ -492,9 +486,40 @@ pub(super) fn forget_cron_pool() {
     *CRON_POOL.write().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
+/// The runs of this daemon's hub, one set per thread under `cfg(test)`.
+pub(super) fn cron_runs() -> &'static ferryx_hub::lifecycle::Runs {
+    #[cfg(not(test))]
+    {
+        static RUNS: std::sync::LazyLock<ferryx_hub::lifecycle::Runs> =
+            std::sync::LazyLock::new(Default::default);
+        &RUNS
+    }
+    #[cfg(test)]
+    {
+        thread_local! {
+            static RUNS: &'static ferryx_hub::lifecycle::Runs = Box::leak(Box::default());
+        }
+        RUNS.with(|runs| *runs)
+    }
+}
+
+/// Ends cron with a hub that parks or switches its bot: the scheduler, the sockets and every run
+/// still going, each told to its caller and recorded as interrupted. The caller closes the
+/// database after it, where no later step of a run could be recorded.
+pub(super) async fn end_cron() {
+    CRON_TASKS.abort_all();
+    cron_runs().end().await;
+    if let Some((hub, _)) = slot_get(&SUPERVISOR_VIEW) {
+        if let Err(error) = ferryx_hub::schedule::settle_ended_runs(&hub.pool).await {
+            tracing::warn!(%error, "the cron runs of a closing hub were not recorded");
+        }
+    }
+}
+
 /// Starts the scheduler and the cron sockets on `pool`, replacing the ones already running.
 pub(super) fn start_cron(pool: ferryx_hub::goals::SqlitePool) {
     CRON_TASKS.abort_all();
+    cron_runs().open();
     *CRON_POOL.write().unwrap_or_else(|e| e.into_inner()) = Some(pool.clone());
     #[cfg(unix)]
     for path in ferryx_hub::schedule::native_socket_paths(&home_dir()) {
@@ -502,6 +527,7 @@ pub(super) fn start_cron(pool: ferryx_hub::goals::SqlitePool) {
             ferryx_hub::lifecycle::serve_native_socket_with_retry(
                 path,
                 pool.clone(),
+                cron_runs(),
                 Default::default(),
             ),
         ));
@@ -622,7 +648,7 @@ pub(super) async fn run_pass(
             Arc::clone(&lanes.fast)
         };
         let pool = pool.clone();
-        started.push(tokio::spawn(async move {
+        let run = async move {
             let Ok(_permit) = lane.acquire_owned().await else {
                 return;
             };
@@ -630,9 +656,12 @@ pub(super) async fn run_pass(
             match ferryx_hub::schedule::execute_claimed_now(&pool, job).await {
                 Ok(Some(item)) => {
                     let error = post_cron_delivery(&item).await;
-                    if let Err(error) =
-                        ferryx_hub::schedule::remember_delivery(&pool, &item.job_id, error.as_deref())
-                            .await
+                    if let Err(error) = ferryx_hub::schedule::remember_delivery(
+                        &pool,
+                        &item.job_id,
+                        error.as_deref(),
+                    )
+                    .await
                     {
                         tracing::warn!(%error, job_id = %item.job_id, "cron delivery was not recorded");
                     }
@@ -641,6 +670,12 @@ pub(super) async fn run_pass(
                 Err(error) => {
                     tracing::warn!(%error, job_id = %job_id, "cron job execution failed");
                 }
+            }
+        };
+        started.push(cron_runs().start(|ended| async move {
+            tokio::select! {
+                () = run => {}
+                () = ended.wait() => {}
             }
         }));
     }

@@ -66,7 +66,7 @@ import type { LaneLifecycleAction } from "../state/workspaceStore";
 import { SidebarDragRow } from "./sidebar-dnd/SidebarDragRow";
 import { pruneWorktreeOrder, readSidebarDragData, worktreeOrdersEqual, type SidebarDragData } from "./sidebar-dnd/sidebarDragData";
 import { projectSortableId, SortableProjectSection } from "./sidebar-dnd/SortableProjectSection";
-import { SupervisorPanelHost } from "./supervisorPanel/SupervisorPanelHost";
+import { SupervisorBotHost } from "./supervisorBots/SupervisorBotHost";
 import { isStandaloneRemoteGroup, projectDisplayLabel, projectHostLabel } from "./sidebar/sidebarLabels";
 import { applyLaneOrder, laneOrderScope, worktreeLifecycleKey, sidebarLiveState, type SidebarProjectNode, type SidebarRowLive, type SidebarWorktreeNode } from "./sidebar/sidebarModel";
 import { applyWorktreeOrder, effectiveCollapsedGroupIds, emptyProjectGroupIds, groupAccountKeys, groupWorktreesByProject, initialCollapsedProjects, recordCollapseOverrides, seedCollapsedProjects } from "./sidebar/sidebarRows";
@@ -1041,7 +1041,7 @@ export function Sidebar({
           }}
           filter={{ query: filterQuery, onChange: setFilterQuery }}
           view={sidebarView}
-          supervisor={onFocusSupervisorSession ? { content: <SupervisorPanelHost onFocusSession={onFocusSupervisorSession} workspaceId={activeProjectId ?? null} registeredWorkspaceId={registeredProjectId} /> } : undefined}
+          supervisor={onFocusSupervisorSession ? { content: <SupervisorBotHost onFocusSession={onFocusSupervisorSession} workspaceId={activeProjectId ?? null} registeredWorkspaceId={registeredProjectId} /> } : undefined}
           titlebarLeading={(() => {
             const clearance = trafficLightClearancePx ?? (isMac ? 72 : 0);
             if (clearance <= 0) return null;

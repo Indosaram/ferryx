@@ -17,6 +17,7 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::meta::omo_client::{Approver, OwnerAnswer};
+use crate::running_bot::BotSlot;
 
 const PREFIX: &str = "omon:approval:";
 pub const EXPIRED_TEXT: &str = "⌛ Approval expired";
@@ -73,10 +74,7 @@ fn pending() -> &'static Mutex<HashMap<Uuid, Pending>> {
     PENDING.get_or_init(Default::default)
 }
 
-fn session_grants() -> &'static Mutex<HashSet<(String, String)>> {
-    static GRANTS: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
-    GRANTS.get_or_init(Default::default)
-}
+static SESSION_GRANTS: BotSlot<HashSet<(String, String)>> = BotSlot::new();
 
 pub fn timeout_from(raw: Option<&str>) -> Duration {
     Duration::from_secs(
@@ -189,7 +187,7 @@ impl Drop for CardGuard {
                     super::slack::spawn_carrying_test_api(task);
                 }
                 #[cfg(not(test))]
-                handle.spawn(task);
+                handle.spawn(crate::running_bot::carry(task));
             }
         }
     }
@@ -310,10 +308,8 @@ fn once_only_note(why: &str) -> String {
 impl SlackApprover {
     /// An earlier "Allow Session" or "Always Allow" covers `signature`.
     async fn granted(&self, signature: &str) -> bool {
-        session_grants()
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .contains(&(self.session_key.clone(), signature.to_owned()))
+        SESSION_GRANTS
+            .with(|grants| grants.contains(&(self.session_key.clone(), signature.to_owned())))
             || crate::ledger::is_allowed(&self.pool, signature)
                 .await
                 .unwrap_or(false)
@@ -330,10 +326,7 @@ impl SlackApprover {
                 OwnerAnswer::Approve
             }
             Choice::Session => {
-                session_grants()
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner())
-                    .insert((self.session_key.clone(), signature));
+                SESSION_GRANTS.with(|grants| grants.insert((self.session_key.clone(), signature)));
                 OwnerAnswer::Approve
             }
             Choice::Always => {

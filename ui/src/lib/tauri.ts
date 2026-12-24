@@ -717,9 +717,9 @@ export async function summarySetEnabled(enabled: boolean): Promise<SummaryOptInS
  * `clearUnknownDraft`), with the same camelCase body `POST /api/v1/agent-control/team/{op}`
  * takes. A build without the command rejects, so the caller shows the failure.
  */
-export async function agentControlTeam(op: string, body: unknown): Promise<unknown> {
+export async function agentControlTeam(op: string, body: unknown, supervisorId?: string): Promise<unknown> {
   if (!isTauri()) throw toIpcError(new Error("Agent control is reachable only in the desktop app"));
-  return invokeCommand<unknown>("cmd_agent_control_team", { op, body });
+  return invokeCommand<unknown>("cmd_agent_control_team", { op, body, ...botArg(supervisorId) });
 }
 
 /** Why a commit in `repo` is attributed to the sessions it is attributed to. */
@@ -802,19 +802,24 @@ export async function getWorktreeDiskScanResult(workspaceId: string): Promise<Di
   });
 }
 
+/** Names the bot a supervisor command is for; absent, the daemon uses the one it hosts. */
+function botArg(supervisorId: string | undefined): { supervisorId?: string } {
+  return supervisorId ? { supervisorId } : {};
+}
+
 /** The Supervisor panel snapshot; outside the desktop shell there is no hub, so setup is shown. */
-export async function getSupervisorPanel(): Promise<PanelSnapshot> {
+export async function getSupervisorPanel(supervisorId?: string): Promise<PanelSnapshot> {
   if (!isTauri()) return emptyPanelSnapshot();
-  return invokeCommand<PanelSnapshot>("cmd_supervisor_panel");
+  return invokeCommand<PanelSnapshot>("cmd_supervisor_panel", botArg(supervisorId));
 }
 
 /**
  * The pull-request lane (`GET supervisor/prs`). The hub orders it; this only carries it. A build
  * without the command rejects and the panel shows no PR section, rather than an empty one.
  */
-export async function getSupervisorPrs(): Promise<PrLane> {
+export async function getSupervisorPrs(supervisorId?: string): Promise<PrLane> {
   if (!isTauri()) throw toIpcError(new Error("The supervisor is reachable only in the desktop app"));
-  return invokeCommand<PrLane>("cmd_supervisor_prs");
+  return invokeCommand<PrLane>("cmd_supervisor_prs", botArg(supervisorId));
 }
 
 /**
@@ -864,20 +869,23 @@ export async function deliverToAgent(request: {
  * it; none of them is registered in `src-tauri` on every build, and a missing command rejects
  * (never resolves), so the caller shows the failure instead of a success that did not happen.
  */
-export async function converseSupervisor(request: { text: string; mentions: string[]; requestId: string }): Promise<unknown> {
+export async function converseSupervisor(
+  request: { text: string; mentions: string[]; requestId: string },
+  supervisorId?: string,
+): Promise<unknown> {
   if (!isTauri()) throw toIpcError(new Error("The supervisor is reachable only in the desktop app"));
-  return invokeCommand<unknown>("cmd_supervisor_converse", request);
+  return invokeCommand<unknown>("cmd_supervisor_converse", { ...request, ...botArg(supervisorId) });
 }
 
-export async function setSupervisorPanelPaused(paused: boolean): Promise<void> {
+export async function setSupervisorPanelPaused(paused: boolean, supervisorId?: string): Promise<void> {
   if (!isTauri()) throw toIpcError(new Error("The supervisor is reachable only in the desktop app"));
-  await invokeCommand<unknown>("cmd_supervisor_pause", { paused });
+  await invokeCommand<unknown>("cmd_supervisor_pause", { paused, ...botArg(supervisorId) });
 }
 
 /** One page of the supervisor's app transcript after `cursor` (a message id; 0 is the start). */
-export async function readSupervisorTranscriptPage(cursor: number): Promise<unknown> {
+export async function readSupervisorTranscriptPage(cursor: number, supervisorId?: string): Promise<unknown> {
   if (!isTauri()) throw toIpcError(new Error("The supervisor is reachable only in the desktop app"));
-  return invokeCommand<unknown>("cmd_supervisor_read", { request: { view: "transcript", cursor } });
+  return invokeCommand<unknown>("cmd_supervisor_read", { request: { view: "transcript", cursor }, ...botArg(supervisorId) });
 }
 
 /** Saves the exported transcript into the Downloads folder; resolves to the saved path. */
@@ -913,9 +921,9 @@ export async function requestNativePushPermission(): Promise<NativePushRegistrat
 }
 
 /** Stops one session straight through agent control, not via the engine. */
-export async function stopSupervisedSession(sessionRef: string): Promise<void> {
+export async function stopSupervisedSession(sessionRef: string, supervisorId?: string): Promise<void> {
   if (!isTauri()) throw toIpcError(new Error("The supervisor is reachable only in the desktop app"));
-  await invokeCommand<unknown>("cmd_session_stop", { sessionRef });
+  await invokeCommand<unknown>("cmd_session_stop", supervisorId ? { sessionRef, supervisorId } : { sessionRef });
 }
 
 /**
@@ -930,29 +938,28 @@ export async function acknowledgeSession(sessionRef: string, expectedEpisode?: s
   });
 }
 
-export async function undoSupervisorAction(actionId: number): Promise<void> {
+export async function undoSupervisorAction(actionId: number, supervisorId?: string): Promise<void> {
   if (!isTauri()) throw toIpcError(new Error("The supervisor is reachable only in the desktop app"));
-  await invokeCommand<unknown>("cmd_supervisor_action_undo", { id: actionId });
+  await invokeCommand<unknown>("cmd_supervisor_action_undo", { id: actionId, ...botArg(supervisorId) });
 }
 
-export async function supervisorAnswer(request: {
-  sessionRef: string;
-  promptId: string;
-  screenRevision: string;
-  optionIndex: number;
-}): Promise<Record<string, unknown> | null> {
+export async function supervisorAnswer(
+  request: { sessionRef: string; promptId: string; screenRevision: string; optionIndex: number },
+  supervisorId?: string,
+): Promise<Record<string, unknown> | null> {
   if (!isTauri()) throw toIpcError(new Error("The supervisor is reachable only in the desktop app"));
   return invokeCommand<Record<string, unknown> | null>("cmd_supervisor_answer", {
     sessionRef: request.sessionRef,
     promptId: request.promptId,
     screenRevision: request.screenRevision,
     optionIndex: request.optionIndex,
+    ...botArg(supervisorId),
   });
 }
 
-export async function startSupervisor(): Promise<boolean> {
+export async function startSupervisor(supervisorId?: string): Promise<boolean> {
   if (!isTauri()) throw toIpcError(new Error("The supervisor hub starts only in the desktop app"));
-  return invokeCommand<boolean>("cmd_supervisor_start");
+  return invokeCommand<boolean>("cmd_supervisor_start", botArg(supervisorId));
 }
 
 /** `panel.*` owner frames forwarded by the desktop shell as `supervisor_panel_event`. */

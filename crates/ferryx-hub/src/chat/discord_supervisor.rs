@@ -22,7 +22,7 @@
 //!   and only reads and reports status, as on Telegram.
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use serde_json::Value;
 use sqlx::SqlitePool;
@@ -50,10 +50,7 @@ pub const NO_OWNER_NOTICE: &str = "The supervisor is not set up on this hub, so 
 
 /// The bot's own user id, read from the gateway's `READY` frame: a message mentioning it is
 /// addressed to the supervisor.
-fn bot_user() -> &'static RwLock<Option<String>> {
-    static BOT: OnceLock<RwLock<Option<String>>> = OnceLock::new();
-    BOT.get_or_init(|| RwLock::new(None))
-}
+static BOT_USER: crate::running_bot::BotSlot<String> = crate::running_bot::BotSlot::new();
 
 /// Remembers the bot user id of a `READY` frame.
 pub fn observe_ready(frame: &Value) {
@@ -61,7 +58,7 @@ pub fn observe_ready(frame: &Value) {
         return;
     }
     if let Some(id) = frame.pointer("/d/user/id").and_then(Value::as_str) {
-        *bot_user().write().unwrap_or_else(PoisonError::into_inner) = Some(id.to_owned());
+        BOT_USER.set(id.to_owned());
     }
 }
 
@@ -76,10 +73,7 @@ pub struct MessageFacts {
 impl MessageFacts {
     pub fn of(frame: &Value) -> Self {
         let data = frame.get("d").unwrap_or(&Value::Null);
-        let bot = bot_user()
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let bot = BOT_USER.get();
         let mentions_bot = data
             .get("mentions")
             .and_then(Value::as_array)
@@ -361,7 +355,7 @@ pub async fn handle(
                 let pool = pool.clone();
                 let inbound = inbound.clone();
                 let facts = message.facts;
-                tokio::spawn(async move {
+                crate::running_bot::spawn(async move {
                     converse(
                         &pool,
                         &inbound,

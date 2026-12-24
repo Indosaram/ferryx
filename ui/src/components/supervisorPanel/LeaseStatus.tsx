@@ -59,7 +59,7 @@ export function LeaseNotices({ hub, here, touch }: { hub: SupervisorHubState; he
     <div className="flex flex-col gap-1">
       {notices.map((notice) => (
         <p
-          key={notice.kind}
+          key={`${notice.kind}:${notice.text}`}
           data-testid="supervisor-lease-notice"
           data-kind={notice.kind}
           role="status"

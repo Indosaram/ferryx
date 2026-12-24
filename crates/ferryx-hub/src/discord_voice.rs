@@ -19,6 +19,7 @@ use crate::discord_surface::{
     interaction_guild, voice_gateway_update, voice_state_payload, voice_subcommand,
     VoiceGatewayUpdate,
 };
+use crate::running_bot::BotSlot;
 use crate::voice::VoiceSettings;
 #[cfg(feature = "hub-voice")]
 use crate::voice::{
@@ -49,28 +50,10 @@ fn notices() -> &'static broadcast::Sender<VoiceGatewayUpdate> {
     TX.get_or_init(|| broadcast::channel(64).0)
 }
 
-struct VoiceStates {
-    channels: HashMap<u64, HashMap<u64, u64>>,
-}
-
-fn states() -> &'static StdMutex<VoiceStates> {
-    static STATES: OnceLock<StdMutex<VoiceStates>> = OnceLock::new();
-    STATES.get_or_init(|| {
-        StdMutex::new(VoiceStates {
-            channels: HashMap::new(),
-        })
-    })
-}
-
-fn calls() -> &'static StdMutex<HashMap<u64, LiveCall>> {
-    static CALLS: OnceLock<StdMutex<HashMap<u64, LiveCall>>> = OnceLock::new();
-    CALLS.get_or_init(|| StdMutex::new(HashMap::new()))
-}
-
-fn bot_user() -> &'static AtomicU64 {
-    static BOT: AtomicU64 = AtomicU64::new(0);
-    &BOT
-}
+/// The voice channel of each user, by guild.
+static STATES: BotSlot<HashMap<u64, HashMap<u64, u64>>> = BotSlot::new();
+static CALLS: BotSlot<HashMap<u64, LiveCall>> = BotSlot::new();
+static BOT_USER: BotSlot<u64> = BotSlot::new();
 
 pub struct GatewayAttachment;
 
@@ -80,6 +63,27 @@ impl Drop for GatewayAttachment {
             *slot = None;
         }
     }
+}
+
+/// How long [`end_calls`] waits for one call's driver.
+const LEAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Ends every live voice call: its hub is closing, and no later bot speaks in it. Boxed, so the
+/// callers' futures do not carry the voice driver's types.
+pub fn end_calls() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    let calls = CALLS.with(std::mem::take);
+    Box::pin(async move {
+        for call in calls.into_values() {
+            let _ = call.stop.send(true);
+            call.generation.fetch_add(1, Ordering::AcqRel);
+            // A driver stuck in its own work ends when its last user drops it; the switch that
+            // closes this hub does not wait for that.
+            let leave = async { call.driver.lock().await.leave() };
+            if tokio::time::timeout(LEAVE_WAIT, leave).await.is_err() {
+                tracing::warn!("a voice call did not leave with its hub in time");
+            }
+        }
+    })
 }
 
 pub fn attach(sender: mpsc::Sender<String>) -> GatewayAttachment {
@@ -95,7 +99,7 @@ pub fn observe(frame: &Value) {
     };
     match &update {
         VoiceGatewayUpdate::Ready { user_id } => {
-            bot_user().store(*user_id, Ordering::Release);
+            BOT_USER.set(*user_id);
         }
         VoiceGatewayUpdate::State {
             guild_id,
@@ -103,17 +107,13 @@ pub fn observe(frame: &Value) {
             channel_id,
             ..
         } => {
-            if let Ok(mut cache) = states().lock() {
-                let guild = cache.channels.entry(*guild_id).or_default();
+            STATES.with(|states| {
+                let guild = states.entry(*guild_id).or_default();
                 match channel_id {
-                    Some(channel) => {
-                        guild.insert(*user_id, *channel);
-                    }
-                    None => {
-                        guild.remove(user_id);
-                    }
+                    Some(channel) => guild.insert(*user_id, *channel),
+                    None => guild.remove(user_id),
                 }
-            }
+            });
         }
         VoiceGatewayUpdate::Server { .. } => {}
     }
@@ -151,20 +151,17 @@ async fn join(settings: &VoiceSettings, data: &Value) -> Result<String, String> 
         let user_id = interaction_user(data).unwrap_or(0);
         let voice_channel = match voice_channel_option(data) {
             Some(channel) => channel,
-            None => states()
-                .lock()
-                .ok()
-                .and_then(|cache| cache.channels.get(&guild_id)?.get(&user_id).copied())
+            None => STATES
+                .with(|states| states.get(&guild_id)?.get(&user_id).copied())
                 .ok_or_else(|| {
                     "Join a voice channel first, or pass one to `/voice join`.".to_owned()
                 })?,
         };
         let _ = nonzero(guild_id)?;
         let _ = nonzero(voice_channel)?;
-        let bot = bot_user().load(Ordering::Acquire);
-        if bot == 0 {
-            return Err("Discord gateway has not identified yet.".into());
-        }
+        let bot = BOT_USER
+            .get()
+            .ok_or("Discord gateway has not identified yet.")?;
         let text_channel = interaction_channel(data).unwrap_or_default();
         let (generation, epoch) = retire(guild_id).await;
         let mut notices = notices().subscribe();
@@ -205,16 +202,12 @@ async fn join(settings: &VoiceSettings, data: &Value) -> Result<String, String> 
         }
         let (stop_tx, stop_rx) = watch::channel(false);
         let driver = Arc::new(Mutex::new(driver));
-        if let Ok(mut live) = calls().lock() {
-            live.insert(
-                guild_id,
-                LiveCall {
-                    stop: stop_tx,
-                    generation: generation.clone(),
-                    driver: driver.clone(),
-                },
-            );
-        }
+        let call = LiveCall {
+            stop: stop_tx,
+            generation: generation.clone(),
+            driver: driver.clone(),
+        };
+        CALLS.with(|calls| calls.insert(guild_id, call));
         let silence = settings.silence();
         let min_speech = settings.min_speech();
         let max_speech = settings.max_speech();
@@ -225,7 +218,7 @@ async fn join(settings: &VoiceSettings, data: &Value) -> Result<String, String> 
             );
         }
         let owned = settings.clone();
-        tokio::spawn(listen(
+        crate::running_bot::spawn(listen(
             packet_rx,
             driver,
             owned,
@@ -252,10 +245,7 @@ async fn leave(settings: &VoiceSettings, guild_id: Option<u64>) -> Result<String
     let Some(guild_id) = guild_id else {
         return Err("Voice channels are only available in a server.".into());
     };
-    let previous = calls()
-        .lock()
-        .ok()
-        .and_then(|mut live| live.remove(&guild_id));
+    let previous = CALLS.with(|calls| calls.remove(&guild_id));
     let Some(previous) = previous else {
         return Ok("I am not in a voice channel in this server.".into());
     };
@@ -268,10 +258,7 @@ async fn leave(settings: &VoiceSettings, guild_id: Option<u64>) -> Result<String
 
 #[cfg(feature = "hub-voice")]
 async fn retire(guild_id: u64) -> (Arc<AtomicU64>, u64) {
-    let previous = calls()
-        .lock()
-        .ok()
-        .and_then(|mut live| live.remove(&guild_id));
+    let previous = CALLS.with(|calls| calls.remove(&guild_id));
     if let Some(previous) = previous {
         let _ = previous.stop.send(true);
         let epoch = previous.generation.fetch_add(1, Ordering::AcqRel) + 1;
@@ -486,7 +473,7 @@ async fn listen(
         let text_channel = text_channel.clone();
         let turn = turn.clone();
         let generation = generation.clone();
-        worker = Some(tokio::spawn(speak_turn(
+        worker = Some(crate::running_bot::spawn(speak_turn(
             driver,
             text_channel,
             settings,
@@ -610,6 +597,27 @@ fn pcm_f32_bytes(samples: &[i16]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A call whose driver never lets go of its lock does not hold up the hub that closes.
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_driver_does_not_hold_up_the_end_of_the_calls() {
+        let driver = Arc::new(Mutex::new(songbird::Driver::new(
+            songbird::Config::default(),
+        )));
+        let _stuck = driver.lock().await;
+        let (stop, stopped) = watch::channel(false);
+        let call = LiveCall {
+            stop,
+            generation: Arc::default(),
+            driver: Arc::clone(&driver),
+        };
+        CALLS.with(|calls| calls.insert(1, call));
+        tokio::time::timeout(LEAVE_WAIT * 2, end_calls())
+            .await
+            .expect("the close goes on");
+        assert!(*stopped.borrow(), "the call was told to stop");
+        assert!(CALLS.with(|calls| calls.is_empty()));
+    }
 
     #[test]
     fn pcm_frames_become_interleaved_f32() {

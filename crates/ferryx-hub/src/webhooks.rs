@@ -505,7 +505,7 @@ pub async fn update_delivery_status(
 }
 
 /// Resolves the default webhook master key path: `FERRYX_HUB_WEBHOOK_KEY_FILE` if set,
-/// else `secrets/webhook.key` in the default bot's home (skipped in unit tests to avoid touching
+/// else `secrets/webhook.key` in the active bot's home (skipped in unit tests to avoid touching
 /// the live hub key on disk).
 pub fn default_key_path() -> Option<PathBuf> {
     if let Some(path) =
@@ -517,12 +517,9 @@ pub fn default_key_path() -> Option<PathBuf> {
         return None;
     }
     crate::hub_env::home_dir().map(|home| {
-        crate::supervisor_home::supervisor_home_in(
-            &home,
-            &crate::supervisor_home::SupervisorId::default(),
-        )
-        .join("secrets")
-        .join("webhook.key")
+        crate::supervisor_home::supervisor_home_in(&home, &crate::hub_env::active_bot())
+            .join("secrets")
+            .join("webhook.key")
     })
 }
 

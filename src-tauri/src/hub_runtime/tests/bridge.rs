@@ -172,6 +172,7 @@ async fn an_ended_generation_leaves_no_paired_transport_fence_gate_or_runtime_be
     let mine = Installed {
         paired: ferryx_hub::paired_lane::installed_host(),
         fence_gate: slot_get(&FENCE_GATE),
+        ..Installed::default()
     };
     // A real task, aborted by end(): it still sees the transport installed when it stops.
     let (seen_tx, seen) = tokio::sync::oneshot::channel::<bool>();
@@ -241,6 +242,7 @@ async fn an_ending_generation_keeps_a_newer_generations_transport_and_fence_gate
         installed: Installed {
             paired: Some(old_host),
             fence_gate: Some(old_gate),
+            ..Installed::default()
         },
     }
     .end()

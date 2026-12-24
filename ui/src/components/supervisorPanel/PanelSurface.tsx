@@ -118,6 +118,7 @@ function SetupSection({ actions, touch, computerLabel }: Pick<PanelSurfaceProps,
     <SetupCard
       touch={touch}
       computer={computerLabel ?? 'this computer'}
+      blocked={actions.turnOnBlocked}
       onTurnOn={() => void turnOn()}
       pending={setupPending}
       error={setupError}
