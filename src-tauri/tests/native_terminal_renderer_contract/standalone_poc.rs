@@ -6,7 +6,12 @@ fn poc_binary_path() -> &'static std::path::Path {
     static BINARY: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     BINARY.get_or_init(|| {
         let mut cargo = std::process::Command::new(env!("CARGO"));
+        // Without a pinned rustc, a run outside `cargo test` lets rustup pick the toolchain file a
+        // registry crate ships (sqlx pins 1.78) for that crate's compile.
+        let rustc = std::path::Path::new(env!("CARGO"))
+            .with_file_name(format!("rustc{}", std::env::consts::EXE_SUFFIX));
         cargo
+            .env("RUSTC", rustc)
             .args([
                 "build",
                 "--locked",
