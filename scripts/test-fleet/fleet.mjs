@@ -3,7 +3,7 @@
 // disposable sandboxes at once, and gives one verdict.
 //   bun scripts/test-fleet/fleet.mjs [--ref REV] [--os linux|darwin|windows] [--only job,...]
 //       [--gha 8] [--hosts 1] [--sandboxes e2b,daytona,daytona-alt,freestyle|none] [--xeno 0]
-//       [--deadline 3600] [--hedge 1800] [--shards 24] [--integration-jobs 4] [--batch 2] [--host-jobs 3] [--host-shards 8] [--ttl 1800] [--workflow-ref main]
+//       [--deadline SEC] [--hedge SEC] [--shards 24] [--integration-jobs 4] [--batch 2] [--host-jobs 3] [--host-shards 8] [--ttl 1800] [--workflow-ref main]
 //   bun scripts/test-fleet/fleet.mjs verdict RUN_DIR      the verdict of a finished run, again
 // Every job lives in one table (jobs.json in the run directory). A machine claims jobs when it is
 // free: GitHub takes the gate commands and compiles the test bundle once, sandboxes and further
@@ -31,6 +31,12 @@ const RUNNER = { linux: "ubuntu-24.04", darwin: "macos-15", windows: "windows-la
 const HOST_RAM_FLOOR_GB = "16";
 // What a runner needs before fixtures commit through git and create repositories outside the checkout.
 const FIXTURES = 'export FERRYX_NO_PREFLIGHT=1 TMPDIR="$RUNNER_TEMP/fleet-tmp" GIT_CEILING_DIRECTORIES="$RUNNER_TEMP/fleet-tmp"; mkdir -p "$TMPDIR"; git config --global user.name ferryx-ci; git config --global user.email ferryx-ci@users.noreply.github.com; git config --global init.defaultBranch main; ';
+
+// Seconds per job after a runner started on it, by what was recorded. Linux: slowest gate command
+// 1672 s, bundle build 1445 s typically and 2619 s at worst. Windows: bundle build 2330 s. macOS
+// (7 GB, 3 CPUs): a bundle build was still generating code after 3600 s; a farm-test job ends at
+// 7200 s anyway.
+const LIMITS = { linux: { deadline: 3600, hedge: 1800 }, windows: { deadline: 5400, hedge: 3000 }, darwin: { deadline: 7200, hedge: 6000 } };
 
 // The gate, as codemagic.yaml and build-test.yml run it.
 const GATE = {
@@ -561,7 +567,7 @@ async function main() {
     if (!res.ok) throw new Error(`R2 get ${args[0]} -> ${res.status}`);
     return Bun.write(args[1], res);
   }
-  const o = { ref: "HEAD", os: "linux", only: "", gha: 8, hosts: -1, xeno: 0, sandboxes: "e2b,daytona,daytona-alt,freestyle", shards: 24, "integration-jobs": 4, batch: 2, "host-jobs": 3, "host-shards": 8, ttl: 1800, deadline: 3600, hedge: 1800, "workflow-ref": "main" };
+  const o = { ref: "HEAD", os: "linux", only: "", gha: 8, hosts: -1, xeno: 0, sandboxes: "e2b,daytona,daytona-alt,freestyle", shards: 24, "integration-jobs": 4, batch: 2, "host-jobs": 3, "host-shards": 8, ttl: 1800, deadline: 0, hedge: 0, "workflow-ref": "main" };
   const a = process.argv.slice(2);
   for (let i = 0; i < a.length; i += 2) {
     const k = a[i].replace(/^--/, "");
@@ -569,6 +575,8 @@ async function main() {
     o[k] = typeof o[k] === "number" ? Number(a[i + 1]) : a[i + 1];
   }
   if (o.hosts < 0) o.hosts = o.os === "linux" ? 1 : 0;
+  o.deadline ||= LIMITS[o.os]?.deadline;
+  o.hedge ||= LIMITS[o.os]?.hedge;
   const providers = o.os !== "linux" || !o.gha || o.sandboxes === "none" ? [] : o.sandboxes.split(",");
   const unknown = providers.filter(p => !PROVIDERS[p]);
   if (unknown.length || !RUNNER[o.os]) { console.error(`fleet: unknown ${unknown.join(",") || o.os}`); process.exit(2); }
@@ -596,9 +604,8 @@ async function main() {
   // 30 s. The sandbox runner watches its box itself and ssh keepalives end a dead host, so for
   // those two this only bounds a machine that never comes back.
   const silence = { gha: 600, "gha-shard": 600, sandbox: o.ttl + 600, host: 3 * 3600 };
-  // Seconds per job after a machine started on it. Recorded runs: the slowest gate command took
-  // 1672 s, a bundle build 1445 s typically and 2619 s at worst, so a second build starts after
-  // --hedge and any job past --deadline is lost. A sandbox box ends itself at --ttl.
+  // A second bundle build starts after --hedge and any job past --deadline is lost (see LIMITS).
+  // A sandbox box ends itself at --ttl.
   const limits = { gha: { deadline: o.deadline, hedge: o.hedge }, "gha-shard": { deadline: o.deadline / 2 }, host: { deadline: o.deadline } };
   // After a signal nothing new starts; the handler ends the process once everything is deleted.
   const lane = (cls, name, run, extra) => ({ cls, name, silence: silence[cls] * 1000, ...Object.fromEntries(Object.entries(limits[cls] ?? {}).map(([k, v]) => [k, v * 1000])), run: (batch, alive, signal) => (ctx.stopping ? new Promise(() => {}) : run(batch, alive, signal)), ...extra });
