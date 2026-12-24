@@ -1,4 +1,5 @@
 import { openRemoteTerminalView } from "./testOpenTerminal";
+import { RELAY_ATTACH_INFO, stubRelayTunnels } from "../test/relayTunnel";
 /**
  * Integration regression source for the reference chat lane (plan task 12).
  *
@@ -1852,6 +1853,7 @@ describe("reference chat lane review fixes", () => {
 
   /** The connection is a saved machine record that does not yet name its relay origin. */
   function seedSavedHost(): void {
+    stubRelayTunnels();
     remoteHostStore.reset();
     remoteHostStore.upsertHost({
       hostId: MOVED_HOST_ID,
@@ -1876,6 +1878,7 @@ describe("reference chat lane review fixes", () => {
         address: window.location.origin,
         machineId: "mach-1",
         relayOrigin: window.location.origin,
+        ...RELAY_ATTACH_INFO,
       } as unknown as Parameters<typeof remoteHostStore.upsertHost>[0]);
     });
   }
