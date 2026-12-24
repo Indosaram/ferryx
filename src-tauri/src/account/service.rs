@@ -705,21 +705,18 @@ pub(crate) fn authenticate_user(
     require_user(state, headers)
 }
 
-pub(crate) fn machine_for_owner(
+pub(crate) fn try_machine_for_owner(
     state: &AccountState,
     user_id: &str,
     machine_id: &str,
-) -> Option<MachineRecord> {
-    state
-        .read(|store| {
-            Ok(store
-                .machines
-                .values()
-                .find(|m| m.machine_id == machine_id && m.owner_user_id == user_id)
-                .cloned())
-        })
-        .ok()
-        .flatten()
+) -> Result<Option<MachineRecord>, ApiError> {
+    state.read(|store| {
+        Ok(store
+            .machines
+            .values()
+            .find(|m| m.machine_id == machine_id && m.owner_user_id == user_id)
+            .cloned())
+    })
 }
 
 /// Looks up an enrolled machine by the daemon's own machine id, regardless of owner.

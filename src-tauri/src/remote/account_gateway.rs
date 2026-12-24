@@ -18,7 +18,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::account::service::{AccountState, ApiError, MachineLivenessProbe};
-use crate::account::store::SupervisorLeaseRecord;
+use crate::account::store::{now_secs, token_hash, MachineRecord, SupervisorLeaseRecord};
 use crate::account::supervisor_bots::{self as bots, BotError};
 use crate::account::supervisor_lease::{self as lease, LeaseError};
 use crate::remote::protocol::{
@@ -191,12 +191,21 @@ impl IntoResponse for AccountGatewayError {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthorizeCallerRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bearer: Option<String>,
     pub machine_id: String,
+}
+
+impl std::fmt::Debug for AuthorizeCallerRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthorizeCallerRequest")
+            .field("bearer", &self.bearer.as_ref().map(|_| "[REDACTED]"))
+            .field("machine_id", &self.machine_id)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -351,17 +360,18 @@ pub trait AccountGateway: Send + Sync {
 }
 
 /// The billing gate both attach authorizations share: an owner whose remote access is
-/// suspended gets 402 `REMOTE_SUSPENDED` with the entitlement details clients branch on.
+/// suspended gets 402 `REMOTE_SUSPENDED` with the entitlement details clients branch on. An
+/// allowed owner gets the end of the running grace period, when there is one.
 fn remote_entitlement_gate(
     account: &crate::account::service::AccountState,
     owner_user_id: &str,
-) -> Result<(), AccountGatewayError> {
+) -> Result<Option<u64>, AccountGatewayError> {
     let now = crate::account::billing::routes::billing_now();
     let entitlement =
         crate::account::billing::routes::entitlement_for_user(account, owner_user_id, now)
             .map_err(refused)?;
     if entitlement.remote_allowed {
-        return Ok(());
+        return Ok(entitlement.grace_ends_at);
     }
     Err(refused(
         ApiError::new(
@@ -389,6 +399,103 @@ fn remote_entitlement_gate(
     ))
 }
 
+fn machine_not_found_on_account() -> AccountGatewayError {
+    refused(ApiError::new(
+        StatusCode::NOT_FOUND,
+        "MACHINE_NOT_FOUND",
+        "no such machine on this account",
+    ))
+}
+
+/// `lookup_failed` words a store error, which is not the same as "no such machine".
+fn owned_machine(
+    account: &AccountState,
+    user_id: &str,
+    machine_id: &str,
+    lookup_failed: impl FnOnce(ApiError) -> AccountGatewayError,
+) -> Result<MachineRecord, AccountGatewayError> {
+    crate::account::service::try_machine_for_owner(account, user_id, machine_id)
+        .map_err(lookup_failed)?
+        .ok_or_else(machine_not_found_on_account)
+}
+
+/// Authorizes a caller for a machine, with the end of the owner's running grace period.
+/// `lookup_failed` words a store error of the machine lookup.
+fn authorize_caller(
+    account: &AccountState,
+    request: &AuthorizeCallerRequest,
+    lookup_failed: impl FnOnce(ApiError) -> AccountGatewayError,
+) -> Result<(CallerAuthorization, Option<u64>), AccountGatewayError> {
+    let headers = headers_from_bearer(request.bearer.as_deref());
+    let user = match crate::account::service::authenticate_user(account, &headers) {
+        Ok(user) => user,
+        Err(error) => return Ok((CallerAuthorization::NotASession(error.into()), None)),
+    };
+    owned_machine(account, &user.user_id, &request.machine_id, lookup_failed)?;
+    let grace_ends_at = if account.deployment_mode.is_billing_enabled() {
+        remote_entitlement_gate(account, &user.user_id)?
+    } else {
+        None
+    };
+    let caller = AuthorizedCaller {
+        user_id: user.user_id,
+    };
+    Ok((CallerAuthorization::Session(caller), grace_ends_at))
+}
+
+/// The billing gate of the machine's owner, with the end of the running grace period.
+fn machine_entitlement(
+    account: &AccountState,
+    machine_id: &str,
+) -> Result<Option<u64>, AccountGatewayError> {
+    // A store read error refuses with 503 instead of passing as "not enrolled".
+    match crate::account::service::try_enrolled_machine_by_id(account, machine_id) {
+        Ok(Some(record)) => remote_entitlement_gate(account, &record.owner_user_id),
+        Ok(None) => Ok(None),
+        Err(error) => Err(entitlement_unavailable(error)),
+    }
+}
+
+/// A machine admitted under the key it enrolled with its account.
+struct EnrolledAdmission {
+    record: MachineRecord,
+    grace_ends_at: Option<u64>,
+}
+
+/// Admits a control channel for the account that enrolled `record`; `None` when it enrolled no
+/// machine, or not with this key.
+fn authorize_admission(
+    account: &AccountState,
+    record: Option<MachineRecord>,
+    public_key: &str,
+) -> Result<Option<EnrolledAdmission>, AccountGatewayError> {
+    let Some(record) = record.filter(|record| record.public_key == public_key) else {
+        return Ok(None);
+    };
+    let mut grace_ends_at = None;
+    if account.deployment_mode.is_billing_enabled() {
+        let now = crate::account::billing::routes::billing_now();
+        let entitlement = crate::account::billing::routes::entitlement_for_user(
+            account,
+            &record.owner_user_id,
+            now,
+        )
+        .map_err(entitlement_unavailable)?;
+        if entitlement.status == crate::account::billing::entitlement::EntitlementStatus::Stopped {
+            return Err(refused(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "REMOTE_SUSPENDED",
+                "remote access is suspended for this account",
+            )));
+        }
+        grace_ends_at = entitlement.grace_ends_at;
+    }
+    Ok(Some(EnrolledAdmission {
+        record,
+        grace_ends_at,
+    }))
+}
+
 /// In-process [`AccountGateway`] backed directly by [`AccountState`].
 pub struct LocalAccountGateway {
     account: Arc<AccountState>,
@@ -401,6 +508,183 @@ impl LocalAccountGateway {
             account,
             lease_contacts: Arc::new(LeaseContacts::default()),
         }
+    }
+}
+
+/// The account's own record of a machine, as a data node holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Enrollment {
+    /// Names this enrollment with this key: it changes when the machine is revoked and enrolled
+    /// again or gets another key.
+    pub(crate) enrollment_id: String,
+    pub(crate) owner_user_id: String,
+}
+
+impl Enrollment {
+    fn new(machine_record_id: &str, public_key: &str, owner_user_id: String) -> Self {
+        Self {
+            enrollment_id: token_hash(&format!("{machine_record_id}\n{public_key}")),
+            owner_user_id,
+        }
+    }
+
+    /// Reads `machine_id`'s row alone instead of loading the whole store.
+    pub(crate) fn read(
+        conn: &rusqlite::Connection,
+        machine_id: &str,
+    ) -> Result<Option<Self>, String> {
+        use rusqlite::OptionalExtension as _;
+        conn.prepare_cached(
+            "SELECT machine_record_id, public_key, user_id FROM machines WHERE machine_id = ?1",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_row(rusqlite::params![machine_id], |row| {
+                    let (record_id, public_key): (String, String) = (row.get(0)?, row.get(1)?);
+                    Ok(Self::new(&record_id, &public_key, row.get(2)?))
+                })
+                .optional()
+        })
+        .map_err(|error| format!("Failed to read machine enrollment: {error}"))
+    }
+}
+
+/// When the account session with this token hash expires; `None` when it no longer exists.
+pub(crate) fn session_expires_at(
+    conn: &rusqlite::Connection,
+    session_hash: &str,
+) -> Result<Option<u64>, String> {
+    use rusqlite::OptionalExtension as _;
+    conn.prepare_cached("SELECT expires_at FROM sessions WHERE token_hash = ?1")
+        .and_then(|mut statement| {
+            statement
+                .query_row(rusqlite::params![session_hash], |row| row.get::<_, i64>(0))
+                .optional()
+        })
+        .map(|expires_at| expires_at.map(|at| at.max(0) as u64))
+        .map_err(|error| format!("Failed to read account session: {error}"))
+}
+
+/// An admission for a data node: the account enrollment behind it, when there is one.
+pub(crate) struct NodeAdmission {
+    pub(crate) enrollment_id: Option<String>,
+    pub(crate) ends_in_secs: Option<u64>,
+}
+
+/// What an owner's billing says about remote access: the seconds until it ends, or the refusal.
+pub(crate) type OwnerAccess = Result<Option<u64>, AccountRefusal>;
+
+/// Seconds from the billing clock to the end of a grace period.
+fn grace_left(grace_ends_at: Option<u64>) -> Option<u64> {
+    grace_ends_at.map(|end| end.saturating_sub(crate::account::billing::routes::billing_now()))
+}
+
+fn lookup_unavailable(error: ApiError) -> AccountGatewayError {
+    AccountGatewayError::unavailable(format!("{}: {}", error.code, error.message))
+}
+
+/// The operations a data node is served with (`relay_node::control`). They apply the rules of the
+/// trait operations and also say when a grant ends. A store that cannot be read is never worded
+/// as "no session", "no such machine" or "not enrolled" here: the node would act on it.
+impl LocalAccountGateway {
+    pub(crate) async fn authorize_node_caller(
+        &self,
+        request: AuthorizeCallerRequest,
+    ) -> Result<(CallerAuthorization, Option<u64>), AccountGatewayError> {
+        let account = Arc::clone(&self.account);
+        store_task(move || {
+            let (caller, grace_ends_at) = authorize_caller(&account, &request, lookup_unavailable)?;
+            match &caller {
+                CallerAuthorization::Session(_) => {}
+                CallerAuthorization::NotASession(refusal)
+                    if refusal.status == StatusCode::UNAUTHORIZED.as_u16() =>
+                {
+                    return Ok((caller, None));
+                }
+                CallerAuthorization::NotASession(refusal) => {
+                    return Err(AccountGatewayError::unavailable(format!(
+                        "{}: {}",
+                        refusal.code, refusal.message
+                    )));
+                }
+            }
+            let session = token_hash(request.bearer.as_deref().unwrap_or_default().trim());
+            let expires_at =
+                lease::lease_read(&account.data_dir, |conn| session_expires_at(conn, &session))
+                    .map_err(AccountGatewayError::unavailable)?;
+            // A session signed out since the check above has nothing left to grant.
+            let session_left = expires_at.map_or(0, |at| at.saturating_sub(now_secs()));
+            let ends_in_secs = grace_left(grace_ends_at)
+                .map_or(session_left, |grace_left| grace_left.min(session_left));
+            Ok((caller, Some(ends_in_secs)))
+        })
+        .await
+    }
+
+    pub(crate) async fn check_node_machine(
+        &self,
+        machine_id: String,
+    ) -> Result<Option<u64>, AccountGatewayError> {
+        if !self.account.deployment_mode.is_billing_enabled() {
+            return Ok(None);
+        }
+        let account = Arc::clone(&self.account);
+        store_task(move || machine_entitlement(&account, &machine_id).map(grace_left)).await
+    }
+
+    pub(crate) async fn admit_node_machine(
+        &self,
+        request: ControlAdmissionRequest,
+    ) -> Result<NodeAdmission, AccountGatewayError> {
+        let account = Arc::clone(&self.account);
+        store_task(move || {
+            let record =
+                crate::account::service::try_enrolled_machine_by_id(&account, &request.machine_id)
+                    .map_err(entitlement_unavailable)?;
+            let enrolled = authorize_admission(&account, record, &request.public_key)?;
+            Ok(NodeAdmission {
+                ends_in_secs: grace_left(enrolled.as_ref().and_then(|e| e.grace_ends_at)),
+                enrollment_id: enrolled.map(|EnrolledAdmission { record, .. }| {
+                    Enrollment::new(
+                        &record.machine_record_id,
+                        &record.public_key,
+                        record.owner_user_id,
+                    )
+                    .enrollment_id
+                }),
+            })
+        })
+        .await
+    }
+
+    /// The billing gate of each owner in `owner_user_ids`, evaluated once per owner.
+    pub(crate) async fn owner_access(
+        &self,
+        owner_user_ids: HashSet<String>,
+    ) -> Result<HashMap<String, OwnerAccess>, AccountGatewayError> {
+        if !self.account.deployment_mode.is_billing_enabled() {
+            return Ok(owner_user_ids
+                .into_iter()
+                .map(|owner| (owner, Ok(None)))
+                .collect());
+        }
+        let account = Arc::clone(&self.account);
+        store_task(move || {
+            owner_user_ids
+                .into_iter()
+                .map(|owner| {
+                    let access = match remote_entitlement_gate(&account, &owner) {
+                        Ok(grace_ends_at) => Ok(grace_left(grace_ends_at)),
+                        Err(AccountGatewayError::Refused(refusal)) if refusal.status < 500 => {
+                            Err(refusal)
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    Ok((owner, access))
+                })
+                .collect()
+        })
+        .await
     }
 }
 
@@ -456,30 +740,10 @@ impl AccountGateway for LocalAccountGateway {
     ) -> Result<CallerAuthorization, AccountGatewayError> {
         let account = Arc::clone(&self.account);
         store_task(move || {
-            let headers = headers_from_bearer(request.bearer.as_deref());
-            let user = match crate::account::service::authenticate_user(&account, &headers) {
-                Ok(user) => user,
-                Err(error) => return Ok(CallerAuthorization::NotASession(error.into())),
-            };
-            if crate::account::service::machine_for_owner(
-                &account,
-                &user.user_id,
-                &request.machine_id,
-            )
-            .is_none()
-            {
-                return Err(refused(ApiError::new(
-                    StatusCode::NOT_FOUND,
-                    "MACHINE_NOT_FOUND",
-                    "no such machine on this account",
-                )));
-            }
-            if account.deployment_mode.is_billing_enabled() {
-                remote_entitlement_gate(&account, &user.user_id)?;
-            }
-            Ok(CallerAuthorization::Session(AuthorizedCaller {
-                user_id: user.user_id,
-            }))
+            // A failed machine lookup keeps the relay's earlier answer: no such machine.
+            let (caller, _) =
+                authorize_caller(&account, &request, |_| machine_not_found_on_account())?;
+            Ok(caller)
         })
         .await
     }
@@ -492,16 +756,7 @@ impl AccountGateway for LocalAccountGateway {
             return Ok(());
         }
         let account = Arc::clone(&self.account);
-        store_task(move || {
-            // A store read error refuses with 503 instead of passing as "not enrolled".
-            match crate::account::service::try_enrolled_machine_by_id(&account, &request.machine_id)
-            {
-                Ok(Some(record)) => remote_entitlement_gate(&account, &record.owner_user_id),
-                Ok(None) => Ok(()),
-                Err(error) => Err(entitlement_unavailable(error)),
-            }
-        })
-        .await
+        store_task(move || machine_entitlement(&account, &request.machine_id).map(|_| ())).await
     }
 
     async fn authorize_control_admission(
@@ -517,34 +772,13 @@ impl AccountGateway for LocalAccountGateway {
             } else {
                 crate::account::service::enrolled_machine_by_id(&account, &request.machine_id)
             };
-            let Some(record) = record.filter(|record| record.public_key == request.public_key)
-            else {
-                return Ok(ControlAdmissionOutcome {
-                    account_enrolled: false,
-                    backfill_owner_user_id: None,
-                });
-            };
-            if billing_enabled {
-                let now = crate::account::billing::routes::billing_now();
-                let entitlement = crate::account::billing::routes::entitlement_for_user(
-                    &account,
-                    &record.owner_user_id,
-                    now,
-                )
-                .map_err(entitlement_unavailable)?;
-                if entitlement.status
-                    == crate::account::billing::entitlement::EntitlementStatus::Stopped
-                {
-                    return Err(refused(ApiError::new(
-                        StatusCode::FORBIDDEN,
-                        "REMOTE_SUSPENDED",
-                        "remote access is suspended for this account",
-                    )));
-                }
-            }
+            let enrolled = authorize_admission(&account, record, &request.public_key)?;
             Ok(ControlAdmissionOutcome {
-                account_enrolled: true,
-                backfill_owner_user_id: record.device_key.is_none().then_some(record.owner_user_id),
+                account_enrolled: enrolled.is_some(),
+                backfill_owner_user_id: enrolled
+                    .map(|enrolled| enrolled.record)
+                    .filter(|record| record.device_key.is_none())
+                    .map(|record| record.owner_user_id),
             })
         })
         .await
@@ -1692,6 +1926,17 @@ mod tests {
         assert!(matches!(
             caller,
             CallerAuthorization::NotASession(ref r) if r.status == 500 && r.code == "INTERNAL_ERROR"
+        ));
+
+        // Only the relay's own wording hides the outage of a machine lookup; a data node hears it.
+        let hidden = owned_machine(&gateway.account, "u-1", "owned-m", |_| {
+            machine_not_found_on_account()
+        });
+        assert_eq!(hidden.unwrap_err().code(), "MACHINE_NOT_FOUND");
+        let told = owned_machine(&gateway.account, "u-1", "owned-m", lookup_unavailable);
+        assert!(matches!(
+            told,
+            Err(AccountGatewayError::Unavailable { ref code, .. }) if code == ACCOUNT_UNAVAILABLE_CODE
         ));
 
         let ent_err = gateway

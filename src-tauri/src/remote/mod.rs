@@ -44,6 +44,7 @@ pub mod push_seal;
 pub mod reference_chat;
 pub mod relay_client;
 pub mod relay_mux;
+pub mod relay_node;
 pub mod relay_server;
 pub mod relay_tls;
 #[cfg(feature = "remote-desktop")]

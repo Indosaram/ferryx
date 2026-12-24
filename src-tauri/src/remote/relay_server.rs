@@ -49,6 +49,7 @@ use crate::remote::protocol::{
     SupervisorTokenClaim, WsBridgeOpen, WsBridgeReady, DAEMON_CAPABILITIES_HEADER,
     DAEMON_WS_BRIDGE_BATCHED_CAPABILITY, SUPERVISOR_LEASE_CAPABILITY, WS_BRIDGE_VERSION,
 };
+use crate::remote::relay_node::control::{self as relay_node, NodeHub};
 pub use crate::remote::state::DEFAULT_RELAY_URL;
 use axum::{
     body::{to_bytes, Body, Bytes},
@@ -140,9 +141,9 @@ const DATA_POOL_IDLE: Duration = Duration::from_secs(50);
 
 /// Interval on which the suspension sweeper re-evaluates the owners of every live control
 /// tunnel and relay session and ends remote access for owners whose grace period ended.
-/// One minute bounds how far a stopped owner's live streams can outlive the deadline
+/// Half a minute bounds how far a stopped owner's live streams can outlive the deadline
 /// without turning every paid account into a per-second billing query.
-const SUSPENSION_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+const SUSPENSION_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
 /// The close reason every stream ended by the suspension sweeper carries. Clients branch on
 /// this exact string.
@@ -760,6 +761,8 @@ struct RelayInner {
     /// directly keep working with notices alone.
     grant_channels: Mutex<HashMap<String, mpsc::Sender<GrantDeliveryRequest>>>,
     account_gateway: Mutex<Option<Arc<dyn AccountGateway>>>,
+    /// The data nodes behind this relay and the machines they hold.
+    nodes: NodeHub,
     machine_public_keys: Mutex<HashMap<String, String>>,
     key_store_path: Option<std::path::PathBuf>,
     admission: Mutex<HashMap<IpAddr, AttemptTracker>>,
@@ -924,6 +927,7 @@ impl RelayState {
                 control_channels: Mutex::new(HashMap::new()),
                 grant_channels: Mutex::new(HashMap::new()),
                 account_gateway: Mutex::new(None),
+                nodes: NodeHub::new(),
                 machine_public_keys: Mutex::new(keys),
                 key_store_path: state.inner.key_store_path.clone(),
                 admission: Mutex::new(HashMap::new()),
@@ -994,6 +998,7 @@ impl RelayState {
                 control_channels: Mutex::new(HashMap::new()),
                 grant_channels: Mutex::new(HashMap::new()),
                 account_gateway: Mutex::new(None),
+                nodes: NodeHub::new(),
                 machine_public_keys: Mutex::new(keys),
                 key_store_path,
                 admission: Mutex::new(HashMap::new()),
@@ -1228,7 +1233,7 @@ impl RelayState {
                 .lock()
                 .get(machine_id)
                 .is_some_and(|ch| !ch.tx.is_closed());
-            online
+            online || inner.nodes.holds_channel(machine_id)
         })));
     }
 
@@ -1261,6 +1266,19 @@ impl RelayState {
 
     pub fn account_gateway(&self) -> Option<Arc<dyn AccountGateway>> {
         self.inner.account_gateway.lock().clone()
+    }
+
+    pub(crate) fn nodes(&self) -> &NodeHub {
+        &self.inner.nodes
+    }
+
+    /// The public key this relay bound to `machine_id` at its first admission.
+    pub(crate) fn bound_machine_key(&self, machine_id: &str) -> Option<String> {
+        self.inner
+            .machine_public_keys
+            .lock()
+            .get(machine_id)
+            .cloned()
     }
 
     /// The suspension signal for one session, or a signal that never fires when the session
@@ -5132,11 +5150,25 @@ pub fn relay_router_with_account(
     account_public_key: Option<String>,
     account_state: Option<Arc<crate::account::service::AccountState>>,
 ) -> Router {
-    let gateway: Option<Arc<dyn AccountGateway>> = account_state.as_ref().map(|account| {
-        Arc::new(LocalAccountGateway::new(account.clone())) as Arc<dyn AccountGateway>
-    });
-    let account_router = account_state.map(crate::account::service::router);
-    relay_router_with_gateway(state, account_public_key, gateway, account_router)
+    let Some(account) = account_state else {
+        return relay_router_with_gateway(state, account_public_key, None, None);
+    };
+    let gateway = Arc::new(LocalAccountGateway::new(account.clone()));
+    let node_router = relay_node::router(
+        state.clone(),
+        gateway.clone(),
+        account.data_dir.clone(),
+        relay_node::StreamTiming::DEFAULT,
+    );
+    let account_router = crate::account::service::router(account);
+    // Merged after the CORS layer: no browser calls the node API.
+    relay_router_with_gateway(
+        state,
+        account_public_key,
+        Some(gateway),
+        Some(account_router),
+    )
+    .merge(node_router)
 }
 
 fn relay_router_with_gateway(
@@ -5315,7 +5347,8 @@ pub struct SuspensionSweep {
 }
 
 impl RelayState {
-    /// Every machine that currently holds a live control tunnel or relay session.
+    /// Every machine that currently holds a live control tunnel or relay session, here or on a
+    /// data node.
     fn suspension_candidates(&self) -> Vec<String> {
         let mut candidates: HashSet<String> =
             self.inner.control_channels.lock().keys().cloned().collect();
@@ -5326,11 +5359,12 @@ impl RelayState {
                 .values()
                 .map(|entry| entry.owner.clone()),
         );
+        candidates.extend(self.inner.nodes.held_machines());
         candidates.into_iter().collect()
     }
 
     #[cfg(test)]
-    async fn sweep_suspended_owners(
+    pub(crate) async fn sweep_suspended_owners(
         &self,
         now: u64,
     ) -> Result<SuspensionSweep, AccountGatewayError> {
@@ -5368,6 +5402,7 @@ impl RelayState {
                 ..SuspensionSweep::default()
             });
         }
+        self.inner.nodes.announce_suspension(&targets.machines);
 
         // One control tunnel may be registered under its machine id and under an alias.
         // Both keys share a generation, so matching on the generation ends exactly one
