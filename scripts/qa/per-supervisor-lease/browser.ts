@@ -84,6 +84,22 @@ function appears(path: string, limit: number) {
   });
 }
 
+/** Whether the switcher comes with more patience, or with Retry. */
+async function laterOrRetry(page: Page, shot: (what: string) => Promise<unknown>) {
+  const switcher = page.getByTestId("supervisor-bot-switcher").first();
+  const comes = (limit: number) => switcher.waitFor({ state: "visible", timeout: limit }).then(() => true, () => false);
+  const waited = await comes(120_000);
+  const retry = page.getByRole("button", { name: /retry|try again/i });
+  const retries = await retry.count();
+  let afterRetry: boolean | null = null;
+  if (!waited && retries > 0) {
+    await retry.first().click();
+    afterRetry = await comes(30_000);
+  }
+  await shot("later");
+  return { switcherAfter120sMore: waited, retryButtons: retries, switcherAfterRetry: afterRetry };
+}
+
 /** Opens one chat while a computer is off and stays in it while that computer comes back. */
 async function chatStaysOpen(page: Page, chat: NonNullable<Input["chat"]>, refused: string[], shot: (what: string) => Promise<unknown>) {
   const surface = page.getByTestId("supervisor-chat-surface");
@@ -137,6 +153,13 @@ try {
     const errors: string[] = [];
     page.on("pageerror", (error) => errors.push(String(error).slice(0, 300)));
     const refused: string[] = [];
+    const grants: string[] = [];
+    let computersOf: unknown = null;
+    page.on("response", async (response) => {
+      const path = new URL(response.url()).pathname;
+      if (path.endsWith("/grants")) grants.push(`${response.status()} ${path.split("/").at(-2)}`);
+      if (path === "/api/account/v1/machines" && response.ok()) computersOf = JSON.stringify(await response.json().catch(() => null)).match(/"(id|machineId|machineRecordId|label|displayName|name)":"[^"]*"/g);
+    });
     page.on("response", (response) => {
       if (response.status() >= 400) refused.push(`${response.status()} ${response.request().method()} ${new URL(response.url()).pathname}`);
     });
@@ -180,7 +203,15 @@ try {
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
       if (overflow > 0) throw new Error(`the page is ${overflow} px too wide`);
       if (errors.length > 0) throw new Error("the page threw");
+      // The Supervisor view hides the computers; the Worktrees view lists them.
+      const computers = page.getByRole("tab", { name: /^Worktrees/ }).first();
+      const hidden = !options.isMobile && (await page.getByTestId("remote-sidebar-section").count()) === 0;
+      if (hidden) {
+        await computers.click({ timeout: WAIT });
+        await page.getByTestId("remote-sidebar-section").first().waitFor({ state: "visible", timeout: WAIT });
+      }
       const bar = await sidebar(page);
+      if (hidden) await openSupervisor(page, false);
       const chat = input.chat && !options.isMobile ? await chatStaysOpen(page, input.chat, refused, shot) : undefined;
       console.log(JSON.stringify({ width: name, chat, sidebar: bar, opened }));
     } catch (error) {
@@ -188,8 +219,9 @@ try {
       await shot("failed").catch(() => undefined);
       const text = (await page.locator("body").innerText().catch(() => "")).slice(0, 600);
       const seen = await sidebar(page).catch(() => null);
+      const later = options.isMobile ? null : await laterOrRetry(page, shot).catch((problem) => ({ problem: String(problem).slice(0, 300) }));
       const others = options.isMobile ? [] : await otherWaysIn(page, shot).catch((problem) => [{ problem: String(problem).slice(0, 300) }]);
-      console.log(JSON.stringify({ width: name, error: String(error).slice(0, 400), sidebar: seen, otherWaysIn: others, refused: [...new Set(refused)].slice(0, 12), text, errors }));
+      console.log(JSON.stringify({ width: name, error: String(error).slice(0, 400), sidebar: seen, later, grants: grants.slice(0, 20), computers: computersOf, otherWaysIn: others, refused: [...new Set(refused)].slice(0, 12), text, errors }));
     }
     await context.close();
   }
