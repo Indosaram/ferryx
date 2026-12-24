@@ -129,7 +129,8 @@ async function cargo(...args) {
   if (code) process.exit(code);
   const built = text.split("\n").filter(l => l.startsWith("{")).map(l => JSON.parse(l)).filter(m => m.reason === "compiler-artifact" && m.executable);
   const exe = (name, kind) => {
-    const m = built.find(m => m.target.name === name && m.target.kind.includes(kind));
+    // A library's kind is its crate types, and ferryx_lib is built as rlib only.
+    const m = built.find(m => m.target.name === name && m.target.kind.some(k => k === kind || (kind === "lib" && k === "rlib")));
     if (!m) throw new Error(`cargo reported no executable for ${name}`);
     return m.executable;
   };
