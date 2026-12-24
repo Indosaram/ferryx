@@ -1,24 +1,24 @@
 ---
 title: "Pairing Your Phone With Ferryx in Under a Minute"
-description: "Signing in to your Ferryx account pairs a mobile web client to your daemon with no inbound SSH. Full pairing walkthrough inside. Built for parallel AI agent workflows."
+description: "Signing in to your Ferryx account pairs a mobile app to your daemon with no inbound SSH. Full pairing walkthrough inside. Built for parallel AI agent workflows."
 ---
 
-**Pairing Your Phone With Ferryx in Under a Minute.** Signing in to your Ferryx account pairs a mobile web client to your daemon with no inbound SSH. Full pairing walkthrough inside. Built for parallel AI agent workflows.
+**Pairing Your Phone With Ferryx in Under a Minute.** Signing in to your Ferryx account pairs a mobile app to your daemon with no inbound SSH. Full pairing walkthrough inside. Built for parallel AI agent workflows.
 
 ![pair-ferryx-with-phone cover](/images/blog/pair-ferryx-with-phone/cover.png)
 
 ## What pairing creates
 
-Long agent runs do not wait for you to be at the desk. Remote access that does not require inbound SSH or a vendor-hosted jump box keeps you checking progress, sending input, and watching CI from a phone without exposing a raw shell to the internet. In the specific case of “Pairing Your Phone With Ferryx in Under a Minute”, the Ferryx angle is straightforward: signing in to your ferryx account pairs a mobile web client to your daemon with no inbound ssh. full pairing walkthrough inside. built for parallel ai agent workflows. Teams evaluating this often arrive from a shared-checkout pain story or from tooling that treats the terminal as a disposable window. Ferryx takes the opposite stance—sessions are daemon-owned, isolation is a first-class action, and everything you need to verify sits behind documented surfaces.
+Long agent runs do not wait for you to be at the desk. Remote access that does not require inbound SSH or a vendor-hosted jump box keeps you checking progress, sending input, and watching CI from a phone without exposing a raw shell to the internet. In the specific case of “Pairing Your Phone With Ferryx in Under a Minute”, the Ferryx angle is straightforward: signing in to your ferryx account pairs a mobile app to your daemon with no inbound ssh. full pairing walkthrough inside. built for parallel ai agent workflows. Teams evaluating this often arrive from a shared-checkout pain story or from tooling that treats the terminal as a disposable window. Ferryx takes the opposite stance—sessions are daemon-owned, isolation is a first-class action, and everything you need to verify sits behind documented surfaces.
 
 ## Sign-in path
 
-Ferryx pairs a mobile or browser client to your daemon through an authenticated gateway: sign in to your Ferryx account with an email magic link. The remote client renders terminals in a custom DOM grid rather than xterm.js, and an outbound relay covers machines behind NAT. Applied to “pair ferryx phone remote”, that context matters because the failure modes people search for are almost always failures of ownership or visibility rather than of raw rendering. When the process outlives the window, when the buffer can prove what it missed, and when each agent's files live in a jailed worktree, the same task that used to require three clones and a spreadsheet becomes a pane layout you can read at a glance.
+Ferryx pairs its mobile app to your daemon through an authenticated gateway: sign in to your Ferryx account with an email magic link. The remote client renders terminals in a custom DOM grid rather than xterm.js, and an outbound relay covers machines behind NAT. Applied to “pair ferryx phone remote”, that context matters because the failure modes people search for are almost always failures of ownership or visibility rather than of raw rendering. When the process outlives the window, when the buffer can prove what it missed, and when each agent's files live in a jailed worktree, the same task that used to require three clones and a spreadsheet becomes a pane layout you can read at a glance.
 
 ## Practical steps
 
 1. Enable the gateway on the host and sign in to your Ferryx account there.
-2. Open the Ferryx remote client on the phone or browser and complete pairing; the session binds to the host identity.
+2. Open the Ferryx app on the phone and complete pairing; the session binds to the host identity.
 3. Browse sessions, tap into a pane, and type as if you were local; the DOM grid keeps layout stable on small screens.
 4. For off-LAN access, point the client at your own outbound relay instead of depending on a third-party tunnel.
 5. Revoke a lost device from the host so its pairing grant stops working.

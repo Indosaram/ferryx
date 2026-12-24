@@ -4,7 +4,7 @@ description: Ovis is an MIT-licensed desktop, phone and browser client for codin
 draft: false
 ---
 
-[Ovis](https://github.com/ovis-sh/ovis) lets you chat with Claude Code, Codex and other agents running on your computer from a desktop app, a phone or a browser, and answer them with a tap. It is built on [herdr](https://github.com/herdrdev/herdr) and is MIT-licensed. [Ferryx](https://github.com/Indosaram/ferryx) is a source-available desktop terminal workspace whose own daemon owns the terminals, with managed git worktrees and a mobile web client.
+[Ovis](https://github.com/ovis-sh/ovis) lets you chat with Claude Code, Codex and other agents running on your computer from a desktop app, a phone or a browser, and answer them with a tap. It is built on [herdr](https://github.com/herdrdev/herdr) and is MIT-licensed. [Ferryx](https://github.com/Indosaram/ferryx) is a source-available desktop terminal workspace whose own daemon owns the terminals, with managed git worktrees and a mobile app.
 
 Facts as of 2026-12-08: checked on 2026-12-08 against the Ovis [README](https://github.com/ovis-sh/ovis), its [user guide](https://github.com/ovis-sh/ovis/blob/main/docs/guide.md), the desktop [package.json](https://github.com/ovis-sh/ovis/blob/main/app/electron/package.json) and release [v0.5.15](https://github.com/ovis-sh/ovis/releases/tag/v0.5.15) (2026-12-03). Ferryx facts are from [v2026.1203.1](https://github.com/Indosaram/ferryx/releases/latest) and the [product facts](/docs/facts/) page. Anything marked "not stated by the project" was not found in the project's own site, repository or release notes on that day.
 
@@ -16,7 +16,7 @@ Facts as of 2026-12-08: checked on 2026-12-08 against the Ovis [README](https://
 | Shell | Tauri v2 with the OS webview; terminals parsed by libghostty-vt and drawn by WGPU | Electron desktop app (`electron` 45.2.2 in [package.json](https://github.com/ovis-sh/ovis/blob/main/app/electron/package.json)); built on herdr ([README](https://github.com/ovis-sh/ovis)) |
 | Agents | Any CLI agent; status detection ships for <!-- agents:count -->16<!-- /agents:count --> | Claude Code, Codex and more as a chat, complete for Claude Code and thinner for others; the real terminal always works ([README](https://github.com/ovis-sh/ovis)) |
 | Worktrees | Managed worktrees at `.ferryx-worktrees/<workspace-id>/<slug>`, jailed to the repository root | Starts agents in a new worktree from the sidebar ([guide](https://github.com/ovis-sh/ovis/blob/main/docs/guide.md)); naming not stated by the project |
-| Remote and mobile | Authenticated mobile web client; relay traffic end-to-end encrypted, plaintext refused by default | Ovis relay, end-to-end encrypted and off until turned on; Tailscale, Wi-Fi or SSH without an account ([README](https://github.com/ovis-sh/ovis)) |
+| Remote and mobile | Authenticated mobile app; relay traffic end-to-end encrypted, plaintext refused by default | Ovis relay, end-to-end encrypted and off until turned on; Tailscale, Wi-Fi or SSH without an account ([README](https://github.com/ovis-sh/ovis)) |
 | Alerts | Desktop notifications and the macOS Dock badge | Push alerts, plus ntfy, Slack or Discord webhooks, a Telegram bot or JSON to any URL ([guide](https://github.com/ovis-sh/ovis/blob/main/docs/guide.md)) |
 | License | Ferryx License, source-available; free for individuals and companies under 50 people and USD 5M revenue | MIT ([README](https://github.com/ovis-sh/ovis)) |
 

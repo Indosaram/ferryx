@@ -5,7 +5,7 @@
 **Branch:** main
 
 ## OVERVIEW
-Ferryx: multi-workspace terminal and Git worktree manager with desktop and remote web clients.
+Ferryx: multi-workspace terminal and Git worktree manager with desktop and mobile apps.
 Rust Tauri v2 + Tokio headless daemon + Axum gateway + libghostty-vt/WGPU native terminal; React + TypeScript hook-based workspace state and native surface bridge.
 
 ## STRUCTURE
@@ -19,7 +19,7 @@ ferryx/
 │   ├── src/native_terminal/ # libghostty-vt FFI and WGPU child view rendering engine
 │   ├── src/worktree/  # Git worktree isolation in .ferryx-worktrees/ with root jail (naming.rs)
 │   └── src/notification/ # OS notification dispatch, Rodio audio player, Dock badge sync
-└── ui/                 # React frontend (Tauri desktop app & standalone remote web client)
+└── ui/                 # React frontend (Tauri desktop app & the RemoteApp bundled into the mobile app)
     ├── src/components/ # Workspaces, settings modals, and DnD pane split overlays
     ├── src/lib/        # Tauri IPC bridges, native surface lifecycle and transport
     └── src/state/      # React workspace hook, binary pane split trees, layout restoration
@@ -69,7 +69,7 @@ ferryx/
   | maho-win (Windows) | `C:\Users\sook\ferryx` | `C:\Users\sook\ferryx-wt\<slug>` | `C:\Users\sook\ferryx-wt\.target` (shared) |
   - Create with `git -C <canonical> worktree add <root>/<slug> <rev>`; `<slug>` is `<topic>-<yyyymmdd>` (lowercase, `-` only). Create the canonical clone first if it is missing.
   - Remove when the task ends (pass or fail): `git -C <canonical> worktree remove --force <root>/<slug>` then `git -C <canonical> worktree prune`. Delete per-worktree cargo targets with it. Keep logs/evidence only under `<root>/.evidence/<slug>`.
-  - Release builds stay in `~/ferryx-releases/` (managed by the release runbook); the relay UI stays in `~/ferryx-relay-web` on omarchy (referenced by `ferryx-relay.service`). Neither is a worktree root.
+  - Release builds stay in `~/ferryx-releases/` (managed by the release runbook). It is not a worktree root.
   - Never leave a worktree behind at the end of a session; before finishing, run `git -C <canonical> worktree list` on every host you touched and report what remains.
 - **Build Host Selection (remote builds/tests/gates)**: Run every cargo/bun build, test, or gate on a remote host through `scripts/build-remote.sh <slug> -- <command...>` from the canonical clone on this Mac: it picks the host with `scripts/pick-build-host.sh`, claims it, runs the command there and releases the claim when it ends. Never default to a fixed host. The roster is **not** in this repo: it lives in `~/.config/ferryx/build-hosts` (override with `FERRYX_BUILD_HOSTS_FILE`), one host per line as `<name> <transport> <target>` with transports `ssh-unix`, `ssh-darwin`, `ssh-win32`, `instabox`, `relay`, `codespace` and `cloud`. A `<name> codespace <owner/repo> [machine=<type>] [idle=30m] [retention=24h]` line is one reused GitHub codespace (display name `<name>`, default `premiumLinux`) that `build-remote.sh` creates and provisions on first use, reaches through `gh codespace ssh` and stops after every run; the picker probes it only while it is running, ranks it below any idle machine of the same priority (it spends the account's monthly Codespaces core-hours), and `gh` needs the `codespace` scope. With no roster the picker exits 4 and says so. It prints the least-loaded idle host (load/core < 0.5, free RAM >= 8 GB, free disk >= 15 GB, no cargo/rustc/zig running). `--os <linux|darwin|windows>` (or `FERRYX_BUILD_OS`; `win32` is accepted for windows; `scripts/build-remote.sh --os` forwards it) considers only hosts of that OS - `ssh-unix`/`instabox`/`cloud`/`codespace` are linux, `ssh-darwin` darwin, `ssh-win32` windows, a `relay` line is asked `uname -s` through `ferryx-cli exec`, an `os=<os>` roster field overrides the transport on any line, and a line whose OS stays unknown is skipped - so a high-priority host cannot starve the other OSes; `FERRYX_BUILD_NO_CLOUD=1` skips cloud lines; use it instead of a subset roster, and expect exit 3 when no host of that OS is idle. A brand-new Arch/Omarchy Linux host is prepared with `scripts/provision-linux-build-host.sh` (pacman deps, rust 1.100.1, bun, zig 0.17.0, canonical clone, ghostty submodule, FFmpeg SDK, `ui/dist`, and the `~/bin/fx-run` systemd runner).
   - The picked host is claimed in `/tmp/ferryx-build-host-locks/<host>` as `pid <owner>`, and other sessions skip it for exactly as long as that owner process lives. A claim always names a live owner: the picker refuses to claim (exit 2) without `FERRYX_BUILD_OWNER_PID` set to a live pid, and `build-remote.sh` passes its own. There are no wall-clock leases, so no claim can outlive the build that took it and nobody ever has to ask who holds a host: a live owner pid is the answer. To end a pid claim early, `FERRYX_BUILD_OWNER_PID=<pid> scripts/pick-build-host.sh --release <host>`. An `until <epoch>` lease is only ever written by an older picker; it is honoured until it runs out, and `--release <host> --lease <epoch>` still ends one.
@@ -134,7 +134,7 @@ Multiple agent sessions may share this single working tree at the same time. Unc
 
 ## UNIQUE STYLES
 - **Dual Launch Modes**: CLI `--daemon` runs headless Tokio daemon (emits `FERRYX_DAEMON_READY`); GUI attaches via UDS.
-- **Dual Runtime Frontend**: `ui/src/main.tsx` dynamically routes to `App.tsx` (Tauri desktop) or `RemoteApp.tsx` (web/mobile).
+- **Dual Runtime Frontend**: `ui/src/main.tsx` dynamically routes to `App.tsx` (Tauri desktop) or `RemoteApp.tsx` (mobile app).
 - **Hardware-Accelerated Native Terminal**: `libghostty-vt` with WGPU child surfaces (`NSView`/`HWND`/`XSubwindow`/`wl_subsurface`).
 - **Active Desktop Lock**: Axum WebSocket endpoint binds to current desktop session; switching focus disconnects remote client.
 

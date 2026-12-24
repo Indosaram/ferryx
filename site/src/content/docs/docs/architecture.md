@@ -39,7 +39,7 @@ Here is the exact architecture, along with real repository measurements and thei
 |  |  +-------------+-------------+     +-------------+-------------+  |  |
 |  |                v                                 v                |  |
 |  |  +---------------------------+     +---------------------------+  |  |
-|  |  | WGPU Native Surface       |     | Remote Browser Client     |  |  |
+|  |  | WGPU Native Surface       |     | Mobile App (RemoteApp)    |  |  |
 |  |  | Metal / Vulkan / DX12     |     | Custom React DOM Grid     |  |  |
 |  |  | CoreText font rasterizer  |     | (No xterm.js dependency)  |  |  |
 |  |  +-------------+-------------+     +---------------------------+  |  |
@@ -113,14 +113,14 @@ Ferryx solves this with a headless daemon architecture:
 
 This design gives developers the session persistence of a multiplexer with the comfort of a modern graphical interface.
 
-## 5. Remote Web Companion: Custom DOM Grid Without xterm.js
+## 5. Mobile Companion: Custom DOM Grid Without xterm.js
 
 The current remote client does not depend on `xterm.js` or the `@xterm/*` packages (`ui/package.json`).
 
-Instead of embedding a bulky web terminal parser on mobile browsers, the remote companion uses a custom DOM terminal grid (`ui/src/remote/RemoteTerminal.tsx` and `ui/src/remote/terminalGridProtocol.ts`):
+Instead of embedding a bulky web terminal parser in the mobile app, the remote companion uses a custom DOM terminal grid (`ui/src/remote/RemoteTerminal.tsx` and `ui/src/remote/terminalGridProtocol.ts`):
 
 - The backend computes terminal grid frames and sends lightweight row diffs over an authenticated WebSocket connection.
-- Browser clients render formatted text lines directly inside standard `<pre>` blocks with styled runs (`applyGridFrame`).
+- The mobile app renders formatted text lines directly inside standard `<pre>` blocks with styled runs (`applyGridFrame`).
 - Touch controls, swipe navigation, and the mobile key dock (`MobileKeyDock`) work without loading heavy client-side terminal state machines.
 
 Removing the external library means the remote client no longer performs VT parsing or ships the `@xterm/*` dependency family. This article does not claim an unmeasured bundle-size or defect-rate improvement.

@@ -65,7 +65,7 @@ and points to the source build. It checks the downloaded `ferryx-cli` against th
 - **Who is waiting on you.** Live per-pane status (working, waiting, idle) drives the tab indicator and desktop notifications.
 - **Sessions that outlive the window.** A headless Rust PTY daemon owns every terminal. Closing the GUI leaves agents running; reopening it reattaches and replays missed output.
 - **Remote machines without SSH.** Pair Linux servers, VPSs and cloud boxes over an outbound-only relay tunnel: no inbound SSH, open ports or public IP.
-- **Your phone as a remote.** Sign in on the mobile web client to stream a terminal and steer agents.
+- **Your phone as a remote.** Sign in on the mobile app to stream a terminal and steer agents.
 - **Native rendering.** libghostty-vt parses output and Ferryx's own wgpu pipeline renders it. Tauri v2 on the platform WebView; no Electron.
 - **Splits that fit the work.** Vertical and horizontal splits, pointer-drag resizing, and tabs you can drag into any pane.
 
@@ -341,7 +341,7 @@ Questions and ideas are welcome in [Discord](https://discord.gg/Z2hBkQEHUG).
 
 ## License
 
-This project is source-available under the [Ferryx License](LICENSE). It is free for personal use, education at an accredited school or university, open-source work that a larger company does not pay for, non-profits, and companies that, counted together with their affiliates, have fewer than 50 employees and contractors and less than USD 5M in annual revenue. Larger companies need a Team (or higher) subscription for each person who uses Ferryx for work, after a transition period that ends 90 days after the Team plan opens. Anyone may run a self-hosted relay (`ferryx-relay`) free of charge; the desktop app, CLI, and mobile and web clients still follow the company-size rule. Releases published before the move to the Ferryx License remain under the Sustainable Use License (SUL-1.0) they shipped with. The [license FAQ](https://ferryx.dev/docs/license/) lists common allowed and disallowed cases with the clauses that govern them. Contributions require signing the [CLA](CLA.md); see [CONTRIBUTING.md](CONTRIBUTING.md).
+This project is source-available under the [Ferryx License](LICENSE). It is free for personal use, education at an accredited school or university, open-source work that a larger company does not pay for, non-profits, and companies that, counted together with their affiliates, have fewer than 50 employees and contractors and less than USD 5M in annual revenue. Larger companies need a Team (or higher) subscription for each person who uses Ferryx for work, after a transition period that ends 90 days after the Team plan opens. Anyone may run a self-hosted relay (`ferryx-relay`) free of charge; the desktop app, CLI, and mobile app still follow the company-size rule. Releases published before the move to the Ferryx License remain under the Sustainable Use License (SUL-1.0) they shipped with. The [license FAQ](https://ferryx.dev/docs/license/) lists common allowed and disallowed cases with the clauses that govern them. Contributions require signing the [CLA](CLA.md); see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Code Signing Policy
 

@@ -114,8 +114,8 @@ unknown field).
 
 The standalone `ferryx-account` binary answers CORS preflights and adds the same CORS headers
 the relay adds when it embeds the router (`relay_cors_middleware` in
-`src-tauri/src/remote/relay_server.rs`), so the desktop app (`tauri://localhost`) and the remote
-web client can call either one cross-origin.
+`src-tauri/src/remote/relay_server.rs`), so the desktop app (`tauri://localhost`) and the mobile
+app can call either one cross-origin.
 
 ## Enrolling a machine
 

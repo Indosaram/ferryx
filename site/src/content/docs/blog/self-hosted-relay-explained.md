@@ -13,14 +13,14 @@ Long agent runs do not wait for you to be at the desk. Remote access that does n
 
 ## Outbound relay model
 
-Ferryx connects a mobile or browser client to an account-enrolled daemon through an authenticated gateway. The remote client renders terminals in a custom DOM grid rather than xterm.js, and an outbound relay covers machines behind NAT. When the process outlives the window, when the buffer can prove what it missed, and when each agent's files live in a jailed worktree, you can return to the same session from a second device.
+Ferryx connects its mobile app to an account-enrolled daemon through an authenticated gateway. The remote client renders terminals in a custom DOM grid rather than xterm.js, and an outbound relay covers machines behind NAT. When the process outlives the window, when the buffer can prove what it missed, and when each agent's files live in a jailed worktree, you can return to the same session from a second device.
 
 ## Practical steps
 
 For executable commands and settings paths, use the [self-hosted relay operations guide](/docs/self-hosted-relay/). The list below describes the topology rather than a standalone installation procedure.
 
 1. Run `ferryx-relay` behind HTTPS on a host reachable by the phone and the daemon.
-2. Enroll the daemon through the account service on that relay, then open the relay's web client on the phone or browser.
+2. Enroll the daemon through the account service on that relay, then sign in to the same relay from the Ferryx desktop app on another computer.
 3. Browse sessions, tap into a pane, and type as if you were local; the DOM grid keeps layout stable on small screens.
 4. Set the daemon gateway URL and the desktop account origin to your own deployment as described in the guide.
 5. Revoke a lost device from the host so its pairing grant stops working.
