@@ -3833,7 +3833,6 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
- "x25519-dalek 2.0.1",
 ]
 
 [[package]]
@@ -4015,9 +4014,11 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "ferryx-attach-core",
+ "parking_lot",
  "rand 0.8.7",
  "serde",
  "serde_json",
+ "snow",
  "tokio",
  "tracing",
  "x25519-dalek 2.0.1",
