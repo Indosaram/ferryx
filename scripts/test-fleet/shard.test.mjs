@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { hostEnv, hostScript, plan } from "./fleet.mjs";
+import { hostEnv, hostScript } from "./fleet.mjs";
 import { chunk, lastStarted, merge, parseList, parseRun, shardOf } from "./shard.mjs";
 
 const tests = Array.from({ length: 23 }, (_, i) => `m::t${i}`).sort();
@@ -37,13 +37,6 @@ test("merge passes only a full, agreeing, green set", () => {
   expect(merge([...all().slice(1), result(0, { listSha: "other" })], 4).problems).toContain("machines disagree on listSha: l, other");
   expect(merge([...all().slice(1), result(0, { complete: false })], 4).problems.length).toBe(1);
   expect(merge([...all().slice(1), result(0, { failed: ["m::t0"] })], 4).problems.length).toBe(1);
-});
-
-test("the plan hands every shard to exactly one machine", () => {
-  for (const [gha, hosts] of [[6, 1], [3, 2], [0, 3], [40, 0]]) {
-    const { host, runners } = plan({ shards: 24, gha, hosts, hostShards: 8 });
-    expect([...host, ...runners].flat().sort((a, b) => a - b)).toEqual(Array.from({ length: 24 }, (_, i) => i));
-  }
 });
 
 test("a process that died is blamed on the test it was running", () => {
@@ -137,6 +130,25 @@ test("hostScript checks out local-mirror submodules and SDK without changing glo
     expect(readFileSync(f.calls, "utf8")).toContain("scripts/test-fleet/shard.mjs run --from fleet-out --shards 24 --index 0");
     expect(existsSync(join(f.wtRoot, slug))).toBe(false);
     expect(existsSync(join(f.home, ".gitconfig"))).toBe(false);
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test("hostScript runs every gate command and reports each one's status", () => {
+  const f = setupLocalMirrorFixture();
+  try {
+    const jobs = [{ id: "bad", cmd: "false" }, { id: "good", cmd: "test -f src-tauri/vendor/ghostty/build.zig" }];
+    const s = hostScript({ sha: f.sha, slug: "fleet-test-jobs", jobs });
+    const r = Bun.spawnSync(["bash", "-c", s], {
+      env: { ...process.env, HOME: f.home, FERRYX_CANONICAL_ROOT: f.canonical, PATH: `${f.bin}:${process.env.PATH}`, BUN_CALLS: f.calls, CHECKED_OUT: f.checkedOut, FFMPEG_DIR: "" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const reported = [...r.stdout.toString().matchAll(/^FLEET_JOB (\S+) exit=(\d+)/gm)].map(m => [m[1], Number(m[2])]);
+    expect(reported).toEqual([["bad", 1], ["good", 0]]);
+    expect(r.exitCode).toBe(1);
+    expect(existsSync(join(f.wtRoot, "fleet-test-jobs"))).toBe(false);
   } finally {
     rmSync(f.root, { recursive: true, force: true });
   }
