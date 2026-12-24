@@ -63,7 +63,9 @@ const DETACHED_FOR: Duration = Duration::from_secs(40);
 /// Bound on the host having dropped every detached stream: it notices a lost attachment within
 /// 45 s at the latest and keeps the stream for 45 s more.
 const EXPIRY: Duration = Duration::from_secs(120);
-/// How far the host's resident memory may stay above its starting value after expiry.
+/// Looks, one second apart, at the host's memory once the last stream is gone.
+const SETTLE_LOOKS: usize = 15;
+/// How far a second round of expired streams may raise the host's resident memory.
 const SLACK_KIB: u64 = 16 * 1024;
 /// Prints about 640 KiB/s for as long as it runs; a trailing argument identifies the process.
 const PACED_OUTPUT: &str = "while :; do head -c 65536 /dev/zero; sleep 0.1; done";
@@ -978,9 +980,11 @@ async fn check_revoked_during_outage(current: &Set, logs: &Path) {
     assert_eq!(resumed.stdout, "", "a revoked device received output");
     let fresh = rig.exec(false, &["echo", "ready"]).finish(LIMIT).await;
     assert_eq!(fresh.stdout, "", "a revoked device received output");
+    // The command had started, so its CLI cannot know how it ended; a new one is refused.
+    assert_eq!(resumed.exit, Some(EXIT_TRANSPORT), "{:?}", resumed.code);
+    assert_eq!(resumed.code.as_deref(), Some("TRANSPORT_LOST"));
     assert!(fresh.code.is_some(), "the refusal has no typed code");
-    assert_ne!(fresh.exit, Some(0));
-    assert_eq!((resumed.exit, resumed.code), (fresh.exit, fresh.code));
+    assert!(![Some(0), Some(EXIT_TRANSPORT)].contains(&fresh.exit));
 }
 
 /// An exec and a pane cross the relay's (shortened) session limit without a visible break.
@@ -1041,7 +1045,6 @@ async fn running(parent: u32, marker: &str) -> usize {
 /// Streams of several devices whose clients vanish: the host holds them until its detach limit,
 /// then ends their commands and gives the memory back.
 async fn check_detached_resources(current: &Set, logs: &Path) {
-    const STREAMS: usize = DEVICES * STREAMS_PER_DEVICE;
     let mut rig = Rig::start(current, current, current, logs, None).await;
     // One relay origin is one paired host, so this many origins give a device as many streams.
     let upstream = SocketAddr::from((Ipv4Addr::LOCALHOST, rig.relay_process.port));
@@ -1067,10 +1070,42 @@ async fn check_detached_resources(current: &Set, logs: &Path) {
     }
     let pid = rig.host_daemon.id().expect("the host daemon is running");
     let start_kib = resident_kib(pid).await;
+    // The first round also grows what the host and its allocator keep for good, so memory a
+    // stream leaves behind shows as growth over the second.
+    let warm_kib = check_expiry(current, pid, &paired, daemons).await;
+    let mut daemons = Vec::new();
+    for device in 0..DEVICES {
+        let home = rig.root.path().join(format!("device{device}"));
+        let log = logs.join(format!("device{device}-again.log"));
+        daemons.push(start_daemon(&current.daemon, &home, None, &log).await);
+    }
+    let after_kib = check_expiry(current, pid, &paired, daemons).await;
+    println!(
+        "{}",
+        serde_json::json!({
+            "check": "detached-resources",
+            "startKib": start_kib,
+            "firstExpiryKib": warm_kib,
+            "secondExpiryKib": after_kib,
+        })
+    );
+    assert!(
+        after_kib <= warm_kib + SLACK_KIB,
+        "the host held {warm_kib} KiB after one round and holds {after_kib} KiB after two"
+    );
+}
 
+/// Starts one stream per pairing, kills the clients and returns the host's resident memory once
+/// every stream has expired.
+async fn check_expiry(
+    current: &Set,
+    pid: u32,
+    paired: &[(PathBuf, String)],
+    mut daemons: Vec<Child>,
+) -> u64 {
     let marker = format!("rpq-{}", uuid::Uuid::new_v4());
     let mut commands = Vec::new();
-    for (home, host_id) in &paired {
+    for (home, host_id) in paired {
         let command = ["sh", "-c", PACED_OUTPUT, &marker];
         let mut exec = spawn_exec(&current.cli, home, host_id, false, &command);
         let mut first = [0u8; 1];
@@ -1089,7 +1124,7 @@ async fn check_detached_resources(current: &Set, logs: &Path) {
     }
     assert_eq!(
         running(pid, &marker).await,
-        STREAMS,
+        paired.len(),
         "not every stream started"
     );
 
@@ -1103,36 +1138,32 @@ async fn check_detached_resources(current: &Set, logs: &Path) {
     let held_kib = resident_kib(pid).await;
     assert_eq!(
         running(pid, &marker).await,
-        STREAMS,
+        paired.len(),
         "a detached stream was dropped before its limit"
     );
 
-    // Neither expiry nor the memory it returns has an event: look until both are true.
+    // Neither expiry nor the memory it returns has an event: look until the last stream is gone,
+    // then for the lowest size within the allocator's settling time.
     let mut look = tokio::time::interval(Duration::from_secs(1));
-    let (left, after_kib) = loop {
+    while running(pid, &marker).await > 0 {
+        assert!(detached.elapsed() < EXPIRY, "detached streams never expired");
         look.tick().await;
-        let (left, after_kib) = (running(pid, &marker).await, resident_kib(pid).await);
-        let freed = left == 0 && after_kib <= start_kib + SLACK_KIB;
-        if freed || detached.elapsed() >= EXPIRY {
-            break (left, after_kib);
-        }
-    };
+    }
+    let mut after_kib = resident_kib(pid).await;
+    for _ in 0..SETTLE_LOOKS {
+        look.tick().await;
+        after_kib = after_kib.min(resident_kib(pid).await);
+    }
     println!(
         "{}",
         serde_json::json!({
             "check": "detached-resources",
-            "streams": STREAMS,
-            "devices": DEVICES,
-            "startKib": start_kib,
+            "streams": paired.len(),
             "detached40sKib": held_kib,
             "afterExpiryKib": after_kib,
         })
     );
-    assert_eq!(left, 0, "detached streams never expired");
-    assert!(
-        after_kib <= start_kib + SLACK_KIB,
-        "the host holds {after_kib} KiB after expiry and held {start_kib} KiB at the start"
-    );
+    after_kib
 }
 
 fn assert_gateway_port_free() {
