@@ -285,64 +285,64 @@ async fn scenario(root: &Path) {
     );
     // Deleting the branch too is the gateway's own work; `machine_worktrees.rs` covers it.
     let slug = "relay-keep";
-        let request = json!({"requestId":uuid::Uuid::new_v4(),"workspaceId":ws,"worktree":{"wsId":ws,"slug":slug},"baseRef":"HEAD"});
-        let (status, row) = http(&client, POST, &endpoint, token, request.clone()).await;
-        assert_eq!(status, 201);
-        let path = PathBuf::from(row["path"].as_str().unwrap());
-        let expected_root = if std::env::var_os("A08_TRANSPORT_MUTATION").is_some() {
-            root.join("wrong-root")
-        } else {
-            canonical.clone()
-        };
-        assert!(
-            path.starts_with(&expected_root),
-            "A08_MUTATION actual owner target must match original Git root: {} versus {}",
-            path.display(),
-            expected_root.display()
-        );
-        assert_eq!(row["head"], head);
-        assert_eq!(
-            git(&path, &["rev-parse", "HEAD"]).await.unwrap().trim(),
-            head
-        );
-        assert_eq!(
-            git(&path, &["branch", "--show-current"])
-                .await
-                .unwrap()
-                .trim(),
-            format!("ferryx/{ws}/{slug}")
-        );
-        let (status, list) = http(
-            &client,
-            GET,
-            &format!("{endpoint}?workspaceId={ws}"),
-            token,
-            Value::Null,
-        )
-        .await;
-        assert_eq!(status, 200);
-        assert_eq!(
-            list["worktrees"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|v| v["path"] == row["path"])
-                .count(),
-            1
-        );
-        let (status, preview) = http(
-            &client,
-            GET,
-            &format!("{endpoint}/status?workspaceId={ws}&wsId={ws}&slug={slug}"),
-            token,
-            Value::Null,
-        )
-        .await;
-        assert_eq!(status, 200);
-        assert_eq!(preview["dirtyCount"], 0);
-        let (status, _) = http(&client, DELETE, &endpoint, token, json!({"requestId":uuid::Uuid::new_v4(),"workspaceId":ws,"worktree":{"wsId":ws,"slug":slug},"deleteBranch":false,"expectedRevision":preview["revision"]})).await;
-        assert_eq!(status, 204);
-        assert!(!tokio::fs::try_exists(&path).await.unwrap());
+    let request = json!({"requestId":uuid::Uuid::new_v4(),"workspaceId":ws,"worktree":{"wsId":ws,"slug":slug},"baseRef":"HEAD"});
+    let (status, row) = http(&client, POST, &endpoint, token, request.clone()).await;
+    assert_eq!(status, 201);
+    let path = PathBuf::from(row["path"].as_str().unwrap());
+    let expected_root = if std::env::var_os("A08_TRANSPORT_MUTATION").is_some() {
+        root.join("wrong-root")
+    } else {
+        canonical.clone()
+    };
+    assert!(
+        path.starts_with(&expected_root),
+        "A08_MUTATION actual owner target must match original Git root: {} versus {}",
+        path.display(),
+        expected_root.display()
+    );
+    assert_eq!(row["head"], head);
+    assert_eq!(
+        git(&path, &["rev-parse", "HEAD"]).await.unwrap().trim(),
+        head
+    );
+    assert_eq!(
+        git(&path, &["branch", "--show-current"])
+            .await
+            .unwrap()
+            .trim(),
+        format!("ferryx/{ws}/{slug}")
+    );
+    let (status, list) = http(
+        &client,
+        GET,
+        &format!("{endpoint}?workspaceId={ws}"),
+        token,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        list["worktrees"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| v["path"] == row["path"])
+            .count(),
+        1
+    );
+    let (status, preview) = http(
+        &client,
+        GET,
+        &format!("{endpoint}/status?workspaceId={ws}&wsId={ws}&slug={slug}"),
+        token,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(preview["dirtyCount"], 0);
+    let (status, _) = http(&client, DELETE, &endpoint, token, json!({"requestId":uuid::Uuid::new_v4(),"workspaceId":ws,"worktree":{"wsId":ws,"slug":slug},"deleteBranch":false,"expectedRevision":preview["revision"]})).await;
+    assert_eq!(status, 204);
+    assert!(!tokio::fs::try_exists(&path).await.unwrap());
     git(
         &repo,
         &[
