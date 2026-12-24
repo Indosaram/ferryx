@@ -217,6 +217,8 @@ pub fn ensure_direct<C>(
     let host_id = attempt.host_id.clone();
     // The task cannot observe WORKERS before this insert: it needs the lock we hold.
     let task = tokio::spawn(async move {
+        // A paired host with a worker is reason to watch for network changes, which wake it.
+        let _local_route = super::local_route::subscribe();
         tokio::select! {
             biased;
             _ = cancelled => {}

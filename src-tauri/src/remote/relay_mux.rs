@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, watch, Notify};
 
 pub const RELAY_MUX_HELLO: &[u8] = b"FXMUX1\r\n";
 pub const RELAY_MUX_HELLO_OK: &[u8] = b"FXMUX1OK\r\n";
@@ -615,6 +615,8 @@ pub struct RelayMuxClient {
     channels: Mutex<ClientChannels>,
     next_channel: AtomicU32,
     probe_now: Arc<Notify>,
+    /// A live mux to a paired host is reason to watch for local network changes.
+    _local_route: watch::Receiver<u64>,
 }
 
 impl RelayMuxClient {
@@ -655,6 +657,7 @@ impl RelayMuxClient {
             }),
             next_channel: AtomicU32::new(1),
             probe_now: Arc::clone(&probe_now),
+            _local_route: crate::paired_host::local_route::subscribe(),
         });
 
         let writer_handle = tokio::spawn(run_writer(
