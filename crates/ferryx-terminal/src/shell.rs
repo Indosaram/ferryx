@@ -326,10 +326,7 @@ mod tests {
         assert_eq!(login.get_argv(), &["/custom/login-shell", "-l"]);
         let missing =
             ordinary_shell_command_with_env(Some("missing-shell"), TargetPlatform::Linux, |_| None);
-        assert!(matches!(
-            missing,
-            Err(crate::PtyError::SpawnError(_))
-        ));
+        assert!(matches!(missing, Err(crate::PtyError::SpawnError(_))));
     }
 
     #[test]

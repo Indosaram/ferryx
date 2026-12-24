@@ -43,7 +43,9 @@ pub fn resolved_search_paths() -> Option<&'static [PathBuf]> {
 /// tokio worker. Called once at daemon boot.
 pub fn prewarm_search_paths() {
     tokio::spawn(async {
-        if let Err(error) = ferryx_foundation::blocking::run_blocking(|| Ok(search_paths().len())).await {
+        if let Err(error) =
+            ferryx_foundation::blocking::run_blocking(|| Ok(search_paths().len())).await
+        {
             tracing::warn!(%error, "Login PATH prewarm failed");
         }
     });

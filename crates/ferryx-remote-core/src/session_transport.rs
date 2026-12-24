@@ -300,8 +300,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferryx_attach_core::crypto::AttachInitiator;
     use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use ferryx_attach_core::crypto::AttachInitiator;
     use std::time::Duration;
 
     fn attach_identity() -> AttachIdentity {

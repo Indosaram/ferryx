@@ -98,9 +98,9 @@ mod tests;
 pub use ferryx_remote_core::design_mode;
 
 #[cfg(test)]
-mod relay_mux_gateway_tests;
-#[cfg(test)]
 mod filesystem_tests;
+#[cfg(test)]
+mod relay_mux_gateway_tests;
 
 #[cfg(test)]
 mod workspace_api_tests;

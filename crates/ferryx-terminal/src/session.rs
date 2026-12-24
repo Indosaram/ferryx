@@ -293,10 +293,7 @@ pub struct QaOwnedChild {
 
 #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
 impl QaOwnedChild {
-    pub fn capture<T>(
-        &self,
-        read: impl FnOnce(u32) -> Result<T, String>,
-    ) -> Result<T, String> {
+    pub fn capture<T>(&self, read: impl FnOnce(u32) -> Result<T, String>) -> Result<T, String> {
         let mut slot = self.child.lock();
         let Some(ProcessHandle::Spawned(child)) = slot.as_mut() else {
             return Err("creation child was removed or adopted".into());
@@ -744,9 +741,7 @@ pub struct PtyInputWriter {
 #[cfg(unix)]
 impl PtyInputWriter {
     /// A writer on a duplicate of `raw` (the master), plus its EOF-on-drop switch.
-    pub fn from_master_fd(
-        raw: std::os::fd::RawFd,
-    ) -> Result<(Self, Arc<AtomicBool>), PtyError> {
+    pub fn from_master_fd(raw: std::os::fd::RawFd) -> Result<(Self, Arc<AtomicBool>), PtyError> {
         use std::os::fd::FromRawFd;
         let dup = unsafe { libc::fcntl(raw, libc::F_DUPFD_CLOEXEC, 0) };
         if dup < 0 {
@@ -1107,9 +1102,7 @@ impl PtySession {
     }
 
     #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
-    pub fn qa_owned_identity(
-        &self,
-    ) -> Result<super::qa_liveness::OwnedProcessIdentity, String> {
+    pub fn qa_owned_identity(&self) -> Result<super::qa_liveness::OwnedProcessIdentity, String> {
         let mut slot = self.child.lock();
         let Some(ProcessHandle::Spawned(child)) = slot.as_mut() else {
             return Err("session has no live Ferryx-owned child".into());

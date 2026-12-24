@@ -26,7 +26,9 @@ pub fn physical_memory_bytes() -> Option<u64> {
 #[cfg(target_os = "linux")]
 fn physical_memory() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let value = text.lines().find_map(|line| line.strip_prefix("MemTotal:"))?;
+    let value = text
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))?;
     let kib = value.split_whitespace().next()?.parse::<u64>().ok()?;
     Some(kib.saturating_mul(1024))
 }

@@ -5,8 +5,8 @@
 //! coalesce onto one dial; an older daemon that answers HTTP 400 to `FXMUX1` is remembered per
 //! `(host_id, generation)` and falls back to the legacy one-session-per-stream path.
 
-use crate::client_error::ClientError;
 use super::path_select::AttachPath;
+use crate::client_error::ClientError;
 use ferryx_remote_core::relay_mux::{
     MuxHandshakeError, RelayMuxClient, RelayMuxStream, RELAY_MUX_PING_INTERVAL,
     RELAY_MUX_SILENCE_LIMIT,

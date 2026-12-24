@@ -289,13 +289,7 @@ impl ProtocolReporters {
     /// Changes are published outside the mirror lock and may arrive out of order; one whose
     /// `revision` is not newer than the last applied is ignored, so a stale clear cannot erase
     /// the group of a newer transient report (nor a stale report revive a cleared one).
-    pub fn reported(
-        &self,
-        session_id: &str,
-        revision: u64,
-        transient: bool,
-        group: Option<u32>,
-    ) {
+    pub fn reported(&self, session_id: &str, revision: u64, transient: bool, group: Option<u32>) {
         let mut reports = self.reports.lock();
         if reports
             .get(session_id)
@@ -1021,12 +1015,10 @@ pub fn foreground_label(
     if let Some(agent) = agent_identity(&command) {
         return Some(ForegroundLabel::Agent(published_agent_id(agent)));
     }
-    Some(ForegroundLabel::Program(
-        ForegroundProgram {
-            name: program_label(&command)?,
-            shell: own_shell && is_shell(&command),
-        },
-    ))
+    Some(ForegroundLabel::Program(ForegroundProgram {
+        name: program_label(&command)?,
+        shell: own_shell && is_shell(&command),
+    }))
 }
 
 #[cfg(unix)]
@@ -2973,9 +2965,8 @@ mod tests {
             ferryx_foundation::blocking::run_blocking(|| Ok(capture_process_snapshot().unwrap()))
                 .await
                 .unwrap();
-        let classify = |session: &Arc<crate::PtySession>| {
-            inspect_with_snapshot(session, &snapshot).unwrap()
-        };
+        let classify =
+            |session: &Arc<crate::PtySession>| inspect_with_snapshot(session, &snapshot).unwrap();
         assert!(
             matches!(classify(&agent), Some(Foreground::Agent { .. })),
             "the tick's listing must still see the agent in front of its own pane"
