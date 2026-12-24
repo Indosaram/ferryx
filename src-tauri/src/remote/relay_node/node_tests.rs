@@ -149,9 +149,7 @@ impl Node {
                         Line::Hangs(start) if path.starts_with(start) => {
                             std::future::pending().await
                         }
-                        Line::Up | Line::Hangs(_) | Line::HoldsAdmission => {
-                            next.run(request).await
-                        }
+                        Line::Up | Line::Hangs(_) | Line::HoldsAdmission => next.run(request).await,
                         Line::OnlyStream | Line::Down => StatusCode::BAD_GATEWAY.into_response(),
                         Line::Version2 => (
                             StatusCode::CONFLICT,
@@ -209,6 +207,8 @@ impl Node {
 
     /// Takes m1's channel away and tells control, as the heartbeat does.
     async fn lose(&self, daemon: Socket) {
+        until(|| self.relay.has_control_channel("m1")).await;
+        assert!(self.gateway.lost_channels(&self.relay).is_empty());
         drop(daemon);
         until(|| !self.relay.has_control_channel("m1")).await;
         let lost = self.gateway.lost_channels(&self.relay);
@@ -509,7 +509,11 @@ async fn a_control_that_never_answers_delays_no_known_caller() {
     let started = Instant::now();
     node.login().await.expect("the cached session");
     assert_eq!(started.elapsed(), Duration::ZERO);
-    assert_eq!(asked(), before, "the heartbeat asks whether control is back");
+    assert_eq!(
+        asked(),
+        before,
+        "the heartbeat asks whether control is back"
+    );
     // A device token is not cached. A desktop gives its whole dial 3 s.
     node.paired_device().await.expect("the cached entitlement");
     assert!(started.elapsed() < Duration::from_millis(2500));

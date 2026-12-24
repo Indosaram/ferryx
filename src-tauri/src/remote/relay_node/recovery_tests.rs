@@ -180,7 +180,11 @@ async fn an_error_on_one_node_does_not_hold_up_the_others() {
     assert_eq!(home(&control, "m2").0, "node-0", "node-2 still drains");
     watch(&mut recovery, Duration::from_secs(155)).await;
     assert_eq!(home(&control, "m1").0, "node-1", "its failover still fails");
-    assert_eq!(home(&control, "m3").0, "node-0", "node-3 is still found silent");
+    assert_eq!(
+        home(&control, "m3").0,
+        "node-0",
+        "node-3 is still found silent"
+    );
 }
 
 #[tokio::test]
@@ -268,7 +272,11 @@ async fn a_drain_goes_on_once_the_daemon_uses_its_new_route() {
     // An open session keeps m1's channel on node-1.
     control.relay.report_home("m1", route_epoch - 1);
     recovery.check().await;
-    assert_eq!(home(&control, "m2").0, "node-1", "m1 is on its former route");
+    assert_eq!(
+        home(&control, "m2").0,
+        "node-1",
+        "m1 is on its former route"
+    );
     control.relay.report_home("m1", route_epoch);
     recovery.check().await;
     assert_eq!(home(&control, "m2").0, "node-0");
