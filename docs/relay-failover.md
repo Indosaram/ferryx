@@ -23,7 +23,7 @@ Exactly one host writes account data. The standby's data directory carries the m
 - does not start the suspension and revocation sweep or the commercial billing notices;
 - answers `GET /healthz` with `{"ok":true,"role":"standby"}` (the primary says `"primary"`).
 
-Relay tunnels (control, data, browser sessions) work on the standby too, so once DNS moves to
+Relay tunnels (control, data, client sessions) work on the standby too, so once DNS moves to
 the promoted host, paired machines keep working through a failover (while the primary still holds
 DNS, machines continue reaching the primary). On a commercial standby the entitlement check behind every tunnel
 evaluates the replica without persisting the grace transition (and sends no transition notice);
