@@ -4313,6 +4313,14 @@ impl RelayState {
         if machine_ids.is_empty() {
             return Ok(());
         }
+        let opened_by_login: Vec<(String, SuspensionSignal)> = self
+            .inner
+            .pending_sessions
+            .lock()
+            .values()
+            .filter(|entry| entry.account_session.is_some())
+            .map(|entry| (entry.owner.clone(), Arc::clone(&entry.suspension)))
+            .collect();
         let access = gateway
             .held_access(HeldAccessRequest {
                 machine_ids: machine_ids.clone(),
@@ -4342,6 +4350,13 @@ impl RelayState {
             }
         }
         self.close_machines(revoked, MACHINE_REVOKED);
+        // A login opens sessions of enrolled machines only. So this machine was revoked, even when
+        // no sweep saw its enrollment.
+        for (machine_id, signal) in opened_by_login {
+            if !access.enrollments.contains_key(&machine_id) {
+                signal.send_replace(Some(MACHINE_REVOKED.to_string()));
+            }
+        }
         for account_session in access.ended_sessions {
             self.close_account_session(&account_session, SESSION_REVOKED);
         }
@@ -14885,6 +14900,37 @@ pub(crate) mod tests {
         assert_eq!(*returned.borrow(), None);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_sweep_ends_login_sessions_of_an_enrollment_it_never_saw() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(vec![]);
+        let account = test_account_state(tmp.path(), "user-1", "session-token", "brief", "kept");
+        state.set_account_state(account.clone());
+        // Both connected before they enrolled, so no admission named their enrollment.
+        let login = crate::account::store::token_hash("session-token");
+        let open = |machine_id: &str, session_id: &str, login: Option<String>| {
+            assert!(state.issue_session(machine_id, session_id, None, false));
+            state.note_account_session(session_id, login);
+            state.session_suspension_receiver(session_id)
+        };
+        let (_, _brief_notices, _brief_grants) = state.register_control_channel("brief".into());
+        let (_, _kept_notices, _kept_grants) = state.register_control_channel("kept".into());
+        let signals = [
+            open("brief", "brief-login", Some(login.clone())),
+            open("brief", "brief-device", None),
+            open("kept", "kept-login", Some(login)),
+        ];
+        account
+            .mutate(|store| Ok(store.machines.remove("rec-owned")))
+            .unwrap();
+
+        state.sweep_ended_access().await.unwrap();
+
+        let revoked = Some(MACHINE_REVOKED.to_string());
+        let reasons = signals.each_ref().map(|signal| signal.borrow().clone());
+        assert_eq!(reasons, [revoked, None, None]);
     }
 
     #[tokio::test]
