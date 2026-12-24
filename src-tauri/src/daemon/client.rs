@@ -1961,6 +1961,7 @@ fn request_is_retry_safe(req: &DaemonRequest) -> bool {
             | DaemonRequest::PairedTerminalDescriptor { .. }
             | DaemonRequest::RetryPairedSession { .. }
             | DaemonRequest::PairedRecoveryOutcome { .. }
+            | DaemonRequest::PairedLoadHistory { .. }
             | DaemonRequest::UpgradeBinary { .. }
             | DaemonRequest::RemoteSessionDetails { .. }
             | DaemonRequest::RetryRemoteSession { .. }
@@ -2131,6 +2132,7 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::PairedTerminalDetach { .. } => "pairedTerminalDetach",
         DaemonRequest::RetryPairedSession { .. } => "retryPairedSession",
         DaemonRequest::PairedRecoveryOutcome { .. } => "pairedRecoveryOutcome",
+        DaemonRequest::PairedLoadHistory { .. } => "pairedLoadHistory",
         #[cfg(feature = "local-split-qa")]
         DaemonRequest::QaPairedOwnerAudit { .. } => "qaPairedOwnerAudit",
         #[cfg(feature = "local-split-qa")]
@@ -4817,6 +4819,14 @@ impl DaemonClient {
         })
         .await
         .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.message))
+    }
+    pub async fn paired_load_history(
+        &self,
+        backend_session_id: String,
+    ) -> Result<DaemonResponse, IpcError> {
+        self.paired_host_request(DaemonRequest::PairedLoadHistory { backend_session_id })
+            .await
+            .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.message))
     }
     pub async fn paired_recovery_outcome(
         &self,

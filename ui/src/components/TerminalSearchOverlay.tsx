@@ -2,7 +2,7 @@ import { ChevronDown, ChevronUp, Search, X } from "lucide-react";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 
-import { scrollNativeTerminal } from "../lib/tauri";
+import { loadPairedHistory, scrollNativeTerminal } from "../lib/tauri";
 import { TERMINAL_SEARCH_DOCK_HEIGHT } from "../lib/terminalSearchLayout";
 import { IconButton } from "./ui/IconButton";
 
@@ -78,6 +78,14 @@ export function TerminalSearchOverlay({
     inputRef.current?.focus();
     inputRef.current?.select();
   }, []);
+
+  // Search covers only rows this pane holds, so ask a paired host for the ones it held back.
+  useEffect(() => {
+    if (!sessionId || !isTauri()) return;
+    loadPairedHistory(sessionId).catch((error: unknown) => {
+      console.warn("Older terminal history could not be requested", error);
+    });
+  }, [sessionId]);
 
   const performNativeSearch = useCallback((searchQuery: string) => {
     const seq = ++requestSeq.current;

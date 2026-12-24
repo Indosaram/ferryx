@@ -405,6 +405,7 @@ async fn scenario(binary: &Path, root: &Path, machine: bool) -> anyhow::Result<(
             capabilities.push(crate::agent_control::AGENT_CONTROL_ACK_CAPABILITY);
             capabilities.push(crate::agent_control::AGENT_CONTROL_EPISODE_ACK_CAPABILITY);
             capabilities.push(crate::agent_control::fence::SUPERVISOR_FENCE_CAPABILITY);
+            capabilities.push(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
             capabilities.push(crate::agent_control::AGENT_CONTROL_SPAWN_CAPABILITY);
             capabilities.push(crate::remote::machine_protocol::PANEL_SESSION_EVENTS_CAPABILITY);
             capabilities.push(crate::remote::machine_protocol::MACHINE_EVENTS_HEARTBEAT_CAPABILITY);

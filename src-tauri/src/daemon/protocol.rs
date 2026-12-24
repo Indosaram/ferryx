@@ -2123,6 +2123,11 @@ pub enum DaemonRequest {
     PairedRecoveryOutcome {
         backend_session_id: String,
     },
+    /// Fetches the older history a paired host held back at attach. A session with nothing held
+    /// back answers `PairedHistoryRequested` too.
+    PairedLoadHistory {
+        backend_session_id: String,
+    },
     #[cfg(feature = "local-split-qa")]
     #[serde(rename_all = "camelCase")]
     QaPairedOwnerAudit {
@@ -2985,6 +2990,7 @@ pub enum DaemonResponse {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         blocked_code: Option<String>,
     },
+    PairedHistoryRequested,
     PairedRecoveryOutcomeResult {
         outcome: Option<crate::terminal::paired_runtime::PairedRecoveryOutcome>,
     },
