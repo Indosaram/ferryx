@@ -319,6 +319,7 @@ describe("PhoneAlertsSettings", () => {
 
   beforeEach(() => {
     resetNotificationSettings();
+    localStorage.clear();
     mockPushState.mobile = true;
     mockPushState.permission = async () => ({ token: "ab".repeat(32), sandbox: true });
   });
@@ -331,7 +332,7 @@ describe("PhoneAlertsSettings", () => {
     const requestPermission = vi.fn(async () => ({ token: "ab".repeat(32), sandbox: true }));
     mockPushState.permission = requestPermission;
     const request = gateway();
-    await act(async () => { render(<PhoneAlertsSettings request={request} />); });
+    await act(async () => { render(<PhoneAlertsSettings hostId="host-a" request={request} />); });
     expect(requestPermission).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: /send test to this phone/i })).toBeDisabled();
 
@@ -357,11 +358,25 @@ describe("PhoneAlertsSettings", () => {
     expect(screen.getByText(/test alert sent/i)).toBeInTheDocument();
   });
 
+  it("still shows alerts on when the sheet is reopened, for that host only", async () => {
+    const request = gateway();
+    const first = await act(async () => render(<PhoneAlertsSettings hostId="host-a" request={request} />));
+    await act(async () => { fireEvent.click(screen.getByRole("switch", { name: "Phone alerts" })); });
+    first.unmount();
+
+    const reopened = await act(async () => render(<PhoneAlertsSettings hostId="host-a" request={request} />));
+    expect(screen.getByRole("switch", { name: "Phone alerts" })).toHaveAttribute("data-state", "checked");
+    reopened.unmount();
+
+    await act(async () => { render(<PhoneAlertsSettings hostId="host-b" request={request} />); });
+    expect(screen.getByRole("switch", { name: "Phone alerts" })).toHaveAttribute("data-state", "unchecked");
+  });
+
   it("shows an error and never registers APNs when native push permission returns no token", async () => {
     const requestPermission = vi.fn(async () => null);
     mockPushState.permission = requestPermission;
     const request = gateway();
-    await act(async () => { render(<PhoneAlertsSettings request={request} />); });
+    await act(async () => { render(<PhoneAlertsSettings hostId="host-a" request={request} />); });
     await act(async () => { fireEvent.click(screen.getByRole("switch", { name: "Phone alerts" })); });
 
     expect(requestPermission).toHaveBeenCalledTimes(1);
