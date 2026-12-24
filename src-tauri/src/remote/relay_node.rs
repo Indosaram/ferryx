@@ -105,6 +105,9 @@ pub struct HeartbeatRequest {
     /// Control channels lost since the last heartbeat that succeeded.
     #[serde(default)]
     pub lost: Vec<LostChannel>,
+    /// Relay sessions whose two halves are connected on the node right now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_sessions: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -3,7 +3,8 @@ use crate::account::billing::entitlement::{FREE_HOSTS, GRACE_SECS};
 use crate::account::mailer::FileMailer;
 use crate::account::origin::DeploymentMode;
 use crate::account::relay_routes::{
-    assign_machine_in, list_nodes_in, register_node_in, revoke_node_in, set_node_state_in,
+    assign_machine_in, list_nodes_in, list_routes_in, register_node_in, revoke_node_in,
+    set_node_state_in,
 };
 use crate::account::service::AccountState;
 use crate::account::store::store_sqlite::{STANDBY_MARKER_FILENAME, STORE_SQLITE_FILENAME};
@@ -549,22 +550,22 @@ async fn a_node_acts_only_for_machines_routed_to_it() {
     let mut control = Control::start(DeploymentMode::SelfHost, QUIET).await;
     control.enroll("u1", "m-home", &key(3));
     control.enroll("u1", "m-other", &key(4));
-    control.assign("m-other", "node-2");
-    let bodies = |machine_id: &str| {
+    let other_epoch = control.assign("m-other", "node-2");
+    let bodies = |machine_id: &str, seed: u8| {
         [
             ("authorize", caller("session-1", machine_id)),
             ("authorize", machine(machine_id)),
             (
                 "admit",
                 json!({
-                    "machineId": machine_id, "publicKey": key(3),
+                    "machineId": machine_id, "publicKey": key(seed),
                     "routeEpoch": u32::MAX, "channelGeneration": 1,
                 }),
             ),
             ("touch", json!({ "machineId": machine_id })),
         ]
     };
-    for (path, body) in bodies("m-other") {
+    for (path, body) in bodies("m-other", 4) {
         let refusal = control.refusal(path, body).await;
         assert_eq!(
             (refusal.status, refusal.code.as_str()),
@@ -573,21 +574,39 @@ async fn a_node_acts_only_for_machines_routed_to_it() {
         let details = refusal.details.unwrap();
         assert_eq!(details["expectedNodeId"], "node-2");
         assert_eq!(details["presentedNodeId"], "node-1");
-        assert_eq!(details["route"]["nodeOrigin"], "https://node-2.relay.test");
         assert_eq!(details["homeOrigin"], "https://node-2.relay.test");
-        assert_eq!(details["routeEpoch"], details["route"]["routeEpoch"]);
+        assert_eq!(details["routeEpoch"], other_epoch);
+        assert!(details.get("route").is_none(), "{details}");
     }
     // A machine without a route is on control's own relay.
-    for (path, body) in bodies("m-home") {
+    for (path, body) in bodies("m-home", 3) {
         let refusal = control.refusal(path, body).await;
         assert_eq!(refusal.code, "HOME_RELAY_MOVED");
         let details = refusal.details.unwrap();
         assert_eq!(details["expectedNodeId"], "node-0");
-        assert_eq!(details["route"], Value::Null);
         assert_eq!(details["homeOrigin"], control.account.relay_origin);
         assert!(details.get("routeEpoch").is_none());
     }
-    for (path, body) in bodies("../etc") {
+    // A caller who may not use the machine is refused as such and does not learn its home.
+    let stranger = control
+        .refusal("authorize", caller("nobody", "m-other"))
+        .await;
+    assert_eq!(stranger.code, "HOME_RELAY_MOVED");
+    assert_eq!(stranger.details, None);
+    assert!(!stranger.message.contains("node-"), "{}", stranger.message);
+    control.enroll("u2", "m-foreign", &key(5));
+    control.assign("m-foreign", "node-2");
+    let foreign = control
+        .refusal("authorize", caller("session-1", "m-foreign"))
+        .await;
+    assert_eq!(foreign.code, "MACHINE_NOT_FOUND");
+    let mut wrong_key = bodies("m-other", 4)[2].1.clone();
+    wrong_key["publicKey"] = json!(key(5));
+    let claimed = control.refusal("admit", wrong_key).await;
+    assert_ne!(claimed.code, "HOME_RELAY_MOVED");
+    assert_eq!(claimed.details, None);
+    let [_, machine_check, _, touch] = bodies("../etc", 3);
+    for (path, body) in [machine_check, touch] {
         assert_eq!(control.refusal(path, body).await.code, "INVALID_MACHINE_ID");
     }
     let seen = |machine_id: &str| {
@@ -924,6 +943,29 @@ async fn store_changes_are_pushed_in_revision_order() {
             if standing.access == MachineAccess::Revoked && standing.machine_id == "m1"),
         "{event:?}"
     );
+}
+
+#[tokio::test]
+async fn a_machine_counts_once_and_only_on_the_node_that_serves_it() {
+    let control = Control::start(DeploymentMode::SelfHost, QUIET).await;
+    let relay = &control.relay;
+    let _directory = relay.register_control_channel("m1".into());
+    let _guest = relay.register_control_channel("operator".into());
+    assert!(relay.bind_control_alias("operator", "unenrolled".into()));
+    let routes = list_routes_in(control.dir()).unwrap();
+    let load = |node_id: &str| {
+        let load = relay.node_loads(&routes).get(node_id).copied();
+        load.map(|load| (load.machines, load.sessions))
+    };
+    assert_eq!(load("node-0"), Some((1, Some(0))), "m1 lives on node-1");
+    assert_eq!(load("node-1"), None, "it has not been heard");
+
+    control.admit(1).await;
+    let _: HeartbeatAnswer = control.ok("heartbeat", json!({ "openSessions": 3 })).await;
+    assert_eq!(load("node-1"), Some((1, Some(3))));
+    let lost = json!([{ "machineId": "m1", "routeEpoch": 1, "channelGeneration": 1 }]);
+    let _: HeartbeatAnswer = control.ok("heartbeat", json!({ "lost": lost })).await;
+    assert_eq!(load("node-1"), Some((0, None)), "an older release");
 }
 
 #[tokio::test]

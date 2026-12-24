@@ -9,11 +9,11 @@ use tokio::time::Instant;
 
 use super::control::NODE_SILENCE_LIMIT;
 use crate::account::relay_routes::{
-    assign_machine_in, failover_node_in, list_nodes, list_routes, NodeState, RelayNodeRecord,
-    RouteError, CONTROL_NODE_ID,
+    assign_machine, failover_node_in, list_nodes, list_routes, NodeDrain, NodeState, RouteError,
+    CONTROL_NODE_ID,
 };
 use crate::account::store::now_secs;
-use crate::account::store::store_sqlite::{is_read_only, lease_read};
+use crate::account::store::store_sqlite::{is_read_only, lease_read, lease_transaction};
 use crate::remote::relay_server::RelayState;
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
@@ -22,7 +22,6 @@ const DRAIN_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 const LATE_CHECK: Duration = Duration::from_secs(15);
 /// How long a draining node's next machine waits for the previous one to leave.
 const DRAIN_STEP_LIMIT: Duration = Duration::from_secs(30);
-const DRAIN_REPORT_AFTER: Duration = Duration::from_secs(600);
 
 /// Watches the nodes of the account store in `data_dir` for as long as this process serves it.
 pub fn spawn_node_recovery(relay: RelayState, data_dir: PathBuf) -> tokio::task::JoinHandle<()> {
@@ -49,8 +48,9 @@ pub(super) struct Recovery {
     drains: HashMap<String, Drain>,
 }
 
+/// How far the current order of a draining node came.
 struct Drain {
-    since: Instant,
+    order: NodeDrain,
     /// The machine that was moved last, and when.
     moving: Option<(String, Instant)>,
     reported: bool,
@@ -123,8 +123,8 @@ impl Recovery {
                 if node.state != NodeState::Down || !machines.is_empty() {
                     self.fail_over(node.node_id).await?;
                 }
-            } else if node.state == NodeState::Draining {
-                self.drain(node, machines, now).await?;
+            } else if let Some(order) = node.drain {
+                self.drain(node.node_id, order, machines, now).await?;
             } else {
                 self.drains.remove(&node.node_id);
             }
@@ -154,30 +154,34 @@ impl Recovery {
         Ok(())
     }
 
-    /// Moves the node's next machine once the previous one left the node or had its time.
+    /// Moves the node's next machine once the previous one left the node or had its time. Sessions
+    /// that are open stay open: the operator decides when to stop the node's process.
     async fn drain(
         &mut self,
-        node: RelayNodeRecord,
+        node_id: String,
+        order: NodeDrain,
         machines: Vec<String>,
         now: Instant,
     ) -> Result<(), RouteError> {
-        let drain = self
-            .drains
-            .entry(node.node_id.clone())
-            .or_insert_with(|| Drain {
-                since: now,
-                moving: None,
-                reported: false,
-            });
+        let begin = || Drain {
+            order: order.clone(),
+            moving: None,
+            reported: false,
+        };
+        let drain = self.drains.entry(node_id.clone()).or_insert_with(begin);
+        if drain.order != order {
+            *drain = begin();
+        }
         let nodes = self.relay.nodes();
-        if !drain.reported && now - drain.since >= DRAIN_REPORT_AFTER {
+        if !drain.reported && order.is_overdue(now_secs()) {
             drain.reported = true;
-            let held = nodes.held_by(&node.node_id);
+            let held = nodes.held_by(&node_id);
             if !machines.is_empty() || !held.is_empty() {
                 tracing::warn!(
-                    node_id = %node.node_id,
+                    %node_id,
                     not_moved = machines.len(),
                     still_held = ?held,
+                    sessions = nodes.loads().get(&node_id).and_then(|load| load.sessions),
                     "relay node is still draining"
                 );
             }
@@ -186,15 +190,36 @@ impl Recovery {
             now - *at < DRAIN_STEP_LIMIT
                 && nodes
                     .admitted(machine_id)
-                    .is_some_and(|(holder, _)| holder == node.node_id)
+                    .is_some_and(|(holder, _)| holder == node_id)
         });
         let Some(next) = machines.into_iter().next().filter(|_| !still_leaving) else {
             return Ok(());
         };
         drain.moving = Some((next.clone(), now));
-        self.store(move |dir| assign_machine_in(dir, &next, CONTROL_NODE_ID, now_secs()))
-            .await
-            .map(|_| ())
+        let target = order.target_node_id;
+        let moved = self
+            .store(move |dir| {
+                lease_transaction(dir, |tx| {
+                    match assign_machine(tx, &next, &target, now_secs()) {
+                        // The target takes no machines any more.
+                        Err(
+                            RouteError::NodeDraining(_)
+                            | RouteError::NodeDown(_)
+                            | RouteError::NodeRevoked(_),
+                        ) => assign_machine(tx, &next, CONTROL_NODE_ID, now_secs()),
+                        assigned => assigned,
+                    }
+                })
+            })
+            .await?;
+        tracing::info!(
+            machine_id = %moved.machine_id,
+            from = %node_id,
+            to = %moved.node_id,
+            route_epoch = moved.route_epoch,
+            "relay node drain moved a machine"
+        );
+        Ok(())
     }
 }
 

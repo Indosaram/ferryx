@@ -373,7 +373,11 @@ If promotion stops part way, what to do depends on the step it stopped at:
 - `remove-marker` to `promoted-litestream-config`: the promoted relay has not started, so put the
   marker back (`sudo -u <user> touch <dataDir>/standby.readonly`), then rerun or resume as above;
 - `start-replication` or later: do not rerun or resume. The host is the writer now. Fix the failing
-  unit there, check `/healthz` for `"role":"primary"`, and finish with `dns standby --apply`;
+  unit there, check `/healthz` for `"role":"primary"`, and finish with `dns standby --apply`.
+  Until `enable-promoted` has run, the units do not start at boot. If the host was restarted after a stop
+  at `update-dns` or `enable-promoted`, start them there first:
+  `sudo systemctl restart litestream.service ferryx-relay.service`;
+- `CLOUDFLARE_UNAVAILABLE` at any step: see "Cloudflare cannot be reached";
 - the standby itself is lost, at any step after the fence: see "The standby is lost during a promotion".
 
 The error message prints these commands with the hosts and the config path filled in.
@@ -413,6 +417,50 @@ A standby that returns later starts neither its relay nor Litestream, because th
 only after DNS moved. Make it a standby again with `demote standby --apply`; it discards what that host
 wrote. If it is gone for good, put a new host into the config and run `deploy-standby --apply`.
 
+### Cloudflare cannot be reached
+
+`CLOUDFLARE_UNAVAILABLE` means that the Cloudflare API did not answer: no connection, no answer within
+30 s, or an HTTP 5xx. Nothing is wrong with the command, so run it again once
+<https://www.cloudflarestatus.com> shows the API working. An HTTP 4xx is not an outage; it names what to fix,
+usually the token or the zone.
+
+DNS keeps answering with the last address during an API outage. What to do in a long one depends on
+where the command stopped:
+
+- `promote-standby` before `fence-primary`: nothing was stopped. If the primary still serves, wait.
+  If it is dead, the promotion waits for the API too, because a promoted host that DNS does not name
+  serves nobody.
+- `promote-standby` at `update-dns`: the promoted host is the writer and is already running. Keep it
+  running, start its units again if it restarts (see above), and repeat `dns standby --apply` until it
+  succeeds. If the Cloudflare dashboard works while the API does not, change the `A` record of
+  `publicHostname` there to the address of the promoted host, TTL 60, DNS only, and run the
+  command later: it also enables the units. Do not start the old primary meanwhile.
+- `resume-primary --confirm-standby-off`: the command asks Cloudflare whether DNS still names the old
+  primary, because the lost standby may hold writes if it does not. Retry it. When the outage is too long to
+  wait for, and only if the promotion stopped **before** `update-dns`, nothing has changed DNS, and you can
+  do by hand what the command does:
+
+  1. Check that the standby is powered off and that two public resolvers still give the address of the
+     old primary: `dig +short A relay.ferryx.dev @1.1.1.1` and `dig +short A relay.ferryx.dev @8.8.8.8`.
+     With any other answer stop here and wait for the API.
+  2. In a root `bash` on the old primary, set the variables of "The standby was lost after DNS moved",
+     step 2, and run:
+
+     ```bash
+     systemctl stop ferryx-relay.service litestream.service
+     sudo -u "$RELAY_USER" env FERRYX_ACCOUNT_DATA_DIR="$DATA_DIR" "$BINARY" bump-lease-epoch &&
+       sudo -u "$RELAY_USER" env FERRYX_ACCOUNT_DATA_DIR="$DATA_DIR" "$BINARY" bump-lease-epoch &&
+       sed -i "s#^        path: .*#        path: $REPLICA/gen-$((GENERATION + 2))#" /etc/litestream.yml &&
+       systemctl enable --now litestream.service ferryx-relay.service ferryx-machine-keys-sync.timer ferryx-tls-stage-sync.timer
+     ```
+  3. Set `litestream.generation` in the failover config to `GENERATION + 2`, and check that
+     `https://<publicHostname>/healthz` answers `"role":"primary"`.
+  4. Keep the standby powered off until `demote standby --apply` can run.
+
+  If the promotion stopped **at** `update-dns`, the request may have reached Cloudflare without an answer.
+  Follow "The standby was lost after DNS moved" instead; its last step, `dns primary --apply`, waits for
+  the API.
+
 ### The standby was lost after DNS moved
 
 Clients were sent to the promoted standby, so it may hold writes that the old primary does not have.
@@ -420,7 +468,13 @@ Clients were sent to the promoted standby, so it may hold writes that the old pr
 `dns standby --apply` if the promotion stopped at `enable-promoted`, after starting both units there
 (`systemctl restart litestream.service ferryx-relay.service`).
 
-If it is lost for good, move its replicated writes to the old primary:
+If it is lost for good, move its replicated writes to the old primary.
+
+> **The lost standby must stay powered off, or off the network, from step 1 until `demote standby --apply`
+> has run on it.** It still holds the certificate of `publicHostname` and its units are enabled, so it
+> comes back as a second writer and serves every client that still has its address. Whatever is
+> written on it after step 1 is discarded by the demotion and cannot be recovered. If it can only be
+> started on the network, block port 443 to it in the provider firewall first and leave SSH open.
 
 1. Power the standby off, confirm it is off, and start the old primary if it was powered off.
 2. In a root `bash` on the old primary, set these from the failover config. `GENERATION` is the recorded
@@ -456,8 +510,9 @@ systemctl enable --now litestream.service ferryx-relay.service ferryx-machine-ke
 
 3. Set `litestream.generation` in the failover config to `GENERATION + 1`, then run
    `dns primary --apply`. It refuses unless the old primary serves and uses that generation.
-4. When `backup-status` succeeds, demote or replace the lost standby as above. If it returns by itself, its
-   units are enabled, so run `demote standby --apply` at once.
+4. When `backup-status` succeeds, demote or replace the lost standby as above. If it returns by itself,
+   take it off the network and run `demote standby --apply` at once: until then it accepts writes that are
+   discarded.
 
 If the restore finds no replica, the standby never replicated and its writes exist only on its own disk.
 The old database is still in place. To give those writes up, run the last three commands, with
@@ -493,12 +548,37 @@ primary. To fail back later, run `promote-standby --apply` with that swapped con
 Never remove a marker by hand while the other host is writable, and never start a promoted relay
 before `bump-lease-epoch` succeeded.
 
+## Data nodes, the admin token and older binaries
+
+[relay-scaling.md](relay-scaling.md) covers the data nodes next to these two hosts. For a failover:
+
+- The nodes and the machine routes are in the account database, so they move with it. Nodes connect to
+  `publicHostname` and follow DNS; nothing is changed on them. `bump-lease-epoch` also reissues every route,
+  so that a daemon never prefers a route from before the promotion.
+- The admin token of `ferryx-relay node` and `route` is `<dataDir>/relay-admin-token` and is not
+  replicated. A promoted host creates its own at its first start. To rotate it, replace the file and
+  restart the relay; relay-scaling.md, "Rotate the admin token", has the commands.
+- The account database has schema version 11 since the relay knows data nodes, and migrations only go
+  forward. An older relay binary refuses such a database and does not start, on the primary
+  as well as on a standby that already received the replica. Upgrade the standby first. A rollback
+  needs the old binary **and** a database from before the upgrade; relay-scaling.md, "Roll back the
+  relay binary", has the commands.
+
 ## Status page
 
 `status-page/worker.js` is a Cloudflare Worker on `status.ferryx.dev`. A cron trigger probes
-`/healthz` on `relay.ferryx.dev`, `relay-1.ferryx.dev` and `relay-2.ferryx.dev` every minute and
-stores per-host daily counts in D1; the page shows current state, role and 90-day uptime per
-host, and `/api/status` returns the same data as JSON. Deploy (owner action):
+`/healthz` on every configured host each minute and stores per-host daily counts in D1; the page shows
+current state, role and 90-day uptime per host, and `/api/status` returns the same data as JSON.
+
+The hosts come from two variables in `status-page/wrangler.jsonc`, both JSON in a string:
+
+- `HOSTS`, `[{"name","url"}]`: `relay.ferryx.dev` and the direct names of the primary and the standby.
+  At least one is required.
+- `NODES`, `[{"nodeId","origin"}]`: the data nodes, as `ferryx-relay node list` prints them. `[]` when
+  there are none.
+
+A host listed twice, an unreadable list and the retired `relay.checka.cc` are refused. The checks are
+stored by name, so a renamed host starts a new history. Deploy after each change (owner action):
 
 ```bash
 bunx wrangler d1 create ferryx-status          # put the id into status-page/wrangler.jsonc

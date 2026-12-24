@@ -15,11 +15,11 @@ use tokio::time::{interval, timeout, Instant, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest as _, Message};
 
 use super::*;
-use crate::account::relay_routes::CONTROL_NODE_ID;
 use crate::account::store::token_hash;
 use crate::remote::account_gateway::*;
 use crate::remote::protocol::{SupervisorBotAck, SupervisorLeaseAck};
-use crate::remote::relay_server::{RelayState, SUSPENSION_REASON};
+use crate::remote::relay_server::{ForwardKey, RelayState, SUSPENSION_REASON};
+use crate::remote::tcp_keepalive::connect_relay_websocket;
 
 pub const HOME_RELAY_MOVED: &str = "HOME_RELAY_MOVED";
 pub const MACHINE_REVOKED: &str = "MACHINE_REVOKED";
@@ -332,28 +332,6 @@ impl RemoteAccountGateway {
         Err(no_answer("control's answers keep changing"))
     }
 
-    /// The refusal for a machine that has another home now.
-    fn moved(&self, route: Option<&MachineRouteRecord>) -> AccountRefusal {
-        let origin = route
-            .and_then(|route| route.node_origin.as_deref())
-            .unwrap_or(&self.settings.control_origin);
-        let mut details = serde_json::json!({
-            "homeOrigin": origin,
-            "expectedNodeId": route.map_or(CONTROL_NODE_ID, |route| &route.node_id),
-            "presentedNodeId": self.settings.node_id,
-            "route": route,
-        });
-        if let Some(route) = route {
-            details["routeEpoch"] = route.route_epoch.into();
-        }
-        AccountRefusal::new(
-            StatusCode::CONFLICT,
-            HOME_RELAY_MOVED,
-            "the machine has moved to another relay",
-        )
-        .with_details(details)
-    }
-
     /// Takes control's word about a machine. `asked_at` is set when a snapshot carried it: only
     /// that renews grants.
     fn apply_standing(
@@ -381,7 +359,13 @@ impl RemoteAccountGateway {
             }
             MachineAccess::Allowed { .. } if !is_here => {
                 memory.evict_machine(&id);
-                let refusal = self.moved(standing.route.as_ref());
+                // Given while control gives no answer, so to callers nobody has authorized: it does
+                // not name the new home.
+                let refusal = AccountRefusal::new(
+                    StatusCode::CONFLICT,
+                    HOME_RELAY_MOVED,
+                    "the machine has moved to another relay",
+                );
                 memory.refusals.insert(id, refusal);
                 None
             }
@@ -477,8 +461,15 @@ impl RemoteAccountGateway {
         lost
     }
 
-    async fn heartbeat(&self, lost: Vec<LostChannel>) -> Result<HeartbeatAnswer, String> {
-        let request = HeartbeatRequest { lost };
+    async fn heartbeat(
+        &self,
+        lost: Vec<LostChannel>,
+        open_sessions: u64,
+    ) -> Result<HeartbeatAnswer, String> {
+        let request = HeartbeatRequest {
+            lost,
+            open_sessions: Some(open_sessions),
+        };
         let answer = match self.ask("heartbeat", &request).await {
             Ok(NodeAnswer::Ok(answer)) => answer,
             Ok(NodeAnswer::Refused(refusal)) => return Err(refusal.code),
@@ -598,8 +589,8 @@ impl RemoteAccountGateway {
             let value = HeaderValue::from_str(&value).map_err(|error| error.to_string())?;
             request.headers_mut().insert(name, value);
         }
-        let (mut stream, response) =
-            timeout(REQUEST_TIMEOUT, tokio_tungstenite::connect_async(request))
+        let (mut stream, response, _) =
+            timeout(REQUEST_TIMEOUT, connect_relay_websocket(request, None))
                 .await
                 .map_err(|_| "control did not open the event stream in time".to_string())?
                 .map_err(|error| error.to_string())?;
@@ -694,7 +685,7 @@ impl RemoteAccountGateway {
             if lost.is_empty() && Instant::now() < next_beat {
                 continue;
             }
-            match self.heartbeat(lost).await {
+            match self.heartbeat(lost, relay.open_sessions()).await {
                 Ok(answer) => {
                     next_beat = Instant::now() + HEARTBEAT_INTERVAL;
                     let host = answer.origin.as_deref().and_then(origin_host);
@@ -747,6 +738,11 @@ impl AccountGateway for RemoteAccountGateway {
 
     fn is_data_node(&self) -> bool {
         true
+    }
+
+    fn forward_key(&self) -> Option<ForwardKey> {
+        let NodeSettings { node_id, token, .. } = &self.settings;
+        Some(ForwardKey::new(node_id.clone(), token_hash(token)))
     }
 
     async fn authorize_caller_for_machine(

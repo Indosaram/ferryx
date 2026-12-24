@@ -362,6 +362,11 @@ pub trait AccountGateway: Send + Sync {
         false
     }
 
+    /// On a data node, what proves that control forwarded a request.
+    fn forward_key(&self) -> Option<crate::remote::relay_server::ForwardKey> {
+        None
+    }
+
     /// Identifies an in-process account service, so that setting a new gateway over the same one
     /// keeps its live probe.
     fn liveness_target_id(&self) -> Option<usize> {

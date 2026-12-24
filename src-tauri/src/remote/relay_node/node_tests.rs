@@ -2,10 +2,14 @@ use std::sync::Arc;
 
 use super::super::control::tests::{caller, key, serve, Control, PROMPT, QUIET, WAIT};
 use super::super::control::{router, StreamTiming};
+use super::super::recovery::Recovery;
 use super::*;
 use crate::account::billing::entitlement::GRACE_SECS;
 use crate::account::origin::DeploymentMode;
-use crate::account::relay_routes::{list_nodes_in, revoke_node_in};
+use crate::account::relay_routes::{
+    drain_node_in, get_route_in, list_nodes_in, list_routes_in, revoke_node_in, NodeLoad,
+    DRAIN_REPORT_AFTER_SECS,
+};
 use crate::account::store::{now_secs, SessionRecord};
 use crate::remote::auth::{sign_control_challenge, MachineIdentity};
 use crate::remote::protocol::{
@@ -670,25 +674,58 @@ async fn a_moved_machine_gets_the_new_home_and_keeps_its_sessions() {
     let node = Node::start(DeploymentMode::SelfHost, QUIET).await;
     let mut daemon = node.daemon().await.unwrap();
     let (mut client, mut data) = node.session(&mut daemon).await;
-    let epoch = node.control.assign("m1", "node-2");
+    node.control.assign("m1", "node-2");
     node.gateway.snapshot(&node.relay).await.unwrap();
     // Control's own refusal reaches the caller as it is.
     let expected = node.control.refusal("authorize", caller(LOGIN, "m1")).await;
     let (status, body) = node.attach(LOGIN).await;
     assert_eq!((status, &body["code"]), (409, &json!(expected.code)));
     assert_eq!(body["details"], expected.details.unwrap());
-    // In an outage the node says it itself.
+    // A bearer that control does not know hears only that the machine is not here.
+    let (status, body) = node.attach("a-device-token").await;
+    assert_eq!((status, &body["code"]), (409, &json!(HOME_RELAY_MOVED)));
+    assert!(body.get("details").is_none(), "{body}");
+    assert!(!body.to_string().contains("node-2"), "{body}");
+    // In an outage the node says it itself, and cannot tell who asks.
     node.way.set(Line::Down);
     let (status, body) = node.attach(LOGIN).await;
     assert_eq!((status, &body["code"]), (409, &json!(HOME_RELAY_MOVED)));
-    let details = &body["details"];
-    assert_eq!(details["homeOrigin"], "https://node-2.relay.test");
-    assert_eq!(details["routeEpoch"], epoch);
-    assert_eq!(details["expectedNodeId"], "node-2");
-    assert_eq!(details["presentedNodeId"], "node-1");
-    assert_eq!(details["route"]["nodeId"], "node-2");
+    assert!(body.get("details").is_none(), "{body}");
     exchange(&mut client, &mut data).await;
     alive(&mut daemon).await;
+}
+
+#[tokio::test]
+async fn an_overdue_drain_reports_the_open_session_and_leaves_it_alone() {
+    let node = Node::start(DeploymentMode::SelfHost, QUIET).await;
+    let mut daemon = node.daemon().await.unwrap();
+    let (mut client, mut data) = node.session(&mut daemon).await;
+    let dir = node.control.dir();
+    let ten_minutes_ago = now_secs() - DRAIN_REPORT_AFTER_SECS;
+    drain_node_in(dir, "node-1", "node-2", ten_minutes_ago).unwrap();
+    let mut recovery = Recovery::new(node.control.relay.clone(), dir.to_path_buf());
+    for _ in 0..3 {
+        let sessions = node.relay.open_sessions();
+        node.gateway.heartbeat(vec![], sessions).await.unwrap();
+        recovery.check().await;
+    }
+    let route = get_route_in(dir, "m1").unwrap().unwrap();
+    assert_eq!(route.node_id, "node-2");
+    assert_eq!(route.route_epoch, node.control.epoch + 1, "one move");
+    let routes = list_routes_in(dir).unwrap();
+    let loads = node.control.relay.node_loads(&routes);
+    let remaining = NodeLoad {
+        machines: 1,
+        sessions: Some(1),
+    };
+    assert_eq!(loads["node-1"], remaining);
+
+    let (status, body) = node.attach(LOGIN).await;
+    assert_eq!((status, &body["code"]), (409, &json!(HOME_RELAY_MOVED)));
+    exchange(&mut client, &mut data).await;
+    alive(&mut daemon).await;
+    drop((client, data));
+    until(|| node.relay.open_sessions() == 0).await;
 }
 
 #[tokio::test]
@@ -705,7 +742,7 @@ async fn a_lost_channel_is_reported_to_control() {
     until(|| !node.relay.has_control_channel("m1")).await;
     let lost = node.gateway.lost_channels(&node.relay);
     assert_eq!(lost.len(), 1);
-    node.gateway.heartbeat(lost).await.unwrap();
+    node.gateway.heartbeat(lost, 0).await.unwrap();
     assert_eq!(nodes.admitted("m1"), None);
     assert!(node.gateway.lost_channels(&node.relay).is_empty());
     let _daemon = node.daemon().await.unwrap();

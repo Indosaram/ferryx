@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::account::relay_routes::{
-    assign_machine, assign_machine_in, get_route, get_route_in, MachineRouteRecord, RouteError,
-    CONTROL_NODE_ID,
+    assign_machine, assign_machine_in, get_route, get_route_in, home_node_in, list_routes,
+    HomeNode, MachineRouteRecord, RouteError, CONTROL_NODE_ID,
 };
 use crate::account::service::HomeRelayProbe;
 use crate::account::store::store_sqlite::lease_transaction;
@@ -21,6 +21,14 @@ struct RouteStore {
     data_dir: PathBuf,
     /// The canonical relay's own origin, which is also `node-0`.
     control_origin: String,
+    /// Off, every machine goes back to `node-0`: nothing is published or forwarded, and daemons
+    /// hear only about that return.
+    routing: bool,
+}
+
+/// The kill switch: `FERRYX_RELAY_HOME_ROUTING=0` on control turns home routing off.
+fn home_routing_from_env() -> bool {
+    !std::env::var("FERRYX_RELAY_HOME_ROUTING").is_ok_and(|value| value.trim() == "0")
 }
 
 struct StateReport {
@@ -46,8 +54,14 @@ impl HomeRoutes {
         }
     }
 
+    /// Whether this relay knows machine routes, also when it only returns machines from them.
     pub(super) fn enabled(&self) -> bool {
         self.store.lock().is_some()
+    }
+
+    /// Whether the kill switch is on.
+    pub(super) fn is_switched_off(&self) -> bool {
+        self.store.lock().as_ref().is_some_and(|store| !store.routing)
     }
 }
 
@@ -73,13 +87,49 @@ impl RouteStore {
         }
     }
 
+    /// Puts a machine that is routed to a node back on `node-0` under a new epoch.
+    fn return_machine(&self, machine_id: &str) -> Result<Option<MachineRouteRecord>, RouteError> {
+        match get_route_in(&self.data_dir, machine_id)? {
+            Some(route) if route.node_id != CONTROL_NODE_ID => assign_machine_in(
+                &self.data_dir,
+                machine_id,
+                CONTROL_NODE_ID,
+                current_time_secs(),
+            )
+            .map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    fn return_every_machine(&self) -> Result<usize, RouteError> {
+        lease_transaction(&self.data_dir, |tx| {
+            let mut routes = list_routes(tx)?;
+            routes.retain(|route| route.node_id != CONTROL_NODE_ID);
+            for route in &routes {
+                assign_machine(tx, &route.machine_id, CONTROL_NODE_ID, current_time_secs())?;
+            }
+            Ok(routes.len())
+        })
+    }
+
+    /// The stored route as an open directory channel has to announce it.
+    fn current(&self, machine_id: &str) -> Result<Option<MachineRouteRecord>, RouteError> {
+        if !self.routing {
+            // Not there any more, unless the start could not write or an operator assigned one.
+            if let Some(returned) = self.return_machine(machine_id)? {
+                return Ok(Some(returned));
+            }
+        }
+        get_route_in(&self.data_dir, machine_id)
+    }
+
     /// The route the daemon has to learn, or `None` when its saved one is control's own.
     fn settle(
         &self,
         machine_id: &str,
         saved: Option<&HomeRoute>,
     ) -> Result<Option<HomeRoute>, RouteError> {
-        let agreed = match (saved, get_route_in(&self.data_dir, machine_id)?) {
+        let agreed = match (saved, self.current(machine_id)?) {
             (None, stored) => stored.is_none_or(|stored| stored.node_id == CONTROL_NODE_ID),
             (Some(_), None) => false,
             (Some(saved), Some(stored)) => {
@@ -160,7 +210,7 @@ impl HomeChannel {
         let machine_id = self.machine_id.clone();
         let route = self
             .store
-            .blocking(move |store| get_route_in(&store.data_dir, &machine_id))
+            .blocking(move |store| store.current(&machine_id))
             .await
             .unwrap_or_else(|error| {
                 log_route_error(&self.machine_id, &error);
@@ -207,45 +257,72 @@ impl HomeChannel {
     }
 }
 
+impl From<HomeNode> for HomeRelay {
+    fn from(home: HomeNode) -> Self {
+        Self {
+            home_origin: home.origin,
+            route_epoch: home.route_epoch,
+        }
+    }
+}
+
 impl RelayInner {
-    /// The home to publish for `machine_id`: its stored node, once that node holds the machine
-    /// and unless the daemon reports that it fell back or serves another epoch. Reads the store.
-    fn home_relay(&self, machine_id: &str) -> Option<HomeRelay> {
+    /// The data node that serves `machine_id` now: the one its route names, once that very node
+    /// holds the machine under the route's epoch, and unless the daemon reports that it fell back
+    /// or serves another epoch. Reads the store.
+    fn home_node(&self, machine_id: &str) -> Option<HomeNode> {
         let store = self.home_routes.store.lock().clone()?;
-        if !self.nodes.holds_channel(machine_id) {
+        if !store.routing {
             return None;
         }
-        let route = get_route_in(&store.data_dir, machine_id)
+        let (node_id, route_epoch) = self.nodes.admitted(machine_id)?;
+        let home = home_node_in(&store.data_dir, machine_id)
             .unwrap_or_else(|error| {
                 log_route_error(machine_id, &error);
                 None
             })
-            .filter(|route| route.node_id != CONTROL_NODE_ID)?;
+            .filter(|home| home.node_id == node_id && home.route_epoch == route_epoch)?;
         let serves = self
             .home_routes
             .reports
             .lock()
             .get(machine_id)
             .is_none_or(|report| {
-                report.state == HomeRelayState::Home && report.route_epoch == route.route_epoch
+                report.state == HomeRelayState::Home && report.route_epoch == route_epoch
             });
-        serves
-            .then_some(route.node_origin)
-            .flatten()
-            .map(|home_origin| HomeRelay {
-                home_origin,
-                route_epoch: route.route_epoch,
-            })
+        serves.then_some(home)
     }
 }
 
 impl RelayState {
     /// Gives this relay the stored machine routes. `control_origin` is its canonical origin.
     pub(crate) fn set_home_route_store(&self, data_dir: PathBuf, control_origin: String) {
-        *self.inner.home_routes.store.lock() = Some(RouteStore {
+        self.open_home_route_store(data_dir, control_origin, home_routing_from_env());
+    }
+
+    pub(super) fn open_home_route_store(
+        &self,
+        data_dir: PathBuf,
+        control_origin: String,
+        routing: bool,
+    ) {
+        let store = RouteStore {
             data_dir,
             control_origin,
-        });
+            routing,
+        };
+        if !routing {
+            match store.return_every_machine() {
+                Ok(machines) => {
+                    tracing::warn!(machines, "home routing is off; machines returned to node-0");
+                }
+                // Each directory channel tries again for its own machine.
+                Err(error) => {
+                    tracing::error!(%error, "home routing is off, but routes were not returned");
+                }
+            }
+        }
+        *self.inner.home_routes.store.lock() = Some(store);
     }
 
     pub(crate) fn control_origin(&self) -> Option<String> {
@@ -256,13 +333,21 @@ impl RelayState {
     /// Lets the account service publish the same homes as this relay.
     pub(super) fn home_relay_probe(&self) -> HomeRelayProbe {
         let inner = Arc::downgrade(&self.inner);
-        Arc::new(move |machine_id: &str| inner.upgrade()?.home_relay(machine_id))
+        Arc::new(move |machine_id: &str| {
+            let home = inner.upgrade()?.home_node(machine_id)?;
+            Some(HomeRelay::from(home))
+        })
     }
 
-    /// The machine's published home. Responses carry it and forwarding follows it.
+    /// The machine's published home, for a response that carries it.
     pub(crate) async fn home_relay(&self, machine_id: &str) -> Option<HomeRelay> {
+        self.home_node(machine_id).await.map(HomeRelay::from)
+    }
+
+    /// The node behind the published home, for forwarding.
+    pub(super) async fn home_node(&self, machine_id: &str) -> Option<HomeNode> {
         let (inner, machine_id) = (self.inner.clone(), machine_id.to_string());
-        crate::ipc::run_blocking(move || Ok(inner.home_relay(&machine_id)))
+        crate::ipc::run_blocking(move || Ok(inner.home_node(&machine_id)))
             .await
             .unwrap_or_else(|error| {
                 tracing::warn!(%error, "home relay lookup failed");
@@ -294,18 +379,7 @@ impl RelayState {
         }
         let machine = machine_id.to_string();
         let returned = store
-            .blocking(
-                move |store| match get_route_in(&store.data_dir, &machine)? {
-                    Some(route) if route.node_id != CONTROL_NODE_ID => assign_machine_in(
-                        &store.data_dir,
-                        &machine,
-                        CONTROL_NODE_ID,
-                        current_time_secs(),
-                    )
-                    .map(Some),
-                    _ => Ok(None),
-                },
-            )
+            .blocking(move |store| store.return_machine(&machine))
             .await;
         match returned {
             Ok(Some(route)) => tracing::warn!(
@@ -402,7 +476,8 @@ pub(super) fn with_home_relay(body: Bytes, home: HomeRelay) -> Bytes {
 }
 
 /// The refusal of a node that is asked for a machine it does not own. Without a stored `route`
-/// the machine is on the canonical relay, `control_origin`.
+/// the machine is on the canonical relay, `control_origin`. Its details are only for a caller who
+/// may use the machine.
 pub(crate) fn home_relay_moved(
     route: Option<&MachineRouteRecord>,
     control_origin: Option<&str>,
@@ -414,7 +489,6 @@ pub(crate) fn home_relay_moved(
     let mut details = serde_json::json!({
         "homeOrigin": home_origin,
         "expectedNodeId": node_id,
-        "route": route,
     });
     if let Some(route) = route {
         details["routeEpoch"] = route.route_epoch.into();
@@ -422,7 +496,7 @@ pub(crate) fn home_relay_moved(
     AccountRefusal::new(
         StatusCode::CONFLICT,
         HOME_RELAY_MOVED,
-        format!("this machine's home relay is {node_id}"),
+        "the machine has moved to another relay",
     )
     .with_details(details)
 }

@@ -8095,15 +8095,17 @@ export const RemoteHostConnection: React.FC<{
       : activeTunnelConnection
         ? dialRelay({
           relayOrigin: relayUrl,
+          machineId: previewMachineId,
           route: accountHomeRelayRoute(relayUrl, previewMachineId),
-          allocate: (origin) => allocateSession(origin, accountSessionToken ?? "", previewMachineId),
+          allocate: (origin, signal) => allocateSession(origin, accountSessionToken ?? "", previewMachineId, signal),
           open: (origin, sessionId) => open(origin === relayUrl ? previewRelayOrigin ?? relayUrl : origin, sessionId),
         })
         : previewRelayOrigin
           ? dialRelay({
             relayOrigin: previewRelayOrigin,
+            machineId: previewMachineId,
             route: hostHomeRelayRoute(hostId),
-            allocate: (origin) => allocateE2ESession(origin, token, previewMachineId),
+            allocate: (origin, signal) => allocateE2ESession(origin, token, previewMachineId, undefined, signal),
             open,
           })
           : Promise.reject(new Error("This computer has no relay or direct route for a preview."));

@@ -423,9 +423,10 @@ export function useAccountWorktrees(
       const canonicalOrigin = (grant ? grant.relayOrigin : cached!.relayOrigin) || relayUrl;
       const tunnel = await dialRelay({
         relayOrigin: relayUrl,
+        machineId: machine.machineId,
         route: accountHomeRelayRoute(relayUrl, machine.machineId),
-        allocate: (origin) => allocateSession(origin, accountSessionToken!, machine.machineId),
-        open: (origin, sessionId) => isAlive()
+        allocate: (origin, signal) => allocateSession(origin, accountSessionToken!, machine.machineId, signal),
+        open: (origin, sessionId, signal, onSilent) => isAlive()
           ? openTunnel({
             relayOrigin: origin === relayUrl ? canonicalOrigin : origin,
             machineId: machine.machineId,
@@ -433,6 +434,8 @@ export function useAccountWorktrees(
             machineAttachPublicKey: grant ? grant.machineAttachPublicKey : cached!.machineAttachPublicKey,
             localKeyPair: attachKey,
             sessionId,
+            signal,
+            onSilent,
           })
           : null,
       });

@@ -1,7 +1,7 @@
 use super::home_relay_world::{next_text, quiet_barrier, send_text, World};
 use super::*;
 use crate::account::relay_routes::{
-    assign_machine_in, get_route_in, register_node_in, set_node_state_in, NodeState,
+    assign_machine_in, get_route_in, register_node_in, revoke_node_in, set_node_state_in, NodeState,
 };
 use crate::remote::protocol::{
     HomeRelayFrame, HomeRelayState, HomeRoute, PairingPinClaimed, DAEMON_WS_BRIDGE_CAPABILITIES,
@@ -9,20 +9,30 @@ use crate::remote::protocol::{
 use serde_json::{json, Value};
 
 const NODE_ORIGIN: &str = "https://node-1.relay.test";
-const CAPABLE: &str = "wsBridgeV1, wsBridgeV2, homeRelayV1";
+const OTHER_ORIGIN: &str = "https://node-2.relay.test";
+pub(super) const CAPABLE: &str = "wsBridgeV1, wsBridgeV2, homeRelayV1";
 
-/// Node `node-1` of a [`World`], as control sees it.
-struct Node<'a> {
+/// A data node of a [`World`], as control sees it.
+pub(super) struct Node<'a> {
     world: &'a World,
+    node_id: &'static str,
     token: String,
 }
 
 impl<'a> Node<'a> {
     fn register(world: &'a World) -> Self {
-        let token = register_node_in(&world.account.data_dir, "node-1", NODE_ORIGIN)
+        Self::register_as(world, "node-1", NODE_ORIGIN)
+    }
+
+    pub(super) fn register_as(world: &'a World, node_id: &'static str, origin: &str) -> Self {
+        let token = register_node_in(&world.account.data_dir, node_id, origin)
             .unwrap()
             .token;
-        Self { world, token }
+        Self {
+            world,
+            node_id,
+            token,
+        }
     }
 
     async fn call(&self, path: &str, body: Value) -> Value {
@@ -30,7 +40,7 @@ impl<'a> Node<'a> {
         let response = reqwest::Client::new()
             .post(url)
             .bearer_auth(&self.token)
-            .header("x-ferryx-node-id", "node-1")
+            .header("x-ferryx-node-id", self.node_id)
             .header("x-ferryx-node-contract", "1")
             .json(&body)
             .send()
@@ -40,7 +50,7 @@ impl<'a> Node<'a> {
         response.json().await.unwrap()
     }
 
-    async fn admit(&self, epoch: u64) {
+    pub(super) async fn admit(&self, epoch: u64) {
         let answer = self
             .call(
                 "admit",
@@ -59,24 +69,24 @@ impl<'a> Node<'a> {
     }
 }
 
-fn assign(world: &World, machine_id: &str, node_id: &str) -> u64 {
+pub(super) fn assign(world: &World, machine_id: &str, node_id: &str) -> u64 {
     assign_machine_in(&world.account.data_dir, machine_id, node_id, 1)
         .unwrap()
         .route_epoch
 }
 
-fn stored(world: &World) -> (String, u64) {
+pub(super) fn stored(world: &World) -> (String, u64) {
     let route = get_route_in(&world.account.data_dir, "m1")
         .unwrap()
         .unwrap();
     (route.node_id, route.route_epoch)
 }
 
-async fn send_frame(control: &mut TestSocket, frame: &HomeRelayFrame) {
+pub(super) async fn send_frame(control: &mut TestSocket, frame: &HomeRelayFrame) {
     send_text(control, serde_json::to_string(frame).unwrap()).await;
 }
 
-async fn announced(control: &mut TestSocket) -> HomeRoute {
+pub(super) async fn announced(control: &mut TestSocket) -> HomeRoute {
     let text = next_text(control).await;
     match HomeRelayFrame::parse(&text) {
         Some(Ok(HomeRelayFrame::Announce(route))) => route,
@@ -84,7 +94,7 @@ async fn announced(control: &mut TestSocket) -> HomeRoute {
     }
 }
 
-fn saved(node_id: &str, route_epoch: u64) -> HomeRelayFrame {
+pub(super) fn saved(node_id: &str, route_epoch: u64) -> HomeRelayFrame {
     HomeRelayFrame::SavedRoute {
         route: Some(HomeRoute {
             node_id: node_id.into(),
@@ -99,7 +109,7 @@ async fn report(control: &mut TestSocket, route_epoch: u64, state: HomeRelayStat
     quiet_barrier(control).await;
 }
 
-fn listed_home(list: &str) -> (Value, Value) {
+pub(super) fn listed_home(list: &str) -> (Value, Value) {
     let list: Value = serde_json::from_str(list).unwrap();
     (list[0]["homeOrigin"].clone(), list[0]["routeEpoch"].clone())
 }
@@ -176,10 +186,13 @@ async fn answers_publish_the_home_only_while_its_node_serves_the_machine() {
     node.admit(epoch).await;
     assert_eq!(listed_home(&world.list().await), home);
 
-    // Another assignment to the same node is a new epoch, which the daemon has not reported.
+    // Another assignment to the same node is a new epoch. The node has to admit the machine under
+    // it, and the daemon has to report it.
     let next = assign(&world, "m1", "node-1");
     assert_eq!(listed_home(&world.list().await), absent);
     report(&mut control, next, HomeRelayState::Home).await;
+    assert_eq!(listed_home(&world.list().await), absent);
+    node.admit(next).await;
     assert_eq!(listed_home(&world.list().await), (home.0, json!(next)));
 
     assign(&world, "m1", "node-0");
@@ -187,6 +200,57 @@ async fn answers_publish_the_home_only_while_its_node_serves_the_machine() {
     assert_eq!(listed_home(&returned), absent);
     step("returnedToNode0", &returned);
     println!("CONTRACT_JSON {}", Value::Object(steps));
+}
+
+#[tokio::test]
+async fn only_the_node_that_holds_the_machine_is_published() {
+    let world = World::start().await;
+    let first = Node::register(&world);
+    let second = Node::register_as(&world, "node-2", OTHER_ORIGIN);
+    let absent = (Value::Null, Value::Null);
+    let before = assign(&world, "m1", "node-1");
+    first.admit(before).await;
+    assert_eq!(listed_home(&world.list().await).0, NODE_ORIGIN);
+
+    // The route moves while the first node still holds the machine: without a directory channel,
+    // and with one whose daemon has not reported yet.
+    let moved = assign(&world, "m1", "node-2");
+    assert_eq!(listed_home(&world.list().await), absent);
+    let (mut control, _) = world.connect("m1", 1, CAPABLE).await;
+    assert_eq!(listed_home(&world.list().await), absent);
+    report(&mut control, moved, HomeRelayState::Home).await;
+    assert_eq!(listed_home(&world.list().await), absent);
+
+    second.admit(moved).await;
+    let home = (json!(OTHER_ORIGIN), json!(moved));
+    assert_eq!(listed_home(&world.list().await), home);
+    first.lose(before).await;
+    assert_eq!(listed_home(&world.list().await), home);
+
+    second.lose(moved).await;
+    assert_eq!(listed_home(&world.list().await), absent);
+}
+
+#[tokio::test]
+async fn a_node_that_is_down_or_revoked_is_not_published() {
+    let world = World::start().await;
+    let node = Node::register(&world);
+    let dir = &world.account.data_dir;
+    let epoch = assign(&world, "m1", "node-1");
+    node.admit(epoch).await;
+    let home = (json!(NODE_ORIGIN), json!(epoch));
+    let absent = (Value::Null, Value::Null);
+    for (state, expected) in [
+        (NodeState::Active, &home),
+        (NodeState::Draining, &home),
+        (NodeState::Down, &absent),
+        (NodeState::Active, &home),
+    ] {
+        set_node_state_in(dir, "node-1", state).unwrap();
+        assert_eq!(&listed_home(&world.list().await), expected, "{state:?}");
+    }
+    revoke_node_in(dir, "node-1").unwrap();
+    assert_eq!(listed_home(&world.list().await), absent);
 }
 
 #[tokio::test]

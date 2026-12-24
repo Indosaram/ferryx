@@ -29,8 +29,8 @@ use tokio::time::{interval_at, timeout, MissedTickBehavior};
 
 use super::*;
 use crate::account::relay_routes::{
-    get_route, heartbeat_in, list_routes, verify_node_token, verify_route_epoch, RelayNodeRecord,
-    RouteError,
+    get_route, heartbeat_in, list_routes, verify_node_token, verify_route_epoch, NodeLoad,
+    RelayNodeRecord, RouteError,
 };
 use crate::account::service::{bearer, parse_json, ApiError};
 use crate::account::store::store_sqlite::{lease_read, READ_ONLY_ERROR_CODE};
@@ -91,6 +91,8 @@ struct NodeView {
     last_request: Instant,
     /// The last heartbeat that reached this process, whether or not the store took it.
     last_heartbeat: Option<tokio::time::Instant>,
+    /// Open relay sessions as of that heartbeat.
+    open_sessions: Option<u64>,
     revision: u64,
     state: Option<NodeState>,
     machines: HashMap<String, Held>,
@@ -126,6 +128,7 @@ impl NodeHub {
                 view: Mutex::new(NodeView {
                     last_request: Instant::now(),
                     last_heartbeat: None,
+                    open_sessions: None,
                     revision: 0,
                     state: None,
                     machines: HashMap::new(),
@@ -174,6 +177,28 @@ impl NodeHub {
         let link = self.link(node_id);
         let view = link.view.lock();
         view.machines.keys().cloned().collect()
+    }
+
+    /// The load of every node that talks to control. Control's own is not in it.
+    pub(crate) fn loads(&self) -> HashMap<String, NodeLoad> {
+        self.nodes
+            .lock()
+            .iter()
+            .filter_map(|(node_id, link)| {
+                let view = link.view.lock();
+                view.last_heartbeat?;
+                let machines = view
+                    .machines
+                    .values()
+                    .filter(|held| held.channel_generation.is_some())
+                    .count() as u64;
+                let load = NodeLoad {
+                    machines,
+                    sessions: view.open_sessions,
+                };
+                (view.last_request.elapsed() < NODE_SILENCE_LIMIT).then(|| (node_id.clone(), load))
+            })
+            .collect()
     }
 
     pub(super) fn last_heartbeat(&self, node_id: &str) -> Option<tokio::time::Instant> {
@@ -239,6 +264,17 @@ enum NodeError {
 impl From<AccountGatewayError> for NodeError {
     fn from(error: AccountGatewayError) -> Self {
         NodeError::Account(error)
+    }
+}
+
+impl NodeError {
+    /// The refusal for a caller who has not shown a right to the machine: only the code tells it
+    /// to ask the canonical relay.
+    fn without_details(mut self) -> Self {
+        if let NodeError::Account(AccountGatewayError::Refused(refusal)) = &mut self {
+            refusal.details = None;
+        }
+        self
     }
 }
 
@@ -420,11 +456,14 @@ async fn authorize(
 ) -> NodeResult<AuthorizeAnswer> {
     match parse(body).await? {
         AuthorizeRequest::Caller(request) => {
-            api.routed_here(&node, &request.machine_id, None).await?;
+            let machine_id = request.machine_id.clone();
             let session = token_hash(request.bearer.as_deref().unwrap_or_default().trim());
             let (caller, ends_in_secs) = api.gateway.authorize_node_caller(request).await?;
+            // The route is told only after that: a refusal names the machine's home.
+            let routed = api.routed_here(&node, &machine_id, None).await;
             answer(match caller {
                 CallerAuthorization::Session(caller) => {
+                    routed?;
                     let link = api.link(&node);
                     link.view.lock().sessions.insert(session, Instant::now());
                     AuthorizeAnswer::Session {
@@ -432,7 +471,11 @@ async fn authorize(
                         ends_in_secs,
                     }
                 }
-                CallerAuthorization::NotASession(refusal) => AuthorizeAnswer::NotASession(refusal),
+                // Perhaps a device token, which only the machine can judge.
+                CallerAuthorization::NotASession(refusal) => {
+                    routed.map_err(NodeError::without_details)?;
+                    AuthorizeAnswer::NotASession(refusal)
+                }
             })
         }
         AuthorizeRequest::Machine(request) => {
@@ -452,9 +495,6 @@ async fn admit(
     let request: AdmitRequest = parse(body).await?;
     let link = api.link(&node);
     let _turn = link.turn.read().await;
-    let route = api
-        .routed_here(&node, &request.machine_id, Some(request.route_epoch))
-        .await?;
     let admission = api
         .gateway
         .admit_node_machine(ControlAdmissionRequest {
@@ -480,6 +520,9 @@ async fn admit(
     if let Some(refusal) = refusal {
         return Err(AccountGatewayError::Refused(refusal).into());
     }
+    let route = api
+        .routed_here(&node, &request.machine_id, Some(request.route_epoch))
+        .await?;
     link.view.lock().machines.insert(
         request.machine_id.clone(),
         Held {
@@ -525,6 +568,7 @@ async fn heartbeat(
         let _turn = link.turn.read().await;
         let mut view = link.view.lock();
         view.last_heartbeat = Some(tokio::time::Instant::now());
+        view.open_sessions = request.open_sessions;
         for lost in request.lost {
             // A later admission of the same machine outlives a late loss report.
             if let Some(held) = view.machines.get_mut(&lost.machine_id).filter(|held| {

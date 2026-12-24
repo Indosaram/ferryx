@@ -1,5 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { hostRouteKind, isRelayOrigin, nextHomeRelay, type HomeRelay, type HomeRelayRoute } from "../lib/homeRelay";
+import cases from "../lib/__fixtures__/homeRelay.cases.json";
+import {
+  accountHomeRelayRoute,
+  HOME_ATTEMPT_MS,
+  HOME_HOLD_MS,
+  homeRelayOf,
+  hostRouteKind,
+  isRelayOrigin,
+  nextHomeRelay,
+  normalizeAccountOrigin,
+  type HomeRelay,
+  type HomeRelayRoute,
+} from "../lib/homeRelay";
 import {
   createRemoteHostStore,
   hostHomeRelayRoute,
@@ -9,7 +21,14 @@ import {
   setHostHomeRelay,
   type HostEndpoint,
 } from "../state/remoteHostStore";
-import { listMachines, openAccountWebSocket, type AccountMachineView, type OpenTunnelParams } from "./accountSession";
+import {
+  createAccountConnection,
+  listMachines,
+  openAccountWebSocket,
+  requestGrant,
+  type AccountMachineView,
+  type OpenTunnelParams,
+} from "./accountSession";
 import * as attachTunnelModule from "./attachTunnel";
 import { TunnelError, type TunnelTransport, type TunnelWebSocket } from "./attachTunnel";
 import { openRelayE2ETransport, RELAY_E2E_AWARE_HEADER, registerRelayE2E, relayE2EState, REPAIR_REQUIRED } from "./relayE2E";
@@ -60,7 +79,12 @@ function memoryRoute(saved: HomeRelay | null): HomeRelayRoute {
   };
 }
 
-type Answer = () => Response | Promise<Response>;
+type Answer = (init?: RequestInit) => Response | Promise<Response>;
+
+/** A relay whose packets are dropped: the request ends only when the caller gives up. */
+const silent: Answer = (init) => new Promise((_, reject) => {
+  init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+});
 
 /** Relays that answer an allocation as `answers` says; everything a client sends to one is kept. */
 function relays(answers: Record<string, Answer>) {
@@ -69,7 +93,7 @@ function relays(answers: Record<string, Answer>) {
     requests.push({ url: String(input), init });
     const answer = answers[new URL(String(input)).origin];
     if (!answer) throw new Error(`request to an origin outside the test: ${String(input)}`);
-    return answer();
+    return answer(init);
   });
   return {
     requests,
@@ -78,13 +102,22 @@ function relays(answers: Record<string, Answer>) {
   };
 }
 
-function tunnels(serve: (path: string) => Promise<void> = async () => {}, open: (origin: string) => void = () => {}) {
+/** Only what the client times itself with; reading a response body still runs on the real loop. */
+const fakeClock = () => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+
+function tunnels(serve: (path: string) => Promise<void> = async () => {}, open: (origin: string) => void | Promise<void> = () => {}) {
   const opened: { origin: string; sessionId: string }[] = [];
   const paths: string[] = [];
   const closers: (() => void)[] = [];
-  const openTunnel = vi.fn(async ({ relayOrigin, sessionId }: Pick<OpenTunnelParams, "relayOrigin" | "sessionId">) => {
+  const signals: (AbortSignal | undefined)[] = [];
+  const silences: ((() => void) | undefined)[] = [];
+  const openTunnel = vi.fn(async (
+    { relayOrigin, sessionId, signal, onSilent }: Pick<OpenTunnelParams, "relayOrigin" | "sessionId" | "signal" | "onSilent">,
+  ) => {
     opened.push({ origin: relayOrigin, sessionId });
-    open(relayOrigin);
+    signals.push(signal);
+    silences.push(onSilent);
+    await open(relayOrigin);
     const transport = {
       fetchLike: vi.fn(async (path: string) => {
         paths.push(path);
@@ -101,15 +134,19 @@ function tunnels(serve: (path: string) => Promise<void> = async () => {}, open: 
     closers.push(() => { transport.isClosed = true; });
     return { transport: transport as TunnelTransport, close: vi.fn() };
   });
-  return { opened, paths, openTunnel, dropAll: () => closers.splice(0).forEach((close) => close()) };
+  return { opened, paths, signals, silences, openTunnel, dropAll: () => closers.splice(0).forEach((close) => close()) };
 }
 
 describe("a home node is a relay", () => {
   const cleanup: (() => void)[] = [];
   const globalFetch = vi.fn<typeof fetch>(async () => json(500, {}));
   const GlobalSocket = vi.fn();
+  // The page remembers a failed home per machine, so every test dials a machine of its own.
+  let dialed = MACHINE;
+  let machines = 0;
 
   beforeEach(() => {
+    dialed = `machine-${++machines}`;
     vi.stubGlobal("fetch", globalFetch);
     vi.stubGlobal("WebSocket", GlobalSocket);
     globalFetch.mockClear();
@@ -117,6 +154,7 @@ describe("a home node is a relay", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     for (const close of cleanup.splice(0)) close();
     remoteHostStore.reset();
     localStorage.clear();
@@ -126,7 +164,7 @@ describe("a home node is a relay", () => {
 
   function connect(route: HomeRelayRoute, relay: ReturnType<typeof relays>, tunnel: ReturnType<typeof tunnels>) {
     const connection = openRelayE2ETransport({
-      relayOrigin: RELAY, route, machineId: MACHINE, enrollmentEpoch: "7", machineAttachPublicKey: "key",
+      relayOrigin: RELAY, route, machineId: dialed, enrollmentEpoch: "7", machineAttachPublicKey: "key",
       attachKey: { publicKey: "pub", privateKey: "priv" }, bearer: TOKEN,
       deps: { fetch: relay.fetch, openTunnel: tunnel.openTunnel },
     });
@@ -190,7 +228,7 @@ describe("a home node is a relay", () => {
     expect(relay.requests).toHaveLength(2);
     for (const { url, init } of relay.requests) {
       expect(url).toBe(`${NODE}/api/v1/attach/session?e2e=1`);
-      expect(init?.body).toBe(JSON.stringify({ machineId: MACHINE }));
+      expect(init?.body).toBe(JSON.stringify({ machineId: dialed }));
       expect(JSON.stringify([url, init])).not.toContain(SECRET);
     }
     // No plaintext request, socket or socket ticket next to the tunnel.
@@ -205,8 +243,10 @@ describe("a home node is a relay", () => {
     ["cannot be reached", () => { throw new TypeError("Failed to fetch"); }],
     ["was moved", refusal(409, "HOME_RELAY_MOVED", { homeOrigin: UNKNOWN, routeEpoch: 99 })],
     ["has no channel to the machine", refusal(503, "MACHINE_OFFLINE")],
-    ["refuses the bearer", refusal(401, "UNAUTHORIZED")],
     ["is no relay any more", () => new Response("not found", { status: 404 })],
+    ["is cut off from control", refusal(503, "ACCOUNT_UNAVAILABLE")],
+    ["fails without a body", () => new Response(null, { status: 502 })],
+    ["answers without a session", () => json(200, {})],
   ])("asks the canonical relay once when the home %s, and dials nothing the node named", async (_name, answer) => {
     const route = memoryRoute(HOME);
     const relay = relays({
@@ -226,6 +266,103 @@ describe("a home node is a relay", () => {
     await remoteOpenSocket(BASE, "/api/v1/events", TOKEN);
     expect(relay.origins()).toEqual([NODE, RELAY, NEXT_NODE]);
     expect(tunnel.opened[1]).toEqual({ origin: NEXT_NODE, sessionId: "next" });
+  });
+
+  it.each([[401, "UNAUTHORIZED"], [402, "PLAN_LIMIT_REACHED"], [403, "FORBIDDEN"], [429, "RATE_LIMITED"]] as const)(
+    "takes a %i from the home as the answer",
+    async (status, code) => {
+      const relay = relays({ [NODE]: refusal(status, code), [RELAY]: () => json(200, { sessionId: "c" }) });
+      connect(memoryRoute(HOME), relay, tunnels());
+      await expect(remoteFetch(BASE, "/api/v1/sessions")).rejects.toMatchObject({ code, status });
+      expect(relay.origins()).toEqual([NODE]);
+    },
+  );
+
+  it("gives a silent home one budget, then passes it over until a canonical answer names it after the hold", async () => {
+    fakeClock();
+    // The canonical relay keeps naming the node: only this client cannot reach it.
+    const relay = relays({ [NODE]: silent, [RELAY]: () => json(200, { sessionId: "c", ...HOME }) });
+    const tunnel = tunnels();
+    connect(memoryRoute(HOME), relay, tunnel);
+    const dial = () => remoteOpenSocket(BASE, "/api/v1/events", TOKEN);
+
+    const first = dial();
+    await vi.advanceTimersByTimeAsync(HOME_ATTEMPT_MS - 1);
+    expect(relay.origins()).toEqual([NODE]);
+    await vi.advanceTimersByTimeAsync(1);
+    await first;
+    expect(relay.requests[0].init?.signal?.aborted).toBe(true);
+    await dial();
+    await vi.advanceTimersByTimeAsync(HOME_HOLD_MS - 1);
+    await dial();
+    expect(relay.origins()).toEqual([NODE, RELAY, RELAY, RELAY]);
+
+    // The first answer after the hold names the node again, so the dial after it tries the node.
+    await vi.advanceTimersByTimeAsync(1);
+    await dial();
+    const retried = dial();
+    await vi.advanceTimersByTimeAsync(HOME_ATTEMPT_MS);
+    await retried;
+    expect(relay.origins().slice(4)).toEqual([RELAY, NODE, RELAY]);
+    expect(new Set(tunnel.opened.map(({ origin }) => origin))).toEqual(new Set([RELAY]));
+  });
+
+  it("passes over a home whose open connection went silent, and watches no canonical connection", async () => {
+    // The node still gives sessions, and the canonical relay still names it.
+    const relay = relays({ [NODE]: () => json(200, { sessionId: "n" }), [RELAY]: () => json(200, { sessionId: "c", ...HOME }) });
+    const tunnel = tunnels();
+    connect(memoryRoute(HOME), relay, tunnel);
+    const dial = () => remoteOpenSocket(BASE, "/api/v1/events", TOKEN);
+
+    await dial();
+    tunnel.silences[0]!();
+    await dial();
+    expect(tunnel.opened.map(({ origin }) => origin)).toEqual([NODE, RELAY]);
+    expect(tunnel.silences[1]).toBeUndefined();
+  });
+
+  it("tries a passed over home at once when its route changes", async () => {
+    const moved = { ...HOME, routeEpoch: 8 };
+    let nodeAlive = false;
+    const relay = relays({
+      [NODE]: () => {
+        if (!nodeAlive) throw new TypeError("Failed to fetch");
+        return json(200, { sessionId: "n" });
+      },
+      [RELAY]: () => json(200, { sessionId: "c", ...moved }),
+    });
+    connect(memoryRoute(HOME), relay, tunnels());
+    await remoteOpenSocket(BASE, "/api/v1/events", TOKEN);
+    nodeAlive = true;
+    await remoteOpenSocket(BASE, "/api/v1/events", TOKEN);
+    expect(relay.origins()).toEqual([NODE, RELAY, NODE]);
+  });
+
+  it("counts the handshake into the budget of the allocation", async () => {
+    fakeClock();
+    const relay = relays({
+      [NODE]: () => new Promise((resolve) => {
+        setTimeout(() => resolve(json(200, { sessionId: "n" })), HOME_ATTEMPT_MS - 1_000);
+      }),
+      [RELAY]: () => json(200, { sessionId: "c" }),
+    });
+    let shaking = () => {};
+    const handshake = new Promise<void>((resolve) => { shaking = resolve; });
+    // The node takes the socket and then says nothing.
+    const tunnel = tunnels(undefined, (origin) => {
+      if (origin !== NODE) return;
+      shaking();
+      return new Promise<void>(() => {});
+    });
+    connect(memoryRoute(HOME), relay, tunnel);
+
+    const opened = remoteOpenSocket(BASE, "/api/v1/events", TOKEN);
+    await vi.advanceTimersByTimeAsync(HOME_ATTEMPT_MS - 1_000);
+    await handshake;
+    await vi.advanceTimersByTimeAsync(1_000);
+    await opened;
+    expect(relay.origins()).toEqual([NODE, RELAY]);
+    expect(tunnel.signals.map((signal) => signal?.aborted)).toEqual([true, undefined]);
   });
 
   it.each(["WEBSOCKET_ERROR", "PREMATURE_CLOSE", "HANDSHAKE_TIMEOUT"])(
@@ -289,6 +426,12 @@ describe("a home node is a relay", () => {
     expect(nextHomeRelay(null, HOME)).toEqual(HOME);
   });
 
+  it.each(cases)("judges a home as Rust does: $name", ({ canonical, origin, epoch, home }) => {
+    expect(homeRelayOf({ homeOrigin: origin, routeEpoch: epoch }, canonical)).toEqual(home && { homeOrigin: home, routeEpoch: epoch });
+    // The account client sends its bearer only to an origin this accepts, and to the default relay otherwise.
+    if (home) expect(normalizeAccountOrigin(home)).toBe(home);
+  });
+
   describe("in the stored host", () => {
     const paired = {
       machineId: MACHINE, displayName: "Machine", relayOrigin: RELAY, deviceToken: TOKEN, lastSeenAt: 1, directHints: [],
@@ -315,6 +458,23 @@ describe("a home node is a relay", () => {
       expect(localStorage.getItem(REMOTE_HOST_STORAGE_KEY)).toBe(without);
     });
 
+    it("keeps the newer route when an older answer arrives late", () => {
+      const newer = { homeOrigin: NEXT_NODE, routeEpoch: 8 };
+      remoteHostStore.upsertHost(paired);
+      setHostHomeRelay(key, newer);
+      setHostHomeRelay(key, HOME);
+      expect(hostHomeRelayRoute(key).current()).toEqual(newer);
+    });
+
+    it("takes no home from a caller that writes the host", () => {
+      const written = { ...host({ homeOrigin: NEXT_NODE, routeEpoch: 99 }), deviceToken: TOKEN };
+      remoteHostStore.upsertHost(written);
+      expect(hostHomeRelayRoute(key).current()).toBeNull();
+      setHostHomeRelay(key, HOME);
+      remoteHostStore.upsertHost(written);
+      expect(hostHomeRelayRoute(key).current()).toEqual(HOME);
+    });
+
     it("drops a stored home that is not one", () => {
       remoteHostStore.upsertHost(paired);
       const raw = JSON.parse(localStorage.getItem(REMOTE_HOST_STORAGE_KEY)!);
@@ -328,11 +488,65 @@ describe("a home node is a relay", () => {
     });
   });
 
+  const accountMachine = (): AccountMachineView => ({
+    machineRecordId: "rec-1", machineId: dialed, displayName: "Laptop", publicKey: "pk", attachPublicKey: "apk",
+    relayOrigin: RELAY, platform: "macos", online: true, enrollmentEpoch: "1", lastSeenAt: 1,
+  } as AccountMachineView);
+
+  it("takes an account machine's route from a grant, and keeps it when an older answer arrives late", async () => {
+    const newer = { homeOrigin: NEXT_NODE, routeEpoch: 8 };
+    const route = accountHomeRelayRoute(RELAY, dialed);
+    vi.stubGlobal("fetch", async () => json(200, {
+      relayOrigin: RELAY, pairingToken: "pair", machineAttachPublicKey: "apk", ...newer,
+    }));
+    await requestGrant(RELAY, "account-session", accountMachine(), "key");
+    expect(route.current()).toEqual(newer);
+    route.answered(HOME);
+    expect(route.current()).toEqual(newer);
+  });
+
+  it("does not send an account request again when its tunnel is lost", async () => {
+    const relay = relays({ [RELAY]: () => json(200, { sessionId: "c" }) });
+    vi.stubGlobal("fetch", relay.fetch);
+    let isLost = false;
+    const lost = {
+      get isClosed() { return isLost; }, openWebSocket: vi.fn(), close: vi.fn(),
+      fetchLike: vi.fn(async () => {
+        isLost = true;
+        throw new TunnelError("STREAM_CLOSED", "lost while the answer was awaited");
+      }),
+    };
+    const connection = createAccountConnection({
+      relayUrl: RELAY, accountSessionToken: "account-session", machine: accountMachine(), deviceToken: TOKEN,
+      httpTransport: lost, httpClose: vi.fn(), attachKey: { publicKey: "k1", privateKey: "k2" }, directPath: false,
+    });
+    cleanup.push(() => connection.close());
+    await expect(connection.transport.fetchLike("/api/v1/sessions/s1/input", { method: "POST", body: "rm" }))
+      .rejects.toMatchObject({ code: "STREAM_CLOSED" });
+    expect(lost.fetchLike).toHaveBeenCalledTimes(1);
+    expect(relay.requests).toEqual([]);
+  });
+
+  it("gives a silent home of an account machine the same budget", async () => {
+    fakeClock();
+    accountHomeRelayRoute(RELAY, dialed).answered(HOME);
+    const relay = relays({ [NODE]: silent, [RELAY]: () => json(200, { sessionId: "c", ...HOME }) });
+    vi.stubGlobal("fetch", relay.fetch);
+    const tunnel = tunnels();
+    vi.spyOn(attachTunnelModule, "openAccountTunnel").mockImplementation(({ socketUrl, sessionId }) =>
+      tunnel.openTunnel({ relayOrigin: new URL(socketUrl!).origin.replace(/^ws/, "http"), sessionId }));
+    const opened = openAccountWebSocket({
+      relayUrl: RELAY, accountSessionToken: "account-session", machine: accountMachine(), deviceToken: TOKEN,
+      pathAndQuery: "/api/v1/events", attachKey: { publicKey: "k1", privateKey: "k2" },
+    });
+    await vi.advanceTimersByTimeAsync(HOME_ATTEMPT_MS);
+    await opened;
+    expect(relay.origins()).toEqual([NODE, RELAY]);
+    expect(tunnel.opened).toEqual([{ origin: RELAY, sessionId: "c" }]);
+  });
+
   it("opens an account machine's socket on the home the machine list named, then recovers", async () => {
-    const machine = {
-      machineRecordId: "rec-1", machineId: "account-machine", displayName: "Laptop", publicKey: "pk", attachPublicKey: "apk",
-      relayOrigin: RELAY, platform: "macos", online: true, enrollmentEpoch: "1", lastSeenAt: 1,
-    } as AccountMachineView;
+    const machine = accountMachine();
     let nodeAlive = true;
     const relay = relays({
       [NODE]: () => {

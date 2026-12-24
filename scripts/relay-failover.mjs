@@ -52,6 +52,7 @@ export const STANDBY_MARKER = "standby.readonly";
 export const DB_FILENAME = "account-store.sqlite3";
 export const TLS_STAGED_DIR = "/var/lib/ferryx-relay-tls-staged";
 export const DEFAULT_RETENTION = "168h";
+const CLOUDFLARE_TIMEOUT_MS = 30_000;
 export const DEFAULT_CLOUDFLARE_API_BASE = "https://api.cloudflare.com/client/v4";
 export const PINNED_LITESTREAM_VERSION = "0.3.13";
 export const PINNED_LITESTREAM_SHA256 = {
@@ -1146,17 +1147,29 @@ function redactToken(text, token) {
   return token ? String(text).replaceAll(token, "[REDACTED]") : String(text);
 }
 
+const cloudflareUnavailable = (reason) =>
+  new Error(
+    `CLOUDFLARE_UNAVAILABLE: the Cloudflare API did not answer the request (${reason}). Retry when it does; "Cloudflare cannot be reached" in docs/relay-failover.md covers a long outage`,
+  );
+
 async function cfRequest(apiBase, token, method, path, body) {
-  const response = await fetch(`${apiBase}${path}`, {
-    method,
-    headers: {
-      authorization: `Bearer ${token}`,
-      "content-type": "application/json",
-    },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  let response;
+  let rawText;
+  try {
+    response = await fetch(`${apiBase}${path}`, {
+      method,
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(CLOUDFLARE_TIMEOUT_MS),
+    });
+    rawText = await response.text();
+  } catch (error) {
+    throw cloudflareUnavailable(redactToken(error.message, token));
+  }
   let parsed = null;
-  const rawText = await response.text();
   try {
     parsed = rawText ? JSON.parse(rawText) : null;
   } catch {
@@ -1164,7 +1177,8 @@ async function cfRequest(apiBase, token, method, path, body) {
   }
   if (!response.ok || !parsed?.success) {
     const detail = typeof parsed === "object" && parsed !== null ? JSON.stringify(parsed.errors ?? parsed) : String(parsed);
-    throw new Error(`HTTP ${response.status}: ${redactToken(detail, token)}`);
+    const failure = `HTTP ${response.status}: ${redactToken(detail, token)}`;
+    throw response.status >= 500 ? cloudflareUnavailable(failure) : new Error(failure);
   }
   return parsed;
 }
@@ -1365,7 +1379,7 @@ function commandLines(config, configPath, { confirmPowerOff = false, acceptStale
 }
 
 /** What to run after `step` failed, or null when nothing was stopped and the step says it all. */
-function recoveryAdvice(plan, step, otherHostOff, commands) {
+function recoveryAdvice(plan, step, error, otherHostOff, commands) {
   const at = (id) => plan.steps.findIndex((other) => other.id === id);
   const index = plan.steps.indexOf(step);
   if (step.id === "verify-primary-silent") return `Power the old primary off, confirm it is off in the provider console, and run: ${commands.promotePoweredOff}`;
@@ -1386,7 +1400,10 @@ function recoveryAdvice(plan, step, otherHostOff, commands) {
     if (index < at("update-dns")) {
       return `The standby is the writer now, so do not rerun. Fix the cause there, start it: ${commands.startPromoted} . Then finish: ${commands.dnsStandby} . ${lost}`;
     }
-    return `The standby is the writer now, so do not rerun. Finish: ${commands.dnsStandby} . ${lost}`;
+    return (
+      "The standby is the writer now, so do not rerun. If its host was restarted since, start its units first, because they do not start at boot yet: " +
+      `${commands.startPromoted} . Then finish: ${commands.dnsStandby} . ${lost}`
+    );
   }
   if (plan.command === "resume-primary") {
     const giveUp = `If the standby cannot be used, power it off, confirm it is off, and run: ${commands.resumeLost}`;
@@ -1399,8 +1416,8 @@ function recoveryAdvice(plan, step, otherHostOff, commands) {
     }
     if (step.id === "verify-primary-not-replaced") return giveUp;
     const again = otherHostOff ? commands.resumeLost : commands.resume;
-    // The DNS check names the manual procedure; pointing DNS back by hand would only hide the writes.
-    if (step.kind !== "probe" && step.kind !== "dns-check") return `Fix the cause and rerun: ${again}`;
+    // This refusal names the manual procedure; pointing DNS back by hand would only hide the writes.
+    if (step.kind !== "probe" && !error.message.startsWith("DNS_NOT_AT_PRIMARY")) return `Fix the cause and rerun: ${again}`;
   }
   return null;
 }
@@ -1451,7 +1468,7 @@ export async function applyPlan(
         if (step.id === "replica-age") acceptReplicaAge(result, acceptStaleReplica, commands);
       }
     } catch (error) {
-      const advice = recoveryAdvice(plan, step, answer?.endsWith("-unreachable"), commands);
+      const advice = recoveryAdvice(plan, step, error, answer?.endsWith("-unreachable"), commands);
       if (!advice) throw error;
       const code =
         step.id === "fence-primary"

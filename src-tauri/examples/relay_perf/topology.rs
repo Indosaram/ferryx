@@ -8,9 +8,9 @@
 //! - `forwarded`: a client that knows only the canonical origin, control, the data node, daemon.
 //!
 //! The client opens a terminal inside an end-to-end session, as paired clients do. After every
-//! open, the log of the relay that must have served it has to name one more paired session. A
-//! machine that fell back to control therefore fails the run instead of being measured as something
-//! else.
+//! open, the log of the relay that must have served it has to name one more session: one that two
+//! sockets joined there, or, for `forwarded`, one that control passed on to the node. A machine
+//! that fell back to control therefore fails the run instead of being measured as something else.
 
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
@@ -25,8 +25,14 @@ use super::*;
 /// The machine behind the default-role relay, and the one whose home is the data node.
 const SINGLE_MACHINE: &str = "relay-perf-single";
 const NODE_MACHINE: &str = "relay-perf-node";
-/// `handle_half_socket` in `relay_server.rs` logs this at debug level.
-const SESSION_PAIRED: &str = "relay session paired";
+/// `handle_half_socket` in `relay_server.rs` logs this at debug level for a session of its relay.
+const SESSION_PAIRED: &[&str] = &["relay session paired"];
+/// `accept_forwarded_peer` in `relay_forward.rs` logs this on the node for a client's tunnel. The
+/// allocation before it is forwarded too, under another route.
+const TUNNEL_FORWARDED: &[&str] = &[
+    "serving a request that control forwarded",
+    "/tunnel/opaque/",
+];
 
 /// Fewer pairs than this prove nothing about a 5% difference.
 const MIN_PAIRS: usize = 20;
@@ -159,12 +165,19 @@ impl Relay {
             .ok_or_else(|| format!("the {} relay has ended", self.name))
     }
 
-    /// The client sessions this relay has served.
-    fn sessions(&self) -> Result<usize, String> {
+    /// The client sessions this relay has logged with a line like `mark`.
+    fn sessions(&self, mark: &[&str]) -> Result<usize, String> {
         let log = std::fs::read(&self.log)
             .map_err(|err| format!("cannot read {}: {err}", self.log.display()))?;
-        Ok(String::from_utf8_lossy(&log).matches(SESSION_PAIRED).count())
+        Ok(count_lines(&String::from_utf8_lossy(&log), mark))
     }
+}
+
+/// The lines of `log` that have every part of `mark`.
+fn count_lines(log: &str, mark: &[&str]) -> usize {
+    log.lines()
+        .filter(|line| mark.iter().all(|part| line.contains(part)))
+        .count()
 }
 
 /// What one relay on the path spent on a sample.
@@ -377,19 +390,19 @@ impl World {
     /// Opens a terminal and waits for its first echo. Fails when another relay than the
     /// topology's served it.
     async fn attach(&self, topology: Topology) -> Result<(TerminalSocket, Duration), String> {
-        let (machine, dialed, serving) = match topology {
-            Topology::Single => (SINGLE_MACHINE, &self.single, &self.single),
-            Topology::DirectNode => (NODE_MACHINE, &self.node, &self.node),
-            Topology::Forwarded => (NODE_MACHINE, &self.control, &self.node),
+        let (machine, dialed, serving, mark) = match topology {
+            Topology::Single => (SINGLE_MACHINE, &self.single, &self.single, SESSION_PAIRED),
+            Topology::DirectNode => (NODE_MACHINE, &self.node, &self.node, SESSION_PAIRED),
+            Topology::Forwarded => (NODE_MACHINE, &self.control, &self.node, TUNNEL_FORWARDED),
         };
-        let served = serving.sessions()?;
+        let served = serving.sessions(mark)?;
         let started = Instant::now();
         let mut socket = open_terminal(&self.client, &dialed.origin, machine, &self.token).await?;
         timeout(WAIT, first_echo(&mut socket))
             .await
             .map_err(|_| "the terminal did not echo in time".to_owned())??;
         let elapsed = started.elapsed();
-        if serving.sessions()? != served + 1 {
+        if serving.sessions(mark)? != served + 1 {
             return Err(format!(
                 "the {} relay did not serve the terminal opened at the {} relay",
                 serving.name, dialed.name
@@ -777,6 +790,23 @@ mod tests {
         assert_eq!(parse_usage(stat, status, 5), Some(usage));
         let ended = "Name:\trelay\nState:\tZ (zombie)\n";
         assert_eq!(parse_usage(stat, ended, 0), None);
+    }
+
+    #[test]
+    fn a_session_that_control_served_itself_is_no_forwarded_one() {
+        let paired = "DEBUG ferryx_lib::remote::relay_server: relay session paired\n";
+        let forwarded = |route: &str| {
+            format!(
+                "INFO ferryx_lib::remote::relay_server::relay_forward: serving a request that \
+                 control forwarded peer=127.0.0.1 route={route:?}\n"
+            )
+        };
+        let allocation = forwarded("/api/v1/attach/session");
+        let session = format!("{allocation}{}{paired}", forwarded("/tunnel/opaque/"));
+        assert_eq!(count_lines(&session, TUNNEL_FORWARDED), 1);
+        assert_eq!(count_lines(&session, SESSION_PAIRED), 1);
+        // The node refused the allocation, or a client dialed the node.
+        assert_eq!(count_lines(&format!("{allocation}{paired}"), TUNNEL_FORWARDED), 0);
     }
 
     #[test]

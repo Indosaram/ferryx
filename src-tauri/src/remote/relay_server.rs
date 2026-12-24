@@ -27,7 +27,9 @@
 //! machine); paired sessions do not count. Pairing expires after 30 seconds; sends
 //! time out after 30 seconds and sessions after their kind's lifetime.
 
-use crate::account::relay_routes::MachineCapabilityStatus;
+use crate::account::relay_routes::{
+    MachineCapabilityStatus, MachineRouteRecord, NodeLoad, CONTROL_NODE_ID,
+};
 use crate::remote::account_gateway::{
     bot_ack, bot_reason, lease_ack, lease_reason, AccountGateway, AccountGatewayError,
     AccountRefusal, AccountRole, AuthorizeCallerRequest, BackfillDeviceKeyRequest,
@@ -75,9 +77,13 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 
 mod home_routes;
+#[path = "relay_forward.rs"]
+mod relay_forward;
 
 pub(crate) use home_routes::home_relay_moved;
 use home_routes::{send_home_frame, with_home_relay, HomeChannel, HomeRoutes};
+pub use relay_forward::ForwardKey;
+use relay_forward::Forwards;
 
 fn relay_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
     AccountRefusal::new(status, code, message).into_response()
@@ -711,6 +717,7 @@ struct RelayInner {
     /// The data nodes behind this relay and the machines they hold.
     nodes: NodeHub,
     home_routes: HomeRoutes,
+    forwards: Forwards,
     machine_public_keys: Mutex<HashMap<String, String>>,
     key_store_path: Option<std::path::PathBuf>,
     admission: Mutex<HashMap<IpAddr, AttemptTracker>>,
@@ -878,6 +885,7 @@ impl RelayState {
                 account_gateway: Mutex::new(None),
                 nodes: NodeHub::new(),
                 home_routes: HomeRoutes::new(),
+                forwards: Forwards::new(),
                 machine_public_keys: Mutex::new(keys),
                 key_store_path: state.inner.key_store_path.clone(),
                 admission: Mutex::new(HashMap::new()),
@@ -942,6 +950,7 @@ impl RelayState {
                 account_gateway: Mutex::new(None),
                 nodes: NodeHub::new(),
                 home_routes: HomeRoutes::new(),
+                forwards: Forwards::new(),
                 machine_public_keys: Mutex::new(keys),
                 key_store_path,
                 admission: Mutex::new(HashMap::new()),
@@ -1937,8 +1946,12 @@ impl RelayState {
             .is_some_and(|channel| channel.supports(capability))
     }
 
-    /// Whether `machine` may be routed to a data node, from its live control channel.
+    /// Whether `machine` may be routed to a data node, from its live control channel. None may
+    /// while home routing is switched off.
     pub fn home_relay_status(&self, machine: &str) -> MachineCapabilityStatus {
+        if self.inner.home_routes.is_switched_off() {
+            return MachineCapabilityStatus::Unsupported;
+        }
         match self.inner.control_channels.lock().get(machine) {
             Some(channel) if channel.tx.is_closed() => MachineCapabilityStatus::Offline,
             Some(channel) if channel.supports(HOME_RELAY_CAPABILITY) => {
@@ -1947,6 +1960,36 @@ impl RelayState {
             Some(_) => MachineCapabilityStatus::Unsupported,
             None => MachineCapabilityStatus::Offline,
         }
+    }
+
+    /// Relay sessions whose two halves are connected.
+    pub(crate) fn open_sessions(&self) -> u64 {
+        let sessions = self.inner.pending_sessions.lock();
+        sessions.values().filter(|session| session.active).count() as u64
+    }
+
+    /// The load of every node this control relay hears, itself included, given the stored routes.
+    pub fn node_loads(&self, routes: &[MachineRouteRecord]) -> HashMap<String, NodeLoad> {
+        let routed_away: HashSet<&str> = routes
+            .iter()
+            .filter(|route| route.node_id != CONTROL_NODE_ID)
+            .map(|route| route.machine_id.as_str())
+            .collect();
+        // One channel can be known under its machine token and under the machine's id.
+        let mut homed_here: HashMap<u64, bool> = HashMap::new();
+        for (name, channel) in self.inner.control_channels.lock().iter() {
+            if !channel.tx.is_closed() {
+                *homed_here.entry(channel.generation).or_insert(true) &=
+                    !routed_away.contains(name.as_str());
+            }
+        }
+        let own = NodeLoad {
+            machines: homed_here.values().filter(|here| **here).count() as u64,
+            sessions: Some(self.open_sessions()),
+        };
+        let mut loads = self.inner.nodes.loads();
+        loads.insert(CONTROL_NODE_ID.to_string(), own);
+        loads
     }
 
     /// The largest message the data half of `session_id` may send; the default for an unknown
@@ -2031,6 +2074,7 @@ impl RelayState {
     /// entry drops its `notify` sender, which causes the waiting task's
     /// `rx.await` to resolve to an error so it can close its socket.
     fn sweep_expired_sessions(&self) {
+        self.inner.forwards.sweep();
         let now = Instant::now();
         let now_secs = current_time_secs();
         self.paired_tokens
@@ -2539,6 +2583,14 @@ async fn attach_session(
             return relay_error(StatusCode::BAD_REQUEST, "BAD_REQUEST", error.to_string());
         }
     };
+
+    // A machine on a data node gets its session there.
+    if let Some(response) = state
+        .forward_attach(ip, &headers, e2e, &request, body)
+        .await
+    {
+        return response;
+    }
 
     let account_session = device_bearer(&headers).map(crate::account::store::token_hash);
     // An account session bearer is resolved first, exactly as before. Only an `?e2e=1`
@@ -3867,9 +3919,14 @@ pub fn relay_router_with_account(
 /// Everything a data node serves: tunnels and requests to its machines, for daemons and clients
 /// that `gateway` admits.
 pub fn relay_node_router(state: RelayState, gateway: Arc<dyn AccountGateway>) -> Router {
+    let forward_key = gateway.forward_key();
     state.set_account_gateway(gateway);
     tunnel_routes()
         .with_state(state)
+        .layer(axum::middleware::from_fn_with_state(
+            forward_key,
+            relay_forward::accept_forwarded_peer,
+        ))
         .layer(axum::middleware::from_fn(relay_cors_middleware))
 }
 
@@ -4026,7 +4083,8 @@ impl RelayState {
         candidates.into_iter().collect()
     }
 
-    /// Every machine with a live control tunnel or relay session on this relay.
+    /// Every machine with a live control tunnel or relay session on this relay, forwarded ones
+    /// included.
     pub(crate) fn machines_in_use(&self) -> HashSet<String> {
         let mut machines: HashSet<String> =
             self.inner.control_channels.lock().keys().cloned().collect();
@@ -4037,6 +4095,7 @@ impl RelayState {
                 .values()
                 .map(|entry| entry.owner.clone()),
         );
+        machines.extend(self.inner.forwards.machines());
         machines
     }
 
@@ -4108,7 +4167,7 @@ impl RelayState {
             (generations, keys)
         };
 
-        let suspended_sessions: Vec<(String, SuspensionSignal)> = self
+        let mut suspended_sessions: Vec<(String, SuspensionSignal)> = self
             .inner
             .pending_sessions
             .lock()
@@ -4116,6 +4175,7 @@ impl RelayState {
             .filter(|(_, entry)| stopped_keys.contains(&entry.owner))
             .map(|(session_id, entry)| (session_id.clone(), Arc::clone(&entry.suspension)))
             .collect();
+        suspended_sessions.extend(self.inner.forwards.suspensions_of(&stopped_keys));
         let suspended_controls: Vec<SuspensionSignal> = {
             let signals = self.inner.control_suspensions.lock();
             stopped_generations
@@ -5164,7 +5224,11 @@ async fn opaque_handler(
     peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
     State(state): State<RelayState>,
 ) -> Result<Response, StatusCode> {
-    upgrade_half(ws, state, session_id, HalfKind::Opaque, peer_ip(peer))
+    let ip = peer_ip(peer);
+    match state.take_forwarded(&session_id) {
+        Some(tunnel) => tunnel?.open(ws, ip).await,
+        None => upgrade_half(ws, state, session_id, HalfKind::Opaque, ip),
+    }
 }
 
 fn upgrade_half(
@@ -5426,15 +5490,19 @@ async fn proxy_sockets(
 /// Pumps one direction of a relay session until either side closes, and — when this
 /// direction writes to the browser half — until the suspension sweeper arms `suspension`,
 /// at which point the exact reason is sent before the session is torn down.
-async fn pump_relay_direction(
-    rx: &mut futures_util::stream::SplitStream<WebSocket>,
-    tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+async fn pump_relay_direction<R, W>(
+    rx: &mut (impl futures_util::Stream<Item = Result<Message, R>> + Unpin),
+    tx: &mut (impl futures_util::Sink<Message, Error = W> + Unpin),
     suspension: &mut Option<watch::Receiver<Option<String>>>,
     // Set only on the direction that writes to the browser half: at the session lifetime the
     // browser is told why its socket ends instead of seeing an abnormal close.
     deadline: Option<tokio::time::Instant>,
     #[cfg(test)] tap: Option<&Arc<Mutex<Vec<u8>>>>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<()>
+where
+    R: std::error::Error + Send + Sync + 'static,
+    W: std::error::Error + Send + Sync + 'static,
+{
     use futures_util::FutureExt as _;
     // Frames are queued with `feed` and flushed only when the next frame is not already
     // waiting, so a burst of small frames costs one write rather than one per frame.
@@ -7304,6 +7372,7 @@ pub(crate) mod tests {
 
     mod home_relay_contract;
     mod home_relay_world;
+    mod relay_forward;
 
     /// Starts an in-process relay server bound to an ephemeral loopback
     /// port and returns its base `ws://` URL along with a handle that

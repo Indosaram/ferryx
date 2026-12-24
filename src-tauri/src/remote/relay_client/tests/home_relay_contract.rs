@@ -333,6 +333,35 @@ fn a_loopback_http_home_needs_a_loopback_canonical_relay() {
     }
 }
 
+/// The web client runs the same table against `homeRelayOf` (ui/src/remote/homeRelay.test.ts).
+#[test]
+fn a_home_is_judged_as_the_web_client_judges_it() {
+    #[derive(serde::Deserialize)]
+    struct Case {
+        name: String,
+        canonical: String,
+        origin: String,
+        epoch: u64,
+        home: Option<String>,
+    }
+    let cases: Vec<Case> = serde_json::from_str(include_str!(
+        "../../../../../ui/src/lib/__fixtures__/homeRelay.cases.json"
+    ))
+    .unwrap();
+    for case in cases {
+        let published = HomeRelay {
+            home_origin: case.origin,
+            route_epoch: case.epoch,
+        };
+        let accepted = check_home_relay(&case.canonical, &published).ok();
+        let expected = case.home.map(|home_origin| HomeRelay {
+            home_origin,
+            route_epoch: case.epoch,
+        });
+        assert_eq!(accepted, expected, "{}", case.name);
+    }
+}
+
 #[test]
 fn home_frames_are_no_session_requests_and_the_reverse() {
     for text in [
