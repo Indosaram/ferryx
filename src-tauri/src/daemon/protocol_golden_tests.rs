@@ -33,7 +33,10 @@ fn protocol_v6_wire_bytes_are_unchanged() {
     roundtrip(
         "stream",
         include_str!("protocol_golden/stream.jsonl"),
-        |line| encode_daemon_stream_frame(&decode_daemon_stream_frame(line)?),
+        |line| {
+            let frame = encode_daemon_stream_frame(&decode_daemon_stream_frame(line)?)?;
+            Ok(frame.strip_suffix('\n').unwrap_or("unterminated frame").to_owned())
+        },
         &mut failures,
     );
     assert!(failures.is_empty(), "{}", failures.join("\n"));
