@@ -390,5 +390,20 @@ the safe values; the last column is its limit beside a node that is itself at 60
 `--write-doc` replaces the text between the markers below and refuses a result that did not pass.
 
 <!-- relay-perf:threshold:begin -->
-Not measured yet.
+Measured 2026-12-24T07:50:20Z at e48c48492b5d2b34a2484603fe341cac5aa302bf on ab8b19fe38c1 (Intel(R) Xeon(R) Gold 6448H), 2 CPUs per relay, 20 pairs. All traffic was loopback, plain HTTP, without TLS, so a relay that ends TLS itself carries less per CPU.
+
+| One relay | Measured safe | Add a node at | node-0 beside a full node |
+|---|---|---|---|
+| CPU cores | 1.38 | 0.83 | 0.55 |
+| Memory, MiB | 230.13 | 138.08 | 92.05 |
+| Sockets | 4176 | 2505.6 | 1670.4 |
+| Terminal payload, MiB/s | 1352.09 | 811.26 | 540.84 |
+
+| Against a single relay | direct-node | forwarded |
+|---|---|---|
+| Attach latency | 71.48% | 132.32% |
+| RTT p50 | -2.08% | -2.07% |
+| RTT p95 | 0.02% | 0.94% |
+| Throughput | 1.9% | 4.03% |
+| Relay CPU per byte | -3.7% | 103.85% |
 <!-- relay-perf:threshold:end -->

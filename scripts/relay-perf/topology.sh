@@ -52,7 +52,7 @@ write_doc() {
     def pct: (. - 1) * 100 | r | "\(.)%";
     def row(name; key): "| \(name) | \(.capacity.safe[key] | r) | \(.capacity.addNodeAt[key] | r) | \(.capacity.node0LimitBesideFullNode[key] | r) |";
     def change(name; key): "| \(name) | \(.comparison.directNode[key] | pct) | \(.comparison.forwarded[key] | pct) |";
-    "Measured \(.generatedAtMs / 1000 | floor | todate) at \(.meta.revision) on \(.meta.host) (\(.meta.cpu)), \(.meta.relayCpus) CPUs per relay, \(.pairs) pairs.",
+    "Measured \(.generatedAtMs / 1000 | floor | todate) at \(.meta.revision) on \(.meta.host) (\(.meta.cpu)), \(.meta.relayCpus) CPUs per relay, \(.pairs) pairs. All traffic was \(.meta.network), without TLS, so a relay that ends TLS itself carries less per CPU.",
     "",
     "| One relay | Measured safe | Add a node at | node-0 beside a full node |",
     "|---|---|---|---|",
