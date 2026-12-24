@@ -1,8 +1,7 @@
 //! Agent reports are hints; only the PTY owner can admit provider metadata.
 use crate::daemon::{
     protocol::{
-        AgentProviderSession, AgentStateReport, AgentStateReportLine, DaemonRequest,
-        DaemonResponse, TerminalStartup,
+        AgentStateReport, AgentStateReportLine, DaemonRequest, DaemonResponse, TerminalStartup,
     },
     session_service::{DaemonSessionService, ProviderSessionClaimKey},
 };

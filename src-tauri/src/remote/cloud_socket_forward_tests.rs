@@ -1,8 +1,8 @@
 //! End-to-end proof of the cloud socket-forward route.
 //!
-//! The relay router here is the unchanged one with end-to-end required: nothing in this file
-//! calls `set_require_e2e(false)`, which the older DAG and PIN fixtures do. So the round-trip
-//! below can only work if the bytes really travel inside an attach-encrypted session.
+//! The relay router here is the production one, which serves no plaintext `/host/*` route. So
+//! the round-trip below can only work if the bytes really travel inside an attach-encrypted
+//! session.
 //!
 //! The topology is the production one, minus the network:
 //!
@@ -363,8 +363,8 @@ async fn the_plaintext_relay_path_still_refuses_this_route() {
     let harness = Harness::start().await;
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
-    // The relay serves plaintext routes only behind a ticket, and refuses every one of them
-    // with 426 before it looks at the target. This route must stay outside that set entirely.
+    // The relay answers every plaintext `/host/*` request with 426 before it looks at the
+    // route or its target.
     let ticket = client
         .post(format!(
             "{}/host/{MACHINE_ID}/api/v1/socket-ticket",
@@ -386,8 +386,7 @@ async fn the_plaintext_relay_path_still_refuses_this_route() {
         "the refusal must name the code, got {body:?}"
     );
 
-    // The plaintext socket route does not exist either, so a hand-rolled upgrade cannot slip
-    // past the ticket check.
+    // A hand-rolled WebSocket upgrade, which skips the ticket, is refused too.
     let upgrade = client
         .get(format!(
             "{}/host/{MACHINE_ID}{TARGET}",

@@ -1,6 +1,9 @@
 //! Actual owning Git service through forced relay and DaemonClient UDS.
 //! The exact-selected child contains every async task in one owned runtime.
 #![cfg(unix)]
+#[path = "support/e2e_device.rs"]
+mod e2e_device;
+use e2e_device::PairedDevice;
 use ferryx_lib::{
     daemon::{
         client::DaemonClient,
@@ -212,7 +215,6 @@ async fn scenario(root: &Path) {
     })
     .await
     .unwrap();
-    relay_state.set_require_e2e(false);
     let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let relay_address = relay_listener.local_addr().unwrap();
     let relay = tokio::spawn(async move {
@@ -253,18 +255,19 @@ async fn scenario(root: &Path) {
         .timeout(LIMIT)
         .build()
         .unwrap();
-    let response = client
-        .post(format!("{relay_url}/api/v1/pair/exchange"))
-        .header("content-type", "application/json")
-        .body(json!({"code":pairing.pairing_token,"deviceName":"a08-transport-device"}).to_string())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status().as_u16(), 200);
-    let exchange: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
-    let token = exchange["token"].as_str().unwrap();
-    // The requesting client receives only this relay origin, never a direct gateway URL.
-    let origin = format!("{relay_url}/host/a08-transport-owner/api/v1");
+    let device = PairedDevice::pair(
+        client.clone(),
+        &relay_url,
+        "a08-transport-owner",
+        &pairing.pairing_token,
+        "a08-transport-device",
+    )
+    .await;
+    let token = device.token.as_str();
+    // The requesting client reaches the gateway only through the relay, end to end.
+    let tunnel = device.tunnel().await;
+    let tunnel_address = tunnel.addr;
+    let origin = format!("http://{tunnel_address}/api/v1");
     let (status, project) = http(
         &client,
         POST,
@@ -367,7 +370,9 @@ async fn scenario(root: &Path) {
     let proxy_address = proxy.local_addr().unwrap();
     let loss = tokio::spawn(async move {
         let (mut downstream, _) = proxy.accept().await.unwrap();
-        let mut upstream = tokio::net::TcpStream::connect(relay_address).await.unwrap();
+        let mut upstream = tokio::net::TcpStream::connect(tunnel_address)
+            .await
+            .unwrap();
         let mut request = Vec::new();
         loop {
             let b = downstream.read_u8().await.unwrap();
@@ -406,9 +411,7 @@ async fn scenario(root: &Path) {
     });
     let lost = json!({"requestId":uuid::Uuid::new_v4(),"workspaceId":ws,"worktree":{"wsId":ws,"slug":"relay-lost"}});
     let response = client
-        .post(format!(
-            "http://{proxy_address}/host/a08-transport-owner/api/v1/workspace/worktrees"
-        ))
+        .post(format!("http://{proxy_address}/api/v1/workspace/worktrees"))
         .header("connection", "close")
         .bearer_auth(token)
         .body(lost.to_string())
