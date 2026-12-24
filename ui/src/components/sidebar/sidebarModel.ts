@@ -28,7 +28,6 @@ import {
   projectAttentionState,
   projectSlot,
   projectStatus,
-  sidebarFooterSummary,
   summarizeProjectActivity,
   supervisorSlotWins,
   worktreeRowSlot,
@@ -40,7 +39,6 @@ import type { SidebarSlotState } from "./SidebarStateSlot";
 import type { SidebarSyncStatus } from "./sidebarSyncStatus";
 
 export type { SidebarStatus } from "./sidebarSlots";
-export { sidebarFooterSummary } from "./sidebarSlots";
 
 export type SidebarMemberKind = "local" | "ssh" | "paired";
 
@@ -567,7 +565,6 @@ export type SidebarRowLive = { active: boolean; slot: SidebarSlotState; supervis
 export type SidebarLive = {
   rows: Record<string, SidebarRowLive>;
   projects: Record<string, ProjectSlot>;
-  footer: string;
 };
 
 const isPairedNode = (node: { readonly workspaceId?: string | undefined }) => Boolean(node.workspaceId?.startsWith("daemon:"));
@@ -614,8 +611,8 @@ export function worktreeRowLive(
 }
 
 /**
- * The sidebar's live state, the only place either app derives it: per-row state, per-project slot
- * and the footer. Project slots and the footer count only what the filter box leaves visible.
+ * The sidebar's live state, the only place either app derives it: per-row state and per-project
+ * slot. Project slots count only what the filter box leaves visible.
  */
 export function sidebarLiveState(model: SidebarModel, signals: SidebarLiveSignals, filterQuery: string): SidebarLive {
   const rows: Record<string, SidebarRowLive> = {};
@@ -627,16 +624,7 @@ export function sidebarLiveState(model: SidebarModel, signals: SidebarLiveSignal
       rows[node.key] = worktreeRowLive(node, active, signals);
     }
   }
-  const seen = new Set<string>();
-  const footerActivities: (ActivitySummary | undefined)[] = [];
   for (const { group: project, rows: visible } of filterSidebarModel(model, filterQuery)) {
-    for (const node of visible) {
-      const footerKey = `${node.workspaceId}:${node.path}`;
-      if (seen.has(footerKey)) continue;
-      seen.add(footerKey);
-      const summary = lookupWorktreeActivity(node, signals);
-      if (summary !== undefined) footerActivities.push(summary);
-    }
     const activity = summarizeProjectActivity(
       visible,
       signals.activityByWorktreePath,
@@ -648,5 +636,5 @@ export function sidebarLiveState(model: SidebarModel, signals: SidebarLiveSignal
     const statusSlot = status ? { status: { kind: status.kind, label: status.label }, title: status.title, connected: status.kind === "online" } : null;
     projects[project.groupId] = projectSlot({ status: statusSlot, activity, attentionState: projectAttentionState(activity) });
   }
-  return { rows, projects, footer: sidebarFooterSummary(footerActivities) };
+  return { rows, projects };
 }

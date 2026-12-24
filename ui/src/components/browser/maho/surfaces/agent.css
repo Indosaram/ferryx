@@ -1,0 +1,1563 @@
+/* Surface 5: Maho Agent Control & Page Agent Panel.
+ *
+ * Scoped strictly to agent control surfaces (`.maho-control-activity`,
+ * `.maho-agent-tasks`, `.maho-tab-borrow-chip`, `.maho-agent-banner-wrap`,
+ * `.maho-page-agent`) and the top-bar chip slot when an agent chip is mounted.
+ * Consumes only Ferryx semantic tokens and `--maho-space-*` variables; defines
+ * no global root rules and no custom properties.
+ */
+
+/* ---- Top bar slot & Control Activity Chip -------------------------------- */
+
+.maho-top-bar:has(.maho-control-activity) {
+  height: auto;
+  min-height: 26px;
+  gap: 6px;
+}
+
+.maho-top-bar:has(.maho-control-activity) .maho-top-bar__spacer {
+  display: none;
+}
+
+.maho-top-bar:has(.maho-control-activity) .maho-top-bar__button {
+  flex-shrink: 0;
+}
+
+.maho-top-bar .maho-top-bar__chip {
+  display: flex;
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  margin-inline-start: 0;
+  overflow: hidden;
+}
+
+.maho-control-activity.maho-control-activity {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  font-family: "Geist", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+.maho-control-activity .maho-control-activity__chip {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  width: 100%;
+  min-height: 24px;
+  height: 24px;
+  padding: 0 4px 0 7px;
+  gap: 5px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--maho-space-outline, var(--border)) 28%, transparent);
+  background: color-mix(in srgb, var(--maho-space-surface-hover, var(--muted)) 78%, transparent);
+  color: var(--maho-space-foreground, var(--foreground));
+  font-size: 11px;
+  line-height: 1;
+  overflow: hidden;
+}
+
+.maho-control-activity[data-compact="true"] .maho-control-activity__chip {
+  width: fit-content;
+  min-height: 24px;
+  height: 24px;
+  padding: 0 4px 0 6px;
+  gap: 4px;
+}
+
+.maho-control-activity .maho-control-activity__chip > svg {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  color: var(--status-working);
+}
+
+.maho-control-activity .maho-control-activity__chip[data-state="acting"],
+.maho-control-activity .maho-control-activity__chip[data-state="reading"] {
+  border-color: color-mix(in srgb, var(--status-working) 34%, color-mix(in srgb, var(--maho-space-outline, var(--border)) 24%, transparent));
+}
+
+.maho-control-activity .maho-control-activity__chip[data-state="paused"],
+.maho-control-activity .maho-control-activity__chip[data-state="waitingApproval"] {
+  border-color: color-mix(in srgb, var(--status-warning) 40%, color-mix(in srgb, var(--maho-space-outline, var(--border)) 24%, transparent));
+}
+
+.maho-control-activity .maho-control-activity__chip[data-state="paused"] > svg,
+.maho-control-activity .maho-control-activity__chip[data-state="waitingApproval"] > svg {
+  color: var(--status-warning);
+}
+
+.maho-control-activity .maho-control-activity__chip[data-state="disconnected"],
+.maho-control-activity .maho-control-activity__chip[data-state="error"] {
+  border-color: color-mix(in srgb, var(--destructive) 48%, transparent);
+}
+
+.maho-control-activity .maho-control-activity__chip[data-state="disconnected"] > svg,
+.maho-control-activity .maho-control-activity__chip[data-state="error"] > svg {
+  color: var(--destructive);
+}
+
+.maho-control-activity .maho-control-activity__status {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+  font-size: 11px;
+  line-height: 1.2;
+}
+
+.maho-control-activity .maho-control-activity__target {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  line-height: 1.2;
+  color: var(--maho-space-muted-foreground, var(--muted-foreground));
+}
+
+.maho-control-activity .maho-control-activity__receipt {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 34%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  line-height: 1.2;
+  color: var(--maho-space-muted-foreground, var(--muted-foreground));
+}
+
+/* Inside the narrow sidebar top bar, Agent Tasks rows directly below display the full
+   tab title and receipt; hiding both inside the top-bar slot prevents 2-letter target stubs
+   and action crowding while standalone chips (and tests) keep them visible. */
+.maho-top-bar__chip .maho-control-activity__target,
+.maho-top-bar__chip .maho-control-activity__receipt {
+  display: none;
+}
+
+.maho-top-bar__chip .maho-control-activity__chip > button:first-of-type {
+  margin-inline-start: auto;
+}
+
+.maho-control-activity__plane.maho-control-activity__plane {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--maho-space-outline, var(--border)) 30%, transparent);
+  background: color-mix(in srgb, var(--maho-space-surface, var(--muted)) 62%, transparent);
+  color: var(--maho-space-muted-foreground, var(--muted-foreground));
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+
+.maho-control-activity .maho-control-activity__chip > button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--maho-space-outline, var(--border)) 34%, transparent);
+  background: color-mix(in srgb, var(--maho-space-surface, var(--background)) 78%, transparent);
+  color: var(--maho-space-foreground, var(--foreground));
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.maho-control-activity .maho-control-activity__chip > button:hover:not(:disabled) {
+  background: var(--maho-space-foreground, var(--foreground));
+  border-color: var(--maho-space-foreground, var(--foreground));
+  color: var(--maho-space-surface, var(--background));
+}
+
+.maho-control-activity .maho-control-activity__chip > button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.maho-control-activity .maho-control-activity__chip > button:focus:not(:focus-visible) {
+  outline: none;
+  box-shadow: none;
+}
+
+.maho-control-activity .maho-control-activity__chip > button:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--maho-space-accent, var(--ring));
+}
+
+/* ---- Tab Borrow Chip ----------------------------------------------------- */
+
+.maho-tab-borrow-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  max-width: 88px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--maho-space-outline, var(--border)) 28%, transparent);
+  background: color-mix(in srgb, var(--maho-space-surface-hover, var(--muted)) 72%, transparent);
+  color: var(--maho-space-muted-foreground, var(--muted-foreground));
+  font-family: "Geist", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1;
+}
+
+/* ---- Sidebar Agent Tasks Module ----------------------------------------- */
+
+.maho-agent-tasks.maho-agent-tasks {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 2px 4px 4px;
+  padding: 8px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--maho-space-surface-hover, var(--surface-hover)) 55%, transparent);
+  border: 1px solid color-mix(in srgb, var(--maho-space-outline, var(--border)) 18%, transparent);
+  color: var(--maho-space-foreground, var(--foreground));
+  font-family: "Geist", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 12px;
+}
+
+.maho-agent-tasks .maho-agent-tasks__header {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  min-height: 24px;
+  padding: 2px 4px;
+  border-radius: 6px;
+  text-align: start;
+  color: var(--maho-space-muted-foreground, var(--muted-foreground));
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.maho-agent-tasks .maho-agent-tasks__header:hover {
+  background: color-mix(in srgb, var(--maho-space-surface-hover, var(--surface-hover)) 72%, transparent);
+  color: var(--maho-space-foreground, var(--foreground));
+}
+
+.maho-agent-tasks .maho-agent-tasks__header:focus:not(:focus-visible) {
+  outline: none;
+  box-shadow: none;
+}
+
+.maho-agent-tasks .maho-agent-tasks__header:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--maho-space-accent, var(--ring));
+}
+
+.maho-agent-tasks__title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.maho-agent-tasks__count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  min-width: 18px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--maho-space-outline, var(--border)) 20%, transparent);
+  color: var(--maho-space-foreground, var(--foreground));
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.maho-agent-tasks__list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.maho-agent-tasks .maho-agent-tasks__row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 6px;
+  border-radius: 7px;
+  transition: background-color 140ms ease;
+}
+
+.maho-agent-tasks .maho-agent-tasks__row:hover {
+  background: color-mix(in srgb, var(--maho-space-surface-hover, var(--surface-hover)) 72%, transparent);
+}
+
+.maho-agent-tasks__row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.maho-agent-tasks__row-button {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border-radius: 4px;
+  text-align: start;
+  color: var(--maho-space-foreground, var(--foreground));
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  cursor: pointer;
+}
+
+.maho-agent-tasks__row-button:hover .maho-agent-tasks__row-label {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.maho-agent-tasks__row-button:focus:not(:focus-visible) {
+  outline: none;
+  box-shadow: none;
+}
+
+.maho-agent-tasks__row-button:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--maho-space-accent, var(--ring));
+}
+
+.maho-agent-tasks__row-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.maho-agent-tasks__status-icon {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  color: var(--status-idle);
+}
+
+.maho-agent-tasks__row[data-status="running"] .maho-agent-tasks__status-icon {
+  color: var(--status-working);
+}
+
+.maho-agent-tasks__row[data-status="waiting"] .maho-agent-tasks__status-icon {
+  color: var(--status-warning);
+}
+
+.maho-agent-tasks__row[data-status="done"] .maho-agent-tasks__status-icon {
+  color: var(--status-success);
+}
+
+.maho-agent-tasks__row[data-status="failed"] .maho-agent-tasks__status-icon {
+  color: var(--destructive);
+}
+
+.maho-agent-tasks__row[data-status="queued"] .maho-agent-tasks__status-icon {
+  color: var(--status-idle);
+}
+
+.maho-agent-tasks .maho-agent-tasks__receipt {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  padding-inline-start: 17px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--maho-space-muted-foreground, var(--muted-foreground));
+}
+
+.maho-agent-tasks__disconnect {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--maho-space-outline, var(--border)) 26%, transparent);
+  background: color-mix(in srgb, var(--maho-space-surface, var(--background)) 55%, transparent);
+  color: var(--maho-space-foreground, var(--foreground));
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.maho-agent-tasks__disconnect:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--destructive) 14%, var(--maho-space-surface, var(--background)));
+  border-color: color-mix(in srgb, var(--destructive) 44%, transparent);
+  color: var(--destructive);
+}
+
+.maho-agent-tasks__disconnect:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.maho-agent-tasks__disconnect:focus:not(:focus-visible) {
+  outline: none;
+  box-shadow: none;
+}
+
+.maho-agent-tasks__disconnect:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--maho-space-accent, var(--ring));
+}
+
+/* Handoff & Approval cards inside Agent Tasks */
+
+.maho-agent-tasks__card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px 9px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--maho-space-outline, var(--border)) 22%, transparent);
+  background: color-mix(in srgb, var(--maho-space-surface, var(--card)) 78%, transparent);
+  color: var(--maho-space-foreground, var(--foreground));
+}
+
+.maho-agent-tasks__card--handoff {
+  border-color: color-mix(in srgb, var(--status-warning) 26%, color-mix(in srgb, var(--maho-space-outline, var(--border)) 18%, transparent));
+  background: color-mix(in srgb, var(--status-warning) 8%, var(--maho-space-surface, var(--card)));
+}
+
+.maho-agent-tasks__card--approval {
+  border-color: color-mix(in srgb, var(--status-working) 26%, color-mix(in srgb, var(--maho-space-outline, var(--border)) 18%, transparent));
+  background: color-mix(in srgb, var(--status-working) 8%, var(--maho-space-surface, var(--card)));
+}
+
+.maho-agent-tasks__card-body {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.maho-agent-tasks__card-icon {
+  width: 13px;
+  height: 13px;
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+
+.maho-agent-tasks__card-icon--warning {
+  color: var(--status-warning);
+}
+
+.maho-agent-tasks__card-icon--working {
+  color: var(--status-working);
+}
+
+.maho-agent-tasks__card-text {
+  min-width: 0;
+  flex: 1 1 auto;
+  font-size: 11.5px;
+  line-height: 1.38;
+  color: var(--maho-space-foreground, var(--foreground));
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.maho-agent-tasks__card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.maho-agent-tasks .maho-agent-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 24px;
+  min-height: 24px;
+  padding: 0 9px;
+  border-radius: 7px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: -0.005em;
+  box-shadow: none;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, opacity 140ms ease;
+}
+
+.maho-agent-tasks .maho-agent-btn--secondary {
+  background: color-mix(in srgb, var(--maho-space-surface, var(--background)) 78%, transparent);
+  border: 1px solid color-mix(in srgb, var(--maho-space-outline, var(--border)) 32%, transparent);
+  color: var(--maho-space-foreground, var(--foreground));
+  box-shadow: none;
+}
+
+.maho-agent-tasks .maho-agent-btn--secondary:hover:not(:disabled) {
+  background: var(--maho-space-surface-hover, var(--accent));
+  border-color: color-mix(in srgb, var(--maho-space-outline, var(--border)) 48%, transparent);
+  color: var(--maho-space-foreground, var(--foreground));
+}
+
+.maho-agent-tasks .maho-agent-btn--primary {
+  background: color-mix(in srgb, var(--maho-space-foreground, var(--primary)) 92%, var(--maho-space-surface, var(--background)));
+  border: 1px solid transparent;
+  color: var(--maho-space-surface, var(--primary-foreground));
+  box-shadow: none;
+}
+
+.maho-agent-tasks .maho-agent-btn--primary:hover:not(:disabled) {
+  background: var(--maho-space-foreground, var(--primary));
+  color: var(--maho-space-surface, var(--primary-foreground));
+}
+
+.maho-agent-tasks .maho-agent-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.maho-agent-tasks .maho-agent-btn:focus:not(:focus-visible) {
+  outline: none;
+  box-shadow: none;
+}
+
+.maho-agent-tasks .maho-agent-btn:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--maho-space-accent, var(--ring));
+}
+
+/* ---- Controlled Banner & Human Handoff Help Bar ------------------------- */
+
+.maho-agent-banner-wrap.maho-agent-banner-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 12px;
+  font-family: "Geist", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 12px;
+  color: var(--foreground);
+}
+
+.maho-agent-banner-wrap .maho-agent-banner {
+  display: flex;
+  width: fit-content;
+  max-width: 100%;
+  min-height: 30px;
+  margin-inline: auto;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px 4px 12px;
+  border-radius: 999px;
+  background: var(--panel, var(--card));
+  border: 1px solid color-mix(in srgb, var(--status-working) 38%, var(--border));
+  box-shadow: 0 2px 10px rgb(0 0 0 / 12%);
+  color: var(--foreground);
+  font-size: 12px;
+  line-height: 1.3;
+}
+
+.maho-agent-banner-wrap[data-state="paused"] .maho-agent-banner,
+.maho-agent-banner-wrap[data-state="waitingApproval"] .maho-agent-banner {
+  border-color: color-mix(in srgb, var(--status-warning) 42%, var(--border));
+}
+
+.maho-agent-banner-wrap[data-state="error"] .maho-agent-banner,
+.maho-agent-banner-wrap[data-state="disconnected"] .maho-agent-banner {
+  border-color: color-mix(in srgb, var(--destructive) 48%, var(--border));
+}
+
+.maho-agent-banner-wrap .maho-agent-banner__dot {
+  display: block;
+  width: 7px;
+  height: 7px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--status-working);
+}
+
+.maho-agent-banner-wrap[data-state="paused"] .maho-agent-banner__dot,
+.maho-agent-banner-wrap[data-state="waitingApproval"] .maho-agent-banner__dot {
+  background: var(--status-warning);
+}
+
+.maho-agent-banner-wrap[data-state="error"] .maho-agent-banner__dot,
+.maho-agent-banner-wrap[data-state="disconnected"] .maho-agent-banner__dot {
+  background: var(--destructive);
+  animation: none;
+}
+
+.maho-agent-banner__label {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+  color: var(--foreground);
+}
+
+.maho-agent-banner .maho-control-activity__plane {
+  background: var(--muted);
+  border-color: var(--border);
+  color: var(--muted-foreground);
+}
+
+.maho-agent-banner__state {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--muted-foreground);
+}
+
+.maho-agent-banner-wrap .maho-agent-banner__receipt {
+  min-width: 0;
+  max-width: 240px;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--muted-foreground);
+}
+
+.maho-agent-banner-wrap .maho-agent-banner__receipt::before {
+  content: "\00b7";
+  margin-inline-end: 8px;
+  opacity: 0.6;
+}
+
+/* Override maho.css's `.maho-agent-banner > button` primary fill so outline Stop/Revoke
+   renders cleanly with reliable contrast in both light and dark themes. */
+.maho-agent-banner-wrap .maho-agent-banner > button {
+  border-radius: 999px;
+  background: var(--background);
+  border: 1px solid var(--input, var(--border));
+  color: var(--foreground);
+  box-shadow: none;
+}
+
+.maho-agent-banner-wrap .maho-agent-banner > button:hover:not(:disabled) {
+  background: var(--accent);
+  color: var(--accent-foreground);
+}
+
+.maho-agent-banner-wrap .maho-agent-banner > button:focus:not(:focus-visible) {
+  outline: none;
+  box-shadow: none;
+}
+
+.maho-agent-banner-wrap .maho-agent-banner > button:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--ring);
+}
+
+.maho-agent-banner-wrap .maho-agent-help-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--status-warning) 40%, var(--border));
+  background: color-mix(in srgb, var(--status-warning) 10%, var(--card));
+  color: var(--foreground);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.maho-agent-help-bar__icon {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  color: var(--status-warning);
+}
+
+.maho-agent-help-bar__reason {
+  min-width: 0;
+  flex: 1 1 auto;
+  font-weight: 500;
+  color: var(--foreground);
+}
+
+.maho-agent-help-bar__actions {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 6px;
+}
+
+.maho-agent-banner-wrap .maho-agent-btn {
+  height: 24px;
+  min-height: 24px;
+  border-radius: 7px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.maho-agent-banner-wrap .maho-agent-btn--primary {
+  background: var(--primary);
+  border: 1px solid transparent;
+  color: var(--primary-foreground);
+  box-shadow: none;
+}
+
+.maho-agent-banner-wrap .maho-agent-btn--primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--primary) 88%, var(--background));
+  color: var(--primary-foreground);
+}
+
+.maho-agent-banner-wrap .maho-agent-btn--secondary {
+  background: var(--background);
+  border: 1px solid var(--input, var(--border));
+  color: var(--foreground);
+  box-shadow: none;
+}
+
+.maho-agent-banner-wrap .maho-agent-btn--secondary:hover:not(:disabled) {
+  background: var(--accent);
+  color: var(--accent-foreground);
+}
+
+.maho-agent-banner-wrap .maho-agent-btn:focus:not(:focus-visible) {
+  outline: none;
+  box-shadow: none;
+}
+
+.maho-agent-banner-wrap .maho-agent-btn:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--ring);
+}
+
+/* ---- Page Agent Panel (`MahoPageAgentPanel`) ---------------------------- */
+
+.maho-page-agent {
+  display: flex;
+  flex-direction: column;
+  flex: 0 1 340px;
+  width: 340px;
+  min-width: 0;
+  max-width: 100%;
+  height: 100%;
+  min-height: 0;
+  border-inline-start: 1px solid var(--border);
+  background: var(--card);
+  color: var(--foreground);
+  font-family: "Geist", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+.maho-page-agent__header {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.maho-page-agent__brand {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+}
+
+.maho-page-agent__brand-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--status-working) 12%, var(--panel, var(--muted)));
+  border: 1px solid color-mix(in srgb, var(--status-working) 24%, var(--border));
+  color: var(--status-working);
+}
+
+.maho-page-agent__title {
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--foreground);
+}
+
+.maho-page-agent__close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  color: var(--muted-foreground);
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.maho-page-agent__close:hover {
+  background: var(--surface-hover, var(--accent));
+  color: var(--foreground);
+}
+
+.maho-page-agent__close:focus:not(:focus-visible) {
+  outline: none;
+  box-shadow: none;
+}
+
+.maho-page-agent__close:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--ring);
+}
+
+/* Page context card */
+
+.maho-page-agent__context-wrap {
+  flex-shrink: 0;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.maho-page-agent__context-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 10px;
+  background: var(--panel, var(--muted));
+  border: 1px solid var(--border);
+}
+
+.maho-page-agent__page-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.maho-page-agent__page-title {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--foreground);
+}
+
+.maho-page-agent__host-pill {
+  flex-shrink: 0;
+  max-width: 112px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--background);
+  color: var(--muted-foreground);
+  font-size: 10.5px;
+  line-height: 1.2;
+}
+
+.maho-page-agent__status-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 6px 5px 9px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--status-working) 28%, var(--border));
+  background: color-mix(in srgb, var(--status-working) 10%, var(--background));
+  color: var(--foreground);
+  font-size: 11px;
+}
+
+.maho-page-agent__status-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+  font-weight: 500;
+}
+
+.maho-page-agent__status-dot {
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--status-working);
+}
+
+.maho-page-agent__status-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.maho-page-agent__attached-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--background);
+  color: var(--foreground);
+  font-size: 11px;
+}
+
+.maho-page-agent__attached-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.maho-page-agent__attached-icon {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  color: var(--status-working);
+}
+
+.maho-page-agent__chip-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  flex-shrink: 0;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--input, var(--border)) 58%, transparent);
+  background: color-mix(in srgb, var(--background) 82%, transparent);
+  color: var(--foreground);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.maho-page-agent__chip-btn:hover:not(:disabled) {
+  background: var(--surface-hover, var(--accent));
+  border-color: color-mix(in srgb, var(--input, var(--border)) 88%, transparent);
+}
+
+.maho-page-agent__status-bar .maho-page-agent__chip-btn {
+  border-color: color-mix(in srgb, var(--status-working) 22%, color-mix(in srgb, var(--border) 85%, transparent));
+  background: color-mix(in srgb, var(--card) 74%, transparent);
+}
+
+.maho-page-agent__status-bar .maho-page-agent__chip-btn:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--destructive) 42%, var(--border));
+  background: color-mix(in srgb, var(--destructive) 12%, var(--card));
+  color: var(--destructive);
+}
+
+.maho-page-agent__chip-btn:focus:not(:focus-visible) {
+  outline: none;
+  box-shadow: none;
+}
+
+.maho-page-agent__chip-btn:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--ring);
+}
+
+.maho-page-agent__receipt {
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--muted-foreground);
+}
+
+.maho-page-agent__private-opt {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted-foreground);
+  cursor: pointer;
+}
+
+.maho-page-agent__private-opt input[type="checkbox"] {
+  accent-color: var(--status-working);
+}
+
+.maho-page-agent__private-opt input[type="checkbox"]:focus:not(:focus-visible) {
+  outline: none;
+  box-shadow: none;
+}
+
+.maho-page-agent__private-opt input[type="checkbox"]:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--ring);
+}
+
+.maho-page-agent__attach-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.maho-page-agent__select-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+}
+
+.maho-page-agent__select {
+  width: 100%;
+  min-width: 0;
+  height: 30px;
+  padding: 0 30px 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--input, var(--border));
+  background-color: color-mix(in srgb, var(--panel, var(--card)) 60%, var(--background));
+  color: var(--foreground);
+  font-size: 11.5px;
+  font-family: inherit;
+  appearance: none;
+  -webkit-appearance: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.maho-page-agent__select:hover:not(:disabled) {
+  background-color: var(--surface-hover, var(--accent));
+}
+
+.maho-page-agent__select:focus:not(:focus-visible) {
+  outline: none;
+  box-shadow: none;
+}
+
+.maho-page-agent__select:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--ring);
+}
+
+.maho-page-agent__select-chevron {
+  position: absolute;
+  inset-inline-end: 9px;
+  top: 50%;
+  transform: translateY(-50%);
+  pointer-events: none;
+  color: var(--muted-foreground);
+  transition: color 140ms ease;
+}
+
+.maho-page-agent__select-wrap:hover .maho-page-agent__select-chevron {
+  color: var(--foreground);
+}
+
+.maho-page-agent__attach-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--input, var(--border));
+  background-color: color-mix(in srgb, var(--panel, var(--card)) 60%, var(--background));
+  color: var(--foreground);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.maho-page-agent__attach-btn:hover:not(:disabled) {
+  background: var(--surface-hover, var(--accent));
+}
+
+.maho-page-agent__attach-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.maho-page-agent__attach-btn:focus:not(:focus-visible) {
+  outline: none;
+  box-shadow: none;
+}
+
+.maho-page-agent__attach-btn:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--ring);
+}
+
+/* Conversation body & empty state */
+
+.maho-page-agent__body {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  gap: 8px;
+  overflow-y: auto;
+  padding: 12px;
+  font-size: 12px;
+}
+
+.maho-page-agent__empty {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 16px 8px;
+  text-align: center;
+}
+
+.maho-page-agent__empty-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--status-working) 10%, var(--panel, var(--muted)));
+  border: 1px solid color-mix(in srgb, var(--status-working) 22%, var(--border));
+  color: var(--status-working);
+}
+
+.maho-page-agent__empty-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--foreground);
+}
+
+.maho-page-agent__empty-copy {
+  margin: 0;
+  max-width: 264px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted-foreground);
+}
+
+.maho-page-agent__suggestions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 4px;
+  max-width: 280px;
+}
+
+.maho-page-agent__suggestion,
+.maho-page-agent__starter {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--input, var(--border)) 55%, var(--border));
+  background: var(--panel, var(--muted));
+  color: var(--foreground);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, transform 140ms ease, box-shadow 140ms ease;
+}
+
+.maho-page-agent__suggestion:hover:not(:disabled),
+.maho-page-agent__starter:hover:not(:disabled) {
+  background: var(--surface-hover, var(--accent));
+  border-color: color-mix(in srgb, var(--status-working) 44%, var(--border));
+  transform: translateY(-0.5px);
+}
+
+.maho-page-agent__suggestion:active:not(:disabled),
+.maho-page-agent__starter:active:not(:disabled) {
+  transform: translateY(0);
+}
+
+.maho-page-agent__suggestion:disabled,
+.maho-page-agent__starter:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.maho-page-agent__suggestion:focus:not(:focus-visible),
+.maho-page-agent__starter:focus:not(:focus-visible) {
+  outline: none;
+  box-shadow: none;
+}
+
+.maho-page-agent__suggestion:focus-visible,
+.maho-page-agent__starter:focus-visible {
+  outline: none;
+  border-color: color-mix(in srgb, var(--status-working) 52%, var(--border));
+  box-shadow: inset 0 0 0 1.5px var(--ring);
+}
+
+/* Message entries */
+
+.maho-page-agent__entry {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--panel, var(--card));
+}
+
+.maho-page-agent__entry[data-status="error"] {
+  border-color: color-mix(in srgb, var(--destructive) 40%, var(--border));
+}
+
+.maho-page-agent__entry-header {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 11px;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--muted) 72%, var(--panel, var(--card)));
+}
+
+.maho-page-agent__entry-prompt {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--foreground);
+}
+
+.maho-page-agent__entry-mentions {
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
+  line-height: 1.3;
+  color: var(--muted-foreground);
+}
+
+.maho-page-agent__entry-response {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 11px 10px;
+}
+
+.maho-page-agent__entry[data-status="error"] .maho-page-agent__entry-response {
+  background: color-mix(in srgb, var(--destructive) 6%, var(--panel, var(--card)));
+}
+
+.maho-page-agent__entry-reply {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  min-width: 0;
+}
+
+.maho-page-agent__entry-status-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 14px;
+  height: 17px;
+  color: var(--status-working);
+}
+
+.maho-page-agent__entry-status-icon[data-status="error"] {
+  color: var(--destructive);
+}
+
+.maho-page-agent__entry-status-dot {
+  display: block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--status-success);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--status-success) 18%, transparent);
+}
+
+.maho-page-agent__entry-summary {
+  margin: 0;
+  min-width: 0;
+  flex: 1 1 auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 12px;
+  line-height: 1.45;
+  color: color-mix(in srgb, var(--foreground) 88%, var(--muted-foreground));
+}
+
+.maho-page-agent__entry-summary--submitting {
+  color: var(--muted-foreground);
+}
+
+.maho-page-agent__entry-summary--error {
+  color: var(--destructive);
+}
+
+.maho-page-agent__recovery {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.maho-page-agent__recovery-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 26px;
+  min-height: 26px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--input, var(--border)) 72%, var(--border));
+  background: var(--background);
+  color: var(--foreground);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.maho-page-agent__recovery-btn--primary {
+  background: var(--primary);
+  border-color: transparent;
+  color: var(--primary-foreground);
+}
+
+.maho-page-agent__recovery-btn:hover:not(:disabled) {
+  background: var(--surface-hover, var(--accent));
+  border-color: var(--input, var(--border));
+}
+
+.maho-page-agent__recovery-btn--primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--primary) 88%, var(--background));
+  border-color: transparent;
+}
+
+.maho-page-agent__recovery-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.maho-page-agent__recovery-btn:focus:not(:focus-visible) {
+  outline: none;
+  box-shadow: none;
+}
+
+.maho-page-agent__recovery-btn:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--ring);
+}
+
+/* Composer & mention popover */
+
+.maho-page-agent__composer-form {
+  position: relative;
+  flex-shrink: 0;
+  padding: 10px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--card);
+}
+
+.maho-page-agent__mentions {
+  position: absolute;
+  inset-inline: 12px;
+  bottom: 100%;
+  margin: 0 0 6px;
+  padding: 4px;
+  max-height: 192px;
+  overflow-y: auto;
+  list-style: none;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--popover);
+  color: var(--popover-foreground);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 24%);
+  font-size: 12px;
+}
+
+.maho-page-agent__mention-item {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.maho-page-agent__mention-item[aria-selected="true"] {
+  background: var(--surface-hover, var(--accent));
+}
+
+.maho-page-agent__mention-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+  color: var(--popover-foreground);
+}
+
+.maho-page-agent__mention-host {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
+  color: var(--muted-foreground);
+}
+
+.maho-page-agent__composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 7px 7px 7px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--input, var(--border));
+  background: var(--background);
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.maho-page-agent__composer:focus-within {
+  border-color: var(--ring);
+  box-shadow: inset 0 0 0 1px var(--ring);
+}
+
+.maho-page-agent__input {
+  min-height: 36px;
+  flex: 1 1 auto;
+  min-width: 0;
+  resize: none;
+  background: transparent;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--foreground);
+  outline: none;
+}
+
+.maho-page-agent__input::placeholder {
+  color: var(--muted-foreground);
+}
+
+.maho-page-agent__send {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: var(--primary);
+  color: var(--primary-foreground);
+  cursor: pointer;
+  transition: opacity 140ms ease, background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.maho-page-agent__send:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--primary) 88%, var(--background));
+}
+
+.maho-page-agent__send:disabled {
+  background: var(--muted);
+  color: var(--muted-foreground);
+  border-color: var(--border);
+  opacity: 0.7;
+  cursor: default;
+}
+
+.maho-page-agent__send:focus:not(:focus-visible) {
+  outline: none;
+  box-shadow: none;
+}
+
+.maho-page-agent__send:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--ring);
+}
+
+/* ---- Reduced motion ----------------------------------------------------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .maho-control-activity,
+  .maho-control-activity *,
+  .maho-agent-tasks,
+  .maho-agent-tasks *,
+  .maho-agent-banner-wrap,
+  .maho-agent-banner-wrap *,
+  .maho-page-agent,
+  .maho-page-agent * {
+    animation-duration: 0s !important;
+    transition-duration: 0s !important;
+  }
+}
