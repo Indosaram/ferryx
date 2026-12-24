@@ -42,7 +42,7 @@ use crate::remote::protocol::{
 };
 pub use crate::remote::state::DEFAULT_RELAY_URL;
 use axum::{
-    body::{to_bytes, Body, Bytes},
+    body::{Body, Bytes},
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         ConnectInfo, Path as AxumPath, RawQuery, State,
@@ -7495,6 +7495,7 @@ pub(crate) mod tests {
         server.abort();
     }
     use super::*;
+    use axum::body::to_bytes;
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::Message as TMessage;
 
