@@ -35,7 +35,7 @@ fn parse_liveness_deadline_env(raw: Option<&str>) -> Duration {
 /// Effective direct liveness deadline, defaulting to [`LIVENESS_DEADLINE`] (`2 s`) and optionally
 /// tunable via `FERRYX_DIRECT_LIVENESS_DEADLINE_MS` (clamped to `1_000..=15_000` ms) for lossy
 /// WAN / Wi-Fi links.
-pub(crate) fn effective_liveness_deadline() -> Duration {
+pub fn effective_liveness_deadline() -> Duration {
     parse_liveness_deadline_env(
         std::env::var("FERRYX_DIRECT_LIVENESS_DEADLINE_MS")
             .ok()

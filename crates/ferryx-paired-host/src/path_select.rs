@@ -264,11 +264,11 @@ pub fn direct_candidate(
 /// while trust itself still comes from the Noise handshake. An origin that is blank after
 /// trimming is dropped rather than raced: it could only cost a failed connect.
 pub fn candidates_for_published(
-    origins: &[super::inventory::PublishedOrigin],
+    origins: &[super::published_origin::PublishedOrigin],
     relay_origin: &str,
     machine_id: &str,
 ) -> Vec<CandidatePath> {
-    use super::inventory::PublishedOriginKind;
+    use super::published_origin::PublishedOriginKind;
     let expected = || Some(machine_id.to_string());
     let now_ms = super::direct_wire::unix_now_ms();
     let mut candidates: Vec<CandidatePath> = origins
@@ -372,41 +372,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_candidate_naming_another_machine_is_rejected_before_it_connects() {
-        let candidate = CandidatePath::with_expected_machine_id(
-            AttachPath::Direct,
-            "http://127.0.0.1:1",
-            None,
-            Some("machine-a".into()),
-        );
-        assert!(
-            super::super::attach::candidate_names_expected_machine_for_test(
-                &candidate,
-                "machine-a"
-            )
-        );
-        assert!(
-            !super::super::attach::candidate_names_expected_machine_for_test(
-                &candidate,
-                "machine-b"
-            )
-        );
-    }
-
-    #[test]
-    fn a_candidate_without_an_identity_claim_is_still_eligible() {
-        let candidate = CandidatePath::new(AttachPath::Relay, "https://relay.test", None);
-        assert!(
-            super::super::attach::candidate_names_expected_machine_for_test(
-                &candidate,
-                "any-machine"
-            )
-        );
-    }
-
-    #[test]
     fn published_origins_race_before_a_relay_that_is_always_present() {
-        use super::super::inventory::{PublishedOrigin, PublishedOriginKind};
+        use super::super::published_origin::{PublishedOrigin, PublishedOriginKind};
         let now = super::super::direct_wire::unix_now_ms();
         let origins = vec![
             PublishedOrigin {
@@ -680,37 +647,6 @@ mod tests {
         assert_eq!(
             origin, "https://relay.example.com",
             "the foreign direct route is skipped, the matching relay is used"
-        );
-    }
-
-    #[test]
-    fn candidates_naming_another_machine_are_dropped() {
-        let candidates = vec![
-            CandidatePath::with_expected_machine_id(
-                AttachPath::Direct,
-                "http://127.0.0.1:7",
-                Some("t".into()),
-                Some("other-machine".into()),
-            ),
-            CandidatePath::with_expected_machine_id(
-                AttachPath::Relay,
-                "https://relay.example.com",
-                Some("t".into()),
-                Some("this-machine".into()),
-            ),
-            CandidatePath::new(AttachPath::Lan, "http://192.168.1.9:7", Some("t".into())),
-        ];
-
-        let eligible = super::super::attach::eligible_candidates(&candidates, "this-machine");
-
-        assert_eq!(eligible.len(), 2, "the foreign-machine route is dropped");
-        assert!(eligible
-            .iter()
-            .all(|c| c.expected_machine_id.as_deref() != Some("other-machine")));
-        assert!(eligible.iter().any(|c| c.path == AttachPath::Relay));
-        assert!(
-            eligible.iter().any(|c| c.path == AttachPath::Lan),
-            "a candidate with no pinned machine stays eligible"
         );
     }
 
@@ -991,7 +927,7 @@ mod tests {
     /// whatever answers there now is not necessarily that host.
     #[test]
     fn a_stale_or_future_origin_is_never_turned_into_a_candidate() {
-        use super::super::inventory::{PublishedOrigin, PublishedOriginKind};
+        use super::super::published_origin::{PublishedOrigin, PublishedOriginKind};
         let now = super::super::direct_wire::unix_now_ms();
         let origins = vec![
             PublishedOrigin {

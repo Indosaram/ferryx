@@ -3,7 +3,7 @@
 //! loopback origin of a direct route is deliberately absent: an address never reaches the
 //! renderer, only which path is live.
 use super::direct_route::{DirectRoutes, RouteEvent, RouteState};
-use crate::daemon::protocol::DaemonRemoteEvent;
+use ferryx_daemon_protocol::protocol::DaemonRemoteEvent;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use tokio::sync::broadcast;

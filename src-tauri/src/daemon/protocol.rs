@@ -3,7 +3,6 @@ use crate::remote::auth::{DeviceInfo, DevicePermission};
 use crate::remote::protocol::RemoteActiveDesktopSelection;
 use crate::remote::state::{RemoteGatewayConfig, RemoteNetworkMode};
 use crate::session::PersistedWorkspaceSession;
-use crate::ssh::tunnel::{TunnelHostIdentity, TunnelSpec, TunnelView};
 use crate::terminal::output_hub::ReplayGap;
 use crate::terminal::TerminalSignal;
 use crate::worktree::WorktreeIdentity;

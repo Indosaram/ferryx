@@ -43,7 +43,7 @@ use super::direct_wire::{
 /// Whole negotiation budget: STUN, offer round trip, punch and QUIC handshake.
 pub const DIRECT_ATTEMPT_BUDGET: Duration = Duration::from_secs(3);
 const PUNCH_BUDGET: Duration = Duration::from_millis(1200);
-const QUIC_SERVER_NAME: &str = "ferryx-direct";
+pub const QUIC_SERVER_NAME: &str = "ferryx-direct";
 /// Budget for reading the host's capabilities before choosing the offer version.
 const CAPABILITIES_BUDGET: Duration = Duration::from_millis(1000);
 /// Largest capabilities document read while choosing the offer version.
@@ -138,7 +138,7 @@ pub async fn diagnose_nat() -> Result<NatDiagnosis, String> {
     if servers.is_empty() {
         return Err("no STUN server name resolved to an IPv4 address".to_owned());
     }
-    let socket = crate::paired_host::direct::bind_direct_socket(None)
+    let socket = crate::direct::bind_direct_socket(None)
         .await
         .map_err(|error| error.to_string())?;
     let mut answers = probe_nat_mapping(&socket, &servers, NAT_PROBE_TIMEOUT)
@@ -341,7 +341,7 @@ async fn run_worker(routes: &DirectRoutes, http: &reqwest::Client, attempt: &Dir
 /// Keeps a published route until its connection ends, then falls back to the relay. The liveness
 /// watch [`expose_on_loopback`] starts closes a connection whose peer went silent, so a blackholed
 /// path ends here within `LIVENESS_DEADLINE` instead of the QUIC idle timeout.
-async fn hold_direct_route(
+pub async fn hold_direct_route(
     routes: &DirectRoutes,
     host_id: &str,
     epoch: u64,
@@ -360,7 +360,7 @@ fn log_attempt_failure(host_id: &str, error: &DirectConnectError, consecutive_fa
     }
 }
 
-pub(crate) fn worker_backoff(failures: u32) -> Duration {
+pub fn worker_backoff(failures: u32) -> Duration {
     super::direct_route::backoff(failures)
 }
 
@@ -368,7 +368,7 @@ pub(crate) fn worker_backoff(failures: u32) -> Duration {
 /// `ferryx-cli direct probe --route direct` measures over it, so a failed attempt surfaces as its
 /// reason instead of falling back to the relay. Returns the loopback origin and the guard that
 /// keeps the QUIC bridge alive.
-pub(crate) async fn connect_once(
+pub async fn connect_once(
     http: &reqwest::Client,
     attempt: &DirectAttempt,
 ) -> Result<(String, DirectGuard), (DirectFailureReason, String)> {
@@ -401,7 +401,7 @@ impl Phase {
     }
 }
 
-pub(crate) fn offer_url(base_url: &str) -> Result<Url, DirectConnectError> {
+pub fn offer_url(base_url: &str) -> Result<Url, DirectConnectError> {
     api_url(base_url, &DIRECT_OFFER_PATH)
 }
 
@@ -419,7 +419,7 @@ fn api_url(base_url: &str, route: &[&str]) -> Result<Url, DirectConnectError> {
 /// old host (no field, or no readable document) gets v1 and reads as NAT class unknown.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct HostDirectCapabilities {
+pub struct HostDirectCapabilities {
     #[serde(default)]
     pub direct_offer_v2: bool,
     #[serde(default)]
@@ -429,12 +429,12 @@ pub(crate) struct HostDirectCapabilities {
 /// The offer this client sends: v2 only to a host that advertised it, and only while
 /// `FERRYX_DIRECT_OFFER_V2` is not `0` here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OfferVersion {
+pub enum OfferVersion {
     V1,
     V2 { host_nat_class: NatClass },
 }
 
-pub(crate) async fn select_offer_version(
+pub async fn select_offer_version(
     http: &reqwest::Client,
     attempt: &DirectAttempt,
     v2_enabled: bool,
@@ -494,7 +494,7 @@ async fn read_capped(
 }
 
 async fn stun_servers() -> Vec<SocketAddr> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if let Ok(servers) = TEST_STUN_SERVERS.try_with(Clone::clone) {
         return servers;
     }
@@ -529,8 +529,8 @@ async fn negotiate_v1(
     phase: &Phase,
 ) -> Result<(String, quinn::Connection, DirectGuard), DirectConnectError> {
     phase.enter("bind");
-    let socket = crate::paired_host::direct::bind_direct_socket(
-        crate::paired_host::direct::preferred_local_port(),
+    let socket = crate::direct::bind_direct_socket(
+        crate::direct::preferred_local_port(),
     )
     .await
     .map_err(transport)?;
@@ -597,8 +597,8 @@ async fn negotiate_v2(
     phase: &Phase,
 ) -> Result<(String, quinn::Connection, DirectGuard), DirectConnectError> {
     phase.enter("bind");
-    let socket = crate::paired_host::direct::bind_direct_socket(
-        crate::paired_host::direct::preferred_local_port(),
+    let socket = crate::direct::bind_direct_socket(
+        crate::direct::preferred_local_port(),
     )
     .await
     .map_err(transport)?;
@@ -656,7 +656,7 @@ async fn negotiate_v2(
 }
 
 /// Serves the verified QUIC connection on a loopback-only listener and returns its origin.
-async fn expose_on_loopback(
+pub async fn expose_on_loopback(
     conn: quinn::Connection,
     endpoint: quinn::Endpoint,
 ) -> Result<(String, quinn::Connection, DirectGuard), DirectConnectError> {
@@ -676,7 +676,7 @@ async fn expose_on_loopback(
     Ok((origin, conn, guard))
 }
 
-pub(crate) async fn post_offer<Offer, Answer>(
+pub async fn post_offer<Offer, Answer>(
     http: &reqwest::Client,
     attempt: &DirectAttempt,
     envelope: &Offer,
@@ -759,15 +759,12 @@ async fn error_code(mut response: reqwest::Response) -> Option<String> {
     value["error"]["code"].as_str().map(str::to_owned)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 tokio::task_local! {
     /// STUN servers a test negotiation uses instead of the public ones, scoped to one task.
-    pub(crate) static TEST_STUN_SERVERS: Vec<SocketAddr>;
+    pub static TEST_STUN_SERVERS: Vec<SocketAddr>;
 }
 
-#[cfg(test)]
-#[path = "direct_liveness_tests.rs"]
-mod liveness_tests;
 #[cfg(test)]
 #[path = "direct_connect_tests.rs"]
 mod tests;
