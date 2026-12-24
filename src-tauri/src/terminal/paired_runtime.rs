@@ -2098,7 +2098,7 @@ mod tests {
     use crate::terminal::paired_daemon::Descriptor;
     use axum::{
         extract::ws::{Message, WebSocketUpgrade},
-        routing::{get, post},
+        routing::get,
         Json, Router,
     };
     use serde_json::json;
@@ -3457,29 +3457,9 @@ mod tests {
         oneshot::Sender<()>,
         tokio::task::JoinHandle<()>,
     ) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-
-        let router = Router::new()
+        let gateway = Router::new()
             .route(
-                "/api/v1/pair/exchange",
-                post(|| async {
-                    Json(json!({
-                        "token": "fixture-secret",
-                        "machineId": "a",
-                        "device": {
-                            "id": "d",
-                            "name": "d",
-                            "permission": "control",
-                            "accessScope": "machine",
-                            "createdAt": 1,
-                            "lastSeenAt": 1
-                        }
-                    }))
-                }),
-            )
-            .route(
-                "/host/a/api/v1/capabilities",
+                "/api/v1/capabilities",
                 get(|| async {
                     Json(json!({
                         "apiVersion": 1,
@@ -3494,7 +3474,7 @@ mod tests {
                 }),
             )
             .route(
-                "/host/a/api/v1/sessions/s",
+                "/api/v1/sessions/s",
                 get(|| async {
                     Json(json!({
                         "status": "running",
@@ -3514,11 +3494,7 @@ mod tests {
                 }),
             )
             .route(
-                "/host/a/api/v1/socket-ticket",
-                post(|| async { Json(json!({"ticket": "fixture-ticket"})) }),
-            )
-            .route(
-                "/host/a/api/v1/terminal/s",
+                "/api/v1/terminal/s",
                 get(move |ws: WebSocketUpgrade| {
                     let arrivals = arrivals.clone();
                     async move {
@@ -3615,20 +3591,19 @@ mod tests {
                 }}),
             );
 
+        // The gateway is reached only over the end-to-end encrypted relay.
+        let relay = crate::paired_host::test_e2e_relay::MockE2eRelay::spawn("a", gateway).await;
+        let relay_origin = relay.origin.clone();
         let (shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(async move {
-            axum::serve(listener, router)
-                .with_graceful_shutdown(async {
-                    let _ = stopped.await;
-                })
-                .await
-                .unwrap();
+            let _ = stopped.await;
+            relay.shutdown().await;
         });
 
         let service = PairedHostService::open_test_loopback(temp_dir.path().join("service_data"));
         let host = service
             .pair(crate::paired_host::service::PairRequest {
-                relay_origin: format!("http://{address}"),
+                relay_origin: relay_origin.clone(),
                 pin: crate::paired_host::service::Secret("fixture".into()),
                 display_label: "fixture".into(),
             })
@@ -3646,13 +3621,7 @@ mod tests {
             after_sequence: None,
         };
 
-        (
-            format!("http://{address}"),
-            service,
-            descriptor,
-            shutdown,
-            server,
-        )
+        (relay_origin, service, descriptor, shutdown, server)
     }
 
     #[tokio::test]
