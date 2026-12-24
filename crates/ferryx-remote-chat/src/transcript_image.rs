@@ -154,7 +154,9 @@ fn resolve_pi_style_linear_image(bytes: &[u8], image_ref: &str) -> Option<Decode
         }
 
         if let Some((media_type, data)) = images.into_iter().nth(index) {
-            let decoded = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .ok()?;
             return Some(DecodedReferenceImage {
                 media_type: media_type.to_string(),
                 bytes: decoded,
@@ -214,7 +216,9 @@ fn resolve_claude_image(bytes: &[u8], image_ref: &str) -> Option<DecodedReferenc
             return None;
         }
         let data = source.get("data").and_then(Value::as_str)?;
-        let decoded = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .ok()?;
         return Some(DecodedReferenceImage {
             media_type: media_type.to_string(),
             bytes: decoded,
@@ -250,7 +254,9 @@ fn resolve_codex_image(bytes: &[u8], image_ref: &str) -> Option<DecodedReference
             let captures = codex_data_image_pattern().captures(&value)?;
             let media_type = captures.get(1)?.as_str().to_string();
             let data = captures.get(2)?.as_str();
-            let decoded = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .ok()?;
             return Some(DecodedReferenceImage {
                 media_type,
                 bytes: decoded,
