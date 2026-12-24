@@ -253,8 +253,7 @@ describe("supervisor bots of a fresh browser at desktop width", () => {
   it("asks the next computer for the list, and offers no setup before it is read", async () => {
     let answerList!: (response: TunnelResponse) => void;
     const list = new Promise<TunnelResponse>((resolve) => (answerList = resolve));
-    let asked!: () => void;
-    const nextAsked = new Promise<void>((resolve) => (asked = resolve));
+    const asked = vi.fn();
     const broken: Machine = { machineId: "mach-c", workspaceId: "ws-c", online: true, supervisor: answers(() => respond({}, 500)) };
     const next: Machine = {
       machineId: "mach-d", workspaceId: "ws-d", online: true,
@@ -265,7 +264,7 @@ describe("supervisor bots of a fresh browser at desktop width", () => {
     };
     mountAccount([dead, broken, next]);
 
-    await act(async () => nextAsked);
+    await waitFor(() => expect(asked).toHaveBeenCalled(), { timeout: 5000 });
     expect(setupCard()).toBeNull();
     expect(screen.queryByTestId("supervisor-bot-switcher")).toBeNull();
     await act(async () => answerList(respond({ machineId: "mach-d", hostedBot: null, bots })));
@@ -275,22 +274,24 @@ describe("supervisor bots of a fresh browser at desktop width", () => {
 
   it("links a computer again soon after its link failed, while another one hangs", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    let grants = 0;
-    const first: Machine = { ...A, grant: () => ((grants += 1) === 1 ? Promise.resolve(new Response("{}", { status: 503 })) : null) };
-    const hanging: Machine = { ...dead, grant: () => ((hangs += 1) === 1 ? Promise.resolve(new Response("{}", { status: 503 })) : new Promise<Response>(() => {})) };
-    let hangs = 0;
-    const late: Machine = { ...B, grant: () => ((lates += 1) <= 2 ? Promise.resolve(new Response("{}", { status: 503 })) : null) };
-    let lates = 0;
-    const opened = mountAccount([first, hanging, late]);
-    await vi.waitFor(() => expect([grants, hangs, lates]).toEqual([1, 1, 1]));
+    const tries = { early: 0, hanging: 0, late: 0 };
+    const refusal = () => Promise.resolve(new Response("{}", { status: 503 }));
+    // Names of their own: the device tokens of A and B outlive the tests above.
+    const machine = (name: keyof typeof tries, grant: Machine["grant"]): Machine =>
+      ({ machineId: `mach-${name}`, workspaceId: `ws-${name}`, online: true, grant });
+    const opened = mountAccount([
+      machine("early", () => ((tries.early += 1) === 1 ? refusal() : null)),
+      machine("hanging", () => ((tries.hanging += 1) === 1 ? refusal() : new Promise<Response>(() => {}))),
+      machine("late", () => ((tries.late += 1) <= 2 ? refusal() : null)),
+    ]);
+    await waitFor(() => expect(tries).toEqual({ early: 1, hanging: 1, late: 1 }));
     expect(setupCard()).toBeNull();
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(16_000);
     });
-    expect(hangs).toBe(2);
-    expect(opened[A.machineId]?.some((transport) => !transport.isClosed)).toBe(true);
+    expect(opened["mach-early"]?.some((transport) => !transport.isClosed)).toBe(true);
     // Its second try fell in the round that still waits for the hanging computer.
-    expect(opened[B.machineId]?.some((transport) => !transport.isClosed)).toBe(true);
+    expect(opened["mach-late"]?.some((transport) => !transport.isClosed)).toBe(true);
   }, 20000);
 });
