@@ -1,24 +1,13 @@
-//! Phase 2 acceptance harness for the abnormal-exit supervisor
-//! (`.omo/plans/local-pty-crash-survival-20261116.md`, "Phase 2 - supervisor, keeper-backed only").
+//! Acceptance harness for the abnormal-exit supervisor.
 //!
 //! Every case runs the real thing: the real `ferryx-cli --daemon-crash-supervisor` loop spawns the
 //! real `ferryx-cli --daemon`, which owns a real runtime directory, a real data socket, a real
 //! control-v1 endpoint and a real restart log. Nothing here re-implements the supervisor or fakes a
-//! process exit. The one stand-in is the PTY keeper, and it stands in at the wire, not in the
-//! decision: `crash_supervisor::KeeperSocketProbe` (production code) connects to a unix socket this
-//! harness binds and answers its `HELLO` with the real `FXKP` framing built by
-//! `daemon::keeper_client::KeeperFrame`, so the gate opens only because production validation ran.
+//! process exit. The daemon owns every PTY itself, so supervision needs no PTY keeper (the gate was
+//! removed in b33484fd0) and these cases run without one.
 //!
-//! Cases (plan: "abnormal exit restarts once; exit 0 does not; handover does not; 6 rapid failures
-//! stop at the limit"), plus the two refusals the plan's hard rule owes:
-//!
-//! 1. `abnormal_exit_restarts_exactly_once_then_exit_zero_stops_supervision`
-//! 2. `exit_zero_never_restarts`
-//! 3. `handover_predecessor_exits_zero_and_is_never_restarted`
-//! 4. `six_rapid_failures_stop_at_the_restart_limit`
-//! 5. `no_keeper_refuses_supervised_restart_and_starts_the_daemon_once`
-//! 6. `a_keeper_that_dies_mid_run_refuses_the_restart` (the gate re-evaluated after the exit)
-//! 7. `a_second_supervisor_on_one_runtime_starts_nothing_and_exits_clean`
+//! Cases: abnormal exit restarts once, exit 0 does not, handover does not, 6 rapid failures stop at
+//! the limit, and a second supervisor on one runtime starts nothing.
 //!
 //! Isolation: `HOME`, `XDG_*`, `TMPDIR`, `FERRYX_RUNTIME_DIR`, `FERRYX_LEGACY_RUNTIME_DIR`,
 //! `FERRYX_DATA_DIR`, `FERRYX_SESSION_DIR`, `FERRYX_KEEPER_DIR` and both launchd/keeper plist paths
@@ -42,57 +31,30 @@
 //!   `FERRYX_DAEMON_READY` is not observable; readiness is taken from a real control-v1 `Hello` pid
 //!   instead, which is the same pid the supervisor's own restart log names.
 //! * `cli::run_daemon_crash_supervisor` hardcodes `RestartPolicy::default()`, so the production
-//!   backoff (1/2/4/8/16 s) cannot be shortened for a test: case 4 really waits ~31 s of backoff
-//!   across six cold starts. Each individual log transition still has to land inside [`LOG_WAIT`];
-//!   only the whole-case budget ([`CASE_WAIT`]) is larger, because the backoffs sum.
+//!   backoff (1/2/4/8/16 s) cannot be shortened for a test: the limit case really waits ~31 s of
+//!   backoff across six cold starts. Each individual log transition still has to land inside
+//!   [`LOG_WAIT`]; only the whole-case budget ([`CASE_WAIT`]) is larger, because the backoffs sum.
 //! * A handover predecessor retires through `handover::HandoverManager::retirement_action()`, a bare
 //!   `exit(0)` that writes no `retired-<generation>.json` marker. The durable evidence is the
 //!   decision record the commit writes beside the legacy socket
 //!   (`legacy-<pid>-<disambiguator>.transaction`, `state: "retired"`), which
-//!   `ProcessHost::deliberate_exit` reads for the pid that just exited. Case 3 therefore asserts
-//!   `kind=handover` / `reason=intentional:handover` **and** that the record exists for the
+//!   `ProcessHost::deliberate_exit` reads for the pid that just exited. The handover case therefore
+//!   asserts `kind=handover` / `reason=intentional:handover` **and** that the record exists for the
 //!   predecessor, so the classification is pinned to evidence rather than to the exit status.
-//! * A refused gate still starts exactly one daemon: `cli.rs` runs the supervisor as the launchd
-//!   job's program, so a keeper-less install must still be served at login (`KeepAlive {
-//!   SuccessfulExit = false }` would not relaunch a clean exit). Case 5 pins that shape: one
-//!   `event=refusal ... decision=serve_once`, one `event=start supervised=off`, zero restarts.
-//! * Single-supervisor ownership is asserted by case 7, which starts a second supervisor against a
-//!   runtime a first one already owns: the second must exit 0 having started nothing and written
-//!   no banner, because a healthy supervisor already serves that runtime.
-//! * The keeper here is a wire-faithful responder, not the Phase 3 keeper binary:
-//!   `crates/ferryx-ptykeeper` is a separate workspace with its own lock file and is not a
-//!   dependency of this crate, so no keeper executable is built with these tests. What this proves
-//!   is the gate: a socket at `<runtime>/keeper.sock` that completes the real `HELLO`/`HELLO_ACK`
-//!   exchange with the daemon's own framing, including the kernel's peer-pid corroboration, since
-//!   the responder thread lives in this harness process, which is the peer the supervisor dials.
-//! * A live keeper is only one half of the gate. `supervised_restart_gate` also requires the runtime
-//!   to route *new* sessions to that keeper, which it reads from the durable table at
-//!   `OwnershipStore::for_runtime()`: `<FERRYX_DATA_DIR>/pty-ownership.json`, because that store is
-//!   `logs_dir().parent()`. Every case that expects supervision therefore enters that state through
-//!   the product's own enable path - `keeper_session::activate_ownership` against a
-//!   `KeeperSocketProbe` bound to this case's socket and its table - never by writing the JSON here.
-//!   A case that only bound the socket would exercise the gate's intended `no_keeper_ownership`
-//!   refusal instead of supervision, which is a different case with its own coverage below.
+//! * Single-supervisor ownership is asserted by starting a second supervisor against a runtime a
+//!   first one already owns: the second must exit 0 having started nothing and written no banner,
+//!   because a healthy supervisor already serves that runtime.
 
 #![cfg(unix)]
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ferryx_lib::daemon::control::{connect, ControlConnection, ControlReply, ControlRequest};
 use ferryx_lib::daemon::crash_supervisor::{
-    KeeperSocketProbe, KEEPER_SOCKET_NAME, MAX_RESTARTS_PER_WINDOW, RESTART_LOG_NAME,
-    SUPERVISOR_ARG, SUPERVISOR_LOCK_NAME,
-};
-use ferryx_lib::daemon::keeper_client::{
-    KeeperFrame, KeeperKind, KEEPER_HEADER_BYTES, KEEPER_PROTOCOL_MAJOR,
-};
-use ferryx_lib::daemon::keeper_session::{
-    activate_ownership, ActivationOutcome, OwnershipStore, SessionOwner, OWNERSHIP_FILE_NAME,
+    MAX_RESTARTS_PER_WINDOW, RESTART_LOG_NAME, SUPERVISOR_ARG, SUPERVISOR_LOCK_NAME,
 };
 use ferryx_lib::daemon::protocol::{DaemonRequest, DaemonResponse, DAEMON_PROTOCOL_VERSION};
 use notify::Watcher as _;
@@ -201,45 +163,6 @@ impl Fixture {
         self.path("data/logs").join(RESTART_LOG_NAME)
     }
 
-    fn keeper_socket(&self) -> PathBuf {
-        self.runtime().join(KEEPER_SOCKET_NAME)
-    }
-
-    /// The durable ownership table the supervisor's gate reads, at the path the supervisor itself
-    /// resolves: `OwnershipStore::for_runtime()` is `<FERRYX_DATA_DIR>/pty-ownership.json`.
-    fn ownership_table(&self) -> PathBuf {
-        self.path("data").join(OWNERSHIP_FILE_NAME)
-    }
-
-    /// Puts this case into the plan's "keeper ownership became default for new sessions" state,
-    /// using the product's own enable path.
-    ///
-    /// `activate_ownership` probes this runtime's keeper with the real `HELLO`/`HELLO_ACK`
-    /// handshake and only then sets
-    /// the flag, through `OwnershipStore::save` - the same serializer and atomic replace the daemon
-    /// uses. It answers `NotProven` and writes nothing when no keeper answers, so it cannot
-    /// manufacture this state for the keeper-less case.
-    ///
-    /// The table path is passed explicitly rather than left to `OwnershipStore::for_runtime`, which
-    /// would resolve through *this* process's `FERRYX_DATA_DIR` - the harness applies its isolation
-    /// to the children it spawns, not to itself.
-    fn activate_keeper_ownership(&self) -> ActivationOutcome {
-        let store = OwnershipStore::at(self.ownership_table());
-        let probe =
-            KeeperSocketProbe::new(self.runtime()).with_ownership_table(self.ownership_table());
-        let outcome =
-            activate_ownership(&store, &probe).expect("the case ownership table is writable");
-        assert_eq!(
-            store
-                .load()
-                .expect("the table activation just wrote")
-                .new_session_owner(),
-            SessionOwner::Keeper,
-            "activation must leave new sessions routed to this case's keeper"
-        );
-        outcome
-    }
-
     fn apply_env(&self, command: &mut Command) {
         command
             .env_clear()
@@ -292,107 +215,6 @@ impl Fixture {
 fn set_mode(path: &Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
-}
-
-struct Keeper {
-    socket: PathBuf,
-    closing: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<usize>>,
-}
-
-impl Keeper {
-    /// Binds `<runtime>/keeper.sock` before the supervisor starts, so its startup gate probe finds a
-    /// live keeper. The listener is not a "accepts a connection" stand-in: every connection is
-    /// answered with a `HELLO_ACK` built by the daemon's own wire code, and the probe refuses it
-    /// unless request id, frame sequence, protocol major, keeper version and peer pid all agree.
-    fn start(runtime: &Path) -> Self {
-        let socket = runtime.join(KEEPER_SOCKET_NAME);
-        let listener = std::os::unix::net::UnixListener::bind(&socket).expect("keeper socket");
-        set_mode(&socket, 0o600);
-        let closing = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&closing);
-        let thread = std::thread::Builder::new()
-            .name("qa-keeper".to_string())
-            .spawn(move || serve_hello(listener, flag))
-            .expect("keeper thread");
-        Self {
-            socket,
-            closing,
-            thread: Some(thread),
-        }
-    }
-
-    /// Ends the keeper the way its own process would: nothing answers on the socket again and the
-    /// socket file is gone. Returns how many handshakes the daemon's probe completed.
-    fn stop(mut self) -> usize {
-        let answered = self.shutdown();
-        let _ = std::fs::remove_file(&self.socket);
-        answered
-    }
-
-    fn shutdown(&mut self) -> usize {
-        self.closing.store(true, Ordering::SeqCst);
-        // The listener belongs to the thread, so its accept loop is woken by a connection rather
-        // than by a sleep or a poll.
-        let _ = std::os::unix::net::UnixStream::connect(&self.socket);
-        self.thread
-            .take()
-            .map_or(0, |thread| thread.join().unwrap_or(0))
-    }
-}
-
-impl Drop for Keeper {
-    fn drop(&mut self) {
-        let _ = self.shutdown();
-        let _ = std::fs::remove_file(&self.socket);
-    }
-}
-
-fn serve_hello(listener: std::os::unix::net::UnixListener, closing: Arc<AtomicBool>) -> usize {
-    let mut answered = 0;
-    for stream in listener.incoming() {
-        if closing.load(Ordering::SeqCst) {
-            break;
-        }
-        let Ok(mut stream) = stream else { break };
-        if answer_with_real_framing(&mut stream).is_ok() {
-            answered += 1;
-        }
-    }
-    answered
-}
-
-/// One `HELLO` in, one `HELLO_ACK` out, through `daemon::keeper_client`'s own encoder and decoder,
-/// so a framing drift fails here instead of passing on a hand-written byte layout.
-fn answer_with_real_framing(stream: &mut std::os::unix::net::UnixStream) -> std::io::Result<()> {
-    use std::io::{Read as _, Write as _};
-
-    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-    let mut header = [0u8; KEEPER_HEADER_BYTES];
-    stream.read_exact(&mut header)?;
-    let payload_len = u32::from_be_bytes([header[8], header[9], header[10], header[11]]) as usize;
-    let mut bytes = vec![0u8; KEEPER_HEADER_BYTES + payload_len];
-    bytes[..KEEPER_HEADER_BYTES].copy_from_slice(&header);
-    stream.read_exact(&mut bytes[KEEPER_HEADER_BYTES..])?;
-    let request = KeeperFrame::decode(&bytes).expect("the probe frames with the daemon's own code");
-    if request.kind != KeeperKind::Hello {
-        return Ok(());
-    }
-    let reply = KeeperFrame::new(
-        KeeperKind::HelloAck,
-        request.request_id.clone(),
-        request.frame_sequence,
-        serde_json::json!({
-            "protocolMajor": KEEPER_PROTOCOL_MAJOR,
-            "protocolMinor": 0,
-            "keeperVersion": env!("CARGO_PKG_VERSION"),
-            // The probe corroborates this against the kernel's peer pid, and this thread lives in
-            // the harness process, which is exactly the peer the supervisor connects to.
-            "pid": std::process::id(),
-        }),
-    );
-    stream.write_all(&reply.encode())?;
-    stream.flush()
 }
 
 struct DirWatch {
@@ -640,38 +462,21 @@ impl DataClient {
 }
 
 struct Case {
-    // Field order is drop order: processes are killed and reaped, the keeper goes, the watchers
-    // stop, then the tree is removed.
+    // Field order is drop order: processes are killed and reaped, the watchers stop, then the
+    // tree is removed.
     procs: Procs,
-    keeper: Option<Keeper>,
     logs: DirWatch,
     runtime_events: DirWatch,
     fixture: Fixture,
 }
 
 impl Case {
-    fn new(label: &str, with_keeper: bool) -> Self {
+    fn new(label: &str) -> Self {
         let fixture = Fixture::new(label);
-        let keeper =
-            with_keeper.then(|| {
-                let keeper = Keeper::start(&fixture.runtime());
-                // Both halves of the gate's requirement, in the order the plan's intra-release
-                // activation names them: the keeper is live, and then it owns new sessions.
-                assert!(
-                matches!(
-                    fixture.activate_keeper_ownership(),
-                    ActivationOutcome::Activated { keeper_pid: Some(_) }
-                ),
-                "a case with a keeper must enter the plan's \"keeper owns new sessions\" state; a \
-                 bound socket alone is the gate's `no_keeper_ownership` refusal"
-            );
-                keeper
-            });
         let logs = DirWatch::new(&fixture.path("data/logs"));
         let runtime_events = DirWatch::new(&fixture.runtime());
         Self {
             procs: Procs::new(),
-            keeper,
             logs,
             runtime_events,
             fixture,
@@ -821,10 +626,6 @@ impl Case {
     fn released(&mut self, pid: u32) {
         self.procs.forget(pid);
     }
-
-    fn stop_keeper(&mut self) -> usize {
-        self.keeper.take().map_or(0, Keeper::stop)
-    }
 }
 
 fn assert_log(text: &str, needle: &str, why: &str) {
@@ -841,7 +642,7 @@ fn count_log(text: &str, needle: &str) -> usize {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn abnormal_exit_restarts_exactly_once_then_exit_zero_stops_supervision() {
-    let mut case = Case::new("restart", true);
+    let mut case = Case::new("restart");
     let supervisor = case.spawn_supervisor();
 
     let crashed = case.await_daemon_ready(None).await;
@@ -859,12 +660,7 @@ async fn abnormal_exit_restarts_exactly_once_then_exit_zero_stops_supervision() 
     assert_log(
         &text,
         "event=gate supervised_restart=on",
-        "a live keeper must open the gate before supervision starts",
-    );
-    assert_log(
-        &text,
-        &format!("(pid {})", std::process::id()),
-        "the gate must name the keeper pid the kernel corroborated, not the daemon's",
+        "supervision must start without a PTY keeper",
     );
 
     let text = case.await_log("event=restart").await;
@@ -913,16 +709,11 @@ async fn abnormal_exit_restarts_exactly_once_then_exit_zero_stops_supervision() 
         status.success(),
         "the supervisor exits 0 after an intentional stop, got {status:?}; restart log:\n{text}"
     );
-    let answered = case.stop_keeper();
-    assert!(
-        answered >= 1,
-        "the gate must have been opened by a completed keeper handshake"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exit_zero_never_restarts() {
-    let mut case = Case::new("exit-zero", true);
+    let mut case = Case::new("exit-zero");
     let supervisor = case.spawn_supervisor();
     let daemon = case.await_daemon_ready(None).await;
 
@@ -973,7 +764,7 @@ async fn exit_zero_never_restarts() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn handover_predecessor_exits_zero_and_is_never_restarted() {
-    let mut case = Case::new("handover", true);
+    let mut case = Case::new("handover");
     let supervisor = case.spawn_supervisor();
     let predecessor = case.await_daemon_ready(None).await;
 
@@ -1093,7 +884,7 @@ async fn handover_predecessor_exits_zero_and_is_never_restarted() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn six_rapid_failures_stop_at_the_restart_limit() {
-    let mut case = Case::new("limit", true);
+    let mut case = Case::new("limit");
     let supervisor = case.spawn_supervisor();
 
     let mut previous = None;
@@ -1157,91 +948,13 @@ async fn six_rapid_failures_stop_at_the_restart_limit() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn no_keeper_refuses_supervised_restart_and_starts_the_daemon_once() {
-    let mut case = Case::new("no-keeper", false);
-    assert!(
-        !case.fixture.keeper_socket().exists(),
-        "this case must run without any keeper socket"
-    );
-    let supervisor = case.spawn_supervisor();
-
-    let text = case.await_log(BANNER_LINE).await;
-    assert_log(
-        &text,
-        "event=gate supervised_restart=off",
-        "the refusal is a gate decision and must be on record: {text}",
-    );
-    assert_log(
-        &text,
-        "event=refusal code=no_live_keeper decision=serve_once",
-        "the refusal is a typed decision, and it is the decision that still serves this login: \
-         {text}",
-    );
-    assert_log(
-        &text,
-        "no live PTY keeper",
-        "the banner must say why restart is off: {text}",
-    );
-    // The typed token lives on the stop line, not on the banner: a banner states the cause in prose,
-    // the decision record carries `reason=`. Waiting for that line is what keeps this assertion
-    // about the recorded decision instead of about the banner's position in the file.
-    let text = case.await_log(STOP_LINE).await;
-    assert_log(
-        &text,
-        "reason=no_live_keeper",
-        "the stop reason must name the refusal: {text}",
-    );
-    assert_eq!(
-        count_log(&text, "event=restart"),
-        0,
-        "no restart may exist without a keeper: {text}"
-    );
-
-    let status = case.await_exit(supervisor, "the supervisor").await;
-    assert!(
-        status.success(),
-        "the refusal is not an error exit, got {status:?}; restart log:\n{text}"
-    );
-
-    // The login still gets a daemon: it is simply unsupervised, so one start and never a second.
-    let daemon = case.await_daemon_ready(None).await;
-    assert_ne!(daemon, supervisor);
-    assert!(
-        process_is_alive(daemon),
-        "the one allowed start must be a live daemon"
-    );
-    let text = case.log_text();
-    assert_log(
-        &text,
-        &format!("event=start pid={daemon} supervised=off decision=serve_once"),
-        "the single start must be on record as unsupervised and tied to the pid that serves this \
-         runtime, so \"one start\" is not inferred from process state: {text}",
-    );
-    assert_eq!(
-        count_log(&text, "event=start"),
-        1,
-        "a refused gate may start exactly one daemon, ever: {text}"
-    );
-    assert_eq!(
-        count_log(&text, "event=gate"),
-        1,
-        "the gate was decided exactly once: {text}"
-    );
-    assert_eq!(
-        count_log(&text, "event=restart"),
-        0,
-        "an unsupervised daemon is never restarted: {text}"
-    );
-}
-
 /// Two supervisors on one runtime is the failure the plan's ownership rule exists for: two daemons
 /// racing one instance lock and two restart budgets for one crash. The second one must lose the
 /// claim before it decides anything, start nothing, and say nothing to the user - a banner claiming
 /// the daemon was not started would be false while the first supervisor serves it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_second_supervisor_on_one_runtime_starts_nothing_and_exits_clean() {
-    let mut case = Case::new("second-supervisor", true);
+    let mut case = Case::new("second-supervisor");
     let supervisor = case.spawn_supervisor();
     let daemon = case.await_daemon_ready(None).await;
     let first_gate = case.log_text();
@@ -1315,58 +1028,4 @@ async fn a_second_supervisor_on_one_runtime_starts_nothing_and_exits_clean() {
     );
     let restarted = case.await_daemon_ready(Some(daemon)).await;
     assert_ne!(restarted, daemon, "the restart is a new process");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_keeper_that_dies_mid_run_refuses_the_restart() {
-    let mut case = Case::new("keeper-lost", true);
-    let supervisor = case.spawn_supervisor();
-    let daemon = case.await_daemon_ready(None).await;
-
-    let gate_on = case.log_text();
-    assert_log(
-        &gate_on,
-        "event=gate supervised_restart=on",
-        "supervision must have started with a live keeper: {gate_on}",
-    );
-
-    // The keeper goes away while the daemon is still serving, then the daemon crashes: the gate is
-    // re-checked after the exit and must refuse, never decide from the startup state.
-    let answered = case.stop_keeper();
-    assert!(
-        answered >= 1,
-        "the keeper must have completed at least the startup handshake"
-    );
-    assert!(
-        !case.fixture.keeper_socket().exists(),
-        "the keeper socket must be gone before the crash"
-    );
-
-    case.crash(daemon);
-    let text = case.await_log(BANNER_LINE).await;
-    assert_log(
-        &text,
-        "exit=signal=9 kind=abnormal",
-        "the crash itself is still on record: {text}",
-    );
-    assert_log(
-        &text,
-        "reason=no_live_keeper",
-        "the stop reason names the lost keeper: {text}",
-    );
-    assert_eq!(
-        count_log(&text, "event=gate supervised_restart=off"),
-        1,
-        "the mid-run death must close the gate on record: {text}"
-    );
-    assert_eq!(
-        count_log(&text, "event=restart"),
-        0,
-        "a crash with no keeper left must never be restarted: {text}"
-    );
-    let status = case.await_exit(supervisor, "the supervisor").await;
-    assert!(
-        status.success(),
-        "the refusal is a normal stop, got {status:?}; restart log:\n{text}"
-    );
 }

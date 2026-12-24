@@ -132,7 +132,7 @@ export const SATURATION_DEADLINE_RATIO = 0.75;
 /** Retained reconstruction history the daemon may keep for ONE session during this soak.
  *
  *  The daemon's per-session ceiling is `SCROLLBACK_BUDGET_BYTES / live sessions`
- *  (src-tauri/src/terminal/scrollback_budget.rs:30-38 `session_ceiling_bytes_with_floor`), so the
+ *  (crates/ferryx-terminal/src/scrollback_budget.rs `session_ceiling_bytes_with_floor`), so the
  *  plan's default 1536 MiB budget spreads to 1536 MiB / 71 = 21.6 MiB per session. At 12288 B per
  *  30 s tick that needs ~14.5 h to fill - it never saturates inside a 60 min run, which is the
  *  same unbounded-fill defect the 512 KiB ring had before run14b. The run therefore sets the

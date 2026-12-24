@@ -1,49 +1,44 @@
 //! Contract test for Phase 2 compiled standalone native-window POC binary command interface.
 
-fn poc_binary_path() -> std::path::PathBuf {
-    let bin_path = option_env!("CARGO_BIN_EXE_native_terminal_renderer_poc")
-        .or(option_env!("CARGO_BIN_EXE_standalone_renderer_poc"))
-        .or(option_env!("CARGO_BIN_EXE_renderer_poc"))
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-            let profile = if cfg!(debug_assertions) {
-                "debug"
-            } else {
-                "release"
-            };
-            // The POC is declared as [[example]], so cargo emits it under <profile>/examples/.
-            // Probing <profile>/ directly could never find it, and CARGO_BIN_EXE_* is only set
-            // for bin targets, so the fallback above is the path that actually runs.
-            let target_root = std::env::var_os("CARGO_TARGET_DIR")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| manifest_dir.join("target"))
-                .join(profile);
-            let example_bin = target_root
-                .join("examples")
-                .join("native_terminal_renderer_poc");
-            if example_bin.exists() {
-                example_bin
-            } else {
-                target_root.join("native_terminal_renderer_poc")
-            }
-        });
-
-    if !bin_path.exists() {
-        panic!(
-            "Standalone renderer POC binary target 'native_terminal_renderer_poc' is absent at {:?}",
-            bin_path
-        );
-    }
-
-    bin_path
+/// Builds the POC example and returns the executable cargo reports. `cargo test --test <name>`
+/// does not build examples, and a file already under `examples/` may be from an older revision.
+fn poc_binary_path() -> &'static std::path::Path {
+    static BINARY: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    BINARY.get_or_init(|| {
+        let mut cargo = std::process::Command::new(env!("CARGO"));
+        cargo
+            .args([
+                "build",
+                "--locked",
+                "--message-format=json-render-diagnostics",
+            ])
+            .args([
+                "--example",
+                "native_terminal_renderer_poc",
+                "--manifest-path",
+            ])
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+            .stderr(std::process::Stdio::inherit());
+        if !cfg!(debug_assertions) {
+            cargo.arg("--release");
+        }
+        let output = cargo.output().expect("run cargo build");
+        assert!(output.status.success(), "cargo build of the POC failed");
+        String::from_utf8(output.stdout)
+            .expect("cargo messages are UTF-8")
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|message| message["target"]["name"] == "native_terminal_renderer_poc")
+            .find_map(|message| message["executable"].as_str().map(std::path::PathBuf::from))
+            .expect("cargo reports the POC executable")
+    })
 }
 
 #[test]
 fn test_standalone_renderer_poc_binary_help_flags() {
     let bin_path = poc_binary_path();
 
-    let output = std::process::Command::new(&bin_path)
+    let output = std::process::Command::new(bin_path)
         .arg("--help")
         .output()
         .expect("execute standalone renderer poc binary with --help");
@@ -77,7 +72,7 @@ fn test_standalone_renderer_poc_binary_help_flags() {
 fn test_standalone_renderer_poc_binary_rejects_unknown_option() {
     let bin_path = poc_binary_path();
 
-    let output = std::process::Command::new(&bin_path)
+    let output = std::process::Command::new(bin_path)
         .arg("--unknown-flag")
         .output()
         .expect("execute standalone renderer poc binary with unknown flag");
