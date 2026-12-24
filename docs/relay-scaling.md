@@ -41,6 +41,11 @@ You need a Linux host with a public IPv4 address, `ferryx-relay` built from the 
 on control ([release runbook](releases/LOCAL_RELEASE_RUNBOOK.md), "Production relay build"), and SSH to
 both hosts. A new server, a DNS change and a restart in production each need the owner's approval.
 
+Control and nodes need synchronised clocks: `timedatectl` must show `System clock synchronized: yes` on each.
+When a node's clock is more than 120 s off control's, the node ignores the client addresses that control
+sends along. Clients that control forwards then share the limits of control's address, and the node logs
+`ignored a forwarded address that control did not sign`.
+
 Set these in a `bash` on each host you use, with the values of your installation:
 
 ```bash
