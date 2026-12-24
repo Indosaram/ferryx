@@ -17,6 +17,7 @@ import {
   useRemoteAccessState,
 } from "./remote/useRemoteAccessState";
 import { DEFAULT_RELAY_ORIGIN } from "../../lib/pairedHostInventory";
+import { PhoneRelayNotice, phoneRelay } from "../PhoneRelayNotice";
 import { Alert, AlertDescription } from "../ui/alert";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
@@ -245,10 +246,10 @@ export function RemoteAccessSection({ detailsOnly = false, hideTitle = false }: 
     }
   };
 
-  const handleApplyRelay = async () => {
+  const handleApplyRelay = async (url: string) => {
     setActionError(null);
     try {
-      await applyRelayUrl(relayUrl);
+      await applyRelayUrl(url);
       setRelayUrlDirty(false);
     } catch (error: unknown) {
       setActionError(errorMessage(error, "Failed to apply relay URL"));
@@ -360,7 +361,7 @@ export function RemoteAccessSection({ detailsOnly = false, hideTitle = false }: 
               variant="outline"
               size="sm"
               disabled={loading || statusError || !status || !relayUrl.trim() || (status.mode === "relay" && relayUrl.trim() === appliedRelayUrl)}
-              onClick={() => void handleApplyRelay()}
+              onClick={() => void handleApplyRelay(relayUrl)}
             >
               Apply relay URL
             </Button>
@@ -403,9 +404,17 @@ export function RemoteAccessSection({ detailsOnly = false, hideTitle = false }: 
 
       <div className="mt-8 space-y-3">
         <h3 className="text-[12.5px] font-semibold">Authorized Devices</h3>
-        <p className="text-[12px] text-muted-foreground">
-          To add a phone, open the Ferryx app on it and sign in with the same email as on this computer.
-        </p>
+        {status?.enabled && status.mode !== "relay" ? (
+          <PhoneRelayNotice
+            relayUrl={appliedRelayUrl}
+            disabled={loading || statusError}
+            onSwitch={() => void handleApplyRelay(phoneRelay(appliedRelayUrl).url)}
+          />
+        ) : status ? (
+          <p data-testid="phone-sign-in-hint" className="text-[12px] text-muted-foreground">
+            To add a phone, {status.enabled ? "" : "turn on remote access, then "}open the Ferryx app on it and sign in with the same email as on this computer.
+          </p>
+        ) : null}
         {devicesError ? <p role="alert">Authorized devices unavailable. <Button variant="outline" size="sm" onClick={() => void refreshStatus()}>Retry</Button></p> : null}
         <Card className="divide-y divide-border rounded-lg border border-border bg-card shadow-none">
           {devices.length === 0 ? (

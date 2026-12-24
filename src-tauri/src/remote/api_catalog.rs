@@ -62,7 +62,7 @@ const ROUTES: &[RouteEntry] = &[
     route("GET", "/api/v1/health", Open, "Liveness probe."),
     route("GET", "/api/v1/capabilities", Device, "Capability document: apiVersion, schema, daemonEpoch, platform, device scope and permission, capability ids, limits."),
     // Pairing, devices, tickets
-    route("POST", "/api/v1/pair/exchange", Open, "Trade a single-use grant or this machine's local sign-in code for a device token."),
+    route("POST", "/api/v1/pair/exchange", Open, "Trade a single-use grant for a device token."),
     route("GET", "/api/v1/devices", Device, "List paired devices."),
     route("POST", "/api/v1/devices/{id}/revoke", Device, "Revoke a paired device."),
     route("POST", "/api/v1/devices/{id}/permission", Device, "Lower a device's permission to view (Control devices only)."),

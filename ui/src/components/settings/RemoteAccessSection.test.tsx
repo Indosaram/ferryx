@@ -106,10 +106,38 @@ describe("RemoteAccessSection", () => {
   });
 
   it("offers no pairing code or QR and names the account way to add a phone", async () => {
+    getRemoteStatus.mockResolvedValue(relayStatus);
     await act(async () => { render(<RemoteAccessSection />); });
     expect(screen.queryByRole("button", { name: /generate qr|regenerate|pair a device/i })).toBeNull();
     expect(screen.queryByAltText(/pairing qr code/i)).toBeNull();
     expect(screen.getByText(/open the Ferryx app on it and sign in with the same email/i)).toBeInTheDocument();
+  });
+
+  it.each([
+    ["localNetwork", null, "https://relay.ferryx.dev"],
+    ["tailscale", "https://relay.example.com", "https://relay.example.com"],
+  ] as const)("in %s mode asks for the relay before a phone is added and switches only on a click", async (mode, saved, target) => {
+    getRemoteStatus.mockResolvedValue({ ...enabledStatus, mode, relayUrl: saved });
+    enableRemoteGateway.mockResolvedValue({ ...relayStatus, relayUrl: target });
+    await act(async () => { render(<RemoteAccessSection />); });
+    expect(screen.getByTestId("phone-relay-notice")).toBeInTheDocument();
+    expect(screen.queryByTestId("phone-sign-in-hint")).toBeNull();
+    expect(enableRemoteGateway).not.toHaveBeenCalled();
+
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: /^Switch to/ })); });
+    expect(enableRemoteGateway).toHaveBeenCalledTimes(1);
+    expect(enableRemoteGateway).toHaveBeenCalledWith({ mode: "relay", relayUrl: target });
+    expect(screen.queryByTestId("phone-relay-notice")).toBeNull();
+    expect(screen.getByTestId("phone-sign-in-hint")).toBeInTheDocument();
+  });
+
+  it("asks for the relay after access was turned on without a relay URL", async () => {
+    getRemoteStatus.mockResolvedValue(disabledStatus);
+    await act(async () => { render(<RemoteAccessSection />); });
+    expect(screen.getByTestId("phone-sign-in-hint")).toHaveTextContent("turn on remote access");
+    await act(async () => { fireEvent.click(screen.getByRole("switch", { name: "Remote Access" })); });
+    expect(screen.getByTestId("phone-relay-notice")).toBeInTheDocument();
+    expect(screen.queryByTestId("phone-sign-in-hint")).toBeNull();
   });
 
   it("never exposes a manual machine secret or token input", async () => {

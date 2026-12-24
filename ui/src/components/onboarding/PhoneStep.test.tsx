@@ -57,10 +57,36 @@ describe("PhoneStep", () => {
     render(<PhoneStep paired={false} onPaired={() => {}} />);
 
     remoteCalls.enableRemoteGateway.mockResolvedValue(relay(DEFAULT_RELAY_ORIGIN));
-    fireEvent.click(await screen.findByTestId("onboarding-phone-enable"));
+    const turnOn = await screen.findByTestId("onboarding-phone-enable");
+    expect(screen.getByText(/goes through the Ferryx relay/)).toBeInTheDocument();
+    fireEvent.click(turnOn);
 
     expect(await screen.findByTestId("onboarding-phone-sign-in")).toBeInTheDocument();
     expect(remoteCalls.enableRemoteGateway).toHaveBeenCalledWith({ mode: "relay", relayUrl: DEFAULT_RELAY_ORIGIN });
+  });
+
+  it.each([
+    ["localNetwork", null, DEFAULT_RELAY_ORIGIN],
+    ["tailscale", "https://relay.example.com", "https://relay.example.com"],
+  ] as const)("in %s mode asks for the relay and switches only on a click", async (mode, saved, target) => {
+    remoteCalls.getRemoteStatus.mockResolvedValue({ ...relay(target), mode, relayUrl: saved });
+    remoteCalls.listRemoteDevices.mockResolvedValue([]);
+    remoteCalls.enableRemoteGateway.mockRejectedValueOnce(new Error("relay boom")).mockResolvedValueOnce(relay(target));
+
+    render(<PhoneStep paired={false} onPaired={() => {}} />);
+
+    expect(await screen.findByTestId("phone-relay-notice")).toBeInTheDocument();
+    expect(screen.queryByTestId("onboarding-phone-sign-in")).toBeNull();
+    expect(remoteCalls.enableRemoteGateway).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: /^Switch to/ }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("relay boom");
+    expect(screen.queryByTestId("onboarding-phone-sign-in")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: /^Switch to/ }));
+    expect(await screen.findByTestId("onboarding-phone-sign-in")).toBeInTheDocument();
+    expect(screen.queryByTestId("phone-relay-notice")).toBeNull();
+    expect(remoteCalls.enableRemoteGateway).toHaveBeenLastCalledWith({ mode: "relay", relayUrl: target });
   });
 
   it("shows connected state when already paired", () => {

@@ -53,7 +53,7 @@ const gatewayOff = {
   localIp: null,
   relayUrl: null,
 };
-const gatewayOn = { ...gatewayOff, enabled: true, mode: "localNetwork" as const, localIp: "192.168.0.5" };
+const gatewayOn = { ...gatewayOff, enabled: true, mode: "relay" as const };
 const pairedPhone = {
   id: "phone-1",
   name: "Phone",

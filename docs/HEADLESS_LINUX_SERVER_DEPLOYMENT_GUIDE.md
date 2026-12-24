@@ -411,7 +411,7 @@ Ferryx does not terminate TLS on this internal listener (`:2225`). For untrusted
 
 ### Configuring the Gateway on Headless Servers
 
-The Ferryx command-line interface provides `remote status` and `remote pair`, but does not offer a dedicated `remote enable` subcommand (`src-tauri/src/cli.rs:300-325`).
+The Ferryx command-line interface reports remote access with `remote status` and lists authorized devices with `remote pair list`, but does not offer a dedicated `remote enable` subcommand (`src-tauri/src/cli.rs:2755`).
 Configure remote access separately and enroll the headless machine through the account flow.
 
 To configure other modes on a headless host, write `~/.ferryx/remote/remote-config.json` before starting the daemon (or restart the daemon after editing):
