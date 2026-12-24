@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 // Splits the src-tauri library tests over machines without compiling per shard.
-//   build --out DIR [--bundle FILE]        compile once, write DIR/bins.json; FILE packs what a machine needs to run it
+//   build --out DIR [--bundle FILE]        compile once, write DIR/bins.json (binaries, revision, test list hash);
+//                                          FILE packs what a machine needs to run it
 //   run --from DIR --shards N --index A,B --out DIR
 //                                          run those shards of the build in DIR, one DIR/shard-<i>.json each
 //   merge --shards N DIR...                one verdict; fails on a missing, doubled or failed test
@@ -24,6 +25,18 @@ export function parseList(text) {
 
 export function shardOf(tests, shards, index) {
   return tests.filter((_, i) => i % shards === index);
+}
+
+const listHash = tests => createHash("sha256").update(tests.join("\n")).digest("hex");
+
+const head = async () => (await capture(["git", "rev-parse", "HEAD"])).text.trim();
+
+async function listTests(bin) {
+  const listed = await capture([bin, "--list", "--format", "terse"], { cwd: "src-tauri" });
+  if (listed.code) throw new Error(`${bin} --list exited ${listed.code}`);
+  const all = parseList(listed.text);
+  if (!all.length) throw new Error("the test binary lists no tests");
+  return all;
 }
 
 export function chunk(names, max = MAX_ARGS) {
@@ -116,7 +129,9 @@ async function build(out, bundle) {
   // The keeper is a Unix program.
   if (process.platform !== "win32") bins.keeper = (await cargo("build", "--manifest-path", "crates/ferryx-ptykeeper/Cargo.toml"))("ferryx-ptykeeper", false);
   mkdirSync(out, { recursive: true });
-  writeFileSync(join(out, "bins.json"), JSON.stringify(bins));
+  // What a run elsewhere is checked against.
+  const origin = { commit: await head(), listSha: listHash(await listTests(bins.exe)) };
+  writeFileSync(join(out, "bins.json"), JSON.stringify({ ...bins, ...origin }));
   console.log(`fleet: test binary ${bins.exe}`);
   if (!bundle) return;
   // Paths stay relative to the checkout: the binary embeds absolute source paths, so it only
@@ -129,14 +144,13 @@ async function build(out, bundle) {
 }
 
 async function run({ from, shards, index, out }) {
-  const { exe: bin, cli, keeper } = JSON.parse(readFileSync(join(from, "bins.json"), "utf8"));
+  const { exe: bin, cli, keeper, ...built } = JSON.parse(readFileSync(join(from, "bins.json"), "utf8"));
+  const commit = await head();
+  if (built.commit !== commit) throw new Error(`the binaries were built from ${built.commit ?? "an unrecorded revision"}, not the checked out ${commit}`);
   const env = { ...process.env, "CARGO_BIN_EXE_ferryx-cli": cli, ...(keeper && { FERRYX_PTY_KEEPER_BIN: keeper }) };
-  const listed = await capture([bin, "--list", "--format", "terse"], { cwd: "src-tauri" });
-  if (listed.code) throw new Error(`${bin} --list exited ${listed.code}`);
-  const all = parseList(listed.text);
-  if (!all.length) throw new Error("the test binary lists no tests");
-  const commit = (await capture(["git", "rev-parse", "HEAD"])).text.trim();
-  const listSha = createHash("sha256").update(all.join("\n")).digest("hex");
+  const all = await listTests(bin);
+  const listSha = listHash(all);
+  if (built.listSha !== listSha) throw new Error(`the binary lists other tests than at build time: ${listSha}, not ${built.listSha}`);
   mkdirSync(out, { recursive: true });
   let bad = false;
   for (const i of index) {
