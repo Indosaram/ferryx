@@ -223,6 +223,11 @@ impl EchoPathCheck {
         if !self.delays.iter().all(ruled_out) {
             return None;
         }
+        // Behind a gate the quiet frames are the edges of words, whose level says nothing about an
+        // echo, and the gaps hold none.
+        if self.delays.iter().any(|echo| echo.quiet < QUIET_FRAMES) {
+            return Some(MIN_ECHO_PATH_GAIN);
+        }
         let bound = self
             .delays
             .iter()
