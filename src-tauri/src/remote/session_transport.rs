@@ -10,6 +10,8 @@ use tokio::sync::watch;
 
 use super::attach_crypto::{AttachError, AttachResponder, SecureStream};
 use super::attach_identity::AttachIdentity;
+use super::relay_mux::ResumeHost;
+use super::resume_pipe::ResumeOwner;
 
 /// What a relay data session turned out to be: the raw stream (legacy HTTP proxy
 /// traffic) or a stream that already completed the attach handshake.
@@ -168,8 +170,40 @@ where
     Ok(SessionTransport::Attached { secure, device_key })
 }
 
+/// Serves a completed attach session: an FXMUX1 mux when its first frame asks for one, and
+/// otherwise one proxied HTTP/1.1 connection.
 pub async fn serve_secure_gateway<S, G, F, Fut>(
+    secure: SecureStream<S>,
+    connect_gateway: F,
+) -> Result<(), AttachError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    G: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = std::io::Result<G>> + Send + 'static,
+{
+    serve_gateway(secure, None, connect_gateway).await
+}
+
+/// [`serve_secure_gateway`] for a caller that knows who attached: such a session may also open or
+/// resume a mux that outlives it (FXMUX2, D9). WebRTC sessions do not offer it (D17).
+pub async fn serve_resumable_gateway<S, G, F, Fut>(
+    secure: SecureStream<S>,
+    owner: ResumeOwner,
+    connect_gateway: F,
+) -> Result<(), AttachError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    G: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = std::io::Result<G>> + Send + 'static,
+{
+    serve_gateway(secure, Some((ResumeHost::process(), owner)), connect_gateway).await
+}
+
+pub(crate) async fn serve_gateway<S, G, F, Fut>(
     mut secure: SecureStream<S>,
+    resume: Option<(Arc<ResumeHost>, ResumeOwner)>,
     connect_gateway: F,
 ) -> Result<(), AttachError>
 where
@@ -193,6 +227,18 @@ where
             crate::remote::relay_mux::RELAY_MUX_IDLE_TIMEOUT,
         )
         .await;
+    }
+    if first.starts_with(crate::remote::relay_mux::RELAY_MUX_RESUME_HELLO) {
+        if let Some((host, owner)) = resume {
+            return crate::remote::relay_mux::serve_resumable_session(
+                secure,
+                &first,
+                &host,
+                owner,
+                connect_gateway,
+            )
+            .await;
+        }
     }
     let mut gateway = connect_gateway()
         .await
