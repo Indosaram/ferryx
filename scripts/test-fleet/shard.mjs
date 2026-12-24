@@ -10,9 +10,9 @@
 // Every machine derives the same split from the sorted `--list` output, so nothing but the
 // shard number has to be agreed on. merge proves it: all shards must report the same list hash.
 import { createHash } from "node:crypto";
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { totalmem } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 import { metadata, packageOf } from "../lib/crate-features.mjs";
 
@@ -138,6 +138,11 @@ async function cargo(...args) {
   return exe;
 }
 
+export function inside(path) {
+  const to = relative(process.cwd(), resolve(path));
+  return !to.startsWith("..") && !isAbsolute(to);
+}
+
 async function build(out, bundle) {
   // Library tests spawn both helper programs.
   const src = ["--manifest-path", "src-tauri/Cargo.toml"];
@@ -148,6 +153,20 @@ async function build(out, bundle) {
   // The keeper is a Unix program.
   if (process.platform !== "win32") bins.keeper = (await cargo("build", "--manifest-path", "crates/ferryx-ptykeeper/Cargo.toml"))("ferryx-ptykeeper", "bin");
   mkdirSync(out, { recursive: true });
+  const target = resolve(process.env.CARGO_TARGET_DIR ?? "src-tauri/target");
+  let libs = [...new Bun.Glob("debug/**/*.{so,so.*,dylib,dll}").scanSync({ cwd: target, absolute: true })].filter(f => !/[\\/](deps|incremental)[\\/]/.test(f));
+  // The recipe moves the Windows target to a short path outside the checkout, and tar strips the
+  // `..` of such a path, so what the shards need is copied into the checkout first.
+  if (!inside(target)) {
+    mkdirSync(join(out, "bin"), { recursive: true });
+    const copy = f => {
+      const to = resolve(out, "bin", basename(f));
+      copyFileSync(f, to);
+      return to;
+    };
+    for (const name of Object.keys(bins)) bins[name] = copy(bins[name]);
+    libs = libs.map(copy);
+  }
   // What a run elsewhere is checked against.
   const origin = { commit: await head(), listSha: listHash(await listTests(bins.exe)) };
   writeFileSync(join(out, "bins.json"), JSON.stringify({ ...bins, ...origin }));
@@ -155,9 +174,8 @@ async function build(out, bundle) {
   if (!bundle) return;
   // Paths stay relative to the checkout: the binary embeds absolute source paths, so it only
   // runs in a checkout at the same place, which hosted runners of one OS share.
-  const libs = [...new Bun.Glob("src-tauri/target/debug/**/*.{so,so.*,dylib,dll}").scanSync(".")].filter(f => !f.includes("/deps/") && !f.includes("/incremental/"));
   const sdk = [...new Bun.Glob("src-tauri/resources/ffmpeg/sdk/{bin,lib}/*.{dylib,dll}").scanSync(".")];
-  writeFileSync(join(out, "bundle.txt"), [...Object.values(bins), join(out, "bins.json")].map(f => relative(process.cwd(), resolve(f))).concat("ui/dist", libs, sdk).map(f => f.replaceAll("\\", "/")).join("\n"));
+  writeFileSync(join(out, "bundle.txt"), [...Object.values(bins), join(out, "bins.json")].map(f => relative(process.cwd(), resolve(f))).concat("ui/dist", libs.map(f => relative(process.cwd(), f)), sdk).map(f => f.replaceAll("\\", "/")).join("\n"));
   const packed = await capture(["tar", "-czf", bundle, "-T", join(out, "bundle.txt")]);
   if (packed.code) throw new Error(`tar exited ${packed.code}`);
 }
