@@ -1,4 +1,4 @@
-import { Bot, LoaderCircle, Power, Send, Sparkles, Square, Unplug, X } from "lucide-react";
+import { Bot, ChevronDown, CircleAlert, LoaderCircle, Power, Send, Sparkles, Square, Unplug, X } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -42,6 +42,13 @@ import {
 import type { BrowserStoreTab } from "../../../state/browserStore";
 import type { BrowserAgentActivity } from "./MahoAgentControl";
 import { displayHost } from "./mahoBrowserTabActions";
+import "./surfaces/agent.css";
+
+const STARTER_PROMPTS = [
+  "Summarize this page",
+  "List key links",
+  "Check form fields",
+] as const;
 
 export type PageAgentEntry = {
   id: string;
@@ -392,6 +399,12 @@ export function MahoPageAgentPanel({
     void attachNewAgent(request, mentions);
   };
 
+  const handleSuggestionClick = (suggestion: string) => {
+    setDraft(suggestion);
+    setMentionDismissed(true);
+    inputRef.current?.focus();
+  };
+
   const hostLabel = tab ? displayHost(tab.url) : "No active page";
   const busy = submitting || enabling || attaching;
 
@@ -399,181 +412,229 @@ export function MahoPageAgentPanel({
     <section
       data-testid="maho-page-agent-panel"
       aria-label="Page agent"
-      className="flex h-full min-h-0 flex-col bg-card text-foreground"
+      className="maho-page-agent"
     >
-      <header className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-2">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <Sparkles className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
-          <span className="truncate text-xs font-semibold">Ask Agent</span>
+      <header className="maho-page-agent__header">
+        <div className="maho-page-agent__brand">
+          <span className="maho-page-agent__brand-icon" aria-hidden="true">
+            <Sparkles className="size-3.5" />
+          </span>
+          <h2 className="maho-page-agent__title">Ask Agent</h2>
         </div>
         <button
           type="button"
           aria-label="Close page agent"
           onClick={onClose}
-          className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
+          className="maho-page-agent__close"
         >
           <X className="size-3.5" aria-hidden="true" />
         </button>
       </header>
 
-      <div className="shrink-0 border-b border-border/70 bg-muted/40 px-3 py-2 text-[11px]">
-        <div className="flex items-center justify-between gap-2">
-          <span className="truncate font-medium text-foreground" data-testid="maho-page-agent-context">
-            {tab ? tab.title.trim() || hostLabel : "No active tab"}
-          </span>
-          {tab ? <span className="shrink-0 text-muted-foreground">{hostLabel}</span> : null}
+      <div className="maho-page-agent__context-wrap">
+        <div className="maho-page-agent__context-card">
+          <div className="maho-page-agent__page-row">
+            <span className="maho-page-agent__page-title" data-testid="maho-page-agent-context">
+              {tab ? tab.title.trim() || hostLabel : "No active tab"}
+            </span>
+            {tab ? <span className="maho-page-agent__host-pill">{hostLabel}</span> : null}
+          </div>
+          {isControlled && tab ? (
+            <div className="maho-page-agent__status-bar">
+              <span className="maho-page-agent__status-label">
+                <span className="maho-page-agent__status-dot" aria-hidden="true" />
+                <span className="maho-page-agent__status-text">
+                  {controllerLabel ? `${controllerLabel} is operating on this page` : "Agent operating on this page"}
+                </span>
+              </span>
+              <button
+                type="button"
+                onClick={() => void activity.takeOver(tab.browserId)}
+                className="maho-page-agent__chip-btn"
+              >
+                <Square className="size-2.5" aria-hidden="true" />
+                Stop
+              </button>
+            </div>
+          ) : null}
+          {attachment ? (
+            <div
+              data-testid="maho-page-agent-attached"
+              className="maho-page-agent__attached-bar"
+            >
+              <span className="maho-page-agent__attached-label">
+                <Bot className="maho-page-agent__attached-icon" aria-hidden="true" />
+                {`${attachment.label} attached`}
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleDetach()}
+                title="Revoke its access to this tab; the agent keeps running"
+                className="maho-page-agent__chip-btn"
+              >
+                <Unplug className="size-2.5" aria-hidden="true" />
+                Detach
+              </button>
+            </div>
+          ) : null}
+          {activeReceipt ? (
+            <p className="maho-page-agent__receipt" title={activeReceipt}>{activeReceipt}</p>
+          ) : null}
+          {tab && isPrivate ? (
+            <label className="maho-page-agent__private-opt">
+              <input
+                type="checkbox"
+                checked={includePrivate}
+                onChange={(event) => setIncludePrivate(event.target.checked)}
+              />
+              Include this private page's text
+            </label>
+          ) : null}
+          {tab ? (
+            <div className="maho-page-agent__attach-controls">
+              <div className="maho-page-agent__select-wrap">
+                <select
+                  aria-label="Agent to attach"
+                  value={agentId}
+                  onChange={(event) => setAgentId(event.target.value)}
+                  className="maho-page-agent__select"
+                >
+                  {agentOptions.map((option) => (
+                    <option key={option.id} value={option.id}>
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+                <ChevronDown
+                  className="maho-page-agent__select-chevron pointer-events-none size-3.5 text-muted-foreground"
+                  aria-hidden="true"
+                />
+              </div>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleAttachClick}
+                className="maho-page-agent__attach-btn"
+              >
+                <Bot className="size-3.5" aria-hidden="true" />
+                Attach agent to this tab
+              </button>
+            </div>
+          ) : null}
         </div>
-        {isControlled && tab ? (
-          <div className="mt-1.5 flex items-center justify-between gap-2 text-primary">
-            <span className="truncate">
-              {controllerLabel ? `${controllerLabel} is operating on this page` : "Agent operating on this page"}
-            </span>
-            <button
-              type="button"
-              onClick={() => void activity.takeOver(tab.browserId)}
-              className="inline-flex shrink-0 items-center gap-1 rounded border border-border bg-background px-1.5 py-0.5 text-[10px] font-medium text-foreground hover:bg-accent"
-            >
-              <Square className="size-2.5" aria-hidden="true" />
-              Stop
-            </button>
-          </div>
-        ) : null}
-        {attachment ? (
-          <div
-            data-testid="maho-page-agent-attached"
-            className="mt-1.5 flex items-center justify-between gap-2 text-foreground"
-          >
-            <span className="inline-flex min-w-0 items-center gap-1 truncate">
-              <Bot className="size-3 shrink-0 text-primary" aria-hidden="true" />
-              {`${attachment.label} attached`}
-            </span>
-            <button
-              type="button"
-              onClick={() => void handleDetach()}
-              title="Revoke its access to this tab; the agent keeps running"
-              className="inline-flex shrink-0 items-center gap-1 rounded border border-border bg-background px-1.5 py-0.5 text-[10px] font-medium hover:bg-accent"
-            >
-              <Unplug className="size-2.5" aria-hidden="true" />
-              Detach
-            </button>
-          </div>
-        ) : null}
-        {activeReceipt ? (
-          <p className="mt-1 truncate text-[10px] text-muted-foreground">{activeReceipt}</p>
-        ) : null}
-        {tab && isPrivate ? (
-          <label className="mt-1.5 flex items-center gap-1.5 text-muted-foreground">
-            <input
-              type="checkbox"
-              checked={includePrivate}
-              onChange={(event) => setIncludePrivate(event.target.checked)}
-            />
-            Include this private page's text
-          </label>
-        ) : null}
-        {tab ? (
-          <div className="mt-1.5 flex items-center gap-1.5">
-            <select
-              aria-label="Agent to attach"
-              value={agentId}
-              onChange={(event) => setAgentId(event.target.value)}
-              className="min-w-0 flex-1 rounded border border-border bg-background px-1 py-0.5 text-[11px]"
-            >
-              {agentOptions.map((option) => (
-                <option key={option.id} value={option.id}>
-                  {option.label}
-                </option>
-              ))}
-            </select>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={handleAttachClick}
-              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border bg-background px-2 py-0.5 text-[11px] font-medium hover:bg-accent disabled:opacity-50"
-            >
-              <Bot className="size-3" aria-hidden="true" />
-              Attach agent to this tab
-            </button>
-          </div>
-        ) : null}
       </div>
 
-      <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-3 py-3 text-xs">
+      <div className="maho-page-agent__body scrollbar-sleek">
         {entries.length === 0 ? (
-          <p className="text-muted-foreground">
-            {tab
-              ? "Tell the agent what to inspect, click, fill, or automate on this page. Type @ to mention another tab."
-              : "Open a page first, or ask the agent to open and act on a site."}
-          </p>
+          <div className="maho-page-agent__empty">
+            <span className="maho-page-agent__empty-badge" aria-hidden="true">
+              <Sparkles className="size-4" />
+            </span>
+            <p className="maho-page-agent__empty-title">
+              {tab ? "Ask about this page" : "No active page"}
+            </p>
+            <p className="maho-page-agent__empty-copy">
+              {tab
+                ? "Tell the agent what to inspect, click, fill, or automate on this page. Type @ to mention another tab."
+                : "Open a page first, or ask the agent to open and act on a site."}
+            </p>
+            {tab ? (
+              <div className="maho-page-agent__suggestions">
+                {STARTER_PROMPTS.map((prompt) => (
+                  <button
+                    key={prompt}
+                    type="button"
+                    disabled={busy}
+                    onClick={() => handleSuggestionClick(prompt)}
+                    className="maho-page-agent__suggestion maho-page-agent__starter"
+                  >
+                    {prompt}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
         ) : (
           entries.map((entry) => (
             <div
               key={entry.id}
               data-testid="maho-page-agent-entry"
               data-status={entry.status}
-              className="space-y-1.5 rounded-lg border border-border bg-background p-2.5"
+              className="maho-page-agent__entry"
             >
-              <p className="font-medium text-foreground">{entry.prompt}</p>
-              {entry.mentions && entry.mentions.length > 0 ? (
-                <p className="truncate text-[10px] text-muted-foreground" data-testid="maho-page-agent-entry-mentions">
-                  {`With ${entry.mentions.map((mention) => mentionToken(mention)).join(", ")}`}
-                </p>
-              ) : null}
-              <p
-                role={entry.status === "error" ? "alert" : "status"}
-                className={
-                  entry.status === "error"
-                    ? "whitespace-pre-wrap text-[11px] text-destructive"
-                    : "whitespace-pre-wrap text-[11px] text-muted-foreground"
-                }
-              >
-                {entry.status === "submitting" ? (
-                  <span className="inline-flex items-center gap-1">
-                    <LoaderCircle className="size-3 animate-spin" aria-hidden="true" />
-                    {entry.summary}
-                  </span>
-                ) : entry.errorCode ? (
-                  `${entry.errorCode}: ${entry.summary}`
-                ) : (
-                  entry.summary
-                )}
-              </p>
-              {entry.canEnableSupervisor ? (
-                <div className="flex flex-wrap gap-1.5">
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void handleEnableAndRetry(entry)}
-                    className="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2 py-1 text-[11px] font-medium text-foreground hover:bg-accent disabled:opacity-50"
+              <div className="maho-page-agent__entry-header">
+                <p className="maho-page-agent__entry-prompt">{entry.prompt}</p>
+                {entry.mentions && entry.mentions.length > 0 ? (
+                  <p className="maho-page-agent__entry-mentions" data-testid="maho-page-agent-entry-mentions">
+                    {`With ${entry.mentions.map((mention) => mentionToken(mention)).join(", ")}`}
+                  </p>
+                ) : null}
+              </div>
+              <div className="maho-page-agent__entry-response">
+                <div className="maho-page-agent__entry-reply">
+                  <span
+                    className="maho-page-agent__entry-status-icon"
+                    data-status={entry.status}
+                    aria-hidden="true"
                   >
-                    <Power className="size-3" aria-hidden="true" />
-                    {enabling ? "Starting supervisor…" : "Turn on Supervisor & retry"}
-                  </button>
-                  {tab ? (
+                    {entry.status === "submitting" ? (
+                      <LoaderCircle className="size-3 animate-spin" />
+                    ) : entry.status === "error" ? (
+                      <CircleAlert className="size-3" />
+                    ) : (
+                      <span className="maho-page-agent__entry-status-dot" />
+                    )}
+                  </span>
+                  <p
+                    role={entry.status === "error" ? "alert" : "status"}
+                    className={
+                      entry.status === "error"
+                        ? "maho-page-agent__entry-summary maho-page-agent__entry-summary--error"
+                        : entry.status === "submitting"
+                          ? "maho-page-agent__entry-summary maho-page-agent__entry-summary--submitting"
+                          : "maho-page-agent__entry-summary"
+                    }
+                  >
+                    {entry.errorCode ? `${entry.errorCode}: ${entry.summary}` : entry.summary}
+                  </p>
+                </div>
+                {entry.canEnableSupervisor ? (
+                  <div className="maho-page-agent__recovery">
                     <button
                       type="button"
                       disabled={busy}
-                      onClick={() => void attachNewAgent(entry.prompt, entry.mentions ?? [])}
-                      className="inline-flex items-center gap-1 rounded-md border border-border bg-card px-2 py-1 text-[11px] font-medium text-foreground hover:bg-accent disabled:opacity-50"
+                      onClick={() => void handleEnableAndRetry(entry)}
+                      className="maho-page-agent__recovery-btn maho-page-agent__recovery-btn--primary"
                     >
-                      <Bot className="size-3" aria-hidden="true" />
-                      Spawn a new agent
+                      <Power className="size-3" aria-hidden="true" />
+                      {enabling ? "Starting supervisor…" : "Turn on Supervisor & retry"}
                     </button>
-                  ) : null}
-                </div>
-              ) : null}
+                    {tab ? (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void attachNewAgent(entry.prompt, entry.mentions ?? [])}
+                        className="maho-page-agent__recovery-btn"
+                      >
+                        <Bot className="size-3" aria-hidden="true" />
+                        Spawn a new agent
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
             </div>
           ))
         )}
       </div>
 
-      <form onSubmit={handleSubmit} className="relative shrink-0 border-t border-border p-2.5">
+      <form onSubmit={handleSubmit} className="maho-page-agent__composer-form">
         {pickerOpen ? (
           <ul
             id={listboxId}
             role="listbox"
             aria-label="Mention a tab"
-            className="absolute inset-x-2.5 bottom-full mb-1 max-h-48 overflow-y-auto rounded-lg border border-border bg-popover p-1 text-xs shadow-md"
+            className="maho-page-agent__mentions"
           >
             {mentionCandidates.map((candidate, index) => (
               <li
@@ -585,15 +646,15 @@ export function MahoPageAgentPanel({
                   event.preventDefault();
                   pickMention(candidate);
                 }}
-                className={`flex cursor-pointer flex-col rounded px-2 py-1 ${index === boundedMentionIndex ? "bg-accent" : ""}`}
+                className="maho-page-agent__mention-item"
               >
-                <span className="truncate font-medium">{candidate.title.trim() || displayHost(candidate.url)}</span>
-                <span className="truncate text-[10px] text-muted-foreground">{displayHost(candidate.url)}</span>
+                <span className="maho-page-agent__mention-title">{candidate.title.trim() || displayHost(candidate.url)}</span>
+                <span className="maho-page-agent__mention-host">{displayHost(candidate.url)}</span>
               </li>
             ))}
           </ul>
         ) : null}
-        <div className="flex items-end gap-1.5 rounded-lg border border-border bg-background px-2.5 py-1.5 focus-within:ring-1 focus-within:ring-ring">
+        <div className="maho-page-agent__composer">
           <textarea
             ref={inputRef}
             rows={2}
@@ -609,13 +670,13 @@ export function MahoPageAgentPanel({
             aria-controls={pickerOpen ? listboxId : undefined}
             aria-expanded={pickerOpen}
             placeholder={tab ? `Ask agent on ${hostLabel}…` : "Ask agent…"}
-            className="min-h-[36px] flex-1 resize-none bg-transparent text-xs text-foreground placeholder:text-muted-foreground focus:outline-none"
+            className="maho-page-agent__input"
           />
           <button
             type="submit"
             disabled={!draft.trim() || busy}
             aria-label="Send to page agent"
-            className="inline-flex size-7 shrink-0 items-center justify-center rounded-md bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-40"
+            className="maho-page-agent__send"
           >
             <Send className="size-3.5" aria-hidden="true" />
           </button>

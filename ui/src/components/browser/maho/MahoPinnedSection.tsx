@@ -119,11 +119,11 @@ export function MahoSpaceHeader({ store = browserStore, space }: { store?: Brows
         <Palette aria-hidden="true" />
       </button>
       {editing ? (
-        <div className="maho-space-popover" role="dialog" aria-label={`Edit Space ${space.name}`} data-maho-nonmodal="">
+        <div className="maho-space-popover" role="dialog" aria-label={`Edit Space ${space.name}`} data-slot="popover-popup" data-maho-nonmodal="">
           <span className="maho-space-popover__label">Color</span>
           <SpaceColorSwatches space={space} store={store} />
           <div className="maho-create-space-pane__icons" role="group" aria-label="Space identity icon">
-            <button type="button" aria-label="No icon" onClick={() => store.setSpaceIcon(space.id, undefined)}>None</button>
+            <button type="button" aria-label="No icon" aria-pressed={!space.icon} onClick={() => store.setSpaceIcon(space.id, undefined)}>None</button>
             {SPACE_IDENTITY_ICONS.map((icon) => <button type="button" key={icon} aria-label={icon} aria-pressed={space.icon === icon} onClick={() => store.setSpaceIcon(space.id, icon)}><MahoSpaceIdentity icon={icon} /></button>)}
           </div>
         </div>

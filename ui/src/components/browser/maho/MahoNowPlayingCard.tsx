@@ -12,7 +12,7 @@
 // plus its prev/next buttons; a control is only drawn when the page reports it can take it.
 
 import { Music2, Pause, Play, SkipBack, SkipForward, Volume2, VolumeX, X } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState, type CSSProperties } from "react";
 
 import {
   browserMediaStore,
@@ -27,6 +27,7 @@ import {
   type BrowserStore,
 } from "../../../state/browserStore";
 import { displayHost } from "./mahoBrowserTabActions";
+import "./surfaces/mini-media.css";
 
 export type MahoNowPlayingCardProps = {
   store?: BrowserStore;
@@ -101,6 +102,8 @@ export function MahoNowPlayingCard({ store = browserStore, onSelectTab }: MahoNo
   const positionMs = seekPreviewMs ?? current.positionMs;
   const durationMs = current.durationMs;
   const showProgress = current.canSeek && durationMs > 0;
+  const clampedPositionMs = Math.min(Math.max(0, positionMs), Math.max(0, durationMs));
+  const seekPercent = durationMs > 0 ? Math.min(100, Math.max(0, (clampedPositionMs / durationMs) * 100)) : 0;
 
   return (
     <div
@@ -135,7 +138,8 @@ export function MahoNowPlayingCard({ store = browserStore, onSelectTab }: MahoNo
               min={0}
               max={durationMs}
               step={1000}
-              value={Math.min(positionMs, durationMs)}
+              value={clampedPositionMs}
+              style={{ "--maho-seek-progress": `${seekPercent}%` } as CSSProperties}
               onChange={(event) => setSeekPreviewMs(Number(event.target.value))}
               onPointerUp={(event) => {
                 const next = Number((event.target as HTMLInputElement).value);
@@ -174,7 +178,7 @@ export function MahoNowPlayingCard({ store = browserStore, onSelectTab }: MahoNo
           aria-label="Previous track"
           title="Previous track"
           data-testid="maho-now-playing-previous"
-          className="rounded-md p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+          className="maho-now-playing__control"
           onClick={(event) => {
             event.stopPropagation();
             void control(current.browserId, "previous");
@@ -188,7 +192,7 @@ export function MahoNowPlayingCard({ store = browserStore, onSelectTab }: MahoNo
         aria-label={toggleLabel}
         title={toggleLabel}
         data-testid="maho-now-playing-toggle"
-        className="rounded-md p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+        className="maho-now-playing__control maho-now-playing__control--primary"
         onClick={(event) => {
           event.stopPropagation();
           void control(current.browserId, current.playing ? "pause" : "play");
@@ -202,7 +206,7 @@ export function MahoNowPlayingCard({ store = browserStore, onSelectTab }: MahoNo
           aria-label="Next track"
           title="Next track"
           data-testid="maho-now-playing-next"
-          className="rounded-md p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+          className="maho-now-playing__control"
           onClick={(event) => {
             event.stopPropagation();
             void control(current.browserId, "next");
@@ -217,7 +221,7 @@ export function MahoNowPlayingCard({ store = browserStore, onSelectTab }: MahoNo
         aria-label={muteLabel}
         title={muteLabel}
         data-testid="maho-now-playing-mute"
-        className="rounded-md p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+        className="maho-now-playing__control"
         onClick={(event) => {
           event.stopPropagation();
           void control(current.browserId, current.muted ? "unmute" : "mute");

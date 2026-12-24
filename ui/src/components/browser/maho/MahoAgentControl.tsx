@@ -64,6 +64,7 @@ import {
 } from "../../../state/browserStore";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { Button } from "../../ui/button";
+import "./surfaces/agent.css";
 
 /**
  * Where a task sits in its life, matching `AgentTaskStatus` in Maho's
@@ -716,10 +717,10 @@ export function MahoTabBorrowChip({
     <span
       data-testid="maho-tab-borrow-chip"
       data-browser-id={browserId}
-      className="inline-flex max-w-[84px] items-center gap-0.5 rounded-full border border-border px-1.5 text-[10px] text-muted-foreground"
+      className="maho-tab-borrow-chip"
       title={`Borrowed by ${controllerLabel}`}
     >
-      <Hand aria-hidden="true" className="h-2.5 w-2.5" />
+      <Hand aria-hidden="true" className="h-2.5 w-2.5 shrink-0" />
       <span className="truncate">{controllerLabel}</span>
     </span>
   );
@@ -757,39 +758,47 @@ export function MahoAgentTasksSection({
         onClick={() => setOpen((current) => !current)}
         className="maho-agent-tasks__header"
       >
-        {open ? <ChevronDown aria-hidden="true" className="h-3 w-3" /> : <ChevronRight aria-hidden="true" className="h-3 w-3" />}
-        Tasks ({open ? "expanded" : "collapsed"})
-        <span data-testid="maho-agent-tasks-count" className="sr-only">
+        {open ? <ChevronDown aria-hidden="true" className="h-3.5 w-3.5 shrink-0" /> : <ChevronRight aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />}
+        <span className="maho-agent-tasks__title">Agent Tasks</span>
+        <span data-testid="maho-agent-tasks-count" className="maho-agent-tasks__count">
           {activity.badgeCount}
         </span>
       </button>
       {open ? (
-        <div className="flex flex-col gap-0.5">
+        <div className="maho-agent-tasks__list">
           {rows.map((row) => {
             const Icon = statusIcon(row.status);
             return (
               <div key={row.browserId} className="maho-agent-tasks__row" data-testid="maho-agent-task-row" data-status={row.status}>
-                <button
-                  type="button"
-                  onClick={() => onSelectTab?.(row.browserId)}
-                  aria-label={row.label}
-                  className="flex min-w-0 flex-1 items-center gap-1 text-left hover:underline"
-                >
-                  <Icon aria-hidden="true" className="h-3 w-3 shrink-0" />
-                  <span className="truncate">{row.label}</span>
-                </button>
-                {row.receiptSummary ? (
-                  <span
-                    className="maho-agent-tasks__receipt"
-                    data-testid="maho-agent-task-receipt"
-                    aria-label={`Last update: ${row.receiptSummary}`}
-                    title={row.receiptSummary}
+                <div className="maho-agent-tasks__row-main">
+                  <button
+                    type="button"
+                    onClick={() => onSelectTab?.(row.browserId)}
+                    aria-label={row.label}
+                    className="maho-agent-tasks__row-button"
                   >
-                    {row.receiptSummary}
-                  </span>
-                ) : null}
+                    <Icon aria-hidden="true" className="maho-agent-tasks__status-icon" />
+                    <span className="maho-agent-tasks__row-label">{row.label}</span>
+                  </button>
+                  {row.receiptSummary ? (
+                    <span
+                      className="maho-agent-tasks__receipt"
+                      data-testid="maho-agent-task-receipt"
+                      aria-label={`Last update: ${row.receiptSummary}`}
+                      title={row.receiptSummary}
+                    >
+                      {row.receiptSummary}
+                    </span>
+                  ) : null}
+                </div>
                 {row.canDisconnect ? (
-                  <button type="button" disabled={activity.busy} aria-label={`Disconnect ${row.title}`} onClick={() => void activity.takeOver(row.browserId)}>
+                  <button
+                    type="button"
+                    className="maho-agent-tasks__disconnect"
+                    disabled={activity.busy}
+                    aria-label={`Disconnect ${row.title}`}
+                    onClick={() => void activity.takeOver(row.browserId)}
+                  >
                     Disconnect
                   </button>
                 ) : null}
@@ -800,18 +809,21 @@ export function MahoAgentTasksSection({
             <div
               key={`handoff-${request.requestId ?? request.browserId}`}
               data-testid="maho-agent-task-handoff"
-              className="flex flex-col gap-0.5 rounded-md border border-border px-1 py-1"
+              className="maho-agent-tasks__card maho-agent-tasks__card--handoff"
             >
-              <span className="truncate text-[11px]">
-                {agentLabel(request.controllerLabel)} needs help
-                {request.reason ? `: ${request.reason}` : ""}
+              <span className="maho-agent-tasks__card-body">
+                <Hand aria-hidden="true" className="maho-agent-tasks__card-icon maho-agent-tasks__card-icon--warning" />
+                <span className="maho-agent-tasks__card-text">
+                  {agentLabel(request.controllerLabel)} needs help
+                  {request.reason ? `: ${request.reason}` : ""}
+                </span>
               </span>
-              <span className="flex justify-end gap-1">
+              <span className="maho-agent-tasks__card-actions">
                 <Button
                   type="button"
                   variant="outline"
                   size="sm"
-                  className="h-5 px-1.5 text-[10px]"
+                  className="maho-agent-btn maho-agent-btn--secondary h-6 px-2 text-[11px]"
                   disabled={activity.busy}
                   onClick={() => void activity.takeOver(request.browserId)}
                 >
@@ -820,7 +832,7 @@ export function MahoAgentTasksSection({
                 <Button
                   type="button"
                   size="sm"
-                  className="h-5 px-1.5 text-[10px]"
+                  className="maho-agent-btn maho-agent-btn--primary h-6 px-2 text-[11px]"
                   disabled={activity.busy}
                   onClick={() => void activity.doneHandoff(request.browserId)}
                 >
@@ -833,18 +845,18 @@ export function MahoAgentTasksSection({
             <div
               key={approval.id}
               data-testid="maho-agent-task-approval"
-              className="flex flex-col gap-0.5 rounded-md border border-border px-1 py-1"
+              className="maho-agent-tasks__card maho-agent-tasks__card--approval"
             >
-              <span className="flex items-center gap-1 text-[11px]">
-                <ShieldQuestion aria-hidden="true" className="h-3 w-3 shrink-0" />
-                <span className="truncate">{describePending(approval, activity.controllers)}</span>
+              <span className="maho-agent-tasks__card-body">
+                <ShieldQuestion aria-hidden="true" className="maho-agent-tasks__card-icon maho-agent-tasks__card-icon--working" />
+                <span className="maho-agent-tasks__card-text">{describePending(approval, activity.controllers)}</span>
               </span>
-              <span className="flex justify-end gap-1">
+              <span className="maho-agent-tasks__card-actions">
                 <Button
                   type="button"
                   variant="outline"
                   size="sm"
-                  className="h-5 px-1.5 text-[10px]"
+                  className="maho-agent-btn maho-agent-btn--secondary h-6 px-2 text-[11px]"
                   disabled={activity.busy}
                   onClick={() => void activity.resolveApproval(approval.id, "deny")}
                 >
@@ -855,7 +867,7 @@ export function MahoAgentTasksSection({
                     type="button"
                     variant="outline"
                     size="sm"
-                    className="h-5 px-1.5 text-[10px]"
+                    className="maho-agent-btn maho-agent-btn--secondary h-6 px-2 text-[11px]"
                     disabled={activity.busy}
                     onClick={() => void activity.resolveApproval(approval.id, "approveForSession")}
                   >
@@ -864,14 +876,14 @@ export function MahoAgentTasksSection({
                 ) : null}
                 {approval.kind === "originGrant" && grantRisk(approval.breadth, approval.scopes) === "evalAll" ? (
                   // Scripts on every website: approved only on the full card, after its warning.
-                  <span className="text-[10px] text-destructive" data-testid="maho-agent-eval-all-on-card">
+                  <span className="text-[11px] font-medium text-destructive" data-testid="maho-agent-eval-all-on-card">
                     Review on the approval card
                   </span>
                 ) : (
                   <Button
                     type="button"
                     size="sm"
-                    className="h-5 px-1.5 text-[10px]"
+                    className="maho-agent-btn maho-agent-btn--primary h-6 px-2 text-[11px]"
                     disabled={activity.busy}
                     onClick={() => void activity.resolveApproval(approval.id, "approveOnce")}
                   >
@@ -939,7 +951,7 @@ export function MahoAgentControlledBanner({
     >
       <div className="maho-agent-banner">
         <span className="maho-agent-banner__dot" aria-hidden="true" />
-        <span className="min-w-0 flex-1 truncate">
+        <span className="maho-agent-banner__label">
           This tab is controlled by {label ?? "the agent"}
         </span>
         {plane !== "embedded" ? (
@@ -947,9 +959,9 @@ export function MahoAgentControlledBanner({
             {planeLabel(plane)}
           </span>
         ) : null}
-        {phrase ? <span className="shrink-0 text-[11px] text-muted-foreground" data-testid="maho-agent-banner-state">{phrase}</span> : null}
+        {phrase ? <span className="maho-agent-banner__state" data-testid="maho-agent-banner-state">{phrase}</span> : null}
         {task?.receiptSummary ? (
-          <span className="maho-agent-banner__receipt shrink-0 truncate text-[11px] text-muted-foreground" title={task.receiptSummary}>
+          <span className="maho-agent-banner__receipt" title={task.receiptSummary}>
             {task.receiptSummary}
           </span>
         ) : null}
@@ -958,7 +970,7 @@ export function MahoAgentControlledBanner({
             type="button"
             variant="outline"
             size="sm"
-            className="h-6 px-2 text-[11px]"
+            className="h-6 px-2.5 text-[11px]"
             disabled={activity.busy}
             onClick={() => void activity.takeOver(browserId)}
           >
@@ -972,29 +984,31 @@ export function MahoAgentControlledBanner({
           data-request-id={requestId}
           className="maho-agent-help-bar"
         >
-          <span className="min-w-0 flex-1">
+          <Hand aria-hidden="true" className="maho-agent-help-bar__icon" />
+          <span className="maho-agent-help-bar__reason">
             {handoff.reason || "Agent is waiting for your help"}
           </span>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="h-6 px-2 text-[11px]"
-            disabled={activity.busy}
-            onClick={() => void activity.respondToHelp(requestId, "complete")}
-          >
-            Complete
-          </Button>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="h-6 px-2 text-[11px]"
-            disabled={activity.busy}
-            onClick={() => void activity.respondToHelp(requestId, "cancel")}
-          >
-            Cancel
-          </Button>
+          <span className="maho-agent-help-bar__actions">
+            <Button
+              type="button"
+              size="sm"
+              className="maho-agent-btn maho-agent-btn--primary h-6 px-2.5 text-[11px]"
+              disabled={activity.busy}
+              onClick={() => void activity.respondToHelp(requestId, "complete")}
+            >
+              Complete
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="maho-agent-btn maho-agent-btn--secondary h-6 px-2.5 text-[11px]"
+              disabled={activity.busy}
+              onClick={() => void activity.respondToHelp(requestId, "cancel")}
+            >
+              Cancel
+            </Button>
+          </span>
         </div>
       ) : null}
       <MahoAgentError activity={activity} testId="maho-agent-banner-error" />
