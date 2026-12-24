@@ -180,7 +180,7 @@ async fn vault_lease_routes_require_machine_scope_and_control_and_answer_bad_que
     let identity = load_or_generate_attach_identity(&root.path().join("remote")).unwrap();
     let mirror_code = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (mirror_token, mirror) = state
         .auth_manager
         .exchange_pairing_code(&mirror_code, "phone")

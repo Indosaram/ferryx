@@ -81,7 +81,7 @@ async fn ac09_private_http_child() {
     ] {
         let pin = state
             .auth_manager
-            .create_scoped_pairing_code(permission, scope)
+            .issue_test_grant(permission, scope)
             .unwrap();
         grants.push(
             state

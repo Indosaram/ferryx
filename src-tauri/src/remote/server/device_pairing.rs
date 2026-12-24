@@ -228,46 +228,11 @@ pub(super) async fn health_check() -> Json<HealthResponse> {
     })
 }
 
-/// Header the relay sets on a forwarded pair exchange with the client's address.
-pub(crate) const PAIRING_PEER_HEADER: &str = "x-ferryx-pairing-peer";
-
-/// The source whose failure budget a pair exchange spends.
-///
-/// Relay traffic reaches the gateway through the daemon's loopback tunnel, so only
-/// a loopback peer may name the original client; a direct LAN peer is identified
-/// by its own socket address and cannot spoof another source.
-pub(super) fn pairing_peer(
-    peer: Option<SocketAddr>,
-    headers: &HeaderMap,
-) -> Option<std::net::IpAddr> {
-    let peer = peer?.ip();
-    if peer.to_canonical().is_loopback() {
-        if let Some(reported) = headers
-            .get(PAIRING_PEER_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.trim().parse().ok())
-        {
-            return Some(reported);
-        }
-    }
-    Some(peer)
-}
-
-/// A refused pair exchange that tells the client how many guesses its source has left.
-pub(super) fn pairing_failure(
-    status: StatusCode,
-    code: &str,
-    message: &str,
-    remaining_attempts: u32,
-) -> Response {
+pub(super) fn pairing_failure(status: StatusCode, code: &str, message: &str) -> Response {
     (
         status,
         [(header::CACHE_CONTROL, "no-store")],
-        Json(serde_json::json!({
-            "code": code,
-            "message": message,
-            "details": { "remainingAttempts": remaining_attempts },
-        })),
+        Json(serde_json::json!({ "code": code, "message": message })),
     )
         .into_response()
 }
@@ -275,11 +240,10 @@ pub(super) fn pairing_failure(
 pub(super) async fn pair_exchange(
     State(state): State<Arc<RemoteGatewayState>>,
     peer: Option<axum::Extension<axum::extract::ConnectInfo<SocketAddr>>>,
-    headers: HeaderMap,
     Json(payload): Json<PairExchangeRequest>,
 ) -> Result<Response, Refusal> {
     let identity = load_gateway_identity(Arc::clone(&state)).await?;
-    let source = pairing_peer(peer.map(|axum::Extension(info)| info.0), &headers);
+    let source = peer.map(|axum::Extension(info)| info.0.ip());
     let (token, device) = state
         .auth_manager
         .exchange_pairing_code_from(
@@ -292,15 +256,13 @@ pub(super) async fn pair_exchange(
         .map_err(|e| match e {
             AuthError::InvalidPairingCode => pairing_failure(
                 StatusCode::BAD_REQUEST,
-                "INVALID_PIN",
-                "Invalid pairing code",
-                state.auth_manager.pairing_attempts_remaining_from(source),
+                "INVALID_GRANT",
+                "Invalid pairing grant",
             ),
             AuthError::ExpiredPairingCode => pairing_failure(
                 StatusCode::UNAUTHORIZED,
-                "PIN_EXPIRED",
-                "Pairing code expired",
-                state.auth_manager.pairing_attempts_remaining_from(source),
+                "GRANT_EXPIRED",
+                "Pairing grant expired",
             ),
             AuthError::PairingRateLimited => (
                 StatusCode::TOO_MANY_REQUESTS,

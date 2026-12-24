@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { render, screen, cleanup, fireEvent, act } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { AddMachineModal, getModalErrorMessage, selectedHostsConfig } from "./AddMachineModal";
-import { parsePairingInvite, type PairedHostError } from "../../lib/pairedHostInventory";
+import { type PairedHostError } from "../../lib/pairedHostInventory";
 import type { SshHost } from "../../lib/sshHosts";
 
 afterEach(() => {
@@ -53,13 +53,13 @@ const configHost = (overrides: Partial<SshHost> = {}): SshHost => ({
 });
 
 describe("AddMachineModal - P05 structured per-status error UX", () => {
-  it("asserts PIN is not reachable at all (no PIN option, no Machine PIN field, regardless of initialMethod)", () => {
+  it("an unknown initial method opens the chooser with its four methods", () => {
     render(
       <AddMachineModal
         isOpen={true}
         onClose={() => {}}
         onSuccess={() => {}}
-        initialMethod={"pin" as any}
+        initialMethod={"unknown" as any}
       />,
     );
     // An unknown method falls back to step 1, "Choose a method".
@@ -70,16 +70,10 @@ describe("AddMachineModal - P05 structured per-status error UX", () => {
     expect(screen.getByRole("radio", { name: "Import SSH Config" })).toBeInTheDocument();
     expect(screen.getAllByRole("radio")).toHaveLength(4);
     expect(screen.queryByRole("radio", { name: /Enrollment code/i })).toBeNull();
-    expect(screen.queryByRole("radio", { name: /Pair with PIN/i })).toBeNull();
-    expect(screen.queryByRole("tab", { name: /Pair with PIN/i })).toBeNull();
-    expect(screen.queryByLabelText(/Machine PIN/i)).toBeNull();
-    expect(screen.queryByPlaceholderText(/Enter 6-digit PIN/i)).toBeNull();
     expect(screen.queryByRole("button", { name: /Pair Machine/i })).toBeNull();
   });
 
   it("getModalErrorMessage maps each specific error code to actionable UX guidance", () => {
-    expect(getModalErrorMessage("PIN_EXPIRED")).toContain("Code expired");
-    expect(getModalErrorMessage("EXPIRED_PIN")).toContain("Code expired");
     expect(getModalErrorMessage("WRONG_RELAY")).toContain("Relay mismatch");
     expect(getModalErrorMessage("INVALID_RELAY_ORIGIN")).toContain("Relay mismatch");
     expect(getModalErrorMessage("DAEMON_UNAVAILABLE")).toContain("Remote daemon unavailable");
@@ -95,13 +89,6 @@ describe("AddMachineModal - P05 structured per-status error UX", () => {
     expect(getModalErrorMessage(customErr)).toBe("Custom detailed reason from daemon");
   });
 
-  it("maps PIN_EXPIRED to guidance that never sends the user to an enrollment code", () => {
-    const msg = getModalErrorMessage("PIN_EXPIRED");
-    expect(msg).toMatch(/expired/i);
-    expect(msg).toMatch(/retry/i);
-    expect(msg).not.toMatch(/enrollment code/i);
-  });
-
   it("maps WRONG_RELAY to relay mismatch advice", () => {
     const msg = getModalErrorMessage("WRONG_RELAY");
     expect(msg).toMatch(/Relay mismatch/i);
@@ -115,25 +102,6 @@ describe("AddMachineModal - P05 structured per-status error UX", () => {
   it("maps STALE_HOST_GENERATION to inventory refresh advice", () => {
     const msg = getModalErrorMessage("STALE_HOST_GENERATION");
     expect(msg).toMatch(/Credentials changed during this request/i);
-  });
-});
-
-describe("AddMachineModal - P04 custom relay origin support", () => {
-  it("pairing without a custom relay uses the default origin (DEFAULT_RELAY_ORIGIN)", () => {
-    const invite = parsePairingInvite("123456");
-    expect(invite).toBeNull();
-  });
-
-  it("entering a custom relay origin sends the pair request to THAT origin", () => {
-    const invite = parsePairingInvite("https://my-custom-relay.internal/#pair=654321");
-    expect(invite?.relayOrigin).toBe("https://my-custom-relay.internal");
-    expect(invite?.pin).toBe("654321");
-  });
-
-  it("pasting an invite link with #pair= into the PIN field extracts PIN and sends pair request to THAT origin", () => {
-    const invite = parsePairingInvite("https://invite-relay.example.com/#pair=998877");
-    expect(invite?.relayOrigin).toBe("https://invite-relay.example.com");
-    expect(invite?.pin).toBe("998877");
   });
 });
 

@@ -1743,10 +1743,6 @@ impl DaemonServer {
                             .await
                             .unwrap_or_default(),
                             token_configured: crate::remote::server::machine_token_configured(),
-                            pairing_window: Some(
-                                self.remote_state.auth_manager.pairing_window_status(),
-                            ),
-                            published_origins: self.remote_state.published_origins.read().clone(),
                         },
                     }
                 }
@@ -2147,10 +2143,6 @@ impl DaemonServer {
                             ))
                             .collect(),
                     },
-                    Err(error) => DaemonResponse::PairedHostError { error },
-                },
-                Ok(DaemonRequest::PairedHostPair { request }) => match self.paired_hosts.pair(request).await {
-                    Ok(host) => DaemonResponse::PairedHostPairOk { host },
                     Err(error) => DaemonResponse::PairedHostError { error },
                 },
                 Ok(DaemonRequest::PairedHostMigrateLegacy { request }) => match self.paired_hosts.migrate_legacy(request).await {
@@ -2574,121 +2566,6 @@ impl DaemonServer {
                 },
                 Ok(DaemonRequest::RemoteIssueSshGrant { attach_public_key }) => {
                     Box::pin(self.issue_ssh_login_grant(attach_public_key)).await
-                }
-                Ok(request @ (DaemonRequest::RemoteCreatePairingCode { .. }
-                    | DaemonRequest::RemoteCreateMachinePairingCode)) => {
-                    let (permission, scope) = match request {
-                        DaemonRequest::RemoteCreatePairingCode { permission } =>
-                            (permission, crate::remote::auth::DeviceAccessScope::Mirror),
-                        DaemonRequest::RemoteCreateMachinePairingCode =>
-                            (Some(DevicePermission::Control), crate::remote::auth::DeviceAccessScope::Machine),
-                        _ => unreachable!("pairing request pattern"),
-                    };
-                    let perm = permission.unwrap_or(DevicePermission::Control);
-                    let mut auto_configured = false;
-                    let mut config_error = None;
-                    if self.remote_state.relay_pairing.read().is_none() {
-                        let mode = self.remote_state.config.read().mode;
-                        if mode == RemoteNetworkMode::Off {
-                            let relay_url = std::env::var("FERRYX_RELAY_URL")
-                                .ok()
-                                .filter(|s| !s.trim().is_empty())
-                                .or_else(|| self.remote_state.config.read().relay_url.clone())
-                                .or_else(|| Some(crate::remote::relay_server::DEFAULT_RELAY_URL.to_string()));
-                            if let Some(relay_url) = relay_url {
-                                let mut config = self.remote_state.config.read().clone();
-                                config.mode = RemoteNetworkMode::Relay;
-                                config.relay_url = Some(relay_url);
-                                if let Err(e) = self.handle_remote_configure(config).await {
-                                    config_error = Some(e);
-                                } else {
-                                    auto_configured = true;
-                                }
-                            }
-                        }
-                    }
-
-                    if let Some(e) = config_error {
-                        daemon_error(format!("Relay is unreachable or registration failed: {e}"),)
-                    } else {
-                        let is_relay_mode = auto_configured
-                            || self.remote_state.config.read().mode == RemoteNetworkMode::Relay;
-
-                        // In relay mode a code is only redeemable remotely if its PIN was
-                        // registered with the relay, so go through the gateway's single
-                        // pairing coordinator rather than minting a local-only code.
-                        let coordinator = self
-                            .remote_state
-                            .relay_pairing
-                            .read()
-                            .as_ref()
-                            .map(|published| published.coordinator.clone());
-                        match coordinator {
-                            Some(coordinator) => {
-                                match coordinator
-                                    .generate_scoped_pairing(
-                                        std::time::Duration::from_secs(if scope == crate::remote::auth::DeviceAccessScope::Machine { 600 } else { 60 }),
-                                        perm,
-                                        scope,
-                                    )
-                                    .await
-                                {
-                                    Ok(info) => {
-                                        let effective_relay_url = self
-                                            .remote_state
-                                            .config
-                                            .read()
-                                            .relay_url
-                                            .clone()
-                                            .or_else(|| {
-                                                std::env::var("FERRYX_RELAY_URL")
-                                                    .ok()
-                                                    .filter(|s| !s.trim().is_empty())
-                                            })
-                                            .or_else(|| {
-                                                Some(crate::remote::relay_server::DEFAULT_RELAY_URL.to_string())
-                                            });
-                                        DaemonResponse::RemotePairingCodeOk {
-                                            code: info.pin,
-                                            pairing_token: Some(info.pairing_token),
-                                            machine_id: Some(info.machine_id),
-                                            relay_url: effective_relay_url,
-                                        }
-                                    }
-                                    Err(message) => {
-                                        let message = if message.starts_with("Relay is unreachable or registration failed:") {
-                                            message
-                                        } else {
-                                            format!("Relay is unreachable or registration failed: {message}")
-                                        };
-                                        daemon_error(message)
-                                    }
-                                }
-                            }
-                            None if is_relay_mode => daemon_error("Relay is unreachable or registration failed: relay client is not connected".to_string(),),
-                            None => {
-                                match self.remote_state.auth_manager.create_scoped_pairing_code(perm, scope) {
-                                    Ok(code) => {
-                                        let machine_id = if scope == crate::remote::auth::DeviceAccessScope::Machine {
-                                            crate::remote::auth::canonical_identity_dir()
-                                                .ok()
-                                                .and_then(|dir| crate::remote::auth::load_or_generate_machine_identity(&dir).ok())
-                                                .map(|id| id.machine_id)
-                                        } else {
-                                            None
-                                        };
-                                        DaemonResponse::RemotePairingCodeOk {
-                                            code,
-                                            pairing_token: None,
-                                            machine_id,
-                                            relay_url: None,
-                                        }
-                                    }
-                                    Err(error) => daemon_error(error.to_string()),
-                                }
-                            }
-                        }
-                    }
                 }
                 Ok(DaemonRequest::RemoteListDevices) => {
                     let devices = self.remote_state.auth_manager.list_devices();

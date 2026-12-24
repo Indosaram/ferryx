@@ -349,7 +349,7 @@ mod tests {
     fn paired_device(state: &RemoteGatewayState, name: &str) -> String {
         let code = state
             .auth_manager
-            .create_pairing_code(crate::remote::auth::DevicePermission::Control);
+            .issue_mirror_test_grant(crate::remote::auth::DevicePermission::Control);
         let (_, device) = state
             .auth_manager
             .exchange_pairing_code(&code, name)

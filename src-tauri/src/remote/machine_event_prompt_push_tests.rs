@@ -46,7 +46,7 @@ async fn fixture(scope: DeviceAccessScope) -> (Fixture, String) {
         );
         let auth = &owner.remote_state().auth_manager;
         let pin = auth
-            .create_scoped_pairing_code(DevicePermission::Control, scope)
+            .issue_test_grant(DevicePermission::Control, scope)
             .unwrap();
         let (token, _) = auth.exchange_pairing_code(&pin, "prompt-push").unwrap();
         Ok((root, owner, token))
@@ -520,7 +520,7 @@ async fn a_non_owner_socket_never_gets_a_decision_frame_with_its_question() {
     let other_token = {
         let auth = &state.auth_manager;
         let pin = auth
-            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
             .unwrap();
         auth.exchange_pairing_code(&pin, "other-device").unwrap().0
     };

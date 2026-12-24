@@ -26,6 +26,7 @@ import {
   targetFor,
 } from "./herdr-reference-fixtures.mjs";
 import { fillExitedAgentTab } from "./fixtures/exited-agent-tab.mjs";
+import { machineGrantRequest } from "./fixtures/machine-pairing.mjs";
 
 export const REV3_QA_IDS = Object.freeze(["QA-12", "QA-13", "QA-14", "QA-15", "QA-16"]);
 
@@ -1643,16 +1644,15 @@ function gapOrCode(kind, result) {
 
 /**
  * Continuation create is POST /api/v1/sessions, which admits only a Machine-scope
- * Control device. The shared reference-chat token is the Mirror phone
- * (remoteCreatePairingCode). The real continuation client pairs with
- * remoteCreateMachinePairingCode. The bearer stays in memory.
+ * Control device. The continuation client pairs its own device with
+ * a machine grant (remoteIssueSshGrant). The bearer stays in memory.
  */
 async function machineScopeBearer(ctx) {
   const gateway = (ctx.gateways || []).find((entry) => entry && entry.controlTransport && entry.url);
   if (!gateway) {
     return {
       ok: false,
-      reason: "continuation create requires a Machine-scope device; this run has no daemon control transport for remoteCreateMachinePairingCode",
+      reason: "continuation create requires a Machine-scope device; this run has no daemon control transport for remoteIssueSshGrant",
     };
   }
   let control = null;
@@ -1660,15 +1660,15 @@ async function machineScopeBearer(ctx) {
     control = await connectDaemonControl(gateway.controlTransport, {
       timeoutMs: ctx.args && ctx.args.timeoutMs ? ctx.args.timeoutMs : 15000,
     });
-    const pinResponse = await control.call({ type: "remoteCreateMachinePairingCode" });
-    if (!pinResponse || pinResponse.type !== "remotePairingCodeOk" || !/^\d{6}$/.test(String(pinResponse.code || ""))) {
-      return { ok: false, reason: "remoteCreateMachinePairingCode did not mint a machine pairing code" };
+    const issued = await control.call(machineGrantRequest());
+    if (!issued || issued.type !== "remoteSshGrantOk") {
+      return { ok: false, reason: "remoteIssueSshGrant did not issue a machine grant" };
     }
     const response = await fetch(String(gateway.url).replace(/\/+$/, "") + "/api/v1/pair/exchange", {
       method: "POST",
       headers: { accept: "application/json", "content-type": "application/json" },
       body: JSON.stringify({
-        code: String(pinResponse.code),
+        code: issued.grant.pairingToken,
         deviceName: "herdr-qa16-machine",
         installationId: "herdr-qa16-" + randomUUID(),
       }),

@@ -19,7 +19,7 @@ async fn conflict_holder_wire(holder: Holder) {
         let code = fixture
             .state
             .auth_manager
-            .create_scoped_pairing_code(
+            .issue_test_grant(
                 DevicePermission::Control,
                 crate::remote::DeviceAccessScope::Machine,
             )

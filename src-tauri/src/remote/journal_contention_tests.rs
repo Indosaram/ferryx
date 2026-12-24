@@ -36,7 +36,7 @@ async fn journal_writer_preserves_real_machine_socket_attachment() {
             .unwrap();
         let pin = state
             .auth_manager
-            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
             .unwrap();
         let (token, _) = state
             .auth_manager
@@ -379,7 +379,7 @@ async fn contention(mutation: bool, revoke: bool, expire: bool) {
         );
         let auth = &server.remote_state().auth_manager;
         let pin = auth
-            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
             .unwrap();
         let (token, device) = auth
             .exchange_pairing_code(&pin, "journal-contention")

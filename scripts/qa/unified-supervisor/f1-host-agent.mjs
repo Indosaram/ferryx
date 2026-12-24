@@ -37,6 +37,7 @@ import { homedir, hostname } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { runAccountLogin } from '../fixtures/machine-pairing.mjs';
 import { readAppends } from './f1-agent-link.mjs';
 import { captureIdentity, daemonGroupAlive, mapRecordedIdentity, observeIdentity, paneTeardownState, teardownIdentityGroup, waitIdentityExit } from './f1-process-identity.mjs';
 
@@ -299,6 +300,14 @@ const ops = {
     persist('daemons.jsonl', record);
     await waitUntil(dirname(socketPath), () => existsSync(socketPath), deadlineMs, 'target daemon socket');
     return { ...record, socket: socketPath, log: join(root, 'data', 'logs', 'daemon.log') };
+  },
+
+  // Signs this computer in to the run's account; the runner opens the mailed link meanwhile.
+  async accountLogin({ ferryxCli, email, origin }) {
+    if (!isAbsolute(ferryxCli)) throw fail('CONFIG_INVALID', 'ferryxCli must be absolute');
+    const code = await runAccountLogin({ cli: ferryxCli, env: state.env, cwd: state.runRoot, email, origin });
+    const { machineId } = JSON.parse(readFileSync(join(state.runRoot, 'data', 'remote', 'identity.json'), 'utf8'));
+    return { code, machineId };
   },
 
   // The fixture pane mode for the next pane this computer's daemon starts by any path (the

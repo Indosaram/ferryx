@@ -127,7 +127,7 @@ describe("remote settings follow-ups", () => {
     render(<MachineDrawer content={pairedContent({ signedIn: false, onRepair })} error={null} onClose={vi.fn()} returnFocusTo={() => null} />);
     const repair = screen.getByRole("button", { name: "Re-pair Build Box" });
     expect(repair).toBeDisabled();
-    expect(repair).toHaveAccessibleDescription("Sign in to re-pair.");
+    expect(repair).toHaveAccessibleDescription("Sign in to add this machine again.");
     fireEvent.click(repair);
     expect(onRepair).not.toHaveBeenCalled();
   });

@@ -268,7 +268,7 @@ mod tests {
             let pin = fixture
                 .state
                 .auth_manager
-                .create_scoped_pairing_code(permission, scope)
+                .issue_test_grant(permission, scope)
                 .unwrap();
             let (token, _) = fixture
                 .state
@@ -310,7 +310,7 @@ mod tests {
         let view_pin = fixture
             .state
             .auth_manager
-            .create_pairing_code(DevicePermission::View);
+            .issue_mirror_test_grant(DevicePermission::View);
         let (view_token, _) = fixture
             .state
             .auth_manager

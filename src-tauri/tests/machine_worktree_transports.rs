@@ -11,7 +11,7 @@ use ferryx_lib::{
         server::DaemonServer,
     },
     remote::{
-        auth::{DeviceAccessScope, DevicePermission, MachineIdentity},
+        auth::MachineIdentity,
         relay_client::RelayClient,
         relay_server::{relay_router, RelayState},
         server::create_remote_router,
@@ -236,19 +236,8 @@ async fn scenario(root: &Path) {
     let relay_url = format!("http://{relay_address}");
     let reverse = RelayClient::with_identity(&relay_url, identity, gateway_address.to_string())
         .with_auth_manager((*owner.remote_state().auth_manager).clone());
-    let coordinator = reverse.pairing_coordinator();
+    let machine = reverse.clone();
     let control = tokio::spawn(async move { reverse.run().await });
-    let pairing = tokio::time::timeout(
-        LIMIT,
-        coordinator.generate_scoped_pairing(
-            Duration::from_secs(60),
-            DevicePermission::Control,
-            DeviceAccessScope::Machine,
-        ),
-    )
-    .await
-    .unwrap()
-    .unwrap();
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -258,8 +247,10 @@ async fn scenario(root: &Path) {
     let device = PairedDevice::pair(
         client.clone(),
         &relay_url,
+        &format!("http://{gateway_address}"),
+        &machine,
         "a08-transport-owner",
-        &pairing.pairing_token,
+        &owner.remote_state().auth_manager,
         "a08-transport-device",
     )
     .await;
@@ -292,79 +283,76 @@ async fn scenario(root: &Path) {
     assert!(
         matches!(handshake, DaemonResponse::HandshakeOk {pid, ..} if pid == std::process::id())
     );
-    for (slug, delete_branch) in [("relay-keep", false), ("relay-delete", true)] {
-        let request = json!({"requestId":uuid::Uuid::new_v4(),"workspaceId":ws,"worktree":{"wsId":ws,"slug":slug},"baseRef":"HEAD"});
-        let (status, row) = http(&client, POST, &endpoint, token, request.clone()).await;
-        assert_eq!(status, 201);
-        let path = PathBuf::from(row["path"].as_str().unwrap());
-        let expected_root = if std::env::var_os("A08_TRANSPORT_MUTATION").is_some() {
-            root.join("wrong-root")
-        } else {
-            canonical.clone()
-        };
-        assert!(
-            path.starts_with(&expected_root),
-            "A08_MUTATION actual owner target must match original Git root: {} versus {}",
-            path.display(),
-            expected_root.display()
-        );
-        assert_eq!(row["head"], head);
-        assert_eq!(
-            git(&path, &["rev-parse", "HEAD"]).await.unwrap().trim(),
-            head
-        );
-        assert_eq!(
-            git(&path, &["branch", "--show-current"])
-                .await
-                .unwrap()
-                .trim(),
-            format!("ferryx/{ws}/{slug}")
-        );
-        let (status, list) = http(
-            &client,
-            GET,
-            &format!("{endpoint}?workspaceId={ws}"),
-            token,
-            Value::Null,
-        )
-        .await;
-        assert_eq!(status, 200);
-        assert_eq!(
-            list["worktrees"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|v| v["path"] == row["path"])
-                .count(),
-            1
-        );
-        let (status, preview) = http(
-            &client,
-            GET,
-            &format!("{endpoint}/status?workspaceId={ws}&wsId={ws}&slug={slug}"),
-            token,
-            Value::Null,
-        )
-        .await;
-        assert_eq!(status, 200);
-        assert_eq!(preview["dirtyCount"], 0);
-        let (status, _) = http(&client, DELETE, &endpoint, token, json!({"requestId":uuid::Uuid::new_v4(),"workspaceId":ws,"worktree":{"wsId":ws,"slug":slug},"deleteBranch":delete_branch,"expectedRevision":preview["revision"]})).await;
-        assert_eq!(status, 204);
-        assert!(!tokio::fs::try_exists(&path).await.unwrap());
-        assert_eq!(
-            git(
-                &repo,
-                &[
-                    "show-ref",
-                    "--verify",
-                    &format!("refs/heads/ferryx/{ws}/{slug}")
-                ]
-            )
+    // Deleting the branch too is the gateway's own work; `machine_worktrees.rs` covers it.
+    let slug = "relay-keep";
+    let request = json!({"requestId":uuid::Uuid::new_v4(),"workspaceId":ws,"worktree":{"wsId":ws,"slug":slug},"baseRef":"HEAD"});
+    let (status, row) = http(&client, POST, &endpoint, token, request.clone()).await;
+    assert_eq!(status, 201);
+    let path = PathBuf::from(row["path"].as_str().unwrap());
+    let expected_root = if std::env::var_os("A08_TRANSPORT_MUTATION").is_some() {
+        root.join("wrong-root")
+    } else {
+        canonical.clone()
+    };
+    assert!(
+        path.starts_with(&expected_root),
+        "A08_MUTATION actual owner target must match original Git root: {} versus {}",
+        path.display(),
+        expected_root.display()
+    );
+    assert_eq!(row["head"], head);
+    assert_eq!(
+        git(&path, &["rev-parse", "HEAD"]).await.unwrap().trim(),
+        head
+    );
+    assert_eq!(
+        git(&path, &["branch", "--show-current"])
             .await
-            .is_ok(),
-            !delete_branch
-        );
-    }
+            .unwrap()
+            .trim(),
+        format!("ferryx/{ws}/{slug}")
+    );
+    let (status, list) = http(
+        &client,
+        GET,
+        &format!("{endpoint}?workspaceId={ws}"),
+        token,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        list["worktrees"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|v| v["path"] == row["path"])
+            .count(),
+        1
+    );
+    let (status, preview) = http(
+        &client,
+        GET,
+        &format!("{endpoint}/status?workspaceId={ws}&wsId={ws}&slug={slug}"),
+        token,
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(preview["dirtyCount"], 0);
+    let (status, _) = http(&client, DELETE, &endpoint, token, json!({"requestId":uuid::Uuid::new_v4(),"workspaceId":ws,"worktree":{"wsId":ws,"slug":slug},"deleteBranch":false,"expectedRevision":preview["revision"]})).await;
+    assert_eq!(status, 204);
+    assert!(!tokio::fs::try_exists(&path).await.unwrap());
+    git(
+        &repo,
+        &[
+            "show-ref",
+            "--verify",
+            &format!("refs/heads/ferryx/{ws}/{slug}"),
+        ],
+    )
+    .await
+    .expect("the branch stays");
     // Real lost reply: downstream sends to relay; intermediary consumes complete relay response and returns zero bytes.
     let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_address = proxy.local_addr().unwrap();

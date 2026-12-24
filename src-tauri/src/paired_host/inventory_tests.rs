@@ -799,8 +799,8 @@ fn standalone_unenrolled_attach_row_loads_and_preserves_empty_epoch() {
     let root = fixture();
     let mut store = Inventory::open(root.path()).unwrap();
     let row = store
-        .pair_attached(&pairing("pin-unenrolled"), None, ssh_grant_attach())
-        .expect("standalone PIN pairing without account enrollment must persist");
+        .pair_attached(&pairing("ssh-unenrolled"), None, ssh_grant_attach())
+        .expect("standalone pairing without account enrollment must persist");
     drop(store);
     let mut reopened = Inventory::open(root.path()).expect("reopen standalone unenrolled row");
     let lease = reopened.capture(&row.host_id, row.generation).unwrap();

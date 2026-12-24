@@ -159,16 +159,6 @@ fn browser_on_a_headless_tab_goes_through_the_daemon() {
 }
 
 #[test]
-fn pairing_guidance_names_the_joining_machine() {
-    assert_shared(
-        &["pair", "--generate-pin"],
-        2,
-        Stderr,
-        "run `ferryx-cli account enroll --code <code>` on the machine that should join",
-    );
-}
-
-#[test]
 fn internal_modes_reach_their_own_handlers() {
     #[cfg(feature = "remote-desktop")]
     assert_shared(&["rd-host", "--bogus"], 2, Stderr, "ferryx rd-host");

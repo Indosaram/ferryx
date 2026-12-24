@@ -10,8 +10,7 @@ use crate::daemon::{
     protocol::{DaemonStreamMessage, PairedDagBinding},
     server::DaemonServer,
 };
-use crate::paired_host::service::{PairRequest, PairedHostService, Secret};
-use crate::remote::auth::{DeviceAccessScope, DevicePermission};
+use crate::paired_host::service::PairedHostService;
 use std::{path::Path, sync::Arc, time::Duration};
 
 const CHECKPOINT: &str =
@@ -27,8 +26,8 @@ struct Fixture {
     desktop: Arc<DaemonServer>,
     client: DaemonClient,
     host_state: Arc<crate::remote::state::RemoteGatewayState>,
-    coordinator: crate::remote::relay_client::PairingCoordinator,
     origin: String,
+    paired_service: PairedHostService,
     socket: std::path::PathBuf,
 }
 
@@ -84,23 +83,17 @@ impl Fixture {
         })
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let coordinator = host_state
-            .relay_pairing
-            .read()
-            .as_ref()
-            .map(|pairing| pairing.coordinator.clone())
-            .ok_or_else(|| anyhow::anyhow!("relay coordinator not published"))?;
 
         let desktop_data = root.join("desktop");
+        let paired_service = PairedHostService::open_test_loopback(desktop_data.clone());
         let desktop = ferryx_foundation::blocking::run_blocking({
-            let desktop_data = desktop_data.clone();
+            let paired_service = paired_service.clone();
             move || {
                 let mut server = DaemonServer::new_with_paths(
                     Some(desktop_data.join("config")),
                     Some(desktop_data.join("auth")),
                 );
-                server
-                    .set_paired_hosts_for_test(PairedHostService::open_test_loopback(desktop_data));
+                server.set_paired_hosts_for_test(paired_service);
                 Ok(Arc::new(server))
             }
         })
@@ -129,31 +122,20 @@ impl Fixture {
             desktop,
             client,
             host_state,
-            coordinator,
             origin,
+            paired_service,
             socket,
         })
     }
 
-    /// Pairs the desktop with the host using a real machine-scope pairing code.
+    /// Pairs the desktop with the host using a real machine-scope grant.
     async fn pair(&self) -> anyhow::Result<crate::paired_host::inventory::HostView> {
-        let issued = self
-            .coordinator
-            .generate_scoped_pairing(
-                Duration::from_secs(60),
-                DevicePermission::Control,
-                DeviceAccessScope::Machine,
-            )
-            .await
-            .map_err(anyhow::Error::msg)?;
-        self.client
-            .paired_host_pair(PairRequest {
-                relay_origin: self.origin.clone(),
-                pin: Secret(issued.pin),
-                display_label: "dag fixture host".into(),
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!(e.code))
+        crate::paired_host::test_e2e_relay::pair_gateway(
+            &self.paired_service,
+            &self.host_state,
+            &self.origin,
+        )
+        .await
     }
 
     async fn close(mut self) -> anyhow::Result<()> {

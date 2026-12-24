@@ -8,6 +8,7 @@ import { attemptDir, vaultEnv, vaultLayout } from './isolation.mjs';
 import { appendPresenceOutcomes, writePresenceScript } from './presence.mjs';
 import { CANARY, countCanary, evidenceRecord } from './receipt.mjs';
 import { scenarioById } from './scenarios.mjs';
+import { accountRelayEnv, addAccountMachine, enrollMachine, machineGrantRequest, runAccountLogin } from '../../fixtures/machine-pairing.mjs';
 
 export function replyCode(reply) {
   return reply?.error?.code ?? reply?.code ?? null;
@@ -157,11 +158,9 @@ async function freeLoopbackPort() {
 /**
  * A loopback `ferryx-relay`, plus a bounded wait on its own readiness line.
  *
- * `paired_host/service.rs` `pair_inner` always addresses a host the way the relay does —
- * `host_key(origin, machine)` = `{origin}/host/<machine>` (`inventory.rs:328-342`) — and A's own
- * gateway serves no `/host/<machine>/...` route; only the relay does (`relay_server.rs`). So the
- * pairing origin must be a relay, exactly as `scripts/qa/unified-supervisor/scenarios.mjs`
- * remote-delivery does it.
+ * It serves the account both daemons sign in to (`FERRYX_ACCOUNT_DATA_DIR`, file mailer) and the
+ * attach tunnel between them, as `scripts/qa/unified-supervisor/scenarios.mjs` remote-delivery
+ * does it.
  *
  * The binary is expected beside `ferryx` in `--bin-dir`; the run script copies it there.
  */
@@ -172,6 +171,7 @@ function startLoopbackRelay({ binaries, layout, token, timeoutMs = 60_000 }) {
       + 'so the run needs ferryx-relay (built with `--features server`) copied beside ferryx and ferryx-cli');
   }
   const port = layout.port;
+  const accountDataDir = path.join(layout.data, 'relay-account');
   const relayUrl = `http://127.0.0.1:${port}`;
   const logFile = path.join(layout.logs, 'relay.log');
   mkdirSync(path.dirname(logFile), { recursive: true });
@@ -184,13 +184,7 @@ function startLoopbackRelay({ binaries, layout, token, timeoutMs = 60_000 }) {
       ...process.env,
       FERRYX_DEPLOYMENT_MODE: 'selfhost',
       FERRYX_RELAY_MACHINE_TOKENS: token,
-      FERRYX_ACCOUNT_DATA_DIR: path.join(layout.data, 'relay-account'),
-      // A PIN-paired host reaches its peer over the relay's plaintext proxy routes, which a relay
-      // refuses by default (E2E_REQUIRED). The product's own PIN-pairing fixtures opt out the
-      // same way (`set_require_e2e(false)`, daemon/server.rs, paired_host/process_tests.rs). The
-      // lease secret itself still travels sealed to the remote's attach key, so this exercises
-      // the seal, not the transport.
-      FERRYX_RELAY_REQUIRE_E2E: '0',
+      ...accountRelayEnv(`http://127.0.0.1:${port}`, accountDataDir),
       RUST_LOG: 'info',
     },
     stdio: ['ignore', fd, fd],
@@ -202,6 +196,7 @@ function startLoopbackRelay({ binaries, layout, token, timeoutMs = 60_000 }) {
     relayUrl,
     logFile,
     token,
+    accountDataDir,
     pid: child.pid,
     async stop() {
       if (child.exitCode !== null || child.signalCode !== null) return 'already-exited';
@@ -322,9 +317,7 @@ export function scenarioRemoteLease(context) {
     const describe = (reply) => (reply?.error ? `error ${reply.error.message}` : `code ${replyCode(reply) ?? '(none)'}`);
     try {
       // ---- the loopback relay the pairing and every paired operation travel through ----
-      // `pair_inner` posts `{origin}/api/v1/pair/exchange` and then authenticates against
-      // `{origin}/host/<machine>/api/v1/capabilities`; only ferryx-relay serves `/host/<machine>/...`,
-      // so a direct gateway origin is structurally unusable here.
+      // It also serves the account both daemons sign in to.
       relay = startLoopbackRelay({
         binaries: context.binaries,
         layout: { ...context.plan.layout, port: await freeLoopbackPort() },
@@ -341,13 +334,18 @@ export function scenarioRemoteLease(context) {
       a.env = { ...a.env, FERRYX_ALLOW_INSECURE_RELAY: '1', FERRYX_MACHINE_TOKEN: machineToken, FERRYX_RELAY_URL: relayUrl };
       await start(a);
       const aSocket = daemonSocketPath(a.layout.runtime);
+      const enroll = (peer) => enrollMachine({
+        accountDataDir: relay.handle.accountDataDir,
+        login: () => runAccountLogin({ cli: context.binaries.cli, env: peer.env, cwd: peer.layout.root, email: 'f3-owner@example.invalid', origin: relayUrl }),
+      });
+      await enroll(a);
       const configured = await daemonRequest(aSocket, {
         type: 'remoteConfigure',
         config: { mode: 'relay', port: a.port, allowControl: true, relayUrl },
       });
       io.capture('gateway-config.json', configured);
       if (configured.type !== 'remoteConfigureOk') throw new Error(`A gateway did not start in relay mode: ${JSON.stringify(configured)}`);
-      // A gateway can only take a pairing exchange once its relay control channel is up.
+      // A gateway can only redeem an account grant once its relay control channel is up.
       const connected = await waitForLogLine(path.join(a.layout.data, 'logs', 'daemon.log'), 'relay control channel connected');
       io.capture('relay-control.txt', `relay control channel connected after ${connected.elapsedMs}ms\n`);
       const status = await daemonRequest(aSocket, { type: 'remoteGetStatus' });
@@ -387,31 +385,20 @@ export function scenarioRemoteLease(context) {
         + `pin key present=${existsSync(pinKeyFile)} (${pinKeyFile})\n`
         + `pin file present=${existsSync(path.join(a.layout.vaultHome, 'remote-exec-pins.toml'))}\n`);
 
-      // ---- B pairs to A through the relay, which is what binds B's attach key to the device ----
-      // B sends its own client attach key with the PIN (paired_host/service.rs `pair_inner`), and A
-      // binds it to a machine-scope device (remote/server.rs PairExchangeRequest.attach_public_key).
+      // ---- B adds A from their account, which is what binds B's attach key to the device ----
       const b = await remoteLeasePeer(context, 'b');
       peers.push(b);
       b.env = { ...b.env, FERRYX_ALLOW_INSECURE_RELAY: '1' };
       await start(b);
       const bSocket = daemonSocketPath(b.layout.runtime);
-      const minted = await daemonRequest(aSocket, { type: 'remoteCreateMachinePairingCode' });
-      io.capture('pairing-code.json', { type: minted.type, code: 'omitted', machineId: minted.machineId ?? null, relayUrl: minted.relayUrl ?? null });
-      if (typeof minted.code !== 'string') throw new Error(`A did not issue a machine pairing code: ${JSON.stringify(minted)}`);
-      const paired = await daemonRequest(bSocket, {
-        type: 'pairedHostPair',
-        request: { relayOrigin: relayUrl, pin: minted.code, displayLabel: 'F3-11 remote' },
-      });
-      io.capture('b-pairing.json', {
-        type: paired.type ?? null, code: replyCode(paired), error: paired.error ?? null,
-        hostId: paired.host?.hostId ?? null, machineId: paired.host?.machineId ?? null,
-        grantScope: paired.host?.grantScope ?? null, generation: paired.host?.generation ?? null,
-      });
-      if (paired.type !== 'pairedHostPairOk') throw new Error(`B could not pair to A through ${relayUrl}: ${JSON.stringify(paired)}\n${tails()}`);
+      await enroll(b);
+      const { machineId } = JSON.parse(readFileSync(path.join(a.layout.data, 'remote', 'identity.json'), 'utf8'));
+      const host = await addAccountMachine((request) => daemonRequest(bSocket, request), machineId)
+        .catch((error) => { throw new Error(`B could not add A through ${relayUrl}: ${error.message}\n${tails()}`); });
+      io.capture('b-pairing.json', { hostId: host.hostId, machineId, grantScope: host.grantScope, generation: host.generation });
       // `FERRYX_VAULT_REMOTE_MASTER` names the inventory host id: `PairedMasterLeaseClient::
       // from_inventory` matches `view.host_id`, not the machine id.
-      const hostIdForMaster = paired.host?.hostId;
-      if (typeof hostIdForMaster !== 'string' || !hostIdForMaster) throw new Error(`pair reply carried no host id: ${JSON.stringify(paired.host)}`);
+      const hostIdForMaster = host.hostId;
 
       // The device A issued to B: its id is what the lease route compares, and the key it carries
       // is the one the sealed grant must be addressed to.
@@ -426,7 +413,7 @@ export function scenarioRemoteLease(context) {
       // vaultRemoteLeaseV1 (remote/server.rs get_capabilities).
       const peerCaps = await daemonRequest(bSocket, {
         type: 'pairedHostOperation',
-        request: { hostId: hostIdForMaster, generation: paired.host?.generation, operation: { kind: 'capabilities' } },
+        request: { hostId: hostIdForMaster, generation: host.generation, operation: { kind: 'capabilities' } },
       });
       io.capture('a-capabilities-seen-by-b.json', peerCaps);
 
@@ -480,7 +467,7 @@ export function scenarioRemoteLease(context) {
         // to record the code A actually answered.
         const direct = await daemonRequest(daemonSocketPath(b.layout.runtime), {
           type: 'pairedHostOperation',
-          request: { hostId: hostIdForMaster, generation: paired.host?.generation,
+          request: { hostId: hostIdForMaster, generation: host.generation,
             operation: { kind: 'vaultLeaseRequest', request: leaseRequest } },
         }).catch((error) => ({ error: error.message }));
         io.capture('lease-direct.json', direct);
@@ -569,7 +556,7 @@ export function scenarioRemoteLease(context) {
       // after the 30 s cache window would.
       const capsAfter = await daemonRequest(bSocket, {
         type: 'pairedHostOperation',
-        request: { hostId: hostIdForMaster, generation: paired.host?.generation, operation: { kind: 'capabilities' } },
+        request: { hostId: hostIdForMaster, generation: host.generation, operation: { kind: 'capabilities' } },
       });
       io.capture('a-capabilities-without-broker.json', capsAfter);
       const advertised = JSON.stringify(capsAfter).includes('vaultRemoteLeaseV1');
@@ -658,11 +645,11 @@ export function scenarioDeviceSync(context) {
       io.capture('gateway-status.json', status);
       if (status.status?.port !== Number(a.env.FERRYX_QA_GATEWAY_PORT)) throw new Error('QA gateway port override was not honored');
       const origin = `http://127.0.0.1:${status.status.port}`;
-      const pairing = await daemonRequest(aSocket, { type: 'remoteCreateMachinePairingCode' });
-      if (!pairing.code) throw new Error('A did not issue machine-scope pairing code');
-      const paired = await call(`${origin}/api/v1/pair/exchange`, { code: pairing.code, deviceName: 'F3-12 joiner' });
+      const issued = await daemonRequest(aSocket, machineGrantRequest());
+      if (!issued.grant?.pairingToken) throw new Error('A did not issue a machine grant');
+      const paired = await call(`${origin}/api/v1/pair/exchange`, { code: issued.grant.pairingToken, deviceName: 'F3-12 joiner' });
       if (typeof paired.token !== 'string' || paired.device?.accessScope !== 'machine') throw new Error('pairing did not return a machine bearer');
-      io.capture('pairing.txt', 'Machine Control bearer obtained by remoteCreateMachinePairingCode + /api/v1/pair/exchange; bearer omitted.\n');
+      io.capture('pairing.txt', 'Machine Control bearer obtained by remoteIssueSshGrant + /api/v1/pair/exchange; bearer omitted.\n');
       // A transparent loopback observer forwards real product HTTP bytes. Count every sync
       // request, including snapshot reads, before forwarding; mismatched confirmation must send none.
       proxy = createServer((incoming, outgoing) => {

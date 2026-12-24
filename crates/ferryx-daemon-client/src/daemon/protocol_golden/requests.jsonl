@@ -9,7 +9,6 @@
 {"type":"pairedHostOperation","request":{"hostId":"h","generation":"2","operation":{"kind":"session","sessionId":"s","daemonEpoch":"7"}}}
 {"type":"pairedHostRead","request":{"hostId":"h","generation":"2"}}
 {"type":"pairedHostSshRoute","host":{"os":"linux","id":"h1","label":"Box","hostname":"box.local","username":"dev","port":22,"identityFile":"/k","jumpHost":"j","source":"manual","authMethod":"key","disabled":false,"shell":"zsh"}}
-{"type":"pairedHostPair","request":{"relayOrigin":"https://r","pin":"123456","displayLabel":"d"}}
 {"type":"pairedHostMigrateLegacy","request":{"relayOrigin":"https://r","machineId":"m","displayLabel":"d","deviceToken":"t"}}
 {"type":"pairedHostRedeemGrant","request":{"relayOrigin":"https://r","machineId":"m","displayLabel":"d","pairingToken":"t","machineAttachPublicKey":"k","enrollmentEpoch":"e","accountSessionToken":"a"}}
 {"type":"pairedHostForget","hostId":"h","expectedGeneration":"2"}

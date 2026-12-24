@@ -63,10 +63,9 @@ pub struct RemoteServerHandle {
     // handles are not required for correctness, only to avoid detached-task
     // warnings and to make the fan-out explicit at the call site.
     pub(super) _extra_shutdown_txs: Vec<tokio::sync::oneshot::Sender<()>>,
-    /// State this handle published a pairing coordinator into, if any, plus the
-    /// coordinator's identity. Retained so stopping clears its own coordinator and
-    /// leaves a newer owner's in place.
-    pub(super) published_pairing: Option<(Arc<RemoteGatewayState>, u64)>,
+    /// State this handle published its relay client into, if any, plus that publication's
+    /// epoch. Retained so stopping clears its own client and leaves a newer owner's in place.
+    published_relay: Option<(Arc<RemoteGatewayState>, u64)>,
     /// Every socket this gateway listens on, closed by `stop` itself.
     pub(super) listeners: Vec<GatewayListener>,
     pub gate_status: DirectGatewayGateStatus,
@@ -134,12 +133,12 @@ impl axum::serve::Listener for GatewayListener {
 }
 
 impl RemoteServerHandle {
-    /// Prepare a replacement without changing the active listener or relay publication.
-    pub(crate) async fn prepare_relay(
-        state: Arc<RemoteGatewayState>,
+    /// Everything a relay start needs from the configuration and this machine, checked without
+    /// touching the running gateway: the relay origin and the machine identity.
+    pub(crate) async fn check_relay(
+        state: &Arc<RemoteGatewayState>,
         relay_url: Option<&str>,
-        address: SocketAddr,
-    ) -> Result<crate::remote::relay_client::RelayClient, String> {
+    ) -> Result<(String, crate::remote::auth::MachineIdentity), String> {
         let url = relay_url
             .map(str::trim)
             .filter(|url| !url.is_empty())
@@ -149,9 +148,19 @@ impl RemoteServerHandle {
             crate::remote::relay_client::is_insecure_relay_allowed(),
         )
         .map_err(|error| format!("Invalid relay configuration: {error}"))?;
-        let identity = load_gateway_identity(Arc::clone(&state))
+        let identity = load_gateway_identity(Arc::clone(state))
             .await
             .map_err(|_| "Machine identity unavailable".to_string())?;
+        Ok((url.to_owned(), identity))
+    }
+
+    /// Prepare a replacement without changing the active listener or relay publication.
+    pub(crate) async fn prepare_relay(
+        state: Arc<RemoteGatewayState>,
+        relay_url: Option<&str>,
+        address: SocketAddr,
+    ) -> Result<crate::remote::relay_client::RelayClient, String> {
+        let (url, identity) = Self::check_relay(&state, relay_url).await?;
         let client = match std::env::var("FERRYX_MACHINE_TOKEN")
             .ok()
             .filter(|token| !token.trim().is_empty())
@@ -183,14 +192,11 @@ impl RemoteServerHandle {
         if let Some(ref task) = prev_task {
             task.abort();
         }
-        let epoch = crate::remote::state::RELAY_PAIRING_EPOCH
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        *state.relay_pairing.write() = Some(crate::remote::state::PublishedPairing {
-            coordinator: client.pairing_coordinator(),
-            epoch,
-        });
+        let epoch =
+            crate::remote::state::RELAY_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *state.relay_epoch.write() = Some(epoch);
         *state.relay_client.write() = Some(client.clone());
-        self.published_pairing = Some((state, epoch));
+        self.published_relay = Some((state, epoch));
         crate::hub_runtime::note_relay_published();
         self.relay_task = Some(ferryx_foundation::task::spawn(
             async move { client.run().await },
@@ -211,12 +217,11 @@ impl RemoteServerHandle {
         if let Some(ref t) = task {
             t.abort();
         }
-        // A stopped relay must not leave a dead coordinator selected for pairing:
-        // requests would fail with "Relay registration channel closed" instead of
-        // falling back to local pairing. Only clear our own publication.
-        if let Some((state, epoch)) = self.published_pairing.take() {
-            let mut slot = state.relay_pairing.write();
-            if slot.as_ref().is_some_and(|current| current.epoch == epoch) {
+        // A stopped relay must not stay published as the live one. Only clear our own
+        // publication.
+        if let Some((state, epoch)) = self.published_relay.take() {
+            let mut slot = state.relay_epoch.write();
+            if *slot == Some(epoch) {
                 *slot = None;
                 *state.relay_client.write() = None;
             }
@@ -229,6 +234,35 @@ impl RemoteServerHandle {
             let _ = tx.send(());
         }
         task
+    }
+
+    /// [`Self::stop`] that returns once the relay client ended and every address this gateway
+    /// listened on can be bound again. Answers those addresses.
+    pub(crate) async fn stop_and_release(self) -> Vec<SocketAddr> {
+        let addresses: Vec<_> = self.listeners.iter().map(|l| l.local_addr).collect();
+        if let Some(relay_task) = self.stop() {
+            // Aborted by `stop`: a cancellation is the expected outcome.
+            let _ = relay_task.await;
+        }
+        wait_until_released(&addresses).await;
+        addresses
+    }
+}
+
+/// Waits until no listener holds any of `addresses`. Our own sockets are closed by then, but a
+/// child process forked meanwhile keeps a copy until its exec. An address another program holds
+/// is given up after a few seconds; the bind that follows reports it.
+pub(crate) async fn wait_until_released(addresses: &[SocketAddr]) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    for address in addresses {
+        while tokio::time::Instant::now() < deadline {
+            match tokio::net::TcpListener::bind(address).await {
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                _ => break,
+            }
+        }
     }
 }
 
@@ -264,7 +298,10 @@ pub(super) async fn bind_and_serve(
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
     let epoch = track_bound_address.then(|| {
-        *state.bound_address.write() = Some(local_addr.to_string());
+        // Held over the epoch change, so a previous listener that is just ending either clears
+        // its own address before this one is published or sees the new epoch and clears nothing.
+        let mut bound_address = state.bound_address.write();
+        *bound_address = Some(local_addr.to_string());
         state
             .primary_listener_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -293,14 +330,15 @@ pub(super) async fn bind_and_serve(
         .await
         .ok();
 
-        if epoch.is_some_and(|epoch| {
-            state_clone
-                .primary_listener_epoch
-                .load(std::sync::atomic::Ordering::SeqCst)
-                == epoch
-        }) {
+        let Some(epoch) = epoch else { return };
+        let mut bound_address = state_clone.bound_address.write();
+        if state_clone
+            .primary_listener_epoch
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == epoch
+        {
+            *bound_address = None;
             *state_clone.is_running.write() = false;
-            *state_clone.bound_address.write() = None;
             // The gateway is no longer serving, so it must stop advertising itself: a stale
             // origin would send every later attach into a refused connect before the relay
             // fallback ran.
@@ -587,7 +625,7 @@ pub(super) async fn start_remote_server_inner(
         lease_wiring,
     );
 
-    let mut published_pairing: Option<(Arc<RemoteGatewayState>, u64)> = None;
+    let mut published_relay: Option<(Arc<RemoteGatewayState>, u64)> = None;
     let relay_task = relay_url
         .filter(|_| config.mode == RemoteNetworkMode::Relay)
         .map(|url| {
@@ -611,15 +649,10 @@ pub(super) async fn start_remote_server_inner(
             let client = client
                 .with_auth_manager((*state.auth_manager).clone())
                 .with_fallback_urls(crate::remote::relay_client::fallback_relay_urls_from_env());
-            // Publish the one relay pairing authority so daemon/GUI pairing registers
-            // its PIN with the relay instead of minting a local-only code.
-            let epoch = crate::remote::state::RELAY_PAIRING_EPOCH
+            let epoch = crate::remote::state::RELAY_EPOCH
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            *state.relay_pairing.write() = Some(crate::remote::state::PublishedPairing {
-                coordinator: client.pairing_coordinator(),
-                epoch,
-            });
-            published_pairing = Some((Arc::clone(&state), epoch));
+            *state.relay_epoch.write() = Some(epoch);
+            published_relay = Some((Arc::clone(&state), epoch));
             *state.relay_client.write() = Some(client.clone());
             // The hub's lease client binds to this relay (it may have started without one).
             crate::hub_runtime::note_relay_published();
@@ -635,7 +668,7 @@ pub(super) async fn start_remote_server_inner(
         RemoteServerHandle {
             shutdown_tx,
             relay_task,
-            published_pairing,
+            published_relay,
             _extra_shutdown_txs: extra_shutdown_txs,
             listeners,
             gate_status,

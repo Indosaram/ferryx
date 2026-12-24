@@ -105,7 +105,7 @@ remains alive. Stopping the daemon or rebooting its host can end live PTYs.
 | Mobile terminal | Custom DOM grid, no xterm.js dependency | `ui/src/remote/` |
 | Off-LAN access | Configurable outbound relay tunnel; no inbound SSH port or public IP required | `src-tauri/src/remote/` |
 | Paired machine path | Relay first; a live session upgrades to a direct QUIC path (UDP, IPv4) when both sides trust each other, and falls back to the relay on loss | `src-tauri/src/paired_host/`, `src-tauri/src/terminal/paired_runtime.rs` |
-| Relay encryption | Relay traffic is end-to-end encrypted with `Noise_IK_25519_ChaChaPoly_BLAKE2s`, and the relay refuses plaintext by default. Devices paired by PIN have no attach key and are told to re-pair ([security](/docs/security/)) | `src-tauri/src/remote/attach_crypto.rs`, `src-tauri/src/remote/relay_server.rs` |
+| Relay encryption | Relay traffic is end-to-end encrypted with `Noise_IK_25519_ChaChaPoly_BLAKE2s`, and the relay refuses plaintext by default. Machines saved by an old PIN pairing have no attach key and must be added again with the account ([security](/docs/security/)) | `src-tauri/src/remote/attach_crypto.rs`, `src-tauri/src/remote/relay_server.rs` |
 | Direct path | End-to-end encrypted between the two machines; the relay only carries the signed offer and answer. The account service is part of the trust root unless you pin keys manually ([security](/docs/security/#the-relay-host-is-part-of-the-trust-root)) | `src-tauri/src/paired_host/` |
 
 A terminal exposed over a network is a shell on your machine. Keep remote access off unless you need

@@ -50,7 +50,7 @@ async fn fixture() -> (tempfile::TempDir, DaemonServer, String, String) {
         );
         let auth = &owner.remote_state().auth_manager;
         let pin = auth
-            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Mirror)
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Mirror)
             .unwrap();
         let (token, _) = auth.exchange_pairing_code(&pin, "phone").unwrap();
         let private_ws = owner

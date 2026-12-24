@@ -3,9 +3,7 @@ use crate::{
     daemon::client::DaemonClient,
     paired_host::{
         inventory::{HostView, MigrationReceipt},
-        service::{
-            InventoryChangeEvent, MigrationRequest, PairRequest, RedeemGrantRequest, Result,
-        },
+        service::{InventoryChangeEvent, MigrationRequest, RedeemGrantRequest, Result},
     },
 };
 use std::sync::Arc;
@@ -288,26 +286,6 @@ pub async fn paired_host_route_list(
     daemon: State<'_, Arc<DaemonClient>>,
 ) -> Result<PairedHostRouteList> {
     route_list_view(&daemon).await
-}
-
-#[cfg(feature = "desktop")]
-#[tauri::command]
-pub async fn paired_host_pair<R: tauri::Runtime>(
-    app: tauri::AppHandle<R>,
-    daemon: State<'_, Arc<DaemonClient>>,
-    request: PairRequest,
-) -> Result<HostView> {
-    let host = daemon.paired_host_pair(request).await?;
-    let _ = emit_paired_host_inventory_changed(
-        &app,
-        &InventoryChangeEvent {
-            r#type: "pair".into(),
-            host: Some(host.clone()),
-            host_id: Some(host.host_id.clone()),
-            generation: Some(host.generation.0.to_string()),
-        },
-    );
-    Ok(host)
 }
 
 #[cfg(feature = "desktop")]

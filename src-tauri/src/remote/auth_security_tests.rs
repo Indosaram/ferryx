@@ -4,7 +4,7 @@ use super::*;
 fn concurrent_guesses_spend_exactly_five_failure_slots() {
     // Given a live PIN and concurrent threads, not just cooperative tasks.
     let auth = AuthManager::new();
-    let code = auth.create_pairing_code(DevicePermission::Control);
+    let code = auth.issue_mirror_test_grant(DevicePermission::Control);
     let start = std::sync::Barrier::new(16);
     let results = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..16)
@@ -46,11 +46,11 @@ fn concurrent_guesses_spend_exactly_five_failure_slots() {
 #[test]
 fn new_window_discards_expired_codes_and_restores_pairing() {
     let auth = AuthManager::new();
-    let code = auth.create_pairing_code(DevicePermission::Control);
+    let code = auth.issue_mirror_test_grant(DevicePermission::Control);
     for _ in 0..5 {
         assert!(auth.exchange_pairing_code("000000", "guess").is_err());
     }
-    let rotated = auth.create_pairing_code(DevicePermission::View);
+    let rotated = auth.issue_mirror_test_grant(DevicePermission::View);
     {
         // Advance the budget clock without sleeping; rotation cannot reset it.
         let mut window = auth.pairing_window.write();
@@ -79,16 +79,16 @@ fn new_window_discards_expired_codes_and_restores_pairing() {
             Err(AuthError::InvalidPairingCode)
         ));
     }
-    let fresh = auth.create_pairing_code(DevicePermission::View);
+    let fresh = auth.issue_mirror_test_grant(DevicePermission::View);
     let (_, device) = auth.exchange_pairing_code(&fresh, "fresh").unwrap();
     assert_eq!(device.permission, DevicePermission::View);
 }
 
 #[test]
-fn late_generated_pin_survives_failure_window_rollover() {
-    // Given a PIN generated 59 seconds into the preceding budget window.
+fn late_issued_grant_survives_failure_window_rollover() {
+    // Given a grant issued 59 seconds into the preceding budget window.
     let auth = AuthManager::new();
-    let code = auth.create_pairing_code(DevicePermission::View);
+    let code = auth.issue_mirror_test_grant(DevicePermission::View);
     {
         let now = Instant::now();
         let mut window = auth.pairing_window.write();
@@ -103,10 +103,10 @@ fn late_generated_pin_survives_failure_window_rollover() {
         window.refresh(now);
         assert_eq!(window.failures.total, 0);
     }
-    // Then the one-second-old PIN still pairs with its original permission.
+    // Then the one-second-old grant still pairs with its original permission.
     let (token, device) = auth
-        .exchange_pairing_code(&code, "late PIN")
-        .expect("PIN retains its full sixty-second lifetime");
+        .exchange_pairing_code(&code, "late grant")
+        .expect("the grant retains its full sixty-second lifetime");
     assert_eq!(device.permission, DevicePermission::View);
     assert_eq!(auth.validate_token(&token).unwrap().id, device.id);
     assert!(matches!(
@@ -116,9 +116,9 @@ fn late_generated_pin_survives_failure_window_rollover() {
 }
 
 #[test]
-fn expired_pin_is_consumed_and_never_issues_a_token() {
+fn expired_grant_is_consumed_and_never_issues_a_token() {
     let auth = AuthManager::new();
-    let code = auth.create_pairing_code(DevicePermission::Control);
+    let code = auth.issue_mirror_test_grant(DevicePermission::Control);
     auth.pairing_window
         .write()
         .codes
@@ -139,16 +139,14 @@ fn expired_pin_is_consumed_and_never_issues_a_token() {
 #[test]
 fn valid_pairing_is_single_use_under_concurrent_exchange() {
     let auth = AuthManager::new();
-    let code = auth.create_pairing_code(DevicePermission::View);
-    assert_eq!(code.len(), 6);
-    assert!(code.bytes().all(|byte| byte.is_ascii_digit()));
+    let code = auth.issue_mirror_test_grant(DevicePermission::View);
     let start = std::sync::Barrier::new(4);
     let results = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..4)
             .map(|_| {
                 scope.spawn(|| {
                     start.wait();
-                    auth.exchange_pairing_code(&code, "same PIN")
+                    auth.exchange_pairing_code(&code, "same grant")
                 })
             })
             .collect();
@@ -167,7 +165,7 @@ fn successful_pairing_does_not_reset_the_global_failure_budget() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("auth.json");
     let auth = AuthManager::with_persistence(Some(path.clone()));
-    let code = auth.create_pairing_code(DevicePermission::View);
+    let code = auth.issue_mirror_test_grant(DevicePermission::View);
     for _ in 0..4 {
         assert!(auth.exchange_pairing_code("000000", "guess").is_err());
     }
@@ -189,7 +187,7 @@ fn successful_pairing_does_not_reset_the_global_failure_budget() {
 #[tokio::test]
 async fn revocation_is_latched_and_registration_after_validation_cannot_miss_it() {
     let auth = AuthManager::new();
-    let code = auth.create_pairing_code(DevicePermission::Control);
+    let code = auth.issue_mirror_test_grant(DevicePermission::Control);
     let (token, device) = auth.exchange_pairing_code(&code, "victim").unwrap();
     let mut early = auth.device_revocation(&device.id).unwrap();
     let validated = auth.validate_token(&token).unwrap();
@@ -208,7 +206,7 @@ async fn revocation_is_latched_and_registration_after_validation_cannot_miss_it(
 #[tokio::test]
 async fn permission_change_ends_live_sockets_and_keeps_machine_control() {
     let auth = AuthManager::new();
-    let code = auth.create_pairing_code(DevicePermission::Control);
+    let code = auth.issue_mirror_test_grant(DevicePermission::Control);
     let (token, device) = auth.exchange_pairing_code(&code, "phone").unwrap();
     let mut live = auth.device_revocation(&device.id).unwrap();
     let changed = auth
@@ -227,7 +225,7 @@ async fn permission_change_ends_live_sockets_and_keeps_machine_control() {
     assert!(auth.device_revocation(&device.id).is_ok());
 
     let machine = auth
-        .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+        .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
         .unwrap();
     let (_, machine_device) = auth.exchange_pairing_code(&machine, "host").unwrap();
     assert!(matches!(

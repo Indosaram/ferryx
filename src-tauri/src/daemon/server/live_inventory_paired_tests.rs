@@ -98,15 +98,7 @@ async fn daemon_with_paired_host(
         DaemonServer::new_with_paths(Some(data.join("config")), Some(data.join("auth")));
     daemon.paired_hosts =
         crate::paired_host::service::PairedHostService::open_test_loopback(data.join("paired"));
-    let view = daemon
-        .paired_hosts
-        .pair(crate::paired_host::service::PairRequest {
-            relay_origin: host.relay.origin.clone(),
-            pin: crate::paired_host::service::Secret("fixture".into()),
-            display_label: "fixture".into(),
-        })
-        .await
-        .unwrap();
+    let view = host.relay.pair(&daemon.paired_hosts).await;
     let descriptor = crate::terminal::paired_daemon::Descriptor {
         host_id: view.host_id,
         generation: view.generation,

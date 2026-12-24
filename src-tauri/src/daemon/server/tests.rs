@@ -1604,7 +1604,7 @@ async fn test_remote_select_request_reaches_a_subscribed_desktop_client() {
     let code = server
         .remote_state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+            .issue_mirror_test_grant(DevicePermission::Control);
     let token = server
         .remote_state
         .auth_manager
@@ -1709,7 +1709,7 @@ async fn test_daemon_remote_gateway_lifecycle_and_commands() {
         other => panic!("Expected RemoteStatusOk, got {other:?}"),
     }
 
-    // 2. Configure to LocalNetwork and create pairing code
+        // 2. Configure to LocalNetwork
     line.clear();
     let conf_req = DaemonRequest::RemoteConfigure {
         config: crate::remote::state::RemoteGatewayConfig {
@@ -1726,23 +1726,6 @@ async fn test_daemon_remote_gateway_lifecycle_and_commands() {
     reader.read_line(&mut line).await.unwrap();
     let resp: DaemonResponse = serde_json::from_str(line.trim()).unwrap();
     assert!(matches!(resp, DaemonResponse::RemoteConfigureOk));
-
-    line.clear();
-    let pair_req = DaemonRequest::RemoteCreatePairingCode {
-        permission: Some(DevicePermission::Control),
-    };
-    let mut json = serde_json::to_string(&pair_req).unwrap();
-    json.push('\n');
-    write_half.write_all(json.as_bytes()).await.unwrap();
-
-    reader.read_line(&mut line).await.unwrap();
-    let resp: DaemonResponse = serde_json::from_str(line.trim()).unwrap();
-    match resp {
-        DaemonResponse::RemotePairingCodeOk { code, .. } => {
-            assert_eq!(code.len(), 6);
-        }
-        other => panic!("Expected RemotePairingCodeOk, got {other:?}"),
-    }
 
     // 3. Active selection set & get
     line.clear();
@@ -1784,274 +1767,6 @@ async fn test_daemon_remote_gateway_lifecycle_and_commands() {
 
     drop(write_half);
     let _ = server_task.await;
-}
-
-#[tokio::test]
-async fn test_remote_create_pairing_code_relay_unreachable_returns_error() {
-    let server = Arc::new(DaemonServer::new());
-
-    // Set mode to Relay with an unreachable relay URL
-    *server.remote_state.config.write() = RemoteGatewayConfig {
-        mode: RemoteNetworkMode::Relay,
-        port: 0,
-        relay_url: Some("http://127.0.0.1:1".to_string()),
-        ..Default::default()
-    };
-
-    let (client_stream, server_stream) = UnixStream::pair().expect("unix pair");
-    let server_clone = Arc::clone(&server);
-    let server_task = tokio::spawn(async move {
-        server_clone.handle_client(server_stream).await;
-    });
-
-    let (read_half, mut write_half) = client_stream.into_split();
-    let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
-
-    let pair_req = DaemonRequest::RemoteCreatePairingCode {
-        permission: Some(DevicePermission::Control),
-    };
-    let mut json = serde_json::to_string(&pair_req).unwrap();
-    json.push('\n');
-    write_half.write_all(json.as_bytes()).await.unwrap();
-
-    reader.read_line(&mut line).await.unwrap();
-    let resp: DaemonResponse = serde_json::from_str(line.trim()).unwrap();
-    match resp {
-        DaemonResponse::Error { message, .. } => {
-            assert!(
-                message.contains("Relay is unreachable") || message.contains("registration failed"),
-                "unexpected error message: {message}"
-            );
-        }
-        other => panic!("Expected Error, got {other:?}"),
-    }
-
-    drop(write_half);
-    let _ = server_task.await;
-}
-
-#[tokio::test]
-async fn test_remote_create_pairing_code_fresh_off_auto_configures_relay() {
-    use crate::remote::auth::DeviceAccessScope;
-
-    let temp_dir = tempfile::tempdir().unwrap();
-    let relay_state = crate::remote::relay_server::RelayState::new_with_key_store(
-        vec![],
-        temp_dir.path().join("keys.json"),
-    )
-    .unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let relay_url = format!("http://{}", listener.local_addr().unwrap());
-    let relay_task = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            crate::remote::relay_server::relay_router(relay_state)
-                .into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .await
-        .expect("serve relay");
-    });
-
-    for (pair_req, scope) in [
-        (
-            DaemonRequest::RemoteCreatePairingCode {
-                permission: Some(DevicePermission::Control),
-            },
-            DeviceAccessScope::Mirror,
-        ),
-        (
-            DaemonRequest::RemoteCreateMachinePairingCode,
-            DeviceAccessScope::Machine,
-        ),
-    ] {
-        let server = Arc::new(DaemonServer::new());
-        assert_eq!(
-            server.remote_state.config.read().mode,
-            RemoteNetworkMode::Off
-        );
-        // Only substitute the relay endpoint; pairing must start the gateway.
-        server.remote_state.config.write().relay_url = Some(relay_url.clone());
-        server.remote_state.config.write().port = 0;
-
-        let (client_stream, server_stream) = UnixStream::pair().expect("unix pair");
-        let server_clone = Arc::clone(&server);
-        let server_task = tokio::spawn(async move {
-            server_clone.handle_client(server_stream).await;
-        });
-
-        let (read_half, mut write_half) = client_stream.into_split();
-        let mut reader = BufReader::new(read_half);
-        let mut line = String::new();
-
-        let mut json = serde_json::to_string(&pair_req).unwrap();
-        json.push('\n');
-        write_half.write_all(json.as_bytes()).await.unwrap();
-
-        reader.read_line(&mut line).await.unwrap();
-        let resp: DaemonResponse = serde_json::from_str(line.trim()).unwrap();
-
-        assert_eq!(
-            server.remote_state.config.read().mode,
-            RemoteNetworkMode::Relay
-        );
-        assert_eq!(
-            server.remote_state.config.read().relay_url,
-            Some(relay_url.clone())
-        );
-
-        match resp {
-            DaemonResponse::RemotePairingCodeOk {
-                code,
-                pairing_token,
-                machine_id,
-                relay_url: effective_url,
-            } => {
-                assert!(pairing_token.is_some(), "must not be a local-only PIN");
-                assert!(machine_id.is_some());
-                assert_eq!(effective_url, Some(relay_url.clone()));
-                let (_, device) = server
-                    .remote_state
-                    .auth_manager
-                    .exchange_pairing_code(&code, "Paired device")
-                    .expect("pair");
-                assert_eq!(device.access_scope, scope);
-            }
-            other => panic!("Expected RemotePairingCodeOk, got {other:?}"),
-        }
-
-        drop(write_half);
-        server_task.await.expect("client task");
-    }
-    relay_task.abort();
-}
-
-#[tokio::test]
-async fn test_remote_create_pairing_code_local_mode_creates_local_pin() {
-    for mode in [
-        RemoteNetworkMode::LocalNetwork,
-        RemoteNetworkMode::Tailscale,
-    ] {
-        let server = Arc::new(DaemonServer::new());
-        *server.remote_state.config.write() = RemoteGatewayConfig {
-            mode,
-            port: 0,
-            ..Default::default()
-        };
-
-        let (client_stream, server_stream) = UnixStream::pair().expect("unix pair");
-        let server_clone = Arc::clone(&server);
-        let server_task = tokio::spawn(async move {
-            server_clone.handle_client(server_stream).await;
-        });
-
-        let (read_half, mut write_half) = client_stream.into_split();
-        let mut reader = BufReader::new(read_half);
-        let mut line = String::new();
-
-        let pair_req = DaemonRequest::RemoteCreatePairingCode {
-            permission: Some(DevicePermission::Control),
-        };
-        let mut json = serde_json::to_string(&pair_req).unwrap();
-        json.push('\n');
-        write_half.write_all(json.as_bytes()).await.unwrap();
-
-        reader.read_line(&mut line).await.unwrap();
-        let resp: DaemonResponse = serde_json::from_str(line.trim()).unwrap();
-        match resp {
-            DaemonResponse::RemotePairingCodeOk {
-                code,
-                pairing_token,
-                machine_id,
-                relay_url,
-            } => {
-                assert_eq!(code.len(), 6);
-                assert_eq!(pairing_token, None);
-                assert_eq!(machine_id, None);
-                assert_eq!(relay_url, None);
-            }
-            other => panic!("Expected RemotePairingCodeOk for mode {mode:?}, got {other:?}"),
-        }
-        assert_eq!(server.remote_state.config.read().mode, mode);
-        assert_eq!(server.remote_state.config.read().relay_url, None);
-
-        drop(write_half);
-        let _ = server_task.await;
-    }
-}
-
-#[tokio::test]
-async fn test_remote_create_pairing_code_with_relay_returns_effective_relay_url() {
-    let temp_dir = tempfile::tempdir().unwrap();
-    let relay_state = crate::remote::relay_server::RelayState::new_with_key_store(
-        vec![],
-        temp_dir.path().join("keys.json"),
-    )
-    .unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mock_relay_url = format!("http://{}", listener.local_addr().unwrap());
-    let relay_task = tokio::spawn(async move {
-        let _ = axum::serve(
-            listener,
-            crate::remote::relay_server::relay_router(relay_state)
-                .into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .await;
-    });
-
-    let server = Arc::new(DaemonServer::new());
-    // Configure Relay with the mock relay URL
-    let config = RemoteGatewayConfig {
-        mode: RemoteNetworkMode::Relay,
-        port: 0,
-        relay_url: Some(mock_relay_url.clone()),
-        ..Default::default()
-    };
-    server
-        .handle_remote_configure(config)
-        .await
-        .expect("configure gateway");
-
-    let (client_stream, server_stream) = UnixStream::pair().expect("unix pair");
-    let server_clone = Arc::clone(&server);
-    let server_task = tokio::spawn(async move {
-        server_clone.handle_client(server_stream).await;
-    });
-
-    let (read_half, mut write_half) = client_stream.into_split();
-    let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
-
-    let pair_req = DaemonRequest::RemoteCreatePairingCode {
-        permission: Some(DevicePermission::Control),
-    };
-    let mut json = serde_json::to_string(&pair_req).unwrap();
-    json.push('\n');
-    write_half.write_all(json.as_bytes()).await.unwrap();
-
-    reader.read_line(&mut line).await.unwrap();
-    let resp: DaemonResponse = serde_json::from_str(line.trim()).unwrap();
-    match resp {
-        DaemonResponse::RemotePairingCodeOk {
-            code,
-            pairing_token,
-            machine_id,
-            relay_url,
-        } => {
-            assert_eq!(code.len(), 6);
-            assert!(pairing_token.is_some());
-            assert!(machine_id.is_some());
-            assert_eq!(relay_url, Some(mock_relay_url));
-        }
-        DaemonResponse::Error { message, .. } => {
-            panic!("Expected RemotePairingCodeOk, got Error: {message}");
-        }
-        other => panic!("Expected RemotePairingCodeOk, got {other:?}"),
-    }
-
-    drop(write_half);
-    let _ = server_task.await;
-    relay_task.abort();
 }
 
 #[tokio::test]
@@ -3496,16 +3211,12 @@ async fn test_daemon_production_configure_gated_status_projection() {
 }
 
 #[tokio::test]
-async fn remote_get_status_follows_the_accepted_control_channel_not_pairing() {
+async fn remote_get_status_follows_the_accepted_control_channel() {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     let server = Arc::new(DaemonServer::new());
     let client = crate::remote::relay_client::RelayClient::new("https://relay.example", "token");
-    *server.remote_state.relay_pairing.write() = Some(crate::remote::state::PublishedPairing {
-        coordinator: client.pairing_coordinator(),
-        epoch: 1,
-    });
     *server.remote_state.relay_client.write() = Some(client.clone());
 
     let (client_stream, server_stream) = UnixStream::pair().expect("unix pair");

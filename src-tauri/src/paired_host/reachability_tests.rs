@@ -2,7 +2,7 @@
 use super::*;
 use crate::paired_host::{
     inventory::{GrantScope, Inventory, Pairing},
-    service::{PairRequest, PairedHostService, Secret},
+    service::{PairedHostService, RedeemGrantRequest, Secret},
 };
 use std::time::Duration;
 
@@ -180,16 +180,26 @@ async fn d_service_pair_yields_online() {
         get(|| async {
             Json(serde_json::json!({"apiVersion":1,"machineId":"a","daemonEpoch":"1","platform":"linux","accessScope":"machine","permission":"control","capabilities":[],"limits":{"directoryEntries":10,"terminalSessions":10}}))
         }),
+    )
+    .route(
+        "/api/v1/pair/exchange",
+        axum::routing::post(|| async {
+            Json(serde_json::json!({"token":"fixture-secret","machineId":"a","device":{"id":"d","name":"d","permission":"control","accessScope":"machine","createdAt":1,"lastSeenAt":1}}))
+        }),
     );
-    let relay = super::super::test_e2e_relay::MockE2eRelay::spawn("a", gateway).await;
+    let relay = super::super::test_e2e_relay::MockE2eRelay::spawn_enrolled("a", "1", gateway).await;
     let mut service = PairedHostService::open_test_loopback(root.path().join("data"));
     let mut events = counting_sink(&mut service);
     let host = tokio::time::timeout(
         Duration::from_secs(20),
-        service.pair(PairRequest {
+        service.redeem_grant(RedeemGrantRequest {
             relay_origin: relay.origin.clone(),
-            pin: Secret("fixture".into()),
+            machine_id: "a".into(),
             display_label: "fixture".into(),
+            pairing_token: Secret("fixture-grant".into()),
+            machine_attach_public_key: relay.attach_public_key.clone(),
+            enrollment_epoch: "1".into(),
+            account_session_token: Secret("fixture-session".into()),
         }),
     )
     .await

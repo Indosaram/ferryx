@@ -23,7 +23,6 @@ use crate::daemon::protocol::{
     DaemonRemoteStatus, DaemonRequest, DaemonResponse, DaemonStreamMessage, HistorySegmentWire,
     CLOSE_WORKSPACE_SESSIONS_FAILED, DAEMON_PROTOCOL_VERSION,
 };
-use crate::remote::auth::DevicePermission;
 use crate::remote::server::{
     start_loopback_only_remote_server, start_remote_server, RemoteServerHandle,
 };
@@ -246,8 +245,8 @@ mod paired_inventory_capability_tests;
 mod paired_host_native_tests;
 
 #[cfg(all(test, unix))]
-#[path = "a03_owner_cli_fixture.rs"]
-mod a03_owner_cli_fixture;
+#[path = "a03_gateway_fixture.rs"]
+mod a03_gateway_fixture;
 
 /// Todo 11: live identity of a paired session across a client disconnect/reconnect (the
 /// daemon-side equivalent of GUI quit/relaunch), and the uncertain-write fixture proving an
@@ -299,6 +298,10 @@ mod protocol_release_tests;
 
 #[cfg(all(test, unix))]
 mod idle_cost_tests;
+
+#[cfg(test)]
+#[path = "gateway_switch_tests.rs"]
+mod gateway_switch_tests;
 
 #[cfg(test)]
 mod live_relay_apply_tests;

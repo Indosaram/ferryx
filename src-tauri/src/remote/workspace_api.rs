@@ -1960,7 +1960,7 @@ mod project_probe_tests {
         let state = server.remote_state().clone();
         let pin = state
             .auth_manager
-            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
             .unwrap();
         let (token, _) = state
             .auth_manager

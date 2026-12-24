@@ -57,7 +57,7 @@ async fn contention(expire: bool) {
         );
         let auth = &owner.remote_state().auth_manager;
         let pin = auth
-            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
             .unwrap();
         let (token, _) = auth
             .exchange_pairing_code(&pin, "watch-cancellation")
@@ -182,7 +182,7 @@ async fn machine_event_retire_closes_an_open_events_socket() {
         );
         let auth = &owner.remote_state().auth_manager;
         let pin = auth
-            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
             .unwrap();
         let (token, _) = auth.exchange_pairing_code(&pin, "watch-retire").unwrap();
         Ok((root, owner, token))

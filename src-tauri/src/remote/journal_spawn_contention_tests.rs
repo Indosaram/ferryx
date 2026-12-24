@@ -19,34 +19,33 @@ async fn journal_final_spawn_deadline() {
 }
 
 async fn spawn_contention(expire: bool) {
-    let (root, server, token, device, workspace) =
-        ferryx_foundation::blocking::run_blocking(|| {
-            let root = tempfile::tempdir().unwrap();
-            std::fs::create_dir(root.path().join("project")).unwrap();
-            let server = DaemonServer::new_with_paths(
-                Some(root.path().join("config")),
-                Some(root.path().join("auth")),
-            );
-            let state = server.remote_state();
-            let workspace = state
-                .machine_services
-                .as_ref()
-                .unwrap()
-                .workspaces
-                .register_machine(root.path().join("project").to_str().unwrap())
-                .unwrap();
-            let pin = state
-                .auth_manager
-                .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
-                .unwrap();
-            let (token, device) = state
-                .auth_manager
-                .exchange_pairing_code(&pin, "late-spawn")
-                .unwrap();
-            Ok((root, server, token, device.id, workspace))
-        })
-        .await
-        .unwrap();
+    let (root, server, token, device, workspace) = ferryx_foundation::blocking::run_blocking(|| {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("project")).unwrap();
+        let server = DaemonServer::new_with_paths(
+            Some(root.path().join("config")),
+            Some(root.path().join("auth")),
+        );
+        let state = server.remote_state();
+        let workspace = state
+            .machine_services
+            .as_ref()
+            .unwrap()
+            .workspaces
+            .register_machine(root.path().join("project").to_str().unwrap())
+            .unwrap();
+        let pin = state
+            .auth_manager
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
+            .unwrap();
+        let (token, device) = state
+            .auth_manager
+            .exchange_pairing_code(&pin, "late-spawn")
+            .unwrap();
+        Ok((root, server, token, device.id, workspace))
+    })
+    .await
+    .unwrap();
     let state = server.remote_state().clone();
     let sessions = state.machine_services.as_ref().unwrap().sessions.clone();
     let service = state.machine_services.as_ref().unwrap().workspaces.clone();
@@ -268,7 +267,7 @@ async fn local_pty_create_4_journal_commit_failure_tears_down_the_spawned_sessio
             .unwrap();
         let pin = state
             .auth_manager
-            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
             .unwrap();
         let (token, _device) = state
             .auth_manager

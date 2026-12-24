@@ -31,7 +31,6 @@ impl Target {
 /// Other capabilities retain their existing feature/target gates at their sites.
 pub(crate) fn capability_vector(is_local_transport: bool, target: Target) -> Vec<&'static str> {
     let mut capabilities = vec![
-        "machinePairingV1",
         "sshPasswordV1",
         "dagStreamingV1",
         crate::daemon::protocol::BINARY_STREAM_CAPABILITY,

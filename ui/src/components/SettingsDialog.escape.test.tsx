@@ -16,7 +16,6 @@ const native = vi.hoisted(() => ({
   getRemoteStatus: vi.fn(),
   enableRemoteGateway: vi.fn(),
   disableRemoteGateway: vi.fn(),
-  createPairingCode: vi.fn(),
   getCliLauncherStatus: vi.fn(),
   installCliLauncher: vi.fn(),
 }));
@@ -58,7 +57,6 @@ vi.mock(import("../lib/tauri"), async (importOriginal) => {
     getRemoteStatus: native.getRemoteStatus,
     enableRemoteGateway: native.enableRemoteGateway,
     disableRemoteGateway: native.disableRemoteGateway,
-    createPairingCode: native.createPairingCode,
     getCliLauncherStatus: native.getCliLauncherStatus,
     installCliLauncher: native.installCliLauncher,
   };

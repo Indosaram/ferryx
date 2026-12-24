@@ -1,7 +1,7 @@
 use super::*;
 use crate::paired_host::{
     inventory::{AuthStatus, MigrationReceipt},
-    service::{PairRequest, Secret},
+        service::Secret,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -26,7 +26,7 @@ impl Drop for GatewayGuard {
     }
 }
 async fn exercise(root: &Path) -> anyhow::Result<()> {
-    use anyhow::{ensure, Context};
+        use anyhow::ensure;
     let data = root.join("data");
     fs::create_dir_all(&data)?;
     let mut daemon =
@@ -71,22 +71,11 @@ async fn exercise(root: &Path) -> anyhow::Result<()> {
             relay_url: Some(origin.clone()), ..Default::default() }).await.map_err(anyhow::Error::msg)?;
         let client = crate::daemon::client::DaemonClient::new_with_socket(socket.clone());
         ensure!(client.paired_host_list().await.map_err(|e| anyhow::anyhow!(e.code))?.is_empty(), "new inventory not empty");
-        let coordinator = daemon.remote_state.relay_pairing.read().as_ref()
-            .map(|p| p.coordinator.clone()).context("published relay coordinator")?;
-        let issue = |scope| {
-            let coordinator = coordinator.clone();
-            async move {
-                // The existing issuer does not receive relay-consumed notifications.
-                // Explicitly expire its completed PIN before the next issuance.
-                if coordinator.state() == crate::remote::protocol::PairingState::Ready {
-                    coordinator.transition(crate::remote::protocol::PairingState::Expired)?;
-                }
-                coordinator.generate_scoped_pairing(Duration::from_secs(60), DevicePermission::Control, scope).await
-            }
+            use crate::remote::auth::DeviceAccessScope;
+            let pair = async |gateway: &DaemonServer, scope| {
+                crate::paired_host::test_e2e_relay::pair_gateway_at(&daemon.paired_hosts, &gateway.remote_state, &origin, scope).await
         };
-        let first = issue(crate::remote::auth::DeviceAccessScope::Machine).await.map_err(anyhow::Error::msg)?;
-        let host = client.paired_host_pair(PairRequest { relay_origin: origin.clone(), pin: Secret(first.pin), display_label: "Fixture host".into() })
-            .await.map_err(|e| anyhow::anyhow!(e.code))?;
+            let host = pair(&daemon, DeviceAccessScope::Machine).await?;
         ensure!(host.generation.0 == 1 && host.auth_status == AuthStatus::Paired, "first adoption mismatch");
         // An independent gateway on the same relay establishes real credential isolation.
         let other_data = root.join("other");
@@ -95,11 +84,7 @@ async fn exercise(root: &Path) -> anyhow::Result<()> {
         let _other_guard = GatewayGuard(Arc::clone(&other));
         other.configure_gateway(RemoteGatewayConfig { mode: RemoteNetworkMode::Relay, port: 0,
             relay_url: Some(origin.clone()), ..Default::default() }).await.map_err(anyhow::Error::msg)?;
-        let other_coordinator = other.remote_state.relay_pairing.read().as_ref().map(|p| p.coordinator.clone()).context("other coordinator")?;
-        let other_pin = other_coordinator.generate_scoped_pairing(Duration::from_secs(60), DevicePermission::Control,
-            crate::remote::auth::DeviceAccessScope::Machine).await.map_err(anyhow::Error::msg)?;
-        let other_host = client.paired_host_pair(PairRequest { relay_origin: origin.clone(), pin: Secret(other_pin.pin), display_label: "Other host".into() })
-            .await.map_err(|e| anyhow::anyhow!(e.code))?;
+            let other_host = pair(&other, DeviceAccessScope::Machine).await?;
         ensure!(other_host.host_id != host.host_id, "gateway identities aliased");
         let other_lease = daemon.paired_hosts.test_capture(other_host.host_id.clone(), other_host.generation).await.map_err(|e| anyhow::anyhow!(e.code))?;
         client.paired_host_forget(other_host.host_id.clone(), other_host.generation).await.map_err(|e| anyhow::anyhow!(e.code))?;
@@ -119,9 +104,7 @@ async fn exercise(root: &Path) -> anyhow::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         ensure!(fs::metadata(data.join("paired-hosts.v1.json"))?.permissions().mode() & 0o777 == 0o600, "credential file not private");
         ensure!(fs::metadata(&data)?.permissions().mode() & 0o777 == 0o700, "credential directory not private");
-        let second = issue(crate::remote::auth::DeviceAccessScope::Machine).await.map_err(anyhow::Error::msg)?;
-        let repaired = client.paired_host_pair(PairRequest { relay_origin: origin.clone(), pin: Secret(second.pin), display_label: "Fixture host".into() })
-            .await.map_err(|e| anyhow::anyhow!(e.code))?;
+            let repaired = pair(&daemon, DeviceAccessScope::Machine).await?;
         ensure!(repaired.generation.0 == 2 && repaired.host_id == host.host_id, "re-pair identity/generation mismatch");
         cancelled.changed().await?;
         ensure!(*cancelled.borrow() && lease.token().is_err(), "lease not cancelled");
@@ -136,9 +119,7 @@ async fn exercise(root: &Path) -> anyhow::Result<()> {
         let migration = crate::paired_host::service::MigrationRequest { relay_origin: origin.clone(), machine_id: repaired.machine_id.clone(), display_label: repaired.display_label.clone(), device_token: Secret(token.clone()) };
         ensure!(client.paired_host_migrate_legacy(migration).await.unwrap_err().code == "REPAIR_REQUIRED", "old credential replaced re-pair");
         ensure!(client.paired_host_list().await.map_err(|e| anyhow::anyhow!(e.code))? == vec![repaired.clone()], "failed migration damaged inventory");
-        let mirror = issue(crate::remote::auth::DeviceAccessScope::Mirror).await.map_err(anyhow::Error::msg)?;
-        let mirrored = client.paired_host_pair(PairRequest { relay_origin: origin.clone(), pin: Secret(mirror.pin), display_label: "Fixture host".into() })
-            .await.map_err(|e| anyhow::anyhow!(e.code))?;
+            let mirrored = pair(&daemon, DeviceAccessScope::Mirror).await?;
         ensure!(mirrored.generation.0 == 3 && mirrored.auth_status == AuthStatus::NeedsMachineGrant, "mirror elevated");
         client.paired_host_forget(mirrored.host_id, mirrored.generation).await.map_err(|e| anyhow::anyhow!(e.code))?;
         ensure!(client.paired_host_list().await.map_err(|e| anyhow::anyhow!(e.code))?.is_empty(), "forget retained local host");

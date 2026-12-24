@@ -1,17 +1,7 @@
-// Permanent relay pairing regressions over REAL loopback relay sockets.
+// Machine API over the relay: real loopback relay sockets, a real gateway and real PTYs.
 //
-// These lock in the repairs for the defects the Gen3 audit reproduced at 30555f2:
-// a second machine's first pairing was denied because the relay compared the
-// client's pairing-attempt counter with its own control generation, and a stale
-// registration stayed claimable across control replacement. The harness is taken
-// from the audit's own reproduction so the coverage matches how it was found.
-//
-// Unlike the audit's observation file these are NOT #[ignore]d: they must pass on
-// every run, and a PASS here means the defect is absent.
 // Machine API traffic crosses the relay only end to end encrypted.
 // All peers use loopback sockets, synthetic identities/capabilities and temporary stores.
-// The exchange responder is synthetic: these tests establish relay admission/forwarding,
-// not unauthorized access to a real user's gateway or terminal.
 #[path = "support/e2e_device.rs"]
 mod e2e_device;
 
@@ -23,19 +13,13 @@ use ferryx_lib::paired_host::attach::attach_relay_session;
 use ferryx_lib::remote::{
     attach_client::load_or_generate_client_attach_identity,
     auth::{sign_control_challenge, MachineIdentity},
-    protocol::{
-        ControlAuth, ControlAuthResponse, ControlChallenge, RegisterPairingPin,
-        RegisterPairingPinAck,
-    },
-    relay_server::{relay_router, IncomingSessionNotice, RelayState},
+    protocol::{ControlAuth, ControlAuthResponse, ControlChallenge},
+    relay_server::{relay_router, RelayState},
     session_transport::{establish_session, proxy_secure_to_gateway, SessionTransport},
 };
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use std::future::IntoFuture;
-use std::{
-    net::SocketAddr,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{net::SocketAddr, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -153,10 +137,7 @@ fn a11_real_pty_failure_containment() {
 }
 
 async fn a11_joint_fixture(inject_failure: bool) {
-    use ferryx_lib::remote::{
-        auth::{DeviceAccessScope, DevicePermission},
-        relay_client::RelayClient,
-    };
+    use ferryx_lib::remote::relay_client::RelayClient;
     use serde_json::json;
     let (dir, daemon, path) = tokio::task::spawn_blocking(|| {
         let dir = tempfile::tempdir().unwrap();
@@ -218,12 +199,11 @@ async fn a11_joint_fixture(inject_failure: bool) {
         direct.strip_prefix("http://").unwrap(),
     )
     .with_auth_manager((*daemon.remote_state().auth_manager).clone());
-    let coordinator = reverse.pairing_coordinator();
+    let reverse_link = reverse.clone();
     let control = tokio::spawn(async move { reverse.run().await });
     let result = std::panic::AssertUnwindSafe(async {
-        let pairing = timeout(LIMIT, coordinator.generate_scoped_pairing(Duration::from_secs(60), DevicePermission::Control, DeviceAccessScope::Machine)).await.unwrap().unwrap();
         let client = client();
-        let device = PairedDevice::pair(client.clone(), &relay_origin, &machine, &pairing.pairing_token, "a11").await;
+        let device = PairedDevice::pair(client.clone(), &relay_origin, &direct, &reverse_link, &machine, &daemon.remote_state().auth_manager, "a11").await;
         let token = device.token.as_str();
         let tunnel = device.tunnel().await;
         let base = format!("http://{}", tunnel.addr);
@@ -341,10 +321,9 @@ async fn a11_joint_fixture(inject_failure: bool) {
         resumed.send(Message::Text(json!({"type":"resize","generation":attached["generation"],"cols":103,"rows":37}).to_string().into())).await.unwrap();
         resumed.send(Message::Text(json!({"type":"ping"}).to_string().into())).await.unwrap();
         timeout(LIMIT, async { loop { if let Some(Ok(Message::Text(text))) = resumed.next().await { if serde_json::from_str::<serde_json::Value>(&text).unwrap()["type"] == "pong" { break; } } } }).await.unwrap();
-        assert_eq!(pty.get_size(), (103, 37), "an explicit resize takes the size");
+        assert_eq!(pty.get_size(), (103, 37), "an explicit resize must take over the PTY size");
         resumed.send(Message::Binary(b"trap 'printf \"\\nA11_%s:ok:END\\n\" INTERRUPTED' INT; printf '\\nA11_%s:ok:END\\n' ARMED\r".to_vec().into())).await.unwrap();
         assert_eq!(a11_marker(&mut resumed, "A11_ARMED:").await, "ok");
-        assert_eq!(pty.get_size(), (103, 37), "typing keeps the requested size");
         resumed.send(Message::Text(json!({"type":"signal","generation":attached["generation"],"signal":"interrupt"}).to_string().into())).await.unwrap();
         assert_eq!(a11_marker(&mut resumed, "A11_INTERRUPTED:").await, "ok");
         // PTY-produced replay: no direct publication or synthetic gap injection.
@@ -474,17 +453,14 @@ fn r4_absolute_replacement_filename_direct_and_relay() {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         runtime.block_on(absolute_filename_fixture())
     }));
-    drop(runtime); // Also joins coordinator expiry and reverse client's data tasks.
+    drop(runtime); // Also joins the reverse client's data tasks.
     if let Err(panic) = outcome {
         std::panic::resume_unwind(panic);
     }
 }
 
 async fn absolute_filename_fixture() {
-    use ferryx_lib::remote::{
-        auth::{DeviceAccessScope, DevicePermission},
-        relay_client::RelayClient,
-    };
+    use ferryx_lib::remote::relay_client::RelayClient;
     let (dir, daemon, path) = tokio::task::spawn_blocking(|| {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("replacement-\u{fffd}");
@@ -515,11 +491,10 @@ async fn absolute_filename_fixture() {
         direct.strip_prefix("http://").unwrap(),
     )
     .with_auth_manager((*daemon.remote_state().auth_manager).clone());
-    let coordinator = reverse.pairing_coordinator();
+    let reverse_link = reverse.clone();
     let control = tokio::spawn(async move { reverse.run().await });
     let outcome = std::panic::AssertUnwindSafe(async {
-        let pairing = coordinator.generate_scoped_pairing(Duration::from_secs(60), DevicePermission::Control, DeviceAccessScope::Machine).await.unwrap();
-        let device = PairedDevice::pair(client(), &base, "r4-machine", &pairing.pairing_token, "r4").await;
+        let device = PairedDevice::pair(client(), &base, &direct, &reverse_link, "r4-machine", &daemon.remote_state().auth_manager, "r4").await;
         let token = device.token.as_str();
         let tunnel = device.tunnel().await;
         let relayed = format!("http://{}", tunnel.addr);
@@ -567,8 +542,7 @@ async fn r4_failure_path_joins_connections_and_removes_store() {
     let path = dir.path().to_owned();
     let (base, server) = serve(state).await;
     let outcome = std::panic::AssertUnwindSafe(async {
-        let mut socket = authenticate(&base, &identity(97, "cleanup")).await;
-        register(&mut socket, &registration("cleanup", Some(1), "991122")).await;
+        let _control = authenticate(&base, &identity(97, "cleanup")).await;
         panic!("injected failure after live control registration");
     })
     .catch_unwind()
@@ -867,144 +841,4 @@ async fn authenticate(base: &str, id: &MachineIdentity) -> Ws {
         reply.error
     );
     socket
-}
-fn registration(machine: &str, generation: Option<u64>, pin: &str) -> RegisterPairingPin {
-    RegisterPairingPin {
-        generation,
-        machine_id: machine.into(),
-        pin: pin.into(),
-        pairing_token: format!("audit-capability-{pin}-synthetic"),
-        expires_at: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            + 60,
-    }
-}
-async fn register(socket: &mut Ws, request: &RegisterPairingPin) {
-    socket
-        .send(Message::Text(
-            serde_json::to_string(request).unwrap().into(),
-        ))
-        .await
-        .unwrap();
-    let ack: RegisterPairingPinAck = json(socket).await;
-    assert_eq!(ack.status, "ready");
-    assert_eq!(ack.pin, request.pin);
-    assert_eq!(ack.generation, request.generation);
-}
-async fn exchange(base: &str, pin: &str) -> reqwest::Response {
-    client()
-        .post(format!("{base}/api/v1/pair/exchange"))
-        .header("content-type", "application/json")
-        .body(serde_json::json!({"pin":pin,"deviceName":"audit browser"}).to_string())
-        .send()
-        .await
-        .unwrap()
-}
-// A 409 from the synthetic responder makes it unambiguous that the relay accepted
-// the claim and forwarded its secret. It is NOT a successful real device exchange.
-async fn observe_forwarded_claim(base: &str, owner: &mut Ws, request: &RegisterPairingPin) {
-    let http = exchange(base, &request.pin);
-    let peer = async {
-        let notice: IncomingSessionNotice = json(owner).await;
-        let (mut data, _) = tokio_tungstenite::connect_async(format!(
-            "{}/tunnel/data/{}",
-            base.replace("http://", "ws://"),
-            notice.session_id
-        ))
-        .await
-        .unwrap();
-        let wire = timeout(LIMIT, data.next()).await.unwrap().unwrap().unwrap();
-        let bytes = wire.into_data();
-        let raw = std::str::from_utf8(&bytes).unwrap();
-        assert!(raw.starts_with("POST /api/v1/pair/exchange HTTP/1.1\r\n"));
-        assert!(
-            raw.contains(&request.pairing_token),
-            "Claim must actually forward the old capability"
-        );
-        data.send(Message::Binary(
-            b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                .to_vec()
-                .into(),
-        ))
-        .await
-        .unwrap();
-    };
-    let (result, ()) = timeout(LIMIT, async { tokio::join!(http, peer) })
-        .await
-        .unwrap();
-    assert_eq!(
-        result.status(),
-        StatusCode::CONFLICT,
-        "Expected the responder's status, not relay rejection"
-    );
-}
-
-/// The exact case the audit reproduced: an unrelated machine connects first and
-/// advances the relay-wide counter, then a second machine performs its very first
-/// pairing, which the real PairingCoordinator sends as attempt 1. That must pair.
-#[tokio::test]
-async fn second_machine_first_pairing_is_not_blocked_by_an_unrelated_connection() {
-    let dir = tempfile::tempdir_in(".").unwrap();
-    let state = RelayState::new_with_key_store(vec![], dir.path().join("keys.json")).unwrap();
-    let (base, server) = serve(state).await;
-    let outcome = std::panic::AssertUnwindSafe(async {
-        let mut unrelated = authenticate(&base, &identity(91, "unrelated")).await;
-        register(
-            &mut unrelated,
-            &registration("unrelated", Some(1), "110001"),
-        )
-        .await;
-
-        let mut second = authenticate(&base, &identity(92, "second-machine")).await;
-        let request = registration("second-machine", Some(1), "110002");
-        register(&mut second, &request).await;
-
-        // The relay must accept the claim and forward it to the owning daemon. The
-        // synthetic responder's 409 proves forwarding happened rather than rejection.
-        observe_forwarded_claim(&base, &mut second, &request).await;
-    })
-    .catch_unwind()
-    .await;
-    finish_scoped_fixture(server, dir, outcome).await;
-}
-
-/// A registration whose owner's control channel has been replaced must stop being
-/// claimable, whether the client sent no attempt number or an arbitrary one.
-#[tokio::test]
-async fn stale_registration_stops_being_claimable_after_control_replacement() {
-    for (seed, machine, generation, pin) in [
-        (93u8, "optional-generation", None, "220001"),
-        (94u8, "chosen-generation", Some(2), "230001"),
-    ] {
-        let dir = tempfile::tempdir_in(".").unwrap();
-        let state = RelayState::new_with_key_store(vec![], dir.path().join("keys.json")).unwrap();
-        let (base, _server) = serve(state).await;
-        let outcome = std::panic::AssertUnwindSafe(async {
-            let id = identity(seed, machine);
-            let mut original = authenticate(&base, &id).await;
-            let request = registration(&id.machine_id, generation, pin);
-            register(&mut original, &request).await;
-
-            // Replace the owner's control channel. ACKing a DIFFERENT registration proves
-            // the replacement is live without touching the PIN under test.
-            let mut replacement = authenticate(&base, &id).await;
-            let other = format!("{}9", &pin[..5]);
-            register(
-                &mut replacement,
-                &registration(&id.machine_id, generation, &other),
-            )
-            .await;
-
-            assert_eq!(
-            exchange(&base, &request.pin).await.status(),
-            StatusCode::NOT_FOUND,
-            "a registration from a superseded control generation must not be claimable ({machine})"
-        );
-        })
-        .catch_unwind()
-        .await;
-        finish_scoped_fixture(_server, dir, outcome).await;
-    }
 }

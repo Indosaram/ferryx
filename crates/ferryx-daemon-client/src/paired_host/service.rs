@@ -17,14 +17,6 @@ impl std::fmt::Debug for Secret {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PairRequest {
-    pub relay_origin: String,
-    pub pin: Secret,
-    pub display_label: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MigrationRequest {
     pub relay_origin: String,
     pub machine_id: String,

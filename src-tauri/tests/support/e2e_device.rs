@@ -1,13 +1,15 @@
 //! A paired client of the real relay for integration tests.
 //!
 //! The relay serves no plaintext `/host/*` route, so a test reaches a machine the way a paired
-//! device does: it redeems a pairing code with its own attach key, then every TCP connection made
+//! device does: it redeems an account grant with its own attach key, then every TCP connection made
 //! to [`Tunnel::addr`] is carried to the machine in its own end-to-end encrypted relay session.
 
 use std::{net::SocketAddr, sync::Arc};
 
 use ferryx_lib::paired_host::attach::attach_relay_session;
 use ferryx_lib::remote::attach_client::load_or_generate_client_attach_identity;
+use ferryx_lib::remote::auth::{AuthManager, DeviceAccessScope, DevicePermission};
+use ferryx_lib::remote::relay_client::RelayClient;
 use ferryx_lib::remote::session_transport::proxy_secure_to_gateway;
 use serde_json::{json, Value};
 
@@ -35,15 +37,24 @@ impl Drop for Tunnel {
 }
 
 impl PairedDevice {
-    /// Redeems `code` at `relay`, binding this device's attach key to the issued token.
-    /// `machine_id` is the id the machine registered at the relay.
+    /// Pairs at machine scope the way an account does: the machine holds a single-use grant and
+    /// its gateway trades it for a token bound to this device's attach key. Waits until the
+    /// machine's control channel at `relay` is live.
     pub async fn pair(
         client: reqwest::Client,
         relay: &str,
+        gateway: &str,
+        machine: &RelayClient,
         machine_id: &str,
-        code: &str,
+        auth: &AuthManager,
         name: &str,
     ) -> Self {
+        machine
+            .subscribe_lease_capability()
+            .wait_for(Option::is_some)
+            .await
+            .unwrap();
+        let grant = uuid::Uuid::new_v4().to_string();
         let (identity, public_key) = tokio::task::spawn_blocking(|| {
             let dir = tempfile::tempdir().unwrap();
             let key = load_or_generate_client_attach_identity(dir.path())
@@ -53,11 +64,19 @@ impl PairedDevice {
         })
         .await
         .unwrap();
+        auth.register_account_machine_capability(
+            &grant,
+            DevicePermission::Control,
+            DeviceAccessScope::Machine,
+            Some(public_key.clone()),
+            None,
+        )
+        .unwrap();
         let response = client
-            .post(format!("{relay}/api/v1/pair/exchange"))
+            .post(format!("{gateway}/api/v1/pair/exchange"))
             .header("content-type", "application/json")
             .body(
-                json!({"code": code, "deviceName": name, "attachPublicKey": public_key})
+                json!({"code": grant, "deviceName": name, "attachPublicKey": public_key})
                     .to_string(),
             )
             .send()

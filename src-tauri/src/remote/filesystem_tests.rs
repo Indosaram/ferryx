@@ -164,7 +164,7 @@ async fn auth_boundary_fixture(revoke: bool, inject: bool) {
     *state.browse_probe.write() = Some(Arc::new(|| panic!("expired/revoked auth must not scan")));
     let pin = state
         .auth_manager
-        .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+        .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
         .unwrap();
     let (token, device) = state
         .auth_manager
@@ -323,7 +323,7 @@ async fn auth_boundary_fixture(revoke: bool, inject: bool) {
     // workers finish; count is only the initial expected cohort, not teardown.
     let pin = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let mirror = state
         .auth_manager
         .exchange_pairing_code(&pin, "mirror")
@@ -435,10 +435,10 @@ async fn directory_http_fixture(inject_send_failure: bool) {
     let auth = Arc::clone(&state.auth_manager);
     let (token, device, mirror) = ferryx_foundation::blocking::run_blocking(move || {
         let pin = auth
-            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
             .unwrap();
         let (token, device) = auth.exchange_pairing_code(&pin, "a06").unwrap();
-        let pin = auth.create_pairing_code(DevicePermission::Control);
+        let pin = auth.issue_mirror_test_grant(DevicePermission::Control);
         Ok((
             token,
             device,
@@ -891,7 +891,7 @@ async fn r6_http_disconnect_retains_worker_slot() {
     *state.browse_home.write() = Some(fixture.path().to_owned());
     let pin = state
         .auth_manager
-        .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+        .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
         .unwrap();
     let (token, device) = state
         .auth_manager
@@ -1036,7 +1036,7 @@ async fn service_less_fixture(inject_failure: bool) {
     *state.browse_probe.write() = Some(Arc::new(|| panic!("service-less gateway must not probe")));
     let pin = state
         .auth_manager
-        .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+        .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
         .unwrap();
     let token = state
         .auth_manager

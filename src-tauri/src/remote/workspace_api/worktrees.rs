@@ -1126,7 +1126,7 @@ mod publication_tests {
         let state = server.remote_state().clone();
         let pin = state
             .auth_manager
-            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
             .unwrap();
         let (token, _) = state
             .auth_manager
@@ -1188,7 +1188,7 @@ mod publication_tests {
         let state = server.remote_state().clone();
         let pin = state
             .auth_manager
-            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
             .unwrap();
         let (token, _) = state
             .auth_manager
@@ -1283,7 +1283,7 @@ mod publication_tests {
             let service = &state.machine_services.as_ref().unwrap().workspaces;
             let pin = state
                 .auth_manager
-                .create_scoped_pairing_code(
+                .issue_test_grant(
                     super::super::super::auth::DevicePermission::Control,
                     super::super::super::auth::DeviceAccessScope::Machine,
                 )

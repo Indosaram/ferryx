@@ -35,8 +35,7 @@ fixes. Fixes ship in a new release; older releases are not patched. See
   [docs/direct-peer.md](docs/direct-peer.md).
 - **A machine grant is code execution.** Pairing a machine is not phone mirroring: a machine
   control grant permits browsing raw filesystem paths and executing programs as the daemon's
-  OS user. Only pair machines and desktops you control. See
-  [docs/paired-daemon-machine-access.md](docs/paired-daemon-machine-access.md).
+  OS user. Only add machines and desktops you control.
 - **Self-hosting.** Running your own relay moves the relay and account trust onto
   infrastructure you operate; see the
   [self-hosted relay guide](https://ferryx.dev/docs/self-hosted-relay/).

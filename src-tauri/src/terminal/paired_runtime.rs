@@ -3256,7 +3256,7 @@ mod tests {
         oneshot::Sender<()>,
         tokio::task::JoinHandle<()>,
     ) {
-        let gateway = Router::new()
+        let router = Router::new()
             .route(
                 "/api/v1/capabilities",
                 get(|| async {
@@ -3291,6 +3291,10 @@ mod tests {
                         }
                     }))
                 }),
+            )
+            .route(
+                "/api/v1/socket-ticket",
+                post(|| async { Json(json!({"ticket": "fixture-ticket"})) }),
             )
             .route(
                 "/api/v1/terminal/s",
@@ -3390,24 +3394,15 @@ mod tests {
                 }}),
             );
 
-        // The gateway is reached only over the end-to-end encrypted relay.
-        let relay = crate::paired_host::test_e2e_relay::MockE2eRelay::spawn("a", gateway).await;
-        let relay_origin = relay.origin.clone();
+        let relay = crate::paired_host::test_e2e_relay::MockE2eRelay::spawn("a", router).await;
+        let origin = relay.origin.clone();
+        let service = PairedHostService::open_test_loopback(temp_dir.path().join("service_data"));
+        let host = relay.pair(&service).await;
         let (shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(async move {
             let _ = stopped.await;
             relay.shutdown().await;
         });
-
-        let service = PairedHostService::open_test_loopback(temp_dir.path().join("service_data"));
-        let host = service
-            .pair(crate::paired_host::service::PairRequest {
-                relay_origin: relay_origin.clone(),
-                pin: crate::paired_host::service::Secret("fixture".into()),
-                display_label: "fixture".into(),
-            })
-            .await
-            .unwrap();
 
         let descriptor = Descriptor {
             host_id: host.host_id.clone(),
@@ -3420,7 +3415,7 @@ mod tests {
             after_sequence: None,
         };
 
-        (relay_origin, service, descriptor, shutdown, server)
+        (origin, service, descriptor, shutdown, server)
     }
 
     #[tokio::test]

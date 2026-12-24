@@ -2797,7 +2797,7 @@ mod tests {
             );
             let code = state
                 .auth_manager
-                .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+                .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
                 .expect("machine pairing code");
             let (token, device) = state
                 .auth_manager
@@ -3062,7 +3062,7 @@ mod tests {
                 let view_code = gw
                     .state
                     .auth_manager
-                    .create_pairing_code(DevicePermission::View);
+                    .issue_mirror_test_grant(DevicePermission::View);
                 let (mirror_token, mirror) = gw
                     .state
                     .auth_manager

@@ -1,16 +1,16 @@
 /**
  * Real paired isolated daemon provisioning adapter.
  * Spawns separate host and client daemons in isolated profiles,
- * pairs them using authentic PairedHostPair/Operation APIs,
+ * signs both in to the account of a loopback ferryx-relay so the client adds the host,
  * returns measured identities and recorded PIDs,
  * and supports cold client-daemon restart while preserving host PTY.
  */
 
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync } from 'node:fs';
 import { readFile, realpath } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import {
   setupIsolatedProfile,
   connectDaemonControl,
@@ -22,6 +22,7 @@ import {
   DAEMON_READY_LINE,
   repoRoot,
 } from '../herdr-reference-fixtures.mjs';
+import { accountRelayEnv, addAccountMachine, enrollMachine, runAccountLogin, waitForLogText } from './machine-pairing.mjs';
 import { probeDarwin } from './native-remote-agent.mjs';
 import { TransportBarrier, pairedOwnerControls as basePairedOwnerControls, TRANSPORT_PROVIDER_SCHEMA } from './transport-provider.mjs';
 
@@ -457,9 +458,16 @@ export async function launchPairedIsolatedHarness(options = {}) {
   if (!binary || !existsSync(binary)) {
     throw new TransportBarrier('CANDIDATE_BINARY_REQUIRED', String(options.binary || ''));
   }
+  const relayBinary = resolve(options.relayBinary ?? join(dirname(binary), 'ferryx-relay'));
+  if (!existsSync(relayBinary)) {
+    throw new TransportBarrier('RELAY_BINARY_REQUIRED', relayBinary);
+  }
+  const relayPort = options.relayPort ?? 43831;
+  const relayOrigin = `http://127.0.0.1:${relayPort}`;
   const timeoutMs = typeof options.timeoutMs === 'number' ? options.timeoutMs : 30000;
   const ledger = options.ledger;
   const probe = options.probe ?? ((pid) => probeOsProcessIdentity(pid, binary));
+  const relayProbe = options.probe ?? ((pid) => probeOsProcessIdentity(pid, relayBinary));
 
   const hostProfile = options.hostProfile ?? setupIsolatedProfile('paired-isolated-host');
   const clientProfile = options.clientProfile ?? setupIsolatedProfile('paired-isolated-client');
@@ -470,6 +478,16 @@ export async function launchPairedIsolatedHarness(options = {}) {
   // Seed client config: gateway off (prevents port collision on REMOTE_GATEWAY_PORT)
   const clientConfigPath = join(clientProfile.paths.data, 'remote', 'remote-config.json');
   writeJson(clientConfigPath, { mode: 'off' });
+
+  const accountDataDir = join(hostProfile.paths.data, 'relay-account');
+  const machineToken = randomUUID();
+  const daemonRelayEnv = { FERRYX_ALLOW_INSECURE_RELAY: '1', FERRYX_RELAY_URL: relayOrigin, FERRYX_ACCOUNT_ORIGIN: relayOrigin };
+  const hostEnv = { ...hostProfile.env, ...daemonRelayEnv, FERRYX_MACHINE_TOKEN: machineToken };
+  const clientEnv = { ...clientProfile.env, ...daemonRelayEnv };
+
+  let relayChild = null;
+  let relayRecorded = null;
+  const stopRelay = () => terminateExactChild({ child: relayChild, recorded: relayRecorded, probe: relayProbe, timeoutMs });
 
   let hostChild = null;
   let hostRecorded = null;
@@ -483,10 +501,24 @@ export async function launchPairedIsolatedHarness(options = {}) {
   let eventControl = null;
 
   try {
+    // Relay with its embedded account service, inside the guarded lifecycle
+    mkdirSync(accountDataDir, { recursive: true, mode: 0o700 });
+    const relayLog = join(accountDataDir, 'relay.log');
+    const relayLogFd = openSync(relayLog, 'a');
+    relayChild = spawn(relayBinary, ['--port', String(relayPort)], {
+      cwd: repoRoot,
+      env: { ...hostProfile.env, FERRYX_DEPLOYMENT_MODE: 'selfhost', FERRYX_RELAY_MACHINE_TOKENS: machineToken, ...accountRelayEnv(relayOrigin, accountDataDir), RUST_LOG: 'info' },
+      stdio: ['ignore', relayLogFd, relayLogFd],
+      windowsHide: true,
+    });
+    closeSync(relayLogFd);
+    relayRecorded = await recordExactChild({ child: relayChild, expectedBinary: relayBinary, role: 'paired-relay', probe: relayProbe, ledger });
+    await waitForLogText(relayLog, 'ferryx-relay listening', timeoutMs);
+
     // Spawn host daemon inside guarded lifecycle
     hostChild = spawn(binary, ['--daemon'], {
       cwd: repoRoot,
-      env: hostProfile.env,
+      env: hostEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -503,7 +535,7 @@ export async function launchPairedIsolatedHarness(options = {}) {
     // Spawn client daemon inside guarded lifecycle
     clientChild = spawn(binary, ['--daemon'], {
       cwd: repoRoot,
-      env: clientProfile.env,
+      env: clientEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -526,23 +558,26 @@ export async function launchPairedIsolatedHarness(options = {}) {
     clientControl = await connectDaemonControl(daemonControlTransport(clientProfile), { timeoutMs });
     eventControl = await connectDaemonControl(daemonControlTransport(clientProfile), { timeoutMs });
 
-    // Step 1: Create machine pairing code on host daemon
-    const pinRes = await hostControl.call({ type: 'remoteCreateMachinePairingCode' });
-    if (pinRes.type !== 'remotePairingCodeOk' || !pinRes.code) {
-      throw new TransportBarrier('REMOTE_PAIRING_CODE_FAILED', JSON.stringify(pinRes));
-    }
-    const pin = pinRes.code;
-
-    // Step 2: Pair client daemon with host daemon
-    const hostOrigin = `http://127.0.0.1:${REMOTE_GATEWAY_PORT}`;
-    const pairRes = await clientControl.call({
-      type: 'pairedHostPair',
-      request: { relayOrigin: hostOrigin, pin, displayLabel: 'isolated-host' },
+    // Step 1: Sign both daemons in to the relay's account
+    const enroll = (env) => enrollMachine({
+      accountDataDir,
+      timeoutMs,
+      login: () => runAccountLogin({ cli: binary, env, cwd: repoRoot, email: 'qa-owner@example.invalid', origin: relayOrigin }),
     });
-    if (pairRes.type !== 'pairedHostPairOk' || !pairRes.host) {
-      throw new TransportBarrier('PAIRED_HOST_PAIR_FAILED', JSON.stringify(pairRes));
+    await enroll(hostEnv);
+    await enroll(clientEnv);
+    const configured = await hostControl.call({
+      type: 'remoteConfigure',
+      config: { mode: 'relay', port: REMOTE_GATEWAY_PORT, allowControl: true, relayUrl: relayOrigin },
+    });
+    if (configured.type !== 'remoteConfigureOk') {
+      throw new TransportBarrier('REMOTE_CONFIGURE_FAILED', JSON.stringify(configured));
     }
-    const host = pairRes.host;
+    await waitForLogText(join(hostProfile.paths.data, 'logs', 'daemon.log'), 'relay control channel connected', timeoutMs);
+
+    // Step 2: The client daemon adds the host from the account
+    const { machineId } = JSON.parse(readFileSync(join(hostProfile.paths.data, 'remote', 'identity.json'), 'utf8'));
+    const host = await addAccountMachine((request) => clientControl.call(request), machineId);
 
     // Step 3: Register existing task-owned git repository on host via client operation
     const repoDir = options.repoPath ? resolve(options.repoPath) : repoRoot;
@@ -613,11 +648,11 @@ export async function launchPairedIsolatedHarness(options = {}) {
 
     // Exact authenticated device identity returned by this pairing exchange.
     // Guessing via last active device is strictly prohibited.
-    const deviceId = pairRes.host?.deviceId ?? null;
+    const deviceId = host.deviceId ?? null;
     if (!deviceId) {
       throw new TransportBarrier(
         'PAIRING_DEVICE_IDENTITY_SEAM_REQUIRED',
-        'pairedHostPair response lacks exact pairing receipt deviceId; minimal explicit additive response field deviceId on PairedHostPairOk or HostView required; last-device guess forbidden',
+        'the paired host row carries no deviceId; last-device guess forbidden',
       );
     }
 
@@ -662,7 +697,7 @@ export async function launchPairedIsolatedHarness(options = {}) {
         // Re-spawn client daemon using the same client profile
         clientChild = spawn(binary, ['--daemon'], {
           cwd: repoRoot,
-          env: clientProfile.env,
+          env: clientEnv,
           stdio: ['ignore', 'pipe', 'pipe'],
           windowsHide: true,
         });
@@ -727,9 +762,10 @@ export async function launchPairedIsolatedHarness(options = {}) {
       const results = await Promise.allSettled([
         terminateExactChild({ child: clientChild, recorded: clientRecorded, probe, timeoutMs }),
         terminateExactChild({ child: hostChild, recorded: hostRecorded, probe, timeoutMs }),
+        stopRelay(),
       ]);
       const rejected = results.filter((r) => r.status === 'rejected');
-      if (!results[1] || results[1].status === 'fulfilled') {
+      if (results[1].status === 'fulfilled' && results[2].status === 'fulfilled') {
         try { hostProfile.cleanup(); } catch {}
       }
       if (!results[0] || results[0].status === 'fulfilled') {
@@ -789,6 +825,20 @@ export async function launchPairedIsolatedHarness(options = {}) {
         'OWNED_PROCESS_UNCONFIRMED_LEAK',
         `Host daemon PID ${hostChild.pid} spawned but unconfirmed by probe; cannot safely signal`,
       ));
+    }
+    if (relayChild && !relayRecorded) {
+      hostAlive = true;
+      cleanupErrors.push(new TransportBarrier(
+        'OWNED_PROCESS_UNCONFIRMED_LEAK',
+        `Relay PID ${relayChild.pid} spawned but unconfirmed by probe; cannot safely signal`,
+      ));
+    } else {
+      try {
+        await stopRelay();
+      } catch (cleanupErr) {
+        cleanupErrors.push(cleanupErr);
+        hostAlive = true;
+      }
     }
     if (!hostAlive) {
       try { hostProfile.cleanup(); } catch {}

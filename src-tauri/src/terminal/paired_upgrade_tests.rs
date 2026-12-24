@@ -2,7 +2,7 @@
 use super::*;
 use crate::paired_host::{
     direct_route::{DirectGuard, RouteState, GLOBAL_DIRECT_ROUTES},
-    service::{PairRequest, PairedHostService, Secret},
+    service::PairedHostService,
     test_e2e_relay::{AllocationHook, MockE2eDirect, MockE2eRelay},
 };
 use crate::remote::{
@@ -164,6 +164,7 @@ async fn fixture(mode: DirectMode) -> Fixture {
             async move { created.fetch_add(1, SeqCst); axum::http::StatusCode::INTERNAL_SERVER_ERROR }
         }))
         .route("/api/v1/sessions/s", get(session))
+        .route("/api/v1/socket-ticket", post(|| async { Json(json!({"ticket":"fixture-ticket"})) }))
         .route("/api/v1/terminal/s", get(move |ws: WebSocketUpgrade| {
             let (attaches, relay_output_rx, relay_input_tx) = (attaches.clone(), relay_output_rx.clone(), relay_input_tx.clone());
             async move {
@@ -208,14 +209,7 @@ async fn fixture(mode: DirectMode) -> Fixture {
 
     let root = tempfile::tempdir().unwrap();
     let service = PairedHostService::open_test_loopback(root.path().join("data"));
-    let host = service
-        .pair(PairRequest {
-            relay_origin: relay.origin.clone(),
-            pin: Secret("fixture".into()),
-            display_label: "fixture".into(),
-        })
-        .await
-        .unwrap();
+    let host = relay.pair(&service).await;
     GLOBAL_DIRECT_ROUTES.reset(&host.host_id);
     paired_host.set(host.host_id.clone()).unwrap();
     let descriptor = Descriptor {
