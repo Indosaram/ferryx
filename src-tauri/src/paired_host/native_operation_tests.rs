@@ -106,8 +106,8 @@ impl Fixture {
                     let lose_worktree_reply = lose_worktree_reply.clone();
                     async move {
                         let capability = request.uri().path() == "/api/v1/capabilities";
-                        let directory = hold_directories
-                            && request.uri().path() == "/api/v1/fs/directories";
+                        let directory =
+                            hold_directories && request.uri().path() == "/api/v1/fs/directories";
                         let worktree_mutation = request.method() != axum::http::Method::GET
                             && request.uri().path() == "/api/v1/workspace/worktrees";
                         let response = next.run(request).await;
@@ -483,7 +483,10 @@ async fn exercise_worktrees(root: &Path, fixture: &mut Fixture) -> anyhow::Resul
     let OperationResult::Directories(listed) = listed.result else {
         anyhow::bail!("wrong variant")
     };
-    ensure!(listed.path == odd.to_str().unwrap(), "path changed: {listed:?}");
+    ensure!(
+        listed.path == odd.to_str().unwrap(),
+        "path changed: {listed:?}"
+    );
     ensure!(
         listed.entries.len() == 1 && listed.entries[0].name == "child",
         "wrong directory: {listed:?}"
@@ -546,10 +549,16 @@ async fn exercise_worktrees(root: &Path, fixture: &mut Fixture) -> anyhow::Resul
             anyhow::bail!("wrong variant")
         };
         let path = checkouts.join(slug);
-        ensure!(Path::new(&created.path) == path, "wrong target: {created:?}");
+        ensure!(
+            Path::new(&created.path) == path,
+            "wrong target: {created:?}"
+        );
         ensure!(created.head == head.trim(), "wrong head: {created:?}");
         ensure!(
-            git(&path, &["branch", "--show-current"]).await.unwrap().trim()
+            git(&path, &["branch", "--show-current"])
+                .await
+                .unwrap()
+                .trim()
                 == format!("ferryx/{ws}/{slug}"),
             "wrong branch"
         );
@@ -578,7 +587,11 @@ async fn exercise_worktrees(root: &Path, fixture: &mut Fixture) -> anyhow::Resul
             anyhow::bail!("wrong variant")
         };
         ensure!(
-            rows.worktrees.iter().filter(|row| row.path == created.path).count() == 1,
+            rows.worktrees
+                .iter()
+                .filter(|row| row.path == created.path)
+                .count()
+                == 1,
             "created more or less than once: {rows:?}"
         );
         let OperationResult::WorktreeStatus(status) = operation(
