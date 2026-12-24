@@ -399,6 +399,8 @@ Measured 2026-12-24T07:50:20Z at e48c48492b5d2b34a2484603fe341cac5aa302bf on ab8
 | Sockets | 4176 | 2505.6 | 1670.4 |
 | Terminal payload, MiB/s | 1352.09 | 811.26 | 540.84 |
 
+The ramp ended before memory or sockets reached a limit, so those two safe values are lower bounds.
+
 | Against a single relay | direct-node | forwarded |
 |---|---|---|
 | Attach latency | 71.48% | 132.32% |

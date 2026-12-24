@@ -60,6 +60,9 @@ write_doc() {
     row("Memory, MiB"; "rssMib"),
     row("Sockets"; "sockets"),
     row("Terminal payload, MiB/s"; "bandwidthMibS"),
+    (if .capacity.many.limitedBy == null then
+      "", "The ramp ended before memory or sockets reached a limit, so those two safe values are lower bounds."
+    else empty end),
     "",
     "| Against a single relay | direct-node | forwarded |",
     "|---|---|---|",
