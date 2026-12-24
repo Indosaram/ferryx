@@ -24,9 +24,9 @@ pub mod origin;
 pub mod owner_client;
 pub mod reauth;
 pub mod store;
-pub mod unified;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_broker;
+pub mod unified;
 
 pub use autofill::{
     fill_for_page, fill_script, is_capture_envelope, parse_submission, PendingPrompts,

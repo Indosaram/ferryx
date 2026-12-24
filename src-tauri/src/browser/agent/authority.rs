@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub use ferryx_browser::browser::agent::origin::Origin;
 use super::catalog::{GrantScope, ToolId};
 use super::grants::{broad_grants_cover, GrantBreadth, GrantTarget};
 use super::policy::{Authorization, Obligation};
@@ -23,6 +22,7 @@ use super::protocol::{
     MAX_PENDING_APPROVALS_PER_CONTROLLER, MAX_PENDING_PAIRINGS, PAIRING_APPROVAL_TTL,
     RESOLVED_APPROVAL_RETENTION,
 };
+pub use ferryx_browser::browser::agent::origin::Origin;
 
 /// A local tab lease lasts this long without a renewing action.
 pub const TAB_LEASE_TTL: Duration = Duration::from_secs(15);

@@ -140,7 +140,9 @@ mod platform {
 mod tests {
     #[test]
     fn action_matches_shipped_policy() {
-        let policy = include_str!("../../../../../src-tauri/packaging/linux/com.ferryx.app.vault-reveal.policy");
+        let policy = include_str!(
+            "../../../../../src-tauri/packaging/linux/com.ferryx.app.vault-reveal.policy"
+        );
         assert!(policy.contains(&format!("<action id=\"{}\">", super::platform::ACTION)));
         assert!(policy.contains("<allow_active>auth_self</allow_active>"));
     }
