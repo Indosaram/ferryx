@@ -23,10 +23,10 @@
  *            ceiling needs ~14.5 h at default settings to fill, so 60 min cannot exercise it; Test A
  *            proves the ceiling deterministically and a single t=40 min reference made a falling
  *            footprint fail (run14h: 30 of 36 late samples below -5 %, peak 345 MiB vs 2.5 GiB).
- *   Phase 1  `cargo test --lib terminal::scrollback_budget`  the three deterministic pressure cases
+ *   Phase 1  `cargo test -p ferryx-terminal --lib scrollback_budget`  the three deterministic pressure cases
  *            (mixed / all-active / floor exhaustion) plus the focused-pane and counter cases.
- *   Phase 2  `cargo test --test daemon_crash_supervisor_acceptance`  four plan cases plus the
- *            "no keeper -> supervised restart stays off" assertion, AND a real launchd ->
+ *   Phase 2  `cargo test --test daemon_crash_supervisor_acceptance`  four plan cases (supervision
+ *            needs no PTY keeper since b33484fd0), AND a real launchd ->
  *            supervisor -> daemon chain on an isolated host. The cargo harness alone CANNOT satisfy
  *            Phase 2: it starts children directly, so it never proves launchd owns the supervisor
  *            (the plan's "supervisor ownership belongs to the launchd job, so app replacement cannot
@@ -218,13 +218,12 @@ export const PHASE1_BUDGET_TESTS = Object.freeze([
   'eviction_counters_only_grow_and_start_at_zero',
 ]);
 
-/** Phase 2: the plan's four supervisor cases and its "no keeper -> stays off" assertion. */
+/** Phase 2: the plan's four supervisor cases. */
 export const PHASE2_SUPERVISOR_TESTS = Object.freeze([
   'abnormal_exit_restarts_exactly_once_then_exit_zero_stops_supervision',
   'exit_zero_never_restarts',
   'handover_predecessor_exits_zero_and_is_never_restarted',
   'six_rapid_failures_stop_at_the_restart_limit',
-  'no_keeper_refuses_supervised_restart_and_starts_the_daemon_once',
 ]);
 
 /**
@@ -432,7 +431,7 @@ export function parseCargoTestLog(text) {
   };
 }
 
-/** True when a cargo test path `terminal::scrollback_budget_tests::foo` names `want`. */
+/** True when a cargo test path `scrollback_budget_tests::foo` names `want`. */
 export function cargoTestNamed(fullName, want) {
   return fullName === want || String(fullName).endsWith(`::${want}`);
 }
@@ -1910,7 +1909,7 @@ function plannedSteps(options) {
     { id: 'phase0-symbolication', phase: 0, title: 'forced SIGSEGV of the release binary symbolicated through the archived dSYM, negative run refused' },
     { id: 'phase1-budget-pressure', phase: 1, title: 'deterministic scrollback budget pressure (mixed / all-active / floor exhaustion)' },
     { id: 'phase1-footprint-soak', phase: 1, title: 'ADVISORY (rev 5.1): 60 min combined daemon+keeper footprint soak at 71 panes - recorded, never gating' },
-    { id: 'phase2-supervisor', phase: 2, title: 'supervisor four-case harness plus no-keeper refusal' },
+    { id: 'phase2-supervisor', phase: 2, title: 'supervisor four-case harness' },
     { id: 'phase2-launchd-chain', phase: 2, title: 'isolated launchd job owns the supervisor and restarts it exactly once' },
     { id: 'phase4-handover-failure', phase: 4, title: 'pre/post decision failure injection with observable serving assertions' },
     { id: 'aux-host-agnostic-tests', phase: 'aux', title: 'host-agnostic test files, build-host-claims among them' },
@@ -2112,7 +2111,7 @@ async function runSteps(options, context) {
       phase: 1,
       slug: 'pty-budget-pressure',
       labels: [],
-      command: 'cargo test --manifest-path src-tauri/Cargo.toml --lib -- terminal::scrollback_budget --test-threads=1',
+      command: 'cargo test --manifest-path crates/ferryx-terminal/Cargo.toml --lib -- scrollback_budget --test-threads=1',
     });
     if (remote.blocked) {
       recordStep(blockedStep({ ...remote.blocked, title: 'phase 1 Test A: deterministic budget pressure' }));

@@ -222,10 +222,11 @@ ensure_tauri_linux_deps() {
 
 # Extra native deps ferryx needs beyond the Tauri baseline: libspa-sys (pipewire), a
 # PipeWire session for the virtual-mic test (tests/support/with-pipewire.sh),
-# bindgen (libclang), and ffmpeg-sys-next. Symlink multiarch headers into /usr/include.
+# bindgen (libclang), ffmpeg-sys-next, and a Hangul face for the native renderer contract
+# (the hosted image has none). Symlink multiarch headers into /usr/include.
 ensure_ferryx_linux_deps() {
   [ "$(os)" = linux ] || return 0
-  apt_install libpipewire-0.3-dev libspa-0.2-dev libclang-dev clang \
+  apt_install libpipewire-0.3-dev libspa-0.2-dev libclang-dev clang fonts-noto-cjk \
     pipewire pipewire-bin wireplumber pipewire-pulse \
     libavutil-dev libavcodec-dev libavformat-dev libavfilter-dev \
     libswscale-dev libswresample-dev libavdevice-dev

@@ -72,6 +72,20 @@ fn code_from(text: &str) -> String {
         .to_string()
 }
 
+/// Whether any file of the store (database, journal or lock) holds `needle`.
+fn persisted(data_dir: &std::path::Path, needle: &str) -> bool {
+    std::fs::read_dir(data_dir)
+        .expect("data dir")
+        .map(|entry| entry.expect("data dir entry").path())
+        .filter(|path| path.is_file())
+        .any(|path| {
+            std::fs::read(path)
+                .expect("store file")
+                .windows(needle.len())
+                .any(|window| window == needle.as_bytes())
+        })
+}
+
 #[tokio::test]
 async fn account_login_flow() {
     let data_dir = tempfile::tempdir().expect("data");
@@ -107,9 +121,11 @@ async fn account_login_flow() {
 
     let store = AccountStore::load(data_dir.path()).expect("store");
     assert!(
-        !std::fs::read_to_string(data_dir.path().join("account-store.json"))
-            .expect("raw store")
-            .contains(&token),
+        persisted(data_dir.path(), &token_hash(&token)),
+        "the session is persisted by the hash of its bearer"
+    );
+    assert!(
+        !persisted(data_dir.path(), &token),
         "the session bearer must never be persisted in the clear"
     );
     assert_eq!(store.users.len(), 1);

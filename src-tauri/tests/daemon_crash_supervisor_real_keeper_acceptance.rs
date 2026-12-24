@@ -1,36 +1,32 @@
-//! Phase 2 acceptance against the **real** PTY keeper binary
-//! (`.omo/plans/local-pty-crash-survival-20261116.md`, "Phase 2" and the Phase 3 gate rules).
+//! Acceptance of the crash supervisor beside the **real** PTY keeper binary.
 //!
-//! This is the companion of `daemon_crash_supervisor_acceptance.rs`. The two cover different
-//! things on purpose:
+//! The daemon owns every PTY master, so supervision no longer asks for a keeper (the gate was
+//! removed in b33484fd0). A keeper an older build left running is still adopted from, so this file
+//! pins that its presence, absence or death never decides a restart. It is the companion of
+//! `daemon_crash_supervisor_acceptance.rs`, which covers the same loop without a keeper.
 //!
-//! * that file proves the supervisor's *decision* logic against a wire-faithful keeper responder:
-//!   the real `KeeperSocketProbe` dials it, so the gate opens only through production validation,
-//!   but no keeper process exists.
-//! * this file runs the real `ferryx-ptykeeper` process. A separate process derives
-//!   `<FERRYX_RUNTIME_DIR>/keeper.sock` from its own environment exactly as it does in production,
-//!   answers `HELLO` itself, and reports its own pid, which the kernel's `LOCAL_PEERPID`
-//!   corroborates. The pid in the supervisor's gate line is a pid this harness spawned and can kill.
+//! This file runs the real `ferryx-ptykeeper` process. A separate process derives
+//! `<FERRYX_RUNTIME_DIR>/keeper.sock` from its own environment exactly as it does in production and
+//! answers `HELLO` itself.
 //!
 //! Both use the same isolated-runtime fixture, so neither can reach the user's daemon, keeper or
 //! `/tmp/ferryx-<uid>`.
 //!
-//! ## Coverage of the plan's Phase 2 cases
+//! ## Coverage
 //!
-//! | Plan case | Real keeper here | Wire-level companion |
-//! |---|---|---|
-//! | abnormal exit restarts once | yes | yes |
-//! | exit 0 does not restart | yes | yes |
-//! | handover does not restart | yes | yes |
-//! | 6 rapid failures stop at the limit | yes | yes |
-//! | no keeper refuses supervised restart | yes, plus a *dead* socket | yes |
-//! | keeper live, gate names it | yes | stand-in pid |
-//! | keeper ownership of a PTY | yes, an owned child survives its client | not covered |
+//! | Case | Keeper in this file |
+//! |---|---|
+//! | abnormal exit restarts once, exit 0 does not restart | live |
+//! | an abandoned keeper socket does not gate supervision | dead socket |
+//! | a keeper killed mid-run does not block the restart | killed |
+//! | handover does not restart and keeps the keeper | live |
+//! | 6 rapid failures stop at the limit | live |
+//! | keeper ownership of a PTY survives its client | live |
 //!
 //! The handover case needs a successor process, which the supervisor never spawns (it only starts a
 //! plain `--daemon`), so this harness starts it over the real handover path exactly as the
-//! wire-level companion does. Unlike that companion this file has a live keeper, so the case also
-//! proves the handover leaves a keeper-backed runtime with its keeper still serving.
+//! companion does. Unlike that companion this file has a live keeper, so the case also proves the
+//! handover leaves a keeper-backed runtime with its keeper still serving.
 //!
 //! ## The build seam this file depends on
 //!
@@ -62,7 +58,7 @@
 //! disk: a job bootstrapped from an older plist keeps that plist's arguments in memory, so a passing
 //! plist check alone proves nothing about the running chain.
 //!
-//! Those four cases are `#[ignore]`d, because they need a real Darwin session, and they are gated on
+//! Those three cases are `#[ignore]`d, because they need a real Darwin session, and they are gated on
 //! `FERRYX_REAL_LAUNCHD_SUPERVISOR=1`. Both are deliberate:
 //!
 //! * `#[ignore]` is what a plain `cargo test` reports - an honest "ignored", never a green run that
@@ -85,14 +81,6 @@
 //! its own runtime's control endpoint: the daemon pid comes from `control-v1 Hello`, every other pid
 //! from `launchctl print` or `Run::spawn`.
 //!
-//! One prerequisite of the gate is not a job's to produce: besides a live keeper, the supervisor
-//! requires the durable table to route new sessions to that keeper (`KeeperSocketProbe::
-//! owns_new_sessions`), and it reads the table in its own process before it spawns the daemon whose
-//! startup pass is the only writer. Every case that expects `supervised_restart=on` therefore calls
-//! `Fixture::activate_keeper_ownership` after the keeper answers and before the supervisor is
-//! started, through the product's own `keeper_session::activate_ownership`; the cases that expect
-//! the gate to refuse (no keeper, dead socket) never call it.
-//!
 //! ## Signalling discipline
 //!
 //! Every signal goes through `Run::terminate` or `Run::stop`, which refuse pid 0 and 1, refuse this
@@ -109,15 +97,11 @@ use std::time::{Duration, Instant};
 
 use ferryx_lib::daemon::control::{connect, ControlConnection, ControlReply, ControlRequest};
 use ferryx_lib::daemon::crash_supervisor::{
-    KeeperSocketProbe, KEEPER_SOCKET_NAME, MAX_RESTARTS_PER_WINDOW, RESTART_LOG_NAME,
-    SUPERVISOR_ARG,
+    KEEPER_SOCKET_NAME, MAX_RESTARTS_PER_WINDOW, RESTART_LOG_NAME, SUPERVISOR_ARG,
 };
 use ferryx_lib::daemon::keeper_client::KeeperClient;
 #[cfg(target_os = "macos")]
 use ferryx_lib::daemon::keeper_launchd::{keeper_service_for, PLIST_LABEL, QA_PLIST_LABEL};
-use ferryx_lib::daemon::keeper_session::{
-    activate_ownership, OwnershipStore, SessionOwner, OWNERSHIP_FILE_NAME,
-};
 use ferryx_lib::daemon::protocol::{DaemonRequest, DaemonResponse, DAEMON_PROTOCOL_VERSION};
 use notify::Watcher as _;
 use tempfile::TempDir;
@@ -244,63 +228,6 @@ impl Fixture {
 
     fn keeper_socket(&self) -> PathBuf {
         self.runtime().join(KEEPER_SOCKET_NAME)
-    }
-
-    /// The durable ownership table the supervisor's gate reads, beside the daemon's other state.
-    ///
-    /// `OwnershipStore::for_runtime` resolves to exactly this path from a child's environment -
-    /// `logging::logs_dir().parent()`, i.e. `$FERRYX_DATA_DIR/pty-ownership.json` - so this names
-    /// the file the supervisor will actually read, not a copy of it.
-    fn ownership_table(&self) -> PathBuf {
-        self.path("data").join(OWNERSHIP_FILE_NAME)
-    }
-
-    /// Opens the supervisor's gate the way production does, before any supervisor is started.
-    ///
-    /// The gate asks two independent questions - is a keeper live, and does the durable table route
-    /// new sessions to it (`KeeperSocketProbe::owns_new_sessions`) - and the supervisor asks both in
-    /// its own process, before it spawns the daemon whose startup pass is the only writer of the
-    /// second answer. A supervisor therefore cannot establish it: on a first start there is no
-    /// daemon to run that pass, and a refused supervisor exits 0, which launchd's
-    /// `KeepAlive { successful_exit: false }` does not relaunch. So the harness enters the state
-    /// through the product's own enable path, `keeper_session::activate_ownership`, bound to this
-    /// run's keeper and this run's table.
-    ///
-    /// The table is named explicitly rather than left to `OwnershipStore::for_runtime`, which would
-    /// resolve through *this* process's `FERRYX_DATA_DIR`: the fixture applies its isolation to the
-    /// children it spawns, not to the harness itself. `activate_ownership` answers `NotProven` and
-    /// writes nothing when no keeper answers, so this cannot manufacture the state for a case that
-    /// has none - it times out naming the probe's answer instead.
-    async fn activate_keeper_ownership(&self) {
-        let table = self.ownership_table();
-        let store = OwnershipStore::at(&table);
-        let probe = KeeperSocketProbe::new(self.runtime()).with_ownership_table(&table);
-        let deadline = Instant::now() + READY_WAIT;
-        loop {
-            match activate_ownership(&store, &probe) {
-                Ok(outcome) if outcome.is_active() => break,
-                Ok(outcome) => assert!(
-                    Instant::now() < deadline,
-                    "new sessions must route to this runtime's keeper within {READY_WAIT:?}; the \
-                     probe answered {outcome:?}, which does not activate"
-                ),
-                Err(error) => assert!(
-                    Instant::now() < deadline,
-                    "new sessions must route to this runtime's keeper within {READY_WAIT:?}; the \
-                     ownership table {} is not writable: {error:?}",
-                    table.display()
-                ),
-            }
-            tokio::time::sleep(WAKE_NET).await;
-        }
-        assert_eq!(
-            store
-                .load()
-                .expect("the table activation just wrote")
-                .new_session_owner(),
-            SessionOwner::Keeper,
-            "activation must leave new sessions routed to this runtime's keeper"
-        );
     }
 
     fn keeper_plist(&self) -> PathBuf {
@@ -899,58 +826,17 @@ fn the_real_keeper_binary_is_either_usable_or_absent_for_a_named_reason() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_real_keeper_opens_the_gate_naming_its_own_pid() {
-    let binary = keeper_binary().expect("this case needs the real keeper binary");
-    let mut case = Case::new("gate");
-    let keeper = RealKeeper::start(&mut case, &binary).await;
-    assert!(
-        path_is_a_unix_socket(&case.fixture.keeper_socket()),
-        "the keeper derives its socket from FERRYX_RUNTIME_DIR, so it must appear there"
-    );
-
-    case.fixture.activate_keeper_ownership().await;
-    let supervisor = case.spawn_supervisor();
-    let text = case.await_log(GATE_LINE).await;
-    let gate = text
-        .lines()
-        .find(|line| line.contains(GATE_LINE))
-        .expect("a gate line");
-    assert!(
-        gate.contains(GATE_ON),
-        "a live real keeper must open the gate\nline: {gate}"
-    );
-    assert!(
-        gate.contains(&format!("pid {})", keeper.pid)),
-        "the gate must name the keeper process the kernel corroborated, not the daemon's pid or the \
-         harness's; expected pid {} in:\n{gate}",
-        keeper.pid
-    );
-
-    let daemon = case.await_daemon_ready().await;
-    shutdown_daemon(&case.fixture.runtime(), daemon)
-        .await
-        .expect("stop the daemon this case started");
-    let _ = case.run.await_exit(supervisor, "the supervisor").await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_real_keeper_restarts_once_after_an_abnormal_exit_then_exit_zero_stops() {
     let binary = keeper_binary().expect("this case needs the real keeper binary");
     let mut case = Case::new("restart");
-    let keeper = RealKeeper::start(&mut case, &binary).await;
+    RealKeeper::start(&mut case, &binary).await;
 
-    case.fixture.activate_keeper_ownership().await;
     let supervisor = case.spawn_supervisor();
     let text = case.await_log(GATE_LINE).await;
     assert_log(
         &text,
         GATE_ON,
-        "a live real keeper must authorise supervision",
-    );
-    assert_log(
-        &text,
-        &format!("pid {})", keeper.pid),
-        "the gate names the real keeper",
+        "supervision is enabled beside a live keeper",
     );
 
     let crashed = case.await_daemon_ready().await;
@@ -966,7 +852,7 @@ async fn a_real_keeper_restarts_once_after_an_abnormal_exit_then_exit_zero_stops
     assert_log(
         &restart_text,
         "decision=restart",
-        "an abnormal exit with a live keeper must be restarted",
+        "an abnormal exit beside a live keeper must be restarted",
     );
 
     let restarted = case.await_daemon_ready_excluding(Some(crashed)).await;
@@ -1072,7 +958,7 @@ async fn a_real_keeper_keeps_owning_the_pty_after_the_client_dies() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_dead_keeper_socket_refuses_supervised_restart() {
+async fn an_abandoned_keeper_socket_does_not_gate_supervision() {
     let mut case = Case::new("dead");
     let socket = case.fixture.keeper_socket();
     {
@@ -1082,8 +968,7 @@ async fn a_dead_keeper_socket_refuses_supervised_restart() {
     }
     assert!(
         path_is_a_unix_socket(&socket),
-        "the unreachable socket must exist, so the probe refuses because nothing answers rather \
-         than reporting a missing socket"
+        "the unreachable socket must exist, as a dead keeper leaves it"
     );
     assert!(
         KeeperClient::connect(&case.fixture.runtime()).is_err(),
@@ -1091,45 +976,22 @@ async fn a_dead_keeper_socket_refuses_supervised_restart() {
     );
 
     let supervisor = case.spawn_supervisor();
-    // `reason=` is carried by the stop line, which the supervisor writes after the banner: reading
-    // the log at the banner races that write.
-    let text = case.await_log(STOP_LINE).await;
-    assert_log(&text, BANNER_LINE, "a refused gate must show the banner");
-    assert_log(
-        &text,
-        "reason=no_live_keeper",
-        "an unreachable keeper must refuse supervised restart",
-    );
-    assert_log(&text, GATE_OFF, "the gate must be recorded as closed");
-    assert_no_log(
-        &text,
-        "decision=restart",
-        "a refused gate must never restart the daemon",
-    );
-
-    case.await_daemon_ready().await;
+    let daemon = case.await_daemon_ready().await;
+    assert_one_restart_then_clean_stop(&mut case, daemon).await;
     let status = case.run.await_exit(supervisor, "the supervisor").await;
     assert!(
         status.success(),
-        "a refused gate still serves this login once and exits cleanly, got {status:?}"
+        "an intentional stop exits cleanly, got {status:?}"
     );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_real_keeper_killed_mid_run_refuses_the_restart() {
+async fn a_real_keeper_killed_mid_run_does_not_block_the_restart() {
     let binary = keeper_binary().expect("this case needs the real keeper binary");
     let mut case = Case::new("killed");
     let keeper = RealKeeper::start(&mut case, &binary).await;
 
-    case.fixture.activate_keeper_ownership().await;
     let supervisor = case.spawn_supervisor();
-    let text = case.await_log(GATE_LINE).await;
-    assert_log(&text, GATE_ON, "the gate opens for the live keeper");
-    assert_log(
-        &text,
-        &format!("pid {})", keeper.pid),
-        "the gate names the real keeper",
-    );
     let daemon = case.await_daemon_ready().await;
 
     case.run.terminate(keeper.pid).expect("kill the keeper");
@@ -1139,38 +1001,42 @@ async fn a_real_keeper_killed_mid_run_refuses_the_restart() {
         "a killed keeper must not answer any more handshakes"
     );
 
-    case.run.terminate(daemon).expect("crash the daemon");
-
-    let refusal = case.await_log(BANNER_LINE).await;
-    assert_log(
-        &refusal,
-        "reason=no_live_keeper",
-        "the gate is re-evaluated after the exit, so a dead keeper refuses the restart",
-    );
-    assert_log(&refusal, GATE_OFF, "the gate is recorded as closed");
-    assert_no_log(
-        &refusal,
-        "decision=restart",
-        "a keeper that died mid-run must not authorise a restart",
-    );
+    assert_one_restart_then_clean_stop(&mut case, daemon).await;
     let _ = case.run.await_exit(supervisor, "the supervisor").await;
+}
+
+/// Crashes `daemon`, expects one supervised restart, then stops the replacement deliberately.
+async fn assert_one_restart_then_clean_stop(case: &mut Case, daemon: u32) {
+    case.run.terminate(daemon).expect("crash the daemon");
+    let restarted = case.await_daemon_ready_excluding(Some(daemon)).await;
+    shutdown_daemon(&case.fixture.runtime(), restarted)
+        .await
+        .expect("stop the restarted daemon deliberately");
+    let text = case.await_log(STOP_LINE).await;
+    assert_log(&text, GATE_ON, "supervision never waits on a keeper");
+    assert_no_log(&text, GATE_OFF, "the gate must never close");
+    assert_no_log(&text, BANNER_LINE, "nothing may be refused");
+    assert_log(
+        &text,
+        "reason=intentional:clean_exit",
+        "the deliberate exit ends supervision",
+    );
+    assert_eq!(
+        count_log(&text, RESTART_LINE),
+        1,
+        "one crash is one restart\nrestart log:\n{text}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_handover_with_a_real_keeper_exits_without_a_restart_and_keeps_the_keeper() {
     let binary = keeper_binary().expect("this case needs the real keeper binary");
     let mut case = Case::new("handover");
-    let keeper = RealKeeper::start(&mut case, &binary).await;
+    RealKeeper::start(&mut case, &binary).await;
 
-    case.fixture.activate_keeper_ownership().await;
     let supervisor = case.spawn_supervisor();
     let gate_text = case.await_log(GATE_LINE).await;
-    assert_log(&gate_text, GATE_ON, "the gate opens for the live keeper");
-    assert_log(
-        &gate_text,
-        &format!("pid {})", keeper.pid),
-        "the gate names the real keeper",
-    );
+    assert_log(&gate_text, GATE_ON, "supervision is enabled");
 
     let predecessor = case.await_daemon_ready().await;
     let mut client = DataClient::connect(&case.fixture.daemon_socket(), predecessor)
@@ -1294,15 +1160,9 @@ async fn six_rapid_failures_with_a_real_keeper_stop_at_the_restart_limit() {
     let mut case = Case::new("limit");
     let keeper = RealKeeper::start(&mut case, &binary).await;
 
-    case.fixture.activate_keeper_ownership().await;
     let supervisor = case.spawn_supervisor();
     let gate_text = case.await_log(GATE_LINE).await;
-    assert_log(&gate_text, GATE_ON, "the gate opens for the live keeper");
-    assert_log(
-        &gate_text,
-        &format!("pid {})", keeper.pid),
-        "the gate names the real keeper",
-    );
+    assert_log(&gate_text, GATE_ON, "supervision is enabled");
 
     let mut previous = None;
     let mut crashed = Vec::new();
@@ -1354,7 +1214,7 @@ async fn six_rapid_failures_with_a_real_keeper_stop_at_the_restart_limit() {
     assert_no_log(
         &text,
         GATE_OFF,
-        "the keeper stayed live throughout, so the gate never closed: {text}",
+        "supervision never waits on the keeper: {text}",
     );
 
     let status = case.run.await_exit(supervisor, "the supervisor").await;
@@ -2136,7 +1996,6 @@ mod real_launchd {
 
         let keeper_job = lab.keeper_job(&ready.keeper);
         await_keeper(&runtime).await;
-        lab.fixture.activate_keeper_ownership().await;
         let keeper = await_job_pid(&keeper_job, "the keeper job").await;
         let keeper_comm = await_comm(keeper, KEEPER_BINARY_NAME).await;
         assert!(
@@ -2185,13 +2044,9 @@ mod real_launchd {
         let running_print = print.clone();
         lab.run.record("supervisor", supervisor);
 
-        // The gate first: a refused supervisor still serves one daemon, but it exits 0 and leaves
-        // that daemon reparented to launchd (`event=refusal code=no_keeper_ownership
-        // decision=serve_once`, then `event=stop`). Parentage is only evidence of supervision once
-        // the log says supervision was enabled, so asserting it earlier reports a closed gate as
-        // if the spawn chain had detached the daemon.
+        // Parentage is only evidence of supervision once the log says supervision was enabled.
         let gate = await_log(&log_path, GATE_ON).await;
-        assert_log(&gate, GATE_ON, "the gate opens for the live keeper job");
+        assert_log(&gate, GATE_ON, "supervision is enabled beside the keeper job");
 
         let daemon = await_daemon(&runtime, None).await;
         lab.run.record("daemon", daemon);
@@ -2304,97 +2159,7 @@ mod real_launchd {
         }
     }
 
-    /// Case (b): with no keeper job there is nothing to supervise, so the runtime gets exactly one
-    /// unsupervised daemon, and launchd's `KeepAlive { SuccessfulExit = false }` must not relaunch the
-    /// job after it exits 0.
-    #[ignore = "needs a real Darwin launchd GUI session; set FERRYX_REAL_LAUNCHD_SUPERVISOR=1"]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn real_launchd_without_a_keeper_serves_once_and_is_never_relaunched() {
-        let ready = require_real_launchd();
-        let mut lab = Lab::new("launchd-no-keeper", &ready.program);
-        let runtime = lab.fixture.runtime();
-        let log_path = lab.fixture.restart_log();
-        assert!(
-            !lab.fixture.keeper_socket().exists(),
-            "this case must start without any keeper"
-        );
-
-        let supervisor_job = lab.supervisor_job();
-        let text = await_log(&log_path, "decision=serve_once").await;
-        assert_log(
-            &text,
-            "event=refusal code=no_live_keeper decision=serve_once",
-            "the refusal is a typed gate decision",
-        );
-        assert_log(&text, GATE_OFF, "the gate must be recorded as closed");
-        assert_log(
-            &text,
-            "no live PTY keeper",
-            "the banner must say why restart is off",
-        );
-
-        let daemon = await_daemon(&runtime, None).await;
-        lab.run.record("daemon", daemon);
-        let started = await_log(&log_path, "supervised=off").await;
-        assert_log(
-            &started,
-            &format!("event=start pid={daemon} supervised=off decision=serve_once"),
-            "the single allowed start must be recorded against the pid that serves this runtime",
-        );
-        assert_eq!(
-            count_log(&started, "event=start"),
-            1,
-            "a refused gate may start exactly one daemon: {started}"
-        );
-
-        // launchd leaves a clean exit alone: the job is registered but not running.
-        await_condition("the supervisor job exits 0", JOB_WAIT, || {
-            supervisor_job.pid().is_none()
-        })
-        .await;
-        let print = supervisor_job
-            .print()
-            .expect("a registered job reports its state");
-        assert_eq!(
-            launchctl_job_pid(&print),
-            None,
-            "no process may be left running under the supervisor label:\n{print}"
-        );
-        assert_eq!(
-            supervisor_chain_from_print(&print),
-            Some(vec![SUPERVISOR_ARG.to_string()]),
-            "the idle job must still hold the supervisor chain, which is what launchd would relaunch:\n{print}"
-        );
-
-        // Nothing relaunches: no second gate, no second start, and the same daemon throughout.
-        let text = lab.log_text();
-        assert_eq!(
-            count_log(&text, GATE_LINE),
-            1,
-            "the gate must not be decided again, which is what a relaunch would do: {text}"
-        );
-        assert_eq!(
-            count_log(&text, RESTART_LINE),
-            0,
-            "an unsupervised daemon is never restarted: {text}"
-        );
-        assert_never_appears(&log_path, "event=start", 1, NEGATIVE_WINDOW).await;
-        assert_eq!(
-            control_pid(&runtime).await,
-            Ok(Some(daemon)),
-            "the one daemon must still be the one serving this runtime"
-        );
-        assert!(
-            process_is_alive(daemon),
-            "the daemon must survive the supervisor's clean exit, as it did when the job ran \
-             --daemon directly"
-        );
-        shutdown_daemon(&runtime, daemon)
-            .await
-            .expect("stop the one daemon this case started");
-    }
-
-    /// Case (c): launchd owns the supervisor. A second supervisor - launchd's own re-bootstrap attempt,
+    /// Case (b): launchd owns the supervisor. A second supervisor - launchd's own re-bootstrap attempt,
     /// then a hand-started one - must not become a second daemon owner.
     #[ignore = "needs a real Darwin launchd GUI session; set FERRYX_REAL_LAUNCHD_SUPERVISOR=1"]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2406,7 +2171,6 @@ mod real_launchd {
 
         let keeper_job = lab.keeper_job(&ready.keeper);
         await_keeper(&runtime).await;
-        lab.fixture.activate_keeper_ownership().await;
         let supervisor_job = lab.supervisor_job();
         let supervisor = await_job_pid(&supervisor_job, "the supervisor job").await;
         lab.run.record("supervisor", supervisor);
@@ -2511,7 +2275,7 @@ mod real_launchd {
             .expect("stop the restarted daemon deliberately");
     }
 
-    /// Case (d): a handover under launchd. The predecessor retires as a handover - from the durable
+    /// Case (c): a handover under launchd. The predecessor retires as a handover - from the durable
     /// decision record the commit writes, not from its exit status - the supervisor exits 0, launchd
     /// does not relaunch it, and the successor plus the keeper keep serving.
     #[ignore = "needs a real Darwin launchd GUI session; set FERRYX_REAL_LAUNCHD_SUPERVISOR=1"]
@@ -2524,7 +2288,6 @@ mod real_launchd {
 
         let keeper_job = lab.keeper_job(&ready.keeper);
         await_keeper(&runtime).await;
-        lab.fixture.activate_keeper_ownership().await;
         let supervisor_job = lab.supervisor_job();
         let supervisor = await_job_pid(&supervisor_job, "the supervisor job").await;
         lab.run.record("supervisor", supervisor);
@@ -2686,7 +2449,7 @@ fn the_real_launchd_cases_state_their_gate_and_the_command_file_exists() {
 /// **no test at all** and `cargo test` exits 0 having run nothing. A gate run would then read as a
 /// pass that proved nothing about launchd - exactly the overclaim the plan forbids.
 ///
-/// So this case takes the place of the four that do not exist, and behaves the way they do: it is
+/// So this case takes the place of the three that do not exist, and behaves the way they do: it is
 /// `#[ignore]`d, so a plain `cargo test` reports it `ignored` like its macOS siblings and runs
 /// nothing; and when `--ignored` selects it - which is what the gate command does - it fails,
 /// naming the platform. That is the same shape as `require_real_launchd`, which asserts the ask
@@ -2698,7 +2461,7 @@ fn the_real_launchd_cases_state_their_gate_and_the_command_file_exists() {
 #[test]
 fn real_launchd_cases_fail_rather_than_vanish_off_darwin() {
     panic!(
-        "the four launchd cases are compiled only for macOS, so `--ignored` selected none of them \
+        "the three launchd cases are compiled only for macOS, so `--ignored` selected none of them \
          and this {} run would have reported success having tested nothing. Run the Phase 2 launchd \
          gate on a Darwin host - see .omo/evidence/supervisor/GATE-COMMAND.md",
         std::env::consts::OS

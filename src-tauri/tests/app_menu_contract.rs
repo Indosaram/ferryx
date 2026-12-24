@@ -9,14 +9,19 @@ const NATIVE_SHORTCUT_EVENTS: [(&str, &str); 2] = [
 ];
 const LIVE_MENU_EVENTS: [&str; 2] = ["menu_new_terminal_tab", "menu_close_tab"];
 
+// Linux gets no menu bar (GTK would pack it above the webview); macOS and Windows do.
 #[test]
-fn app_menu_is_compiled_only_for_macos() {
-    let definition = "#[cfg(target_os = \"macos\")]\nfn install_app_menu<R:";
-    let installation = "#[cfg(target_os = \"macos\")]\n            install_app_menu(app)?;";
-
+fn app_menu_is_compiled_for_desktop_platforms_except_linux() {
+    let definition = "#[cfg(all(feature = \"desktop\", not(target_os = \"linux\")))]\nfn install_app_menu<R:";
     assert!(LIB_SOURCE.contains(definition));
-    assert!(LIB_SOURCE.contains(installation));
-    assert!(!LIB_SOURCE.contains("#[cfg(desktop)]\nfn install_app_menu"));
+
+    let installation = LIB_SOURCE
+        .find("install_app_menu(app.handle(), &[])")
+        .expect("setup installs the app menu");
+    let (_, guard) = LIB_SOURCE[..installation]
+        .rsplit_once("#[cfg(")
+        .expect("the installation is platform gated");
+    assert!(guard.starts_with("not(target_os = \"linux\"))]"));
 }
 
 #[test]

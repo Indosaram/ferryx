@@ -79,21 +79,30 @@ async fn saturated_production_input_is_cancellable() {
         let bytes = vec![b'x'; 65536];
         let mut accepted = 0usize;
         loop {
-            let n = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
-            if n < 0 {
-                assert_eq!(
-                    std::io::Error::last_os_error().kind(),
-                    std::io::ErrorKind::WouldBlock
-                );
-                break;
+            loop {
+                let n = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+                if n < 0 {
+                    assert_eq!(
+                        std::io::Error::last_os_error().kind(),
+                        std::io::ErrorKind::WouldBlock
+                    );
+                    break;
+                }
+                accepted += n as usize;
+                assert!(accepted < 4 * 1024 * 1024);
             }
-            accepted += n as usize;
-            assert!(accepted < 4 * 1024 * 1024);
-        }
-        {
             let cancel = pty.write_input_cancellable(b"LATE");
             tokio::pin!(cancel);
-            assert!(futures_util::poll!(&mut cancel).is_pending());
+            match futures_util::poll!(&mut cancel) {
+                // Dropped while still pending: none of these bytes may reach the child.
+                std::task::Poll::Pending => break,
+                // Linux moves queued input into the line discipline asynchronously, so the
+                // queue can take more right after a WouldBlock. Count it and fill again.
+                std::task::Poll::Ready(result) => {
+                    result.unwrap();
+                    accepted += 4;
+                }
+            }
         }
         control.write_all(&[1]).await.unwrap();
         pty.write_input_cancellable(b"!").await.unwrap();
