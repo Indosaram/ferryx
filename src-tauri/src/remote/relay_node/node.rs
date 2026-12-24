@@ -887,6 +887,7 @@ impl AccountGateway for RemoteAccountGateway {
         }
         Ok(ControlAdmissionOutcome {
             account_enrolled: grant.subject.is_some(),
+            enrollment_id: None,
             backfill_owner_user_id: None,
             binds_key: true,
         })
@@ -919,6 +920,13 @@ impl AccountGateway for RemoteAccountGateway {
         _request: SuspensionTargetsRequest,
     ) -> Result<SuspensionTargets, AccountGatewayError> {
         Err(no_answer("a relay node does not judge owners"))
+    }
+
+    async fn held_access(
+        &self,
+        _request: HeldAccessRequest,
+    ) -> Result<HeldAccess, AccountGatewayError> {
+        Err(no_answer("a relay node hears this from control"))
     }
 
     /// Leases stay on the directory channel (D11), so a node offers none.

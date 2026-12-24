@@ -885,15 +885,8 @@ async fn a_revocation_closes_access_on_every_relay() {
             refused(origin, LOGIN, machine, "404 MACHINE_NOT_FOUND").await;
             revoked.elapsed()
         };
-        let (machine_refused, machine_closed) = match name {
-            // It refuses new sessions of a revoked machine, but does not end the open ones.
-            "node-0" => (access.await, None),
-            _ => {
-                let closed = ended(&mut other, CLOSING, revoked);
-                let (refused, closed) = tokio::join!(access, closed);
-                (refused, Some(closed))
-            }
-        };
+        let closed = ended(&mut other, CLOSING, revoked);
+        let (machine_refused, machine_closed) = tokio::join!(access, closed);
         for closed in [device_refused, machine_refused] {
             assert!(closed <= CLOSING, "{name} took {closed:?}");
         }
@@ -905,6 +898,45 @@ async fn a_revocation_closes_access_on_every_relay() {
         });
     }
     evidence("revocation.json", &report);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_out_closes_its_sessions_on_every_relay() {
+    let mut world = World::start().await;
+    // Not a matter of billing.
+    let mode = ("FERRYX_DEPLOYMENT_MODE", "selfhost");
+    world.control.restart(&[mode]).await;
+    let relays = [
+        ("node-0", &world.m0, world.control.origin.as_str()),
+        ("node-1", &world.m1, world.node1.front.origin.as_str()),
+    ];
+    let (mut signed_in, mut paired) = (Vec::new(), Vec::new());
+    for (_, machine, relay) in relays {
+        let sign_in = async || open(&machine.phone, relay, LOGIN, &world.numbers).await;
+        let (session, _) = until("a session of the login", RECOVERY, sign_in).await;
+        signed_in.push(session);
+        paired.push(world.dial(machine, relay).await.unwrap());
+    }
+
+    let sign_out = format!("{}/api/account/v1/logout", world.control.origin);
+    let signed_out = Instant::now();
+    let answered = answer(http().post(sign_out).bearer_auth(LOGIN)).await;
+    answered.unwrap();
+    let mut report = json!({ "limitSecs": CLOSING.as_secs() });
+    let (on_0, on_1) = signed_in.split_at_mut(1);
+    let closed = tokio::join!(
+        ended(&mut on_0[0], CLOSING, signed_out),
+        ended(&mut on_1[0], CLOSING, signed_out)
+    );
+    for ((name, machine, relay), seconds) in relays.into_iter().zip([closed.0, closed.1]) {
+        refused(relay, LOGIN, machine, "401 UNAUTHORIZED").await;
+        report[name] = json!({ "sessionClosedSecs": seconds });
+    }
+    // The same phones go on with their own tokens.
+    for session in &mut paired {
+        session.advance(50).await.unwrap();
+    }
+    evidence("sign-out.json", &report);
 }
 
 #[tokio::test(flavor = "multi_thread")]

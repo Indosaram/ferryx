@@ -36,7 +36,7 @@ use crate::account::service::{bearer, parse_json, ApiError};
 use crate::account::store::store_sqlite::{lease_read, READ_ONLY_ERROR_CODE};
 use crate::account::store::{now_secs, random_token, token_hash};
 use crate::remote::account_gateway::{
-    session_expires_at, AccountGateway, AccountGatewayError, CallerAuthorization,
+    read_held_access, AccountGateway, AccountGatewayError, CallerAuthorization,
     ControlAdmissionRequest, Enrollment, LocalAccountGateway, OwnerAccess, TouchMachineRequest,
     ACCOUNT_ENTITLEMENT_UNAVAILABLE_CODE, ACCOUNT_UNAVAILABLE_CODE,
 };
@@ -791,19 +791,7 @@ impl NodeApi {
                     .filter(|route| machine_ids.contains(&route.machine_id))
                     .map(|route| (route.machine_id.clone(), route))
                     .collect();
-                let mut enrollments = HashMap::new();
-                for machine_id in machine_ids {
-                    if let Some(enrollment) = Enrollment::read(&read, &machine_id)? {
-                        enrollments.insert(machine_id, enrollment);
-                    }
-                }
-                let now = now_secs();
-                let mut ended_sessions = Vec::new();
-                for session in sessions {
-                    if session_expires_at(&read, &session)?.is_none_or(|at| at <= now) {
-                        ended_sessions.push(session);
-                    }
-                }
+                let (enrollments, ended_sessions) = read_held_access(&read, machine_ids, sessions)?;
                 Ok::<_, RouteError>(StoreRead {
                     node,
                     routes,

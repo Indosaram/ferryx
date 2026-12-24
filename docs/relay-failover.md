@@ -20,7 +20,7 @@ Exactly one host writes account data. The standby's data directory carries the m
   `{"code":"ACCOUNT_STORE_READ_ONLY","details":{"role":"standby"}}`;
 - refuses every store write (`mutate_transaction`, `save`) with the same code, which also covers
   GET handlers that write;
-- does not start the commercial suspension and billing notice sweepers;
+- does not start the suspension and revocation sweep or the commercial billing notices;
 - answers `GET /healthz` with `{"ok":true,"role":"standby"}` (the primary says `"primary"`).
 
 Relay tunnels (control, data, browser sessions) work on the standby too, so once DNS moves to

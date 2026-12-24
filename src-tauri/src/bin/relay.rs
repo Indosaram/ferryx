@@ -876,15 +876,15 @@ fn control_router(config: &RelayConfig) -> axum::Router {
     }
     if !standby {
         let _node_recovery = spawn_node_recovery(state.clone(), data_dir);
+        // Self-host needs it too, for revoked machines and signed-out logins. The task is detached
+        // on purpose: it must outlive this scope for the whole process, like the session reaper
+        // above.
+        let _suspension_sweeper = spawn_suspension_sweeper(state);
     }
     if matches!(config.deployment_mode, DeploymentMode::Commercial) && !standby {
-        // Only a commercial relay enforces suspension. The task is detached on purpose: it
-        // must outlive this scope for the whole process, like the session reaper above.
-        let _suspension_sweeper = spawn_suspension_sweeper(state);
-
         // The grace, suspension and recovery notices are clock-driven and must fire while the
         // entitlement state stays unchanged, so the commercial relay runs one notice sweeper
-        // next to the suspension sweeper. Self-host never enables billing and starts neither.
+        // next to the suspension sweeper. Self-host never enables billing and starts none.
         let _notice_sweeper =
             ferryx_lib::account::billing::notices::spawn_billing_notice_sweeper(account_state);
     }
