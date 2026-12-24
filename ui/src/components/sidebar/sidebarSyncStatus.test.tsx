@@ -72,7 +72,7 @@ describe("sidebar sync status", () => {
     expect("syncStatus" in synced).toBe(false);
     renderSidebar(synced);
     expect(screen.queryByTestId("sidebar-sync-status")).toBeNull();
-    expect(screen.getByTestId("sidebar-status-footer")).toBeTruthy();
+    expect(screen.queryByTestId("sidebar-status-footer")).toBeNull();
   });
 
   it("keeps an older background service quiet while no account is in use", () => {

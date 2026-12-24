@@ -42,4 +42,16 @@ describe("browser chrome theme contract", () => {
       .filter((line) => /\.maho-(?:switcher|command-chevron|command-picker-button)/.test(line));
     expect(switcherRules.filter((line) => /rgb\(255 255 255|:\s*white\b|rgb\(2[0-9]{2} 2[0-9]{2} 2[0-9]{2}\)/.test(line))).toEqual([]);
   });
+
+  it("retires the browser-only base theme and drives command/switcher overlays from t3code tokens", () => {
+    const paletteSource = readSource("./browser/maho/mahoSpacePalette.ts");
+    expect(paletteSource).not.toContain("0x27, g: 0x23, b: 0x36");
+    expect(paletteSource).not.toContain("0xe4, g: 0xe5, b: 0xee");
+
+    const overlaysCss = readSource("./browser/maho/surfaces/overlays.css");
+    expect(overlaysCss).toContain("var(--popover");
+    expect(overlaysCss).toContain("var(--primary");
+    expect(overlaysCss).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+    expect(overlaysCss).not.toMatch(/rgb\((?!0 0 0|255 255 255)/);
+  });
 });

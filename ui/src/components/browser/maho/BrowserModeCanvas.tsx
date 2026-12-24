@@ -28,10 +28,11 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
-import { ArrowLeftRight, CircleAlert, Columns2, GripVertical, RefreshCw, Search, X } from "lucide-react";
+import { ArrowLeftRight, CircleAlert, Columns2, RefreshCw, Search, X } from "lucide-react";
 
 import {
   browserStore,
+  isSpaceIdentityIcon,
   selectFocusedBrowserId,
   selectSplitCandidate,
   selectSplitSecondaryId,
@@ -42,6 +43,7 @@ import {
 } from "../../../state/browserStore";
 import { browserErrorText } from "../../../lib/browserErrorText";
 import { isPrivateBrowserProfileId, PRIVATE_BROWSER_PROFILE } from "../../../lib/browserSettings";
+import { isMacShortcutPlatform } from "../../../lib/shortcuts";
 import { BROWSER_SPLIT_RATIO_STORAGE_KEY } from "../../../lib/storageKeys";
 import { onBrowserPageFocused, type BrowserReloadOptions } from "../../../lib/browserTauri";
 import type { UnlistenFn } from "@tauri-apps/api/event";
@@ -49,9 +51,12 @@ import { NativeTerminalVisibilityProvider } from "../../../lib/nativeTerminalVis
 import type { BrowserTab } from "../../../lib/types";
 import { BrowserPane } from "../../BrowserPane";
 import { MahoContentsHeader, MAHO_SEARCH_PLACEHOLDER } from "./MahoContentsHeader";
+import { MahoSpaceIdentity } from "./MahoSpaceIdentity";
 import { spacePaletteStyle, type MahoScheme } from "./mahoSpacePalette";
+import { useMahoThemeBase } from "./mahoThemeBase";
 import "./maho.css";
 import "./maho-split.css";
+import "./surfaces/canvas.css";
 
 /** Divider limits: neither pane may shrink below a quarter of the canvas. */
 export const MIN_SPLIT_RATIO = 0.25;
@@ -193,11 +198,26 @@ export function BrowserModeCanvas({
     [state.tabs, targetSpaceId],
   );
   const mruTabs = useMemo(() => tabsInMruOrder(state, targetSpaceId), [state, targetSpaceId]);
-  const spaceColor = state.spaces[targetSpaceId]?.color;
+  const themeBase = useMahoThemeBase(scheme);
+  const activeSpace = state.spaces[targetSpaceId];
+  const spaceColor = activeSpace?.color;
   const paletteStyle = useMemo(
-    () => (spaceColor ? (spacePaletteStyle(spaceColor, scheme) as CSSProperties) : undefined),
-    [scheme, spaceColor],
+    () => (spaceColor ? (spacePaletteStyle(spaceColor, scheme, themeBase) as CSSProperties) : undefined),
+    [scheme, spaceColor, themeBase],
   );
+  const isMac = isMacShortcutPlatform();
+  const addressShortcutLabel = isMac ? "⌘L" : "Ctrl+L";
+  const emptyShortcutHints = isMac
+    ? [
+        { keys: "⌘T", label: "New tab" },
+        { keys: "⌘L", label: "Command bar" },
+        { keys: "⌃Tab", label: "Switch tabs" },
+      ]
+    : [
+        { keys: "Ctrl+T", label: "New tab" },
+        { keys: "Ctrl+L", label: "Command bar" },
+        { keys: "Ctrl+Tab", label: "Switch tabs" },
+      ];
 
   const [ratio, setRatio] = useState<number>(() => readStoredSplitRatio());
   const splitRowRef = useRef<HTMLDivElement | null>(null);
@@ -359,15 +379,39 @@ export function BrowserModeCanvas({
           <div className="flex min-h-0 min-w-0 flex-1 flex-col">
             <MahoContentsHeader tab={null} active onOpenAddress={() => onOpenAddress?.(null)} />
             <div className="maho-canvas__empty">
-              <button
-                type="button"
-                className="maho-search-pill maho-canvas__empty-pill"
-                aria-label="New Tab"
-                onClick={onNewTab}
-              >
-                <Search aria-hidden="true" />
-                <span>{MAHO_SEARCH_PLACEHOLDER}</span>
-              </button>
+              <div className="maho-canvas__empty-stage">
+                {activeSpace?.name ? (
+                  <div className="maho-canvas__empty-space" aria-hidden="true">
+                    <span className="maho-canvas__empty-space-mark">
+                      {isSpaceIdentityIcon(activeSpace.icon) ? (
+                        <MahoSpaceIdentity icon={activeSpace.icon} />
+                      ) : (
+                        <span className="maho-canvas__empty-space-dot" />
+                      )}
+                    </span>
+                    <span className="maho-canvas__empty-space-name">{activeSpace.name}</span>
+                  </div>
+                ) : null}
+                <button
+                  type="button"
+                  className="maho-search-pill maho-canvas__empty-pill"
+                  aria-label="New Tab"
+                  onClick={onNewTab}
+                >
+                  <Search className="maho-canvas__empty-pill-icon" aria-hidden="true" />
+                  <span className="maho-canvas__empty-pill-label">{MAHO_SEARCH_PLACEHOLDER}</span>
+                  <kbd className="maho-canvas__empty-pill-kbd" aria-hidden="true">{addressShortcutLabel}</kbd>
+                </button>
+                <div className="maho-canvas__empty-hints" aria-hidden="true">
+                  {emptyShortcutHints.map((hint, index) => (
+                    <span key={hint.label} className="maho-canvas__empty-hint">
+                      {index > 0 ? <span className="maho-canvas__empty-hint-sep">·</span> : null}
+                      <kbd className="maho-canvas__empty-hint-kbd">{hint.keys}</kbd>
+                      <span>{hint.label}</span>
+                    </span>
+                  ))}
+                </div>
+              </div>
             </div>
           </div>
           {rightOverlayPane ? (
@@ -407,7 +451,7 @@ export function BrowserModeCanvas({
       onPointerCancel={endDividerDrag}
       onKeyDown={handleDividerKeyDown}
     >
-      <GripVertical className="size-3 opacity-0 group-hover:opacity-100" aria-hidden="true" />
+      <span className="maho-canvas__divider-grip" aria-hidden="true" />
     </div>
   ) : null;
 
@@ -431,6 +475,9 @@ export function BrowserModeCanvas({
         >
           {panes.flatMap((pane, index) => {
             const isFocused = pane.tab.browserId === focusedBrowserId;
+            const hydrationError = pane.tab.hydrationError;
+            const errorDetail = hydrationError ? browserErrorText(hydrationError) : null;
+            const isRawErrorCode = errorDetail !== null && /^[A-Z][A-Z0-9_]+$/.test(errorDetail);
             const paneElement = (
               <div
                 // Keyed by the browser it draws, never by the pane slot: swapping the panes then
@@ -500,16 +547,33 @@ export function BrowserModeCanvas({
                   }
                 />
                 <div className="maho-canvas__page">
-                  {pane.tab.hydrationError ? (
+                  {hydrationError && errorDetail !== null ? (
                     // No live session backs this tab, so a mounted BrowserPane would claim a surface
                     // nothing draws; offer the same recreate a click on its row performs instead.
-                    <div className="maho-canvas__empty" role="alert" data-testid="browser-canvas-session-error" data-error-code={pane.tab.hydrationError}>
+                    <div
+                      className="maho-canvas__empty maho-canvas__empty--error"
+                      role="alert"
+                      data-testid="browser-canvas-session-error"
+                      data-error-code={hydrationError}
+                    >
                       <div className="maho-canvas__session-error">
-                        <CircleAlert aria-hidden="true" />
-                        <span>{browserErrorText(pane.tab.hydrationError)}</span>
+                        <div className="maho-canvas__session-error-icon" aria-hidden="true">
+                          <CircleAlert aria-hidden="true" />
+                        </div>
+                        <div className="maho-canvas__session-error-copy">
+                          <h2 className="maho-canvas__session-error-title">Tab session unavailable</h2>
+                          <p className="maho-canvas__session-error-description">
+                            {isRawErrorCode
+                              ? "This tab's page process stopped unexpectedly. Reopen it to restore the session."
+                              : errorDetail}
+                          </p>
+                          {isRawErrorCode ? (
+                            <code className="maho-canvas__session-error-code">{errorDetail}</code>
+                          ) : null}
+                        </div>
                         <button
                           type="button"
-                          className="maho-search-pill"
+                          className="maho-search-pill maho-canvas__session-error-action"
                           onClick={() => onRetrySession?.(pane.tab.browserId)}
                         >
                           <RefreshCw aria-hidden="true" />
