@@ -506,39 +506,48 @@ mod tests {
     use std::path::PathBuf;
     use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::time::Duration;
 
     use ferryx_ptykeeper::protocol::{recv_frame, send_frame, Frame, Kind};
 
     use crate::daemon::keeper_session::{OwnershipRecord, SessionOwner};
 
-    /// The real keeper binary: `$FERRYX_PTY_KEEPER_BIN`, else the keeper crate's own debug build, else
-    /// the shared `$CARGO_TARGET_DIR`. Missing is a failure naming the build step, never a skip.
-    fn keeper_binary() -> PathBuf {
-        let explicit = std::env::var_os("FERRYX_PTY_KEEPER_BIN").map(PathBuf::from);
-        let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/ferryx-ptykeeper");
-        let candidates: Vec<PathBuf> = explicit
-            .into_iter()
-            .chain(std::iter::once(
-                crate_dir.join("target/debug/ferryx-ptykeeper"),
-            ))
-            .chain(
-                std::env::var_os("CARGO_TARGET_DIR")
-                    .map(|dir| PathBuf::from(dir).join("debug/ferryx-ptykeeper")),
-            )
-            .collect();
-        candidates
-            .iter()
-            .find(|path| path.is_file())
-            .cloned()
-            .unwrap_or_else(|| {
-                panic!(
-                    "no ferryx-ptykeeper binary (looked in {candidates:?}); build it with `cargo \
-                     build --manifest-path crates/ferryx-ptykeeper/Cargo.toml` or set \
-                     FERRYX_PTY_KEEPER_BIN"
-                )
-            })
+    /// The real keeper binary: `$FERRYX_PTY_KEEPER_BIN`, else built from this checkout once per test
+    /// process. The keeper is another workspace, so `cargo test` of this crate does not build it, and
+    /// a binary left in some target directory may be missing or from older sources. A failed build is
+    /// a failure, never a skip.
+    fn keeper_binary() -> &'static Path {
+        static BINARY: OnceLock<PathBuf> = OnceLock::new();
+        BINARY.get_or_init(|| {
+            if let Some(path) = std::env::var_os("FERRYX_PTY_KEEPER_BIN") {
+                return PathBuf::from(path);
+            }
+            let crate_dir =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/ferryx-ptykeeper");
+            let output = Command::new(env!("CARGO"))
+                .args([
+                    "build",
+                    "--locked",
+                    "--message-format=json-render-diagnostics",
+                ])
+                .arg("--manifest-path")
+                .arg(crate_dir.join("Cargo.toml"))
+                .stderr(Stdio::inherit())
+                .output()
+                .expect("run cargo to build ferryx-ptykeeper");
+            assert!(
+                output.status.success(),
+                "building ferryx-ptykeeper failed: {}",
+                output.status
+            );
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter(|message| message["target"]["name"] == "ferryx-ptykeeper")
+                .find_map(|message| message["executable"].as_str().map(PathBuf::from))
+                .expect("cargo reported no ferryx-ptykeeper executable")
+        })
     }
 
     /// A real keeper process serving a private runtime directory, the way an installed keeper runs.

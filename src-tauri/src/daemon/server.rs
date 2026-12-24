@@ -3619,20 +3619,17 @@ mod live_inventory_paired_tests {
 
     const REMOTE_PID: u32 = 4242;
 
-    /// A paired host on loopback. Every binary frame (terminal input) it receives is appended
-    /// to `received`, so the test reads the host's exact received-byte count.
+    /// A paired host reached only over the end-to-end encrypted relay. Every binary frame
+    /// (terminal input) it receives is appended to `received`, so the test reads the host's
+    /// exact received-byte count.
     struct MockHost {
-        origin: String,
         received: tokio::sync::watch::Receiver<Vec<u8>>,
         /// The query string of every terminal attach, in order.
         attaches: Arc<parking_lot::Mutex<Vec<String>>>,
-        shutdown: Option<tokio::sync::oneshot::Sender<()>>,
-        server: tokio::task::JoinHandle<()>,
+        relay: crate::paired_host::test_e2e_relay::MockE2eRelay,
     }
 
     async fn mock_host() -> MockHost {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
         let (received_tx, received) = tokio::sync::watch::channel(Vec::<u8>::new());
         let received_tx = Arc::new(received_tx);
         let attaches = Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -3646,21 +3643,17 @@ mod live_inventory_paired_tests {
             })
         };
         let router = Router::new()
-            .route("/api/v1/pair/exchange", post(|| async {
-                Json(json!({"token": "fixture-secret", "machineId": "a", "device": {"id": "d", "name": "d",
-                    "permission": "control", "accessScope": "machine", "createdAt": 1, "lastSeenAt": 1}}))
-            }))
-            .route("/host/a/api/v1/capabilities", get(|| async {
+            .route("/api/v1/capabilities", get(|| async {
                 Json(json!({"apiVersion": 1, "machineId": "a", "daemonEpoch": "1", "platform": "linux",
                     "accessScope": "machine", "permission": "control",
                     "capabilities": ["terminalCreateV1", "terminalStreamV1"],
                     "limits": {"directoryEntries": 1000, "terminalSessions": 64}}))
             }))
-            .route("/host/a/api/v1/sessions/s", get(move || async move {
+            .route("/api/v1/sessions/s", get(move || async move {
                 Json(json!({"status": "running", "session": session()}))
             }))
-            .route("/host/a/api/v1/socket-ticket", post(|| async { Json(json!({"ticket": "fixture-ticket"})) }))
-            .route("/host/a/api/v1/terminal/s", get(move |axum::extract::RawQuery(query): axum::extract::RawQuery, ws: WebSocketUpgrade| {
+            .route("/api/v1/socket-ticket", post(|| async { Json(json!({"ticket": "fixture-ticket"})) }))
+            .route("/api/v1/terminal/s", get(move |axum::extract::RawQuery(query): axum::extract::RawQuery, ws: WebSocketUpgrade| {
                 recorded.lock().push(query.unwrap_or_default());
                 let received_tx = Arc::clone(&received_tx);
                 async move {
@@ -3684,21 +3677,11 @@ mod live_inventory_paired_tests {
                     })
                 }
             }));
-        let (shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
-        let server = tokio::spawn(async move {
-            axum::serve(listener, router)
-                .with_graceful_shutdown(async {
-                    let _ = stopped.await;
-                })
-                .await
-                .unwrap();
-        });
+        let relay = crate::paired_host::test_e2e_relay::MockE2eRelay::spawn("a", router).await;
         MockHost {
-            origin: format!("http://{address}"),
             received,
             attaches,
-            shutdown: Some(shutdown),
-            server,
+            relay,
         }
     }
 
@@ -3729,7 +3712,7 @@ mod live_inventory_paired_tests {
         let view = daemon
             .paired_hosts
             .pair(crate::paired_host::service::PairRequest {
-                relay_origin: host.origin.clone(),
+                relay_origin: host.relay.origin.clone(),
                 pin: crate::paired_host::service::Secret("fixture".into()),
                 display_label: "fixture".into(),
             })
@@ -3801,7 +3784,7 @@ mod live_inventory_paired_tests {
     }
 
     async fn teardown(
-        mut host: MockHost,
+        host: MockHost,
         accept: tokio::task::JoinHandle<()>,
         daemon: Arc<DaemonServer>,
         id: &str,
@@ -3809,10 +3792,7 @@ mod live_inventory_paired_tests {
         let _ = daemon.terminal_service.paired().detach(id).await;
         accept.abort();
         let _ = accept.await;
-        if let Some(shutdown) = host.shutdown.take() {
-            let _ = shutdown.send(());
-        }
-        let _ = host.server.await;
+        host.relay.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
