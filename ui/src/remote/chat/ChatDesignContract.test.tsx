@@ -2,8 +2,9 @@ import "@testing-library/jest-dom/vitest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { ChatDensityProvider, chatDensityClasses, type ChatDensity } from "./ChatDensityContext";
+import { ChatHostRefusalBanner } from "./ChatHostRefusalBanner";
 import { DockedDecisionShelf, type DecisionShelfItem } from "./DockedDecisionShelf";
-import { ToolCallCard } from "./MobileChatComponents";
+import { ReferencePartList, ToolCallCard } from "./MobileChatComponents";
 import { MobileChatComposer } from "./MobileChatComposer";
 import { MobileChatWorkspace } from "./MobileChatWorkspace";
 import { ComposerPrimaryControls } from "./composer/ComposerPrimaryControls";
@@ -27,11 +28,7 @@ function everyControl(density: ChatDensity) {
         composerCapabilities={CAPABILITIES}
         permissionControl={{ modes: ["supervised", "full-access"], current: "supervised", onChange: vi.fn() }}
         executionModeControl={{ modes: ["plan", "act"], current: "act", onChange: vi.fn() }}
-        agentControl={{ agents: ["claude"], current: "claude", onChange: vi.fn() }}
         thinkingControl={{ levels: ["low", "high"], current: "low", onChange: vi.fn() }}
-        fastModeControl={{ enabled: false, onChange: vi.fn() }}
-        additionalDirsControl={{ dirs: ["/repo"], onAdd: vi.fn(), onRemove: vi.fn() }}
-        queueModeControl={{ steeringMode: "all", followUpMode: "all", onChangeSteering: vi.fn(), onChangeFollowUp: vi.fn() }}
       />
     </ChatDensityProvider>,
   );
@@ -139,7 +136,7 @@ describe("chat design contract", () => {
 
     expect(screen.getByTestId("chat-reading-column")).toHaveClass("max-w-[46rem]");
     expect(screen.getByTestId("mobile-chat-composer")).toHaveClass("max-w-[46rem]");
-    expect(screen.getByTestId("mobile-chat-header")).toHaveClass("h-11", "px-3");
+    expect(screen.getByTestId("mobile-chat-header")).toHaveClass("h-10", "px-3");
     const subtitle = screen.getByTestId("chat-header-subtitle");
     const title = screen.getByText("Refactor pane");
     expect(
@@ -226,42 +223,60 @@ describe("chat design contract", () => {
     expect(screen.getByTestId("decision-shelf-show")).toHaveClass("min-h-11");
   });
 
-  it("sizes scheduled-send menu items compactly on desktop and keeps 44px rows on mobile", () => {
+  it("sizes ComposerPrimaryControls follow-up and refusal buttons compactly on desktop and touch-sized on mobile", () => {
     const baseProps = {
       disabled: false,
       canSubmit: true,
       answersWaitingPrompt: false,
-      showsSend: true,
+      showsSend: false,
       showsInterrupt: false,
-      offersQueue: false,
-      offersSteer: false,
-      primaryFollowUp: null,
+      offersQueue: true,
+      offersSteer: true,
+      primaryFollowUp: "queue" as const,
       stopInPrimarySlot: false,
       stopButton: null,
       handleSend: vi.fn(),
       handleQueue: vi.fn(),
       handleSteer: vi.fn(),
-      scheduledSend: true,
-      scheduledSendMinutes: 5,
-      onScheduledChoice: vi.fn(),
-      dictationAvailable: false,
+      dictationAvailable: true,
       dictating: false,
       dictationSuspended: false,
       toggleDictation: vi.fn(),
-      showDictionaryHints: false,
-      onOpenHints: vi.fn(),
-      onOpenVoiceSheet: vi.fn(),
     };
 
-    render(<ComposerPrimaryControls {...baseProps} density="desktop" />);
-    fireEvent.click(screen.getByTestId("send-mode-menu"));
-    expect(screen.getByTestId("send-mode-interrupt")).toHaveClass("min-h-8", "text-xs");
-    expect(screen.getByTestId("send-mode-interrupt")).not.toHaveClass("min-h-11");
+    render(
+      <ChatDensityProvider value="desktop">
+        <ComposerPrimaryControls {...baseProps} density="desktop" />
+        <ChatHostRefusalBanner
+          refusal={{ hostId: "h1", hostLabel: "studio", cause: "unreachable" }}
+          onRetry={vi.fn()}
+          onShowTerminal={vi.fn()}
+        />
+        <ReferencePartList
+          parts={[{ kind: "tool", name: "bash", summary: "", input: "ls", output: "ok", status: "completed" }]}
+        />
+      </ChatDensityProvider>,
+    );
+    expect(screen.getByTestId("queue-follow-up-button")).toHaveClass("h-8", "text-xs");
+    expect(screen.getByTestId("dictation-mic-button")).toHaveClass("size-7");
+    expect(screen.getByTestId("chat-host-refusal-retry")).toHaveClass("h-7");
+    fireEvent.click(screen.getByTestId("work-row"));
+    expect(screen.getByTestId("reference-tool-output").parentElement).toHaveClass("border-l-2", "border-chat-border", "pl-3");
     cleanup();
 
-    render(<ComposerPrimaryControls {...baseProps} density="mobile" />);
-    fireEvent.click(screen.getByTestId("send-mode-menu"));
-    expect(screen.getByTestId("send-mode-interrupt")).toHaveClass("min-h-11", "text-sm");
+    render(
+      <ChatDensityProvider value="mobile">
+        <ComposerPrimaryControls {...baseProps} density="mobile" />
+        <ChatHostRefusalBanner
+          refusal={{ hostId: "h1", hostLabel: "studio", cause: "unreachable" }}
+          onRetry={vi.fn()}
+          onShowTerminal={vi.fn()}
+        />
+      </ChatDensityProvider>,
+    );
+    expect(screen.getByTestId("queue-follow-up-button")).toHaveClass("min-h-11", "text-sm");
+    expect(screen.getByTestId("dictation-mic-button")).toHaveClass("size-10");
+    expect(screen.getByTestId("chat-host-refusal-retry")).toHaveClass("min-h-11");
   });
 
   it("exports single-source density classes with desktop parity and mobile guard values", () => {
@@ -275,7 +290,7 @@ describe("chat design contract", () => {
     expect(desktop.userBubble).not.toContain("border");
     expect(desktop.userBubble).toContain("rounded-2xl");
     expect(desktop.userBubble).toContain("text-sm");
-    expect(desktop.header).toBe("h-11 px-3");
+    expect(desktop.header).toBe("h-10 px-3");
     expect(desktop.headerTokenUsage).toBe("h-7 px-1.5 text-xs");
     expect(desktop.messageActionsPinned).toBe("opacity-100");
     expect(desktop.toolCallBody).toBe("border-l-2 border-chat-border pl-3");

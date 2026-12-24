@@ -1,14 +1,31 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { DesktopChatPane } from "./DesktopChatPane";
 import type { RenderChatPaneArgs } from "./TerminalSplitView";
 import type { DesktopChatIdentity } from "../lib/desktopChat";
 import { desktopChatIdentity, desktopChatFileStagingTransport, desktopChatIpcTransport } from "../lib/desktopChatIpc";
 import { DESKTOP_CHAT_FILE_CAPABILITY, type DesktopChatFileStaging } from "../lib/desktopChatLane";
+import { openExternal } from "../lib/externalLinks";
 import { usePaneChatPreferences } from "../lib/usePaneChatPreferences";
 import { toIpcError } from "../lib/tauri";
 import { ChatDensityProvider } from "../remote/chat/ChatDensityContext";
 
-export function LocalChatPane({ session, agentType, active, visible, onShowTerminal }: RenderChatPaneArgs) {
+export function LocalChatPane({
+  leafId,
+  session,
+  agentType,
+  active,
+  visible,
+  onShowTerminal,
+  title,
+  workspaceLabel,
+  branchName,
+  prBadge,
+  onOpenFile,
+  onOpenExternal,
+  continuationOffers,
+  onContinueInNewPane,
+  continuationHeld,
+}: RenderChatPaneArgs) {
   const chatSession = useMemo(() => (session.agentType || !agentType ? session : { ...session, agentType }), [session, agentType]);
   const { toolCallVisibility, announceLevel } = usePaneChatPreferences();
   const [identity, setIdentity] = useState<DesktopChatIdentity | null>(null);
@@ -37,6 +54,47 @@ export function LocalChatPane({ session, agentType, active, visible, onShowTermi
     [backendSessionId],
   );
 
+  const handleOpenFile = useCallback(
+    (path: string, line?: number) => {
+      if (onOpenFile) {
+        onOpenFile(path, line);
+        return;
+      }
+      if (typeof window === "undefined") return;
+      const backend = chatSession.backendSessionId ?? "";
+      window.dispatchEvent(
+        new CustomEvent("ferryx:open-file-preview", {
+          detail: {
+            source: {
+              leafId,
+              sessionId: chatSession.id,
+              backendSessionId: backend,
+              workspaceId: chatSession.workspaceId || null,
+            },
+            request: {
+              path,
+              backendSessionId: backend,
+              line: line ?? null,
+              col: null,
+            },
+          },
+        }),
+      );
+    },
+    [chatSession.backendSessionId, chatSession.id, chatSession.workspaceId, leafId, onOpenFile],
+  );
+
+  const handleOpenExternal = useCallback(
+    (url: string) => {
+      if (onOpenExternal) {
+        onOpenExternal(url);
+        return;
+      }
+      void openExternal(url);
+    },
+    [onOpenExternal],
+  );
+
   if (!identity) return (
     <section className="flex h-full flex-col items-center justify-center gap-3 p-6" aria-live="polite">
       <p>{error ?? "Connecting to this session…"}</p>
@@ -54,6 +112,15 @@ export function LocalChatPane({ session, agentType, active, visible, onShowTermi
         identity={identity}
         transport={desktopChatIpcTransport}
         fileStaging={fileStaging}
+        title={title}
+        workspaceLabel={workspaceLabel}
+        branchName={branchName}
+        prBadge={prBadge}
+        continuationOffers={continuationOffers}
+        onContinueInNewPane={onContinueInNewPane}
+        continuationHeld={continuationHeld}
+        onOpenFile={handleOpenFile}
+        onOpenExternal={handleOpenExternal}
         toolCallVisibility={toolCallVisibility}
         announceLevel={announceLevel}
       />

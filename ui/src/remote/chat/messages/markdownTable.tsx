@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { Check, Copy } from "lucide-react";
 import { copyTextToClipboard } from "../../../lib/clipboard";
 import { cn } from "../../../lib/cn";
+import { chatDensityClasses, useChatDensity } from "../ChatDensityContext";
 
 /**
  * Markdown tables (t3code MarkdownTable). The table itself scrolls sideways
@@ -70,6 +71,7 @@ export const MarkdownTable: React.FC<{
   children?: React.ReactNode;
   className?: string;
 }> = ({ children, className }) => {
+  const dc = chatDensityClasses(useChatDensity());
   const containerRef = useRef<HTMLDivElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -118,7 +120,10 @@ export const MarkdownTable: React.FC<{
           data-testid="table-copy-markdown"
           aria-label={copied === "markdown" ? "Copied" : "Copy table as markdown"}
           onClick={() => void copy("markdown")}
-          className="flex min-h-9 items-center gap-1 px-2 text-xs text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          className={cn(
+            "flex items-center gap-1 px-2 text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+            dc.inlineControl,
+          )}
         >
           {copied === "markdown" ? (
             <Check aria-hidden="true" className="size-3" />
@@ -134,7 +139,10 @@ export const MarkdownTable: React.FC<{
           aria-haspopup="menu"
           aria-expanded={menuOpen}
           onClick={() => setMenuOpen((prev) => !prev)}
-          className="flex min-h-9 items-center px-2 text-xs text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          className={cn(
+            "flex items-center px-2 text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+            dc.inlineControl,
+          )}
         >
           …
         </button>
@@ -144,6 +152,7 @@ export const MarkdownTable: React.FC<{
           ref={menuRef}
           role="menu"
           data-testid="table-copy-menu"
+          data-native-terminal-yield="off"
           className="ml-auto flex w-40 flex-col overflow-hidden rounded-lg border border-chat-border bg-chat-surface shadow-xl"
         >
           {(["csv", "html"] as const).map((format) => (
@@ -153,7 +162,10 @@ export const MarkdownTable: React.FC<{
               role="menuitem"
               data-testid={`table-copy-${format}`}
               onClick={() => void copy(format)}
-              className="flex min-h-11 items-center px-3 text-sm text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className={cn(
+                "flex items-center px-3 text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                dc.suggestionRow,
+              )}
             >
               {`Copy as ${format.toUpperCase()}`}
             </button>

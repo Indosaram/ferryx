@@ -28,7 +28,13 @@ async function request<T>(input: DesktopChatRequest, signal: AbortSignal): Promi
     return details === undefined || details === null ? { ok: false, code, message } : { ok: false, code, message, details };
   }
   if (reply.status < 200 || reply.status >= 300) {
-    return { ok: false, code: input.kind === "history" || input.kind === "prompt" ? "INTERNAL" : "OPERATION_OUTCOME_UNKNOWN", message: `Chat request failed (${reply.status})` };
+    const isRead =
+      input.kind === "history" ||
+      input.kind === "prompt" ||
+      input.kind === "payload" ||
+      input.kind === "image" ||
+      input.kind === "workspaceFiles";
+    return { ok: false, code: isRead ? "INTERNAL" : "OPERATION_OUTCOME_UNKNOWN", message: `Chat request failed (${reply.status})` };
   }
   if (typeof body === "object" && body !== null && "ok" in body && "data" in body) {
     return { ok: true, data: body.data };
@@ -43,6 +49,10 @@ export const desktopChatIpcTransport = desktopChatTransportFrom({
   stop: (input, signal) => request(input, signal),
   answer: (input, signal) => request(input, signal),
   resolvePrompt: (input, signal) => request(input, signal),
+  control: (input, signal) => request(input, signal),
+  payload: (input, signal) => request(input, signal),
+  image: (input, signal) => request(input, signal),
+  workspaceFiles: (input, signal) => request(input, signal),
 });
 
 export function desktopChatIdentity(): Promise<DesktopChatIdentity> {

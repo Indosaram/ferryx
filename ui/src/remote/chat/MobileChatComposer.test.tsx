@@ -639,110 +639,68 @@ describe("composer capabilities and dictation", () => {
     expect(screen.getAllByRole("button").filter((button) => button.querySelector(".lucide-mic"))).toHaveLength(1);
   });
 
-  it("stages an image via file input, shows thumbnail preview, and clears after send", async () => {
-    const onSend = vi.fn();
-    const stageAttachment = vi.fn(async (file: File, _signal: AbortSignal) => ({
-      attachmentId: "att-staged-1",
-      mediaType: file.type,
-      name: file.name,
-      sizeBytes: file.size,
-      sha256: "abc123",
-    }));
+  it("does not send on plain Enter on coarse-pointer touch devices, while fine-pointer still sends", () => {
+    const originalMatchMedia = window.matchMedia;
+    try {
+      setCoarsePointer(true);
+      const onSendTouch = vi.fn();
+      render(<MobileChatComposer onSend={onSendTouch} value="line one" onValueChange={vi.fn()} />);
+      const touchInput = screen.getByTestId("chat-composer-textarea");
+      expect(touchInput).toHaveAttribute("enterKeyHint", "enter");
+      fireEvent.keyDown(touchInput, { key: "Enter", keyCode: 13 });
+      expect(onSendTouch).not.toHaveBeenCalled();
+      cleanup();
 
-    render(<MobileChatComposer onSend={onSend} stageAttachment={stageAttachment} />);
-    const file = new File(["pngbytes"], "shot.png", { type: "image/png" });
-    fireEvent.change(screen.getByTestId("file-upload-input"), { target: { files: [file] } });
+      setCoarsePointer(false);
+      const onSendDesktop = vi.fn();
+      render(<MobileChatComposer onSend={onSendDesktop} value="line one" onValueChange={vi.fn()} />);
+      fireEvent.keyDown(screen.getByTestId("chat-composer-textarea"), { key: "Enter", keyCode: 13 });
+      expect(onSendDesktop).toHaveBeenCalledWith("line one");
+    } finally {
+      window.matchMedia = originalMatchMedia;
+    }
+  });
 
-    expect(stageAttachment).toHaveBeenCalledTimes(1);
-    expect(await screen.findByText("Ready")).toBeInTheDocument();
-    expect(screen.getByTestId("staged-attachments-list")).toHaveTextContent("shot.png");
-
+  it("never clears the draft when queue is triggered without an onQueue handler", () => {
+    const onValueChange = vi.fn();
+    render(
+      <MobileChatComposer
+        onSend={vi.fn()}
+        onSteer={vi.fn()}
+        isRunning
+        value="keep my draft"
+        onValueChange={onValueChange}
+        composerCapabilities={{
+          models: null,
+          options: [],
+          slashCommands: [],
+          followUp: { queue: false, steer: true },
+        }}
+      />,
+    );
     const textarea = screen.getByTestId("chat-composer-textarea");
-    fireEvent.change(textarea, { target: { value: "see screenshot" } });
-    fireEvent.click(screen.getByTestId("send-button"));
-
-    expect(onSend).toHaveBeenCalledWith("see screenshot", [
-      expect.objectContaining({ attachmentId: "att-staged-1", mediaType: "image/png", name: "shot.png" }),
-    ]);
-    expect(screen.queryByTestId("staged-attachments-list")).not.toBeInTheDocument();
+    fireEvent.keyDown(textarea, { key: "Enter", keyCode: 13, metaKey: true });
+    expect(onValueChange).not.toHaveBeenCalledWith("");
+    expect(textarea).toHaveValue("keep my draft");
   });
 
-  it("stages dropped files and pasted images through stageAttachment", async () => {
-    const stageAttachment = vi.fn(async (file: File, _signal: AbortSignal) => ({
-      attachmentId: `att-${file.name}`,
-      mediaType: file.type,
-      name: file.name,
-      sizeBytes: file.size,
-      sha256: "deadbeef",
-    }));
+  it("drops pb-safe on the composer form when keyboardOpen is true", () => {
+    const { rerender } = render(<MobileChatComposer onSend={vi.fn()} keyboardOpen={false} />);
+    expect(screen.getByTestId("mobile-chat-composer").className).toContain("pb-safe");
 
-    render(<MobileChatComposer onSend={vi.fn()} stageAttachment={stageAttachment} />);
-    const textarea = screen.getByTestId("chat-composer-textarea");
-
-    const droppedPdf = new File(["%PDF-1.4"], "spec.pdf", { type: "application/pdf" });
-    fireEvent.drop(textarea, { dataTransfer: { files: [droppedPdf] } });
-
-    const pastedPng = new File(["png"], "paste.png", { type: "image/png" });
-    fireEvent.paste(textarea, {
-      clipboardData: {
-        items: [{ kind: "file", getAsFile: () => pastedPng }],
-      },
-    });
-
-    expect(stageAttachment).toHaveBeenCalledTimes(2);
-    expect(await screen.findByText("spec.pdf")).toBeInTheDocument();
-    expect(await screen.findByText("paste.png")).toBeInTheDocument();
+    rerender(<MobileChatComposer onSend={vi.fn()} keyboardOpen={true} />);
+    expect(screen.getByTestId("mobile-chat-composer").className).not.toContain("pb-safe");
   });
 
-  it("rejects oversized files and disallowed MIME types without calling stageAttachment", () => {
-    const stageAttachment = vi.fn();
-    render(<MobileChatComposer onSend={vi.fn()} stageAttachment={stageAttachment} />);
-    const input = screen.getByTestId("file-upload-input");
-
-    const disallowed = new File(["<svg/>"], "bad.svg", { type: "image/svg+xml" });
-    fireEvent.change(input, { target: { files: [disallowed] } });
-    expect(stageAttachment).not.toHaveBeenCalled();
-    expect(screen.getByTestId("chat-composer-attach-error")).toHaveTextContent(/unsupported file type/i);
-
-    const oversized = new File([new Uint8Array(10 * 1024 * 1024 + 1)], "huge.png", { type: "image/png" });
-    fireEvent.change(input, { target: { files: [oversized] } });
-    expect(stageAttachment).not.toHaveBeenCalled();
-    expect(screen.getByTestId("chat-composer-attach-error")).toHaveTextContent(/10 MB/i);
-  });
-
-  it("aborts an in-flight upload when cancel is clicked", () => {
-    let capturedSignal: AbortSignal | undefined;
-    const stageAttachment = vi.fn((_file: File, signal: AbortSignal) => {
-      capturedSignal = signal;
-      return new Promise<never>(() => {});
-    });
-
-    render(<MobileChatComposer onSend={vi.fn()} stageAttachment={stageAttachment} />);
-    const file = new File(["png"], "slow.png", { type: "image/png" });
-    fireEvent.change(screen.getByTestId("file-upload-input"), { target: { files: [file] } });
-
-    const cancelBtn = screen.getByRole("button", { name: /cancel upload slow\.png/i });
-    expect(screen.getByRole("progressbar", { name: /uploading slow\.png/i })).toBeInTheDocument();
-    fireEvent.click(cancelBtn);
-
-    expect(capturedSignal?.aborted).toBe(true);
-    expect(screen.queryByTestId("staged-attachments-list")).not.toBeInTheDocument();
-  });
-
-  it("shows CHAT_ATTACHMENTS_NOT_QUEUEABLE offline and retains draft text and attachments", async () => {
+  it("shows CHAT_ATTACHMENTS_NOT_QUEUEABLE offline and retains draft text and attachments", () => {
     const onSend = vi.fn();
-    const stageAttachment = vi.fn(async (file: File, _signal: AbortSignal) => ({
-      attachmentId: "att-offline-1",
-      mediaType: file.type,
-      name: file.name,
-      sizeBytes: file.size,
-      sha256: "offline123",
-    }));
-
-    render(<MobileChatComposer onSend={onSend} stageAttachment={stageAttachment} offline={true} />);
-    const file = new File(["png"], "keep.png", { type: "image/png" });
-    fireEvent.change(screen.getByTestId("file-upload-input"), { target: { files: [file] } });
-    expect(await screen.findByText("Ready")).toBeInTheDocument();
+    render(
+      <MobileChatComposer
+        onSend={onSend}
+        attachments={[stagedFile({ displayName: "keep.png" })]}
+        offline={true}
+      />,
+    );
 
     const textarea = screen.getByTestId("chat-composer-textarea");
     fireEvent.change(textarea, { target: { value: "keep this draft" } });
@@ -753,6 +711,5 @@ describe("composer capabilities and dictation", () => {
       "CHAT_ATTACHMENTS_NOT_QUEUEABLE",
     );
     expect(textarea).toHaveValue("keep this draft");
-    expect(screen.getByTestId("staged-attachments-list")).toHaveTextContent("keep.png");
   });
 });

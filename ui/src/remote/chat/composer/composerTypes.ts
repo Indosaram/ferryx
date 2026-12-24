@@ -1,6 +1,4 @@
 import type React from "react";
-import type { DesktopChatSendChoice } from "../../../lib/desktopChat";
-import type { SendMode } from "../../../lib/scopedContracts";
 import type { AttachmentRef } from "../../../lib/supervisorChatTypes";
 import type { VoiceConversationProps } from "../../../components/supervisor/VoiceConversationButton";
 import type { HeldMessage } from "../referenceQueue";
@@ -11,17 +9,12 @@ import type {
   ReferenceComposerOptionApply,
   ReferenceFileReceipt,
 } from "../referenceTypes";
-import type { DictationSubmit, HostSttOption } from "../useMultiDictation";
-import type { VoiceTargetSession } from "../MultiTargetVoiceSheet";
+import type { HostSttOption } from "../useMultiDictation";
 import type {
-  AdditionalDirsControl,
-  AgentControl,
   ChipSources,
   CitationInsert,
   ExecutionModeControl,
-  FastModeControl,
   PermissionControl,
-  QueueModeControl,
   ThinkingControl,
 } from "./chipTypes";
 
@@ -34,14 +27,6 @@ export interface MobileChatComposerHandle {
 
 /** Where a queued follow-up goes when the send button is pressed mid-turn. */
 export type FollowUpDefault = "queue" | "steer";
-
-/** Dictate once and send to several sessions; absent hides the multi-target button. */
-export interface ComposerMultiTargetVoice {
-  readonly sessions: readonly VoiceTargetSession[];
-  /** The session this composer belongs to, pre-selected in the picker. */
-  readonly currentSessionId?: string | null;
-  readonly submit: DictationSubmit;
-}
 
 export interface ComposerControlChange {
   readonly controlId: string;
@@ -129,8 +114,8 @@ export interface MobileChatComposerProps {
   readonly disabled?: boolean;
   readonly placeholder?: string;
   readonly className?: string;
-  /** The repository and branch strip drawn under the message box. */
-  readonly footer?: React.ReactNode;
+  /** True when a mobile soft keyboard is open so the composer drops redundant bottom safe-area padding. */
+  readonly keyboardOpen?: boolean;
   /**
    * Controls for this target only. Absent, null, or an empty list hides that control.
    * Nothing here is filled in from the agent name or a previous pane.
@@ -144,22 +129,14 @@ export interface MobileChatComposerProps {
   readonly dictationSuspended?: boolean;
   /** Prompts already sent in this thread, oldest first, for ArrowUp recall. */
   readonly sentPrompts?: readonly string[];
-  /** Inline chip sources for @ threads/models, # pull requests and $ skills. */
+  /** Inline chip sources for @ files/threads/models, # pull requests and $ skills. */
   readonly chipSources?: ChipSources;
   /** Permission mode control; absent hides it. mod+shift+a cycles the modes. */
   readonly permissionControl?: PermissionControl;
   /** Execution mode (Plan / Act / Auto / Accept-Edits); absent hides it. */
   readonly executionModeControl?: ExecutionModeControl;
-  /** Custom `--agent` selector; absent hides it. */
-  readonly agentControl?: AgentControl;
   /** Thinking level (off..max); absent hides it. */
   readonly thinkingControl?: ThinkingControl;
-  /** Fast mode toggle; absent hides it. */
-  readonly fastModeControl?: FastModeControl;
-  /** `--add-dir` pills; absent hides it. */
-  readonly additionalDirsControl?: AdditionalDirsControl;
-  /** Steering / follow-up delivery mode; absent hides it. */
-  readonly queueModeControl?: QueueModeControl;
   /** Which action the send button takes mid-turn; mod+enter does the opposite. */
   readonly followUpDefault?: FollowUpDefault;
   /** Save a queued message in place after an in-composer edit. */
@@ -172,18 +149,8 @@ export interface MobileChatComposerProps {
   readonly onInterruptQueued?: (id: string) => void;
   /** Stop the running turn from the composer when the draft is empty. */
   readonly onInterrupt?: () => void;
-  /**
-   * Scheduled send (Interrupt now, After this turn, Next wake, In N min). Present, the send button
-   * gains an options menu, also opened by a long press. `false` keeps the text in the box.
-   */
-  readonly onScheduledSend?: (text: string, mode: SendMode, choice: DesktopChatSendChoice) => boolean | void;
-  /** The N of "In N min"; defaults to 10. */
-  readonly scheduledSendMinutes?: number;
   /** Host-side transcription on the paired computer; used when the person turned it on. */
   readonly hostStt?: HostSttOption | null;
-  readonly multiTargetVoice?: ComposerMultiTargetVoice;
-  /** Shows the dictionary hints button next to the microphone. */
-  readonly showDictionaryHints?: boolean;
   /** Compact harness/model trigger rendered beside mic/send inside the composer pill. */
   readonly harnessTrigger?: React.ReactNode;
   /** Extra controls placed on the left side of the toolbar, right beside the attach button. */
