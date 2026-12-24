@@ -4,9 +4,13 @@
 A relay E2E target counts as passed only when cargo exits 0, every named target reports a
 libtest summary, at least one test ran in each, and nothing was ignored, filtered or skipped.
 An ignored or missing suite is a failure, never a quiet green.
+
+"compile" only builds the same targets, so that CI can bound compiling and running separately.
 """
 import argparse
+import codecs
 import io
+import os
 import re
 import subprocess
 import sys
@@ -25,11 +29,13 @@ RESULT = re.compile(
 )
 
 
-def command(targets):
+def command(targets, phase):
     args = ["cargo", "test", "--manifest-path", "src-tauri/Cargo.toml", "--features", "server",
             "--no-fail-fast"]
     for target in targets:
         args += ["--test", target]
+    if phase == "compile":
+        return args + ["--no-run"]
     return args + ["--", "--test-threads=1"]
 
 
@@ -75,21 +81,35 @@ def verdict(returncode, output, targets):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("phase", nargs="?", choices=("compile", "run"), default="run")
     parser.add_argument("--target", action="append", dest="targets",
                         help="override the relay E2E target list (tests only)")
     args = parser.parse_args(argv)
     targets = tuple(args.targets or TARGETS)
+    if args.phase == "compile":
+        returncode = subprocess.call(command(targets, args.phase))
+        if returncode != 0:
+            print("relay-e2e-gate: FAIL compile: cargo test --no-run exited {}".format(returncode),
+                  file=sys.stderr)
+            return 1
+        print("relay-e2e-gate: compiled {} targets".format(len(targets)))
+        return 0
     # cargo output is UTF-8; a narrower console encoding (cp949, cp1252) must not crash the echo.
     if isinstance(sys.stdout, io.TextIOWrapper):
         sys.stdout.reconfigure(errors="replace")
-    process = subprocess.Popen(command(targets), stdout=subprocess.PIPE,
-                               stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-                               errors="replace")
+    process = subprocess.Popen(command(targets, args.phase), stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT)
     captured = []
     assert process.stdout is not None
-    for line in process.stdout:
-        sys.stdout.write(line)
-        captured.append(line)
+    decoder = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder("utf-8")("replace"),
+                                           translate=True)
+    # Echo what arrives at once, not line by line: libtest names a test before it runs it and ends
+    # that line only afterwards, so a hung test is named by the unfinished last line.
+    while chunk := os.read(process.stdout.fileno(), 65536):
+        text = decoder.decode(chunk)
+        sys.stdout.write(text)
+        sys.stdout.flush()
+        captured.append(text)
     returncode = process.wait()
     problems = verdict(returncode, "".join(captured), targets)
     for problem in problems:
