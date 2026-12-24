@@ -11732,12 +11732,91 @@ mod tests {
         scripted_loopback(true, false);
     }
 
+    /// A source that behaves like a live encoder: it produces until it is stopped and answers a
+    /// key frame request with one. A viewer registers its UDP address some time after the
+    /// handshake, by when the queued delta frames are past their send deadline and the host asks
+    /// for a key frame; a source that had already finished could not answer.
+    struct LiveSource;
+
+    struct LiveHandle {
+        stopped: Arc<std::sync::atomic::AtomicBool>,
+        key_frame: Arc<std::sync::atomic::AtomicBool>,
+        producer: Option<thread::JoinHandle<()>>,
+    }
+
+    impl MediaSource for LiveSource {
+        fn start_with_capabilities(
+            &self,
+            sender: SyncSender<MediaEvent>,
+            _peer: Capabilities,
+        ) -> Result<Box<dyn MediaHandle>, SessionError> {
+            let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let key_frame = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let (producer_stopped, producer_key_frame) =
+                (Arc::clone(&stopped), Arc::clone(&key_frame));
+            let producer = thread::spawn(move || {
+                let mut index = 0_u8;
+                while !producer_stopped.load(Ordering::Acquire) {
+                    let capture_at = Instant::now();
+                    let encode_started_at = Instant::now();
+                    let is_key_frame = producer_key_frame.swap(false, Ordering::AcqRel);
+                    let nalu = [0x26, 0x01, index];
+                    let mut data = (nalu.len() as u32).to_be_bytes().to_vec();
+                    data.extend_from_slice(&nalu);
+                    let frame = VideoFrame {
+                        data,
+                        is_key_frame,
+                        capture_at,
+                        encode_started_at,
+                        encode_completed_at: Instant::now(),
+                    };
+                    match sender.try_send(MediaEvent::Video(frame)) {
+                        Ok(()) => {}
+                        Err(mpsc::TrySendError::Full(_)) => {
+                            producer_key_frame.fetch_or(is_key_frame, Ordering::AcqRel);
+                        }
+                        Err(mpsc::TrySendError::Disconnected(_)) => break,
+                    }
+                    index = index.wrapping_add(1);
+                    // The frame cadence, not a wait for anything in the test.
+                    thread::park_timeout(Duration::from_millis(10));
+                }
+            });
+            Ok(Box::new(LiveHandle {
+                stopped,
+                key_frame,
+                producer: Some(producer),
+            }))
+        }
+    }
+
+    impl MediaHandle for LiveHandle {
+        fn force_key_frame(&self) -> Result<(), SessionError> {
+            self.key_frame.store(true, Ordering::Release);
+            Ok(())
+        }
+
+        fn update_bitrate(&self, _bitrate: u32) -> Result<(), SessionError> {
+            Ok(())
+        }
+
+        fn stop(&mut self) {
+            self.stopped.store(true, Ordering::Release);
+            if let Some(producer) = self.producer.take() {
+                producer.thread().unpark();
+                producer.join().unwrap();
+            }
+        }
+    }
+
     fn scripted_loopback(refuse_input: bool, input_status: bool) {
         let expect_notice = refuse_input && input_status;
         let directory = tempdir().unwrap();
         let store = PairingStore::new(directory.path().join("pairing-keys.json"));
         let (consent_tx, consent_rx) = mpsc::channel();
-        let server = HostServer::bind_synthetic(test_config(store, consent_tx), 12).unwrap();
+        let server =
+            HostServer::bind_with_media(test_config(store, consent_tx), Arc::new(LiveSource))
+                .unwrap();
         #[cfg(target_os = "linux")]
         server
             .refuse_input_injection
