@@ -720,7 +720,8 @@ fn migrate_to_v11(conn: &mut Connection) -> Result<(), String> {
             last_heartbeat INTEGER NOT NULL DEFAULT 0,
             drain_target TEXT,
             drain_started_at INTEGER,
-            CHECK ((state = 'draining') = (drain_target IS NOT NULL)),
+            -- A node that went down during a drain keeps the order.
+            CHECK (state = 'down' OR (state = 'draining') = (drain_target IS NOT NULL)),
             CHECK ((drain_target IS NULL) = (drain_started_at IS NULL))
         );
         CREATE TABLE IF NOT EXISTS machine_routes (
