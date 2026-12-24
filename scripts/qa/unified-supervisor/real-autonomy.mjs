@@ -13,9 +13,8 @@
 //   The runner only creates the empty isolated `<HOME>/.claude` directory; the daemon's own boot
 //   install (agent_extension.rs install_agent_state_extension_if_enabled) writes the hooks into
 //   `<HOME>/.claude/settings.json`, each naming the daemon's own executable as
-//   `<exe> agent-hook claude <Event>`. Only the `ferryx` binary (src-tauri/src/main.rs) dispatches
-//   `agent-hook`; `ferryx-cli` (src/bin/cli.rs) does not, so the isolated daemon here runs from
-//   `config.ferryxApp` (which must be the ferryx executable), not `ferryxCli`. The real
+//   `<exe> agent-hook claude <Event>`. This scenario covers the app build, so the isolated daemon
+//   runs from `config.ferryxApp` (which must be the ferryx executable), not `ferryxCli`. The real
 //   `~/.claude` is never touched (hashed before and after).
 // - The pane: the dispatcher launches a login shell (SHELL = a runner-written wrapper), which
 //   seeds Claude's first-run state for the pane's cwd in the isolated CLAUDE_CONFIG_DIR and
@@ -186,7 +185,7 @@ export async function runRealAutonomy(ctx, deps) {
   let appInfo = null;
   try { appInfo = statSync(config.ferryxApp); } catch { /* refused below */ }
   if (!appInfo?.isFile()) {
-    throw new HarnessError('PREREQUISITE_MISSING', `ferryxApp ${config.ferryxApp} must be the ferryx executable (not an app bundle): only it dispatches the agent-hook reporter the installed hooks run`);
+    throw new HarnessError('PREREQUISITE_MISSING', `ferryxApp ${config.ferryxApp} must be the ferryx executable (not an app bundle): this scenario runs the app build's daemon and hooks`);
   }
   const git = deps.onPath('git');
   if (!git) throw new HarnessError('PREREQUISITE_MISSING', 'git is not on PATH; the fixture project is a git repository');

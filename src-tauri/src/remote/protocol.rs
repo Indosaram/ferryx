@@ -571,6 +571,11 @@ pub struct SupervisorLeaseAck {
     /// the field, so a daemon never reads an older relay's silence as "no peer supports leases".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_capable_machines: Option<Vec<String>>,
+    /// Machines of the asking account that spoke to this relay about supervisor bots recently,
+    /// whichever bot it was about (sorted relay machine ids, the asker included): what
+    /// `account_machine_count` can be compared with. `None` from a relay that predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_lease_machines: Option<Vec<String>>,
     /// Set when the described row was released (not merely lapsed). `None` for a held or lapsed
     /// row, and from a relay that predates the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1279,6 +1284,7 @@ mod tests {
                 account_machine_count: None,
                 reason_code: Some("LEASE_UNSUPPORTED".into()),
                 lease_capable_machines: None,
+                account_lease_machines: None,
                 released: None,
                 no_holder: None,
             },
@@ -1297,6 +1303,7 @@ mod tests {
                 account_machine_count: Some(2),
                 reason_code: None,
                 lease_capable_machines: Some(vec!["mach-a".into()]),
+                account_lease_machines: None,
                 released: None,
                 no_holder: None,
             },
@@ -1315,6 +1322,7 @@ mod tests {
                 account_machine_count: None,
                 reason_code: None,
                 lease_capable_machines: None,
+                account_lease_machines: None,
                 released: Some(SupervisorLeaseReleased {
                     reserved_for: Some("mach-b".into()),
                     reserved_for_label: Some("Laptop B".into()),

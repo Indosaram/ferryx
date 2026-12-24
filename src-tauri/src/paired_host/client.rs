@@ -5,10 +5,7 @@ use super::{
     reachability::ReachabilityState,
     service::{PairedHostService, ServiceError},
 };
-use crate::{
-    remote::{machine_protocol as m, protocol::HomeRelay},
-    scoped_contracts::Epoch,
-};
+use crate::{remote::machine_protocol as m, scoped_contracts::Epoch};
 use reqwest::{Method, Url};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::time::Duration;
@@ -143,6 +140,17 @@ pub enum Operation {
     },
     /// Host and per-session resource sample (`resourceUsageV1`); read-only.
     Resources,
+    /// Host or session process list (`resourceProcessesV1`, E2E-only); read-only.
+    ResourceProcesses {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+    },
+    /// Force-terminate one process by PID (`resourceProcessesV1`, E2E-only); non-idempotent mutation.
+    KillProcess {
+        pid: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_at: Option<u64>,
+    },
     /// The browser tabs the paired host shares (`browserRemoteV1`); read-only.
     BrowserSessions,
     /// Opens a headless browser tab on the paired host (`browserHeadlessV1`).
@@ -293,6 +301,8 @@ pub enum OperationResult {
     /// The paired host's answer to a browser command, tab listing or tab open.
     Browser(serde_json::Value),
     Resources(crate::daemon::resource_usage::HostResourceSnapshot),
+    ResourceProcesses(crate::daemon::resource_usage::ProcessListSnapshot),
+    KillProcess(()),
     /// The holder's answer to a supervisor request or observation.
     Supervisor(serde_json::Value),
     /// Sealed lease grant returned by a vault-owning master (`vaultRemoteLeaseV1`).
@@ -466,6 +476,9 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
         | "STALE_GENERATION"
         | "NOT_FOUND"
         | "METHOD_NOT_ALLOWED"
+        | "PROCESS_NOT_FOUND"
+        | "PROCESS_PROTECTED"
+        | "PROCESS_IDENTITY_MISMATCH"
         | "UNSUPPORTED"
         | "FORBIDDEN"
         | "NOT_DIRECTORY"
@@ -608,6 +621,11 @@ async fn adopt_rotation(
         )
         .await;
 }
+
+/// A supervisor chat turn over the holder's body limit, refused before anything is sent: a code of
+/// its own, because `PAYLOAD_TOO_LARGE` is also an answer too large to read.
+pub(crate) const CHAT_TURN_TOO_LARGE: &str = "CHAT_TURN_TOO_LARGE";
+
 struct Route {
     method: Method,
     segments: Vec<String>,
@@ -622,6 +640,9 @@ struct Route {
     bot_wire_id: Option<String>,
     request_id: Option<String>,
     response_limit: usize,
+    /// Largest body the host's route takes, and the code a larger one is refused with here.
+    request_limit: usize,
+    too_large: &'static str,
     /// Safe to resend over the relay after a direct transport loss.
     idempotent: bool,
     /// Overrides the default HTTP budget. `wait` needs up to five minutes.
@@ -637,6 +658,16 @@ struct Route {
     e2e_only: bool,
 }
 impl Route {
+    /// Refuses a body the host's route would not take, before anything is sent.
+    fn check_body(&self) -> Result<()> {
+        match &self.body {
+            Some(body) if body.len() > self.request_limit => {
+                Err(ClientError::local(self.too_large))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The HTTP budget of one attempt, and the whole budget of a direct attempt plus its relay
     /// retry. Read-only machine operations ride the relay tunnel, whose round trips can
     /// legitimately exceed 10s under tunnel churn; the mutation budget is larger because remote
@@ -663,6 +694,7 @@ impl Operation {
                 | Self::DeleteWorktree { .. }
                 | Self::CreateSession { .. }
                 | Self::CloseSession { .. }
+                | Self::KillProcess { .. }
                 | Self::SupervisorRequest { .. }
                 | Self::SupervisorObserve { .. }
                 | Self::LaneLifecycle { .. }
@@ -695,6 +727,8 @@ impl Operation {
             bot_wire_id: None,
             request_id: None,
             response_limit: m::MACHINE_JSON_MAX_BYTES,
+            request_limit: m::MACHINE_JSON_MAX_BYTES,
+            too_large: "PAYLOAD_TOO_LARGE",
             idempotent: true,
             budget_secs: None,
             conflict_is_answer: false,
@@ -739,6 +773,34 @@ impl Operation {
                 r.method = Method::DELETE;
                 r.capability =
                     Some(crate::remote::headless_browser_backend::HEADLESS_BROWSER_CAPABILITY);
+            }
+            Self::ResourceProcesses { session_id } => {
+                path = "resources/processes";
+                r.capability = Some(crate::remote::resources_api::RESOURCE_PROCESSES_CAPABILITY);
+                r.e2e_only = true;
+                r.response_limit = m::PROCESS_LIST_JSON_MAX_BYTES;
+                if let Some(sid) = session_id {
+                    if sid.is_empty() || sid.len() > 128 || sid.chars().any(char::is_control) {
+                        return Err(ClientError::local("INVALID_REQUEST"));
+                    }
+                    r.query.push(("sessionId".into(), sid.clone()));
+                }
+            }
+            Self::KillProcess { pid, started_at } => {
+                if *pid == 0 || *pid > i32::MAX as u32 {
+                    return Err(ClientError::local("INVALID_REQUEST"));
+                }
+                path = "resources/processes/kill";
+                r.method = Method::POST;
+                r.capability = Some(crate::remote::resources_api::RESOURCE_PROCESSES_CAPABILITY);
+                r.e2e_only = true;
+                let mut body = serde_json::json!({ "pid": pid });
+                if let Some(ts) = started_at {
+                    body["startedAt"] = serde_json::json!(ts);
+                }
+                r.body = Some(
+                    serde_json::to_vec(&body).map_err(|_| ClientError::local("INVALID_REQUEST"))?,
+                );
             }
             Self::Browser {
                 browser_id,
@@ -816,6 +878,9 @@ impl Operation {
                 r.e2e_only = true;
                 // A send runs the holder's harness turn (up to 600 s) before it answers.
                 r.budget_secs = Some(660);
+                // A turn carries its images inline.
+                r.request_limit = ferryx_hub::supervisor_chat::SEND_TURN_BODY_MAX;
+                r.too_large = CHAT_TURN_TOO_LARGE;
                 // A sent turn answers with up to 8 recalled memories of up to
                 // `MEMORY_CONTENT_MAX_BYTES` each beside the reply and its user turn, past the
                 // 64 KiB machine JSON default; the supervisor read cap holds several times that.
@@ -828,6 +893,7 @@ impl Operation {
                 r.e2e_only = true;
                 // Each direction carries one exchange page (`EXCHANGE_PAGE_BYTES`) plus its
                 // envelope: the bound the holder's route takes its body with.
+                r.request_limit = ferryx_hub::sync::EXCHANGE_BODY_MAX;
                 r.response_limit = ferryx_hub::sync::EXCHANGE_BODY_MAX;
             }
             Self::Directories {
@@ -1426,15 +1492,7 @@ impl Operation {
             }
             _ => {}
         }
-        // A memory exchange pushes one page, which the holder's route accepts up to
-        // `EXCHANGE_BODY_MAX`; every other body stays within the machine JSON bound.
-        let request_limit = match self {
-            Self::SupervisorPeerMemorySync { .. } => ferryx_hub::sync::EXCHANGE_BODY_MAX,
-            _ => m::MACHINE_JSON_MAX_BYTES,
-        };
-        if r.body.as_ref().is_some_and(|b| b.len() > request_limit) {
-            return Err(ClientError::local("PAYLOAD_TOO_LARGE"));
-        }
+        r.check_body()?;
         r.idempotent = r.method == Method::GET
             || matches!(
                 self,
@@ -2099,6 +2157,8 @@ impl MachineClient {
             bot_wire_id: None,
             request_id: None,
             response_limit: REMOTE_DESKTOP_PAIR_MAX_BYTES,
+            request_limit: m::MACHINE_JSON_MAX_BYTES,
+            too_large: "PAYLOAD_TOO_LARGE",
             // The host creates or returns the same record for this device.
             idempotent: true,
             budget_secs: Some(30),
@@ -2829,15 +2889,7 @@ impl MachineClient {
             return Ok((socket, direct_epoch));
         }
         let first = self
-            .open_socket_at(
-                &host.host_id,
-                &base.url,
-                lease,
-                segments,
-                query,
-                ticket_target,
-                max_frame,
-            )
+            .open_socket_at(&base.url, lease, segments, query, ticket_target, max_frame)
             .await;
         match (first, base.direct_epoch) {
             (Err(error), Some(epoch)) if super::direct_client::is_transport_failure(&error) => {
@@ -2861,16 +2913,14 @@ impl MachineClient {
         }
     }
 
-    /// A secure multiplexed socket: end-to-end encrypted when this generation was paired with the
-    /// machine's attach key (the bearer travels inside the tunnel, no ticket), else the
-    /// legacy plaintext relay path with a one-time `REPAIR_REQUIRED` warning. A relay that
-    /// cannot allocate an encrypted session (`E2E_UNSUPPORTED`) is a hard error.
+    /// A relay socket: end-to-end encrypted only (`lease.attach()` required). A pairing without
+    /// the machine's attach key is refused (`REPAIR_REQUIRED`) before anything is dialed.
     #[allow(clippy::too_many_arguments)]
     async fn open_relay_socket_with_path(
         &self,
         host: &HostView,
         lease: &CredentialLease,
-        relay: &Url,
+        _relay: &Url,
         segments: &[String],
         query: &[(String, String)],
         ticket_target: &str,
@@ -2881,19 +2931,7 @@ impl MachineClient {
         super::path_select::AttachPath,
     )> {
         let Some(attach) = lease.attach() else {
-            super::secure_http::warn_repair_required(&host.host_id, lease.generation().0);
-            return self
-                .open_socket_at(
-                    &host.host_id,
-                    relay,
-                    lease,
-                    segments,
-                    query,
-                    ticket_target,
-                    max_frame,
-                )
-                .await
-                .map(|socket| (socket, super::path_select::AttachPath::Relay));
+            return Err(ClientError::local("REPAIR_REQUIRED"));
         };
         let path = gateway_path(segments, query)?;
         let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
@@ -2926,12 +2964,8 @@ impl MachineClient {
         }
     }
 
-    /// Opens an unencrypted socket. A home relay that issued the ticket but does not carry the
-    /// socket is left for the canonical relay once, with a ticket of its own.
-    #[allow(clippy::too_many_arguments)]
     async fn open_socket_at(
         &self,
-        host_id: &str,
         base: &Url,
         lease: &CredentialLease,
         segments: &[String],
@@ -2939,75 +2973,15 @@ impl MachineClient {
         ticket_target: &str,
         max_frame: usize,
     ) -> Result<super::secure_http::PairedSocket> {
-        let open = || async {
-            // Mint a single-use socket ticket if the endpoint supports it (relay requires one).
-            let minted = self
-                .socket_ticket(host_id, base, lease, ticket_target)
-                .await;
-            let (ticket, home) = match minted {
-                Ok(minted) => minted,
-                Err(error) => {
-                    // A home is still dialed here only when its own answer was unusable.
-                    let home = is_relay_transport(base)
-                        .then(|| super::home_route::dial_origin(Some(host_id), host_id).home)
-                        .flatten();
-                    return (Err(error), home);
-                }
-            };
-            let attempt = home
-                .clone()
-                .map(|home| super::home_route::HomeAttempt::start(host_id, home, None));
-            let socket = self
-                .dial_socket(
-                    base,
-                    home.as_ref(),
-                    lease,
-                    segments,
-                    query,
-                    ticket,
-                    max_frame,
-                )
-                .await;
-            let failed = socket
-                .as_ref()
-                .is_err_and(|error| super::home_route::home_failed(&error.code));
-            if let Some(attempt) = attempt.filter(|_| !failed) {
-                attempt.served();
-            }
-            (socket, home)
-        };
-        match Box::pin(open()).await {
-            (Err(error), Some(home)) if super::home_route::home_failed(&error.code) => {
-                super::home_route::pause(host_id, &home);
-                Box::pin(open()).await.0
-            }
-            (socket, _) => socket,
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn dial_socket(
-        &self,
-        base: &Url,
-        home: Option<&HomeRelay>,
-        lease: &CredentialLease,
-        segments: &[String],
-        query: &[(String, String)],
-        ticket: Option<String>,
-        max_frame: usize,
-    ) -> Result<super::secure_http::PairedSocket> {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-        let mut url = match home {
-            Some(home) => super::home_route::at_origin(base, &home.home_origin)
-                .ok_or_else(|| ClientError::local("INVALID_REQUEST"))?,
-            None => base.clone(),
-        };
+        let mut url = base.clone();
         url.path_segments_mut()
             .map_err(|_| ClientError::local("INVALID_REQUEST"))?
             .extend(segments.iter().map(String::as_str));
         url.query_pairs_mut()
             .extend_pairs(query.iter().map(|(k, v)| (k, v)));
-        if let Some(ticket) = ticket {
+        // Mint a single-use socket ticket if the endpoint supports it (relay requires one).
+        if let Some(ticket) = self.socket_ticket(base, lease, ticket_target).await? {
             url.query_pairs_mut().append_pair("ticket", &ticket);
         }
         let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
@@ -3035,14 +3009,10 @@ impl MachineClient {
         let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
             .max_message_size(Some(max_frame))
             .max_frame_size(Some(max_frame));
-        let budget = match home {
-            Some(_) => super::home_route::HOME_DIAL_BUDGET,
-            None => Duration::from_secs(30),
-        };
         let socket = tokio::select! { biased;
             _ = cancelled.changed() => return Err(ClientError::local("PAIRED_HOST_STALE_GENERATION")),
             result = tokio::time::timeout(
-                budget,
+                Duration::from_secs(30),
                 super::secure_http::connect_net_websocket(request, config),
             ) => result
                 .map_err(|_| ClientError::local("TIMEOUT"))?
@@ -3051,17 +3021,15 @@ impl MachineClient {
         Ok(socket)
     }
 
-    /// Mints a single-use socket ticket for `target`, mirroring terminal attachment, and answers
-    /// the home relay that issued it: only that relay takes the ticket back.
+    /// Mints a single-use socket ticket for `target`, mirroring terminal attachment.
     /// A direct (non-relay) host that predates tickets answers 404 and is allowed to
     /// fall back to the Authorization header; a relay never is.
     async fn socket_ticket(
         &self,
-        host_id: &str,
         base: &Url,
         lease: &CredentialLease,
         target: &str,
-    ) -> Result<(Option<String>, Option<HomeRelay>)> {
+    ) -> Result<Option<String>> {
         let is_relay = is_relay_transport(base);
         let mut url = base.clone();
         url.path_segments_mut()
@@ -3080,29 +3048,13 @@ impl MachineClient {
                 super::secure_http::CLIENT_BUILD,
             );
         }
-        let unavailable = |error: reqwest::Error| {
+        let response = request.send().await.map_err(|error| {
             ClientError::local(if error.is_timeout() {
                 "TIMEOUT"
             } else {
                 "HOST_UNAVAILABLE"
             })
-        };
-        let (response, home) = if is_relay {
-            let request = request
-                .build()
-                .map_err(|_| ClientError::local("INVALID_REQUEST"))?;
-            // An unused ticket expires by itself, so minting a second one is harmless.
-            Box::pin(super::home_route::execute(
-                &self.http, host_id, request, true,
-            ))
-            .await
-            .map_err(|error| match error {
-                super::home_route::SendError::Http(error) => unavailable(error),
-                super::home_route::SendError::HomeTimeout => ClientError::local("TIMEOUT"),
-            })?
-        } else {
-            (request.send().await.map_err(unavailable)?, None)
-        };
+        })?;
         let status = response.status();
         if status.is_success() {
             let mut bytes = Vec::new();
@@ -3124,10 +3076,10 @@ impl MachineClient {
             if parsed.ticket.is_empty() || parsed.ticket.len() > 1024 {
                 return Err(ClientError::local("PAIRED_HOST_INVALID_RESPONSE"));
             }
-            return Ok((Some(parsed.ticket), home));
+            return Ok(Some(parsed.ticket));
         }
         if !is_relay && status == reqwest::StatusCode::NOT_FOUND {
-            return Ok((None, None));
+            return Ok(None);
         }
         let mut bytes = Vec::new();
         let mut response = response;
@@ -3186,7 +3138,7 @@ impl MachineClient {
         // The relay retry spends only what the direct attempt left of the route's budget, so
         // both attempts together stay inside the budget the caller's outer deadline counts.
         let deadline = tokio::time::Instant::now() + route.budget();
-        let first = self.http_at(host, base.url, lease, route, directory).await;
+        let first = self.http_at(base.url, lease, route, directory).await;
         match (first, base.direct_epoch) {
             (Err(error), Some(epoch)) if super::direct_client::is_transport_failure(&error) => {
                 super::direct_client::report_direct_loss(host, epoch);
@@ -3206,29 +3158,22 @@ impl MachineClient {
         }
     }
 
-    /// A relay request: through the host's shared end-to-end encrypted session when this
-    /// generation carries the machine attach key, else the legacy plaintext relay path, which an
-    /// end-to-end-only route (`Route::e2e_only`) never takes: it is refused (`REPAIR_REQUIRED`).
-    /// A relay that cannot allocate an encrypted session (`E2E_UNSUPPORTED`) is a hard error.
+    /// A relay request: end-to-end encrypted only through the host's shared Noise IK session.
+    /// Any generation without the machine attach key is refused (`REPAIR_REQUIRED`) before
+    /// anything is sent, never downgraded to plaintext relay HTTP.
     async fn http_relay(
         &self,
         host: &HostView,
-        relay: Url,
+        _relay: Url,
         lease: &CredentialLease,
         route: &Route,
         directory: bool,
     ) -> Result<(Vec<u8>, Option<String>)> {
-        match lease.attach() {
-            Some(attach) => {
-                self.http_secure(host, attach, lease, route, directory)
-                    .await
-            }
-            None if route.e2e_only => Err(ClientError::local("REPAIR_REQUIRED")),
-            None => {
-                super::secure_http::warn_repair_required(&host.host_id, lease.generation().0);
-                self.http_at(host, relay, lease, route, directory).await
-            }
-        }
+        let Some(attach) = lease.attach() else {
+            return Err(ClientError::local("REPAIR_REQUIRED"));
+        };
+        self.http_secure(host, attach, lease, route, directory)
+            .await
     }
 
     /// The same request, status, size, content-type, rotation and error handling as
@@ -3332,7 +3277,6 @@ impl MachineClient {
 
     async fn http_at(
         &self,
-        host: &HostView,
         base: Url,
         lease: &CredentialLease,
         route: &Route,
@@ -3372,12 +3316,7 @@ impl MachineClient {
         tokio::select! { biased;
             _=cancellation.changed()=>Err(ClientError::local("PAIRED_HOST_STALE_GENERATION")),
             result=tokio::time::timeout(budget,async {
-                let mut response=if is_relay {
-                    let request=request.build().map_err(|_| ClientError::local("INVALID_REQUEST"))?;
-                    Box::pin(super::home_route::execute(&self.http, &host.host_id, request, route.idempotent)).await.map_err(ClientError::from)?.0
-                } else {
-                    request.send().await.map_err(|e| ClientError::transport_unavailable(format!("request send failed: {e}")))?
-                };
+                let mut response=request.send().await.map_err(|e| ClientError::transport_unavailable(format!("request send failed: {e}")))?;
                 let status=response.status();
                 if status.is_redirection() { return Err(ClientError::local("PAIRED_HOST_REDIRECT_REJECTED")); }
                 let limit=if directory {m::DIRECTORY_JSON_MAX_BYTES} else {route.response_limit};
@@ -3676,6 +3615,8 @@ impl MachineClient {
                 crate::remote::server::supervisor_api::SUPERVISOR_AGENT_MEMORY_SYNC_CAPABILITY,
             ),
         )?;
+        // The stamped bot id made the body longer.
+        route.check_body()?;
         let bytes = if matches!(request.operation, Operation::Capabilities) {
             serde_json::to_vec(&caps).expect("caps")
         } else {
@@ -4137,6 +4078,18 @@ fn map_result(
         Operation::AgentControl { .. } => OperationResult::AgentControl(decode(bytes)?),
         Operation::SupervisorFence { .. } => OperationResult::AgentControl(decode(bytes)?),
         Operation::Resources => OperationResult::Resources(decode(bytes)?),
+        Operation::ResourceProcesses { .. } => OperationResult::ResourceProcesses(decode(bytes)?),
+        Operation::KillProcess { .. } => {
+            #[derive(Deserialize)]
+            struct KillOk {
+                ok: bool,
+            }
+            let answer: KillOk = decode(bytes)?;
+            if !answer.ok {
+                return Err(ClientError::local("PAIRED_HOST_INVALID_RESPONSE"));
+            }
+            OperationResult::KillProcess(())
+        }
         Operation::Browser { .. }
         | Operation::BrowserSessions
         | Operation::BrowserOpen { .. }
@@ -4844,11 +4797,7 @@ mod websocket_upgrade_error_tests {
 
     #[tokio::test]
     async fn direct_socket_http_refusals_preserve_direct_route_while_drop_triggers_fallback() {
-        use axum::{
-            http::StatusCode,
-            routing::{get, post},
-            Json, Router,
-        };
+        use axum::{http::StatusCode, routing::get, Router};
         use std::sync::{
             atomic::{AtomicUsize, Ordering},
             Arc,
@@ -4859,33 +4808,9 @@ mod websocket_upgrade_error_tests {
         let relay_fallback_hits = Arc::new(AtomicUsize::new(0));
         let relay_fallback_counter = Arc::clone(&relay_fallback_hits);
 
-        let direct_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let direct_origin = format!("http://{}", direct_listener.local_addr().unwrap());
-        let direct_router = Router::new()
-            .route(
-                "/api/v1/socket-ticket",
-                post(|| async { Json(serde_json::json!({ "ticket": "direct-ticket" })) }),
-            )
+        let relay_gateway = Router::new()
             .route(
                 "/api/v1/terminal/s-refuse",
-                get(|| async { (StatusCode::BAD_REQUEST, "CAPACITY_EXCEEDED") }),
-            )
-            .route(
-                "/api/v1/terminal/s-503",
-                get(|| async { (StatusCode::SERVICE_UNAVAILABLE, "HOST_UNAVAILABLE") }),
-            );
-        let direct_server =
-            tokio::spawn(async move { axum::serve(direct_listener, direct_router).await.unwrap() });
-
-        let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let relay_origin = format!("http://{}", relay_listener.local_addr().unwrap());
-        let relay_router = Router::new()
-            .route(
-                "/host/ws-direct-host/api/v1/socket-ticket",
-                post(|| async { Json(serde_json::json!({ "ticket": "relay-ticket" })) }),
-            )
-            .route(
-                "/host/ws-direct-host/api/v1/terminal/s-refuse",
                 get(move || {
                     let counter = Arc::clone(&relay_refuse_counter);
                     async move {
@@ -4895,7 +4820,7 @@ mod websocket_upgrade_error_tests {
                 }),
             )
             .route(
-                "/host/ws-direct-host/api/v1/terminal/s-drop",
+                "/api/v1/terminal/s-drop",
                 get(move || {
                     let counter = Arc::clone(&relay_fallback_counter);
                     async move {
@@ -4904,22 +4829,45 @@ mod websocket_upgrade_error_tests {
                     }
                 }),
             );
-        let relay_server =
-            tokio::spawn(async move { axum::serve(relay_listener, relay_router).await.unwrap() });
+        let relay = crate::paired_host::test_e2e_relay::MockE2eRelay::spawn_with_relay_delay(
+            "ws-direct-host",
+            relay_gateway,
+            std::time::Duration::from_millis(25),
+        )
+        .await;
+        let direct_router = Router::new()
+            .route(
+                "/api/v1/terminal/s-refuse",
+                get(|| async { (StatusCode::BAD_REQUEST, "CAPACITY_EXCEEDED") }),
+            )
+            .route(
+                "/api/v1/terminal/s-503",
+                get(|| async { (StatusCode::SERVICE_UNAVAILABLE, "HOST_UNAVAILABLE") }),
+            );
+        let direct = relay.spawn_direct(direct_router).await;
+        let direct_origin = direct.origin.clone();
 
-        let pair_relay_origin = relay_origin.clone();
+        let pair_relay_origin = relay.origin.clone();
+        let attach = crate::paired_host::inventory::HostAttach {
+            machine_attach_public_key: relay.attach_public_key.clone(),
+            enrollment_epoch: String::new(),
+        };
         let (root, host) = crate::ipc::run_blocking(move || {
             let root = tempfile::tempdir().unwrap();
             let mut inventory =
                 Inventory::open_test_loopback(&root.path().join("inventory")).unwrap();
             let host = inventory
-                .pair(&Pairing {
-                    relay_origin: pair_relay_origin,
-                    machine_id: "ws-direct-host".into(),
-                    display_label: "ws-direct-host".into(),
-                    grant_scope: GrantScope::Machine,
-                    device_token: "ws-bearer".into(),
-                })
+                .pair_attached(
+                    &Pairing {
+                        relay_origin: pair_relay_origin,
+                        machine_id: "ws-direct-host".into(),
+                        display_label: "ws-direct-host".into(),
+                        grant_scope: GrantScope::Machine,
+                        device_token: "ws-bearer".into(),
+                    },
+                    None,
+                    attach,
+                )
                 .unwrap();
             Ok((root, host))
         })
@@ -4997,8 +4945,7 @@ mod websocket_upgrade_error_tests {
         );
 
         // Shut down the direct loopback listener so the next attempt suffers a real transport drop.
-        direct_server.abort();
-        let _ = direct_server.await;
+        direct.shutdown().await;
 
         let drop_segments = ["api", "v1", "terminal", "s-drop"].map(str::to_owned);
         let Err(fallback_err) = client
@@ -5022,8 +4969,7 @@ mod websocket_upgrade_error_tests {
         assert_eq!(relay_fallback_hits.load(Ordering::SeqCst), 1);
 
         GLOBAL_DIRECT_ROUTES.reset(&host.host_id);
-        relay_server.abort();
-        let _ = relay_server.await;
+        relay.shutdown().await;
         crate::ipc::run_blocking(move || {
             root.close().unwrap();
             Ok(())

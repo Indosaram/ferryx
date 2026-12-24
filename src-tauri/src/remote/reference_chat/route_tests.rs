@@ -11,10 +11,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::http::Method;
-
 use crate::remote::auth::{DeviceAccessScope, DevicePermission};
-use crate::remote::relay_server::{allowed_http_route, validate_http_query};
 use crate::remote::server::create_remote_router;
 use crate::remote::state::RemoteGatewayState;
 
@@ -769,19 +766,19 @@ impl ReferenceRouteFixture {
 
 #[tokio::test]
 async fn a_reference_chat_submit_through_the_relay_reaches_the_real_pane() {
+    use crate::paired_host::inventory::HostAttach;
+    use crate::paired_host::secure_http::{client_attach_public_key, SecureHttpSession};
     use crate::remote::relay_client::RelayClient;
     use crate::remote::relay_server::{relay_router, RelayState};
     use base64::{engine::general_purpose::STANDARD, Engine as _};
 
-    // Given an isolated gateway, real PTY, and production relay/client with synthetic keys.
+    // Given an isolated gateway, real PTY, and production E2E-only relay/client with synthetic keys.
     let fixture = fixture().await;
     let relay_state = RelayState::new_with_key_store(
         vec!["reference-route-enrollment".to_string()],
         fixture._root.path().join("relay-keys.json"),
     )
     .expect("isolated relay key store");
-    // The PIN-paired fixture host still uses the legacy plaintext relay proxy.
-    relay_state.set_require_e2e(false);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("relay listener");
@@ -813,28 +810,129 @@ async fn a_reference_chat_submit_through_the_relay_reaches_the_real_pane() {
     tasks.spawn(async move { client.run().await });
     let outcome = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(async {
         // The registration ACK is the readiness barrier; no sleeps or polling.
-        tokio::time::timeout(
+        let pin = tokio::time::timeout(
             std::time::Duration::from_secs(15),
             coordinator.generate_pairing(std::time::Duration::from_secs(60)),
         )
         .await
         .expect("relay ready deadline")
         .expect("relay registration ACK");
-        let relay_server = ReferenceRouteServer {
-            addr,
-            state: Arc::clone(&fixture.state),
-            phases: Arc::clone(&fixture.server.phases),
-            tasks: tokio::task::JoinSet::new(),
+        let client_pubkey = crate::ipc::run_blocking(|| {
+            client_attach_public_key().map_err(|error| crate::ipc::IpcError::internal(error.code))
+        })
+        .await
+        .expect("client attach public key");
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .expect("http client");
+        let exchange: serde_json::Value = http
+            .post(format!("http://{addr}/api/v1/pair/exchange"))
+            .json(&serde_json::json!({
+                "pin": pin.pin,
+                "deviceName": "reference-e2e-test",
+                "attachPublicKey": client_pubkey,
+            }))
+            .send()
+            .await
+            .expect("pair exchange")
+            .json()
+            .await
+            .expect("pair exchange json");
+        let token = exchange["token"].as_str().expect("token").to_owned();
+        let attach = HostAttach {
+            machine_attach_public_key: exchange["machineAttachPublicKey"]
+                .as_str()
+                .expect("machineAttachPublicKey")
+                .to_owned(),
+            enrollment_epoch: exchange["enrollmentEpoch"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
         };
-        // When the authenticated submit traverses the host HTTP tunnel, then the real shell
-        // must execute it and emit the split marker, not merely echo the submitted text.
-        fixture
-            .submit_and_await_marker_at(
-                "RELAY_REFERENCE_ROUTE_MARKER",
-                &relay_server,
-                &format!("/host/reference-route-relay{}", fixture.route("submit")),
+        let marker = "RELAY_REFERENCE_ROUTE_MARKER";
+        let attachment = fixture
+            .state
+            .session_backend
+            .attach_with_sequence(&fixture.session_id, None)
+            .await
+            .expect("attach the pane");
+        let mut seen: Vec<u8> = attachment.snapshot.history;
+        let seeded = seen.len();
+        let gap = attachment.snapshot.gap.is_some();
+        let mut watch = attachment.receiver;
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let command = format!("printf '{marker}\\n'");
+        let body = fixture.mutation(
+            &request_id,
+            serde_json::json!({ "text": command, "origin": "chat" }),
+        );
+        let mut session = SecureHttpSession::establish(
+            &http,
+            None,
+            &format!("http://{addr}"),
+            &token,
+            "reference-route-relay",
+            &attach,
+            &[],
+        )
+        .await
+        .expect("establish E2E relay session");
+        let (response, _) = session
+            .request(
+                "POST",
+                &fixture.route("submit"),
+                &[
+                    ("Authorization", format!("Bearer {}", fixture.control)),
+                    ("Content-Type", "application/json".to_owned()),
+                ],
+                Some(body.as_bytes()),
+                64 * 1024,
             )
-            .await;
+            .await
+            .expect("E2E submit");
+        assert_eq!(
+            response.status,
+            200,
+            "submit: {}",
+            String::from_utf8_lossy(&response.body)
+        );
+        let mut query_window = seen.clone();
+        let mut queries = 0usize;
+        let mut answered = 0usize;
+        let mut last_write_error = None;
+        let observed = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                match watch.recv().await {
+                    Ok(chunk) => {
+                        seen.extend_from_slice(&chunk.bytes);
+                        query_window.extend_from_slice(&chunk.bytes);
+                        if seen
+                            .windows(marker.len())
+                            .any(|window| window == marker.as_bytes())
+                        {
+                            return true;
+                        }
+                        if let Some(error) = fixture
+                            .answer_cursor_queries(&query_window, &mut queries, &mut answered)
+                            .await
+                        {
+                            last_write_error = Some(error);
+                            return false;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return false,
+                }
+            }
+        })
+        .await;
+        assert_eq!(
+            observed.ok(),
+            Some(true),
+            "E2E relay submit must reach pane ({seeded} seeded, gap {gap}, queries {queries}, answered {answered}, err {last_write_error:?})"
+        );
     }))
     .await;
     tasks.abort_all();
@@ -891,15 +989,6 @@ async fn outcome_acknowledgement_clears_only_the_authenticated_current_target() 
         &reference_files::reference_host_id(),
         &[],
     );
-    assert!(allowed_http_route(
-        &Method::POST,
-        &format!("reference-chat/{}/acknowledge-outcome", fixture.session_id)
-    ));
-    assert!(validate_http_query(
-        &format!("reference-chat/{}/acknowledge-outcome", fixture.session_id),
-        Some(&query)
-    )
-    .is_ok());
     let (status, _) = fixture
         .server
         .request("POST", &format!("{path}?{query}"), None, None)
@@ -2368,71 +2457,33 @@ async fn deleting_a_staged_file_this_target_no_longer_holds_succeeds_and_touches
     fixture.server.stop().await;
 }
 
-/// The relay forwards exactly the frozen route table, with exactly the target query keys it uses,
-/// and nothing else under the prefix.
-#[test]
-fn the_relay_allowlist_admits_exactly_the_reference_chat_route_table() {
+/// Plaintext relay requests for every reference-chat route are refused with 426 E2E_REQUIRED.
+#[tokio::test]
+async fn the_relay_refuses_plaintext_reference_chat_routes() {
+    let state = crate::remote::relay_server::RelayState::new(vec![]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, crate::remote::relay_server::relay_router(state)).await;
+    });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let session = "11111111-1111-1111-1111-111111111111";
     for (method, suffix) in REFERENCE_CHAT_ROUTES {
-        let method = Method::from_bytes(method.as_bytes()).expect("method");
-        let path = format!("reference-chat/{session}/{suffix}");
-        assert!(
-            allowed_http_route(&method, &path),
-            "{method} {path} must be forwarded to the owning host"
+        let response = client
+            .request(
+                reqwest::Method::from_bytes(method.as_bytes()).expect("method"),
+                format!("http://{addr}/host/m1/api/v1/reference-chat/{session}/{suffix}"),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::UPGRADE_REQUIRED,
+            "{method} {suffix} must be refused in plaintext"
         );
     }
-    for path in [
-        "reference-chat/x",
-        "reference-chat/x/history/extra",
-        "reference-chat/x/secret",
-        "reference-chat/x/submit/../admin",
-    ] {
-        assert!(
-            !allowed_http_route(&Method::GET, path),
-            "{path} must not be forwarded"
-        );
-    }
-
-    let history = format!("reference-chat/{session}/history");
-    assert!(validate_http_query(
-        &history,
-        Some(
-            "hostId=local&ownerId=owner&epoch=1&backendSessionId=sess&providerSessionId=provider\
-             &registryId=codex&limit=200&cursor=12&cursorStream=codex-transcript:abc"
-        )
-    )
-    .is_ok());
-    assert!(
-        validate_http_query(&history, Some("repoPath=/etc/passwd")).is_err(),
-        "a query key the contract does not define must be refused"
-    );
-    assert!(validate_http_query(
-        &format!("reference-chat/{session}/screen"),
-        Some("hostId=local&ownerId=owner&epoch=1&backendSessionId=sess&registryId=codex")
-    )
-    .is_ok());
-    assert!(validate_http_query(
-        &format!("reference-chat/{session}/files/attachment-1"),
-        Some("hostId=local&ownerId=owner&epoch=1&backendSessionId=sess")
-    )
-    .is_ok());
-    // A mutation carries its target in its own envelope body, so its query is empty.
-    assert!(validate_http_query(&format!("reference-chat/{session}/submit"), None).is_ok());
-    let payload = format!("reference-chat/{session}/payload");
-    assert!(allowed_http_route(&Method::GET, &payload));
-    assert!(!allowed_http_route(&Method::POST, &payload));
-    assert!(validate_http_query(
-        &payload,
-        Some(
-            "hostId=local&ownerId=owner&epoch=1&backendSessionId=sess&registryId=codex&ref=fp1.abc"
-        )
-    )
-    .is_ok());
-    assert!(
-        validate_http_query(&payload, Some("ref=fp1.abc&repoPath=/etc/passwd")).is_err(),
-        "an unknown payload query key must be refused"
-    );
-    assert!(validate_http_query(&payload, Some("secret=1")).is_err());
+    server.abort();
 }
 
 /// A backend whose one pane shows a fixed screen and records every write it is handed.
@@ -4854,10 +4905,6 @@ async fn a_device_downgraded_from_the_desktop_can_no_longer_type() {
 #[tokio::test]
 async fn control_apply_rejects_unknown_ids_and_a_foreign_host() {
     let fixture = fixture().await;
-    assert!(allowed_http_route(
-        &Method::POST,
-        &format!("reference-chat/{}/control", fixture.session_id)
-    ));
     let (status, body) = fixture
         .server
         .request("POST", &fixture.route("control"), None, Some("{}"))

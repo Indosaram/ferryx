@@ -205,6 +205,21 @@ pub async fn sleep_unless_network_changed(delay: Duration, seen: &mut u64) -> bo
     }
 }
 
+/// Waits until the network epoch advances past `seen` (whether the change happened before this
+/// call or during the wait) and updates `seen` to the current epoch.
+pub async fn wait_network_change(seen: &mut u64) {
+    let notified = NETWORK_CHANGED.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    let current = network_epoch();
+    if current != *seen {
+        *seen = current;
+        return;
+    }
+    notified.await;
+    *seen = network_epoch();
+}
+
 pub(crate) fn backoff(failures: u32) -> Duration {
     let shift = failures.saturating_sub(1).min(6);
     (RETRY_BASE * (1u32 << shift)).min(RETRY_MAX)
@@ -426,7 +441,10 @@ impl DirectRoutes {
             }
         }
         NETWORK_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        super::relay_mux::clear_promote_backoff_all();
+        if self.notify_mux {
+            super::relay_mux::clear_promote_backoff_all();
+            super::relay_mux::probe_live_muxes_now();
+        }
         // Workers sleeping out a backoff wake and retry now instead of finishing the old wait.
         NETWORK_CHANGED.notify_waiters();
     }

@@ -31,12 +31,16 @@ describe("desktop supervisor panel IPC", () => {
     mocks.answer.mockResolvedValue({ status: "sent" });
     const decision: PanelDecisionTarget = { sessionRef: "omarchy:s-1", promptId: "p-1", screenRevision: "r-7" };
     await expect(actions().answer(decision, 2)).resolves.toEqual({ ok: true });
-    expect(mocks.answer).toHaveBeenCalledWith({
-      sessionRef: "omarchy:s-1",
-      promptId: "p-1",
-      screenRevision: "r-7",
-      optionIndex: 2,
-    });
+    // Without a bot the daemon answers for the one it hosts.
+    expect(mocks.answer).toHaveBeenCalledWith(
+      {
+        sessionRef: "omarchy:s-1",
+        promptId: "p-1",
+        screenRevision: "r-7",
+        optionIndex: 2,
+      },
+      undefined,
+    );
   });
 
   it("enables only the owner before starting the hub", async () => {

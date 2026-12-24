@@ -15,8 +15,9 @@ use crate::{
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Path as UrlPath, Query, Request, State,
+        Path as UrlPath, Request, State,
     },
+    http::StatusCode,
     middleware::Next,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -64,15 +65,13 @@ impl Machine {
             mutated: Arc::default(),
             silent: Arc::default(),
         };
-        let gateway = machine.router("gateway".into());
+        let gateway = machine.router();
         tokio::spawn(async move { axum::serve(listener, gateway).await.unwrap() });
         machine
     }
 
-    /// The gateway API. `ticket` is what this way into the machine issues and takes back.
-    fn router(&self, ticket: String) -> Router {
+    fn router(&self) -> Router {
         let machine = self.clone();
-        let issued = ticket.clone();
         Router::new()
             .route(
                 "/api/v1/capabilities",
@@ -110,24 +109,6 @@ impl Machine {
                     Json(json!({"ok": true}))
                 }),
             )
-            .route(
-                "/api/v1/socket-ticket",
-                post(move || async move { Json(json!({"ticket": issued})) }),
-            )
-            .route(
-                "/api/v1/events",
-                get(
-                    move |Query(query): Query<HashMap<String, String>>,
-                          upgrade: WebSocketUpgrade| async move {
-                        if query.get("ticket") != Some(&ticket) {
-                            return axum::http::StatusCode::UNAUTHORIZED.into_response();
-                        }
-                        upgrade.on_upgrade(|mut socket| async move {
-                            while socket.recv().await.is_some() {}
-                        })
-                    },
-                ),
-            )
     }
 
     fn mutations(&self) -> usize {
@@ -152,8 +133,6 @@ fn capabilities() -> Value {
 enum Answer {
     /// Serves the machine, publishing this home (only the canonical relay publishes one).
     Serve(Option<HomeRelay>),
-    /// Serves requests, but no socket.
-    NoSockets,
     Refuse(StatusCode, Value),
 }
 
@@ -193,7 +172,6 @@ async fn gate(State(relay): State<RelayState>, request: Request, next: Next) -> 
     let answer = relay.answer.lock().unwrap().clone();
     match answer {
         Answer::Refuse(status, body) => (status, Json(body)).into_response(),
-        Answer::NoSockets if path.ends_with("/events") => StatusCode::BAD_GATEWAY.into_response(),
         _ => next.run(request).await,
     }
 }
@@ -282,6 +260,8 @@ impl Relay {
                     relay.with_home(json!({
                         "token": TOKEN,
                         "machineId": "a",
+                        "machineAttachPublicKey": relay.machine.identity.public_key,
+                        "enrollmentEpoch": "1",
                         "device": {
                             "id": "d",
                             "name": "d",
@@ -294,7 +274,6 @@ impl Relay {
                 }),
             )
             .route("/tunnel/opaque/{session}", get(tunnel))
-            .nest_service("/host/a", machine.router(origin.clone()))
             .layer(axum::middleware::from_fn_with_state(state.clone(), gate))
             .with_state(state.clone());
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -363,7 +342,7 @@ struct Desktop {
 }
 
 impl Desktop {
-    async fn paired(canonical: &Relay, attach: Option<&Machine>) -> Self {
+    async fn paired(canonical: &Relay, machine: &Machine) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let service = PairedHostService::open_test_loopback(directory.path().join("remote"));
         let pairing = Pairing {
@@ -373,17 +352,11 @@ impl Desktop {
             grant_scope: GrantScope::Machine,
             device_token: TOKEN.into(),
         };
-        let host = match attach {
-            Some(machine) => {
-                let attach = HostAttach {
-                    machine_attach_public_key: machine.identity.public_key.clone(),
-                    enrollment_epoch: "1".into(),
-                };
-                service.test_pair_attached(pairing, attach).await
-            }
-            None => service.test_pair(pairing).await,
-        }
-        .unwrap();
+        let attach = HostAttach {
+            machine_attach_public_key: machine.identity.public_key.clone(),
+            enrollment_epoch: "1".into(),
+        };
+        let host = service.test_pair_attached(pairing, attach).await.unwrap();
         Self {
             directory,
             service,
@@ -465,7 +438,7 @@ async fn a_moved_machine_keeps_its_host_generation_and_project_ids() {
     let machine = Machine::start().await;
     let canonical = Relay::start(&machine).await;
     let (node_b, node_c) = (Relay::start(&machine).await, Relay::start(&machine).await);
-    let desktop = Desktop::paired(&canonical, Some(&machine)).await;
+    let desktop = Desktop::paired(&canonical, &machine).await;
     let host_id = &desktop.host.host_id;
     let hosts = desktop.service.list().await.unwrap();
     let inventory = desktop.file("paired-hosts.v1.json");
@@ -529,7 +502,7 @@ async fn a_moved_machine_keeps_its_host_generation_and_project_ids() {
 async fn a_stopped_home_is_replaced_by_the_canonical_relay_and_a_post_is_sent_once() {
     let machine = Machine::start().await;
     let canonical = Relay::start(&machine).await;
-    let desktop = Desktop::paired(&canonical, Some(&machine)).await;
+    let desktop = Desktop::paired(&canonical, &machine).await;
     let (_stopped, stale) = stopped_node(4);
     desktop.learn(Some(stale.clone())).await;
     // Control has not noticed yet and still publishes the stopped node.
@@ -559,7 +532,7 @@ async fn a_post_that_reached_the_machine_is_not_repeated_when_its_home_dies() {
     let machine = Machine::start().await;
     let canonical = Relay::start(&machine).await;
     let home = Relay::start(&machine).await;
-    let desktop = Desktop::paired(&canonical, Some(&machine)).await;
+    let desktop = Desktop::paired(&canonical, &machine).await;
     desktop.learn(Some(home.home(4))).await;
 
     machine.silent.store(true, Ordering::SeqCst);
@@ -591,7 +564,7 @@ async fn a_machine_that_moved_back_is_dialed_on_the_canonical_relay() {
     let machine = Machine::start().await;
     let canonical = Relay::start(&machine).await;
     let home = Relay::start(&machine).await;
-    let desktop = Desktop::paired(&canonical, Some(&machine)).await;
+    let desktop = Desktop::paired(&canonical, &machine).await;
     desktop.learn(Some(home.home(4))).await;
     // A machine without a stored route has no epoch, and its home is the canonical relay.
     home.answer(moved(&canonical.origin, None));
@@ -601,117 +574,6 @@ async fn a_machine_that_moved_back_is_dialed_on_the_canonical_relay() {
     ));
     desktop.request("GET").await.unwrap_err();
     assert_eq!(desktop.saved_route(), None);
-}
-
-#[tokio::test]
-async fn an_unencrypted_host_uses_its_home_and_recovers_on_the_canonical_relay() {
-    let machine = Machine::start().await;
-    let canonical = Relay::start(&machine).await;
-    let (node_b, node_c) = (Relay::start(&machine).await, Relay::start(&machine).await);
-    let desktop = Desktop::paired(&canonical, None).await;
-    desktop.learn(Some(node_b.home(4))).await;
-
-    let projects = desktop.projects().await;
-    assert_eq!(projects.len(), 1);
-    assert!(!node_b.take_seen().is_empty());
-    assert!(canonical.take_seen().is_empty());
-
-    node_b.answer(moved(&node_c.origin, Some(5)));
-    assert_eq!(desktop.projects().await, projects);
-    assert_eq!(
-        node_b.take_seen(),
-        ["GET /host/a/api/v1/workspace/projects"]
-    );
-    assert_eq!(
-        canonical.take_seen(),
-        ["GET /host/a/api/v1/workspace/projects"]
-    );
-    assert_eq!(desktop.projects().await, projects);
-    assert_eq!(
-        node_c.take_seen(),
-        ["GET /host/a/api/v1/workspace/projects"]
-    );
-    assert!(canonical.take_seen().is_empty());
-}
-
-#[tokio::test]
-async fn an_unencrypted_socket_redeems_its_ticket_where_it_was_issued() {
-    let machine = Machine::start().await;
-    let canonical = Relay::start(&machine).await;
-    let home = Relay::start(&machine).await;
-    let desktop = Desktop::paired(&canonical, None).await;
-    desktop.learn(Some(home.home(4))).await;
-    let client = MachineClient::new();
-    let open = || async {
-        let (host_id, generation) = (desktop.host.host_id.clone(), desktop.host.generation);
-        let events = client.attach_machine_events(&desktop.service, host_id, generation);
-        tokio::time::timeout(LIMIT, events).await.unwrap().unwrap()
-    };
-    let socket = [
-        "POST /host/a/api/v1/socket-ticket",
-        "GET /host/a/api/v1/events",
-    ];
-
-    let _events = open().await;
-    assert!(home.take_seen().ends_with(&socket.map(str::to_owned)));
-    assert!(canonical.take_seen().is_empty());
-
-    home.answer(Answer::NoSockets);
-    let _events = open().await;
-    assert!(home.take_seen().ends_with(&socket.map(str::to_owned)));
-    assert_eq!(canonical.take_seen(), socket);
-}
-
-#[tokio::test]
-async fn an_unencrypted_post_is_repeated_only_when_it_cannot_have_been_delivered() {
-    let machine = Machine::start().await;
-    let canonical = Relay::start(&machine).await;
-    let desktop = Desktop::paired(&canonical, None).await;
-    let http = reqwest::Client::builder().no_proxy().build().unwrap();
-    let send = |idempotent: bool| {
-        let url = format!("{}/api/v1/mutate", desktop.host.host_id);
-        let request = http.post(url).body("{}").build().unwrap();
-        let sent = execute(&http, &desktop.host.host_id, request, idempotent);
-        async move { tokio::time::timeout(LIMIT, sent).await.unwrap() }
-    };
-
-    // Refused connection: nothing was sent.
-    let (_stopped, home) = stopped_node(4);
-    desktop.learn(Some(home)).await;
-    let (response, served_by) = send(false).await.unwrap();
-    assert_eq!((response.status(), served_by), (StatusCode::OK, None));
-    assert_eq!(machine.mutations(), 1);
-
-    // A node that says it does not serve the machine passed nothing on.
-    let node = Relay::start(&machine).await;
-    node.answer(offline());
-    desktop.learn(Some(node.home(5))).await;
-    send(false).await.unwrap();
-    assert_eq!(node.take_seen().len(), 1);
-    assert_eq!(machine.mutations(), 2);
-    canonical.take_seen();
-
-    // A node that takes the request and closes the connection may have passed it on.
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let vanishing = |route_epoch| HomeRelay {
-        home_origin: format!("http://{}", listener.local_addr().unwrap()),
-        route_epoch,
-    };
-    let vanish = || async {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        assert!(stream.read(&mut [0; 1024]).await.unwrap() > 0);
-    };
-    desktop.learn(Some(vanishing(6))).await;
-    let (sent, ()) = tokio::join!(send(false), vanish());
-    sent.expect_err("the outcome of the request is unknown");
-    assert!(canonical.take_seen().is_empty());
-    assert_eq!(machine.mutations(), 2);
-
-    // The same failure of a harmless request is repeated.
-    desktop.learn(Some(vanishing(7))).await;
-    let (sent, ()) = tokio::join!(send(true), vanish());
-    assert_eq!(sent.unwrap().0.status(), StatusCode::OK);
-    assert_eq!(canonical.take_seen(), ["POST /host/a/api/v1/mutate"]);
 }
 
 #[tokio::test]
@@ -848,7 +710,7 @@ async fn a_home_that_does_not_serve_the_machine_is_left_for_the_canonical_relay(
         let machine = Machine::start().await;
         let canonical = Relay::start(&machine).await;
         let home = Relay::start(&machine).await;
-        let desktop = Desktop::paired(&canonical, Some(&machine)).await;
+        let desktop = Desktop::paired(&canonical, &machine).await;
         desktop.learn(Some(home.home(4))).await;
         canonical.answer(Answer::Serve(Some(home.home(4))));
         home.answer(Answer::Refuse(
@@ -875,7 +737,7 @@ async fn a_verdict_about_the_machine_or_its_account_is_final() {
         let machine = Machine::start().await;
         let canonical = Relay::start(&machine).await;
         let home = Relay::start(&machine).await;
-        let desktop = Desktop::paired(&canonical, Some(&machine)).await;
+        let desktop = Desktop::paired(&canonical, &machine).await;
         desktop.learn(Some(home.home(4))).await;
         home.answer(Answer::Refuse(
             StatusCode::from_u16(status).unwrap(),
@@ -889,10 +751,10 @@ async fn a_verdict_about_the_machine_or_its_account_is_final() {
 }
 
 #[tokio::test]
-async fn a_silent_home_leaves_an_encrypted_request_time_for_the_canonical_relay() {
+async fn a_silent_home_leaves_a_request_time_for_the_canonical_relay() {
     let machine = Machine::start().await;
     let canonical = Relay::start(&machine).await;
-    let desktop = Desktop::paired(&canonical, Some(&machine)).await;
+    let desktop = Desktop::paired(&canonical, &machine).await;
     let (_silent, home) = silent_node(4).await;
     desktop.learn(Some(home.clone())).await;
     canonical.answer(Answer::Serve(Some(home)));
@@ -903,111 +765,11 @@ async fn a_silent_home_leaves_an_encrypted_request_time_for_the_canonical_relay(
 }
 
 #[tokio::test]
-async fn a_silent_home_delays_only_what_may_be_sent_again() {
-    let machine = Machine::start().await;
-    let canonical = Relay::start(&machine).await;
-    let desktop = Desktop::paired(&canonical, None).await;
-    let host_id = &desktop.host.host_id;
-    let http = reqwest::Client::builder().no_proxy().build().unwrap();
-    let request = || {
-        let url = format!("{host_id}/api/v1/mutate");
-        http.post(url).body("{}").build().unwrap()
-    };
-
-    let (_silent, home) = silent_node(4).await;
-    desktop.learn(Some(home)).await;
-    let (response, served_by) = execute(&http, host_id, request(), true).await.unwrap();
-    assert_eq!((response.status(), served_by), (StatusCode::OK, None));
-    assert_eq!(dialed_home(host_id), None);
-    assert_eq!(canonical.take_seen(), ["POST /host/a/api/v1/mutate"]);
-
-    // The clock runs on by itself once the request has arrived and nothing but the limit is left.
-    let (silent, home) = silent_node(5).await;
-    desktop.learn(Some(home)).await;
-    let arrive = async {
-        let (mut stream, _) = silent.accept().await.unwrap();
-        assert!(stream.read(&mut [0; 1024]).await.unwrap() > 0);
-        tokio::time::pause();
-        stream
-    };
-    let (sent, _stream) = tokio::join!(execute(&http, host_id, request(), false), arrive);
-    let error = ClientError::from(sent.unwrap_err());
-    assert_eq!(
-        (error.code.as_str(), error.ambiguous),
-        ("TIMEOUT", true),
-        "the request may have been carried out"
-    );
-    assert!(canonical.take_seen().is_empty());
-    assert_eq!(dialed_home(host_id), None);
-}
-
-#[tokio::test]
-async fn a_caller_that_gives_up_on_a_silent_home_still_pauses_it() {
-    let machine = Machine::start().await;
-    let canonical = Relay::start(&machine).await;
-    let desktop = Desktop::paired(&canonical, None).await;
-    let host_id = &desktop.host.host_id;
-    let (silent, home) = silent_node(4).await;
-    desktop.learn(Some(home)).await;
-    let http = reqwest::Client::builder().no_proxy().build().unwrap();
-    let request = http.get(host_id).build().unwrap();
-    tokio::select! {
-        _ = execute(&http, host_id, request, true) => panic!("the home answers nothing"),
-        accepted = silent.accept() => drop(accepted.unwrap()),
-    }
-    assert_eq!(dialed_home(host_id), None);
-}
-
-#[tokio::test]
-async fn a_direct_offer_goes_through_the_home_and_is_not_repeated() {
-    use crate::paired_host::direct_connect::{post_offer, DirectAttempt};
-    const OFFER: &str = "POST /host/a/api/v1/direct/offer";
-    let machine = Machine::start().await;
-    let canonical = Relay::start(&machine).await;
-    let desktop = Desktop::paired(&canonical, Some(&machine)).await;
-    let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
-    let attempt = DirectAttempt {
-        host_id: desktop.host.host_id.clone(),
-        base_url: desktop.host.host_id.clone(),
-        bearer: TOKEN.into(),
-        own_machine_id: "me".into(),
-        host_machine_id: "a".into(),
-        host_key: key.verifying_key(),
-        signing_key: key,
-    };
-    let http = reqwest::Client::builder().no_proxy().build().unwrap();
-    let offer = json!({"fixture": true});
-    let send = || post_offer::<_, Value>(&http, &attempt, &offer);
-
-    // The fixture machine does not know the offer route, so only the way it takes is looked at.
-    let home = Relay::start(&machine).await;
-    desktop.learn(Some(home.home(4))).await;
-    assert!(send().await.is_err());
-    assert_eq!(home.take_seen(), [OFFER]);
-    assert!(canonical.take_seen().is_empty());
-
-    home.answer(offline());
-    assert!(send().await.is_err());
-    assert_eq!(home.take_seen(), [OFFER]);
-    assert_eq!(canonical.take_seen(), [OFFER]);
-
-    let (vanishing, gone) = silent_node(5).await;
-    desktop.learn(Some(gone)).await;
-    let vanish = async {
-        let (mut stream, _) = vanishing.accept().await.unwrap();
-        assert!(stream.read(&mut [0; 1024]).await.unwrap() > 0);
-    };
-    let (sent, ()) = tokio::join!(send(), vanish);
-    assert!(sent.is_err());
-    assert!(canonical.take_seen().is_empty());
-}
-
-#[tokio::test]
 async fn a_node_cannot_pin_a_route() {
     let machine = Machine::start().await;
     let canonical = Relay::start(&machine).await;
     let home = Relay::start(&machine).await;
-    let desktop = Desktop::paired(&canonical, Some(&machine)).await;
+    let desktop = Desktop::paired(&canonical, &machine).await;
     desktop.learn(Some(home.home(4))).await;
     let (_stopped, pinned) = stopped_node((1 << 53) - 1);
     home.answer(moved(&pinned.home_origin, Some(pinned.route_epoch)));

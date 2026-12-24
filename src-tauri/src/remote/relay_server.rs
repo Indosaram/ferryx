@@ -42,14 +42,13 @@ pub use crate::remote::account_gateway::{
 use crate::remote::auth::{verify_control_challenge, write_private_json};
 use crate::remote::protocol::{
     AccountGrantOfferDelivered, AccountGrantOfferDelivery, ControlAuth, ControlAuthResponse,
-    ControlChallenge, PairingState, RegisterPairingPin, RegisterPairingPinAck, SocketTicketRequest,
-    SocketTicketResponse, SupervisorBotAck, SupervisorBotCreate, SupervisorBotDelete,
-    SupervisorBotList, SupervisorBotOutcome, SupervisorBotRename, SupervisorBotRequest,
-    SupervisorHolderLookup, SupervisorLeaseAck, SupervisorLeaseAcquire, SupervisorLeaseOutcome,
-    SupervisorLeaseQuery, SupervisorLeaseRelease, SupervisorLeaseRenew, SupervisorLeaseRequest,
-    SupervisorTokenClaim, WsBridgeOpen, WsBridgeReady, DAEMON_CAPABILITIES_HEADER,
+    ControlChallenge, PairingState, RegisterPairingPin, RegisterPairingPinAck, SupervisorBotAck,
+    SupervisorBotCreate, SupervisorBotDelete, SupervisorBotList, SupervisorBotOutcome,
+    SupervisorBotRename, SupervisorBotRequest, SupervisorHolderLookup, SupervisorLeaseAck,
+    SupervisorLeaseAcquire, SupervisorLeaseOutcome, SupervisorLeaseQuery, SupervisorLeaseRelease,
+    SupervisorLeaseRenew, SupervisorLeaseRequest, SupervisorTokenClaim, DAEMON_CAPABILITIES_HEADER,
     DAEMON_WS_BRIDGE_BATCHED_CAPABILITY, HOME_RELAY_CAPABILITY, ROUTE_EPOCH_HEADER,
-    SUPERVISOR_LEASE_CAPABILITY, WS_BRIDGE_VERSION,
+    SUPERVISOR_LEASE_CAPABILITY,
 };
 use crate::remote::relay_node::control::{self as relay_node, NodeHub};
 pub use crate::remote::state::DEFAULT_RELAY_URL;
@@ -57,7 +56,7 @@ use axum::{
     body::{to_bytes, Body, Bytes},
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        ConnectInfo, Path as AxumPath, Query, RawQuery, State,
+        ConnectInfo, Path as AxumPath, RawQuery, State,
     },
     http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode},
     response::{IntoResponse, Response},
@@ -225,80 +224,19 @@ pub const RELAY_STAGE_HEADER: &str = "x-ferryx-relay-stage";
 const RELAY_EXPOSED_HEADERS: &str =
     "x-ferryx-relay-stage, x-ferryx-rotated-token, x-ferryx-relay-e2e";
 /// Set on every response to an `?e2e=1` attach allocation.
-const RELAY_E2E_HEADER: &str = "x-ferryx-relay-e2e";
+pub(crate) const RELAY_E2E_HEADER: &str = "x-ferryx-relay-e2e";
 pub const RELAY_STAGE_DATA_PAIRING_TIMEOUT: &str = "data_pairing_timeout";
 pub const RELAY_STAGE_UPSTREAM_TRANSFER_TIMEOUT: &str = "upstream_transfer_timeout";
 
-/// Logged once per plaintext relay-proxied request on a relay whose operator opted out of the
-/// end-to-end requirement (`FERRYX_RELAY_REQUIRE_E2E=0`), so the remaining clients are visible.
-pub(crate) const RELAY_PLAINTEXT_DEPRECATION: &str = "plaintext relay proxy is deprecated and only served because FERRYX_RELAY_REQUIRE_E2E=0; relays refuse it by default, so update this client so it connects end-to-end encrypted (?e2e=1)";
-const CLIENT_BUILD_HEADER: &str = "x-ferryx-client-build";
-const MAX_CLIENT_BUILD_LEN: usize = 128;
-
-/// Every plaintext relay proxy route refuses with 426 unless the operator sets
-/// `FERRYX_RELAY_REQUIRE_E2E=0`.
-fn require_e2e_from_env() -> AtomicBool {
-    AtomicBool::new(
-        !std::env::var("FERRYX_RELAY_REQUIRE_E2E").is_ok_and(|value| value.trim() == "0"),
+/// Unconditional refusal for every legacy plaintext relay proxy route (`/host/{machine}/api/v1/*`).
+/// Plaintext relay proxying has been removed; clients must connect end-to-end encrypted (`?e2e=1`).
+async fn legacy_plaintext_refused() -> Response {
+    crate::remote::server::machine_error_with_details(
+        StatusCode::UPGRADE_REQUIRED,
+        "E2E_REQUIRED",
+        "This relay only carries end-to-end encrypted traffic. Update the client or re-pair this device through your Ferryx account.",
+        serde_json::Map::new(),
     )
-}
-
-/// The client build a request names: `X-Ferryx-Client-Build`, else `User-Agent`, else
-/// `unknown`. Control characters are stripped and the value is bounded so a log line cannot
-/// be forged or inflated by the caller.
-fn client_build(headers: &HeaderMap) -> String {
-    [CLIENT_BUILD_HEADER, "user-agent"]
-        .iter()
-        .filter_map(|name| headers.get(*name))
-        .filter_map(|value| value.to_str().ok())
-        .map(|value| {
-            value
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(MAX_CLIENT_BUILD_LEN)
-                .collect::<String>()
-        })
-        .find(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "unknown".to_string())
-}
-
-/// Admits one plaintext relay-proxied request: by default answers 426 `E2E_REQUIRED` before
-/// any data channel opens; a relay that opted out (`FERRYX_RELAY_REQUIRE_E2E=0`) logs the
-/// deprecation and serves it.
-// The refusal is a full `Response`, matching what every caller hands back to axum.
-#[allow(clippy::result_large_err)]
-fn plaintext_gate(
-    state: &RelayState,
-    headers: &HeaderMap,
-    machine: &str,
-    route: &str,
-) -> Result<(), Response> {
-    if state.inner.require_e2e.load(Ordering::Relaxed) {
-        return Err(crate::remote::server::machine_error_with_details(
-            StatusCode::UPGRADE_REQUIRED,
-            "E2E_REQUIRED",
-            "This relay only carries end-to-end encrypted traffic. Update the client or re-pair this device through your Ferryx account.",
-            serde_json::Map::new(),
-        ));
-    }
-    let build = client_build(headers);
-    tracing::warn!(
-        target: "ferryx::relay::e2e",
-        client_build = %build,
-        machine = %machine,
-        route = %route,
-        "{}",
-        RELAY_PLAINTEXT_DEPRECATION
-    );
-    #[cfg(test)]
-    {
-        state
-            .inner
-            .plaintext_deprecations
-            .fetch_add(1, Ordering::Relaxed);
-        *state.inner.last_plaintext_build.lock() = Some(build);
-    }
-    Ok(())
 }
 
 fn relay_timeout_response(stage: &'static str) -> Response {
@@ -442,10 +380,10 @@ pub struct IncomingSessionNotice {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HalfKind {
     Data,
-    Client,
-    /// The account client's half of a session whose traffic it encrypts end to end. Kept
-    /// distinct from `Client` so a plain session can never be taken over the opaque route
-    /// and an opaque session can never be taken over the plain one.
+    /// Relay-internal half for `/api/v1/pair/exchange` and `?e2e=1` device-token verification;
+    /// never exposed to external client routes.
+    Internal,
+    /// The client's half of a session whose traffic it encrypts end to end.
     Opaque,
 }
 
@@ -786,14 +724,11 @@ struct RelayInner {
     /// Suspension signals keyed by control generation, so that every alias of one control
     /// tunnel resolves to the same live registration no matter which name the sweeper matched.
     control_suspensions: Mutex<HashMap<u64, SuspensionSignal>>,
-    pending_socket_tickets: Mutex<HashMap<String, (String, String, String, u64)>>,
     /// Device tokens a machine recently refused, keyed by (machine, token), so a repeated bad
     /// bearer is answered without opening another data channel to the host.
     rejected_device_tokens: Mutex<HashMap<(String, String), Instant>>,
     /// Lock order: always after `control_channels`.
     data_pool: Mutex<HashMap<String, Vec<PooledDataSocket>>>,
-    /// Refuse plaintext relay proxy routes (default; `FERRYX_RELAY_REQUIRE_E2E=0` opts out).
-    require_e2e: AtomicBool,
     /// Relay-clock second until which a writable relay refuses supervisor lease acquires by a
     /// machine other than the un-released row's holder: process start + `TTL_SECS` +
     /// `GRACE_SECS`. Another relay (a standby, or the primary before a promotion) may have
@@ -801,13 +736,6 @@ struct RelayInner {
     lease_quarantine_until: AtomicU64,
     #[cfg(test)]
     spliced_taps: Mutex<HashMap<String, Arc<Mutex<Vec<u8>>>>>,
-    /// Browser bridges served on the duplex path, so tests can tell it from the splice.
-    #[cfg(test)]
-    duplex_bridges: AtomicU64,
-    #[cfg(test)]
-    plaintext_deprecations: AtomicU64,
-    #[cfg(test)]
-    last_plaintext_build: Mutex<Option<String>>,
     /// Overrides the periodic `last_seen_at` interval of control channels opened afterwards.
     #[cfg(test)]
     machine_touch_interval: Mutex<Option<Duration>>,
@@ -959,21 +887,13 @@ impl RelayState {
                 next_generation: AtomicU64::new(1),
                 pending_sessions: Mutex::new(HashMap::new()),
                 control_suspensions: Mutex::new(HashMap::new()),
-                pending_socket_tickets: Mutex::new(HashMap::new()),
                 rejected_device_tokens: Mutex::new(HashMap::new()),
                 data_pool: Mutex::new(HashMap::new()),
-                require_e2e: require_e2e_from_env(),
                 lease_quarantine_until: AtomicU64::new(
                     state.inner.lease_quarantine_until.load(Ordering::Relaxed),
                 ),
                 #[cfg(test)]
                 spliced_taps: Mutex::new(HashMap::new()),
-                #[cfg(test)]
-                duplex_bridges: AtomicU64::new(0),
-                #[cfg(test)]
-                plaintext_deprecations: AtomicU64::new(0),
-                #[cfg(test)]
-                last_plaintext_build: Mutex::new(None),
                 #[cfg(test)]
                 machine_touch_interval: Mutex::new(None),
                 #[cfg(test)]
@@ -1030,19 +950,11 @@ impl RelayState {
                 pairings: Mutex::new(HashMap::new()),
                 pending_sessions: Mutex::new(HashMap::new()),
                 control_suspensions: Mutex::new(HashMap::new()),
-                pending_socket_tickets: Mutex::new(HashMap::new()),
                 rejected_device_tokens: Mutex::new(HashMap::new()),
                 data_pool: Mutex::new(HashMap::new()),
-                require_e2e: require_e2e_from_env(),
                 lease_quarantine_until: AtomicU64::new(lease_quarantine_end(current_time_secs())),
                 #[cfg(test)]
                 spliced_taps: Mutex::new(HashMap::new()),
-                #[cfg(test)]
-                duplex_bridges: AtomicU64::new(0),
-                #[cfg(test)]
-                plaintext_deprecations: AtomicU64::new(0),
-                #[cfg(test)]
-                last_plaintext_build: Mutex::new(None),
                 #[cfg(test)]
                 machine_touch_interval: Mutex::new(None),
                 #[cfg(test)]
@@ -1122,12 +1034,6 @@ async fn send_supervisor_bot_ack(
 }
 
 impl RelayState {
-    /// Overrides the `FERRYX_RELAY_REQUIRE_E2E` default. Fixtures that exercise the legacy
-    /// plaintext relay proxy opt out explicitly with `set_require_e2e(false)`.
-    pub fn set_require_e2e(&self, on: bool) {
-        self.inner.require_e2e.store(on, Ordering::Relaxed);
-    }
-
     /// Answers one supervisor lease request from the control socket of `machine_id`, the
     /// identity that socket proved. `now` is the relay's clock.
     async fn answer_supervisor_lease_async(
@@ -2079,7 +1985,7 @@ impl RelayState {
         // be interchangeable.
         match kind {
             HalfKind::Opaque if !waiting.opaque => return Err(StatusCode::NOT_FOUND),
-            HalfKind::Client if waiting.opaque => return Err(StatusCode::NOT_FOUND),
+            HalfKind::Internal if waiting.opaque => return Err(StatusCode::NOT_FOUND),
             _ => {}
         }
         if waiting.active || waiting.kind == Some(kind) {
@@ -2127,10 +2033,6 @@ impl RelayState {
     fn sweep_expired_sessions(&self) {
         let now = Instant::now();
         let now_secs = current_time_secs();
-        self.inner
-            .pending_socket_tickets
-            .lock()
-            .retain(|_, (_, _, _, expiry)| *expiry > now_secs);
         self.paired_tokens
             .lock()
             .retain(|_, cached| now.duration_since(cached.validated_at) < DEVICE_TOKEN_CACHE_TTL);
@@ -2448,7 +2350,7 @@ impl RelayState {
                     owner: machine.to_owned(),
                     control_generation: channel.generation,
                     created_at: Instant::now(),
-                    kind: Some(HalfKind::Client),
+                    kind: Some(HalfKind::Internal),
                     notify: Some(tx),
                     active: false,
                     opaque: false,
@@ -2481,10 +2383,6 @@ impl RelayState {
     }
 }
 
-const SOCKET_TICKET_TTL: u64 = 30;
-/// Outstanding socket tickets one machine may hold; the relay-wide bound is
-/// `MAX_PENDING_SESSIONS`.
-const MAX_SOCKET_TICKETS_PER_MACHINE: usize = MAX_PENDING_SESSIONS_PER_MACHINE;
 const MAX_ACTIVE_PAIRING_PINS_PER_MACHINE: usize = 5;
 /// Upper bound on how long a registering daemon may keep a 6-digit pairing code live.
 /// A short numeric code is only safe as a brief lease, so the relay caps the lifetime
@@ -2505,96 +2403,6 @@ fn device_bearer(headers: &HeaderMap) -> Option<&str> {
         .filter(|token| !token.is_empty())
 }
 
-async fn socket_ticket_handler(
-    State(state): State<RelayState>,
-    AxumPath(machine): AxumPath<String>,
-    peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
-    headers: HeaderMap,
-    Json(mut body): Json<serde_json::Value>,
-) -> Result<Response, StatusCode> {
-    let ip = peer_ip(peer);
-    if let Err(refusal) = plaintext_gate(&state, &headers, &machine, "/api/v1/socket-ticket") {
-        return Ok(refusal);
-    }
-    let device_token = device_bearer(&headers)
-        .ok_or(StatusCode::UNAUTHORIZED)?
-        .to_owned();
-    // The public route supplies machineId; the shared wire type also supports
-    // callers that include it explicitly, but must not permit a conflicting ID.
-    let object = body.as_object_mut().ok_or(StatusCode::BAD_REQUEST)?;
-    object
-        .entry("machineId")
-        .or_insert_with(|| machine.clone().into());
-    let request: SocketTicketRequest =
-        serde_json::from_value(body).map_err(|_| StatusCode::BAD_REQUEST)?;
-    if request.machine_id != machine || !valid_socket_target(&request.target) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    if state
-        .inner
-        .control_channels
-        .lock()
-        .get(&machine)
-        .is_none_or(|c| c.tx.is_closed())
-    {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    // A locked-out address is refused before its bearer is probed against the host.
-    if state.device_token_locked_out(ip) {
-        return Err(StatusCode::TOO_MANY_REQUESTS);
-    }
-    match state.check_device_token(&machine, &device_token).await {
-        Ok(DeviceTokenCheck::Authorized) => {}
-        Ok(refusal @ (DeviceTokenCheck::Refused | DeviceTokenCheck::RefusedCached)) => {
-            if refusal == DeviceTokenCheck::Refused {
-                state.record_device_token_refusal(ip);
-            }
-            return Ok((
-                StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({
-                    "error": "Device token not authorized for this machine"
-                })),
-            )
-                .into_response());
-        }
-        // The same contract host_http_handler and attach answer for an unconfirmed token.
-        Err(status) => return Ok(device_token_unconfirmed(status)),
-    }
-    // A stopped owner gets no new terminal or events socket, as on the HTTP route.
-    if let Some(gateway) = state.account_gateway() {
-        if let Err(error) = gateway
-            .check_machine_entitlement(MachineEntitlementRequest {
-                machine_id: machine.clone(),
-            })
-            .await
-        {
-            return Ok(error.into_response());
-        }
-    }
-    let now = current_time_secs();
-    let mut tickets = state.inner.pending_socket_tickets.lock();
-    tickets.retain(|_, (_, _, _, expiry)| *expiry > now);
-    let owned = tickets
-        .values()
-        .filter(|(owner, _, _, _)| *owner == machine)
-        .count();
-    // One machine's device holders may not take every ticket slot on the relay.
-    if tickets.len() >= MAX_PENDING_SESSIONS || owned >= MAX_SOCKET_TICKETS_PER_MACHINE {
-        return Ok(relay_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "RELAY_BUSY",
-            "the relay has too many sockets waiting for this machine; retry shortly",
-        ));
-    }
-    let ticket = uuid::Uuid::new_v4().to_string();
-    let expires_at = now + SOCKET_TICKET_TTL;
-    tickets.insert(
-        ticket.clone(),
-        (machine, request.target, device_token, expires_at),
-    );
-    Ok(Json(SocketTicketResponse { ticket, expires_at }).into_response())
-}
-
 pub(crate) fn valid_socket_target(target: &str) -> bool {
     target == "/api/v1/events"
         || target.strip_prefix("/api/v1/terminal/").is_some_and(|id| {
@@ -2610,544 +2418,6 @@ pub(crate) fn valid_socket_target(target: &str) -> bool {
                 })
         })
         || target == crate::remote::dag_api::DAG_SOCKET_TARGET
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SocketQuery {
-    ticket: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct DagSocketQuery {
-    ticket: String,
-    workspace_id: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TerminalSocketQuery {
-    pub ticket: String,
-    pub render: Option<String>,
-    #[serde(default, deserialize_with = "canonical_socket_dimension")]
-    pub cols: Option<u16>,
-    #[serde(default, deserialize_with = "canonical_socket_dimension")]
-    pub rows: Option<u16>,
-    #[serde(rename = "daemonEpoch")]
-    pub daemon_epoch: Option<crate::scoped_contracts::Epoch>,
-    #[serde(rename = "afterSequence")]
-    pub after_sequence: Option<crate::scoped_contracts::Epoch>,
-    /// `1` asks the host for sequenced input (`inputAckV1`); a host without it ignores the key.
-    #[serde(rename = "inputAck")]
-    pub input_ack: Option<String>,
-}
-
-fn canonical_socket_dimension<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<u16>, D::Error> {
-    let value = String::deserialize(deserializer)?;
-    let number: u16 = value.parse().map_err(serde::de::Error::custom)?;
-    if number.to_string() != value {
-        return Err(serde::de::Error::custom("noncanonical socket dimension"));
-    }
-    Ok(Some(number))
-}
-
-/// Status for a socket query the handler could not parse. A missing ticket or a key that
-/// carries a credential is an authorization failure (401); anything else is a malformed
-/// request (400), so a client bug in a resize parameter never reads as a revoked device.
-fn socket_query_rejection(raw: Option<&str>) -> StatusCode {
-    let mut ticket = false;
-    for (key, _) in url::form_urlencoded::parse(raw.unwrap_or_default().as_bytes()) {
-        let key = key.to_ascii_lowercase();
-        if matches!(key.as_str(), "token" | "access_token" | "authorization") {
-            return StatusCode::UNAUTHORIZED;
-        }
-        ticket |= key == "ticket";
-    }
-    if ticket {
-        StatusCode::BAD_REQUEST
-    } else {
-        StatusCode::UNAUTHORIZED
-    }
-}
-
-fn consume_socket_ticket(
-    state: &RelayState,
-    query: Result<Query<SocketQuery>, axum::extract::rejection::QueryRejection>,
-    raw_query: Option<&str>,
-    machine: &str,
-    target: &str,
-) -> Result<String, StatusCode> {
-    // Unknown query keys (including token/access_token/authorization) are
-    // forbidden, even when accompanied by a valid one-time ticket.
-    let Query(query) = query.map_err(|_| socket_query_rejection(raw_query))?;
-    let ticket = query.ticket.ok_or(StatusCode::UNAUTHORIZED)?;
-    let (issued_machine, issued_target, device_token, expiry) = state
-        .inner
-        .pending_socket_tickets
-        .lock()
-        .remove(&ticket)
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    if issued_machine != machine || issued_target != target || expiry <= current_time_secs() {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    Ok(device_token)
-}
-
-async fn browser_events_handler(
-    State(state): State<RelayState>,
-    AxumPath(machine): AxumPath<String>,
-    query: Result<Query<SocketQuery>, axum::extract::rejection::QueryRejection>,
-    RawQuery(raw_query): RawQuery,
-    headers: HeaderMap,
-    ws: WebSocketUpgrade,
-) -> Result<Response, StatusCode> {
-    let target = "/api/v1/events";
-    if let Err(refusal) = plaintext_gate(&state, &headers, &machine, target) {
-        return Ok(refusal);
-    }
-    let device_token =
-        consume_socket_ticket(&state, query, raw_query.as_deref(), &machine, target)?;
-    browser_socket(state, machine, target.into(), device_token, ws).await
-}
-
-async fn browser_screencast_handler(
-    State(state): State<RelayState>,
-    AxumPath((machine, browser_id)): AxumPath<(String, String)>,
-    query: Result<Query<SocketQuery>, axum::extract::rejection::QueryRejection>,
-    RawQuery(raw_query): RawQuery,
-    headers: HeaderMap,
-    ws: WebSocketUpgrade,
-) -> Result<Response, StatusCode> {
-    if let Err(refusal) = plaintext_gate(&state, &headers, &machine, "/api/v1/browser") {
-        return Ok(refusal);
-    }
-    let target = format!("/api/v1/browser/{browser_id}");
-    if !valid_socket_target(&target) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    let device_token =
-        consume_socket_ticket(&state, query, raw_query.as_deref(), &machine, &target)?;
-    browser_socket(state, machine, target, device_token, ws).await
-}
-
-/// Forwards one authenticated DAG stream to the host. The tunnel bridge is the
-/// same one terminal and event sockets already use; only the target differs.
-async fn dag_stream_handler(
-    State(state): State<RelayState>,
-    AxumPath(machine): AxumPath<String>,
-    query: Result<Query<DagSocketQuery>, axum::extract::rejection::QueryRejection>,
-    RawQuery(raw_query): RawQuery,
-    headers: HeaderMap,
-    ws: WebSocketUpgrade,
-) -> Result<Response, StatusCode> {
-    if let Err(refusal) = plaintext_gate(
-        &state,
-        &headers,
-        &machine,
-        crate::remote::dag_api::DAG_SOCKET_TARGET,
-    ) {
-        return Ok(refusal);
-    }
-    let Query(query) = query.map_err(|_| socket_query_rejection(raw_query.as_deref()))?;
-    if query.workspace_id.is_empty()
-        || query.workspace_id.len() > 256
-        || !query
-            .workspace_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b':'))
-    {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    let base = crate::remote::dag_api::DAG_SOCKET_TARGET;
-    let device_token = consume_socket_ticket(
-        &state,
-        Ok(Query(SocketQuery {
-            ticket: Some(query.ticket),
-        })),
-        None,
-        &machine,
-        base,
-    )?;
-    let target = format!("{base}?workspaceId={}", query.workspace_id);
-    browser_socket(state, machine, target, device_token, ws).await
-}
-
-async fn browser_terminal_handler(
-    State(state): State<RelayState>,
-    AxumPath((machine, terminal)): AxumPath<(String, String)>,
-    query: Result<Query<TerminalSocketQuery>, axum::extract::rejection::QueryRejection>,
-    RawQuery(raw_query): RawQuery,
-    headers: HeaderMap,
-    ws: WebSocketUpgrade,
-) -> Result<Response, StatusCode> {
-    if let Err(refusal) = plaintext_gate(&state, &headers, &machine, "/api/v1/terminal") {
-        return Ok(refusal);
-    }
-    let Query(query) = query.map_err(|_| socket_query_rejection(raw_query.as_deref()))?;
-    let target = format!("/api/v1/terminal/{terminal}");
-    let control = |value: &Option<String>| {
-        value
-            .as_ref()
-            .is_some_and(|value| value.chars().any(char::is_control))
-    };
-    if !valid_socket_target(&target) || control(&query.render) || control(&query.input_ack) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    let device_token = consume_socket_ticket(
-        &state,
-        Ok(Query(SocketQuery {
-            ticket: Some(query.ticket),
-        })),
-        None,
-        &machine,
-        &target,
-    )?;
-    let mut uri = reqwest::Url::parse(&format!("ws://localhost{target}"))
-        .map_err(|_| StatusCode::BAD_REQUEST)?;
-    if query.render.is_some()
-        || query.cols.is_some()
-        || query.rows.is_some()
-        || query.daemon_epoch.is_some()
-        || query.after_sequence.is_some()
-        || query.input_ack.is_some()
-    {
-        let mut params = uri.query_pairs_mut();
-        if let Some(render) = query.render {
-            params.append_pair("render", &render);
-        }
-        if let Some(cols) = query.cols {
-            params.append_pair("cols", &cols.to_string());
-        }
-        if let Some(rows) = query.rows {
-            params.append_pair("rows", &rows.to_string());
-        }
-        if let Some(epoch) = query.daemon_epoch {
-            params.append_pair("daemonEpoch", &epoch.0.to_string());
-        }
-        if let Some(sequence) = query.after_sequence {
-            params.append_pair("afterSequence", &sequence.0.to_string());
-        }
-        if let Some(input_ack) = query.input_ack {
-            params.append_pair("inputAck", &input_ack);
-        }
-    }
-    let target = match uri.query() {
-        Some(query) => format!("{}?{query}", uri.path()),
-        None => uri.path().to_owned(),
-    };
-    browser_socket(state, machine, target, device_token, ws).await
-}
-
-const BROWSER_MAX_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
-/// Read buffer for one browser bridge's tunnel side.
-const BRIDGE_READ_BUFFER: usize = 64 * 1024;
-
-async fn browser_socket(
-    state: RelayState,
-    machine: String,
-    target: String,
-    device_token: String,
-    ws: WebSocketUpgrade,
-) -> Result<Response, StatusCode> {
-    let is_browser = target.starts_with("/api/v1/browser/");
-    let max_size = if is_browser {
-        BROWSER_MAX_MESSAGE_SIZE
-    } else {
-        MAX_MESSAGE_SIZE
-    };
-    // `wsBridgeV1` alone is a daemon whose bridge flushes every message (v2026.1216.1); spliced,
-    // it costs more daemon CPU than the duplex bridge, so only the batched bridge is spliced.
-    let splice = ws_splice_enabled()
-        && state.machine_supports(&machine, DAEMON_WS_BRIDGE_BATCHED_CAPABILITY);
-    let (data, guard, _, ws_bridge) = state
-        .open_session_channel_with(&machine, None, splice)
-        .await?;
-    tracing::debug!(ws_bridge, "relay browser bridge opened");
-    let session_id = guard.session_id.clone();
-    let mut suspension = state.session_suspension_receiver(&session_id);
-    #[cfg(test)]
-    if !ws_bridge {
-        state.inner.duplex_bridges.fetch_add(1, Ordering::Relaxed);
-    }
-    Ok(ws
-        .max_message_size(max_size)
-        .max_frame_size(max_size)
-        .read_buffer_size(SESSION_READ_BUFFER)
-        .on_upgrade(move |browser| async move {
-            // The bridge ends itself at the deadline with a close frame; the outer bound only
-            // backstops that best-effort close.
-            let deadline = tokio::time::Instant::now() + SESSION_TRANSFER_TIMEOUT;
-            let bridge = async {
-                if ws_bridge {
-                    splice_browser_socket(
-                        browser,
-                        data,
-                        &target,
-                        &device_token,
-                        suspension,
-                        deadline,
-                    )
-                    .await
-                } else {
-                    bridge_browser_socket(
-                        browser,
-                        data,
-                        &target,
-                        &device_token,
-                        &mut suspension,
-                        deadline,
-                    )
-                    .await
-                }
-            };
-            match timeout(SESSION_TRANSFER_TIMEOUT + TRANSFER_TIMEOUT, bridge).await {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => tracing::warn!(%error, "browser reverse WebSocket failed"),
-                Err(error) => tracing::warn!(%error, "browser reverse WebSocket lifetime exceeded"),
-            }
-            drop(guard);
-        }))
-}
-
-/// `FERRYX_RELAY_WS_SPLICE=0` keeps every browser bridge on the duplex path. Read per session.
-fn ws_splice_enabled() -> bool {
-    !std::env::var("FERRYX_RELAY_WS_SPLICE").is_ok_and(|value| value.trim() == "0")
-}
-
-/// Serves a browser bridge whose daemon opens the gateway WebSocket itself (ws-bridge): asks
-/// for `target` with [`WsBridgeOpen`], waits for [`WsBridgeReady`], then splices the two sockets
-/// frame by frame with no second WebSocket codec. A refusal, a malformed answer or no answer
-/// within [`TRANSFER_TIMEOUT`] closes the browser as the duplex bridge does when its upgrade
-/// fails.
-async fn splice_browser_socket(
-    mut browser: WebSocket,
-    mut data: WebSocket,
-    target: &str,
-    device_token: &str,
-    suspension: watch::Receiver<Option<String>>,
-    deadline: tokio::time::Instant,
-) -> anyhow::Result<()> {
-    let open = WsBridgeOpen {
-        v: WS_BRIDGE_VERSION,
-        target: target.to_owned(),
-        authorization: format!("Bearer {device_token}"),
-    };
-    let answer = timeout(TRANSFER_TIMEOUT, async {
-        data.send(Message::Text(serde_json::to_string(&open)?.into()))
-            .await?;
-        loop {
-            match data.recv().await {
-                Some(Ok(Message::Text(text))) => {
-                    return Ok::<_, anyhow::Error>(serde_json::from_str::<WsBridgeReady>(&text)?)
-                }
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-                Some(Ok(_)) => anyhow::bail!("ws bridge answered with a non-text frame"),
-                Some(Err(error)) => return Err(error.into()),
-                None => anyhow::bail!("ws bridge data half closed before it was ready"),
-            }
-        }
-    })
-    .await;
-    let refusal = match answer {
-        Ok(Ok(WsBridgeReady {
-            v: WS_BRIDGE_VERSION,
-            ready: true,
-            ..
-        })) => None,
-        Ok(Ok(ready)) => Some(anyhow::anyhow!("ws bridge refused: {ready:?}")),
-        Ok(Err(error)) => Some(error),
-        Err(_) => Some(anyhow::anyhow!("ws bridge was not ready in time")),
-    };
-    if let Some(error) = refusal {
-        let code = axum::extract::ws::close_code::ERROR;
-        close_browser(&mut browser, code, "host disconnected").await;
-        return Err(error);
-    }
-    proxy_sockets(
-        browser,
-        data,
-        BrowserSide::Own,
-        suspension,
-        deadline,
-        #[cfg(test)]
-        None,
-    )
-    .await
-}
-
-/// The existing daemon unwraps tunnel Binary messages onto a TCP stream.
-/// Use a bounded duplex stream to run a real WebSocket client over that stream,
-/// including its HTTP upgrade, masking, fragmentation and control frames.
-async fn bridge_browser_socket(
-    mut browser: WebSocket,
-    mut data: WebSocket,
-    target: &str,
-    device_token: &str,
-    suspension: &mut watch::Receiver<Option<String>>,
-    deadline: tokio::time::Instant,
-) -> anyhow::Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio_tungstenite::tungstenite::Message as Wire;
-    let is_browser = target.starts_with("/api/v1/browser/");
-    let buffer_size = if is_browser {
-        BROWSER_MAX_MESSAGE_SIZE
-    } else {
-        MAX_MESSAGE_SIZE
-    };
-    let (client_io, tunnel_io) = tokio::io::duplex(buffer_size);
-    let (mut reader, mut writer) = tokio::io::split(tunnel_io);
-    let tunnel = async {
-        let result = async {
-        // One read never needs to hold a whole message: tungstenite reassembles frames, so a
-        // small read buffer bounds per-socket memory without limiting message size.
-        let mut buffer = bytes::BytesMut::with_capacity(BRIDGE_READ_BUFFER);
-        loop {
-            tokio::select! {
-                count = reader.read_buf(&mut buffer) => {
-                    let count = count?;
-                    if count == 0 {
-                        timeout(TRANSFER_TIMEOUT, data.send(Message::Close(None))).await??;
-                        return Ok::<(), anyhow::Error>(());
-                    }
-                    let chunk = buffer.split().freeze();
-                    buffer.reserve(BRIDGE_READ_BUFFER);
-                    timeout(TRANSFER_TIMEOUT, data.send(Message::Binary(chunk))).await??;
-                }
-                frame = data.recv() => match frame {
-                    Some(Ok(Message::Binary(bytes))) => timeout(TRANSFER_TIMEOUT, writer.write_all(&bytes)).await??,
-                    Some(Ok(Message::Text(text))) => timeout(TRANSFER_TIMEOUT, writer.write_all(text.as_bytes())).await??,
-                    Some(Ok(Message::Close(_))) | None => { writer.shutdown().await?; return Ok(()); },
-                    Some(Err(error)) => return Err(error.into()),
-                    Some(Ok(_)) => {},
-                }
-            }
-        }
-        }
-        .await;
-        if result.is_err() {
-            // End the inner stream so the application side sees the host go away and closes
-            // the browser with a reason instead of waiting out its own timeout.
-            let _ = timeout(TRANSFER_TIMEOUT, writer.shutdown()).await;
-        }
-        result
-    };
-    let application = async {
-        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-        let mut request = format!("ws://localhost{target}").into_client_request()?;
-        request
-            .headers_mut()
-            .insert("authorization", format!("Bearer {device_token}").parse()?);
-        let (mut daemon, _) = match timeout(
-            TRANSFER_TIMEOUT,
-            tokio_tungstenite::client_async(request, client_io),
-        )
-        .await
-        {
-            Ok(Ok(connected)) => connected,
-            Ok(Err(error)) => {
-                close_browser(
-                    &mut browser,
-                    axum::extract::ws::close_code::ERROR,
-                    "host disconnected",
-                )
-                .await;
-                return Err(anyhow::Error::from(error));
-            }
-            Err(error) => {
-                close_browser(
-                    &mut browser,
-                    axum::extract::ws::close_code::ERROR,
-                    "host disconnected",
-                )
-                .await;
-                return Err(anyhow::Error::from(error));
-            }
-        };
-        loop {
-            tokio::select! {
-                _ = tokio::time::sleep_until(deadline) => {
-                    close_browser(&mut browser, axum::extract::ws::close_code::AWAY, "session lifetime exceeded").await;
-                    return Ok(());
-                }
-                reason = next_suspension_reason(suspension) => {
-                    // A stopped owner's browser stream ends with the exact reason rather than
-                    // being cut off by the tunnel dropping.
-                    let frame = axum::extract::ws::CloseFrame {
-                        code: axum::extract::ws::close_code::POLICY,
-                        reason: reason.into(),
-                    };
-                    timeout(TRANSFER_TIMEOUT, browser.send(Message::Close(Some(frame)))).await??;
-                    return Ok(());
-                }
-                frame = browser.recv() => {
-                    let Some(frame) = frame else { return Ok::<(), anyhow::Error>(()); };
-                    let frame = match frame? {
-                        Message::Text(text) => Wire::Text(text.to_string().into()),
-                        Message::Binary(bytes) => Wire::Binary(bytes),
-                        Message::Ping(bytes) => Wire::Ping(bytes),
-                        Message::Pong(bytes) => Wire::Pong(bytes),
-                        Message::Close(frame) => Wire::Close(frame.map(|f| tokio_tungstenite::tungstenite::protocol::CloseFrame { code: f.code.into(), reason: f.reason.to_string().into() })),
-                    };
-                    let close = frame.is_close();
-                    timeout(TRANSFER_TIMEOUT, daemon.send(frame)).await??;
-                    if close {
-                        while let Some(frame) = timeout(TRANSFER_TIMEOUT, daemon.next()).await? {
-                            if let Wire::Close(_) = frame? {
-                                // Receiving Close queued tungstenite's acknowledgement.
-                                timeout(TRANSFER_TIMEOUT, browser.flush()).await??;
-                                return Ok(());
-                            }
-                        }
-                        anyhow::bail!("daemon closed without terminal close acknowledgement");
-                    }
-                }
-                frame = daemon.next() => {
-                    let frame = match frame {
-                        Some(Ok(frame)) => frame,
-                        None => {
-                            close_browser(&mut browser, axum::extract::ws::close_code::ERROR, "host disconnected").await;
-                            return Ok(());
-                        }
-                        Some(Err(error)) => {
-                            close_browser(&mut browser, axum::extract::ws::close_code::ERROR, "host disconnected").await;
-                            return Err(anyhow::Error::from(error));
-                        }
-                    };
-                    let frame = match frame {
-                        Wire::Text(text) => Message::Text(text.to_string().into()),
-                        Wire::Binary(bytes) => Message::Binary(bytes),
-                        Wire::Ping(bytes) => Message::Ping(bytes),
-                        Wire::Pong(bytes) => Message::Pong(bytes),
-                        Wire::Close(frame) => Message::Close(frame.map(|f| axum::extract::ws::CloseFrame { code: f.code.into(), reason: f.reason.to_string().into() })),
-                        Wire::Frame(_) => continue,
-                    };
-                    let close = matches!(frame, Message::Close(_));
-                    timeout(TRANSFER_TIMEOUT, browser.send(frame)).await??;
-                    if close { return Ok(()); }
-                }
-            }
-        }
-    };
-    tokio::pin!(tunnel);
-    tokio::pin!(application);
-    tokio::select! {
-        result = &mut tunnel => match result {
-            Ok(()) => timeout(TRANSFER_TIMEOUT, &mut application).await?,
-            Err(error) => {
-                // Let the application side deliver its "host disconnected" close first.
-                let _ = timeout(TRANSFER_TIMEOUT, &mut application).await;
-                Err(error)
-            }
-        },
-        result = &mut application => {
-            result?;
-            // Flush the inner close frame before releasing the reverse channel.
-            timeout(TRANSFER_TIMEOUT, &mut tunnel).await?
-        },
-    }
 }
 
 async fn pair_exchange_handler(
@@ -3401,190 +2671,9 @@ fn device_token_unconfirmed(status: StatusCode) -> Response {
         "HOST_UNAVAILABLE",
         "the machine could not confirm this device token",
     )
-    .into_response()
-}
-
-/// `GET /host/{machine}/api/v1/browser/engine`, the headless engine's install status: forwarded
-/// like any other HTTP route. Its own route, because `browser/{browser_id}` is the screencast
-/// socket and would otherwise take `engine` as a browser id and demand a WebSocket upgrade.
-async fn host_browser_engine_handler(
-    state: State<RelayState>,
-    AxumPath(machine): AxumPath<String>,
-    peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
-    request: Request<Body>,
-) -> Result<Response, StatusCode> {
-    host_http_handler(
-        state,
-        AxumPath((machine, "browser/engine".into())),
-        peer,
-        request,
-    )
-    .await
-}
-
-async fn host_http_handler(
-    State(state): State<RelayState>,
-    AxumPath((machine, path)): AxumPath<(String, String)>,
-    peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
-    request: Request<Body>,
-) -> Result<Response, StatusCode> {
-    // The route is validated as the raw, undecoded request path (the bytes that are forwarded):
-    // axum's wildcard is already percent-decoded, so an encoded `<hostUrl>:<id>` session ref
-    // would arrive as extra and empty segments.
-    let raw_route = request
-        .uri()
-        .path()
-        .strip_prefix(&format!("/host/{machine}/api/v1/"))
-        .unwrap_or_default();
-    if !allowed_http_route(request.method(), raw_route) {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    // A refused query answers with the frozen machine envelope every other refusal on this
-    // surface uses, so the caller sees a typed INVALID_REQUEST instead of the bodyless 400 a
-    // bare `StatusCode` becomes. Only the reference-chat routes took that shape in this batch;
-    // every other route keeps the parent's bodyless 400, which is the shape the machine's own
-    // handlers still answer on those paths.
-    if let Err(status) = validate_http_query(&path, request.uri().query()) {
-        if reference_chat_http_path(&path) {
-            return Ok(crate::remote::server::machine_error_with_details(
-                status,
-                "INVALID_REQUEST",
-                "the forwarded query is not admissible on this route",
-                serde_json::Map::new(),
-            ));
-        }
-        return Err(status);
-    }
-    if path == "pair/exchange" && request.method() == Method::POST {
-        return exchange_http(state, peer_ip(peer), Some(&machine), request).await;
-    }
-    if let Err(refusal) = plaintext_gate(
-        &state,
-        request.headers(),
-        &machine,
-        &format!("/api/v1/{path}"),
-    ) {
-        return Ok(refusal);
-    }
-    let (parts, body) = request.into_parts();
-    if let Some(account_gateway) = state.account_gateway() {
-        // An account session bearer is resolved against the account gateway first and is never
-        // used to probe the target host: probing with it would hand one account's session to
-        // another account's machine. Only a bearer that is not an account session is treated
-        // as a candidate device token and validated against the host; `Unavailable` fails
-        // closed with 503 and never falls through.
-        let bearer = device_bearer(&parts.headers).map(str::to_owned);
-        let account_refusal = match account_gateway
-            .authorize_caller_for_machine(AuthorizeCallerRequest {
-                bearer,
-                machine_id: machine.clone(),
-            })
-            .await
-        {
-            Ok(CallerAuthorization::Session(_)) => None,
-            Ok(CallerAuthorization::NotASession(refusal)) => Some(refusal),
-            Err(error) => return Ok(error.into_response()),
-        };
-
-        if let Some(refusal) = account_refusal {
-            let bearer_token = device_bearer(&parts.headers);
-            let ip = peer_ip(peer);
-            if bearer_token.is_some() && state.device_token_locked_out(ip) {
-                return Err(StatusCode::TOO_MANY_REQUESTS);
-            }
-            let device_authorized = match bearer_token {
-                Some(token) => match state.check_device_token(&machine, token).await {
-                    Ok(DeviceTokenCheck::Authorized) => true,
-                    Ok(DeviceTokenCheck::Refused) => {
-                        state.record_device_token_refusal(ip);
-                        false
-                    }
-                    Ok(DeviceTokenCheck::RefusedCached) => false,
-                    Err(status) => return Ok(device_token_unconfirmed(status)),
-                },
-                None => false,
-            };
-            if !device_authorized {
-                return Ok(refusal.into_response());
-            }
-            if let Err(error) = account_gateway
-                .check_machine_entitlement(MachineEntitlementRequest {
-                    machine_id: machine.clone(),
-                })
-                .await
-            {
-                return Ok(error.into_response());
-            }
-        }
-    }
-    let uri_path = parts
-        .uri
-        .path()
-        .strip_prefix(&format!("/host/{machine}"))
-        .ok_or(StatusCode::BAD_REQUEST)?;
-    let target = match parts.uri.query() {
-        Some(query) => format!("{uri_path}?{query}"),
-        None => uri_path.to_owned(),
-    };
-    let body_limit = forwarded_body_limit(&parts.method, &path, uri_path);
-    let body = to_bytes(body, body_limit)
-        .await
-        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
-    // Only the relay itself may name a pairing client to the gateway.
-    let mut headers = parts.headers;
-    headers.remove(crate::remote::server::PAIRING_PEER_HEADER);
-    proxy_http(
-        &state,
-        &machine,
-        None,
-        parts.method,
-        &target,
-        headers,
-        body.to_vec(),
-    )
-    .await
-}
-
-/// The bound on a forwarded request body; `route` is the path below `/api/v1/` and `uri_path`
-/// the whole one. The generic bound is 64 KiB. The reference-chat file lane carries a base64
-/// image, so its paths get the bound derived from the frozen attachment limit; a supervisor chat
-/// send carries its images base64 too, so it gets the hub's send-turn bound. Only routes
-/// allowed_http_route has already admitted reach here.
-/// Large body bound for staging a supervisor chat attachment through the relay (base64 + envelope headroom).
-const SUPERVISOR_CHAT_ATTACHMENT_RELAY_BODY_MAX: usize = 16 * 1024 * 1024;
-
-/// Is this forwarded request a supervisor chat attachment stage upload?
-fn supervisor_chat_attachment_upload(method: &Method, route: &str) -> bool {
-    *method == Method::POST && route == "supervisor/chat/attachments"
-}
-
-fn forwarded_body_limit(method: &Method, route: &str, uri_path: &str) -> usize {
-    if reference_chat_http_path(route) {
-        REFERENCE_CHAT_RELAY_BODY_MAX
-    } else if supervisor_chat_attachment_upload(method, route) {
-        SUPERVISOR_CHAT_ATTACHMENT_RELAY_BODY_MAX
-    } else if voice_http_path(route) {
-        VOICE_RELAY_BODY_MAX
-    } else if supervisor_chat_turn(method, uri_path) {
-        ferryx_hub::supervisor_chat::SEND_TURN_BODY_MAX
-    } else {
-        64 * 1024
-    }
 }
 
 const MAX_HTTP_SIZE: usize = 8 * 1024 * 1024;
-
-/// One voice recording or one spoken reply, base64 in a JSON envelope: the daemon admits an
-/// 8 MiB WAV, so the relay admits the same shape instead of the generic 64 KiB body bound.
-const VOICE_RELAY_BODY_MAX: usize = 12 * 1024 * 1024;
-
-/// The voice routes the relay may forward; everything else keeps the generic bound.
-/// `path` is the route after `/api/v1/` (the `{*path}` wildcard), as `reference_chat_http_path`
-/// takes it.
-fn voice_http_path(path: &str) -> bool {
-    matches!(path, "voice/transcribe" | "voice/speak" | "voice/status")
-}
-
 /// Most informational (1xx) responses one forwarded request may receive before its final one.
 const MAX_INFORMATIONAL_RESPONSES: usize = 8;
 /// How long a request on a pooled (idle) data channel waits for its first response byte before
@@ -3600,472 +2689,12 @@ const STREAM_CHUNK_MAX: usize = 64 * 1024;
 const STREAM_QUEUE_CHUNKS: usize = 8;
 
 /// How large a forwarded response one reference-chat route may return.
-///
-/// A staged-file preview is JSON carrying base64 of up to ATTACHMENT_MAX_FILE_BYTES, which the
-/// generic 8 MiB response bound refuses with 502. The bound is derived from that frozen limit,
-/// rounded up to whole base64 quads, plus headroom for the JSON envelope and response headers,
-/// and applies only to the reference-chat paths the allowlist admits.
 const REFERENCE_CHAT_RELAY_RESPONSE_MAX: usize =
     (crate::scoped_contracts::ATTACHMENT_MAX_FILE_BYTES as usize).div_ceil(3) * 4 + 64 * 1024;
-
-// This literal HTTP endpoint must outrank /terminal/{terminal_id}. Reuse the
-// same method/query/body checks; no other terminal path becomes an HTTP proxy.
-async fn terminal_preferences_handler(
-    state: State<RelayState>,
-    AxumPath(machine): AxumPath<String>,
-    peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
-    request: Request<Body>,
-) -> Result<Response, StatusCode> {
-    host_http_handler(
-        state,
-        AxumPath((machine, "terminal/preferences".into())),
-        peer,
-        request,
-    )
-    .await
-}
-
-// These literal HTTP endpoints must outrank /browser/{browser_id} so that
-// HTTP discovery requests are forwarded to HTTP endpoints rather than captured
-// by the WebSocket upgrade handler.
-async fn browser_command_http_handler(
-    state: State<RelayState>,
-    AxumPath(machine): AxumPath<String>,
-    peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
-    request: Request<Body>,
-) -> Result<Response, StatusCode> {
-    host_http_handler(
-        state,
-        AxumPath((machine, "browser/command".into())),
-        peer,
-        request,
-    )
-    .await
-}
-
-async fn browser_sessions_http_handler(
-    state: State<RelayState>,
-    AxumPath(machine): AxumPath<String>,
-    peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
-    request: Request<Body>,
-) -> Result<Response, StatusCode> {
-    host_http_handler(
-        state,
-        AxumPath((machine, "browser/sessions".into())),
-        peer,
-        request,
-    )
-    .await
-}
-
-async fn browser_identify_http_handler(
-    state: State<RelayState>,
-    AxumPath(machine): AxumPath<String>,
-    peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
-    request: Request<Body>,
-) -> Result<Response, StatusCode> {
-    host_http_handler(
-        state,
-        AxumPath((machine, "browser/identify".into())),
-        peer,
-        request,
-    )
-    .await
-}
-
-/// Routes exclusive to authenticated Noise IK transports. API paths omit `/api/v1/`;
-/// `id` represents a dynamic segment, while `__ferryx` paths are outside the API prefix.
-pub const E2E_ONLY_ROUTES: &[(&str, &[&str])] = &[
-    ("POST", &["agent-control", "inbox"]),
-    ("POST", &["agent-control", "inbox", "id", "answer"]),
-    ("POST", &["agent-control", "inbox", "id", "cancel"]),
-    ("POST", &["agent-control", "inbox", "secret"]),
-    ("POST", &["agent-control", "sessions", "id", "triage"]),
-    (
-        "POST",
-        &["agent-control", "sessions", "id", "scheduled-send"],
-    ),
-    ("GET", &["agent-history", "search"]),
-    ("POST", &["device-logs"]),
-    ("GET", &["tunnel", "tcp"]),
-    ("GET", &["tunnel", "tcp", "preview"]),
-    ("POST", &["worktrees", "commit"]),
-    ("POST", &["worktrees", "push"]),
-    ("POST", &["github", "pr", "create"]),
-    ("POST", &["github", "pr", "merge"]),
-    ("POST", &["approvals", "issue"]),
-    ("POST", &["worktrees", "land"]),
-    ("GET", &["agent-accounts"]),
-    ("POST", &["agent-accounts", "toggle"]),
-    ("POST", &["web-login", "ticket"]),
-    ("GET", &["__ferryx", "web"]),
-    ("POST", &["__ferryx", "web", "exchange"]),
-    ("GET", &["web-login", "session"]),
-    ("POST", &["web-login", "rotate"]),
-    ("POST", &["web-login", "logout"]),
-    ("POST", &["supervisor", "peer", "read"]),
-    ("POST", &["supervisor", "peer", "converse"]),
-    ("POST", &["supervisor", "peer", "control"]),
-    ("POST", &["supervisor", "peer", "chat"]),
-    ("POST", &["supervisor", "peer", "memory-sync"]),
-    ("POST", &["supervisor", "peer", "chat-attachment"]),
-    ("POST", &["workspace", "worktree-file-read"]),
-];
-
-/// Mail routes exclusive to authenticated Noise IK transports (never plaintext relay).
-pub const MAIL_E2E_ONLY_ROUTES: &[(&str, &[&str])] = &[
-    ("POST", &["mail", "call"]),
-    ("GET", &["mail", "status"]),
-    ("GET", &["mail", "events"]),
-    ("GET", &["mail", "attachments", "download"]),
-];
-
-/// Plaintext proxy allowlist; routes in [`E2E_ONLY_ROUTES`] and [`MAIL_E2E_ONLY_ROUTES`] must
-/// stay excluded.
-pub(super) fn allowed_http_route(method: &Method, path: &str) -> bool {
-    let parts: Vec<_> = path.split('/').collect();
-    // Only the session ref of a direct stop or a decision tap may carry %XX escapes: a paired
-    // computer's host id is a URL, so its ref travels as one percent-encoded segment.
-    let ref_position = match (method.as_str(), parts.as_slice()) {
-        ("POST", ["sessions", _, "stop"]) => Some(1),
-        ("POST", ["supervisor", "decisions", _, "answer"]) => Some(2),
-        _ => None,
-    };
-    if parts.iter().enumerate().any(|(index, part)| {
-        part.is_empty()
-            || matches!(*part, "." | "..")
-            || if Some(index) == ref_position {
-                !encoded_session_ref_is_admissible(part)
-            } else {
-                // The route is split raw, then each segment is decoded and held to the old
-                // character rule, so `daemon-session%3Aabc` is `daemon-session:abc` as it was
-                // when the wildcard arrived decoded, while `%2F`, `%20`, controls, malformed
-                // escapes and encoded dot segments stay refused.
-                !decoded_segment(part).is_some_and(|decoded| {
-                    !matches!(decoded.as_slice(), b"." | b"..")
-                        && decoded.iter().all(|b| {
-                            b.is_ascii_alphanumeric()
-                                || matches!(b, b'-' | b'_' | b':' | b'.' | b'~')
-                        })
-                })
-            }
-    }) {
-        return false;
-    }
-    if matches!(
-        (method.as_str(), parts.as_slice()),
-        ("GET", ["agent-history", "search"])
-    ) {
-        return false;
-    }
-    matches!(
-        (method.as_str(), parts.as_slice()),
-        ("GET", ["health" | "capabilities" | "sessions" | "resources"])
-            | ("POST", ["sessions"])
-            | ("GET" | "DELETE", ["sessions", _])
-            | ("GET", ["fs", "directories"])
-            | ("GET", ["fs", "repositories"])
-            | ("GET" | "POST", ["workspace", "projects"])
-            | ("DELETE", ["workspace", "projects", _])
-            | ("GET", ["workspace", "sidebar"])
-            | ("GET" | "POST" | "DELETE", ["workspace", "worktrees"])
-            | ("GET", ["workspace", "worktrees", "status"])
-            | ("GET", ["workspace", "operations", _])
-            | ("GET", ["workspace", "state"])
-            | ("GET", ["terminal", "preferences"])
-            // The supervisor voice call: the phone reads the speech status, posts a recording
-            // and receives the spoken reply through the same machine routes the desktop uses.
-            | ("GET", ["voice", "status"])
-            | ("POST", ["voice", "transcribe" | "speak"])
-            | ("GET", ["browser", "sessions" | "identify"])
-            // One browser command on the host's own browser backend, on the same closed
-            // command whitelist and driver-lease guard the remote UI already goes through.
-            // `browserRemoteV1` is advertised by the host and required by the caller.
-            | ("POST", ["browser", "command"])
-            // A host with no desktop app attached opens, closes and installs its own headless
-            // browser; the host refuses all three for a non-Control device.
-            | ("POST", ["browser", "sessions"])
-            | ("DELETE", ["browser", "sessions", _])
-            | ("POST", ["browser", "engine", "install"])
-            // ... and reads how that install stands, for a phone whose events socket missed it.
-            | ("GET", ["browser", "engine"])
-            | ("POST", ["workspace", "select" | "selection"])
-            // Paired desktop machine reads/uploads. Paste-upload and file-write chunks are
-            // 32 KiB raw, which stays under the 64 KiB forwarded-body bound once base64 + JSON wrapped.
-            | ("POST", ["workspace", "file-read" | "paste-upload" | "file-write" | "file-list" | "file-mkdir"])
-            | ("POST", ["pair", "exchange"])
-            | ("POST", ["direct", "offer"])
-            | ("GET", ["push", "vapid-public-key"])
-            | ("POST", ["push", "subscribe" | "unsubscribe" | "preferences" | "apns"])
-            | ("POST", ["push", "apns", "unsubscribe"])
-            | ("POST", ["push", "test" | "session-mute" | "panel-presence"])
-            | ("GET", ["session", _])
-            | ("GET", ["agent-history", _])
-            // Reference chat (plan task 13). The relay only admits the frozen route table;
-            // the machine's own gateway authenticates, fences the target and enforces the
-            // read-only policy, exactly as it does for a direct caller.
-            | ("GET", ["reference-chat", _, "history" | "screen" | "prompt" | "files"])
-            | ("GET", ["reference-chat", _, "payload"])
-            | ("POST", ["reference-chat", _, "submit" | "stop" | "answer" | "files" | "acknowledge-outcome" | "control"])
-            | ("GET" | "DELETE", ["reference-chat", _, "files", _])
-            // Agent control. Reads and mutations are separate paths so a dropped mutation
-            // reply is outcome-unknown and a dropped wait stays a timeout.
-            | ("GET", ["agent-control", "sessions" | "events"])
-            | ("GET", ["agent-control", "sessions", _])
-            | ("GET", ["agent-control", "sessions", _, "wait"])
-            | ("POST", ["agent-control", "sessions", _, "send" | "answer" | "stop" | "ack"])
-            | ("POST", ["agent-control", "spawn"])
-            // Direct session stop by `<hostId>:<backendSessionId>` and an owner's decision tap;
-            // the machine authorizes the device and fences the stale screen revision.
-            | ("POST", ["sessions", _, "stop"])
-            | ("POST", ["supervisor", "decisions", _, "answer"])
-            | ("POST", ["supervisor", "actions", _, "undo"])
-            // Supervisor view. The lane key rides in the pause body, never in the path.
-            | ("GET", ["supervisor"])
-            | ("POST", ["supervisor", "pause" | "start"])
-            // Supervisor bot management (plan per-supervisor-lease D22).
-            | ("GET" | "POST", ["supervisor", "bots"])
-            | ("POST", ["supervisor", "bots", "unhost"])
-            | ("POST", ["supervisor", "bots", _, "rename" | "host" | "move" | "delete"])
-            // Unified supervisor API (todo 13). The machine authorizes the device and derives
-            // the actor; the relay only admits the route shape.
-            | ("POST", ["supervisor", "request"])
-            | ("GET", ["supervisor", "conversation"])
-            // The pull-request lane (owner only on the machine, like the panel).
-            | ("GET", ["supervisor", "prs"])
-            | ("GET" | "POST", ["supervisor", "memory"])
-            // Supervisor chat device routes (plan goat-supervisor-lease-chat-ui). The machine
-            // authorizes the device and maps each route to one chat op; harness writes and the
-            // hub's `/sync/*` merges have no device route. The two `supervisor/peer/*` chat
-            // routes stay end-to-end only (E2E_ONLY_ROUTES).
-            | ("POST", ["supervisor", "chat", "attachments"])
-            | ("GET" | "POST", ["supervisor", "chat", "threads"])
-            | ("GET", ["supervisor", "chat", "threads", _])
-            | ("POST", ["supervisor", "chat", "threads", _, "children" | "turns"])
-            | ("POST", ["supervisor", "chat", "threads", _, "turns", _, "cancel"])
-            | ("GET", ["supervisor", "chat", "threads", _, "events"])
-            | ("GET", ["supervisor", "chat", "outbox"])
-            | ("DELETE", ["supervisor", "chat", "outbox", _])
-            | ("GET", ["supervisor", "harnesses"])
-            | ("GET", ["supervisor", "harnesses", "discover"])
-            | ("GET", ["supervisor", "runtime-stamps"])
-            | ("GET" | "POST", ["supervisor", "memories"])
-            | ("DELETE", ["supervisor", "memories", _])
-            // Supervisor lease daemon routes (plan tasks 5 and 8). `GET supervisor/checkpoint`
-            // is deliberately absent: the checkpoint carries tokens and this proxied route
-            // forwards plaintext bodies, so it travels only over the paired end-to-end channel.
-            | ("POST", ["supervisor", "observe" | "release-to" | "fence" | "lane-lifecycle"])
-            // Remote vault leases (vaultRemoteLeaseV1). The machine authenticates the device and
-            // checks its bound attach key; the grant is sealed to that key, so the relay only ever
-            // carries ciphertext for the secret.
-            | ("POST", ["vault", "lease"])
-            | ("GET", ["vault", "revocations", "page"])
-            | ("GET", ["attach"])
-    )
-}
-
-/// One raw path segment with its `%XX` escapes decoded. `None` for a malformed escape.
-fn decoded_segment(segment: &str) -> Option<Vec<u8>> {
-    let mut decoded = Vec::with_capacity(segment.len());
-    let mut bytes = segment.bytes();
-    while let Some(byte) = bytes.next() {
-        if byte == b'%' {
-            let digit = |b: Option<u8>| b.and_then(|b| (b as char).to_digit(16));
-            let (Some(hi), Some(lo)) = (digit(bytes.next()), digit(bytes.next())) else {
-                return None;
-            };
-            decoded.push((hi * 16 + lo) as u8);
-        } else {
-            decoded.push(byte);
-        }
-    }
-    Some(decoded)
-}
-
-/// One raw path segment holding a session ref: plain route characters or valid `%XX` escapes,
-/// decoding to non-empty UTF-8 without control characters, and never to a dot segment. An
-/// escaped `/` stays inside the segment; it is never a separator.
-fn encoded_session_ref_is_admissible(segment: &str) -> bool {
-    let mut decoded = Vec::with_capacity(segment.len());
-    let mut bytes = segment.bytes();
-    while let Some(byte) = bytes.next() {
-        match byte {
-            b'%' => {
-                let digit = |b: Option<u8>| b.and_then(|b| (b as char).to_digit(16));
-                let (Some(hi), Some(lo)) = (digit(bytes.next()), digit(bytes.next())) else {
-                    return false;
-                };
-                decoded.push((hi * 16 + lo) as u8);
-            }
-            b if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.' | b'~') => {
-                decoded.push(b)
-            }
-            _ => return false,
-        }
-    }
-    match String::from_utf8(decoded) {
-        Ok(decoded) => {
-            !decoded.is_empty()
-                && !matches!(decoded.as_str(), "." | "..")
-                && !decoded.chars().any(char::is_control)
-        }
-        Err(_) => false,
-    }
-}
-
-/// How large a forwarded body one reference-chat route may carry.
-///
-/// The file lane's stage payload is base64 over the frozen ATTACHMENT_MAX_FILE_BYTES, which the
-/// generic 64 KiB forwarded-body bound would refuse before the machine ever saw it. The bound is
-/// derived from that frozen limit and applies only to the reference-chat paths the allowlist
-/// above already admits.
-const REFERENCE_CHAT_RELAY_BODY_MAX: usize =
-    (crate::scoped_contracts::ATTACHMENT_MAX_FILE_BYTES as usize / 3) * 4 + 64 * 1024;
 
 /// Is this forwarded path one of the reference-chat routes?
 fn reference_chat_http_path(path: &str) -> bool {
     path.starts_with("reference-chat/")
-}
-
-fn decode_http_query_component(value: &str) -> Result<String, StatusCode> {
-    let mut decoded = Vec::with_capacity(value.len());
-    let mut bytes = value.bytes();
-    while let Some(byte) = bytes.next() {
-        decoded.push(match byte {
-            b'+' => b' ',
-            b'%' => {
-                let hi = bytes
-                    .next()
-                    .and_then(|b| (b as char).to_digit(16))
-                    .ok_or(StatusCode::BAD_REQUEST)?;
-                let lo = bytes
-                    .next()
-                    .and_then(|b| (b as char).to_digit(16))
-                    .ok_or(StatusCode::BAD_REQUEST)?;
-                (hi * 16 + lo) as u8
-            }
-            byte => byte,
-        });
-    }
-    String::from_utf8(decoded).map_err(|_| StatusCode::BAD_REQUEST)
-}
-
-pub(super) fn validate_http_query(path: &str, query: Option<&str>) -> Result<(), StatusCode> {
-    let Some(query) = query else {
-        return Ok(());
-    };
-    if query.len() > 16 * 1024 {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    // Validate one decoded view, but forward the original bytes without decoding
-    // again: a literal %2F in a filename must not become a separator.
-    let bytes = query.as_bytes();
-    for (i, byte) in bytes.iter().enumerate() {
-        if *byte == b'%'
-            && (i + 2 >= bytes.len()
-                || !bytes[i + 1].is_ascii_hexdigit()
-                || !bytes[i + 2].is_ascii_hexdigit())
-        {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-    }
-    // The fields the host's own `ReferenceChatReadQuery` declares. `history`, `screen`,
-    // `prompt` and the staged-file routes all deserialize that one struct, so a field it
-    // accepts must not be refused here.
-    let reference_chat_read_fields: &[&str] = &[
-        "hostId",
-        "ownerId",
-        "epoch",
-        "backendSessionId",
-        "providerSessionId",
-        "registryId",
-        "limit",
-        "cursor",
-        "cursorStream",
-        "after",
-    ];
-    let allowed: &[&str] = match path.split('/').collect::<Vec<_>>().as_slice() {
-        ["fs", "directories"] => &["path", "includeHidden"],
-        ["fs", "repositories"] => &["path", "depth", "includeHidden"],
-        ["browser", "sessions"] | ["browser", "identify"] => &["workspaceId", "worktreeSlug"],
-        ["workspace", "worktrees"] => &["workspaceId"],
-        // The remote sidebar lists desktop-scoped projects (`?scope=desktopLocal`).
-        ["workspace", "projects"] => &["scope"],
-        ["workspace", "worktrees", "status"] => &["workspaceId", "wsId", "slug"],
-        // Session listing is workspace-scoped; a single session is epoch-fenced.
-        ["sessions"] => &["workspaceId", "daemonEpoch"],
-        ["sessions", _] => &["daemonEpoch"],
-        // Chat history pages by limit/cursor. Without this the relay answers 400 and the
-        // remote chat view stays empty even though the machine serves the route.
-        ["agent-history", _] => &["limit", "cursor"],
-        // Reference chat. A read names its whole target in the query; `history`, `screen`,
-        // `prompt` and the staged-file routes all deserialize the host's own
-        // `ReferenceChatReadQuery`, so they admit exactly its fields. A mutation's target
-        // travels in its own envelope body, so its query must stay empty.
-        ["reference-chat", _, "history" | "screen" | "prompt" | "acknowledge-outcome"] => {
-            reference_chat_read_fields
-        }
-        // The payload handler reads the target fence and `ref`. Paging fields are history-only.
-        ["reference-chat", _, "payload"] => &[
-            "hostId",
-            "ownerId",
-            "epoch",
-            "backendSessionId",
-            "providerSessionId",
-            "registryId",
-            "ref",
-        ],
-        ["reference-chat", _, "files"] => reference_chat_read_fields,
-        ["reference-chat", _, "files", _] => reference_chat_read_fields,
-        ["agent-control", "events"] => &["after", "instance"],
-        ["supervisor", "conversation"] => &["projectId", "after", "supervisorId"],
-        ["supervisor", "transcript"] => &["cursor", "supervisorId"],
-        ["supervisor", "chat", "threads"] => &[
-            "projectBinding",
-            "parentThreadId",
-            "topLevelOnly",
-            "limit",
-            "supervisorId",
-        ],
-        ["supervisor", "chat", "threads", _, "events"] => {
-            &["sinceRevision", "limit", "supervisorId"]
-        }
-        ["supervisor", "runtime-stamps"] => &["threadId", "limit", "supervisorId"],
-        ["supervisor", "memories"] => &[
-            "scope",
-            "projectBinding",
-            "threadId",
-            "q",
-            "sinceRevision",
-            "includeDeleted",
-            "limit",
-            "supervisorId",
-        ],
-        ["supervisor", ..] => &["supervisorId"],
-        ["agent-control", "sessions", _, "wait"] => {
-            &["until", "after", "instance", "timeoutMs", "revision"]
-        }
-        // A remote vault broker polls revocations by cursor and ring epoch
-        // (remote/server.rs VaultRevocationPageQuery); without these the relay answers 400 and
-        // a revoke never reaches the remote.
-        ["vault", "revocations", "page"] => &["after", "epoch"],
-        _ => &[],
-    };
-    let mut seen = std::collections::HashSet::new();
-    for field in query.split('&').filter(|field| !field.is_empty()) {
-        let (key, value) = field.split_once('=').ok_or(StatusCode::BAD_REQUEST)?;
-        let key = decode_http_query_component(key)?;
-        let value = decode_http_query_component(value)?;
-        if !allowed.contains(&key.as_str())
-            || !seen.insert(key.clone())
-            || value.chars().any(char::is_control)
-            || (key == "includeHidden" && !matches!(value.as_str(), "true" | "false"))
-            || (key == "depth" && !matches!(value.as_str(), "1" | "2" | "3" | "4"))
-        {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-    }
-    Ok(())
 }
 
 async fn exchange_http(
@@ -5249,51 +3878,15 @@ fn tunnel_routes() -> Router<RelayState> {
     Router::new()
         .route("/healthz", get(healthz_handler))
         .route("/api/v1/attach/session", post(attach_session_handler))
+        // Legacy plaintext relay proxy routes are removed: every `/host/{machine}/api/v1/*`
+        // request unconditionally answers 426 `E2E_REQUIRED` instead of falling through to the
+        // static SPA fallback.
         .route(
-            "/host/{machine_id}/api/v1/socket-ticket",
-            post(socket_ticket_handler),
+            "/host/{machine_id}/api/v1/{*path}",
+            any(legacy_plaintext_refused),
         )
-        .route(
-            "/host/{machine_id}/api/v1/events",
-            get(browser_events_handler),
-        )
-        .route(
-            "/host/{machine_id}/api/v1/terminal/{terminal_id}",
-            get(browser_terminal_handler),
-        )
-        .route(
-            "/host/{machine_id}/api/v1/browser/sessions",
-            get(browser_sessions_http_handler).post(browser_sessions_http_handler),
-        )
-        .route(
-            "/host/{machine_id}/api/v1/browser/command",
-            post(browser_command_http_handler),
-        )
-        .route(
-            "/host/{machine_id}/api/v1/browser/identify",
-            get(browser_identify_http_handler),
-        )
-        // Static, so it wins over the screencast's `{browser_id}` and reaches the HTTP forwarder.
-        .route(
-            "/host/{machine_id}/api/v1/browser/engine",
-            get(host_browser_engine_handler),
-        )
-        .route(
-            "/host/{machine_id}/api/v1/browser/{browser_id}",
-            get(browser_screencast_handler),
-        )
-        .route(
-            "/host/{machine_id}/api/v1/terminal/preferences",
-            get(terminal_preferences_handler),
-        )
-        .route(
-            "/host/{machine_id}/api/v1/workspace/dag",
-            get(dag_stream_handler),
-        )
-        .route("/host/{machine_id}/api/v1/{*path}", any(host_http_handler))
         .route("/tunnel/control", get(control_handler))
         .route("/tunnel/data/{session_id}", get(data_handler))
-        .route("/tunnel/client/{session_id}", get(client_handler))
         .route("/tunnel/opaque/{session_id}", get(opaque_handler))
 }
 
@@ -6561,18 +5154,7 @@ async fn data_handler(
     upgrade_half(ws, state, session_id, HalfKind::Data, peer_ip(peer))
 }
 
-/// `GET /tunnel/client/:session_id` - the remote client's channel for a
-/// specific session.
-async fn client_handler(
-    ws: WebSocketUpgrade,
-    AxumPath(session_id): AxumPath<String>,
-    peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
-    State(state): State<RelayState>,
-) -> Result<Response, StatusCode> {
-    upgrade_half(ws, state, session_id, HalfKind::Client, peer_ip(peer))
-}
-
-/// `GET /tunnel/opaque/:session_id` - the account client's channel for a session whose
+/// `GET /tunnel/opaque/:session_id` - the client's channel for a session whose
 /// traffic it encrypts end to end. The relay splices frames verbatim through
 /// `proxy_sockets` and never runs a WebSocket handshake over them, so no plaintext of this
 /// session passes through the relay.
@@ -6720,6 +5302,7 @@ async fn handle_half_socket(
                         anyhow::bail!("relay session suspended before its halves paired: {reason}");
                     }
                 };
+                tracing::debug!("relay session paired");
                 #[cfg(test)]
                 let tap = guard
                     .state
@@ -7240,100 +5823,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn machine_query_admission() {
-        for query in [
-            "ticket=t&daemonEpoch=01",
-            "ticket=t&daemonEpoch=-1",
-            "ticket=t&afterSequence=18446744073709551616",
-            "ticket=t&daemonEpoch=1&daemonEpoch=2",
-            "ticket=t&token=secret",
-            "ticket=t&afterSequence=1.0",
-        ] {
-            assert!(
-                axum::extract::Query::<super::TerminalSocketQuery>::try_from_uri(
-                    &format!("http://localhost/?{query}").parse().unwrap()
-                )
-                .is_err(),
-                "{query}"
-            );
-        }
-        for query in [
-            "path=a&path=b",
-            "token=secret",
-            "includeHidden=1",
-            "path=%00",
-            "path=%GG",
-        ] {
-            assert!(super::validate_http_query("fs/directories", Some(query)).is_err());
-        }
-        assert!(super::validate_http_query(
-            "fs/directories",
-            Some("path=%2Fa%252Fb&includeHidden=true")
-        )
-        .is_ok());
-    }
-    #[test]
-    fn workspace_projects_admits_its_scope_query() {
-        assert_eq!(
-            validate_http_query("workspace/projects", Some("scope=desktopLocal")),
-            Ok(())
-        );
-        assert_eq!(
-            validate_http_query("workspace/projects", Some("other=1")),
-            Err(StatusCode::BAD_REQUEST)
-        );
-    }
-    #[test]
-    fn vault_revocation_page_admits_its_cursor_and_epoch() {
-        assert_eq!(
-            validate_http_query("vault/revocations/page", Some("after=12&epoch=ring-1")),
-            Ok(())
-        );
-        assert_eq!(
-            validate_http_query("vault/revocations/page", Some("after=0")),
-            Ok(())
-        );
-        assert_eq!(
-            validate_http_query("vault/revocations/page", Some("after=1&lease=x")),
-            Err(StatusCode::BAD_REQUEST)
-        );
-    }
-
-    #[test]
-    fn r4_strict_utf8_query() {
-        assert!(validate_http_query("fs/directories", Some("path=%2Ftmp%2F%EF%BF%BD")).is_ok());
-        for query in [
-            "path=%FF",
-            "path=%C0%AF",
-            "path=%ED%A0%80",
-            "path=%E2%82",
-            "path=%GG",
-        ] {
-            assert_eq!(
-                validate_http_query("fs/directories", Some(query)),
-                Err(StatusCode::BAD_REQUEST)
-            );
-        }
-    }
-
-    #[test]
-    fn test_agent_history_search_denied_on_plaintext_relay() {
-        assert!(!allowed_http_route(&Method::GET, "agent-history/search"));
-        assert!(allowed_http_route(&Method::GET, "agent-history/sess-123"));
-    }
-
-    #[test]
-    fn test_e2e_only_routes_denied_on_plaintext_relay() {
-        assert_eq!(E2E_ONLY_ROUTES.len(), 31);
-        test_agent_history_search_denied_on_plaintext_relay();
-        for &(method, parts) in E2E_ONLY_ROUTES {
-            let method = Method::from_bytes(method.as_bytes()).unwrap();
-            let path = parts.join("/");
-            assert!(!allowed_http_route(&method, &path), "{method} {path}");
-        }
-    }
-
-    #[test]
     fn test_e2e_mutations_have_unknown_outcomes_on_dropped_replies() {
         for path in [
             "/api/v1/agent-control/inbox/inbox-123/answer",
@@ -7362,60 +5851,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_supervisor_chat_peer_routes_are_e2e_only_and_device_routes_are_exact() {
-        for path in [
-            "supervisor/peer/chat",
-            "supervisor/peer/memory-sync",
-            "supervisor/peer/chat-attachment",
-        ] {
-            assert!(
-                E2E_ONLY_ROUTES
-                    .iter()
-                    .any(|(method, parts)| *method == "POST" && parts.join("/") == path),
-                "{path}"
-            );
-            assert!(!allowed_http_route(&Method::POST, path), "{path}");
-        }
-        for (method, path) in [
-            (Method::POST, "supervisor/chat/attachments"),
-            (Method::GET, "supervisor/chat/threads"),
-            (Method::POST, "supervisor/chat/threads"),
-            (Method::GET, "supervisor/chat/threads/thr-1"),
-            (Method::POST, "supervisor/chat/threads/thr-1/children"),
-            (Method::GET, "supervisor/chat/threads/thr-1/events"),
-            (Method::POST, "supervisor/chat/threads/thr-1/turns"),
-            (
-                Method::POST,
-                "supervisor/chat/threads/thr-1/turns/req-1/cancel",
-            ),
-            (Method::GET, "supervisor/chat/outbox"),
-            (Method::DELETE, "supervisor/chat/outbox/req-1"),
-            (Method::GET, "supervisor/harnesses"),
-            (Method::GET, "supervisor/harnesses/discover"),
-            (Method::GET, "supervisor/runtime-stamps"),
-            (Method::GET, "supervisor/memories"),
-            (Method::POST, "supervisor/memories"),
-            (Method::DELETE, "supervisor/memories/mem-1"),
-        ] {
-            assert!(allowed_http_route(&method, path), "{method} {path}");
-        }
-        // No harness write, no other method on a chat route, no hub sync merge.
-        for (method, path) in [
-            (Method::POST, "supervisor/harnesses"),
-            (Method::DELETE, "supervisor/harnesses/h-1"),
-            (Method::DELETE, "supervisor/chat/threads/thr-1"),
-            (Method::PUT, "supervisor/chat/threads/thr-1/turns"),
-            (Method::GET, "supervisor/chat/threads/thr-1/turns"),
-            (Method::POST, "supervisor/chat/outbox"),
-            (Method::POST, "supervisor/runtime-stamps"),
-            (Method::POST, "sync/memories/merge"),
-            (Method::POST, "supervisor/memories/merge"),
-        ] {
-            assert!(!allowed_http_route(&method, path), "{method} {path}");
-        }
-    }
-
-    #[test]
     fn test_supervisor_chat_send_is_outcome_unknown_on_a_dropped_reply() {
         let turns = "/api/v1/supervisor/chat/threads/thr-1/turns";
         assert!(outcome_unknown_mutation(&Method::POST, turns));
@@ -7435,194 +5870,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn only_a_supervisor_chat_send_gets_the_send_turn_body_bound() {
-        fn limit(method: Method, route: &str) -> usize {
-            forwarded_body_limit(&method, route, &format!("/api/v1/{route}"))
-        }
-        let turns = "supervisor/chat/threads/thr-1/turns";
-        let send_turn = ferryx_hub::supervisor_chat::SEND_TURN_BODY_MAX;
-        assert_eq!(limit(Method::POST, turns), send_turn);
-        assert_eq!(limit(Method::GET, turns), 64 * 1024);
-        assert_eq!(limit(Method::POST, "supervisor/chat/threads"), 64 * 1024);
-        assert_eq!(limit(Method::POST, "supervisor/peer/chat"), 64 * 1024);
-        assert_eq!(
-            limit(Method::POST, "supervisor/chat/attachments"),
-            SUPERVISOR_CHAT_ATTACHMENT_RELAY_BODY_MAX
-        );
-        assert!(SUPERVISOR_CHAT_ATTACHMENT_RELAY_BODY_MAX >= 15 * 1024 * 1024);
-        assert_eq!(
-            limit(Method::GET, "supervisor/chat/attachments"),
-            64 * 1024
-        );
-        assert_eq!(
-            limit(Method::POST, "reference-chat/sess-1/submit"),
-            REFERENCE_CHAT_RELAY_BODY_MAX
-        );
-        // The handler passes the `{*path}` wildcard below `/api/v1/`: a voice upload gets the
-        // voice bound, and nothing beside the voice routes does.
-        for voice in ["voice/transcribe", "voice/speak", "voice/status"] {
-            assert_eq!(limit(Method::POST, voice), VOICE_RELAY_BODY_MAX, "{voice}");
-        }
-        assert_eq!(limit(Method::POST, "voice/other"), 64 * 1024);
-        assert_eq!(
-            limit(Method::POST, "supervisor/voice/transcribe"),
-            64 * 1024
-        );
-    }
-
-    #[test]
-    fn test_mail_routes_denied_on_plaintext_relay() {
-        assert_eq!(MAIL_E2E_ONLY_ROUTES.len(), 4);
-        for &(method, parts) in MAIL_E2E_ONLY_ROUTES {
-            let method = Method::from_bytes(method.as_bytes()).unwrap();
-            let path = parts.join("/");
-            assert!(!allowed_http_route(&method, &path), "{method} {path}");
-        }
-    }
-
-    #[test]
-    fn test_allowed_http_route_attach() {
-        // The axum route is /host/{machine_id}/api/v1/{*path}, so host_http_handler
-        // strips the /host/{machine}/api/v1 prefix and passes only the wildcard
-        // remainder to allowed_http_route. Live probe on omarchy proved that passing
-        // "api/v1/attach" causes production 403 while passing "attach" matches.
-        assert!(allowed_http_route(&Method::GET, "attach"));
-        assert!(!allowed_http_route(&Method::POST, "attach"));
-        assert!(!allowed_http_route(&Method::GET, "attach/../secret"));
-        assert!(!allowed_http_route(&Method::GET, "api/v1/attach"));
-        assert!(allowed_http_route(&Method::GET, "capabilities"));
-    }
-
-    /// WebRTC signalling rides only inside the attach tunnel (D1.4): the plaintext `/host/` path
-    /// must not reach the offer route, whatever the method or spelling.
-    #[test]
-    fn webrtc_offer_route_not_relay_allowlisted() {
-        for method in [Method::POST, Method::GET, Method::PUT] {
-            assert!(!allowed_http_route(&method, "direct/webrtc/offer"));
-            assert!(!allowed_http_route(&method, "direct/webrtc/offer/"));
-            assert!(!allowed_http_route(&method, "direct/webrtc"));
-        }
-        assert!(allowed_http_route(&Method::POST, "direct/offer"));
-    }
-
-    #[test]
-    fn test_allowed_http_route_admits_push_registration() {
-        assert!(allowed_http_route(&Method::POST, "vault/lease"));
-        assert!(allowed_http_route(&Method::GET, "vault/revocations/page"));
-        assert!(!allowed_http_route(&Method::GET, "vault/lease"));
-        assert!(!allowed_http_route(&Method::GET, "vault/revocations"));
-        assert!(!allowed_http_route(&Method::POST, "vault/sync/snapshot"));
-        assert!(allowed_http_route(&Method::GET, "push/vapid-public-key"));
-        for route in [
-            "push/subscribe",
-            "push/unsubscribe",
-            "push/preferences",
-            "push/apns",
-            "push/apns/unsubscribe",
-            "push/test",
-            "push/session-mute",
-            "push/panel-presence",
-        ] {
-            assert!(allowed_http_route(&Method::POST, route), "{route}");
-            assert!(
-                !allowed_http_route(&Method::GET, route),
-                "{route} is POST only"
-            );
-        }
-        assert!(!allowed_http_route(&Method::POST, "push/vapid-public-key"));
-    }
-
-    #[test]
-    fn test_allowed_http_route_admits_resource_reads_only() {
-        assert!(allowed_http_route(&Method::GET, "resources"));
-        assert!(!allowed_http_route(&Method::POST, "resources"));
-        assert!(!allowed_http_route(&Method::GET, "resources/extra"));
-    }
-
-    #[test]
-    fn test_allowed_http_route_admits_browser_command_post_only() {
-        // The host runs a browser command behind its own whitelist and lease guard, so the
-        // relay only has to admit the route: refusing it here would make every
-        // `ferryx <host> browser ...` fail as a bodyless 403.
-        assert!(allowed_http_route(&Method::POST, "browser/command"));
-        assert!(!allowed_http_route(&Method::GET, "browser/command"));
-        assert!(!allowed_http_route(&Method::DELETE, "browser/command"));
-        assert!(!allowed_http_route(&Method::POST, "browser/command/extra"));
-        assert!(!allowed_http_route(&Method::POST, "browser"));
-        assert!(!allowed_http_route(&Method::POST, "browser/../command"));
-    }
-
-    #[test]
-    fn test_allowed_http_route_admits_headless_browser_routes() {
-        assert!(allowed_http_route(&Method::POST, "browser/sessions"));
-        assert!(allowed_http_route(&Method::GET, "browser/sessions"));
-        assert!(allowed_http_route(
-            &Method::DELETE,
-            "browser/sessions/headless-1"
-        ));
-        assert!(!allowed_http_route(&Method::DELETE, "browser/sessions"));
-        assert!(!allowed_http_route(
-            &Method::GET,
-            "browser/sessions/headless-1"
-        ));
-        assert!(!allowed_http_route(&Method::DELETE, "browser/sessions/.."));
-        assert!(allowed_http_route(&Method::POST, "browser/engine/install"));
-        assert!(!allowed_http_route(&Method::GET, "browser/engine/install"));
-        assert!(!allowed_http_route(&Method::POST, "browser/engine"));
-        assert!(allowed_http_route(&Method::GET, "browser/engine"));
-        assert!(!allowed_http_route(
-            &Method::POST,
-            "browser/engine/install/extra"
-        ));
-    }
-
-    #[test]
-    fn test_allowed_http_route_admits_paired_file_read_and_paste_upload() {
-        // Desktop paired clients reach these machine routes through the relay when no
-        // direct adapter is up; a refusal here surfaces as a bodyless 403.
-        assert!(allowed_http_route(&Method::POST, "workspace/file-read"));
-        assert!(allowed_http_route(&Method::POST, "workspace/paste-upload"));
-        assert!(allowed_http_route(&Method::POST, "workspace/file-write"));
-        assert!(allowed_http_route(&Method::POST, "workspace/file-list"));
-        assert!(allowed_http_route(&Method::POST, "workspace/file-mkdir"));
-        assert!(!allowed_http_route(&Method::GET, "workspace/file-read"));
-        assert!(!allowed_http_route(&Method::GET, "workspace/file-write"));
-        assert!(!allowed_http_route(&Method::GET, "workspace/file-list"));
-        assert!(!allowed_http_route(&Method::DELETE, "workspace/file-mkdir"));
-        assert!(!allowed_http_route(
-            &Method::DELETE,
-            "workspace/paste-upload"
-        ));
-        assert!(!allowed_http_route(
-            &Method::POST,
-            "workspace/file-read/extra"
-        ));
-        assert!(!allowed_http_route(&Method::POST, "workspace/../file-read"));
-        // A phone's worktree file read returns file contents, so it never rides the plaintext
-        // proxy; it is reachable only inside the paired E2E channel.
-        assert!(!allowed_http_route(
-            &Method::POST,
-            "workspace/worktree-file-read"
-        ));
-    }
-
-    #[test]
-    fn test_allowed_http_route_admits_workspace_sidebar_read_only() {
-        assert!(allowed_http_route(&Method::GET, "workspace/sidebar"));
-        assert!(validate_http_query("workspace/sidebar", None).is_ok());
-        for method in [Method::POST, Method::DELETE, Method::PUT] {
-            assert!(
-                !allowed_http_route(&method, "workspace/sidebar"),
-                "{method} stays refused"
-            );
-        }
-        assert!(!allowed_http_route(&Method::GET, "workspace/sidebar/extra"));
-        assert!(!allowed_http_route(&Method::GET, "workspace/../sidebar"));
-    }
-
-    #[test]
     fn paste_upload_chunk_fits_the_forwarded_body_cap() {
-        // host_http_handler bounds non-reference-chat bodies at 64 KiB.
         let request = crate::remote::machine_protocol::PasteUploadChunkRequest {
             request_id: "3941b9de-b16d-4d9a-ae0a-118f90fd91f4".into(),
             upload_id: "3941b9de-b16d-4d9a-ae0a-118f90fd91f5".into(),
@@ -7639,58 +5887,6 @@ pub(crate) mod tests {
         assert!(serde_json::to_vec(&request).unwrap().len() < 64 * 1024);
     }
 
-    #[tokio::test]
-    async fn r4_preference_route_not_intercepted_by_websocket() {
-        let (base, server) = spawn_test_relay().await;
-        let outcome = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(async {
-            let response = reqwest::Client::builder()
-                .no_proxy()
-                .timeout(Duration::from_secs(5))
-                .build()
-                .unwrap()
-                .get(format!(
-                    "{}/host/offline/api/v1/terminal/preferences",
-                    base.replace("ws://", "http://")
-                ))
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        }))
-        .await;
-        server.abort();
-        assert!(server.await.unwrap_err().is_cancelled());
-        if let Err(panic) = outcome {
-            std::panic::resume_unwind(panic);
-        }
-    }
-
-    #[tokio::test]
-    async fn r4_browser_discovery_routes_not_intercepted_by_websocket() {
-        let (base, server) = spawn_test_relay().await;
-        let outcome = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(async {
-            let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
-            let http_base = base.replace("ws://", "http://");
-
-            // GET /host/offline/api/v1/browser/sessions must reach host_http_handler and return NOT_FOUND (offline machine)
-            // rather than hitting browser_screencast_handler (which would return BAD_REQUEST or UNAUTHORIZED)
-            let resp_sessions = client
-                .get(format!("{http_base}/host/offline/api/v1/browser/sessions?workspaceId=ws1&worktreeSlug=main"))
-                .send().await.unwrap();
-            assert_eq!(resp_sessions.status(), StatusCode::NOT_FOUND);
-
-            // GET /host/offline/api/v1/browser/identify must also reach host_http_handler
-            let resp_identify = client
-                .get(format!("{http_base}/host/offline/api/v1/browser/identify?workspaceId=ws1&worktreeSlug=main"))
-                .send().await.unwrap();
-            assert_eq!(resp_identify.status(), StatusCode::NOT_FOUND);
-        })).await;
-        server.abort();
-        assert!(server.await.unwrap_err().is_cancelled());
-        if let Err(panic) = outcome {
-            std::panic::resume_unwind(panic);
-        }
-    }
     #[test]
     fn r4_sustained_admission_and_cancel_cleanup() {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -7884,312 +6080,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_encoded_colon_in_an_id_segment_is_admitted_and_other_escapes_are_not() {
-        assert!(allowed_http_route(
-            &Method::GET,
-            "agent-history/daemon-session%3Aabc"
-        ));
-        assert!(allowed_http_route(
-            &Method::POST,
-            "reference-chat/daemon-session%3Aabc/acknowledge-outcome"
-        ));
-        for route in [
-            "agent-history/a%2Fb",
-            "agent-history/%2e%2e",
-            "agent-history/%2E",
-            "agent-history/a%20b",
-            "agent-history/a%0Ab",
-            "agent-history/a%zz",
-            "agent-history/a%",
-        ] {
-            assert!(!allowed_http_route(&Method::GET, route), "{route}");
-        }
-    }
-
-    #[test]
-    fn an_encoded_paired_session_ref_is_admitted_only_on_the_stop_and_answer_routes() {
-        let encoded = "https%3A%2F%2Frelay.example%2Fhost%2Fm%3As1";
-        let stop = format!("sessions/{encoded}/stop");
-        let tap = format!("supervisor/decisions/{encoded}/answer");
-        for route in [&stop, &tap] {
-            assert!(allowed_http_route(&Method::POST, route), "POST {route}");
-            assert!(
-                !allowed_http_route(&Method::GET, route),
-                "GET {route} stays refused"
-            );
-            assert!(
-                !allowed_http_route(&Method::DELETE, route),
-                "DELETE {route} stays refused"
-            );
-        }
-        // The escaped slashes stay inside one segment, so the route is still a mutation.
-        assert!(agent_control_mutation(
-            &Method::POST,
-            &format!("/api/v1/{stop}")
-        ));
-        assert!(agent_control_mutation(
-            &Method::POST,
-            &format!("/api/v1/{tap}")
-        ));
-        assert!(!agent_control_mutation(
-            &Method::GET,
-            &format!("/api/v1/{stop}")
-        ));
-        // Escapes are admitted nowhere else, and a bad escape or an encoded dot segment never is.
-        for route in [
-            format!("agent-control/sessions/{encoded}/stop"),
-            format!("sessions/{encoded}"),
-            format!("sessions/{encoded}/stop/extra"),
-            format!("workspace/{encoded}"),
-            "sessions/%2e%2e/stop".to_owned(),
-            "sessions/%2E/stop".to_owned(),
-            "sessions/%2e%2E/stop".to_owned(),
-            "sessions/%/stop".to_owned(),
-            "sessions/%zz/stop".to_owned(),
-            "sessions/%0a/stop".to_owned(),
-            "sessions/%ff/stop".to_owned(),
-            "sessions//stop".to_owned(),
-            "supervisor/decisions/%2e%2e/answer".to_owned(),
-        ] {
-            assert!(!allowed_http_route(&Method::POST, &route), "{route}");
-        }
-        // An unescaped slash in the ref is the old decoded shape: more segments, refused.
-        assert!(!allowed_http_route(
-            &Method::POST,
-            "sessions/https://relay.example/host/m:s1/stop"
-        ));
-    }
-
-    /// Production-shaped: the request goes through the real relay router, so the encoded ref is
-    /// validated from the raw URI path and forwarded to the host byte for byte.
-    #[tokio::test]
-    async fn a_paired_session_ref_stop_traverses_the_relay_as_one_encoded_segment() {
-        let state = test_state(vec![]);
-        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let (generation, mut notices, _grants) = state.register_control_channel("m".into());
-        state.register_device_token("m", "paired-device-token");
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let base = base.replace("ws://", "http://");
-        let tunnel = base.replace("http://", "ws://");
-        let encoded = "https%3A%2F%2Frelay.example%2Fhost%2Fm%3As1";
-        let url = format!("{base}/host/m/api/v1/sessions/{encoded}/stop");
-
-        // Refused before anything is forwarded: wrong method, and an encoded `..`.
-        let get = client.get(&url).send().await.unwrap();
-        assert_eq!(get.status(), StatusCode::FORBIDDEN);
-        let dots = client
-            .post(format!("{base}/host/m/api/v1/sessions/%2e%2e/stop"))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(dots.status(), StatusCode::FORBIDDEN);
-
-        let post = client
-            .post(&url)
-            .bearer_auth("paired-device-token")
-            .header("content-type", "application/json")
-            .body("{}")
-            .send();
-        let peer = async {
-            let notice = notices.recv().await.unwrap();
-            let (mut data, _) = tokio_tungstenite::connect_async(format!(
-                "{tunnel}/tunnel/data/{}",
-                notice.session_id
-            ))
-            .await
-            .unwrap();
-            let request = data.next().await.unwrap().unwrap().into_data();
-            let head = String::from_utf8_lossy(&request).into_owned();
-            assert!(
-                head.starts_with(&format!("POST /api/v1/sessions/{encoded}/stop HTTP/1.1")),
-                "forwarded raw, not decoded: {head}"
-            );
-            data.close(None).await.unwrap();
-        };
-        let (response, ()) = timeout(Duration::from_secs(10), async { tokio::join!(post, peer) })
-            .await
-            .unwrap();
-        // The host's reply was lost after delivery: outcome-unknown, so it was a mutation.
-        assert_eq!(response.unwrap().status(), StatusCode::CONFLICT);
-        state.unregister_control_channel("m", generation);
-        server.abort();
-    }
-
-    #[test]
-    fn agent_control_and_supervisor_routes_join_the_allowlist_without_loosening_it() {
-        assert!(allowed_http_route(&Method::GET, "agent-control/sessions"));
-        assert!(allowed_http_route(&Method::GET, "agent-control/events"));
-        assert!(allowed_http_route(&Method::POST, "agent-control/spawn"));
-        assert!(!allowed_http_route(&Method::GET, "agent-control/spawn"));
-        assert!(allowed_http_route(
-            &Method::GET,
-            "agent-control/sessions/s-1"
-        ));
-        assert!(allowed_http_route(
-            &Method::GET,
-            "agent-control/sessions/s-1/wait"
-        ));
-        assert!(allowed_http_route(
-            &Method::POST,
-            "agent-control/sessions/s-1/send"
-        ));
-        assert!(allowed_http_route(
-            &Method::POST,
-            "agent-control/sessions/s-1/answer"
-        ));
-        assert!(allowed_http_route(
-            &Method::POST,
-            "agent-control/sessions/s-1/stop"
-        ));
-        assert!(allowed_http_route(
-            &Method::POST,
-            "agent-control/sessions/s-1/ack"
-        ));
-        assert!(!allowed_http_route(
-            &Method::GET,
-            "agent-control/sessions/s-1/ack"
-        ));
-        assert!(allowed_http_route(&Method::GET, "supervisor"));
-        assert!(allowed_http_route(&Method::POST, "supervisor/pause"));
-        // T9: direct stop, decision tap and undo are admitted, and only as POST.
-        for route in [
-            "sessions/host:pane-1/stop",
-            "supervisor/decisions/host:pane-1/answer",
-            "supervisor/actions/7/undo",
-        ] {
-            assert!(allowed_http_route(&Method::POST, route), "POST {route}");
-            assert!(
-                !allowed_http_route(&Method::GET, route),
-                "GET {route} stays refused"
-            );
-            assert!(
-                !allowed_http_route(&Method::DELETE, route),
-                "DELETE {route} stays refused"
-            );
-        }
-        // The typed-into-a-pane routes are outcome-unknown mutations; undo is not a keystroke.
-        assert!(agent_control_mutation(
-            &Method::POST,
-            "/api/v1/sessions/host:pane-1/stop"
-        ));
-        assert!(agent_control_mutation(
-            &Method::POST,
-            "/api/v1/supervisor/decisions/host:pane-1/answer"
-        ));
-        assert!(!agent_control_mutation(
-            &Method::POST,
-            "/api/v1/supervisor/actions/7/undo"
-        ));
-        assert!(!agent_control_mutation(
-            &Method::GET,
-            "/api/v1/sessions/host:pane-1/stop"
-        ));
-        // Supervisor bot management: each verb as POST only, the list as GET.
-        assert!(allowed_http_route(&Method::GET, "supervisor/bots"));
-        for route in [
-            "supervisor/bots",
-            "supervisor/bots/unhost",
-            "supervisor/bots/work/rename",
-            "supervisor/bots/work/host",
-            "supervisor/bots/work/move",
-            "supervisor/bots/work/delete",
-        ] {
-            assert!(allowed_http_route(&Method::POST, route), "POST {route}");
-            assert!(!allowed_http_route(&Method::DELETE, route), "{route}");
-        }
-        for route in ["supervisor/bots/work", "supervisor/bots/work/release"] {
-            assert!(!allowed_http_route(&Method::POST, route), "POST {route}");
-        }
-        assert!(!allowed_http_route(
-            &Method::GET,
-            "supervisor/bots/work/host"
-        ));
-        assert!(allowed_http_route(&Method::POST, "supervisor/start"));
-        assert!(allowed_http_route(&Method::POST, "supervisor/request"));
-        assert!(allowed_http_route(&Method::GET, "supervisor/conversation"));
-        assert!(allowed_http_route(&Method::GET, "supervisor/prs"));
-        assert!(!allowed_http_route(&Method::POST, "supervisor/prs"));
-        assert!(allowed_http_route(&Method::GET, "supervisor/memory"));
-        assert!(allowed_http_route(&Method::POST, "supervisor/memory"));
-        for route in ["observe", "release-to", "fence", "lane-lifecycle"] {
-            assert!(
-                allowed_http_route(&Method::POST, &format!("supervisor/{route}")),
-                "POST supervisor/{route} is a lease daemon route"
-            );
-        }
-        assert!(
-            validate_http_query("supervisor/conversation", Some("projectId=p&after=3")).is_ok()
-        );
-        assert!(validate_http_query(
-            "supervisor/conversation",
-            Some("projectId=p&after=3&supervisorId=work")
-        )
-        .is_ok());
-        for path in [
-            "supervisor",
-            "supervisor/panel",
-            "supervisor/prs",
-            "supervisor/setup",
-            "supervisor/memory",
-            "supervisor/request",
-            "supervisor/chat/threads",
-            "supervisor/chat/threads/t1/events",
-            "supervisor/runtime-stamps",
-            "supervisor/memories",
-            "supervisor/transcript",
-        ] {
-            assert!(
-                validate_http_query(path, Some("supervisorId=work")).is_ok(),
-                "{path} must allow ?supervisorId="
-            );
-        }
-        assert!(validate_http_query("supervisor/conversation", Some("actor=x")).is_err());
-        assert!(validate_http_query("supervisor/request", Some("actor=x")).is_err());
-        for (method, path) in [
-            (Method::GET, "reference-chat/session-1"),
-            (Method::GET, "reference-chat/x/secret"),
-            (Method::GET, "workspace/file-read"),
-            (Method::POST, "admin"),
-            (Method::DELETE, "agent-control/sessions/s-1"),
-            (Method::GET, "agent-control/sessions/s-1/send"),
-            (Method::DELETE, "supervisor"),
-            (Method::POST, "supervisor"),
-            (Method::GET, "supervisor/pause"),
-            (Method::GET, "supervisor/start"),
-            (Method::POST, "supervisor/x/y"),
-            (Method::GET, "supervisor/x/y"),
-            (Method::POST, "supervisor/lane-1/pause"),
-            (Method::GET, "supervisor/request"),
-            (Method::DELETE, "supervisor/memory"),
-            (Method::POST, "supervisor/conversation"),
-            (Method::POST, "supervisor/request/x"),
-            // The checkpoint carries tokens; it never rides the plaintext proxied route.
-            (Method::GET, "supervisor/checkpoint"),
-            (Method::POST, "supervisor/checkpoint"),
-            (Method::GET, "supervisor/observe"),
-            (Method::GET, "supervisor/lane-lifecycle"),
-            (Method::GET, "supervisor/fence"),
-            (Method::POST, "supervisor/lease"),
-            (Method::POST, "supervisor/move/x"),
-        ] {
-            assert!(
-                !allowed_http_route(&method, path),
-                "{method} {path} stays refused"
-            );
-        }
-        assert!(validate_http_query("agent-control/events", Some("after=3")).is_ok());
-        assert!(
-            validate_http_query("agent-control/events", Some("after=3&instance=run-a")).is_ok()
-        );
-        assert!(
-            validate_http_query("agent-control/events", Some("after=3&unknown=run-a")).is_err()
-        );
-        assert!(validate_http_query("agent-control/events", Some("secret=1")).is_err());
-        assert!(validate_http_query(
-            "agent-control/sessions/s-1/wait",
-            Some("until=idle&after=1&instance=run-a&timeoutMs=1000&revision=rev")
-        )
-        .is_ok());
+    fn agent_control_and_reference_chat_mutations_are_recognized() {
         assert!(!agent_control_mutation(
             &Method::GET,
             "/api/v1/agent-control/events"
@@ -9373,50 +7264,41 @@ pub(crate) mod tests {
         assert!(!progress.may_be_complete(b"HTTP/1.1 200 OK\r\n\r\nbody", false));
     }
 
-    /// A relay that still serves the legacy plaintext proxy, for tests exercising it.
     fn test_state(tokens: Vec<String>) -> RelayState {
-        let state = RelayState::with_key_store(tokens, None).unwrap();
-        state.set_require_e2e(false);
-        state
+        RelayState::with_key_store(tokens, None).unwrap()
     }
 
     #[tokio::test]
     async fn a_fresh_relay_refuses_plaintext_with_e2e_required() {
         let state = RelayState::with_key_store(vec![], None).unwrap();
-        let refusal = plaintext_gate(&state, &HeaderMap::new(), "fresh-machine", "/api/v1/health")
-            .expect_err("a relay refuses plaintext by default");
-        assert_eq!(refusal.status(), StatusCode::UPGRADE_REQUIRED);
-        let body = to_bytes(refusal.into_body(), usize::MAX).await.unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body["error"]["code"], "E2E_REQUIRED");
-        assert_eq!(
-            state.inner.plaintext_deprecations.load(Ordering::Relaxed),
-            0
-        );
-    }
-
-    /// The engine status poll is plain HTTP: through the real router it reaches the HTTP
-    /// forwarder (here refusing plaintext with its JSON envelope), not the screencast socket's
-    /// `browser/{browser_id}` route, which would refuse a non-upgrade GET with bare text.
-    #[tokio::test]
-    async fn the_engine_status_get_reaches_the_http_forwarder_not_the_screencast() {
-        let state = RelayState::with_key_store(vec![], None).unwrap();
-        state.inner.require_e2e.store(true, Ordering::Relaxed);
         let (base, server) = spawn_test_relay_with_state(state).await;
-        let url = format!(
-            "{}/host/fresh-machine/api/v1/browser/engine",
-            base.replacen("ws://", "http://", 1)
-        );
+        let http_base = base.replacen("ws://", "http://", 1);
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let body = client.get(url).send().await.unwrap().text().await.unwrap();
+        for (method, path) in [
+            (Method::GET, "/host/fresh-machine/api/v1/health"),
+            (Method::GET, "/host/fresh-machine/api/v1/browser/engine"),
+            (Method::GET, "/host/fresh-machine/api/v1/resources"),
+            (Method::POST, "/host/fresh-machine/api/v1/socket-ticket"),
+        ] {
+            let response = client
+                .request(method, format!("{http_base}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED, "{path}");
+            let body: serde_json::Value = response.json().await.unwrap();
+            assert_eq!(body["error"]["code"], "E2E_REQUIRED", "{path}");
+        }
+        // `/tunnel/client/*` is no longer mounted.
+        assert!(
+            tokio_tungstenite::connect_async(format!("{base}/tunnel/client/s1"))
+                .await
+                .is_err()
+        );
         server.abort();
-        let body: serde_json::Value = serde_json::from_str(&body).expect("the forwarder's JSON");
-        assert_eq!(body["error"]["code"], "E2E_REQUIRED");
     }
     use super::*;
-    use crate::remote::protocol::{
-        DAEMON_WS_BRIDGE_CAPABILITIES, DAEMON_WS_BRIDGE_CAPABILITY, SUPERVISOR_LEASE_V2_CAPABILITY,
-    };
+    use crate::remote::protocol::{DAEMON_WS_BRIDGE_CAPABILITIES, SUPERVISOR_LEASE_V2_CAPABILITY};
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::Message as TMessage;
 
@@ -9451,91 +7333,6 @@ pub(crate) mod tests {
         });
 
         (format!("ws://{addr}"), handle)
-    }
-
-    async fn issue_test_ticket(state: &RelayState, target: &str) -> SocketTicketResponse {
-        state.register_device_token("browser-machine", "test-device-token");
-        let mut headers = HeaderMap::new();
-        headers.insert("authorization", "Bearer test-device-token".parse().unwrap());
-        let response = socket_ticket_handler(
-            State(state.clone()),
-            AxumPath("browser-machine".into()),
-            None,
-            headers,
-            Json(serde_json::json!({"target": target})),
-        )
-        .await
-        .unwrap();
-        serde_json::from_slice(
-            &to_bytes(response.into_body(), MAX_MESSAGE_SIZE)
-                .await
-                .unwrap(),
-        )
-        .unwrap()
-    }
-
-    async fn ticket_status(base: &str, machine: &str, token: &str) -> StatusCode {
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap()
-            .post(format!(
-                "{}/host/{machine}/api/v1/socket-ticket",
-                base.replace("ws://", "http://")
-            ))
-            .bearer_auth(token)
-            .header("content-type", "application/json")
-            .body(r#"{"target":"/api/v1/events"}"#)
-            .send()
-            .await
-            .unwrap()
-            .status()
-    }
-
-    async fn answer_token_authority(
-        control: &mut TestSocket,
-        base: &str,
-        token: &str,
-        status: StatusCode,
-    ) {
-        let notice: IncomingSessionNotice = receive_json(control).await;
-        let (mut data, _) =
-            tokio_tungstenite::connect_async(format!("{base}/tunnel/data/{}", notice.session_id))
-                .await
-                .unwrap();
-        let frame = timeout(Duration::from_secs(5), data.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let raw = String::from_utf8(frame.into_data().to_vec()).unwrap();
-        assert!(raw.starts_with("GET /api/v1/devices HTTP/1.1\r\n"));
-        assert!(raw.to_ascii_lowercase().contains(&format!(
-            "authorization: bearer {}\r\n",
-            token.to_ascii_lowercase()
-        )));
-        data.send(TMessage::Binary(
-            format!(
-                "HTTP/1.1 {} {}\r\nContent-Length: 0\r\n\r\n",
-                status.as_u16(),
-                status.canonical_reason().unwrap()
-            )
-            .into_bytes()
-            .into(),
-        ))
-        .await
-        .unwrap();
-        // The relay keeps a keep-alive data channel open for reuse, so the test
-        // daemon hangs up here instead of waiting for the relay to close it.
-        data.close(None).await.unwrap();
-    }
-
-    fn ticket_query(
-        ticket: &str,
-    ) -> Result<Query<SocketQuery>, axum::extract::rejection::QueryRejection> {
-        Ok(Query(SocketQuery {
-            ticket: Some(ticket.into()),
-        }))
     }
 
     async fn register_security_pin(socket: &mut TestSocket, machine: &str) {
@@ -9957,7 +7754,7 @@ pub(crate) mod tests {
             "/host/machine_alpha/api/v1/events",
             "/host/machine_alpha/api/v1/terminal/t1",
         ] {
-            assert_socket_rejected(&base, path, StatusCode::UNAUTHORIZED).await;
+            assert_socket_rejected(&base, path, StatusCode::UPGRADE_REQUIRED).await;
         }
         let (mut client, _) = tokio_tungstenite::connect_async(format!("{base}/tunnel/control"))
             .await
@@ -10069,25 +7866,13 @@ pub(crate) mod tests {
             state.inner.pairings.lock()["123456"].state,
             PairingState::Consumed
         );
+        // Plaintext `/host/*` routes on both daemons are refused with 426 E2E_REQUIRED and
+        // never dispatch to daemon_2.
         for target in ["/api/v1/events", "/api/v1/terminal/t1"] {
-            let response = client
-                .post(format!(
-                    "{}/host/daemon_1/api/v1/socket-ticket",
-                    base.replace("ws://", "http://")
-                ))
-                .header("authorization", "Bearer test-device-token")
-                .header("content-type", "application/json")
-                .body(serde_json::json!({"target": target}).to_string())
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            let ticket: SocketTicketResponse =
-                serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
             assert_socket_rejected(
                 &base,
-                &format!("/host/daemon_2{target}?ticket={}", ticket.ticket),
-                StatusCode::UNAUTHORIZED,
+                &format!("/host/daemon_2{target}"),
+                StatusCode::UPGRADE_REQUIRED,
             )
             .await;
         }
@@ -10108,113 +7893,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn test_socket_ticket_cold_cache_rejects_never_issued_bearer() {
-        let state = test_state(vec![]);
-        let (base, relay) = spawn_test_relay_with_state(state).await;
-        let (mut control, auth) =
-            authenticate(&base, &identity(40, "authority-machine"), false, false).await;
-        assert!(auth.success);
-        let request = ticket_status(&base, "authority-machine", "never-issued");
-        let authority = answer_token_authority(
-            &mut control,
-            &base,
-            "never-issued",
-            StatusCode::UNAUTHORIZED,
-        );
-        let (status, ()) = tokio::join!(request, authority);
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-        relay.abort();
-    }
-
-    #[tokio::test]
-    async fn test_socket_ticket_gateway_confirmed_bearer_is_granted_and_cached() {
-        let state = test_state(vec![]);
-        let (base, relay) = spawn_test_relay_with_state(state.clone()).await;
-        let (mut control, auth) =
-            authenticate(&base, &identity(41, "authority-machine"), false, false).await;
-        assert!(auth.success);
-        let request = ticket_status(&base, "authority-machine", "valid-device-one");
-        let authority =
-            answer_token_authority(&mut control, &base, "valid-device-one", StatusCode::OK);
-        let (status, ()) = tokio::join!(request, authority);
-        assert_eq!(status, StatusCode::OK);
-        assert!(state.has_fresh_device_token("authority-machine", "valid-device-one"));
-        assert_eq!(
-            ticket_status(&base, "authority-machine", "valid-device-one").await,
-            StatusCode::OK
-        );
-        relay.abort();
-    }
-
-    #[tokio::test]
-    async fn test_socket_ticket_expired_cache_rechecks_gateway_and_rejects_revoked_bearer() {
-        let state = test_state(vec![]);
-        let (base, relay) = spawn_test_relay_with_state(state.clone()).await;
-        let (mut control, auth) =
-            authenticate(&base, &identity(42, "authority-machine"), false, false).await;
-        assert!(auth.success);
-        state.register_device_token("authority-machine", "revoked-device");
-        state
-            .paired_tokens
-            .lock()
-            .get_mut(&("authority-machine".into(), "revoked-device".into()))
-            .unwrap()
-            .validated_at = Instant::now() - DEVICE_TOKEN_CACHE_TTL;
-        let request = ticket_status(&base, "authority-machine", "revoked-device");
-        let authority = answer_token_authority(
-            &mut control,
-            &base,
-            "revoked-device",
-            StatusCode::UNAUTHORIZED,
-        );
-        let (status, ()) = tokio::join!(request, authority);
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-        assert!(!state.has_fresh_device_token("authority-machine", "revoked-device"));
-        relay.abort();
-    }
-
-    #[tokio::test]
-    async fn a_refused_device_token_is_not_probed_again_and_cached_refusals_do_not_lock_out() {
-        let state = test_state(vec![]);
-        let (base, relay) = spawn_test_relay_with_state(state.clone()).await;
-        let (mut control, auth) =
-            authenticate(&base, &identity(44, "authority-machine"), false, false).await;
-        assert!(auth.success);
-        let request = ticket_status(&base, "authority-machine", "refused-device");
-        let authority = answer_token_authority(
-            &mut control,
-            &base,
-            "refused-device",
-            StatusCode::UNAUTHORIZED,
-        );
-        let (status, ()) = tokio::join!(request, authority);
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-        // The same bearer is refused from the negative cache. A probe would open a session the
-        // test never answers, so the request would time out instead of returning 401.
-        for _ in 0..3 {
-            assert_eq!(
-                ticket_status(&base, "authority-machine", "refused-device").await,
-                StatusCode::UNAUTHORIZED
-            );
-        }
-        assert!(state.inner.pending_sessions.lock().is_empty());
-        // Only the refusal the machine itself answered counts, and it counts toward the
-        // device-token lockout, never toward control/attach admission for the same address.
-        let ip: IpAddr = "127.0.0.1".parse().unwrap();
-        assert_eq!(state.inner.device_token_admission.lock()[&ip].failures, 1);
-        assert_eq!(state.inner.admission.lock()[&ip].failures, 0);
-        for _ in 0..5 {
-            assert_eq!(
-                ticket_status(&base, "authority-machine", "refused-device").await,
-                StatusCode::UNAUTHORIZED
-            );
-        }
-        assert!(!state.device_token_locked_out(ip));
-        assert!(state.admit(ip, Instant::now()));
-        relay.abort();
-    }
-
-    #[tokio::test]
     async fn machine_refused_device_tokens_lock_device_routes_but_not_control_admission() {
         let state = test_state(vec![]);
         let ip: IpAddr = "192.0.2.30".parse().unwrap();
@@ -10227,71 +7905,6 @@ pub(crate) mod tests {
         assert!(state.inner.admission.lock()[&ip].locked_until.is_none());
     }
 
-    #[tokio::test]
-    async fn test_socket_ticket_cache_keeps_two_valid_tokens_for_one_machine() {
-        let state = test_state(vec![]);
-        let (base, relay) = spawn_test_relay_with_state(state.clone()).await;
-        let (mut control, auth) =
-            authenticate(&base, &identity(43, "authority-machine"), false, false).await;
-        assert!(auth.success);
-        for token in ["valid-device-one", "valid-device-two"] {
-            let request = ticket_status(&base, "authority-machine", token);
-            let authority = answer_token_authority(&mut control, &base, token, StatusCode::OK);
-            let (status, ()) = tokio::join!(request, authority);
-            assert_eq!(status, StatusCode::OK);
-        }
-        for token in ["valid-device-one", "valid-device-two"] {
-            assert_eq!(
-                ticket_status(&base, "authority-machine", token).await,
-                StatusCode::OK
-            );
-            assert!(state.has_fresh_device_token("authority-machine", token));
-        }
-        relay.abort();
-    }
-
-    #[test]
-    fn a_malformed_socket_query_is_a_bad_request_not_an_auth_failure() {
-        assert_eq!(
-            socket_query_rejection(Some("ticket=t&cols=080")),
-            StatusCode::BAD_REQUEST
-        );
-        assert_eq!(
-            socket_query_rejection(Some("ticket=t&rows=70000")),
-            StatusCode::BAD_REQUEST
-        );
-        assert_eq!(
-            socket_query_rejection(Some("ticket=t&unknown=1")),
-            StatusCode::BAD_REQUEST
-        );
-        // A missing ticket or a credential-carrying key stays an authorization failure.
-        assert_eq!(socket_query_rejection(None), StatusCode::UNAUTHORIZED);
-        assert_eq!(
-            socket_query_rejection(Some("cols=80")),
-            StatusCode::UNAUTHORIZED
-        );
-        assert_eq!(
-            socket_query_rejection(Some("ticket=t&access_token=permanent")),
-            StatusCode::UNAUTHORIZED
-        );
-        assert_eq!(
-            socket_query_rejection(Some("token=permanent")),
-            StatusCode::UNAUTHORIZED
-        );
-    }
-
-    #[tokio::test]
-    async fn a_terminal_socket_with_a_noncanonical_dimension_answers_400() {
-        let (base, server) = spawn_test_relay().await;
-        assert_socket_rejected(
-            &base,
-            "/host/browser-machine/api/v1/terminal/t1?ticket=t&cols=080",
-            StatusCode::BAD_REQUEST,
-        )
-        .await;
-        server.abort();
-    }
-
     #[test]
     fn every_device_route_trims_the_bearer_the_same_way() {
         let mut headers = HeaderMap::new();
@@ -10301,142 +7914,6 @@ pub(crate) mod tests {
         assert_eq!(device_bearer(&headers), None);
         headers.insert("authorization", "Basic abc".parse().unwrap());
         assert_eq!(device_bearer(&headers), None);
-    }
-
-    #[tokio::test]
-    async fn a_socket_ticket_accepts_a_bearer_with_surrounding_whitespace() {
-        let state = test_state(vec![]);
-        let (_generation, _notices, _grants) =
-            state.register_control_channel("browser-machine".into());
-        state.register_device_token("browser-machine", "padded-token");
-        let mut headers = HeaderMap::new();
-        headers.insert("authorization", "Bearer padded-token ".parse().unwrap());
-        let response = socket_ticket_handler(
-            State(state.clone()),
-            AxumPath("browser-machine".into()),
-            None,
-            headers,
-            Json(serde_json::json!({"target": "/api/v1/events"})),
-        )
-        .await
-        .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-    }
-
-    #[tokio::test]
-    async fn test_relay_socket_ticket_issuance_and_single_use() {
-        let state = test_state(vec![]);
-        let (_generation, _control, _grants) =
-            state.register_control_channel("browser-machine".into());
-        let ticket = issue_test_ticket(&state, "/api/v1/events").await;
-        assert_eq!(
-            uuid::Uuid::parse_str(&ticket.ticket)
-                .unwrap()
-                .get_version_num(),
-            4
-        );
-        assert!(ticket.expires_at > current_time_secs());
-        assert!(ticket.expires_at <= current_time_secs() + 30);
-        assert_eq!(
-            consume_socket_ticket(
-                &state,
-                ticket_query(&ticket.ticket),
-                None,
-                "browser-machine",
-                "/api/v1/events"
-            ),
-            Ok("test-device-token".into())
-        );
-        assert_eq!(
-            consume_socket_ticket(
-                &state,
-                ticket_query(&ticket.ticket),
-                None,
-                "browser-machine",
-                "/api/v1/events"
-            ),
-            Err(StatusCode::UNAUTHORIZED)
-        );
-        for (machine, target) in [
-            ("other", "/api/v1/events"),
-            ("browser-machine", "/api/v1/terminal/t1"),
-        ] {
-            let ticket = issue_test_ticket(&state, "/api/v1/events").await;
-            assert_eq!(
-                consume_socket_ticket(&state, ticket_query(&ticket.ticket), None, machine, target),
-                Err(StatusCode::UNAUTHORIZED)
-            );
-            assert!(!state
-                .inner
-                .pending_socket_tickets
-                .lock()
-                .contains_key(&ticket.ticket));
-        }
-    }
-
-    #[tokio::test]
-    async fn test_relay_socket_ticket_expired_rejected() {
-        let state = test_state(vec![]);
-        let (_generation, _control, _grants) =
-            state.register_control_channel("browser-machine".into());
-        let ticket = issue_test_ticket(&state, "/api/v1/events").await;
-        state
-            .inner
-            .pending_socket_tickets
-            .lock()
-            .get_mut(&ticket.ticket)
-            .unwrap()
-            .3 = current_time_secs() - 1;
-        assert_eq!(
-            consume_socket_ticket(
-                &state,
-                ticket_query(&ticket.ticket),
-                None,
-                "browser-machine",
-                "/api/v1/events"
-            ),
-            Err(StatusCode::UNAUTHORIZED)
-        );
-    }
-
-    #[tokio::test]
-    async fn a11_expired_ticket_wire_boundary() {
-        let state = test_state(vec![]);
-        let (_generation, _control, _grants) =
-            state.register_control_channel("browser-machine".into());
-        let ticket = issue_test_ticket(&state, "/api/v1/events").await;
-        // Inject time's exact boundary, never wait for wall-clock expiry.
-        state
-            .inner
-            .pending_socket_tickets
-            .lock()
-            .get_mut(&ticket.ticket)
-            .unwrap()
-            .3 = current_time_secs();
-        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let outcome = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(async {
-            assert_socket_rejected(
-                &base,
-                &format!(
-                    "/host/browser-machine/api/v1/events?ticket={}",
-                    ticket.ticket
-                ),
-                StatusCode::UNAUTHORIZED,
-            )
-            .await;
-            assert!(!state
-                .inner
-                .pending_socket_tickets
-                .lock()
-                .contains_key(&ticket.ticket));
-            println!("A11 expired ticket exact boundary: actual WS401; single-use record consumed");
-        }))
-        .await;
-        server.abort();
-        assert!(server.await.unwrap_err().is_cancelled());
-        if let Err(panic) = outcome {
-            std::panic::resume_unwind(panic);
-        }
     }
 
     /// `claim_pairing` validates against a control generation and then releases the
@@ -11118,32 +8595,46 @@ pub(crate) mod tests {
         device_public: String,
         gateway: tokio::io::DuplexStream,
     ) -> tokio::task::JoinHandle<()> {
-        use crate::remote::attach_crypto::WebSocketByteStream;
-        use crate::remote::session_transport::{
-            establish_session, proxy_secure_to_gateway, SessionTransport,
-        };
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
         tokio::spawn(async move {
-            let (ws, _) = tokio_tungstenite::connect_async(format!("{base}/tunnel/data/{session}"))
-                .await
-                .expect("daemon data half");
-            let expected = STANDARD.decode(&device_public).expect("device key");
-            let transport = establish_session(
-                WebSocketByteStream::new(ws),
-                true,
-                Some(&machine),
-                machine_id,
-                &session,
-                "7",
-                move |key: &[u8; 32]| key.as_slice() == expected.as_slice(),
-            )
-            .await
-            .expect("attached session");
-            let SessionTransport::Attached { secure, .. } = transport else {
-                panic!("expected an attached transport");
-            };
-            let _ = proxy_secure_to_gateway(secure, gateway).await;
+            let secure = accept_e2e_session(base, session, machine_id, machine, device_public);
+            let secure = secure.await;
+            let _ =
+                crate::remote::session_transport::proxy_secure_to_gateway(secure, gateway).await;
         })
+    }
+
+    /// The daemon's side of the attach handshake of `session`, over the relay's data route.
+    async fn accept_e2e_session(
+        base: String,
+        session: String,
+        machine_id: &'static str,
+        machine: crate::remote::attach_identity::AttachIdentity,
+        device_public: String,
+    ) -> crate::remote::attach_crypto::SecureStream<
+        impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    > {
+        use crate::remote::attach_crypto::WebSocketByteStream;
+        use crate::remote::session_transport::{establish_session, SessionTransport};
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let (ws, _) = tokio_tungstenite::connect_async(format!("{base}/tunnel/data/{session}"))
+            .await
+            .expect("daemon data half");
+        let expected = STANDARD.decode(&device_public).expect("device key");
+        let transport = establish_session(
+            WebSocketByteStream::new(ws),
+            true,
+            Some(&machine),
+            machine_id,
+            &session,
+            "7",
+            move |key: &[u8; 32]| key.as_slice() == expected.as_slice(),
+        )
+        .await
+        .expect("attached session");
+        let SessionTransport::Attached { secure, .. } = transport else {
+            panic!("expected an attached transport");
+        };
+        secure
     }
 
     fn http_response_complete(raw: &[u8]) -> bool {
@@ -11161,6 +8652,134 @@ pub(crate) mod tests {
             })
             .unwrap_or(0);
         raw.len() >= split + 4 + length
+    }
+
+    #[tokio::test]
+    async fn a_chat_turn_of_the_largest_size_crosses_the_relay_multiplexed() {
+        send_largest_chat_turn(true).await;
+    }
+
+    /// The tunnel of one request, which stands in for the shared stream when that is unavailable.
+    #[tokio::test]
+    async fn a_chat_turn_of_the_largest_size_crosses_the_relay_in_a_legacy_tunnel() {
+        send_largest_chat_turn(false).await;
+    }
+
+    /// Sends a supervisor chat turn of the largest size through a real relay inside the end-to-end
+    /// session, with the code a paired client sends it with, and has the holder's real route
+    /// answer it.
+    async fn send_largest_chat_turn(multiplexed: bool) {
+        use crate::remote::auth::{DeviceAccessScope, DevicePermission};
+        const MACHINE: &str = "e2e-machine";
+        const RELAY_TOKEN: &str = "e2e-device-token";
+
+        let root = tempfile::tempdir().unwrap();
+        let holder = crate::daemon::server::DaemonServer::new_with_paths(
+            Some(root.path().join("config")),
+            Some(root.path().join("auth")),
+        );
+        let auth = &holder.remote_state().auth_manager;
+        auth.register_account_machine_capability(
+            "peer-grant",
+            DevicePermission::Control,
+            DeviceAccessScope::Machine,
+            None,
+            Some("standby".to_owned()),
+        )
+        .unwrap();
+        let (bearer, _) = auth
+            .exchange_pairing_code_with_installation("peer-grant", "standby", Some("standby"))
+            .unwrap();
+        crate::hub_runtime::chat_dispatch::use_test_stores(Some((
+            ferryx_hub::storage::memory().await.unwrap(),
+            ferryx_hub::sync::MemoryStore::in_memory().await.unwrap(),
+        )));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_addr = listener.local_addr().unwrap();
+        let router = crate::remote::server::create_remote_router(holder.remote_state().clone());
+        let gateway = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let state = test_state(vec![]);
+        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
+        let http = base.replace("ws://", "http://");
+        let (_generation, mut notices, _grants) = state.register_control_channel(MACHINE.into());
+        state.register_device_token(MACHINE, RELAY_TOKEN);
+        let machine = e2e_attach_identity();
+        let client_dir = tempfile::tempdir().unwrap();
+        let device_public = crate::remote::attach_client::load_or_generate_client_attach_identity(
+            client_dir.path(),
+        )
+        .unwrap()
+        .public_key;
+        let op = |binding: &str| {
+            serde_json::json!({"op": "listThreads", "query": {"projectBinding": binding}})
+                .to_string()
+        };
+        let limit = ferryx_hub::supervisor_chat::SEND_TURN_BODY_MAX;
+        let body = op(&"x".repeat(limit - op("").len()));
+        assert_eq!(body.len(), limit);
+        let headers = [
+            ("Authorization", format!("Bearer {bearer}")),
+            ("Content-Type", "application/json".to_owned()),
+        ];
+
+        let allocated = allocate_e2e(&http, RELAY_TOKEN, MACHINE).await;
+        notices.recv().await.expect("control notice");
+        let accepted = accept_e2e_session(
+            base.clone(),
+            allocated.session_id.clone(),
+            MACHINE,
+            machine.clone(),
+            device_public.clone(),
+        );
+        let daemon = tokio::spawn(async move {
+            let connect = move || tokio::net::TcpStream::connect(gateway_addr);
+            crate::remote::session_transport::serve_secure_gateway(accepted.await, connect).await
+        });
+        let secure = crate::paired_host::attach::attach_relay_session(
+            &base,
+            &allocated.session_id,
+            MACHINE,
+            &machine.public_key,
+            "7",
+            client_dir.path(),
+        )
+        .await
+        .expect("client attach handshake");
+        let (method, path) = ("POST", "/api/v1/supervisor/peer/chat");
+        let sent = Some(body.as_bytes());
+        let answered = timeout(Duration::from_secs(300), async {
+            if multiplexed {
+                let mux = crate::paired_host::relay_mux::handshake_stream(secure)
+                    .await
+                    .unwrap_or_else(|error| panic!("{error:?}"));
+                let mut stream = mux.open_stream().unwrap();
+                crate::paired_host::secure_http::mux_http_request(
+                    &mut stream,
+                    method,
+                    path,
+                    &headers,
+                    sent,
+                    64 * 1024,
+                )
+                .await
+            } else {
+                crate::paired_host::secure_http::SecureHttpSession::over(secure)
+                    .request(method, path, &headers, sent, 64 * 1024)
+                    .await
+                    .map(|(response, _)| response)
+            }
+        })
+        .await
+        .expect("the turn is answered in time")
+        .unwrap_or_else(|(error, _)| panic!("multiplexed {multiplexed}: {}", error.code));
+        daemon.abort();
+        let answer = String::from_utf8_lossy(&answered.body);
+        assert_eq!(answered.status, 200, "multiplexed {multiplexed}: {answer}");
+        assert_eq!(answer, r#"{"threads":[]}"#, "multiplexed {multiplexed}");
+        crate::hub_runtime::chat_dispatch::use_test_stores(None);
+        gateway.abort();
+        server.abort();
     }
 
     #[tokio::test]
@@ -11344,80 +8963,8 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_legacy_client_without_e2e_still_works_and_logs_deprecation() {
-        let state = test_state(vec![]);
-        let (_generation, mut notices, _grants) = state.register_control_channel("m".into());
-        let device_token = "legacy-device-token";
-        state.register_device_token("m", device_token);
-        let (base, server) = spawn_test_relay_with_account_state(state.clone(), None).await;
-        let http_base = base.replace("ws://", "http://");
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap();
-
-        let mut request = tokio::spawn({
-            let client = client.clone();
-            let url = format!("{http_base}/host/m/api/v1/health");
-            async move {
-                client
-                    .get(url)
-                    .bearer_auth(device_token)
-                    .header("X-Ferryx-Client-Build", "web-0.9.0-legacy")
-                    .send()
-                    .await
-            }
-        });
-        let (served, settled) = serve_machine_sessions_until(
-            &base,
-            &mut notices,
-            &mut request,
-            "GET /api/v1/health HTTP/1.1",
-            StatusCode::OK,
-            br#"{"status":"healthy"}"#,
-        )
-        .await;
-        assert_eq!(served, 1);
-        let response = settled
-            .expect("request task must not panic")
-            .expect("plaintext proxy request must still answer");
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            state.inner.plaintext_deprecations.load(Ordering::Relaxed),
-            1
-        );
-        assert_eq!(
-            state.inner.last_plaintext_build.lock().as_deref(),
-            Some("web-0.9.0-legacy")
-        );
-
-        let ticket = client
-            .post(format!("{http_base}/host/m/api/v1/socket-ticket"))
-            .bearer_auth(device_token)
-            .header("X-Ferryx-Client-Build", "web-0.9.0-legacy")
-            .json(&serde_json::json!({ "target": "/api/v1/events" }))
-            .send()
-            .await
-            .expect("socket-ticket request");
-        assert_eq!(ticket.status(), StatusCode::OK);
-        let issued: SocketTicketResponse = ticket.json().await.expect("ticket body");
-        assert!(!issued.ticket.is_empty());
-        assert_eq!(
-            state.inner.plaintext_deprecations.load(Ordering::Relaxed),
-            2
-        );
-        assert_eq!(
-            state.inner.last_plaintext_build.lock().as_deref(),
-            Some("web-0.9.0-legacy")
-        );
-        server.abort();
-    }
-
-    #[tokio::test]
     async fn a_relay_requiring_e2e_refuses_plaintext_with_a_typed_error() {
         let state = test_state(vec![]);
-        state.set_require_e2e(true);
         let (_generation, mut notices, _grants) =
             state.register_control_channel("strict-machine".into());
         let device_token = "strict-device-token";
@@ -11472,10 +9019,6 @@ pub(crate) mod tests {
         assert!(
             notices.try_recv().is_err(),
             "a refused plaintext request must never open a data channel"
-        );
-        assert_eq!(
-            state.inner.plaintext_deprecations.load(Ordering::Relaxed),
-            0
         );
 
         // Only `e2e=1` is admissible on the allocation route.
@@ -11736,164 +9279,6 @@ pub(crate) mod tests {
         assert!(!rx.try_recv().expect("plain notice").opaque);
     }
 
-    #[tokio::test]
-    async fn test_relay_browser_ws_terminal_bridge_success() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        // Retain the state handle so the test can seed the device-token cache: the
-        // bridge under test is the WebSocket upgrade, not ticket authorization.
-        let state = test_state(vec!["test-machine-token".to_string()]);
-        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let (mut control, auth) =
-            authenticate(&base, &identity(12, "browser-machine"), false, false).await;
-        assert!(auth.success);
-        // An acknowledged control operation is the registration barrier.
-        allocate(&mut control).await;
-        state.register_device_token("browser-machine", "test-device-token");
-        let response = reqwest::Client::new()
-            .post(format!(
-                "{}/host/browser-machine/api/v1/socket-ticket",
-                base.replace("ws://", "http://")
-            ))
-            .header("authorization", "Bearer test-device-token")
-            .timeout(Duration::from_secs(5))
-            .header("content-type", "application/json")
-            .body(r#"{"target":"/api/v1/terminal/t1"}"#)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let ticket: SocketTicketResponse =
-            serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
-        for query in [
-            String::new(),
-            "?token=permanent".into(),
-            format!("?ticket={}&access_token=permanent", ticket.ticket),
-        ] {
-            let error = tokio_tungstenite::connect_async(format!(
-                "{base}/host/browser-machine/api/v1/terminal/t1{query}"
-            ))
-            .await
-            .unwrap_err();
-            assert!(
-                matches!(error, tokio_tungstenite::tungstenite::Error::Http(r) if r.status() == StatusCode::UNAUTHORIZED)
-            );
-        }
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let gateway = async {
-            let (tcp, _) = listener.accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_hdr_async(
-                tcp,
-                crate::remote::InspectHandshake(
-                    |request: &tokio_tungstenite::tungstenite::handshake::server::Request| {
-                        assert_eq!(request.uri().path(), "/api/v1/terminal/t1");
-                        assert_eq!(
-                            request.uri().query(),
-                            Some("daemonEpoch=9007199254740993&afterSequence=18446744073709551615")
-                        );
-                        assert_eq!(
-                            request.headers()["authorization"],
-                            "Bearer test-device-token"
-                        );
-                    },
-                ),
-            )
-            .await
-            .unwrap();
-            for expected in [
-                TMessage::Text("input".into()),
-                TMessage::Binary(vec![0, 1, 255].into()),
-                TMessage::Ping(vec![7].into()),
-            ] {
-                assert_eq!(ws.next().await.unwrap().unwrap(), expected);
-                ws.send(match expected {
-                    TMessage::Ping(bytes) => TMessage::Pong(bytes),
-                    other => other,
-                })
-                .await
-                .unwrap();
-            }
-            // Consume any forwarded pong before the close frame.
-            loop {
-                match ws.next().await.unwrap().unwrap() {
-                    TMessage::Close(_) => {
-                        ws.flush().await.unwrap();
-                        break;
-                    }
-                    TMessage::Pong(_) => {}
-                    other => panic!("unexpected frame: {other:?}"),
-                }
-            }
-        };
-        let daemon = async {
-            let notice: IncomingSessionNotice = receive_json(&mut control).await;
-            let (mut data, _) = tokio_tungstenite::connect_async(format!(
-                "{base}/tunnel/data/{}",
-                notice.session_id
-            ))
-            .await
-            .unwrap();
-            let tcp = tokio::net::TcpStream::connect(address).await.unwrap();
-            let (mut read, mut write) = tcp.into_split();
-            let mut buffer = [0; 8192];
-            loop {
-                tokio::select! {
-                    frame = data.next() => match frame {
-                        Some(Ok(TMessage::Binary(bytes))) => write.write_all(&bytes).await.unwrap(),
-                        Some(Ok(TMessage::Close(_))) => { data.flush().await.unwrap(); break; },
-                        None => break,
-                        Some(Ok(_)) => {},
-                        Some(Err(error)) => panic!("data channel failed: {error}"),
-                    },
-                    count = read.read(&mut buffer) => {
-                        let count = count.unwrap();
-                        if count == 0 { data.close(None).await.unwrap(); break; }
-                        data.send(TMessage::Binary(buffer[..count].to_vec().into())).await.unwrap();
-                    }
-                }
-            }
-        };
-        let browser = async {
-            let url = format!(
-                "{base}/host/browser-machine/api/v1/terminal/t1?ticket={}&daemonEpoch=9007199254740993&afterSequence=18446744073709551615",
-                ticket.ticket
-            );
-            let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-            let error = tokio_tungstenite::connect_async(&url).await.unwrap_err();
-            assert!(
-                matches!(error, tokio_tungstenite::tungstenite::Error::Http(r) if r.status() == StatusCode::UNAUTHORIZED)
-            );
-            for frame in [
-                TMessage::Text("input".into()),
-                TMessage::Binary(vec![0, 1, 255].into()),
-                TMessage::Ping(vec![7].into()),
-            ] {
-                ws.send(frame.clone()).await.unwrap();
-                let expected = match frame {
-                    TMessage::Ping(bytes) => TMessage::Pong(bytes),
-                    other => other,
-                };
-                assert_eq!(ws.next().await.unwrap().unwrap(), expected);
-            }
-            ws.close(None).await.unwrap();
-            let mut observed_close = false;
-            while let Some(frame) = ws.next().await {
-                if matches!(frame.unwrap(), TMessage::Close(_)) {
-                    observed_close = true;
-                    break;
-                }
-            }
-            assert!(observed_close, "browser EOF is not a close acknowledgement");
-            eprintln!("Q4 browser close acknowledgement observed=true");
-        };
-        timeout(Duration::from_secs(5), async {
-            tokio::join!(browser, daemon, gateway);
-        })
-        .await
-        .unwrap();
-        server.abort();
-    }
-
     #[test]
     fn coordinator_pairs_through_relay_to_real_gateway() {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -11948,13 +9333,21 @@ pub(crate) mod tests {
                 .timeout(Duration::from_secs(5))
                 .build()
                 .unwrap();
+            let client_pubkey = crate::ipc::run_blocking(|| {
+                crate::paired_host::secure_http::client_attach_public_key()
+                    .map_err(|error| crate::ipc::IpcError::internal(error.code))
+            })
+            .await
+            .unwrap();
             let url = format!("{}/api/v1/pair/exchange", base.replace("ws://", "http://"));
             let response = http
                 .post(&url)
                 .header("content-type", "application/json")
                 .body(
                     serde_json::json!({
-                        "code": session.pairing_token, "deviceName": "real browser"
+                        "code": session.pairing_token,
+                        "deviceName": "real browser",
+                        "attachPublicKey": client_pubkey,
                     })
                     .to_string(),
                 )
@@ -11968,42 +9361,42 @@ pub(crate) mod tests {
             assert!(body["displayName"]
                 .as_str()
                 .is_some_and(|name| !name.is_empty()));
+            let attach = crate::paired_host::inventory::HostAttach {
+                machine_attach_public_key: body["machineAttachPublicKey"]
+                    .as_str()
+                    .expect("machineAttachPublicKey")
+                    .to_owned(),
+                enrollment_epoch: body["enrollmentEpoch"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            };
             let device = state
                 .auth_manager
                 .validate_token(body["token"].as_str().unwrap())
                 .unwrap();
             assert_eq!(device.name, "real browser");
-            // Given a completed exchange, only its issued device token may get tickets.
+            let relay_http = base.replace("ws://", "http://");
+            // Given a completed exchange, only its issued device token may allocate E2E attach sessions.
             for (token, expected) in [
                 ("unissued-device-token", StatusCode::UNAUTHORIZED),
                 (body["token"].as_str().unwrap(), StatusCode::OK),
             ] {
-                // When requesting a socket ticket through the public HTTP surface.
-                let ticket = http
-                    .post(format!(
-                        "{}/host/real-gateway/api/v1/socket-ticket",
-                        base.replace("ws://", "http://")
-                    ))
+                let allocated = http
+                    .post(format!("{relay_http}/api/v1/attach/session?e2e=1"))
                     .bearer_auth(token)
-                    .header("content-type", "application/json")
-                    .body(r#"{"target":"/api/v1/events"}"#)
+                    .json(&serde_json::json!({"machineId": "real-gateway"}))
                     .send()
                     .await
                     .unwrap();
-                // Then issuance reflects the authenticated device identity.
-                assert_eq!(ticket.status(), expected);
+                assert_eq!(allocated.status(), expected);
             }
             assert!(state
                 .auth_manager
                 .exchange_pairing_code(&session.pairing_token, "replay")
                 .is_err());
 
-            // The auditor's F10 requirement: issuance alone is not end-to-end. Carry the
-            // paired device credential through an actual authenticated terminal attachment
-            // over the relay and prove real bytes flow from the real gateway's PTY.
             let device_token = body["token"].as_str().unwrap().to_owned();
-            // Spawn a real PTY on the real gateway's terminal service, in a real worktree.
-
             registry_handle
                 .register("e2e-workspace", workspace.path())
                 .expect("register workspace");
@@ -12021,57 +9414,6 @@ pub(crate) mod tests {
                 .spawn_in_worktree(command, 80, 24, &manager, workspace.path())
                 .expect("real gateway PTY session");
 
-            let ticket = http
-                .post(format!(
-                    "{}/host/real-gateway/api/v1/socket-ticket",
-                    base.replace("ws://", "http://")
-                ))
-                .bearer_auth(&device_token)
-                .header("content-type", "application/json")
-                .body(format!(r#"{{"target":"/api/v1/terminal/{session_id}"}}"#))
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(ticket.status(), StatusCode::OK);
-            let ticket: SocketTicketResponse =
-                serde_json::from_slice(&ticket.bytes().await.unwrap()).unwrap();
-
-            // Declare desktop selection as a different session to test that unselected sessions are rejected.
-            state.set_active_selection(crate::remote::RemoteActiveDesktopSelection {
-                workspace_id: None,
-                worktree_slug: None,
-                worktree_label: None,
-                session_id: Some("different-session".into()),
-                ..Default::default()
-            });
-
-            // The gateway attaches only the active desktop session. A valid ticket for a
-            // non-selected session therefore carries no terminal data: the relay completes the
-            // upgrade before it learns the upstream verdict, so the stream is torn down instead
-            // of serving output. Assert no payload is delivered rather than asserting on the
-            // handshake result, which is a relay-proxy implementation detail.
-            {
-                use futures_util::StreamExt;
-                if let Ok((mut refused, _)) = tokio_tungstenite::connect_async(format!(
-                    "{base}/host/real-gateway/api/v1/terminal/{session_id}?ticket={}",
-                    ticket.ticket
-                ))
-                .await
-                {
-                    let delivered = timeout(Duration::from_secs(5), refused.next())
-                        .await
-                        .unwrap();
-                    assert!(
-                        matches!(
-                            delivered,
-                            None | Some(Err(_)) | Some(Ok(TMessage::Close(_)))
-                        ),
-                        "non-selected terminal must close, not merely remain silent: {delivered:?}"
-                    );
-                }
-            }
-
-            // Declare the desktop selection exactly as the real desktop does.
             state.set_active_selection(crate::remote::RemoteActiveDesktopSelection {
                 workspace_id: None,
                 worktree_slug: None,
@@ -12080,33 +9422,27 @@ pub(crate) mod tests {
                 ..Default::default()
             });
 
-            // The first ticket was consumed by the refused attempt, so mint a fresh one.
-            let ticket = http
-                .post(format!(
-                    "{}/host/real-gateway/api/v1/socket-ticket",
-                    base.replace("ws://", "http://")
-                ))
-                .bearer_auth(&device_token)
-                .header("content-type", "application/json")
-                .body(format!(r#"{{"target":"/api/v1/terminal/{session_id}"}}"#))
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(ticket.status(), StatusCode::OK);
-            let ticket: SocketTicketResponse =
-                serde_json::from_slice(&ticket.bytes().await.unwrap()).unwrap();
-
-            // A single-use ticket authorizes the upgrade; the permanent token never
-            // appears in the WebSocket URL.
-            let (mut terminal_socket, _) = tokio_tungstenite::connect_async(format!(
-                "{base}/host/real-gateway/api/v1/terminal/{session_id}?ticket={}",
-                ticket.ticket
-            ))
+            let target = crate::paired_host::secure_http::SecureTarget {
+                http: &http,
+                host_id: &format!("{relay_http}/host/real-gateway"),
+                generation: 1,
+                relay_origin: &relay_http,
+                machine_id: "real-gateway",
+                display_label: "real-gateway",
+                ssh_host_id: None,
+                attach: &attach,
+                bearer: &device_token,
+                published_origins: &[],
+                session_kind: SessionKind::Http,
+            };
+            let mut terminal_socket = crate::paired_host::secure_http::open_secure_websocket(
+                &target,
+                &format!("/api/v1/terminal/{session_id}"),
+                tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default(),
+            )
             .await
-            .expect("authenticated terminal attachment over relay");
+            .expect("authenticated E2E terminal attachment over relay");
 
-            // Drive the real PTY and await its echo instead of sleeping: the shell must
-            // return the marker we wrote through the relay-proxied socket.
             use futures_util::{SinkExt, StreamExt};
             #[cfg(not(windows))]
             terminal_socket
@@ -12116,7 +9452,6 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
 
-            // Startup and live cursor queries must both arrive through the real socket.
             #[cfg(windows)]
             let mut answered_queries = 0usize;
 
@@ -12129,9 +9464,6 @@ pub(crate) mod tests {
 
                             #[cfg(windows)]
                             {
-                                // Counted cumulatively and never erased: the daemon already answers
-                                // ConPTY's ESC[6n], so once the query appears we only send the test
-                                // command (without writing a duplicate CPR into the shell).
                                 let queries = seen.matches("\x1b[6n").count();
                                 while answered_queries < queries {
                                     terminal_socket
@@ -12161,16 +9493,8 @@ pub(crate) mod tests {
             .expect("terminal output arrived before the deadline");
             assert!(
                 echoed,
-                "real PTY output must traverse the relay to the paired browser"
+                "real PTY output must traverse the E2E relay to the paired client"
             );
-
-            // A single-use ticket must not authorize a second attachment.
-            assert!(tokio_tungstenite::connect_async(format!(
-                "{base}/host/real-gateway/api/v1/terminal/{session_id}?ticket={}",
-                ticket.ticket
-            ))
-            .await
-            .is_err());
 
             terminal_socket.close(None).await.unwrap();
         }))
@@ -12211,12 +9535,6 @@ pub(crate) mod tests {
                 "pairing-secret-one",
                 "/api/v1/pair/exchange",
                 serde_json::json!({"pin":"123456"}),
-            ),
-            (
-                "234567",
-                "pairing-secret-two",
-                "/host/pair-machine/api/v1/pair/exchange",
-                serde_json::json!({"pairingToken":"pairing-secret-two"}),
             ),
             (
                 "345678",
@@ -12384,167 +9702,6 @@ pub(crate) mod tests {
             // Then the registration is rejected.
             assert!(result.is_err(), "accepted {token}");
         }
-    }
-
-    #[tokio::test]
-    async fn routes_session_when_path_is_colon_scoped() {
-        // Given a valid scoped session path and an offline machine.
-        let state = test_state(vec![]);
-        let path = "session/workspace:session-1";
-        let request = Request::builder()
-            .uri(format!("/host/machine/api/v1/{path}"))
-            .body(Body::empty())
-            .unwrap();
-        // When proxying the session request.
-        let result = host_http_handler(
-            State(state),
-            AxumPath(("machine".into(), path.into())),
-            None,
-            request,
-        )
-        .await;
-        // Then routing succeeds and the offline machine is reported, not forbidden.
-        assert_eq!(result.unwrap().status(), StatusCode::NOT_FOUND);
-    }
-
-    #[test]
-    fn a_reference_chat_read_admits_every_field_the_host_declares() {
-        // The host's own `ReferenceChatReadQuery` declares these; every reference-chat read
-        // route deserializes it, so the relay must not refuse a query the host accepts.
-        let query = "hostId=local&ownerId=owner&epoch=1&backendSessionId=s&providerSessionId=p\
-                     &registryId=codex&limit=50&cursor=3&cursorStream=codex-transcript:abc";
-        for suffix in ["history", "screen", "prompt", "files/attachment-1"] {
-            let path = format!("reference-chat/session-1/{suffix}");
-            assert!(
-                validate_http_query(&path, Some(query)).is_ok(),
-                "{path} must admit every field the host's read query declares"
-            );
-            assert!(
-                validate_http_query(&path, Some("repoPath=/etc/passwd")).is_err(),
-                "{path} must still refuse a field the contract does not define"
-            );
-        }
-    }
-
-    #[test]
-    fn the_payload_allowlist_admits_only_the_fields_the_handler_reads() {
-        let path = "reference-chat/session-1/payload";
-        let identity = "hostId=local&ownerId=owner&epoch=1&backendSessionId=s&providerSessionId=p&registryId=codex&ref=payload-ref";
-        assert!(
-            validate_http_query(path, Some(identity)).is_ok(),
-            "the payload handler reads the target fence and ref"
-        );
-        for extra in [
-            "limit=50",
-            "cursor=3",
-            "cursorStream=codex-transcript:abc",
-            "after=%7B%7D",
-        ] {
-            let query = format!("{identity}&{extra}");
-            assert!(
-                validate_http_query(path, Some(&query)).is_err(),
-                "{extra} is not read by the payload handler"
-            );
-        }
-    }
-
-    /// Widening the allowlist changes the response SHAPE, never the admission decisions.
-    #[test]
-    fn the_reference_chat_allowlist_still_refuses_what_it_always_refused() {
-        let path = "reference-chat/session-1/screen";
-        // A field the contract does not define.
-        assert_eq!(
-            validate_http_query(path, Some("repoPath=/etc/passwd")),
-            Err(StatusCode::BAD_REQUEST)
-        );
-        // A field with no `=`.
-        assert_eq!(
-            validate_http_query(path, Some("ownerId=owner&epoch")),
-            Err(StatusCode::BAD_REQUEST)
-        );
-        // A bad `%` escape.
-        assert_eq!(
-            validate_http_query(path, Some("ownerId=%GG")),
-            Err(StatusCode::BAD_REQUEST)
-        );
-        // The same field twice.
-        assert_eq!(
-            validate_http_query(path, Some("ownerId=a&ownerId=b")),
-            Err(StatusCode::BAD_REQUEST)
-        );
-        // An oversized query.
-        let oversized = format!("ownerId={}", "a".repeat(17 * 1024));
-        assert_eq!(
-            validate_http_query(path, Some(&oversized)),
-            Err(StatusCode::BAD_REQUEST)
-        );
-        // A control character in a value.
-        assert_eq!(
-            validate_http_query(path, Some("ownerId=%00")),
-            Err(StatusCode::BAD_REQUEST)
-        );
-        // The frozen route table still denies everything outside it.
-        assert!(!allowed_http_route(
-            &Method::GET,
-            "reference-chat/session-1"
-        ));
-        assert!(!allowed_http_route(
-            &Method::GET,
-            "reference-chat/session-1/secret"
-        ));
-    }
-
-    #[tokio::test]
-    async fn a_refused_query_answers_with_the_machine_envelope() {
-        // A bare `StatusCode` error becomes a bodyless 400, which is what a caller on this
-        // surface must never see.
-        let state = test_state(vec![]);
-        let path = "reference-chat/session-1/screen";
-        let request = Request::builder()
-            .uri(format!("/host/machine/api/v1/{path}?repoPath=/etc/passwd"))
-            .body(Body::empty())
-            .unwrap();
-        let response = host_http_handler(
-            State(state),
-            AxumPath(("machine".into(), path.into())),
-            None,
-            request,
-        )
-        .await
-        .expect("a refused query is a response, not a bare status");
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let body = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
-        let parsed: serde_json::Value =
-            serde_json::from_slice(&body).expect("the refusal carries a JSON envelope");
-        assert_eq!(parsed["error"]["code"].as_str(), Some("INVALID_REQUEST"));
-        assert_eq!(parsed["error"]["retryable"].as_bool(), Some(false));
-        assert!(parsed["error"]["message"]
-            .as_str()
-            .is_some_and(|m| !m.is_empty()));
-    }
-
-    /// F-5: the machine envelope is the reference-chat batch's contract only. Every other
-    /// route keeps the parent's bodyless 400, which is the shape the machine's own handlers
-    /// still answer for the same malformed query.
-    #[tokio::test]
-    async fn a_refused_query_outside_reference_chat_stays_a_bodyless_400() {
-        let state = test_state(vec![]);
-        let path = "fs/directories";
-        let request = Request::builder()
-            .uri(format!("/host/machine/api/v1/{path}?repoPath=/etc/passwd"))
-            .body(Body::empty())
-            .unwrap();
-        let result = host_http_handler(
-            State(state),
-            AxumPath(("machine".into(), path.into())),
-            None,
-            request,
-        )
-        .await;
-        let Err(status) = result else {
-            panic!("a non-reference-chat refusal must not carry the machine envelope");
-        };
-        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[test]
@@ -12774,7 +9931,9 @@ pub(crate) mod tests {
 
     async fn allocate(socket: &mut TestSocket) -> IncomingSessionNotice {
         socket
-            .send(TMessage::Text(r#"{"type":"AllocateSession"}"#.into()))
+            .send(TMessage::Text(
+                r#"{"type":"AllocateSession","opaque":true}"#.into(),
+            ))
             .await
             .unwrap();
         receive_json(socket).await
@@ -12998,7 +10157,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
         let (mut client, _) =
-            tokio_tungstenite::connect_async(format!("{base}/tunnel/client/{}", notice.session_id))
+            tokio_tungstenite::connect_async(format!("{base}/tunnel/opaque/{}", notice.session_id))
                 .await
                 .unwrap();
         client
@@ -13131,7 +10290,7 @@ pub(crate) mod tests {
                 if response.status() == StatusCode::UNAUTHORIZED)
             );
         }
-        for path in ["control", "data/unknown", "client/unknown"] {
+        for path in ["control", "data/unknown", "opaque/unknown"] {
             let error = tokio_tungstenite::connect_async(format!("{base}/tunnel/{path}"))
                 .await
                 .unwrap_err();
@@ -13144,7 +10303,7 @@ pub(crate) mod tests {
 
         let (base, server) = spawn_test_relay().await;
         for _ in 0..ADMISSION_ATTEMPTS_PER_WINDOW {
-            let error = tokio_tungstenite::connect_async(format!("{base}/tunnel/client/unknown"))
+            let error = tokio_tungstenite::connect_async(format!("{base}/tunnel/opaque/unknown"))
                 .await
                 .unwrap_err();
             assert!(
@@ -13191,10 +10350,10 @@ pub(crate) mod tests {
         let state = test_state(vec![]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
         let (_generation, mut notices, _grants) = state.register_control_channel("lonely".into());
-        assert!(state.notify_incoming_session("lonely", "lonely-session"));
+        assert!(state.issue_session("lonely", "lonely-session", None, true));
         notices.try_recv().unwrap();
         let (mut client, _) =
-            tokio_tungstenite::connect_async(format!("{base}/tunnel/client/lonely-session"))
+            tokio_tungstenite::connect_async(format!("{base}/tunnel/opaque/lonely-session"))
                 .await
                 .unwrap();
         // Paused time auto-advances to the pairing deadline once every task is idle.
@@ -13208,10 +10367,10 @@ pub(crate) mod tests {
         let state = test_state(vec![]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
         let (_generation, mut notices, _grants) = state.register_control_channel("aging".into());
-        assert!(state.notify_incoming_session("aging", "aging-session"));
+        assert!(state.issue_session("aging", "aging-session", None, true));
         notices.try_recv().unwrap();
         let (mut client, _) =
-            tokio_tungstenite::connect_async(format!("{base}/tunnel/client/aging-session"))
+            tokio_tungstenite::connect_async(format!("{base}/tunnel/opaque/aging-session"))
                 .await
                 .unwrap();
         let (mut data, _) =
@@ -13228,57 +10387,6 @@ pub(crate) mod tests {
         assert_close(&mut client, 1001, "session lifetime exceeded").await;
         server.abort();
     }
-
-    #[tokio::test]
-    async fn a_browser_socket_whose_host_goes_away_is_closed_with_a_reason() {
-        let state = test_state(vec![]);
-        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let (_generation, mut notices, _grants) =
-            state.register_control_channel("browser-machine".into());
-        let ticket = issue_test_ticket(&state, "/api/v1/events").await;
-        let browser = tokio::spawn({
-            let base = base.clone();
-            async move {
-                tokio_tungstenite::connect_async(format!(
-                    "{base}/host/browser-machine/api/v1/events?ticket={}",
-                    ticket.ticket
-                ))
-                .await
-                .unwrap()
-                .0
-            }
-        });
-        let notice = timeout(Duration::from_secs(5), notices.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        let (mut data, _) =
-            tokio_tungstenite::connect_async(format!("{base}/tunnel/data/{}", notice.session_id))
-                .await
-                .unwrap();
-        let mut browser = browser.await.unwrap();
-        // The relay's inner WebSocket upgrade reaches the host; the host then goes away.
-        let upgrade = timeout(Duration::from_secs(5), data.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(upgrade
-            .into_data()
-            .starts_with(b"GET /api/v1/events HTTP/1.1\r\n"));
-        data.close(None).await.unwrap();
-        timeout(
-            Duration::from_secs(5),
-            assert_close(&mut browser, 1011, "host disconnected"),
-        )
-        .await
-        .unwrap();
-        server.abort();
-    }
-
-    // `FERRYX_RELAY_WS_SPLICE` is process-global: splice tests hold this for reading, and the
-    // kill-switch test holds it for writing while it flips the variable.
-    static WS_SPLICE_ENV_LOCK: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
     /// A token-mode control socket that announces "browser-machine" and advertises
     /// `capabilities` (nothing when `None`). Registered once it returns.
@@ -13301,12 +10409,6 @@ pub(crate) mod tests {
         control
     }
 
-    /// The browser's bridge socket to "browser-machine" at `path`.
-    async fn connect_browser(base: &str, path: &str, ticket: &str) -> TestSocket {
-        let url = format!("{base}/host/browser-machine{path}?ticket={ticket}");
-        tokio_tungstenite::connect_async(url).await.unwrap().0
-    }
-
     /// The next message other than keepalives.
     async fn next_bridge_message(socket: &mut TestSocket) -> TMessage {
         loop {
@@ -13321,336 +10423,19 @@ pub(crate) mod tests {
         }
     }
 
-    fn bridge_ready(ready: bool, status: Option<u16>) -> WsBridgeReady {
-        WsBridgeReady {
-            v: WS_BRIDGE_VERSION,
-            ready,
-            status,
-        }
-    }
-
-    /// Plays a ws-bridge daemon for the next session notice: checks the relay's
-    /// `WsBridgeOpen` for `target`, answers `ready` and returns the data half and session id.
-    async fn accept_ws_bridge(
-        base: &str,
-        control: &mut TestSocket,
-        target: &str,
-        ready: WsBridgeReady,
-    ) -> (TestSocket, String) {
-        let notice: IncomingSessionNotice = receive_json(control).await;
-        assert!(notice.ws_bridge && !notice.opaque, "{notice:?}");
-        let (mut data, _) =
-            tokio_tungstenite::connect_async(format!("{base}/tunnel/data/{}", notice.session_id))
-                .await
-                .unwrap();
-        let open = next_bridge_message(&mut data).await;
-        let open: WsBridgeOpen = serde_json::from_str(open.to_text().unwrap()).unwrap();
-        assert_eq!(
-            open,
-            WsBridgeOpen {
-                v: WS_BRIDGE_VERSION,
-                target: target.into(),
-                authorization: "Bearer test-device-token".into(),
-            }
-        );
-        let answer = serde_json::to_string(&ready).unwrap();
-        data.send(TMessage::Text(answer.into())).await.unwrap();
-        (data, notice.session_id)
-    }
-
-    /// Opens a browser bridge at `path` against a ws-bridge daemon that answers `ready`.
-    async fn open_ws_bridge(
-        state: &RelayState,
-        base: &str,
-        control: &mut TestSocket,
-        path: &str,
-        ready: WsBridgeReady,
-    ) -> (TestSocket, TestSocket, String) {
-        let ticket = issue_test_ticket(state, path).await;
-        let (browser, (data, session_id)) = tokio::join!(
-            connect_browser(base, path, &ticket.ticket),
-            accept_ws_bridge(base, control, path, ready),
-        );
-        (browser, data, session_id)
-    }
-
-    /// Plays a legacy daemon for the next notice on a duplex bridge: the data half receives the
-    /// relay's inner WebSocket upgrade for `path`.
-    async fn expect_duplex_upgrade(base: &str, notice: IncomingSessionNotice, path: &str) {
-        assert!(!notice.ws_bridge && !notice.opaque, "{notice:?}");
-        let (mut data, _) =
-            tokio_tungstenite::connect_async(format!("{base}/tunnel/data/{}", notice.session_id))
-                .await
-                .unwrap();
-        let upgrade = next_bridge_message(&mut data).await.into_data();
-        assert!(upgrade.starts_with(format!("GET {path} HTTP/1.1\r\n").as_bytes()));
-    }
-
-    #[tokio::test]
-    async fn ws_bridge_session_splices_frames_end_to_end() {
-        let _env = WS_SPLICE_ENV_LOCK.read().await;
-        let state = test_state(vec!["test-machine-token".into()]);
-        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let mut control = bridge_control(&base, Some("futureCapV9, wsBridgeV1, wsBridgeV2")).await;
-        assert!(state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_BATCHED_CAPABILITY));
-        let path = "/api/v1/terminal/t1";
-        let (mut browser, mut data, _) =
-            open_ws_bridge(&state, &base, &mut control, path, bridge_ready(true, None)).await;
-        for frame in [
-            TMessage::Text("input".into()),
-            TMessage::Binary(vec![0, 1, 255].into()),
-        ] {
-            browser.send(frame.clone()).await.unwrap();
-            assert_eq!(next_bridge_message(&mut data).await, frame);
-            data.send(frame.clone()).await.unwrap();
-            assert_eq!(next_bridge_message(&mut browser).await, frame);
-        }
-        let close = tokio_tungstenite::tungstenite::protocol::CloseFrame {
-            code: 4001.into(),
-            reason: "bye".into(),
-        };
-        data.send(TMessage::Close(Some(close))).await.unwrap();
-        timeout(
-            Duration::from_secs(5),
-            assert_close(&mut browser, 4001, "bye"),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            state.inner.duplex_bridges.load(Ordering::Relaxed),
-            0,
-            "a ws-bridge session never runs the duplex WebSocket client"
-        );
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn legacy_daemon_keeps_duplex_bridge() {
-        let _env = WS_SPLICE_ENV_LOCK.read().await;
-        let state = test_state(vec!["test-machine-token".into()]);
-        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let mut control = bridge_control(&base, None).await;
-        assert!(!state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_BATCHED_CAPABILITY));
-        let ticket = issue_test_ticket(&state, "/api/v1/events").await;
-        let (_browser, ()) = tokio::join!(
-            connect_browser(&base, "/api/v1/events", &ticket.ticket),
-            async {
-                let notice = receive_json(&mut control).await;
-                expect_duplex_upgrade(&base, notice, "/api/v1/events").await;
-            },
-        );
-        assert_eq!(state.inner.duplex_bridges.load(Ordering::Relaxed), 1);
-        server.abort();
-    }
-
-    /// The web client (since v2026.1214.1) asks every gateway terminal socket for sequenced
-    /// input with `inputAck=1`. The relay must admit the key and pass it on: a host without
-    /// `inputAckV1` ignores it, and refusing it here fails every browser terminal before the
-    /// upgrade.
-    #[tokio::test]
-    async fn web_client_terminal_query_reaches_a_legacy_daemon_with_input_ack() {
-        let _env = WS_SPLICE_ENV_LOCK.read().await;
-        let state = test_state(vec!["test-machine-token".into()]);
-        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let mut control = bridge_control(&base, None).await;
-        let path = "/api/v1/terminal/t1";
-        let ticket = issue_test_ticket(&state, path).await;
-        let query = "render=grid&cols=80&rows=24&inputAck=1";
-        let url = format!(
-            "{base}/host/browser-machine{path}?ticket={}&{query}",
-            ticket.ticket
-        );
-        let (_browser, ()) = tokio::join!(
-            async { tokio_tungstenite::connect_async(url).await.unwrap().0 },
-            async {
-                let notice = receive_json(&mut control).await;
-                expect_duplex_upgrade(&base, notice, &format!("{path}?{query}")).await;
-            },
-        );
-        server.abort();
-    }
-
-    /// A released daemon (v2026.1216.1) advertises `wsBridgeV1` without the batched bridge.
-    #[tokio::test]
-    async fn unbatched_ws_bridge_v1_daemon_keeps_duplex_bridge() {
-        let _env = WS_SPLICE_ENV_LOCK.read().await;
-        let state = test_state(vec!["test-machine-token".into()]);
-        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITY)).await;
-        assert!(state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_CAPABILITY));
-        assert!(!state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_BATCHED_CAPABILITY));
-        let ticket = issue_test_ticket(&state, "/api/v1/terminal/t1").await;
-        let (_browser, ()) = tokio::join!(
-            connect_browser(&base, "/api/v1/terminal/t1", &ticket.ticket),
-            async {
-                let notice = receive_json(&mut control).await;
-                expect_duplex_upgrade(&base, notice, "/api/v1/terminal/t1").await;
-            },
-        );
-        assert_eq!(state.inner.duplex_bridges.load(Ordering::Relaxed), 1);
-        server.abort();
-    }
-
-    /// The batched daemon's header still carries `wsBridgeV1`, so a relay that predates
-    /// `wsBridgeV2` keeps splicing for it, while this relay keys the splice on `wsBridgeV2`.
-    #[tokio::test]
-    async fn batched_daemon_header_splices_here_and_on_a_v1_relay() {
-        let _env = WS_SPLICE_ENV_LOCK.read().await;
-        let state = test_state(vec!["test-machine-token".into()]);
-        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITIES)).await;
-        assert!(state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_CAPABILITY));
-        assert!(state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_BATCHED_CAPABILITY));
-        let path = "/api/v1/terminal/t1";
-        let (mut browser, mut data, _) =
-            open_ws_bridge(&state, &base, &mut control, path, bridge_ready(true, None)).await;
-        data.send(TMessage::Binary(vec![1, 2, 3].into()))
-            .await
-            .unwrap();
-        assert_eq!(
-            next_bridge_message(&mut browser).await,
-            TMessage::Binary(vec![1, 2, 3].into())
-        );
-        assert_eq!(state.inner.duplex_bridges.load(Ordering::Relaxed), 0);
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn ws_splice_kill_switch_keeps_duplex_bridge() {
-        let _env = WS_SPLICE_ENV_LOCK.write().await;
-        let state = test_state(vec!["test-machine-token".into()]);
-        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITIES)).await;
-        assert!(state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_BATCHED_CAPABILITY));
-        let ticket = issue_test_ticket(&state, "/api/v1/events").await;
-        unsafe {
-            std::env::set_var("FERRYX_RELAY_WS_SPLICE", "0");
-        }
-        let (_browser, ()) = tokio::join!(
-            connect_browser(&base, "/api/v1/events", &ticket.ticket),
-            async {
-                let notice = receive_json(&mut control).await;
-                expect_duplex_upgrade(&base, notice, "/api/v1/events").await;
-            },
-        );
-        unsafe {
-            std::env::remove_var("FERRYX_RELAY_WS_SPLICE");
-        }
-        assert_eq!(state.inner.duplex_bridges.load(Ordering::Relaxed), 1);
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn ws_bridge_refusal_closes_browser_with_host_disconnected() {
-        let _env = WS_SPLICE_ENV_LOCK.read().await;
-        let state = test_state(vec!["test-machine-token".into()]);
-        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITIES)).await;
-        let refused = bridge_ready(false, Some(403));
-        let (mut browser, _data, _) =
-            open_ws_bridge(&state, &base, &mut control, "/api/v1/events", refused).await;
-        timeout(
-            Duration::from_secs(5),
-            assert_close(&mut browser, 1011, "host disconnected"),
-        )
-        .await
-        .unwrap();
-        assert_eq!(state.inner.duplex_bridges.load(Ordering::Relaxed), 0);
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn ws_bridge_suspension_closes_with_remote_suspended_reason() {
-        let _env = WS_SPLICE_ENV_LOCK.read().await;
-        let state = test_state(vec!["test-machine-token".into()]);
-        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITIES)).await;
-        let path = "/api/v1/events";
-        let (mut browser, mut data, session_id) =
-            open_ws_bridge(&state, &base, &mut control, path, bridge_ready(true, None)).await;
-        // The splice is live once a frame crosses it.
-        data.send(TMessage::Text("event".into())).await.unwrap();
-        assert_eq!(
-            next_bridge_message(&mut browser).await,
-            TMessage::Text("event".into())
-        );
-        let signal = state
-            .inner
-            .pending_sessions
-            .lock()
-            .get(&session_id)
-            .map(|entry| Arc::clone(&entry.suspension))
-            .expect("a live splice keeps its session registered");
-        signal.send_replace(Some(SUSPENSION_REASON.to_string()));
-        timeout(
-            Duration::from_secs(5),
-            assert_close(&mut browser, 1008, SUSPENSION_REASON),
-        )
-        .await
-        .unwrap();
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn ws_bridge_browser_route_accepts_4mib_message_on_data_half() {
-        let _env = WS_SPLICE_ENV_LOCK.read().await;
-        let state = test_state(vec!["test-machine-token".into()]);
-        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITIES)).await;
-        let path = "/api/v1/browser/b1";
-        let (mut browser, mut data, session_id) =
-            open_ws_bridge(&state, &base, &mut control, path, bridge_ready(true, None)).await;
-        assert_eq!(
-            state.session_data_max_message(&session_id),
-            WS_BRIDGE_DATA_MAX_MESSAGE
-        );
-        let frame: Vec<u8> = (0..WS_BRIDGE_DATA_MAX_MESSAGE)
-            .map(|i| (i % 251) as u8)
-            .collect();
-        data.send(TMessage::Binary(frame.clone().into()))
-            .await
-            .unwrap();
-        assert_eq!(
-            next_bridge_message(&mut browser).await,
-            TMessage::Binary(frame.into())
-        );
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn ws_bridge_terminal_replay_512kib_snapshot_passes() {
-        let _env = WS_SPLICE_ENV_LOCK.read().await;
-        let state = test_state(vec!["test-machine-token".into()]);
-        let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let mut control = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITIES)).await;
-        let path = "/api/v1/terminal/replay";
-        let (mut browser, mut data, _) =
-            open_ws_bridge(&state, &base, &mut control, path, bridge_ready(true, None)).await;
-        // One snapshot message carrying the whole 512 KiB history ring.
-        let snapshot: Vec<u8> = (0..512 * 1024).map(|i| (i % 253) as u8).collect();
-        data.send(TMessage::Binary(snapshot.clone().into()))
-            .await
-            .unwrap();
-        assert_eq!(
-            next_bridge_message(&mut browser).await,
-            TMessage::Binary(snapshot.into())
-        );
-        server.abort();
-    }
-
     #[tokio::test]
     async fn non_bridge_data_half_keeps_64kib_limit() {
         let state = test_state(vec![]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
         let (_generation, mut notices, _grants) = state.register_control_channel("plain".into());
-        assert!(state.notify_incoming_session("plain", "plain-session"));
+        assert!(state.issue_session("plain", "plain-session", None, true));
         assert!(!notices.try_recv().unwrap().ws_bridge);
         assert_eq!(
             state.session_data_max_message("plain-session"),
             MAX_MESSAGE_SIZE
         );
         let (mut client, _) =
-            tokio_tungstenite::connect_async(format!("{base}/tunnel/client/plain-session"))
+            tokio_tungstenite::connect_async(format!("{base}/tunnel/opaque/plain-session"))
                 .await
                 .unwrap();
         let (mut data, _) =
@@ -13686,29 +10471,16 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn capabilities_cleared_on_new_control_generation() {
-        let _env = WS_SPLICE_ENV_LOCK.read().await;
         let state = test_state(vec!["test-machine-token".into()]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
-        let _advertising = bridge_control(&base, Some(DAEMON_WS_BRIDGE_CAPABILITIES)).await;
+        let _advertising =
+            bridge_control(&base, Some(crate::remote::DAEMON_WS_BRIDGE_CAPABILITIES)).await;
         let first = state.inner.control_channels.lock()["browser-machine"].generation;
         assert!(state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_BATCHED_CAPABILITY));
         // The machine reconnects under a new generation that advertises nothing.
-        let (second, mut notices, _grants) =
-            state.register_control_channel("browser-machine".into());
+        let (second, _notices, _grants) = state.register_control_channel("browser-machine".into());
         assert_ne!(second, first);
         assert!(!state.machine_supports("browser-machine", DAEMON_WS_BRIDGE_BATCHED_CAPABILITY));
-        let ticket = issue_test_ticket(&state, "/api/v1/events").await;
-        let (_browser, ()) = tokio::join!(
-            connect_browser(&base, "/api/v1/events", &ticket.ticket),
-            async {
-                let notice = timeout(Duration::from_secs(5), notices.recv())
-                    .await
-                    .unwrap()
-                    .unwrap();
-                expect_duplex_upgrade(&base, notice, "/api/v1/events").await;
-            },
-        );
-        assert_eq!(state.inner.duplex_bridges.load(Ordering::Relaxed), 1);
         server.abort();
     }
 
@@ -13740,10 +10512,10 @@ pub(crate) mod tests {
         let state = test_state(vec![]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
         let (_generation, mut notices, _grants) = state.register_control_channel("burst".into());
-        assert!(state.notify_incoming_session("burst", "burst-session"));
+        assert!(state.issue_session("burst", "burst-session", None, true));
         notices.try_recv().unwrap();
         let (mut client, _) =
-            tokio_tungstenite::connect_async(format!("{base}/tunnel/client/burst-session"))
+            tokio_tungstenite::connect_async(format!("{base}/tunnel/opaque/burst-session"))
                 .await
                 .unwrap();
         let (mut data, _) =
@@ -13784,10 +10556,10 @@ pub(crate) mod tests {
         let state = test_state(vec![]);
         let (base, server) = spawn_test_relay_with_state(state.clone()).await;
         let (_generation, mut notices, _grants) = state.register_control_channel("abrupt".into());
-        assert!(state.notify_incoming_session("abrupt", "abrupt-session"));
+        assert!(state.issue_session("abrupt", "abrupt-session", None, true));
         notices.try_recv().unwrap();
         let (mut client, _) =
-            tokio_tungstenite::connect_async(format!("{base}/tunnel/client/abrupt-session"))
+            tokio_tungstenite::connect_async(format!("{base}/tunnel/opaque/abrupt-session"))
                 .await
                 .unwrap();
         let (mut data, _) =
@@ -13829,7 +10601,9 @@ pub(crate) mod tests {
         .await
         .unwrap();
         control
-            .send(TMessage::Text(r#"{"type":"AllocateSession"}"#.into()))
+            .send(TMessage::Text(
+                r#"{"type":"AllocateSession","opaque":true}"#.into(),
+            ))
             .await
             .unwrap();
         let notice = timeout(Duration::from_secs(5), control.next())
@@ -13842,7 +10616,7 @@ pub(crate) mod tests {
         let session_id = notice.session_id;
 
         let data_url = format!("{base_url}/tunnel/data/{session_id}");
-        let client_url = format!("{base_url}/tunnel/client/{session_id}");
+        let client_url = format!("{base_url}/tunnel/opaque/{session_id}");
 
         // Open the "data" half first (simulating the desktop daemon
         // opening its data channel in response to a control-channel
@@ -13924,7 +10698,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn test_relay_unissued_session_rejected() {
         let (base, server) = spawn_test_relay().await;
-        for half in ["data", "client"] {
+        for half in ["data", "opaque"] {
             let error = tokio_tungstenite::connect_async(format!("{base}/tunnel/{half}/unissued"))
                 .await
                 .unwrap_err();
@@ -13956,10 +10730,10 @@ pub(crate) mod tests {
         assert!(state.notify_incoming_session("tok", "session"));
         rx.try_recv().unwrap();
         state.remove_pending("session", generation);
-        let (_, waiting) = state.reserve_half("session", HalfKind::Client).unwrap();
+        let (_, waiting) = state.reserve_half("session", HalfKind::Internal).unwrap();
         let (_, handoff) = state.reserve_half("session", HalfKind::Data).unwrap();
         assert!(matches!(
-            state.reserve_half("session", HalfKind::Client),
+            state.reserve_half("session", HalfKind::Internal),
             Err(StatusCode::CONFLICT)
         ));
         // The paired "session" above is active and no longer charges the waiting budget.
@@ -15780,9 +12554,9 @@ pub(crate) mod tests {
             Err(mpsc::error::TryRecvError::Empty)
         ));
 
-        // The id minted this way is takeable as HalfKind::Opaque and NOT as a plain client half
+        // The id minted this way is takeable as HalfKind::Opaque and NOT as an internal half
         assert!(matches!(
-            state.reserve_half(session_id, HalfKind::Client),
+            state.reserve_half(session_id, HalfKind::Internal),
             Err(StatusCode::NOT_FOUND)
         ));
         assert!(state.reserve_half(session_id, HalfKind::Opaque).is_ok());
@@ -16272,51 +13046,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// Serves machine-side sessions until the spawned client request settles, classifying each
-    /// proxied request by its request line: the relay's bearer probe
-    /// ([`DEVICE_PROBE_REQUEST_LINE`]) is answered 401 so an account bearer falls through to
-    /// account authorization, and any other request is asserted to be `forwarded_request_line`
-    /// and answered with the scripted status/body.
-    ///
-    /// Terminating on the request itself - never on a sleep, a poll or a fixed session count -
-    /// keeps the fixture deterministic on both paths: with the authorization gate intact the
-    /// request settles right after the probe and no further session exists, while with the gate
-    /// removed the forwarded request is still answered, so the caller's status assertion fails
-    /// on the intended evidence instead of on a client timeout.
-    async fn serve_machine_sessions_until<F>(
-        base: &str,
-        notices: &mut mpsc::Receiver<IncomingSessionNotice>,
-        client_request: &mut F,
-        forwarded_request_line: &str,
-        forwarded_status: StatusCode,
-        forwarded_body: &[u8],
-    ) -> (usize, F::Output)
-    where
-        F: std::future::Future + Unpin,
-    {
-        let mut served = 0usize;
-        loop {
-            tokio::select! {
-                settled = &mut *client_request => return (served, settled),
-                session = next_machine_request(base, notices) => {
-                    let (line, mut data) = session;
-                    if line == DEVICE_PROBE_REQUEST_LINE {
-                        reply_http(&mut data, StatusCode::UNAUTHORIZED, b"").await;
-                    } else {
-                        assert_eq!(
-                            line, forwarded_request_line,
-                            "unexpected request line on the machine side"
-                        );
-                        reply_http(&mut data, forwarded_status, forwarded_body).await;
-                    }
-                    served += 1;
-                }
-            }
-        }
-    }
-
     #[tokio::test]
-    async fn host_proxy_rejects_foreign_account() {
+    async fn attach_session_rejects_foreign_account() {
         let state = test_state(vec![]);
         let (_generation, mut notices, _grants) =
             state.register_control_channel("other-machine".into());
@@ -16338,39 +13069,27 @@ pub(crate) mod tests {
             .timeout(Duration::from_secs(10))
             .build()
             .unwrap();
-        // Spawned so the fixture below can stop the moment the request settles.
-        let mut request = tokio::spawn({
-            let client = client.clone();
-            let url = format!("{http_base}/host/other-machine/api/v1/health");
-            async move { client.get(url).bearer_auth(token).send().await }
-        });
-
-        let (served, settled) = serve_machine_sessions_until(
-            &base,
-            &mut notices,
-            &mut request,
-            "GET /api/v1/health HTTP/1.1",
-            StatusCode::OK,
-            br#"{"status":"healthy"}"#,
-        )
-        .await;
-        assert_eq!(
-            served, 0,
-            "an account session bearer must never reach another account's machine, not even as a device probe"
-        );
-        let response = settled
-            .expect("request task must not panic")
-            .expect("host proxy request must return a response");
+        let response = client
+            .post(format!("{http_base}/api/v1/attach/session?e2e=1"))
+            .bearer_auth(token)
+            .json(&serde_json::json!({ "machineId": "other-machine" }))
+            .send()
+            .await
+            .expect("attach session request must return a response");
 
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
         let body: serde_json::Value = response.json().await.unwrap();
         assert_eq!(body["code"], "MACHINE_NOT_FOUND");
+        assert!(
+            matches!(notices.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "an account session bearer must never reach another account's machine"
+        );
 
         server.abort();
     }
 
     #[tokio::test]
-    async fn host_proxy_rejects_anonymous_on_account_relay() {
+    async fn attach_session_rejects_anonymous_on_account_relay() {
         let state = test_state(vec![]);
         let (_generation, mut notices, _grants) =
             state.register_control_channel("owned-machine".into());
@@ -16393,65 +13112,56 @@ pub(crate) mod tests {
             .build()
             .unwrap();
 
-        // 1. Missing Authorization header completely -> 401 UNAUTHORIZED, with no machine
-        //    session at all: the gate rejects before it opens one.
-        let mut request = tokio::spawn({
-            let client = client.clone();
-            let url = format!("{http_base}/host/owned-machine/api/v1/health");
-            async move { client.get(url).send().await }
-        });
-        let (served, settled) = serve_machine_sessions_until(
-            &base,
-            &mut notices,
-            &mut request,
-            "GET /api/v1/health HTTP/1.1",
-            StatusCode::OK,
-            br#"{"status":"healthy"}"#,
-        )
-        .await;
-        assert_eq!(
-            served, 0,
-            "a request without a bearer must be rejected before any machine session"
-        );
-        let response = settled
-            .expect("request task must not panic")
-            .expect("anonymous host proxy request must return a response");
+        // 1. Missing Authorization header completely -> 401 UNAUTHORIZED, with no machine session.
+        let response = client
+            .post(format!("{http_base}/api/v1/attach/session?e2e=1"))
+            .json(&serde_json::json!({ "machineId": "owned-machine" }))
+            .send()
+            .await
+            .expect("anonymous attach session request must return a response");
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         let body: serde_json::Value = response.json().await.unwrap();
         assert_eq!(body["code"], "UNAUTHORIZED");
-
-        // 2. Invalid/unknown bearer token (neither device token nor account session) -> 401
-        //    UNAUTHORIZED. The bearer may only ever reach the machine as the device probe.
-        let mut request_bad = tokio::spawn({
-            let client = client.clone();
-            let url = format!("{http_base}/host/owned-machine/api/v1/health");
-            async move { client.get(url).bearer_auth("bad-token").send().await }
-        });
-        let (served_bad, settled_bad) = serve_machine_sessions_until(
-            &base,
-            &mut notices,
-            &mut request_bad,
-            "GET /api/v1/health HTTP/1.1",
-            StatusCode::OK,
-            br#"{"status":"healthy"}"#,
-        )
-        .await;
-        assert_eq!(
-            served_bad, 1,
-            "an unknown bearer may only reach the device probe, never a forwarded request"
+        assert!(
+            matches!(notices.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "a request without a bearer must be rejected before any machine session"
         );
-        let response_bad = settled_bad
+
+        // 2. Invalid/unknown bearer token -> 401 UNAUTHORIZED after the device probe.
+        let request_bad = tokio::spawn({
+            let client = client.clone();
+            let url = format!("{http_base}/api/v1/attach/session?e2e=1");
+            async move {
+                client
+                    .post(url)
+                    .bearer_auth("bad-token")
+                    .json(&serde_json::json!({ "machineId": "owned-machine" }))
+                    .send()
+                    .await
+            }
+        });
+        let (line, mut data) = next_machine_request(&base, &mut notices).await;
+        assert_eq!(line, DEVICE_PROBE_REQUEST_LINE);
+        reply_http(&mut data, StatusCode::UNAUTHORIZED, b"").await;
+
+        let response_bad = timeout(Duration::from_secs(5), request_bad)
+            .await
+            .expect("attach session request must settle")
             .expect("request task must not panic")
-            .expect("host proxy request must return a response");
+            .expect("attach session request must return a response");
         assert_eq!(response_bad.status(), StatusCode::UNAUTHORIZED);
         let body_bad: serde_json::Value = response_bad.json().await.unwrap();
         assert_eq!(body_bad["code"], "UNAUTHORIZED");
+        assert!(matches!(
+            notices.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
 
         server.abort();
     }
 
     #[tokio::test]
-    async fn host_proxy_allows_owner() {
+    async fn attach_session_allows_owner() {
         let state = test_state(vec![]);
         let (_generation, mut notices, _grants) =
             state.register_control_channel("owned-machine".into());
@@ -16473,45 +13183,32 @@ pub(crate) mod tests {
             .timeout(Duration::from_secs(10))
             .build()
             .unwrap();
-        let mut request = tokio::spawn({
-            let client = client.clone();
-            let url = format!("{http_base}/host/owned-machine/api/v1/health");
-            async move { client.get(url).bearer_auth(token).send().await }
-        });
-
-        // The owner path serves only the authorized forward (an account session is never used
-        // as a device probe); the served count is deliberately not asserted here so a gate
-        // mutation keeps the reject tests as the only RED evidence.
-        let (_served, settled) = serve_machine_sessions_until(
-            &base,
-            &mut notices,
-            &mut request,
-            "GET /api/v1/health HTTP/1.1",
-            StatusCode::OK,
-            br#"{"status":"healthy"}"#,
-        )
-        .await;
-        let response = settled
-            .expect("request task must not panic")
-            .expect("host proxy request must return a response");
+        let response = client
+            .post(format!("{http_base}/api/v1/attach/session?e2e=1"))
+            .bearer_auth(token)
+            .json(&serde_json::json!({ "machineId": "owned-machine" }))
+            .send()
+            .await
+            .expect("attach session request must return a response");
         assert_eq!(response.status(), StatusCode::OK);
         let body: serde_json::Value = response.json().await.unwrap();
-        assert_eq!(body["status"], "healthy");
+        assert_eq!(body["opaque"], true);
+        let notice = notices.try_recv().expect("must allocate opaque session");
+        assert!(notice.opaque);
+        assert_eq!(notice.session_id, body["sessionId"].as_str().unwrap());
 
         server.abort();
     }
 
     #[tokio::test]
-    async fn host_proxy_allows_authorized_device_token() {
+    async fn attach_session_allows_authorized_device_token() {
         let state = test_state(vec![]);
         let (_generation, mut notices, _grants) =
             state.register_control_channel("owned-machine".into());
         let device_token = "valid-paired-device-token";
-        // Pre-register fresh cached device token in relay state (as happens after pair/exchange or authorize_device_token)
         state.register_device_token("owned-machine", device_token);
 
         let tmp = tempfile::tempdir().unwrap();
-        // Account state has user-1, but no account session token matches the device token
         let account = test_account_state(
             tmp.path(),
             "user-1",
@@ -16528,40 +13225,29 @@ pub(crate) mod tests {
             .timeout(Duration::from_secs(10))
             .build()
             .unwrap();
-        // A cached device token needs no probe: the forwarded request is the only session.
-        let mut request = tokio::spawn({
-            let client = client.clone();
-            let url = format!("{http_base}/host/owned-machine/api/v1/health");
-            async move { client.get(url).bearer_auth(device_token).send().await }
-        });
-
-        let (served, settled) = serve_machine_sessions_until(
-            &base,
-            &mut notices,
-            &mut request,
-            "GET /api/v1/health HTTP/1.1",
-            StatusCode::OK,
-            br#"{"status":"healthy","paired":true}"#,
-        )
-        .await;
-        assert_eq!(
-            served, 1,
-            "a cached device token must authorize without a device probe"
-        );
-        let response = settled
-            .expect("request task must not panic")
-            .expect("host proxy request must return a response");
+        let response = client
+            .post(format!("{http_base}/api/v1/attach/session?e2e=1"))
+            .bearer_auth(device_token)
+            .json(&serde_json::json!({ "machineId": "owned-machine" }))
+            .send()
+            .await
+            .expect("attach session request must return a response");
         assert_eq!(response.status(), StatusCode::OK);
         let body: serde_json::Value = response.json().await.unwrap();
-        assert_eq!(body["status"], "healthy");
-        assert_eq!(body["paired"], true);
+        assert_eq!(body["opaque"], true);
+        let notice = notices.try_recv().expect("must allocate opaque session");
+        assert!(notice.opaque);
+        assert_eq!(notice.session_id, body["sessionId"].as_str().unwrap());
+        assert!(matches!(
+            notices.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
 
         server.abort();
     }
 
     #[tokio::test]
-    async fn host_proxy_device_token_on_offline_machine_is_409_not_401() {
-        // No control channel for owned-machine: the device-token check cannot reach the host.
+    async fn attach_session_device_token_on_offline_machine_is_409_not_401() {
         let state = test_state(vec![]);
         let tmp = tempfile::tempdir().unwrap();
         let account = test_account_state(
@@ -16581,15 +13267,13 @@ pub(crate) mod tests {
             .build()
             .unwrap();
         let response = client
-            .get(format!(
-                "{http_base}/host/owned-machine/api/v1/capabilities"
-            ))
+            .post(format!("{http_base}/api/v1/attach/session?e2e=1"))
             .bearer_auth("paired-device-token")
+            .json(&serde_json::json!({ "machineId": "owned-machine" }))
             .send()
             .await
             .unwrap();
 
-        // An unconfirmed token is not a revoked one: a 401 here would make clients drop it.
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let body: serde_json::Value = response.json().await.unwrap();
         assert_eq!(body["code"], "MACHINE_OFFLINE");
@@ -16598,7 +13282,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn host_proxy_device_token_check_failure_is_502_not_401() {
+    async fn attach_session_device_token_check_failure_is_502_not_401() {
         let state = test_state(vec![]);
         let (_generation, mut notices, _grants) =
             state.register_control_channel("owned-machine".into());
@@ -16621,26 +13305,26 @@ pub(crate) mod tests {
             .unwrap();
         let request = tokio::spawn({
             let client = client.clone();
-            let url = format!("{http_base}/host/owned-machine/api/v1/capabilities");
+            let url = format!("{http_base}/api/v1/attach/session?e2e=1");
             async move {
                 client
-                    .get(url)
+                    .post(url)
                     .bearer_auth("paired-device-token")
+                    .json(&serde_json::json!({ "machineId": "owned-machine" }))
                     .send()
                     .await
             }
         });
 
-        // The host answers the device check with neither a grant nor a refusal.
         let (line, mut data) = next_machine_request(&base, &mut notices).await;
         assert_eq!(line, DEVICE_PROBE_REQUEST_LINE);
         reply_http(&mut data, StatusCode::INTERNAL_SERVER_ERROR, b"").await;
 
         let response = timeout(Duration::from_secs(5), request)
             .await
-            .expect("host proxy request must settle")
+            .expect("attach session request must settle")
             .expect("request task must not panic")
-            .expect("host proxy request must return a response");
+            .expect("attach session request must return a response");
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
         let body: serde_json::Value = response.json().await.unwrap();
         assert_eq!(body["code"], "HOST_UNAVAILABLE");
@@ -17180,42 +13864,22 @@ pub(crate) mod tests {
             .timeout(Duration::from_secs(10))
             .build()
             .unwrap();
-        let mut request = tokio::spawn({
-            let client = client.clone();
-            let url = format!("{http_base}/host/store-error-machine/api/v1/health");
-            async move { client.get(url).bearer_auth(device_token).send().await }
-        });
-        let (served, settled) = serve_machine_sessions_until(
-            &base,
-            &mut notices,
-            &mut request,
-            "GET /api/v1/health HTTP/1.1",
-            StatusCode::OK,
-            br#"{"status":"healthy"}"#,
-        )
-        .await;
-        assert_eq!(
-            served, 0,
+        let response = client
+            .post(format!("{http_base}/api/v1/attach/session?e2e=1"))
+            .bearer_auth(device_token)
+            .json(&serde_json::json!({ "machineId": "store-error-machine" }))
+            .send()
+            .await
+            .expect("attach session request must return a response");
+        assert!(
+            matches!(notices.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
             "an unreadable billing store must not pass as \"not enrolled\""
         );
-        let response = settled
-            .expect("request task must not panic")
-            .expect("proxy request must return a response");
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         let body: serde_json::Value = response.json().await.unwrap();
         assert_eq!(body["code"], "ACCOUNT_ENTITLEMENT_UNAVAILABLE");
 
         server.abort();
-    }
-
-    #[test]
-    fn voice_routes_get_the_voice_body_bound() {
-        // `path` is the `{*path}` wildcard after `/api/v1/`, so that is the form matched.
-        for path in ["voice/transcribe", "voice/speak", "voice/status"] {
-            assert!(voice_http_path(path), "{path}");
-        }
-        assert!(!voice_http_path("/api/v1/voice/transcribe"));
-        assert!(!voice_http_path("voice/other"));
     }
 
     #[test]
@@ -17262,39 +13926,6 @@ pub(crate) mod tests {
             admit("machine-a"),
         );
         assert!(reconnect.is_some_and(|(generation, ..)| generation != first));
-    }
-
-    #[tokio::test]
-    async fn one_machine_cannot_take_every_socket_ticket() {
-        let state = test_state(vec![]);
-        let (_generation, _notices, _grants) =
-            state.register_control_channel("browser-machine".into());
-        for _ in 0..MAX_SOCKET_TICKETS_PER_MACHINE {
-            issue_test_ticket(&state, "/api/v1/events").await;
-        }
-        let mut headers = HeaderMap::new();
-        headers.insert("authorization", "Bearer test-device-token".parse().unwrap());
-        let response = socket_ticket_handler(
-            State(state.clone()),
-            AxumPath("browser-machine".into()),
-            None,
-            headers,
-            Json(serde_json::json!({"target": "/api/v1/events"})),
-        )
-        .await
-        .unwrap();
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let body: serde_json::Value = serde_json::from_slice(
-            &to_bytes(response.into_body(), MAX_MESSAGE_SIZE)
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(body["code"], "RELAY_BUSY");
-        assert_eq!(
-            state.inner.pending_socket_tickets.lock().len(),
-            MAX_SOCKET_TICKETS_PER_MACHINE
-        );
     }
 
     #[tokio::test]
@@ -17412,29 +14043,19 @@ pub(crate) mod tests {
             .build()
             .unwrap();
 
-        let mut request = tokio::spawn({
-            let client = client.clone();
-            let url = format!("{http_base}/host/owned-machine/api/v1/health");
-            async move { client.get(url).bearer_auth(device_token).send().await }
-        });
+        let response = client
+            .post(format!("{http_base}/api/v1/attach/session?e2e=1"))
+            .bearer_auth(device_token)
+            .json(&serde_json::json!({ "machineId": "owned-machine" }))
+            .send()
+            .await
+            .expect("attach session request must return a response");
 
         // The request must be rejected by the relay gate before reaching the machine
-        let (served, settled) = serve_machine_sessions_until(
-            &base,
-            &mut notices,
-            &mut request,
-            "GET /api/v1/health HTTP/1.1",
-            StatusCode::OK,
-            br#"{"status":"healthy"}"#,
-        )
-        .await;
-        assert_eq!(
-            served, 0,
+        assert!(
+            matches!(notices.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
             "a valid device token for a stopped account must be rejected before opening any machine session"
         );
-        let response = settled
-            .expect("request task must not panic")
-            .expect("proxy request must return a response");
         assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
         let body: serde_json::Value = response.json().await.unwrap();
         assert_eq!(body["code"], "REMOTE_SUSPENDED");
@@ -17464,32 +14085,22 @@ pub(crate) mod tests {
             .build()
             .unwrap();
 
-        let mut request = tokio::spawn({
-            let client = client.clone();
-            let url = format!("{http_base}/host/static-machine/api/v1/health");
-            async move { client.get(url).bearer_auth(device_token).send().await }
-        });
+        let response = client
+            .post(format!("{http_base}/api/v1/attach/session?e2e=1"))
+            .bearer_auth(device_token)
+            .json(&serde_json::json!({ "machineId": "static-machine" }))
+            .send()
+            .await
+            .expect("attach session request must return a response");
 
-        let (served, settled) = serve_machine_sessions_until(
-            &base,
-            &mut notices,
-            &mut request,
-            "GET /api/v1/health HTTP/1.1",
-            StatusCode::OK,
-            br#"{"status":"healthy","static":true}"#,
-        )
-        .await;
-        assert_eq!(
-            served, 1,
-            "a cached device token for a static machine must authorize without account checks"
-        );
-        let response = settled
-            .expect("request task must not panic")
-            .expect("proxy request must return a response");
         assert_eq!(response.status(), StatusCode::OK);
         let body: serde_json::Value = response.json().await.unwrap();
-        assert_eq!(body["status"], "healthy");
-        assert_eq!(body["static"], true);
+        assert_eq!(body["opaque"], true);
+        let notice = notices
+            .try_recv()
+            .expect("a cached device token for a static machine must allocate an opaque session");
+        assert!(notice.opaque);
+        assert_eq!(notice.session_id, body["sessionId"].as_str().unwrap());
 
         server.abort();
     }
@@ -17638,7 +14249,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
         let (mut client, _) =
-            tokio_tungstenite::connect_async(format!("{base}/tunnel/client/{}", notice.session_id))
+            tokio_tungstenite::connect_async(format!("{base}/tunnel/opaque/{}", notice.session_id))
                 .await
                 .unwrap();
         client.send(TMessage::Text("live".into())).await.unwrap();
@@ -18538,6 +15149,11 @@ pub(crate) mod tests {
             "lease contacts are per bot"
         );
         assert_eq!(
+            office.account_lease_machines,
+            Some(vec!["owned-machine".into(), "second-machine".into()]),
+            "the protocol is spoken by the machine, whichever bot it runs"
+        );
+        assert_eq!(
             bot_lease_row(&account, &work).unwrap().holder_machine_id,
             "second-machine"
         );
@@ -18639,6 +15255,11 @@ pub(crate) mod tests {
             query.lease_capable_machines,
             Some(vec!["owned-machine".into()]),
             "the lookup did not add second-machine"
+        );
+        assert_eq!(
+            query.account_lease_machines,
+            Some(vec!["owned-machine".into(), "second-machine".into()]),
+            "a machine that runs no bot still speaks the protocol"
         );
         // A machine of another account sees nothing of this bot.
         let foreign =
@@ -20246,32 +16867,7 @@ pub(crate) mod tests {
         let attach_account_body: serde_json::Value = attach_account.json().await.unwrap();
         assert_eq!(attach_account_body["code"], ACCOUNT_UNAVAILABLE_CODE);
 
-        // 4. `/host/{machine}/api/v1/health` with a valid device token must fail closed with typed
-        // 503 `ACCOUNT_UNAVAILABLE` and never forward a session to the machine.
-        let proxy = client
-            .get(format!("{http}/host/{machine_id}/api/v1/health"))
-            .bearer_auth(device_token)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(proxy.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let proxy_body: serde_json::Value = proxy.json().await.unwrap();
-        assert_eq!(proxy_body["code"], ACCOUNT_UNAVAILABLE_CODE);
-
-        // 5. The entitlement gate behind a valid device token (a socket ticket) and behind a
-        // pairing code refuses the same way.
-        let ticket = client
-            .post(format!("{http}/host/{machine_id}/api/v1/socket-ticket"))
-            .bearer_auth(device_token)
-            .json(&serde_json::json!({ "target": "/api/v1/events" }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(ticket.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let ticket_body: serde_json::Value = ticket.json().await.unwrap();
-        assert_eq!(ticket_body["code"], ACCOUNT_UNAVAILABLE_CODE);
-        assert!(state.inner.pending_socket_tickets.lock().is_empty());
-
+        // 4. The entitlement gate behind a pairing code refuses the same way.
         state
             .register_pairing(machine_id, generation, security_registration(machine_id))
             .unwrap();
@@ -20288,7 +16884,7 @@ pub(crate) mod tests {
             "unavailable gateway must never open or forward a machine session"
         );
 
-        // 6. Control-socket lease/bot/bind/sweep calls fail closed as unavailable, never granted.
+        // 5. Control-socket lease/bot/bind/sweep calls fail closed as unavailable, never granted.
         let lease_ack = state
             .answer_supervisor_lease_async(
                 machine_id,

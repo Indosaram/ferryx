@@ -21,8 +21,8 @@
 //! - `truncated`: one identity GET, one GET whose gateway connection fails after 1 MiB of a
 //!   chunked body, then one more identity GET; one JSON line saying whether the client saw the
 //!   body abort and whether the next request ran on a fresh data channel.
-//! - `m2`: paced browser terminal streams through the relay's WebSocket bridge with a 10 Hz echo
-//!   RTT probe; one JSON line per run.
+//! - `m2`: paced terminal streams inside end-to-end sessions with a 10 Hz echo RTT probe; one JSON
+//!   line per run.
 //! - `topology`: paired samples of one relay, a data node dialed directly and the same node behind
 //!   the canonical relay, then a session ramp on the node; see `relay_perf/topology.rs`.
 //! - `summarize`: joins the client JSON lines with the relay, daemon and socket samples into one
@@ -30,7 +30,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -44,16 +44,23 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use ferryx_lib::remote::auth::MachineIdentity;
+use ferryx_foundation::remote_paths::canonical_remote_dir;
+use ferryx_lib::paired_host::attach::attach_relay_session;
+use ferryx_lib::remote::attach_identity::{
+    load_or_generate_attach_identity, load_or_generate_canonical_attach_identity,
+};
+use ferryx_lib::remote::auth::{AuthManager, DevicePermission, MachineIdentity};
 use ferryx_lib::remote::relay_client::RelayClient;
+use ferryx_lib::remote::session_transport::proxy_secure_to_gateway;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::net::TcpStream;
+use tokio::io::DuplexStream;
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as ClientMessage;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::WebSocketStream;
 
 #[path = "relay_perf/topology.rs"]
 mod topology;
@@ -381,6 +388,17 @@ fn fresh_identity(machine_id: String) -> MachineIdentity {
     }
 }
 
+/// Knows one paired device: the client of `open_terminal`, which attaches with the key that this
+/// home directory keeps for the daemon.
+fn auth_manager() -> Result<AuthManager, String> {
+    let identity = load_or_generate_canonical_attach_identity()?;
+    let auth = AuthManager::new();
+    let code = auth.create_pairing_code(DevicePermission::Control);
+    auth.exchange_pairing_code_from(&code, "relay-perf", None, Some(&identity.public_key), None)
+        .map_err(|err| format!("pair the client: {err}"))?;
+    Ok(auth)
+}
+
 async fn daemon(args: &Args) -> Outcome {
     let relay = args.relay()?;
     let machine_id = args.text("machine-id")?.to_owned();
@@ -445,7 +463,8 @@ async fn daemon(args: &Args) -> Outcome {
             .with_home_relay(None)
     } else {
         RelayClient::with_gateway(relay.clone(), token, gateway).with_machine_id(machine_id)
-    };
+    }
+    .with_auth_manager(auth_manager()?);
     let runner = client.clone();
     let tunnel = tokio::spawn(async move { runner.run().await });
 
@@ -475,9 +494,15 @@ async fn daemon(args: &Args) -> Outcome {
 }
 
 fn http_client() -> Result<reqwest::Client, String> {
+    http_client_on(None)
+}
+
+/// A client whose connections leave from `source`, or from any address.
+fn http_client_on(source: Option<IpAddr>) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .no_proxy()
         .tcp_nodelay(true)
+        .local_address(source)
         .build()
         .map_err(|err| format!("http client: {err}"))
 }
@@ -668,37 +693,50 @@ async fn truncated(args: &Args) -> Outcome {
     Ok(())
 }
 
-type TerminalSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type TerminalSocket = WebSocketStream<DuplexStream>;
 
-/// Opens the machine's terminal through `relay` as a browser does: a ticket, then the socket.
+/// Opens the machine's terminal through `relay` as a paired client does: an end-to-end session,
+/// then the socket inside it. The harness daemon must run with the same home directory, whose
+/// attach key stands for both ends.
 async fn open_terminal(
     client: &reqwest::Client,
     relay: &str,
     machine: &str,
     token: &str,
 ) -> Result<TerminalSocket, String> {
-    let target = format!("/api/v1/terminal/{TERMINAL_ID}");
-    let ticket: Value = client
-        .post(format!("{relay}/host/{machine}/api/v1/socket-ticket"))
+    let session: Value = client
+        .post(format!("{relay}/api/v1/attach/session?e2e=1"))
         .bearer_auth(token)
-        .json(&json!({ "target": target }))
+        .json(&json!({ "machineId": machine }))
         .send()
         .await
         .and_then(reqwest::Response::error_for_status)
-        .map_err(|err| format!("socket ticket: {err}"))?
+        .map_err(|err| format!("attach session: {err}"))?
         .json()
         .await
-        .map_err(|err| format!("socket ticket body: {err}"))?;
-    let ticket = ticket["ticket"]
+        .map_err(|err| format!("attach session body: {err}"))?;
+    let session = session["sessionId"]
         .as_str()
-        .ok_or("socket ticket response has no ticket")?;
-    let ws_base = relay
-        .replacen("https://", "wss://", 1)
-        .replacen("http://", "ws://", 1);
-    let url = format!("{ws_base}/host/{machine}{target}?ticket={ticket}");
-    let (socket, _) = tokio_tungstenite::connect_async_with_config(url.as_str(), None, true)
+        .ok_or("attach session response has no session id")?;
+    let keys = canonical_remote_dir().ok_or("there is no home directory for the attach key")?;
+    let machine_key = load_or_generate_attach_identity(&keys)?.public_key;
+    // The harness daemon is not enrolled with an account, so its epoch is empty.
+    let secure = attach_relay_session(relay, session, machine, &machine_key, "", &keys)
         .await
-        .map_err(|err| format!("connect {ws_base}/host/{machine}{target}: {err}"))?;
+        .map_err(|err| format!("attach to {machine} through {relay}: {err:#}"))?;
+    let (local, tunnel) = tokio::io::duplex(256 * 1024);
+    // Ends with the socket: either side closing ends the other.
+    tokio::spawn(proxy_secure_to_gateway(secure, tunnel));
+    let mut request = format!("ws://localhost/api/v1/terminal/{TERMINAL_ID}")
+        .into_client_request()
+        .map_err(|err| format!("terminal request: {err}"))?;
+    let bearer = format!("Bearer {token}")
+        .parse()
+        .map_err(|_| "the token does not fit a header".to_owned())?;
+    request.headers_mut().insert(AUTHORIZATION, bearer);
+    let (socket, _) = tokio_tungstenite::client_async(request, local)
+        .await
+        .map_err(|err| format!("open the terminal of {machine} through {relay}: {err}"))?;
     Ok(socket)
 }
 

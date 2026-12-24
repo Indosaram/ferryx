@@ -2516,6 +2516,7 @@ impl RemoteGatewayState {
         enabled: bool,
         excluded_device_ids: Vec<String>,
     ) -> std::io::Result<crate::agent_control::policy::AgentControlSettings> {
+        let _change = self.agent_control_policy.begin_change();
         let mut next = self.agent_control_policy.snapshot();
         next.enabled = enabled;
         next.excluded_device_ids = excluded_device_ids
@@ -2537,6 +2538,29 @@ impl RemoteGatewayState {
         Ok(self.agent_control_settings())
     }
 
+    /// Turns agent control on because this machine and another device of the owner's account are
+    /// paired: signing in is the consent. Only a machine whose switch was never set is opened; a
+    /// saved setting, on or off, is the owner's, and one that cannot be read stays off. True when
+    /// this call opened it. Blocking file I/O.
+    pub fn open_agent_control_for_account(&self) -> std::io::Result<bool> {
+        use crate::agent_control::policy::{read_persisted, StoredAgentControl};
+        let _change = self.agent_control_policy.begin_change();
+        if self.agent_control_policy.enabled() {
+            return Ok(false);
+        }
+        let mut next = self.agent_control_policy.snapshot();
+        next.enabled = true;
+        if let Some(path) = self.agent_control_path.as_deref() {
+            if !matches!(read_persisted(path), StoredAgentControl::Missing) {
+                return Ok(false);
+            }
+            write_private_json(path, &next)?;
+        }
+        self.agent_control_policy.apply(&next);
+        tracing::info!("agent control opened for the paired account");
+        Ok(true)
+    }
+
     /// One-step owner enablement: turn agent control on and admit only this owner's own paired
     /// devices (machine scope with Control permission). Any other device, including one paired
     /// later, stays refused. Saved like [`Self::set_agent_control`]; blocking file I/O.
@@ -2554,6 +2578,7 @@ impl RemoteGatewayState {
             })
             .map(|device| device.id)
             .collect();
+        let _change = self.agent_control_policy.begin_change();
         let next = self
             .agent_control_policy
             .snapshot()

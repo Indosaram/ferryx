@@ -67,7 +67,7 @@ pub(super) fn note_open(opened: Result<(), String>) -> Result<(), String> {
 }
 
 /// Parks the hub after `hub stop`: the lease client, its followers and the checkpoint
-/// publisher end and the database closes, so only the control listener stays. The hub stays
+/// publisher end, running cron jobs are ended and recorded, and the database closes, so only the control listener stays. The hub stays
 /// open under FERRYX_HUB=on, while a generation runs (a start won the race), and on a machine
 /// that may follow another holder (see [`follows_holder`]).
 #[cfg(unix)]
@@ -87,7 +87,7 @@ pub(super) async fn park() {
     }
     BOOT_TASKS.abort_all();
     LEASE_CLIENT.abort_all();
-    CRON_TASKS.abort_all();
+    end_cron().await;
     forget_cron_pool();
     slot_set(&LEASE_HANDLE, None);
     install_lease_stop(None);
@@ -458,7 +458,9 @@ pub(super) async fn boot_generation(
 
 /// The boot of [`start_opened`]: the running slot is published with the hub for the view, the
 /// phone and control.sock, and the boot generation (if any) goes into it. The relay may have
-/// granted the lease already, so the boot takes the state the grant names like any other start.
+/// granted the lease already: a grant that names a state to import is left to [`follow_lease`], as
+/// the opener holds [`HUB_TRANSITION`]. An import there would hold up every later switch and park,
+/// which can abort the follower at once.
 pub(super) async fn boot_hub(
     launch: &HubLaunch,
     stopped: bool,
@@ -468,7 +470,14 @@ pub(super) async fn boot_hub(
     // Taken before the slot is published, so nobody sees the hub as not running meanwhile.
     let mut slot = running.lock().await;
     publish_hub(launch, &running);
-    *slot = boot_generation(launch, stopped, lease).await;
+    // The lease client sends the start with every grant, so the follower hears of this one.
+    let imports = lease.is_some()
+        && crate::supervisor_checkpoint::shared()
+            .pending_import()
+            .is_some();
+    if !imports {
+        *slot = boot_generation(launch, stopped, lease).await;
+    }
     drop(slot);
     running
 }
@@ -644,7 +653,7 @@ async fn take_over_state(launch: HubLaunch) -> Option<HubLaunch> {
 
 #[cfg(test)]
 thread_local! {
-    /// Where a takeover on this test thread stops, until the test lets it go on.
+    /// Where the next takeover on this test thread stops, until the test lets it go on.
     pub(super) static TAKEOVER_STOP: std::cell::RefCell<Option<Arc<TakeoverStop>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -658,8 +667,9 @@ pub(super) struct TakeoverStop {
 
 #[cfg(test)]
 pub(crate) async fn takeover_reaches(point: &str) {
-    let stop = TAKEOVER_STOP.with(|stop| stop.borrow().clone());
-    if let Some(stop) = stop.filter(|stop| stop.at == point) {
+    // One takeover only: a later one, such as another bot's, has nobody to let it go on.
+    let stop = TAKEOVER_STOP.with(|stop| stop.borrow_mut().take_if(|stop| stop.at == point));
+    if let Some(stop) = stop {
         stop.reached.notify_one();
         stop.go_on.notified().await;
     }
@@ -695,7 +705,9 @@ async fn swap_staged_state(mut launch: HubLaunch) -> Result<HubLaunch, HubError>
             .map_err(|error| HubError::message(format!("{}: {}", error.code, error.message)))?;
     }
     #[cfg(test)]
-    takeover_reaches("staged").await;
+    if owes {
+        takeover_reaches("staged").await;
+    }
     let staged = match close_for_staged_swap(&launch.hub.pool, &database).await {
         Ok(staged) => staged,
         Err(error) => {
@@ -802,10 +814,11 @@ pub fn retire_for_handover() {
 /// bound to the old bot, and in its own task, so a caller that hangs up does not stop it halfway.
 pub(super) async fn switch_hosted_bot(
     server: Arc<DaemonServer>,
+    expected: Option<ferryx_hub::supervisor_home::SupervisorId>,
     target: Option<ferryx_hub::supervisor_home::SupervisorId>,
 ) -> Result<Option<LeftBot>, RequestFailure> {
     let home = super::bots::home()?;
-    switch_hosted_bot_in(&home, server, target, super::bots::open).await
+    switch_hosted_bot_in(&home, server, expected, target, super::bots::open).await
 }
 
 /// Whether a handover gave this daemon's hub to its successor.
@@ -827,9 +840,13 @@ thread_local! {
 /// [`switch_hosted_bot`] rooted at `home` and opening the new bot via `open`. A new bot whose hub
 /// does not open is given up again: the settings, the hosted state and (when it was open) the hub
 /// of the previous bot come back, and the switch is `SUPERVISOR_SWITCH_FAILED`.
+///
+/// A switch decided for the `expected` bot changes nothing once another one is hosted: it is
+/// compared here, after every switch that was ahead of this one.
 pub(super) async fn switch_hosted_bot_in<O, F>(
     home: &std::path::Path,
     server: Arc<DaemonServer>,
+    expected: Option<ferryx_hub::supervisor_home::SupervisorId>,
     target: Option<ferryx_hub::supervisor_home::SupervisorId>,
     open: O,
 ) -> Result<Option<LeftBot>, RequestFailure>
@@ -842,6 +859,14 @@ where
         return Err(RequestFailure::new(
             "INVALID_STATE",
             "this daemon handed the hub over to its successor",
+        ));
+    }
+    if let Some(expected) = expected.filter(|bot| hosted_state().bot() != Some(bot)) {
+        return Err(RequestFailure::new(
+            super::SUPERVISOR_NOT_HOSTED,
+            format!(
+                "this machine no longer hosts supervisor bot '{expected}'; nothing was stopped"
+            ),
         ));
     }
     // The new bot's config is loaded before anything changes: a bad one refuses the switch and
@@ -1027,6 +1052,25 @@ async fn keep_owed_release(bot: &ferryx_hub::supervisor_home::SupervisorId) {
     }
 }
 
+/// Why `bot` is given up without naming its state: the record of its last takeover cannot be
+/// read, so no checkpoint of this hub was published and the next machine may run an older one.
+async fn unreadable_takeover(
+    bot: Option<ferryx_hub::supervisor_home::SupervisorId>,
+) -> Option<String> {
+    let record = match crate::supervisor_checkpoint::shared().takeover() {
+        Some(record) => record,
+        // The hub never opened, so the record was not loaded.
+        None => {
+            let path = crate::supervisor_takeover::path_for(&bot?)?;
+            crate::supervisor_takeover::load(&path).await?
+        }
+    };
+    (record.step == crate::supervisor_takeover::Step::Unreadable)
+        .then_some(record.older_copy)
+        .flatten()
+        .map(|trouble| trouble.message)
+}
+
 /// The bot a switch stopped hosting here.
 pub(super) struct LeftBot {
     pub(super) hosted: HostedBot,
@@ -1042,7 +1086,7 @@ async fn close_hosted_hub(server: &Arc<DaemonServer>) -> Option<String> {
     // The lease follower goes first so nothing restarts the generation. The lease client stays
     // until it sent the release: without it no release leaves this machine.
     BOOT_TASKS.abort_all();
-    CRON_TASKS.abort_all();
+    end_cron().await;
     let previous_lease = slot_get(&LEASE_HANDLE);
     slot_set(&LEASE_HANDLE, None);
     // An unreachable relay does not hold the switch up: the kept release is sent later.
@@ -1094,6 +1138,10 @@ async fn close_hosted_hub(server: &Arc<DaemonServer>) -> Option<String> {
             }
             None
         }
+    };
+    let lost = match lost {
+        Some(lost) => Some(lost),
+        None => unreadable_takeover(hosted_bot()).await,
     };
     LEASE_CLIENT.abort_all();
     lease_followed().send_replace(false);

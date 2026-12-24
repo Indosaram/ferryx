@@ -18,9 +18,56 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+/// Maximum number of host-wide processes returned in one snapshot.
+pub const MAX_REPORTED_PROCESSES: usize = 1000;
+
 /// Two CPU counter readings closer together than this are differenced over too short an interval
 /// to be meaningful, so the previous utilization is reported instead of counter noise.
 const MIN_CPU_DELTA: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessResourceInfo {
+    pub pid: u32,
+    pub parent_pid: u32,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
+    pub cpu_percent: Option<f32>,
+    pub resident_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub protected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessListSnapshot {
+    pub sampled_at_ms: u64,
+    pub platform: String,
+    pub total_count: u32,
+    pub truncated: bool,
+    pub processes: Vec<ProcessResourceInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unavailable: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum KillProcessError {
+    #[error("Invalid process id {pid}")]
+    InvalidPid { pid: u32 },
+    #[error("Process {pid} is protected: {reason}")]
+    Protected { pid: u32, reason: &'static str },
+    #[error("Process {pid} is no longer running")]
+    NotFound { pid: u32 },
+    #[error("Process {pid} identity changed since it was sampled")]
+    IdentityMismatch { pid: u32 },
+    #[error("Permission denied to terminate process {pid}")]
+    PermissionDenied { pid: u32 },
+    #[error("Failed to terminate process {pid}: {message}")]
+    Io { pid: u32, message: String },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionProbe {
@@ -144,12 +191,15 @@ pub struct ProcessRow {
     pub pid: u32,
     pub parent: u32,
     pub name: String,
+    pub started_at: Option<u64>,
     pub resident_bytes: u64,
     /// Share of one core. The platform fills in the lifetime average; the sampler replaces it
     /// with the rate since its previous sample when `cpu_time_ns` lets it.
     pub cpu_percent: f32,
     /// Cumulative CPU time, where the platform can read it.
     pub cpu_time_ns: Option<u64>,
+    /// False when the kernel refused per-process memory/CPU inspection (e.g. another user's process).
+    pub metrics_readable: bool,
 }
 
 /// One platform's whole reading. `process_cpu` exists because Windows reports no per-process
@@ -170,8 +220,8 @@ struct SampleState {
     counters: Option<CpuCounters>,
     utilization: Option<f32>,
     sampled_at: Option<Instant>,
-    /// Per pid: CPU time and the share last reported, from the sample at `processes_sampled_at`.
-    process_cpu_baseline: HashMap<u32, (u64, f32)>,
+    /// Per pid: `(started_at, cpu_time_ns, cpu_percent)` from the sample at `processes_sampled_at`.
+    process_cpu_baseline: HashMap<u32, (Option<u64>, u64, f32)>,
     processes_sampled_at: Option<Instant>,
 }
 
@@ -203,6 +253,118 @@ impl ResourceSampler {
     pub fn sample_host(&self, disk_path: &Path) -> HostResourceSnapshot {
         self.prime_cpu_counters();
         self.sample_reading(&[], platform::read(disk_path, false))
+    }
+
+    /// On-demand process table sample (either all host processes or one session's subtree).
+    /// Never sleeps [`MIN_CPU_DELTA`]; CPU rates reuse the shared delta baseline.
+    pub fn sample_processes(
+        &self,
+        probes: &[SessionProbe],
+        session_filter: Option<&str>,
+        extra_protected_pids: &[u32],
+    ) -> ProcessListSnapshot {
+        let (rows, process_cpu) = platform::read_processes();
+        self.sample_processes_from(
+            probes,
+            session_filter,
+            extra_protected_pids,
+            rows,
+            process_cpu,
+            std::process::id(),
+            cfg!(windows),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sample_processes_from(
+        &self,
+        probes: &[SessionProbe],
+        session_filter: Option<&str>,
+        extra_protected_pids: &[u32],
+        mut rows: Option<Vec<ProcessRow>>,
+        process_cpu: bool,
+        daemon_pid: u32,
+        is_windows: bool,
+    ) -> ProcessListSnapshot {
+        let now = Instant::now();
+        let mut unavailable = Vec::new();
+        if !process_cpu {
+            unavailable.push("processCpuPercent".to_string());
+        }
+        let Some(rows) = rows.as_mut() else {
+            unavailable.push("processTable".to_string());
+            return ProcessListSnapshot {
+                sampled_at_ms: wall_time_ms(),
+                platform: std::env::consts::OS.to_string(),
+                total_count: 0,
+                truncated: false,
+                processes: Vec::new(),
+                unavailable,
+            };
+        };
+        if process_cpu {
+            apply_process_cpu_deltas(&mut self.state.lock(), rows, now);
+        }
+        let session_by_pid = attribute_sessions(probes, rows);
+        let mut list: Vec<ProcessResourceInfo> = rows
+            .iter()
+            .filter_map(|row| {
+                let session_id = session_by_pid.get(&row.pid).cloned();
+                if let Some(target_session) = session_filter {
+                    if session_id.as_deref() != Some(target_session) {
+                        return None;
+                    }
+                }
+                let name = if row.name.is_empty() {
+                    format!("pid-{}", row.pid)
+                } else {
+                    row.name.clone()
+                };
+                Some(ProcessResourceInfo {
+                    pid: row.pid,
+                    parent_pid: row.parent,
+                    name,
+                    started_at: row.started_at,
+                    cpu_percent: (process_cpu && row.metrics_readable)
+                        .then_some(finite_cpu(row.cpu_percent)),
+                    resident_bytes: row.metrics_readable.then_some(row.resident_bytes),
+                    session_id,
+                    protected: is_protected_pid_for_platform(
+                        row.pid,
+                        daemon_pid,
+                        extra_protected_pids,
+                        is_windows,
+                    )
+                    .is_some(),
+                })
+            })
+            .collect();
+        list.sort_by(|left, right| {
+            right
+                .resident_bytes
+                .cmp(&left.resident_bytes)
+                .then_with(|| {
+                    let r_cpu = right.cpu_percent.unwrap_or(-1.0);
+                    let l_cpu = left.cpu_percent.unwrap_or(-1.0);
+                    r_cpu.total_cmp(&l_cpu)
+                })
+                .then_with(|| left.pid.cmp(&right.pid))
+        });
+        let total_count = list.len() as u32;
+        let truncated = if session_filter.is_none() && list.len() > MAX_REPORTED_PROCESSES {
+            list.truncate(MAX_REPORTED_PROCESSES);
+            true
+        } else {
+            false
+        };
+        ProcessListSnapshot {
+            sampled_at_ms: wall_time_ms(),
+            platform: std::env::consts::OS.to_string(),
+            total_count,
+            truncated,
+            processes: list,
+            unavailable,
+        }
     }
 
     /// One counter reading is not a utilization, so the first sample takes a baseline and waits
@@ -475,10 +637,85 @@ pub fn utilization_from_counters(
     Some(busy.clamp(0.0, 1.0) as f32)
 }
 
+/// Returns the protection reason if `pid` must never be terminated from the Resource Viewer.
+pub fn is_protected_pid_for_platform(
+    pid: u32,
+    daemon_pid: u32,
+    extra_protected_pids: &[u32],
+    is_windows: bool,
+) -> Option<&'static str> {
+    if pid == 0 {
+        return Some("kernel");
+    }
+    if is_windows {
+        if pid <= 4 {
+            return Some("system");
+        }
+    } else if pid <= 1 {
+        return Some("init");
+    }
+    if pid == daemon_pid {
+        return Some("ferryx-daemon");
+    }
+    if extra_protected_pids.contains(&pid) {
+        return Some("ferryx-client");
+    }
+    None
+}
+
+pub fn is_protected_pid(pid: u32, daemon_pid: u32, extra_protected_pids: &[u32]) -> bool {
+    is_protected_pid_for_platform(pid, daemon_pid, extra_protected_pids, cfg!(windows)).is_some()
+}
+
+/// Immediately force-terminates `pid` (`SIGKILL` on Unix, `TerminateProcess` on Windows) after
+/// verifying protection rules and optional `expected_started_at` process identity.
+/// Blocking: must be called via `crate::ipc::run_blocking`.
+pub fn kill_process(
+    pid: u32,
+    expected_started_at: Option<u64>,
+    extra_protected_pids: &[u32],
+) -> Result<(), KillProcessError> {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return Err(KillProcessError::InvalidPid { pid });
+    }
+    if let Some(reason) =
+        is_protected_pid_for_platform(pid, std::process::id(), extra_protected_pids, cfg!(windows))
+    {
+        return Err(KillProcessError::Protected { pid, reason });
+    }
+    platform::kill_process(pid, expected_started_at)
+}
+
+fn attribute_sessions(probes: &[SessionProbe], rows: &[ProcessRow]) -> HashMap<u32, String> {
+    let by_pid = pid_index(rows);
+    let children = children_index(rows);
+    let mut attributed = HashMap::new();
+    for probe in probes {
+        let Some(root) = probe.pid else {
+            continue;
+        };
+        let Some(&root_index) = by_pid.get(&root) else {
+            continue;
+        };
+        let mut stack = vec![root_index];
+        while let Some(index) = stack.pop() {
+            let pid = rows[index].pid;
+            if attributed.contains_key(&pid) {
+                continue;
+            }
+            attributed.insert(pid, probe.session_id.clone());
+            if let Some(next) = children.get(&pid) {
+                stack.extend(next.iter().copied());
+            }
+        }
+    }
+    attributed
+}
+
 /// Replaces each row's lifetime-average CPU with its rate since the previous sample when the
-/// process was seen then. A pid whose CPU time went backwards now names a different process and
-/// keeps its lifetime average. A sample closer than [`MIN_CPU_DELTA`] to the baseline repeats the
-/// previous rate and keeps the baseline, as the host utilization does.
+/// process was seen then. A pid whose start time changed or whose CPU time went backwards now
+/// names a different process and keeps its lifetime average. A sample closer than [`MIN_CPU_DELTA`]
+/// to the baseline repeats the previous rate and keeps the baseline, as the host utilization does.
 fn apply_process_cpu_deltas(state: &mut SampleState, rows: &mut [ProcessRow], now: Instant) {
     let elapsed = state.processes_sampled_at.map(|at| now.duration_since(at));
     let fresh = elapsed.is_none_or(|elapsed| elapsed >= MIN_CPU_DELTA);
@@ -487,18 +724,24 @@ fn apply_process_cpu_deltas(state: &mut SampleState, rows: &mut [ProcessRow], no
         let Some(cpu_time_ns) = row.cpu_time_ns else {
             continue;
         };
-        if let (Some(&(previous_ns, previous_percent)), Some(elapsed)) =
+        if let (Some(&(previous_start, previous_ns, previous_percent)), Some(elapsed)) =
             (state.process_cpu_baseline.get(&row.pid), elapsed)
         {
-            match cpu_time_ns.checked_sub(previous_ns) {
-                Some(_) if !fresh => row.cpu_percent = previous_percent,
-                Some(delta) => {
-                    row.cpu_percent = (delta as f64 / elapsed.as_nanos() as f64 * 100.0) as f32;
+            let same_identity = match (previous_start, row.started_at) {
+                (Some(prev), Some(curr)) => prev == curr,
+                _ => true,
+            };
+            if same_identity {
+                match cpu_time_ns.checked_sub(previous_ns) {
+                    Some(_) if !fresh => row.cpu_percent = previous_percent,
+                    Some(delta) => {
+                        row.cpu_percent = (delta as f64 / elapsed.as_nanos() as f64 * 100.0) as f32;
+                    }
+                    None => {}
                 }
-                None => {}
             }
         }
-        baseline.insert(row.pid, (cpu_time_ns, row.cpu_percent));
+        baseline.insert(row.pid, (row.started_at, cpu_time_ns, row.cpu_percent));
     }
     if fresh {
         state.process_cpu_baseline = baseline;
@@ -1053,12 +1296,14 @@ impl ProcPidStat {
             pid: self.pid,
             parent: self.parent,
             name: self.name,
+            started_at: Some(self.start_ticks),
             resident_bytes: self.rss_pages.saturating_mul(page_size),
             cpu_percent: lifetime_cpu_percent(
                 self.cpu_ticks,
                 uptime_ticks.saturating_sub(self.start_ticks),
             ),
             cpu_time_ns: Some(cpu_time_ns),
+            metrics_readable: true,
         }
     }
 }
@@ -1240,6 +1485,66 @@ mod platform {
         }
     }
 
+    pub(super) fn read_processes() -> (Option<Vec<ProcessRow>>, bool) {
+        let uptime_seconds = std::fs::read_to_string("/proc/uptime")
+            .ok()
+            .and_then(|text| parse_proc_uptime(&text));
+        (process_table(uptime_seconds), true)
+    }
+
+    pub(super) fn kill_process(
+        pid: u32,
+        expected_started_at: Option<u64>,
+    ) -> Result<(), KillProcessError> {
+        let raw_pid = pid as libc::pid_t;
+        if let Some(expected) = expected_started_at {
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(text) => {
+                    let stat = parse_proc_pid_stat(&text).ok_or_else(|| KillProcessError::Io {
+                        pid,
+                        message: "failed to parse process stat".to_string(),
+                    })?;
+                    if stat.start_ticks != expected {
+                        return Err(KillProcessError::IdentityMismatch { pid });
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    // SAFETY: signal 0 checks existence and signalling permission.
+                    let alive = unsafe { libc::kill(raw_pid, 0) } == 0;
+                    if !alive {
+                        return match std::io::Error::last_os_error().raw_os_error() {
+                            Some(libc::ESRCH) => Err(KillProcessError::NotFound { pid }),
+                            Some(libc::EPERM) => Err(KillProcessError::PermissionDenied { pid }),
+                            _ => Err(KillProcessError::NotFound { pid }),
+                        };
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    return Err(KillProcessError::PermissionDenied { pid });
+                }
+                Err(error) => {
+                    return Err(KillProcessError::Io {
+                        pid,
+                        message: error.to_string(),
+                    });
+                }
+            }
+        }
+        // SAFETY: `raw_pid` is strictly positive and <= i32::MAX (validated by caller).
+        if unsafe { libc::kill(raw_pid, libc::SIGKILL) } == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        Err(match err.raw_os_error() {
+            Some(libc::ESRCH) => KillProcessError::NotFound { pid },
+            Some(libc::EPERM) => KillProcessError::PermissionDenied { pid },
+            _ => KillProcessError::Io {
+                pid,
+                message: err.to_string(),
+            },
+        })
+    }
+
     pub(super) fn cpu_counters() -> Option<CpuCounters> {
         std::fs::read_to_string("/proc/stat")
             .ok()
@@ -1338,6 +1643,96 @@ mod platform {
             },
             process_cpu: true,
         }
+    }
+
+    pub(super) fn read_processes() -> (Option<Vec<ProcessRow>>, bool) {
+        (process_table(), true)
+    }
+
+    pub(super) fn kill_process(
+        pid: u32,
+        expected_started_at: Option<u64>,
+    ) -> Result<(), KillProcessError> {
+        let raw_pid = pid as libc::pid_t;
+        if let Some(expected) = expected_started_at {
+            match macos_process_start_usec(pid) {
+                Ok(actual) => {
+                    if actual != expected {
+                        return Err(KillProcessError::IdentityMismatch { pid });
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        // SAFETY: `raw_pid` is strictly positive and <= i32::MAX (validated by caller).
+        if unsafe { libc::kill(raw_pid, libc::SIGKILL) } == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        Err(match err.raw_os_error() {
+            Some(libc::ESRCH) => KillProcessError::NotFound { pid },
+            Some(libc::EPERM) => KillProcessError::PermissionDenied { pid },
+            _ => KillProcessError::Io {
+                pid,
+                message: err.to_string(),
+            },
+        })
+    }
+
+    fn macos_process_start_usec(pid: u32) -> Result<u64, KillProcessError> {
+        // SAFETY: plain data; all-zero is a valid out-buffer.
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of_val(&info) as libc::c_int;
+        // SAFETY: `info` is writable for `size` bytes.
+        let read = unsafe {
+            libc::proc_pidinfo(
+                pid as libc::c_int,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&mut info as *mut libc::proc_bsdinfo).cast(),
+                size,
+            )
+        };
+        if read == size {
+            return Ok(info
+                .pbi_start_tvsec
+                .saturating_mul(1_000_000)
+                .saturating_add(info.pbi_start_tvusec));
+        }
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        if errno == Some(libc::ESRCH) {
+            return Err(KillProcessError::NotFound { pid });
+        }
+        let mut mib = [
+            libc::CTL_KERN,
+            libc::KERN_PROC,
+            libc::KERN_PROC_PID,
+            pid as libc::c_int,
+        ];
+        let mut entry = [0u8; KINFO_PROC_SIZE];
+        let mut len = KINFO_PROC_SIZE;
+        // SAFETY: `entry` is writable for `KINFO_PROC_SIZE` bytes.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as u32,
+                entry.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 && len == KINFO_PROC_SIZE {
+            return Ok(entry_start_usec(&entry));
+        }
+        if rc == 0 && len == 0 {
+            return Err(KillProcessError::NotFound { pid });
+        }
+        Err(if errno == Some(libc::EPERM) {
+            KillProcessError::PermissionDenied { pid }
+        } else {
+            KillProcessError::NotFound { pid }
+        })
     }
 
     pub(super) fn cpu_counters() -> Option<CpuCounters> {
@@ -1498,23 +1893,56 @@ mod platform {
         i32::from_ne_bytes(bytes)
     }
 
+    fn entry_start_usec(entry: &[u8; KINFO_PROC_SIZE]) -> u64 {
+        let mut start_sec = [0u8; 8];
+        start_sec.copy_from_slice(&entry[P_STARTTIME_SEC..P_STARTTIME_SEC + 8]);
+        u64::try_from(i64::from_ne_bytes(start_sec))
+            .unwrap_or(0)
+            .saturating_mul(1_000_000)
+            .saturating_add(u64::try_from(read_i32(entry, P_STARTTIME_USEC)).unwrap_or(0))
+    }
+
+    fn entry_name(entry: &[u8; KINFO_PROC_SIZE], pid: i32) -> String {
+        let mut buf = [0u8; 64];
+        // SAFETY: `buf` is a writable buffer of `buf.len()` bytes.
+        let written = unsafe {
+            libc::proc_name(
+                pid,
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                buf.len() as u32,
+            )
+        };
+        if written > 0 {
+            let slice = &buf[..(written as usize).min(buf.len())];
+            let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+            let name = sanitize_process_name(&String::from_utf8_lossy(&slice[..end]));
+            if !name.is_empty() {
+                return name;
+            }
+        }
+        let comm = &entry[P_COMM..P_COMM + P_COMM_LEN];
+        let comm = &comm[..comm.iter().position(|&b| b == 0).unwrap_or(comm.len())];
+        sanitize_process_name(&String::from_utf8_lossy(comm))
+    }
+
     /// Another user's process does not expose its task info to this daemon; it is listed with its
-    /// parent link but no memory or CPU.
+    /// parent link, name and start time, but `metrics_readable = false` so memory and CPU are `None`.
     fn process_row(
         entry: &[u8; KINFO_PROC_SIZE],
         now_ns: u64,
         timebase: MachTimebase,
     ) -> ProcessRow {
         let pid = read_i32(entry, P_PID);
-        let comm = &entry[P_COMM..P_COMM + P_COMM_LEN];
-        let comm = &comm[..comm.iter().position(|&b| b == 0).unwrap_or(comm.len())];
+        let start_usec = entry_start_usec(entry);
         let mut row = ProcessRow {
             pid: pid as u32,
             parent: read_i32(entry, E_PPID) as u32,
-            name: sanitize_process_name(&String::from_utf8_lossy(comm)),
+            name: entry_name(entry, pid),
+            started_at: Some(start_usec),
             resident_bytes: 0,
             cpu_percent: 0.0,
             cpu_time_ns: None,
+            metrics_readable: false,
         };
         // SAFETY: plain data; all-zero is a valid value.
         let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
@@ -1535,19 +1963,11 @@ mod platform {
         let ticks = info.pti_total_user.saturating_add(info.pti_total_system);
         let cpu_time_ns =
             (u128::from(ticks) * u128::from(timebase.numer) / u128::from(timebase.denom)) as u64;
-        let mut start_sec = [0u8; 8];
-        start_sec.copy_from_slice(&entry[P_STARTTIME_SEC..P_STARTTIME_SEC + 8]);
-        let start_ns = u64::try_from(i64::from_ne_bytes(start_sec))
-            .unwrap_or(0)
-            .saturating_mul(1_000_000_000)
-            .saturating_add(
-                u64::try_from(read_i32(entry, P_STARTTIME_USEC))
-                    .unwrap_or(0)
-                    .saturating_mul(1_000),
-            );
+        let start_ns = start_usec.saturating_mul(1_000);
         row.resident_bytes = info.pti_resident_size;
         row.cpu_percent = lifetime_cpu_percent(cpu_time_ns, now_ns.saturating_sub(start_ns));
         row.cpu_time_ns = Some(cpu_time_ns);
+        row.metrics_readable = true;
         row
     }
 }
@@ -1557,7 +1977,10 @@ mod platform {
     use super::*;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::Foundation::{FILETIME, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        GetLastError, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, INVALID_HANDLE_VALUE,
+        STILL_ACTIVE,
+    };
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
@@ -1568,8 +1991,86 @@ mod platform {
     };
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::{
-        GetSystemTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        GetExitCodeProcess, GetProcessTimes, GetSystemTimes, OpenProcess, TerminateProcess,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
     };
+
+    pub(super) fn read_processes() -> (Option<Vec<ProcessRow>>, bool) {
+        (process_table(), false)
+    }
+
+    pub(super) fn kill_process(
+        pid: u32,
+        expected_started_at: Option<u64>,
+    ) -> Result<(), KillProcessError> {
+        // SAFETY: plain values; returns null handle on failure.
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+                0,
+                pid,
+            )
+        };
+        if handle.is_null() {
+            let code = unsafe { GetLastError() };
+            return Err(match code {
+                ERROR_ACCESS_DENIED => KillProcessError::PermissionDenied { pid },
+                ERROR_INVALID_PARAMETER => KillProcessError::NotFound { pid },
+                _ => KillProcessError::Io {
+                    pid,
+                    message: format!("OpenProcess failed with Win32 error {code}"),
+                },
+            });
+        }
+        // SAFETY: a fresh, valid process handle owned by nobody else.
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        if let Some(expected) = expected_started_at {
+            let zero = FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            };
+            let (mut creation, mut exit, mut kernel, mut user) = (zero, zero, zero, zero);
+            // SAFETY: valid process handle and four valid out-pointers.
+            if unsafe {
+                GetProcessTimes(
+                    handle.as_raw_handle(),
+                    &mut creation,
+                    &mut exit,
+                    &mut kernel,
+                    &mut user,
+                )
+            } == 0
+            {
+                let code = unsafe { GetLastError() };
+                return Err(KillProcessError::Io {
+                    pid,
+                    message: format!("GetProcessTimes failed with Win32 error {code}"),
+                });
+            }
+            if filetime(creation) != expected {
+                return Err(KillProcessError::IdentityMismatch { pid });
+            }
+        }
+        // SAFETY: valid process handle with PROCESS_TERMINATE right.
+        if unsafe { TerminateProcess(handle.as_raw_handle(), 1) } != 0 {
+            return Ok(());
+        }
+        let code = unsafe { GetLastError() };
+        if code == ERROR_ACCESS_DENIED {
+            let mut exit_code = 0u32;
+            // SAFETY: valid process handle and out-pointer.
+            if unsafe { GetExitCodeProcess(handle.as_raw_handle(), &mut exit_code) } != 0
+                && exit_code != STILL_ACTIVE as u32
+            {
+                return Err(KillProcessError::NotFound { pid });
+            }
+            return Err(KillProcessError::PermissionDenied { pid });
+        }
+        Err(KillProcessError::Io {
+            pid,
+            message: format!("TerminateProcess failed with Win32 error {code}"),
+        })
+    }
 
     pub(super) fn physical_memory() -> Option<u64> {
         memory().0.total_bytes
@@ -1680,13 +2181,17 @@ mod platform {
                 .unwrap_or(entry.szExeFile.len());
             let name =
                 sanitize_process_name(&String::from_utf16_lossy(&entry.szExeFile[..exe_len]));
+            let metrics = process_metrics(entry.th32ProcessID);
+            let resident = metrics.and_then(|(ws, _)| ws);
             rows.push(ProcessRow {
                 pid: entry.th32ProcessID,
                 parent: entry.th32ParentProcessID,
                 name,
-                resident_bytes: working_set(entry.th32ProcessID).unwrap_or(0),
+                started_at: metrics.and_then(|(_, started_at)| started_at),
+                resident_bytes: resident.unwrap_or(0),
                 cpu_percent: 0.0,
                 cpu_time_ns: None,
+                metrics_readable: resident.is_some(),
             });
             // SAFETY: as above.
             more = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) } != 0;
@@ -1694,7 +2199,7 @@ mod platform {
         (!rows.is_empty()).then_some(rows)
     }
 
-    fn working_set(pid: u32) -> Option<u64> {
+    fn process_metrics(pid: u32) -> Option<(Option<u64>, Option<u64>)> {
         // SAFETY: plain values; returns a null handle on failure.
         let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if handle.is_null() {
@@ -1706,14 +2211,46 @@ mod platform {
         let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
         // SAFETY: valid process handle and an out-pointer of `size` bytes.
-        (unsafe { K32GetProcessMemoryInfo(handle.as_raw_handle(), &mut counters, size) } != 0)
-            .then_some(counters.WorkingSetSize as u64)
+        let ws = (unsafe { K32GetProcessMemoryInfo(handle.as_raw_handle(), &mut counters, size) }
+            != 0)
+            .then_some(counters.WorkingSetSize as u64);
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut creation, mut exit, mut kernel, mut user) = (zero, zero, zero, zero);
+        // SAFETY: valid process handle and four valid out-pointers.
+        let started_at = (unsafe {
+            GetProcessTimes(
+                handle.as_raw_handle(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        } != 0)
+            .then(|| filetime(creation));
+        Some((ws, started_at))
     }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 mod platform {
     use super::*;
+
+    pub(super) fn read_processes() -> (Option<Vec<ProcessRow>>, bool) {
+        (None, false)
+    }
+
+    pub(super) fn kill_process(
+        pid: u32,
+        _expected_started_at: Option<u64>,
+    ) -> Result<(), KillProcessError> {
+        Err(KillProcessError::Io {
+            pid,
+            message: "process termination is unsupported on this platform".to_string(),
+        })
+    }
 
     pub(super) fn physical_memory() -> Option<u64> {
         None
@@ -1924,9 +2461,11 @@ SReclaimable:     100000 kB
                 pid,
                 parent,
                 name: format!("proc-{pid}"),
+                started_at: Some(1_000 + u64::from(pid)),
                 resident_bytes: kib * 1024,
                 cpu_percent,
                 cpu_time_ns: None,
+                metrics_readable: true,
             })
             .collect()
     }
@@ -1938,9 +2477,11 @@ SReclaimable:     100000 kB
                 pid,
                 parent,
                 name: sanitize_process_name(name),
+                started_at: Some(1_000 + u64::from(pid)),
                 resident_bytes: kib * 1024,
                 cpu_percent,
                 cpu_time_ns: None,
+                metrics_readable: true,
             })
             .collect()
     }
@@ -1977,18 +2518,22 @@ SReclaimable:     100000 kB
                 pid: i,
                 parent: 1,
                 name: format!("mem-{i}"),
+                started_at: Some(1_000 + u64::from(i)),
                 resident_bytes: u64::from(i) * 10 * 1024 * 1024,
                 cpu_percent: 0.0,
                 cpu_time_ns: None,
+                metrics_readable: true,
             });
         }
         table.push(ProcessRow {
             pid: 99,
             parent: 1,
             name: "busy-worker".into(),
+            started_at: Some(1_099),
             resident_bytes: 1024 * 1024,
             cpu_percent: 78.5,
             cpu_time_ns: None,
+            metrics_readable: true,
         });
         let top = build_top_host_processes(&table, true, MAX_TOP_PROCESSES);
         assert_eq!(top.len(), MAX_TOP_PROCESSES);
@@ -2069,17 +2614,21 @@ SReclaimable:     100000 kB
                 pid: 1,
                 parent: 0,
                 name: "nan-proc".into(),
+                started_at: Some(1),
                 resident_bytes: 1024,
                 cpu_percent: f32::NAN,
                 cpu_time_ns: None,
+                metrics_readable: true,
             },
             ProcessRow {
                 pid: 2,
                 parent: 0,
                 name: "ok-proc".into(),
+                started_at: Some(2),
                 resident_bytes: 2048,
                 cpu_percent: 5.0,
                 cpu_time_ns: None,
+                metrics_readable: true,
             },
         ];
         let top = build_top_host_processes(&table, true, MAX_TOP_PROCESSES);
@@ -2389,9 +2938,11 @@ SReclaimable:     100000 kB
             pid,
             parent: 1,
             name: format!("proc-{pid}"),
+            started_at: Some(1_000),
             resident_bytes: 0,
             cpu_percent,
             cpu_time_ns: Some(cpu_time_ns),
+            metrics_readable: true,
         }
     }
 
@@ -2449,6 +3000,199 @@ SReclaimable:     100000 kB
             own.parent,
             std::os::unix::process::parent_id(),
             "parent link of this process"
+        );
+    }
+
+    #[test]
+    fn process_cpu_delta_resets_when_started_at_changes_for_reused_pid() {
+        let mut state = SampleState::default();
+        let start = Instant::now();
+        let mut first = vec![timed_row(42, 2.0, 1_000_000_000)];
+        apply_process_cpu_deltas(&mut state, &mut first, start);
+
+        let mut reused = vec![ProcessRow {
+            started_at: Some(9_999),
+            ..timed_row(42, 4.5, 2_000_000_000)
+        }];
+        apply_process_cpu_deltas(&mut state, &mut reused, start + Duration::from_secs(1));
+        assert_eq!(
+            reused[0].cpu_percent, 4.5,
+            "a reused pid with a different start time must keep its lifetime average"
+        );
+    }
+
+    #[test]
+    fn sample_processes_attributes_sessions_sorts_truncates_and_marks_protected() {
+        let sampler = ResourceSampler::new();
+        let table = rows(&[
+            (1, 0, 100, 0.1),
+            (100, 1, 1000, 1.0),
+            (101, 100, 3000, 4.0),
+            (102, 101, 500, 0.5),
+            (500, 1, 5000, 0.2),
+            (501, 1, 5000, 8.0),
+        ]);
+        let all = sampler.sample_processes_from(
+            &probes(),
+            None,
+            &[500],
+            Some(table.clone()),
+            true,
+            100,
+            false,
+        );
+        assert_eq!(all.total_count, 6);
+        assert!(!all.truncated);
+        assert_eq!(
+            all.processes.iter().map(|p| p.pid).collect::<Vec<_>>(),
+            vec![501, 500, 101, 100, 102, 1]
+        );
+        assert!(all.processes.iter().find(|p| p.pid == 1).unwrap().protected);
+        assert!(
+            all.processes
+                .iter()
+                .find(|p| p.pid == 100)
+                .unwrap()
+                .protected
+        );
+        assert!(
+            all.processes
+                .iter()
+                .find(|p| p.pid == 500)
+                .unwrap()
+                .protected
+        );
+        assert!(
+            !all.processes
+                .iter()
+                .find(|p| p.pid == 501)
+                .unwrap()
+                .protected
+        );
+        assert_eq!(
+            all.processes
+                .iter()
+                .find(|p| p.pid == 102)
+                .unwrap()
+                .session_id
+                .as_deref(),
+            Some("s1")
+        );
+        assert_eq!(
+            all.processes
+                .iter()
+                .find(|p| p.pid == 501)
+                .unwrap()
+                .session_id,
+            None
+        );
+
+        let filtered = sampler.sample_processes_from(
+            &probes(),
+            Some("s1"),
+            &[],
+            Some(table),
+            true,
+            9999,
+            false,
+        );
+        assert_eq!(
+            filtered.processes.iter().map(|p| p.pid).collect::<Vec<_>>(),
+            vec![101, 100, 102]
+        );
+
+        let many: Vec<ProcessRow> = (10..=(10 + MAX_REPORTED_PROCESSES as u32 + 25))
+            .map(|pid| ProcessRow {
+                pid,
+                parent: 1,
+                name: format!("p-{pid}"),
+                started_at: Some(1),
+                resident_bytes: u64::from(pid) * 1024,
+                cpu_percent: 0.0,
+                cpu_time_ns: None,
+                metrics_readable: true,
+            })
+            .collect();
+        let capped = sampler.sample_processes_from(&[], None, &[], Some(many), true, 9999, false);
+        assert!(capped.truncated);
+        assert_eq!(capped.processes.len(), MAX_REPORTED_PROCESSES);
+        assert_eq!(capped.total_count as usize, MAX_REPORTED_PROCESSES + 26);
+    }
+
+    #[test]
+    fn kill_process_refuses_invalid_and_protected_pids() {
+        assert_eq!(
+            kill_process(0, None, &[]),
+            Err(KillProcessError::InvalidPid { pid: 0 })
+        );
+        assert_eq!(
+            kill_process(u32::MAX, None, &[]),
+            Err(KillProcessError::InvalidPid { pid: u32::MAX })
+        );
+        assert!(matches!(
+            kill_process(1, None, &[]),
+            Err(KillProcessError::Protected { pid: 1, .. })
+        ));
+        let own = std::process::id();
+        assert!(matches!(
+            kill_process(own, None, &[]),
+            Err(KillProcessError::Protected { pid, reason: "ferryx-daemon" }) if pid == own
+        ));
+        assert!(matches!(
+            kill_process(424242, None, &[424242]),
+            Err(KillProcessError::Protected {
+                pid: 424242,
+                reason: "ferryx-client"
+            })
+        ));
+        assert_eq!(
+            is_protected_pid_for_platform(4, 999, &[], true),
+            Some("system")
+        );
+        assert_eq!(is_protected_pid_for_platform(4, 999, &[], false), None);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    #[test]
+    fn kill_process_verifies_identity_and_force_kills_spawned_child() {
+        let mut child = if cfg!(windows) {
+            std::process::Command::new("cmd")
+                .args(["/C", "ping -n 60 127.0.0.1 >nul"])
+                .spawn()
+                .expect("spawn child")
+        } else {
+            std::process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .expect("spawn child")
+        };
+        let pid = child.id();
+        let sampler = ResourceSampler::new();
+        let snapshot = sampler.sample_processes(&[], None, &[]);
+        let entry = snapshot
+            .processes
+            .iter()
+            .find(|proc_info| proc_info.pid == pid)
+            .expect("spawned child must appear in process snapshot");
+        assert!(!entry.name.is_empty());
+        assert!(!entry.protected);
+        let started_at = entry
+            .started_at
+            .expect("spawned child must have started_at");
+
+        assert_eq!(
+            kill_process(pid, Some(started_at.wrapping_add(1)), &[]),
+            Err(KillProcessError::IdentityMismatch { pid })
+        );
+        assert!(child.try_wait().unwrap().is_none());
+
+        kill_process(pid, Some(started_at), &[]).expect("kill with matching started_at succeeds");
+        let status = child.wait().expect("reap killed child");
+        assert!(!status.success());
+
+        assert_eq!(
+            kill_process(pid, Some(started_at), &[]),
+            Err(KillProcessError::NotFound { pid })
         );
     }
 }

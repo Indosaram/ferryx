@@ -604,6 +604,27 @@ pub fn clear_promote_backoff_all() {
     clear_promote_backoff_all_in(&GLOBAL_RELAY_MUXES, Instant::now());
 }
 
+fn probe_live_muxes_now_in(registry: &Mutex<Registry>) {
+    let clients: Vec<Arc<RelayMuxClient>> = {
+        let reg = registry.lock().unwrap_or_else(|p| p.into_inner());
+        reg.live
+            .values()
+            .filter(|slot| slot.entry.client.is_live())
+            .map(|slot| Arc::clone(&slot.entry.client))
+            .collect()
+    };
+    for client in clients {
+        client.probe_liveness_now();
+    }
+}
+
+/// Immediately sends a Ping probe on every live shared mux so a half-open socket bound to an old
+/// local IP after a network switch is detected and evicted within the short reprobe grace instead
+/// of waiting out the full silence limit.
+pub fn probe_live_muxes_now() {
+    probe_live_muxes_now_in(&GLOBAL_RELAY_MUXES);
+}
+
 pub enum OpenChannelOutcome {
     Stream {
         stream: RelayMuxStream,

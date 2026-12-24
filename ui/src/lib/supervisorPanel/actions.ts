@@ -44,6 +44,8 @@ export interface PanelActions {
   readonly undo: (actionId: number) => Promise<PanelActionResult>;
   /** The setup card's "Turn on". */
   readonly turnOn: () => Promise<PanelActionResult>;
+  /** Why the hub cannot be turned on from this surface; the setup card says it instead of the button. */
+  readonly turnOnBlocked?: string;
   /** Focus (desktop) or open (phone) the session's terminal. */
   readonly openSession: (sessionRef: SessionRef) => void;
   /**

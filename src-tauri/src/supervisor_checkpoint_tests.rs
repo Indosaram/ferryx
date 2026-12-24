@@ -108,6 +108,7 @@ impl Relay {
             account_machine_count: Some(2),
             reason_code: reason,
             lease_capable_machines: None,
+            account_lease_machines: None,
             released: row
                 .as_ref()
                 .and_then(|row| lease::release_report(row, epoch, now)),
@@ -995,6 +996,31 @@ fn the_store_keeps_the_newest_two_owner_only() {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+    }
+}
+
+/// A move and this machine's own standby pull store what they fetched at the same time: neither
+/// fails, and the index lists both.
+#[tokio::test]
+async fn overlapping_saves_both_succeed_and_are_both_listed() {
+    let (_dir, store) = store();
+    for round in 0..64u64 {
+        let (moved, pulled) = (format!("moved {round}"), format!("pulled {round}"));
+        let ids = [&moved, &pulled].map(|bytes| checkpoint_id_of(bytes.as_bytes()));
+        let (by_move, by_pull) = tokio::join!(
+            save_blocking(&store, &ids[0], moved.into_bytes(), round),
+            save_blocking(&store, &ids[1], pulled.into_bytes(), round),
+        );
+        by_move.unwrap();
+        by_pull.unwrap();
+        for id in &ids {
+            assert!(store.find(id).is_some(), "round {round}: {id} is lost");
+        }
+        assert_eq!(
+            store.archive_ids().len(),
+            KEEP_NEWEST,
+            "round {round}: an archive the index does not list stays"
+        );
     }
 }
 

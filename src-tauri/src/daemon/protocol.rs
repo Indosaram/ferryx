@@ -18,6 +18,8 @@ pub const GRID_FRAMES_CAPABILITY: &str = "gridFramesV1";
 pub const PAIRED_BROWSER_CAPABILITY: &str = "pairedBrowserV1";
 /// Batched terminal identities for listing without per-session requests.
 pub const LIST_SESSION_SUMMARIES_CAPABILITY: &str = "listSessionSummariesV1";
+/// On-demand process listing and force-termination in the Resource Viewer.
+pub const RESOURCE_PROCESSES_CAPABILITY: &str = "resourceProcessesV1";
 /// Advertised in `HandshakeOk.capabilities` (and `GetCapabilities`) by a daemon whose
 /// handshake already carries its full capability list, so clients skip a follow-up
 /// `GetCapabilities` round trip when a capability is absent.
@@ -926,7 +928,12 @@ pub enum SupervisorBotsAction {
         supervisor_id: String,
     },
     /// This machine hosts no bot.
-    Unhost,
+    #[serde(rename_all = "camelCase")]
+    Unhost {
+        /// The bot the owner confirmed: refused when another one is hosted by now.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supervisor_id: Option<String>,
+    },
     /// `to` (a machine id, a paired host id or its label) hosts the bot and takes its lease.
     Move {
         supervisor_id: String,
@@ -943,6 +950,13 @@ pub enum SupervisorBotsAction {
         supervisor_id: String,
         operation: Box<crate::paired_host::client::Operation>,
     },
+    /// One desktop supervisor request for a bot another machine holds (D18), answered the way a
+    /// standby answers its own bot's: the result is the `DaemonResponse`, or `null` when the
+    /// holder does not answer such a request for another machine.
+    Forward {
+        supervisor_id: String,
+        request: Box<DaemonRequest>,
+    },
 }
 
 impl SupervisorBotsAction {
@@ -953,6 +967,12 @@ impl SupervisorBotsAction {
             Self::Call { operation, .. } => {
                 crate::hub_runtime::holder_link::holder_writes(operation)
             }
+            Self::Forward { request, .. } => match request.as_ref() {
+                DaemonRequest::SupervisorSnapshot { .. }
+                | DaemonRequest::SupervisorReadV1 { .. } => false,
+                DaemonRequest::SupervisorChatV1 { op, .. } => op.mutates(),
+                _ => true,
+            },
             _ => true,
         }
     }
@@ -2022,6 +2042,19 @@ pub enum DaemonRequest {
     },
     /// Host load and per-session process cost, sampled by the daemon on demand.
     ResourceUsage,
+    /// On-demand process table sample (whole host or one session's subtree). Gated by `resourceProcessesV1`.
+    #[serde(rename_all = "camelCase")]
+    ResourceProcesses {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+    },
+    /// Force-terminate one process by PID with optional start-time identity check. Gated by `resourceProcessesV1`.
+    #[serde(rename_all = "camelCase")]
+    KillProcess {
+        pid: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_at: Option<u64>,
+    },
     /// Compat for GUIs before mobile-standalone-diff-removal: terminal turns are no longer
     /// snapshotted, so the daemon always answers an empty `TurnSourcesOk`. Remove at the next
     /// DAEMON_PROTOCOL_VERSION bump.
@@ -2088,6 +2121,11 @@ pub enum DaemonRequest {
         incarnation: String,
     },
     PairedRecoveryOutcome {
+        backend_session_id: String,
+    },
+    /// Fetches the older history a paired host held back at attach. A session with nothing held
+    /// back answers `PairedHistoryRequested` too.
+    PairedLoadHistory {
         backend_session_id: String,
     },
     #[cfg(feature = "local-split-qa")]
@@ -2808,6 +2846,14 @@ impl DaemonRequest {
     /// requests, including `AgentControl` whose `supervisor_id` is a per-pane fence).
     pub fn supervisor_bot_scope(&self) -> Option<Option<&str>> {
         match self {
+            // The owner's own pane operation naming a bot (no fence): it belongs to that bot's
+            // machine. A fenced request keeps `supervisorId`'s per-pane meaning instead.
+            Self::AgentControl {
+                supervisor_id: Some(supervisor_id),
+                supervisor_fence: None,
+                supervisor_account: None,
+                ..
+            } => Some(Some(supervisor_id.as_str())),
             Self::SupervisorSnapshot { supervisor_id }
             | Self::SupervisorDispatch { supervisor_id, .. }
             | Self::SupervisorSetPaused { supervisor_id, .. }
@@ -2944,6 +2990,7 @@ pub enum DaemonResponse {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         blocked_code: Option<String>,
     },
+    PairedHistoryRequested,
     PairedRecoveryOutcomeResult {
         outcome: Option<crate::terminal::paired_runtime::PairedRecoveryOutcome>,
     },
@@ -3048,6 +3095,11 @@ pub enum DaemonResponse {
     ResourceUsageOk {
         snapshot: crate::daemon::resource_usage::HostResourceSnapshot,
     },
+    #[serde(rename_all = "camelCase")]
+    ResourceProcessesOk {
+        snapshot: crate::daemon::resource_usage::ProcessListSnapshot,
+    },
+    KillProcessOk,
     #[serde(rename_all = "camelCase")]
     /// Always empty; see `DaemonRequest::TurnSources`.
     TurnSourcesOk {
@@ -5479,18 +5531,18 @@ mod tests {
         assert_eq!(token.supervisor_bot_scope(), Some(Some("work")));
         token.set_supervisor_id(None);
         assert_eq!(token.supervisor_bot_scope(), Some(None));
+        let pane = |fence: Option<u64>| DaemonRequest::AgentControl {
+            host_id: None,
+            request: crate::agent_control::AgentControlOp::List,
+            supervisor_fence: fence,
+            supervisor_account: fence.map(|_| "user-1".into()),
+            supervisor_id: Some("work".into()),
+        };
         assert!(
-            DaemonRequest::AgentControl {
-                host_id: None,
-                request: crate::agent_control::AgentControlOp::List,
-                supervisor_fence: None,
-                supervisor_account: None,
-                supervisor_id: Some("work".into()),
-            }
-            .supervisor_bot_scope()
-            .is_none(),
-            "AgentControl carries a per-pane fence, not the machine's hosted hub scope"
+            pane(Some(1)).supervisor_bot_scope().is_none(),
+            "a fenced AgentControl carries a per-pane fence, not the machine's hosted hub scope"
         );
+        assert_eq!(pane(None).supervisor_bot_scope(), Some(Some("work")));
         let chat_ok = serde_json::to_string(&DaemonResponse::SupervisorChatOk {
             value: serde_json::json!({"threads": []}),
         })

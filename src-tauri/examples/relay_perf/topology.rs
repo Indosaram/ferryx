@@ -7,11 +7,14 @@
 //! - `direct-node`: client, the data node, daemon;
 //! - `forwarded`: a client that knows only the canonical origin, control, the data node, daemon.
 //!
-//! The client opens the plaintext browser terminal of released clients. After every open, the log
-//! of the relay that must have served it has to name one more browser bridge. A machine that fell
-//! back to control therefore fails the run instead of being measured as something else.
+//! The client opens a terminal inside an end-to-end session, as paired clients do. After every
+//! open, the log of the relay that must have served it has to name one more paired session. A
+//! machine that fell back to control therefore fails the run instead of being measured as something
+//! else.
 
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use futures_util::TryStreamExt;
 use tokio::task::JoinSet;
@@ -22,8 +25,8 @@ use super::*;
 /// The machine behind the default-role relay, and the one whose home is the data node.
 const SINGLE_MACHINE: &str = "relay-perf-single";
 const NODE_MACHINE: &str = "relay-perf-node";
-/// `browser_socket` in `relay_server.rs` logs this at debug level.
-const BRIDGE_OPENED: &str = "relay browser bridge opened";
+/// `handle_half_socket` in `relay_server.rs` logs this at debug level.
+const SESSION_PAIRED: &str = "relay session paired";
 
 /// Fewer pairs than this prove nothing about a 5% difference.
 const MIN_PAIRS: usize = 20;
@@ -32,6 +35,10 @@ const TOLERANCE: f64 = 0.05;
 const FULL_SHARE: f64 = 0.6;
 /// Terminal echoes slower than this mean that the relay has more sessions than it can serve.
 const SAFE_RTT_P95_MS: f64 = 50.0;
+
+/// A relay admits 120 session requests a minute from one address, so a ramp sends this many from
+/// each of its loopback addresses.
+const SESSIONS_PER_SOURCE: usize = 100;
 
 const WAIT: Duration = Duration::from_secs(30);
 const ROUTE_WAIT: Duration = Duration::from_secs(60);
@@ -152,11 +159,11 @@ impl Relay {
             .ok_or_else(|| format!("the {} relay has ended", self.name))
     }
 
-    /// The browser bridges this relay has served.
-    fn bridges(&self) -> Result<usize, String> {
+    /// The client sessions this relay has served.
+    fn sessions(&self) -> Result<usize, String> {
         let log = std::fs::read(&self.log)
             .map_err(|err| format!("cannot read {}: {err}", self.log.display()))?;
-        Ok(String::from_utf8_lossy(&log).matches(BRIDGE_OPENED).count())
+        Ok(String::from_utf8_lossy(&log).matches(SESSION_PAIRED).count())
     }
 }
 
@@ -175,7 +182,7 @@ struct RelayUse {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Sample {
-    /// From the ticket request to the first echo.
+    /// From the session request to the first echo.
     attach_ms: f64,
     rtt_p50_ms: f64,
     rtt_p95_ms: f64,
@@ -348,9 +355,18 @@ struct World {
     token: String,
     clk_tck: f64,
     client: reqwest::Client,
+    /// The loopback addresses that ramps have used.
+    sources: AtomicU32,
 }
 
 impl World {
+    /// A client on a loopback address that no earlier request came from.
+    fn client_on_new_source(&self) -> Result<reqwest::Client, String> {
+        let used = self.sources.fetch_add(1, Ordering::Relaxed);
+        // 127.0.0.1 is the address of every other client.
+        http_client_on(Some(Ipv4Addr::from_bits(0x7f00_0002 + used).into()))
+    }
+
     fn relays(&self, topology: Topology) -> Vec<&Relay> {
         match topology {
             Topology::Single => vec![&self.single],
@@ -366,14 +382,14 @@ impl World {
             Topology::DirectNode => (NODE_MACHINE, &self.node, &self.node),
             Topology::Forwarded => (NODE_MACHINE, &self.control, &self.node),
         };
-        let served = serving.bridges()?;
+        let served = serving.sessions()?;
         let started = Instant::now();
         let mut socket = open_terminal(&self.client, &dialed.origin, machine, &self.token).await?;
         timeout(WAIT, first_echo(&mut socket))
             .await
             .map_err(|_| "the terminal did not echo in time".to_owned())??;
         let elapsed = started.elapsed();
-        if serving.bridges()? != served + 1 {
+        if serving.sessions()? != served + 1 {
             return Err(format!(
                 "the {} relay did not serve the terminal opened at the {} relay",
                 serving.name, dialed.name
@@ -386,7 +402,7 @@ impl World {
     /// clients later.
     async fn wait_routed(&self, topology: Topology) -> Result<(), String> {
         let deadline = Instant::now() + ROUTE_WAIT;
-        // An unused ticket counts against the machine for 30 s, so this must not poll fast.
+        // An unpaired session counts against the machine for 30 s, so this must not poll fast.
         let mut poll = tokio::time::interval(Duration::from_secs(2));
         loop {
             poll.tick().await;
@@ -442,14 +458,19 @@ impl World {
 
     /// Runs `sessions` streams at once through the node.
     async fn step(&self, spec: &StreamSpec, sessions: usize) -> Result<Step, String> {
+        let clients = (0..sessions.div_ceil(SESSIONS_PER_SOURCE))
+            .map(|_| self.client_on_new_source())
+            .collect::<Result<Vec<_>, _>>()?;
         // The relay bounds the sockets that wait for one machine, so they open a few at a time.
         let sockets: Vec<TerminalSocket> = futures_util::stream::iter(0..sessions)
-            .map(|_| async {
-                let open =
-                    open_terminal(&self.client, &self.node.origin, NODE_MACHINE, &self.token);
-                timeout(WAIT, open)
-                    .await
-                    .unwrap_or_else(|_| Err("a terminal did not open in time".into()))
+            .map(|session| {
+                let client = &clients[session / SESSIONS_PER_SOURCE];
+                let open = open_terminal(client, &self.node.origin, NODE_MACHINE, &self.token);
+                async move {
+                    timeout(WAIT, open)
+                        .await
+                        .unwrap_or_else(|_| Err("a terminal did not open in time".into()))
+                }
             })
             .buffer_unordered(8)
             .try_collect()
@@ -582,6 +603,7 @@ pub async fn run(args: &Args) -> Outcome {
         token: args.token()?,
         clk_tck: args.number("clk-tck", 100.0)?,
         client: http_client()?,
+        sources: AtomicU32::new(0),
     };
     for relay in [&world.single, &world.control, &world.node] {
         wait_reachable(&world.client, &relay.origin, 15).await?;

@@ -115,6 +115,7 @@ const nativeTerminalEventMocks = vi.hoisted(() => ({
   setNativeTerminalAttentionFrame: vi.fn(async (sessionId: string, attention: boolean) => {
     nativeTerminalEventMocks.attentionFrameCalls.push({ sessionId, attention });
   }),
+  loadPairedHistory: vi.fn(async (_sessionId: string) => undefined),
   onNativeTerminalScrollbar: vi.fn(async (handler: (payload: {
     sessionId: string;
     total: number;
@@ -213,6 +214,7 @@ vi.mock("../lib/tauri", async (importOriginal) => ({
   onNativeTerminalPaste: nativeTerminalEventMocks.onNativeTerminalPaste,
   onNativeTerminalCopyOrInterrupt: nativeTerminalEventMocks.onNativeTerminalCopyOrInterrupt,
   onNativeTerminalScrollbar: nativeTerminalEventMocks.onNativeTerminalScrollbar,
+  loadPairedHistory: nativeTerminalEventMocks.loadPairedHistory,
   // Input receipts arrive out of band now; without a mock this reaches the real Tauri event
   // bridge, which is absent under jsdom and throws on every render.
   onNativeTerminalInputReceipt: nativeTerminalEventMocks.onNativeTerminalInputReceipt,
@@ -337,6 +339,27 @@ describe("NativeTerminalPane IPC failure reporting and visible error state", () 
     restorePaneRect();
     cleanup();
     vi.unstubAllGlobals();
+  });
+
+  it("asks for older history once per visit to the top, and never from the bottom", async () => {
+    const load = nativeTerminalEventMocks.loadPairedHistory;
+    load.mockClear();
+    render(<NativeTerminalPane session={createSession("daemon-session:a")} isFocused />);
+    await waitFor(() => expect(nativeTerminalEventMocks.scrollbarListener).not.toBeNull());
+    const scrolled = (offset: number, total = 500) => act(() => {
+      nativeTerminalEventMocks.scrollbarListener?.({ sessionId: "daemon-session:a", total, offset, len: 24 });
+    });
+
+    scrolled(6, 30);
+    scrolled(400);
+    expect(load).not.toHaveBeenCalled();
+    scrolled(40);
+    scrolled(10);
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(load).toHaveBeenCalledWith("daemon-session:a");
+    scrolled(476);
+    scrolled(0);
+    expect(load).toHaveBeenCalledTimes(2);
   });
 
   it("suppresses the attach error banner across fast retries, surfaces it once the failure persists, and clears it on retry", async () => {

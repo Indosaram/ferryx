@@ -54,6 +54,44 @@ fn no_arguments_is_still_a_usage_error() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("Usage: ferryx-cli <up "));
 }
 
+/// A daemon running from `ferryx-cli` installs agent hooks that name `ferryx-cli`, and an agent
+/// treats a hook's output or failure as its own.
+#[test]
+fn agent_hook_is_accepted_and_silent() {
+    use std::io::Write;
+    let home = tempfile::tempdir().expect("temporary home");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ferryx-cli"));
+    command.env_clear();
+    for key in ["PATH", "SystemRoot", "TEMP", "TMP", "LD_LIBRARY_PATH"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    let mut child = command
+        .args(["agent-hook", "claude", "Stop"])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("FERRYX_RUNTIME_DIR", home.path())
+        .env("FERRYX_LEGACY_RUNTIME_DIR", home.path())
+        .env("FERRYX_DATA_DIR", home.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn ferryx-cli");
+    // The reporter may exit without reading its payload, which closes the pipe.
+    let _ = child.stdin.take().expect("stdin").write_all(b"{}");
+    let (sent, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || sent.send(child.wait_with_output()));
+    let out = received
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the hook reporter must exit")
+        .expect("collect output");
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+}
+
 #[test]
 fn vault_help_lists_core_and_mcp_subcommands() {
     let out = Command::new(env!("CARGO_BIN_EXE_ferryx-cli"))

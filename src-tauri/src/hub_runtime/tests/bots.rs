@@ -5,6 +5,7 @@ use crate::daemon::supervisor_lease_client::{
 };
 use crate::daemon::supervisor_peer::PeerOrigin;
 use crate::hub_runtime::bots::{set_test_env, TestEnv, TestRegistry};
+use crate::paired_host::secure_http::HttpResponse;
 use crate::remote::protocol::{
     SupervisorBotDelete, SupervisorBotOutcome, SupervisorBotRequest, SupervisorLeaseAcquire,
     SupervisorLeaseOutcome, SupervisorLeaseRelease, SupervisorLeaseRequest,
@@ -45,6 +46,30 @@ struct Machine {
 
 type Opened = futures_util::future::BoxFuture<'static, Result<(), String>>;
 
+/// Longest one step of these tests takes, on a loaded machine too: the daemon's own waits in a
+/// switch add up to less than half of it.
+const STEP_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Awaits `step`, or fails naming it: a stuck step never blocks the whole test run.
+async fn within<T>(name: &str, step: impl std::future::Future<Output = T>) -> T {
+    match tokio::time::timeout(STEP_LIMIT, step).await {
+        Ok(done) => done,
+        Err(_) => panic!("stuck for {STEP_LIMIT:?}: {name}"),
+    }
+}
+
+/// `hub stop`, which comes over the hub's control socket (unix only).
+#[cfg(unix)]
+async fn stop_hub() -> String {
+    let stop = control_reply(Ok(ferryx_hub::control::ControlOp::Stop));
+    within("the hub stops", stop).await
+}
+
+thread_local! {
+    /// The relay grants the lease before the hub's start looks at it, whatever the scheduler does.
+    static GRANT_FIRST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Opens the hub `config` names the way the daemon does (`open_booted`), with a real lease client
 /// over `relay` and counted effects in place of Slack and the panes. `sync` reaches the other
 /// machine of the account.
@@ -81,7 +106,17 @@ fn open_leased(
                     recorded_sync: sync.clone(),
                     ..LeaseClientConfig::system_for(machine, Some("acct".into()), leased.clone())
                 };
-                bind_lease_client(config, relay, wanted, Arc::clone(&handover))
+                let handover = Arc::clone(&handover);
+                async move {
+                    let bound = bind_lease_client(config, relay, wanted, handover).await;
+                    if GRANT_FIRST.get() {
+                        let mut roles = lease_handle().expect("a lease client").subscribe();
+                        within("the relay grants", roles.wait_for(|role| role.runs_hub()))
+                            .await
+                            .unwrap();
+                    }
+                    bound
+                }
             },
             |_, _| (),
         )
@@ -168,6 +203,7 @@ impl Leased {
 impl Drop for Leased {
     fn drop(&mut self) {
         TAKEOVER_STOP.with(|stop| *stop.borrow_mut() = None);
+        GRANT_FIRST.set(false);
         BOOT_TASKS.abort_all();
         LEASE_CLIENT.abort_all();
         slot_set(&LEASE_HANDLE, None);
@@ -236,6 +272,106 @@ async fn a_switch_releases_the_old_bots_lease_with_its_final_checkpoint() {
     assert_eq!(leased.listed("home").await["state"], "free");
 }
 
+/// A cron run of the hub of `home`, recorded as running; it ends only when its hub ends it.
+fn running_cron_job(database: &std::path::Path) -> tokio::sync::oneshot::Receiver<()> {
+    rusqlite::Connection::open(database)
+        .unwrap()
+        .execute(
+            "INSERT INTO cron_runs(id, job_id, status, started_at, output, owner_pid) VALUES('r','j','running','2026-12-24T00:00:00Z','',?1)",
+            [i64::from(std::process::id())],
+        )
+        .unwrap();
+    // As the daemon's cron start does; these hubs only count theirs.
+    cron_runs().open();
+    // Dropped with the run, which would otherwise wait for ever.
+    let (held, dropped) = tokio::sync::oneshot::channel::<()>();
+    cron_runs().start(|ended| async move {
+        let _held = held;
+        ended.wait().await;
+    });
+    dropped
+}
+
+async fn ended_and_recorded(
+    dropped: tokio::sync::oneshot::Receiver<()>,
+    database: &std::path::Path,
+) {
+    within("the run ends", dropped).await.unwrap_err();
+    let row: (String, Option<String>) = rusqlite::Connection::open(database)
+        .unwrap()
+        .query_row(
+            "SELECT status, error FROM cron_runs WHERE id = 'r'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let interrupted = ferryx_hub::schedule::INTERRUPTED_ERROR.to_owned();
+    assert_eq!(row, ("failed".to_owned(), Some(interrupted)));
+}
+
+/// A cron run still going when the machine switches ends with the old bot's hub, and that bot's
+/// database says so.
+#[tokio::test]
+async fn a_switch_ends_and_records_a_running_cron_job() {
+    let leased = Leased::start().await;
+    leased.create("home").await;
+    leased.create("work").await;
+    leased.host("home").await.unwrap();
+    let home = leased.machine.home.path();
+    let database = home.join(".ferryx/hubs/home/hub.sqlite");
+    let dropped = running_cron_job(&database);
+    leased.host("work").await.unwrap();
+    ended_and_recorded(dropped, &database).await;
+}
+
+/// `hub stop` closes the hub's database, so a running cron job ends and is recorded before that.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stop_that_parks_the_hub_ends_and_records_a_running_cron_job() {
+    let leased = Leased::start().await;
+    leased.create("home").await;
+    leased.host("home").await.unwrap();
+    let home = leased.machine.home.path();
+    let database = home.join(".ferryx/hubs/home/hub.sqlite");
+    let dropped = running_cron_job(&database);
+    assert!(stop_hub().await.contains("\"ok\""));
+    assert!(hub_parked());
+    ended_and_recorded(dropped, &database).await;
+}
+
+/// On an enrolled machine, which may follow another holder, a stopped hub stays open, so a running
+/// cron job goes on and can still be recorded. It ends once the bot leaves this machine.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stop_that_keeps_the_hub_open_leaves_a_running_cron_job_alone() {
+    use crate::account::enroll_client::{AccountEnrollmentRecord, ACCOUNT_ENROLLMENT_FILE};
+    let leased = Leased::start().await;
+    leased.create("home").await;
+    leased.host("home").await.unwrap();
+    let home = leased.machine.home.path();
+    let enrolled = AccountEnrollmentRecord {
+        account_id: "acct".into(),
+        machine_record_id: "record".into(),
+        account_origin: "https://account.test".into(),
+        relay_origin: "https://relay.test".into(),
+        enrollment_epoch: "1".into(),
+        enrolled_at: 1,
+        device_key_omitted: false,
+    };
+    let record = home.join("data").join(ACCOUNT_ENROLLMENT_FILE);
+    crate::remote::auth::write_private_json(&record, &enrolled).unwrap();
+    let database = home.join(".ferryx/hubs/home/hub.sqlite");
+    let mut dropped = running_cron_job(&database);
+    assert!(stop_hub().await.contains("\"ok\""));
+    assert!(!hub_parked());
+    assert_eq!(
+        dropped.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    );
+    leased.ask(json!({"action": "unhost"})).await.unwrap();
+    ended_and_recorded(dropped, &database).await;
+}
+
 /// A new bot whose hub does not open gives the old one back, which takes its lease again.
 #[tokio::test]
 async fn a_rolled_back_switch_takes_the_previous_bots_lease_again() {
@@ -267,7 +403,7 @@ async fn a_bot_hosted_with_a_stopped_hub_is_deleted_only_after_unhost() {
     let leased = Leased::start().await;
     leased.create("work").await;
     leased.host("work").await.unwrap();
-    let stopped = control_reply(Ok(ferryx_hub::control::ControlOp::Stop)).await;
+    let stopped = stop_hub().await;
     assert!(stopped.contains("ok"), "{stopped}");
     let work = leased.listed("work").await;
     assert_eq!(work["holder"], Value::Null);
@@ -304,6 +440,36 @@ impl FirstMachine {
     fn store(&self) -> cp::CheckpointStore {
         cp::CheckpointStore::new(self.data.join(cp::checkpoint_dir_name(&bot("work"))))
     }
+
+    /// The answer of A's checkpoint route about `work` to `caller`.
+    async fn serve(&self, caller: &crate::remote::auth::DeviceInfo) -> HttpResponse {
+        let response = crate::remote::server::supervisor_api::checkpoint_answer(
+            self.server.remote_state(),
+            caller,
+            Some("work"),
+            &self.hosted,
+            |bot| Some(self.data.join(cp::checkpoint_dir_name(bot))),
+        )
+        .await;
+        let status = response.status().as_u16();
+        let id = response.headers().get(cp::CHECKPOINT_ID_HEADER);
+        let headers = id
+            .map(|id| {
+                let id = id.to_str().unwrap().to_owned();
+                (cp::CHECKPOINT_ID_HEADER.to_owned(), id)
+            })
+            .into_iter()
+            .collect();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec();
+        HttpResponse {
+            status,
+            headers,
+            body,
+        }
+    }
 }
 
 #[async_trait]
@@ -332,25 +498,109 @@ impl cp::MovePeer for FirstMachine {
         if self.offline {
             return Err(cp::MoveError::new(503, cp::HOLDER_UNREACHABLE, "offline"));
         }
-        let response = crate::remote::server::supervisor_api::checkpoint_answer(
-            self.server.remote_state(),
-            &self.caller,
-            Some("work"),
-            &self.hosted,
-            |bot| Some(self.data.join(cp::checkpoint_dir_name(bot))),
-        )
-        .await;
-        let status = response.status().as_u16();
-        let id = response.headers().get(cp::CHECKPOINT_ID_HEADER).cloned();
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        if status != 200 {
-            let refused: Value = serde_json::from_slice(&body).unwrap();
+        let served = self.serve(&self.caller).await;
+        if served.status != 200 {
+            let refused: Value = serde_json::from_slice(&served.body).unwrap();
             let code = refused["error"]["code"].as_str().unwrap();
-            return Err(cp::MoveError::new(status, code, refused.to_string()));
+            return Err(cp::MoveError::new(served.status, code, refused.to_string()));
         }
-        Ok((id.unwrap().to_str().unwrap().to_owned(), body.to_vec()))
+        let id = served.header(cp::CHECKPOINT_ID_HEADER).unwrap().to_owned();
+        Ok((id, served.body))
+    }
+}
+
+/// B paired to A by the ordinary account pairing, which A's gateway knows without the account's
+/// machine mark. A grant B redeems itself carries the mark.
+struct OrdinaryPairing {
+    a: FirstMachine,
+    ordinary: crate::remote::auth::DeviceInfo,
+    link: holder_link::HolderLink,
+    hosts: Arc<holder_link::tests::FakeHosts>,
+    account: holder_link::tests::FakeAccount,
+}
+
+impl OrdinaryPairing {
+    fn to(a: FirstMachine, signed_in: bool) -> Self {
+        use crate::remote::auth::{DeviceAccessScope, DevicePermission};
+        let auth = &a.server.remote_state().auth_manager;
+        let grant = "ordinary-grant-second-machine";
+        auth.register_scoped_pairing_capability_with_attach(
+            grant,
+            DevicePermission::Control,
+            DeviceAccessScope::Machine,
+            None,
+        )
+        .unwrap();
+        let (_, ordinary) = auth
+            .exchange_pairing_code_with_installation(grant, "B", Some("second-machine"))
+            .unwrap();
+        assert_eq!(ordinary.account_machine_id, None);
+        let hosts = holder_link::tests::FakeHosts::default();
+        hosts.hosts.lock().push(holder_link::tests::host(
+            "owned-machine",
+            crate::paired_host::inventory::AuthStatus::Paired,
+        ));
+        Self {
+            a,
+            ordinary,
+            link: holder_link::HolderLink::new(),
+            hosts: Arc::new(hosts),
+            account: holder_link::tests::FakeAccount {
+                session: signed_in,
+                grants: Default::default(),
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl crate::supervisor_move::SecureChannel for OrdinaryPairing {
+    async fn request(
+        &self,
+        machine_id: &str,
+        method: &str,
+        path: &str,
+        _body: Option<&[u8]>,
+        _limit: usize,
+    ) -> Result<HttpResponse, crate::paired_host::client::ClientError> {
+        assert_eq!(machine_id, "owned-machine");
+        if path == "/api/v1/capabilities" {
+            let bots = crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY;
+            return Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: json!({ "capabilities": [bots] }).to_string().into_bytes(),
+            });
+        }
+        assert_eq!(
+            (method, path),
+            ("GET", "/api/v1/supervisor/checkpoint?supervisorId=work")
+        );
+        let caller = if self.hosts.redeemed.lock().is_empty() {
+            &self.ordinary
+        } else {
+            &self.a.caller
+        };
+        Ok(self.a.serve(caller).await)
+    }
+}
+
+#[async_trait]
+impl cp::MovePeer for OrdinaryPairing {
+    async fn release_to(&self, _: &str, _: &str) -> Result<Option<String>, cp::MoveError> {
+        unreachable!("nothing is moved here")
+    }
+
+    async fn fetch(&self, holder: &str) -> Result<(String, Vec<u8>), cp::MoveError> {
+        crate::supervisor_move::fetch_recorded_over(
+            &self.link,
+            self.hosts.as_ref(),
+            &self.account,
+            self,
+            bot("work"),
+            holder,
+        )
+        .await
     }
 }
 
@@ -560,6 +810,73 @@ async fn a_bot_unhosted_on_one_machine_is_hosted_on_another_with_its_state() {
 
     let hosted = leased.host("work").await.unwrap();
     assert_runs_on_b(&leased, &hosted, &home).await;
+}
+
+/// A gave the bot up while the relay could not hear it, and B, which the ordinary account pairing
+/// paired to A, takes it: A refuses B's grant once, B redeems one the account vouches for, and the
+/// same `host` ends with B running A's state.
+#[tokio::test]
+async fn a_machine_of_the_account_gets_a_bot_over_its_ordinary_pairing() {
+    let leased = Leased::start().await;
+    leased.unhost_unheard(Missed::Offline).await;
+    leased.relay_is_back().await;
+    let peer = OrdinaryPairing::to(leased.first_machine(), true);
+    let hosts = Arc::clone(&peer.hosts);
+    let home = tempfile::tempdir().unwrap();
+    leased
+        .become_machine(&leased.other, home.path(), Arc::new(peer))
+        .await;
+
+    let hosted = leased.host("work").await.unwrap();
+    assert_runs_on_b(&leased, &hosted, &home).await;
+    assert_eq!(*hosts.redeemed.lock(), ["owned-machine"], "one repair");
+}
+
+/// The same pairing on a machine without an account session: nothing is served, and the answer
+/// names the missing sign-in, not an unreachable machine.
+#[tokio::test]
+async fn a_bot_refused_over_an_ordinary_pairing_says_to_sign_in() {
+    let leased = Leased::start().await;
+    leased.run_work_on_a().await;
+    leased.ask(json!({"action": "unhost"})).await.unwrap();
+    let peer = OrdinaryPairing::to(leased.first_machine(), false);
+    let home = tempfile::tempdir().unwrap();
+    leased
+        .become_machine(&leased.other, home.path(), Arc::new(peer))
+        .await;
+
+    let hosted = leased.host("work").await.unwrap();
+    assert_eq!(hosted["holder"], Value::Null, "{hosted}");
+    assert_eq!(hosted["reason"]["code"], "CHECKPOINT_MISSING", "{hosted}");
+    let message = hosted["reason"]["message"].as_str().unwrap();
+    assert!(message.contains("ferryx account login"), "{message}");
+    assert!(!message.contains("start Ferryx there"), "{message}");
+}
+
+/// The other machine of the account runs another bot. Whether it speaks the lease protocol is
+/// about the machine: status here warns while it was never heard, and not once it held a lease
+/// of any bot.
+#[tokio::test]
+async fn a_machine_that_runs_another_bot_is_not_reported_without_lease_support() {
+    let leased = Leased::start().await;
+    leased.create("work").await;
+    leased.host("work").await.unwrap();
+    let warned = crate::hub_runtime::lease::live_lease(None).await;
+    assert_eq!(warned.machines_without_lease, ["1 unpaired machine"]);
+
+    let acquire = SupervisorLeaseRequest::SupervisorLeaseAcquire(SupervisorLeaseAcquire {
+        request_id: "acquire".into(),
+        supervisor_id: None,
+        checkpoint_id: None,
+        force: false,
+    });
+    let ack = leased.other.call(acquire).await.unwrap();
+    assert_eq!(ack.outcome, SupervisorLeaseOutcome::Granted);
+    leased.ask(json!({"action": "unhost"})).await.unwrap();
+    leased.host("work").await.unwrap();
+
+    let quiet = crate::hub_runtime::lease::live_lease(None).await;
+    assert_eq!(quiet.machines_without_lease, Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -776,7 +1093,7 @@ async fn a_bot_whose_hub_was_stopped_runs_where_it_is_hosted_next() {
     for moving in [false, true] {
         let leased = Leased::start().await;
         leased.run_work_on_a().await;
-        let stopped = control_reply(Ok(ferryx_hub::control::ControlOp::Stop)).await;
+        let stopped = stop_hub().await;
         assert!(stopped.contains("ok"), "{stopped}");
         let a = leased.first_machine();
         let home = leased.become_b(a).await;
@@ -1015,6 +1332,15 @@ impl Machine {
     }
 
     async fn ask_as(&self, origin: PeerOrigin, request: Value) -> Result<Value, (String, String)> {
+        let name = format!("the daemon answers {request}");
+        within(&name, self.ask_unbounded(origin, request)).await
+    }
+
+    async fn ask_unbounded(
+        &self,
+        origin: PeerOrigin,
+        request: Value,
+    ) -> Result<Value, (String, String)> {
         let (client, server_side) = tokio::io::duplex(64 * 1024);
         let server = Arc::clone(&self.server);
         let serving =
@@ -1213,7 +1539,7 @@ async fn a_caller_that_hangs_up_does_not_stop_the_switch() {
         )
         .await
         .unwrap();
-    entered.recv().await.unwrap();
+    within("the new hub opens", entered.recv()).await.unwrap();
     drop(client);
     serving.abort();
     assert!(serving.await.unwrap_err().is_cancelled());
@@ -1264,7 +1590,8 @@ async fn a_switch_runs_outside_the_callers_admission() {
     );
     let (answer, _) = with_admitted(Some(bot("home")), host).await;
     answer.unwrap();
-    assert_eq!(seen.recv().await, Some((None, true)));
+    let seen = within("the switch is seen", seen.recv()).await;
+    assert_eq!(seen, Some((None, true)));
 }
 
 /// A move hosts the bot and then takes its lease; when the lease cannot be taken the machine

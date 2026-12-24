@@ -9,7 +9,7 @@
 //! [`dial_origin`] is the only place that picks the origin. A home that does not answer for its
 //! machine is paused, so the retry and the dials after it go to the canonical relay, which reaches
 //! every machine wherever it is homed.
-use super::{client::ClientError, path_select::AttachPath};
+use super::path_select::AttachPath;
 use crate::{
     account::relay_routes::validate_node_origin,
     remote::{
@@ -18,7 +18,7 @@ use crate::{
         relay_client::{check_home_relay, live_relay_url},
     },
 };
-use reqwest::{StatusCode, Url};
+use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -34,13 +34,8 @@ pub(crate) const FILE_NAME: &str = "paired-routes.v1.json";
 /// Bound on one attempt at a home node that can be made again on the canonical relay. The shortest
 /// callers, the fleet calls, have 5 s in all.
 pub(crate) const HOME_DIAL_BUDGET: Duration = Duration::from_secs(3);
-/// Bound on the answer to an unencrypted request that must not be sent twice. Longer than the dial
-/// budget, because the machine may be working on it.
-const HOME_MUTATION_BUDGET: Duration = Duration::from_secs(15);
 /// How long a home that did not answer for its machine is left alone. A changed route ends it.
 const HOME_PAUSE: Duration = Duration::from_secs(30);
-/// Bound on a refusal body that is read to learn why a node did not serve a request.
-const MAX_REFUSAL_BODY: u64 = 64 * 1024;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Disk {
@@ -267,7 +262,7 @@ pub(crate) fn dial_origin(host_id: Option<&str>, relay_origin: &str) -> DialOrig
 }
 
 /// Leaves `home` alone for a while: it did not answer for this machine.
-pub(crate) fn pause(host_id: &str, home: &HomeRelay) {
+fn pause(host_id: &str, home: &HomeRelay) {
     if let Some(slot) = ROUTES.lock().get_mut(host_id) {
         if slot.route.as_ref().is_some_and(|route| route.home == *home) {
             slot.paused_until = Some(Instant::now() + HOME_PAUSE);
@@ -348,33 +343,25 @@ pub(crate) fn home_failed(code: &str) -> bool {
             | "TIMEOUT"
             | "RATE_LIMITED"
             | "UNAUTHORIZED"
-            | "NODE_UNAUTHORIZED"
-            | "MACHINE_NOT_FOUND"
-            | "MACHINE_OFFLINE"
-            | "HOME_RELAY_MOVED"
             | "E2E_UNSUPPORTED"
-            | "PAYLOAD_TOO_LARGE"
             | "PAIRED_HOST_WRONG_MACHINE"
             | "PAIRED_HOST_INVALID_RESPONSE"
             | "PAIRED_HOST_REMOTE_ERROR"
     )
 }
 
-/// Reads a node's refusal. True when the node names itself as not serving the machine, which it
-/// does before anything reaches the machine. `HOME_RELAY_MOVED` also updates the route.
-pub(crate) async fn refused(host_id: &str, body: &[u8]) -> bool {
+/// Follows a node that refused the machine with `HOME_RELAY_MOVED`: the home it names replaces the
+/// route. Any other refusal says nothing about the route.
+pub(crate) async fn refused(host_id: &str, body: &[u8]) {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
-        return false;
+        return;
     };
     let code = value
         .get("code")
         .or_else(|| value.pointer("/error/code"))
         .and_then(serde_json::Value::as_str);
     if code != Some("HOME_RELAY_MOVED") {
-        return matches!(
-            code,
-            Some("MACHINE_OFFLINE" | "MACHINE_NOT_FOUND" | "NODE_UNAUTHORIZED")
-        );
+        return;
     }
     let details = &value["details"];
     let origin = details["homeOrigin"]
@@ -388,128 +375,6 @@ pub(crate) async fn refused(host_id: &str, body: &[u8]) -> bool {
     {
         apply(host_id, Some(home), true).await;
     }
-    true
-}
-
-/// `url` on another origin.
-pub(crate) fn at_origin(url: &Url, origin: &str) -> Option<Url> {
-    let mut moved = Url::parse(origin).ok()?;
-    moved.set_path(url.path());
-    moved.set_query(url.query());
-    Some(moved)
-}
-
-/// Why an unencrypted request has no answer.
-#[derive(Debug)]
-pub(crate) enum SendError {
-    Http(reqwest::Error),
-    /// The home did not answer in time a request that must not be sent again.
-    HomeTimeout,
-}
-
-impl std::fmt::Display for SendError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Http(error) => error.fmt(f),
-            Self::HomeTimeout => f.write_str("the home relay did not answer in time"),
-        }
-    }
-}
-
-impl From<SendError> for ClientError {
-    fn from(error: SendError) -> Self {
-        match error {
-            SendError::Http(error) => {
-                Self::transport_unavailable(format!("request send failed: {error}"))
-            }
-            SendError::HomeTimeout => {
-                let mut error = Self::local("TIMEOUT");
-                error.ambiguous = true;
-                error
-            }
-        }
-    }
-}
-
-/// Reads the body of an answer that may be a node's refusal and hands both back.
-async fn with_refusal(
-    response: reqwest::Response,
-) -> reqwest::Result<(reqwest::Response, Option<Vec<u8>>)> {
-    let may_refuse = matches!(
-        response.status(),
-        StatusCode::NOT_FOUND | StatusCode::CONFLICT
-    ) && response
-        .content_length()
-        .is_some_and(|length| length <= MAX_REFUSAL_BODY);
-    if !may_refuse {
-        return Ok((response, None));
-    }
-    let mut answer = tokio_tungstenite::tungstenite::http::Response::new(());
-    *answer.status_mut() = response.status();
-    *answer.headers_mut() = response.headers().clone();
-    let body = response.bytes().await?.to_vec();
-    Ok((answer.map(|()| body.clone()).into(), Some(body)))
-}
-
-/// Sends one unencrypted request to a relay for `host_id` and answers the home that served it.
-///
-/// `request` addresses the canonical relay. With a home it goes there first. It is sent once more,
-/// on the canonical relay, when it cannot have been carried out: the connection failed or the node
-/// refused it. An `idempotent` one is also sent again after any other transport failure and when the
-/// home does not answer in time.
-pub(crate) async fn execute(
-    http: &reqwest::Client,
-    host_id: &str,
-    request: reqwest::Request,
-    idempotent: bool,
-) -> Result<(reqwest::Response, Option<HomeRelay>), SendError> {
-    let on_home = dial_origin(Some(host_id), host_id).home.and_then(|home| {
-        let mut copy = request.try_clone()?;
-        *copy.url_mut() = at_origin(request.url(), &home.home_origin)?;
-        Some((home, copy))
-    });
-    if let Some((home, copy)) = on_home {
-        let attempt = HomeAttempt::start(host_id, home.clone(), None);
-        let budget = if idempotent {
-            HOME_DIAL_BUDGET
-        } else {
-            HOME_MUTATION_BUDGET
-        };
-        let answered = tokio::time::timeout(budget, async {
-            with_refusal(http.execute(copy).await?).await
-        })
-        .await;
-        match answered {
-            Ok(Ok((response, body))) => {
-                let refused = match (response.status(), &body) {
-                    (StatusCode::UNAUTHORIZED | StatusCode::TOO_MANY_REQUESTS, _) => true,
-                    // The proxy in front of a stopped node, or a node that lost the machine midway.
-                    (
-                        StatusCode::BAD_GATEWAY
-                        | StatusCode::SERVICE_UNAVAILABLE
-                        | StatusCode::GATEWAY_TIMEOUT,
-                        _,
-                    ) => idempotent,
-                    (_, Some(body)) => refused(host_id, body).await,
-                    _ => false,
-                };
-                if !refused {
-                    attempt.served();
-                    return Ok((response, Some(home)));
-                }
-            }
-            Ok(Err(error)) if error.is_connect() || idempotent => {}
-            Ok(Err(error)) => return Err(SendError::Http(error)),
-            Err(_) if idempotent => {}
-            Err(_) => return Err(SendError::HomeTimeout),
-        }
-        // Dropping an attempt that was not served pauses the home.
-        drop(attempt);
-    }
-    http.execute(request)
-        .await
-        .map(|response| (response, None))
-        .map_err(SendError::Http)
 }
 
 #[cfg(test)]

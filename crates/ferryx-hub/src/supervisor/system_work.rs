@@ -273,7 +273,7 @@ impl SystemTurns {
         let pool = self.pool.clone();
         let supervisor = self.supervisor.clone();
         let urgent = key.storage_key() == self.lead;
-        tokio::spawn(async move {
+        crate::running_bot::spawn(async move {
             let _busy = busy;
             let request_id = uuid::Uuid::new_v4().to_string();
             let turn =

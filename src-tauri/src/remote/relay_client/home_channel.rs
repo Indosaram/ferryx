@@ -1,6 +1,6 @@
 //! The control channel to the machine's home relay node, beside the directory channel.
 //!
-//! The directory channel ([`RelayClient::serve_control_session`]) announces the route; this
+//! The directory channel ([`RelayClient::run_directory_channel`]) announces the route; this
 //! module follows it. A node only announces sessions: pairing PINs, account grants, supervisor
 //! leases and bots, session allocation and the home relay frames stay on the directory channel.
 
@@ -105,15 +105,20 @@ impl Follower<'_> {
             return std::future::pending().await;
         }
         let mut attempts = Attempts::default();
+        // The sessions of this node end when its channel comes back from another local address. The
+        // watch belongs to this route: the directory channel and a former home may be reached from
+        // different addresses of the same network, and a move is not a network change.
+        let (active_local_ip, _) = watch::channel::<ActiveLocalIp>((0, None));
         loop {
             match client.connect_node(&route, self.identity).await {
-                Ok(socket) => {
+                Ok((socket, local_ip)) => {
+                    publish_local_ip(&active_local_ip, local_ip);
                     tracing::info!(
                         node_id = %route.node_id,
                         route_epoch = route.route_epoch,
                         "home relay node admitted this machine"
                     );
-                    let channel = self.serve(&route, socket);
+                    let channel = self.serve(&route, socket, active_local_ip.subscribe());
                     let closed = &mut self.current.insert(channel).closed;
                     // After a fallback the node first has to show that it keeps the channel, or
                     // sessions would jump between it and the canonical relay.
@@ -159,7 +164,12 @@ impl Follower<'_> {
     }
 
     /// Serves an admitted node channel in a task of its own.
-    fn serve(&mut self, route: &HomeRoute, socket: ControlSocket) -> NodeChannel {
+    fn serve(
+        &mut self,
+        route: &HomeRoute,
+        socket: ControlSocket,
+        active_local_ip: watch::Receiver<ActiveLocalIp>,
+    ) -> NodeChannel {
         while let Some(ended) = self.channels.try_join_next() {
             log_failed_session(ended);
         }
@@ -170,7 +180,13 @@ impl Follower<'_> {
         self.channels.spawn(async move {
             let mut sessions = JoinSet::new();
             let ended = client
-                .serve_node_channel(&route.origin, socket, retired, &mut sessions)
+                .serve_node_channel(
+                    &route.origin,
+                    socket,
+                    active_local_ip,
+                    retired,
+                    &mut sessions,
+                )
                 .await;
             tracing::info!(
                 node_id = %route.node_id,
@@ -192,13 +208,13 @@ impl Follower<'_> {
 }
 
 impl RelayClient {
-    /// Opens a control channel to `route`'s node and returns it once the node admitted this
-    /// machine.
+    /// Opens a control channel to `route`'s node and returns it, with the local address it is
+    /// bound to, once the node admitted this machine.
     async fn connect_node(
         &self,
         route: &HomeRoute,
         identity: &MachineIdentity,
-    ) -> anyhow::Result<ControlSocket> {
+    ) -> anyhow::Result<(ControlSocket, Option<std::net::IpAddr>)> {
         within_connect_timeout(async {
             let ws_bridge = ws_bridge_enabled(std::env::var_os(WS_BRIDGE_KILL_SWITCH_ENV));
             let mut request =
@@ -206,8 +222,8 @@ impl RelayClient {
             request
                 .headers_mut()
                 .insert(ROUTE_EPOCH_HEADER, route.route_epoch.into());
-            let (mut socket, _) =
-                tokio_tungstenite::connect_async_with_config(request, None, true).await?;
+            let (mut socket, _, local_ip) =
+                crate::remote::tcp_keepalive::connect_relay_websocket(request, None).await?;
             let origin = reqwest::Url::parse(&route.origin)?;
             let host = origin.host_str().unwrap_or_default();
             // The enrollment token and the device key are for the canonical relay alone.
@@ -219,7 +235,7 @@ impl RelayClient {
                 None,
             )
             .await?;
-            Ok(socket)
+            Ok((socket, local_ip))
         })
         .await
     }
@@ -230,6 +246,7 @@ impl RelayClient {
         &self,
         origin: &str,
         socket: ControlSocket,
+        active_local_ip: watch::Receiver<ActiveLocalIp>,
         mut retired: oneshot::Receiver<()>,
         sessions: &mut JoinSet<()>,
     ) -> anyhow::Result<String> {
@@ -263,7 +280,8 @@ impl RelayClient {
                     match serde_json::from_str::<SessionRequest>(&text) {
                         Ok(request) => {
                             let url = data_url_at(origin, &request.session_id);
-                            self.open_session(sessions, url, request);
+                            let ip_watch = Some(active_local_ip.clone());
+                            self.open_session(sessions, url, request, ip_watch);
                         }
                         Err(error) => {
                             tracing::warn!(

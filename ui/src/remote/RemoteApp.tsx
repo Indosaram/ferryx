@@ -347,6 +347,8 @@ import { usePhoneNavigation } from "./home/usePhoneNavigation";
 import { edgeSwipeHostSupported, useEdgeSwipeBack } from "./home/useEdgeSwipeBack";
 import { usePhoneSupervisor } from "./home/usePhoneSupervisor";
 import { usePhonePanel, type PanelActionResult } from "./supervisorPanel/usePhonePanel";
+import { usePhoneBots } from "./supervisorPanel/phoneBots";
+import { BotSwitcher } from "../components/supervisorBots/BotSwitcher";
 import type { SessionTriagePort } from "../lib/supervisorPanel/usePanelAttention";
 import {
   effectivePanelState,
@@ -2456,13 +2458,8 @@ export const RemoteHostConnection: React.FC<{
   const transportBaseUrl = accountHostBaseUrl ?? hostTransportUrl(activeHost, transport.url, verifiedDirectOrigin);
   // CarPlay reads the host it may answer from a file the phone writes. Only a direct-paired
   // host speaks plain HTTPS to /api/v1/supervisor/*; an account tunnel is Noise IK end to end,
-  // so the car gets no credentials then and says "Sign in to Ferryx on your phone". It always asks
-  // the canonical relay, which forwards to the machine's home node.
-  const carPlayBaseUrl = accountHostBaseUrl !== null || !activeHost
-    ? null
-    : verifiedDirectOrigin === null && activeHost.relayOrigin
-      ? hostTransportUrl(activeHost, activeHost.relayOrigin)
-      : transportBaseUrl;
+  // so the car gets no credentials then and says "Sign in to Ferryx on your phone".
+  const carPlayBaseUrl = accountHostBaseUrl === null && activeHost ? transportBaseUrl : null;
   useEffect(() => {
     if (carPlayBaseUrl && token) writeCarPlayCredentials(carPlayBaseUrl, token);
     else clearCarPlayCredentials();
@@ -3247,7 +3244,12 @@ export const RemoteHostConnection: React.FC<{
         }
 
         const machineId = activeTunnelConnection.machine.machineId;
-        modelMachineIdRef.current = machineId;
+        if (modelMachineIdRef.current !== machineId) {
+          modelMachineIdRef.current = machineId;
+          // The chosen context may have rendered before its computer was known, and a ref does not
+          // re-render: the desktop follow that skipped it then runs now.
+          setDesktopSyncTick((tick) => tick + 1);
+        }
         noteSessionsPayload(machineId, sessData);
         const parsedInventory = parseSessionsPayload(machineId, sessData);
         const previousInventory = accountDiscoveryRef.current.sessionInventories[machineId] ?? null;
@@ -4856,19 +4858,30 @@ export const RemoteHostConnection: React.FC<{
     active: activeTunnelConnection,
     bus: supervisorBus,
   });
+  // Which of the account's supervisor bots is shown, and the computer that serves it.
+  const phoneBots = usePhoneBots({
+    enabled: supervisorFeedEnabled,
+    machines: phoneSupervisor.machines,
+    holderId: phoneSupervisor.host?.machineId ?? null,
+    fetchFor: phoneSupervisor.fetchFor,
+    bus: supervisorBus,
+  });
   // Supervisor chat on the account's machines: the phone panel routes to the lease holder, or to a
   // reachable standby that queues the send.
   const phoneChat = useMemo<PhoneChatInputs | null>(
     () => supervisorFeedEnabled
-      ? { machines: phoneSupervisor.machines, holderMachineId: phoneSupervisor.host?.machineId ?? null, fetchFor: phoneSupervisor.fetchFor, bus: supervisorBus }
+      ? { machines: phoneBots.chatMachines, holderMachineId: phoneBots.chatHolderId, fetchFor: phoneBots.fetchFor, bus: supervisorBus, botId: phoneBots.bot?.id ?? null }
       : null,
-    [supervisorFeedEnabled, phoneSupervisor.machines, phoneSupervisor.host?.machineId, phoneSupervisor.fetchFor, supervisorBus],
+    [supervisorFeedEnabled, phoneBots.chatMachines, phoneBots.chatHolderId, phoneBots.fetchFor, supervisorBus, phoneBots.bot?.id],
   );
   const stripChat = usePhoneChatPresence();
-  // The panel lives on the one live machine whose snapshot names a supervisor. Several claimants
-  // or none pin nothing (the setup card shows): no first-live-host guess.
-  const panelHostId = pinPanelHost(phoneSupervisor.unified);
-  const panelFetch = panelHostId ? phoneSupervisor.fetchFor(panelHostId) : null;
+  // The panel lives on the computer serving the chosen bot. With only the default bot it is the
+  // one live machine whose snapshot names a supervisor. Several claimants or none pin nothing
+  // (the setup card shows): no first-live-host guess.
+  const panelHostId = phoneBots.routed
+    ? phoneBots.servingId
+    : (pinPanelHost(phoneSupervisor.unified) ?? (phoneHome ? null : phoneBots.listedHolderId));
+  const panelFetch = panelHostId ? phoneBots.fetchFor(panelHostId) : null;
   // A panel sessionRef's host part is that machine's own reference host id (`referenceHostId`
   // from /api/v1/capabilities), never its account machineId; until it answers, no ref resolves.
   const [panelReferenceHost, setPanelReferenceHost] = useState<{ machineId: string; referenceHostId: string | null } | null>(null);
@@ -4888,9 +4901,10 @@ export const RemoteHostConnection: React.FC<{
   }, [supervisorFeedEnabled, panelHostId, panelFetch]);
   const phonePanel = usePhonePanel({
     hostId: panelHostId,
-    fetchFor: phoneSupervisor.fetchFor,
+    fetchFor: phoneBots.fetchFor,
     bus: supervisorBus,
     enabled: supervisorFeedEnabled,
+    scope: phoneBots.scope,
   });
   // Done / Snooze / Undo, inbox answers (sealed secrets included) and held-draft clears go to the
   // pinned panel host's team route through its authenticated request function; `mutation.failed`
@@ -4898,9 +4912,17 @@ export const RemoteHostConnection: React.FC<{
   const panelFetchRef = useRef(panelFetch);
   panelFetchRef.current = panelFetch;
   const panelCanSend = supervisorFeedEnabled && panelFetch !== null;
+  const botScopeRef = useRef(phoneBots.scope);
+  botScopeRef.current = phoneBots.scope;
   const sessionTriagePort = useMemo<SessionTriagePort | undefined>(
-    () => (panelHostId && panelCanSend ? createSessionTriagePort(panelHostId, () => panelFetchRef.current, supervisorBus) : undefined),
-    [panelHostId, panelCanSend, supervisorBus],
+    () => {
+      // A port made for one bot sends nothing once another is shown.
+      const scope = phoneBots.scope;
+      return panelHostId && panelCanSend
+        ? createSessionTriagePort(panelHostId, () => (botScopeRef.current === scope ? panelFetchRef.current : null), supervisorBus)
+        : undefined;
+    },
+    [panelHostId, panelCanSend, supervisorBus, phoneBots.scope],
   );
   // The panel is the home with or without a hub: no pinned host is the setup card, not a fallback.
   const panelHostName = phoneSupervisor.machines.find((machine) => machine.machineId === panelHostId)?.label;
@@ -4914,9 +4936,10 @@ export const RemoteHostConnection: React.FC<{
       }))),
     [accountDiscovery.sessionInventories],
   );
+  const panelUnsettled = !phoneHome && panelHostId === null ? phoneBots.unsettled : null;
   const panelState = useMemo(
-    () => effectivePanelState(panelHostId, phonePanel.state, accountDiscovery.loading, panelHostName, panelSessionTitles),
-    [panelHostId, phonePanel.state, accountDiscovery.loading, panelHostName, panelSessionTitles],
+    () => phoneBots.panelOverride ?? panelUnsettled ?? effectivePanelState(panelHostId, phonePanel.state, accountDiscovery.loading, panelHostName, panelSessionTitles),
+    [phoneBots.panelOverride, panelUnsettled, panelHostId, phonePanel.state, accountDiscovery.loading, panelHostName, panelSessionTitles],
   );
   const setupHost = pickSetupHost(panelHostId, phoneSupervisor.machines);
   const onlineAccountMachines = accountDiscovery.machines.filter((m) => m.online);
@@ -4939,9 +4962,32 @@ export const RemoteHostConnection: React.FC<{
   // The account supervisor lease. The wide remote shows a standby card per computer on standby
   // and the holder's own warnings above the panel; the phone screen is only the chat, so there
   // the same news (and the archived goals to adopt) arrives as supervisor messages.
-  const panelLease = phoneHome ? null : supervisorLeaseCards(phoneSupervisor, false);
+  // Lease news is about the computers that host the shown bot.
+  const leaseSupervisor = phoneBots.routed
+    ? {
+        ...phoneSupervisor,
+        machines: phoneBots.chatMachines.slice(),
+        host: phoneSupervisor.host?.machineId === phoneBots.servingId ? phoneSupervisor.host : null,
+      }
+    : phoneSupervisor;
+  const panelLease = phoneHome ? null : supervisorLeaseCards(leaseSupervisor, false);
   const [decisionGoneAtMs, setDecisionGoneAtMs] = useState<number | null>(null);
-  const phoneLeaseNotices = phoneHome ? supervisorLeaseNotices(phoneSupervisor) : [];
+  const phoneLeaseNotices = phoneHome ? supervisorLeaseNotices(leaseSupervisor) : [];
+  // A held bot out of reach says why it cannot be read; an unheld one says so as the panel error.
+  const botUnreadable = phoneBots.unreadable && phoneBots.panelOverride?.kind === "ready" ? (
+    <p role="status" data-testid="supervisor-bot-unreadable" className="text-phone-body text-status-warning">{phoneBots.unreadable}</p>
+  ) : null;
+  if (phoneHome && botUnreadable) phoneLeaseNotices.push({ key: "bot-unreadable", tone: "warning", body: botUnreadable });
+  const botSwitcher = phoneBots.view && phoneBots.bot && phoneBots.directory ? (
+    <BotSwitcher
+      view={phoneBots.view}
+      shownId={phoneBots.bot.id}
+      directory={phoneBots.directory}
+      onChanged={phoneBots.reload}
+      here={phoneBots.here}
+      touch
+    />
+  ) : null;
   // Lease news replaces the setup card, but archived goals alone do not say why there is nobody
   // to talk to: without this line the screen has no message box and no reason for it.
   if (panelState.kind === "ready" && panelHostId === null && setupHost.kind === "none" &&
@@ -4960,8 +5006,9 @@ export const RemoteHostConnection: React.FC<{
   }
   // The phone's call entry: the same overlay as the desktop, carried by the host's own signed
   // fetch. It exists only while a live host can answer, so a dead computer never offers a call.
-  const phoneCallHost = phoneSupervisor.host;
-  const phoneCallPort = phoneCallHost ? phoneSupervisor.voicePortFor(phoneCallHost.machineId) : null;
+  const phoneCallHost = !phoneBots.routed || phoneSupervisor.host?.machineId === phoneBots.servingId ? phoneSupervisor.host : null;
+  const phoneCallFetch = phoneCallHost ? phoneBots.fetchFor(phoneCallHost.machineId) : null;
+  const phoneCallPort = phoneCallFetch ? remoteVoicePort(phoneCallFetch) : null;
   const phoneCall =
     phoneCallHost && phoneCallHost.client && phoneCallPort
       ? {
@@ -7939,7 +7986,10 @@ export const RemoteHostConnection: React.FC<{
   const chatThreadId = decisionFocus.focus?.panel === "chat" ? (decisionFocus.focus.threadId ?? null) : null;
   const panelBody = (
     <WidePanel
-      lease={panelLease}
+      // Keyed by the shown bot: nothing typed or read for another one survives a switch.
+      key={phoneBots.scope}
+      switcher={botSwitcher}
+      lease={botUnreadable ? <>{panelLease}{botUnreadable}</> : panelLease}
       state={panelState}
       now={phoneSupervisor.now}
       computerLabel={panelComputerLabel}
@@ -9134,6 +9184,9 @@ export const RemoteHostConnection: React.FC<{
         <PhoneHomeView
           panel={{
             state: panelState,
+            botScope: phoneBots.scope,
+            switcher: botSwitcher,
+            noCall: phoneBots.routed && !phoneCallHost,
             now: phoneSupervisor.now,
             actions: { ...phonePanel.actions, turnOn: panelTurnOn, openSession: openPanelSession },
             transcript: phonePanel.transcript,

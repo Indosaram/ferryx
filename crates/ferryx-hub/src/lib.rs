@@ -76,6 +76,7 @@ pub mod report_gate;
 pub mod report_mutation;
 pub mod report_rules;
 pub mod retention;
+pub mod running_bot;
 pub mod schedule;
 pub mod secretary;
 pub mod security;

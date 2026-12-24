@@ -86,7 +86,7 @@ impl EngineView {
     /// installed in this process, if any. Reads a file: call it off the async runtime threads.
     pub fn current() -> Self {
         let installed = crate::meta::mhc_supervisor::installed();
-        let process = std::env::var(crate::meta::mhc_profile::ENABLE_KEY).ok();
+        let process = crate::hub_env::process_setting(crate::meta::mhc_profile::ENABLE_KEY);
         Self {
             enabled: Self::enabled_for(&crate::hub_env::read_file_env(), process.as_deref()),
             installed: installed.is_some(),
@@ -105,7 +105,7 @@ impl EngineView {
     /// [`Self::read`] with the blocking reader given (tests pass one that never touches the
     /// developer's hub env file).
     pub(crate) async fn read_with(reader: impl FnOnce() -> Self + Send + 'static) -> Self {
-        match tokio::task::spawn_blocking(reader).await {
+        match crate::running_bot::spawn_blocking(reader).await {
             Ok(view) => view,
             Err(error) => {
                 tracing::warn!(%error, "the hub env file was not read; the supervisor engine counts as off");

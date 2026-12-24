@@ -8,8 +8,12 @@ export type ParkedRemoteProject = {
   target?: { kind: string } | null;
 };
 
+export const PARKED_PAIRED_RETRY_INTERVAL_MS = 30_000;
+
 export type ParkedRemoteRecoveryOptions = {
-  projects: readonly ParkedRemoteProject[];
+  projects?: readonly ParkedRemoteProject[];
+  /** Dynamic project list reader so workspaces added or switched away from after boot are tracked. */
+  listProjects?: () => readonly ParkedRemoteProject[];
   isMounted: (workspaceId: string) => boolean;
   getState: (workspaceId: string) => WorkspaceState | null;
   dispatch: (workspaceId: string, action: WorkspaceAction) => void;
@@ -20,7 +24,10 @@ export type ParkedRemoteRecoveryOptions = {
     workspaceId: string,
     sessionId: string,
     onReady: (session: TerminalSession) => void,
+    onCancelled?: () => void,
   ) => () => void;
+  /** Delay before retrying a parked paired refresh whose admission timed out ("cancelled"). */
+  pairedRetryIntervalMs?: number;
 };
 
 function isPairedProject(project: ParkedRemoteProject): boolean {
@@ -37,65 +44,158 @@ function isPairedProject(project: ParkedRemoteProject): boolean {
  */
 export function startParkedRemoteRecovery(options: ParkedRemoteRecoveryOptions): () => void {
   const sshStops = new Map<string, () => void>();
-  const pairedDisposers = new Map<string, Array<() => void>>();
+  const sshSessionKeys = new Map<string, string>();
+  const pairedDisposers = new Map<string, Map<string, () => void>>();
+  const pairedRetryTimers = new Map<string, Map<string, ReturnType<typeof setTimeout>>>();
   const disposedWorkspaces = new Set<string>();
+  const pairedRetryIntervalMs = options.pairedRetryIntervalMs ?? PARKED_PAIRED_RETRY_INTERVAL_MS;
+  const currentProjects = () => options.listProjects?.() ?? options.projects ?? [];
   let stopped = false;
 
-  for (const project of options.projects) {
-    const { workspaceId } = project;
-    if (options.isMounted(workspaceId)) continue;
-    const sessions = Object.values(options.getState(workspaceId)?.sessions ?? {});
+  const isSessionStillRecoverable = (workspaceId: string, sessionId: string): boolean => {
+    if (stopped || disposedWorkspaces.has(workspaceId) || options.isMounted(workspaceId)) return false;
+    const current = options.getState(workspaceId)?.sessions[sessionId];
+    if (!current || !current.backendSessionId || isStandbyBackendSessionId(current.backendSessionId)) return false;
+    if (current.lifecycle === "exited") return false;
+    if (current.recoveryState?.phase === "blocked") return false;
+    return current.remoteConnectionState === "reconnecting" || current.remoteConnectionState === "disconnected";
+  };
 
-    if (isRemoteWorkspaceId(workspaceId)) {
+  const clearWorkspacePaired = (workspaceId: string) => {
+    const disposers = pairedDisposers.get(workspaceId);
+    if (disposers) {
+      pairedDisposers.delete(workspaceId);
+      for (const dispose of disposers.values()) dispose();
+    }
+    const timers = pairedRetryTimers.get(workspaceId);
+    if (timers) {
+      pairedRetryTimers.delete(workspaceId);
+      for (const timer of timers.values()) clearTimeout(timer);
+    }
+  };
+
+  const startPairedRefresh = (workspaceId: string, sessionId: string) => {
+    if (!isSessionStillRecoverable(workspaceId, sessionId)) return;
+    const expectedBackendId = options.getState(workspaceId)?.sessions[sessionId]?.backendSessionId;
+    if (!expectedBackendId) return;
+    let disposers = pairedDisposers.get(workspaceId);
+    if (!disposers) {
+      disposers = new Map();
+      pairedDisposers.set(workspaceId, disposers);
+    }
+    const dispose = options.refreshPaired(
+      workspaceId,
+      sessionId,
+      (ready) => {
+        if (stopped || disposedWorkspaces.has(workspaceId) || options.isMounted(workspaceId)) return;
+        const current = options.getState(workspaceId);
+        const existing = current?.sessions[sessionId];
+        if (!current || !existing || existing.backendSessionId !== expectedBackendId) return;
+        options.dispatch(workspaceId, {
+          type: "RESTORE_WORKSPACE",
+          state: { ...current, sessions: { ...current.sessions, [sessionId]: ready } },
+        });
+      },
+      () => {
+        if (stopped || disposedWorkspaces.has(workspaceId) || options.isMounted(workspaceId)) return;
+        if (pairedRetryIntervalMs <= 0 || !isSessionStillRecoverable(workspaceId, sessionId)) return;
+        let timers = pairedRetryTimers.get(workspaceId);
+        if (!timers) {
+          timers = new Map();
+          pairedRetryTimers.set(workspaceId, timers);
+        }
+        const existing = timers.get(sessionId);
+        if (existing) clearTimeout(existing);
+        const timer = setTimeout(() => {
+          timers?.delete(sessionId);
+          startPairedRefresh(workspaceId, sessionId);
+        }, pairedRetryIntervalMs);
+        timers.set(sessionId, timer);
+      },
+    );
+    disposers.set(sessionId, dispose);
+  };
+
+  const syncSshWorkspaces = () => {
+    if (stopped) return;
+    const activeRemoteIds = new Set<string>();
+    for (const project of currentProjects()) {
+      const { workspaceId } = project;
+      if (!isRemoteWorkspaceId(workspaceId)) continue;
+      activeRemoteIds.add(workspaceId);
+      if (options.isMounted(workspaceId)) {
+        const stop = sshStops.get(workspaceId);
+        if (stop) {
+          stop();
+          sshStops.delete(workspaceId);
+        }
+        sshSessionKeys.delete(workspaceId);
+        continue;
+      }
+      const sessions = Object.values(options.getState(workspaceId)?.sessions ?? {});
       const live = sessions.filter(
         (session) => isRemoteWorkspaceId(session.workspaceId) && session.lifecycle !== "exited",
       );
-      if (live.length > 0) sshStops.set(workspaceId, options.startSsh(workspaceId, live));
-      continue;
+      if (live.length === 0) {
+        const stop = sshStops.get(workspaceId);
+        if (stop) {
+          stop();
+          sshStops.delete(workspaceId);
+        }
+        sshSessionKeys.delete(workspaceId);
+        continue;
+      }
+      const key = live
+        .map((session) => `${session.id}:${session.backendSessionId ?? ""}`)
+        .sort()
+        .join("\u0000");
+      if (sshSessionKeys.get(workspaceId) === key && sshStops.has(workspaceId)) continue;
+      const previous = sshStops.get(workspaceId);
+      if (previous) previous();
+      sshSessionKeys.set(workspaceId, key);
+      sshStops.set(workspaceId, options.startSsh(workspaceId, live));
     }
+    for (const [workspaceId, stop] of sshStops) {
+      if (activeRemoteIds.has(workspaceId)) continue;
+      stop();
+      sshStops.delete(workspaceId);
+      sshSessionKeys.delete(workspaceId);
+    }
+  };
 
-    if (!isPairedProject(project)) continue;
+  syncSshWorkspaces();
+
+  for (const project of currentProjects()) {
+    const { workspaceId } = project;
+    if (options.isMounted(workspaceId)) continue;
+    if (isRemoteWorkspaceId(workspaceId) || !isPairedProject(project)) continue;
+    const sessions = Object.values(options.getState(workspaceId)?.sessions ?? {});
     for (const session of sessions) {
       if (!session.backendSessionId || isStandbyBackendSessionId(session.backendSessionId)) continue;
       if (session.lifecycle === "exited") continue;
       if (session.remoteConnectionState !== "reconnecting" && session.remoteConnectionState !== "disconnected") continue;
-      const disposers = pairedDisposers.get(workspaceId) ?? [];
-      pairedDisposers.set(workspaceId, disposers);
-      disposers.push(options.refreshPaired(workspaceId, session.id, (ready) => {
-        if (stopped || disposedWorkspaces.has(workspaceId) || options.isMounted(workspaceId)) return;
-        const current = options.getState(workspaceId);
-        if (!current?.sessions[session.id]) return;
-        options.dispatch(workspaceId, {
-          type: "RESTORE_WORKSPACE",
-          state: { ...current, sessions: { ...current.sessions, [session.id]: ready } },
-        });
-      }));
+      startPairedRefresh(workspaceId, session.id);
     }
   }
 
   const unsubscribe = options.subscribe(() => {
-    for (const [workspaceId, disposers] of pairedDisposers) {
+    for (const workspaceId of [...pairedDisposers.keys(), ...pairedRetryTimers.keys()]) {
       if (!options.isMounted(workspaceId)) continue;
       disposedWorkspaces.add(workspaceId);
-      pairedDisposers.delete(workspaceId);
-      for (const dispose of disposers) dispose();
+      clearWorkspacePaired(workspaceId);
     }
-    for (const [workspaceId, stop] of sshStops) {
-      if (!options.isMounted(workspaceId)) continue;
-      stop();
-      sshStops.delete(workspaceId);
-    }
+    syncSshWorkspaces();
   });
 
   return () => {
     if (stopped) return;
     stopped = true;
     unsubscribe();
-    for (const disposers of pairedDisposers.values()) {
-      for (const dispose of disposers) dispose();
+    for (const workspaceId of [...pairedDisposers.keys(), ...pairedRetryTimers.keys()]) {
+      clearWorkspacePaired(workspaceId);
     }
-    pairedDisposers.clear();
     for (const stop of sshStops.values()) stop();
     sshStops.clear();
+    sshSessionKeys.clear();
   };
 }

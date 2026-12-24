@@ -1946,6 +1946,7 @@ fn request_is_retry_safe(req: &DaemonRequest) -> bool {
             | DaemonRequest::DirectPathStatus
             | DaemonRequest::SpawnOperationStatus { .. }
             | DaemonRequest::ResourceUsage
+            | DaemonRequest::ResourceProcesses { .. }
             | DaemonRequest::TurnSources { .. }
             | DaemonRequest::AgentPromptGet { .. }
             | DaemonRequest::DescribeSession { .. }
@@ -1960,6 +1961,7 @@ fn request_is_retry_safe(req: &DaemonRequest) -> bool {
             | DaemonRequest::PairedTerminalDescriptor { .. }
             | DaemonRequest::RetryPairedSession { .. }
             | DaemonRequest::PairedRecoveryOutcome { .. }
+            | DaemonRequest::PairedLoadHistory { .. }
             | DaemonRequest::UpgradeBinary { .. }
             | DaemonRequest::RemoteSessionDetails { .. }
             | DaemonRequest::RetryRemoteSession { .. }
@@ -2116,6 +2118,8 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::VaultStatusV1 => "vaultStatusV1",
         DaemonRequest::VaultOwnerV1 { .. } => "vaultOwnerV1",
         DaemonRequest::ResourceUsage => "resourceUsage",
+        DaemonRequest::ResourceProcesses { .. } => "resourceProcesses",
+        DaemonRequest::KillProcess { .. } => "killProcess",
         DaemonRequest::TurnSources { .. } => "turnSources",
         DaemonRequest::AgentPromptGet { .. } => "agentPromptGet",
         DaemonRequest::AgentPromptAnswer { .. } => "agentPromptAnswer",
@@ -2128,6 +2132,7 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::PairedTerminalDetach { .. } => "pairedTerminalDetach",
         DaemonRequest::RetryPairedSession { .. } => "retryPairedSession",
         DaemonRequest::PairedRecoveryOutcome { .. } => "pairedRecoveryOutcome",
+        DaemonRequest::PairedLoadHistory { .. } => "pairedLoadHistory",
         #[cfg(feature = "local-split-qa")]
         DaemonRequest::QaPairedOwnerAudit { .. } => "qaPairedOwnerAudit",
         #[cfg(feature = "local-split-qa")]
@@ -2747,6 +2752,31 @@ const REFERENCE_CHAT_FILE_REQUEST_TIMEOUT: std::time::Duration = std::time::Dura
 /// A layout long-poll parks for 25 s in the daemon; the reply must outlast that park.
 const LAYOUT_LONG_POLL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(40);
 
+/// Whether the daemon answers only after a model turn or an equally long supervisor action: the
+/// requests of the chat-turn, supervisor-goal and setup-run timeout classes that change something.
+fn answered_after_a_turn(request: &DaemonRequest) -> bool {
+    use crate::daemon::protocol::{SupervisorBotsAction, SupervisorSetupAction};
+    match request {
+        DaemonRequest::SupervisorChatV1 { op, .. } => matches!(
+            op,
+            ferryx_hub::supervisor_chat::ops::ChatOp::SendTurn { .. }
+        ),
+        DaemonRequest::SupervisorConverseV1 { .. }
+        | DaemonRequest::SupervisorRequestV1 { .. }
+        | DaemonRequest::SupervisorMoveHere { .. } => true,
+        DaemonRequest::SupervisorGoal { request, .. } => request.mutates(),
+        DaemonRequest::SupervisorSetup {
+            request: SupervisorSetupAction::Run { .. },
+            ..
+        } => true,
+        DaemonRequest::SupervisorBots {
+            request: SupervisorBotsAction::Forward { request, .. },
+        } => answered_after_a_turn(request),
+        DaemonRequest::SupervisorBots { request } => !matches!(request, SupervisorBotsAction::List),
+        _ => false,
+    }
+}
+
 fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
     match request {
         DaemonRequest::SupervisorGoal { request, .. } if request.mutates() => {
@@ -2782,6 +2812,10 @@ fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
         // A move waits for the holder's final checkpoint, its transfer and the import.
         DaemonRequest::SupervisorMoveHere { .. } => SUPERVISOR_GOAL_REQUEST_TIMEOUT,
         // A host stops one hub and opens another; a move also transfers a checkpoint.
+        // A forwarded request waits as long as the request it wraps.
+        DaemonRequest::SupervisorBots {
+            request: crate::daemon::protocol::SupervisorBotsAction::Forward { request, .. },
+        } => request_timeout(request).max(SUPERVISOR_GOAL_REQUEST_TIMEOUT),
         DaemonRequest::SupervisorBots { .. } => SUPERVISOR_GOAL_REQUEST_TIMEOUT,
         // Setup run can host the owner-memory import turn in the same exchange (a live Ready
         // engine seeds before answering), and an import turn is a full model turn: the todo12
@@ -4786,6 +4820,14 @@ impl DaemonClient {
         .await
         .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.message))
     }
+    pub async fn paired_load_history(
+        &self,
+        backend_session_id: String,
+    ) -> Result<DaemonResponse, IpcError> {
+        self.paired_host_request(DaemonRequest::PairedLoadHistory { backend_session_id })
+            .await
+            .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.message))
+    }
     pub async fn paired_recovery_outcome(
         &self,
         backend_session_id: String,
@@ -4968,6 +5010,8 @@ impl DaemonClient {
             // A layout write carries no journal id: its base revision makes a replay a no-op.
             | Operation::LayoutPut { .. }
             | Operation::Resources
+            | Operation::ResourceProcesses { .. }
+            | Operation::KillProcess { .. }
             | Operation::Operation { .. } => None,
             // A browser command carries no journal id: the host's driver lease, not a replay
             // token, is what keeps a repeated command from applying twice.
@@ -6144,6 +6188,11 @@ impl DaemonClient {
     }
 
     pub async fn send_request(&self, mut req: DaemonRequest) -> Result<DaemonResponse, IpcError> {
+        // The shared connection carries one exchange at a time: a request answered only after a
+        // model turn would keep its own cancel, and every read, waiting until the turn ends.
+        if answered_after_a_turn(&req) {
+            return self.send_request_one_shot(req).await;
+        }
         self.prepare_supervisor_bot_request(&mut req).await?;
         self.send_on_connection(&self.connection, req).await
     }
@@ -8639,6 +8688,108 @@ impl DaemonClient {
             DaemonResponse::ResourceUsageOk { snapshot } => Ok(snapshot),
             DaemonResponse::Error { message, .. } => {
                 Err(IpcError::new(IpcErrorCode::InternalError, message))
+            }
+            _ => Err(IpcError::internal("Unexpected daemon response")),
+        }
+    }
+
+    pub async fn resource_processes(
+        &self,
+        session_id: Option<String>,
+    ) -> Result<crate::daemon::resource_usage::ProcessListSnapshot, IpcError> {
+        let mut slot = self.connection.lock().await;
+        let cached = slot.take();
+        let from_cache = cached.is_some();
+        let mut conn = match cached {
+            Some(conn) => conn,
+            None => self.connect_and_handshake().await?,
+        };
+        if !conn.has_capability(crate::daemon::protocol::RESOURCE_PROCESSES_CAPABILITY) {
+            *slot = Some(conn);
+            return Err(IpcError::new(
+                IpcErrorCode::DaemonUpgradeRequired,
+                "Running background service does not support process inspection; restart Ferryx to upgrade.",
+            ));
+        }
+        let request = DaemonRequest::ResourceProcesses { session_id };
+        let response = match conn.request(&request).await {
+            Ok(response) => response,
+            Err(_) if from_cache => {
+                drop(conn);
+                conn = self.connect_and_handshake().await?;
+                if !conn.has_capability(crate::daemon::protocol::RESOURCE_PROCESSES_CAPABILITY) {
+                    *slot = Some(conn);
+                    return Err(IpcError::new(
+                        IpcErrorCode::DaemonUpgradeRequired,
+                        "Running background service does not support process inspection; restart Ferryx to upgrade.",
+                    ));
+                }
+                conn.request(&request)
+                    .await
+                    .map_err(|error| error.into_ipc_error(&request, false))?
+            }
+            Err(error) => return Err(error.into_ipc_error(&request, false)),
+        };
+        *slot = Some(conn);
+        match response {
+            DaemonResponse::ResourceProcessesOk { snapshot } => Ok(snapshot),
+            DaemonResponse::Error {
+                code,
+                message,
+                details,
+            } => {
+                let mut err = IpcError::new(
+                    code.as_deref()
+                        .map(IpcErrorCode::from_code_str)
+                        .unwrap_or(IpcErrorCode::InternalError),
+                    message,
+                );
+                if let Some(details) = details {
+                    err = err.with_details(details);
+                }
+                Err(err)
+            }
+            _ => Err(IpcError::internal("Unexpected daemon response")),
+        }
+    }
+
+    pub async fn kill_process(&self, pid: u32, started_at: Option<u64>) -> Result<(), IpcError> {
+        let mut slot = self.connection.lock().await;
+        let cached = slot.take();
+        let mut conn = match cached {
+            Some(conn) => conn,
+            None => self.connect_and_handshake().await?,
+        };
+        if !conn.has_capability(crate::daemon::protocol::RESOURCE_PROCESSES_CAPABILITY) {
+            *slot = Some(conn);
+            return Err(IpcError::new(
+                IpcErrorCode::DaemonUpgradeRequired,
+                "Running background service does not support process termination; restart Ferryx to upgrade.",
+            ));
+        }
+        let request = DaemonRequest::KillProcess { pid, started_at };
+        let response = match conn.request(&request).await {
+            Ok(response) => response,
+            Err(error) => return Err(error.into_ipc_error(&request, false)),
+        };
+        *slot = Some(conn);
+        match response {
+            DaemonResponse::KillProcessOk => Ok(()),
+            DaemonResponse::Error {
+                code,
+                message,
+                details,
+            } => {
+                let mut err = IpcError::new(
+                    code.as_deref()
+                        .map(IpcErrorCode::from_code_str)
+                        .unwrap_or(IpcErrorCode::InternalError),
+                    message,
+                );
+                if let Some(details) = details {
+                    err = err.with_details(details);
+                }
+                Err(err)
             }
             _ => Err(IpcError::internal("Unexpected daemon response")),
         }
@@ -14131,5 +14282,174 @@ mod local_split_transport_tests {
             Some(&runtime),
         );
         assert_eq!(resolved, None);
+    }
+}
+
+#[cfg(test)]
+mod forwarded_timeout_tests {
+    use super::*;
+
+    #[test]
+    fn a_forwarded_request_waits_as_long_as_the_request_it_wraps() {
+        let turn = DaemonRequest::SupervisorChatV1 {
+            op: ferryx_hub::supervisor_chat::ops::ChatOp::SendTurn {
+                thread_id: "t".into(),
+                input: serde_json::from_value(serde_json::json!({ "prompt": "p" })).unwrap(),
+            },
+            supervisor_id: None,
+        };
+        let forwarded = DaemonRequest::SupervisorBots {
+            request: crate::daemon::protocol::SupervisorBotsAction::Forward {
+                supervisor_id: "work".into(),
+                request: Box::new(turn),
+            },
+        };
+        assert_eq!(
+            request_timeout(&forwarded),
+            SUPERVISOR_CHAT_TURN_REQUEST_TIMEOUT
+        );
+    }
+}
+
+/// A chat send stays open for the whole reply; the desktop's other requests must not wait for it.
+#[cfg(all(test, unix))]
+mod turn_connection_tests {
+    use super::*;
+    use std::sync::Arc;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::sync::{mpsc, Notify};
+
+    const BOUND: Duration = Duration::from_secs(10);
+
+    /// A daemon that answers everything at once except a send, which it holds until released. A
+    /// send or cancel naming a bot is refused first as hosted elsewhere when `elsewhere` is set.
+    async fn fake_daemon(
+        listener: tokio::net::UnixListener,
+        elsewhere: bool,
+        held: mpsc::UnboundedSender<()>,
+        release: Arc<Notify>,
+    ) {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (held, release) = (held.clone(), release.clone());
+            tokio::spawn(async move {
+                let (reader, mut writer) = stream.into_split();
+                let mut lines = BufReader::new(reader).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    let kind = request["type"].as_str().unwrap_or_default();
+                    let forwarded = kind == "supervisorBots";
+                    let send = line.contains("\"sendTurn\"");
+                    let answer = match kind {
+                        "handshake" => serde_json::to_value(DaemonResponse::HandshakeOk {
+                            version: DAEMON_PROTOCOL_VERSION,
+                            pid: std::process::id(),
+                            epoch: 1,
+                            binary_path: None,
+                            binary_mtime_ms: None,
+                            daemon_version: None,
+                            capabilities: vec![
+                                crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY.into(),
+                            ],
+                            admission_time_unix_ms: None,
+                        }),
+                        "getCapabilities" => serde_json::to_value(DaemonResponse::CapabilitiesOk {
+                            capabilities: vec![
+                                crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY.into(),
+                            ],
+                        }),
+                        _ if elsewhere && !forwarded && line.contains("\"work\"") => {
+                            serde_json::to_value(DaemonResponse::Error {
+                                message: "hosted elsewhere".into(),
+                                code: Some(ferryx_hub::holder::SUPERVISOR_NOT_HOSTED.into()),
+                                details: None,
+                            })
+                        }
+                        _ => {
+                            if send {
+                                held.send(()).unwrap();
+                                release.notified().await;
+                            }
+                            let value = serde_json::json!({});
+                            serde_json::to_value(if forwarded {
+                                DaemonResponse::SupervisorControlOk {
+                                    result: serde_json::to_value(Some(
+                                        DaemonResponse::SupervisorChatOk { value },
+                                    ))
+                                    .unwrap(),
+                                }
+                            } else {
+                                DaemonResponse::SupervisorChatOk { value }
+                            })
+                        }
+                    }
+                    .unwrap();
+                    writer
+                        .write_all(format!("{answer}\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+            });
+        }
+    }
+
+    async fn others_are_answered_during_a_send(elsewhere: bool) {
+        use ferryx_hub::supervisor_chat::ops::ChatOp;
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("turn.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let (held, mut send_held) = mpsc::unbounded_channel();
+        let release = Arc::new(Notify::new());
+        let daemon = tokio::spawn(fake_daemon(listener, elsewhere, held, release.clone()));
+        let client = Arc::new(DaemonClient::new_with_socket(socket));
+        let chat = |op| DaemonRequest::SupervisorChatV1 {
+            op,
+            supervisor_id: Some("work".into()),
+        };
+        let send = chat(ChatOp::SendTurn {
+            thread_id: "t".into(),
+            input: serde_json::from_value(serde_json::json!({ "prompt": "p" })).unwrap(),
+        });
+        let sending = tokio::spawn({
+            let client = client.clone();
+            async move { crate::ipc::supervisor::send(&client, send).await }
+        });
+        tokio::time::timeout(BOUND, send_held.recv())
+            .await
+            .expect("the send reaches the daemon")
+            .unwrap();
+
+        for request in [
+            chat(ChatOp::CancelTurn {
+                thread_id: "t".into(),
+                request_id: "r".into(),
+            }),
+            DaemonRequest::SupervisorSnapshot {
+                supervisor_id: None,
+            },
+        ] {
+            tokio::time::timeout(BOUND, crate::ipc::supervisor::send(&client, request))
+                .await
+                .expect("answered while the send is still open")
+                .unwrap();
+        }
+        assert!(!sending.is_finished());
+        release.notify_one();
+        tokio::time::timeout(BOUND, sending)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        daemon.abort();
+    }
+
+    #[tokio::test]
+    async fn a_cancel_and_a_read_are_answered_while_a_send_is_open() {
+        others_are_answered_during_a_send(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_cancel_and_a_read_are_answered_while_a_forwarded_send_is_open() {
+        others_are_answered_during_a_send(true).await;
     }
 }

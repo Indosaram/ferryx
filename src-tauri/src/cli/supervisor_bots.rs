@@ -263,7 +263,9 @@ pub fn parse_bots_cli(args: &[String]) -> Result<SupervisorBotsAction, UsageErro
         ["host", bot] => SupervisorBotsAction::Host {
             supervisor_id: id(bot)?,
         },
-        ["unhost"] => SupervisorBotsAction::Unhost,
+        ["unhost"] => SupervisorBotsAction::Unhost {
+            supervisor_id: None,
+        },
         ["move", bot, "--to", to] | ["move", "--to", to, bot] => SupervisorBotsAction::Move {
             supervisor_id: id(bot)?,
             to: (*to).to_owned(),

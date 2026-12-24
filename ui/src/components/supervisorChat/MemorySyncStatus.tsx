@@ -3,17 +3,57 @@
 import { cn } from "../../lib/cn";
 import type { MemorySync, MemorySyncHarness, MemorySyncIdentity } from "../../lib/supervisorChatTypes";
 import { MEMORY_SYNC_COPY as COPY } from "../supervisorPanel/copy";
+import { KIND_LABEL } from "./RuntimeStampPill";
 
 type IdentityLine = { readonly key: string; readonly name: string; readonly notes: readonly string[]; readonly settled: boolean };
 
-/** Why a harness does not sync, from the stable code its error starts with. */
-function harnessProblem({ harness, error }: MemorySyncHarness): string | null {
+/** The stable code an error starts with. */
+const codeOf = (error: string) => error.split(":", 1)[0];
+
+const labelOf = (harness: string) => new Map<string, string>(Object.entries(KIND_LABEL)).get(harness) ?? harness;
+
+/** Why a harness does not sync. */
+function harnessProblem({ harness: id, error }: MemorySyncHarness): string | null {
   if (!error) return null;
-  const code = error.split(":", 1)[0];
+  const harness = labelOf(id);
+  const code = codeOf(error);
   if (code.endsWith("_TOO_OLD")) return COPY.harnessTooOld(harness);
   if (code === "NOT_INSTALLED") return COPY.harnessMissing(harness);
+  if (code === "NO_MEMORY") return COPY.harnessWithoutMemory(harness);
+  if (code === "UNSUPPORTED_PATH") return COPY.harnessElsewhere(harness);
   if (code === "IDENTITIES_EMPTY") return COPY.harnessNoIdentities(harness);
   return COPY.harnessFailed(harness);
+}
+
+/** Whether what stops `harness` is no fault: it cannot sync, or is simply not used here while no peer
+ * has memory for it. mhc comes with Ferryx, so without it something is broken. */
+function isAbsent({ harness, error }: MemorySyncHarness, agentMemory: readonly MemorySyncIdentity[]): boolean {
+  const code = codeOf(error ?? "");
+  if (code === "UNSUPPORTED") return true;
+  return harness !== "mhc" && (code === "NOT_INSTALLED" || code === "NO_MEMORY") && !agentMemory.some((identity) => identity.harness === harness);
+}
+
+/** What does not sync and needs nobody's attention. */
+function absencesOf({ status, agentMemory = [] }: MemorySync): string[] {
+  const absent = status.harnesses.filter((harness) => isAbsent(harness, agentMemory));
+  const isUnsupported = ({ error }: MemorySyncHarness) => codeOf(error ?? "") === "UNSUPPORTED";
+  const unsupported = absent.filter(isUnsupported).map(({ harness }) => labelOf(harness));
+  return [
+    ...absent.filter((harness) => !isUnsupported(harness)).map(harnessProblem).filter((problem) => problem !== null),
+    ...(unsupported.length > 0 ? [COPY.harnessesUnsupported(unsupported.join(", "))] : []),
+  ];
+}
+
+const isAway = (error: string | undefined) => codeOf(error ?? "") === "CHECKOUT_AWAY";
+
+function identityProblem(error: string): string {
+  const code = codeOf(error);
+  if (isAway(error)) return COPY.checkoutAway;
+  if (code === "UNSUPPORTED_PATH") return COPY.unknownFolder;
+  if (code === "INDEX_OVER_CAP") return COPY.indexOverCap;
+  if (code === "OTHER_CHECKOUT") return COPY.otherCheckout;
+  if (code === "DELETIONS_STAY") return COPY.deletionsStay;
+  return COPY.unreadable;
 }
 
 function problemsOf({ status, agentMemory = [] }: MemorySync): string[] {
@@ -23,9 +63,12 @@ function problemsOf({ status, agentMemory = [] }: MemorySync): string[] {
     ...(status.storeError ? [COPY.storeError] : []),
     ...(status.holderOffline ? [COPY.holderOffline] : []),
     ...(status.holderOutdated ? [COPY.holderOutdated] : []),
-    ...status.harnesses.map(harnessProblem).filter((problem) => problem !== null),
-    ...[...unsupported].map(COPY.harnessUnsupported),
-    ...status.holderUnsupported.map(COPY.holderUnsupported),
+    ...status.harnesses
+      .filter((harness) => !isAbsent(harness, agentMemory))
+      .map(harnessProblem)
+      .filter((problem) => problem !== null),
+    ...[...unsupported].map((harness) => COPY.harnessUnsupported(labelOf(harness))),
+    ...status.holderUnsupported.map((harness) => COPY.holderUnsupported(labelOf(harness))),
   ];
 }
 
@@ -37,7 +80,8 @@ function linesOf({ status, agentMemory = [] }: MemorySync): IdentityLine[] {
     // One that never got as far as the store is known by its error only.
     ...status.harnesses.flatMap(({ harness, identityErrors, leftOut }) =>
       Object.keys({ ...identityErrors, ...leftOut })
-        .filter((identityKey) => !counted.has(`${harness}/${identityKey}`))
+        // One that is away and never synced is no loss: most are checkouts that are long gone.
+        .filter((identityKey) => !counted.has(`${harness}/${identityKey}`) && !isAway(identityErrors[identityKey]))
         .map((identityKey) => ({ harness, identityKey })),
     ),
   ];
@@ -46,8 +90,12 @@ function linesOf({ status, agentMemory = [] }: MemorySync): IdentityLine[] {
     const counts: Partial<MemorySyncIdentity> = counted.get(key) ?? {};
     const report = reports.get(harness);
     const leftOut = report?.leftOut[identityKey];
+    const error = report?.identityErrors[identityKey];
+    // Nothing of the group waits for a project only this computer has.
+    const quiet = error !== undefined && codeOf(error) === "UNSUPPORTED_PATH" && !counted.has(key);
     const problems = [
-      ...(report?.identityErrors[identityKey] ? [COPY.unreadable] : []),
+      // One problem a line.
+      ...(error?.split("\n").map(identityProblem) ?? []),
       ...(counts.conflicts ? [COPY.conflicts(counts.conflicts)] : []),
       ...(counts.refused ? [COPY.refused(counts.refused)] : []),
       ...(counts.withheld ? [COPY.withheld(counts.withheld)] : []),
@@ -55,18 +103,22 @@ function linesOf({ status, agentMemory = [] }: MemorySync): IdentityLine[] {
     ];
     // Rows of a project that has no memory here wait until it does.
     const elsewhere = report?.enabled && !report.identities.includes(identityKey);
-    const pending = elsewhere ? COPY.waiting : COPY.pending;
+    const waiting = isAway(error) ? COPY.waitingForCheckout : COPY.waiting;
+    const pending = elsewhere ? waiting : COPY.pending;
     const notes = [...problems, ...(counts.pending ? [pending(counts.pending)] : [])];
     const unchecked = report && !report.enabled && !report.error;
     const resting = report?.enabled ? COPY.synced : unchecked ? COPY.checking : COPY.notSynced;
-    return { key, name: `${identityKey} · ${harness}`, notes: notes.length > 0 ? notes : [resting], settled: problems.length === 0 };
+    return { key, name: `${identityKey} · ${labelOf(harness)}`, notes: notes.length > 0 ? notes : [resting], settled: quiet || problems.length === 0 };
   });
 }
 
-export function MemorySyncStatus({ sync, mobile }: { readonly sync: MemorySync; readonly mobile: boolean }) {
-  const problems = problemsOf(sync);
-  const lines = linesOf(sync);
-  if (problems.length === 0 && lines.length === 0) return null;
+/** `computer` names the machine the status is about; absent for this one. */
+export function MemorySyncStatus({ sync, mobile, computer }: { readonly sync: MemorySync; readonly mobile: boolean; readonly computer?: string }) {
+  const named = (text: string) => (computer ? text.replace(/[Tt]his computer/g, (match) => (match.startsWith("T") ? computer.charAt(0).toUpperCase() + computer.slice(1) : computer)) : text);
+  const problems = problemsOf(sync).map(named);
+  const absences = absencesOf(sync).map(named);
+  const lines = linesOf(sync).map((line) => ({ ...line, notes: line.notes.map(named) }));
+  if (problems.length === 0 && absences.length === 0 && lines.length === 0) return null;
   const attention = problems.length > 0 || lines.some((line) => !line.settled);
   return (
     <details
@@ -79,6 +131,11 @@ export function MemorySyncStatus({ sync, mobile }: { readonly sync: MemorySync; 
       {problems.map((problem) => (
         <p key={problem} data-testid="memory-sync-problem" className="pt-1 text-chat-foreground">
           {problem}
+        </p>
+      ))}
+      {absences.map((absence) => (
+        <p key={absence} data-testid="memory-sync-absence" className="pt-1 text-chat-foreground-tertiary">
+          {absence}
         </p>
       ))}
       {lines.length > 0 ? (

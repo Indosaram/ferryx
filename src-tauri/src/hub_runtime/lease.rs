@@ -246,7 +246,11 @@ pub(crate) fn set_hosted_state(hosted: HostedBot) {
     // First, so no bot is ever served whose tokens the gate takes for an unenrolled machine's.
     super::chat_tokens::install_enrollment();
     #[cfg(not(test))]
-    ferryx_hub::hub_env::set_active_bot(hosted.bot().cloned().unwrap_or_default());
+    match hosted.bot() {
+        Some(bot) => ferryx_hub::hub_env::set_active_bot(bot.clone()),
+        // Its hub closed: nothing it left in this process reaches the next one.
+        None => ferryx_hub::running_bot::leave(),
+    }
     with_hosted(|slot| *slot = Some(hosted));
 }
 
@@ -573,8 +577,12 @@ pub(super) async fn read_hosted_bot_for_home(home: Option<std::path::PathBuf>) -
 /// that bot's own lease file.
 pub(super) async fn boot_lease_facts() -> BootLeaseFacts {
     use crate::daemon::supervisor_lease_client::{lease_file_path_for, load_persisted};
-    let enrolled = crate::ipc::run_blocking(|| {
-        Ok(crate::account::enroll_client::load_enrollment_record().is_some())
+    // Resolved here, as the lease file below: both are read from the same directory.
+    let dir = crate::remote::auth::canonical_remote_dir();
+    let enrolled = crate::ipc::run_blocking(move || {
+        Ok(dir.is_some_and(|dir| {
+            crate::account::enroll_client::load_enrollment_record_in(&dir).is_some()
+        }))
     })
     .await
     .unwrap_or(false);
@@ -810,31 +818,36 @@ pub(super) async fn live_lease(
 
 /// Account machines the relay has not seen speak `supervisorLeaseV1` (they run a daemon that
 /// predates the lease and would run a supervisor of their own). Only when the relay counts
-/// more account machines than lease-capable ones: the paired machine hosts it did not list are
-/// named by label, and any shortfall the paired hosts cannot name is counted. Empty without a
-/// relay answer carrying the list.
+/// more account machines than ones that speak it, whichever bot they run: the paired machine hosts
+/// it did not list are named by label, and any shortfall the paired hosts cannot name is counted.
+/// An unlisted paired host that is offline runs nothing now and is left out of both. Empty without
+/// a relay answer carrying that list: an older relay's per-bot list says nothing about a machine
+/// that runs another bot, so it is not compared.
 pub(super) fn machines_without_lease(
     peers: Option<&crate::daemon::supervisor_lease_client::LeasePeers>,
     hosts: &[crate::paired_host::inventory::HostView],
 ) -> Vec<String> {
     use crate::paired_host::inventory::GrantScope;
-    let Some(peers) = peers else {
+    let Some((peers, speaking)) = peers.and_then(|peers| Some((peers, peers.speaking.as_ref()?)))
+    else {
         return Vec::new();
     };
     let total = peers
         .account_machine_count
         .map_or(0, |count| count as usize);
-    let missing = total.saturating_sub(peers.capable.len());
+    let mut seen = std::collections::BTreeSet::new();
+    let (online, offline): (Vec<_>, Vec<_>) = hosts
+        .iter()
+        .filter(|host| host.grant_scope == GrantScope::Machine)
+        .filter(|host| !speaking.contains(&host.machine_id))
+        .filter(|host| seen.insert(host.machine_id.clone()))
+        .partition(|host| host.online);
+    let missing = total.saturating_sub(speaking.len() + offline.len());
     if missing == 0 {
         return Vec::new();
     }
-    let mut seen = std::collections::BTreeSet::new();
-    let mut names: Vec<String> = hosts
-        .iter()
-        .filter(|host| host.grant_scope == GrantScope::Machine)
-        .filter(|host| host.online)
-        .filter(|host| !peers.capable.contains(&host.machine_id))
-        .filter(|host| seen.insert(host.machine_id.clone()))
+    let mut names: Vec<String> = online
+        .into_iter()
         .map(|host| {
             if host.display_label.is_empty() {
                 host.machine_id.clone()
@@ -886,6 +899,14 @@ pub(super) fn lease_status_with(
         checkpoint_age,
         promotion_block_reason,
         observe_dropped: observe_dropped(),
+        chat_problems: ferryx_hub::chat_gate::gate()
+            .current(ferryx_hub::config::configured_secret)
+            .into_iter()
+            .map(|reason| ferryx_hub::control::PromotionBlock {
+                code: reason.code.to_owned(),
+                message: reason.message,
+            })
+            .collect(),
         ..LiveLease::default()
     };
     let Some(gate) = gate else {

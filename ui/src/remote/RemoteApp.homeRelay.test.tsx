@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { remoteHostKey, remoteHostStore, setHostHomeRelay } from "../state/remoteHostStore";
-import { clearStoredAccountSessionToken, writeCarPlayCredentials } from "./accountSession";
+import { clearStoredAccountSessionToken } from "./accountSession";
 import * as attachTunnelModule from "./attachTunnel";
 import type { TunnelTransport } from "./attachTunnel";
 import type { PreviewMachine } from "./MobileDevPreviewSheet";
@@ -17,11 +17,6 @@ vi.mock("./MobileDevPreviewSheet", async (importOriginal) => ({
     previewMachines.push(machine);
     return null;
   },
-}));
-
-vi.mock("./accountSession", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("./accountSession")>()),
-  writeCarPlayCredentials: vi.fn(),
 }));
 
 const RELAY = "https://relay.example.test";
@@ -45,7 +40,6 @@ describe("RemoteApp with a home node", () => {
     tunnelOrigins.length = 0;
     previewMachines.length = 0;
     nodeAlive = true;
-    vi.mocked(writeCarPlayCredentials).mockClear();
     vi.stubGlobal("WebSocket", GlobalSocket);
     vi.stubGlobal("fetch", vi.fn<typeof fetch>(async (input, init) => {
       const url = new URL(String(input), window.location.origin);
@@ -90,11 +84,10 @@ describe("RemoteApp with a home node", () => {
     fireEvent.click(within(actions).getByTestId("overflow-action-preview"));
   }
 
-  it("dials the node encrypted, and gives CarPlay the canonical relay", async () => {
+  it("dials the node encrypted", async () => {
     await act(async () => { render(<RemoteApp />); });
     await waitFor(() => expect(tunnelOrigins).toContain(NODE.replace("https:", "wss:")));
 
-    expect(vi.mocked(writeCarPlayCredentials).mock.calls).toEqual([[`${RELAY}/host/${MACHINE}`, TOKEN]]);
     // The node saw allocations only, and nothing left in plaintext to any relay. The page's own
     // origin is asked without a credential whether it serves accounts.
     const relayed = requests.filter(({ url }) => new URL(url).origin !== window.location.origin);

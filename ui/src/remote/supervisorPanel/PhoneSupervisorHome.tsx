@@ -101,6 +101,12 @@ export type PhoneSupervisorHomeProps = {
   readonly machineId?: string | null;
   /** A session snooze ended: ask the host for a resync. Defaults to `onRefresh`. */
   readonly onSnoozeWake?: () => void;
+  /** The bot switcher, drawn beside the title. */
+  readonly switcher?: ReactNode;
+  /** The shown bot and its computer: the screen is remounted when it changes. */
+  readonly botScope?: string;
+  /** No call for the shown bot: its computer is not the one a call would reach. */
+  readonly noCall?: boolean;
   /** Supervisor chat on the account's machines; omitted, no chat panel. */
   readonly chat?: PhoneChatSource | null;
   /** A chat deep link's thread, opened in the chat panel. */
@@ -665,9 +671,10 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
     <div data-testid="supervisor-status-line">
       <PhoneHomeHeader
         title={SUPERVISOR_COPY.title}
+        beside={props.switcher}
         trailing={
           <>
-          {ready ? (
+          {ready && !props.noCall ? (
             <SupervisorCallButton
               variant="mobile"
               view={props.voice?.view ?? null}

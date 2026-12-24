@@ -54,9 +54,17 @@ export function adoptAll(): Promise<AdoptAllResult> {
 /** The desktop's setup actions, as the banner and the onboarding step take them. */
 export const desktopSetupActions: SetupActions = { run: runSetup, adopt: adoptAll };
 
-/** The desktop's per-project "give my project decisions to agents" switches. */
-export const desktopProjectMemoryActions: ProjectMemoryActions = {
-  list: async () => parseProjectMemory(await invoke<unknown>("cmd_supervisor_project_memory")),
-  set: async (repoIdentity, enabled) =>
-    parseProjectMemory(await invoke<unknown>("cmd_supervisor_set_project_memory", { repoIdentity, enabled })),
-};
+/** The desktop's per-project "give my project decisions to agents" switches, of one bot. */
+export function projectMemoryActionsFor(supervisorId?: string): ProjectMemoryActions {
+  const bot = supervisorId ? { supervisorId } : {};
+  return {
+    list: async () =>
+      parseProjectMemory(
+        await (supervisorId ? invoke<unknown>("cmd_supervisor_project_memory", bot) : invoke<unknown>("cmd_supervisor_project_memory")),
+      ),
+    set: async (repoIdentity, enabled) =>
+      parseProjectMemory(await invoke<unknown>("cmd_supervisor_set_project_memory", { repoIdentity, enabled, ...bot })),
+  };
+}
+
+export const desktopProjectMemoryActions: ProjectMemoryActions = projectMemoryActionsFor();

@@ -15,12 +15,12 @@ use super::{
     path_select::{AttachPath, CandidatePath},
     relay_mux::{self, MuxKey, OpenChannelOutcome},
 };
-use crate::remote::attach_crypto::MAX_ATTACH_FRAME;
+use crate::remote::attach_crypto::MAX_ATTACH_PLAINTEXT;
 use crate::remote::protocol::HomeRelay;
 use crate::remote::relay_mux::RelayMuxStream;
 use crate::remote::relay_server::SessionKind;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::PathBuf,
     pin::Pin,
     sync::{
@@ -251,7 +251,7 @@ pub async fn connect_net_websocket_with_response(
         })
         .ok_or(tungstenite::Error::Url(UrlError::UnsupportedUrlScheme))?;
     let tcp = TcpStream::connect((host.as_str(), port)).await?;
-    tcp.set_nodelay(true)?;
+    crate::remote::tcp_keepalive::configure_relay_tcp(&tcp);
     tokio_tungstenite::client_async_tls_with_config(
         request,
         PairedStream::Net(tcp),
@@ -709,7 +709,7 @@ async fn dial_direct_attach(
         .replacen("https://", "wss://", 1)
         .replacen("http://", "ws://", 1);
     let url = format!("{}/api/v1/attach", ws_base.trim_end_matches('/'));
-    let (ws, _) = tokio_tungstenite::connect_async_with_config(url, None, true)
+    let (ws, _, _) = crate::remote::tcp_keepalive::connect_relay_websocket(url, None)
         .await
         .map_err(|error| format!("direct dial failed: {error}"))?;
     super::attach::attach_handshake(
@@ -850,6 +850,11 @@ async fn establish_stream_with_path(
     }
     let relay_origin = DialOrigin::canonical(relay_origin).origin;
     let dir = client_attach_dir()?;
+    let direct_epoch = host_id.and_then(|id| {
+        super::direct_route::GLOBAL_DIRECT_ROUTES
+            .direct_for(id)
+            .map(|(_, epoch)| epoch)
+    });
     tokio::time::timeout_at(deadline, async {
         let mut candidates = attach_candidates_for_scope(
             host_id,
@@ -988,8 +993,8 @@ async fn establish_stream_with_path(
                                 record_candidate_failure(failures, path, cause);
                                 ClientError::local("HOST_UNAVAILABLE")
                             };
-                            let (ws, _) =
-                                tokio_tungstenite::connect_async_with_config(url, None, true)
+                            let (ws, _, _) =
+                                crate::remote::tcp_keepalive::connect_relay_websocket(url, None)
                                     .await
                                     .map_err(|error| {
                                         unavailable(format!("relay tunnel dial failed: {error}"))
@@ -1023,7 +1028,19 @@ async fn establish_stream_with_path(
                         &epoch,
                     )
                     .await
-                    .map_err(|cause| record_candidate_failure(failures.as_ref(), path, cause))?;
+                    .map_err(|cause| {
+                        if path == AttachPath::Direct {
+                            if let (Some(host_id), Some(epoch)) = (host_id.as_deref(), direct_epoch)
+                            {
+                                super::direct_route::GLOBAL_DIRECT_ROUTES.mark_disconnected(
+                                    host_id,
+                                    epoch,
+                                    std::time::Instant::now(),
+                                );
+                            }
+                        }
+                        record_candidate_failure(failures.as_ref(), path, cause)
+                    })?;
                     direct_attached.store(true, Ordering::SeqCst);
                     Ok(((attached, None), start.elapsed()))
                 }
@@ -1078,6 +1095,12 @@ async fn establish_stream_with_path(
 }
 
 impl SecureHttpSession {
+    #[cfg(test)]
+    pub(crate) fn over(stream: RelayAttachedStream) -> Self {
+        let via = AttachPath::Relay.into();
+        Self { stream, via }
+    }
+
     /// Attaches through one origin that leads straight to the machine's gateway - an `ssh -W`
     /// forward - with no relay candidate. Only the machine holding `attach`'s static key under
     /// `machine_id` completes the Noise IK handshake, so whatever answers the forward is proven.
@@ -1157,7 +1180,7 @@ impl SecureHttpSession {
         let bytes = encode_request(method, path_and_query, headers, body)
             .map_err(|error| (error, false))?;
         let mut sent_any = false;
-        for chunk in bytes.chunks(MAX_ATTACH_FRAME) {
+        for chunk in bytes.chunks(MAX_ATTACH_PLAINTEXT) {
             if self.stream.send_frame(chunk).await.is_err() {
                 return Err((ClientError::local("HOST_UNAVAILABLE"), sent_any));
             }
@@ -1251,6 +1274,22 @@ fn transport_failure(mut error: ClientError, reached: bool, idempotent: bool) ->
 /// 502/503 and transport drops remain `HOST_UNAVAILABLE`.
 fn websocket_upgrade_error(error: tungstenite::Error) -> ClientError {
     super::client::map_websocket_upgrade_error(error, true)
+}
+
+fn websocket_upgrade_error_for_path(error: tungstenite::Error, path: AttachPath) -> ClientError {
+    super::client::map_websocket_upgrade_error(error, path == AttachPath::Relay)
+}
+
+fn mark_direct_disconnected_if_evicted(host_id: &str, path: AttachPath, evicted: bool) {
+    if path == AttachPath::Direct && evicted {
+        if let Some((_, epoch)) = super::direct_route::GLOBAL_DIRECT_ROUTES.direct_for(host_id) {
+            super::direct_route::GLOBAL_DIRECT_ROUTES.mark_disconnected(
+                host_id,
+                epoch,
+                std::time::Instant::now(),
+            );
+        }
+    }
 }
 
 fn has_non_relay_candidates(target: &SecureTarget<'_>) -> bool {
@@ -1627,20 +1666,26 @@ pub async fn shared_request(
     let mut mux_error: Option<ClientError> = None;
     match open_mux_channel(target, deadline).await {
         Ok(OpenChannelOutcome::Stream {
-            mut stream, reused, ..
+            mut stream,
+            path,
+            reused,
         }) => {
             match mux_http_request(&mut stream, method, path_and_query, headers, body, limit).await
             {
                 Ok(response) => return Ok(response),
                 Err((error, reached)) if error.code == "HOST_UNAVAILABLE" => {
-                    relay_mux::evict_generation_if_dead(target.host_id, target.generation);
+                    let evicted =
+                        relay_mux::evict_generation_if_dead(target.host_id, target.generation);
+                    mark_direct_disconnected_if_evicted(target.host_id, path, evicted);
                     if may_replay(idempotent, reached) {
                         // One fresh mux dial (or fresh channel when the mux stayed alive and only
                         // this single channel hit EOF) before falling back to a legacy session.
                         if reused {
                             match open_mux_channel(target, deadline).await {
                                 Ok(OpenChannelOutcome::Stream {
-                                    stream: mut fresh, ..
+                                    stream: mut fresh,
+                                    path: fresh_path,
+                                    ..
                                 }) => {
                                     match mux_http_request(
                                         &mut fresh,
@@ -1654,9 +1699,14 @@ pub async fn shared_request(
                                     {
                                         Ok(response) => return Ok(response),
                                         Err((error, sent)) if error.code == "HOST_UNAVAILABLE" => {
-                                            relay_mux::evict_generation_if_dead(
+                                            let evicted = relay_mux::evict_generation_if_dead(
                                                 target.host_id,
                                                 target.generation,
+                                            );
+                                            mark_direct_disconnected_if_evicted(
+                                                target.host_id,
+                                                fresh_path,
+                                                evicted,
                                             );
                                             // The fresh channel may have carried the request
                                             // to the host: never resend a mutation then.
@@ -1815,10 +1865,12 @@ pub async fn open_secure_websocket_with_path(
             match first {
                 Ok(Ok((socket, _))) => return Ok((socket, path)),
                 Ok(Err(error @ tungstenite::Error::Http(_))) => {
-                    return Err(websocket_upgrade_error(error));
+                    return Err(websocket_upgrade_error_for_path(error, path));
                 }
                 _ if reused => {
-                    relay_mux::evict_generation_if_dead(target.host_id, target.generation);
+                    let evicted =
+                        relay_mux::evict_generation_if_dead(target.host_id, target.generation);
+                    mark_direct_disconnected_if_evicted(target.host_id, path, evicted);
                     if let OpenChannelOutcome::Stream { stream, path, .. } =
                         open_mux_channel(target, deadline).await?
                     {
@@ -1833,12 +1885,22 @@ pub async fn open_secure_websocket_with_path(
                         )
                         .await
                         .map_err(|_| ClientError::local("TIMEOUT"))?
-                        .map_err(websocket_upgrade_error)?;
+                        .map_err(|error| websocket_upgrade_error_for_path(error, path))?;
                         return Ok((socket, path));
                     }
                 }
-                Err(_) => return Err(ClientError::local("TIMEOUT")),
-                Ok(Err(error)) => return Err(websocket_upgrade_error(error)),
+                Err(_) => {
+                    let evicted =
+                        relay_mux::evict_generation_if_dead(target.host_id, target.generation);
+                    mark_direct_disconnected_if_evicted(target.host_id, path, evicted);
+                    return Err(ClientError::local("TIMEOUT"));
+                }
+                Ok(Err(error)) => {
+                    let evicted =
+                        relay_mux::evict_generation_if_dead(target.host_id, target.generation);
+                    mark_direct_disconnected_if_evicted(target.host_id, path, evicted);
+                    return Err(websocket_upgrade_error_for_path(error, path));
+                }
             }
         }
     }
@@ -1885,28 +1947,8 @@ pub async fn open_secure_websocket_with_path(
     )
     .await
     .map_err(|_| ClientError::local("TIMEOUT"))?
-    .map_err(websocket_upgrade_error)?;
+    .map_err(|error| websocket_upgrade_error_for_path(error, path))?;
     Ok((socket, path))
-}
-
-static REPAIR_WARNED: LazyLock<Mutex<HashSet<(String, u64)>>> = LazyLock::new(Default::default);
-
-/// A relay-connected host this client cannot encrypt to keeps working in plaintext; say so
-/// once per host generation so the re-pair prompt has a trail.
-pub fn warn_repair_required(host_id: &str, generation: u64) {
-    let first = REPAIR_WARNED
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert((host_id.to_owned(), generation));
-    if first {
-        tracing::warn!(
-            target: "ferryx::paired_host::e2e",
-            code = "REPAIR_REQUIRED",
-            host = %host_id,
-            generation,
-            "paired host has no attach key; relay traffic stays plaintext until it is re-paired through the account"
-        );
-    }
 }
 
 #[cfg(test)]

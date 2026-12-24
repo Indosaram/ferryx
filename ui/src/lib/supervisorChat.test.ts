@@ -3,7 +3,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createSupervisorFrameBus } from "../remote/home/machineSupervisorSources";
 import type { SupervisorFetch } from "../remote/remoteSupervisor";
 import {
-  CHAT_NOT_IMPLEMENTED,
   CHAT_OFFLINE,
   CHAT_OP_UNAVAILABLE,
   chatEventTouchesThread,
@@ -276,25 +275,9 @@ describe("wave 0 streaming, cancel, and staging contracts", () => {
     expect(activity && chatEventTouchesThread(activity, "t2")).toBe(false);
   });
 
-  it("supports cancelTurn and stageAttachment across transports", async () => {
+  it("answers cancelTurn", async () => {
     const fake = createFakeChatTransport();
     const fakeClient = createSupervisorChatClient(fake);
     await expect(fakeClient.cancelTurn("t1", "r1")).resolves.toEqual({ ok: true, value: { cancelled: false, status: "not_running" } });
-    const staged = await fakeClient.stageAttachment({ name: "a.png", mediaType: "image/png", data: btoa("PNG") });
-    expect(staged.ok && staged.value.name).toBe("a.png");
-
-    const desktopClient = createSupervisorChatClient(desktopChatTransport({ invoke: vi.fn(), listen: fakeListen().listen }));
-    const desktopStaged = await desktopClient.stageAttachment({ name: "a.png", mediaType: "image/png", data: btoa("PNG") });
-    expect(desktopStaged.ok ? null : desktopStaged.error.code).toBe(CHAT_NOT_IMPLEMENTED);
-
-    const fetch = fetchReturning(501, { error: { code: CHAT_NOT_IMPLEMENTED, message: "not implemented yet" } });
-    const phoneClient = createSupervisorChatClient(phoneChatTransport({ fetch, machineId: "m1", bus: createSupervisorFrameBus() }));
-    const phoneStaged = await phoneClient.stageAttachment({ name: "a.png", mediaType: "image/png", data: btoa("PNG") });
-    expect(fetch).toHaveBeenCalledWith("/api/v1/supervisor/chat/attachments", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: "a.png", mediaType: "image/png", data: btoa("PNG") }),
-    });
-    expect(phoneStaged.ok ? null : phoneStaged.error.code).toBe(CHAT_NOT_IMPLEMENTED);
   });
 });

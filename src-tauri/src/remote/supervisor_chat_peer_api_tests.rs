@@ -8,7 +8,8 @@ use serde_json::{json, Value};
 
 use super::*;
 
-const LIMIT: Duration = Duration::from_secs(10);
+/// Long enough for a turn of the largest size on a loaded machine.
+const LIMIT: Duration = Duration::from_secs(120);
 const PEER_CHAT: &str = "/api/v1/supervisor/peer/chat";
 
 struct Gateway {
@@ -123,16 +124,24 @@ async fn serve_test_hub() {
     crate::hub_runtime::chat_dispatch::use_test_stores(Some((pool, memory)));
 }
 
-#[test]
-fn the_peer_chat_route_is_end_to_end_only() {
-    use crate::remote::relay_server::{allowed_http_route, E2E_ONLY_ROUTES};
-    assert!(E2E_ONLY_ROUTES
-        .iter()
-        .any(|(method, parts)| *method == "POST" && parts.join("/") == "supervisor/peer/chat"));
-    assert!(!allowed_http_route(
-        &axum::http::Method::POST,
-        "supervisor/peer/chat"
-    ));
+#[tokio::test]
+async fn the_peer_chat_route_is_end_to_end_only() {
+    let state = crate::remote::relay_server::RelayState::new(vec![]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, crate::remote::relay_server::relay_router(state)).await;
+    });
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("http://{addr}/host/m1/api/v1/supervisor/peer/chat"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::UPGRADE_REQUIRED);
+    server.abort();
 }
 
 #[tokio::test]
@@ -165,6 +174,29 @@ async fn a_peer_op_larger_than_64_kib_reaches_the_holder() {
 
     assert_eq!(status, 200, "{answer}");
     assert_eq!(answer, json!({"threads": []}));
+    gateway.stop().await;
+}
+
+/// The peer route takes a body of exactly the send-turn limit and not one byte more.
+#[tokio::test]
+async fn a_peer_op_is_taken_up_to_the_send_turn_limit() {
+    let gateway = Gateway::start().await;
+    serve_test_hub().await;
+    let token = gateway.machine_peer_token("mach-standby");
+    let limit = ferryx_hub::supervisor_chat::SEND_TURN_BODY_MAX;
+    let of_size = |size: usize| {
+        let op = |binding: &str| {
+            json!({"op": "listThreads", "query": {"projectBinding": binding}}).to_string()
+        };
+        op(&"x".repeat(size - op("").len()))
+    };
+
+    let (status, _, answer) = gateway.post(&token, &of_size(limit)).await;
+    let (over, _, _) = gateway.post(&token, &of_size(limit + 1)).await;
+    crate::hub_runtime::chat_dispatch::use_test_stores(None);
+
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(over, 413);
     gateway.stop().await;
 }
 

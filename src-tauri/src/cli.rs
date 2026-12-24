@@ -5,6 +5,7 @@ pub mod agent_hook;
 pub mod api_catalog;
 pub mod ask;
 pub mod crash_report;
+pub mod dispatch;
 pub mod exec;
 pub mod file_cp;
 pub mod ssh;
@@ -3064,12 +3065,13 @@ pub fn run_account_cli(command: AccountCliCommand) -> Result<(), AccountCliError
                 "Enrolled; the daemon keeps owning its identity and device tokens. \
                  Existing paired devices and live terminals are unaffected."
             );
-            enable_relay_on_this_machine(
+            let activation = enable_relay_on_this_machine(
                 &runtime,
                 &record.relay_origin,
                 std::time::Duration::ZERO,
                 std::time::Duration::ZERO,
             );
+            pair_account_machines(&runtime, &activation);
             Ok(())
         }
         AccountCliCommand::Login { email, origin } => {
@@ -3160,12 +3162,13 @@ pub fn run_account_cli(command: AccountCliCommand) -> Result<(), AccountCliError
                 }
                 Ok(record)
             })?;
-            enable_relay_on_this_machine(
+            let activation = enable_relay_on_this_machine(
                 &runtime,
                 &record.relay_origin,
                 std::time::Duration::ZERO,
                 std::time::Duration::ZERO,
             );
+            pair_account_machines(&runtime, &activation);
             Ok(())
         }
         AccountCliCommand::Machines(command) => {
@@ -3755,6 +3758,32 @@ fn enable_relay_on_this_machine(
     activation
 }
 
+/// Asks a running daemon to pair the account's machines now that this one is enrolled, instead of
+/// at its next periodic pass.
+fn pair_account_machines(runtime: &tokio::runtime::Runtime, activation: &RelayActivation) {
+    if activation.remote.daemon != "running" {
+        return;
+    }
+    let client = crate::daemon::DaemonClient::existing_only(std::time::Duration::from_secs(2));
+    match runtime.block_on(client.paired_host_reconcile()) {
+        Ok(report) if !report.paired.is_empty() => {
+            eprintln!("Re-paired {} account machine(s).", report.paired.len());
+        }
+        Ok(report) => {
+            for skip in &report.skipped {
+                eprintln!(
+                    "Account machine {} is not reachable yet: {}",
+                    skip.machine_id, skip.code
+                );
+            }
+        }
+        Err(error) => eprintln!(
+            "warning: account machines were not re-paired: {}",
+            error.code
+        ),
+    }
+}
+
 /// The human line `up` and `account enroll` print for `activation`.
 fn relay_activation_message(activation: &RelayActivation, relay_origin: &str) -> String {
     let remote = &activation.remote;
@@ -3945,26 +3974,7 @@ fn enroll_and_start_service(
     // 7. Re-pair the account's other machines now. `up` on an already-enrolled machine used to
     // change nothing, so a peer that had re-enrolled stayed unreachable until the GUI happened to
     // reconcile. Best effort: a missing daemon or session leaves the summary unchanged.
-    if activation.remote.daemon == "running" {
-        let client = crate::daemon::DaemonClient::existing_only(std::time::Duration::from_secs(2));
-        match runtime.block_on(client.paired_host_reconcile()) {
-            Ok(report) if !report.paired.is_empty() => {
-                eprintln!("Re-paired {} account machine(s).", report.paired.len());
-            }
-            Ok(report) => {
-                for skip in &report.skipped {
-                    eprintln!(
-                        "Account machine {} is not reachable yet: {}",
-                        skip.machine_id, skip.code
-                    );
-                }
-            }
-            Err(error) => eprintln!(
-                "warning: account machines were not re-paired: {}",
-                error.code
-            ),
-        }
-    }
+    pair_account_machines(&runtime, &activation);
 
     Ok(UpSummary {
         cli_path: std::env::current_exe()

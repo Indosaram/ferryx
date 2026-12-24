@@ -39,14 +39,24 @@ pub const RELAY_MUX_MAX_CHANNELS: usize = 1024;
 pub const RELAY_MUX_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 pub const RELAY_MUX_PING_INTERVAL: Duration = Duration::from_secs(15);
 pub const RELAY_MUX_SILENCE_LIMIT: Duration = Duration::from_secs(45);
+/// Grace window after an explicit network-change reprobe (`probe_liveness_now`) before a
+/// silent mux is marked dead and evicted.
+pub const RELAY_MUX_REPROBE_GRACE: Duration = Duration::from_secs(8);
 /// Bytes buffered toward one gateway connection before it counts as behind. A gateway that is
 /// behind keeps its channel while it still drains (a large paste into a slow reader); one that
-/// takes nothing for `CHANNEL_INBOUND_STALL`, or falls `CHANNEL_INBOUND_MAX` behind, has
-/// stopped reading and its channel is reset. The mux read loop never waits on either, so Pong
-/// and every other channel keep flowing.
+/// takes nothing for `CHANNEL_INBOUND_STALL` has stopped reading and its channel is reset. Below
+/// `CHANNEL_INBOUND_MAX` the mux read loop does not wait on it, so Pong and every other channel
+/// keep flowing.
 const CHANNEL_INBOUND_BUDGET: usize = 4 * 1024 * 1024;
-/// Hard per-channel bound on bytes queued toward a gateway; reaching it resets the channel.
+/// Hard per-channel bound on bytes queued toward a gateway. A request larger than this arrives
+/// faster than a busy gateway takes it, and the sender is never told to slow down, so at the bound
+/// the read loop waits for the gateway to get back under `CHANNEL_INBOUND_BUDGET`, which slows the
+/// whole tunnel down. The wait is short: a gateway that does not manage it resets its channel.
 const CHANNEL_INBOUND_MAX: usize = 2 * CHANNEL_INBOUND_BUDGET;
+/// The longest such wait, far under the peer's `RELAY_MUX_SILENCE_LIMIT`, and the longest part of
+/// it in which the gateway takes nothing.
+const CHANNEL_DRAIN_LIMIT: Duration = Duration::from_secs(5);
+const CHANNEL_DRAIN_STALL: Duration = Duration::from_secs(2);
 /// How long a gateway over `CHANNEL_INBOUND_BUDGET` may go without taking any bytes.
 const CHANNEL_INBOUND_STALL: Duration = Duration::from_secs(10);
 /// Bytes one channel may hold in the outbound queue before its gateway reader waits for the
@@ -309,6 +319,33 @@ struct InboundChannel {
 struct InboundLoad {
     queued: AtomicUsize,
     written: AtomicU64,
+    taken: Notify,
+}
+
+impl InboundLoad {
+    /// The gateway took `len` bytes.
+    fn took(&self, len: usize) {
+        self.queued.fetch_sub(len, Ordering::AcqRel);
+        self.written.fetch_add(len as u64, Ordering::AcqRel);
+        self.taken.notify_waiters();
+    }
+
+    /// Waits until the gateway is back under `CHANNEL_INBOUND_BUDGET`, within the drain limits.
+    async fn drain(&self) {
+        let limit = tokio::time::Instant::now() + CHANNEL_DRAIN_LIMIT;
+        loop {
+            // Registered before the check, so a write between the check and the await wakes it.
+            let mut taken = std::pin::pin!(self.taken.notified());
+            taken.as_mut().enable();
+            if self.queued.load(Ordering::Acquire) <= CHANNEL_INBOUND_BUDGET {
+                return;
+            }
+            let until = limit.min(tokio::time::Instant::now() + CHANNEL_DRAIN_STALL);
+            if tokio::time::timeout_at(until, taken).await.is_err() {
+                return;
+            }
+        }
+    }
 }
 
 impl InboundChannel {
@@ -321,13 +358,17 @@ impl InboundChannel {
         }
     }
 
+    fn is_full(&self, len: usize) -> bool {
+        self.load.queued.load(Ordering::Acquire) + len > CHANNEL_INBOUND_MAX
+    }
+
     /// Whether `len` more bytes may be queued at `now`; false means the gateway stopped
     /// reading and the channel must be reset.
     fn admit(&mut self, len: usize, now: Instant) -> bool {
-        let queued = self.load.queued.load(Ordering::Acquire) + len;
-        if queued > CHANNEL_INBOUND_MAX {
+        if self.is_full(len) {
             return false;
         }
+        let queued = self.load.queued.load(Ordering::Acquire) + len;
         if queued <= CHANNEL_INBOUND_BUDGET {
             self.behind_since = None;
             return true;
@@ -472,8 +513,7 @@ where
                                 if gw_tx.write_all(&bytes).await.is_err() {
                                     break;
                                 }
-                                load.queued.fetch_sub(bytes.len(), Ordering::AcqRel);
-                                load.written.fetch_add(bytes.len() as u64, Ordering::AcqRel);
+                                load.took(bytes.len());
                             }
                             let _ = gw_tx.shutdown().await;
                         })
@@ -511,6 +551,19 @@ where
                 }
             }
             MuxKind::Data => {
+                let full = {
+                    let map = channels.lock().unwrap_or_else(|p| p.into_inner());
+                    map.get(&channel)
+                        .filter(|entry| entry.is_full(payload.len()))
+                        .map(|entry| (entry.sender.clone(), Arc::clone(&entry.load)))
+                };
+                if let Some((gateway, load)) = full {
+                    // A gateway whose connection ended takes nothing more.
+                    tokio::select! {
+                        () = load.drain() => {}
+                        () = gateway.closed() => {}
+                    }
+                }
                 let mut map = channels.lock().unwrap_or_else(|p| p.into_inner());
                 let Some(entry) = map.get_mut(&channel) else {
                     continue;
@@ -553,12 +606,15 @@ struct ClientChannels {
     inbound: HashMap<u32, mpsc::UnboundedSender<Vec<u8>>>,
     dead: bool,
     last_inbound: Instant,
+    inbound_seq: u64,
+    tasks: Vec<tokio::task::AbortHandle>,
 }
 
 pub struct RelayMuxClient {
     queue: Arc<FairQueue>,
     channels: Mutex<ClientChannels>,
     next_channel: AtomicU32,
+    probe_now: Arc<Notify>,
 }
 
 impl RelayMuxClient {
@@ -587,31 +643,54 @@ impl RelayMuxClient {
         let (stream_rx, stream_tx) = tokio::io::split(secure.inner);
         let transport = Arc::new(Mutex::new(secure.transport));
         let queue = FairQueue::new();
+        let probe_now = Arc::new(Notify::new());
         let client = Arc::new(Self {
             queue: Arc::clone(&queue),
             channels: Mutex::new(ClientChannels {
                 inbound: HashMap::new(),
                 dead: false,
                 last_inbound: Instant::now(),
+                inbound_seq: 0,
+                tasks: Vec::new(),
             }),
             next_channel: AtomicU32::new(1),
+            probe_now: Arc::clone(&probe_now),
         });
 
-        tokio::spawn(run_writer(
+        let writer_handle = tokio::spawn(run_writer(
             stream_tx,
             Arc::clone(&transport),
             Arc::clone(&queue),
-        ));
-        tokio::spawn(client_read_task(
+        ))
+        .abort_handle();
+        let reader_handle = tokio::spawn(client_read_task(
             stream_rx,
             Arc::clone(&transport),
             Arc::downgrade(&client),
-        ));
+        ))
+        .abort_handle();
+        {
+            let mut state = client.channels.lock().unwrap_or_else(|p| p.into_inner());
+            if state.dead {
+                writer_handle.abort();
+                reader_handle.abort();
+            } else {
+                state.tasks.push(writer_handle);
+                state.tasks.push(reader_handle);
+            }
+        }
         if !ping_interval.is_zero() {
+            let reprobe_grace = if silence_limit < RELAY_MUX_REPROBE_GRACE {
+                (silence_limit / 2).max(Duration::from_millis(50))
+            } else {
+                RELAY_MUX_REPROBE_GRACE
+            };
             tokio::spawn(client_ping_task(
                 Arc::downgrade(&client),
                 ping_interval,
                 silence_limit,
+                reprobe_grace,
+                probe_now,
             ));
         }
 
@@ -622,17 +701,37 @@ impl RelayMuxClient {
         !self.channels.lock().unwrap_or_else(|p| p.into_inner()).dead
     }
 
+    /// Triggers an immediate `Ping` probe; if no inbound frame arrives within the short reprobe
+    /// grace, the mux is marked dead so callers redial on the new network interface promptly.
+    pub fn probe_liveness_now(&self) {
+        if self.is_live() {
+            self.probe_now.notify_one();
+        }
+    }
+
     pub fn mark_dead(&self) {
-        let mut state = self.channels.lock().unwrap_or_else(|p| p.into_inner());
-        state.dead = true;
-        state.inbound.clear();
-        drop(state);
+        let tasks = {
+            let mut state = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+            state.dead = true;
+            state.inbound.clear();
+            std::mem::take(&mut state.tasks)
+        };
+        for handle in tasks {
+            handle.abort();
+        }
         self.queue.mark_dead();
     }
 }
 
 impl Drop for RelayMuxClient {
     fn drop(&mut self) {
+        let tasks = {
+            let mut state = self.channels.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut state.tasks)
+        };
+        for handle in tasks {
+            handle.abort();
+        }
         self.queue.mark_dead();
     }
 }
@@ -653,10 +752,7 @@ impl RelayMuxClient {
                 ));
             }
             if state.inbound.len() >= RELAY_MUX_MAX_CHANNELS {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    "relay mux channel limit reached",
-                ));
+                return Err(io::Error::other("relay mux channel limit reached"));
             }
             state.inbound.insert(channel, tx);
         }
@@ -729,6 +825,7 @@ async fn client_read_task<R: AsyncRead + Unpin>(
         {
             let mut state = mux.channels.lock().unwrap_or_else(|p| p.into_inner());
             state.last_inbound = Instant::now();
+            state.inbound_seq = state.inbound_seq.wrapping_add(1);
             match kind {
                 MuxKind::Data => {
                     if let Some(sender) = state.inbound.get(&channel) {
@@ -756,12 +853,25 @@ async fn client_ping_task(
     mux: std::sync::Weak<RelayMuxClient>,
     ping_interval: Duration,
     silence_limit: Duration,
+    reprobe_grace: Duration,
+    probe_now: Arc<Notify>,
 ) {
+    struct ReprobeWindow {
+        baseline_seq: u64,
+        deadline: tokio::time::Instant,
+    }
     let mut ticker = tokio::time::interval(ping_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticker.tick().await;
+    let mut reprobe: Option<ReprobeWindow> = None;
     loop {
-        ticker.tick().await;
+        let woke_by_probe = tokio::select! {
+            _ = ticker.tick() => false,
+            _ = probe_now.notified() => true,
+            _ = async {
+                tokio::time::sleep_until(reprobe.as_ref().expect("guarded").deadline).await
+            }, if reprobe.is_some() => false,
+        };
         let Some(mux) = mux.upgrade() else {
             return;
         };
@@ -770,7 +880,21 @@ async fn client_ping_task(
             if state.dead {
                 return;
             }
-            state.last_inbound.elapsed() >= silence_limit
+            if let Some(window) = &reprobe {
+                if state.inbound_seq != window.baseline_seq {
+                    reprobe = None;
+                }
+            }
+            if woke_by_probe && reprobe.is_none() {
+                reprobe = Some(ReprobeWindow {
+                    baseline_seq: state.inbound_seq,
+                    deadline: tokio::time::Instant::now() + reprobe_grace,
+                });
+            }
+            let reprobe_expired = reprobe
+                .as_ref()
+                .is_some_and(|window| tokio::time::Instant::now() >= window.deadline);
+            reprobe_expired || state.last_inbound.elapsed() >= silence_limit
         };
         if expired {
             mux.mark_dead();

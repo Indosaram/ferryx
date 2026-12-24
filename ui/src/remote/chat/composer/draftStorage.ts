@@ -1,4 +1,5 @@
 import type { AttachmentReceipt, TargetRef } from "../../../lib/scopedContracts";
+import type { PermissionMode } from "../../../lib/supervisorChatTypes";
 
 export const DRAFT_KEY_PREFIX = "ferryx.chatDraft.";
 
@@ -130,4 +131,50 @@ export function revokeDrafts(storage: Storage): void {
       }
     }
   }
+}
+
+/** A send whose outcome is not known: kept whole, so that a retry is that very send. */
+export type UnconfirmedSend = {
+  readonly requestId: string;
+  readonly prompt: string;
+  readonly modelOverride: string | null;
+  readonly effortOverride: string | null;
+  readonly permissionOverride: PermissionMode | null;
+  /** The images are not stored: without them in hand there is nothing to retry with. */
+  readonly hadImages: boolean;
+  readonly sentAt: string;
+};
+
+// Under the draft's own key, so revoking drafts removes it too.
+const sentKey = (target: ChatDraftTarget) => `${draftKey(target)}.sent`;
+
+export function loadUnconfirmed(storage: Storage, target: ChatDraftTarget): readonly UnconfirmedSend[] {
+  try {
+    const parsed: unknown = JSON.parse(storage.getItem(sentKey(target)) ?? "[]");
+    if (!Array.isArray(parsed)) return [];
+    return (parsed as Partial<UnconfirmedSend>[]).filter(
+      (send): send is UnconfirmedSend => typeof send?.requestId === "string" && typeof send.prompt === "string",
+    );
+  } catch {
+    return [];
+  }
+}
+
+function writeUnconfirmed(storage: Storage, target: ChatDraftTarget, sends: readonly UnconfirmedSend[]): void {
+  try {
+    if (sends.length > 0) storage.setItem(sentKey(target), JSON.stringify(sends));
+    else storage.removeItem(sentKey(target));
+  } catch {
+    /* a full or blocked storage only loses the send across a remount */
+  }
+}
+
+/** Keeps `send`, in the place of an earlier attempt under the same id. */
+export function keepUnconfirmed(storage: Storage, target: ChatDraftTarget, send: UnconfirmedSend): void {
+  const others = loadUnconfirmed(storage, target).filter((item) => item.requestId !== send.requestId);
+  writeUnconfirmed(storage, target, [...others, send]);
+}
+
+export function dropUnconfirmed(storage: Storage, target: ChatDraftTarget, requestIds: readonly string[]): void {
+  writeUnconfirmed(storage, target, loadUnconfirmed(storage, target).filter((item) => !requestIds.includes(item.requestId)));
 }

@@ -153,7 +153,7 @@ start_relay() {
   mkdir -p "$state/$name"
   taskset -c "$relay_on" env -i HOME="$state/$name" MALLOC_ARENA_MAX=2 NO_COLOR=1 \
     RUST_LOG=warn,ferryx_lib::remote::relay_server=debug \
-    FERRYX_RELAY_REQUIRE_E2E=0 FERRYX_RELAY_AUDIENCE=127.0.0.1 "$@" \
+    FERRYX_RELAY_AUDIENCE=127.0.0.1 "$@" \
     "$state/ferryx-relay" >"$out/$name.log" 2>&1 &
   started=$!
   pids+=("$started")
@@ -170,11 +170,14 @@ admin() {
   env -i HOME="$state/control" FERRYX_ACCOUNT_DATA_DIR="$state/control/account" \
     "$state/ferryx-relay" "$@" --control-origin "$control"
 }
+# The daemons and the client share a home, which holds the attach key of both ends.
+harness_home=$state/harness-home
+mkdir "$harness_home"
 # start_daemon <machine id> <relay origin>
 start_daemon() {
   local machine=$1 pid
   mkdir -p "$state/$machine"
-  taskset -c "$load_cpus" env -i HOME="$state/$machine" "$harness" daemon --relay "$2" \
+  taskset -c "$load_cpus" env -i HOME="$harness_home" "$harness" daemon --relay "$2" \
     --machine-id "$machine" --token-file "$token_file" --identity --advertise-ws-bridge \
     >"$state/$machine/ready" 2>"$out/$machine.log" &
   pid=$!
@@ -226,7 +229,7 @@ META
 
 # measure <topology> <result file> <samples file>
 measure() {
-  taskset -c "$load_cpus" "$harness" topology --topology "$1" --pairs "$pairs" \
+  taskset -c "$load_cpus" env -i HOME="$harness_home" "$harness" topology --topology "$1" --pairs "$pairs" \
     --single "$single" --single-pid "$single_pid" --single-log "$out/single.log" \
     --control "$control" --control-pid "$control_pid" --control-log "$out/control.log" \
     --node "$node" --node-pid "$node_pid" --node-log "$out/node.log" \

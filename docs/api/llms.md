@@ -111,7 +111,7 @@ same-origin only.
 | Browser | `/api/v1/browser/...` |
 | Machine channels | `/api/v1/attach`, `/api/v1/direct/offer`, `/api/v1/exec/stream`, `/api/v1/tunnel/tcp`, `/api/v1/tunnel/ssh`, `/api/v1/cloud/socket`, `/api/v1/workspace/dag` |
 | Vault | `/api/v1/vault/...` |
-| Push, mail, voice, misc | `/api/v1/push/...` (and legacy `/api/push/...`), `/api/v1/mail/...`, `/api/v1/voice/...`, `/api/v1/resources`, `/api/v1/themes...`, `/api/v1/device-logs` |
+| Push, mail, voice, misc | `/api/v1/push/...` (and legacy `/api/push/...`), `/api/v1/mail/...`, `/api/v1/voice/...`, `/api/v1/resources`, `/api/v1/resources/processes`, `/api/v1/resources/processes/kill`, `/api/v1/themes...`, `/api/v1/device-logs` |
 | Remote desktop (feature build) | `/api/v1/remote-desktop/pair`, `/api/v1/remote-desktop/stream` |
 
 `auth` values in `/api/help`:

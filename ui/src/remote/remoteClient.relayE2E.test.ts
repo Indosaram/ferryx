@@ -13,6 +13,7 @@ import {
   RelayE2EError,
   registerRelayE2E,
   remoteFetchHeld,
+  remoteSocketTarget,
   REPAIR_REQUIRED,
   RelayRepairRequiredError,
   relayE2EState,
@@ -185,13 +186,22 @@ describe("relay end-to-end encryption", () => {
     expect(relayE2EState(host, "http://192.168.1.20:7777", "http://192.168.1.20:7777")).toBe("direct");
   });
 
-  it("rejects a plaintext 426 E2E_REQUIRED answer with RelayRepairRequiredError", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse(426, {
+  it("refuses a plaintext /host/ relay request client-side with RelayRepairRequiredError without calling fetch", async () => {
+    const fetchSpy = vi.fn(async () => jsonResponse(426, {
       error: { code: "E2E_REQUIRED", message: "refused", retryable: false, requestId: "", details: {} },
-    })));
+    }));
+    vi.stubGlobal("fetch", fetchSpy);
     const failure = remoteFetch(BASE, "/api/v1/sessions");
     await expect(failure).rejects.toBeInstanceOf(RelayRepairRequiredError);
     await expect(failure).rejects.toMatchObject({ code: REPAIR_REQUIRED });
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("refuses a plaintext /host/ socket target client-side with RelayRepairRequiredError without calling fetch", async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    await expect(remoteSocketTarget(BASE, "/api/v1/events", "device-token")).rejects.toBeInstanceOf(RelayRepairRequiredError);
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -492,6 +502,8 @@ describe("relay end-to-end encryption", () => {
   });
 });
 
+const DIRECT_BASE = "http://192.168.1.20:7777";
+
 describe("plain host request deadlines", () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -505,8 +517,8 @@ describe("plain host request deadlines", () => {
   }
 
   it.each([
-    ["socket ticket", () => remoteSocketUrl(BASE, "/api/v1/events", "device-token", new AbortController().signal)],
-    ["plaintext remoteFetch", () => remoteFetch(BASE, "/api/v1/workspace/state", { signal: new AbortController().signal })],
+    ["socket ticket", () => remoteSocketUrl(DIRECT_BASE, "/api/v1/events", "device-token", new AbortController().signal)],
+    ["plaintext remoteFetch", () => remoteFetch(DIRECT_BASE, "/api/v1/workspace/state", { signal: new AbortController().signal })],
   ])("bounds a %s request that never answers", async (_label, start) => {
     vi.useFakeTimers();
     vi.stubGlobal("fetch", hangingFetch());
@@ -518,7 +530,7 @@ describe("plain host request deadlines", () => {
   it("still honours the caller's own abort before the deadline", async () => {
     vi.stubGlobal("fetch", hangingFetch());
     const controller = new AbortController();
-    const pending = remoteFetch(BASE, "/api/v1/workspace/state", { signal: controller.signal });
+    const pending = remoteFetch(DIRECT_BASE, "/api/v1/workspace/state", { signal: controller.signal });
     controller.abort();
     const error = await pending.then(() => null, (err: unknown) => err);
     expect(error).not.toBeInstanceOf(RemoteRequestTimeoutError);
@@ -532,7 +544,7 @@ describe("plain host response bodies", () => {
     vi.unstubAllGlobals();
   });
 
-  // A streaming relay has answered the head; the rest of the body never arrives.
+  // A direct host has answered the head; the rest of the body never arrives.
   function stalledBody(): ReadableStream<Uint8Array> {
     return new ReadableStream<Uint8Array>({
       start(controller) {
@@ -544,7 +556,7 @@ describe("plain host response bodies", () => {
   it("remoteFetch aborts a stalled streamed body on caller abort", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(stalledBody(), { status: 200 })));
     const controller = new AbortController();
-    const response = await remoteFetch(BASE, "/api/v1/fs/directories", { signal: controller.signal });
+    const response = await remoteFetch(DIRECT_BASE, "/api/v1/fs/directories", { signal: controller.signal });
     const read = response.text().then(() => null, (err: unknown) => err);
     controller.abort();
     const error = await read;
@@ -555,7 +567,7 @@ describe("plain host response bodies", () => {
   it("remoteFetch bounds a stalled streamed body by the request deadline", async () => {
     vi.useFakeTimers();
     vi.stubGlobal("fetch", vi.fn(async () => new Response(stalledBody(), { status: 200 })));
-    const response = await remoteFetch(BASE, "/api/v1/fs/directories");
+    const response = await remoteFetch(DIRECT_BASE, "/api/v1/fs/directories");
     const read = expect(response.text()).rejects.toBeInstanceOf(RemoteRequestTimeoutError);
     await vi.advanceTimersByTimeAsync(REMOTE_REQUEST_TIMEOUT_MS);
     await read;
@@ -564,7 +576,7 @@ describe("plain host response bodies", () => {
   it("a fully read body releases its deadline", async () => {
     vi.useFakeTimers();
     vi.stubGlobal("fetch", vi.fn(async () => jsonResponse(200, { entries: [] })));
-    const response = await remoteFetch(BASE, "/api/v1/fs/directories");
+    const response = await remoteFetch(DIRECT_BASE, "/api/v1/fs/directories");
     await expect(response.json()).resolves.toEqual({ entries: [] });
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -574,7 +586,7 @@ describe("plain host response bodies", () => {
     let source!: ReadableStreamDefaultController<Uint8Array>;
     const body = new ReadableStream<Uint8Array>({ start: (controller) => { source = controller; } });
     vi.stubGlobal("fetch", vi.fn(async () => new Response(body, { status: 200 })));
-    const response = await remoteFetch(BASE, "/api/v1/mail/attachment");
+    const response = await remoteFetch(DIRECT_BASE, "/api/v1/mail/attachment");
     const read = response.text();
     // A chunk every 5 s for 20 s: longer than the deadline in total, never idle for it.
     for (const part of ["1", "2", "3", "4"]) {
@@ -589,14 +601,14 @@ describe("plain host response bodies", () => {
   it("an unread body holds no timer and stays readable after the deadline", async () => {
     vi.useFakeTimers();
     vi.stubGlobal("fetch", vi.fn(async () => new Response("hello", { status: 200 })));
-    const response = await remoteFetch(BASE, "/api/v1/fs/directories");
+    const response = await remoteFetch(DIRECT_BASE, "/api/v1/fs/directories");
     expect(vi.getTimerCount()).toBe(0);
     await vi.advanceTimersByTimeAsync(REMOTE_REQUEST_TIMEOUT_MS * 2);
     await expect(response.text()).resolves.toBe("hello");
   });
 
   it("remoteFetch rejects an aborted streamed body", async () => {
-    // A streaming relay answers 200 before the body is complete; a host lost mid-body aborts it.
+    // A direct host answers 200 before the body is complete; a host lost mid-body aborts it.
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
         controller.enqueue(new TextEncoder().encode('{"entries":[{"name":'));
@@ -604,7 +616,7 @@ describe("plain host response bodies", () => {
       },
     });
     vi.stubGlobal("fetch", vi.fn(async () => new Response(body, { status: 200, headers: { "content-type": "application/json" } })));
-    const response = await remoteFetch(BASE, "/api/v1/fs/directories");
+    const response = await remoteFetch(DIRECT_BASE, "/api/v1/fs/directories");
     expect(response.status).toBe(200);
     await expect(response.json()).rejects.toThrow("network error");
   });

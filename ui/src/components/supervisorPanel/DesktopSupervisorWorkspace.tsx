@@ -169,12 +169,13 @@ export interface DesktopSupervisorWorkspaceProps {
   readonly prLane?: PrLane | null;
   readonly worktrees?: readonly WorktreeOnBranch[];
   readonly projectMemory?: ProjectMemoryActions;
+  /** The voice call; null draws no call button (there is none to make for this bot). */
   readonly call?: {
     readonly view: UnifiedSupervisorView | null;
     readonly client: UnifiedSupervisorClient | null;
     readonly projectId: string | null;
     readonly port?: (() => VoiceCallPort) | null;
-  };
+  } | null;
   /** The stored owner/supervisor conversation; omitted, no Conversation section. */
   readonly transcript?: Pick<TranscriptSource, "messages" | "exportFile">;
   /** Free-form voice inside the composer; absent hides the talk button. */
@@ -197,6 +198,10 @@ export interface DesktopSupervisorWorkspaceProps {
   readonly initialSection?: SupervisorWorkspaceSection;
   /** Optional cron client override for the Automations section. */
   readonly cronClient?: CronClient;
+  /** False for a bot held on another machine: its automations are not this computer's. */
+  readonly automations?: boolean;
+  /** The bot switcher, drawn beside the title. */
+  readonly switcher?: ReactNode;
   /** Supervisor chat through this computer's daemon; omitted, no chat section. */
   readonly chat?: {
     readonly client: SupervisorChatClient;
@@ -252,6 +257,8 @@ export function DesktopSupervisorWorkspace({
   visible = true,
   initialSection = DEFAULT_SUPERVISOR_WORKSPACE_SECTION,
   cronClient,
+  automations = true,
+  switcher,
   chat,
 }: DesktopSupervisorWorkspaceProps) {
   const [activeSection, setActiveSection] = useState<SupervisorWorkspaceSection>(initialSection);
@@ -483,7 +490,7 @@ export function DesktopSupervisorWorkspace({
     ) : null;
 
 
-  const sectionTabs = (
+  const sectionTabs = automations ? (
     <div
       role="tablist"
       aria-label="Supervisor workspace sections"
@@ -511,7 +518,7 @@ export function DesktopSupervisorWorkspace({
         );
       })}
     </div>
-  );
+  ) : null;
 
   if (chat && snapshot && view && !snapshot.setupRequired && !standby && activeSection !== "automations") {
     const undo = (id: number) => {
@@ -650,16 +657,18 @@ export function DesktopSupervisorWorkspace({
 
     const sidebarHeader = (
       <div data-testid="supervisor-status-line" className="flex flex-col gap-1 pb-1">
-        <div className="flex h-8 items-center gap-2">
+        {/* The switcher sits beside the title when it fits there and takes its own line when not. */}
+        <div className="relative flex min-h-8 flex-wrap items-center gap-x-2 gap-y-1 pr-4">
           <SupervisorMark className="size-6 rounded-lg" />
           <h1 className="text-sm font-semibold text-foreground">{SUPERVISOR_COPY.title}</h1>
+          {switcher ? <div className="flex min-w-0 max-w-full">{switcher}</div> : null}
           <span
             data-testid="supervisor-connection"
             data-state={connection?.error ? "error" : "live"}
             role="img"
             aria-label={status ?? (readOnly ? "Supervisor unreachable" : "Supervisor connected")}
             title={status ?? undefined}
-            className={cn("ml-auto size-2 rounded-full", connection?.error || readOnly ? "bg-status-warning" : view.paused ? "bg-muted-foreground" : "bg-status-success")}
+            className={cn("absolute right-0 top-3 size-2 rounded-full", connection?.error || readOnly ? "bg-status-warning" : view.paused ? "bg-muted-foreground" : "bg-status-success")}
           />
         </div>
         {connection?.error ? (
@@ -683,7 +692,7 @@ export function DesktopSupervisorWorkspace({
     const headerActions = (
       <>
         {sectionTabs}
-        {!readOnly ? (
+        {!readOnly && call !== null ? (
           <SupervisorCallButton
             variant="icon"
             view={call?.view ?? null}
@@ -861,6 +870,7 @@ export function DesktopSupervisorWorkspace({
           </button>
           )}
           <h1 className="text-sm font-semibold text-foreground">{SUPERVISOR_COPY.title}</h1>
+          {switcher}
           {sectionTabs}
           {status ? (
             <span
@@ -884,7 +894,7 @@ export function DesktopSupervisorWorkspace({
           ) : null}
           {(ready && view) || menuItems.length > 0 ? (
             <div className="ml-auto flex items-center gap-1.5">
-              {ready && view && !readOnly ? (
+              {ready && view && !readOnly && call !== null ? (
                 <SupervisorCallButton
                   variant="pill"
                   view={call?.view ?? null}
@@ -955,6 +965,7 @@ export function DesktopSupervisorWorkspace({
             <div className={cn("max-w-md", chat && "mx-auto mt-[12vh]")}>
               <SetupCard
                 computer={computerLabel ?? "this computer"}
+                blocked={actions.turnOnBlocked}
                 onTurnOn={() => void controls.turnOn()}
                 pending={controls.setupPending}
                 error={controls.setupError}

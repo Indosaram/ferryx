@@ -165,13 +165,13 @@ describe("a home node is a relay", () => {
     expect(relayE2EState({ ...host({}), relayOrigin: undefined }, UNKNOWN)).toBe("direct");
   });
 
-  it("never names a node in the base of a request that could travel in plaintext", async () => {
+  it("never names a node in the base of a request, and sends none without an encrypted transport", async () => {
     expect(hostTransportUrl(host(), NODE)).toBe(BASE);
     expect(hostTransportUrl(host(), RELAY)).toBe(BASE);
 
-    // Without a registered encrypted transport the request goes to the canonical relay only.
-    await remoteFetch(hostTransportUrl(host(), NODE), "/api/v1/sessions", { headers: { Authorization: `Bearer ${TOKEN}` } });
-    expect(globalFetch.mock.calls.map(([url]) => String(url))).toEqual([`${BASE}/api/v1/sessions`]);
+    const refused = remoteFetch(hostTransportUrl(host(), NODE), "/api/v1/sessions", { headers: { Authorization: `Bearer ${TOKEN}` } });
+    await expect(refused).rejects.toMatchObject({ code: REPAIR_REQUIRED });
+    expect(globalFetch).not.toHaveBeenCalled();
   });
 
   it("sends a home node nothing but the allocation, whatever the application sends", async () => {

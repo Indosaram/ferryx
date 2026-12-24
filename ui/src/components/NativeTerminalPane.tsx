@@ -61,6 +61,7 @@ import {
   onNativeTerminalFocus,
   onNativeTerminalInputReceipt,
   onNativeTerminalPaste,
+  loadPairedHistory,
   onNativeTerminalScrollbar,
   setNativeTerminalScrollbarOverlay,
   setNativeTerminalAttentionFrame,
@@ -1155,6 +1156,20 @@ export function NativeTerminalPane({
         nativeScrollbarThumb(prev).visible !== nativeScrollbarThumb(next).visible) {
       setScrollbar(next);
     }
+  }, []);
+
+  // One request per visit to the top: output at the top reports a new scrollbar every time.
+  const nearHistoryTopRef = useRef(false);
+  const requestHistoryNearTop = useCallback((metrics: NativeTerminalScrollbarPayload) => {
+    const scrolledUp = metrics.offset + metrics.len < metrics.total;
+    const nearTop = scrolledUp && metrics.offset <= metrics.len * 2;
+    const arrived = nearTop && !nearHistoryTopRef.current;
+    nearHistoryTopRef.current = nearTop;
+    if (!arrived) return;
+    loadPairedHistory(metrics.sessionId).catch((error: unknown) => {
+      // The next visit to the top asks again.
+      console.warn("Older terminal history could not be requested", error);
+    });
   }, []);
 
   const updateScrollbar = useCallback((metrics: NativeTerminalScrollbarPayload | undefined) => {
@@ -2413,6 +2428,7 @@ export function NativeTerminalPane({
     void onNativeTerminalScrollbar((metrics) => {
       if (metrics.sessionId !== targetSessionId) return;
       updateScrollbar(metrics);
+      requestHistoryNearTop(metrics);
       // Output while copy mode is active: re-read pruning; the viewport stays frozen.
       copyModeOnOutput();
     }).then((listener) => {
@@ -2424,7 +2440,7 @@ export function NativeTerminalPane({
       disposed = true;
       unlisten?.();
     };
-  }, [copyModeOnOutput, targetSessionId, updateScrollbar, visible]);
+  }, [copyModeOnOutput, requestHistoryNearTop, targetSessionId, updateScrollbar, visible]);
 
   useEffect(() => {
     let plainDown: { clientX: number; clientY: number } | null = null;

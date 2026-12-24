@@ -143,7 +143,9 @@ pub async fn snapshot_all(
         let mut set = tokio::task::JoinSet::new();
         for (index, host) in hosts.iter().enumerate() {
             let host = host.clone();
-            set.spawn(async move { (index, snapshot_remote(&host, TEXT_LIMIT).await) });
+            set.spawn(crate::running_bot::carry(async move {
+                (index, snapshot_remote(&host, TEXT_LIMIT).await)
+            }));
         }
         let mut results: Vec<Option<Result<MachineSnapshot, String>>> = vec![None; hosts.len()];
         while let Some(joined) = set.join_next().await {
@@ -748,11 +750,11 @@ mod local {
                 }
             }
             let permits = Arc::clone(&permits);
-            set.spawn(async move {
+            set.spawn(crate::running_bot::carry(async move {
                 let _permit = permits.acquire_owned().await;
                 let listed = listed_ids(&host).await;
                 (index, host, ephemeral, identity, listed)
-            });
+            }));
         }
         let mut listed = Vec::new();
         while let Some(joined) = set.join_next().await {
@@ -931,11 +933,11 @@ mod local {
         let mut set = tokio::task::JoinSet::new();
         for (index, (socket, kind, routing)) in jobs.into_iter().enumerate() {
             let permits = Arc::clone(&permits);
-            set.spawn(async move {
+            set.spawn(crate::running_bot::carry(async move {
                 let _permit = permits.acquire_owned().await;
                 let view = session_view(&socket, kind, routing.as_deref(), text_limit).await;
                 (index, socket, view)
-            });
+            }));
         }
         let mut views = Vec::new();
         while let Some(joined) = set.join_next().await {

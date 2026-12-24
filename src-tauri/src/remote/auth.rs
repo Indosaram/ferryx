@@ -461,6 +461,8 @@ pub struct AuthManager {
     /// Called with the device id after a revocation is durable, so stores keyed by device id
     /// (push subscriptions) drop that device's records too.
     revocation_hooks: Arc<RwLock<Vec<RevocationHook>>>,
+    /// Woken when the owner's account admits another of his devices to this machine.
+    account_peer_admitted: Arc<tokio::sync::Notify>,
     persistence_path: Option<PathBuf>,
     loaded_fingerprint: Arc<RwLock<Option<FileFingerprint>>>,
     last_persisted_at: Arc<RwLock<Instant>>,
@@ -522,6 +524,7 @@ impl AuthManager {
             machine_tokens: Arc::new(RwLock::new(std::collections::HashSet::new())),
             revocations: Arc::new(RwLock::new(HashMap::new())),
             revocation_hooks: Arc::new(RwLock::new(Vec::new())),
+            account_peer_admitted: Arc::new(tokio::sync::Notify::new()),
             persistence_path,
             loaded_fingerprint: Arc::new(RwLock::new(loaded_fingerprint)),
             last_persisted_at: Arc::new(RwLock::new(Instant::now())),
@@ -882,8 +885,7 @@ impl AuthManager {
     ) -> Result<(String, DeviceInfo), AuthError> {
         let _transaction = self.begin_transaction()?;
         let mut pairing = self.take_pairing_code(code, source, now)?;
-        if pairing.attach_public_key.is_none() && pairing.access_scope == DeviceAccessScope::Machine
-        {
+        if pairing.attach_public_key.is_none() {
             pairing.attach_public_key = attach_public_key
                 .map(str::trim)
                 .filter(|key| STANDARD.decode(key).is_ok_and(|bytes| bytes.len() == 32))
@@ -1525,6 +1527,10 @@ impl AuthManager {
     }
 
     /// Registers a callback run with the device id after each successful revocation.
+    pub(crate) fn account_peer_admitted(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.account_peer_admitted)
+    }
+
     pub fn on_device_revoked(&self, hook: RevocationHook) {
         self.revocation_hooks.write().push(hook);
     }
@@ -2044,20 +2050,17 @@ mod tests {
         assert_eq!(device.attach_public_key.as_deref(), Some(key.as_str()));
         assert!(manager.authorizes_attach_key(&key));
 
+        let mirror_key = STANDARD.encode([8_u8; 32]);
         let mirror = manager.create_pairing_code(DevicePermission::Control);
         let (_, phone) = manager
-            .exchange_pairing_code_from(
-                &mirror,
-                "phone",
-                None,
-                Some(&STANDARD.encode([8_u8; 32])),
-                None,
-            )
+            .exchange_pairing_code_from(&mirror, "phone", None, Some(&mirror_key), None)
             .expect("mirror exchange");
         assert_eq!(
-            phone.attach_public_key, None,
-            "a mirror device is never addressable for leases"
+            phone.attach_public_key.as_deref(),
+            Some(mirror_key.as_str()),
+            "every PIN-paired client binds its attach key for E2E relay tunnels"
         );
+        assert!(manager.authorizes_attach_key(&mirror_key));
 
         let malformed = manager
             .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)

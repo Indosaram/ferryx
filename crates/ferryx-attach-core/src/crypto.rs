@@ -10,6 +10,9 @@ use tokio_tungstenite::WebSocketStream;
 use crate::identity::AttachIdentity;
 
 pub const MAX_ATTACH_FRAME: usize = 65519;
+/// Most plaintext one frame carries: its ciphertext is the 16-byte tag longer and has to stay within
+/// [`MAX_ATTACH_FRAME`].
+pub const MAX_ATTACH_PLAINTEXT: usize = MAX_ATTACH_FRAME - 16;
 pub const MAX_HANDSHAKE_MESSAGE: usize = 65_535;
 pub const ATTACH_PROLOGUE_PREFIX: &str = "ferryx-attach-v1";
 
@@ -203,7 +206,7 @@ impl<S> SecureStream<S> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> SecureStream<S> {
     pub async fn send_frame(&mut self, plaintext: &[u8]) -> Result<(), AttachError> {
-        if plaintext.len() > MAX_ATTACH_FRAME {
+        if plaintext.len() > MAX_ATTACH_PLAINTEXT {
             return Err(AttachError::FrameTooLarge(plaintext.len()));
         }
         let mut buffer = vec![0u8; plaintext.len() + 16];

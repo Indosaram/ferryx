@@ -470,9 +470,11 @@ fn load(path: &Path, loopback_http: bool) -> Result<Disk> {
                 return Err(InventoryError::Unavailable);
             }
         }
-        if row.attach.as_ref().is_some_and(|attach| {
-            !(attach.is_valid() || (row.ssh_host_id.is_some() && attach.is_valid_ssh_grant()))
-        }) {
+        if row
+            .attach
+            .as_ref()
+            .is_some_and(|attach| !attach.is_valid_ssh_grant())
+        {
             return Err(InventoryError::Unavailable);
         }
         match (&row.device_token, row.auth_status, row.grant_scope) {
@@ -641,10 +643,6 @@ impl Inventory {
             .hosts
             .get_mut(id)
             .ok_or(InventoryError::StaleGeneration)?;
-        // An attach valid only through its SSH link cannot outlive that link.
-        if ssh_host_id.is_none() && row.attach.as_ref().is_some_and(|a| !a.is_valid()) {
-            return Err(InventoryError::InvalidInput);
-        }
         row.ssh_host_id = ssh_host_id;
         self.write_disk(candidate)
     }
@@ -827,13 +825,14 @@ impl Inventory {
     }
     /// Like [`Self::pair_with_device`], also recording the machine attach key and epoch the
     /// pairing was verified against, so relay traffic to this host can be end-to-end encrypted.
+    /// Accepts both enrolled epochs and an empty epoch for standalone (unenrolled) PIN pairings.
     pub fn pair_attached(
         &mut self,
         pairing: &Pairing,
         device_id: Option<String>,
         attach: HostAttach,
     ) -> Result<HostView> {
-        if !attach.is_valid() {
+        if !attach.is_valid_ssh_grant() {
             return Err(InventoryError::InvalidInput);
         }
         self.pair_record(pairing, device_id, Some(attach), None)

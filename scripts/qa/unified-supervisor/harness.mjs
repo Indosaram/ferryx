@@ -1719,8 +1719,8 @@ function makeContext({ name, runId, configInfo, evidence, journal, owned, signal
       return { ...result, json };
     },
     // Isolated daemon; readiness is a barrier armed before the spawn.
-    // `executable` defaults to ferryxCli; real-autonomy runs the daemon from ferryxApp, the binary
-    // that dispatches the agent-hook reporter its installed hooks name.
+    // `executable` defaults to ferryxCli; real-autonomy runs the daemon from ferryxApp, so its
+    // installed hooks name the app build.
     startDaemon: async ({ deadlineMs = 60_000, env, ready, executable = config.ferryxCli } = {}) => {
       const runtimeDir = join(dataRoot.path, 'runtime');
       mkdirSync(runtimeDir, { recursive: true, mode: 0o700 });

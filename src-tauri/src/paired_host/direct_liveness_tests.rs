@@ -6,10 +6,7 @@ use crate::paired_host::direct::bridge::bridge_quic_connection_to_tcp;
 use crate::paired_host::direct::quic::LIVENESS_DEADLINE;
 use crate::paired_host::direct_route::{RouteState, GLOBAL_DIRECT_ROUTES};
 use crate::paired_host::service::{PairRequest, PairedHostService, Secret};
-use axum::{
-    routing::{get, post},
-    Json, Router,
-};
+use axum::{routing::get, Json, Router};
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::OnceLock;
@@ -163,34 +160,32 @@ async fn direct_pair(gateway: SocketAddr) -> (DirectPair, quinn::Connection, qui
 #[tokio::test]
 async fn blackholed_direct_route_falls_back_to_relay_within_3s() {
     let relay_hits = Arc::new(AtomicUsize::new(0));
-    let relay = {
+    let relay_gateway = {
         let hits = relay_hits.clone();
-        Router::new()
-            .route(
-                "/api/v1/pair/exchange",
-                post(|| async {
-                    Json(json!({"token":"fixture-secret","machineId":"a","device":{"id":"d","name":"d","permission":"control","accessScope":"machine","createdAt":1,"lastSeenAt":1}}))
-                }),
-            )
-            .route(
-                "/host/a/api/v1/capabilities",
-                get(move || {
-                    let hits = hits.clone();
-                    async move {
-                        hits.fetch_add(1, Ordering::SeqCst);
-                        Json(caps())
-                    }
-                }),
-            )
+        Router::new().route(
+            "/api/v1/capabilities",
+            get(move || {
+                let hits = hits.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    Json(caps())
+                }
+            }),
+        )
     };
-    let (relay_addr, relay_task) = serve(relay).await;
+    let relay = crate::paired_host::test_e2e_relay::MockE2eRelay::spawn_with_relay_delay(
+        "a",
+        relay_gateway,
+        Duration::from_millis(25),
+    )
+    .await;
     let root = crate::ipc::run_blocking(|| Ok(tempfile::tempdir().unwrap()))
         .await
         .unwrap();
     let service = PairedHostService::open_test_loopback(root.path().join("data"));
     let host = service
         .pair(PairRequest {
-            relay_origin: format!("http://{relay_addr}"),
+            relay_origin: relay.origin.clone(),
             pin: Secret("fixture".into()),
             display_label: "fixture".into(),
         })
@@ -199,15 +194,16 @@ async fn blackholed_direct_route_falls_back_to_relay_within_3s() {
 
     // The host gateway takes the request and never answers: it is in flight when the path dies.
     let (arrived_tx, mut arrived) = tokio::sync::mpsc::unbounded_channel();
-    let (gateway, gateway_task) = serve(Router::new().route(
-        "/api/v1/capabilities",
-        get(move || {
-            let _ = arrived_tx.send(());
-            std::future::pending::<Json<serde_json::Value>>()
-        }),
-    ))
-    .await;
-    let (pair, conn, client_endpoint) = direct_pair(gateway).await;
+    let direct_gateway = relay
+        .spawn_direct(Router::new().route(
+            "/api/v1/capabilities",
+            get(move || {
+                let _ = arrived_tx.send(());
+                std::future::pending::<Json<serde_json::Value>>()
+            }),
+        ))
+        .await;
+    let (pair, conn, client_endpoint) = direct_pair(direct_gateway.addr).await;
     let (origin, conn, guard) = expose_on_loopback(conn, client_endpoint).await.unwrap();
     GLOBAL_DIRECT_ROUTES.reset(&host.host_id);
     let epoch = GLOBAL_DIRECT_ROUTES
@@ -269,16 +265,13 @@ async fn blackholed_direct_route_falls_back_to_relay_within_3s() {
         .await
         .expect("route holder sees the connection end")
         .unwrap();
-    assert_eq!(
-        GLOBAL_DIRECT_ROUTES.state(&host.host_id),
-        RouteState::Disconnected
-    );
+    assert_eq!(GLOBAL_DIRECT_ROUTES.state(&host.host_id), RouteState::Relay);
     assert_eq!(GLOBAL_DIRECT_ROUTES.origin_for(&host.host_id), None);
 
     GLOBAL_DIRECT_ROUTES.reset(&host.host_id);
     pair.close_host();
-    gateway_task.abort();
-    relay_task.abort();
+    direct_gateway.shutdown().await;
+    relay.shutdown().await;
     crate::ipc::run_blocking(move || {
         root.close().unwrap();
         Ok(())

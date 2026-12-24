@@ -120,6 +120,10 @@ pub struct SupervisorTurn {
     pub duration_ms: Option<u64>,
     pub error: Option<String>,
     pub created_at: String,
+    /// The id of the send that made this turn, told by thread detail: a client with a send whose
+    /// answer was lost finds it here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
 }
 
 /// Compact summary of a delegated child thread folded under its parent thread.
@@ -351,6 +355,7 @@ fn row_to_turn(row: TurnRow, stamp: Option<RuntimeStamp>) -> SupervisorTurn {
         duration_ms: row.7.map(|v| v.max(0) as u64),
         error: row.8,
         created_at: row.9,
+        request_id: None,
     }
 }
 
@@ -617,6 +622,22 @@ pub async fn get_thread_detail(pool: &SqlitePool, thread_id: &str) -> Result<Opt
         })
         .collect();
 
+    let sent: Vec<(String, String)> = sqlx::query_as(
+        "SELECT turn_id, request_id FROM supervisor_chat_turns
+          WHERE thread_id = ? AND request_id IS NOT NULL",
+    )
+    .bind(thread_id)
+    .fetch_all(pool)
+    .await?;
+    let mut sent: std::collections::HashMap<String, String> = sent.into_iter().collect();
+    let turns = turns
+        .into_iter()
+        .map(|turn| SupervisorTurn {
+            request_id: sent.remove(&turn.turn_id),
+            ..turn
+        })
+        .collect();
+
     Ok(Some(ThreadDetail {
         thread,
         turns,
@@ -680,7 +701,7 @@ pub async fn send_turn(
     input.effort_override = checked_effort(input.effort_override.as_deref())?;
     let attachments = std::mem::take(&mut input.attachments);
     // Decoding up to 80 MB of base64 is CPU work: off the async workers.
-    let decode = tokio::task::spawn_blocking(move || decode_attachments(&attachments));
+    let decode = crate::running_bot::spawn_blocking(move || decode_attachments(&attachments));
     let images = match decode.await {
         Ok(images) => images?,
         Err(join) => return Err(RequestFailure::new("INTERNAL", join.to_string())),
@@ -729,8 +750,8 @@ pub async fn send_turn(
         }
         outcome
     });
-    let run = tokio::spawn(crate::holder::carry_scope(turn));
-    tokio::spawn(settle_turn_task(settle_pool, settle_turn_id, run))
+    let run = crate::running_bot::spawn(crate::holder::carry_scope(turn));
+    crate::running_bot::spawn(settle_turn_task(settle_pool, settle_turn_id, run))
         .await
         .unwrap_or_else(|join| {
             Err(RequestFailure::new(
@@ -867,6 +888,7 @@ async fn claim_request(
         duration_ms: None,
         error: None,
         created_at,
+        request_id: None,
     })))
 }
 
@@ -935,6 +957,9 @@ async fn replay(
     })
 }
 
+/// The stored error of a turn its owner stopped (`cancelTurn`).
+pub const TURN_STOPPED: &str = "Stopped before it finished.";
+
 /// A claimed send: its input and the images decoded from its attachments.
 struct ClaimedSend {
     input: SendTurnInput,
@@ -954,6 +979,7 @@ async fn run_claimed_turn(
 ) -> std::result::Result<SendTurnResult, RequestFailure> {
     let ClaimedSend { input, images } = send;
     let thread_id = thread.thread_id.as_str();
+    let running = cancel::RunningTurn::enter(thread_id, request_id);
     let machine_id = ops::installed_machine_id();
     let prompt = user_turn.content.clone();
 
@@ -1030,7 +1056,7 @@ async fn run_claimed_turn(
         return Err(standby);
     }
 
-    let output = match harness::execute_turn(
+    let turn = harness::execute_turn(
         pool,
         &effective_harness_id,
         HarnessTurnRequest {
@@ -1046,9 +1072,16 @@ async fn run_claimed_turn(
             timeout,
             images,
         },
-    )
-    .await
-    {
+    );
+    // A stop drops the harness turn, which ends its whole process tree.
+    let outcome = tokio::select! {
+        biased;
+        () = running.stopped() => Err(HubError::message(TURN_STOPPED)),
+        outcome = turn => outcome,
+    };
+    // From here the reply is stored: a later stop answers that the turn is finished.
+    drop(running);
+    let output = match outcome {
         Ok(output) => output,
         Err(error) => {
             let message = error.to_string();
@@ -1152,6 +1185,7 @@ async fn run_claimed_turn(
         duration_ms: Some(output.duration_ms),
         error: None,
         created_at: assistant_created_at,
+        request_id: None,
     };
 
     Ok(SendTurnResult {
@@ -1373,6 +1407,12 @@ mod tests {
         assert!(reply.ends_with("PIXELS"), "{reply}");
         // The thread keeps the prompt, not the image.
         assert_eq!(res.user_turn.content, "what is this");
+        let detail = get_thread_detail(&pool, thread_id).await.unwrap().unwrap();
+        assert_eq!(detail.turns.len(), 2);
+        assert!(detail
+            .turns
+            .iter()
+            .all(|turn| turn.request_id.as_deref() == Some(res.request_id.as_str())));
     }
 
     #[cfg(unix)]
@@ -1793,6 +1833,49 @@ mod tests {
             release.open();
             bus_event(&mut bus, "turn_assistant", &request_id).await;
             assert_eq!(user_status(&pool, &request_id).await, "completed");
+        }
+
+        /// `cancelTurn` ends the running harness turn instead of answering `not_running` while
+        /// the reply goes on: the gate is never opened, so only the stop can settle the send.
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn a_stopped_turn_settles_as_stopped_and_its_harness_ends() {
+            let pool = test_pool().await;
+            let memory = test_memory().await;
+            let release = Release::new();
+            let thread_id = thread_running(&pool, gated_cat(&release.0)).await;
+            let request_id = format!("req-{}", uuid::Uuid::new_v4());
+            let mut bus = chat_bus().subscribe();
+            let send = tokio::spawn({
+                let (pool, memory) = (pool.clone(), memory.clone());
+                let (thread_id, request_id) = (thread_id.clone(), request_id.clone());
+                async move {
+                    as_holder(send_turn(
+                        &pool,
+                        &memory,
+                        &thread_id,
+                        send_input(&request_id),
+                        "mach-holder",
+                    ))
+                    .await
+                }
+            });
+            bus_event(&mut bus, "turn_user", &request_id).await;
+
+            assert!(cancel::cancel_turn(&thread_id, &request_id).cancelled);
+
+            let stopped = tokio::time::timeout(BUS_WAIT, send)
+                .await
+                .expect("the stop ends the send")
+                .unwrap()
+                .unwrap();
+            assert_eq!(stopped.status, TurnStatus::Error);
+            assert_eq!(stopped.error.as_deref(), Some(TURN_STOPPED));
+            assert!(stopped.assistant_turn.is_none());
+            assert_eq!(user_status(&pool, &request_id).await, "error");
+            let again = cancel::cancel_turn(&thread_id, &request_id);
+            assert!(!again.cancelled);
+            assert_eq!(again.status, "cancelled");
         }
 
         #[cfg(unix)]

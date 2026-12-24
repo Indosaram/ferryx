@@ -327,7 +327,7 @@ pub async fn open_and_arm(
     match open_owner_request(pool, request).await {
         Ok(id) => {
             let pool = pool.clone();
-            tokio::spawn(async move {
+            crate::running_bot::spawn(async move {
                 if let Err(error) = run_obligation_timer(pool, id, notifier).await {
                     tracing::error!(obligation_id = id, %error, "owner answer obligation timer failed");
                 }
@@ -760,11 +760,11 @@ pub async fn reconstruct_pending_obligations(
     for ob in pending {
         let pool = pool.clone();
         let notifier = notifier.clone();
-        timers.spawn(async move {
+        timers.spawn(crate::running_bot::carry(async move {
             if let Err(error) = run_obligation_timer(pool, ob.id, notifier).await {
                 tracing::error!(obligation_id = ob.id, %error, "owner answer obligation timer failed");
             }
-        });
+        }));
     }
     Ok(timers)
 }

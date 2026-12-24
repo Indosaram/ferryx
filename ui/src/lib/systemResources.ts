@@ -72,6 +72,35 @@ export async function fetchSystemResources(): Promise<HostResourceSnapshot> {
 /** Host capability that serves `GET /api/v1/resources`. */
 export const RESOURCE_USAGE_CAPABILITY = "resourceUsageV1";
 
+/** Host capability that serves `GET /api/v1/resources/processes` and `POST /api/v1/resources/processes/kill`. */
+export const RESOURCE_PROCESSES_CAPABILITY = "resourceProcessesV1";
+
+export type ProcessResourceInfo = {
+  pid: number;
+  parentPid: number;
+  name: string;
+  startedAt?: number | null;
+  cpuPercent: number | null;
+  residentBytes: number | null;
+  sessionId?: string | null;
+  protected?: boolean;
+};
+
+export type ProcessListSnapshot = {
+  sampledAtMs: number;
+  platform: string;
+  totalCount: number;
+  truncated: boolean;
+  processes: ProcessResourceInfo[];
+  unavailable: string[];
+};
+
+export type PairedProcessListResult =
+  | { status: "sampled"; snapshot: ProcessListSnapshot }
+  | { status: "unreachable" }
+  | { status: "update-required" }
+  | { status: "repair-required" };
+
 /** A paired machine's sample. A host that cannot answer is unknown, never idle. */
 export type PairedResourceResult =
   | { status: "sampled"; snapshot: HostResourceSnapshot }
@@ -102,9 +131,12 @@ export async function fetchSshResources(
 }
 
 function errorCode(error: unknown): string | null {
-  if (!error || typeof error !== "object" || !("code" in error)) return null;
-  const code = (error as { code?: unknown }).code;
-  return typeof code === "string" ? code : null;
+  if (!error || typeof error !== "object") return null;
+  const record = error as { code?: unknown; machineError?: { code?: unknown } | null };
+  if (record.machineError && typeof record.machineError === "object" && typeof record.machineError.code === "string") {
+    return record.machineError.code;
+  }
+  return typeof record.code === "string" ? record.code : null;
 }
 
 function isSnapshot(value: unknown): value is HostResourceSnapshot {
@@ -112,6 +144,113 @@ function isSnapshot(value: unknown): value is HostResourceSnapshot {
   const row = value as Partial<HostResourceSnapshot>;
   return typeof row.platform === "string" && typeof row.cpuCount === "number"
     && Array.isArray(row.sessions) && Array.isArray(row.unavailable);
+}
+
+function isProcessListSnapshot(value: unknown): value is ProcessListSnapshot {
+  if (!value || typeof value !== "object") return false;
+  const row = value as Partial<ProcessListSnapshot>;
+  return typeof row.platform === "string"
+    && typeof row.totalCount === "number"
+    && typeof row.truncated === "boolean"
+    && Array.isArray(row.processes)
+    && Array.isArray(row.unavailable);
+}
+
+export async function fetchSystemProcesses(
+  sessionId?: string | null,
+  call: (command: "cmd_system_processes", args: { sessionId: string | null }) => Promise<unknown>
+    = (command, args) => invoke<unknown>(command, args),
+): Promise<ProcessListSnapshot> {
+  const raw = await call("cmd_system_processes", { sessionId: sessionId ?? null });
+  if (!isProcessListSnapshot(raw)) {
+    throw { code: "INTERNAL_ERROR", message: "Invalid process list response from daemon." };
+  }
+  return raw;
+}
+
+export async function killSystemProcess(
+  pid: number,
+  startedAt?: number | null,
+  call: (command: "cmd_system_kill_process", args: { pid: number; startedAt: number | null }) => Promise<unknown>
+    = (command, args) => invoke<unknown>(command, args),
+): Promise<void> {
+  await call("cmd_system_kill_process", { pid, startedAt: startedAt ?? null });
+}
+
+export async function fetchPairedProcesses(
+  host: Pick<HostEndpoint, "hostId" | "generation">,
+  sessionId?: string | null,
+  call: PairedInvoke = (command, args) => invoke<unknown>(command, args),
+): Promise<PairedProcessListResult> {
+  try {
+    const operation = sessionId
+      ? { kind: "resourceProcesses", sessionId }
+      : { kind: "resourceProcesses" };
+    const raw = await call("paired_host_operation", {
+      request: { hostId: host.hostId, generation: host.generation, operation },
+    });
+    const envelope = raw && typeof raw === "object" ? (raw as { hostId?: unknown; result?: unknown }) : {};
+    const result = envelope.result && typeof envelope.result === "object"
+      ? (envelope.result as { kind?: unknown; data?: unknown })
+      : {};
+    if (envelope.hostId !== host.hostId || result.kind !== "resourceProcesses" || !isProcessListSnapshot(result.data)) {
+      return { status: "unreachable" };
+    }
+    return { status: "sampled", snapshot: result.data };
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === "PAIRED_HOST_CAPABILITY_UNAVAILABLE") return { status: "update-required" };
+    if (code === "REPAIR_REQUIRED") return { status: "repair-required" };
+    return { status: "unreachable" };
+  }
+}
+
+export async function killPairedProcess(
+  host: Pick<HostEndpoint, "hostId" | "generation">,
+  pid: number,
+  startedAt?: number | null,
+  call: PairedInvoke = (command, args) => invoke<unknown>(command, args),
+): Promise<void> {
+  const operation = startedAt !== null && startedAt !== undefined
+    ? { kind: "killProcess", pid, startedAt }
+    : { kind: "killProcess", pid };
+  const raw = await call("paired_host_operation", {
+    request: { hostId: host.hostId, generation: host.generation, operation },
+  });
+  const envelope = raw && typeof raw === "object" ? (raw as { hostId?: unknown; result?: unknown }) : {};
+  const result = envelope.result && typeof envelope.result === "object"
+    ? (envelope.result as { kind?: unknown })
+    : {};
+  if (envelope.hostId !== host.hostId || result.kind !== "killProcess") {
+    throw { code: "PAIRED_HOST_INVALID_RESPONSE", message: "Unexpected response from paired host." };
+  }
+}
+
+export async function fetchSshProcesses(
+  host: Pick<SshHost, "id">,
+  call: (command: "cmd_ssh_host_processes", args: { hostId: string }) => Promise<unknown>
+    = (command, args) => invoke<unknown>(command, args),
+): Promise<PairedProcessListResult> {
+  try {
+    const raw = await call("cmd_ssh_host_processes", { hostId: host.id });
+    return isProcessListSnapshot(raw) ? { status: "sampled", snapshot: raw } : { status: "unreachable" };
+  } catch {
+    return { status: "unreachable" };
+  }
+}
+
+export async function killSshProcess(
+  host: Pick<SshHost, "id">,
+  pid: number,
+  startedAt?: number | null,
+  call: (command: "cmd_ssh_host_kill_process", args: { hostId: string; pid: number; startedAt: number | null }) => Promise<unknown>
+    = (command, args) => invoke<unknown>(command, args),
+): Promise<void> {
+  await call("cmd_ssh_host_kill_process", {
+    hostId: host.id,
+    pid,
+    startedAt: startedAt ?? null,
+  });
 }
 
 export async function fetchPairedResources(
@@ -401,4 +540,137 @@ export type CloudPoolLease = {
 /** Strips control, ANSI-introducing and bidi-override characters from a remote-supplied name. */
 export function displaySafeText(value: string): string {
   return value.replace(/[\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "").trim();
+}
+
+export type ProcessTreeNode = {
+  process: ProcessResourceInfo;
+  depth: number;
+};
+
+function compareProcessesByCost(left: ProcessResourceInfo, right: ProcessResourceInfo): number {
+  const mem = (right.residentBytes ?? -1) - (left.residentBytes ?? -1);
+  if (mem !== 0) return mem;
+  const cpu = (right.cpuPercent ?? -1) - (left.cpuPercent ?? -1);
+  if (cpu !== 0) return cpu;
+  return left.pid - right.pid;
+}
+
+/**
+ * Flattens a session's process list into pre-order depth-annotated rows. Cycle-safe: each PID is
+ * visited at most once even if parent pointers form a loop.
+ */
+export function buildSessionProcessTree(
+  processes: readonly ProcessResourceInfo[],
+  rootPid: number | null,
+  options: { includeOrphans?: boolean } = {},
+): ProcessTreeNode[] {
+  const includeOrphans = options.includeOrphans ?? true;
+  const byPid = new Map<number, ProcessResourceInfo>();
+  for (const proc of processes) {
+    if (!byPid.has(proc.pid)) byPid.set(proc.pid, proc);
+  }
+  const childrenByParent = new Map<number, ProcessResourceInfo[]>();
+  for (const proc of byPid.values()) {
+    if (proc.parentPid === proc.pid || !byPid.has(proc.parentPid)) continue;
+    const list = childrenByParent.get(proc.parentPid);
+    if (list) list.push(proc);
+    else childrenByParent.set(proc.parentPid, [proc]);
+  }
+  for (const list of childrenByParent.values()) {
+    list.sort(compareProcessesByCost);
+  }
+
+  const out: ProcessTreeNode[] = [];
+  const visited = new Set<number>();
+  const visit = (proc: ProcessResourceInfo, depth: number) => {
+    if (visited.has(proc.pid)) return;
+    visited.add(proc.pid);
+    out.push({ process: proc, depth });
+    const kids = childrenByParent.get(proc.pid);
+    if (!kids) return;
+    for (const child of kids) visit(child, depth + 1);
+  };
+
+  if (rootPid !== null && byPid.has(rootPid)) {
+    visit(byPid.get(rootPid)!, 0);
+  } else if (!includeOrphans) {
+    return out;
+  }
+
+  if (includeOrphans) {
+    const roots = [...byPid.values()]
+      .filter((proc) => !visited.has(proc.pid) && (proc.parentPid === proc.pid || !byPid.has(proc.parentPid)))
+      .sort(compareProcessesByCost);
+    for (const root of roots) visit(root, 0);
+
+    const cyclic = [...byPid.values()]
+      .filter((proc) => !visited.has(proc.pid))
+      .sort(compareProcessesByCost);
+    for (const node of cyclic) visit(node, 0);
+  }
+
+  return out;
+}
+
+export function filterAndSortProcesses(
+  processes: readonly ProcessResourceInfo[],
+  query: string,
+  sort: ResourceSort,
+): ProcessResourceInfo[] {
+  const trimmed = query.trim().toLowerCase();
+  const filtered = trimmed === ""
+    ? [...processes]
+    : processes.filter((proc) => {
+        const safeName = displaySafeText(proc.name).toLowerCase();
+        return safeName.includes(trimmed)
+          || String(proc.pid).includes(trimmed)
+          || (proc.sessionId ? proc.sessionId.toLowerCase().includes(trimmed) : false);
+      });
+  filtered.sort((left, right) => {
+    if (sort === "name") {
+      return displaySafeText(left.name).localeCompare(displaySafeText(right.name)) || left.pid - right.pid;
+    }
+    if (sort === "cpu") {
+      const cpu = (right.cpuPercent ?? -1) - (left.cpuPercent ?? -1);
+      if (cpu !== 0) return cpu;
+      const mem = (right.residentBytes ?? -1) - (left.residentBytes ?? -1);
+      return mem !== 0 ? mem : left.pid - right.pid;
+    }
+    return compareProcessesByCost(left, right);
+  });
+  return filtered;
+}
+
+/** Maps a structured backend or paired-host error code to a clear user-facing explanation. */
+export function formatProcessKillError(error: unknown): string {
+  const code = errorCode(error);
+  switch (code) {
+    case "PROCESS_PROTECTED":
+      return "This process is protected and cannot be terminated.";
+    case "PROCESS_NOT_FOUND":
+      return "This process is no longer running.";
+    case "PROCESS_IDENTITY_MISMATCH":
+      return "This PID was reused by a different process since it was sampled. Refresh and try again.";
+    case "PERMISSION_DENIED":
+      return "Permission denied. Ferryx does not have privileges to terminate this process.";
+    case "DAEMON_UPGRADE_REQUIRED":
+      return "Restart or update the local Ferryx background service to terminate processes.";
+    case "PAIRED_HOST_CAPABILITY_UNAVAILABLE":
+      return "Update Ferryx on this host to terminate processes.";
+    case "REPAIR_REQUIRED":
+      return "Re-pair this host over end-to-end encryption to manage its processes.";
+    case "INVALID_REQUEST":
+    case "INVALID_ARGUMENT":
+      return "Invalid process identifier.";
+    case "HOST_UNAVAILABLE":
+    case "TIMEOUT":
+    case "MACHINE_SERVICE_UNAVAILABLE":
+      return "Could not reach this host to terminate the process.";
+    default:
+      if (error && typeof error === "object" && "message" in error) {
+        const message = (error as { message?: unknown }).message;
+        if (typeof message === "string" && message.trim() !== "") return message;
+      }
+      return "Failed to terminate process.";
+  }
 }

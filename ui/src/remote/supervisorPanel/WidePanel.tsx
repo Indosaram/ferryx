@@ -18,6 +18,8 @@ export type WidePanelProps = {
   /** The computer the setup card names. */
   readonly computerLabel?: string;
   readonly transcript?: TranscriptSource;
+  /** The bot switcher, shown first. */
+  readonly switcher?: ReactNode;
   /** Supervisor lease cards (standby computers, lease warnings), shown above the panel. */
   readonly lease?: ReactNode;
   /** Supervisor chat on the account's machines; omitted, no chat panel. */
@@ -26,7 +28,7 @@ export type WidePanelProps = {
   readonly chatThreadId?: string | null;
 };
 
-export function WidePanel({ state, now, actions, computerLabel, transcript, lease, chat, chatThreadId }: WidePanelProps) {
+export function WidePanel({ state, now, actions, computerLabel, transcript, switcher, lease, chat, chatThreadId }: WidePanelProps) {
   const body =
     state.kind === "ready" ? (
       <>
@@ -38,9 +40,10 @@ export function WidePanel({ state, now, actions, computerLabel, transcript, leas
         {state.kind === "error" ? panelErrorText(state) : "Checking your computers…"}
       </p>
     );
-  if (!lease) return body;
+  if (!lease && !switcher) return body;
   return (
     <div className="flex flex-col gap-3">
+      {switcher ? <div className="flex min-w-0">{switcher}</div> : null}
       {lease}
       {body}
     </div>

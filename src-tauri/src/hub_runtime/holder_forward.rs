@@ -41,11 +41,14 @@ pub(crate) fn holder_response<'a>(
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<DaemonResponse>> + Send + 'a>> {
     Box::pin(async move {
         let holder = current_holder()?;
-        let hosts = holder_link::DaemonPairedHosts(DaemonClient::new());
+        let hosts: Box<dyn PairedHosts> = match request {
+            DaemonRequest::SupervisorChatV1 { .. } => holder_link::chat_hosts(),
+            _ => Box::new(holder_link::DaemonPairedHosts(DaemonClient::new())),
+        };
         let route = HolderRoute {
             link: &holder_link::LINK,
             holder: &holder,
-            hosts: &hosts,
+            hosts: hosts.as_ref(),
             account: &holder_link::AccountService,
         };
         holder_response_via(&route, state, request, pane_peer).await
@@ -83,6 +86,8 @@ pub(crate) async fn holder_response_via(
     respond(route, request).await
 }
 
+use crate::remote::server::agent_control_service::is_recovery_card_answer;
+
 /// The ask an owner's inbox answer or cancel names, when it carries no host and no fence.
 fn inbox_ask_of(request: &DaemonRequest) -> Option<&str> {
     match request {
@@ -97,6 +102,112 @@ fn inbox_ask_of(request: &DaemonRequest) -> Option<&str> {
         } => Some(ask_id.as_str()),
         _ => None,
     }
+}
+
+/// The fields of the desktop snapshot's `hub` that describe the holder's own hub. For a bot this
+/// machine does not host, nothing local describes it.
+const FOREIGN_HUB_FIELDS: [&str; 8] = [
+    "available",
+    "running",
+    "error",
+    "takeoverProblem",
+    "chatProblems",
+    "telegram",
+    "unreachableHosts",
+    "machinesWithoutLease",
+];
+
+/// [`holder_response_via`] for a bot this machine does not host, reached on `route`'s holder:
+/// nothing of this machine's own bot is in the answer, and nothing is queued here. `None`: the
+/// request is not one the holder answers for this machine.
+pub(crate) async fn foreign_response(
+    route: &HolderRoute<'_>,
+    state: &Arc<RemoteGatewayState>,
+    request: &DaemonRequest,
+) -> Option<DaemonResponse> {
+    use ferryx_hub::supervisor_chat::ops::ChatOp;
+    match request {
+        DaemonRequest::SupervisorSnapshot { .. } => Some(DaemonResponse::SupervisorSnapshotOk {
+            snapshot: foreign_snapshot(route).await,
+        }),
+        // The outbox is each machine's own, and this machine queues nothing for the bot.
+        DaemonRequest::SupervisorChatV1 {
+            op: ChatOp::OutboxList {},
+            ..
+        } => Some(DaemonResponse::SupervisorChatOk {
+            value: json!({ "entries": [] }),
+        }),
+        DaemonRequest::SupervisorChatV1 {
+            op: ChatOp::OutboxDiscard { .. },
+            ..
+        } => None,
+        // The bot's pane operations go to its machine even when this one reaches the pane too:
+        // the holder runs them under the machine-to-machine rule. A recovery card has no pane.
+        DaemonRequest::AgentControl {
+            request: operation,
+            host_id,
+            supervisor_fence: None,
+            supervisor_account: None,
+            ..
+        } if host_id.is_some() || is_recovery_card_answer(operation) => {
+            let call = HolderCall::Control(SupervisorPeerControl::Team {
+                host_id: host_id
+                    .clone()
+                    .filter(|_| !is_recovery_card_answer(operation)),
+                operation: operation.clone(),
+            });
+            Some(match forward(route, call).await {
+                Ok(result) => DaemonResponse::AgentControlOk { result },
+                Err(failure) => DaemonResponse::Error {
+                    message: failure.message.clone(),
+                    code: Some(failure.code.clone()),
+                    details: Some(failure.to_json()),
+                },
+            })
+        }
+        DaemonRequest::SupervisorChatV1 { op, .. } => {
+            Some(match forward(route, HolderCall::Chat(op.clone())).await {
+                Ok(value) => DaemonResponse::SupervisorChatOk { value },
+                Err(failure) => DaemonResponse::Error {
+                    message: failure.message.clone(),
+                    code: Some(failure.code.clone()),
+                    details: Some(failure.to_json()),
+                },
+            })
+        }
+        _ => holder_response_via(route, state, request, false).await,
+    }
+}
+
+/// The desktop snapshot of a bot another machine holds, in the shape a standby's has: the holder's
+/// lanes and hub state, and in `hub.holderView` when it was last reached and why it was not now.
+async fn foreign_snapshot(route: &HolderRoute<'_>) -> Value {
+    let local = json!({
+        "lanes": [],
+        "watched": [],
+        "actions": [],
+        "supervisor": null,
+        "hub": {
+            "available": true,
+            "running": true,
+            "role": "standby",
+            "holderMachineId": route.holder.machine_id,
+            "holderLabel": route.holder.label,
+            "holderPairing": "paired",
+        },
+    });
+    let mut view = holder_snapshot(route, local).await;
+    if let (Some(seen), Some(hub)) = (
+        route.link.seen_from(route.holder),
+        view.get_mut("hub").and_then(Value::as_object_mut),
+    ) {
+        for key in FOREIGN_HUB_FIELDS {
+            if let Some(value) = seen.snapshot["hub"].get(key) {
+                hub.insert(key.into(), value.clone());
+            }
+        }
+    }
+    view
 }
 
 /// Whether this daemon is on standby (a lease holder other than itself is named).
@@ -247,6 +358,19 @@ pub(crate) async fn respond(
             }),
             |result| DaemonResponse::SupervisorDispatchOk { result },
         ),
+        // A recovery card lives in the holder's scheduler, wherever its pane is.
+        R::AgentControl {
+            request: operation,
+            supervisor_fence: None,
+            supervisor_account: None,
+            ..
+        } if is_recovery_card_answer(operation) => (
+            HolderCall::Control(C::Team {
+                host_id: None,
+                operation: operation.clone(),
+            }),
+            |result| DaemonResponse::AgentControlOk { result },
+        ),
         // The owner's own answer, stop or other pane operation (never a fenced supervisor
         // request) for a pane on the holder, or on a machine only the holder has paired.
         R::AgentControl {
@@ -254,7 +378,7 @@ pub(crate) async fn respond(
             host_id: Some(host_id),
             supervisor_fence: None,
             supervisor_account: None,
-            supervisor_id: None,
+            ..
         } => {
             if reached_directly(route, host_id).await {
                 return None;
@@ -273,7 +397,7 @@ pub(crate) async fn respond(
             host_id: None,
             supervisor_fence: None,
             supervisor_account: None,
-            supervisor_id: None,
+            ..
         } => (
             HolderCall::Control(C::Team {
                 host_id: None,
@@ -316,6 +440,10 @@ pub(crate) async fn forward(
     call: HolderCall,
 ) -> Result<Value, RequestFailure> {
     let read_snapshot = matches!(call, HolderCall::Read(SupervisorReadAction::Snapshot));
+    let stops_a_turn = matches!(
+        call,
+        HolderCall::Chat(ferryx_hub::supervisor_chat::ops::ChatOp::CancelTurn { .. })
+    );
     let seen = match route.link.seen_from(route.holder) {
         Some(seen) if !read_snapshot => seen,
         _ => {
@@ -330,7 +458,14 @@ pub(crate) async fn forward(
     let mut value = route
         .link
         .forward(route.holder, route.hosts, route.account, operation)
-        .await?;
+        .await
+        .map_err(|failure| {
+            if stops_a_turn && failure.code == "INVALID_REQUEST" {
+                stop_unsupported(route.holder)
+            } else {
+                failure
+            }
+        })?;
     seen.names.localize(&mut value);
     Ok(value)
 }
@@ -375,6 +510,19 @@ pub(super) async fn read_holder_snapshot(
     };
     route.link.set_seen(seen.clone());
     Ok(seen)
+}
+
+/// The holder does not know `cancelTurn`: it is older than stopping a reply, which goes on there.
+fn stop_unsupported(holder: &Holder) -> RequestFailure {
+    let name = holder
+        .label
+        .as_deref()
+        .or(holder.machine_id.as_deref())
+        .unwrap_or("The computer running this bot");
+    RequestFailure::new(
+        "CHAT_STOP_UNSUPPORTED",
+        format!("{name} runs an older Ferryx that can't stop a reply. The reply goes on there; update Ferryx on it to stop replies from here"),
+    )
 }
 
 fn unmapped(code: &str, host: &str) -> RequestFailure {

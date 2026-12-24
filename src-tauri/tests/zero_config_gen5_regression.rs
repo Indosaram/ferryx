@@ -257,6 +257,7 @@ async fn cli_refusal_exits_without_replacing_owner_and_original_pin_redeems() {
     );
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("ACCOUNT_LOGIN_REQUIRED"), "{stderr}");
+    assert!(stderr.contains("ferryx-cli account enroll"), "{stderr}");
     // This positive exchange, after the child has exited, proves that the
     // daemon's prior owner generation and its already-issued PIN still work.
     assert_issued_permission(&f, &original_pin, DevicePermission::Control).await;
@@ -278,6 +279,7 @@ async fn cli_success_uses_daemon_pin_and_leaves_it_redeemable_after_exit() {
     assert!(output.stdout.is_empty());
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("ACCOUNT_LOGIN_REQUIRED"), "{stderr}");
+    assert!(stderr.contains("ferryx-cli account enroll"), "{stderr}");
     let token = pin(&f.daemon, DevicePermission::Control).await;
     assert_issued_permission(&f, &token, DevicePermission::Control).await;
 }
@@ -296,6 +298,7 @@ async fn no_daemon_socket_fails_missing_relay_url_without_spawning_daemon() {
     assert!(output.stdout.is_empty());
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("ACCOUNT_LOGIN_REQUIRED"), "{stderr}");
+    assert!(stderr.contains("ferryx-cli account enroll"), "{stderr}");
     assert!(
         !socket.exists(),
         "CLI must not create a daemon socket on this path"

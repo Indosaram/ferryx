@@ -16,6 +16,8 @@ const REASON_COPY: Record<string, string> = {
   timeout: "The machine took too long to answer. Ferryx keeps trying.",
   stream_ended: "The output stream ended. Ferryx keeps trying.",
   SESSION_EXPIRED: "This session expired on the machine.",
+  SESSION_NOT_FOUND: "This session is no longer running on the machine.",
+  STALE_EPOCH: "The machine restarted and its earlier session ended.",
   CONTROL_CONFLICT: "This session is open on another device.",
   STALE_GENERATION: "The connection changed while reconnecting. Retry to reconnect.",
   PAIRED_HOST_STALE_GENERATION: "The connection changed while reconnecting. Retry to reconnect.",

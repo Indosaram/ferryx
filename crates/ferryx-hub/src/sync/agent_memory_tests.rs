@@ -373,6 +373,53 @@ async fn a_delete_reaches_every_machine_and_loses_to_a_concurrent_edit() {
     }
 }
 
+#[tokio::test]
+async fn a_text_machines_had_before_they_met_is_deleted_by_any_of_them() {
+    for deleter in 0..3 {
+        let machines = [
+            Machine::new("a", "work").await,
+            Machine::new("b", "work").await,
+            Machine::new("hub", "work").await,
+        ];
+        let [a, b, hub] = &machines;
+        for (machine, at) in machines.iter().zip([1, 3, 2]) {
+            machine
+                .export(vec![file(NOTE, "same", None, machine.id, at)])
+                .await;
+        }
+        let round = || async {
+            for machine in [a, b, a] {
+                sync(machine, hub).await;
+            }
+        };
+        round().await;
+        let newest = [a.newest().await, b.newest().await, hub.newest().await];
+        round().await;
+        let after = [a.newest().await, b.newest().await, hub.newest().await];
+        assert_eq!(after, newest, "nothing moves any more");
+        for machine in &machines {
+            assert!(machine.pending().await.is_empty(), "each has it already");
+        }
+
+        let deleter = &machines[deleter];
+        let gone = tombstone(NOTE, "same", deleter.id, 4);
+        deleter.export(vec![gone]).await;
+        round().await;
+        let late = Machine::new("late", "work").await;
+        sync(&late, hub).await;
+
+        for machine in machines.iter().chain([&late]) {
+            assert_eq!(
+                machine.versions(NOTE).await,
+                [(String::new(), true, false)],
+                "{} deleted it, {}",
+                deleter.id,
+                machine.id
+            );
+        }
+    }
+}
+
 /// A harness that lists what it was given again (a full export) moves nothing, and nothing goes
 /// back to the machine it came from.
 #[tokio::test]
@@ -1109,6 +1156,7 @@ async fn memory_taken_over_from_another_identity_stays_in_the_group_it_was_in() 
             cursor: "c".into(),
             rows,
             shared_with,
+            ..AgentExport::default()
         };
         append_export(
             &machine.store,
@@ -1164,4 +1212,81 @@ async fn memory_taken_over_from_another_identity_stays_in_the_group_it_was_in() 
     assert!(pending.await.unwrap().is_empty());
     assert!(!work.foreign.names(MHC, &adopted[0].id));
     assert!(work.foreign.names(MHC, &old));
+}
+
+/// Exports `rows` as all a harness has after its view started over.
+async fn start_over(machine: &Machine, rows: Vec<AgentMemoryRow>) {
+    let export = AgentExport {
+        cursor: "c2".into(),
+        rows,
+        restarted: true,
+        ..AgentExport::default()
+    };
+    append_export(
+        &machine.store,
+        &machine.group,
+        MHC,
+        PROJECT,
+        &export,
+        &machine.foreign,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_text_exported_after_a_start_over_is_no_successor_of_what_was_held() {
+    let a = Machine::new("a", "work").await;
+    a.export(vec![file(NOTE, "one", None, "a", 1)]).await;
+
+    start_over(&a, vec![file(NOTE, "unrelated", None, "a", 2)]).await;
+
+    assert_eq!(a.contents(NOTE).await, ["one", "unrelated"]);
+    let offered = a.pending().await;
+    assert_eq!(offered.len(), 1);
+    assert_eq!(offered[0].content, "one");
+    assert_eq!(
+        offered[0].parent_sha256, None,
+        "it must not replace the text"
+    );
+}
+
+#[tokio::test]
+async fn a_start_over_brings_back_what_is_missing_and_updates_an_earlier_state() {
+    let a = Machine::new("a", "work").await;
+    a.export(vec![
+        file(NOTE, "one", None, "a", 1),
+        file("notes/y.md", "y", None, "a", 1),
+    ])
+    .await;
+    a.export(vec![file(NOTE, "two", Some("one"), "a", 2)]).await;
+
+    // An old copy of the memory, without one file.
+    start_over(&a, vec![file(NOTE, "one", None, "a", 3)]).await;
+
+    assert_eq!(a.contents(NOTE).await, ["two"]);
+    let offered: BTreeMap<String, Option<String>> = a
+        .pending()
+        .await
+        .into_iter()
+        .map(|row| (row.content, row.parent_sha256))
+        .collect();
+    let expected = [
+        ("two".to_owned(), Some(sha256_hex("one"))),
+        ("y".to_owned(), None),
+    ];
+    assert_eq!(offered, expected.into());
+}
+
+#[tokio::test]
+async fn a_start_over_does_not_let_the_memory_into_another_group() {
+    let work = Machine::new("a", "work").await;
+    work.export(vec![file(NOTE, "one", None, "a", 1)]).await;
+    start_over(&work, Vec::new()).await;
+    let mut other = Machine::new("a", "default").await;
+    other.foreign.add(&work.store, &other.group).await.unwrap();
+
+    let report = other.export(vec![file(NOTE, "one", None, "a", 2)]).await;
+
+    assert_eq!((report.stored, report.withheld), (0, 1));
 }

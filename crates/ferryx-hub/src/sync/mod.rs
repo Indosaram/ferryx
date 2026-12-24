@@ -172,9 +172,10 @@ impl MemoryStore {
     /// migrate at once. The caller owns the directory and its permissions.
     pub async fn open(path: &std::path::Path) -> Result<Self> {
         let lock_path = path.to_owned();
-        let _open_lock = tokio::task::spawn_blocking(move || crate::storage::lock_open(&lock_path))
-            .await
-            .map_err(|error| HubError::message(format!("memory store open lock: {error}")))??;
+        let _open_lock =
+            crate::running_bot::spawn_blocking(move || crate::storage::lock_open(&lock_path))
+                .await
+                .map_err(|error| HubError::message(format!("memory store open lock: {error}")))??;
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)

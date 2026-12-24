@@ -224,12 +224,10 @@ impl CheckpointStore {
                 "the checkpoint does not match its id",
             ));
         }
-        std::fs::create_dir_all(&self.dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700))?;
-        }
+        // Held until the index is written: a move, a standby pull and a publish may save at once,
+        // and each keeps the entries it read.
+        let index_path = self.dir.join(INDEX_FILE);
+        let lock = crate::remote::auth::lock_private_json(&index_path)?;
         let path = self.path_of(id);
         if !path.exists() {
             let tmp = self
@@ -265,7 +263,7 @@ impl CheckpointStore {
                 self.remove_archive(&orphan);
             }
         }
-        crate::account::store::write_private_json(&self.dir.join(INDEX_FILE), &index)?;
+        crate::remote::auth::write_private_json_locked(&index_path, &index, &lock)?;
         Ok(entry)
     }
 }
@@ -320,7 +318,48 @@ impl PromotionBlock {
 
 impl std::fmt::Display for PromotionBlock {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.describe(f, None)
+    }
+}
+
+/// The machine that has the bot's recorded state answered and refused this machine's grant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceRefusal {
+    pub machine_id: String,
+    /// What the owner can do about it.
+    pub advice: String,
+}
+
+/// A block and, when the state could not be fetched because its machine refused, that refusal.
+pub struct ExplainedBlock {
+    pub block: PromotionBlock,
+    refused: Option<SourceRefusal>,
+}
+
+impl std::fmt::Display for ExplainedBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.block.describe(f, self.refused.as_ref())
+    }
+}
+
+impl PromotionBlock {
+    fn describe(
+        &self,
+        f: &mut std::fmt::Formatter<'_>,
+        refused: Option<&SourceRefusal>,
+    ) -> std::fmt::Result {
         let none = || "none".to_owned();
+        let advice = |holder: &Option<String>, copy| match refused {
+            Some(refused) => {
+                let holder = holder.as_deref().unwrap_or(&refused.machine_id);
+                format!(
+                    "The newest state is on {holder}, which does not accept this machine's \
+                     pairing as one of the account's: {}",
+                    refused.advice
+                )
+            }
+            None => fetch_advice(holder.as_deref(), copy),
+        };
         match self {
             Self::HubStopped => {
                 f.write_str("the hub is stopped on this machine, so it does not take over")
@@ -329,7 +368,7 @@ impl std::fmt::Display for PromotionBlock {
                 f,
                 "this machine has no checkpoint; the lease records {}. {}",
                 expected.clone().unwrap_or_else(none),
-                fetch_advice(holder.as_deref(), false)
+                advice(holder, false)
             ),
             Self::CheckpointStale {
                 have,
@@ -339,7 +378,7 @@ impl std::fmt::Display for PromotionBlock {
                 f,
                 "this machine's checkpoint {have} is stale; the lease records {}. {}",
                 expected.clone().unwrap_or_else(none),
-                fetch_advice(holder.as_deref(), true)
+                advice(holder, true)
             ),
             Self::HolderLive { holder } => {
                 write!(
@@ -422,6 +461,7 @@ struct Inner {
     staged: Option<String>,
     hub_stopped: bool,
     refusal: Option<LeaseRefusal>,
+    source_refusal: Option<SourceRefusal>,
     /// The checkpoint of the released (not lapsed) free lease the last query found, unless the
     /// relay says it is not the holder's final one, and the fence a grant of it to this machine
     /// has.
@@ -772,6 +812,27 @@ impl CheckpointState {
         self.inner.lock().refusal = refusal;
     }
 
+    /// The last fetch of the recorded state from its holder was refused; `None` when it ended any
+    /// other way.
+    pub(crate) fn note_source_refusal(&self, refused: Option<SourceRefusal>) {
+        self.inner.lock().source_refusal = refused;
+    }
+
+    /// [`Self::block_reason`] in words that say what is true of the machine with the state.
+    pub fn explained_block(&self) -> Option<ExplainedBlock> {
+        let block = self.block_reason()?;
+        let inner = self.inner.lock();
+        let holder = inner
+            .refusal
+            .as_ref()
+            .and_then(|refusal| refusal.holder_machine_id.as_deref());
+        let refused = inner
+            .source_refusal
+            .clone()
+            .filter(|refused| holder == Some(refused.machine_id.as_str()));
+        Some(ExplainedBlock { block, refused })
+    }
+
     /// A standby's lease query: held stays a refusal, and so does a free lease a running move
     /// reservation keeps for another machine (`LEASE_RESERVED`, naming the move target); a free
     /// lease is promotable when it records no checkpoint or this machine's newest one, or when
@@ -951,10 +1012,10 @@ impl CheckpointState {
     }
 
     pub fn status(&self, now: u64) -> PromotionStatus {
-        let block = self.block_reason();
+        let block = self.explained_block();
         let local = self.local();
         PromotionStatus {
-            block_code: block.as_ref().map(|block| block.code().to_owned()),
+            block_code: block.as_ref().map(|block| block.block.code().to_owned()),
             block_reason: block.as_ref().map(ToString::to_string),
             checkpoint_id: local.as_ref().map(|local| local.id.clone()),
             checkpoint_age_secs: local.map(|local| now.saturating_sub(local.at)),

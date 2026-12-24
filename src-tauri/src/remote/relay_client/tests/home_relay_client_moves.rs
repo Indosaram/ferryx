@@ -9,12 +9,13 @@ use super::home_relay_contract::WAIT;
 use super::*;
 use crate::account::relay_routes::{assign_machine_in, register_node_in};
 use crate::account::{mailer::FileMailer, origin::DeploymentMode, service::AccountState};
+use crate::remote::attach_client::load_or_generate_client_attach_identity;
 use crate::remote::relay_server::{relay_router, relay_router_with_account, RelayState};
 use crate::remote::state::RemoteGatewayState;
 use axum::http::StatusCode;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 
@@ -65,10 +66,6 @@ impl Process {
 
     fn controls(&self) -> Controls {
         self.controls.borrow().clone()
-    }
-
-    fn ws(&self, path: &str) -> String {
-        format!("{}/host/{MACHINE}{path}", self.origin.replace("http", "ws"))
     }
 }
 
@@ -135,10 +132,7 @@ fn relay_state(dir: &Path) -> RelayState {
     let keys = dir.join("machine_keys.json");
     let known = json!({ MACHINE: test_identity().public_key });
     std::fs::write(&keys, known.to_string()).unwrap();
-    let state = RelayState::new_with_audience(Vec::new(), keys, HOST).unwrap();
-    // The phone of these tests speaks plain HTTP, so that the test can read what it receives.
-    state.set_require_e2e(false);
-    state
+    RelayState::new_with_audience(Vec::new(), keys, HOST).unwrap()
 }
 
 impl World {
@@ -240,16 +234,27 @@ impl World {
         serde_json::from_str(&text).unwrap()
     }
 
-    /// Redeems a PIN at the canonical relay, as a phone does, and returns the device token.
-    async fn redeem(&self, pin: &str) -> String {
-        let body = json!({ "pin": pin, "deviceName": "phone" });
+    /// Where the phone of these tests keeps its attach key.
+    fn phone_dir(&self) -> PathBuf {
+        self.dir.path().join("phone")
+    }
+
+    /// Redeems a PIN at the canonical relay, as a phone does, and returns what the phone keeps:
+    /// its device token and the machine's attach key.
+    async fn redeem(&self, pin: &str) -> Value {
+        let phone = load_or_generate_client_attach_identity(&self.phone_dir()).unwrap();
+        let body = json!({
+            "pin": pin,
+            "deviceName": "phone",
+            "attachPublicKey": phone.public_key,
+        });
         let answer = self
             .post(&self.canonical.origin, "/api/v1/pair/exchange", None, body)
             .await;
-        let token = answer["token"].as_str().unwrap().to_owned();
-        let device = self.gateway.auth_manager.validate_token(&token).unwrap();
+        let token = answer["token"].as_str().unwrap();
+        let device = self.gateway.auth_manager.validate_token(token).unwrap();
         assert_eq!(device.name, "phone");
-        token
+        answer
     }
 
     async fn pin(&self) -> String {
@@ -295,12 +300,12 @@ async fn after_a_return_to_node_0_one_control_channel_serves_the_earlier_pin() {
 #[cfg(unix)]
 mod numbered_output {
     use super::*;
+    use crate::paired_host::attach::attach_relay_session;
+    use crate::remote::session_transport::proxy_secure_to_gateway;
 
     const BATCH: u64 = 20;
 
-    type ClientSocket = tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >;
+    type ClientSocket = tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>;
 
     impl World {
         /// Starts a shell that answers every line of input with [`BATCH`] numbered lines, and
@@ -331,19 +336,37 @@ mod numbered_output {
             session
         }
 
-        async fn attach(&self, relay: &Process, token: &str, session: &str) -> ClientSocket {
-            let target = format!("/api/v1/terminal/{session}");
-            let ticket = self
+        /// Opens a terminal socket through `relay` inside an end-to-end session. No direct path
+        /// is offered, so every line crosses that relay.
+        async fn attach(&self, relay: &Process, phone: &Value, session: &str) -> ClientSocket {
+            let token = phone["token"].as_str().unwrap();
+            let allocated = self
                 .post(
                     &relay.origin,
-                    &format!("/host/{MACHINE}/api/v1/socket-ticket"),
+                    "/api/v1/attach/session?e2e=1",
                     Some(token),
-                    json!({ "target": target }),
+                    json!({ "machineId": MACHINE }),
                 )
                 .await;
-            let ticket = ticket["ticket"].as_str().unwrap();
-            let url = relay.ws(&format!("{target}?ticket={ticket}"));
-            tokio_tungstenite::connect_async(url).await.unwrap().0
+            let secure = attach_relay_session(
+                &relay.origin,
+                allocated["sessionId"].as_str().unwrap(),
+                MACHINE,
+                phone["machineAttachPublicKey"].as_str().unwrap(),
+                phone["enrollmentEpoch"].as_str().unwrap(),
+                &self.phone_dir(),
+            )
+            .await
+            .unwrap();
+            let (local, tunnel) = tokio::io::duplex(64 * 1024);
+            tokio::spawn(proxy_secure_to_gateway(secure, tunnel));
+            let mut request = format!("ws://localhost/api/v1/terminal/{session}")
+                .into_client_request()
+                .unwrap();
+            let bearer = format!("Bearer {token}").parse().unwrap();
+            request.headers_mut().insert("authorization", bearer);
+            let upgraded = tokio_tungstenite::client_async(request, local).await;
+            upgraded.unwrap().0
         }
 
         async fn stop_shell(&self, session: &str) {
@@ -462,10 +485,10 @@ mod numbered_output {
         let a = world.node("node-a").await;
         let b = world.node("node-b").await;
         let shell = world.start_shell();
-        let token = world.redeem(&world.pin().await).await;
+        let phone = world.redeem(&world.pin().await).await;
         let first = world.assign("node-a");
         world.reported(first, HomeRelayState::Home).await;
-        let mut stream = Stream::start(world.attach(&a, &token, &shell).await).await;
+        let mut stream = Stream::start(world.attach(&a, &phone, &shell).await).await;
         println!(
             "QA streaming over node-a, epoch {first}, line {}",
             stream.progress().await
@@ -484,7 +507,7 @@ mod numbered_output {
         );
 
         // A new session goes to B while the old one is still open on A.
-        let mut newer = Lines::new(world.attach(&b, &token, &shell).await);
+        let mut newer = Lines::new(world.attach(&b, &phone, &shell).await);
         let opened_at = stream.progress().await;
         while newer.next_number().await <= opened_at {}
         println!("QA a new session on node-b sees output after line {opened_at}");
@@ -508,8 +531,8 @@ mod numbered_output {
     async fn qa_an_unreachable_node_leaves_the_canonical_channel_usable() {
         let mut world = World::start().await;
         let shell = world.start_shell();
-        let token = world.redeem(&world.pin().await).await;
-        let socket = world.attach(&world.canonical, &token, &shell).await;
+        let phone = world.redeem(&world.pin().await).await;
+        let socket = world.attach(&world.canonical, &phone, &shell).await;
         let mut stream = Stream::start(socket).await;
         println!(
             "QA streaming over the canonical relay, line {}",
@@ -536,14 +559,14 @@ mod numbered_output {
             stream.progress().await
         );
         // Both a new session and a new PIN work before the fallback and after it.
-        let during = world.attach(&world.canonical, &token, &shell).await;
+        let during = world.attach(&world.canonical, &phone, &shell).await;
         world.redeem(&world.pin().await).await;
         world.reported(epoch, HomeRelayState::Fallback).await;
         println!(
             "QA the daemon reported fallback at line {}",
             *stream.lines.borrow()
         );
-        let after = world.attach(&world.canonical, &token, &shell).await;
+        let after = world.attach(&world.canonical, &phone, &shell).await;
         world.redeem(&world.pin().await).await;
         let opened_at = stream.progress().await;
         for viewer in [during, after] {

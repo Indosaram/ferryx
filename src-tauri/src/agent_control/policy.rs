@@ -2,7 +2,9 @@
 //!
 //! The grant is the existing machine-scope Control permission. There is no new scope variant.
 //! `enabled` is the machine's "allow agent control" switch on top of that grant. It is off on a
-//! fresh install and is turned on from Settings; one device can still be excluded while it is on.
+//! fresh install until the owner's account pairs this machine with another device of his, or he
+//! turns it on in Settings; one device can still be excluded while it is on. A saved choice is
+//! never changed by pairing, so an owner who turned it off keeps it off.
 //! The choice is persisted to `<data>/remote/agent-control.json` (0600). An install upgraded from
 //! a build where agent control was always on keeps it on once, when a device already holds a
 //! machine Control grant. The workspace operation journal is not reused. Its records become `OutcomeUnknown`
@@ -11,9 +13,8 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, MutexGuard, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::remote::auth::{DeviceAccessScope, DeviceInfo, DevicePermission};
@@ -100,20 +101,24 @@ pub fn read_persisted(path: &Path) -> StoredAgentControl {
 
 #[derive(Debug)]
 pub struct AgentControlPolicy {
-    enabled: AtomicBool,
+    enabled: tokio::sync::watch::Sender<bool>,
     /// `None` allows every device that passes the scope and permission checks.
     /// `Some` allows only those device ids.
     restricted: RwLock<Option<HashSet<String>>>,
     /// Devices refused even while agent control is on.
     excluded: RwLock<HashSet<String>>,
+    /// Held while a change is decided, saved and applied, so a default never lands over a choice
+    /// the owner makes at the same moment.
+    changing: Mutex<()>,
 }
 
 impl Default for AgentControlPolicy {
     fn default() -> Self {
         Self {
-            enabled: AtomicBool::new(false),
+            enabled: tokio::sync::watch::Sender::new(false),
             restricted: RwLock::new(None),
             excluded: RwLock::new(HashSet::new()),
+            changing: Mutex::new(()),
         }
     }
 }
@@ -164,7 +169,7 @@ impl AgentControlPolicy {
     }
 
     pub fn permits(&self, device_id: &str) -> bool {
-        if !self.enabled.load(Ordering::Acquire) {
+        if !self.enabled() {
             return false;
         }
         if self.excluded.read().contains(device_id) {
@@ -177,7 +182,18 @@ impl AgentControlPolicy {
     }
 
     pub fn enabled(&self) -> bool {
-        self.enabled.load(Ordering::Acquire)
+        *self.enabled.borrow()
+    }
+
+    /// Follows the switch, so a test waits for the change itself.
+    #[cfg(test)]
+    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.enabled.subscribe()
+    }
+
+    /// Serializes one change of the saved setting.
+    pub(crate) fn begin_change(&self) -> MutexGuard<'_, ()> {
+        self.changing.lock()
     }
 
     /// Whether the owner excluded this device by name. Checked even for the same-account
@@ -187,7 +203,7 @@ impl AgentControlPolicy {
     }
 
     pub fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::Release);
+        self.enabled.send_replace(enabled);
     }
 
     pub fn restrict_to<I, S>(&self, ids: I)

@@ -146,8 +146,10 @@ pub(crate) async fn http_peer_chat_attachment(
         Err(response) => return response,
     };
     let Some(request) = parsed_value.and_then(|value| {
-        serde_json::from_value::<crate::hub_runtime::chat_attachments::StageAttachmentRequest>(value)
-            .ok()
+        serde_json::from_value::<crate::hub_runtime::chat_attachments::StageAttachmentRequest>(
+            value,
+        )
+        .ok()
     }) else {
         return reference_chat_error(
             ScopeErrorCode::InvalidRequest,

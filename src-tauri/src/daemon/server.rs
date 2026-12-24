@@ -3500,8 +3500,6 @@ mod paired_host_native_tests {
             root.join("relay-keys.json"),
         )
         .map_err(anyhow::Error::msg)?;
-        // PIN-paired fixture hosts still use the legacy plaintext relay proxy.
-        relay_state.set_require_e2e(false);
         let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let origin = format!("http://{}", relay_listener.local_addr()?);
         tasks.spawn(async move {
@@ -3555,11 +3553,11 @@ mod paired_host_native_tests {
             let lease = daemon.paired_hosts.test_capture(host.host_id.clone(), host.generation).await.map_err(|e| anyhow::anyhow!(e.code))?;
             let mut cancelled = lease.cancellation();
             let token = lease.token()?.to_owned();
-            let migrated = client.paired_host_migrate_legacy(crate::paired_host::service::MigrationRequest {
+            let migrate_err = client.paired_host_migrate_legacy(crate::paired_host::service::MigrationRequest {
                 relay_origin: origin.clone(), machine_id: host.machine_id.clone(), display_label: host.display_label.clone(), device_token: Secret(token.clone()),
-            }).await.map_err(|e| anyhow::anyhow!(e.code))?;
-            ensure!(migrated.generation == host.generation && migrated.host_id == host.host_id, "migration retry changed authority");
-            ensure!(client.paired_host_read(migrated).await.map_err(|e| anyhow::anyhow!(e.code))? == host, "migration durable receipt failed");
+            }).await.unwrap_err();
+            ensure!(migrate_err.code == "REPAIR_REQUIRED", "legacy plaintext migration must be refused with REPAIR_REQUIRED");
+            ensure!(client.paired_host_read(MigrationReceipt { host_id: host.host_id.clone(), generation: host.generation }).await.map_err(|e| anyhow::anyhow!(e.code))? == host, "rejected migration mutated host");
             let serialized = serde_json::to_string(&host)?;
             ensure!(!serialized.contains(&token) && !serialized.contains("deviceToken"), "native projection leaked credential");
             use std::os::unix::fs::PermissionsExt;
@@ -3580,7 +3578,7 @@ mod paired_host_native_tests {
             ensure!(restart.list().await.map_err(|e| anyhow::anyhow!(e.code))? == vec![restarted], "restart persistence mismatch");
             drop(restart);
             let migration = crate::paired_host::service::MigrationRequest { relay_origin: origin.clone(), machine_id: repaired.machine_id.clone(), display_label: repaired.display_label.clone(), device_token: Secret(token.clone()) };
-            ensure!(client.paired_host_migrate_legacy(migration).await.unwrap_err().code == "PAIRED_HOST_MIGRATION_PENDING", "old credential replaced re-pair");
+            ensure!(client.paired_host_migrate_legacy(migration).await.unwrap_err().code == "REPAIR_REQUIRED", "old credential replaced re-pair");
             ensure!(client.paired_host_list().await.map_err(|e| anyhow::anyhow!(e.code))? == vec![repaired.clone()], "failed migration damaged inventory");
             let mirror = issue(crate::remote::auth::DeviceAccessScope::Mirror).await.map_err(anyhow::Error::msg)?;
             let mirrored = client.paired_host_pair(PairRequest { relay_origin: origin.clone(), pin: Secret(mirror.pin), display_label: "Fixture host".into() })
@@ -5142,7 +5140,8 @@ fn legacy_routed_request_session_id(request: &DaemonRequest) -> Option<&str> {
         DaemonRequest::RetryPairedSession {
             backend_session_id, ..
         }
-        | DaemonRequest::PairedRecoveryOutcome { backend_session_id } => {
+        | DaemonRequest::PairedRecoveryOutcome { backend_session_id }
+        | DaemonRequest::PairedLoadHistory { backend_session_id } => {
             Some(backend_session_id.as_str())
         }
         _ => None,
@@ -6309,7 +6308,6 @@ impl DaemonServer {
 
     /// Pairs the signed-in account's machines, then opens agent control. Signing in is the whole
     /// consent: an account whose machines are all paired should not also require a switch.
-    /// The owner's excluded list is preserved, so an explicit exclusion still holds.
     async fn reconcile_and_open_account_machines<F>(
         &self,
         reconcile: F,
@@ -6321,20 +6319,26 @@ impl DaemonServer {
         if report.paired.is_empty() && report.already_usable.is_empty() {
             return report;
         }
+        self.open_agent_control_for_account().await;
+        report
+    }
+
+    /// [`RemoteGatewayState::open_agent_control_for_account`] off the runtime. True when this call
+    /// opened agent control.
+    async fn open_agent_control_for_account(&self) -> bool {
         let state = std::sync::Arc::clone(self.remote_state());
-        let excluded = state.agent_control_policy.snapshot().excluded_device_ids;
         let opened = crate::ipc::run_blocking(move || {
-            state.set_agent_control(true, excluded).map_err(|error| {
+            state.open_agent_control_for_account().map_err(|error| {
                 crate::ipc::error::IpcError::internal(format!(
                     "agent control could not be opened: {error}"
                 ))
             })
         })
         .await;
-        if let Err(error) = opened {
+        opened.unwrap_or_else(|error| {
             tracing::warn!(%error, "agent control could not be opened for the paired account");
-        }
-        report
+            false
+        })
     }
 
     pub fn session_service(&self) -> &Arc<DaemonSessionService> {
@@ -6505,6 +6509,7 @@ impl DaemonServer {
             capabilities.push(crate::daemon::protocol::VAULT_BROKER_CAPABILITY.into());
         }
         capabilities.push(super::protocol::LIST_SESSION_SUMMARIES_CAPABILITY.into());
+        capabilities.push(super::protocol::RESOURCE_PROCESSES_CAPABILITY.into());
         capabilities.push(super::protocol::HANDSHAKE_FULL_CAPABILITIES_V1.into());
         capabilities.push(super::protocol::LOCAL_SPLIT_LIFECYCLE_CAPABILITY.into());
         capabilities.push(super::protocol::CLOSE_WORKSPACE_SESSIONS_CAPABILITY.into());
@@ -7628,12 +7633,15 @@ impl DaemonServer {
     /// re-enrolled kept a stale attach binding forever: every relay attach was refused, and
     /// neither a daemon restart nor `ferryx-cli up` repaired it. A host already usable at its
     /// current enrollment epoch costs one inventory read; a parked (terminally refused) machine
-    /// is skipped. Stops with the daemon and once a handover leaves it Draining or Retired.
+    /// is skipped. The first device the account admits here opens agent control at once and starts
+    /// a pass: the machine that enrolled first had nothing to pair at its own start. Stops with
+    /// the daemon and once a handover leaves it Draining or Retired.
     fn spawn_account_reconcile(
         self: &Arc<Self>,
         interval: Duration,
     ) -> tokio::task::JoinHandle<()> {
         let server = Arc::downgrade(self);
+        let peer_admitted = self.remote_state.auth_manager.account_peer_admitted();
         tokio::spawn(async move {
             let mut ticks = tokio::time::interval(interval);
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -7654,6 +7662,19 @@ impl DaemonServer {
                             }
                         }
                         last_woken = Some(tokio::time::Instant::now());
+                    }
+                    _ = peer_admitted.notified() => {
+                        let Some(daemon) = server.upgrade() else {
+                            break;
+                        };
+                        if !Self::owns_paired_host_inventory(&server) {
+                            break;
+                        }
+                        // Only the peer that opens agent control starts a pass: two machines
+                        // admitting each other must not wake each other in turn.
+                        if !daemon.open_agent_control_for_account().await {
+                            continue;
+                        }
                     }
                 }
                 let Some(daemon) = server.upgrade() else {
@@ -10196,6 +10217,49 @@ impl DaemonServer {
                         Err(error) => daemon_error(format!("Resource sampling failed: {error}")),
                     }
                 }
+                Ok(DaemonRequest::ResourceProcesses { session_id }) => {
+                    let probes = self.resource_probes();
+                    let sampler = Arc::clone(&self.resource_sampler);
+                    let extra_protected = match origin {
+                        super::supervisor_peer::PeerOrigin::Process(peer) => vec![peer.pid],
+                        _ => Vec::new(),
+                    };
+                    match crate::ipc::run_blocking(move || {
+                        Ok(sampler.sample_processes(
+                            &probes,
+                            session_id.as_deref(),
+                            &extra_protected,
+                        ))
+                    })
+                    .await
+                    {
+                        Ok(snapshot) => DaemonResponse::ResourceProcessesOk { snapshot },
+                        Err(error) => daemon_error(format!("Process sampling failed: {error}")),
+                    }
+                }
+                Ok(DaemonRequest::KillProcess { pid, started_at }) => {
+                    let extra_protected = match origin {
+                        super::supervisor_peer::PeerOrigin::Process(peer) => vec![peer.pid],
+                        _ => Vec::new(),
+                    };
+                    match crate::ipc::run_blocking(move || {
+                        crate::daemon::resource_usage::kill_process(
+                            pid,
+                            started_at,
+                            &extra_protected,
+                        )
+                        .map_err(crate::ipc::IpcError::from)
+                    })
+                    .await
+                    {
+                        Ok(()) => DaemonResponse::KillProcessOk,
+                        Err(error) => DaemonResponse::Error {
+                            code: Some(error.code.to_string()),
+                            message: error.message,
+                            details: error.details,
+                        },
+                    }
+                }
                 // Compat for GUIs before mobile-standalone-diff-removal; remove at the next
                 // DAEMON_PROTOCOL_VERSION bump. Terminal turns are no longer snapshotted.
                 Ok(DaemonRequest::TurnSources { .. }) => DaemonResponse::TurnSourcesOk { sources: Vec::new() },
@@ -11458,7 +11522,8 @@ impl DaemonServer {
                 // reports `owner_unavailable` for every retained pane and they never recover. The
                 // successor still loads the stored descriptor, so ownership is the only test.
                 Ok(ref request @ (DaemonRequest::RetryPairedSession { ref backend_session_id, .. }
-                    | DaemonRequest::PairedRecoveryOutcome { ref backend_session_id }))
+                    | DaemonRequest::PairedRecoveryOutcome { ref backend_session_id }
+                    | DaemonRequest::PairedLoadHistory { ref backend_session_id }))
                     if self.session_router.find_legacy_peer_for_session(backend_session_id).is_some() =>
                 {
                     let peer = self.session_router.find_legacy_peer_for_session(backend_session_id)
@@ -11478,6 +11543,12 @@ impl DaemonServer {
                             affirmative_exit: result.affirmative_exit,
                             blocked_code: result.blocked_code,
                         },
+                        Err(code) => daemon_error(code),
+                    }
+                }
+                Ok(DaemonRequest::PairedLoadHistory { backend_session_id }) => {
+                    match self.terminal_service.paired().load_history(&backend_session_id).await {
+                        Ok(()) => DaemonResponse::PairedHistoryRequested,
                         Err(code) => daemon_error(code),
                     }
                 }
@@ -23449,6 +23520,126 @@ mod ssh_grant_gateway_tests {
             assert!(device.attach_public_key.is_some() && !device.ssh_login_grant);
         }
         assert_reopened_off_daemon_restores_nothing(dir.path()).await;
+    }
+
+    /// Delivers a machine grant of the account to `server`, as the relay control channel does when
+    /// another device of the owner pairs with this machine.
+    fn deliver_account_grant(server: &DaemonServer, account_vouched: bool) {
+        use crate::remote::account_protocol::{
+            AccountGrantOffer, AccountGrantOfferEnvelope, AccountGrantScope,
+        };
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let secret = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let attach = crate::remote::attach_identity::AttachIdentity {
+            public_key: STANDARD.encode(x25519_dalek::PublicKey::from(&secret).as_bytes()),
+            private_key: STANDARD.encode(secret.to_bytes()),
+        };
+        let offer = AccountGrantOffer {
+            grant_id: "grant-1".into(),
+            machine_id: "first".into(),
+            enrollment_epoch: "1".into(),
+            pairing_token: uuid::Uuid::new_v4().simple().to_string().repeat(2),
+            device_label: "second".into(),
+            installation_id: "second-install".into(),
+            grant_scope: AccountGrantScope::Machine,
+            expires_at: 600,
+            device_attach_public_key: STANDARD.encode([9u8; 32]),
+            account_machine_id: None,
+        };
+        let plaintext = serde_json::to_vec(&offer).unwrap();
+        let sealed =
+            crate::remote::sealed_offer::seal_offer(&attach.public_key, "first", "1", &plaintext)
+                .unwrap();
+        let envelope = AccountGrantOfferEnvelope {
+            machine_id: "first".into(),
+            enrollment_epoch: "1".into(),
+            sealed: STANDARD.encode(sealed),
+        };
+        crate::account::offer_sink::apply_grant_offer(
+            &server.remote_state.auth_manager,
+            &attach,
+            "first",
+            "1",
+            &envelope,
+            account_vouched,
+            1,
+        )
+        .unwrap();
+    }
+
+    fn a_pass_that_found_a_peer() -> crate::paired_host::account_reconcile::ReconcileReport {
+        crate::paired_host::account_reconcile::ReconcileReport {
+            already_usable: vec!["second".into()],
+            ..Default::default()
+        }
+    }
+
+    /// The machine that enrolled first starts with no peer; the next pass is an hour away when the
+    /// second machine pairs with it.
+    #[tokio::test]
+    async fn the_first_account_peer_opens_agent_control_before_the_next_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Arc::new(off_server(dir.path()));
+        let policy = Arc::clone(&server.remote_state.agent_control_policy);
+        assert!(!policy.enabled(), "a machine without a peer stays closed");
+        let mut switch = policy.subscribe();
+        let passes = server.spawn_account_reconcile(Duration::from_secs(3600));
+
+        deliver_account_grant(&server, true);
+
+        tokio::time::timeout(Duration::from_secs(60), switch.wait_for(|on| *on))
+            .await
+            .expect("the peer opens agent control, not the next pass")
+            .unwrap();
+        assert!(
+            off_server(dir.path())
+                .remote_state
+                .agent_control_policy
+                .enabled(),
+            "saved for the next start"
+        );
+        passes.abort();
+    }
+
+    /// The owner turns agent control off; neither a peer, a pass nor a restart turns it on again.
+    #[tokio::test]
+    async fn an_owner_who_turned_agent_control_off_keeps_it_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = off_server(dir.path());
+        let enabled = |server: &DaemonServer| server.remote_state.agent_control_policy.enabled();
+        server
+            .reconcile_and_open_account_machines(async { a_pass_that_found_a_peer() })
+            .await;
+        assert!(enabled(&server), "a paired machine opens by itself");
+
+        server
+            .remote_state
+            .set_agent_control(false, Vec::new())
+            .unwrap();
+        assert!(!server.open_agent_control_for_account().await);
+        server
+            .reconcile_and_open_account_machines(async { a_pass_that_found_a_peer() })
+            .await;
+        assert!(!enabled(&server), "a pass kept the owner's choice");
+
+        let restarted = off_server(dir.path());
+        restarted
+            .reconcile_and_open_account_machines(async { a_pass_that_found_a_peer() })
+            .await;
+        assert!(!enabled(&restarted), "so did a pass after a restart");
+    }
+
+    /// Anyone who can seal an offer to this machine's key can send one; only the account's
+    /// signature makes it a peer.
+    #[tokio::test]
+    async fn a_grant_the_account_did_not_sign_is_no_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = off_server(dir.path());
+        let admitted = server.remote_state.auth_manager.account_peer_admitted();
+        deliver_account_grant(&server, false);
+        assert!(futures_util::FutureExt::now_or_never(admitted.notified()).is_none());
+        deliver_account_grant(&server, true);
+        assert!(futures_util::FutureExt::now_or_never(admitted.notified()).is_some());
     }
 
     #[test]

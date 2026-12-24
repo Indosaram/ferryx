@@ -150,7 +150,8 @@ pub(crate) const RUNTIME_BLOCKING_KEEP_ALIVE: std::time::Duration =
 /// Raises the soft descriptor limit before a test binary reaches `main`.
 ///
 /// `cargo test --lib` links this library into an executable whose `main` belongs to libtest, not
-/// to [`main`] in `main.rs`, so nothing on a test run calls [`raise_file_descriptor_limit`](raise_file_descriptor_limit)
+/// to a Ferryx entry point (`cli/dispatch.rs`), so nothing on a test run calls
+/// [`raise_file_descriptor_limit`](raise_file_descriptor_limit)
 /// and the suite keeps launchd's soft limit of 256. A suite that runs thousands of cases four at
 /// a time, each holding sockets, pipes and PTY masters, exhausts that in the first few hundred and
 /// every later `open`/`spawn` fails with EMFILE: on 2026-11-18 at origin/main 558 of 705 failures
@@ -2850,6 +2851,7 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         crate::ipc::paired_host::paired_host_forget,
         crate::ipc::paired_host::paired_host_attach_session,
         crate::ipc::paired_host::cmd_retry_paired_session,
+        crate::ipc::paired_host::cmd_paired_load_history,
         crate::ipc::paired_host::cmd_paired_terminal_reattach,
         crate::cloud_host::cli::cmd_cloud_host_list,
         crate::cloud_host::cli::cmd_cloud_host_providers,
@@ -2953,6 +2955,8 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         cmd_project_initial,
         cmd_boot_trace,
         crate::ipc::system_resources::cmd_system_resources,
+        crate::ipc::system_resources::cmd_system_processes,
+        crate::ipc::system_resources::cmd_system_kill_process,
         crate::ipc::agent_prompt::cmd_agent_prompt_get,
         crate::ipc::agent_prompt::cmd_agent_prompt_answer,
         crate::ipc::agent_prompt::cmd_agent_prompt_resolve_ambiguous,
@@ -2975,6 +2979,8 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         cmd_path_reveal,
         ipc::ssh::cmd_ssh_list_hosts,
         ipc::ssh::cmd_ssh_host_resources,
+        ipc::ssh::cmd_ssh_host_processes,
+        ipc::ssh::cmd_ssh_host_kill_process,
         ipc::ssh::cmd_ssh_sync_tailscale,
         ipc::ssh::cmd_ssh_read_system_config,
         ipc::ssh::cmd_ssh_import_config,
