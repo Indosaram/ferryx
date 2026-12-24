@@ -222,7 +222,7 @@ pub async fn dispatch_with_presence(
     }
     if is_device_sync_method(&method) {
         let broker = Arc::clone(broker);
-        let result = tokio::task::spawn_blocking(move || {
+        let result = ferryx_foundation::task::spawn_blocking(move || {
             dispatch_device_sync(&broker, presence.as_ref(), &method, &params)
         })
         .await
@@ -232,7 +232,7 @@ pub async fn dispatch_with_presence(
     }
     if is_cloud_method(&method) {
         let broker = Arc::clone(broker);
-        return tokio::task::spawn_blocking(move || {
+        return ferryx_foundation::task::spawn_blocking(move || {
             dispatch_cloud_secrets(&broker, presence.as_ref(), &method, &params)
         })
         .await
@@ -242,7 +242,7 @@ pub async fn dispatch_with_presence(
         // The pin file lives in the vault home beside the pin key the master's lease route reads
         // it with, and every call touches the filesystem, so it runs on a blocking worker.
         let home = broker.home().to_path_buf();
-        return tokio::task::spawn_blocking(move || {
+        return ferryx_foundation::task::spawn_blocking(move || {
             dispatch_remote_pins(
                 &RemoteExecPinStore::new(home),
                 presence.as_ref(),

@@ -108,3 +108,4 @@ hostmux-check.sh
 
 # Cached verification tooling (TLC & CommunityModules JARs)
 .cache/
+.cargo/ci-profile.toml

@@ -264,7 +264,7 @@ pub(crate) fn start_account_lease_gate(
     );
 
     let lease_state = Arc::clone(&state.host_lease);
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         crate::remote::direct_lease::run_host_lease_renewal(lease_state, context).await
     });
 }
@@ -542,10 +542,10 @@ async fn answer_offer(
     };
     let mut tasks = manager.tasks.lock();
     while tasks.try_join_next().is_some() {}
-    tasks.spawn(async move {
+    tasks.spawn(ferryx_foundation::task::boxed(async move {
         let _permit = permit;
         job.run().await;
-    });
+    }));
     Ok(reply)
 }
 

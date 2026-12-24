@@ -441,7 +441,7 @@ async fn popup_native_menu<R: Runtime>(
     } else if !registered_ids.is_empty() {
         // Keep ownership entries briefly after popup_at returns so a queued menu click event still
         // resolves its window label, then reap any unclicked/dismissed IDs for this generation.
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             tokio::time::sleep(Duration::from_millis(500)).await;
             remove_popup_owners(generation, &registered_ids);
         });

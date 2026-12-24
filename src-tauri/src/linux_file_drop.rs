@@ -70,7 +70,7 @@ pub fn install<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) -> tauri::Re
                 deliver_to_system_tab(&drop_handle, &browser_id, &paths, point);
                 return;
             }
-            tauri::async_runtime::spawn(async move {
+            tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
                 let outcomes =
                     crate::browser::cef_engine::drop_files(&browser_id, &paths, point.0, point.1)
                         .await;
@@ -92,7 +92,7 @@ pub fn install<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) -> tauri::Re
                         "the Chromium engine refused part of a file drop"
                     );
                 }
-            });
+            }));
         },
     );
 
@@ -186,11 +186,11 @@ fn deliver_to_system_tab<R: tauri::Runtime>(
     };
     let browser_id = browser_id.to_string();
     let script = file_drop_script(paths, point);
-    tauri::async_runtime::spawn(async move {
+    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
         if let Err(error) = crate::ipc::browser::eval_webview(webview, script).await {
             tracing::warn!(browser_id, %error, "the page refused a file drop");
         }
-    });
+    }));
 }
 
 #[cfg(test)]

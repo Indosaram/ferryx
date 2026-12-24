@@ -1422,7 +1422,7 @@ impl RemoteGatewayState {
         let build_counter = Arc::clone(&self.snapshot_build_count);
         #[cfg(test)]
         let post_build_hook = Arc::clone(&self.snapshot_post_build_hook);
-        let snapshot = tokio::task::spawn_blocking(move || {
+        let snapshot = ferryx_foundation::task::spawn_blocking(move || {
             #[cfg(test)]
             build_counter.fetch_add(1, Ordering::AcqRel);
             let snapshot = crate::remote::server::WorkspaceSnapshotCache::build(&registry);
@@ -1599,7 +1599,7 @@ impl RemoteGatewayState {
             return;
         }
         let state = Arc::downgrade(self);
-        runtime.spawn(async move {
+        runtime.spawn(ferryx_foundation::task::boxed(async move {
             loop {
                 let frame = match frames.recv().await {
                     Ok(frame) => frame,
@@ -1612,7 +1612,7 @@ impl RemoteGatewayState {
                 let Some(state) = state.upgrade() else { return };
                 state.handle_panel_frame(&frame).await;
             }
-        });
+        }));
     }
 
     /// Feeds one owner-channel panel frame to phone push. Only a `panel.decision` frame that
@@ -1690,7 +1690,7 @@ impl RemoteGatewayState {
     ) -> tokio::task::JoinHandle<()> {
         let mut notices = supervisor.reports().subscribe();
         let state = Arc::downgrade(self);
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             loop {
                 let notice = match notices.recv().await {
                     Ok(notice) => notice,
@@ -1870,7 +1870,7 @@ impl RemoteGatewayState {
         }
         for (key, wait) in flushes {
             let state = Arc::downgrade(self);
-            tokio::spawn(async move {
+            ferryx_foundation::task::spawn(async move {
                 tokio::time::sleep(wait).await;
                 if let Some(state) = state.upgrade() {
                     state
@@ -2025,7 +2025,7 @@ impl RemoteGatewayState {
             Admission::Held { flush_in } => {
                 if let Some(wait) = flush_in {
                     let state = Arc::downgrade(self);
-                    tokio::spawn(async move {
+                    ferryx_foundation::task::spawn(async move {
                         tokio::time::sleep(wait).await;
                         if let Some(state) = state.upgrade() {
                             state.flush_decision_batch(std::time::Instant::now()).await;

@@ -690,14 +690,14 @@ fn trace_revealed_view(view: &FerryxNativeTerminalView) {
             "window": window,
         })
     };
-    tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(ferryx_foundation::task::boxed_job(move || {
         let _ = crate::ipc::diagnostics::append_boot_trace(
             &crate::ipc::diagnostics::boot_trace_path(),
             "native.revealed.geometry",
             &details,
             1024 * 1024,
         );
-    });
+    }));
 }
 impl Drop for MacosCompositorTarget {
     fn drop(&mut self) {

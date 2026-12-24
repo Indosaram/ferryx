@@ -39,7 +39,7 @@ impl MetadataOwner {
         let title = (seen != 0).then_some(initial);
         let session_id = target.session_id.clone();
         let owner = Arc::new(self);
-        Ok(tokio::spawn(refresh_on_wakes(
+        Ok(ferryx_foundation::task::spawn(refresh_on_wakes(
             receiver,
             move || hub.screen_title(&session_id),
             seen,

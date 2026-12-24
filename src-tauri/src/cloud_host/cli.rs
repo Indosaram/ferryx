@@ -2550,7 +2550,7 @@ async fn wait_for_scoped_socket(
     let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     let drain_task = child.stderr.take().map(|mut stderr| {
         let captured = std::sync::Arc::clone(&captured);
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             use tokio::io::AsyncReadExt as _;
             let mut chunk = [0u8; 2048];
             loop {
@@ -2775,7 +2775,7 @@ async fn hold(registry: &ProviderRegistry, name: &str) -> i32 {
                     let files = files.clone();
                     let box_home = home.clone();
                     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
-                    let mut bridge = tokio::spawn(async move {
+                    let mut bridge = ferryx_foundation::task::spawn(async move {
                         serve_model_bridge(&program, &files, &box_home, Some(ready_tx)).await
                     });
                     // Wait until `model-bridge.py` binds its loopback listener and sends its
@@ -2990,7 +2990,7 @@ async fn serve_model_bridge(
         let client = client.clone();
         let origin = origin.clone();
         let base_path = base_path.clone();
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             let id = frame.get("id").cloned().unwrap_or(Value::Null);
             match forward_one(&client, &origin, &base_path, &frame, &writer, &id).await {
                 Ok(()) => {}

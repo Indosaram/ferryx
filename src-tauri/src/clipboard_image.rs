@@ -454,7 +454,7 @@ pub async fn read_clipboard_image_for_app<R: tauri::Runtime>(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = app;
-        tokio::task::spawn_blocking(read_clipboard_image)
+        ferryx_foundation::task::spawn_blocking(read_clipboard_image)
             .await
             .map_err(|error| {
                 ferryx_foundation::ipc_error::IpcError::internal(format!(
@@ -649,7 +649,7 @@ pub async fn write_clipboard_image_png_for_app<R: tauri::Runtime>(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = app;
-        tokio::task::spawn_blocking(move || write_clipboard_image_png(&png))
+        ferryx_foundation::task::spawn_blocking(move || write_clipboard_image_png(&png))
             .await
             .map_err(|error| {
                 ferryx_foundation::ipc_error::IpcError::internal(format!(

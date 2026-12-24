@@ -134,7 +134,7 @@ impl HostLeaseState {
 
         let expires_at = claims.expires_at;
         let state_clone = self.clone();
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             let delay_secs = expires_at.saturating_sub(now_secs);
             tokio::time::sleep(Duration::from_secs(delay_secs)).await;
             state_clone.expire_if_generation(new_gen, expires_at);
@@ -375,7 +375,7 @@ pub fn spawn_lease_cancellation_watch(
     now_fn: Arc<dyn Fn() -> u64 + Send + Sync>,
     cancel: Arc<dyn Fn() + Send + Sync>,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         let notify = lease.cancellation_notify();
         loop {
             if lease.get_valid_lease(now_fn()).is_none() {

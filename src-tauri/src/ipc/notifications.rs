@@ -601,7 +601,7 @@ fn spawn_badge_pump<R: Runtime>(
     ctrl: Arc<BadgeOrderController>,
     first: (u64, u32),
 ) {
-    tauri::async_runtime::spawn(async move {
+    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
         let mut guard = PumpDropGuard {
             ctrl: Arc::clone(&ctrl),
             active: true,
@@ -621,7 +621,7 @@ fn spawn_badge_pump<R: Runtime>(
                 guard.active = false;
             }
         }
-    });
+    }));
 }
 
 async fn wait_for_badge_gen(

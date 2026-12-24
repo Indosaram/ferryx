@@ -1390,7 +1390,7 @@ async fn holder_checkpoint(
 ) -> Result<Option<String>, MoveError> {
     if let Some(recorded) = recorded {
         let (lookup, wanted) = (store.clone(), recorded.to_owned());
-        if tokio::task::spawn_blocking(move || lookup.find(&wanted).is_some())
+        if ferryx_foundation::task::spawn_blocking(move || lookup.find(&wanted).is_some())
             .await
             .unwrap_or(false)
         {
@@ -1424,7 +1424,7 @@ async fn take_released(
     let mut imported = false;
     if let Some(id) = final_checkpoint {
         let (lookup, wanted) = (store.clone(), id.to_owned());
-        if tokio::task::spawn_blocking(move || lookup.find(&wanted).is_none())
+        if ferryx_foundation::task::spawn_blocking(move || lookup.find(&wanted).is_none())
             .await
             .unwrap_or(true)
         {
@@ -1543,7 +1543,7 @@ pub async fn save_blocking(
     now: u64,
 ) -> Result<StoredCheckpoint, MoveError> {
     let (store, id) = (store.clone(), id.to_owned());
-    tokio::task::spawn_blocking(move || store.save(&id, &bytes, now, true))
+    ferryx_foundation::task::spawn_blocking(move || store.save(&id, &bytes, now, true))
         .await
         .map_err(|error| MoveError::new(500, "INTERNAL_ERROR", error.to_string()))?
         .map_err(|error| MoveError::new(502, "CHECKPOINT_INVALID", error.to_string()))

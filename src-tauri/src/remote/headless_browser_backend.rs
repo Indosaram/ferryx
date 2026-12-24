@@ -536,7 +536,7 @@ impl HeadlessBrowserBackend {
         }
         *self.shared.last_install.lock() = None;
         let shared = Arc::clone(&self.shared);
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             let result = shared.engine.install(on_progress).await;
             // The outcome is kept before the flag drops, so a status read never sees neither.
             *shared.last_install.lock() = Some(result.clone());

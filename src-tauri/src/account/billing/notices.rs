@@ -628,7 +628,7 @@ pub async fn sweep_billing_notices(
 /// included). The first tick runs immediately, so a restart re-checks outstanding notices; a
 /// failed tick is logged and never stops the loop.
 pub fn spawn_billing_notice_sweeper(state: Arc<AccountState>) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         let mut ticker = tokio::time::interval(NOTICE_SWEEP_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_error: Option<String> = None;

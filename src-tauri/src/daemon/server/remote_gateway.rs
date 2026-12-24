@@ -95,7 +95,9 @@ impl DaemonServer {
     pub(super) async fn handle_remote_desktop(&self, request: DaemonRequest) -> DaemonResponse {
         let host = Arc::clone(&self.remote_state.remote_desktop);
         if let DaemonRequest::RemoteDesktopLocalPair { device_name } = request {
-            let outcome = tokio::task::spawn_blocking(move || host.pair_local(&device_name)).await;
+            let outcome =
+                ferryx_foundation::task::spawn_blocking(move || host.pair_local(&device_name))
+                    .await;
             return match outcome {
                 Ok(Ok((grant, tcp_port, udp_port))) => DaemonResponse::RemoteDesktopLocalPairOk {
                     pairing_id: grant.pairing_id,
@@ -116,7 +118,7 @@ impl DaemonServer {
                 },
             };
         }
-        let outcome = tokio::task::spawn_blocking(move || match request {
+        let outcome = ferryx_foundation::task::spawn_blocking(move || match request {
             DaemonRequest::RemoteDesktopHostSet {
                 enabled,
                 allow_input,

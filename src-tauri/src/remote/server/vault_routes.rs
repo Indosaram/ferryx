@@ -92,7 +92,7 @@ pub(super) async fn vault_remote_lease_request(
     let home = crate::vault::broker_host::vault_home();
     // The key read touches the filesystem or the OS keystore, so it runs off the async workers.
     let key_home = home.clone();
-    let pin_key = match tokio::task::spawn_blocking(move || {
+    let pin_key = match ferryx_foundation::task::spawn_blocking(move || {
         crate::vault::remote_lease::existing_pin_file_key(&key_home)
     })
     .await

@@ -123,7 +123,7 @@ impl LegacyPeer {
     #[cfg(unix)]
     async fn connect_stream(&self) -> Result<LegacyStream, String> {
         let socket_path = self.socket_path.clone();
-        tokio::task::spawn_blocking(move || {
+        ferryx_foundation::task::spawn_blocking(move || {
             crate::daemon::server::validate_runtime_socket_path(&socket_path)
         })
         .await
@@ -662,7 +662,7 @@ impl LegacyPeer {
             self.request_attach(session_id, after_sequence).await?;
         let (tx, rx) = broadcast::channel(2048);
 
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             let _keepalive = write_half;
             let mut line = String::new();
             while let Ok(n) = reader.read_line(&mut line).await {
@@ -895,7 +895,7 @@ impl LegacyPeer {
                 // The attach stream supplies its own initial status, avoiding a stale independent
                 // Describe snapshot racing the subscription. The task owns both halves, so the
                 // predecessor subscription closes as soon as the task ends.
-                tokio::spawn(async move {
+                ferryx_foundation::task::spawn(async move {
                     let _write = write;
                     loop {
                         let mut line = String::new();

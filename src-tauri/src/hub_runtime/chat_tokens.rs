@@ -157,7 +157,7 @@ impl Check {
 }
 
 async fn lock(home: PathBuf) -> Option<std::fs::File> {
-    tokio::task::spawn_blocking(move || chat_gate::lock_claims(&home))
+    ferryx_foundation::task::spawn_blocking(move || chat_gate::lock_claims(&home))
         .await
         .ok()?
         .map_err(|error| tracing::warn!(%error, "the chat token claims were not locked"))
@@ -447,7 +447,7 @@ async fn restart(remote: Arc<RemoteGatewayState>, before_first_send: bool) {
         let first = relay_transport(&remote);
         let _ = tokio::time::timeout(SEND_WAIT, round(&check, chat_gate::gate(), &first)).await;
     }
-    let spawned = tokio::spawn(async move {
+    let spawned = ferryx_foundation::task::spawn(async move {
         follow(
             hosted_check,
             chat_gate::gate(),

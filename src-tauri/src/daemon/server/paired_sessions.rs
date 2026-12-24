@@ -22,7 +22,7 @@ pub(super) async fn bridge_paired_message_stream<R, W>(
     // Resolves to true when the local side ended (EOF, a read error, a close frame or a bad
     // frame). That always closes the socket, so the remote job and this lease end now rather
     // than at the next output.
-    let mut inbound = tokio::spawn(async move {
+    let mut inbound = ferryx_foundation::task::spawn(async move {
         let mut header = [0u8; 5];
         let cli_ended = loop {
             if uds_read.read_exact(&mut header).await.is_err() {

@@ -1073,7 +1073,7 @@ impl DaemonOwner for DaemonClient {
         let target_client = self.clone();
         let control_dir = self.control_runtime_dir();
 
-        tokio::spawn(Self::run_upgrade_attempt(
+        ferryx_foundation::task::spawn(Self::run_upgrade_attempt(
             temp_client,
             target_client,
             control_dir,

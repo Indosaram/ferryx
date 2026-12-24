@@ -467,7 +467,7 @@ pub(crate) async fn serve(
     >(PANEL_WORK_QUEUE);
     let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<PanelWork>(PANEL_WORK_QUEUE);
     let mut panel_worker = tokio::task::JoinSet::new();
-    panel_worker.spawn({
+    panel_worker.spawn(ferryx_foundation::task::boxed({
         let state = Arc::clone(&state);
         let is_owner = Arc::clone(&is_owner);
         async move {
@@ -498,7 +498,7 @@ pub(crate) async fn serve(
                 }
             }
         }
-    });
+    }));
     loop {
         // The cursor is read BEFORE inventory construction. Any overlapping commit
         // is therefore replayed, never discarded as already in this boundary.
@@ -567,7 +567,7 @@ pub(crate) async fn serve(
                         let changed = owner_changed.clone();
                         let owner = sessions.clone();
                         let target = session.target.clone();
-                        metadata_forwarders.spawn(async move {
+                        metadata_forwarders.spawn(ferryx_foundation::task::boxed(async move {
                             for attempt in 0..3 {
                                 let mut updates = status.subscribe();
                                 let forwarding = owner.forward_metadata(target.clone(), status.clone());
@@ -589,7 +589,7 @@ pub(crate) async fn serve(
                                 if attempt < 2 { tokio::time::sleep(std::time::Duration::from_secs(1 << attempt)).await; }
                             }
                             target.session_id
-                        });
+                        }));
                     }
                 }
                 for session in &inventory.sessions {

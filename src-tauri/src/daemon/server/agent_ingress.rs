@@ -888,7 +888,7 @@ impl DaemonServer {
                 let store_path =
                     crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))
                         .map(|data_dir| crate::attribution::companion_state_path(&data_dir));
-                drop(tokio::spawn(async move {
+                drop(ferryx_foundation::task::spawn(async move {
                     if let Err(error) =
                         DaemonSessionService::record_agent_report_line(line, store_path).await
                     {
@@ -1137,7 +1137,7 @@ impl DaemonServer {
             if retained_is_pair {
                 let server = Arc::clone(self);
                 let reconcile_session = session_id.to_string();
-                tokio::spawn(async move {
+                ferryx_foundation::task::spawn(async move {
                     server.reconcile_retained_identity(&reconcile_session).await;
                 });
             }
@@ -1163,7 +1163,7 @@ impl DaemonServer {
         let server = Arc::clone(self);
         let done = done.clone();
         let session_id = session_id.to_string();
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             let holds = crate::daemon::agent_state::holds_live_provider(
                 server.agent_states.current(&session_id).as_ref(),
                 baseline.as_ref(),
@@ -1227,7 +1227,7 @@ impl DaemonServer {
         let states = Arc::clone(&self.agent_states);
         let sessions = self.session_service.clone();
         let manager = Arc::clone(&self.handover_manager);
-        Some(tokio::spawn(async move {
+        Some(ferryx_foundation::task::spawn(async move {
             let mut clients = tokio::task::JoinSet::new();
             loop {
                 // None: the listener belongs to the successor now; close this copy.
@@ -1243,7 +1243,9 @@ impl DaemonServer {
                 let sessions = sessions.clone();
                 let server = Arc::clone(&server);
                 while clients.try_join_next().is_some() {}
-                clients.spawn(server.serve_agent_state_connection(states, sessions, stream));
+                clients.spawn(ferryx_foundation::task::boxed(
+                    server.serve_agent_state_connection(states, sessions, stream),
+                ));
             }
         }))
     }
@@ -1348,7 +1350,7 @@ impl DaemonServer {
         let server = Arc::clone(self);
         let states = Arc::clone(&self.agent_states);
         let sessions = self.session_service.clone();
-        Some(tokio::spawn(async move {
+        Some(ferryx_foundation::task::spawn(async move {
             let mut clients = tokio::task::JoinSet::new();
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
@@ -1359,7 +1361,7 @@ impl DaemonServer {
                 let token = token.clone();
                 let server = Arc::clone(&server);
                 while clients.try_join_next().is_some() {}
-                clients.spawn(async move {
+                clients.spawn(ferryx_foundation::task::boxed(async move {
                     let (read_half, mut write_half) = stream.into_split();
                     let mut reader = BufReader::new(read_half);
                     let mut line = String::new();
@@ -1388,7 +1390,7 @@ impl DaemonServer {
                         }
                         line.clear();
                     }
-                });
+                }));
             }
         }))
     }

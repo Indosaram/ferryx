@@ -1093,11 +1093,11 @@ pub fn spawn_worktree_rescan_task<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     registry: WorkspaceRegistry,
 ) {
-    tauri::async_runtime::spawn(run_rescan_loop(
+    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(run_rescan_loop(
         registry,
         WORKTREE_REF_SWEEP_SPACING,
         move |changes| emit_detected_changes(&app, changes),
-    ));
+    )));
 }
 
 #[cfg(feature = "desktop")]

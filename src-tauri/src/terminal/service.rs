@@ -196,7 +196,7 @@ fn end_output(output_hub: &Arc<TerminalOutputHub>, session_id: &str) {
     }
     let output_hub = Arc::clone(output_hub);
     let session_id = session_id.to_string();
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         tokio::time::sleep(UNATTACHED_EXIT_OUTPUT_RETENTION).await;
         output_hub.remove_ended_session(&session_id);
     });
@@ -675,7 +675,7 @@ impl TerminalService {
         let lifecycle = Arc::clone(&self.lifecycle);
         let reply_service = self.clone();
         let session_id = session_id.to_string();
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             drain_keeper_output(&output_hub, &reply_service, &session_id, &mut rx).await;
             reply_service.settle_ended_keeper_pane(&session_id).await;
             end_output(&output_hub, &session_id);
@@ -903,7 +903,7 @@ impl TerminalService {
         #[cfg(not(any(unix, windows)))]
         {
             Ok(Box::pin(async move {
-                tokio::task::spawn_blocking(move || session.write_input(&data))
+                ferryx_foundation::task::spawn_blocking(move || session.write_input(&data))
                     .await
                     .map_err(|e| PtyError::Other(format!("PTY write task panicked: {e}")))?
             }))
@@ -1292,7 +1292,7 @@ impl TerminalService {
         let lifecycle = Arc::clone(&self.lifecycle);
         let session_id_clone = session_id.clone();
         let publish_ack = self.pty_manager.take_publish_ack(&session_id);
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             let _lifecycle_tx = lifecycle_tx;
             pump_output(
                 &reply_service,
@@ -1334,7 +1334,7 @@ impl TerminalService {
         let reply_service = self.clone();
         let lifecycle = Arc::clone(&self.lifecycle);
         let publish_ack = self.pty_manager.take_publish_ack(&session_id);
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             pump_output(
                 &reply_service,
                 &session_id,

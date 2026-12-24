@@ -977,7 +977,7 @@ impl BrowserSnapshotSource for FakeBrowserSnapshotSource {
                 FakeSnapshotBehavior::Delayed { delay, result } => {
                     let (coordinator, rx) = SnapshotCallbackCoordinator::new();
                     let coord_clone = coordinator.clone();
-                    tokio::spawn(async move {
+                    ferryx_foundation::task::spawn(async move {
                         tokio::time::sleep(delay).await;
                         let _ = coord_clone.complete(result);
                     });
@@ -1027,7 +1027,7 @@ impl BrowserSnapshotSource for FakeBrowserSnapshotSource {
                 FakeSnapshotBehavior::Delayed { delay, result } => {
                     let rx = coordinator.attach_channel();
                     let coord_clone = coordinator.clone();
-                    tokio::spawn(async move {
+                    ferryx_foundation::task::spawn(async move {
                         tokio::time::sleep(delay).await;
                         let _ = coord_clone.complete(result);
                     });

@@ -321,7 +321,7 @@ async fn start_mail_watch<R: tauri::Runtime>(
         return Ok(true);
     }
     let (first_tx, first_rx) = tokio::sync::oneshot::channel::<Result<bool, IpcError>>();
-    tauri::async_runtime::spawn(async move {
+    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
         let mut first = Some(first_tx);
         let mut failures: u32 = 0;
         let mut subscribed_before = false;
@@ -366,7 +366,7 @@ async fn start_mail_watch<R: tauri::Runtime>(
             }
             tokio::time::sleep(resubscribe_delay(failures)).await;
         }
-    });
+    }));
     first_rx.await.unwrap_or_else(|_| {
         Err(IpcError::internal(
             "mail event forwarder ended before subscribing",

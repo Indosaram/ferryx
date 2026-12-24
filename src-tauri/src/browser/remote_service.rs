@@ -535,7 +535,7 @@ impl BrowserRemoteService {
         let service_epoch = self.service_epoch;
         let browser_id_clone = browser_id.clone();
 
-        let join_handle = handle.spawn(async move {
+        let join_handle = handle.spawn(ferryx_foundation::task::boxed(async move {
             const INVISIBLE_BACKOFF_INTERVAL: std::time::Duration =
                 std::time::Duration::from_millis(500);
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(
@@ -850,7 +850,7 @@ impl BrowserRemoteService {
                     break;
                 }
             }
-        });
+        }));
 
         self.producer_handles
             .lock()

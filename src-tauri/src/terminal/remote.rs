@@ -847,7 +847,7 @@ impl RemoteRuntime {
             queue_permits: permits,
             demand,
         });
-        tokio::spawn(queue_worker(
+        ferryx_foundation::task::spawn(queue_worker(
             queue_rx,
             Arc::downgrade(&entry),
             self.hub.clone(),
@@ -1053,7 +1053,7 @@ impl RemoteRuntime {
         let sink = Arc::clone(&self.agent_sink);
         let bg_slots = Arc::clone(&self.background_read_slots);
         let bg_interval = self.background_coalesce_interval;
-        state.task = Some(tokio::spawn(async move {
+        state.task = Some(ferryx_foundation::task::spawn(async move {
             run(
                 e,
                 hub,
@@ -1501,7 +1501,7 @@ impl RemoteRuntime {
             queue_permits: permits,
             demand,
         });
-        tokio::spawn(queue_worker(
+        ferryx_foundation::task::spawn(queue_worker(
             queue_rx,
             Arc::downgrade(&entry),
             self.hub.clone(),

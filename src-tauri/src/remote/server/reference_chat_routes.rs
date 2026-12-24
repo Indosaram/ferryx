@@ -511,7 +511,7 @@ pub(super) async fn reference_card_answer_status(
     let services = Arc::clone(state.machine_services.as_ref()?);
     let session_owned = session_id.to_string();
     let prompt_owned = prompt_id.to_string();
-    let joined = tokio::task::spawn_blocking(move || {
+    let joined = ferryx_foundation::task::spawn_blocking(move || {
         crate::agent_control::pending_input::get_for_session(
             &services.workspaces.journal,
             &prompt_owned,
@@ -708,7 +708,7 @@ pub(crate) async fn reference_chat_submit_with_clock(
     let request_id = body.request_id.clone();
     // The transaction runs on its own task: a caller that disconnects drops this handler, and
     // must not cancel the transaction between its paste and its Enter.
-    let transaction = tokio::spawn(async move {
+    let transaction = ferryx_foundation::task::spawn(async move {
         #[cfg(test)]
         if let Some(entered) = &runtime.submit_staging_entered {
             entered.send(()).expect("staging observer");
@@ -917,7 +917,7 @@ pub(crate) async fn reference_chat_answer(
     let request_id = body.request_id.clone();
     // Owned by its own task, like a submit: a caller that disconnects must not leave a menu moved
     // but unconfirmed, or custom text typed without its Enter.
-    let transaction = tokio::spawn(async move {
+    let transaction = ferryx_foundation::task::spawn(async move {
         agent_control_service::answer_reference_card(
             &state,
             target,
@@ -1088,7 +1088,7 @@ pub(crate) async fn reference_chat_stage_file_with_runtime(
     // The write and its registration run on their own task: a caller that disconnects drops this
     // handler, and must not cancel the stage between its reservation and its registration, which
     // would leave a pending slot counted against the target's bounds but never listed.
-    let transaction = tokio::spawn(async move {
+    let transaction = ferryx_foundation::task::spawn(async move {
         let host_id = reference_files::reference_host_id();
         let stage_root = worktree.clone();
         let ledger_base = reference_files::reference_staging_base_dir(&worktree);

@@ -448,7 +448,7 @@ impl TunnelDispatch {
             let mut sweep_stop = stop.clone();
             let dispatch = Arc::downgrade(self);
             let sweep_registry = Arc::clone(&runtime.registry);
-            handle.spawn(async move {
+            handle.spawn(ferryx_foundation::task::boxed(async move {
                 let mut ticker = tokio::time::interval(SWEEP_TICK);
                 // After a long park the next pass runs once, not as a burst.
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -488,10 +488,10 @@ impl TunnelDispatch {
                         _ = sweep_registry.wait_until_live() => {}
                     }
                 }
-            });
+            }));
             let registry = Arc::clone(&runtime.registry);
             let dispatch = Arc::downgrade(self);
-            handle.spawn(async move {
+            handle.spawn(ferryx_foundation::task::boxed(async move {
                 loop {
                     tokio::select! {
                         biased;
@@ -513,7 +513,7 @@ impl TunnelDispatch {
                         owner.observe_hosts().await;
                     }
                 }
-            });
+            }));
         }
     }
 
@@ -1164,7 +1164,7 @@ impl TunnelDispatch {
         let definitions = self.paths.definitions.clone();
         let clock = Arc::clone(&self.clock);
         let host_id = request.host_id.clone();
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             let _ = crate::ssh::tunnel::registry::wait_generations(pending).await;
             let stamped_at = clock.now_unix_ms();
             let mut guard = memory.lock().unwrap();

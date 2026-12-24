@@ -2384,9 +2384,11 @@ impl DaemonSessionService {
     ) -> Result<crate::remote::machine_protocol::Session, String> {
         let service = Arc::clone(self);
         let target = target.clone();
-        tokio::task::spawn_blocking(move || service.validate_machine_target_blocking(&target))
-            .await
-            .map_err(|error| format!("Machine target validation task failed: {error}"))?
+        ferryx_foundation::task::spawn_blocking(move || {
+            service.validate_machine_target_blocking(&target)
+        })
+        .await
+        .map_err(|error| format!("Machine target validation task failed: {error}"))?
     }
 
     fn validate_machine_target_blocking(
@@ -3714,7 +3716,7 @@ impl DaemonSessionService {
         self.migrate_legacy_remote_persistence(&path).await?;
         if let Some(dir) = path.parent().map(Path::to_path_buf) {
             // Off the restore path: a large backlog of markers must not delay session recovery.
-            tokio::spawn(ferryx_foundation::blocking::run_blocking(move || {
+            ferryx_foundation::task::spawn(ferryx_foundation::blocking::run_blocking(move || {
                 let removed =
                     sweep_stale_remote_requests(&dir, REMOTE_REQUEST_TTL, SystemTime::now());
                 if removed > 0 {
@@ -3947,7 +3949,7 @@ impl DaemonSessionService {
             initial_checkpointed.map(|durable| durable.checkpoint_key());
         let mut last_sent_status: Option<crate::terminal::remote_status_key::RemoteStatusKey> =
             None;
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             loop {
                 let details = rx.borrow_and_update().clone();
                 // A naturally expired session keeps the subscription sender alive, so the
@@ -5647,7 +5649,7 @@ impl DaemonSessionService {
                 } else {
                     Ok(None)
                 };
-                tokio::spawn(async move {
+                ferryx_foundation::task::spawn(async move {
                     let _ = lifecycle_rx.changed().await;
                     // A session handed to a successor daemon is still running there: its worktree
                     // stays held, and neither the journal nor a client may learn of an exit.

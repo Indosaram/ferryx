@@ -362,7 +362,7 @@ impl DescriptorPersister {
             }
             return;
         };
-        handle.spawn(async move {
+        handle.spawn(ferryx_foundation::task::boxed(async move {
             let mut reset_guard = DriverResetGuard {
                 persister: Arc::clone(&persister),
                 disarmed: false,
@@ -396,7 +396,7 @@ impl DescriptorPersister {
 
                 let descriptors = Arc::clone(&persister.descriptors);
                 let store_path = Arc::clone(&persister.store_path);
-                let _ = tokio::task::spawn_blocking(move || {
+                let _ = ferryx_foundation::task::spawn_blocking(move || {
                     persist_snapshot(&descriptors, &store_path);
                 })
                 .await;
@@ -417,7 +417,7 @@ impl DescriptorPersister {
                     }
                 }
             }
-        });
+        }));
     }
 }
 
@@ -991,7 +991,7 @@ impl Runtime {
     pub(crate) async fn flush_descriptors(&self) -> Result<(), String> {
         let descriptors = self.descriptors.clone();
         let path = self.store_path.clone();
-        tokio::task::spawn_blocking(move || {
+        ferryx_foundation::task::spawn_blocking(move || {
             let _guard = PERSIST_MUTEX.lock().map_err(|error| error.to_string())?;
             let Some(path) = path.lock().clone() else {
                 return Ok(());
@@ -1055,7 +1055,7 @@ impl Runtime {
         let task_id = id.clone();
         let live = Arc::new(Mutex::new(proxy.live_state()));
         let task_live = live.clone();
-        let task = tokio::spawn(async move {
+        let task = ferryx_foundation::task::spawn(async move {
             let _reap = reap;
             let dirty = Arc::new(AtomicBool::new(false));
             let _persist_drop_guard = ActorPersistGuard {

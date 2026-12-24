@@ -2,6 +2,7 @@
 set -euo pipefail
 BUILD_PROFILE="${BUILD_PROFILE:-dev}"
 export CARGO_INCREMENTAL=0 CARGO_TERM_COLOR=never CARGO_PROFILE_DEV_DEBUG=0 CARGO_NET_RETRY=10 CMAKE_POLICY_VERSION_MINIMUM=3.5
+sh "$(dirname "${BASH_SOURCE[0]}")/../sccache/ci-profile.sh"
 
 for _d in /usr/local/cargo/bin "$HOME/.cargo/bin"; do
   case ":$PATH:" in *":$_d:"*) ;; *) [ -d "$_d" ] && PATH="$_d:$PATH" ;; esac

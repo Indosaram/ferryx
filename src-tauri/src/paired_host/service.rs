@@ -1051,7 +1051,7 @@ impl PairedHostService {
         // Fail fast before spending the single-use PIN if the client's E2E attach key cannot be
         // loaded: E2E pairing requires the client attach key to complete verification below.
         let attach_public_key =
-            tokio::task::spawn_blocking(super::secure_http::client_attach_public_key)
+            ferryx_foundation::task::spawn_blocking(super::secure_http::client_attach_public_key)
                 .await
                 .map_err(|_| ServiceError::unavailable())?
                 .map_err(|error| {

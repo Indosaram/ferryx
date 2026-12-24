@@ -232,7 +232,7 @@ fn bounded_output(
             }
         };
         let exit = owner.exit_observer();
-        let mut exited = tokio::task::spawn_blocking(move || exit.wait());
+        let mut exited = ferryx_foundation::task::spawn_blocking(move || exit.wait());
         let mut exit_observed = false;
         #[cfg(all(test, unix))]
         CHILD_STARTED.with(|signal| {
@@ -271,7 +271,7 @@ fn bounded_output(
         let cleanup_receipt = EXCEPTIONAL_CLEANUP.with(|slot| slot.borrow_mut().take());
         #[cfg(test)]
         let inject_panic = cleanup_receipt.is_some();
-        let cleanup = tokio::task::spawn_blocking(move || {
+        let cleanup = ferryx_foundation::task::spawn_blocking(move || {
             #[cfg(test)]
             if inject_panic { panic!("A08_DRAIN_WORKER_FAILURE"); }
             owner.terminate()

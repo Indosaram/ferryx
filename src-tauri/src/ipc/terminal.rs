@@ -419,7 +419,7 @@ pub fn start_managed_pump_token<R: Runtime>(
     let session_id_clone = session_id.clone();
     let app = app_handle.clone();
 
-    let task = tokio::spawn(async move {
+    let task = ferryx_foundation::task::spawn(async move {
         let epoch_str = epoch.to_string();
         let mut buffer = Vec::with_capacity(BATCH_MAX_BYTES);
         let mut last_seq: Option<u64> = None;
@@ -1613,7 +1613,7 @@ fn spawn_background_create_reconciler(
     let client = daemon_client.clone();
     let host_id = host_id.to_string();
     let request_id = request_id.to_string();
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         let deadline = std::time::Instant::now()
             + std::time::Duration::from_secs(PENDING_CREATE_BACKGROUND_WINDOW_SECS);
         let mut poll_delay_ms = PENDING_CREATE_BACKGROUND_POLL_MS;
@@ -1782,7 +1782,7 @@ pub async fn start_pending_create_reaper(daemon_client: Arc<DaemonClient>) {
     if REAPER_STARTED.set(()).is_err() {
         return;
     }
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         loop {
             let pending: Vec<PendingCreateRecord> = {
                 ensure_pending_creates_loaded();
@@ -2109,7 +2109,7 @@ pub async fn start_cleanup_reaper(daemon_client: Arc<DaemonClient>) {
     if REAPER_STARTED.set(()).is_err() {
         return;
     }
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         loop {
             let resolved = reap_cleanup_unknowns(&daemon_client).await;
             if resolved > 0 {
@@ -3794,14 +3794,20 @@ mod qa_split_producers {
     /// the channel, so a launch without the runner env returns immediately.
     pub fn start_watchers(daemon_client: Arc<DaemonClient>) {
         let cancel_client = Arc::clone(&daemon_client);
-        tauri::async_runtime::spawn(async move { run_cancel_watcher(cancel_client).await });
+        tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
+            run_cancel_watcher(cancel_client).await
+        }));
         let retry_client = Arc::clone(&daemon_client);
-        tauri::async_runtime::spawn(async move { run_retry_watcher(retry_client).await });
+        tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
+            run_retry_watcher(retry_client).await
+        }));
         let batch_client = Arc::clone(&daemon_client);
-        tauri::async_runtime::spawn(
-            async move { run_concurrent_batch_watcher(batch_client).await },
-        );
-        tauri::async_runtime::spawn(async move { run_handover_watcher(daemon_client).await });
+        tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
+            run_concurrent_batch_watcher(batch_client).await
+        }));
+        tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
+            run_handover_watcher(daemon_client).await
+        }));
     }
 
     async fn run_cancel_watcher(daemon_client: Arc<DaemonClient>) {

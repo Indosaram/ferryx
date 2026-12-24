@@ -350,7 +350,7 @@ impl DaemonServer {
             // `supervisor_panel_event` (see `onSupervisorPanelEvent`).
             let mut panel_frames = crate::hub_runtime::subscribe_panel_events();
             let panel_tx = remote_event_tx.clone();
-            runtime.spawn(async move {
+            runtime.spawn(ferryx_foundation::task::boxed(async move {
                 loop {
                     match panel_frames.recv().await {
                         Ok(payload) => {
@@ -365,17 +365,19 @@ impl DaemonServer {
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
-            });
+            }));
             // On a standby, the lease holder's panel frames reach the desktop the same way.
             let holder_tx = remote_event_tx.clone();
-            runtime.spawn(crate::hub_runtime::relay_holder_events(
-                paired_hosts.clone(),
-                Arc::new(move |event: &'static str, payload: serde_json::Value| {
-                    let _ = holder_tx.send(DaemonRemoteEvent {
-                        event: event.to_owned(),
-                        payload,
-                    });
-                }),
+            runtime.spawn(ferryx_foundation::task::boxed(
+                crate::hub_runtime::relay_holder_events(
+                    paired_hosts.clone(),
+                    Arc::new(move |event: &'static str, payload: serde_json::Value| {
+                        let _ = holder_tx.send(DaemonRemoteEvent {
+                            event: event.to_owned(),
+                            payload,
+                        });
+                    }),
+                ),
             ));
             // Supervisor chat on every lease role: the memory store, the chat outbox driver and
             // the memory exchange driver.
@@ -408,12 +410,12 @@ impl DaemonServer {
                     payload: payload.clone(),
                 });
                 if let Some(state) = removed_state.upgrade() {
-                    removed_runtime.spawn(async move {
+                    removed_runtime.spawn(ferryx_foundation::task::boxed(async move {
                         let _ = state.handle_panel_frame(&payload).await;
-                    });
+                    }));
                 }
             }));
-            runtime.spawn(async move {
+            runtime.spawn(ferryx_foundation::task::boxed(async move {
                 let mut filter = crate::agent_control::events::PromptChangeFilter::default();
                 let mut shown = std::collections::HashMap::<String, Option<String>>::new();
                 let panel = transitions;
@@ -438,7 +440,7 @@ impl DaemonServer {
                             ) && panel.lock().moved(&observation)
                             {
                                 if let Some(state) = panel_state.upgrade() {
-                                    tokio::spawn(relay_panel_session(
+                                    ferryx_foundation::task::spawn(relay_panel_session(
                                         state,
                                         observation.session_id.clone(),
                                         session_tx.clone(),
@@ -467,7 +469,7 @@ impl DaemonServer {
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
-            });
+            }));
         }
 
         // P14: inventory transitions that originate inside the daemon-owned
@@ -487,15 +489,18 @@ impl DaemonServer {
             let cors_state = Arc::downgrade(&remote_state);
             let inventory_sink_tx = remote_event_tx.clone();
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                runtime.spawn(refresh_ssh_config(cors_lister.clone()));
+                runtime.spawn(ferryx_foundation::task::boxed(refresh_ssh_config(
+                    cors_lister.clone(),
+                )));
             }
             paired_hosts.set_event_sink(Arc::new(move |event| {
                 if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                    runtime.spawn(refresh_ssh_config(cors_lister.clone()));
+                    runtime.spawn(ferryx_foundation::task::boxed(refresh_ssh_config(
+                        cors_lister.clone(),
+                    )));
                     if let Some(cors_state) = cors_state.upgrade() {
-                        runtime.spawn(refresh_cors_saved_host_origins(
-                            cors_lister.clone(),
-                            cors_state,
+                        runtime.spawn(ferryx_foundation::task::boxed(
+                            refresh_cors_saved_host_origins(cors_lister.clone(), cors_state),
                         ));
                     }
                 }

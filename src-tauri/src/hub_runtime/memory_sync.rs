@@ -889,7 +889,7 @@ fn spawn_driver_for(
         status: status_arc_for(&bot),
         stop,
     };
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         tokio::join!(
             driver.run(),
             async {

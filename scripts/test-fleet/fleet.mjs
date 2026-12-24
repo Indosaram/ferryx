@@ -3,7 +3,7 @@
 // disposable sandboxes at once, and gives one verdict.
 //   bun scripts/test-fleet/fleet.mjs [--ref REV] [--os linux|darwin|windows] [--only job,...]
 //       [--gha 8] [--hosts 1] [--sandboxes e2b,daytona,daytona-alt,freestyle|none] [--xeno 0]
-//       [--shards 24] [--integration-jobs 4] [--batch 2] [--host-jobs 3] [--host-shards 8] [--ttl 1800] [--workflow-ref main]
+//       [--deadline 3600] [--hedge 1800] [--shards 24] [--integration-jobs 4] [--batch 2] [--host-jobs 3] [--host-shards 8] [--ttl 1800] [--workflow-ref main]
 //   bun scripts/test-fleet/fleet.mjs verdict RUN_DIR      the verdict of a finished run, again
 // Every job lives in one table (jobs.json in the run directory). A machine claims jobs when it is
 // free: GitHub takes the gate commands and compiles the test bundle once, sandboxes and further
@@ -88,7 +88,8 @@ export function claim(lane, jobs, live, { batch = 2, hostJobs = 3 } = {}) {
   const pending = kind => jobs.filter(j => j.state === "pending" && j.kind === kind);
   const build = jobs.find(j => j.kind === "build");
   const bundle = build?.state === "done" && build.ok;
-  if (lane.cls === "gha") return [...pending("build"), ...pending("cmd")].slice(0, 1);
+  const overdue = jobs.filter(j => j.overdue);
+  if (lane.cls === "gha") return [...overdue, ...pending("build"), ...pending("cmd")].slice(0, 1);
   if (lane.cls === "gha-shard" || lane.cls === "sandbox") return bundle ? pending("shard").slice(0, batch) : [];
   // A machine that was asked for takes its share of the suite at once and compiles it itself.
   if (lane.share) return lane.claimed ? [] : pending("shard").slice(-lane.share);
@@ -108,74 +109,134 @@ const timeout = (ms, fn) => {
 };
 
 // Runs the table until no free lane can take anything and nothing is still expected.
-// lane.run(jobs, alive) gives one result per job it finished; a thrown error means the machine class
-// cannot be used, so the lane is dropped and its jobs go to another one. alive(machine) is the
-// heartbeat: a lane silent for lane.silence ms is lost, and what it says later is discarded.
-// record() gets only the results that count.
+// lane.run(jobs, alive, signal) gives one result per job it finished; a thrown error means the machine
+// class cannot be used, so the lane is dropped and its jobs go to another one. alive(machine, working)
+// is the heartbeat: a lane silent for lane.silence ms is lost. A machine that keeps answering may still
+// be stuck, so lane.deadline ms per job after it started working it counts as lost too, and a bundle
+// build running past lane.hedge ms is started a second time, the first to succeed winning. A lane given
+// up on has its signal aborted, and what it says later is discarded. record() gets only what counts.
 export async function dispatch(jobs, lanes, { options, record = () => {}, timer = timeout } = {}) {
   const idle = [...lanes], running = new Map(), dropped = [];
+  let wake = () => {};
   // A job lost or failed by one machine may be that machine's doing, so it gets one more.
-  const move = (j, why) => {
+  const move = (j, why, failed) => {
     if (++j.attempts > 1) return false;
-    Object.assign(j, { state: "pending", moved: { from: j.machine, why } });
+    Object.assign(j, { state: "pending", hedged: false, moved: { from: j.machine, why, failed } });
     console.log(`fleet: job ${j.id} ${why} on ${j.machine}, running it once more`);
     return true;
   };
-  const start = (lane, batch) => new Promise(resolve => {
-    let cancel = () => {}, over = false;
-    const finish = outcome => {
-      if (over) return console.log(`fleet: discarding the late results of ${lane.name} for ${batch.map(j => j.id).join(", ")}`);
+  const start = (lane, batch) => {
+    let cancel = () => {}, unhedge = () => {}, expire, over = false, resolve;
+    const abort = new AbortController(), entry = { batch, machine: lane.name };
+    const names = batch.map(j => j.id).join(", ");
+    entry.done = new Promise(r => { resolve = r; });
+    entry.drop = () => {
       over = true;
-      cancel();
-      resolve({ lane, batch, ...outcome });
+      cancel(); unhedge(); expire?.();
     };
-    const alive = machine => {
+    entry.abort = () => {
+      entry.drop();
+      abort.abort();
+    };
+    const finish = outcome => {
+      if (over) return console.log(`fleet: discarding the late results of ${lane.name} for ${names}`);
+      entry.drop();
+      if (outcome.silent) abort.abort();
+      resolve({ lane, entry, ...outcome });
+    };
+    const alive = (machine, working = true) => {
       if (over) return;
-      if (machine) for (const j of batch) j.machine = machine;
+      if (machine) entry.machine = machine;
+      // A job running twice keeps the first machine's name until one of the two wins.
+      if (machine) for (const j of batch) if (!j.hedged) j.machine = machine;
       cancel();
-      if (lane.silence) cancel = timer(lane.silence, () => finish({ silent: true }));
+      if (lane.silence) cancel = timer(lane.silence, () => finish({ silent: "no heartbeat" }));
+      if (!working || expire) return;
+      expire = lane.deadline ? timer(lane.deadline * batch.length, () => finish({ silent: "over its deadline" })) : () => {};
+      const [build] = batch;
+      if (lane.hedge && build.kind === "build" && !build.hedged) {
+        unhedge = timer(lane.hedge, () => {
+          build.overdue = true;
+          console.log(`fleet: job ${build.id} is overdue on ${entry.machine}, starting it a second time`);
+          wake();
+        });
+      }
     };
-    alive();
-    Promise.resolve().then(() => lane.run(batch, alive)).then(results => finish({ results }), error => finish({ error }));
-  });
+    alive(undefined, false);
+    Promise.resolve().then(() => lane.run(batch, alive, abort.signal)).then(results => finish({ results }), error => finish({ error }));
+    return entry;
+  };
   for (;;) {
     for (const lane of [...idle]) {
       const batch = claim(lane, jobs, [...idle, ...running.keys()], options);
       if (!batch.length) continue;
       lane.claimed = true;
-      for (const j of batch) Object.assign(j, { state: "running", machine: lane.name });
+      for (const j of batch) {
+        if (j.overdue) Object.assign(j, { overdue: false, hedged: true });
+        else Object.assign(j, { state: "running", machine: lane.name });
+      }
       idle.splice(idle.indexOf(lane), 1);
       running.set(lane, start(lane, batch));
     }
     if (!running.size) return dropped;
-    const { lane, batch, results = [], error, silent } = await Promise.race(running.values());
+    const woken = new Promise(r => { wake = r; });
+    const event = await Promise.race([woken, ...[...running.values()].map(e => e.done)]);
+    if (!event) continue;
+    const { lane, entry, results = [], error, silent } = event;
+    const { batch } = entry;
     running.delete(lane);
     const counted = [];
+    const twin = j => [...running].find(([, e]) => e.batch.includes(j));
     if (error) {
       dropped.push(`${lane.name}: ${error.message}`);
       console.log(`fleet: ${lane.name} unavailable, its jobs go elsewhere: ${error.message}`);
-      for (const j of batch) j.state = "pending";
+      for (const j of batch) if (!twin(j)) Object.assign(j, { state: "pending", overdue: false });
     } else {
       // Nothing says a silent lane would answer next time, so it takes no more work.
-      if (silent) dropped.push(`${lane.name}: no heartbeat`);
+      if (silent) dropped.push(`${lane.name}: ${silent}`);
       else idle.push(lane);
       for (const r of results) {
         const j = jobs.find(j => j.id === r.id);
-        Object.assign(j, { machine: r.machine, seconds: r.seconds });
-        if (!r.ok && move(j, r.shard ? `failed (${r.shard.failed.join(", ") || "tests unfinished"})` : "failed")) continue;
+        const why = r.ok ? "" : r.shard ? `failed (${r.shard.failed.join(", ") || "tests unfinished"})` : r.failed?.length ? `failed (${r.failed.join(", ")})` : "failed";
+        const other = twin(j);
+        if (other && !r.ok) {
+          // The copy still running is this job's other machine.
+          j.attempts++;
+          j.moved ??= { from: r.machine, why, failed: true };
+          j.machine = other[1].machine;
+          continue;
+        }
+        Object.assign(j, { machine: r.machine, seconds: r.seconds, overdue: false });
+        if (!r.ok && move(j, why, true)) continue;
+        if (other) {
+          console.log(`fleet: job ${j.id} finished first on ${r.machine}, cancelling ${other[1].machine}`);
+          other[1].abort();
+          running.delete(other[0]);
+        }
         Object.assign(j, { state: "done", ok: r.ok, reports: j.reports + 1 });
         counted.push(r);
         console.log(`fleet: job ${j.id} ${r.ok ? "ok" : "FAILED"} on ${r.machine} ${r.seconds}s`);
       }
-      for (const j of batch.filter(j => j.state === "running")) {
-        if (move(j, silent ? "lost (no heartbeat)" : "lost (no result)")) continue;
-        j.state = "lost";
+      const lost = `lost (${silent ?? "no result"})`;
+      for (const j of batch.filter(j => j.state === "running" && !results.some(r => r.id === j.id))) {
+        const other = twin(j);
+        if (other) {
+          j.attempts++;
+          j.moved ??= { from: entry.machine, why: lost };
+          j.machine = other[1].machine;
+          continue;
+        }
+        if (move(j, lost)) continue;
+        Object.assign(j, { state: "lost", overdue: false });
         console.log(`fleet: job ${j.id} lost a second machine, ${j.machine}`);
       }
     }
     record(counted);
   }
 }
+
+// What a failed command's log names as the failing tests (libtest and bun test).
+export const failedTests = log => [...new Set([...log.matchAll(/(?:^|[\t ])test (\S+) \.\.\. FAILED|\(fail\) (.+?)(?: \[[\d.]+m?s\])?$/gm)].map(m => m[1] ?? m[2]))].slice(0, 20);
 
 export function verdict(jobs, { sha, shards, results, integration = [], leftovers = [] }) {
   const problems = [];
@@ -197,11 +258,14 @@ export function verdict(jobs, { sha, shards, results, integration = [], leftover
     else if (!j.ok) problems.push(`job ${j.id} failed on ${j.machine}`);
   }
   if (!jobs.length) problems.push("there was no job to run");
-  const moves = jobs.filter(j => j.moved).map(j => {
+  // Failed once and then passed: the verdict stands, but somebody has to look.
+  const flaked = j => j.moved?.failed && j.state === "done" && j.ok;
+  const unstable = jobs.filter(flaked).map(j => `UNSTABLE ${j.id}: ${j.moved.why} on ${j.moved.from}, then passed on ${j.machine}`);
+  const moves = jobs.filter(j => j.moved && !flaked(j)).map(j => {
     const then = j.state === "pending" ? "no machine was left to run it" : `then ${j.state !== "done" ? j.state : j.ok ? "ok" : "FAILED"} on ${j.machine}`;
     return `moved ${j.id}: ${j.moved.why} on ${j.moved.from}, ${then}`;
   });
-  return { problems: [...problems, ...leftovers], lib, itests, moves };
+  return { problems: [...problems, ...leftovers], lib, itests, moves, unstable };
 }
 
 export const hostEnv = env => ({ ...env, FERRYX_BUILD_NO_CLOUD: "1", FERRYX_BUILD_NO_METERED: "1", FERRYX_BUILD_RAM_FLOOR_GB: HOST_RAM_FLOOR_GB });
@@ -226,7 +290,7 @@ const unpack = line => JSON.parse(gunzipSync(Buffer.from(line, "base64")).toStri
 
 const shardResult = s => ({ id: `${s.kind === "integration" ? "itest" : "lib"}-${s.index}`, ok: s.complete && !s.failed.length, machine: s.machine, seconds: s.seconds, shard: s });
 
-async function farmRun(ctx, fields, alive) {
+async function farmRun(ctx, fields, alive, signal) {
   const tag = `${ctx.tag}-g${++ctx.seq}`;
   const inputs = Object.entries({ ...fields, ref: ctx.sha, runner: RUNNER[ctx.os], tag }).flatMap(([k, v]) => ["-f", `${k}=${v}`]);
   await sh(["gh", "workflow", "run", "farm-test.yml", "-R", REPO, "--ref", ctx.workflowRef, ...inputs]);
@@ -237,11 +301,15 @@ async function farmRun(ctx, fields, alive) {
   }
   if (!id) throw new Error(`GitHub never showed run ${tag}`);
   ctx.runs.add(id);
+  const cancel = () => sh(["gh", "run", "cancel", id, "-R", REPO], false);
+  signal?.addEventListener("abort", cancel, { once: true });
+  if (signal?.aborted) await cancel();
   console.log(`fleet: gha ${fields.index ? `shards ${fields.index}` : fields.job} https://github.com/${REPO}/actions/runs/${id}`);
   // GitHub ends a run whose runner stopped its heartbeat; its answer about the run is ours.
   for (;;) {
     const [status, conclusion] = (await runState(id)).split(" ");
-    if (status) alive(`gha-${RUNNER[ctx.os]}#${id}`);
+    // Time spent queued for a runner does not count towards the deadline.
+    if (status) alive(`gha-${RUNNER[ctx.os]}#${id}`, status === "in_progress");
     if (status === "completed") {
       ctx.runs.delete(id);
       // Cancelled or timed out: the machine stopped before its command had its say.
@@ -253,11 +321,13 @@ async function farmRun(ctx, fields, alive) {
 
 const runState = id => sh(["gh", "run", "view", id, "-R", REPO, "--json", "status,conclusion", "-q", '.status + " " + .conclusion'], false);
 
-async function onGha([job], ctx, alive) {
+async function onGha([job], ctx, alive, signal) {
+  // Each build has its own object: a second one must not overwrite what shards are downloading.
+  const bundle = `${PREFIX}/${ctx.tag}/fleet-${++ctx.seq}.tgz`;
   const cmd = job.kind === "build"
-    ? `bun scripts/test-fleet/shard.mjs build --out fleet-out --bundle fleet.tgz && bun scripts/test-fleet/fleet.mjs put ${ctx.bundle} fleet.tgz`
+    ? `bun scripts/test-fleet/shard.mjs build --out fleet-out --bundle fleet.tgz && bun scripts/test-fleet/fleet.mjs put ${bundle} fleet.tgz`
     : job.cmd;
-  const { id, ran } = await farmRun(ctx, { cmd: FIXTURES + cmd, no_preflight: true, job: job.id }, alive);
+  const { id, ran } = await farmRun(ctx, { cmd: FIXTURES + cmd, no_preflight: true, job: job.id }, alive, signal);
   let log = "";
   for (let i = 0; i < 5 && !log; i++) {
     if (i) await Bun.sleep(10_000);
@@ -268,9 +338,10 @@ async function onGha([job], ctx, alive) {
   const m = log.match(/== farm-test cmd_seconds=(\d+) exit=(\d+)/);
   if (!ran || !m) return [];
   const result = { id: job.id, ok: m[2] === "0", machine: `gha-${RUNNER[ctx.os]}#${id}`, seconds: Number(m[1]) };
+  if (!result.ok) result.failed = failedTests(log);
   if (result.ok && job.kind === "build") {
     const built = log.match(/fleet: bundle commit=([0-9a-f]{40}) listSha=([0-9a-f]{64})/);
-    if (built) result.built = { key: ctx.bundle, commit: built[1], listSha: built[2] };
+    if (built) result.built = { key: bundle, commit: built[1], listSha: built[2] };
     result.ok = !!built;
   }
   if (job.group === "integration") {
@@ -281,8 +352,8 @@ async function onGha([job], ctx, alive) {
   return [result];
 }
 
-async function onGhaShards(batch, ctx, alive) {
-  const { id, ran } = await farmRun(ctx, { bundle: ctx.bundle, shards: ctx.shards, index: batch.map(j => j.index).join(",") }, alive);
+async function onGhaShards(batch, ctx, alive, signal) {
+  const { id, ran } = await farmRun(ctx, { bundle: ctx.built.key, shards: ctx.shards, index: batch.map(j => j.index).join(",") }, alive, signal);
   const out = join(ctx.dir, `gha-${id}`);
   await sh(["gh", "run", "download", id, "-R", REPO, "-n", "fleet-results", "-D", out], false);
   // A run that was cut off still uploads; only the shards it finished count.
@@ -328,6 +399,7 @@ git -C "$c" cat-file -e "${sha}^{commit}" 2>/dev/null || git -C "$c" fetch -q or
 trap 'cd "$HOME" || true; git -C "$c" worktree remove --force "$w" >/dev/null 2>&1 || rm -rf -- "$w"; git -C "$c" worktree prune >/dev/null 2>&1 || true' EXIT
 git -C "$c" worktree add -q --detach "$w" ${sha}
 cd "$w"
+[ ! -f scripts/sccache/ci-profile.sh ] || sh scripts/sccache/ci-profile.sh
 if [ -f .gitmodules ]; then
   submods="$(git config -f .gitmodules --get-regexp '^submodule\\..*\\.path$' 2>/dev/null || true)"
   while read -r key p; do
@@ -379,7 +451,7 @@ git clone -q https://github.com/${REPO}.git "$HOME/code/ferryx"; cd "$HOME/code/
 . scripts/farm-test/lib.sh; ensure_rustup; ensure_bun; ensure_zig 0.17.0
 `;
 
-export async function onHost(batch, ctx, slug, xeno = false) {
+export async function onHost(batch, ctx, slug, xeno = false, signal) {
   const work = batch[0].kind === "shard" ? { shards: ctx.shards, index: batch.map(j => j.index) } : { jobs: batch };
   const script = hostScript({ sha: ctx.sha, slug, ...work });
   // Written as it runs, so a stuck host can be looked at.
@@ -395,10 +467,17 @@ export async function onHost(batch, ctx, slug, xeno = false) {
   }
   const p = Bun.spawn(["bash", "-c", 'exec "$@" >"$0" 2>&1', log, ...argv], { env: hostEnv(childEnv) });
   ctx.procs?.add(p);
+  signal?.addEventListener("abort", () => p.kill("SIGTERM"), { once: true });
   const code = await p.exited, text = readFileSync(log, "utf8");
   ctx.procs?.delete(p);
   const reports = [...text.matchAll(/^FLEET_RESULT (\S+)/gm)].map(m => shardResult(unpack(m[1])));
-  const commands = [...text.matchAll(/^FLEET_JOB (\S+) exit=(\d+) seconds=(\d+) machine=(\S+)/gm)].map(m => ({ id: m[1], ok: m[2] === "0", machine: m[4], seconds: Number(m[3]), shard: reports.find(r => r.id === m[1])?.shard }));
+  let from = 0;
+  const commands = [...text.matchAll(/^FLEET_JOB (\S+) exit=(\d+) seconds=(\d+) machine=(\S+)/gm)].map(m => {
+    // A job's output is what the log holds since the previous job's line.
+    const failed = m[2] === "0" ? undefined : failedTests(text.slice(from, m.index));
+    from = m.index + m[0].length;
+    return { id: m[1], ok: m[2] === "0", machine: m[4], seconds: Number(m[3]), failed, shard: reports.find(r => r.id === m[1])?.shard };
+  });
   const got = [...commands, ...reports.filter(r => !commands.some(c => c.id === r.id))];
   console.log(`fleet: host run ${slug} exit ${code}, ${got.length}/${batch.length} results, log ${log}`);
   const why = text.split(/\r?\n/).findLast(l => /^(fleet|fatal|build-remote|box|error): /.test(l)) ?? `exit ${code}`;
@@ -457,6 +536,7 @@ function report(table, dir) {
   for (const j of table.jobs) console.log(`fleet: ${j.id.padEnd(20)} ${state(j)} ${j.machine ?? "-"} ${j.seconds === undefined ? "-" : `${j.seconds}s`}`);
   for (const m of v.moves) console.log(`fleet: ${m}`);
   for (const p of v.problems) console.log(`fleet: ${p}`);
+  for (const u of v.unstable) console.log(`fleet: ${u}`);
   for (const d of table.dropped ?? []) console.log(`fleet: unavailable ${d}`);
   if (v.lib) console.log(`fleet: ${v.lib.total} library tests, ${v.lib.passed} passed, ${v.lib.failed.length} failed, ${v.lib.ignored} ignored`);
   if (v.itests) {
@@ -481,7 +561,7 @@ async function main() {
     if (!res.ok) throw new Error(`R2 get ${args[0]} -> ${res.status}`);
     return Bun.write(args[1], res);
   }
-  const o = { ref: "HEAD", os: "linux", only: "", gha: 8, hosts: -1, xeno: 0, sandboxes: "e2b,daytona,daytona-alt,freestyle", shards: 24, "integration-jobs": 4, batch: 2, "host-jobs": 3, "host-shards": 8, ttl: 1800, "workflow-ref": "main" };
+  const o = { ref: "HEAD", os: "linux", only: "", gha: 8, hosts: -1, xeno: 0, sandboxes: "e2b,daytona,daytona-alt,freestyle", shards: 24, "integration-jobs": 4, batch: 2, "host-jobs": 3, "host-shards": 8, ttl: 1800, deadline: 3600, hedge: 1800, "workflow-ref": "main" };
   const a = process.argv.slice(2);
   for (let i = 0; i < a.length; i += 2) {
     const k = a[i].replace(/^--/, "");
@@ -499,7 +579,7 @@ async function main() {
   const jobs = select(jobList({ os: o.os, shards: o.shards, crates, gha: o.gha > 0, integration: o["integration-jobs"] }), o.only);
   const tag = `fleet-${Date.now().toString(36)}`, dir = join(homedir(), ".cache/test-fleet", tag);
   mkdirSync(join(dir, "results"), { recursive: true });
-  const ctx = { sha, os: o.os, shards: o.shards, dir, tag, ttl: o.ttl, workflowRef: o["workflow-ref"], bundle: `${PREFIX}/${tag}/fleet.tgz`, seq: 0, runs: new Set(), boxes: new Map(), leftovers: [], sandboxRuns: new Set(), procs: new Set(), signals: new EventEmitter() };
+  const ctx = { sha, os: o.os, shards: o.shards, dir, tag, ttl: o.ttl, workflowRef: o["workflow-ref"], seq: 0, runs: new Set(), boxes: new Map(), leftovers: [], sandboxRuns: new Set(), procs: new Set(), signals: new EventEmitter() };
   const needsBundle = jobs.some(j => j.kind === "build");
   let unusable;
   // A runner puts the bundle into R2 even without a sandbox lane, so the cleanup needs the store.
@@ -516,14 +596,18 @@ async function main() {
   // 30 s. The sandbox runner watches its box itself and ssh keepalives end a dead host, so for
   // those two this only bounds a machine that never comes back.
   const silence = { gha: 600, "gha-shard": 600, sandbox: o.ttl + 600, host: 3 * 3600 };
+  // Seconds per job after a machine started on it. Recorded runs: the slowest gate command took
+  // 1672 s, a bundle build 1445 s typically and 2619 s at worst, so a second build starts after
+  // --hedge and any job past --deadline is lost. A sandbox box ends itself at --ttl.
+  const limits = { gha: { deadline: o.deadline, hedge: o.hedge }, "gha-shard": { deadline: o.deadline / 2 }, host: { deadline: o.deadline } };
   // After a signal nothing new starts; the handler ends the process once everything is deleted.
-  const lane = (cls, name, run, extra) => ({ cls, name, silence: silence[cls] * 1000, run: (batch, alive) => (ctx.stopping ? new Promise(() => {}) : run(batch, alive)), ...extra });
+  const lane = (cls, name, run, extra) => ({ cls, name, silence: silence[cls] * 1000, ...Object.fromEntries(Object.entries(limits[cls] ?? {}).map(([k, v]) => [k, v * 1000])), run: (batch, alive, signal) => (ctx.stopping ? new Promise(() => {}) : run(batch, alive, signal)), ...extra });
   const host = (name, xeno) => {
     const share = xeno || o.os !== "linux" ? o["host-shards"] : 0;
-    return lane("host", name, (batch, alive) => {
+    return lane("host", name, (batch, alive, signal) => {
       const slug = `${tag}-h${++ctx.seq}`;
       alive(`host:${slug}`);
-      return onHost(batch, ctx, slug, xeno);
+      return onHost(batch, ctx, slug, xeno, signal);
     }, { share });
   };
   const lanes = [
@@ -531,8 +615,9 @@ async function main() {
     ...Array.from({ length: o.os === "darwin" ? o.xeno : 0 }, (_, n) => host(`xeno-${n}`, true)),
     ...(ctx.store ? providers.map(p => lane("sandbox", p, (batch, alive) => onSandbox(p, batch, ctx, alive))) : []),
     // Gate commands are not limited: there is one of each.
-    ...(o.gha ? jobs.filter(j => j.kind !== "shard").map((_, n) => lane("gha", `gha-job-${n}`, (batch, alive) => onGha(batch, ctx, alive))) : []),
-    ...Array.from({ length: needsBundle ? o.gha : 0 }, (_, n) => lane("gha-shard", `gha-shards-${n}`, (batch, alive) => onGhaShards(batch, ctx, alive))),
+    // One more than that for the second copy of an overdue build.
+    ...(o.gha ? Array.from({ length: jobs.filter(j => j.kind !== "shard").length + 1 }, (_, n) => lane("gha", `gha-job-${n}`, (batch, alive, signal) => onGha(batch, ctx, alive, signal))) : []),
+    ...Array.from({ length: needsBundle ? o.gha : 0 }, (_, n) => lane("gha-shard", `gha-shards-${n}`, (batch, alive, signal) => onGhaShards(batch, ctx, alive, signal))),
   ];
 
   const started = Date.now();

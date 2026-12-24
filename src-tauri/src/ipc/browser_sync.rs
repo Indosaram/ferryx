@@ -182,7 +182,7 @@ fn announce<R: tauri::Runtime>(app: &AppHandle<R>, outcome: &Result<Option<SyncR
 
 /// Starts the background sync loop. Call once from app setup.
 pub fn start_sync_loop<R: tauri::Runtime>(app: AppHandle<R>) {
-    tauri::async_runtime::spawn(async move {
+    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
         let mut failures = 0u32;
         loop {
             let outcome = locked(&app, run_cycle).await;
@@ -208,7 +208,7 @@ pub fn start_sync_loop<R: tauri::Runtime>(app: AppHandle<R>) {
                 () = tokio::time::sleep(delay) => {}
             }
         }
-    });
+    }));
 }
 
 #[derive(Debug, Clone, Serialize)]

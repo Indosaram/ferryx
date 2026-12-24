@@ -356,7 +356,7 @@ async fn call_agent_envelope(
     #[cfg(unix)]
     {
         let path = endpoints.agent_socket.clone();
-        tokio::task::spawn_blocking(move || validate_agent_socket_path(&path))
+        ferryx_foundation::task::spawn_blocking(move || validate_agent_socket_path(&path))
             .await
             .map_err(io::Error::other)??;
     }

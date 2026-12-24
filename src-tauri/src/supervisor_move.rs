@@ -528,17 +528,18 @@ async fn refuse_unless_live_provider_rollback(
     archive: &std::path::Path,
 ) -> Result<(), ReplaceError> {
     let archive = archive.to_owned();
-    let manifest =
-        tokio::task::spawn_blocking(move || ferryx_hub::checkpoint::peek_manifest(&archive))
-            .await
-            .map_err(|error| ReplaceError {
-                code: "INTERNAL_ERROR".into(),
-                message: error.to_string(),
-            })?
-            .map_err(|error| ReplaceError {
-                code: error.code().to_owned(),
-                message: error.to_string(),
-            })?;
+    let manifest = ferryx_foundation::task::spawn_blocking(move || {
+        ferryx_hub::checkpoint::peek_manifest(&archive)
+    })
+    .await
+    .map_err(|error| ReplaceError {
+        code: "INTERNAL_ERROR".into(),
+        message: error.to_string(),
+    })?
+    .map_err(|error| ReplaceError {
+        code: error.code().to_owned(),
+        message: error.to_string(),
+    })?;
     let provider = manifest.and_then(|manifest| manifest.provider);
     let Some(provider) = provider else {
         return Ok(());
@@ -586,7 +587,7 @@ async fn stage_import(
     };
     let dir = hub_dir.to_owned();
     let now = options().now_ts;
-    let archived = tokio::task::spawn_blocking(move || {
+    let archived = ferryx_foundation::task::spawn_blocking(move || {
         ferryx_hub::adoption::archive_before_replace(&dir, now)
     })
     .await
@@ -809,7 +810,7 @@ async fn import_checkpoint(
     kind: ImportKind,
 ) -> Result<(), MoveError> {
     let (importer, archive) = (importer.clone(), store.path_of(id));
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         let _one = IMPORTING.lock().await;
         cp::MoveImport::import(&importer, &archive, kind).await
     })
@@ -1047,7 +1048,7 @@ async fn restore_newest(
     now: u64,
 ) -> Option<cp::StoredCheckpoint> {
     let (store, id) = (store.clone(), id.to_owned());
-    tokio::task::spawn_blocking(move || {
+    ferryx_foundation::task::spawn_blocking(move || {
         let found = store.find(&id)?;
         let bytes = std::fs::read(store.path_of(&id)).ok()?;
         store.save(&id, &bytes, now, found.pulled).ok()
@@ -1079,7 +1080,7 @@ async fn pull(
     }
     let recorded = ack.checkpoint_id.clone()?;
     let (lookup, id) = (store.clone(), recorded.clone());
-    if tokio::task::spawn_blocking(move || lookup.find(&id).is_some())
+    if ferryx_foundation::task::spawn_blocking(move || lookup.find(&id).is_some())
         .await
         .unwrap_or(false)
     {
@@ -1119,7 +1120,7 @@ pub(crate) async fn known_holder_supervisor_id() -> Option<String> {
         return Some(known);
     }
     let dir = cp::checkpoint_dir()?;
-    tokio::task::spawn_blocking(move || {
+    ferryx_foundation::task::spawn_blocking(move || {
         let store = cp::CheckpointStore::new(dir);
         let newest = store.newest().filter(|entry| entry.pulled)?;
         ferryx_hub::adoption::checkpoint_supervisor_id(&store.path_of(&newest.id))
@@ -1137,9 +1138,10 @@ pub(crate) async fn known_holder_supervisor_id() -> Option<String> {
 /// archived.
 async fn learn_holder_identity(store: &cp::CheckpointStore, id: &str) {
     let path = store.path_of(id);
-    let read =
-        tokio::task::spawn_blocking(move || ferryx_hub::adoption::checkpoint_supervisor_id(&path))
-            .await;
+    let read = ferryx_foundation::task::spawn_blocking(move || {
+        ferryx_hub::adoption::checkpoint_supervisor_id(&path)
+    })
+    .await;
     let supervisor_id = match read {
         Ok(Ok(Some(supervisor_id))) => supervisor_id,
         Ok(Ok(None)) => return,

@@ -1347,7 +1347,7 @@ pub(crate) async fn checkpoint_answer(
         (Err(failure), _) => return service_refusal(&failure),
     };
     let read = match dir_of(&bot).map(crate::supervisor_checkpoint::CheckpointStore::new) {
-        Some(store) => tokio::task::spawn_blocking(move || {
+        Some(store) => ferryx_foundation::task::spawn_blocking(move || {
             let newest = store.newest()?;
             let bytes = std::fs::read(store.path_of(&newest.id)).ok()?;
             Some((newest.id, bytes))

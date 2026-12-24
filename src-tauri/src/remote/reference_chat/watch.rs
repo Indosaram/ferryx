@@ -454,7 +454,7 @@ impl ReferenceHistoryWatch {
         if *stop.borrow() {
             return;
         }
-        *slot = Some(runtime.spawn(async move {
+        *slot = Some(runtime.spawn(ferryx_foundation::task::boxed(async move {
             let mut interval = tokio::time::interval(REFERENCE_HISTORY_WATCH_POLL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -470,7 +470,7 @@ impl ReferenceHistoryWatch {
                     }
                 }
             }
-        }));
+        })));
     }
 
     async fn poll_once(&self) -> Vec<ReferenceHistoryEvent> {
