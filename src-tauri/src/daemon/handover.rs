@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::{broadcast, oneshot};
 pub(crate) use ferryx_daemon_client::daemon::handover::HANDOVER_BUSY;
+pub(crate) use ferryx_daemon_client::daemon::handover::COMMIT_DRAIN_DEADLINE;
 
 #[cfg(any(not(unix), test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,9 +117,6 @@ impl HandoverStatus {
         }
     }
 }
-
-/// Bounded wait for in-flight requests to finish before a commit decision is written.
-pub(crate) const COMMIT_DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Bounded wait of a committed v5 predecessor for its CommitHandoverOk to be written (after the
 /// transferred sessions, revocations and the vault writer were released) before it exits.

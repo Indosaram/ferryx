@@ -111,3 +111,5 @@ impl From<super::inventory::InventoryError> for ClientError {
         ServiceError::from(e).into()
     }
 }
+
+pub type Result<T> = std::result::Result<T, ServiceError>;

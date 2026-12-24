@@ -456,13 +456,6 @@ pub(crate) async fn await_handover_result(
     }
 }
 
-/// How long a local write or resize refused with HANDOVER_BUSY is retried. The refusal is given
-/// only while a handover commit is decided, and nothing was written. The commit may hold that
-/// gate for its whole in-flight drain, so a shorter budget would fail keystrokes the commit
-/// would have let through.
-const HANDOVER_BUSY_RETRY_BUDGET: Duration =
-    crate::daemon::handover::COMMIT_DRAIN_DEADLINE.saturating_add(Duration::from_secs(1));
-
 /// Result of [`request_upgrade_via_control`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ControlUpgradeOutcome {

@@ -1930,6 +1930,13 @@ impl SpawnConnectionPool {
 /// A daemon epoch and the capability set its handshake advertised.
 type EpochCapabilities = (u64, Vec<String>);
 
+/// How long a local write or resize refused with HANDOVER_BUSY is retried. The refusal is given
+/// only while a handover commit is decided, and nothing was written. The commit may hold that
+/// gate for its whole in-flight drain, so a shorter budget would fail keystrokes the commit
+/// would have let through.
+pub const HANDOVER_BUSY_RETRY_BUDGET: Duration =
+    crate::daemon::handover::COMMIT_DRAIN_DEADLINE.saturating_add(Duration::from_secs(1));
+
 /// What only a process that may own the daemon supplies: starting one, explaining a silent or
 /// busy one, and upgrading a stale one. The backend implements it and names its client
 /// `DaemonClient<ServerLifecycle>`.

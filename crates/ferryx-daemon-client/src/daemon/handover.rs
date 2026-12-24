@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 
 /// Stable prefix of every refusal produced by the spawn/handover gate: the token
 /// `retain_spawn_owner` returns to a spawn that arrives while a handover is prepared, and
@@ -10,3 +12,6 @@
 /// Every refusal also names the guard identity (the handover status, or the in-flight
 /// spawn count), so a blocked handover is observable instead of a bare token.
 pub const HANDOVER_BUSY: &str = "HANDOVER_BUSY";
+
+/// Bounded wait for in-flight requests to finish before a commit decision is written.
+pub const COMMIT_DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);

@@ -294,8 +294,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-
-pub type Result<T> = std::result::Result<T, ServiceError>;
+pub use ferryx_daemon_client::paired_host::service::Result;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
