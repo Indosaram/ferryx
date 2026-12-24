@@ -4,7 +4,6 @@
   },
   "bundle": {
     "resources": {
-      "../ui/dist": "ui/dist",
       "resources/mhc/payload": "mhc",
       "resources/browser-engine/payload": "browser-engine"
     }

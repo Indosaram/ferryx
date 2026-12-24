@@ -16,7 +16,7 @@ Facts as of 2026-12-08: checked on 2026-12-08 against the T3 Code [README](https
 | Shell | Tauri v2 with the OS webview; terminals parsed by libghostty-vt and drawn by WGPU | Electron desktop app (`electron` 44.10.1 in [package.json](https://github.com/pingdotgg/t3code/blob/main/apps/desktop/package.json)) |
 | Agents | Any CLI agent; status detection ships for <!-- agents:count -->16<!-- /agents:count --> | Claude Code, Codex, OpenCode, Grok Build, Antigravity, Kiro, Pi, Muse Code, fx and any ACP agent ([README](https://github.com/pingdotgg/t3code)) |
 | Worktrees | Managed worktrees at `.ferryx-worktrees/<workspace-id>/<slug>`, jailed to the repository root | Each thread can work in its own worktree ([README](https://github.com/pingdotgg/t3code)); naming not stated by the project |
-| Remote and mobile | Authenticated mobile web client; relay traffic end-to-end encrypted, plaintext refused by default | LAN, Tailscale or the account-based T3 Connect relay ([remote access](https://github.com/pingdotgg/t3code/blob/main/docs/user/remote-access.md)); end-to-end encryption on T3 Connect is not stated by the project |
+| Remote and mobile | Authenticated mobile app; relay traffic end-to-end encrypted, plaintext refused by default | LAN, Tailscale or the account-based T3 Connect relay ([remote access](https://github.com/pingdotgg/t3code/blob/main/docs/user/remote-access.md)); end-to-end encryption on T3 Connect is not stated by the project |
 | License | Ferryx License, source-available; free for individuals and companies under 50 people and USD 5M revenue | MIT for source code; trademarks not included ([README](https://github.com/pingdotgg/t3code)) |
 
 ## Where the two actually differ

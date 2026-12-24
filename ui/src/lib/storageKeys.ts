@@ -50,6 +50,8 @@ export const REMOTE_INSTALLATION_ID_STORAGE_KEY = "ferryx.remote.installation-id
 export const REMOTE_DIRECT_CANDIDATES_PREFIX = "ferryx.remote.directCandidates.";
 /** Pre-rename per-host direct candidate key prefix, still written by the remote app until it moves. */
 export const LEGACY_REMOTE_DIRECT_CANDIDATES_PREFIX = "ferryx_remote_direct_candidates_";
+/** Per-host phone-alert opt-in: `ferryx.remote.phoneAlerts.<hostId>` is present while this phone's push token is registered there. */
+export const REMOTE_PHONE_ALERTS_PREFIX = "ferryx.remote.phoneAlerts.";
 /** Voice dictation vocabulary hints (project and agent names) passed to the recognizer. */
 export const VOICE_DICTIONARY_HINTS_STORAGE_KEY = "ferryx.voice.dictionaryHints";
 /** The agent account the user picked last, preselected the next time an account is chosen. */
@@ -146,6 +148,11 @@ export function remoteDirectCandidatesStorageKey(hostId: string): string {
 /** The pre-rename per-host key: `ferryx_remote_direct_candidates_<hostId>`. */
 export function legacyRemoteDirectCandidatesStorageKey(hostId: string): string {
   return `${LEGACY_REMOTE_DIRECT_CANDIDATES_PREFIX}${hostId}`;
+}
+
+/** The per-host phone-alert opt-in key: `ferryx.remote.phoneAlerts.<hostId>`. */
+export function remotePhoneAlertsStorageKey(hostId: string): string {
+  return `${REMOTE_PHONE_ALERTS_PREFIX}${hostId}`;
 }
 
 /**

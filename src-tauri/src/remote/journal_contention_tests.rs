@@ -279,7 +279,7 @@ async fn journal_writer_preserves_real_machine_socket_attachment() {
                 String::from_utf8_lossy(&output)
             );
         }
-        assert!(client.get(format!("http://{address}/health")).send().await.unwrap().status().is_success());
+        assert!(client.get(format!("http://{address}/api/v1/health")).send().await.unwrap().status().is_success());
         socket.close(None).await.unwrap();
         assert!(owner.terminal_service().get_session(id).is_some());
         eprintln!("A09_SOCKET writer_held=true attached_exact_owner=true real_pty_echo=true independent_http=true detach_preserved_pty=true");
@@ -502,7 +502,7 @@ async fn contention(mutation: bool, revoke: bool, expire: bool) {
         // Then the gateway's single executor must still serve independent HTTP.
         // The watchdog runs on a different runtime, so a blocked gateway cannot
         // prevent this bounded latency assertion from firing.
-        let health = client.get(format!("http://{address}/health"))
+        let health = client.get(format!("http://{address}/api/v1/health"))
             .timeout(Duration::from_millis(500)).send().await;
         assert!(health.is_ok(), "journal mutex blocked unrelated HTTP executor: {health:?}");
         eprintln!("JOURNAL_CONTENTION mutation={mutation} independent_http_responded=true");

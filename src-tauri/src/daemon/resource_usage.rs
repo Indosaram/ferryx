@@ -49,7 +49,7 @@ pub struct ProcessListSnapshot {
     pub total_count: u32,
     pub truncated: bool,
     pub processes: Vec<ProcessResourceInfo>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub unavailable: Vec<String>,
 }
 
@@ -339,24 +339,8 @@ impl ResourceSampler {
                 })
             })
             .collect();
-        list.sort_by(|left, right| {
-            right
-                .resident_bytes
-                .cmp(&left.resident_bytes)
-                .then_with(|| {
-                    let r_cpu = right.cpu_percent.unwrap_or(-1.0);
-                    let l_cpu = left.cpu_percent.unwrap_or(-1.0);
-                    r_cpu.total_cmp(&l_cpu)
-                })
-                .then_with(|| left.pid.cmp(&right.pid))
-        });
         let total_count = list.len() as u32;
-        let truncated = if session_filter.is_none() && list.len() > MAX_REPORTED_PROCESSES {
-            list.truncate(MAX_REPORTED_PROCESSES);
-            true
-        } else {
-            false
-        };
+        let truncated = truncate_process_list(&mut list, MAX_REPORTED_PROCESSES);
         ProcessListSnapshot {
             sampled_at_ms: wall_time_ms(),
             platform: std::env::consts::OS.to_string(),
@@ -729,7 +713,8 @@ fn apply_process_cpu_deltas(state: &mut SampleState, rows: &mut [ProcessRow], no
         {
             let same_identity = match (previous_start, row.started_at) {
                 (Some(prev), Some(curr)) => prev == curr,
-                _ => true,
+                (None, None) => true,
+                _ => false,
             };
             if same_identity {
                 match cpu_time_ns.checked_sub(previous_ns) {
@@ -769,6 +754,66 @@ pub fn sanitize_host_name(raw: &str) -> String {
     strip_control_and_bidi(raw)
 }
 
+/// Sorts `processes` by resident memory descending, then CPU descending, then PID ascending,
+/// and caps the slice at `max_rows` while reserving room for active CPU consumers (>= 0.5%) and
+/// Ferryx session processes so runaway low-RSS workers are not hidden on >1,000-process hosts.
+pub(crate) fn truncate_process_list(
+    processes: &mut Vec<ProcessResourceInfo>,
+    max_rows: usize,
+) -> bool {
+    let cmp_rows = |left: &ProcessResourceInfo, right: &ProcessResourceInfo| {
+        right
+            .resident_bytes
+            .cmp(&left.resident_bytes)
+            .then_with(|| {
+                let r_cpu = right.cpu_percent.unwrap_or(-1.0);
+                let l_cpu = left.cpu_percent.unwrap_or(-1.0);
+                r_cpu.total_cmp(&l_cpu)
+            })
+            .then_with(|| left.pid.cmp(&right.pid))
+    };
+    processes.sort_by(cmp_rows);
+    if processes.len() <= max_rows {
+        return false;
+    }
+    let is_priority = |p: &ProcessResourceInfo| {
+        p.session_id.is_some() || p.cpu_percent.is_some_and(|cpu| cpu >= 0.5)
+    };
+    let tail = processes.split_off(max_rows);
+    let mut promoted: Vec<ProcessResourceInfo> =
+        tail.into_iter().filter(|p| is_priority(p)).collect();
+    if !promoted.is_empty() {
+        promoted.sort_by(|left, right| {
+            let r_cpu = right.cpu_percent.unwrap_or(-1.0);
+            let l_cpu = left.cpu_percent.unwrap_or(-1.0);
+            right
+                .session_id
+                .is_some()
+                .cmp(&left.session_id.is_some())
+                .then_with(|| r_cpu.total_cmp(&l_cpu))
+                .then_with(|| left.pid.cmp(&right.pid))
+        });
+        let reserve = (max_rows / 4).max(1);
+        promoted.truncate(reserve);
+        // Replace the lowest-RSS non-priority entries at the end of `processes`.
+        let mut replace_idx = processes.len();
+        for candidate in promoted {
+            while replace_idx > 0 && is_priority(&processes[replace_idx - 1]) {
+                replace_idx -= 1;
+            }
+            if replace_idx == 0 {
+                break;
+            }
+            replace_idx -= 1;
+            processes[replace_idx] = candidate;
+        }
+        processes.sort_by(cmp_rows);
+    }
+    true
+}
+
+const MAX_PROCESS_NAME_CHARS: usize = 128;
+
 /// Strips control/bidi characters and any leading filesystem path from a process name, keeping
 /// non-path slashes such as Linux kernel thread names (`kworker/0:1`).
 pub fn sanitize_process_name(raw: &str) -> String {
@@ -790,11 +835,12 @@ pub fn sanitize_process_name(raw: &str) -> String {
         candidate
     };
     let base = base.trim();
-    if is_shell_wrapper(base) {
-        base.trim_start_matches('-').to_owned()
+    let cleaned = if is_shell_wrapper(base) {
+        base.trim_start_matches('-')
     } else {
-        base.to_owned()
-    }
+        base
+    };
+    cleaned.chars().take(MAX_PROCESS_NAME_CHARS).collect()
 }
 
 fn looks_like_path(value: &str) -> bool {
@@ -1518,6 +1564,24 @@ mod platform {
                             _ => Err(KillProcessError::NotFound { pid }),
                         };
                     }
+                    // Fail closed if the process exists (e.g. recycled PID or hidepid /proc):
+                    // re-read `/proc/{pid}/stat` once to verify identity and never fall through
+                    // to SIGKILL unverified.
+                    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                        Ok(text) => {
+                            let stat =
+                                parse_proc_pid_stat(&text).ok_or_else(|| KillProcessError::Io {
+                                    pid,
+                                    message: "failed to parse process stat".to_string(),
+                                })?;
+                            if stat.start_ticks != expected {
+                                return Err(KillProcessError::IdentityMismatch { pid });
+                            }
+                        }
+                        Err(_) => {
+                            return Err(KillProcessError::IdentityMismatch { pid });
+                        }
+                    }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
                     return Err(KillProcessError::PermissionDenied { pid });
@@ -1979,7 +2043,6 @@ mod platform {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::Foundation::{
         GetLastError, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, INVALID_HANDLE_VALUE,
-        STILL_ACTIVE,
     };
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -1991,7 +2054,7 @@ mod platform {
     };
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, GetProcessTimes, GetSystemTimes, OpenProcess, TerminateProcess,
+        GetProcessTimes, GetSystemTimes, OpenProcess, TerminateProcess,
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
     };
 
@@ -2047,7 +2110,7 @@ mod platform {
                     message: format!("GetProcessTimes failed with Win32 error {code}"),
                 });
             }
-            if filetime(creation) != expected {
+            if filetime_to_unix_micros(filetime(creation)) != expected {
                 return Err(KillProcessError::IdentityMismatch { pid });
             }
         }
@@ -2057,10 +2120,24 @@ mod platform {
         }
         let code = unsafe { GetLastError() };
         if code == ERROR_ACCESS_DENIED {
-            let mut exit_code = 0u32;
-            // SAFETY: valid process handle and out-pointer.
-            if unsafe { GetExitCodeProcess(handle.as_raw_handle(), &mut exit_code) } != 0
-                && exit_code != STILL_ACTIVE as u32
+            // Check process exit timestamp rather than STILL_ACTIVE (259), which collides with a
+            // real process exiting with code 259 or mid-teardown.
+            let zero = FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            };
+            let (mut creation, mut exit, mut kernel, mut user) = (zero, zero, zero, zero);
+            // SAFETY: valid process handle and four valid out-pointers.
+            if unsafe {
+                GetProcessTimes(
+                    handle.as_raw_handle(),
+                    &mut creation,
+                    &mut exit,
+                    &mut kernel,
+                    &mut user,
+                )
+            } != 0
+                && filetime(exit) != 0
             {
                 return Err(KillProcessError::NotFound { pid });
             }
@@ -2104,6 +2181,13 @@ mod platform {
 
     fn filetime(value: FILETIME) -> u64 {
         (u64::from(value.dwHighDateTime) << 32) | u64::from(value.dwLowDateTime)
+    }
+
+    /// Converts a Windows 100-ns FILETIME (since 1601-01-01 UTC) to Unix epoch microseconds
+    /// (~51 bits, fitting losslessly in JS IEEE-754 `Number.MAX_SAFE_INTEGER` until year 2255).
+    fn filetime_to_unix_micros(ft: u64) -> u64 {
+        const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
+        ft.saturating_sub(WINDOWS_TO_UNIX_EPOCH_100NS) / 10
     }
 
     pub(super) fn cpu_counters() -> Option<CpuCounters> {
@@ -2229,7 +2313,7 @@ mod platform {
                 &mut user,
             )
         } != 0)
-            .then(|| filetime(creation));
+            .then(|| filetime_to_unix_micros(filetime(creation)));
         Some((ws, started_at))
     }
 }
@@ -3156,8 +3240,8 @@ SReclaimable:     100000 kB
     #[test]
     fn kill_process_verifies_identity_and_force_kills_spawned_child() {
         let mut child = if cfg!(windows) {
-            std::process::Command::new("cmd")
-                .args(["/C", "ping -n 60 127.0.0.1 >nul"])
+            std::process::Command::new("powershell")
+                .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 60"])
                 .spawn()
                 .expect("spawn child")
         } else {
@@ -3168,7 +3252,17 @@ SReclaimable:     100000 kB
         };
         let pid = child.id();
         let sampler = ResourceSampler::new();
-        let snapshot = sampler.sample_processes(&[], None, &[]);
+        // Attribute the spawned child to a probe session so the test stays deterministic even on
+        // hosts running >1,000 higher-RSS processes.
+        let probe = SessionProbe {
+            session_id: "test-kill-child".to_string(),
+            worktree_path: None,
+            pid: Some(pid),
+        };
+        let snapshot = sampler.sample_processes(&[probe], Some("test-kill-child"), &[]);
+        // Verify JSON always includes `"unavailable": []` (never omitted when empty).
+        let encoded = serde_json::to_value(&snapshot).unwrap();
+        assert!(encoded["unavailable"].is_array());
         let entry = snapshot
             .processes
             .iter()
@@ -3179,6 +3273,8 @@ SReclaimable:     100000 kB
         let started_at = entry
             .started_at
             .expect("spawned child must have started_at");
+        // Must fit losslessly in IEEE-754 JS Number.MAX_SAFE_INTEGER (2^53 - 1).
+        assert!(started_at <= 9_007_199_254_740_991);
 
         assert_eq!(
             kill_process(pid, Some(started_at.wrapping_add(1)), &[]),

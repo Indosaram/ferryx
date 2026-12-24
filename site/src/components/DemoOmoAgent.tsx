@@ -90,15 +90,15 @@ export function DemoOmoAgent() {
   }, [revealed]);
 
   return (
-    <div className="absolute inset-0 flex flex-col bg-[#0a0a0a] font-mono text-[12px] leading-[1.55] text-zinc-300">
+    <div className="absolute inset-0 flex flex-col bg-terminal font-mono text-[12px] leading-[1.55] text-zinc-200">
       <div ref={transcriptRef} className="min-h-0 flex-1 space-y-1 overflow-hidden px-3 py-2">
-        <div className="flex items-center justify-between text-zinc-400">
-          <span>ferryx daemon • libghostty + wgpu</span>
-          <span className="text-emerald-400/90">4 worktrees</span>
+        <div className="flex items-center justify-between gap-2 text-zinc-400">
+          <span className="truncate">ferryx daemon • libghostty + wgpu</span>
+          <span className="shrink-0 text-emerald-400/90">4 worktrees</span>
         </div>
-        <div className="pb-1 pt-0.5 text-zinc-400">
-          <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-zinc-200">Claude Code</span>
-          <span className="ml-2 text-zinc-400">worktree: main (6794d53)</span>
+        <div className="flex items-center gap-2 pb-1 pt-0.5 text-zinc-400">
+          <span className="shrink-0 rounded bg-white/10 px-1.5 py-0.5 text-zinc-100">Claude Code</span>
+          <span className="truncate text-zinc-400">worktree: main (6794d53)</span>
         </div>
         {slices.map(({ segment, shown }, index) =>
           shown > 0 ? <SegmentLine key={index} segment={segment} shown={shown} /> : null,
@@ -109,7 +109,7 @@ export function DemoOmoAgent() {
       </div>
 
       <div className="shrink-0 px-3 pb-2">
-        <div className="border-t border-zinc-800" />
+        <div className="border-t border-border" />
         <div className="flex items-center gap-2 py-1.5">
           <span className="text-emerald-400">❯</span>
           {streaming ? (
@@ -118,7 +118,7 @@ export function DemoOmoAgent() {
             <span className="inline-block h-[14px] w-[7px] animate-pulse bg-zinc-400/80" />
           )}
         </div>
-        <div className="border-t border-zinc-800" />
+        <div className="border-t border-border" />
         <div className="flex items-center justify-between pt-1.5 text-[12px] text-zinc-400">
           <span>
             ~/code/ferryx • {tokens}/200K ({((tokens / 200000) * 100).toFixed(1)}%)

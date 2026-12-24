@@ -71,7 +71,6 @@ import {
   retryDictationDispatch,
   type DictationSubmit,
 } from "../chat/useMultiDictation";
-import { isLoopbackHostname, shouldProbeCookieSession } from "../cookieAuth";
 import { backendSessionId, parseDecisionLink } from "../decisionDeepLink";
 import { PhoneFleetView, type PhoneFleetHost } from "../home/PhoneFleetView";
 import {
@@ -498,17 +497,6 @@ describe("bounded reads and redacted diagnostics", () => {
     );
     for (const leaked of ["482913", "tok-1", "frag", "abc.def"]) expect(text).not.toContain(leaked);
     expect(text).toContain("20261210");
-  });
-
-  it("probes a cookie session only on a loopback page with no stored credential", () => {
-    expect(["127.0.0.1", "::1", "[::1]"].every(isLoopbackHostname)).toBe(true);
-    expect(["localhost", "127.0.0.2", "relay.example.com"].some(isLoopbackHostname)).toBe(false);
-    const base = { hostname: "127.0.0.1", pageIsRelay: false, hasStoredDeviceToken: false, hasStoredAccountToken: false };
-    expect(shouldProbeCookieSession(base)).toBe(true);
-    expect(shouldProbeCookieSession({ ...base, hostname: "relay.example.com" })).toBe(false);
-    expect(shouldProbeCookieSession({ ...base, pageIsRelay: true })).toBe(false);
-    expect(shouldProbeCookieSession({ ...base, hasStoredDeviceToken: true })).toBe(false);
-    expect(shouldProbeCookieSession({ ...base, hasStoredAccountToken: true })).toBe(false);
   });
 });
 

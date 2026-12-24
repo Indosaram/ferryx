@@ -197,7 +197,6 @@ hyper-util = { version = "0.1", features = ["tokio", "server", "service"] }
 tokio-tungstenite = { version = "0.29.0", features = ["rustls-tls-webpki-roots"] }
 socket2 = { version = "0.6", features = ["all"] }
 memchr = "2"
-mime_guess = "2.0"
 tower-http = { version = "0.7", features = ["cors", "trace"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
 url = "2"
@@ -271,16 +270,9 @@ str0m = { version = "=0.26.0", default-features = false, features = ["rust-crypt
 # enable their aws-lc defaults.
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12", "logging"] }
 rustls-acme = { version = "=0.15.4", default-features = false, features = ["ring", "webpki-roots"] }
-# Phone push (remote/push.rs): VAPID signing and RFC 8291 aes128gcm payload encryption. Exact
-# versions reviewed for the scope push harness (src/ferryx_scope/push/harness). web-push without
-# its isahc/hyper clients: requests go out through the reqwest client above. jwt-simple on its
-# pure-Rust (RustCrypto p256) backend instead of BoringSSL. web-push enables ece's default OpenSSL
-# backend, the only one ece ships, so OpenSSL is vendored and linked statically: a release must
-# not depend on a Homebrew or system libssl, and Windows MSVC has none.
-web-push = { version = "=0.11.0", default-features = false }
-ece = "=2.3.1"
+# APNs provider tokens (remote/apns.rs): jwt-simple on its pure-Rust (RustCrypto p256) backend
+# instead of BoringSSL.
 jwt-simple = { version = "=0.12.11", default-features = false, features = ["pure-rust"] }
-openssl = { version = "=0.10.81", features = ["vendored"] }
 
 
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]

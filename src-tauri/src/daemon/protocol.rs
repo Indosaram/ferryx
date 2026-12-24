@@ -154,13 +154,11 @@ pub const RESOURCE_PRESSURE_V1: &str = "resourcePressureV1";
 pub const WORKTREE_CUSTODY_V1: &str = "worktreeCustodyV1";
 /// Worktree landing (merge back into the base branch).
 pub const WORKTREE_LAND_V1: &str = "worktreeLandV1";
-/// Browser login by cookie handoff.
-pub const WEB_LOGIN_COOKIE_V1: &str = "webLoginCookieV1";
 /// Loopback previews of a host's dev servers.
 pub const PREVIEW_LOOPBACK_V1: &str = "previewLoopbackV1";
 
 /// Every team-machine capability, in declaration order.
-pub const TEAM_MACHINE_CAPABILITIES: [&str; 16] = [
+pub const TEAM_MACHINE_CAPABILITIES: [&str; 15] = [
     AGENT_GUARD_V1,
     INBOX_ASK_V1,
     SESSION_TRIAGE_V1,
@@ -175,7 +173,6 @@ pub const TEAM_MACHINE_CAPABILITIES: [&str; 16] = [
     RESOURCE_PRESSURE_V1,
     WORKTREE_CUSTODY_V1,
     WORKTREE_LAND_V1,
-    WEB_LOGIN_COOKIE_V1,
     PREVIEW_LOOPBACK_V1,
 ];
 /// Advertised only while this daemon owns the in-process keyferryx writer lock.

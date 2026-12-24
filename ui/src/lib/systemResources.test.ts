@@ -92,6 +92,8 @@ describe("systemResources", () => {
 
   it("names only the metrics the host could not report", () => {
     expect(unavailableLabel([])).toBeNull();
+    expect(unavailableLabel(undefined)).toBeNull();
+    expect(unavailableLabel(null)).toBeNull();
     expect(unavailableLabel(["cpuUtilization"])).toBe("This host could not report: cpuUtilization");
     expect(unavailableLabel(["disk", "swapTotalBytes"])).toBe(
       "This host could not report: disk, swapTotalBytes",
@@ -114,10 +116,12 @@ describe("systemResources", () => {
     });
   });
 
-  it("treats a missing capability as update-required and anything else as unreachable", async () => {
+  it("treats missing capability as update-required, REPAIR_REQUIRED as repair-required, and anything else as unreachable", async () => {
     const refuse = (error: unknown) => vi.fn(async () => { throw error; });
     await expect(fetchPairedResources(host, refuse({ code: "PAIRED_HOST_CAPABILITY_UNAVAILABLE" })))
       .resolves.toEqual({ status: "update-required" });
+    await expect(fetchPairedResources(host, refuse({ code: "REPAIR_REQUIRED" })))
+      .resolves.toEqual({ status: "repair-required" });
     await expect(fetchPairedResources(host, refuse({ code: "TRANSPORT" }))).resolves.toEqual({ status: "unreachable" });
     await expect(fetchPairedResources(host, refuse("boom"))).resolves.toEqual({ status: "unreachable" });
   });
@@ -316,7 +320,33 @@ describe("systemResources", () => {
     expect(filterAndSortProcesses(rows, "sess-a", "memory").map((p) => p.pid)).toEqual([10]);
   });
 
-  it("formats structured process-kill error codes including nested machineError codes", () => {
+  it("normalizes omitted unavailable field to an empty array across local, paired, and SSH process lists", async () => {
+    const { unavailable: _omit, ...withoutUnavailable } = processSnapshot;
+    await expect(fetchSystemProcesses(null, vi.fn(async () => withoutUnavailable))).resolves.toEqual(processSnapshot);
+    await expect(
+      fetchPairedProcesses(
+        host,
+        null,
+        vi.fn(async () => ({ hostId: "h1", generation: "4", result: { kind: "resourceProcesses", data: withoutUnavailable } })),
+      ),
+    ).resolves.toEqual({ status: "sampled", snapshot: processSnapshot });
+    await expect(fetchSshProcesses({ id: "ssh-1" }, vi.fn(async () => withoutUnavailable))).resolves.toEqual({
+      status: "sampled",
+      snapshot: processSnapshot,
+    });
+  });
+
+  it("classifies UNSUPPORTED as unsupported on paired and SSH process fetches", async () => {
+    const refuse = (error: unknown) => vi.fn(async () => { throw error; });
+    await expect(fetchPairedProcesses(host, null, refuse({ code: "UNSUPPORTED" }))).resolves.toEqual({
+      status: "unsupported",
+    });
+    await expect(fetchSshProcesses({ id: "ssh-1" }, refuse({ code: "UNSUPPORTED" }))).resolves.toEqual({
+      status: "unsupported",
+    });
+  });
+
+  it("formats structured process-kill error codes including nested machineError codes and ambiguous delivery", () => {
     expect(formatProcessKillError({ code: "PROCESS_PROTECTED" })).toContain("protected");
     expect(formatProcessKillError({ code: "PROCESS_NOT_FOUND" })).toContain("no longer running");
     expect(
@@ -326,10 +356,20 @@ describe("systemResources", () => {
       }),
     ).toContain("reused");
     expect(formatProcessKillError({ code: "PERMISSION_DENIED" })).toContain("Permission denied");
+    expect(formatProcessKillError({ code: "FORBIDDEN" })).toContain("not authorized");
+    expect(formatProcessKillError({ code: "UNAUTHORIZED" })).toContain("authorization expired");
+    expect(formatProcessKillError({ code: "TOKEN_EXPIRED" })).toContain("authorization expired");
+    expect(formatProcessKillError({ code: "STALE_GENERATION" })).toContain("changed");
+    expect(formatProcessKillError({ code: "UNSUPPORTED" })).toContain("not supported");
     expect(formatProcessKillError({ code: "DAEMON_UPGRADE_REQUIRED" })).toContain("background service");
     expect(formatProcessKillError({ code: "PAIRED_HOST_CAPABILITY_UNAVAILABLE" })).toContain("Update Ferryx");
     expect(formatProcessKillError({ code: "REPAIR_REQUIRED" })).toContain("Re-pair");
     expect(formatProcessKillError({ code: "HOST_UNAVAILABLE" })).toContain("Could not reach");
+    expect(formatProcessKillError({ code: "HOST_UNAVAILABLE", ambiguous: true })).toContain("may or may not have stopped");
+    expect(formatProcessKillError({ code: "OPERATION_OUTCOME_UNKNOWN" })).toContain("may or may not have stopped");
+    expect(formatProcessKillError({ code: "INTERNAL_ERROR", details: { type: "ambiguousDelivery" } })).toContain(
+      "may or may not have stopped",
+    );
     expect(formatProcessKillError({ code: "UNKNOWN_OTHER", message: "custom error" })).toBe("custom error");
     expect(formatProcessKillError(null)).toBe("Failed to terminate process.");
   });

@@ -183,6 +183,7 @@ describe("relay end-to-end encryption", () => {
     };
     expect(relayE2EState(host, RELAY)).toBe(REPAIR_REQUIRED);
     expect(relayE2EState({ ...host, attachPublicKey: "key", enrollmentEpoch: "7" }, RELAY)).toBe("e2e");
+    expect(relayE2EState({ ...host, attachPublicKey: "key", enrollmentEpoch: "" }, RELAY)).toBe("e2e");
     expect(relayE2EState(host, "http://192.168.1.20:7777")).toBe("direct");
   });
 
@@ -194,6 +195,13 @@ describe("relay end-to-end encryption", () => {
     const failure = remoteFetch(BASE, "/api/v1/sessions");
     await expect(failure).rejects.toBeInstanceOf(RelayRepairRequiredError);
     await expect(failure).rejects.toMatchObject({ code: REPAIR_REQUIRED });
+    // Normalization bypasses (traversal, double-slash, uppercase, percent-encoding, protocol-relative)
+    // must all fail closed without hitting fetch.
+    await expect(remoteFetch(BASE, "/../../api/v1/sessions")).rejects.toBeInstanceOf(RelayRepairRequiredError);
+    await expect(remoteFetch(`${RELAY}/`, "/host/m1/api/v1/sessions")).rejects.toBeInstanceOf(RelayRepairRequiredError);
+    await expect(remoteFetch(RELAY, "//host/m1/api/v1/sessions")).rejects.toBeInstanceOf(RelayRepairRequiredError);
+    await expect(remoteFetch(RELAY, "/HOST/m1/api/v1/sessions")).rejects.toBeInstanceOf(RelayRepairRequiredError);
+    await expect(remoteFetch(RELAY, "/%68ost/m1/api/v1/sessions")).rejects.toBeInstanceOf(RelayRepairRequiredError);
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
@@ -201,6 +209,8 @@ describe("relay end-to-end encryption", () => {
     const fetchSpy = vi.fn();
     vi.stubGlobal("fetch", fetchSpy);
     await expect(remoteSocketTarget(BASE, "/api/v1/events", "device-token")).rejects.toBeInstanceOf(RelayRepairRequiredError);
+    await expect(remoteSocketTarget(BASE, "/../../api/v1/events", "device-token")).rejects.toBeInstanceOf(RelayRepairRequiredError);
+    await expect(remoteSocketTarget(RELAY, "//host/m1/api/v1/events", "device-token")).rejects.toBeInstanceOf(RelayRepairRequiredError);
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 

@@ -222,7 +222,7 @@ export function TabBar({
   const { overrides: shortcutOverrides } = useShortcutOverrides();
   const newTerminalChord = shortcutLabel("tab.newTerminal", isMac, shortcutOverrides);
   // The shell profile menu follows the HOST platform reported by the backend, never
-  // the browser OS: the remote web client can drive a host of a different platform.
+  // the browser OS: the mobile app can drive a host of a different platform.
   // A caller-supplied target host platform (the host the tabs will actually run on)
   // outranks the local one so presets match the target, not the client.
   const effectivePlatform = targetHostPlatform ?? hostPlatform;

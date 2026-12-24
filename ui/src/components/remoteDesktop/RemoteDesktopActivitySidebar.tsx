@@ -124,7 +124,7 @@ export type RemoteDesktopActivitySidebarProps = {
   onSelectHost: (hostId: string | null) => void;
   /**
    * Places this machine in a pane beside the focused terminal. Omitted where the surface is not a
-   * pane host (the remote web client has no pane tree), which hides the action instead of faking it.
+   * pane host (the mobile app has no pane tree), which hides the action instead of faking it.
    */
   onOpenBesideTerminal?: (hostId: string) => void;
 };

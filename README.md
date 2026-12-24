@@ -61,7 +61,7 @@ and points to the source build. It checks the downloaded `ferryx-cli` against th
 - **Sessions that outlive the window.** A headless Rust PTY daemon owns every terminal and snapshots workspace state automatically. Closing the GUI leaves agents running; reopening it reattaches and replays missed output (stopping the daemon or rebooting the host can still end live PTYs). Session survival, memory footprint, throughput, and upgrade behavior are on the [reliability page](https://ferryx.dev/docs/reliability/).
 - **Channel supervisor (Slack & Discord).** The release ships a supervisor that runs agent work from Slack or Discord and checks it before reporting.
 - **Remote machines without SSH.** Pair Linux servers, VPSs, and cloud boxes over an outbound-only relay tunnel: no inbound SSH, open ports, or public IP.
-- **Your phone as a remote.** Sign in on the mobile web client to stream a terminal and steer agents.
+- **Your phone as a remote.** Sign in on the mobile app to stream a terminal and steer agents.
 - **Native rendering.** libghostty-vt parses output and Ferryx's own wgpu pipeline renders it. Tauri v2 on the platform WebView; no Electron.
 - **Splits that fit the work.** Vertical and horizontal splits, pointer-drag resizing, and tabs you can drag into any pane.
 
@@ -327,7 +327,7 @@ Source-available under the [Ferryx License](LICENSE). See the [license FAQ](http
 
 - **Free for:** personal use, education at an accredited school or university, open-source work not paid for by a larger company, non-profits, and companies (with affiliates) having fewer than 50 employees/contractors and less than USD 5M in annual revenue.
 - **Team plan required for:** larger companies using Ferryx for work (per seat, after a 90-day transition period once the Team plan opens).
-- **Self-hosted relay, earlier releases & CLA:** anyone may run `ferryx-relay` free of charge (desktop app, CLI, and clients still follow the company-size rule). Releases before the Ferryx License remain under SUL-1.0. Contributions require signing the [CLA](CLA.md); see [CONTRIBUTING.md](CONTRIBUTING.md).
+- **Self-hosted relay, earlier releases & CLA:** anyone may run `ferryx-relay` free of charge (desktop app, CLI, and mobile app still follow the company-size rule). Releases before the Ferryx License remain under SUL-1.0. Contributions require signing the [CLA](CLA.md); see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Code Signing Policy
 

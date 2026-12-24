@@ -105,16 +105,13 @@ $scratchDir = Join-Path ([System.IO.Path]::GetTempPath()) ("ferryx-test-scratch-
 New-Item -ItemType Directory -Force -Path $scratchDir | Out-Null
 
 try {
-    # Run the actual script in an isolated repository layout, not against the ui/dist
-    # owned by a developer's checkout.
+    # Run the actual script in an isolated repository layout, not against the resources
+    # of a developer's checkout.
     $fixtureRoot = Join-Path $scratchDir "repo"
     $fixtureScripts = Join-Path $fixtureRoot "scripts"
-    $fixtureDist = Join-Path $fixtureRoot "ui/dist"
-    New-Item -ItemType Directory -Force -Path $fixtureScripts, (Join-Path $fixtureDist "assets") | Out-Null
+    New-Item -ItemType Directory -Force -Path $fixtureScripts | Out-Null
     Copy-Item -LiteralPath $buildMsixScript -Destination (Join-Path $fixtureScripts "build-msix.ps1")
     $buildMsixScript = Join-Path $fixtureScripts "build-msix.ps1"
-    [System.IO.File]::WriteAllText((Join-Path $fixtureDist "index.html"), '<html><script src="assets/app.js"></script></html>')
-    [System.IO.File]::WriteAllText((Join-Path $fixtureDist "assets/app.js"), 'window.fixture = 17;')
     $fixtureMhc = Join-Path $fixtureRoot "src-tauri/resources/mhc/payload/x86_64-pc-windows-msvc"
     New-Item -ItemType Directory -Force -Path (Join-Path $fixtureMhc "mhc/skills"), (Join-Path $fixtureMhc "bun") | Out-Null
     [System.IO.File]::WriteAllText((Join-Path $fixtureMhc "fetch.json"), '{"mhc":{},"bun":{}}')
@@ -379,8 +376,6 @@ try {
         $zip = [System.IO.Compression.ZipFile]::OpenRead($expectedMsix)
         try {
             $expectedResources = @{
-                "ui/dist/index.html" = (Join-Path $fixtureDist "index.html")
-                "ui/dist/assets/app.js" = (Join-Path $fixtureDist "assets/app.js")
                 "mhc/x86_64-pc-windows-msvc/mhc/mhc.exe" = (Join-Path $fixtureMhc "mhc/mhc.exe")
                 "mhc/x86_64-pc-windows-msvc/mhc/skills/SKILL.md" = (Join-Path $fixtureMhc "mhc/skills/SKILL.md")
                 "mhc/x86_64-pc-windows-msvc/bun/bun.exe" = (Join-Path $fixtureMhc "bun/bun.exe")
@@ -534,7 +529,7 @@ try {
         } "Packaged manifest Identity ProcessorArchitecture.*does not match expected 'x64'"
     }
 
-    foreach ($relative in @("ui/dist/index.html", "src-tauri/resources/mhc/payload/x86_64-pc-windows-msvc/fetch.json", "src-tauri/resources/mhc/payload/x86_64-pc-windows-msvc/mhc/mhc.exe", "src-tauri/resources/mhc/payload/x86_64-pc-windows-msvc/bun/bun.exe")) {
+    foreach ($relative in @("src-tauri/resources/mhc/payload/x86_64-pc-windows-msvc/fetch.json", "src-tauri/resources/mhc/payload/x86_64-pc-windows-msvc/mhc/mhc.exe", "src-tauri/resources/mhc/payload/x86_64-pc-windows-msvc/bun/bun.exe")) {
         Run-Test "Missing required resource fails before packaging: $relative" {
             $resource = Join-Path $fixtureRoot $relative
             $saved = [System.IO.File]::ReadAllBytes($resource)

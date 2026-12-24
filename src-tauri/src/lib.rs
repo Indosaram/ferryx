@@ -2842,7 +2842,6 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         crate::ipc::agent_accounts::cmd_agent_accounts_set_chain,
         crate::ipc::agent_accounts::cmd_agent_accounts_probe_now,
         crate::ipc::agent_accounts::cmd_agent_accounts_toggle,
-        crate::ipc::web_login::cmd_remote_open_in_browser,
         crate::ipc::worktree_custody::cmd_worktree_checkpoint_create,
         crate::ipc::worktree_custody::cmd_worktree_checkpoint_list,
         crate::ipc::worktree_custody::cmd_worktree_checkpoint_restore,

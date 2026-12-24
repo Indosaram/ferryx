@@ -1,11 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { DesktopActivityBar, MAC_TRAFFIC_LIGHT_OVERHANG } from "@ui/components/activity/DesktopActivityBar";
 import { Sidebar } from "@ui/components/Sidebar";
 import { TerminalSplitView } from "@ui/components/TerminalSplitView";
 import { useWorkspaceRuntime } from "@ui/state/workspaceRuntime";
 import { useWorkspaceStore } from "@ui/state/workspaceStore";
 import { registerProject } from "@ui/lib/tauri";
 import type { RegisteredProject } from "@ui/lib/tauri";
+import type { ActivityMode } from "@ui/lib/sidebarPersistence";
 import { DemoOmoAgent } from "@/components/DemoOmoAgent";
 import type { ActiveAgent, BrowserTab, DirtyState } from "@ui/lib/types";
 import type { ActivitySummary } from "@ui/lib/activity";
@@ -163,7 +165,29 @@ function DemoWindow() {
   // TerminalPane always mounts the native libghostty surface, which stays blank without a
   // Tauri host, so the web demo portals its own surface into that pane element.
   const [terminalHost, setTerminalHost] = useState<HTMLElement | null>(null);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [activityMode, setActivityMode] = useState<ActivityMode>("worktrees");
+  const [sidebarOpen, setSidebarOpen] = useState(() => !isNarrow);
+  const [notice, setNotice] = useState<string | null>(null);
+  const handleActivityModeChange = (next: ActivityMode) => {
+    if (next === "worktrees") {
+      if (activityMode === "worktrees") {
+        setSidebarOpen((open) => !open);
+      } else {
+        setActivityMode("worktrees");
+        setSidebarOpen(true);
+        setNotice(null);
+      }
+      return;
+    }
+    setActivityMode(next);
+    const labels: Record<Exclude<ActivityMode, "worktrees">, string> = {
+      supervisor: "Supervisor fleet control lives in the desktop app.",
+      browser: "Full Chromium browser workspace lives in the desktop app.",
+      remoteDesktop: "Remote Desktop streaming lives in the desktop app.",
+      mail: "Built-in Mail workspace lives in the desktop app.",
+    };
+    setNotice(labels[next]);
+  };
   useEffect(() => {
     const findHost = () => {
       const host = document.querySelector<HTMLElement>('[data-testid="terminal-pane-surface"]');
@@ -198,21 +222,58 @@ function DemoWindow() {
   }, [isNarrow, browser?.url, state.layout]);
   const action = (fn: (...args: any[]) => any) => (...args: any[]) => void Promise.resolve(fn(...args)).catch(reportRuntimeError);
   const mergedAgents = useMemo(() => [...DEMO_ACTIVE_AGENTS, ...store.agents], [store.agents]);
+  const showDesktopRail = !isNarrow;
+  const showSidebarDrawer = showDesktopRail && sidebarOpen;
+  const tabBarLeadingSpacer = isNarrow ? 72 : showSidebarDrawer ? 0 : MAC_TRAFFIC_LIGHT_OVERHANG;
   return <div className="demo-locked-split relative h-[560px] overflow-hidden rounded-[20px] ring-1 ring-line-strong/80 shadow-window bg-background">
-    <div className="flex h-full min-h-0 select-none font-sans text-foreground"><Sidebar open={!isNarrow} projects={projects} activeProjectId={project.workspaceId} worktrees={state.worktrees} statuses={DEMO_WORKTREE_STATUSES} activityByWorktreePath={DEMO_WORKTREE_ACTIVITY} unreadWorktreePaths={DEMO_UNREAD_WORKTREES} agents={mergedAgents} inboxCount={1} activePath={state.activeWorktreePath ?? ""} onSelectWorktree={(w) => void store.ensureTabForWorktree(w)} onCreateWorktree={() => undefined} onOpenCommandPalette={() => undefined} />
-      <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-background"><TerminalSplitView layout={state.layout} sessions={state.sessions} unreadTabIds={state.unreadTabIds} activityByTabId={store.tabActivity} agents={DEMO_AGENTS} defaultAgentId="claude" leadingSpacer={isNarrow ? 72 : 0} onOpenSettings={() => setSettingsOpen(true)} onLaunchAgent={() => { const w = state.worktrees[0]; if (w) void store.openTab(w); }} onActivateTab={store.activateTab} onCloseTab={action(store.closeTab)} onMoveTabToGroup={store.moveTabToGroup} onRenameTab={store.renameTab} onToggleTabPin={store.setTabPinned} onCloseOtherTabs={store.closeOtherTabs} onCloseTabsToRight={store.closeTabsToRight} onCloseTabsToLeft={store.closeTabsToLeft} onSplitPane={() => undefined} onClosePane={() => undefined} onMoveTabToSplit={() => undefined} onSetRatio={store.setPaneRatio} onSetGroupRatio={store.setTabGroupRatio} onSwapPanes={store.swapPanes} onFocusPane={store.focusPane} onAddTab={() => { const w = state.worktrees[0]; if (w) void store.openTab(w); }} onAddBrowserTab={(url) => void store.createBrowserTab(url ?? DEMO_BROWSER_URL)} onNavigateBrowserTab={(id, url) => void store.navigateBrowserTab(id, url)} onReloadBrowserTab={(id) => void store.reloadBrowserTab(id)} /></div>
+    <div className="flex h-full min-h-0 select-none font-sans text-foreground">
+      {showDesktopRail ? (
+        <DesktopActivityBar
+          mode={activityMode}
+          onModeChange={handleActivityModeChange}
+          worktreesBadge={1}
+          sidebarOpen={sidebarOpen}
+          onToggleSidebar={() => setSidebarOpen((open) => !open)}
+          onOpenResources={() => setNotice("System Resources monitor lives in the desktop app.")}
+          onOpenSettings={() => setNotice("Settings live in the desktop app.")}
+          isMac={true}
+        />
+      ) : null}
+      {showSidebarDrawer ? (
+        <Sidebar
+          open={true}
+          view="worktrees"
+          widthMode="worktrees"
+          hideViewTabs
+          hideRailControls
+          isMac={false}
+          trafficLightClearancePx={MAC_TRAFFIC_LIGHT_OVERHANG}
+          projects={projects}
+          activeProjectId={project.workspaceId}
+          worktrees={state.worktrees}
+          statuses={DEMO_WORKTREE_STATUSES}
+          activityByWorktreePath={DEMO_WORKTREE_ACTIVITY}
+          unreadWorktreePaths={DEMO_UNREAD_WORKTREES}
+          agents={mergedAgents}
+          activePath={state.activeWorktreePath ?? ""}
+          onSelectWorktree={(w) => void store.ensureTabForWorktree(w)}
+          onCreateWorktree={() => undefined}
+          onOpenCommandPalette={() => undefined}
+        />
+      ) : null}
+      <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-background"><TerminalSplitView layout={state.layout} sessions={state.sessions} unreadTabIds={state.unreadTabIds} activityByTabId={store.tabActivity} agents={DEMO_AGENTS} defaultAgentId="claude" leadingSpacer={tabBarLeadingSpacer} onOpenSettings={() => setNotice("Settings live in the desktop app.")} onLaunchAgent={() => { const w = state.worktrees[0]; if (w) void store.openTab(w); }} onActivateTab={store.activateTab} onCloseTab={action(store.closeTab)} onMoveTabToGroup={store.moveTabToGroup} onRenameTab={store.renameTab} onToggleTabPin={store.setTabPinned} onCloseOtherTabs={store.closeOtherTabs} onCloseTabsToRight={store.closeTabsToRight} onCloseTabsToLeft={store.closeTabsToLeft} onSplitPane={() => undefined} onClosePane={() => undefined} onMoveTabToSplit={() => undefined} onSetRatio={store.setPaneRatio} onSetGroupRatio={store.setTabGroupRatio} onSwapPanes={store.swapPanes} onFocusPane={store.focusPane} onAddTab={() => { const w = state.worktrees[0]; if (w) void store.openTab(w); }} onAddBrowserTab={(url) => void store.createBrowserTab(url ?? DEMO_BROWSER_URL)} onNavigateBrowserTab={(id, url) => void store.navigateBrowserTab(id, url)} onReloadBrowserTab={(id) => void store.reloadBrowserTab(id)} /></div>
     </div>
-    {/* The desktop window gets native macOS controls; the sidebar (mobile: the tab strip's
-       leading spacer) reserves a 72px pad, and the demo draws the lights into it. */}
+    {/* The desktop window gets native macOS controls; the rail clears the 36px titlebar strip
+       and the drawer/tab strip clears the remaining horizontal overhang. */}
     <div className="pointer-events-none absolute left-0 top-0 z-30 flex h-titlebar items-center gap-2 pl-3.5">
       <i className="h-3 w-3 rounded-full bg-[#ff5f57]" />
       <i className="h-3 w-3 rounded-full bg-[#febc2e]" />
       <i className="h-3 w-3 rounded-full bg-[#28c840]" />
     </div>
-    {settingsOpen ? (
-      <div className="absolute inset-x-0 bottom-0 flex items-center justify-between gap-3 border-t border-border bg-card px-4 py-2 text-xs text-muted-foreground">
-        <span>Settings live in the desktop app.</span>
-        <button type="button" onClick={() => setSettingsOpen(false)} className="inline-flex min-h-11 items-center rounded px-3 text-foreground hover:bg-accent">Dismiss</button>
+    {notice ? (
+      <div className="absolute inset-x-0 bottom-0 z-30 flex items-center justify-between gap-3 border-t border-border bg-card px-4 py-2 text-xs text-muted-foreground">
+        <span>{notice}</span>
+        <button type="button" onClick={() => setNotice(null)} className="inline-flex min-h-11 items-center rounded px-3 text-foreground hover:bg-accent">Dismiss</button>
       </div>
     ) : null}
     {terminalHost ? createPortal(<DemoOmoAgent />, terminalHost) : null}
