@@ -924,6 +924,36 @@ def finish(rig):
             need(not work["crossed"], "%s: %s" % (host.name, work))
 
 
+def first_moves(args):
+    """The first move of `default` to c, each time from new homes and a new relay store."""
+    outcomes = []
+    for turn in range(1, args.first_moves + 1):
+        rig = Rig(load_config(args.config, args.set), args.log)
+        rig.say("FIRST MOVE %d of %d, %s" % (turn, args.first_moves, " ".join(sys.argv[1:])))
+        steps(rig)
+
+        @rig.step("first-move", "a gives `default` to c for the first time", ["sync-ready"])
+        def _(rig):
+            a, c = rig.machine("a"), rig.machine("c")
+            started = time.monotonic()
+            moved = a.cli("supervisor", "bots", "move", "default", "--to", c.id, "--json", ok=False)
+            rig.measured("the first move answered after %.1f s" % (time.monotonic() - started), moved)
+            need(moved["_rc"] == 0, "the first move failed: %s" % moved)
+            rig.until("c holds default and runs it", lambda: holder(c, "default") == c.id and role(c) == ("holder", True), 200)
+
+        rig.step("unharmed", "the owner's daemons run on and his memory lost and gained nothing", ["baseline"])(finish)
+        try:
+            rig.run_steps({"binaries", "baseline", "relay", "enroll", "start", "host", "sync-ready", "first-move", "unharmed"})
+        finally:
+            rig.clean()
+        outcomes.append(" ".join(part for part in (rig.results["first-move"][0], rig.results["first-move"][2]) if part))
+    for turn, outcome in enumerate(outcomes, 1):
+        rig.say("  first move %d: %s" % (turn, outcome))
+    passed = sum(outcome == "PASS" for outcome in outcomes)
+    rig.say("FIRST MOVES %d of %d held" % (passed, len(outcomes)))
+    return 0 if passed == len(outcomes) else 1
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", required=True)
@@ -931,7 +961,10 @@ def main():
     parser.add_argument("--log", required=True)
     parser.add_argument("--only", help="run these steps only, by name; the others are reported as not run")
     parser.add_argument("--keep", action="store_true", help="leave the machines running for a look; the next run stops them")
+    parser.add_argument("--first-moves", type=int, metavar="N", help="only repeats the first move of `default` to c, N times from a fresh start")
     args = parser.parse_args()
+    if args.first_moves:
+        sys.exit(first_moves(args))
     rig = Rig(load_config(args.config, args.set), args.log)
     rig.say("RUN %s of %s" % (rig.run, " ".join(sys.argv[1:])))
     steps(rig)
