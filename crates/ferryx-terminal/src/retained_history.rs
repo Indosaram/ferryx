@@ -579,13 +579,13 @@ pub fn query_spans(bytes: &[u8]) -> Vec<(usize, usize)> {
 /// Sequence resumes belong to an existing parser, even when the snapshot reports a gap.
 /// Only an explicitly full reconstruction can discard an evicted UTF-8 head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReplayCleanup {
+pub enum ReplayCleanup {
     Full { head_evicted: bool },
     Delta,
 }
 
 impl ReplayCleanup {
-    pub(crate) fn for_request(after_sequence: Option<u64>, start_sequence: Option<u64>) -> Self {
+    pub fn for_request(after_sequence: Option<u64>, start_sequence: Option<u64>) -> Self {
         match after_sequence {
             Some(_) => Self::Delta,
             None => Self::Full {
@@ -596,7 +596,7 @@ impl ReplayCleanup {
 }
 
 /// Returns cleaned bytes and `(original_start, removed_len)` spans for offset remapping.
-pub(crate) fn clean_replay_bytes(
+pub fn clean_replay_bytes(
     bytes: &[u8],
     cleanup: ReplayCleanup,
 ) -> (Vec<u8>, Vec<(usize, usize)>) {

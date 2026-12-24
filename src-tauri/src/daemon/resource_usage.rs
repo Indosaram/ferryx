@@ -537,13 +537,7 @@ pub fn admission_reading(disk_path: &Path) -> AdmissionReading {
     admission_from(memory, disk_free_bytes)
 }
 
-/// This machine's physical memory, read once per process (`hw.memsize`, `/proc/meminfo`
-/// `MemTotal`, `GlobalMemoryStatusEx`); `None` where it cannot be read. A kernel query or a
-/// procfs read, never disk I/O, so it is safe on any thread.
-pub fn physical_memory_bytes() -> Option<u64> {
-    static TOTAL: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    *TOTAL.get_or_init(platform::physical_memory)
-}
+pub use ferryx_terminal::preferences::physical_memory_bytes;
 
 fn admission_from(memory: MemoryReading, disk_free_bytes: Option<u64>) -> AdmissionReading {
     let memory_available_bytes = match (memory.total_bytes, memory.used_bytes) {
@@ -1445,12 +1439,6 @@ fn unix_disk_usage(path: &Path) -> (Option<u64>, Option<u64>) {
 mod platform {
     use super::*;
 
-    pub(super) fn physical_memory() -> Option<u64> {
-        std::fs::read_to_string("/proc/meminfo")
-            .ok()
-            .and_then(|text| parse_meminfo(&text).total_bytes)
-    }
-
     pub(super) fn admission(disk_path: &Path) -> (MemoryReading, (Option<u64>, Option<u64>)) {
         let memory = std::fs::read_to_string("/proc/meminfo")
             .map(|text| parse_meminfo(&text))
@@ -1617,10 +1605,6 @@ mod platform {
             }
             info
         })
-    }
-
-    pub(super) fn physical_memory() -> Option<u64> {
-        sysctl_value::<u64>(c"hw.memsize")
     }
 
     pub(super) fn admission(disk_path: &Path) -> (MemoryReading, (Option<u64>, Option<u64>)) {
@@ -2072,10 +2056,6 @@ mod platform {
         })
     }
 
-    pub(super) fn physical_memory() -> Option<u64> {
-        memory().0.total_bytes
-    }
-
     pub(super) fn admission(disk_path: &Path) -> (MemoryReading, (Option<u64>, Option<u64>)) {
         (memory().0, disk_usage(disk_path))
     }
@@ -2250,10 +2230,6 @@ mod platform {
             pid,
             message: "process termination is unsupported on this platform".to_string(),
         })
-    }
-
-    pub(super) fn physical_memory() -> Option<u64> {
-        None
     }
 
     pub(super) fn admission(_: &Path) -> (MemoryReading, (Option<u64>, Option<u64>)) {

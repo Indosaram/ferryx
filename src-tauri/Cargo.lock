@@ -3419,6 +3419,7 @@ dependencies = [
  "ferryx-rd-proto",
  "ferryx-rd-render",
  "ferryx-remote-chat",
+ "ferryx-terminal",
  "ferryx-terminal-types",
  "ferryx-vault",
  "flate2",
@@ -4004,6 +4005,33 @@ version = "0.1.0"
 dependencies = [
  "ferryx-fxsh",
  "xxhash-rust",
+]
+
+[[package]]
+name = "ferryx-terminal"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "ferryx-agent-detect",
+ "ferryx-core",
+ "ferryx-foundation",
+ "ferryx-native-vt",
+ "ferryx-ptykeeper",
+ "ferryx-terminal-types",
+ "futures-util",
+ "libc",
+ "memchr",
+ "parking_lot",
+ "portable-pty",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

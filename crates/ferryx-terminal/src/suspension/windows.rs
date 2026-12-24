@@ -76,12 +76,12 @@ fn verified(
 }
 
 fn actuate_stop(pid: u32) -> Result<(), SuspensionError> {
-    crate::terminal::session::windows_suspend::suspend_process(pid)
+    crate::session::windows_suspend::suspend_process(pid)
         .map_err(|message| platform_failure("NtSuspendProcess", message))
 }
 
 fn actuate_resume(pid: u32) -> Result<(), SuspensionError> {
-    crate::terminal::session::windows_suspend::resume_process(pid)
+    crate::session::windows_suspend::resume_process(pid)
         .map_err(|message| platform_failure("NtResumeProcess", message))
 }
 

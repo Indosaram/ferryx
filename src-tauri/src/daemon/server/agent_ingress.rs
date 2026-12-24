@@ -452,15 +452,9 @@ pub(super) struct MachineIdentityProbe {
     pub(super) finished: bool,
 }
 
-/// Name of the rendezvous record the non-unix ingress publishes beside its socket: the loopback
-/// port on the first line, the bearer token a pane must present on the second.
-pub(super) const AGENT_STATE_RENDEZVOUS_FILE: &str = "agent-state.rendezvous";
-
-/// Runtime record carrying the non-unix ingress endpoint. `apply_agent_state_tcp_env` reads
-/// exactly this path as a pane spawns.
-pub fn get_agent_state_rendezvous_path() -> PathBuf {
-    get_runtime_dir().join(AGENT_STATE_RENDEZVOUS_FILE)
-}
+#[cfg(any(not(unix), test))]
+pub(super) use ferryx_terminal::pty::AGENT_STATE_RENDEZVOUS_FILE;
+pub use ferryx_terminal::pty::get_agent_state_rendezvous_path;
 
 /// Publishes the ingress endpoint as one record renamed into place: a reader can never observe
 /// this boot's port beside a previous boot's token, or the reverse.

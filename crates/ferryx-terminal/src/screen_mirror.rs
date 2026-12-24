@@ -16,8 +16,8 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tokio::sync::Notify;
 
-use crate::terminal::program_status::{ProgramStatusRecords, ProgramStatusSummary};
-use crate::terminal::program_status_ingest::{
+use crate::program_status::{ProgramStatusRecords, ProgramStatusSummary};
+use crate::program_status_ingest::{
     apply_event, next_revision, ProgramStatusChange, ProgramStatusIngest,
 };
 use ferryx_native_vt::{
@@ -27,7 +27,7 @@ use ferryx_native_vt::{
 /// Rows of history the mirror keeps above the screen. Bounds both memory and the size of the
 /// reconstruction that a full attach and a handover carry. The reference-chat screen cache bounds
 /// its reconstructions with the same row count (`RemoteTerminalMirror::for_screen_reads`).
-pub(crate) const MIRROR_SCROLLBACK_LINES: usize = 2_000;
+pub const MIRROR_SCROLLBACK_LINES: usize = 2_000;
 /// The mirror never reports pixels; any non-zero cell size satisfies the parser.
 const CELL_WIDTH_PX: u32 = 8;
 const CELL_HEIGHT_PX: u32 = 16;
@@ -523,7 +523,7 @@ impl ScreenMirror {
         self.terminal.scrollback_rows()
     }
 
-    pub(crate) fn set_grid_history_unlimited(&mut self) -> Result<(), NativeTerminalError> {
+    pub fn set_grid_history_unlimited(&mut self) -> Result<(), NativeTerminalError> {
         self.terminal.set_scrollback_limit_lines(None)
     }
 
@@ -652,25 +652,6 @@ mod tests {
         assert_ne!(initial.generation, changed.generation);
         mirror.resize(60, 12);
         assert_ne!(changed.epoch, mirror.grid_frame(0).unwrap().epoch);
-    }
-
-    #[test]
-    fn grid_export_invalidates_baselines_after_seed_and_replay() {
-        let mut mirror = ScreenMirror::new(80, 24).unwrap();
-        mirror.feed(b"seed contents");
-        let before = mirror.grid_frame(0).unwrap();
-        let mut subscriber = crate::remote::mirror::GridSubscriber::new(80, 24);
-        subscriber.frame(before.clone());
-        let seed = mirror.seed().unwrap();
-        let mut restored = ScreenMirror::from_seed(&seed).unwrap();
-        let after = restored.grid_frame(0).unwrap();
-        assert_ne!(before.epoch, after.epoch);
-        assert!(matches!(
-            subscriber.frame(after),
-            crate::remote::protocol::RemoteGridFrame::Grid { .. }
-        ));
-        mirror.feed_replay(b"\r\nreplay");
-        assert_ne!(before.epoch, mirror.grid_frame(0).unwrap().epoch);
     }
 
     #[test]

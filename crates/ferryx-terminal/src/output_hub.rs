@@ -25,7 +25,7 @@ const RESIZE_LEDGER_CAPACITY: usize = 4096;
 const BUDGET_ENFORCE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 /// Overshoot past a ceiling or the daemon budget that is enforced immediately, not deferred.
 const BUDGET_ENFORCE_SLACK_BYTES: usize = 1024 * 1024;
-pub(crate) type ExitStatusSlot = Arc<RwLock<Option<i32>>>;
+pub type ExitStatusSlot = Arc<RwLock<Option<i32>>>;
 
 /// Output after which the screen holds nothing drawn earlier: a full reset (RIS), an erase of
 /// the whole display (ED 2), or entering the alternate screen, which starts blank.
@@ -58,7 +58,7 @@ fn resets_whole_screen(bytes: &[u8]) -> bool {
 /// returns it verbatim, so a successor daemon of this generation can be handed a blob a
 /// predecessor of the previous generation produced; refusing the number array would strand that
 /// recovery point. The array arm is read-only legacy and nothing writes it any more.
-pub(crate) mod compact_bytes {
+pub mod compact_bytes {
     use base64::display::Base64Display;
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine as _;
@@ -109,19 +109,19 @@ pub(crate) mod compact_bytes {
 
     /// For [`super::OutputChunk::bytes`], which is shared so the buffer, the sequence broadcast and
     /// every subscriber point at one allocation.
-    pub(crate) mod as_bytes {
+    pub mod as_bytes {
         use super::{read, write};
         use bytes::Bytes;
         use serde::{Deserializer, Serializer};
 
-        pub(crate) fn serialize<S: Serializer>(
+        pub fn serialize<S: Serializer>(
             bytes: &Bytes,
             serializer: S,
         ) -> Result<S::Ok, S::Error> {
             write(bytes, serializer)
         }
 
-        pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        pub fn deserialize<'de, D: Deserializer<'de>>(
             deserializer: D,
         ) -> Result<Bytes, D::Error> {
             read(deserializer).map(Bytes::from)
@@ -153,7 +153,7 @@ pub type SegmentedHistory = (
     Option<u64>,
     Option<ReplayGap>,
 );
-pub(crate) type RangedHistory = (
+pub type RangedHistory = (
     Vec<u8>,
     Vec<HistoryRange>,
     Option<u64>,
@@ -578,7 +578,7 @@ impl BoundedBuffer {
         self.capacity
     }
 
-    pub(crate) fn ring_evicted_state(&self) -> vt_state::TerminalStatePrelude {
+    pub fn ring_evicted_state(&self) -> vt_state::TerminalStatePrelude {
         self.ring_evicted_state.prelude()
     }
 
@@ -617,7 +617,7 @@ impl BoundedBuffer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn from_snapshot_with_retention_and_boundaries(
+    pub fn from_snapshot_with_retention_and_boundaries(
         capacity: usize,
         retention: retained_history::RetentionBudget,
         chunks: Vec<OutputChunk>,
@@ -743,7 +743,7 @@ impl BoundedBuffer {
         (history, segments, start, end, gap)
     }
 
-    pub(crate) fn snapshot_after_ranges(
+    pub fn snapshot_after_ranges(
         &self,
         after_sequence: Option<u64>,
         ledger: &[ResizePoint],
@@ -751,7 +751,7 @@ impl BoundedBuffer {
         self.snapshot_after_ranges_impl(after_sequence, ledger, true)
     }
 
-    pub(crate) fn snapshot_after_ranges_retained(
+    pub fn snapshot_after_ranges_retained(
         &self,
         after_sequence: Option<u64>,
         ledger: &[ResizePoint],
@@ -1004,46 +1004,46 @@ pub mod vt_stream;
 pub struct SessionHub {
     exit_status: ExitStatusSlot,
     machine_senders: Vec<machine_output::MachineSender>,
-    pub(crate) buffer: BoundedBuffer,
-    pub(crate) sender: broadcast::Sender<OutputChunk>,
+    pub buffer: BoundedBuffer,
+    pub sender: broadcast::Sender<OutputChunk>,
     /// Ring of resize boundaries: at capacity the oldest point is popped off the front in O(1)
     /// instead of shifting the whole ledger on every resize.
-    pub(crate) resize_ledger: VecDeque<ResizePoint>,
+    pub resize_ledger: VecDeque<ResizePoint>,
     /// The first size this session was ever seen at. Unlike `resize_ledger`, which evicts its
     /// oldest boundary at capacity, this survives for the session's lifetime, so desktop
     /// restoration still has a baseline after thousands of phone resizes.
-    pub(crate) initial_size: Option<(u16, u16)>,
-    pub(crate) replay_gap: Option<ReplayGap>,
+    pub initial_size: Option<(u16, u16)>,
+    pub replay_gap: Option<ReplayGap>,
     /// Set by `publish_gap`; cleared only by output that redraws the whole screen. Unlike
     /// `replay_gap`, ordinary output after the gap does not clear it.
-    pub(crate) history_incomplete: bool,
+    pub history_incomplete: bool,
     /// Someone subscribed to this session at least once.
-    pub(crate) subscribed: bool,
+    pub subscribed: bool,
     /// The PTY output ended before the first subscription: the session is kept only so that
     /// late first attach still sees the output (see `end_session`).
-    pub(crate) ended: bool,
-    pub(crate) published_bytes: u64,
+    pub ended: bool,
+    pub published_bytes: u64,
     /// For a session fed from a keeper's shared output log: the absolute log offset just past the
     /// last byte this hub applied, so a checkpoint names the log position its state covers. Set by
     /// [`TerminalOutputHub::publish_logged_with_replies`]; `None` for other sessions, after an import, and
     /// after a gap until the next logged chunk.
-    pub(crate) log_offset: Option<u64>,
+    pub log_offset: Option<u64>,
     /// Headless parser fed with every published chunk. `None` only when the parser could not be
     /// created, in which case full attaches fall back to retained replay.
-    pub(crate) screen: Option<parking_lot::Mutex<super::screen_mirror::ScreenMirror>>,
+    pub screen: Option<parking_lot::Mutex<super::screen_mirror::ScreenMirror>>,
     /// True when this daemon owns the PTY (local, keeper, adopted, or SSH bridge) and therefore
     /// answers VT queries through `screen` whenever `native_query_owners == 0`.
-    pub(crate) daemon_query_replies_enabled: bool,
+    pub daemon_query_replies_enabled: bool,
     /// True on a paired proxy session whose remote PTY-owning host advertised that it already
     /// owns VT query replies.
-    pub(crate) remote_host_answers_vt_queries: bool,
+    pub remote_host_answers_vt_queries: bool,
     /// Active native terminal attachments that currently own live VT query replies for this session.
-    pub(crate) native_query_owners: usize,
+    pub native_query_owners: usize,
 }
 
 /// Releases one native surface's live VT query reply ownership on drop, returning reply duty to
 /// the daemon's screen mirror when no native surface remains attached.
-pub(crate) struct NativeQueryOwnerGuard {
+pub struct NativeQueryOwnerGuard {
     session_hub: Arc<RwLock<SessionHub>>,
 }
 
@@ -1056,9 +1056,9 @@ impl Drop for NativeQueryOwnerGuard {
 }
 
 /// VT query ownership negotiated atomically with an attach snapshot.
-pub(crate) struct AttachedQueryOwnership {
-    pub(crate) ownership: crate::daemon::protocol::VtQueryOwnership,
-    pub(crate) _guard: Option<NativeQueryOwnerGuard>,
+pub struct AttachedQueryOwnership {
+    pub ownership: ferryx_terminal_types::protocol::VtQueryOwnership,
+    pub _guard: Option<NativeQueryOwnerGuard>,
 }
 
 impl SessionHub {
@@ -1097,7 +1097,7 @@ impl SessionHub {
     /// to the first sequence this hub will ever hold, so retention starting *at* the floor still
     /// means the whole prefix before it is missing; only eviction strictly past the floor proves
     /// the prefix boundary itself fell out of retention.
-    pub(crate) fn history_incomplete(&self) -> bool {
+    pub fn history_incomplete(&self) -> bool {
         self.history_incomplete
             && self
                 .buffer
@@ -1340,7 +1340,7 @@ impl TerminalOutputHub {
 
     /// Records that `session_id` produced output or received input. Only a session newly added
     /// to the set raises the signal, so a burst of output costs one wake-up.
-    pub(crate) fn touch_activity(&self, session_id: &str) {
+    pub fn touch_activity(&self, session_id: &str) {
         if self.activity.signal.receiver_count() == 0 {
             return;
         }
@@ -1354,12 +1354,12 @@ impl TerminalOutputHub {
     }
 
     /// A receiver that changes whenever a session is touched; closed when the hub is dropped.
-    pub(crate) fn subscribe_activity(&self) -> tokio::sync::watch::Receiver<()> {
+    pub fn subscribe_activity(&self) -> tokio::sync::watch::Receiver<()> {
         self.activity.signal.subscribe()
     }
 
     /// The sessions touched since the previous call.
-    pub(crate) fn take_activity(&self) -> std::collections::HashSet<String> {
+    pub fn take_activity(&self) -> std::collections::HashSet<String> {
         std::mem::take(&mut *self.activity.touched.lock())
     }
 
@@ -1655,7 +1655,7 @@ impl TerminalOutputHub {
         }
     }
 
-    pub(crate) const SCREEN_MIRROR_MAX_SCROLLBACK_BYTES: usize = 8 * 1024 * 1024;
+    pub const SCREEN_MIRROR_MAX_SCROLLBACK_BYTES: usize = 8 * 1024 * 1024;
 
     /// The byte ceiling the session's screen mirror enforces for `ceiling`. The mirror only keeps
     /// `MIRROR_SCROLLBACK_LINES` (2,000) rows for full-attach seeds and visible-screen snapshots,
@@ -1769,7 +1769,7 @@ impl TerminalOutputHub {
     }
 
     /// Installs where program status summary changes of opted-in sessions are published.
-    pub(crate) fn set_program_status_publisher(
+    pub fn set_program_status_publisher(
         &self,
         publisher: Arc<dyn super::program_status_ingest::ProgramStatusPublisher>,
     ) {
@@ -1905,7 +1905,7 @@ impl TerminalOutputHub {
             .and_then(|status| *status.read())
     }
 
-    pub(crate) fn exit_status(&self, session_id: &str) -> Option<ExitStatusSlot> {
+    pub fn exit_status(&self, session_id: &str) -> Option<ExitStatusSlot> {
         if let Some(status) = self.exits.lock().get(session_id).cloned() {
             return Some(status);
         }
@@ -1915,7 +1915,7 @@ impl TerminalOutputHub {
         None
     }
 
-    pub(crate) fn begin_exit_status(&self, session_id: &str) -> ExitStatusSlot {
+    pub fn begin_exit_status(&self, session_id: &str) -> ExitStatusSlot {
         let status = Arc::new(RwLock::new(None));
         let mut exits = self.exits.lock();
         // Keep the status alive between PTY creation and output registration even
@@ -2107,7 +2107,7 @@ impl TerminalOutputHub {
             self.publish_program_status(session_id, change);
         }
         #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
-        crate::terminal::qa_liveness::observe_published_output(
+        crate::qa_liveness::observe_published_output(
             session_id,
             chunk.sequence,
             chunk.bytes.clone(),
@@ -2218,11 +2218,11 @@ impl TerminalOutputHub {
         Some(receiver)
     }
 
-    pub fn grid_frame(
+    pub fn grid_frame<S: GridFrameSink>(
         &self,
         session_id: &str,
-        subscriber: &mut crate::remote::mirror::GridSubscriber,
-    ) -> Result<crate::remote::protocol::RemoteGridFrame, String> {
+        subscriber: &mut S,
+    ) -> Result<S::Frame, String> {
         let session_hub = self
             .sessions
             .read()
@@ -2257,7 +2257,7 @@ impl TerminalOutputHub {
         // the mirror's depth match what that viewer would have scrolled to.
         let (cols, rows, mut history, ranges, start) =
             history.ok_or_else(|| "Grid history unavailable".to_string())?;
-        let ranges = super::remote::clean_replay_history(&mut history, start, ranges, None);
+        let ranges = clean_replay_history(&mut history, start, ranges, None);
         let mut transient = super::screen_mirror::ScreenMirror::new(cols, rows)
             .ok_or_else(|| "Grid history parser unavailable".to_string())?;
         transient
@@ -2323,8 +2323,8 @@ impl TerminalOutputHub {
         Some((history, rx))
     }
 
-    #[cfg(test)]
-    pub(crate) fn observe_for_test(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn observe_for_test(
         &self,
         session_id: &str,
     ) -> Option<(Vec<u8>, broadcast::Receiver<OutputChunk>)> {
@@ -2340,7 +2340,7 @@ impl TerminalOutputHub {
 
     /// Full attaches strip replay-only device interrogation, preserving cursor-position
     /// requests for the terminal emulator. Only an evicted full head is UTF-8-trimmed;
-    /// sequence resumes remain byte-exact ([`super::remote::clean_replay`]).
+    /// sequence resumes remain byte-exact ([`clean_replay`]).
     ///
     /// This is the replay the remote gateway's live terminal socket and its VT-mirror readers are
     /// served, so it is the same boundary as [`Self::subscribe_with_screen_mirror_for_owner`] and uses the
@@ -2353,7 +2353,7 @@ impl TerminalOutputHub {
     ) -> Option<SessionAttachment> {
         let (mut attachment, ranges) =
             self.subscribe_with_sequence_ranges(session_id, after_sequence)?;
-        let ranges = super::remote::clean_replay(&mut attachment, ranges, after_sequence);
+        let ranges = clean_replay(&mut attachment, ranges, after_sequence);
         attachment.snapshot.history_segments = ranges
             .into_iter()
             .map(|r| HistorySegment {
@@ -2366,7 +2366,7 @@ impl TerminalOutputHub {
     }
 
     // Subscribe and capture offsets under one lock, without duplicating snapshot bytes.
-    pub(crate) fn subscribe_with_sequence_ranges(
+    pub fn subscribe_with_sequence_ranges(
         &self,
         session_id: &str,
         after_sequence: Option<u64>,
@@ -2376,7 +2376,7 @@ impl TerminalOutputHub {
         Some((attachment, ranges))
     }
 
-    pub(crate) fn subscribe_with_sequence_ranges_for_owner(
+    pub fn subscribe_with_sequence_ranges_for_owner(
         &self,
         session_id: &str,
         after_sequence: Option<u64>,
@@ -2413,26 +2413,26 @@ impl TerminalOutputHub {
         };
         let query_ownership = if hub.remote_host_answers_vt_queries {
             AttachedQueryOwnership {
-                ownership: crate::daemon::protocol::VtQueryOwnership::Host,
+                ownership: ferryx_terminal_types::protocol::VtQueryOwnership::Host,
                 _guard: None,
             }
         } else if claim_native_owner && hub.daemon_query_replies_enabled {
             hub.native_query_owners += 1;
             hub.sync_vt_query_reply_capture();
             AttachedQueryOwnership {
-                ownership: crate::daemon::protocol::VtQueryOwnership::ClientLiveOnly,
+                ownership: ferryx_terminal_types::protocol::VtQueryOwnership::ClientLiveOnly,
                 _guard: Some(NativeQueryOwnerGuard {
                     session_hub: Arc::clone(&session_hub),
                 }),
             }
         } else if hub.daemon_query_replies_enabled {
             AttachedQueryOwnership {
-                ownership: crate::daemon::protocol::VtQueryOwnership::Host,
+                ownership: ferryx_terminal_types::protocol::VtQueryOwnership::Host,
                 _guard: None,
             }
         } else {
             AttachedQueryOwnership {
-                ownership: crate::daemon::protocol::VtQueryOwnership::Client,
+                ownership: ferryx_terminal_types::protocol::VtQueryOwnership::Client,
                 _guard: None,
             }
         };
@@ -2459,11 +2459,11 @@ impl TerminalOutputHub {
     ///
     /// This is the replay a local session's attach delivers, so it is cleaned the same way a
     /// remote replay is: full snapshots strip replay-only interrogation but retain emulator
-    /// cursor queries; sequence resumes remain byte-exact ([`super::remote::clean_replay`]).
+    /// cursor queries; sequence resumes remain byte-exact ([`clean_replay`]).
     /// Cleaning happens here, on the bytes handed out, and
     /// not in the buffer: retention keeps the byte-exact record that callers addressing
     /// history by sequence account for, and eviction is untouched.
-    pub(crate) fn subscribe_with_screen_mirror_for_owner(
+    pub fn subscribe_with_screen_mirror_for_owner(
         &self,
         session_id: &str,
         after_sequence: Option<u64>,
@@ -2494,7 +2494,7 @@ impl TerminalOutputHub {
             }
         }
         drop(hub);
-        let ranges = super::remote::clean_replay(&mut attachment, ranges, after_sequence);
+        let ranges = clean_replay(&mut attachment, ranges, after_sequence);
         Some((attachment, ranges, query_ownership))
     }
 
@@ -2699,7 +2699,7 @@ impl TerminalOutputHub {
                 let (mut history, ranges, first_sequence, _, _) =
                     buffer.snapshot_after_ranges_retained(None, &snapshot.resize_ledger);
                 let ranges =
-                    super::remote::clean_replay_history(&mut history, first_sequence, ranges, None);
+                    clean_replay_history(&mut history, first_sequence, ranges, None);
                 let first_size = ranges
                     .first()
                     .and_then(|r| r.cols.zip(r.rows))
@@ -2800,6 +2800,80 @@ impl TerminalOutputHub {
         let hub = session_hub.read();
         Some(hub.published_bytes)
     }
+}
+
+/// The viewer state [`TerminalOutputHub::grid_frame`] renders a mirror frame into.
+pub trait GridFrameSink {
+    type Frame;
+    /// How many rows the viewer is scrolled back.
+    fn scrollback(&self) -> usize;
+    fn frame(&mut self, frame: super::screen_mirror::MirrorFrame) -> Self::Frame;
+}
+
+/// Cleans a remote replay in place and remaps the segment offsets onto the cleaned bytes.
+///
+/// Segments address the flat history by byte offset, so offsets and bytes must move together:
+/// removing bytes from the middle would otherwise leave a later segment pointing at the wrong
+/// place, and `feed_attachment_history` would resize the parser for one segment while feeding it
+/// another's bytes. `removed` is ascending and disjoint, so subtracting the bytes removed before
+/// an offset yields a monotone map that preserves the partition.
+pub fn clean_replay(
+    attachment: &mut SessionAttachment,
+    ranges: Vec<HistoryRange>,
+    after_sequence: Option<u64>,
+) -> Vec<HistoryRange> {
+    let start = attachment.snapshot.history_start_sequence;
+    clean_replay_history(
+        &mut attachment.snapshot.history,
+        start,
+        ranges,
+        after_sequence,
+    )
+}
+
+/// [`clean_replay`] for history read without an attachment (the grid mirror's deep-scroll parse).
+pub fn clean_replay_history(
+    history: &mut Vec<u8>,
+    history_start_sequence: Option<u64>,
+    ranges: Vec<HistoryRange>,
+    after_sequence: Option<u64>,
+) -> Vec<HistoryRange> {
+    let original = std::mem::take(history);
+    let cleanup =
+        retained_history::ReplayCleanup::for_request(after_sequence, history_start_sequence);
+    let (cleaned, removed) = retained_history::clean_replay_bytes(&original, cleanup);
+    if removed.is_empty() {
+        *history = original;
+        return ranges;
+    }
+    // Bytes removed strictly before `offset`; the part of a run `offset` falls inside also
+    // counts, because those bytes precede it in the cleaned buffer.
+    let shifted = |offset: usize| -> usize {
+        removed
+            .iter()
+            .map(|(start, len)| {
+                let end = start + len;
+                if offset >= end {
+                    *len
+                } else {
+                    offset.saturating_sub(*start)
+                }
+            })
+            .sum()
+    };
+    *history = cleaned;
+    ranges
+        .into_iter()
+        .map(|range| HistoryRange {
+            cols: range.cols,
+            rows: range.rows,
+            start: range.start - shifted(range.start),
+            // A segment wholly inside a removed run collapses to empty. Keeping it is
+            // deliberate: the hub emits empty ranges of its own to carry geometry, and
+            // dropping one here would change which size the parser ends at.
+            end: (range.end - shifted(range.end)).max(range.start - shifted(range.start)),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -4588,7 +4662,7 @@ mod tests {
     /// the default budget alone would give each a 192 MiB share.
     #[test]
     fn eight_sessions_writing_300_mib_each_stay_within_the_per_session_cap() {
-        use crate::terminal::preferences::{
+        use crate::preferences::{
             DEFAULT_SCROLLBACK_BUDGET_BYTES, MAX_SESSION_HISTORY_BYTES, MIN_SESSION_HISTORY_BYTES,
         };
         const MIB: usize = 1024 * 1024;
@@ -4652,7 +4726,7 @@ mod tests {
             .expect("mirror")
             .lock()
             .scrollback_limit_bytes();
-        let mirror_cap = crate::terminal::NATIVE_SCROLLBACK_CEILING_BYTES
+        let mirror_cap = crate::NATIVE_SCROLLBACK_CEILING_BYTES
             .min(TerminalOutputHub::SCREEN_MIRROR_MAX_SCROLLBACK_BYTES);
         assert_eq!(
             limit,
@@ -5015,7 +5089,7 @@ mod tests {
         assert_eq!(hub.min_session_bytes(), Some(256 * 1024));
         assert_eq!(
             hub.admission_ceiling(),
-            Some(crate::terminal::admission_store::AdmissionCeiling {
+            Some(crate::admission_store::AdmissionCeiling {
                 limit: 4,
                 budget_bytes: 1024 * 1024,
                 min_session_bytes: 256 * 1024,
@@ -5031,7 +5105,7 @@ mod tests {
         assert!(
             matches!(
                 error,
-                crate::terminal::PtyError::SessionCapacityExhausted {
+                crate::PtyError::SessionCapacityExhausted {
                     limit: 4,
                     // A pattern takes the literal pair, not the `1024 * 1024` expression.
                     budget_bytes: 1_048_576,
@@ -5048,15 +5122,15 @@ mod tests {
         // A zero budget, a floor at libghostty's own default, and a floor above the budget are
         // all unusable; none may produce a hub that prunes or refuses everything.
         let defaults = (
-            crate::terminal::preferences::DEFAULT_SCROLLBACK_BUDGET_BYTES,
-            crate::terminal::preferences::MIN_SESSION_HISTORY_BYTES,
+            crate::preferences::DEFAULT_SCROLLBACK_BUDGET_BYTES,
+            crate::preferences::MIN_SESSION_HISTORY_BYTES,
         );
         for (budget, min) in [
             (0usize, 256 * 1024usize),
             (1024 * 1024, 0),
             (
                 1024 * 1024,
-                crate::terminal::preferences::LIBGHOSTTY_DEFAULT_SCROLLBACK_BYTES,
+                crate::preferences::LIBGHOSTTY_DEFAULT_SCROLLBACK_BYTES,
             ),
             (1024 * 1024, 1024 * 1024 + 1),
         ] {
@@ -5085,7 +5159,7 @@ mod tests {
     #[test]
     fn the_daemon_hub_agrees_with_the_configured_pair() {
         // No environment mutation: this asserts the two agree for whatever is configured here.
-        let (budget, min) = crate::terminal::preferences::configured_scrollback_budget();
+        let (budget, min) = crate::preferences::configured_scrollback_budget();
         let hub = TerminalOutputHub::for_daemon();
         assert_eq!(hub.budget_bytes(), Some(budget));
         assert_eq!(hub.min_session_bytes(), Some(min));
@@ -5111,7 +5185,7 @@ mod tests {
     #[test]
     fn a_corrupt_log_leaves_the_hub_refusing_creates() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let path = crate::terminal::admission_store::admission_path_for(dir.path());
+        let path = crate::admission_store::admission_path_for(dir.path());
         std::fs::write(&path, b"not a reservation log at all").expect("damage");
 
         let hub = TerminalOutputHub::for_daemon_with_budget(4 * 1024 * 1024, 1024 * 1024);
@@ -5120,7 +5194,7 @@ mod tests {
             .expect_err("must fail closed");
         assert!(matches!(
             error,
-            crate::terminal::admission_store::StoreError::BadMagic
+            crate::admission_store::StoreError::BadMagic
         ));
         assert_eq!(hub.admission_refusal(), Some(error));
         assert!(
@@ -5134,20 +5208,20 @@ mod tests {
         assert!(
             matches!(
                 refusal,
-                crate::terminal::admission_store::AdmissionRefusal::StoreUnusable(_)
+                crate::admission_store::AdmissionRefusal::StoreUnusable(_)
             ),
             "the refusal names the store, not a transient capacity limit: {refusal:?}"
         );
         assert!(matches!(
-            crate::terminal::PtyError::from_admission_refusal(refusal),
-            crate::terminal::PtyError::AdmissionStoreUnusable(_)
+            crate::PtyError::from_admission_refusal(refusal),
+            crate::PtyError::AdmissionStoreUnusable(_)
         ));
     }
 
     #[test]
     fn an_answered_reservation_survives_a_restart_and_an_unanswered_one_stays_charged() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let path = crate::terminal::admission_store::admission_path_for(dir.path());
+        let path = crate::admission_store::admission_path_for(dir.path());
 
         let first = TerminalOutputHub::for_daemon_with_budget(4 * 1024 * 1024, 1024 * 1024);
         first.open_durable_admission(&path).expect("open");
@@ -5189,7 +5263,7 @@ mod tests {
     #[test]
     fn recovered_sessions_are_charged_once_and_never_against_the_ceiling() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let path = crate::terminal::admission_store::admission_path_for(dir.path());
+        let path = crate::admission_store::admission_path_for(dir.path());
         // Two sessions' worth of admission limit, so recovering three proves the ceiling is not
         // consulted; a restart must not deny the panes that are already running.
         let hub = TerminalOutputHub::for_daemon_with_budget(2 * 1024 * 1024, 1024 * 1024);
@@ -5215,7 +5289,7 @@ mod tests {
         let refusal = hub.admit_durably("pane-d").expect_err("the limit is full");
         assert!(matches!(
             refusal,
-            crate::terminal::admission_store::AdmissionRefusal::Capacity(_)
+            crate::admission_store::AdmissionRefusal::Capacity(_)
         ));
 
         // A second pass over the same list (a retried startup) charges nothing new.
@@ -5229,7 +5303,7 @@ mod tests {
     #[test]
     fn a_create_refused_by_the_in_memory_ceiling_abandons_its_durable_record() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let path = crate::terminal::admission_store::admission_path_for(dir.path());
+        let path = crate::admission_store::admission_path_for(dir.path());
         let hub = TerminalOutputHub::for_daemon_with_budget(2 * 1024 * 1024, 1024 * 1024);
         let ledger = hub.open_durable_admission(&path).expect("open");
         // Fill the budget without a durable charge, so the durable limit still has room and the
@@ -5241,7 +5315,7 @@ mod tests {
         let refusal = hub.admit_durably("pane-a").expect_err("the budget is full");
         assert!(matches!(
             refusal,
-            crate::terminal::admission_store::AdmissionRefusal::Capacity(_)
+            crate::admission_store::AdmissionRefusal::Capacity(_)
         ));
         assert!(
             !ledger.is_charged("pane-a"),
@@ -5250,7 +5324,7 @@ mod tests {
         assert_eq!(
             ledger.store().state_of("pane-a"),
             Some(
-                crate::terminal::admission_store::ReservationState::Abandoned {
+                crate::admission_store::ReservationState::Abandoned {
                     detail: "refused by the in-memory ceiling".to_string()
                 }
             )
@@ -5260,7 +5334,7 @@ mod tests {
     #[test]
     fn a_create_refused_by_the_durable_ceiling_writes_no_record() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let path = crate::terminal::admission_store::admission_path_for(dir.path());
+        let path = crate::admission_store::admission_path_for(dir.path());
         let hub = TerminalOutputHub::for_daemon_with_budget(2 * 1024 * 1024, 1024 * 1024);
         let ledger = hub.open_durable_admission(&path).expect("open");
 
@@ -5270,7 +5344,7 @@ mod tests {
         let refusal = hub.admit_durably("pane-c").expect_err("third is refused");
         assert!(matches!(
             refusal,
-            crate::terminal::admission_store::AdmissionRefusal::Capacity(_)
+            crate::admission_store::AdmissionRefusal::Capacity(_)
         ));
         assert!(
             !ledger.is_charged("pane-c"),
@@ -5283,7 +5357,7 @@ mod tests {
     #[test]
     fn a_retried_spawn_reuses_its_durable_request_id() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let path = crate::terminal::admission_store::admission_path_for(dir.path());
+        let path = crate::admission_store::admission_path_for(dir.path());
         let hub = TerminalOutputHub::for_daemon_with_budget(4 * 1024 * 1024, 1024 * 1024);
         hub.open_durable_admission(&path).expect("open");
         hub.admit_durably_with_request("pane-a", Some("spawn-1"))
@@ -5947,5 +6021,95 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn clean_replay_strips_queries_and_remaps_segment_offsets() {
+        use crate::output_hub::{HistoryRange, SessionAttachment};
+
+        // Given: a replay split into two segments where the first segment holds a complete query,
+        // so the bytes before the second segment's start shrink. The boundary is a unit boundary,
+        // which is what the hub's resize ledger produces - never the middle of a sequence.
+        let history = b"prompt \x1b[5nsecond-segment".to_vec();
+        let boundary = 7 + b"\x1b[5n".len();
+        let ranges = vec![
+            HistoryRange {
+                cols: Some(80),
+                rows: Some(24),
+                start: 0,
+                end: boundary,
+            },
+            HistoryRange {
+                cols: Some(100),
+                rows: Some(30),
+                start: boundary,
+                end: history.len(),
+            },
+        ];
+        let (tx, receiver) = tokio::sync::broadcast::channel(4);
+        drop(tx);
+        let mut attachment = SessionAttachment {
+            snapshot: crate::output_hub::AttachmentSnapshot {
+                session_id: "remap".into(),
+                history_start_sequence: Some(1),
+                history_end_sequence: Some(2),
+                history,
+                history_segments: Vec::new(),
+                gap: None,
+                history_incomplete: false,
+            },
+            receiver,
+        };
+
+        // When: the replay is cleaned.
+        let mapped = clean_replay(&mut attachment, ranges, None);
+
+        // Then: the query is gone and the second segment still starts exactly where its bytes do,
+        // so slicing the cleaned history by these offsets yields the original segment text.
+        assert!(!attachment
+            .snapshot
+            .history
+            .windows(4)
+            .any(|w| w == b"\x1b[5n"));
+        let second = &attachment.snapshot.history[mapped[1].start..mapped[1].end];
+        assert_eq!(
+            second, b"second-segment",
+            "offsets point at the wrong bytes"
+        );
+        assert_eq!(
+            &attachment.snapshot.history[mapped[0].start..mapped[0].end],
+            b"prompt "
+        );
+    }
+
+    #[test]
+    fn clean_replay_leaves_a_query_free_replay_byte_identical() {
+        use crate::output_hub::{HistoryRange, SessionAttachment};
+
+        let history = b"no queries here\r\n".to_vec();
+        let ranges = vec![HistoryRange {
+            cols: Some(80),
+            rows: Some(24),
+            start: 0,
+            end: history.len(),
+        }];
+        let (tx, receiver) = tokio::sync::broadcast::channel(4);
+        drop(tx);
+        let mut attachment = SessionAttachment {
+            snapshot: crate::output_hub::AttachmentSnapshot {
+                session_id: "clean".into(),
+                history_start_sequence: Some(1),
+                history_end_sequence: Some(1),
+                history: history.clone(),
+                history_segments: Vec::new(),
+                gap: None,
+                history_incomplete: false,
+            },
+            receiver,
+        };
+        let mapped = clean_replay(&mut attachment, ranges, None);
+        assert_eq!(attachment.snapshot.history, history);
+        assert_eq!(mapped[0].start, 0);
+        assert_eq!(mapped[0].end, history.len());
     }
 }
