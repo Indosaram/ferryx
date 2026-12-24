@@ -86,7 +86,7 @@ impl CredentialGrants {
     }
 
     /// Keeps the broker lease id behind the controller's one-shot local grant.
-    pub(crate) fn issue_leased(
+    pub fn issue_leased(
         &self,
         handle: &str,
         item_id: &str,
@@ -101,7 +101,7 @@ impl CredentialGrants {
         token
     }
 
-    pub(crate) fn take_leased(
+    pub fn take_leased(
         &self,
         token: &str,
         handle: &str,
@@ -130,7 +130,7 @@ impl CredentialGrants {
         self.take(token, handle, action, origin).is_some()
     }
 
-    pub(crate) fn take(
+    pub fn take(
         &self,
         token: &str,
         handle: &str,

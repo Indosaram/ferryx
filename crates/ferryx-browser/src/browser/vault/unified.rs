@@ -230,7 +230,7 @@ impl UnifiedStore {
     }
 
     /// Whether a write holds [`Self::writes`] right now.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn is_writing(&self) -> bool {
         self.writes.is_locked()
     }

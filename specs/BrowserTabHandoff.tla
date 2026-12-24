@@ -3,7 +3,7 @@
  * Ferryx Browser Adoption Ack + Sign-In Handoff + WebView Readiness model.
  * Mirrors:
  *   - src-tauri/src/browser/adoption.rs
- *   - src-tauri/src/browser/sign_in_handoff.rs
+ *   - crates/ferryx-browser/src/browser/sign_in_handoff.rs
  *   - crates/ferryx-browser/src/browser/webview_ready.rs
  *)
 EXTENDS Naturals

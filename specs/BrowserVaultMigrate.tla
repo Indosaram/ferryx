@@ -1,7 +1,7 @@
 ---- MODULE BrowserVaultMigrate ----
 (*
  * Ferryx Browser Vault First-Open Migration concurrency & crash safety model.
- * Mirrors src-tauri/src/browser/vault/migrate.rs (post-#76/#78):
+ * Mirrors crates/ferryx-browser/src/browser/vault/migrate.rs (post-#76/#78):
  *   - open_or_migrate_with_owner acquires OS file lock (vault.json.migrate.lock)
  *     and re-checks legacy_path.exists() under the lock before decrypt/import/rename.
  *)

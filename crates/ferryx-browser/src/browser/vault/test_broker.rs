@@ -18,7 +18,7 @@ use super::store::{VaultError, VaultStore};
 /// Presence outcomes the fixture approves before its script runs out (and then fails closed).
 const APPROVALS: usize = 256;
 
-pub(crate) struct TestBroker {
+pub struct TestBroker {
     broker: Arc<Broker>,
     presence_calls: Arc<AtomicUsize>,
 }
@@ -53,12 +53,12 @@ impl Presence for BlockingPresence {
 
 impl TestBroker {
     /// A broker over `home` whose presence check approves every owner operation.
-    pub(crate) fn start(home: &Path) -> Arc<Self> {
+    pub fn start(home: &Path) -> Arc<Self> {
         Self::start_with(home, vec![Ok(PresenceMethod::Scripted); APPROVALS])
     }
 
     /// A broker whose presence check answers with `outcomes`, in order.
-    pub(crate) fn start_with(
+    pub fn start_with(
         home: &Path,
         outcomes: Vec<Result<PresenceMethod, PresenceError>>,
     ) -> Arc<Self> {
@@ -81,7 +81,7 @@ impl TestBroker {
 
     /// A broker whose presence check announces itself on `entered`, then waits for `release`
     /// (like a user looking at the OS sheet) and approves.
-    pub(crate) fn start_blocking(
+    pub fn start_blocking(
         home: &Path,
         entered: std::sync::mpsc::Sender<()>,
         release: std::sync::mpsc::Receiver<()>,
@@ -103,11 +103,11 @@ impl TestBroker {
     }
 
     /// A browser vault store backed by this broker.
-    pub(crate) fn store(self: &Arc<Self>) -> VaultStore {
+    pub fn store(self: &Arc<Self>) -> VaultStore {
         VaultStore::connect(Box::new(Arc::clone(self))).expect("broker store opens")
     }
 
-    pub(crate) fn presence_calls(&self) -> usize {
+    pub fn presence_calls(&self) -> usize {
         self.presence_calls.load(Ordering::SeqCst)
     }
 }

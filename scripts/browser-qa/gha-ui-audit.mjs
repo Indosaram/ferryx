@@ -198,7 +198,7 @@ let engineKeyPublic = null;
 if (engineZip) {
   const zipBytes = readFileSync(engineZip);
   const versionMatch = /ENGINE_VERSION: &str = "([^"]+)"/.exec(
-    existsSync("src-tauri/src/browser/engine_install.rs") ? readFileSync("src-tauri/src/browser/engine_install.rs", "utf8") : "",
+    existsSync("crates/ferryx-browser/src/browser/engine_install.rs") ? readFileSync("crates/ferryx-browser/src/browser/engine_install.rs", "utf8") : "",
   );
   summary.engine.version = versionMatch?.[1] ?? null;
   served.set(`/${basename(engineZip)}`, { body: zipBytes, type: "application/zip" });

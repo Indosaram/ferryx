@@ -1437,7 +1437,7 @@ impl BrowserManager {
         }
         #[cfg(all(feature = "desktop", target_os = "windows"))]
         if let Some(session) = removed.as_ref() {
-            crate::browser::bridge::windows::forget_webview(&session.webview_label);
+            crate::browser::bridge::worlds::forget_webview(&session.webview_label);
         }
         Ok(removed)
     }

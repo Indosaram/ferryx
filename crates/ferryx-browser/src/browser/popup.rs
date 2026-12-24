@@ -364,8 +364,8 @@ pub fn page_warning_script(message: &str) -> String {
 
 /// The registry is process-wide; every test in the crate that mutates or asserts it
 /// (here and in `ipc::browser::popup_handle_tests`) holds this lock.
-#[cfg(test)]
-pub(crate) fn registry_test_lock() -> &'static tokio::sync::Mutex<()> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn registry_test_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     &LOCK
 }

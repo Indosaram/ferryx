@@ -12,8 +12,8 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::catalog::{ToolId, Unsupported};
-use crate::ipc::error::{IpcError, IpcErrorCode};
-use crate::remote::auth::DevicePermission;
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
+use ferryx_foundation::remote_paths::DevicePermission;
 
 /// Old binaries and unpaired callers: transport admission alone grants nothing.
 pub const BROWSER_CONTROLLER_PAIRING_REQUIRED: &str = "BROWSER_CONTROLLER_PAIRING_REQUIRED";

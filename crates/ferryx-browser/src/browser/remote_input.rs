@@ -1,5 +1,5 @@
 use crate::browser::model::LogicalRect;
-use crate::ipc::error::IpcErrorCode;
+use ferryx_foundation::ipc_error::IpcErrorCode;
 use std::time::{Duration, Instant};
 
 pub const MAX_FILL_BYTES: usize = 16 * 1024; // 16 KiB
@@ -234,7 +234,7 @@ impl ActionDecodeError {
 }
 
 impl RemoteInputError {
-    /// Maps to existing structured `IpcErrorCode` enum variants from `crate::ipc::error::IpcErrorCode`.
+    /// Maps to existing structured `IpcErrorCode` enum variants from `ferryx_foundation::ipc_error::IpcErrorCode`.
     pub fn ipc_error_code(&self) -> IpcErrorCode {
         match self {
             Self::Unsupported(_) => IpcErrorCode::Unsupported,
