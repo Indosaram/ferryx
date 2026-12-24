@@ -1773,7 +1773,13 @@ pub(crate) mod tests {
         let mut there = PlayingHost::new(start);
         let unconfirmed = |live: bool| assert!(!live, "nothing arrived");
         let nothing = |_: &MicFrame| false;
-        there.run((&mut uplink, &host, &mic), 200, speech, nothing, unconfirmed);
+        there.run(
+            (&mut uplink, &host, &mic),
+            200,
+            speech,
+            nothing,
+            unconfirmed,
+        );
         there.run((&mut uplink, &host, &mic), 300, speech, |_| true, |_| {});
         assert!(uplink.state().reaching_host);
 

@@ -7724,10 +7724,7 @@ mod transport {
 
         async fn expect_last_words(mut viewer: TcpStream) {
             let mut received = Vec::new();
-            viewer
-                .read_to_end(&mut received)
-                .await
-                .expect("viewer tcp");
+            viewer.read_to_end(&mut received).await.expect("viewer tcp");
             assert_eq!(received.len(), LAST_WORDS * 5 + 5);
             assert!(received.ends_with(b"ended"));
         }
