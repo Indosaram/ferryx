@@ -1,7 +1,7 @@
 use super::*;
 use crate::paired_host::{
     inventory::{AuthStatus, MigrationReceipt},
-        service::Secret,
+    service::Secret,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -26,7 +26,7 @@ impl Drop for GatewayGuard {
     }
 }
 async fn exercise(root: &Path) -> anyhow::Result<()> {
-        use anyhow::ensure;
+    use anyhow::ensure;
     let data = root.join("data");
     fs::create_dir_all(&data)?;
     let mut daemon =

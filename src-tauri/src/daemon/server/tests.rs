@@ -1604,7 +1604,7 @@ async fn test_remote_select_request_reaches_a_subscribed_desktop_client() {
     let code = server
         .remote_state
         .auth_manager
-            .issue_mirror_test_grant(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let token = server
         .remote_state
         .auth_manager
@@ -1709,7 +1709,7 @@ async fn test_daemon_remote_gateway_lifecycle_and_commands() {
         other => panic!("Expected RemoteStatusOk, got {other:?}"),
     }
 
-        // 2. Configure to LocalNetwork
+    // 2. Configure to LocalNetwork
     line.clear();
     let conf_req = DaemonRequest::RemoteConfigure {
         config: crate::remote::state::RemoteGatewayConfig {

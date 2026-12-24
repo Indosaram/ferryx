@@ -42,7 +42,7 @@ async fn fixture(root: &Path) -> (Gateway, std::net::SocketAddr, String) {
         .0
         .remote_state
         .auth_manager
-            .issue_mirror_test_grant(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (token, _) = server
         .0
         .remote_state
@@ -83,8 +83,8 @@ async fn assert_listener(address: std::net::SocketAddr, token: &str) {
 async fn same_port_relay_apply_preserves_listener_and_auth() {
     let root = tempfile::tempdir().unwrap();
     let (server, address, token) = fixture(root.path()).await;
-        let previous_epoch = *server.0.remote_state.relay_epoch.read();
-        assert!(previous_epoch.is_some());
+    let previous_epoch = *server.0.remote_state.relay_epoch.read();
+    assert!(previous_epoch.is_some());
     assert_listener(address, &token).await;
     let mut config = server.0.remote_state.config.read().clone();
     config.port = address.port();
@@ -98,7 +98,7 @@ async fn same_port_relay_apply_preserves_listener_and_auth() {
         server.0.remote_state.bound_address.read().as_deref(),
         Some(address.to_string().as_str())
     );
-        assert_ne!(*server.0.remote_state.relay_epoch.read(), previous_epoch);
+    assert_ne!(*server.0.remote_state.relay_epoch.read(), previous_epoch);
     let persisted: serde_json::Value =
         serde_json::from_slice(&fs::read(root.path().join("config.json")).unwrap()).unwrap();
     assert_eq!(persisted["relayUrl"], next_url);
@@ -110,8 +110,8 @@ async fn same_port_relay_apply_preserves_listener_and_auth() {
 async fn invalid_relay_apply_preserves_config_publication_and_listener() {
     let root = tempfile::tempdir().unwrap();
     let (server, address, token) = fixture(root.path()).await;
-        let previous_epoch = *server.0.remote_state.relay_epoch.read();
-        assert!(previous_epoch.is_some());
+    let previous_epoch = *server.0.remote_state.relay_epoch.read();
+    assert!(previous_epoch.is_some());
     let previous_file = fs::read(root.path().join("config.json")).unwrap();
     let previous_config = serde_json::to_value(&*server.0.remote_state.config.read()).unwrap();
 
@@ -128,7 +128,7 @@ async fn invalid_relay_apply_preserves_config_publication_and_listener() {
             fs::read(root.path().join("config.json")).unwrap(),
             previous_file
         );
-            assert_eq!(*server.0.remote_state.relay_epoch.read(), previous_epoch);
+        assert_eq!(*server.0.remote_state.relay_epoch.read(), previous_epoch);
         assert!(*server.0.remote_state.is_running.read());
         assert_eq!(
             server.0.remote_state.bound_address.read().as_deref(),
@@ -177,7 +177,7 @@ async fn handover_commit_releases_the_gateway_port_and_relay_before_returning() 
     );
     assert!(server.0.remote_server_handle.lock().is_none());
     assert!(server.0.remote_state.relay_client.read().is_none());
-        assert!(server.0.remote_state.relay_epoch.read().is_none());
+    assert!(server.0.remote_state.relay_epoch.read().is_none());
     assert!(!*server.0.remote_state.is_running.read());
 }
 

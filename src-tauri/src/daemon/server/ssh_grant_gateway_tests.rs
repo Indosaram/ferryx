@@ -1,5 +1,5 @@
 use super::*;
-    use crate::remote::auth::DevicePermission;
+use crate::remote::auth::DevicePermission;
 use crate::remote::server::{DirectGatewayGateStatus, DIRECT_GATE_TEST_MUTEX};
 use crate::remote::state::InterfaceResolver;
 
@@ -214,7 +214,7 @@ async fn a_pin_paired_machine_device_does_not_restore_the_grant_listener() {
         let server = off_server(dir.path());
         let auth = &server.remote_state.auth_manager;
         let code = auth
-                .issue_test_grant(
+            .issue_test_grant(
                 DevicePermission::Control,
                 crate::remote::auth::DeviceAccessScope::Machine,
             )

@@ -100,7 +100,7 @@ async fn a_command_outside_the_shared_inventory_is_refused() {
     ));
     let pin = state
         .auth_manager
-            .issue_mirror_test_grant(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (token, _) = state
         .auth_manager
         .exchange_pairing_code(&pin, "peer")
