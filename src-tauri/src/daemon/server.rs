@@ -9993,6 +9993,7 @@ impl DaemonServer {
                                         | super::protocol::SupervisorSetupAction::ProjectMemory
                                 )
                         )
+                        || matches!(req.as_ref(), Ok(DaemonRequest::KillProcess { .. }))
                         || matches!(req.as_ref(), Ok(request) if request.is_owner_supervisor_control());
                     // Mail that sends as the owner, exports or uses a secret key, or changes
                     // accounts, settings or rules is refused to a process inside a Ferryx pane,
@@ -10210,46 +10211,70 @@ impl DaemonServer {
                     }
                 }
                 Ok(DaemonRequest::ResourceProcesses { session_id }) => {
-                    let probes = self.resource_probes();
-                    let sampler = Arc::clone(&self.resource_sampler);
-                    let extra_protected = match origin {
-                        super::supervisor_peer::PeerOrigin::Process(peer) => vec![peer.pid],
-                        _ => Vec::new(),
-                    };
-                    match crate::ipc::run_blocking(move || {
-                        Ok(sampler.sample_processes(
-                            &probes,
-                            session_id.as_deref(),
-                            &extra_protected,
-                        ))
-                    })
-                    .await
-                    {
-                        Ok(snapshot) => DaemonResponse::ResourceProcessesOk { snapshot },
-                        Err(error) => daemon_error(format!("Process sampling failed: {error}")),
+                    if !is_local {
+                        DaemonResponse::Error {
+                            code: Some("PERMISSION_DENIED".into()),
+                            message: "Process inspection over daemon socket is local-only".into(),
+                            details: None,
+                        }
+                    } else if session_id.as_deref().is_some_and(|sid| {
+                        sid.is_empty() || sid.len() > 128 || sid.chars().any(char::is_control)
+                    }) {
+                        DaemonResponse::Error {
+                            code: Some("INVALID_ARGUMENT".into()),
+                            message: "Invalid session_id filter".into(),
+                            details: None,
+                        }
+                    } else {
+                        let probes = self.resource_probes();
+                        let sampler = Arc::clone(&self.resource_sampler);
+                        let extra_protected = match origin {
+                            super::supervisor_peer::PeerOrigin::Process(peer) => vec![peer.pid],
+                            _ => Vec::new(),
+                        };
+                        match crate::ipc::run_blocking(move || {
+                            Ok(sampler.sample_processes(
+                                &probes,
+                                session_id.as_deref(),
+                                &extra_protected,
+                            ))
+                        })
+                        .await
+                        {
+                            Ok(snapshot) => DaemonResponse::ResourceProcessesOk { snapshot },
+                            Err(error) => daemon_error(format!("Process sampling failed: {error}")),
+                        }
                     }
                 }
                 Ok(DaemonRequest::KillProcess { pid, started_at }) => {
-                    let extra_protected = match origin {
-                        super::supervisor_peer::PeerOrigin::Process(peer) => vec![peer.pid],
-                        _ => Vec::new(),
-                    };
-                    match crate::ipc::run_blocking(move || {
-                        crate::daemon::resource_usage::kill_process(
-                            pid,
-                            started_at,
-                            &extra_protected,
-                        )
-                        .map_err(crate::ipc::IpcError::from)
-                    })
-                    .await
-                    {
-                        Ok(()) => DaemonResponse::KillProcessOk,
-                        Err(error) => DaemonResponse::Error {
-                            code: Some(error.code.to_string()),
-                            message: error.message,
-                            details: error.details,
-                        },
+                    if !is_local {
+                        DaemonResponse::Error {
+                            code: Some("PERMISSION_DENIED".into()),
+                            message: "Process termination over daemon socket is local-only".into(),
+                            details: None,
+                        }
+                    } else {
+                        let extra_protected = match origin {
+                            super::supervisor_peer::PeerOrigin::Process(peer) => vec![peer.pid],
+                            _ => Vec::new(),
+                        };
+                        match crate::ipc::run_blocking(move || {
+                            crate::daemon::resource_usage::kill_process(
+                                pid,
+                                started_at,
+                                &extra_protected,
+                            )
+                            .map_err(crate::ipc::IpcError::from)
+                        })
+                        .await
+                        {
+                            Ok(()) => DaemonResponse::KillProcessOk,
+                            Err(error) => DaemonResponse::Error {
+                                code: Some(error.code.to_string()),
+                                message: error.message,
+                                details: error.details,
+                            },
+                        }
                     }
                 }
                 // Compat for GUIs before mobile-standalone-diff-removal; remove at the next

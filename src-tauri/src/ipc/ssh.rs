@@ -1101,7 +1101,13 @@ pub async fn cmd_ssh_host_processes<R: Runtime>(
     let path = get_ssh_store_path(&app)?;
     let host = run_blocking(move || crate::ssh::projects::enabled_host(&path, &host_id)).await?;
     let environment = crate::ssh::runtime::detect(&host).await?;
-    crate::ssh::resources::sample_processes(&host, &environment).await
+    let result = crate::ssh::resources::sample_processes(&host, &environment).await;
+    if let Err(ref error) = result {
+        if matches!(error.code, IpcErrorCode::IoError) {
+            crate::ssh::runtime::invalidate(&host);
+        }
+    }
+    result
 }
 
 #[cfg(feature = "desktop")]
@@ -1115,7 +1121,13 @@ pub async fn cmd_ssh_host_kill_process<R: Runtime>(
     let path = get_ssh_store_path(&app)?;
     let host = run_blocking(move || crate::ssh::projects::enabled_host(&path, &host_id)).await?;
     let environment = crate::ssh::runtime::detect(&host).await?;
-    crate::ssh::resources::kill_process(&host, &environment, pid, started_at).await
+    let result = crate::ssh::resources::kill_process(&host, &environment, pid, started_at).await;
+    if let Err(ref error) = result {
+        if matches!(error.code, IpcErrorCode::IoError) {
+            crate::ssh::runtime::invalidate(&host);
+        }
+    }
+    result
 }
 
 #[cfg(feature = "desktop")]

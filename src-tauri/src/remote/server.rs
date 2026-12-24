@@ -540,14 +540,23 @@ async fn pair_exchange(
                 .into_response(),
         })?;
 
+    // Both `attach_router::serve_direct_attach` and `RelayClient::handle_session` authenticate
+    // incoming Noise IK handshakes with the canonical attach identity and enrollment record, so
+    // `pair_exchange` must advertise the exact same pair.
     let (machine_attach_public_key, enrollment_epoch) = crate::ipc::run_blocking(|| {
         let attach = crate::remote::attach_identity::load_or_generate_canonical_attach_identity()
             .ok()
             .map(|id| id.public_key);
-        let epoch = crate::account::enroll_client::load_enrollment_record()
-            .map(|record| record.enrollment_epoch)
-            .unwrap_or_default();
-        Ok((attach, Some(epoch)))
+        let epoch = if attach.is_some() {
+            Some(
+                crate::account::enroll_client::load_enrollment_record()
+                    .map(|record| record.enrollment_epoch)
+                    .unwrap_or_default(),
+            )
+        } else {
+            None
+        };
+        Ok((attach, epoch))
     })
     .await
     .unwrap_or((None, None));
