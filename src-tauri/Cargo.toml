@@ -142,6 +142,8 @@ qa-scripted-presence = ["vault-scripted-presence"]
 [dependencies]
 ferryx-browser = { path = "../crates/ferryx-browser" }
 ferryx-core = { path = "../crates/ferryx-core" }
+# Daemon wire protocol below the server (`daemon::{protocol, control, manifest}` re-export it).
+ferryx-daemon-protocol = { path = "../crates/ferryx-daemon-protocol" }
 ferryx-foundation = { path = "../crates/ferryx-foundation" }
 ferryx-remote-chat = { path = "../crates/ferryx-remote-chat" }
 ferryx-cloud-host = { path = "../crates/ferryx-cloud-host" }

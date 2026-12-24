@@ -109,11 +109,11 @@ pub(crate) use terminal_frames::*;
 pub(super) use terminal_socket::*;
 pub use token_lifetime::*;
 use vault_routes::*;
-use web_login_service::{ensure_web_login_service, WEB_LOGIN_SERVICE};
 #[cfg(test)]
 pub(crate) use web_login_service::install_test_web_login_service;
 #[cfg(feature = "desktop")]
 pub(crate) use web_login_service::shared_web_login_service;
+use web_login_service::{ensure_web_login_service, WEB_LOGIN_SERVICE};
 pub(super) use workspace_boundaries::*;
 pub use workspace_selection::*;
 pub(crate) use workspace_state::*;

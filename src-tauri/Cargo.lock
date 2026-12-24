@@ -3406,6 +3406,7 @@ dependencies = [
  "ferryx-calendar",
  "ferryx-cloud-host",
  "ferryx-core",
+ "ferryx-daemon-protocol",
  "ferryx-foundation",
  "ferryx-hub",
  "ferryx-mail",
@@ -3677,6 +3678,23 @@ name = "ferryx-core"
 version = "0.1.0"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "ferryx-daemon-protocol"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "bytes",
+ "ferryx-agent-control-proto",
+ "ferryx-core",
+ "ferryx-foundation",
+ "ferryx-hub",
+ "ferryx-remote-chat",
+ "libc",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

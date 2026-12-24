@@ -64,10 +64,10 @@ mod pane_reader_rollback_tests;
 #[cfg(test)]
 mod pane_liveness_adopted_ownership_tests;
 
-#[cfg(unix)]
-pub use ferryx_foundation::runtime_paths::clear_cloexec;
 #[cfg(feature = "local-split-qa")]
 pub(crate) use ferryx_foundation::runtime_paths::active_transport_qa_profile;
+#[cfg(unix)]
+pub use ferryx_foundation::runtime_paths::clear_cloexec;
 pub use ferryx_foundation::runtime_paths::{
     agent_state_socket_path, get_agent_state_socket_path, get_default_session_path,
     get_file_mtime_ms, get_legacy_runtime_dir, get_legacy_socket_path, get_lock_path,
