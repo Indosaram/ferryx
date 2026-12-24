@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -188,4 +188,37 @@ test("an s3.env with only the bucket token selects the shared R2 bucket over TLS
     res.stdout.trim(),
     "https://b1c1bfc44b1313b6f51553095ccb2eb4.r2.cloudflarestorage.com ferryx-sccache auto true ferryx-v2",
   );
+});
+
+test("a run keeps its wrapper when another checkout replaces the host's shared one", t => {
+  const { root } = makeSandbox(t);
+  const home = join(root, "home");
+  const payload = join(root, "payload");
+  const sccache = join(home, ".local/share/sccache/0.21.0/sccache");
+  const shared = join(home, ".local/bin/sccache-wrap");
+  for (const dir of [payload, dirname(sccache), dirname(shared), join(home, ".config/sccache"), join(home, ".cargo")]) {
+    mkdirSync(dir, { recursive: true });
+  }
+  // A host that is already set up, so nothing is installed.
+  writeFileSync(sccache, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  const wrapper = readFileSync(WRAP);
+  writeFileSync(shared, wrapper, { mode: 0o755 });
+  writeFileSync(join(payload, "sccache-wrap"), wrapper);
+  writeFileSync(join(payload, "s3.toml"), "");
+  writeFileSync(join(home, ".config/sccache/s3.toml"), "");
+  writeFileSync(join(home, ".cargo/config.toml"), `rustc-wrapper = "${shared}"\n`);
+  const tar = spawnSync("tar", ["-czf", "-", "-C", payload, "."]);
+  assert.equal(tar.status, 0, String(tar.stderr));
+
+  const env = { PATH: process.env.PATH, HOME: home, FERRYX_SCCACHE_MODE: "local", FERRYX_INSTALL_JANITOR: "0" };
+  // As build-remote.sh sends them: the setup and the build environment run in separate shells.
+  const script = name => readFileSync(join(dirname(WRAP), name), "utf8");
+  const setup = spawnSync("sh", ["-c", `fx_scc_payload='${tar.stdout.toString("base64")}'\n${script("ensure-host.sh")}`], { env, encoding: "utf8" });
+  assert.equal(setup.status, 0, setup.stderr);
+
+  writeFileSync(shared, "#!/bin/sh\nexit 99\n");
+  const sum = spawnSync("sh", ["-c", "cksum <\"$1\" | tr ' ' -", "sum", WRAP], { encoding: "utf8" }).stdout.trim();
+  const build = spawnSync("sh", ["-c", `fx_scc_sum=${sum}\n${script("build-env.sh")}\nprintf 'RUN_WRAPPER=%s\\n' "$RUSTC_WRAPPER"\n`], { env, encoding: "utf8" });
+  assert.equal(build.status, 0, build.stderr);
+  assert.deepEqual(readFileSync(build.stdout.match(/^RUN_WRAPPER=(.+)$/m)[1]), wrapper);
 });
