@@ -3039,6 +3039,7 @@ pub mod viewer {
                 last_housekeeping.is_none_or(|at| at.elapsed() >= HOUSEKEEPING_INTERVAL);
             if housekeeping_due {
                 last_housekeeping = Some(Instant::now());
+                shared.audio.lock().poll(Instant::now());
                 shared.mic.with(|mic| mic.poll(Instant::now()));
                 runtime.report_mic();
             }
@@ -3126,11 +3127,12 @@ pub mod viewer {
                     }
                 }
                 Ok(SessionEvent::Audio(pcm)) => {
-                    let (active, underruns, drops, muted) = {
+                    let (active, underruns, drops, webview_plays) = {
                         let mut audio = shared.audio.lock();
                         audio.push_pcm(&pcm);
                         let (active, underruns, drops) = audio.stats();
-                        (active, underruns, drops, audio.is_muted())
+                        let webview_plays = !audio.owns_playback() && !audio.is_muted();
+                        (active, underruns, drops, webview_plays)
                     };
                     shared
                         .telemetry
@@ -3139,9 +3141,10 @@ pub mod viewer {
                     if !shared.audio_available.swap(true, Ordering::Relaxed) {
                         runtime.emit_meta(session);
                     }
-                    // The local sink owns playback once the device opened; a headless host
-                    // has no sink, so the same PCM rides the frame channel to the WebView.
-                    if !active && !muted && !pcm.is_empty() {
+                    // The local sink owns playback, also while it reopens a lost device; a
+                    // headless host has no sink, so the same PCM rides the frame channel to the
+                    // WebView.
+                    if webview_plays && !pcm.is_empty() {
                         let message = wire::encode_audio_message(
                             wire::AUDIO_SAMPLE_RATE,
                             wire::AUDIO_CHANNELS,
@@ -5091,9 +5094,7 @@ pub mod commands {
     ) -> Result<(), IpcError> {
         let entry = session_or_not_found(&rd_session_id)?;
         crate::ipc::run_blocking(move || {
-            let mut audio = entry.shared.audio.lock();
-            audio
-                .set_output_device(device_name)
+            RdAudioPlayer::set_output_device(&entry.shared.audio, device_name)
                 .map_err(|error| rd_error(RD_INVALID_OPTIONS, error.to_string()))
         })
         .await

@@ -561,6 +561,28 @@ fn unregistered_peer_decodes_video_on_ws_direct_fallback() {
     h.shutdown();
 }
 
+/// The session loop itself watches the output: nothing else in a session would notice that an
+/// audio service restart left it silent.
+#[test]
+fn a_dead_audio_output_is_reopened_while_video_goes_on() {
+    let mut h = Harness::new(true);
+    let speaker = crate::ipc::remote_desktop_media::tests::FakeSpeaker::default();
+    let opens = speaker.watch_opens();
+    // This device opens and then never asks for audio, like one whose service just died.
+    *h.shared.audio.lock() = RdAudioPlayer::with_source(Arc::new(speaker));
+    assert_eq!(opens.recv_timeout(BOUND), Ok(1));
+    // Discards what arrived before the output opened.
+    while h.frames.try_recv().is_ok() {}
+    assert_eq!(opens.recv_timeout(BOUND), Ok(2));
+    let videos = h
+        .frames
+        .try_iter()
+        .filter(|bytes| bytes[0] == wire::FRAME_KIND_VIDEO)
+        .count();
+    assert!(videos > 0, "no picture while the output was dead");
+    h.shutdown();
+}
+
 #[test]
 fn live_refresh_change_requests_75_fps_and_updates_stats() {
     let mut h = Harness::new(true);

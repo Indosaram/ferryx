@@ -199,6 +199,7 @@ impl ProbeMic {
             return Ok(());
         }
         self.last_poll = now;
+        self.audio.poll(now);
         self.uplink.poll(now);
         let state = self.uplink.state();
         if matches!(
