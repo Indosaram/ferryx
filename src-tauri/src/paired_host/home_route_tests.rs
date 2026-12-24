@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     paired_host::{
         client::{host_secure_request, MachineClient, Operation, OperationRequest},
+        direct_route::{DirectGuard, RouteState, GLOBAL_DIRECT_ROUTES},
         inventory::{GrantScope, HostAttach, HostView, Pairing},
         relay_mux,
         service::{PairRequest, PairedHostService, Secret},
@@ -133,6 +134,8 @@ fn capabilities() -> Value {
 enum Answer {
     /// Serves the machine, publishing this home (only the canonical relay publishes one).
     Serve(Option<HomeRelay>),
+    /// Serves the machine once the flag is set.
+    ServeAfter(watch::Receiver<bool>),
     Refuse(StatusCode, Value),
 }
 
@@ -172,7 +175,11 @@ async fn gate(State(relay): State<RelayState>, request: Request, next: Next) -> 
     let answer = relay.answer.lock().unwrap().clone();
     match answer {
         Answer::Refuse(status, body) => (status, Json(body)).into_response(),
-        _ => next.run(request).await,
+        Answer::ServeAfter(mut allowed) => {
+            allowed.wait_for(|allowed| *allowed).await.unwrap();
+            next.run(request).await
+        }
+        Answer::Serve(_) => next.run(request).await,
     }
 }
 
@@ -769,6 +776,47 @@ async fn a_home_that_recovers_serves_again_while_the_canonical_relay_is_down() {
     home.answer(Answer::Serve(None));
     desktop.request("GET").await.unwrap();
     assert_eq!(dialed_home(&desktop.host.host_id), Some(home.home(4)));
+}
+
+#[tokio::test]
+async fn a_failed_direct_dial_retires_the_direct_route_and_not_the_home() {
+    let machine = Machine::start().await;
+    let canonical = Relay::start(&machine).await;
+    let home = Relay::start(&machine).await;
+    let desktop = Desktop::paired(&canonical, &machine).await;
+    let host_id = desktop.host.host_id.as_str();
+    desktop.learn(Some(home.home(4))).await;
+
+    let (_stopped, direct) = stopped_node(1);
+    let origin = direct.home_origin;
+    GLOBAL_DIRECT_ROUTES.reset(host_id);
+    let epoch = GLOBAL_DIRECT_ROUTES
+        .begin_attempt(host_id, Instant::now())
+        .unwrap();
+    assert!(GLOBAL_DIRECT_ROUTES.publish(host_id, epoch, origin, DirectGuard::default()));
+
+    // The home serves only after the direct dial has failed, so it cannot win the race before. The
+    // route becomes `Disconnected` only when the failure names the epoch that published it.
+    let mut changes = GLOBAL_DIRECT_ROUTES.subscribe();
+    let (serve, allowed) = watch::channel(false);
+    home.answer(Answer::ServeAfter(allowed));
+    let direct_fails = async {
+        while GLOBAL_DIRECT_ROUTES.state(host_id) != RouteState::Disconnected {
+            let _ = changes.recv().await;
+        }
+        assert_eq!(dialed_home(host_id), Some(home.home(4)));
+        serve.send_replace(true);
+    };
+    let both = async { tokio::join!(desktop.request("GET"), direct_fails) };
+    let (served, ()) = tokio::time::timeout(LIMIT, both).await.unwrap();
+    served.unwrap();
+
+    assert_eq!(home.take_seen(), [ATTACH]);
+    assert!(canonical.take_seen().is_empty());
+    assert_eq!(dialed_home(host_id), Some(home.home(4)));
+    assert_eq!(ROUTES.lock()[host_id].failures, 0);
+    assert_eq!(GLOBAL_DIRECT_ROUTES.direct_for(host_id), None);
+    GLOBAL_DIRECT_ROUTES.reset(host_id);
 }
 
 /// A home that takes connections in the listener's backlog and answers none.
