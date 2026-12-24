@@ -18,9 +18,10 @@ use crate::remote::auth::{
 };
 use crate::remote::protocol::{
     AccountGrantOfferDelivered, AccountGrantOfferDelivery, ControlAuth, ControlAuthResponse,
-    ControlChallenge, SupervisorBotAck, SupervisorBotRequest, SupervisorLeaseAck, SupervisorLeaseRequest,
-    WsBridgeOpen, WsBridgeReady, DAEMON_CAPABILITIES_HEADER, DAEMON_WS_BRIDGE_CAPABILITIES,
-    SUPERVISOR_LEASE_CAPABILITY, SUPERVISOR_LEASE_V2_CAPABILITY, WS_BRIDGE_VERSION,
+    ControlChallenge, SupervisorBotAck, SupervisorBotRequest, SupervisorLeaseAck,
+    SupervisorLeaseRequest, WsBridgeOpen, WsBridgeReady, DAEMON_CAPABILITIES_HEADER,
+    DAEMON_WS_BRIDGE_CAPABILITIES, SUPERVISOR_LEASE_CAPABILITY, SUPERVISOR_LEASE_V2_CAPABILITY,
+    WS_BRIDGE_VERSION,
 };
 use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
