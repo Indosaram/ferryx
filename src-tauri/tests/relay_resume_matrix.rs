@@ -65,7 +65,9 @@ const DETACHED_FOR: Duration = Duration::from_secs(40);
 const EXPIRY: Duration = Duration::from_secs(120);
 /// Looks, one second apart, at the host's memory once the last stream is gone.
 const SETTLE_LOOKS: usize = 15;
-/// How far a second round of expired streams may raise the host's resident memory.
+/// Times all streams are started, detached and expired.
+const ROUNDS: usize = 3;
+/// How far the last round may raise the host's resident memory.
 const SLACK_KIB: u64 = 16 * 1024;
 /// Prints about 640 KiB/s for as long as it runs; a trailing argument identifies the process.
 const PACED_OUTPUT: &str = "while :; do head -c 65536 /dev/zero; sleep 0.1; done";
@@ -1074,28 +1076,31 @@ async fn check_detached_resources(current: &Set, logs: &Path) {
     }
     let pid = rig.host_daemon.id().expect("the host daemon is running");
     let start_kib = resident_kib(pid).await;
-    // The first round also loads code and caches the host keeps for good, so memory a stream
-    // leaves behind shows as growth over the second.
-    let warm_kib = check_expiry(current, pid, &paired, daemons).await;
-    let mut daemons = Vec::new();
-    for device in 0..DEVICES {
-        let home = rig.root.path().join(format!("device{device}"));
-        let log = logs.join(format!("device{device}-again.log"));
-        daemons.push(start_daemon(&current.daemon, &home, None, &log).await);
+    // Early rounds also load code and fill caches the host keeps for good, so memory a stream
+    // leaves behind shows as growth over the last of them.
+    let mut expired_kib = Vec::new();
+    for round in 0..ROUNDS {
+        if round > 0 {
+            for device in 0..DEVICES {
+                let home = rig.root.path().join(format!("device{device}"));
+                let log = logs.join(format!("device{device}-round{round}.log"));
+                daemons.push(start_daemon(&current.daemon, &home, None, &log).await);
+            }
+        }
+        let round_daemons = std::mem::take(&mut daemons);
+        expired_kib.push(check_expiry(current, pid, &paired, round_daemons).await);
     }
-    let after_kib = check_expiry(current, pid, &paired, daemons).await;
     println!(
         "{}",
         serde_json::json!({
             "check": "detached-resources",
             "startKib": start_kib,
-            "firstExpiryKib": warm_kib,
-            "secondExpiryKib": after_kib,
+            "expiredKib": expired_kib,
         })
     );
     assert!(
-        after_kib <= warm_kib + SLACK_KIB,
-        "the host held {warm_kib} KiB after one round and holds {after_kib} KiB after two"
+        expired_kib[ROUNDS - 1] <= expired_kib[ROUNDS - 2] + SLACK_KIB,
+        "the host's memory grows with every round: {expired_kib:?} KiB"
     );
 }
 
@@ -1150,7 +1155,10 @@ async fn check_expiry(
     // then for the lowest size within the allocator's settling time.
     let mut look = tokio::time::interval(Duration::from_secs(1));
     while running(pid, &marker).await > 0 {
-        assert!(detached.elapsed() < EXPIRY, "detached streams never expired");
+        assert!(
+            detached.elapsed() < EXPIRY,
+            "detached streams never expired"
+        );
         look.tick().await;
     }
     let mut after_kib = resident_kib(pid).await;
