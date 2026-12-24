@@ -19,7 +19,7 @@ import { assetUrl } from "./release-engine.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ENGINE_VERSION = JSON.parse(
-  readFileSync(join(__dirname, "../../src-tauri/src/browser/fixtures/engine-release/manifest.json"), "utf8"),
+  readFileSync(join(__dirname, "../../crates/ferryx-browser/src/browser/fixtures/engine-release/manifest.json"), "utf8"),
 ).version;
 
 function tempDir() {

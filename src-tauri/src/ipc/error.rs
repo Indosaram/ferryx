@@ -217,60 +217,6 @@ impl From<crate::native_terminal::NativeTerminalError> for IpcError {
     }
 }
 
-impl From<crate::browser::BrowserError> for IpcError {
-    fn from(error: crate::browser::BrowserError) -> Self {
-        let message = error.to_string();
-        let code = match error {
-            crate::browser::BrowserError::NotFound(_) => IpcErrorCode::BrowserNotFound,
-            crate::browser::BrowserError::WebviewNotFound(_) => IpcErrorCode::WebviewNotFound,
-            crate::browser::BrowserError::InvalidUrl(_) => IpcErrorCode::BrowserUrlInvalid,
-            crate::browser::BrowserError::SchemeDenied(_) => IpcErrorCode::BrowserUrlSchemeDenied,
-            crate::browser::BrowserError::InvalidBounds => IpcErrorCode::BrowserBoundsInvalid,
-            crate::browser::BrowserError::UnsupportedProfile(_) => IpcErrorCode::InvalidArgument,
-            crate::browser::BrowserError::CreateFailed(_) => IpcErrorCode::BrowserCreateFailed,
-            crate::browser::BrowserError::NavigationFailed(_) => {
-                IpcErrorCode::BrowserNavigationFailed
-            }
-            crate::browser::BrowserError::HistoryFailed(_) => IpcErrorCode::BrowserHistoryFailed,
-            crate::browser::BrowserError::FindFailed(_) => IpcErrorCode::BrowserFindFailed,
-            crate::browser::BrowserError::DownloadCancelled => {
-                IpcErrorCode::BrowserDownloadCancelled
-            }
-            crate::browser::BrowserError::DownloadFailed(_) => IpcErrorCode::BrowserDownloadFailed,
-            crate::browser::BrowserError::CookieImport(_) => {
-                IpcErrorCode::BrowserCookieImportFailed
-            }
-            crate::browser::BrowserError::CloseFailed(_) => IpcErrorCode::BrowserCloseFailed,
-            crate::browser::BrowserError::AutomationSnapshotStale => IpcErrorCode::BrowserStaleRef,
-            crate::browser::BrowserError::AutomationTargetNotFound(_) => {
-                IpcErrorCode::BrowserInvalidReference
-            }
-            crate::browser::BrowserError::AutomationFailed(_) => {
-                IpcErrorCode::BrowserAutomationFailed
-            }
-            crate::browser::BrowserError::CliUnavailable(_) => IpcErrorCode::BrowserCliUnavailable,
-            // The dialog's type and text, so the caller can answer it or set a policy.
-            crate::browser::BrowserError::DialogBlocking {
-                kind,
-                message: text,
-            } => {
-                return Self::new(IpcErrorCode::BrowserDialogBlocking, message)
-                    .with_details(json!({ "type": kind, "message": text }));
-            }
-            crate::browser::BrowserError::PlatformUnsupported(_) => IpcErrorCode::Unsupported,
-            // The typed reason, so a caller tells an old engine from a frame it may not enter.
-            crate::browser::BrowserError::AutomationUnsupported(limit) => {
-                return Self::new(IpcErrorCode::Unsupported, message)
-                    .with_details(json!({ "reason": limit.as_token() }));
-            }
-            crate::browser::BrowserError::Internal(_) => IpcErrorCode::InternalError,
-            // Keeps the authority code and details (pairing command, epochs, tool).
-            crate::browser::BrowserError::Authority(error) => return Self::from(error),
-        };
-        Self::new(code, message)
-    }
-}
-
 impl From<crate::ipc::cli_install::CliInstallError> for IpcError {
     fn from(error: crate::ipc::cli_install::CliInstallError) -> Self {
         let message = error.to_string();
@@ -343,67 +289,6 @@ impl From<crate::daemon::resource_usage::KillProcessError> for IpcError {
 #[cfg(test)]
 mod conversion_tests {
     use super::*;
-
-    #[test]
-    fn test_browser_error_conversion_maps_to_recovery_codes() {
-        use crate::browser::BrowserError;
-
-        let stale_err = IpcError::from(BrowserError::AutomationSnapshotStale);
-        assert_eq!(stale_err.code, IpcErrorCode::BrowserStaleRef);
-        assert_eq!(
-            serde_json::to_string(&stale_err.code).unwrap(),
-            "\"BROWSER_STALE_REF\""
-        );
-
-        let not_found_ref = IpcError::from(BrowserError::AutomationTargetNotFound("e-1".into()));
-        assert_eq!(not_found_ref.code, IpcErrorCode::BrowserInvalidReference);
-        assert_eq!(
-            serde_json::to_string(&not_found_ref.code).unwrap(),
-            "\"BROWSER_INVALID_REFERENCE\""
-        );
-
-        let not_found_browser = IpcError::from(BrowserError::NotFound("b-1".into()));
-        assert_eq!(not_found_browser.code, IpcErrorCode::BrowserNotFound);
-
-        let cancelled = IpcError::from(BrowserError::DownloadCancelled);
-        assert_eq!(cancelled.code, IpcErrorCode::BrowserDownloadCancelled);
-        assert_eq!(
-            serde_json::to_string(&cancelled.code).unwrap(),
-            "\"BROWSER_DOWNLOAD_CANCELLED\""
-        );
-
-        let failed = IpcError::from(BrowserError::DownloadFailed("HTTP 500".into()));
-        assert_eq!(failed.code, IpcErrorCode::BrowserDownloadFailed);
-
-        let unsupported = IpcError::from(BrowserError::PlatformUnsupported("linux".into()));
-        assert_eq!(unsupported.code, IpcErrorCode::Unsupported);
-        assert_eq!(
-            serde_json::to_string(&unsupported.code).unwrap(),
-            "\"UNSUPPORTED\""
-        );
-
-        let profile_err = IpcError::from(BrowserError::UnsupportedProfile("profile-x".into()));
-        assert_eq!(profile_err.code, IpcErrorCode::InvalidArgument);
-        assert_eq!(
-            serde_json::to_string(&profile_err.code).unwrap(),
-            "\"INVALID_ARGUMENT\""
-        );
-        assert!(profile_err.message.contains("profile-x"));
-    }
-
-    #[test]
-    fn test_browser_authority_error_keeps_its_code_and_details() {
-        use crate::browser::agent::{AuthorityError, ControllerId, BROWSER_CONTROLLER_REVOKED};
-        use crate::browser::BrowserError;
-
-        let controller = ControllerId::generate();
-        let err = IpcError::from(BrowserError::Authority(AuthorityError::Revoked {
-            controller,
-        }));
-        let value = serde_json::to_value(&err).unwrap();
-        assert_eq!(value["code"], BROWSER_CONTROLLER_REVOKED);
-        assert_eq!(value["details"]["controllerId"], controller.to_string());
-    }
 
     #[test]
     fn test_kill_process_error_maps_to_structured_codes() {

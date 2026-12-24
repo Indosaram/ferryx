@@ -18,7 +18,7 @@ import {
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
-const SOURCE = readFileSync(resolve(__dirname, "../../../src-tauri/src/browser/agent/observe.js"), "utf8");
+const SOURCE = readFileSync(resolve(__dirname, "../../../crates/ferryx-browser/src/browser/agent/observe.js"), "utf8");
 const PAGE_URL = "https://blog.test/posts/reader";
 
 /** The same op `cmd_browser_reader_read` sends: markdown, the largest read. */

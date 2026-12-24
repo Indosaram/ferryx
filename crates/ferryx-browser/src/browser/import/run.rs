@@ -742,7 +742,7 @@ mod tests {
 
     fn fixture(relative: &str) -> PathBuf {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../crates/ferryx-browser-import/test_data/fixtures/password_import_sources")
+            .join("../ferryx-browser-import/test_data/fixtures/password_import_sources")
             .join(relative)
     }
 

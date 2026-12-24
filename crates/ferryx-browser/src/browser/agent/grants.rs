@@ -31,7 +31,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use super::authority::Origin;
+use super::origin::Origin;
 use super::catalog::{GrantScope, Scope, ToolId};
 use super::protocol::AuthorityError;
 

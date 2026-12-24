@@ -7,7 +7,7 @@
  *
  *   bun scripts/browser-engine/release-engine.mjs keygen --out <dir>
  *       New ed25519 manifest key: <dir>/engine-manifest.key (PKCS#8 PEM, mode 0600) and the
- *       public key line to put in TRUSTED_MANIFEST_KEYS (src-tauri/src/browser/engine_install.rs).
+ *       public key line to put in TRUSTED_MANIFEST_KEYS (crates/ferryx-browser/src/browser/engine_install.rs).
  *   bun scripts/browser-engine/release-engine.mjs build --out <dir> [--identity <name>] [--adhoc]
  *       [--notarize --notary-profile <profile>] [--signtool-cert <thumbprint>]
  *       Builds and bundles the engine for this OS (release profile), signs it (macOS:
@@ -53,7 +53,7 @@ export const SIGNING_KEY_ENV = "FERRYX_ENGINE_SIGNING_KEY";
 const ENTITLEMENTS_DIR = join(REPO_ROOT, "scripts/browser-engine/entitlements");
 
 function engineInstallSource() {
-  return readFileSync(join(REPO_ROOT, "src-tauri/src/browser/engine_install.rs"), "utf8");
+  return readFileSync(join(REPO_ROOT, "crates/ferryx-browser/src/browser/engine_install.rs"), "utf8");
 }
 
 /** The engine version: ENGINE_VERSION in engine_install.rs, which the app pins to. */
@@ -464,7 +464,7 @@ async function main() {
       const { keyPath, publicKey } = keygen({ out: options.out });
       console.log(`private key: ${keyPath} (keep it off the repository and backed up)`);
       console.log(`public key: ${publicKey}`);
-      console.log(`add to TRUSTED_MANIFEST_KEYS in src-tauri/src/browser/engine_install.rs: "${publicKey}",`);
+      console.log(`add to TRUSTED_MANIFEST_KEYS in crates/ferryx-browser/src/browser/engine_install.rs: "${publicKey}",`);
       break;
     }
     case "build":

@@ -3,11 +3,11 @@ import { JSDOM } from 'jsdom';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
-// Executes the real page-world bridge template from src-tauri/src/browser/guest.rs. The
+// Executes the real page-world bridge template from crates/ferryx-browser/src/browser/guest.rs. The
 // host only substitutes placeholders, so this test performs the same substitution for a
 // non-popup tab (the window.close body is read from guest.rs as well) and runs the result
 // as sloppy-mode script, as the engines do, against a fake window, location and console.
-const GUEST_PATH = resolve(__dirname, '../../../src-tauri/src/browser/guest.rs');
+const GUEST_PATH = resolve(__dirname, '../../../crates/ferryx-browser/src/browser/guest.rs');
 const NOTIFICATION_SHIM_PATH = resolve(__dirname, '../../../crates/browser-engine-protocol/src/notification_shim.js');
 const MEDIA_SESSION_PATH = resolve(__dirname, '../../../crates/browser-engine-protocol/src/media_session.js');
 
@@ -224,7 +224,7 @@ describe('guest bridge passthrough dialog report', () => {
     const dom = new JSDOM('<!doctype html><html><body></body></html>');
     const doc = dom.window.document;
     const posts: { kind: string; message?: string; open: boolean }[] = [];
-    const brokerSource = readFileSync(resolve(__dirname, '../../../src-tauri/src/browser/bridge/broker.js'), 'utf8')
+    const brokerSource = readFileSync(resolve(__dirname, '../../../crates/ferryx-browser/src/browser/bridge/broker.js'), 'utf8')
       .replace('const hooks = null;', 'const hooks = __hooks;');
     const runBroker = () =>
       new Function('globalThis', 'window', 'document', '__hooks', 'CustomEvent', brokerSource)({}, dom.window, doc, {

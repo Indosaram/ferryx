@@ -6,7 +6,7 @@
 //! and a Linux session without a Secret Service, report `Unavailable` with the reason; the
 //! vault then refuses to start instead of keeping the key in plain text.
 //!
-//! Every call blocks (Keychain, DPAPI, D-Bus): run it through `crate::ipc::run_blocking`.
+//! Every call blocks (Keychain, DPAPI, D-Bus): run it through `ferryx_foundation::blocking::run_blocking`.
 
 use std::path::Path;
 
@@ -88,14 +88,14 @@ impl KeyStore for Unsupported {
 }
 
 /// An in-process keystore for tests.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Default)]
 pub struct MemoryKeyStore {
     pub slots: parking_lot::Mutex<std::collections::HashMap<String, Vec<u8>>>,
     pub unavailable: Option<String>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl KeyStore for MemoryKeyStore {
     fn backend(&self) -> &'static str {
         "memory"

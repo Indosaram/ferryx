@@ -49,16 +49,6 @@ pub fn poke() {
     wake().notify_one();
 }
 
-impl From<SyncError> for IpcError {
-    fn from(error: SyncError) -> Self {
-        IpcError::new(
-            IpcErrorCode::Custom(error.code().to_string()),
-            error.to_string(),
-        )
-        .with_details(json!({ "transient": error.is_transient() }))
-    }
-}
-
 /// The delay before the next attempt after `failures` transient failures in a row.
 fn backoff(failures: u32) -> Duration {
     let factor = 2u32.saturating_pow(failures.saturating_sub(1).min(16));

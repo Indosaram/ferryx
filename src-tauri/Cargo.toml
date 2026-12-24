@@ -69,6 +69,7 @@ default = ["desktop", "hub-slack", "hub-discord", "hub-voice", "hub-telegram", "
 # resolves features recursively and overflows its stack on a cycle.
 desktop = [
     "native-terminal",
+    "ferryx-browser/desktop",
     "dep:tauri",
     # The cross-platform tray (src/tray) and its summon hotkey are GUI-only.
     "tauri/tray-icon",
@@ -157,7 +158,6 @@ ferryx-rd-host = { path = "../crates/ferryx-rd/ferryx-rd-host", optional = true,
 ferryx-rd-decode = { path = "../crates/ferryx-rd/ferryx-rd-decode", optional = true, features = ["ffmpeg"] }
 ferryx-rd-render = { path = "../crates/ferryx-rd/ferryx-rd-render", optional = true }
 ferryx-rd-app = { path = "../crates/ferryx-rd/ferryx-rd-app", optional = true, features = ["ffmpeg"] }
-ferryx-browser-import = { path = "../crates/ferryx-browser-import" }
 ferryx-mail = { path = "../crates/ferryx-mail" }
 ferryx-ptykeeper = { path = "../crates/ferryx-ptykeeper" }
 ferryx-browser-engine-protocol = { path = "../crates/browser-engine-protocol" }
@@ -283,7 +283,6 @@ tauri-plugin-global-shortcut = { version = "~2.3", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 ferryx-rd-decode = { path = "../crates/ferryx-rd/ferryx-rd-decode", optional = true, features = ["ffmpeg", "videotoolbox"] }
-security-framework = "3.7.0"
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFString", "CFURL", "CFBase", "CFAttributedString", "CFDictionary", "CFArray", "CFNumber"] }
 objc2-core-text = { version = "0.3", default-features = false, features = ["std", "CTFont", "CTFontDescriptor", "CTFontTraits", "CTLine", "CTStringAttributes"] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGGeometry"] }
@@ -427,6 +426,7 @@ javascriptcore = { package = "javascriptcore-rs", version = "=1.1.2", default-fe
 zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
 
 [dev-dependencies]
+ferryx-browser = { path = "../crates/ferryx-browser", features = ["test-support"] }
 ferryx-vault = { path = "../crates/ferryx-vault", features = ["test-support"] }
 # Tests need the scripted OS-presence implementation without turning it on in production.
 keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74", features = ["scripted-presence"] }
@@ -434,17 +434,13 @@ proptest = "1"
 tempfile = "3.17"
 tokio-test = "0.4"
 tokio = { version = "1.53", features = ["test-util"] }
-# The cookie tests drive the app-bound refusal path through the importer's test seam. The
-# `testing` feature opens that seam; release builds never see it because dev-dependencies are
-# not built for them.
-ferryx-browser-import = { path = "../crates/ferryx-browser-import", features = ["testing"] }
 # The remote-desktop loopback contract tests drive a real HostServer over TLS-PSK and
 # encrypted UDP without a physical display. The `testing` feature opens the synthetic
-# host seam; like the importer above it only exists for `cargo test`, never for a
+# host seam; it only exists for `cargo test`, never for a
 # release binary.
 ferryx-rd-host = { path = "../crates/ferryx-rd/ferryx-rd-host", features = ["testing"] }
 # The hub runtime's Telegram test polls a Bot API stand-in through the hub crate's
-# `telegram-stub-api` seam; like the two above it only exists for `cargo test`.
+# `telegram-stub-api` seam; like the one above it only exists for `cargo test`.
 ferryx-hub = { path = "../crates/ferryx-hub", features = ["telegram-stub-api", "test-env-isolation"] }
 
 # tests/wry_delegate_classes_macos.rs builds a wry webview directly; the same wry tauri runs on.

@@ -80,7 +80,7 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// moving download finishes while a stalled one fails instead of keeping the install busy.
 pub fn http_client(connect: Duration, read: Duration) -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
-        .user_agent(concat!("Ferryx/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("Ferryx/", env!("FERRYX_APP_VERSION")))
         .connect_timeout(connect)
         .read_timeout(read)
         .build()
@@ -1136,7 +1136,7 @@ pub async fn install_published(
 async fn blocking<T: Send + 'static>(
     operation: impl FnOnce() -> Result<T, InstallError> + Send + 'static,
 ) -> Result<T, InstallError> {
-    crate::ipc::run_blocking(move || Ok(operation()))
+    ferryx_foundation::blocking::run_blocking(move || Ok(operation()))
         .await
         .map_err(|error| InstallError::Io {
             detail: error.message,

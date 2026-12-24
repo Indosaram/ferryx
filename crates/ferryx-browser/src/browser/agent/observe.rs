@@ -639,7 +639,7 @@ mod tests {
     #[test]
     fn password_refusal_preserves_typed_code() {
         let error = parse_act(r#"{"ok":false,"code":"BROWSER_CREDENTIAL_BLOCKED"}"#).unwrap_err();
-        let error = crate::ipc::error::IpcError::from(error);
+        let error = ferryx_foundation::ipc_error::IpcError::from(error);
         assert_eq!(error.code.to_string(), "BROWSER_CREDENTIAL_BLOCKED");
     }
 

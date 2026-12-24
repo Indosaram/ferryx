@@ -8,7 +8,7 @@
 //! /usr/share/polkit-1/actions) with an auth dialog for the session user; when polkit or the
 //! action is not installed (AppImage, source builds) the request is refused with the reason.
 //!
-//! Blocking: run it through `crate::ipc::run_blocking`.
+//! Blocking: run it through `ferryx_foundation::blocking::run_blocking`.
 
 /// `Ok(())` when the user confirmed; `Err(reason)` when they cancelled or the OS cannot ask.
 pub fn confirm_user(reason: &str) -> Result<(), String> {
@@ -140,7 +140,7 @@ mod platform {
 mod tests {
     #[test]
     fn action_matches_shipped_policy() {
-        let policy = include_str!("../../../packaging/linux/com.ferryx.app.vault-reveal.policy");
+        let policy = include_str!("../../../../../src-tauri/packaging/linux/com.ferryx.app.vault-reveal.policy");
         assert!(policy.contains(&format!("<action id=\"{}\">", super::platform::ACTION)));
         assert!(policy.contains("<allow_active>auth_self</allow_active>"));
     }
