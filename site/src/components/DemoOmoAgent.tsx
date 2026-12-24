@@ -1,23 +1,23 @@
 import { useEffect, useRef, useState } from "react";
 
-const MODEL = "gpt-5.6-terra:xhigh";
-const TICK_MS = 45;
+const MODEL = "claude-opus-4-6";
+const TICK_MS = 40;
 const CHARS_PER_TICK = 2;
-const HOLD_TICKS = 60;
+const HOLD_TICKS = 65;
 
 type Segment = {
-  readonly kind: "prompt" | "reasoning" | "tool" | "text";
+  readonly kind: "prompt" | "reasoning" | "tool" | "pass" | "text";
   readonly text: string;
 };
 
 const SCRIPT: readonly Segment[] = [
-  { kind: "prompt", text: "how does the PTY daemon keep sessions alive?" },
-  { kind: "reasoning", text: "Reading src-tauri/src/daemon/" },
-  { kind: "tool", text: "grep  BoundedBuffer  src-tauri/src/terminal/" },
-  { kind: "text", text: "Sessions live in the headless daemon, not the GUI, so" },
-  { kind: "text", text: "closing the window never touches the PTYs." },
-  { kind: "text", text: "Output buffers in a 512 KiB ring with monotonic sequence" },
-  { kind: "text", text: "numbers, and reattach replays from the last sequence." },
+  { kind: "prompt", text: "verify headless PTY replay and active worktree status" },
+  { kind: "reasoning", text: "Checking 4 isolated worktrees over daemon UDS..." },
+  { kind: "tool", text: "Read  src-tauri/src/daemon/replay.rs" },
+  { kind: "tool", text: "Bash  cargo test --workspace daemon::replay" },
+  { kind: "pass", text: "✓ 48 passed; 0 failed — 512 KiB ring buffer replay verified" },
+  { kind: "text", text: "feat/supervisor-fleet (omo) working · fix/native-ime-preedit (codex) waiting" },
+  { kind: "text", text: "Sessions live in the headless daemon — safe to close or switch hosts." },
 ];
 
 const TOTAL_CHARS = SCRIPT.reduce((sum, segment) => sum + segment.text.length, 0);
@@ -71,6 +71,9 @@ function SegmentLine({ segment, shown }: { segment: Segment; shown: number }) {
       </div>
     );
   }
+  if (segment.kind === "pass") {
+    return <div className="text-emerald-400">{text}</div>;
+  }
   return <div className="text-zinc-300">{text}</div>;
 }
 
@@ -89,10 +92,13 @@ export function DemoOmoAgent() {
   return (
     <div className="absolute inset-0 flex flex-col bg-[#0a0a0a] font-mono text-[12px] leading-[1.55] text-zinc-300">
       <div ref={transcriptRef} className="min-h-0 flex-1 space-y-1 overflow-hidden px-3 py-2">
-        <div className="text-zinc-400">omo (omo-ai beta 5.0.0-0.beta.21)</div>
-        <div className="text-zinc-400">Optimized system prompt applied: gpt-5.6</div>
+        <div className="flex items-center justify-between text-zinc-400">
+          <span>ferryx daemon • libghostty + wgpu</span>
+          <span className="text-emerald-400/90">4 worktrees</span>
+        </div>
         <div className="pb-1 pt-0.5 text-zinc-400">
-          <span className="bg-zinc-800 px-1 text-zinc-300">Settings: settings.json (JSON)</span>
+          <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-zinc-200">Claude Code</span>
+          <span className="ml-2 text-zinc-400">worktree: main (6794d53)</span>
         </div>
         {slices.map(({ segment, shown }, index) =>
           shown > 0 ? <SegmentLine key={index} segment={segment} shown={shown} /> : null,
@@ -115,11 +121,11 @@ export function DemoOmoAgent() {
         <div className="border-t border-zinc-800" />
         <div className="flex items-center justify-between pt-1.5 text-[12px] text-zinc-400">
           <span>
-            ~/code/ferryx • {tokens}/400K ({((tokens / 400000) * 100).toFixed(1)}%) (auto)
+            ~/code/ferryx • {tokens}/200K ({((tokens / 200000) * 100).toFixed(1)}%)
           </span>
-          <span className="truncate pl-2">(quotio) {MODEL}</span>
+          <span className="truncate pl-2">{MODEL}</span>
         </div>
-        <div className="pt-0.5 text-[12px] text-zinc-400">(😺 OmO Native) mem:ferryx-73b13e40</div>
+        <div className="pt-0.5 text-[12px] text-zinc-400">daemon: connected • replay seq #4821</div>
       </div>
     </div>
   );
