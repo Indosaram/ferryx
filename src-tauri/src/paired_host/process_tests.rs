@@ -7,12 +7,24 @@ use crate::paired_host::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn paired_host_process_child() {
+/// The separate daemon process. Its environment is cleared, so no `RUST_MIN_STACK` raises the
+/// 2 MiB thread default the unoptimized request loop overflows; it serves on the daemon's own
+/// [`crate::cli::DAEMON_WORKER_STACK_BYTES`] workers instead.
+#[test]
+fn paired_host_process_child() {
     let Some(root) = std::env::var_os("A13_PROCESS_ROOT") else {
         return;
     };
-    let root = PathBuf::from(root);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_stack_size(crate::cli::DAEMON_WORKER_STACK_BYTES)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(serve_process_child(PathBuf::from(root)));
+}
+
+async fn serve_process_child(root: PathBuf) {
     let data = root.join("data");
     let mut server =
         DaemonServer::new_with_paths(Some(data.join("config")), Some(data.join("auth")));
