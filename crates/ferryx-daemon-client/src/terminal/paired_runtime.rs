@@ -1,5 +1,6 @@
 //! In-memory native relay ownership. No PTY, shell, or SSH launcher exists here.
 
+#[cfg(feature = "local-split-qa")]
 use crate::scoped_contracts::Epoch;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -196,7 +197,7 @@ impl RetryOwnedResult {
             blocked_code: None,
         }
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn protocol_flags_valid(&self) -> bool {
         [
             self.admitted,

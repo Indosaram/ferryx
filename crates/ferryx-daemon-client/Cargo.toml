@@ -12,6 +12,8 @@ publish = false
 local-split-qa = ["ferryx-foundation/local-split-qa", "ferryx-terminal/local-split-qa"]
 qa-protocol-bump = ["local-split-qa"]
 qa-protocol-next = []
+# The ephemeral gateway port and flag checks the backend's tests use.
+test-support = []
 
 [dependencies]
 # Same versions and features src-tauri already resolves.

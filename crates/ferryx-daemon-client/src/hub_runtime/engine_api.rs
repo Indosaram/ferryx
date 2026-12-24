@@ -1,3 +1,5 @@
+use serde_json::Value;
+
 /// Whether a request envelope's action changes stored state; the two lists only read.
 pub fn request_writes(envelope: &Value) -> bool {
     use ferryx_hub::supervisor::request::Action;

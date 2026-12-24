@@ -20,8 +20,6 @@ use ferryx_daemon_client::remote::state::PersistedRemoteGatewayConfig;
 pub type DesktopEventSink = Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
 pub const REMOTE_ACTIVE_SELECTION_CHANGED_EVENT: &str = "remote_active_selection_changed";
 pub const DEFAULT_RELAY_URL: &str = "https://relay.ferryx.dev";
-#[cfg(test)]
-pub const REMOTE_GATEWAY_PORT: u16 = 0;
 
 /// Resolves the network interface address a `RemoteNetworkMode` should bind
 /// to, beyond the always-on loopback listener.

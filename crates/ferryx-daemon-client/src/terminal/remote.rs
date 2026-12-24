@@ -6,7 +6,7 @@ use crate::ssh::runtime::RemoteEnvironment;
 use crate::ssh::SshHost;
 use serde::Deserialize;
 use serde::Serialize;
-use ferryx_terminal::RemoteFailure;
+pub use ferryx_terminal::{RemoteFailure, RemoteFailureKind};
 use crate::ssh::bridge::*;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

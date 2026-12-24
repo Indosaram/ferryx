@@ -1,6 +1,5 @@
 use crate::daemon::protocol::TerminalStartup;
 use crate::worktree::WorktreeIdentity;
-use base64::Engine as _;
 use serde::Deserialize;
 use serde::Serialize;
 use std::path::PathBuf;

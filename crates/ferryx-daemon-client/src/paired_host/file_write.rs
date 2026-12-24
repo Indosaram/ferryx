@@ -6,6 +6,5 @@
 //! leaves a receipt in the daemon's runtime directory, never in the user's directory, so a
 //! retried final chunk whose staging file is gone can be answered.
 
-use base64::Engine as _;
 
 pub const PAIRED_FILE_WRITE_CAPABILITY: &str = "pairedFileWriteV1";

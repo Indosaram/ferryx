@@ -1,6 +1,5 @@
 //! Typed native machine HTTP. No arbitrary URL/method input or credential projection.
 
-pub use ferryx_paired_host::ClientError;
 use super::projects;
 use crate::remote::machine_protocol as m;
 use crate::scoped_contracts::Epoch;
@@ -8,7 +7,7 @@ use reqwest::Method;
 use serde::Deserialize;
 use serde::Serialize;
 use std::time::Duration;
-use ferryx_paired_host::ClientError;
+pub use ferryx_paired_host::ClientError;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
