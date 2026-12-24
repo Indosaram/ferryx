@@ -155,8 +155,11 @@ fn fontconfig() -> Option<&'static FontConfig> {
 /// faces on every Linux host instead of depending on which fonts happen to be installed.
 #[cfg(test)]
 fn register_fixture_fonts(config: *mut c_void) {
-    let dir = CString::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fonts"))
-        .expect("fixture font directory has no interior NUL");
+    let dir = CString::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../src-tauri/tests/fixtures/fonts"
+    ))
+    .expect("fixture font directory has no interior NUL");
     // SAFETY: `config` is the live handle FcInitLoadConfigAndFonts just returned, and
     // fontconfig copies the directory string before returning.
     let added = unsafe { FcConfigAppFontAddDir(config, dir.as_ptr() as *const u8) };

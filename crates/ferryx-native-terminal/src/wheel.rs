@@ -103,7 +103,7 @@ pub fn compute_wheel_outcome<T: TerminalEngine>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_terminal::terminal::NativeTerminal;
+    use crate::terminal::NativeTerminal;
 
     #[test]
     fn test_wheel_zero_rows_returns_none() {

@@ -7,39 +7,39 @@
 
 // The headless half lives in `ferryx-native-vt`; these keep its module paths resolving here.
 #[cfg(feature = "native-terminal")]
-use ferryx_native_vt::{
-    bell, color, cursor, engine, error, key, mouse, snapshot, terminal, viewport,
-};
+use ferryx_native_vt::{bell, engine, error, snapshot, terminal};
+#[cfg(all(test, feature = "native-terminal"))]
+use ferryx_native_vt::{color, cursor};
 pub use ferryx_native_vt::{compression, paste, snapshot_codec, thread_ownership};
 
 #[cfg(feature = "native-terminal")]
-pub mod child_surface;
+pub use ferryx_native_terminal::child_surface;
 #[cfg(feature = "native-terminal")]
-pub mod composition;
+pub use ferryx_native_terminal::composition;
 #[cfg(feature = "native-terminal")]
-pub mod focus_gesture;
+pub use ferryx_native_terminal::focus_gesture;
 #[cfg(feature = "native-terminal")]
-mod input;
+use ferryx_native_terminal::input;
 #[cfg(feature = "native-terminal")]
 pub mod platform;
 #[cfg(feature = "native-terminal")]
-pub mod renderer;
+pub use ferryx_native_terminal::renderer;
 #[cfg(feature = "native-terminal")]
-mod scroll;
+use ferryx_native_terminal::scroll;
 #[cfg(feature = "native-terminal")]
-pub mod snapshot_slot;
+pub use ferryx_native_terminal::snapshot_slot;
 #[cfg(feature = "native-terminal")]
 mod surface_adapter;
 #[cfg(feature = "native-terminal")]
-pub(crate) mod surface_error;
+pub(crate) use ferryx_native_terminal::surface_error;
 #[cfg(feature = "native-terminal")]
 pub mod surface_host;
 #[cfg(feature = "native-terminal")]
 pub mod surface_shell;
 #[cfg(feature = "native-terminal")]
-mod surface_snapshot;
+use ferryx_native_terminal::surface_snapshot;
 #[cfg(feature = "native-terminal")]
-pub mod wheel;
+pub use ferryx_native_terminal::wheel;
 
 #[cfg(feature = "native-terminal")]
 pub use composition::{

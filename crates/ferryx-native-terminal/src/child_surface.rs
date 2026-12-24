@@ -1,6 +1,6 @@
 //! Pure placement and reveal rules shared by the Windows and Linux native child surfaces.
 
-use crate::native_terminal::composition::LogicalBounds;
+use crate::composition::LogicalBounds;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChildSurfaceGeometry {

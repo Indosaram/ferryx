@@ -2,46 +2,48 @@
 //! own. The transport, requests and responses live in `ferryx-daemon-client`.
 // allow: SIZE_OK — Daemon client UDS connection management, retries, and streaming channels
 use crate::daemon::owner_admission;
+use crate::daemon::protocol::DaemonResponse;
+#[cfg(test)]
 use crate::daemon::protocol::{
-    DaemonRemoteEvent, DaemonRemoteStatus, DaemonRequest, DaemonResponse, DaemonSessionDetails,
-    DaemonStreamMessage, SessionSummaryEntry, TerminalStartup, DAEMON_PROTOCOL_VERSION,
-    HANDSHAKE_FULL_CAPABILITIES_V1, LIST_SESSION_SUMMARIES_CAPABILITY,
+    DaemonRequest, SessionSummaryEntry, DAEMON_PROTOCOL_VERSION, HANDSHAKE_FULL_CAPABILITIES_V1,
+    LIST_SESSION_SUMMARIES_CAPABILITY,
 };
+#[cfg(test)]
 use crate::daemon::protocol::{
     LocalSplitEnvelope, PreparedLocalSplit, SplitDelivery, SplitIdentity, SplitOperationResult,
-    LOCAL_SPLIT_LIFECYCLE_CAPABILITY, LOCAL_SPLIT_VALIDITY_MS,
+    LOCAL_SPLIT_LIFECYCLE_CAPABILITY,
 };
+#[cfg(test)]
 use crate::daemon::protocol::{
-    TunnelForgetHostRequest, TunnelForgetHostResponse, TunnelInvalidateHostRequest,
-    TunnelInvalidateHostResponse, TunnelListResponse, TunnelSpecsResetResponse,
-    TunnelSpecsSaveRequest, TunnelSpecsSaveResponse, TunnelStartRequest, TunnelStartResponse,
-    TunnelStopRequest, TunnelStopResponse,
+    TunnelForgetHostRequest, TunnelInvalidateHostRequest, TunnelSpecsSaveRequest,
+    TunnelStartRequest, TunnelStopRequest,
 };
-use crate::daemon::runtime_fs::validate_runtime_socket_path;
-use crate::remote::auth::{DeviceInfo, DevicePermission};
+#[cfg(test)]
+use crate::remote::auth::DevicePermission;
+#[cfg(test)]
 use crate::remote::protocol::RemoteActiveDesktopSelection;
-use crate::remote::state::RemoteGatewayConfig;
-use crate::session::PersistedWorkspaceSession;
+#[cfg(test)]
 use crate::terminal::TerminalSignal;
 #[cfg(test)]
 use bytes::Bytes;
 pub use ferryx_daemon_client::daemon::client::*;
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
-use ferryx_foundation::runtime_paths::get_socket_path;
 use serde_json::json;
-use std::collections::HashMap;
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+#[cfg(test)]
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
-#[cfg(not(unix))]
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-#[cfg(unix)]
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+#[cfg(test)]
+use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
+#[cfg(test)]
 use tokio::sync::mpsc;
+#[cfg(test)]
 use tokio::sync::Mutex;
 
 const DAEMON_READY_TOKEN: &str = "FERRYX_DAEMON_READY";

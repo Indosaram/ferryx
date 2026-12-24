@@ -356,7 +356,7 @@ unsafe fn select_covering_font(
 }
 
 #[cfg(all(test, target_os = "windows"))]
-pub(crate) fn any_family_covers(stack: &str, text: &str) -> bool {
+pub fn any_family_covers(stack: &str, text: &str) -> bool {
     let glyphs = wide(text);
     let glyph_len = glyphs.len().saturating_sub(1) as i32;
     if glyph_len == 0 {
@@ -385,7 +385,7 @@ pub(crate) fn any_family_covers(stack: &str, text: &str) -> bool {
 /// Test-only probe: is `family` installed? Independent of the coverage decision made by
 /// `select_covering_font`, so tests can gate on the environment without mirroring the code.
 #[cfg(all(test, target_os = "windows"))]
-pub(crate) fn family_installed(family: &str) -> bool {
+pub fn family_installed(family: &str) -> bool {
     // SAFETY: the DC is created and deleted here; no GDI objects are selected into it.
     unsafe {
         let dc = CreateCompatibleDC(std::ptr::null_mut());

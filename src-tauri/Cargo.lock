@@ -3375,6 +3375,7 @@ dependencies = [
  "ferryx-foundation",
  "ferryx-hub",
  "ferryx-mail",
+ "ferryx-native-terminal",
  "ferryx-native-vt",
  "ferryx-paired-host",
  "ferryx-ptykeeper",
@@ -3814,6 +3815,28 @@ dependencies = [
  "tokio",
  "urlencoding",
  "uuid",
+]
+
+[[package]]
+name = "ferryx-native-terminal"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "ferryx-native-vt",
+ "ferryx-terminal-types",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-text",
+ "parking_lot",
+ "png 0.18.1",
+ "png",
+ "pollster",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "wgpu",
 ]
 
 [[package]]

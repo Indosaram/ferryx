@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::font_manager::FontManager;
 use super::rasterizer::{rasterize_glyph_with_scale, RasterizedGlyph};
 use super::types::{GlyphAtlasStats, RendererConfig};
-use crate::native_terminal::error::NativeTerminalError;
-use crate::native_terminal::snapshot::CellText;
+use crate::error::NativeTerminalError;
+use crate::snapshot::CellText;
 
 const BASE_DIMENSION: u32 = 1024;
 /// Maximum number of array layers allocated in the `D2Array` glyph atlas.
@@ -771,8 +771,8 @@ fn atlas_bind_group(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_terminal::renderer::gpu_context::GpuContext;
-    use crate::native_terminal::renderer::types::RendererTheme;
+    use crate::renderer::gpu_context::GpuContext;
+    use crate::renderer::types::RendererTheme;
 
     #[test]
     fn test_atlas_color_and_mask_coexist() {

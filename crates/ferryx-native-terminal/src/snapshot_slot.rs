@@ -2,17 +2,76 @@ use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
+use super::composition::CellMetrics;
 use super::composition::{LogicalBounds, SurfaceCompositionLayout};
-use super::surface_host::{NativeTerminalSurfaceReceipt, SessionRenderInput};
+use super::renderer::SelectionSnapshot;
+use super::scroll::ScrollbarOverlayState;
+use ferryx_native_vt::snapshot::RenderSnapshot;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NativeTerminalSurfaceReceipt {
+    pub presented: bool,
+    pub render_deferred: bool,
+    /// The surface is not visible; no retry may be armed until visibility returns.
+    pub render_suspended: bool,
+    /// The GPU renderer (pipelines, glyph atlas, image textures) was dropped because the surface
+    /// is suspended; it is rebuilt lazily on the next frame.
+    pub renderer_released: bool,
+    pub cols: u16,
+    pub rows: u16,
+    pub rebuilt_rows: u16,
+    pub reused_rows: u16,
+    pub cursor_col: u16,
+    pub cursor_row: u16,
+    pub cell_width_px: u32,
+    pub cell_height_px: u32,
+    pub effective_scale_factor: Option<f64>,
+}
+
+impl NativeTerminalSurfaceReceipt {
+    pub fn from_snapshot(
+        layout: SurfaceCompositionLayout,
+        snapshot: &RenderSnapshot,
+        rebuilt_rows: u16,
+        reused_rows: u16,
+        cell_metrics: CellMetrics,
+        logical_bounds: Option<LogicalBounds>,
+    ) -> Self {
+        Self {
+            presented: false,
+            render_deferred: false,
+            render_suspended: false,
+            renderer_released: false,
+            cols: layout.cols,
+            rows: layout.rows,
+            rebuilt_rows,
+            reused_rows,
+            cursor_col: snapshot.cursor.x,
+            cursor_row: snapshot.cursor.y,
+            cell_width_px: cell_metrics.width_px,
+            cell_height_px: cell_metrics.height_px,
+            effective_scale_factor: logical_bounds.map(|bounds| bounds.scale_factor),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct PublishedFrame {
+pub struct SessionRenderInput {
+    pub snapshot: Arc<RenderSnapshot>,
+    pub selection: Option<SelectionSnapshot>,
+    pub scrollbar_overlay: Option<ScrollbarOverlayState>,
+    pub attention_frame: bool,
+    pub synchronized_output: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublishedFrame {
     pub generation: u64,
     pub attachment_epoch: u64,
     pub layout: SurfaceCompositionLayout,
     pub logical_bounds: LogicalBounds,
     pub input: SessionRenderInput,
-    pub attach_tuple: Option<crate::daemon::protocol::PaneAttachTuple>,
+    pub attach_tuple: Option<ferryx_terminal_types::protocol::PaneAttachTuple>,
     /// Last daemon sequence the session's grid had already applied when this
     /// frame was built, i.e. the output the frame really covers. `None` until the
     /// session has applied a sequence; the private QA frame-submission evidence is
@@ -27,7 +86,7 @@ pub(crate) struct PublishedFrame {
 /// whether the surface was painted. This is the completion signal it waits on instead, and the
 /// tags are what keep a late or detached completion from acknowledging a different attachment.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct PresentedFrame {
+pub struct PresentedFrame {
     pub generation: u64,
     pub attachment_epoch: u64,
     pub receipt: NativeTerminalSurfaceReceipt,
@@ -69,7 +128,7 @@ pub struct SnapshotSlot {
     /// restores compressed pages, so the pump re-arms idle compression.
     history_read: tokio::sync::Notify,
     /// Test hook: every idle wait the session pump armed, in order.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     idle_wakeups: Mutex<Vec<std::time::Duration>>,
 }
 
@@ -93,20 +152,20 @@ impl SnapshotSlot {
             frame_builder: Mutex::new(None),
             animation_wake: tokio::sync::Notify::new(),
             history_read: tokio::sync::Notify::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             idle_wakeups: Mutex::new(Vec::new()),
         }
     }
 
     /// Records an idle wait the session pump armed (test hook).
-    #[cfg(test)]
-    pub(crate) fn note_idle_wakeup(&self, wakeup: std::time::Duration) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn note_idle_wakeup(&self, wakeup: std::time::Duration) {
         self.idle_wakeups.lock().push(wakeup);
     }
 
     /// The idle waits the session pump armed so far (test hook).
-    #[cfg(test)]
-    pub(crate) fn idle_wakeups(&self) -> Vec<std::time::Duration> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn idle_wakeups(&self) -> Vec<std::time::Duration> {
         self.idle_wakeups.lock().clone()
     }
 
@@ -140,12 +199,12 @@ impl SnapshotSlot {
         self.is_attached() && self.current_epoch() == expected_epoch
     }
 
-    pub(crate) fn publish(
+    pub fn publish(
         &self,
         layout: SurfaceCompositionLayout,
         logical_bounds: LogicalBounds,
         input: SessionRenderInput,
-        attach_tuple: Option<crate::daemon::protocol::PaneAttachTuple>,
+        attach_tuple: Option<ferryx_terminal_types::protocol::PaneAttachTuple>,
         covered_sequence: Option<u64>,
     ) -> u64 {
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
@@ -168,13 +227,13 @@ impl SnapshotSlot {
     /// Records that the grid moved past the ready frame without a new frame being built. Cleared
     /// by the next [`Self::publish`]. Callers hold the session lock, which serializes this with the
     /// frame build in [`Self::build_stale_frame`].
-    pub(crate) fn mark_stale(&self) {
+    pub fn mark_stale(&self) {
         let _ready = self.ready.lock();
         self.stale.store(true, Ordering::Release);
     }
 
     /// Installs the closure that builds and publishes the session's current frame.
-    pub(crate) fn set_frame_builder(&self, builder: Arc<dyn Fn() -> bool + Send + Sync>) {
+    pub fn set_frame_builder(&self, builder: Arc<dyn Fn() -> bool + Send + Sync>) {
         *self.frame_builder.lock() = Some(FrameBuilder(builder));
     }
 
@@ -185,7 +244,7 @@ impl SnapshotSlot {
     ///
     /// Never blocks: returns `false` when the session is busy, leaving the slot stale so the
     /// caller can render what is ready and schedule a follow-up.
-    pub(crate) fn build_stale_frame(&self) -> bool {
+    pub fn build_stale_frame(&self) -> bool {
         if !self.is_stale() {
             return true;
         }
@@ -198,11 +257,11 @@ impl SnapshotSlot {
     }
 
     /// Whether the ready frame is older than the grid (see [`Self::mark_stale`]).
-    pub(crate) fn is_stale(&self) -> bool {
+    pub fn is_stale(&self) -> bool {
         self.stale.load(Ordering::Acquire)
     }
 
-    pub(crate) fn consume(&self) -> Option<Arc<PublishedFrame>> {
+    pub fn consume(&self) -> Option<Arc<PublishedFrame>> {
         if !self.is_attached() {
             return None;
         }
@@ -221,11 +280,11 @@ impl SnapshotSlot {
     /// The validity check and the publish share [`Self::set_attached`]'s lock: without that, a
     /// detach landing between them would push a retired frame into the channel after the channel
     /// had already been cleared, and the next attachment's waiter would read it as its own.
-    pub(crate) fn publish_presentation(
+    pub fn publish_presentation(
         &self,
         generation: u64,
         attachment_epoch: u64,
-        attach_tuple: Option<&crate::daemon::protocol::PaneAttachTuple>,
+        attach_tuple: Option<&ferryx_terminal_types::protocol::PaneAttachTuple>,
         receipt: NativeTerminalSurfaceReceipt,
     ) -> bool {
         let ready = self.ready.lock();
@@ -253,9 +312,7 @@ impl SnapshotSlot {
         true
     }
 
-    pub(crate) fn subscribe_presentations(
-        &self,
-    ) -> tokio::sync::watch::Receiver<Option<PresentedFrame>> {
+    pub fn subscribe_presentations(&self) -> tokio::sync::watch::Receiver<Option<PresentedFrame>> {
         self.presented.subscribe()
     }
 
@@ -265,7 +322,7 @@ impl SnapshotSlot {
 
     /// Records whether the last completed frame was suspended because the surface is occluded.
     /// Becoming visible again wakes the pump so a paused animation resumes.
-    pub(crate) fn set_render_suspended(&self, suspended: bool) {
+    pub fn set_render_suspended(&self, suspended: bool) {
         if self.render_suspended.swap(suspended, Ordering::AcqRel) && !suspended {
             self.receipt_wanted.store(true, Ordering::Release);
             self.animation_wake.notify_one();
@@ -273,34 +330,34 @@ impl SnapshotSlot {
     }
 
     /// Asks for a presentation receipt from the next presented frame (see `receipt_wanted`).
-    pub(crate) fn request_presentation_receipt(&self) {
+    pub fn request_presentation_receipt(&self) {
         self.receipt_wanted.store(true, Ordering::Release);
     }
 
     /// Whether a presented frame must emit a presentation receipt; clears the request.
-    pub(crate) fn take_presentation_receipt_request(&self) -> bool {
+    pub fn take_presentation_receipt_request(&self) -> bool {
         self.receipt_wanted.swap(false, Ordering::AcqRel)
     }
 
-    pub(crate) fn render_suspended(&self) -> bool {
+    pub fn render_suspended(&self) -> bool {
         self.render_suspended.load(Ordering::Acquire)
     }
 
     /// Asks the pump to re-read the session's Kitty animation deadline.
-    pub(crate) fn wake_animation(&self) {
+    pub fn wake_animation(&self) {
         self.animation_wake.notify_one();
     }
 
-    pub(crate) fn animation_woken(&self) -> tokio::sync::futures::Notified<'_> {
+    pub fn animation_woken(&self) -> tokio::sync::futures::Notified<'_> {
         self.animation_wake.notified()
     }
 
     /// Records that a request read the session's scrollback; the pump treats it as activity.
-    pub(crate) fn mark_history_read(&self) {
+    pub fn mark_history_read(&self) {
         self.history_read.notify_one();
     }
 
-    pub(crate) fn history_read(&self) -> tokio::sync::futures::Notified<'_> {
+    pub fn history_read(&self) -> tokio::sync::futures::Notified<'_> {
         self.history_read.notified()
     }
 }
@@ -308,15 +365,15 @@ impl SnapshotSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_terminal::composition::PhysicalBounds;
+    use crate::composition::PhysicalBounds;
 
-    fn no_binding() -> Option<crate::daemon::protocol::PaneAttachTuple> {
+    fn no_binding() -> Option<ferryx_terminal_types::protocol::PaneAttachTuple> {
         None
     }
 
     fn mock_input() -> SessionRenderInput {
-        use crate::native_terminal::cursor::{CursorSnapshot, CursorVisualStyle};
-        use crate::native_terminal::snapshot::RenderSnapshot;
+        use crate::cursor::{CursorSnapshot, CursorVisualStyle};
+        use crate::snapshot::RenderSnapshot;
         SessionRenderInput {
             snapshot: Arc::new(RenderSnapshot {
                 cols: 80,
@@ -453,7 +510,7 @@ mod tests {
         let slot = SnapshotSlot::new();
         slot.set_attached(true);
         let mut presentations = slot.subscribe_presentations();
-        let active = crate::daemon::protocol::PaneAttachTuple {
+        let active = ferryx_terminal_types::protocol::PaneAttachTuple {
             backend_session_id: "backend".into(),
             incarnation: Some("incarnation".into()),
             daemon_epoch: "7".into(),

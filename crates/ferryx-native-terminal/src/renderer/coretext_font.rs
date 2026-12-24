@@ -14,7 +14,7 @@ pub mod macos {
     };
     use objc2_core_text::{CTFont, CTFontSymbolicTraits};
 
-    use crate::native_terminal::composition::CellMetrics;
+    use crate::composition::CellMetrics;
     use ferryx_terminal_types::preferences::DEFAULT_TERMINAL_FONT_SIZE;
 
     #[repr(C)]
@@ -189,7 +189,10 @@ pub mod macos {
             ) -> bool;
         }
         const K_CT_FONT_MANAGER_SCOPE_PROCESS: u32 = 1;
-        const FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fonts");
+        const FIXTURE_DIR: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../src-tauri/tests/fixtures/fonts"
+        );
         static REGISTERED: std::sync::Once = std::sync::Once::new();
         REGISTERED.call_once(|| {
             let entries = std::fs::read_dir(FIXTURE_DIR)

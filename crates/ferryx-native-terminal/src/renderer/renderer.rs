@@ -18,13 +18,13 @@ use super::pipeline::{RectInstance, RenderPipelines, ScreenUniform};
 use super::render_target::{RenderTarget, TARGET_FORMAT};
 use super::row_cache::RowCacheManager;
 use super::types::{GlyphAtlasStats, OffscreenFrame, RendererConfig, SelectionSnapshot};
-use crate::native_terminal::composition::PhysicalBounds;
-use crate::native_terminal::error::NativeTerminalError;
-use crate::native_terminal::scroll::{
+use crate::composition::PhysicalBounds;
+use crate::error::NativeTerminalError;
+use crate::scroll::{
     compute_attention_frame_rects, compute_scrollbar_overlay_rect, ScrollbarOverlayState,
     ATTENTION_FRAME_THICKNESS_LOGICAL_PX,
 };
-use crate::native_terminal::snapshot::RenderSnapshot;
+use crate::snapshot::RenderSnapshot;
 
 pub struct SurfaceViewportOptions<'a> {
     pub view: &'a wgpu::TextureView,
@@ -76,9 +76,7 @@ impl NativeTerminalRenderer {
         Self::with_gpu(config, gpu)
     }
 
-    pub(crate) fn with_shared_surface_gpu(
-        config: RendererConfig,
-    ) -> Result<Self, NativeTerminalError> {
+    pub fn with_shared_surface_gpu(config: RendererConfig) -> Result<Self, NativeTerminalError> {
         config.validate()?;
         Self::with_gpu(config, GpuContext::shared_surface_context()?)
     }
@@ -727,10 +725,10 @@ impl Drop for NativeTerminalRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native_terminal::cursor::{CursorSnapshot, CursorVisualStyle};
-    use crate::native_terminal::renderer::atlas::rasterization_count;
-    use crate::native_terminal::renderer::rasterizer::rasterize_glyph_with_scale;
-    use crate::native_terminal::snapshot::{CellSnapshot, CellWide};
+    use crate::cursor::{CursorSnapshot, CursorVisualStyle};
+    use crate::renderer::atlas::rasterization_count;
+    use crate::renderer::rasterizer::rasterize_glyph_with_scale;
+    use crate::snapshot::{CellSnapshot, CellWide};
 
     #[test]
     fn surface_renderers_share_the_gpu_device_and_queue() {
@@ -1439,7 +1437,7 @@ mod tests {
 
     #[test]
     fn kitty_images_reach_each_surface_entry_and_reuse_texture_uploads() {
-        use crate::native_terminal::{NativeTerminal, TerminalEngine};
+        use crate::{NativeTerminal, TerminalEngine};
         let config = RendererConfig {
             cell_width_px: 8,
             cell_height_px: 8,
@@ -1524,7 +1522,7 @@ mod tests {
 
     #[test]
     fn kitty_z_layers_preserve_explicit_background_and_text() {
-        use crate::native_terminal::{NativeTerminal, TerminalEngine};
+        use crate::{NativeTerminal, TerminalEngine};
         let config = RendererConfig {
             cell_width_px: 8,
             cell_height_px: 16,

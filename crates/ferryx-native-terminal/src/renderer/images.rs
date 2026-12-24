@@ -3,7 +3,7 @@ use super::{
     pipeline::{GlyphInstance, RectInstance, RenderPipelines},
     types::{RendererConfig, SelectionSnapshot},
 };
-use crate::native_terminal::{NativeTerminalError, RenderSnapshot};
+use crate::{NativeTerminalError, RenderSnapshot};
 use std::collections::{HashMap, HashSet};
 use wgpu::util::DeviceExt;
 
