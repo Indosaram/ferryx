@@ -3,12 +3,14 @@
 //! tap of [`AudioQueue`]: exactly what the output device played, after volume and mute, so host
 //! audio coming out of the viewer's speakers is not sent back to the host.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use webrtc_audio_processing::config::{
     AdaptiveDigital, EchoCanceller, GainController, GainController2, HighPassFilter,
     NoiseSuppression, NoiseSuppressionLevel,
 };
+use webrtc_audio_processing::experimental::EchoCanceller3Config;
 use webrtc_audio_processing::{Config, Processor};
 
 use crate::{
@@ -21,6 +23,31 @@ const DELAY_HINT_STEP_MS: u16 = 4;
 /// AEC3 refreshes its ERLE metric once per 10 s of reference
 /// (`kMetricsReportingIntervalBlocks`) and reports a placeholder before that.
 const AEC_METRICS_INTERVAL_FRAMES: u64 = 1_000;
+
+/// The echo path gain (amplitude) below which the speakers count as out of the microphone's reach.
+const WEAK_ECHO_PATH_GAIN: f32 = 0.1;
+
+/// The least echo path gain assumed, however quiet the microphone: AEC3's own once it has
+/// concluded that there is no echo.
+const MIN_ECHO_PATH_GAIN: f32 = 0.01;
+
+/// Echo delays the check has to rule out, in 10 ms frames.
+const ECHO_DELAY_FRAMES: usize = 50;
+
+/// Quiet microphone frames needed to rule one echo delay out.
+const QUIET_FRAMES: u8 = 10;
+
+/// Loud reference frames without a quiet microphone frame after which a weak echo path is no longer
+/// taken for granted: speakers unmuted or turned up. Speech has more pauses than that.
+const HEARD_FRAMES: u8 = 100;
+
+/// Mean square of a reference frame loud enough to tell anything (-50 dBFS, AEC3's own limit for
+/// an active render signal).
+const ACTIVE_REFERENCE: f32 = 1e-5;
+
+/// Loud reference after which AEC3 has either learned the echo path or concluded by itself that
+/// there is none, in 10 ms frames.
+const ECHO_PATH_CHECK_FRAMES: u32 = 600;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct VoiceStats {
@@ -42,6 +69,137 @@ pub struct VoiceStats {
     pub echo_return_loss_enhancement_db: Option<f64>,
     /// AEC3's render delay estimate; `None` while no reference has been fed.
     pub echo_delay_ms: Option<u32>,
+    /// The microphone was measured not to hear the output device, as with headphones.
+    pub weak_echo_path: bool,
+}
+
+/// Second-order 300 Hz high-pass: bass that small speakers do not play and room rumble say
+/// nothing about the echo path.
+#[derive(Default)]
+struct SpeechBand([(f32, f32); 2]);
+
+impl SpeechBand {
+    /// Mean square of the frame above 300 Hz.
+    fn power(&mut self, frame: &[f32]) -> f32 {
+        const POLE: f32 = 0.962;
+        let mut energy = 0.0;
+        for &sample in frame {
+            let mut signal = sample;
+            for (input, output) in &mut self.0 {
+                *output = POLE * (*output + signal - *input);
+                *input = signal;
+                signal = *output;
+            }
+            energy += signal * signal;
+        }
+        energy / frame.len() as f32
+    }
+}
+
+/// Measures whether the microphone hears the speakers at all.
+///
+/// Until its filter converges AEC3 assumes the echo is as loud as the playback itself, and without
+/// any echo the filter never converges: it takes AEC3 6 s of playback to conclude that, and all
+/// speech until then is removed as echo. One moment in which the microphone is much quieter than
+/// what was played shows the same far sooner, whatever else the microphone picks up.
+struct EchoPathCheck {
+    reference_band: SpeechBand,
+    microphone_band: SpeechBand,
+    /// Power of the latest reference frames, newest first.
+    played: VecDeque<f32>,
+    /// Reference frames arrived since the last microphone frame.
+    advanced: bool,
+    active_reference: u32,
+    /// The least the microphone picked up, its own noise: power.
+    floor: f32,
+    /// Per echo delay, what frames in which an echo that late would have been heard say about it.
+    delays: [EchoDelay; ECHO_DELAY_FRAMES],
+}
+
+#[derive(Clone, Copy)]
+struct EchoDelay {
+    /// Frames without such an echo.
+    quiet: u8,
+    /// Frames since the last one of those.
+    heard: u8,
+    /// The most echo the quietest frame leaves room for: power gain.
+    bound: f32,
+}
+
+impl EchoPathCheck {
+    fn new() -> Self {
+        Self {
+            reference_band: SpeechBand::default(),
+            microphone_band: SpeechBand::default(),
+            played: VecDeque::with_capacity(ECHO_DELAY_FRAMES + 1),
+            advanced: false,
+            active_reference: 0,
+            floor: f32::INFINITY,
+            delays: [EchoDelay {
+                quiet: 0,
+                heard: 0,
+                bound: f32::INFINITY,
+            }; ECHO_DELAY_FRAMES],
+        }
+    }
+
+    fn played(&mut self, frame: &[f32]) {
+        let power = self.reference_band.power(frame);
+        self.active_reference += u32::from(power > ACTIVE_REFERENCE);
+        self.played.truncate(ECHO_DELAY_FRAMES);
+        self.played.push_front(power);
+        self.advanced = true;
+    }
+
+    /// Compare a microphone frame with everything it could be an echo of.
+    fn captured(&mut self, frame: &[f32]) {
+        let power = self.microphone_band.power(frame);
+        // A stalled output device plays nothing, whatever it was last given, and an input device
+        // may start with digital silence.
+        if !std::mem::take(&mut self.advanced) || power == 0.0 {
+            return;
+        }
+        self.floor = self.floor.min(power);
+        for (delay, echo) in self.delays.iter_mut().enumerate() {
+            // An echo falls between two frame delays, so both have to be loud.
+            let (Some(&newer), Some(&older)) = (self.played.get(delay), self.played.get(delay + 1))
+            else {
+                break;
+            };
+            let played = newer.min(older);
+            let weak_echo = played * WEAK_ECHO_PATH_GAIN * WEAK_ECHO_PATH_GAIN;
+            if played <= ACTIVE_REFERENCE || weak_echo < 2.0 * self.floor {
+                continue;
+            }
+            if power < weak_echo {
+                echo.quiet = echo.quiet.saturating_add(1);
+                echo.heard = 0;
+                echo.bound = echo.bound.min(power / played);
+            } else {
+                echo.heard = echo.heard.saturating_add(1);
+            }
+        }
+    }
+
+    /// The echo path gain to assume, once every echo is known to be weak.
+    fn weak_gain(&self) -> Option<f32> {
+        if self.delays.iter().any(|echo| echo.quiet < QUIET_FRAMES) {
+            return None;
+        }
+        let bound = self.delays.iter().map(|echo| echo.bound).fold(0.0, f32::max);
+        // Twice the bound, for bands in which the echo is stronger than on the whole.
+        Some((2.0 * bound.sqrt()).clamp(MIN_ECHO_PATH_GAIN, WEAK_ECHO_PATH_GAIN))
+    }
+
+    /// The microphone has not been quiet behind the speakers for so long that it may hear them.
+    fn may_hear_echo(&self) -> bool {
+        self.delays.iter().any(|echo| echo.heard >= HEARD_FRAMES)
+    }
+
+    /// AEC3 knows the echo path by now.
+    fn is_over(&self) -> bool {
+        self.active_reference >= ECHO_PATH_CHECK_FRAMES
+    }
 }
 
 /// How far [`VoiceProcessor::process`] shifts the audio later: the filter banks of echo
@@ -65,6 +223,8 @@ pub struct VoiceProcessor {
     reference_rate: u32,
     /// Reference frames AEC3 has seen since it was last reset.
     aec_reference_frames: u64,
+    /// Runs until AEC3 knows the echo path, and as long as that counts as weak.
+    echo_path: Option<EchoPathCheck>,
     stats: VoiceStats,
 }
 
@@ -88,6 +248,7 @@ impl VoiceProcessor {
             capture_latency: None,
             reference_rate: 0,
             aec_reference_frames: 0,
+            echo_path: config.echo_canceller.map(|_| EchoPathCheck::new()),
             stats: VoiceStats::default(),
         })
     }
@@ -104,6 +265,7 @@ impl VoiceProcessor {
     pub fn process(&mut self, frame: &mut [f32; MIC_FRAME_SAMPLES]) -> Result<(), AudioError> {
         self.feed_reference()?;
         self.update_delay_hint();
+        self.check_echo_path(frame)?;
         self.processor
             .process_capture_frame([&mut frame[..]])
             .map_err(voice_error)?;
@@ -141,6 +303,14 @@ impl VoiceProcessor {
         self.played.clear();
         let whole = self.render.len() - self.render.len() % MIC_FRAME_SAMPLES;
         for frame in self.render[..whole].chunks_exact(MIC_FRAME_SAMPLES) {
+            if let Some(echo_path) = &mut self.echo_path {
+                echo_path.played(frame);
+            }
+            // Played while the microphone was still opening: AEC3 pairs reference and microphone
+            // frames as they come, so it must not see a backlog.
+            if self.stats.capture_frames == 0 {
+                continue;
+            }
             self.processor
                 .analyze_render_frame([frame])
                 .map_err(voice_error)?;
@@ -154,9 +324,8 @@ impl VoiceProcessor {
     fn start_stream(&mut self, sample_rate: u32) -> Result<(), AudioError> {
         if self.stats.playback_streams > 0 {
             // Another output device: new echo path and delay, so the adapted
-            // filter and delay estimate no longer apply.
-            self.processor.reinitialize();
-            self.aec_reference_frames = 0;
+            // filter, delay estimate and echo path check no longer apply.
+            self.restart_aec()?;
         }
         self.stats.playback_streams += 1;
         self.reference_rate = sample_rate;
@@ -165,10 +334,52 @@ impl VoiceProcessor {
         Ok(())
     }
 
+    /// Forget the echo path and assume a loud one again.
+    fn restart_aec(&mut self) -> Result<(), AudioError> {
+        let processor = Processor::new(AUDIO_SAMPLE_RATE).map_err(voice_error)?;
+        self.replace_processor(processor);
+        self.echo_path = self.config.echo_canceller.map(|_| EchoPathCheck::new());
+        self.stats.weak_echo_path = false;
+        Ok(())
+    }
+
+    fn replace_processor(&mut self, processor: Processor) {
+        processor.set_config(self.config);
+        self.processor = processor;
+        self.aec_reference_frames = 0;
+    }
+
+    /// Once the microphone is known not to hear the speakers, restart AEC3 with an assumption
+    /// about the echo that fits: as loud as the check left room for.
+    fn check_echo_path(&mut self, frame: &[f32; MIC_FRAME_SAMPLES]) -> Result<(), AudioError> {
+        let Some(echo_path) = &mut self.echo_path else {
+            return Ok(());
+        };
+        echo_path.captured(frame);
+        if self.stats.weak_echo_path {
+            if echo_path.may_hear_echo() {
+                self.restart_aec()?;
+            }
+        } else if let Some(gain) = echo_path.weak_gain() {
+            let mut aec3 = EchoCanceller3Config::default();
+            aec3.ep_strength.default_gain = gain;
+            let processor =
+                Processor::with_aec3_config(AUDIO_SAMPLE_RATE, aec3).map_err(voice_error)?;
+            self.replace_processor(processor);
+            self.stats.weak_echo_path = true;
+        } else if echo_path.is_over() {
+            self.echo_path = None;
+        }
+        Ok(())
+    }
+
     /// Drop the partial reference around a tap gap: what follows is current
     /// playback again, and AEC3's delay estimator re-locks on it.
     fn realign_reference(&mut self) -> Result<(), AudioError> {
         self.stats.reference_gaps += 1;
+        if let Some(echo_path) = &mut self.echo_path {
+            echo_path.played.clear();
+        }
         self.played.clear();
         self.render.clear();
         if self.reference.is_some() {
@@ -236,6 +447,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::audio::TAP_RING_SAMPLES;
     use crate::AudioRenderer;
 
     const RATE: usize = AUDIO_SAMPLE_RATE as usize;
@@ -437,6 +649,12 @@ mod tests {
         capture: Vec<f32>,
         output: Vec<f32>,
         frames: usize,
+        /// Amplitude of the echo path; 1 is [`ECHO_PATH`] as is, 0 a headset.
+        echo: f32,
+        /// Samples the speaker played before the microphone delivered.
+        lead: usize,
+        /// The microphone's own noise, -65 dBFS.
+        hiss: Rng,
     }
 
     impl Room {
@@ -466,6 +684,27 @@ mod tests {
                 capture: Vec::new(),
                 output: Vec::new(),
                 frames: 0,
+                echo: 1.0,
+                lead: 0,
+                hiss: Rng(0x2545_F491_4F6C_DD1D),
+            }
+        }
+
+        /// The host sounds on while the microphone opens.
+        fn play_before_the_mic_delivers(&mut self, seconds: f32) {
+            let lead = host_audio(seconds);
+            for host in lead.chunks_exact(MIC_FRAME_SAMPLES) {
+                self.play(host);
+            }
+            self.lead += lead.len();
+        }
+
+        fn play(&mut self, host: &[f32]) {
+            self.queue
+                .push_samples(host.iter().flat_map(|&sample| [sample, sample]))
+                .unwrap();
+            if let Some(speaker) = &mut self.speaker {
+                speaker.play(&mut self.air);
             }
         }
 
@@ -477,24 +716,19 @@ mod tests {
 
         fn step(&mut self) {
             let start = self.frames * MIC_FRAME_SAMPLES;
-            let host = &self.host[start..start + MIC_FRAME_SAMPLES];
-            self.queue
-                .push_samples(host.iter().flat_map(|&sample| [sample, sample]))
-                .unwrap();
-            if let Some(speaker) = &mut self.speaker {
-                speaker.play(&mut self.air);
-            }
+            let host = self.host[start..start + MIC_FRAME_SAMPLES].to_vec();
+            self.play(&host);
             let mut frame = [0.0f32; MIC_FRAME_SAMPLES];
             for (offset, sample) in frame.iter_mut().enumerate() {
                 let index = start + offset;
                 let echo: f32 = ECHO_PATH
                     .iter()
                     .filter_map(|&(delay, gain)| {
-                        let heard = self.air.get(index.checked_sub(delay)?)?;
+                        let heard = self.air.get((self.lead + index).checked_sub(delay)?)?;
                         Some(gain * heard)
                     })
                     .sum();
-                *sample = echo + self.talker[index];
+                *sample = self.echo * echo + self.talker[index] + self.hiss.next() * 0.001;
             }
             self.capture.extend_from_slice(&frame);
             self.voice
@@ -559,6 +793,66 @@ mod tests {
             erle >= 30.0,
             "echo reduced by only {erle:.1} dB after mic-on"
         );
+    }
+
+    #[test]
+    fn speech_right_after_the_mic_opens_is_kept_while_the_host_plays_into_a_headset() {
+        let start = |config| {
+            let mut room = Room::new(config, 3.0, DEVICE_48K, false, Some((0.2, 3.0)));
+            room.echo = 0.0;
+            room.play_before_the_mic_delivers(0.6);
+            room.run_until(3.0);
+            room
+        };
+        let room = start(voice_config());
+        room.report("headset from mic-on");
+        let baseline = start(without_aec());
+        for (from, to) in [(0.2, 1.0), (1.0, 2.0), (2.0, 3.0)] {
+            let drop = level_db(&baseline.output, from, to) - level_db(&room.output, from, to);
+            assert!(
+                drop < 6.0,
+                "AEC lowered the talker by {drop:.1} dB from {from} to {to} s"
+            );
+        }
+        assert!(room.voice.stats().weak_echo_path);
+    }
+
+    #[test]
+    fn speakers_turned_up_after_a_weak_start_are_cancelled_again() {
+        let mut room = Room::new(voice_config(), 5.0, DEVICE_48K, false, None);
+        room.echo = 0.0;
+        room.play_before_the_mic_delivers(0.6);
+        room.run_until(1.0);
+        assert!(room.voice.stats().weak_echo_path);
+        room.echo = 1.0;
+        room.run_until(5.0);
+        room.report("speakers turned up at 1 s");
+        assert!(!room.voice.stats().weak_echo_path);
+        let erle = room.erle_db(3.0, 5.0);
+        assert!(erle >= 30.0, "echo reduced by only {erle:.1} dB");
+    }
+
+    #[test]
+    fn echo_never_passes_for_a_headset_at_the_start() {
+        // From loud speakers down to an echo just too weak for the check to notice.
+        for echo in [1.0, 0.5, 0.25, 0.15, 0.08] {
+            let mut room = Room::new(voice_config(), 3.0, DEVICE_48K, false, None);
+            room.echo = echo;
+            room.play_before_the_mic_delivers(0.6);
+            room.run_until(3.0);
+            room.report(&format!("echo path x{echo}"));
+            if echo >= 0.5 {
+                assert!(!room.voice.stats().weak_echo_path, "echo path x{echo}");
+            }
+            let played = &room.air[room.lead..];
+            for (from, to) in [(0.0, 0.25), (0.25, 0.5), (0.5, 1.0), (1.0, 3.0)] {
+                let loss = level_db(played, from, to) - level_db(&room.output, from, to);
+                assert!(
+                    loss >= 30.0,
+                    "echo path x{echo}: {loss:.1} dB echo return loss from {from} to {to} s"
+                );
+            }
+        }
     }
 
     #[test]
@@ -658,7 +952,7 @@ mod tests {
         let mut frame = [0.0; MIC_FRAME_SAMPLES];
         renderer.render(&mut [0.0; 960]);
         voice.process(&mut frame).unwrap();
-        for _ in 0..80 {
+        for _ in 0..TAP_RING_SAMPLES / 480 + 2 {
             renderer.render(&mut [0.0; 960]);
         }
         voice.process(&mut frame).unwrap();
