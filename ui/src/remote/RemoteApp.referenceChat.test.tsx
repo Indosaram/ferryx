@@ -1852,8 +1852,8 @@ describe("reference chat lane review fixes", () => {
   const MOVED_HOST_ID = `${window.location.origin}/host/mach-1`;
 
   /** The connection is a saved machine record that does not yet name its relay origin. */
-  function seedSavedHost(): void {
-    stubRelayTunnels();
+  function seedSavedHost(): ReturnType<typeof stubRelayTunnels> {
+    const tunnels = stubRelayTunnels();
     remoteHostStore.reset();
     remoteHostStore.upsertHost({
       hostId: MOVED_HOST_ID,
@@ -1863,6 +1863,7 @@ describe("reference chat lane review fixes", () => {
       deviceToken: "test-token",
     } as unknown as Parameters<typeof remoteHostStore.upsertHost>[0]);
     remoteHostStore.setActiveHost(MOVED_HOST_ID);
+    return tunnels;
   }
 
   /**
@@ -1903,6 +1904,56 @@ describe("reference chat lane review fixes", () => {
       expect(calls.filter((call) => call.method === "DELETE" && call.url.includes("/files/"))).toEqual([]);
       expect(screen.getByTestId("attachment-preview-att-1")).toBeInTheDocument();
       expect((screen.getByTestId("chat-composer-textarea") as HTMLTextAreaElement).value).toContain("@notes.txt");
+    } finally {
+      remoteHostStore.reset();
+    }
+  });
+
+  it("releases a file staged on a departed relay-paired host, without an account, through a tunnel to that host", async () => {
+    try {
+      const tunnels = seedSavedHost();
+      moveTransportBase();
+      let ownerId = REFERENCE_OWNER_ID;
+      const calls = installLane(({ url }) =>
+        url.includes("/api/v1/capabilities")
+          ? jsonResponse({ apiVersion: 1, machineId: "mach-1", daemonEpoch: DAEMON_EPOCH, referenceOwnerId: ownerId })
+          : undefined,
+      );
+      render(<RemoteApp />);
+      await laneReady();
+      await stageNotes();
+      await screen.findByTestId("attachment-preview-att-1");
+      const openedBeforeDeparture = tunnels.open.mock.calls.length;
+
+      // The record now names another relay, so the same page is a plain gateway: the relay
+      // host's tunnel closes and another owner answers, which departs the lane target.
+      ownerId = "owner-pub-2";
+      act(() => {
+        remoteHostStore.upsertHost({
+          hostId: MOVED_HOST_ID,
+          name: "mach-1",
+          address: window.location.origin,
+          machineId: "mach-1",
+          relayOrigin: "https://other-relay.example",
+        } as unknown as Parameters<typeof remoteHostStore.upsertHost>[0]);
+      });
+
+      const released = () => tunnels.of("mach-1").fetchLike.mock.calls.filter(
+        ([path, init]) => init?.method === "DELETE" && path.includes(`/reference-chat/${SESSION_ID}/files/att-1`),
+      );
+      await waitFor(() => expect(released()).toHaveLength(1));
+      expect(released()[0]![0]).toContain(`ownerId=${REFERENCE_OWNER_ID}`);
+      expect(released()[0]![1]?.headers).toEqual({ Authorization: "Bearer test-token" });
+      // A tunnel of its own, to the departed host, closed again once the host answered.
+      expect(tunnels.open.mock.calls.slice(openedBeforeDeparture)).toEqual([
+        [expect.objectContaining({ relayOrigin: window.location.origin, machineId: "mach-1", bearer: "test-token" })],
+      ]);
+      const releaseTunnel = tunnels.open.mock.results[openedBeforeDeparture]!.value as { isClosed: boolean };
+      await waitFor(() => expect(releaseTunnel.isClosed).toBe(true));
+      // The only DELETE that left the page is the one the tunnel carried.
+      expect(calls.filter((call) => call.method === "DELETE").map((call) => call.url)).toEqual([
+        `${window.location.origin}/host/mach-1${released()[0]![0]}`,
+      ]);
     } finally {
       remoteHostStore.reset();
     }

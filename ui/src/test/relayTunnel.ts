@@ -66,6 +66,11 @@ export function stubRelayTunnels() {
     relayConnection(tunnel(params.relayOrigin, params.machineId)));
   return {
     open,
+    /** Opens a host's tunnel without the app, for a component rendered on its own. */
+    register(relayOrigin: string, machineId: string): () => void {
+      const base = `${relayOrigin}/host/${encodeURIComponent(machineId)}`;
+      return relayE2E.registerRelayE2E(base, relayConnection(tunnel(relayOrigin, machineId)));
+    },
     of(machineId: string): StubRelayTunnel {
       const opened = byMachine.get(machineId);
       if (!opened) throw new Error(`No relay tunnel was opened for ${machineId}`);
