@@ -1,7 +1,7 @@
 import type { ReferencePart } from "../referenceTypes";
 
 /**
- * Part kinds the reference part model may grow into (`plan`, `htmlRender`).
+ * Part kinds the reference part model may grow into (`plan`).
  * The frozen union does not name them yet, so these are runtime guards over the
  * wire shape: an unknown kind still renders nothing.
  *
@@ -19,23 +19,9 @@ export function isPlanPart(part: ReferencePart): boolean {
   return partField(part, "kind") === "plan";
 }
 
-export function isHtmlRenderPart(part: ReferencePart): boolean {
-  return partField(part, "kind") === "htmlRender";
-}
-
 export function planPartMarkdown(part: unknown): string {
   const value = partField(part, "markdown") ?? partField(part, "text");
   return typeof value === "string" ? value : "";
-}
-
-export function htmlRenderPartHtml(part: unknown): string {
-  const value = partField(part, "html");
-  return typeof value === "string" ? value : "";
-}
-
-export function htmlRenderPartTitle(part: unknown): string | undefined {
-  const value = partField(part, "title");
-  return typeof value === "string" && value.trim().length > 0 ? value : undefined;
 }
 
 /**

@@ -193,3 +193,155 @@ describe("desktopChatLane staged file delivery", () => {
     expect(result.current.draft).toBe("hello");
   });
 });
+
+describe("desktopChatLane follow-up queue, controls, and workspace files", () => {
+  it("queues follow-ups while working, supports edit/cancel, and drains automatically when idle", async () => {
+    sequence += 1;
+    const baseSession: TerminalSession = {
+      id: `queue-pane-${sequence}`,
+      cwd: "/repo",
+      workspaceId: "ws",
+      worktree: null,
+      backendSessionId: `queue-backend-${sequence}`,
+      lifecycle: "working",
+      ownerId: "owner",
+      daemonEpoch: "1",
+      agentType: "claude",
+    };
+    const submitted: string[] = [];
+    const submit = vi.fn<DesktopChatHandlers["submit"]>(async (request) => {
+      submitted.push(request.params.text);
+      return { ok: true, data: null };
+    });
+    const transport = desktopChatTransportFrom({
+      history: async () => ({
+        ok: true,
+        data: {
+          source: "claude-transcript",
+          availability: "native",
+          turns: [],
+          hasMore: false,
+          generation: "g1",
+          composer: {
+            models: null,
+            options: [],
+            slashCommands: [],
+            followUp: { queue: true, steer: true },
+          },
+        },
+      }),
+      prompt: async () => ({ ok: true, data: { prompt: null, screenRevision: null } }),
+      submit,
+      stop: async () => ({ ok: true, data: null }),
+      answer: async () => ({ ok: true, data: null }),
+      resolvePrompt: async () => ({ ok: true, data: null }),
+    });
+
+    const { result, rerender } = renderHook(
+      ({ session }: { session: TerminalSession }) =>
+        useDesktopChat({
+          session,
+          identity: { hostId: "local" },
+          transport,
+          visible: true,
+          pollMs: 0,
+        }),
+      { initialProps: { session: baseSession } },
+    );
+
+    await vi.waitFor(() => expect(result.current.composerCapabilities?.followUp.queue).toBe(true));
+
+    act(() => {
+      expect(result.current.queueMessage("first follow-up")).toBe(true);
+      expect(result.current.queueMessage("second follow-up")).toBe(true);
+    });
+    expect(result.current.queuedMessages.map((row) => row.text)).toEqual(["first follow-up", "second follow-up"]);
+
+    const secondId = result.current.queuedMessages[1]!.id;
+    act(() => {
+      result.current.cancelQueued(secondId);
+    });
+    expect(result.current.queuedMessages.map((row) => row.text)).toEqual(["first follow-up"]);
+
+    const firstId = result.current.queuedMessages[0]!.id;
+    act(() => {
+      result.current.editQueued(firstId, "edited follow-up");
+    });
+    expect(result.current.queuedMessages.map((row) => row.text)).toEqual(["edited follow-up"]);
+
+    rerender({ session: { ...baseSession, lifecycle: "running" } });
+    await vi.waitFor(() => expect(submitted).toEqual(["edited follow-up"]));
+    expect(result.current.queuedMessages).toHaveLength(0);
+  });
+
+  it("applies live controls, rejects start-only controls, and holds after an unknown outcome", async () => {
+    sequence += 1;
+    const session: TerminalSession = {
+      id: `ctrl-pane-${sequence}`,
+      cwd: "/repo",
+      workspaceId: "ws",
+      worktree: null,
+      backendSessionId: `ctrl-backend-${sequence}`,
+      lifecycle: "running",
+      ownerId: "owner",
+      daemonEpoch: "1",
+      agentType: "claude",
+    };
+    const control = vi
+      .fn<NonNullable<DesktopChatHandlers["control"]>>()
+      .mockResolvedValueOnce({ ok: true, data: { status: "applied" } })
+      .mockResolvedValueOnce({ ok: false, code: "OPERATION_OUTCOME_UNKNOWN", message: "timed out" });
+    const workspaceFiles = vi.fn<NonNullable<DesktopChatHandlers["workspaceFiles"]>>(async () => ({
+      ok: true,
+      data: { files: ["src/index.ts", "src/App.tsx"] },
+    }));
+    const transport = desktopChatTransportFrom({
+      history: async () => ({
+        ok: true,
+        data: { source: "claude-transcript", availability: "native", turns: [], hasMore: false, generation: "g1" },
+      }),
+      prompt: async () => ({ ok: true, data: { prompt: null, screenRevision: null } }),
+      submit: async () => ({ ok: true, data: null }),
+      stop: async () => ({ ok: true, data: null }),
+      answer: async () => ({ ok: true, data: null }),
+      resolvePrompt: async () => ({ ok: true, data: null }),
+      control,
+      workspaceFiles,
+    });
+
+    const { result } = renderHook(() =>
+      useDesktopChat({ session, identity: { hostId: "local" }, transport, visible: true, pollMs: 0 }),
+    );
+
+    act(() => {
+      result.current.applyControl({ controlId: "sandbox", valueId: "strict", label: "Strict", apply: "start-only" });
+    });
+    expect(result.current.controlNotice).toEqual({
+      status: "rejected",
+      message: "This option applies only when the session starts.",
+    });
+    expect(control).not.toHaveBeenCalled();
+
+    act(() => {
+      result.current.applyControl({ controlId: "model", valueId: "opus", label: "Opus", apply: "command" });
+    });
+    await vi.waitFor(() => expect(result.current.controlNotice).toEqual({ status: "applied", message: "Applied." }));
+
+    act(() => {
+      result.current.applyControl({ controlId: "model", valueId: "sonnet", label: "Sonnet", apply: "command" });
+    });
+    await vi.waitFor(() => expect(result.current.controlNotice?.status).toBe("unknown"));
+
+    // Subsequent apply on the same held control does not re-dispatch to the transport.
+    act(() => {
+      result.current.applyControl({ controlId: "model", valueId: "haiku", label: "Haiku", apply: "command" });
+    });
+    expect(control).toHaveBeenCalledTimes(2);
+
+    const files = await result.current.searchWorkspaceFiles("App");
+    expect(files).toEqual([
+      { id: "src/index.ts", kind: "file", label: "src/index.ts" },
+      { id: "src/App.tsx", kind: "file", label: "src/App.tsx" },
+    ]);
+  });
+});

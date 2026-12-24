@@ -720,6 +720,10 @@ html.platform-macos [data-testid="remote-desktop-pane"][data-rd-native="true"][d
   background: linear-gradient(to bottom, rgb(var(--chat-surface-rgb) / 0), rgb(var(--chat-surface-rgb) / 1));
 }
 
+[data-chat-density="desktop"] .chat-code-capped::after {
+  background: linear-gradient(to bottom, rgb(var(--chat-screen-rgb) / 0), rgb(var(--chat-screen-rgb) / 1));
+}
+
 @media (prefers-reduced-motion: reduce) {
   .chat-accordion-body {
     transition: none;

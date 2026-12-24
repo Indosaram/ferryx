@@ -124,16 +124,23 @@ describe("ReferencePromptCard", () => {
     expect(onAnswer).not.toHaveBeenCalled();
   });
 
-  it("asks for Send answer before a standing permission (\"don't ask again\") goes out", () => {
+  it("places standing permission choices (\"don't ask again\") in ApprovalMoreOptionsMenu with a warning", async () => {
     const { onAnswer } = renderCard({
       prompt: prompt({
         kind: "approval",
         options: [{ label: "Yes" }, { label: "Yes, and don't ask again" }, { label: "No" }],
       }),
     });
-    fireEvent.click(screen.getByTestId("reference-prompt-option-1"), { detail: 1 });
+    const more = screen.getByTestId("approval-more-options");
+    fireEvent.click(more, { detail: 1 });
     expect(onAnswer).not.toHaveBeenCalled();
-    expect(screen.getByTestId("reference-prompt-option-1")).toHaveTextContent("Remembered for later requests");
+    const standing = screen.getByTestId("approval-option-1");
+    expect(standing).toHaveTextContent("Yes, and don't ask again");
+    expect(standing).toHaveAttribute("title", "Remembered for later requests.");
+    expect(standing).toHaveAttribute("aria-description", "Remembered for later requests.");
+    fireEvent.click(standing, { detail: 1 });
+    await waitFor(() => expect(onAnswer).toHaveBeenCalledTimes(1));
+    expect(onAnswer.mock.calls[0]?.[0]?.answer).toEqual({ optionIndex: 1 });
   });
 
   it("sends the option the user picked, bound to the card's prompt and screen revision", async () => {
@@ -461,9 +468,10 @@ describe("ReferencePromptCard existing shells and disclosures", () => {
       }),
       onAnswer,
     });
-    // one card: the title is drawn once
+    // one card: the title is drawn once, and a 2-option approval shows no extra-options menu
     expect(screen.getAllByText("Needs your approval")).toHaveLength(1);
     expect(screen.queryByTestId("reference-prompt-option-0")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("approval-more-options")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Approve/ }));
     await waitFor(() => expect(onAnswer).toHaveBeenCalledTimes(1));
     expect(onAnswer.mock.calls[0]?.[0]?.answer).toEqual({ optionIndex: 0 });

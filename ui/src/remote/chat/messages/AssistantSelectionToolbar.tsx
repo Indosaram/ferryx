@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { MessageSquareQuote } from "lucide-react";
 import { cn } from "../../../lib/cn";
+import { chatDensityClasses, useChatDensity } from "../ChatDensityContext";
 
 /**
  * Assistant text selection toolbar (t3code AssistantSelectionToolbar). While a
@@ -34,6 +35,7 @@ export const AssistantSelectionToolbar: React.FC<{
   onCiteSelection?: (citation: CiteSelection) => void;
   className?: string;
 }> = ({ messageId, anchorRef, onCiteSelection, className }) => {
+  const dc = chatDensityClasses(useChatDensity());
   const [text, setText] = useState<string | null>(null);
   const visible = onCiteSelection !== undefined && text !== null;
   const textRef = useRef<string | null>(null);
@@ -53,12 +55,15 @@ export const AssistantSelectionToolbar: React.FC<{
     <button
       type="button"
       data-testid="cite-selection-button"
+      onPointerDown={(event) => event.preventDefault()}
+      onMouseDown={(event) => event.preventDefault()}
       onClick={() => {
         const selected = textRef.current;
         if (selected) onCiteSelection?.({ messageId, text: selected });
       }}
       className={cn(
-        "sticky bottom-2 z-10 ml-auto flex min-h-9 items-center gap-1.5 rounded-full border border-chat-border bg-chat-surface px-3 text-xs font-medium text-chat-foreground shadow-md transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+        "sticky bottom-2 z-10 ml-auto flex items-center gap-1.5 rounded-full border border-chat-border bg-chat-surface px-3 text-xs font-medium text-chat-foreground shadow-md transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+        dc.selectionToolbar,
         className,
       )}
     >

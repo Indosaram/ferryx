@@ -1,5 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { MobileChatWorkspace, type ToolCallVisibility } from "../remote/chat/MobileChatWorkspace";
+import {
+  MobileChatWorkspace,
+  type MobileChatWorkspaceProps,
+  type ToolCallVisibility,
+} from "../remote/chat/MobileChatWorkspace";
 import type { MobileChatComposerHandle } from "../remote/chat/MobileChatComposer";
 import { ReferencePromptCard } from "../remote/chat/ReferencePromptCard";
 import type { DesktopChatIdentity, DesktopChatTransport } from "../lib/desktopChat";
@@ -11,10 +15,23 @@ import { referenceTargetKey } from "../remote/chat/referenceTypes";
 import { referenceAnswerAttachmentStore } from "../remote/chat/promptAttach/referencePromptAttach";
 import type { AnnounceLevel } from "../remote/chat/messages/announcer";
 import { imageActionHandlers } from "../remote/chat/messages/imageActions";
+import type { HostSttOption } from "../remote/chat/useMultiDictation";
 import { usePaneChatPreferences } from "../lib/usePaneChatPreferences";
 import { desktopVoicePort } from "../lib/voiceCallPort";
 import { useVoiceConversation } from "../lib/useVoiceConversation";
 import type { TerminalSession } from "../lib/types";
+
+function fallbackWorkspaceLabel(session: TerminalSession): string | undefined {
+  const cwd = session.cwd?.trim();
+  if (cwd) {
+    const trimmed = cwd.replace(/[\\/]+$/, "");
+    const parts = trimmed.split(/[\\/]/).filter(Boolean);
+    const leaf = parts[parts.length - 1];
+    if (leaf) return leaf;
+  }
+  const wsId = session.worktree?.wsId?.trim();
+  return wsId && wsId.length > 0 ? wsId : undefined;
+}
 
 export interface DesktopChatPaneProps {
   readonly session: TerminalSession;
@@ -28,11 +45,19 @@ export interface DesktopChatPaneProps {
   readonly transport: DesktopChatTransport;
   readonly identity: DesktopChatIdentity;
   readonly title?: string;
+  readonly workspaceLabel?: string;
+  readonly branchName?: string | null;
+  readonly prBadge?: MobileChatWorkspaceProps["headerPr"];
+  readonly continuationOffers?: MobileChatWorkspaceProps["continuationOffers"];
+  readonly onContinueInNewPane?: MobileChatWorkspaceProps["onContinueInNewPane"];
+  readonly continuationHeld?: boolean;
+  readonly hostStt?: HostSttOption | null;
   readonly pollMs?: number;
   readonly className?: string;
   readonly fileStaging?: DesktopChatFileStaging;
   /** The pane chat's tool-row preference (G4 owns its storage); `all` when the owner says nothing. */
-  readonly toolCallVisibility?: ToolCallVisibility;  /** A file path a turn names: the owner decides how to open it. */
+  readonly toolCallVisibility?: ToolCallVisibility;
+  /** A file path a turn names: the owner decides how to open it. */
   readonly onOpenFile?: (path: string, line?: number) => void;
   readonly onOpenExternal?: (url: string) => void;
   /** Screen reader announcements for the live turn (G4's level); absent announces nothing. */
@@ -52,6 +77,13 @@ export function DesktopChatPane({
   transport,
   identity,
   title,
+  workspaceLabel,
+  branchName = null,
+  prBadge = null,
+  continuationOffers,
+  onContinueInNewPane,
+  continuationHeld = false,
+  hostStt = null,
   pollMs,
   className,
   fileStaging,
@@ -81,6 +113,7 @@ export function DesktopChatPane({
   const [voicePort] = useState(() => desktopVoicePort());
   const voiceConversation = useVoiceConversation({ port: voicePort, send: lane.send, messages: lane.messages });
   const worktreeLabel = session.worktree?.slug ?? undefined;
+  const resolvedWorkspaceLabel = workspaceLabel?.trim() || fallbackWorkspaceLabel(session);
   // The composer's prompt recall (t3code composerPromptHistory) recalls what THIS lane sent,
   // newest last: the user turns of the transcript, deduplicated in order.
   const sentPrompts = useMemo(() => {
@@ -99,9 +132,12 @@ export function DesktopChatPane({
   const derivedControls = useMemo(
     () =>
       composerControlsFromCapabilities(lane.composerCapabilities, {
+        onControlChange: (controlId, valueId, apply) =>
+          lane.applyControl({ controlId, valueId, label: valueId, apply }),
+        files: lane.searchWorkspaceFiles,
         threads: [{ id: session.id, kind: "thread", label: title ?? session.cwd }],
       }),
-    [lane.composerCapabilities, session.cwd, session.id, title],
+    [lane.applyControl, lane.composerCapabilities, lane.searchWorkspaceFiles, session.cwd, session.id, title],
   );
 
   // An answer set is staged only where the lane has a staging route at all: without one the
@@ -172,14 +208,21 @@ export function DesktopChatPane({
             stagedFiles={lane.stagedFiles}
             onAttachFiles={(files, caret) => void lane.attachFiles(files, caret)}
             onRemoveStagedFile={(attachmentId) => void lane.removeStagedFile(attachmentId)}
+            attachmentPreviewUrl={lane.attachmentPreviewUrl}
             attaching={lane.attaching}
             attachError={attachError}
             headerTitle={title ?? "Chat"}
             headerActions={headerActions}
             headerSubtitle={session.cwd}
+            headerBranch={branchName}
+            headerPr={prBadge}
+            workspaceLabel={resolvedWorkspaceLabel}
             worktreeLabel={worktreeLabel}
             agentType={session.agentType ?? null}
             onOpenTerminal={onViewTerminal}
+            continuationOffers={continuationOffers}
+            onContinueInNewPane={onContinueInNewPane}
+            continuationHeld={continuationHeld}
             messages={lane.messages}
             warnings={lane.warnings}
             isRunning={lane.isRunning}
@@ -187,6 +230,14 @@ export function DesktopChatPane({
             onSendMessage={lane.send}
             voiceConversation={voiceConversation}
             onStopExecution={() => void lane.stop()}
+            queuedMessages={lane.queuedMessages}
+            onQueueMessage={lane.queueMessage}
+            onSteerMessage={lane.steerMessage}
+            onCancelQueued={lane.cancelQueued}
+            onRemoveQueued={lane.cancelQueued}
+            onEditQueued={lane.editQueued}
+            onSendQueuedNow={lane.sendQueuedNow}
+            onInterruptQueued={lane.interruptQueued}
             pageDisclosure={lane.pageDisclosure}
             hasOlderPage={lane.hasOlderPage}
             loadedOlder={lane.loadedOlder}
@@ -201,18 +252,22 @@ export function DesktopChatPane({
             composerWarningAction={lane.composerWarningAction}
             composerPlaceholder={lane.composerPlaceholder}
             composerCapabilities={derivedControls.capabilities}
+            onApplyControl={lane.applyControl}
+            controlNotice={lane.controlNotice}
             chipSources={derivedControls.chipSources}
             permissionControl={derivedControls.permissionControl}
             executionModeControl={derivedControls.executionModeControl}
             thinkingControl={derivedControls.thinkingControl}
             onInterrupt={() => void lane.stop()}
             sentPrompts={sentPrompts}
+            referenceContext={lane.referenceContext}
             toolCallVisibility={toolCallVisibility}
             announceLevel={announceLevel}
             onSaveImage={onSaveImage ?? imageActions.onSaveImage}
             onCopyImage={onCopyImage ?? imageActions.onCopyImage}
             onOpenFile={onOpenFile}
             onOpenExternal={onOpenExternal}
+            hostStt={hostStt}
             disabled={lane.exited || lane.target === null}
             dictationSuspended={!visible}
           />

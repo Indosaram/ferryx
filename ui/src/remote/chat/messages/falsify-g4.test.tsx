@@ -15,7 +15,6 @@ import { serializeTable, tableGridFromElement } from "./markdownTable";
 import { tailLines } from "./partKinds";
 import { filterPartsForVisibility } from "./toolCallVisibility";
 import { ProposedPlanCard } from "./planCard";
-import { HtmlRenderFrame } from "./htmlRenderFrame";
 import { ApprovalMoreOptionsMenu } from "./approvalMoreOptions";
 import { saveRenderMath } from "../../../lib/paneChatPreferences";
 import type { ReferencePart } from "../referenceTypes";
@@ -332,7 +331,7 @@ describe("F7 copy", () => {
  * F8  Plan card and visual reply.
  * ------------------------------------------------------------------ */
 
-describe("F8 plan card and html render", () => {
+describe("F8 plan card", () => {
   it("does not repeat the plan title inside the collapsed preview", () => {
     const plan = ["# Ship it", "", ...Array.from({ length: 24 }, (_, i) => `- step ${i}`)].join("\n");
     render(<ProposedPlanCard planMarkdown={plan} />);
@@ -341,14 +340,6 @@ describe("F8 plan card and html render", () => {
     // (stripDisplayedPlanMarkdown) so the plan does not say its name twice.
     expect(card.textContent).not.toContain("# Ship it");
     expect(screen.getByRole("heading", { level: 3 })).toHaveTextContent("Ship it");
-  });
-
-  it("sandboxes a visual reply without same-origin", () => {
-    render(<HtmlRenderFrame html={"<p>hi</p>"} />);
-    const frame = screen.getByTestId("html-render-iframe") as HTMLIFrameElement;
-    expect(frame.getAttribute("sandbox")).toBe("allow-scripts");
-    expect(frame.getAttribute("sandbox")).not.toContain("allow-same-origin");
-    expect(frame.getAttribute("srcdoc")).toBe("<p>hi</p>");
   });
 });
 
