@@ -13988,7 +13988,7 @@ mod local_split_transport_tests {
                 )
                 .await;
                 let mut line = String::new();
-                while conn.reader.read_line(&mut line).await.unwrap() > 0 {
+                if conn.reader.read_line(&mut line).await.unwrap() > 0 {
                     let req: DaemonRequest = serde_json::from_str(&line).unwrap();
                     if matches!(req, DaemonRequest::GetCapabilities) {
                         peer_calls.fetch_add(1, Ordering::SeqCst);
