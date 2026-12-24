@@ -876,7 +876,7 @@ mod tests {
 
         let auth_path = remote.join("remote-auth.json");
         let manager = AuthManager::with_persistence(Some(auth_path.clone()));
-        let code = manager.create_pairing_code(DevicePermission::Control);
+        let code = manager.issue_mirror_test_grant(DevicePermission::Control);
         let (legacy_bearer, _device) = manager
             .exchange_pairing_code(&code, "Old Phone")
             .expect("legacy pairing");

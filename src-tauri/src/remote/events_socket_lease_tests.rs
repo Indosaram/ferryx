@@ -108,7 +108,7 @@ async fn a_closed_events_socket_releases_the_awake_lease_after_the_http_lease() 
     ));
     let pin = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (token, _) = state
         .auth_manager
         .exchange_pairing_code(&pin, "qa-phone")

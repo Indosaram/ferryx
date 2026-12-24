@@ -29,7 +29,7 @@ export const MACHINE_STATE_LABELS: Record<MachineState, string> = {
 /** Same texts as RemoteSection's `explanations`, so tooltips keep their meaning. */
 export const MACHINE_STATUS_EXPLANATIONS: Record<string, string> = {
   NATIVE_CONTEXT_REQUIRED: "Native host inventory is unavailable. Use the desktop app with a compatible local daemon; browser mirror access cannot manage machines.",
-  PAIR_FAILED: "Could not pair. Check connectivity and daemon compatibility, then retry. A signed-in machine pairs itself, so no code is needed.",
+  PAIR_FAILED: "Could not pair. Check connectivity and daemon compatibility, then retry.",
   MACHINE_GRANT_REQUIRED: "Needs machine access. This credential carries no machine grant. Pair again from a signed-in account; revoked credentials cannot reconnect.",
   PAIRING_ACCOUNT: "Signed in to your account; this machine is paired automatically.",
   UNSUPPORTED_CAPABILITY: "This relay, remote daemon, or local daemon does not advertise the required machine capabilities. Upgrade compatible components.",
@@ -37,11 +37,12 @@ export const MACHINE_STATUS_EXPLANATIONS: Record<string, string> = {
   PAIRED_HOST_UNAVAILABLE: "The native host operation failed. Check the relay and daemon versions, connectivity and machine grant, then retry. Saved projects have not been removed.",
   OFFLINE: "Machine is offline. Saved projects remain available in the workspace; reconnect to the owning daemon.",
   UNCHECKED: "Check the remote machine capabilities before adding a project.",
+  REPAIR_REQUIRED: "This machine was added with a method Ferryx no longer supports. Add it again with your Ferryx account.",
   CHECKING: "Checking whether the machine is reachable.",
   READY: "Machine project capabilities verified.",
 };
 
-const REPAIR_REASON = "Re-pair by signing in to your Ferryx account";
+const REPAIR_REASON = "Sign in to your Ferryx account to add this machine again";
 const NO_OPEN_REASON = "Opening projects is not available here";
 
 function status(state: MachineState, code: string, primary: PrimaryAction, primaryEnabled: boolean, reason: string | null, label = MACHINE_STATE_LABELS[state]): MachineStatus {
@@ -89,6 +90,10 @@ export function pairedMachineStatus(input: PairedMachineStatusInput): MachineSta
     // No probe for the current credential generation yet counts as checking (Wire contract).
     const entry = reachability.entry?.generation === host.generation ? reachability.entry : null;
     if (entry?.state === "offline") {
+      if (entry.lastError === "REPAIR_REQUIRED") {
+        // No machine key is stored, so nothing can be sent to it: probing again cannot help.
+        return status("needsAccess", "REPAIR_REQUIRED", "none", false, MACHINE_STATUS_EXPLANATIONS.REPAIR_REQUIRED);
+      }
       return status("offline", "OFFLINE", "openProject", false, entry.lastError ? `Machine is offline: ${entry.lastError}` : MACHINE_STATUS_EXPLANATIONS.OFFLINE);
     }
     if (entry?.state !== "online") {

@@ -257,7 +257,7 @@ export function PhoneFleetView({
                     : state === "update-required"
                       ? `Update Ferryx on ${title} to see its resources.`
                       : state === "repair-required"
-                        ? `Re-pair ${title} over end-to-end encryption to see its resources.`
+                        ? `${title} was added with a method Ferryx no longer supports. Add it again with your Ferryx account.`
                         : `Couldn't reach ${title}; its resources are unknown.`}
                 </p>
               )}

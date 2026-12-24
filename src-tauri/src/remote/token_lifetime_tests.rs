@@ -64,7 +64,7 @@ fn isolated_state() -> Arc<RemoteGatewayState> {
 fn pair_and_age(state: &RemoteGatewayState, day: u64) -> String {
     let auth = &state.auth_manager;
     auth.set_test_clock(T0);
-    let code = auth.create_pairing_code(DevicePermission::Control);
+    let code = auth.issue_mirror_test_grant(DevicePermission::Control);
     let (token, _) = auth
         .exchange_pairing_code(&code, "lifetime fixture")
         .unwrap();

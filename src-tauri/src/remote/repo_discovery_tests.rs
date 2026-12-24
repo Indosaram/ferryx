@@ -320,10 +320,10 @@ async fn http_route_lists_repositories_and_capability_needs_machine_control() {
     let auth = Arc::clone(&state.auth_manager);
     let (machine, mirror) = crate::ipc::run_blocking(move || {
         let pin = auth
-            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
             .unwrap();
         let machine = auth.exchange_pairing_code(&pin, "discovery").unwrap().0;
-        let pin = auth.create_pairing_code(DevicePermission::Control);
+        let pin = auth.issue_mirror_test_grant(DevicePermission::Control);
         Ok((
             machine,
             auth.exchange_pairing_code(&pin, "mirror").unwrap().0,

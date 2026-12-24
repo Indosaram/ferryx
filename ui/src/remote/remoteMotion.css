@@ -39,24 +39,6 @@
   }
 }
 
-/* transitions.dev success-check: the tick strokes itself in once. pathLength="1" on the path
-   makes the dash a fraction of its length. Reduced motion shows the finished tick. */
-@keyframes remote-check-draw {
-  from { stroke-dashoffset: 1; }
-  to { stroke-dashoffset: 0; }
-}
-
-.remote-success-check path {
-  stroke-dasharray: 1;
-  stroke-dashoffset: 0;
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  .remote-success-check path {
-    animation: remote-check-draw 300ms var(--ease-out-quart) both;
-  }
-}
-
 /* transitions.dev panel-reveal: a disclosed panel fades in and settles 4px. No height motion. */
 @keyframes remote-panel-reveal {
   from { opacity: 0; transform: translateY(-4px); }

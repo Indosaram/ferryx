@@ -3,7 +3,8 @@ use super::*;
 use crate::daemon::client::DaemonClient;
 use crate::paired_host::{
     inventory::{HostView, MigrationReceipt},
-    service::{PairRequest, Secret},
+    service::{RedeemGrantRequest, Secret},
+    test_e2e_relay::MockE2eRelay,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -149,49 +150,39 @@ async fn paired_host_separate_process_restart() {
 }
 async fn restart(root: &Path) -> anyhow::Result<()> {
     use anyhow::{ensure, Context};
-    let relay_state = crate::remote::relay_server::RelayState::new_with_key_store(
-        vec![],
-        root.join("relay-keys.json"),
-    )
-    .map_err(anyhow::Error::msg)?;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let address = listener.local_addr()?;
-    let origin = format!("http://{address}");
-    // The serve future owns the relay listener, so the listener is closed exactly when this
-    // task has ended. Cleanup stops it through its own shutdown signal and requires the serve
-    // future to return Ok on its own; an aborted (cancelled) task does not count as stopped.
-    let (stop_relay, relay_stop) = tokio::sync::oneshot::channel::<()>();
-    let relay_task = tokio::spawn(async move {
-        axum::serve(
-            listener,
-            crate::remote::relay_server::relay_router(relay_state)
-                .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    let exchange = axum::routing::post(|| async {
+        axum::Json(
+            serde_json::json!({"token": "process-secret", "machineId": "a", "device": {
+            "id": "process", "name": "process", "permission": "control", "accessScope": "machine",
+            "createdAt": 1, "lastSeenAt": 1}}),
         )
-        .with_graceful_shutdown(async {
-            let _ = relay_stop.await;
-        })
-        .await
     });
-    let relay_abort = relay_task.abort_handle();
-    let gateway = Arc::new(DaemonServer::new_with_paths(
-        Some(root.join("gateway/config")),
-        Some(root.join("gateway/auth")),
-    ));
-    struct Stop(Arc<DaemonServer>);
-    impl Drop for Stop {
-        fn drop(&mut self) {
-            if let Some(handle) = self.0.remote_server_handle.lock().take() {
-                handle.stop();
-            }
-        }
-    }
-    let guard = Stop(Arc::clone(&gateway));
+    let capabilities = axum::routing::get(|| async {
+        axum::Json(
+            serde_json::json!({"apiVersion": 1, "machineId": "a", "daemonEpoch": "1",
+            "platform": "linux", "accessScope": "machine", "permission": "control", "capabilities": [],
+            "limits": {"directoryEntries": 1000, "terminalSessions": 64}}),
+        )
+    });
+    let relay = MockE2eRelay::spawn_enrolled(
+        "a",
+        "1",
+        axum::Router::new()
+            .route("/api/v1/pair/exchange", exchange)
+            .route("/api/v1/capabilities", capabilities),
+    )
+    .await;
     let result = async {
-        gateway.configure_gateway(RemoteGatewayConfig { mode: RemoteNetworkMode::Relay, port: 0, relay_url: Some(origin.clone()), ..Default::default() }).await.map_err(anyhow::Error::msg)?;
-        let coordinator = gateway.remote_state.relay_pairing.read().as_ref().map(|p| p.coordinator.clone()).context("coordinator")?;
-        let pin = coordinator.generate_scoped_pairing(Duration::from_secs(60), DevicePermission::Control, crate::remote::auth::DeviceAccessScope::Machine).await.map_err(anyhow::Error::msg)?;
         let host: HostView = with_process(root, async |client| {
-            client.paired_host_pair(PairRequest { relay_origin: origin.clone(), pin: Secret(pin.pin), display_label: "Process host".into() }).await.map_err(|e| anyhow::anyhow!(e.code))
+            client.paired_host_redeem_grant(RedeemGrantRequest {
+                relay_origin: relay.origin.clone(),
+                machine_id: "a".into(),
+                display_label: "Process host".into(),
+                pairing_token: Secret("process-grant".into()),
+                machine_attach_public_key: relay.attach_public_key.clone(),
+                enrollment_epoch: "1".into(),
+                account_session_token: Secret("process-session".into()),
+            }).await.map_err(|e| anyhow::anyhow!(e.code))
         }).await?;
         let bytes = fs::read(root.join("data/paired-hosts.v1.json"))?;
         let disk: serde_json::Value = serde_json::from_slice(&bytes)?;
@@ -203,7 +194,7 @@ async fn restart(root: &Path) -> anyhow::Result<()> {
             let read = client.paired_host_read(MigrationReceipt { host_id: host.host_id.clone(), generation: host.generation }).await.map_err(|e| anyhow::anyhow!(e.code))?;
             ensure!(read == restarted_host, "restart exact readback mismatch");
             let migrate_err = client.paired_host_migrate_legacy(crate::paired_host::service::MigrationRequest {
-                relay_origin: origin.clone(), machine_id: host.machine_id.clone(), display_label: host.display_label.clone(), device_token: Secret(token.clone()),
+                relay_origin: relay.origin.clone(), machine_id: host.machine_id.clone(), display_label: host.display_label.clone(), device_token: Secret(token.clone()),
             }).await.unwrap_err();
             ensure!(migrate_err.code == "REPAIR_REQUIRED", "legacy plaintext migration must be refused with REPAIR_REQUIRED");
             ensure!(client.paired_host_capabilities().await.map_err(|e| anyhow::anyhow!(e.code))?["pairedDaemonProxyV1"] == true, "proxy not advertised");
@@ -212,20 +203,9 @@ async fn restart(root: &Path) -> anyhow::Result<()> {
         ensure!(fs::read(root.join("data/paired-hosts.v1.json"))? == bytes, "restart rewrote private authority");
         let injected: anyhow::Result<()> = with_process(root, async |_client| { anyhow::bail!("injected action failure") }).await;
         ensure!(injected.is_err(), "injected failure disappeared");
-        eprintln!("A13 separate_process_restart=true real_relay_pair=true exact_generation={} private_bytes_preserved=true injected_failure_reaped=true", host.generation.0);
+        eprintln!("A13 separate_process_restart=true relay_grant=true exact_generation={} private_bytes_preserved=true injected_failure_reaped=true", host.generation.0);
         Ok::<_, anyhow::Error>(())
     }.await;
-    drop(guard);
-    let _ = stop_relay.send(());
-    // Not a connect probe: once released, the ephemeral port can be bound by any concurrent test
-    // in this binary, so a successful connect would not mean this relay survived. The serve
-    // future's own Ok return is the proof that it stopped and dropped its listener.
-    let joined = tokio::time::timeout(Duration::from_secs(10), relay_task).await;
-    let relay_ended = matches!(joined, Ok(Ok(Ok(()))));
-    if !relay_ended {
-        relay_abort.abort();
-    }
-    eprintln!("A13 relay address={address} serve_returned_ok={relay_ended} joined={joined:?}");
-    ensure!(relay_ended, "relay survived cleanup");
+    relay.shutdown().await;
     result
 }

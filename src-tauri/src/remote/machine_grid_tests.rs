@@ -275,10 +275,7 @@ impl MachineTestFixture {
 
                 let pin = state
                     .auth_manager
-                    .create_scoped_pairing_code(
-                        DevicePermission::Control,
-                        DeviceAccessScope::Machine,
-                    )
+                    .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
                     .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))?;
                 let (token, device) = state
                     .auth_manager
@@ -287,10 +284,7 @@ impl MachineTestFixture {
 
                 let other_pin = state
                     .auth_manager
-                    .create_scoped_pairing_code(
-                        DevicePermission::Control,
-                        DeviceAccessScope::Machine,
-                    )
+                    .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
                     .map_err(|e| crate::ipc::IpcError::internal(e.to_string()))?;
                 let (other_token, _other_device) = state
                     .auth_manager

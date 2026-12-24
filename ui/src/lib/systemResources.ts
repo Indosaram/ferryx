@@ -705,7 +705,7 @@ export function formatProcessKillError(error: unknown): string {
     case "PAIRED_HOST_CAPABILITY_UNAVAILABLE":
       return "Update Ferryx on this host to terminate processes.";
     case "REPAIR_REQUIRED":
-      return "Re-pair this host over end-to-end encryption to manage its processes.";
+      return "This machine was added with a method Ferryx no longer supports. Add it again with your Ferryx account.";
     case "INVALID_REQUEST":
     case "INVALID_ARGUMENT":
       return "Invalid process identifier.";

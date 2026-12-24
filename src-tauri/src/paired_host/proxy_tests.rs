@@ -96,14 +96,7 @@ async fn socket_fixture(native: bool, drop_connected: bool, spontaneous: Option<
         }));
     let relay = super::test_e2e_relay::MockE2eRelay::spawn("a", gateway).await;
     let service = super::service::PairedHostService::open_test_loopback(path.join("data"));
-    let host = service
-        .pair(super::service::PairRequest {
-            relay_origin: relay.origin.clone(),
-            pin: super::service::Secret("fixture".into()),
-            display_label: "fixture".into(),
-        })
-        .await
-        .unwrap();
+    let host = relay.pair(&service).await;
     let descriptor = Descriptor {
         host_id: host.host_id.clone(),
         generation: host.generation,
@@ -468,14 +461,7 @@ async fn direct_stream_loss_resumes_over_relay_from_cursor() {
 
     let root = tempfile::tempdir().unwrap();
     let service = super::service::PairedHostService::open_test_loopback(root.path().join("data"));
-    let host = service
-        .pair(super::service::PairRequest {
-            relay_origin: relay.origin.clone(),
-            pin: super::service::Secret("fixture".into()),
-            display_label: "fixture".into(),
-        })
-        .await
-        .unwrap();
+    let host = relay.pair(&service).await;
     GLOBAL_DIRECT_ROUTES.reset(&host.host_id);
     let route_epoch = GLOBAL_DIRECT_ROUTES
         .begin_attempt(&host.host_id, std::time::Instant::now())
@@ -624,14 +610,7 @@ async fn deferred_history_waits_for_a_request_and_rebuilds_the_pane_after_live_o
         }));
     let relay = super::test_e2e_relay::MockE2eRelay::spawn("a", gateway).await;
     let service = super::service::PairedHostService::open_test_loopback(root.path().join("data"));
-    let host = service
-        .pair(super::service::PairRequest {
-            relay_origin: relay.origin.clone(),
-            pin: super::service::Secret("fixture".into()),
-            display_label: "fixture".into(),
-        })
-        .await
-        .unwrap();
+    let host = relay.pair(&service).await;
     let hub = Arc::new(TerminalOutputHub::new(4096));
     let mut proxy = Proxy::new(
         Descriptor {

@@ -1,6 +1,6 @@
 /**
  * Credential redaction for anything a remote client shows or logs: socket URLs, WebSocket close
- * reasons and `Error.message` text. Socket tickets, pairing PINs and bearer tokens travel in query
+ * reasons and `Error.message` text. Socket tickets, pairing codes and bearer tokens travel in query
  * strings, fragments, userinfo and headers, so every one of those is removed before display.
  */
 
@@ -53,7 +53,7 @@ export function redactUrl(url: string): string {
 
 /**
  * Free text (an error message, a close reason, a banner) with every URL redacted, bearer and
- * Authorization values replaced, standalone six-digit PINs masked, and controls flattened.
+ * Authorization values replaced, standalone six-digit codes masked, and controls flattened.
  */
 export function redactErrorText(text: string): string {
   return text

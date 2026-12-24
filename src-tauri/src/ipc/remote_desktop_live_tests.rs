@@ -168,7 +168,7 @@ fn remote_desktop_session_streams_frames_end_to_end() {
     let server = rt.spawn(async move { axum::serve(listener, router).await });
     let code = state
         .auth_manager
-        .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+        .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
         .expect("machine pairing code");
     let (token, _device) = state
         .auth_manager

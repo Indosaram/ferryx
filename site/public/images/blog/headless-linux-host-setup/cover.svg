@@ -265,7 +265,7 @@
       <!-- Transceiver Core Glow & Beam Emitter Socket -->
       <rect x="124" y="31" width="100" height="32" rx="3" fill="#041120" stroke="#00f2fe" stroke-width="1.2"/>
       <text x="130" y="43" font-family="-apple-system, BlinkMacSystemFont, 'SF Mono', monospace" font-size="7.5" font-weight="700" fill="#00f2fe">LINK: OUTBOUND</text>
-      <text x="130" y="52" font-family="-apple-system, BlinkMacSystemFont, 'SF Mono', monospace" font-size="7" fill="#38bdf8">AUTH: TLS 1.3 / PIN</text>
+      <text x="130" y="52" font-family="-apple-system, BlinkMacSystemFont, 'SF Mono', monospace" font-size="7" fill="#38bdf8">AUTH: NOISE E2E</text>
       <text x="130" y="60" font-family="-apple-system, BlinkMacSystemFont, 'SF Mono', monospace" font-size="6.5" fill="#38ef7d">NAT TRAVERSAL: ON</text>
 
       <!-- Fiber optic node connection point -->
@@ -336,7 +336,7 @@
     <circle cx="690" cy="238" r="3.5" fill="#ffffff" filter="url(#brightGlow)"/>
     <circle cx="750" cy="272" r="4.5" fill="#38ef7d" filter="url(#brightGlow)"/>
 
-    <!-- Center Bridge Badge: 6-DIGIT PIN AUTHENTICATED GATEWAY -->
+    <!-- Center Bridge Badge: ACCOUNT AUTHENTICATED GATEWAY -->
     <g transform="translate(600, 220)">
       <!-- Outer Pulsing Orbit Ring -->
       <circle cx="0" cy="0" r="34" fill="none" stroke="#00f2fe" stroke-width="1" stroke-opacity="0.5" stroke-dasharray="4 4"/>
@@ -349,8 +349,8 @@
       <!-- Badge Label Floating Below -->
       <g transform="translate(-68, 44)">
         <rect x="0" y="0" width="136" height="34" rx="6" fill="#030c18" stroke="#00f2fe" stroke-width="1.2" filter="url(#softGlow)"/>
-        <text x="68" y="14" font-family="-apple-system, BlinkMacSystemFont, 'SF Mono', monospace" font-size="8" font-weight="700" fill="#38bdf8" text-anchor="middle" letter-spacing="1">PAIRING PIN</text>
-        <text x="68" y="27" font-family="-apple-system, BlinkMacSystemFont, 'SF Mono', monospace" font-size="12" font-weight="900" fill="#38ef7d" text-anchor="middle" letter-spacing="3">839-204</text>
+        <text x="68" y="14" font-family="-apple-system, BlinkMacSystemFont, 'SF Mono', monospace" font-size="8" font-weight="700" fill="#38bdf8" text-anchor="middle" letter-spacing="1">SIGNED IN</text>
+        <text x="68" y="27" font-family="-apple-system, BlinkMacSystemFont, 'SF Mono', monospace" font-size="12" font-weight="900" fill="#38ef7d" text-anchor="middle" letter-spacing="3">ACCOUNT</text>
       </g>
     </g>
 
@@ -453,7 +453,7 @@
         <text x="8" y="48" fill="#94a3b8">relay: outbound tls:8443</text>
 
         <!-- Line 4: Pairing Success -->
-        <text x="8" y="64" fill="#38ef7d">✔ PIN verified: 839-204</text>
+        <text x="8" y="64" fill="#38ef7d">✔ account verified</text>
         <text x="8" y="78" fill="#38bdf8">✔ PTY ring buffer synced</text>
 
         <!-- Divider -->

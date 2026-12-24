@@ -163,6 +163,7 @@ import {
   validateResult,
 } from './perf-metrics.mjs';
 import { forkSummary, startChildWatch } from './child-watch.mjs';
+import { machineGrantRequest } from '../qa/fixtures/machine-pairing.mjs';
 import { seedFirstRunState } from '../lib/qa-scenarios/frontend-server.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -1120,10 +1121,10 @@ async function main(argv = process.argv.slice(2)) {
       const base = `http://${status.status.boundAddress}`;
       const selected = await data.call({ type: 'remoteSetActiveSelection', selection: { workspaceId: WORKSPACE_ID, sessionId: sessionIds[0] } });
       if (selected.type !== 'remoteSetActiveSelectionOk') throw new GuardError('grid session selection failed');
-      const code = await data.call({ type: 'remoteCreatePairingCode', permission: 'view' });
+      const issued = await data.call(machineGrantRequest());
       const pairedResponse = await fetch(`${base}/api/v1/pair/exchange`, {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ code: code.code, deviceName: 'L24 perf phone', installationId: runId }),
+        body: JSON.stringify({ code: issued.grant?.pairingToken, deviceName: 'L24 perf phone', installationId: runId }),
       });
       if (!pairedResponse.ok) throw new GuardError(`grid pairing failed: ${pairedResponse.status}`);
       const paired = await pairedResponse.json();

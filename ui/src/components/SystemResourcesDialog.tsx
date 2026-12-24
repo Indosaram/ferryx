@@ -934,7 +934,7 @@ const MachineSection = memo(function MachineSection({
       return (
         <p className="flex items-center gap-2 px-4 py-3 text-xs text-muted-foreground" data-testid="process-list-notice">
           <Shield aria-hidden="true" className="size-3.5 shrink-0 text-status-warning" />
-          <span>Re-pair {title} over end-to-end encryption to inspect and terminate processes.</span>
+          <span>{title} was added with a method Ferryx no longer supports. Add it again with your Ferryx account.</span>
         </p>
       );
     }
@@ -2326,7 +2326,7 @@ export function SystemResourcesDialog({
           : result.status === "update-required"
             ? `Update Ferryx on ${label} to see its resources.`
             : result.status === "repair-required"
-              ? `Re-pair ${label} over end-to-end encryption to see its resources.`
+              ? `${label} was added with a method Ferryx no longer supports. Add it again with your Ferryx account.`
               : null;
       const sample = result?.status === "sampled" ? result.snapshot : null;
       return {
