@@ -481,36 +481,20 @@ impl MediaSource for WindowsGpuMediaSource {
                     tracing::warn!("encoder handoff bridge panicked");
                 }
 
-                encoder.drain();
-                let drain_deadline = Instant::now() + Duration::from_millis(60);
-                while Instant::now() < drain_deadline && !encoder.scheduler.drain_complete {
-                    let pump_res = encoder.pump_events();
-                    if pump_res.is_err() {
-                        break;
+                let mut receiving = true;
+                encoder.settle(|encoded| {
+                    if receiving {
+                        receiving = sender
+                            .send(MediaEvent::Video(VideoFrame {
+                                data: encoded.data,
+                                is_key_frame: encoded.is_key_frame,
+                                capture_at: encoded.capture_at,
+                                encode_started_at: encoded.encode_started_at,
+                                encode_completed_at: encoded.encode_completed_at,
+                            }))
+                            .is_ok();
                     }
-                    if encoder.scheduler.has_output > 0 {
-                        match encoder.take_output() {
-                            Ok(Some(encoded)) => {
-                                let video_frame = VideoFrame {
-                                    data: encoded.data,
-                                    is_key_frame: encoded.is_key_frame,
-                                    capture_at: encoded.capture_at,
-                                    encode_started_at: encoded.encode_started_at,
-                                    encode_completed_at: encoded.encode_completed_at,
-                                };
-                                if sender.send(MediaEvent::Video(video_frame)).is_err() {
-                                    break;
-                                }
-                            }
-                            Ok(None) => {}
-                            Err(_) => break,
-                        }
-                    } else {
-                        thread::park_timeout(
-                            drain_deadline.saturating_duration_since(Instant::now()),
-                        );
-                    }
-                }
+                });
             })?;
         }
 

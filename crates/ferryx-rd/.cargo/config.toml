@@ -6,3 +6,6 @@ target-dir = "target"
 CMAKE_POLICY_VERSION_MINIMUM = "3.5"
 # Build the portable vendored static library instead of depending on system Opus.
 OPUS_NO_PKG = "1"
+# webrtc-audio-processing's wrapper includes WebRTC's internal headers for `experimental-aec3-config`
+# without saying that the target is Windows.
+CXXFLAGS_x86_64_pc_windows_msvc = "-DWEBRTC_WIN -DNOMINMAX"

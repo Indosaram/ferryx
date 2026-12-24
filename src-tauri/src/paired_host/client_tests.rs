@@ -1768,6 +1768,15 @@ fn test_map_ticket_error_structured_and_plain() {
     assert_eq!(me4.details["status"], 503);
     assert!(me4.retryable);
 
+    // A 503 that names the remote desktop host keeps that reason: the machine answered.
+    let unavailable = map_operation_http_error(
+        reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        None,
+        None,
+        br#"{"code":"RD_HOST_UNAVAILABLE","message":"no display"}"#,
+    );
+    assert_eq!(unavailable.code, "RD_HOST_UNAVAILABLE");
+
     // 5. 404 NOT_FOUND
     let err5 = map_ticket_error(reqwest::StatusCode::NOT_FOUND, b"");
     assert_eq!(err5.code, "NOT_FOUND");

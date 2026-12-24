@@ -67,6 +67,8 @@ export const RD_PLAYOUT_MODE_STORAGE_KEY = "ferryx.rd.playoutMode";
 export const RD_SCALE_MODE_STORAGE_KEY = "ferryx.rd.scaleMode";
 export const RD_AUDIO_MUTED_STORAGE_KEY = "ferryx.rd.audioMuted";
 export const RD_AUDIO_VOLUME_STORAGE_KEY = "ferryx.rd.audioVolume";
+/** The microphone input device chosen for remote desktop sessions; the switch is never saved. */
+export const RD_MIC_DEVICE_STORAGE_KEY = "ferryx.rd.micDevice";
 /** Dragged session-controls position as JSON `{ "x", "y" }` fractions of the pane; absent = top centre. */
 export const RD_TOOLBAR_POSITION_STORAGE_KEY = "ferryx.rd.toolbarPosition";
 /** Settings > Agents > "Supervisor": the harness id new supervisor threads run on; absent = first available. */

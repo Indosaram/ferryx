@@ -2246,6 +2246,7 @@ fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::SupervisorSetup { .. } => "supervisorSetup",
         DaemonRequest::RemoteDesktopHostGet => "remoteDesktopHostGet",
         DaemonRequest::RemoteDesktopHostSet { .. } => "remoteDesktopHostSet",
+        DaemonRequest::RemoteDesktopHostMicRefresh => "remoteDesktopHostMicRefresh",
         DaemonRequest::RemoteDesktopHostRespond { .. } => "remoteDesktopHostRespond",
         DaemonRequest::RemoteDesktopLocalPair { .. } => "remoteDesktopLocalPair",
         DaemonRequest::ReferenceChatIdentity => "referenceChatIdentity",
@@ -8160,6 +8161,12 @@ impl DaemonClient {
             .unwrap_or(false)
     }
 
+    /// Whether the daemon advertises `capability`. An older daemon, or one that cannot answer,
+    /// is treated as not supporting it.
+    pub async fn supports_capability_or_false(&self, capability: &str) -> bool {
+        self.supports_capability(capability).await.unwrap_or(false)
+    }
+
     /// Whether the daemon spawns `TerminalStartup::AgentLaunch`. An older daemon answers that
     /// startup with an untyped malformed-request error, so callers gate on this instead.
     pub async fn supports_agent_launch(&self) -> bool {
@@ -13965,7 +13972,7 @@ mod local_split_transport_tests {
                 )
                 .await;
                 let mut line = String::new();
-                while conn.reader.read_line(&mut line).await.unwrap() > 0 {
+                if conn.reader.read_line(&mut line).await.unwrap() > 0 {
                     let req: DaemonRequest = serde_json::from_str(&line).unwrap();
                     if matches!(req, DaemonRequest::GetCapabilities) {
                         peer_calls.fetch_add(1, Ordering::SeqCst);

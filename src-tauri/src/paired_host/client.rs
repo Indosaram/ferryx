@@ -1778,6 +1778,11 @@ pub(crate) fn map_operation_http_error(
         && serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|body| {
             body.get("code").and_then(serde_json::Value::as_str) == Some("MACHINE_OFFLINE")
         });
+    // A reachable machine whose desktop cannot be captured is not an unreachable one.
+    let desktop_unavailable = status.as_u16() == 503
+        && serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|body| {
+            body.get("code").and_then(serde_json::Value::as_str) == Some("RD_HOST_UNAVAILABLE")
+        });
     // `browser/command` answers `CODE: detail` in plain text; its typed codes are kept (the
     // detail is not: no remote prose is carried) so a caller can tell a busy lease from a
     // missing browser.
@@ -1790,6 +1795,7 @@ pub(crate) fn map_operation_http_error(
         422 => "UNSUPPORTED",
         429 => "RATE_LIMITED",
         502 => "HOST_UNAVAILABLE",
+        503 if desktop_unavailable => "RD_HOST_UNAVAILABLE",
         503 => "MACHINE_SERVICE_UNAVAILABLE",
         504 => "TIMEOUT",
         400 => "INVALID_REQUEST",

@@ -80,6 +80,13 @@ desktop = [
     "dep:tauri-plugin-updater",
     "dep:rodio",
     "dep:ferryx-rd-render",
+    # Viewer microphone echo cancellation (WebRTC AEC3) and Opus voice. Builds
+    # libwebrtc-audio-processing with meson >= 0.63 + ninja (off MSVC also the `llvm-tools`
+    # rustup component); MSVC builds need the vcvars64 environment and a short cargo target
+    # directory (CARGO_TARGET_DIR=C:\t). scripts/farm-test/lib.sh ensure_voice_build_tools sets
+    # these up, and .github/workflows/build-test.yml installs them on every leg.
+    "ferryx-rd-render/voice-processing",
+    "dep:ferryx-rd-voice",
     "dep:gtk",
     "dep:gdk",
     "dep:webkit2gtk",
@@ -156,6 +163,7 @@ ferryx-rd-net = { path = "../crates/ferryx-rd/ferryx-rd-net", optional = true, d
 ferryx-rd-host = { path = "../crates/ferryx-rd/ferryx-rd-host", optional = true, default-features = false }
 ferryx-rd-decode = { path = "../crates/ferryx-rd/ferryx-rd-decode", optional = true, features = ["ffmpeg"] }
 ferryx-rd-render = { path = "../crates/ferryx-rd/ferryx-rd-render", optional = true }
+ferryx-rd-voice = { path = "../crates/ferryx-rd/ferryx-rd-voice", optional = true }
 ferryx-rd-app = { path = "../crates/ferryx-rd/ferryx-rd-app", optional = true, features = ["ffmpeg"] }
 ferryx-browser-import = { path = "../crates/ferryx-browser-import" }
 ferryx-mail = { path = "../crates/ferryx-mail" }
@@ -402,6 +410,7 @@ windows-sys = { version = "0.59", default-features = false, features = [
     "Wdk_System_Threading",
     "Win32_Graphics_Gdi",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
     "Win32_Security_Cryptography",
 ] }
 # Trusted browser bridge (src/browser/bridge/windows.rs). Same versions wry 0.55 already

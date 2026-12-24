@@ -92,3 +92,29 @@ fn native_public_api_retains_cpal_types_and_entry_points() {
         AudioError::UnsupportedSampleFormat(cpal::SampleFormat::I16)
     ));
 }
+
+#[cfg(feature = "cpal-output")]
+#[test]
+fn native_public_api_exposes_microphone_capture_entry_points() {
+    use ferryx_rd_render::{
+        AudioInputDevice, AudioInputEvent, AudioInputStatus, CpalAudioInput, MIC_FRAME_SAMPLES,
+    };
+    use std::sync::mpsc::SyncSender;
+
+    // Type-check the capture contract without opening a physical input device.
+    assert_eq!(MIC_FRAME_SAMPLES, 480);
+    type Sink = fn(&[f32; MIC_FRAME_SAMPLES]);
+    let _: fn() -> Result<Vec<AudioInputDevice>, AudioError> = CpalAudioInput::input_devices;
+    let _: fn() -> Result<AudioInputDevice, AudioError> = CpalAudioInput::default_input_device;
+    let _: fn(Option<&AudioInputDevice>, Sink) -> Result<CpalAudioInput, AudioError> =
+        CpalAudioInput::start_on_device;
+    type StartWithEventsFn = fn(
+        Option<&AudioInputDevice>,
+        Sink,
+        SyncSender<AudioInputEvent>,
+    ) -> Result<CpalAudioInput, AudioError>;
+    let _: StartWithEventsFn = CpalAudioInput::start_with_events;
+    let _: fn(&AudioInputDevice) -> Result<String, AudioError> = AudioInputDevice::name;
+    let _: fn(&AudioInputDevice) -> Result<bool, AudioError> = AudioInputDevice::supports_capture;
+    let _: fn(&CpalAudioInput) -> Result<AudioInputStatus, AudioError> = CpalAudioInput::status;
+}

@@ -54,6 +54,124 @@ import {
   VALID_HOSTS,
 } from "./release-contract.mjs";
 
+const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
+
+/**
+ * What the desktop app's `voice-processing` feature (WebRTC echo cancellation) needs on a compile
+ * host: webrtc-audio-processing-sys copies its bundled sources with `cp`, builds them with meson
+ * and ninja, and off MSVC renames their symbols with the pinned toolchain's rust-objcopy
+ * (llvm-tools). cargo fetches the bindings and their GitLab submodule, and meson fetches abseil.
+ * The abseil files are those of the submodule's subprojects/abseil-cpp.wrap: change them with it.
+ */
+const VOICE_MIN_MESON = "0.63";
+const VOICE_ABSEIL = [
+  {
+    file: "abseil-cpp-20240722.0.tar.gz",
+    url: "https://github.com/abseil/abseil-cpp/releases/download/20240722.0/abseil-cpp-20240722.0.tar.gz",
+  },
+  {
+    file: "abseil-cpp_20240722.0-3_patch.zip",
+    url: "https://wrapdb.mesonbuild.com/v2/abseil-cpp_20240722.0-3/get_patch",
+  },
+];
+const VOICE_SUBMODULE = "https://gitlab.freedesktop.org/pulseaudio/webrtc-audio-processing.git";
+const VOICE_CURL_ARGS = "-fsSL -r 0-0 --connect-timeout 10 --max-time 15";
+
+function voiceBuildPins() {
+  const toolchain = /^channel = "([^"]+)"/m.exec(readFileSync(join(REPO_ROOT, "rust-toolchain.toml"), "utf8"));
+  const bindings = /^webrtc-audio-processing = \{ git = "([^"]+)", rev = "([0-9a-f]{40})"/m.exec(
+    readFileSync(join(REPO_ROOT, "crates/ferryx-rd/ferryx-rd-render/Cargo.toml"), "utf8"),
+  );
+  if (!toolchain || !bindings) throw new Error("cannot read the pinned Rust toolchain or webrtc-audio-processing revision");
+  return {
+    toolchain: toolchain[1],
+    // cargo's checkout of the pinned revision; with its submodule present cargo downloads nothing.
+    checkout: `git/checkouts/webrtc-audio-processing-*/${bindings[2].slice(0, 7)}/webrtc-audio-processing-sys/webrtc-audio-processing/meson.build`,
+    gitUrls: [bindings[1], VOICE_SUBMODULE].map((url) => `${url}/info/refs?service=git-upload-pack`),
+  };
+}
+
+/** Shell lines that print the `voice.<key>=<value>` report voiceBuildReport reads. */
+export function voiceBuildProbePosix() {
+  const { toolchain, checkout, gitUrls } = voiceBuildPins();
+  return `voice_reach() { curl ${VOICE_CURL_ARGS} -o /dev/null "$1" 2>/dev/null || echo "voice.unreachable=$1"; }
+echo "voice.cp=$(command -v cp)"
+echo "voice.meson=$(meson --version 2>/dev/null)"
+echo "voice.ninja=$(ninja --version 2>/dev/null)"
+voice_sysroot="$(RUSTUP_AUTO_INSTALL=0 RUSTUP_TOOLCHAIN=${toolchain} rustc --print sysroot 2>/dev/null)"
+echo "voice.objcopy=$(ls "$voice_sysroot"/lib/rustlib/*/bin/rust-objcopy 2>/dev/null | head -1)"
+${VOICE_ABSEIL.map(({ file, url }) => `[ -f "\${MESON_PACKAGE_CACHE_DIR:-/nonexistent}/${file}" ] || voice_reach '${url}'`).join("\n")}
+if ! ls "\${CARGO_HOME:-$HOME/.cargo}"/${checkout} >/dev/null 2>&1; then
+${gitUrls.map((url) => `  voice_reach '${url}'`).join("\n")}
+fi
+`;
+}
+
+/**
+ * voiceBuildProbePosix for the probeMahoWin script, whose Get-ToolVersion it uses. MSVC builds skip
+ * the symbol renaming, so they need no llvm-tools.
+ */
+function voiceBuildProbePowerShell() {
+  const { checkout, gitUrls } = voiceBuildPins();
+  return `$voiceUrls = @()
+$voiceCache = $env:MESON_PACKAGE_CACHE_DIR
+${VOICE_ABSEIL.map(({ file, url }) => `if (-not ($voiceCache -and (Test-Path -LiteralPath (Join-Path $voiceCache '${file}')))) { $voiceUrls += '${url}' }`).join("\n")}
+$voiceCargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+if (-not (Test-Path -Path (Join-Path $voiceCargoHome '${checkout}'))) { $voiceUrls += ${gitUrls.map((url) => `'${url}'`).join(", ")} }
+Write-Output "voice.cp=$((Get-Command cp.exe -ErrorAction SilentlyContinue).Source)"
+Write-Output "voice.meson=$(Get-ToolVersion meson '--version')"
+Write-Output "voice.ninja=$(Get-ToolVersion ninja '--version')"
+Write-Output "voice.objcopy=not-needed"
+foreach ($voiceUrl in $voiceUrls) {
+    & curl.exe ${VOICE_CURL_ARGS.replaceAll(/(\S+)/g, "'$1'")} -o NUL $voiceUrl 2>$null
+    if ($LASTEXITCODE -ne 0) { Write-Output "voice.unreachable=$voiceUrl" }
+}
+# An unreachable source is a reported failure, not the probe's own exit status.
+$global:LASTEXITCODE = 0
+`;
+}
+
+/** Reads a voice-build probe's output; `failures` says what `where` lacks and how to supply it. */
+export function voiceBuildReport(stdout, where) {
+  const values = {};
+  const unreachable = [];
+  for (const [, key, value] of stdout.matchAll(/^voice\.(\w+)=(.*)$/gm)) {
+    if (key === "unreachable") unreachable.push(value.trim());
+    else values[key] = value.trim();
+  }
+  const needs = "the WebRTC echo cancellation build (voice-processing) needs";
+  const failures = [];
+  if (!values.meson) {
+    failures.push(`meson is missing on ${where}: ${needs} meson >= ${VOICE_MIN_MESON}`);
+  } else {
+    const [major, minor] = values.meson.split(".").map(Number);
+    const [minMajor, minMinor] = VOICE_MIN_MESON.split(".").map(Number);
+    if (!(major > minMajor || (major === minMajor && minor >= minMinor))) {
+      failures.push(`meson ${values.meson} on ${where} is too old: ${needs} meson >= ${VOICE_MIN_MESON}`);
+    }
+  }
+  if (!values.ninja) failures.push(`ninja is missing on ${where}: ${needs} it`);
+  if (!values.cp) failures.push(`cp is missing on ${where}: ${needs} it (on Windows, a directory with cp.exe on PATH)`);
+  if (!values.objcopy) {
+    const { toolchain } = voiceBuildPins();
+    failures.push(
+      `llvm-tools is missing on ${where}: ${needs} rust-objcopy; run 'rustup component add --toolchain ${toolchain} llvm-tools' there`,
+    );
+  }
+  for (const url of unreachable) failures.push(`${where} cannot download ${url}: ${needs} it`);
+  return {
+    voiceBuild: {
+      meson: values.meson || null,
+      ninja: values.ninja || null,
+      cp: Boolean(values.cp),
+      llvmTools: Boolean(values.objcopy),
+      unreachable,
+      ok: failures.length === 0,
+    },
+    failures,
+  };
+}
+
 /**
  * Probes the local macOS host (macbook) for reachability, disk, toolchains, and signing.
  */
@@ -65,6 +183,7 @@ export async function probeMacbook(hostConfig, options = {}) {
   const tools = {};
   const signing = { hasSigningIdentity: false, hasNotaryProfile: false };
   let buildHost = null;
+  let voiceBuild = null;
 
   try {
     // Reachability and OS/arch check
@@ -140,6 +259,13 @@ export async function probeMacbook(hostConfig, options = {}) {
     if (hostConfig.buildSsh) {
       buildHost = await probeMacosBuildHost(hostConfig, options);
       failures.push(...buildHost.failures);
+    } else {
+      const voice = voiceBuildReport(
+        spawnSync("bash", ["-s"], { encoding: "utf8", input: voiceBuildProbePosix() }).stdout ?? "",
+        "macbook",
+      );
+      voiceBuild = voice.voiceBuild;
+      failures.push(...voice.failures);
     }
 
     // Check expectedTools if specified (on the build host when there is one)
@@ -187,7 +313,7 @@ export async function probeMacbook(hostConfig, options = {}) {
     disk,
     os,
     tools,
-    ...(buildHost ? { buildHost } : {}),
+    ...(buildHost ? { buildHost } : { voiceBuild }),
     signing,
     ok: failures.length === 0,
     failures,
@@ -196,12 +322,12 @@ export async function probeMacbook(hostConfig, options = {}) {
 
 /**
  * Probes the macbook's Darwin build host (`buildSsh`) over SSH: arm64 Darwin, free space under
- * `buildRoot` (against `minFreeBytes`) and the compile toolchain on `path`.
+ * `buildRoot` (against `minFreeBytes`), the compile toolchain on `path` and the WebRTC build's needs.
  */
 export async function probeMacosBuildHost(hostConfig, options = {}) {
   const failures = [];
   const name = hostConfig.buildSsh;
-  const result = { destination: name, reachable: false, os: null, disk: null, tools: {}, failures };
+  const result = { destination: name, reachable: false, os: null, disk: null, tools: {}, voiceBuild: null, failures };
   const pathPrefix = hostConfig.path ? `export PATH=${quoteSh(hostConfig.path)}:$PATH\n` : "";
   const script = `set -u
 ${pathPrefix}echo "os=$(uname -sm)"
@@ -213,7 +339,7 @@ echo "zig=$(zig version 2>/dev/null)"
 echo "rust=$(rustc --version 2>/dev/null | awk '{print $2}')"
 echo "cargo=$(cargo --version 2>/dev/null | awk '{print $2}')"
 echo "node=$(node --version 2>/dev/null | sed 's/^v//')"
-`;
+${voiceBuildProbePosix()}`;
   let stdout;
   try {
     ({ stdout } = await runProcess(
@@ -242,6 +368,9 @@ echo "node=$(node --version 2>/dev/null | sed 's/^v//')"
     // node is optional there: release-macos-prebuilt.sh records "none" without it.
     if (!version && tool !== "node") failures.push(`Required tool '${tool}' is missing on macOS build host '${name}'`);
   }
+  const voice = voiceBuildReport(stdout, `macOS build host '${name}'`);
+  result.voiceBuild = voice.voiceBuild;
+  failures.push(...voice.failures);
   return result;
 }
 
@@ -256,6 +385,7 @@ export async function probeOmaki(hostConfig, options = {}) {
   let tools = {};
   const signing = {};
   const packages = {};
+  let voiceBuild = null;
 
   const pathPrefix = hostConfig.path ? `export PATH="${hostConfig.path}:$PATH"\n` : "";
   const script = `
@@ -286,6 +416,7 @@ PKG_WEBKIT="$(pkg-config --modversion webkit2gtk-4.1 2>/dev/null || pkg-config -
 PKG_GTK="$(pkg-config --modversion gtk+-3.0 2>/dev/null || true)"
 PKG_ALSA="$(pkg-config --modversion alsa 2>/dev/null || true)"
 
+${voiceBuildProbePosix()}
 cat <<EOF
 ---PROBE_START---
 {
@@ -358,6 +489,10 @@ EOF
         failures.push(`Required package '${pkg}' not found via pkg-config on omaki`);
       }
     }
+
+    const voice = voiceBuildReport(res.stdout, "omaki");
+    voiceBuild = voice.voiceBuild;
+    failures.push(...voice.failures);
   } catch (err) {
     failures.push(`omaki probe error: ${err.message}`);
   }
@@ -370,6 +505,7 @@ EOF
     os,
     tools,
     packages,
+    voiceBuild,
     signing,
     ok: failures.length === 0,
     failures,
@@ -387,20 +523,29 @@ export async function probeMahoWin(hostConfig, options = {}) {
   let tools = {};
   const signing = {};
   const windowsTools = {};
+  let voiceBuild = null;
 
+  const pathPrefix = hostConfig.path ? `$env:PATH = ${quotePowerShell(`${hostConfig.path};`)} + $env:PATH\n` : "";
   const script = `
-$root = "${hostConfig.root}"
+${pathPrefix}$root = "${hostConfig.root}"
 $driveLetter = $root.Substring(0, 1)
 $drive = Get-PSDrive -Name $driveLetter -ErrorAction SilentlyContinue
 $freeBytes = if ($drive) { $drive.Free } else { 0 }
+# The cargo target lives on the system drive (%SystemDrive%/fxt/<hash>), not under the root.
+$systemDrive = Get-PSDrive -Name $env:SystemDrive.Substring(0, 1) -ErrorAction SilentlyContinue
+$systemFreeBytes = if ($systemDrive) { $systemDrive.Free } else { 0 }
 
 $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
 
-# Tools
-$bunV = (bun --version 2>$null)
-$zigV = (zig version 2>$null)
-$rustV = ((rustc --version 2>$null) -replace '^rustc\\s+', '' -replace '\\s+.*$', '')
-$cargoV = ((cargo --version 2>$null) -replace '^cargo\\s+', '' -replace '\\s+.*$', '')
+# Tools. The host script runs inside try/catch, where calling a command that does not exist ends
+# the probe, so look each one up first.
+function Get-ToolVersion([string]$name, [string]$versionArg) {
+    if (Get-Command $name -ErrorAction SilentlyContinue) { & $name $versionArg 2>$null }
+}
+$bunV = Get-ToolVersion bun '--version'
+$zigV = Get-ToolVersion zig 'version'
+$rustV = ((Get-ToolVersion rustc '--version') -replace '^rustc\\s+', '' -replace '\\s+.*$', '')
+$cargoV = ((Get-ToolVersion cargo '--version') -replace '^cargo\\s+', '' -replace '\\s+.*$', '')
 
 # vswhere & link.exe
 $vswhere = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) "Microsoft Visual Studio/Installer/vswhere.exe"
@@ -433,6 +578,7 @@ foreach ($r in $sdkRoots) {
 $probe = [PSCustomObject]@{
     arch = $arch
     freeBytes = $freeBytes
+    systemFreeBytes = $systemFreeBytes
     tools = [PSCustomObject]@{
         bun = $bunV
         zig = $zigV
@@ -449,7 +595,7 @@ $probe = [PSCustomObject]@{
 Write-Output "---PROBE_START---"
 Write-Output ($probe | ConvertTo-Json -Compress)
 Write-Output "---PROBE_END---"
-`;
+${voiceBuildProbePowerShell()}`;
 
   try {
     const res = await runHostScript(hostConfig, { powershell: script }, options);
@@ -470,11 +616,17 @@ Write-Output "---PROBE_END---"
 
     // Disk check
     const freeBytes = Number(data.freeBytes);
-    const ok = freeBytes >= hostConfig.minFreeBytes;
-    disk = { requiredBytes: hostConfig.minFreeBytes, availableBytes: freeBytes, ok };
-    if (!ok) {
+    const systemFreeBytes = Number(data.systemFreeBytes);
+    const ok = freeBytes >= hostConfig.minFreeBytes && systemFreeBytes >= hostConfig.minFreeBytes;
+    disk = { requiredBytes: hostConfig.minFreeBytes, availableBytes: freeBytes, systemAvailableBytes: systemFreeBytes, ok };
+    if (!(freeBytes >= hostConfig.minFreeBytes)) {
       failures.push(
         `Insufficient disk space on maho-win: required ${hostConfig.minFreeBytes} bytes, available ${freeBytes} bytes`,
+      );
+    }
+    if (!(systemFreeBytes >= hostConfig.minFreeBytes)) {
+      failures.push(
+        `Insufficient disk space on the maho-win system drive, which holds the cargo target: required ${hostConfig.minFreeBytes} bytes, available ${systemFreeBytes} bytes`,
       );
     }
 
@@ -495,6 +647,10 @@ Write-Output "---PROBE_END---"
     if (!windowsTools.hasVswhere) failures.push("vswhere.exe not found on maho-win");
     if (!windowsTools.hasLinker) failures.push("MSVC link.exe not found on maho-win");
     if (!windowsTools.hasMakeAppx) failures.push("Windows SDK MakeAppx.exe not found on maho-win");
+
+    const voice = voiceBuildReport(res.stdout, "maho-win");
+    voiceBuild = voice.voiceBuild;
+    failures.push(...voice.failures);
   } catch (err) {
     failures.push(`maho-win probe error: ${err.message}`);
   }
@@ -507,6 +663,7 @@ Write-Output "---PROBE_END---"
     os,
     tools,
     windowsTools,
+    voiceBuild,
     signing,
     ok: failures.length === 0,
     failures,
@@ -1196,9 +1353,15 @@ export function createWindowsBuildScript({ workspaceDir, plan, hostConfig, signi
   const pathPrefix = hostConfig.path
     ? `$env:PATH = ${quotePowerShell(`${hostConfig.path};`)} + $env:PATH\n`
     : "";
+  // MSVC's cl.exe cannot open a source path past MAX_PATH, and the bundled WebRTC/abseil sources the
+  // voice-processing feature compiles sit 220 characters below the cargo target directory
+  // (crates/ferryx-rd/ferryx-rd-render/build.rs refuses a longer one). A target under the release
+  // root or the workspace is too deep, so the target is a short per-root directory on the system
+  // drive, kept across releases like the old <root>/cargo-target.
+  const shortTargetCode = `$cargoTarget = Join-Path $env:SystemDrive ${quotePowerShell(`fxt\\${createHash("sha256").update(hostConfig.root ?? workspaceDir).digest("hex").slice(0, 8)}`)}\n`;
   const targetDirCode = hostConfig.root
-    ? `$cargoTarget = Join-Path ${quotePowerShell(hostConfig.root)} 'cargo-target'\nif (-not (Test-Path $cargoTarget)) { New-Item -ItemType Directory -Path $cargoTarget -Force | Out-Null }\n$env:CARGO_TARGET_DIR = $cargoTarget\n# ffmpeg-sys-next's build script compiles and runs check.exe to probe the FFmpeg API.\n# With the MSVC toolchain it dies with 0xc00000fd (STATUS_STACK_OVERFLOW) before printing\n# anything, which fails the whole build. Raise the stack for the process cargo spawns\n# and tell the MSVC linker to reserve more for the probe binary.\n# PowerShell 5.1 has no inline if-expression, so the flag is appended conditionally.\n$env:RUST_MIN_STACK = '33554432'\nif ($env:RUSTFLAGS) { $env:RUSTFLAGS = $env:RUSTFLAGS + ' -C link-arg=/STACK:33554432' } else { $env:RUSTFLAGS = '-C link-arg=/STACK:33554432' }`
-    : `$cargoTarget = Join-Path $workspace 'cargo-target'\n$env:CARGO_TARGET_DIR = $cargoTarget\n$env:RUST_MIN_STACK = '33554432'\nif ($env:RUSTFLAGS) { $env:RUSTFLAGS = $env:RUSTFLAGS + ' -C link-arg=/STACK:33554432' } else { $env:RUSTFLAGS = '-C link-arg=/STACK:33554432' }`;
+    ? `${shortTargetCode}if (-not (Test-Path $cargoTarget)) { New-Item -ItemType Directory -Path $cargoTarget -Force | Out-Null }\n$env:CARGO_TARGET_DIR = $cargoTarget\n# ffmpeg-sys-next's build script compiles and runs check.exe to probe the FFmpeg API.\n# With the MSVC toolchain it dies with 0xc00000fd (STATUS_STACK_OVERFLOW) before printing\n# anything, which fails the whole build. Raise the stack for the process cargo spawns\n# and tell the MSVC linker to reserve more for the probe binary.\n# PowerShell 5.1 has no inline if-expression, so the flag is appended conditionally.\n$env:RUST_MIN_STACK = '33554432'\nif ($env:RUSTFLAGS) { $env:RUSTFLAGS = $env:RUSTFLAGS + ' -C link-arg=/STACK:33554432' } else { $env:RUSTFLAGS = '-C link-arg=/STACK:33554432' }`
+    : `${shortTargetCode}$env:CARGO_TARGET_DIR = $cargoTarget\n$env:RUST_MIN_STACK = '33554432'\nif ($env:RUSTFLAGS) { $env:RUSTFLAGS = $env:RUSTFLAGS + ' -C link-arg=/STACK:33554432' } else { $env:RUSTFLAGS = '-C link-arg=/STACK:33554432' }`;
   // FFmpeg: build it from the pinned source tarball with scripts/build-ffmpeg-lgpl.sh
   // (MSYS2 bash + MSVC toolchain, no OpenH264; cached per script hash), stage it, link against
   // its import libs (FFMPEG_DIR), and pass the payload to NSIS (overlay merged into one -c file)
@@ -1280,6 +1443,9 @@ $nsisConfig | Add-Member -NotePropertyName build -NotePropertyValue ([PSCustomOb
 $nsisConfig.bundle.resources | Add-Member -NotePropertyName 'resources/mhc/payload' -NotePropertyValue 'mhc' -Force
 $nsisConfigPath = Join-Path $workspace 'tauri.nsis.ffmpeg.conf.json'
 [System.IO.File]::WriteAllText($nsisConfigPath, ($nsisConfig | ConvertTo-Json -Depth 10))
+# The FerryxMic driver ships only from the verified Microsoft-signed package; without one the
+# payload is emptied and the installer carries no driver (scripts/drivers/stage-mic-drivers.mjs).
+bun (Join-Path $sourceDir 'scripts/drivers/stage-mic-drivers.mjs') --target x86_64-pc-windows-msvc; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 `;
   const nsisBuild = plan.channels.nsisMigration
     ? `Remove-Item -Path (Join-Path $cargoTarget 'release\\bundle') -Recurse -Force -ErrorAction SilentlyContinue
@@ -1399,7 +1565,7 @@ Write-Output ($versions | ConvertTo-Json -Compress)
   if ($signingSecretFile) { Remove-Item -LiteralPath $signingSecretFile -Force -ErrorAction SilentlyContinue }
   Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY -ErrorAction SilentlyContinue
   Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
-}
+${hostConfig.root ? "" : "  if ($cargoTarget) { Remove-Item -LiteralPath $cargoTarget -Recurse -Force -ErrorAction SilentlyContinue }\n"}}
 `;
 }
 
@@ -1529,6 +1695,13 @@ function assertNoRetiredPayload(appPath) {
 }
 
 /**
+ * The notarized FerryxMic HAL plug-in inside the app (scripts/drivers/stage-mic-drivers.mjs puts it
+ * there). finalizeMacosBundle leaves its signature alone and only verifies it, and refuses a
+ * Developer ID release without it.
+ */
+const MAC_MIC_DRIVER = "Contents/Resources/drivers/macos/FerryxMic.driver";
+
+/**
  * Re-signs, notarizes, and staples the macOS app bundle, then rebuilds and
  * notarizes the DMG from that final app so the image never ships the bundler's
  * pre-signing copy of the embedded helpers.
@@ -1537,7 +1710,9 @@ function assertNoRetiredPayload(appPath) {
  * BUN_ENTITLEMENTS, see machoEntitlements, and the main executables), then every
  * nested bundle under Contents/Helpers/*.app (signed as a bundle), and only then
  * the outer app. Nothing in the bundle may change after the outer seal. The outer
- * seal is then deep-verified before anything is zipped for Apple.
+ * seal is then deep-verified before anything is zipped for Apple. The FerryxMic
+ * driver bundle is the exception to re-signing: it arrives notarized and stapled
+ * and keeps that seal (MAC_MIC_DRIVER).
  * No --deep.
  * `entitlements` is the outer-entitlements file recorded by
  * assembleDaemonHelper (scripts/macos-daemon-helper.mjs): when it is non-empty
@@ -1559,6 +1734,18 @@ export function finalizeMacosBundle({
 
   assertNoRetiredPayload(appPath);
 
+  // Ad-hoc identities ('-' and nothing else) and unsigned builds are never distributed, so only a
+  // Developer ID release must carry the driver and a notarization ticket.
+  const isDistributable = Boolean(signingIdentity) && signingIdentity !== "-";
+  const micDriver = join(appPath, MAC_MIC_DRIVER);
+  if (isDistributable && !existsSync(micDriver)) {
+    throw new Error(
+      `Refusing to produce a macOS release without the virtual microphone driver: ${micDriver} is missing. ` +
+        "Put the signed package in src-tauri/resources/drivers/macos/signed (scripts/drivers/build-macos-mic.sh) " +
+        "and rebuild the app",
+    );
+  }
+
   // Re-sign inside-out: the loose Mach-O files, the nested helper bundles, and finally the outer
   // app, so the seal covers every byte written above (a later write to any file is what
   // invalidated the 2026.11.18 seal).
@@ -1566,7 +1753,8 @@ export function finalizeMacosBundle({
     ? exec("find", [appPath, "-type", "f"])
         .stdout.trim()
         .split("\n")
-        .filter((itemPath) => itemPath && exec("file", ["-b", itemPath]).stdout.includes("Mach-O"))
+        .filter((itemPath) => itemPath && !itemPath.startsWith(`${join(appPath, MAC_MIC_DRIVER)}/`))
+        .filter((itemPath) => exec("file", ["-b", itemPath]).stdout.includes("Mach-O"))
     : [];
   const signLooseMachO = (itemPath) =>
     exec("codesign", [...codesignArgs(signingIdentity, machoEntitlements(appPath, itemPath)), itemPath]);
@@ -1592,6 +1780,12 @@ export function finalizeMacosBundle({
     }
   }
 
+  // The FerryxMic driver keeps the Developer ID seal and stapled ticket build-macos-mic.sh gave
+  // it: install.sh copies it out of the app, where it must verify on its own.
+  if (signingIdentity && existsSync(micDriver)) {
+    exec("codesign", ["--verify", "--strict", "--deep", micDriver]);
+  }
+
   // Fail loudly on a broken seal: a submission whose inner signature does not
   // verify comes back Invalid minutes later with no useful local trace.
   const sealVerify = exec("codesign", ["--verify", "--deep", "--strict", "--verbose=2", appPath], {
@@ -1614,10 +1808,8 @@ export function finalizeMacosBundle({
 
   // A signed-but-unnotarized macOS build is rejected by Gatekeeper on end-user machines
   // ("Unnotarized Developer ID"), and the updater tar/DMG then ship without a ticket: a green
-  // build whose artifacts are unusable. Ad-hoc identities ('-' and nothing else) mark bundles
-  // that are never distributed -- the daemon-lifetime QA harness and the test fixtures -- so they
-  // keep sealing without a submission; a real Developer ID may not.
-  const isDistributable = Boolean(signingIdentity) && signingIdentity !== "-";
+  // build whose artifacts are unusable. Ad-hoc bundles -- the daemon-lifetime QA harness and the
+  // test fixtures -- keep sealing without a submission; a real Developer ID may not.
   if (approveNotarization && !notaryProfile) {
     throw new Error(
       "approveNotarization is set but no notaryProfile is configured for this host; " +
@@ -2477,6 +2669,14 @@ export async function buildHost({
             }
           }
         }
+
+        // The FerryxMic driver ships only from the verified, notarized package
+        // (scripts/drivers/stage-mic-drivers.mjs); without one the bundle carries no driver.
+        runMacExec(
+          "bun",
+          [join(isolatedSource, "scripts", "drivers", "stage-mic-drivers.mjs"), "--target", "aarch64-apple-darwin"],
+          { cwd: isolatedSource, env: buildEnv, stdio: "pipe" },
+        );
 
         // Run Tauri bundling now that all arm64 binaries exist.
         //

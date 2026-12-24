@@ -1,0 +1,82 @@
+{
+  "grantOff": {
+    "enabled": true,
+    "running": true,
+    "allowInput": true,
+    "allowClipboard": true,
+    "sessions": [{ "sessionId": "s-1", "clientName": "MacBook Air" }],
+    "pending": [],
+    "error": null,
+    "allowMicrophone": false,
+    "mic": {
+      "sink": "ready",
+      "activeGuests": [],
+      "installedVersion": 1,
+      "bundledVersion": 1,
+      "installable": true,
+      "notice": null,
+      "daemonOutdated": false
+    }
+  },
+  "grantOn": {
+    "enabled": true,
+    "running": true,
+    "allowInput": true,
+    "allowClipboard": true,
+    "sessions": [{ "sessionId": "s-1", "clientName": "MacBook Air" }],
+    "pending": [],
+    "error": null,
+    "allowMicrophone": true,
+    "mic": {
+      "sink": "ready",
+      "activeGuests": [],
+      "installedVersion": 1,
+      "bundledVersion": 1,
+      "installable": true,
+      "notice": null,
+      "daemonOutdated": false
+    }
+  },
+  "notInstalled": {
+    "enabled": true,
+    "running": true,
+    "allowInput": true,
+    "allowClipboard": true,
+    "sessions": [],
+    "pending": [],
+    "error": null,
+    "allowMicrophone": false,
+    "mic": {
+      "sink": "notInstalled",
+      "activeGuests": [],
+      "installedVersion": null,
+      "bundledVersion": 1,
+      "installable": true,
+      "notice": null,
+      "daemonOutdated": false
+    }
+  },
+  "inUse": {
+    "enabled": true,
+    "running": true,
+    "allowInput": true,
+    "allowClipboard": true,
+    "sessions": [{ "sessionId": "s-1", "clientName": "MacBook Air" }],
+    "pending": [],
+    "error": null,
+    "allowMicrophone": true,
+    "mic": {
+      "sink": "ready",
+      "activeGuests": ["MacBook Air"],
+      "installedVersion": 1,
+      "bundledVersion": 1,
+      "installable": true,
+      "notice": null,
+      "daemonOutdated": false
+    }
+  },
+  "installError": {
+    "code": "MIC_INSTALL_CANCELLED",
+    "message": "The administrator prompt was dismissed, so the virtual microphone was not changed."
+  }
+}
