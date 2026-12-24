@@ -1304,14 +1304,13 @@
    maho_ctrl_tab_{layout.h,switcher_view.cc,switcher_card_view.cc}. */
 .maho-command-backdrop,
 .maho-switcher-backdrop {
-  --maho-command-surface: rgb(23 25 32 / 69%);
-  --maho-command-text: rgb(243 243 247);
-  --maho-command-muted: rgb(143 143 159);
-  --maho-command-selection: rgb(210 155 145 / 44%);
-  --maho-command-border: rgb(255 255 255 / 7%);
-  /* kMahoColorCommandBarInputFill / InputBorder (maho_color_mixer.cc AddCommandBarColors). */
-  --maho-command-input-fill: rgb(34 36 43 / 69%);
-  --maho-command-input-border: rgb(255 255 255 / 5.5%);
+  --maho-command-surface: color-mix(in srgb, var(--card) 50%, var(--popover));
+  --maho-command-text: var(--popover-foreground, var(--foreground));
+  --maho-command-muted: var(--muted-foreground);
+  --maho-command-selection: color-mix(in srgb, var(--primary) 16%, var(--surface-hover));
+  --maho-command-border: var(--border);
+  --maho-command-input-fill: var(--background);
+  --maho-command-input-border: var(--input, var(--border));
   position: fixed;
   inset: 0;
   z-index: 50;
@@ -1326,13 +1325,13 @@
 
 :root[data-theme="light"] .maho-command-backdrop,
 :root[data-theme="light"] .maho-switcher-backdrop {
-  --maho-command-surface: rgb(246 248 252 / 88%);
-  --maho-command-text: rgb(45 51 74);
-  --maho-command-muted: rgb(128 136 166);
-  --maho-command-selection: rgb(120 55 50 / 11%);
-  --maho-command-border: rgb(141 152 181 / 13%);
-  --maho-command-input-fill: rgb(252 253 255 / 88%);
-  --maho-command-input-border: rgb(163 174 203 / 16%);
+  --maho-command-surface: color-mix(in srgb, var(--card) 50%, var(--popover));
+  --maho-command-text: var(--popover-foreground, var(--foreground));
+  --maho-command-muted: var(--muted-foreground);
+  --maho-command-selection: color-mix(in srgb, var(--primary) 12%, var(--surface-hover));
+  --maho-command-border: var(--border);
+  --maho-command-input-fill: var(--card);
+  --maho-command-input-border: var(--input, var(--border));
 }
 
 .maho-command-panel {
@@ -1388,7 +1387,7 @@
 }
 
 .maho-command-input::placeholder { color: color-mix(in srgb, var(--maho-command-text) 64%, transparent); }
-.maho-command-input::selection { background: rgb(88 129 214 / 38%); }
+.maho-command-input::selection { background: color-mix(in srgb, var(--primary) 24%, transparent); }
 /* Maho clips the result list to a fixed kFixedResultsHeightDp: kMaxVisibleRows (5) x
    kRowHeightDp (44) + 4 x kResultRowSpacingDp (2) = 228, so the panel never resizes per query. */
 .maho-command-results { display: flex; flex-direction: column; gap: 2px; height: 228px; overflow-y: auto; }
@@ -1424,7 +1423,7 @@
 /* Views borders paint over content without consuming its layout insets. */
 .maho-switcher-card::after { position: absolute; inset: 0; border: 2px solid transparent; border-radius: 10px; content: ""; pointer-events: none; }
 .maho-switcher-card[aria-selected="true"] { background: color-mix(in srgb, var(--maho-command-text) 20%, transparent); }
-.maho-switcher-card[aria-selected="true"]::after { border-color: rgb(110 169 255); }
+.maho-switcher-card[aria-selected="true"]::after { border-color: var(--ring, var(--primary)); }
 .maho-switcher-preview { display: flex; flex: 0 0 auto; align-items: center; justify-content: center; overflow: hidden; border-radius: 8px; background: color-mix(in srgb, var(--maho-command-text) 14%, transparent); }
 .maho-switcher-fallback { width: 48px; height: 48px; object-fit: contain; }
 .maho-switcher-thumbnail { width: 100%; height: 100%; object-fit: fill; }
@@ -1434,7 +1433,7 @@
 .maho-switcher-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
 .maho-switcher-more { box-sizing: border-box; display: flex; flex: 0 0 120px; flex-direction: column; align-items: center; justify-content: center; gap: 4px; padding: 6px; border: 2px solid color-mix(in srgb, var(--maho-command-text) 25%, transparent); border-radius: 10px; color: color-mix(in srgb, var(--maho-command-text) 85%, transparent); cursor: pointer; font-size: 13px; }
 .maho-switcher-more span + span { color: var(--maho-command-muted); font-size: 12px; }
-.maho-switcher-more[aria-selected="true"] { border-color: rgb(110 169 255); }
+.maho-switcher-more[aria-selected="true"] { border-color: var(--ring, var(--primary)); }
 .maho-command-mode-chip { display: inline-flex; flex-shrink: 0; align-items: center; gap: 5px; padding: 2px 8px; border: 1px solid color-mix(in srgb, var(--sidebar-primary) 16%, transparent); border-radius: 8px; background: color-mix(in srgb, var(--sidebar-primary) 8%, transparent); color: var(--sidebar-primary); font-size: 12px; }
 .maho-command-mode-chip i { width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
 .maho-command-picker-button { flex-shrink: 0; padding: 4px 10px; border: 1px solid var(--maho-command-border); border-radius: 8px; background: color-mix(in srgb, var(--maho-command-text) 6%, transparent); color: var(--maho-command-text); font-size: 12px; }

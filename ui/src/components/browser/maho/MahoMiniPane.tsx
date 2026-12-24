@@ -55,8 +55,10 @@ import type { BrowserTab } from "../../../lib/types";
 import { BrowserPane } from "../../BrowserPane";
 import { displayHost } from "./mahoBrowserTabActions";
 import { spacePaletteStyle, type MahoScheme } from "./mahoSpacePalette";
+import { useMahoThemeBase } from "./mahoThemeBase";
 import { reportMahoActionFailure } from "./browserModeShortcutEvent";
 import "./maho.css";
+import "./surfaces/mini-media.css";
 
 /** Gap the docked card keeps below the window's titlebar/toolbar row. */
 const DOCKED_TOP_INSET = 64;
@@ -448,10 +450,12 @@ export function MahoMiniPane({
     );
   }, [miniTab?.url, onCopyUrl]);
 
+  const themeBase = useMahoThemeBase(scheme);
+
   if (!miniBrowserId || !miniTab) return null;
 
   const host = shortHost(miniTab.url, displayHost(miniTab.url));
-  const paletteStyle = spacePaletteStyle((chosenSpace ?? spaces[0])?.color ?? "#6C8CFF", scheme);
+  const paletteStyle = spacePaletteStyle((chosenSpace ?? spaces[0])?.color ?? "#6C8CFF", scheme, themeBase);
   // Peek's card presentation: docked to the canvas edge until the user drags it elsewhere. The
   // dock offsets are inline (not CSS) so the card's place is readable from the DOM, which is what
   // the card's own tests and the floating-overlay host both rely on. Physical `right`/`left` are
