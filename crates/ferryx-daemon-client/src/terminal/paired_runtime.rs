@@ -147,7 +147,7 @@ pub struct PairedRecoveryAttemptReceipt {
 }
 
 impl RetryOwnedResult {
-    fn admitted() -> Self {
+    pub fn admitted() -> Self {
         Self {
             admitted: true,
             owner_unavailable: false,
@@ -167,7 +167,7 @@ impl RetryOwnedResult {
             blocked_code: None,
         }
     }
-    fn stale_tuple() -> Self {
+    pub fn stale_tuple() -> Self {
         Self {
             admitted: false,
             owner_unavailable: false,
@@ -187,7 +187,7 @@ impl RetryOwnedResult {
             blocked_code: Some(code.to_owned()),
         }
     }
-    fn affirmative_exit() -> Self {
+    pub fn affirmative_exit() -> Self {
         Self {
             admitted: false,
             owner_unavailable: false,
@@ -198,7 +198,7 @@ impl RetryOwnedResult {
         }
     }
     #[cfg(any(test, feature = "test-support"))]
-    fn protocol_flags_valid(&self) -> bool {
+    pub fn protocol_flags_valid(&self) -> bool {
         [
             self.admitted,
             self.owner_unavailable,

@@ -30,7 +30,6 @@ pub mod tunnel;
 pub mod tunnel_store;
 pub mod worktree;
 
-use serde::{Deserialize, Serialize};
 pub use ferryx_daemon_client::ssh::{SshAuthMethod, SshHost, SshHostSource};
 
 #[cfg(test)]

@@ -22,7 +22,6 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::companion_state::{CompanionStateError, CompanionStateStore, InputDedupSnapshot};

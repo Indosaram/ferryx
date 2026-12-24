@@ -6,7 +6,6 @@ use crate::remote::protocol::{RemoteActiveDesktopSelection, RemoteEventMessage};
 use crate::terminal::TerminalService;
 use crate::worktree::WorkspaceRegistry;
 use parking_lot::RwLock;
-use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};

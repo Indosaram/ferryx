@@ -1,5 +1,5 @@
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;

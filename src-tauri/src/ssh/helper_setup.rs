@@ -8,7 +8,6 @@ use crate::ssh::helper_runtime::hygiene::drain;
 use crate::ssh::runtime::{self, RemoteEnvironment, RemoteExecutor, RemotePlatform};
 use crate::ssh::SshHost;
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
-use serde::{Deserialize, Serialize};
 use std::time::Duration;
 pub use ferryx_daemon_client::ssh::helper_setup::HelperLocation;
 

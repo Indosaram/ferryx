@@ -49,7 +49,7 @@ impl RemoteGatewayConfig {
         RemoteRestartPolicy::RestoreListener
     }
 
-    fn persisted_snapshot(&self) -> PersistedRemoteGatewayConfig {
+    pub fn persisted_snapshot(&self) -> PersistedRemoteGatewayConfig {
         PersistedRemoteGatewayConfig {
             mode: self.mode,
             port: self.port,

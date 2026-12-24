@@ -1,6 +1,5 @@
 //! Generation-fenced platform observations, separate from the frozen HostView contract.
-use crate::{remote::machine_protocol::Platform, scoped_contracts::Epoch};
-use serde::{Deserialize, Serialize};
+use crate::{ scoped_contracts::Epoch};
 use std::{collections::HashMap, sync::Arc};
 pub use ferryx_daemon_client::paired_host::platform_view::HostPlatformView;
 

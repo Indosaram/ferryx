@@ -1,6 +1,5 @@
 //! Lossless native project projection. No catalog or second inventory authority.
 use crate::{remote::machine_protocol as m, scoped_contracts::RunTarget};
-use serde::{Deserialize, Serialize};
 pub use ferryx_daemon_client::paired_host::projects::{Project, Projects};
 pub fn project(host: &str, mut metadata: m::Project) -> Project {
     let remote_workspace_id = metadata.workspace_id.clone();

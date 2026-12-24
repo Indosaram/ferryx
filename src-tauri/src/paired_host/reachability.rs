@@ -1,7 +1,6 @@
 //! Daemon-owned per-host reachability. It travels beside `HostView` in its own struct
 //! and event, so the frozen `HostView` wire shape never changes (rolling-handover compat).
 use crate::scoped_contracts::Epoch;
-use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc};
 pub use ferryx_daemon_client::paired_host::reachability::{HostReachability, ReachabilityState};
 

@@ -15,7 +15,6 @@ use std::time::{Duration, Instant};
 use keyferryx_core::presence::Presence;
 use keyferryx_core::service::protocol::{Envelope, Principal};
 use keyferryx_core::service::{device_id, identity_store, Broker, BrokerConfig};
-use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 pub use ferryx_daemon_client::vault::broker_host::{VAULT_BROKER_CAPABILITY, VaultBrokerErrorCode, VaultBrokerStatus};
 

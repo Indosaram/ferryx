@@ -3,6 +3,7 @@
 use super::inventory::InventoryError;
 use serde::Deserialize;
 use serde::Serialize;
+use ferryx_paired_host::ClientError;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -76,7 +77,7 @@ impl ServiceError {
     pub fn unavailable() -> Self {
         InventoryError::Unavailable.into()
     }
-    fn invalid() -> Self {
+    pub fn invalid() -> Self {
         InventoryError::InvalidInput.into()
     }
 }
@@ -97,5 +98,16 @@ impl From<InventoryError> for ServiceError {
             details: None,
             retryable: Some(retryable),
         }
+    }
+}
+
+impl From<ServiceError> for ClientError {
+    fn from(e: ServiceError) -> Self {
+        Self::local(&e.code)
+    }
+}
+impl From<super::inventory::InventoryError> for ClientError {
+    fn from(e: super::inventory::InventoryError) -> Self {
+        ServiceError::from(e).into()
     }
 }

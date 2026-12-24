@@ -15,7 +15,6 @@ use base64::prelude::*;
 use ferryx_foundation::ipc_error::IpcError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
 #[cfg(windows)]
 use std::ffi::OsString;
 #[cfg(unix)]

@@ -13,6 +13,7 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
 pub use ferryx_daemon_client::terminal::remote::{RemoteConnectionState, RemoteReplayGap, RemoteSessionConfig, RemoteSessionDescriptor, RemoteSessionDetails};
+#[cfg(feature = "local-split-qa")]
 pub(crate) use ferryx_daemon_client::terminal::remote::TransportQaOwnerEvent;
 
 type Rpc<'a, T> = Pin<Box<dyn Future<Output = Result<T, BridgeError>> + Send + 'a>>;

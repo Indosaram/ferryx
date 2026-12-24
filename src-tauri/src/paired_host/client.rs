@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{remote::machine_protocol as m, scoped_contracts::Epoch};
 use reqwest::{Method, Url};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize};
 use std::time::Duration;
 pub use ferryx_daemon_client::paired_host::client::{DiscoveredRepo, DiscoveredRepos, Operation, OperationRequest, OperationResponse, OperationResult};
 use ferryx_daemon_client::paired_host::client::{Result, Route};
@@ -44,16 +44,6 @@ pub(crate) fn discovered_repos(host: &str, rows: m::Repositories) -> Result<Disc
     })
 }
 pub use ferryx_paired_host::ClientError;
-impl From<ServiceError> for ClientError {
-    fn from(e: ServiceError) -> Self {
-        Self::local(&e.code)
-    }
-}
-impl From<super::inventory::InventoryError> for ClientError {
-    fn from(e: super::inventory::InventoryError) -> Self {
-        ServiceError::from(e).into()
-    }
-}
 /// `^[A-Z0-9_]{1,64}$`: the shape of every wire error code.
 fn is_wire_code(code: &str) -> bool {
     (1..=64).contains(&code.len())

@@ -348,31 +348,31 @@ pub type Result<T> = std::result::Result<T, ClientError>;
 pub const CHAT_TURN_TOO_LARGE: &str = "CHAT_TURN_TOO_LARGE";
 
 pub struct Route {
-    method: Method,
-    segments: Vec<String>,
-    query: Vec<(String, String)>,
-    body: Option<Vec<u8>>,
-    capability: Option<&'static str>,
+    pub method: Method,
+    pub segments: Vec<String>,
+    pub query: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+    pub capability: Option<&'static str>,
     /// `supervisorBotsV1` when the body names a supervisor bot other than `default`: a host
     /// without it is refused `SUPERVISOR_PEER_TOO_OLD` before anything is sent (D21).
-    bots_capability: Option<&'static str>,
+    pub bots_capability: Option<&'static str>,
     /// Bot id to serialize on `"supervisorId"` when the peer advertises `supervisorBotsV1` (D20),
     /// or strip when the peer lacks it.
-    bot_wire_id: Option<String>,
-    request_id: Option<String>,
-    response_limit: usize,
+    pub bot_wire_id: Option<String>,
+    pub request_id: Option<String>,
+    pub response_limit: usize,
     /// Largest body the host's route takes, and the code a larger one is refused with here.
-    request_limit: usize,
-    too_large: &'static str,
+    pub request_limit: usize,
+    pub too_large: &'static str,
     /// Safe to resend over the relay after a direct transport loss.
-    idempotent: bool,
+    pub idempotent: bool,
     /// Overrides the default HTTP budget. `wait` needs up to five minutes.
-    budget_secs: Option<u64>,
+    pub budget_secs: Option<u64>,
     /// A 409 answer is this route's domain result, not a failure (layout compare-and-set).
-    conflict_is_answer: bool,
+    pub conflict_is_answer: bool,
     /// Set by the transport when the host answered the conflict status this route accepts, so
     /// the decoder can tell an accepted write from a stale-base answer carrying the same shape.
-    saw_conflict: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub saw_conflict: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Carried only inside the host's end-to-end encrypted session: a lease without the machine
     /// attach key is refused (`REPAIR_REQUIRED`) before anything is sent, never downgraded to
     /// plaintext or a direct origin.
@@ -381,7 +381,7 @@ pub struct Route {
 
 impl Route {
     /// Refuses a body the host's route would not take, before anything is sent.
-    fn check_body(&self) -> Result<()> {
+    pub fn check_body(&self) -> Result<()> {
         match &self.body {
             Some(body) if body.len() > self.request_limit => {
                 Err(ClientError::local(self.too_large))
@@ -395,7 +395,7 @@ impl Route {
     /// legitimately exceed 10s under tunnel churn; the mutation budget is larger because remote
     /// git/filesystem calls on enterprise repos can take tens of seconds. `wait` overrides it:
     /// its caller timeout is clamped to five minutes.
-    fn budget(&self) -> Duration {
+    pub fn budget(&self) -> Duration {
         Duration::from_secs(
             self.budget_secs
                 .unwrap_or(if self.body.is_some() { 60 } else { 45 }),
@@ -439,7 +439,7 @@ impl Operation {
         }
     }
 
-    fn route(&self) -> Result<Route> {
+    pub fn route(&self) -> Result<Route> {
         let mut r = Route {
             method: Method::GET,
             segments: vec![],

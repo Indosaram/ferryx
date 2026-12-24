@@ -11,10 +11,7 @@
 
 use super::*;
 
-use crate::daemon::protocol::{
-    SupervisorDispatchAction, SupervisorEngineAction, SupervisorGoalAction, SupervisorReadAction,
-    SupervisorSetupAction,
-};
+use crate::daemon::protocol::SupervisorReadAction;
 use crate::hub_runtime::SupervisorCaller;
 use ferryx_agent_control_proto::AgentControlOp;
 pub(crate) use ferryx_daemon_client::remote::server::supervisor_api::peer::SupervisorPeerControl;
