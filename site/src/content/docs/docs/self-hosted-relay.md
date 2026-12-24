@@ -289,7 +289,12 @@ ferryx-relay --tls-cert /etc/ferryx/tls/fullchain.pem --tls-key /etc/ferryx/tls/
 ```
 
 The certificate file holds the PEM chain (leaf first); the key file holds a PKCS#8, PKCS#1 or SEC1
-PEM private key. The files are read once at startup, so restart the relay after renewing them.
+PEM private key.
+
+The relay reads both files again every 60 seconds, so a renewed certificate is served without a
+restart. New connections get it; open connections are not touched. If the new files cannot be used
+(for example the certificate does not match the key, or a file is cut short), the relay keeps
+serving the previous certificate and logs one `ferryx-relay: tls:` error for that content.
 
 A missing or unreadable certificate, a mismatched key, or an unwritable cache directory stops
 startup with a `ferryx-relay: ...` message naming the file and exit status 2.

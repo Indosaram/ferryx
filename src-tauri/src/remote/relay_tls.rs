@@ -1,8 +1,9 @@
 //! Direct TLS termination for `ferryx-relay`.
 //!
 //! The relay can terminate HTTPS itself (no reverse proxy, no tunnel) either with an
-//! operator-supplied certificate or with certificates obtained and renewed automatically from
-//! Let's Encrypt over TLS-ALPN-01, which needs only the HTTPS port.
+//! operator-supplied certificate, re-read so that a renewed file is served without a restart,
+//! or with certificates obtained and renewed automatically from Let's Encrypt over
+//! TLS-ALPN-01, which needs only the HTTPS port.
 //!
 //! Two properties the rest of the relay depends on are preserved here:
 //! - Every request still carries `ConnectInfo<SocketAddr>` with the real TCP peer, because rate
@@ -25,6 +26,7 @@ use rustls_acme::caches::DirCache;
 use rustls_acme::{AcmeConfig, EventOk};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use sha2::{Digest, Sha256};
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -32,7 +34,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::LazyConfigAcceptor;
@@ -54,6 +56,8 @@ const ACCEPTED_BACKLOG: usize = 128;
 const MAX_IN_FLIGHT_HANDSHAKES: usize = 512;
 /// The relay serves HTTP/1.1 only (axum is built without http2).
 const HTTP11_ALPN: &[u8] = b"http/1.1";
+/// How often the operator's certificate and key files are read again.
+const CERT_RELOAD_INTERVAL: Duration = Duration::from_secs(60);
 
 fn crypto_provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
@@ -62,8 +66,8 @@ fn crypto_provider() -> Arc<CryptoProvider> {
 /// How accepted connections pick their `ServerConfig`.
 #[derive(Clone)]
 pub enum TlsAcceptorMode {
-    /// A fixed certificate chain loaded at startup.
-    Static(Arc<ServerConfig>),
+    /// The operator's certificate. Each handshake takes the latest version that loaded.
+    Static(watch::Receiver<Arc<ServerConfig>>),
     /// Certificates managed by ACME; TLS-ALPN-01 validation connections get `challenge`.
     Acme {
         default: Arc<ServerConfig>,
@@ -79,14 +83,128 @@ pub struct AcmeSettings {
     pub staging: bool,
 }
 
-/// Loads a PEM certificate chain and private key into a server config.
-/// Returns an operator-facing message on failure.
-pub fn load_static_server_config(
+/// Serves the operator's PEM certificate chain and private key. Both files are read again
+/// every [`CERT_RELOAD_INTERVAL`]: new connections get a replaced pair, and content that cannot
+/// be used leaves the last good certificate in service. Fails with an operator-facing message
+/// when the files cannot be used now. Must be called inside a Tokio runtime.
+pub async fn start_static(
+    cert_path: PathBuf,
+    key_path: PathBuf,
+) -> Result<TlsAcceptorMode, String> {
+    let (files, config) =
+        tokio::task::spawn_blocking(move || CertificateFiles::open(cert_path, key_path))
+            .await
+            .map_err(|err| format!("TLS setup task failed: {err}"))??;
+    let (current, served) = watch::channel(config);
+    tokio::spawn(reload_certificate(files, current));
+    Ok(TlsAcceptorMode::Static(served))
+}
+
+/// The operator's certificate files and what they held at the last look.
+struct CertificateFiles {
+    cert_path: PathBuf,
+    key_path: PathBuf,
+    /// Hash of both files, or why they could not be read. Content that cannot be used is
+    /// therefore reported once, not on every look.
+    seen: Result<[u8; 32], String>,
+}
+
+impl CertificateFiles {
+    /// Reads and loads both files for startup. Blocking.
+    fn open(cert_path: PathBuf, key_path: PathBuf) -> Result<(Self, Arc<ServerConfig>), String> {
+        let (cert, key) = read_pem_pair(&cert_path, &key_path)?;
+        let config = static_server_config(&cert_path, &key_path, &cert, &key)?;
+        let files = Self {
+            seen: Ok(pem_digest(&cert, &key)),
+            cert_path,
+            key_path,
+        };
+        Ok((files, config))
+    }
+
+    /// Reads both files again. `None` when they hold what they held at the last look;
+    /// otherwise the config to serve from now on, or why the new content cannot be used.
+    /// Blocking.
+    fn look(&mut self) -> Option<Result<Arc<ServerConfig>, String>> {
+        let read = read_pem_pair(&self.cert_path, &self.key_path);
+        let seen = match &read {
+            Ok((cert, key)) => Ok(pem_digest(cert, key)),
+            Err(err) => Err(err.clone()),
+        };
+        if seen == self.seen {
+            return None;
+        }
+        self.seen = seen;
+        Some(read.and_then(|(cert, key)| {
+            static_server_config(&self.cert_path, &self.key_path, &cert, &key)
+        }))
+    }
+}
+
+/// Publishes every usable change of the certificate files until the listener is gone.
+async fn reload_certificate(
+    mut files: CertificateFiles,
+    current: watch::Sender<Arc<ServerConfig>>,
+) {
+    loop {
+        tokio::select! {
+            () = current.closed() => return,
+            () = tokio::time::sleep(CERT_RELOAD_INTERVAL) => {}
+        }
+        let looked = tokio::task::spawn_blocking(move || {
+            let outcome = files.look();
+            (files, outcome)
+        })
+        .await;
+        let outcome = match looked {
+            Ok((returned, outcome)) => {
+                files = returned;
+                outcome
+            }
+            Err(err) => {
+                eprintln!("ferryx-relay: tls: certificate reload stopped: {err}");
+                return;
+            }
+        };
+        match outcome {
+            Some(Ok(config)) => {
+                current.send_replace(config);
+                eprintln!("ferryx-relay: tls: serving the replaced operator certificate");
+            }
+            Some(Err(err)) => {
+                eprintln!("ferryx-relay: tls: keeping the previous certificate: {err}");
+            }
+            None => {}
+        }
+    }
+}
+
+fn read_pem_pair(cert_path: &Path, key_path: &Path) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let cert = std::fs::read(cert_path)
+        .map_err(|err| format!("cannot read TLS certificate {}: {err}", cert_path.display()))?;
+    let key = std::fs::read(key_path)
+        .map_err(|err| format!("cannot load TLS private key {}: {err}", key_path.display()))?;
+    Ok((cert, key))
+}
+
+fn pem_digest(cert_pem: &[u8], key_pem: &[u8]) -> [u8; 32] {
+    Sha256::new()
+        // With the length, bytes moving from one file to the other still count as a change.
+        .chain_update((cert_pem.len() as u64).to_be_bytes())
+        .chain_update(cert_pem)
+        .chain_update(key_pem)
+        .finalize()
+        .into()
+}
+
+/// Builds a server config from PEM content; the paths only name the files in errors.
+fn static_server_config(
     cert_path: &Path,
     key_path: &Path,
+    cert_pem: &[u8],
+    key_pem: &[u8],
 ) -> Result<Arc<ServerConfig>, String> {
-    let certs = CertificateDer::pem_file_iter(cert_path)
-        .map_err(|err| format!("cannot read TLS certificate {}: {err}", cert_path.display()))?
+    let certs = CertificateDer::pem_slice_iter(cert_pem)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|err| {
             format!(
@@ -100,7 +218,7 @@ pub fn load_static_server_config(
             cert_path.display()
         ));
     }
-    let key = PrivateKeyDer::from_pem_file(key_path)
+    let key = PrivateKeyDer::from_pem_slice(key_pem)
         .map_err(|err| format!("cannot load TLS private key {}: {err}", key_path.display()))?;
     let mut config = ServerConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()
@@ -366,7 +484,7 @@ async fn handshake(
 ) -> io::Result<Option<TlsStream<TcpStream>>> {
     let start = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream).await?;
     let config = match mode {
-        TlsAcceptorMode::Static(config) => config.clone(),
+        TlsAcceptorMode::Static(current) => current.borrow().clone(),
         TlsAcceptorMode::Acme { default, challenge } => {
             if rustls_acme::is_tls_alpn_challenge(&start.client_hello()) {
                 let mut tls = start.into_stream(challenge.clone()).await?;
@@ -393,12 +511,15 @@ fn is_connection_error(err: &io::Error) -> bool {
 mod tests {
     use super::*;
     use crate::remote::relay_server::{relay_router, RelayState};
+    use axum::extract::ws::WebSocketUpgrade;
     use axum::extract::ConnectInfo;
     use axum::routing::get;
     use base64::Engine as _;
+    use futures_util::SinkExt as _;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_rustls::TlsConnector;
     use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -451,13 +572,22 @@ mod tests {
         )
     }
 
+    async fn static_mode(cert: &TestCert) -> TlsAcceptorMode {
+        start_static(cert.cert_path.clone(), cert.key_path.clone())
+            .await
+            .unwrap()
+    }
+
     /// Serves `router` through the production TLS path on an ephemeral loopback port.
     async fn spawn_tls(cert: &TestCert, router: Router) -> (SocketAddr, JoinHandle<()>) {
-        let config = load_static_server_config(&cert.cert_path, &cert.key_path).unwrap();
+        spawn_mode(static_mode(cert).await, router).await
+    }
+
+    async fn spawn_mode(mode: TlsAcceptorMode, router: Router) -> (SocketAddr, JoinHandle<()>) {
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = tcp.local_addr().unwrap();
         let handle = tokio::spawn(async move {
-            serve(tcp, TlsAcceptorMode::Static(config), router)
+            serve(tcp, mode, router)
                 .await
                 .expect("TLS relay server exited");
         });
@@ -609,21 +739,142 @@ mod tests {
         server.abort();
     }
 
+    fn echo_router() -> Router {
+        Router::new().route(
+            "/echo",
+            get(|upgrade: WebSocketUpgrade| async move {
+                upgrade.on_upgrade(|mut socket| async move {
+                    while let Some(Ok(message)) = socket.recv().await {
+                        if socket.send(message).await.is_err() {
+                            break;
+                        }
+                    }
+                })
+            }),
+        )
+    }
+
+    /// Opens `/echo` over a new TLS connection that trusts only `trusted`.
+    async fn connect_echo(
+        addr: SocketAddr,
+        trusted: &TestCert,
+    ) -> WebSocketStream<MaybeTlsStream<TcpStream>> {
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (socket, _) = tokio::time::timeout(
+            TEST_TIMEOUT,
+            tokio_tungstenite::client_async_tls_with_config(
+                format!("wss://localhost:{}/echo", addr.port()),
+                tcp,
+                None,
+                Some(tokio_tungstenite::Connector::Rustls(client_config(trusted))),
+            ),
+        )
+        .await
+        .unwrap()
+        .expect("the server must present the trusted certificate");
+        socket
+    }
+
+    async fn assert_echoes(socket: &mut WebSocketStream<MaybeTlsStream<TcpStream>>, text: &str) {
+        socket.send(Message::text(text)).await.unwrap();
+        let reply = tokio::time::timeout(TEST_TIMEOUT, socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply, Message::text(text));
+    }
+
+    /// Waits for the reloader to publish a new config. The paused clock makes the reload
+    /// interval pass at once.
+    async fn next_reload(published: &mut watch::Receiver<Arc<ServerConfig>>) {
+        tokio::time::pause();
+        tokio::time::timeout(CERT_RELOAD_INTERVAL * 2, published.changed())
+            .await
+            .expect("the replaced certificate was not picked up")
+            .unwrap();
+        tokio::time::resume();
+    }
+
+    #[tokio::test]
+    async fn a_replaced_certificate_reaches_new_handshakes_and_keeps_open_websockets() {
+        let cert = self_signed();
+        let mode = static_mode(&cert).await;
+        let TlsAcceptorMode::Static(mut published) = mode.clone() else {
+            panic!("expected the static mode");
+        };
+        let (addr, server) = spawn_mode(mode, echo_router()).await;
+        let mut open = connect_echo(addr, &cert).await;
+        assert_echoes(&mut open, "before").await;
+
+        let renewed = self_signed();
+        std::fs::copy(&renewed.cert_path, &cert.cert_path).unwrap();
+        std::fs::copy(&renewed.key_path, &cert.key_path).unwrap();
+        next_reload(&mut published).await;
+
+        let mut fresh = connect_echo(addr, &renewed).await;
+        assert_echoes(&mut fresh, "new certificate").await;
+        assert_echoes(&mut open, "after").await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_certificate_that_does_not_match_its_key_keeps_the_old_one() {
+        let cert = self_signed();
+        let mode = static_mode(&cert).await;
+        let TlsAcceptorMode::Static(mut published) = mode.clone() else {
+            panic!("expected the static mode");
+        };
+        let (addr, server) = spawn_mode(mode, echo_router()).await;
+
+        // Only the certificate has been replaced so far: it does not belong to the key.
+        let renewed = self_signed();
+        std::fs::copy(&renewed.cert_path, &cert.cert_path).unwrap();
+        tokio::time::pause();
+        // One reload interval passes, so the mismatched pair has been looked at.
+        tokio::time::sleep(CERT_RELOAD_INTERVAL * 3 / 2).await;
+        tokio::time::resume();
+        assert!(
+            !published.has_changed().unwrap(),
+            "a mismatched pair was published"
+        );
+        let mut old = connect_echo(addr, &cert).await;
+        assert_echoes(&mut old, "old certificate").await;
+
+        // The reloader is still running and takes the pair once it is complete.
+        std::fs::copy(&renewed.key_path, &cert.key_path).unwrap();
+        next_reload(&mut published).await;
+        let mut fresh = connect_echo(addr, &renewed).await;
+        assert_echoes(&mut fresh, "new certificate").await;
+        server.abort();
+    }
+
+    #[test]
+    fn unusable_certificate_content_is_reported_once() {
+        let cert = self_signed();
+        let (mut files, _) =
+            CertificateFiles::open(cert.cert_path.clone(), cert.key_path.clone()).unwrap();
+        assert!(files.look().is_none(), "unchanged files were loaded again");
+
+        std::fs::write(&cert.cert_path, "-----BEGIN CERTIFICATE-----\nMIIB").unwrap();
+        assert!(matches!(files.look(), Some(Err(_))));
+        assert!(files.look().is_none());
+
+        std::fs::remove_file(&cert.cert_path).unwrap();
+        assert!(matches!(files.look(), Some(Err(_))));
+        assert!(files.look().is_none());
+    }
+
     #[tokio::test]
     async fn handshakes_wait_for_a_free_slot_instead_of_spawning_unbounded() {
         let cert = self_signed();
-        let config = load_static_server_config(&cert.cert_path, &cert.key_path).unwrap();
+        let mode = static_mode(&cert).await;
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = tcp.local_addr().unwrap();
         // Every slot is taken (as by stalled peers): no new handshake may start.
         let handshakes = Arc::new(tokio::sync::Semaphore::new(0));
         let (tx, mut accepted) = mpsc::channel(ACCEPTED_BACKLOG);
-        let accept_task = tokio::spawn(accept_loop(
-            tcp,
-            TlsAcceptorMode::Static(config),
-            tx,
-            handshakes.clone(),
-        ));
+        let accept_task = tokio::spawn(accept_loop(tcp, mode, tx, handshakes.clone()));
 
         let client = async {
             let tcp = TcpStream::connect(addr).await.unwrap();
@@ -670,26 +921,23 @@ mod tests {
     fn static_config_errors_name_the_offending_file() {
         let cert = self_signed();
         let missing = cert.cert_path.with_file_name("missing.pem");
+        let open_error = |cert_path: &Path, key_path: &Path| {
+            CertificateFiles::open(cert_path.to_path_buf(), key_path.to_path_buf())
+                .err()
+                .unwrap()
+        };
 
-        let err = load_static_server_config(&missing, &cert.key_path)
-            .err()
-            .unwrap();
+        let err = open_error(&missing, &cert.key_path);
         assert!(err.contains("missing.pem"), "{err}");
 
-        let err = load_static_server_config(&cert.key_path, &cert.key_path)
-            .err()
-            .unwrap();
+        let err = open_error(&cert.key_path, &cert.key_path);
         assert!(err.contains("no CERTIFICATE block"), "{err}");
 
-        let err = load_static_server_config(&cert.cert_path, &cert.cert_path)
-            .err()
-            .unwrap();
+        let err = open_error(&cert.cert_path, &cert.cert_path);
         assert!(err.contains("private key"), "{err}");
 
         let other = self_signed();
-        let err = load_static_server_config(&cert.cert_path, &other.key_path)
-            .err()
-            .unwrap();
+        let err = open_error(&cert.cert_path, &other.key_path);
         assert!(err.contains("not a usable pair"), "{err}");
     }
 

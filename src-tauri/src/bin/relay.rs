@@ -23,7 +23,8 @@
 //!   certificates (default `<home>/.ferryx/relay-tls`).
 //! - `--tls-staging` / `FERRYX_RELAY_TLS_STAGING=1`: use the Let's Encrypt staging directory.
 //! - `--tls-cert <pem> --tls-key <pem>` / `FERRYX_RELAY_TLS_CERT`, `FERRYX_RELAY_TLS_KEY`:
-//!   serve an operator-provided certificate instead of ACME.
+//!   serve an operator-provided certificate instead of ACME. A replaced pair is picked up
+//!   without a restart.
 //!
 //! With TLS enabled the port defaults to `443` instead of `8787`.
 //!
@@ -274,13 +275,9 @@ async fn prepare_tls(tls: TlsConfig) -> Result<Option<TlsAcceptorMode>, String> 
     match tls {
         TlsConfig::Off => Ok(None),
         TlsConfig::Manual { cert, key } => {
-            let config = tokio::task::spawn_blocking(move || {
-                relay_tls::load_static_server_config(&cert, &key)
-            })
-            .await
-            .map_err(|err| format!("TLS setup task failed: {err}"))??;
+            let mode = relay_tls::start_static(cert, key).await?;
             eprintln!("ferryx-relay: tls: serving the operator-provided certificate");
-            Ok(Some(TlsAcceptorMode::Static(config)))
+            Ok(Some(mode))
         }
         TlsConfig::Acme {
             domains,
