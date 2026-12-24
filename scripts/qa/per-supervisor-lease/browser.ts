@@ -25,6 +25,48 @@ async function openSupervisor(page: Page, phone: boolean) {
   await page.getByRole("tab", { name: /^Supervisor/ }).first().click({ timeout: WAIT });
 }
 
+/** What the desktop side bar is made of: its machines in order, and which of them holds the tabs. */
+async function sidebar(page: Page) {
+  return page.evaluate(() => ({
+    sections: [...document.querySelectorAll('[data-testid="remote-sidebar-section"]')].map((node) => ({
+      machine: node.getAttribute("data-machine-id"),
+      label: node.getAttribute("aria-label"),
+      tabs: [...node.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent),
+      says: (node.textContent ?? "").slice(0, 160),
+    })),
+    tabs: [...document.querySelectorAll('[role="tab"]')].map((tab) => tab.textContent),
+  }));
+}
+
+/** What a person without the tabs can still open: whether either picker offers another computer or a bot. */
+async function otherWaysIn(page: Page, shot: (what: string) => Promise<unknown>) {
+  const found: object[] = [];
+  for (const [what, button] of [
+    ["header", page.getByRole("button", { name: "Change workspace context" })],
+    ["choose", page.getByRole("button", { name: "Choose a worktree" })],
+  ] as const) {
+    if ((await button.count()) === 0) {
+      found.push({ what, present: false });
+      continue;
+    }
+    const before = await page.locator("body").innerText();
+    await button.first().click({ timeout: WAIT });
+    await stillness(page);
+    await shot(`${what}-clicked`);
+    const after = await page.locator("body").innerText();
+    found.push({
+      what,
+      expanded: await page.getByRole("button", { name: "Change workspace context" }).getAttribute("aria-expanded"),
+      changed: before !== after,
+      dialogs: await page.getByRole("dialog").allInnerTexts(),
+      menus: await page.getByRole("menu").allInnerTexts(),
+      machines: await page.locator("[data-machine-id]").evaluateAll((nodes) => [...new Set(nodes.map((node) => node.getAttribute("data-machine-id")))]),
+      bots: await page.getByTestId("supervisor-bot-switcher").count(),
+    });
+  }
+  return found;
+}
+
 /** Until no animation that ends is still running. */
 async function stillness(page: Page) {
   await page.waitForFunction(() => document.getAnimations().every((one) => one.playState !== "running" || one.effect?.getTiming().iterations === Infinity), undefined, { timeout: WAIT });
@@ -45,6 +87,10 @@ try {
     const page = await context.newPage();
     const errors: string[] = [];
     page.on("pageerror", (error) => errors.push(String(error).slice(0, 300)));
+    const refused: string[] = [];
+    page.on("response", (response) => {
+      if (response.status() >= 400) refused.push(`${response.status()} ${response.request().method()} ${new URL(response.url()).pathname}`);
+    });
     const shot = (what: string) => page.screenshot({ path: `${input.out}/${input.tag}-${name}-${what}.png` });
     try {
       await page.goto(input.origin + "/", { waitUntil: "domcontentloaded" });
@@ -85,12 +131,14 @@ try {
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
       if (overflow > 0) throw new Error(`the page is ${overflow} px too wide`);
       if (errors.length > 0) throw new Error("the page threw");
-      console.log(JSON.stringify({ width: name, opened }));
+      console.log(JSON.stringify({ width: name, sidebar: await sidebar(page), opened }));
     } catch (error) {
       failed = true;
       await shot("failed").catch(() => undefined);
       const text = (await page.locator("body").innerText().catch(() => "")).slice(0, 600);
-      console.log(JSON.stringify({ width: name, error: String(error).slice(0, 600), text, errors }));
+      const seen = await sidebar(page).catch(() => null);
+      const others = options.isMobile ? [] : await otherWaysIn(page, shot).catch((problem) => [{ problem: String(problem).slice(0, 300) }]);
+      console.log(JSON.stringify({ width: name, error: String(error).slice(0, 400), sidebar: seen, otherWaysIn: others, refused: [...new Set(refused)].slice(0, 12), text, errors }));
     }
     await context.close();
   }

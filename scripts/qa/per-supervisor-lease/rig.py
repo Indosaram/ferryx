@@ -40,6 +40,7 @@ class Host:
         self.bin = config["bin"]
         self.python = config.get("python", "python3")
         self.ssh = config.get("ssh")
+        self.ssh_options = ["-F", os.path.expanduser(config["ssh_config"])] if "ssh_config" in config else []
         self.windows = config.get("os") == "windows"
         self.control = ["-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes", "-o", "ControlMaster=auto", "-o", "ControlPersist=60", "-o", "ControlPath=~/.ssh/psl-%C"]
         # What an ssh session starts may end with it (logind); a scope of its own does not.
@@ -50,7 +51,7 @@ class Host:
         if not self.ssh:
             return argv
         line = " ".join(argv) if self.windows else " ".join(quote(word) for word in argv)
-        return ["ssh", *self.control, self.ssh, line]
+        return ["ssh", *self.ssh_options, *self.control, self.ssh, line]
 
     def install(self):
         """Puts agent.py and its companions on the host and turns '~' into the host's home."""
@@ -60,7 +61,7 @@ class Host:
             "print(json.dumps([os.path.realpath(d)]+[os.path.expanduser(p) for p in r['paths']]))"
         )
         files = {}
-        for name in ("agent.py", "fake_chat.py", "browser.ts"):
+        for name in ("agent.py", "fake_chat.py", "fake_harness.py", "gate.c", "browser.ts"):
             with open(os.path.join(HERE, name), encoding="utf-8") as file:
                 files[name] = file.read()
         names = sorted(self.bin)
@@ -74,6 +75,10 @@ class Host:
         self.root, *paths = json.loads(done.stdout)
         self.bin = dict(zip(names, paths))
         self.agent = self.root + ("\\" if self.windows else "/") + "agent.py"
+
+    def beside(self, name):
+        """The path of a file `install` put on the host."""
+        return self.root + "/" + name
 
     def __call__(self, op, wait=180, **fields):
         request = json.dumps({"op": op, "root": self.root, "run": self.run, **fields})
@@ -107,6 +112,7 @@ class Machine:
             "tracker_port": config.get("tracker_port", 28950 + ord(name[0]) - ord("a")),
             "gateway_port": config.get("gateway_port"),
             "namespaces": host.config.get("namespaces", False),
+            "gate_port": config.get("gate_port"),
             "autocrlf": config.get("autocrlf", False),
             "daemon": host.bin["daemon"],
             "cli": host.bin["cli"],
@@ -174,10 +180,14 @@ class Machine:
     def wait(self, pattern, text="", timeout=60, absent=False):
         return self("wait", pattern=pattern, text=text, timeout=timeout, absent=absent, wait=timeout + 60)
 
+    @property
+    def cuttable(self):
+        return bool(self.spec["namespaces"] or self.spec["gate_port"])
+
     @contextmanager
     def offline(self):
-        """Without its relay: its network cut where it has one of its own, else its daemon stopped."""
-        if self.spec["namespaces"]:
+        """Without its relay: its network cut where that can be done to it alone, else its daemon stopped."""
+        if self.cuttable:
             self("network", up=False)
             try:
                 yield "network cut"
@@ -345,7 +355,7 @@ class Rig:
                 self.tunnel([word for port in ports for word in ("-R", "127.0.0.1:%d:127.0.0.1:%d" % (port, port))], host)
 
     def tunnel(self, forwards, host):
-        argv = ["ssh", "-N", "-o", "BatchMode=yes", "-o", "ControlPath=none", "-o", "ServerAliveInterval=15", *forwards, host.ssh]
+        argv = ["ssh", *host.ssh_options, "-N", "-o", "BatchMode=yes", "-o", "ControlPath=none", "-o", "ServerAliveInterval=15", *forwards, host.ssh]
         self.tunnels.append(subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
 
     def http(self, method, path, body=None, token=None, form=False, port=None):
@@ -456,4 +466,7 @@ def load_config(path, changes):
             place[last] = json.loads(value)
         except ValueError:
             place[last] = value
+    for host in config["hosts"].values():
+        folders = {key: host[key] for key in ("bin_dir", "mhc_dir") if key in host}
+        host["bin"] = {name: path.format(**folders) for name, path in host["bin"].items()}
     return config
