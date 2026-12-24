@@ -30,11 +30,9 @@ pub(crate) fn resolve_agent_resume_cwd(
         _ => return Ok(None),
     };
     let agent = agent_type.trim().to_ascii_lowercase();
-    // Only the agents whose own session store records a cwd can be searched here: omo and maho
-    // both write `<ts>_<id>.jsonl` with a `cwd` header (registry: a store-backed discovery).
-    let store_backed = crate::agent_detect::registry::discovery(&agent)
-        == Some(crate::agent_detect::registry::Discovery::EnvironmentThenOpenFiles);
-    if !store_backed {
+    // Only omo's store is searched here: omo and maho both write `<ts>_<id>.jsonl` with a `cwd`
+    // header into it.
+    if !crate::daemon::protocol::uses_omo_store(&agent) {
         return Ok(None);
     }
 
@@ -54,59 +52,25 @@ pub(crate) fn resolve_agent_resume_cwd(
     }
     if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         let home = PathBuf::from(home);
-        // Which stores this pair may search is one decision, taken once, by the same function that
-        // answers it at ingress: only an `OmoCompatible` pair may read omo's roots, and `maho`
-        // reaches them solely through the `mhc` launcher that wrote there. A pathless `maho` with no
-        // launcher is `Own`, so its aliases stay unread and the id is looked for only in its own
-        // store. Read-only search roots either way: nothing here writes or resumes into them.
-        let semantics = crate::daemon::protocol::store_semantics(&agent, provider_session.launcher);
-        let readable: Vec<&'static str> = match semantics {
-            crate::daemon::protocol::StoreSemantics::OmoCompatible => {
-                crate::agent_detect::registry::readable_store_markers(&agent)
-            }
-            crate::daemon::protocol::StoreSemantics::Own => {
-                crate::agent_detect::registry::store_markers(&agent)
-                    .unwrap_or_default()
-                    .to_vec()
-            }
-        };
-        for marker in readable {
+        for marker in crate::agent_detect::registry::store_markers(&agent).unwrap_or_default() {
             roots.push(home.join(marker.trim_matches('/')));
         }
-        // The profile-scoped store is omo's own layout, so it is searched on exactly the same
-        // terms as omo's markers above - never for an agent that is not `OmoCompatible`.
-        if semantics == crate::daemon::protocol::StoreSemantics::OmoCompatible {
-            let config = home.join(".omo");
-            match fs::read_dir(config.join("profiles")) {
-                Ok(profiles) => {
-                    for profile in profiles.flatten() {
-                        if profile.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                            roots.push(profile.path().join("agent/sessions"));
-                        }
+        let config = home.join(".omo");
+        match fs::read_dir(config.join("profiles")) {
+            Ok(profiles) => {
+                for profile in profiles.flatten() {
+                    if profile.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                        roots.push(profile.path().join("agent/sessions"));
                     }
                 }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => {}
             }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => {}
         }
     }
     roots.sort();
     roots.dedup();
-    // A caller-supplied path is read only for an `OmoCompatible` pair (omo, or maho hosted by the
-    // mhc launcher that writes omo's layout), and only after `open_beneath` proves it lies inside
-    // these roots. Keying this on the agent name refused every reloaded mhc pane, whose report
-    // carries `maho` plus the transcript path mhc opened. Any other pair names its session by id
-    // alone; a path arriving for one did not come from a spawn this daemon built, so it is refused.
-    // (`verify_machine_resume_cwd` never reaches this: it refuses a path before calling.)
-    if provider_session.transcript_path.is_some()
-        && crate::daemon::protocol::store_semantics(&agent, provider_session.launcher)
-            != crate::daemon::protocol::StoreSemantics::OmoCompatible
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Agent transcript path is not accepted for this agent",
-        ));
-    }
+    // A caller-supplied path is read only after `open_beneath` proves it lies inside these roots.
     resolve_omo_cwd(provider_session, &roots)
 }
 
@@ -754,35 +718,23 @@ mod tests {
     }
 
     #[test]
-    fn a_pathless_maho_session_is_found_in_its_own_store() {
-        let home = tempfile::tempdir().unwrap();
-        let cwd = home.path().join("project/ferryx");
-        let store = home.path().join(".maho/agent/sessions");
-        fs::create_dir_all(&store).unwrap();
-        transcript(&store, SESSION_ID, &cwd);
-
-        let _env = ResumeEnv::new(home.path());
-        assert_eq!(
-            resolve_agent_resume_cwd(Some(&startup("maho", maho_session(SESSION_ID)))).unwrap(),
-            Some(cwd)
-        );
-    }
-
-    #[test]
-    fn the_same_maho_provider_without_the_mhc_launcher_does_not_read_omos_store() {
+    fn a_maho_session_without_a_launcher_resumes_from_omos_store() {
         let home = tempfile::tempdir().unwrap();
         let cwd = home.path().join("project/ferryx");
         let store = home.path().join(".omo/agent/sessions");
         fs::create_dir_all(&store).unwrap();
-        transcript(&store, SESSION_ID, &cwd);
+        let path = transcript(&store, SESSION_ID, &cwd);
 
         let _env = ResumeEnv::new(home.path());
-        let mut unlaunched = maho_session(SESSION_ID);
-        unlaunched.launcher = None;
-        assert!(
-            resolve_agent_resume_cwd(Some(&startup("maho", unlaunched))).is_err(),
-            "maho without the mhc launcher may only read its own store, which holds no record here"
-        );
+        for reported in [None, Some(path.to_string_lossy().into_owned())] {
+            let mut session = maho_session(SESSION_ID);
+            session.launcher = None;
+            session.transcript_path = reported;
+            assert_eq!(
+                resolve_agent_resume_cwd(Some(&startup("maho", session))).unwrap(),
+                Some(cwd.clone())
+            );
+        }
     }
 
     #[test]
@@ -805,24 +757,6 @@ mod tests {
     }
 
     #[test]
-    fn a_transcript_path_is_refused_for_a_pair_that_is_not_omo_compatible() {
-        let home = tempfile::tempdir().unwrap();
-        let cwd = home.path().join("project/ferryx");
-        let store = home.path().join(".maho/agent/sessions");
-        fs::create_dir_all(&store).unwrap();
-        let path = transcript(&store, SESSION_ID, &cwd);
-
-        let _env = ResumeEnv::new(home.path());
-        let mut unlaunched = maho_session(SESSION_ID);
-        unlaunched.launcher = None;
-        unlaunched.transcript_path = Some(path.to_string_lossy().into_owned());
-        assert!(
-            resolve_agent_resume_cwd(Some(&startup("maho", unlaunched))).is_err(),
-            "a maho pane not hosted by mhc never supplies a path on this channel"
-        );
-    }
-
-    #[test]
     fn a_reported_mhc_transcript_outside_every_store_root_is_never_read() {
         let home = tempfile::tempdir().unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
@@ -831,6 +765,7 @@ mod tests {
 
         let _env = ResumeEnv::new(home.path());
         let mut escape = maho_session(SESSION_ID);
+        escape.launcher = None;
         escape.transcript_path = Some(path.to_string_lossy().into_owned());
         assert!(
             resolve_agent_resume_cwd(Some(&startup("maho", escape))).is_err(),
@@ -843,8 +778,8 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let own = home.path().join("project/own");
         let pre_split = home.path().join("project/pre-split");
-        for (root, cwd) in [(".maho", &own), (".omo", &pre_split)] {
-            let store = home.path().join(root).join("agent/sessions");
+        for (root, cwd) in [("agent/sessions", &own), ("sessions", &pre_split)] {
+            let store = home.path().join(".omo").join(root);
             fs::create_dir_all(&store).unwrap();
             transcript(&store, SESSION_ID, cwd);
         }

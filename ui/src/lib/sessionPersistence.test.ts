@@ -5,6 +5,7 @@ import { findLeaf } from "../state/paneTree";
 import { workspaceReducer, type WorkspaceState } from "../state/workspaceStore";
 import { saveBrowserSettings } from "./browserSettings";
 import { resetSessionLifecycleForTests, restoreSessionRecentScrollback } from "./sessionLifecycle";
+import { buildResumeArgv } from "./agentResume";
 import {
   deserializeWorkspaceState,
   migrateLegacyAgentType,
@@ -2048,6 +2049,89 @@ describe("sessionPersistenceKey", () => {
 
     expect(sessionPersistenceKey(rebound)).not.toBe(sessionPersistenceKey(base));
     expect(sessionPersistenceKey(exited)).not.toBe(sessionPersistenceKey(base));
+  });
+
+  it("changes when providerSession launcher or transcriptPath changes on the same conversation", () => {
+    const base = workspaceState().sessions;
+    const withoutLauncher: WorkspaceState["sessions"] = {
+      ...base,
+      "sess-1": {
+        ...base["sess-1"],
+        agentType: "maho",
+        providerSession: {
+          key: "session_id",
+          id: "01a29b8a-167e-7b31-9eb3-1950adfab473",
+          transcriptPath: "/Users/indo/.omo/agent/sessions/--Users-indo--/2026-12-22T02-17-27-934Z_01a29b8a-167e-7b31-9eb3-1950adfab473.jsonl",
+        },
+      },
+    };
+    const withLauncher: WorkspaceState["sessions"] = {
+      ...withoutLauncher,
+      "sess-1": {
+        ...withoutLauncher["sess-1"],
+        providerSession: {
+          ...withoutLauncher["sess-1"].providerSession!,
+          launcher: "mhc",
+        },
+      },
+    };
+    const differentPath: WorkspaceState["sessions"] = {
+      ...withLauncher,
+      "sess-1": {
+        ...withLauncher["sess-1"],
+        providerSession: {
+          ...withLauncher["sess-1"].providerSession!,
+          transcriptPath: "/Users/indo/.omo/agent/sessions/--Users-indo--/other.jsonl",
+        },
+      },
+    };
+
+    expect(sessionPersistenceKey(withLauncher)).not.toBe(sessionPersistenceKey(withoutLauncher));
+    expect(sessionPersistenceKey(differentPath)).not.toBe(sessionPersistenceKey(withLauncher));
+  });
+});
+
+describe("standby maho sessions", () => {
+  const failingTranscript =
+    "/Users/indo/.omo/agent/sessions/--Users-indo--/2026-12-22T02-17-27-934Z_01a29b8a-167e-7b31-9eb3-1950adfab473.jsonl";
+
+  it("resumes a persisted maho session that recorded no launcher with mhc", () => {
+    const base = workspaceState();
+    const state: WorkspaceState = {
+      ...base,
+      sessions: {
+        ...base.sessions,
+        "sess-1": {
+          ...base.sessions["sess-1"],
+          cwd: "/Users/indo",
+          backendSessionId: "standby:sess-1",
+          lifecycle: "exited",
+          processState: "standby",
+          agentType: "maho",
+          agentSessionId: null,
+          providerSession: {
+            key: "session_id",
+            id: "01a29b8a-167e-7b31-9eb3-1950adfab473",
+            transcriptPath: failingTranscript,
+          },
+        },
+      },
+    };
+    const saved = serializeWorkspaceState("indo", "/Users/indo", state);
+    const restored = deserializeWorkspaceState("indo", saved, []);
+    const restoredSession = restored?.sessions["sess-1"];
+    expect(restoredSession?.agentType).toBe("maho");
+    expect(restoredSession?.providerSession).toEqual({
+      key: "session_id",
+      id: "01a29b8a-167e-7b31-9eb3-1950adfab473",
+      transcriptPath: failingTranscript,
+    });
+    expect(
+      buildResumeArgv({
+        agentType: restoredSession!.agentType!,
+        providerSession: restoredSession!.providerSession!,
+      }),
+    ).toEqual(["mhc", "--session", "01a29b8a-167e-7b31-9eb3-1950adfab473"]);
   });
 });
 

@@ -17,7 +17,7 @@ use crate::daemon::agent_state::{
 use crate::daemon::protocol::DaemonSessionDetails;
 #[cfg(test)]
 use crate::daemon::protocol::TerminalStartup;
-use crate::daemon::protocol::{store_semantics, AgentProviderSessionKey, StoreSemantics};
+use crate::daemon::protocol::{uses_omo_store, AgentProviderSessionKey};
 use crate::daemon::protocol::{
     AgentProviderSession, AgentStateReport, AgentStateReportLine, DaemonRemoteEvent,
     DaemonRemoteStatus, DaemonRequest, DaemonResponse, DaemonStreamMessage, HistorySegmentWire,
@@ -3131,7 +3131,6 @@ mod agent_integration_tests {
         let task = tokio::spawn(Arc::clone(&server).serve_agent_state_connection(
             Arc::clone(&server.agent_states),
             server.session_service.clone(),
-            crate::scoped_contracts::Epoch(server.epoch),
             server_side,
         ));
         let (read_half, mut write_half) = client.into_split();
@@ -6807,7 +6806,7 @@ impl DaemonServer {
     ///
     /// Both sides are canonicalized and the claim must be a regular file, so a symlink or a
     /// directory cannot pass by spelling alone. The roots come from the same table
-    /// `resolve_agent_resume_cwd` searches (`registry::readable_store_markers`), so ingress and
+    /// `resolve_agent_resume_cwd` searches (`registry::store_markers`), so ingress and
     /// resume can never disagree about where a session may live. Only the per-agent session
     /// directories count: the legacy flat `~/.omo/sessions` root is a search root the builder
     /// knows, but no `transcript_path_for_session` layout produces a path under it, so a claim
@@ -6834,7 +6833,8 @@ impl DaemonServer {
         if !claimed_path.is_file() {
             return false;
         }
-        crate::agent_detect::registry::readable_store_markers(agent)
+        crate::agent_detect::registry::store_markers(agent)
+            .unwrap_or_default()
             .iter()
             .filter(|marker| marker.ends_with("agent/sessions/"))
             .filter_map(|marker| {
@@ -6872,7 +6872,6 @@ impl DaemonServer {
         let agent = agent.to_string();
         let id = provider.id.clone();
         let claimed = provider.transcript_path.clone().unwrap_or_default();
-        let launcher = provider.launcher;
         let store_proof_only = provider_has_no_process_bound_session(&agent, provider);
         let decision = crate::ipc::run_blocking(move || {
             let discovered = server
@@ -6885,7 +6884,7 @@ impl DaemonServer {
                 .clone()
                 .or_else(|| store_proof_only.then(|| id.trim().to_string()));
             let path_is_own_store = store_id.as_deref().is_some_and(|found| {
-                if store_semantics(&agent, launcher) == StoreSemantics::OmoCompatible {
+                if uses_omo_store(&agent) {
                     Self::ingress_path_is_own_store(found, &claimed, &agent)
                 } else {
                     crate::ipc::file_link::home_dir().is_some_and(|home| {
@@ -6991,16 +6990,8 @@ impl DaemonServer {
             local.provider.clone(),
             previous.detail.clone(),
         );
-        // The pane's own epoch, not a placeholder: an epoch this daemon does not own would make the
-        // owner read the session as `Expired` and silently drop the correction.
         let Some((outcome, resolved)) = self
-            .resolve_agent_state_report(
-                &self.session_service,
-                crate::scoped_contracts::Epoch(self.session_service.epoch),
-                report,
-                previous.origin,
-                None,
-            )
+            .resolve_agent_state_report(&self.session_service, report, previous.origin, None)
             .await
         else {
             return Correction::Refused;
@@ -7044,14 +7035,12 @@ impl DaemonServer {
         self: &Arc<Self>,
         states: &Arc<AgentStateHub>,
         sessions: &Arc<DaemonSessionService>,
-        epoch: crate::scoped_contracts::Epoch,
         report: AgentStateIngressReport,
         line: Option<AgentStateReportLine>,
     ) {
         if let Some((_, state)) = self
             .resolve_agent_state_report(
                 sessions,
-                epoch,
                 report,
                 crate::daemon::protocol::AgentStateOrigin::Agent,
                 line.as_ref().map(|line| &line.report),
@@ -7091,7 +7080,6 @@ impl DaemonServer {
     async fn resolve_agent_state_report(
         self: &Arc<Self>,
         sessions: &Arc<DaemonSessionService>,
-        epoch: crate::scoped_contracts::Epoch,
         report: AgentStateIngressReport,
         origin: crate::daemon::protocol::AgentStateOrigin,
         observed: Option<&AgentStateReport>,
@@ -7099,7 +7087,9 @@ impl DaemonServer {
         let (session_id, state, agent, reported, detail) = report;
         // Ownership is decided before the ingress runs: the ingress must know whether this pane is
         // machine-owned to choose its answer, and it cannot ask without recursing into this call.
-        let machine = match sessions.machine_detail_routed(&session_id, epoch).await {
+        // Only the journal answers it: `machine_detail_routed` also describes desktop panes, whose
+        // owner is proven by the walk below.
+        let machine = match sessions.machine_journal_detail_routed(&session_id).await {
             Ok(crate::remote::machine_protocol::SessionDetail::Running { session }) => {
                 Some(session)
             }
@@ -7138,7 +7128,7 @@ impl DaemonServer {
                 machine.is_some(),
             )
             .await;
-        let outcome = match machine {
+        let (outcome, admitted_provider) = match machine {
             Some(session) => {
                 let hint = machine_report_hint(
                     &session_id,
@@ -7152,16 +7142,22 @@ impl DaemonServer {
                     .validate_machine_agent_report(session.target, hint)
                     .await
                 {
-                    Ok(_) => IngressOutcome::Admitted,
+                    // Publish the owner-admitted provider session rather than the pre-admission
+                    // claim: `admit_agent_report` proves `mhc` ownership from the pane's PTY,
+                    // restores `launcher: Some(Mhc)`, and strips the transcript path.
+                    Ok(committed) => (
+                        IngressOutcome::Admitted,
+                        committed.provider_session.or(admitted),
+                    ),
                     // Not machine-owned: this pane's local consumer owns its metadata.
-                    Err(error) if error == "SESSION_NOT_FOUND" => IngressOutcome::Local,
+                    Err(error) if error == "SESSION_NOT_FOUND" => (IngressOutcome::Local, admitted),
                     Err(error) => {
                         tracing::debug!(%error, "Machine agent metadata rejected");
-                        IngressOutcome::Refused
+                        (IngressOutcome::Refused, None)
                     }
                 }
             }
-            None => IngressOutcome::Local,
+            None => (IngressOutcome::Local, admitted),
         };
         Some((
             outcome,
@@ -7169,7 +7165,7 @@ impl DaemonServer {
                 session_id,
                 state,
                 agent,
-                provider_session: ingress_publish_identity(outcome, reported, admitted),
+                provider_session: ingress_publish_identity(outcome, reported, admitted_provider),
                 detail,
                 origin,
                 outcome: None,
@@ -7223,7 +7219,6 @@ impl DaemonServer {
         let resolved = self
             .resolve_agent_state_report(
                 &sessions,
-                crate::scoped_contracts::Epoch(self.epoch),
                 report,
                 crate::daemon::protocol::AgentStateOrigin::ProcessDiscovered,
                 None,
@@ -7404,7 +7399,6 @@ impl DaemonServer {
         let server = Arc::clone(self);
         let states = Arc::clone(&self.agent_states);
         let sessions = self.session_service.clone();
-        let epoch = crate::scoped_contracts::Epoch(self.epoch);
         let manager = Arc::clone(&self.handover_manager);
         Some(tokio::spawn(async move {
             let mut clients = tokio::task::JoinSet::new();
@@ -7422,7 +7416,7 @@ impl DaemonServer {
                 let sessions = sessions.clone();
                 let server = Arc::clone(&server);
                 while clients.try_join_next().is_some() {}
-                clients.spawn(server.serve_agent_state_connection(states, sessions, epoch, stream));
+                clients.spawn(server.serve_agent_state_connection(states, sessions, stream));
             }
         }))
     }
@@ -7437,7 +7431,6 @@ impl DaemonServer {
         self: Arc<Self>,
         states: Arc<AgentStateHub>,
         sessions: Arc<DaemonSessionService>,
-        epoch: crate::scoped_contracts::Epoch,
         stream: tokio::net::UnixStream,
     ) {
         let (read_half, mut write_half) = stream.into_split();
@@ -7461,11 +7454,11 @@ impl DaemonServer {
                     tracing::debug!(%error, "herdr client left before its reply");
                 }
                 if let Some(report) = Self::parse_herdr_report(&line) {
-                    self.ingest_agent_state_report(&states, &sessions, epoch, report, None)
+                    self.ingest_agent_state_report(&states, &sessions, report, None)
                         .await;
                 }
             } else if let Some((report, line)) = Self::parse_agent_state_line(&line) {
-                self.ingest_agent_state_report(&states, &sessions, epoch, report, Some(line))
+                self.ingest_agent_state_report(&states, &sessions, report, Some(line))
                     .await;
             }
             line.clear();
@@ -7528,7 +7521,6 @@ impl DaemonServer {
         let server = Arc::clone(self);
         let states = Arc::clone(&self.agent_states);
         let sessions = self.session_service.clone();
-        let epoch = crate::scoped_contracts::Epoch(self.epoch);
         Some(tokio::spawn(async move {
             let mut clients = tokio::task::JoinSet::new();
             loop {
@@ -7564,7 +7556,7 @@ impl DaemonServer {
                             crate::hub_runtime::announce_worker_report(&server.remote_state, &outcome);
                         } else if let Some((report, line)) = Self::parse_agent_state_line(&line) {
                             server
-                                .ingest_agent_state_report(&states, &sessions, epoch, report, Some(line))
+                                .ingest_agent_state_report(&states, &sessions, report, Some(line))
                                 .await;
                         }
                         line.clear();
@@ -19800,7 +19792,6 @@ mod tests {
         let server = Arc::new(DaemonServer::new());
         let states = Arc::clone(&server.agent_states);
         let sessions = server.session_service.clone();
-        let epoch = crate::scoped_contracts::Epoch(server.epoch);
         let mut lines: Vec<String> = Vec::new();
         let step = |lines: &mut Vec<String>| {
             let records = states.take_trace_records(lines.len() as u64 + 1);
@@ -19821,7 +19812,7 @@ mod tests {
             ))
             .expect("an admitted report");
             server
-                .ingest_agent_state_report(&states, &sessions, epoch, report, None)
+                .ingest_agent_state_report(&states, &sessions, report, None)
                 .await;
             step(&mut lines);
             assert_eq!(
@@ -20486,11 +20477,10 @@ mod tests {
         ));
     }
 
-    /// The ingress checker's own union: both pre-split roots prove the same id for `maho`, a root
-    /// it may not read proves nothing, and neither spelling reads the other's own root.
+    /// omo and maho prove an id from the one store they share; any other root proves nothing.
     #[cfg(unix)]
     #[test]
-    fn ingress_own_store_proves_the_pre_split_roots_for_maho() {
+    fn ingress_own_store_proves_omos_store_for_maho() {
         let home = tempfile::tempdir().unwrap();
         let id = "01a16281-1b66-764d-87a3-4ea9321c5bd8";
         let session = |root: &str| {
@@ -20506,15 +20496,12 @@ mod tests {
         let store = |agent: &str, claimed: &str| {
             DaemonServer::ingress_path_is_own_store_in(home.path(), id, claimed, agent)
         };
-        let pre_split = session(".omo/agent/sessions");
-        let own = session(".maho/agent/sessions");
+        let shared = session(".omo/agent/sessions");
         let elsewhere = session(".claude/projects");
 
-        assert!(store("maho", &pre_split), "omo's pre-split root");
-        assert!(store("maho", &own), "maho's own root");
+        assert!(store("maho", &shared));
+        assert!(store("omo", &shared));
         assert!(!store("maho", &elsewhere), "a foreign root");
-        assert!(store("omo", &pre_split));
-        assert!(!store("omo", &own), "omo does not read maho's root");
 
         // The flat root is only searched when `agent/sessions` *is* it: on a real install
         // `~/.omo/agent/sessions` symlinks to `~/.omo/sessions` (measured 2026-11-12), so the two
@@ -23035,28 +23022,6 @@ mod identity_admission_tests {
     }
 
     #[test]
-    fn store_semantics_names_the_pre_split_store_for_both_spellings() {
-        assert_eq!(store_semantics("omo", None), StoreSemantics::OmoCompatible);
-        assert_eq!(
-            store_semantics("omo", Some(AgentLauncher::Mhc)),
-            StoreSemantics::OmoCompatible
-        );
-        assert_eq!(
-            store_semantics("maho", Some(AgentLauncher::Mhc)),
-            StoreSemantics::OmoCompatible
-        );
-        // A maho pane no launcher proved keeps maho's own store, and no other agent moves.
-        assert_eq!(store_semantics("maho", None), StoreSemantics::Own);
-        for agent in ["claude", "codex", "kimi", "copilot", "gjc", "pi", "crush"] {
-            assert_eq!(store_semantics(agent, None), StoreSemantics::Own);
-            assert_eq!(
-                store_semantics(agent, Some(crate::daemon::protocol::AgentLauncher::Mhc)),
-                StoreSemantics::Own
-            );
-        }
-    }
-
-    #[test]
     fn a_store_file_alone_never_raises_a_report_to_an_admitted_identity() {
         // `maho` is the family where a store-only escape would be widest: its launcher variant
         // makes `provider_has_no_process_bound_session` true, so "no discovery" and "discovery
@@ -23264,6 +23229,268 @@ mod identity_admission_tests {
             .close_session(&session_id)
             .await
             .unwrap();
+    }
+
+    // Paired attach describes a desktop pane through `machine_detail`. Ingress must not read that
+    // as machine ownership: it would skip the owner walk, drop the `mhc` launcher and leave a
+    // `.omo` path no resume accepts (AGENT_RESUME_INVALID).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_desktop_gui_mhc_pane_in_a_cataloged_workspace_keeps_its_launcher_on_ingress() {
+        let (server, _repo, _bin, session_id) =
+            server_with_mhc_owned_pane("ingress-desktop-mhc-cataloged").await;
+        let sessions = server.session_service().clone();
+        let epoch = crate::scoped_contracts::Epoch(sessions.epoch);
+
+        // Precondition: paired-attach `machine_detail` really does project this desktop GUI pane
+        // via `desktop_gui_detail`, while `machine_journal_detail` knows it is not machine-owned.
+        assert!(matches!(
+            sessions.machine_detail(&session_id, epoch),
+            Ok(crate::remote::machine_protocol::SessionDetail::Running { .. })
+        ));
+        assert_eq!(
+            sessions.machine_journal_detail(&session_id).unwrap_err(),
+            "SESSION_NOT_FOUND"
+        );
+
+        let transcript =
+            "/Users/indo/.omo/agent/sessions/--Users-indo--/2026-12-22T02-17-27-934Z_01a29b8a-167e-7b31-9eb3-1950adfab473.jsonl";
+        for (reported_agent, reported_launcher) in [
+            ("omo", Some(AgentLauncher::Mhc)),
+            ("maho", Some(AgentLauncher::Mhc)),
+            ("maho", None),
+        ] {
+            let report = (
+                session_id.clone(),
+                "working".to_string(),
+                Some(reported_agent.to_string()),
+                Some(AgentProviderSession {
+                    launcher: reported_launcher,
+                    key: AgentProviderSessionKey::SessionId,
+                    id: "01a29b8a-167e-7b31-9eb3-1950adfab473".to_string(),
+                    transcript_path: Some(transcript.to_string()),
+                }),
+                None,
+            );
+            let (outcome, state) = server
+                .resolve_agent_state_report(
+                    &sessions,
+                    report,
+                    crate::daemon::protocol::AgentStateOrigin::Agent,
+                    None,
+                )
+                .await
+                .expect("local desktop mhc report must resolve");
+            assert_eq!(outcome, IngressOutcome::Local);
+            assert_eq!(state.agent.as_deref(), Some("maho"));
+            let provider = state
+                .provider_session
+                .as_ref()
+                .expect("provider_session must be published");
+            assert_eq!(provider.launcher, Some(AgentLauncher::Mhc));
+            assert_eq!(provider.transcript_path.as_deref(), Some(transcript));
+            let plan = crate::terminal::shell::resolve_agent_resume_plan("maho", provider)
+                .expect("published maho+mhc provider must build a valid resume plan");
+            assert_eq!(plan.program, "mhc");
+            assert_eq!(
+                plan.args,
+                vec!["--session", "01a29b8a-167e-7b31-9eb3-1950adfab473"]
+            );
+        }
+
+        server
+            .terminal_service()
+            .close_session(&session_id)
+            .await
+            .unwrap();
+    }
+
+    // Security guard: fixing desktop GUI ingress must still run `prove_pane_owner` and strip an
+    // unproven `mhc` launcher when the pane's actual process is not `mhc`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_desktop_gui_non_mhc_pane_still_strips_an_unproven_mhc_launcher_on_ingress() {
+        let server = std::sync::Arc::new(DaemonServer::new_with_paths(None, None));
+        let repo = tempfile::tempdir().unwrap();
+        let _ = std::process::Command::new("git")
+            .arg("init")
+            .current_dir(repo.path())
+            .output();
+        server
+            .handle_register_workspace("default", repo.path().to_str().unwrap())
+            .unwrap();
+        let session_id = server
+            .handle_spawn(
+                "ingress-desktop-shell-cataloged",
+                "default",
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: None,
+                    cols: 80,
+                    rows: 24,
+                    shell: Some("/bin/sh".to_string()),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let sessions = server.session_service().clone();
+        let report = (
+            session_id.clone(),
+            "working".to_string(),
+            Some("maho".to_string()),
+            Some(report_provider(Some(AgentLauncher::Mhc))),
+            None,
+        );
+        let (outcome, state) = server
+            .resolve_agent_state_report(
+                &sessions,
+                report,
+                crate::daemon::protocol::AgentStateOrigin::Agent,
+                None,
+            )
+            .await
+            .expect("local desktop report must resolve");
+        assert_eq!(outcome, IngressOutcome::Local);
+        assert_eq!(state.agent.as_deref(), Some("maho"));
+        assert_eq!(
+            state
+                .provider_session
+                .as_ref()
+                .expect("provider preserved")
+                .launcher,
+            None,
+            "a non-mhc pane must not retain a forged mhc launcher"
+        );
+        server
+            .terminal_service()
+            .close_session(&session_id)
+            .await
+            .unwrap();
+    }
+
+    /// Ingress must publish the provider session the machine owner admitted, not the claim it was
+    /// handed: the owner proves mhc from the pane's PTY and drops the path.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_machine_owned_mhc_pane_publishes_the_owner_admitted_provider() {
+        let root = tempfile::tempdir().unwrap();
+        for path in ["project", "bin", ".omo/agent/sessions/project"] {
+            std::fs::create_dir_all(root.path().join(path)).unwrap();
+        }
+        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "daemon::server::identity_admission_tests::machine_owned_mhc_ingress_child",
+                "--nocapture",
+            ])
+            .env("MACHINE_MHC_INGRESS_ROOT", root.path())
+            .env("HOME", root.path())
+            .env("SHELL", "/bin/sh")
+            .env_remove("OMO_CODING_AGENT_DIR")
+            .env_remove("SENPI_CODING_AGENT_DIR")
+            .env_remove("OMO_CODING_AGENT_SESSION_DIR")
+            .env_remove("SENPI_CODING_AGENT_SESSION_DIR")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let status = tokio::time::timeout(std::time::Duration::from_secs(60), child.wait())
+            .await
+            .expect("the child finishes")
+            .unwrap();
+        assert!(status.success());
+    }
+
+    /// Child half of the test above, in its own process so HOME cannot reach a concurrent test.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn machine_owned_mhc_ingress_child() {
+        let Some(root) = std::env::var_os("MACHINE_MHC_INGRESS_ROOT") else {
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        let project = std::fs::canonicalize(root.join("project")).unwrap();
+        let server = std::sync::Arc::new(DaemonServer::new_with_paths(
+            Some(root.join("config")),
+            Some(root.join("auth")),
+        ));
+        let sessions = server.session_service().clone();
+        let workspace_id = sessions
+            .workspace_service
+            .register_machine(project.to_str().unwrap())
+            .unwrap();
+        let mhc = root.join("bin/mhc");
+        std::os::unix::fs::symlink("/bin/sleep", &mhc).unwrap();
+        let mut command = portable_pty::CommandBuilder::new(&mhc);
+        command.arg("300");
+        sessions.set_test_shell_command(command);
+        let session_id = sessions
+            .spawn_machine(
+                crate::remote::machine_protocol::CreateSessionRequest {
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    workspace_id,
+                    worktree: None,
+                    worktree_path: None,
+                    cols: 80,
+                    rows: 24,
+                    inherit_from_session_id: None,
+                    cwd_relative: None,
+                    startup: crate::remote::machine_protocol::Startup::Shell,
+                    shell: None,
+                },
+                "device".into(),
+                "digest".into(),
+                crate::remote::machine_protocol::RemoteTerminalTarget {
+                    machine_id: "test-machine".into(),
+                    daemon_epoch: crate::scoped_contracts::Epoch(sessions.epoch),
+                    session_id: uuid::Uuid::new_v4().to_string(),
+                },
+                std::time::Instant::now() + std::time::Duration::from_secs(30),
+                std::sync::Arc::new(|| Ok(())),
+            )
+            .await
+            .unwrap();
+        let provider_id = "01a29b8a-167e-7b31-9eb3-1950adfab473";
+        let transcript = root.join(format!(
+            ".omo/agent/sessions/project/2026-12-22T02-17-27-934Z_{provider_id}.jsonl"
+        ));
+        std::fs::write(
+            &transcript,
+            serde_json::json!({"type": "session", "id": provider_id, "cwd": project}).to_string(),
+        )
+        .unwrap();
+        let (outcome, state) = server
+            .resolve_agent_state_report(
+                &sessions,
+                (
+                    session_id.clone(),
+                    "working".to_string(),
+                    Some("omo".to_string()),
+                    Some(AgentProviderSession {
+                        launcher: Some(AgentLauncher::Mhc),
+                        key: AgentProviderSessionKey::SessionId,
+                        id: provider_id.to_string(),
+                        transcript_path: Some(transcript.to_string_lossy().into_owned()),
+                    }),
+                    None,
+                ),
+                crate::daemon::protocol::AgentStateOrigin::Agent,
+                None,
+            )
+            .await
+            .expect("the machine pane's report resolves");
+        assert_eq!(outcome, IngressOutcome::Admitted);
+        assert_eq!(state.agent.as_deref(), Some("maho"));
+        let provider = state.provider_session.expect("the admitted provider");
+        assert_eq!(provider.id, provider_id);
+        assert_eq!(provider.launcher, Some(AgentLauncher::Mhc));
+        assert_eq!(provider.transcript_path, None);
+        server
+            .terminal_service()
+            .close_session(&session_id)
+            .await
+            .unwrap();
+        sessions.wait_machine_lifecycle(&session_id).await.unwrap();
     }
 }
 
