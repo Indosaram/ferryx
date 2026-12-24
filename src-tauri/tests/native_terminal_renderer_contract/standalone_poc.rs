@@ -17,13 +17,14 @@ fn poc_binary_path() -> &'static std::path::Path {
                 "native_terminal_renderer_poc",
                 "--manifest-path",
             ])
-            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
-            .stderr(std::process::Stdio::inherit());
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"));
         if !cfg!(debug_assertions) {
             cargo.arg("--release");
         }
         let output = cargo.output().expect("run cargo build");
-        assert!(output.status.success(), "cargo build of the POC failed");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let errors = stderr.find("\nerror").map_or(&*stderr, |at| &stderr[at..]);
+        assert!(output.status.success(), "cargo build of the POC failed:{errors}");
         String::from_utf8(output.stdout)
             .expect("cargo messages are UTF-8")
             .lines()
