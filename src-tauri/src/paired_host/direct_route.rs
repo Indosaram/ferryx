@@ -431,8 +431,9 @@ impl DirectRoutes {
 
     /// Forgets the retry backoff of every host that is not on a direct route, keeping the routes
     /// themselves. Called when the network evidently changed (the relay control link came back
-    /// after a drop): a hole punch that kept failing on the old network may succeed now, and a
-    /// backoff of up to [`RETRY_MAX`] would otherwise keep the host on the relay that long.
+    /// after a drop, or `local_route` saw a new address): a hole punch that kept failing on the
+    /// old network may succeed now, and a backoff of up to [`RETRY_MAX`] would otherwise keep the
+    /// host on the relay that long.
     pub fn clear_backoff_all(&self) {
         {
             let mut map = self.entries.lock();

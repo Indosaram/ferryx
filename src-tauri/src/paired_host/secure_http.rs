@@ -15,7 +15,7 @@ use super::{
     relay_mux::{self, MuxKey, OpenChannelOutcome},
 };
 use crate::remote::attach_crypto::MAX_ATTACH_PLAINTEXT;
-use crate::remote::relay_mux::RelayMuxStream;
+use crate::remote::relay_mux::{MuxHandshakeError, RelayMuxClient, RelayMuxStream};
 use crate::remote::relay_server::SessionKind;
 use std::{
     collections::HashMap,
@@ -1097,6 +1097,12 @@ impl SecureHttpSession {
         .map(|stream| Self { stream })
     }
 
+    /// Turns a session that carried no request into a mux to the same host, so that its round
+    /// trip can be measured with [`RelayMuxClient::measure_rtt`].
+    pub async fn into_mux(self) -> Result<Arc<RelayMuxClient>, MuxHandshakeError> {
+        relay_mux::handshake_stream(self.stream).await
+    }
+
     /// Sends one request and reads one complete response. On failure the second value says
     /// whether any request byte may have reached the machine. The bool in the answer says
     /// whether the session can carry another request.
@@ -1299,7 +1305,7 @@ fn maybe_spawn_relay_promotion(target: &SecureTarget<'_>, key: &MuxKey) {
             Ok(_) | Err(_) => None,
         };
 
-        if let Some(promoted_path) = permit.finish(dialed) {
+        if let Some(promoted_path) = permit.finish_if_as_fast(dialed).await {
             super::direct_route::GLOBAL_DIRECT_ROUTES
                 .record_active_transport(&host_id, promoted_path);
             tracing::info!(

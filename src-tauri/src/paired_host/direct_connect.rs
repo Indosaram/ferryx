@@ -16,6 +16,8 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use url::Url;
 
+use crate::remote::relay_mux::RelayMuxClient;
+
 use super::direct::bridge::bridge_tcp_listener_to_quic;
 use super::direct::candidates::{
     bind_v6_socket, gather_candidates, punch_and_handshake, HandshakePlan, HandshakeSide,
@@ -39,6 +41,7 @@ use super::direct_wire::{
     DirectAnswerEnvelope, DirectAnswerEnvelopeV2, DirectOfferEnvelope, DirectOfferEnvelopeV2,
     DirectOfferV2, DIRECT_OFFER_PATH, MAX_DIRECT_BODY_BYTES,
 };
+use super::relay_mux::{live_relay_client, slower_than_relay};
 
 /// Whole negotiation budget: STUN, offer round trip, punch and QUIC handshake.
 pub const DIRECT_ATTEMPT_BUDGET: Duration = Duration::from_secs(3);
@@ -217,6 +220,8 @@ pub fn ensure_direct<C>(
     let host_id = attempt.host_id.clone();
     // The task cannot observe WORKERS before this insert: it needs the lock we hold.
     let task = tokio::spawn(async move {
+        // A paired host with a worker is reason to watch for network changes, which wake it.
+        let _local_route = super::local_route::subscribe();
         tokio::select! {
             biased;
             _ = cancelled => {}
@@ -281,20 +286,28 @@ async fn run_worker(routes: &DirectRoutes, http: &reqwest::Client, attempt: &Dir
         }
         match outcome {
             Ok(Ok((origin, conn, guard))) => {
-                if !routes.publish(host_id, epoch, origin, guard) {
-                    continue;
+                let relay = live_relay_client(host_id);
+                let rtt = conn.rtt();
+                match publish_unless_slower(routes, host_id, epoch, origin, guard, rtt, relay).await
+                {
+                    Publication::Superseded => continue,
+                    // Falls through to the backoff of any failed attempt.
+                    Publication::Refused => {}
+                    Publication::Published => {
+                        metrics.record_success(DirectSide::Client, host_id);
+                        metrics.record_rtt(DirectSide::Client, host_id, conn.rtt());
+                        hold_direct_route(routes, host_id, epoch, &conn).await;
+                        // The route worked, so the next failure is the first of a new run and is
+                        // reported at info. When to re-punch is the route cache's call: a route
+                        // that died before `DIRECT_STABLE_HOLD` keeps its streak there and backs
+                        // off further.
+                        failures = 0;
+                        if sleep_unless_network_changed(RETRY_BASE, &mut network_seen).await {
+                            routes.clear_backoff(host_id);
+                        }
+                        continue;
+                    }
                 }
-                metrics.record_success(DirectSide::Client, host_id);
-                metrics.record_rtt(DirectSide::Client, host_id, conn.rtt());
-                hold_direct_route(routes, host_id, epoch, &conn).await;
-                // The route worked, so the next failure is the first of a new run and is
-                // reported at info. When to re-punch is the route cache's call: a route that
-                // died before `DIRECT_STABLE_HOLD` keeps its streak there and backs off further.
-                failures = 0;
-                if sleep_unless_network_changed(RETRY_BASE, &mut network_seen).await {
-                    routes.clear_backoff(host_id);
-                }
-                continue;
             }
             Ok(Err(err @ (DirectConnectError::Unsupported | DirectConnectError::SymmetricNat))) => {
                 let reason = DirectFailureReason::from_connect_error(&err);
@@ -335,6 +348,51 @@ async fn run_worker(routes: &DirectRoutes, http: &reqwest::Client, attempt: &Dir
             failures = 0;
             routes.clear_backoff(host_id);
         }
+    }
+}
+
+/// What became of a verified QUIC route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Publication {
+    Published,
+    /// A newer attempt or a reset owns the host now.
+    Superseded,
+    /// The live relay mux is faster.
+    Refused,
+}
+
+/// Publishes a verified route unless it is slower than the live relay mux (D20). A refused route
+/// is dropped, counted as a failed attempt and backed off like one.
+async fn publish_unless_slower(
+    routes: &DirectRoutes,
+    host_id: &str,
+    epoch: u64,
+    origin: String,
+    guard: DirectGuard,
+    rtt: Duration,
+    relay: Option<Arc<RelayMuxClient>>,
+) -> Publication {
+    if let Some(relay) = relay {
+        if let Some(refusal) = slower_than_relay(&relay, std::future::ready(Some(rtt))).await {
+            routes.metrics().record_failure(
+                DirectSide::Client,
+                host_id,
+                DirectFailureReason::SlowerThanRelay,
+            );
+            tracing::info!(
+                host_id,
+                direct_rtt = ?rtt,
+                relay_rtt = ?refusal.relay,
+                "direct route is slower than the relay; staying on relay"
+            );
+            routes.fail(host_id, epoch, Instant::now());
+            return Publication::Refused;
+        }
+    }
+    if routes.publish(host_id, epoch, origin, guard) {
+        Publication::Published
+    } else {
+        Publication::Superseded
     }
 }
 

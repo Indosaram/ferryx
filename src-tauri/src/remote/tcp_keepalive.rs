@@ -50,6 +50,15 @@ pub fn local_ip_changed(session_ip: Option<IpAddr>, active_ip: Option<IpAddr>) -
     }
 }
 
+/// True while `ip` is still assigned to this machine: the OS refuses to bind a socket to an
+/// address it no longer has. Any other bind failure says nothing about the address.
+pub fn local_ip_in_use(ip: IpAddr) -> bool {
+    !matches!(
+        std::net::UdpSocket::bind((ip, 0)),
+        Err(error) if error.kind() == std::io::ErrorKind::AddrNotAvailable
+    )
+}
+
 /// Dials a `ws://` or `wss://` relay endpoint with `TCP_NODELAY` and TCP keepalive configured,
 /// returning the upgraded WebSocket, HTTP 101 response, and the socket's bound local IP.
 pub async fn connect_relay_websocket<R>(
@@ -102,6 +111,13 @@ mod tests {
         assert!(!local_ip_changed(wifi, lo));
         assert!(!local_ip_changed(None, tether));
         assert!(!local_ip_changed(wifi, None));
+    }
+
+    #[test]
+    fn local_ip_in_use_tells_an_assigned_address_from_one_that_is_gone() {
+        assert!(local_ip_in_use(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        // TEST-NET-1 is reserved for documentation, so no interface carries it.
+        assert!(!local_ip_in_use(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))));
     }
 
     #[tokio::test]
