@@ -168,7 +168,7 @@ export function DownloadMenu({ variant = 'hero', className, locale = getLocale('
             </span>
             {/* Releases are calendar-versioned and published often, so the label names the
                 channel these links resolve against rather than a number that goes stale. */}
-            <span className="text-[10px] text-ink-faint font-mono">{locale.nav.release}</span>
+            <span className="text-[12px] text-ink-faint font-mono">{locale.nav.release}</span>
           </div>
 
           <div className="space-y-3 min-h-0 flex-1 overflow-y-auto pr-1">
@@ -184,7 +184,7 @@ export function DownloadMenu({ variant = 'hero', className, locale = getLocale('
                       <span>{platform.name}</span>
                     </div>
                     {isCurrent && (
-                      <span className="text-[10px] px-1.5 py-0.5 text-ink-soft bg-page border border-line rounded">
+                      <span className="text-[12px] px-1.5 py-0.5 text-ink-soft bg-page border border-line rounded">
                         {locale.download.detected}
                       </span>
                     )}
@@ -212,12 +212,12 @@ export function DownloadMenu({ variant = 'hero', className, locale = getLocale('
                               <Sparkles className="h-3 w-3 text-page/70 inline" />
                             )}
                           </div>
-                          <span className={cn('text-[11px] font-mono', asset.recommended ? 'text-page/80' : 'text-ink-faint')}>
+                          <span className={cn('text-[12px] font-mono', asset.recommended ? 'text-page/80' : 'text-ink-faint')}>
                             {locale.code === 'zh-cn' && asset.id === 'macos-universal' ? 'Apple Silicon + Intel（通用二进制）' : locale.code === 'zh-cn' && asset.id === 'windows-store' ? 'x64 · MSIX（自动更新）' : locale.code === 'zh-cn' && asset.id === 'linux-appimage' ? '通用 x86_64' : asset.architecture}
                           </span>
                         </div>
                         <div className="flex items-center gap-1">
-                          <span className={cn('px-1.5 py-0.5 text-[10px] font-mono rounded border', asset.recommended ? 'bg-page/15 text-page border-page/20' : 'border-line bg-page text-ink-soft')}>
+                          <span className={cn('px-1.5 py-0.5 text-[12px] font-mono rounded border', asset.recommended ? 'bg-page/15 text-page border-page/20' : 'border-line bg-page text-ink-soft')}>
                             {asset.fileType}
                           </span>
                           <Download className={cn('h-3.5 w-3.5', asset.recommended ? 'text-page/70 group-hover:text-page' : 'text-ink-faint group-hover:text-ink')} />
@@ -230,7 +230,7 @@ export function DownloadMenu({ variant = 'hero', className, locale = getLocale('
             })}
           </div>
 
-          <div className="mt-3 pt-2 border-t border-line flex items-center justify-end px-2 text-[11px] text-ink-faint">
+          <div className="mt-3 pt-2 border-t border-line flex items-center justify-end px-2 text-[12px] text-ink-faint">
             <a
               href={GITHUB_RELEASE_LATEST}
               target="_blank"

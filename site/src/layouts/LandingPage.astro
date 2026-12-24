@@ -154,7 +154,7 @@ const structuredData = {
       <Navbar client:load basePath={baseUrl} locale={locale} />
       <main class="flex-1">
         <Hero client:load basePath={baseUrl} locale={locale} />
-        <section id="preview" class="relative z-0 overflow-hidden pt-4 sm:pt-6 pb-10 sm:pb-14">
+        <section id="preview" aria-labelledby="preview-heading" class="relative z-0 overflow-hidden pt-4 sm:pt-6 pb-10 sm:pb-14">
           <a href="#features" class="sr-only focus-visible:not-sr-only focus-visible:absolute focus-visible:left-4 focus-visible:top-4 focus-visible:z-30 focus-visible:rounded-full focus-visible:border focus-visible:border-line focus-visible:bg-surface focus-visible:px-3 focus-visible:py-1 focus-visible:text-[13px] focus-visible:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30">{locale.labels.skipPreview}</a>
           <div class="relative">
             <!-- The clip matters: scale-105 exists to hide the blur's soft edges, and without it
@@ -172,7 +172,7 @@ const structuredData = {
             </div>
           </div>
           <div class="relative mx-auto max-w-3xl px-4 sm:px-6 pt-8 text-center">
-            <h2 class="text-[clamp(1.25rem,2.2vw,1.625rem)] font-medium tracking-[-0.025em] leading-[1.2] text-ink">{locale.copy.previewTitle}</h2>
+            <h2 id="preview-heading" class="text-[clamp(1.25rem,2.2vw,1.625rem)] font-medium tracking-[-0.025em] leading-[1.2] text-ink">{locale.copy.previewTitle}</h2>
             <p class="mx-auto mt-2 max-w-2xl text-[14px] leading-relaxed text-ink-soft">{locale.copy.previewDescription}</p>
           </div>
         </section>

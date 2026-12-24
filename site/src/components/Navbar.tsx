@@ -20,7 +20,7 @@ export function Navbar({ basePath, locale }: { basePath: string; locale: Landing
           its own track, and paints underneath the control cluster on narrow phones. */}
       <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-2 sm:gap-3 rounded-full border border-line bg-nav-fill/85 px-2.5 sm:px-5 backdrop-blur-xl shadow-nav">
         <div className="flex min-w-0 items-center gap-2 sm:gap-3">
-          <a href={locale.basePath} className="flex h-11 min-w-0 items-center gap-2 sm:gap-2.5 group">
+          <a href={locale.basePath} className="flex h-11 min-w-[36px] items-center justify-center gap-2 sm:gap-2.5 group">
             <picture>
               <source srcSet={`${basePath}ferryx-icon-64.avif`} type="image/avif" />
               <source srcSet={`${basePath}ferryx-icon-64.webp`} type="image/webp" />
@@ -42,22 +42,22 @@ export function Navbar({ basePath, locale }: { basePath: string; locale: Landing
             href={`${GITHUB_REPO_URL}/releases/latest`}
             target="_blank"
             rel="noreferrer"
-            className="hidden lg:inline-flex shrink-0"
+            className="hidden lg:inline-flex h-11 items-center shrink-0"
           >
-            <Badge variant="secondary" className="text-[10px] px-2 py-0.5 border-line bg-surface text-ink-soft hover:text-ink">
+            <Badge variant="secondary" className="text-[12px] px-2.5 py-0.5 border-line bg-surface text-ink-soft hover:text-ink">
               {locale.nav.release}
             </Badge>
           </a>
         </div>
 
-        <nav className="hidden md:flex items-center gap-7 text-[14px] font-medium text-ink-soft">
-          <a href={`${basePath}docs/introduction/`} className="hover:text-ink transition-colors">
+        <nav className="hidden md:flex items-center gap-4 text-[14px] font-medium text-ink-soft">
+          <a href={`${basePath}docs/introduction/`} className="inline-flex h-11 min-w-[40px] items-center justify-center px-1.5 hover:text-ink transition-colors">
             {locale.nav.docs}
           </a>
-          <a href={`${locale.basePath}#features`} className="hover:text-ink transition-colors">
+          <a href={`${locale.basePath}#features`} className="inline-flex h-11 min-w-[40px] items-center justify-center px-1.5 hover:text-ink transition-colors">
             {locale.nav.features}
           </a>
-          <a href={`${locale.basePath}#architecture`} className="hover:text-ink transition-colors">
+          <a href={`${locale.basePath}#architecture`} className="inline-flex h-11 min-w-[40px] items-center justify-center px-1.5 hover:text-ink transition-colors">
             {locale.nav.architecture}
           </a>
         </nav>
