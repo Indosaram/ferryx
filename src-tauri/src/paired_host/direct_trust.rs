@@ -17,9 +17,9 @@
 //! A machine without a key stays on the relay. All methods here do synchronous disk IO; async
 //! callers go through [`trusted_key`] / [`provision`] / [`provision_from_account`], which run on
 //! `ferryx_foundation::blocking::run_blocking`.
-pub use ferryx_paired_host::direct_trust::{validate_machine_id, TrustError};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ed25519_dalek::VerifyingKey;
+pub use ferryx_paired_host::direct_trust::{validate_machine_id, TrustError};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

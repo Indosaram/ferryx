@@ -11,6 +11,6 @@ pub mod session_transport;
 pub mod sync_gate;
 pub mod tcp_keepalive;
 pub mod terminal_wire;
-pub mod viewer_outbox;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+pub mod viewer_outbox;

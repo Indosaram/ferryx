@@ -1,7 +1,7 @@
 use super::*;
 use ferryx_attach_core::crypto::{AttachError, AttachInitiator};
 use ferryx_remote_core::relay_mux::RELAY_MUX_HELLO;
-use ferryx_remote_core::session_transport::{establish_session, serve_secure_gateway, SessionTransport};
+use ferryx_remote_core::session_transport::{establish_session, SessionTransport};
 use ferryx_remote_core::test_support::{make_mux_pair, random_attach_identity};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
