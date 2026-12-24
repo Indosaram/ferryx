@@ -29,6 +29,8 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 
+import "./surfaces/overlays.css";
+
 import { fuzzyMatchScore } from "../../../lib/browserHistory";
 import { activeMentionQuery, applyMention, filterMentionCandidates, resolveMentions } from "../../../lib/browserAgentAttach";
 import { focusAppWebview, focusBrowser } from "../../../lib/browserTauri";
@@ -753,6 +755,15 @@ export function MahoCommandBar({
                 : "Type to search tabs, history, and URLs"}
           </div>
         ) : null}
+
+        <div className="maho-command-hints" aria-hidden="true">
+          <span className="maho-command-hint"><kbd>↑↓</kbd> Navigate</span>
+          <span className="maho-command-hint"><kbd>↵</kbd> Open</span>
+          <span className="maho-command-hint"><kbd>⇧↵</kbd> Peek</span>
+          <span className="maho-command-hint"><kbd>&gt;</kbd> Commands</span>
+          {onAskPage ? <span className="maho-command-hint"><kbd>?</kbd> Ask</span> : null}
+          <span className="maho-command-hint maho-command-hint--end"><kbd>Esc</kbd> Close</span>
+        </div>
 
       </div>
     </div>

@@ -796,8 +796,10 @@ export function useMahoBrowserShell({
         onLostPointerCapture={endResize}
         onKeyDown={resizeWithKeyboard}
         data-testid="browser-drawer-resize"
-        className="no-drag absolute inset-y-0 right-0 z-30 w-1.5 cursor-col-resize touch-none"
-      />
+        className="no-drag group absolute inset-y-0 right-0 z-30 w-1.5 cursor-col-resize touch-none outline-none focus-visible:bg-ring/55"
+      >
+        <span className="pointer-events-none mx-auto block h-full w-px bg-transparent transition-colors group-hover:bg-ring/50 group-focus-visible:bg-ring" aria-hidden="true" />
+      </div>
     </aside>
   ) : null;
 

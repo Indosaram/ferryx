@@ -1,0 +1,656 @@
+/* Surface 6: Maho Mini Pane (Peek Card) & Now Playing Card.
+ *
+ * Scoped strictly to `.maho-mini-*` and `.maho-now-playing*`.
+ * Consumes `--maho-space-*` custom properties (with Ferryx semantic fallbacks)
+ * and never declares `:root` rules or non-`--maho-*` custom properties.
+ */
+
+/* ---- Maho Mini Pane (Peek Card) ----------------------------------------- */
+
+.maho-mini-pane.maho-mini-card {
+  z-index: 40;
+  font-family: "Geist", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: var(--maho-space-foreground, var(--foreground));
+  background-color: var(--maho-space-surface, var(--card));
+  border: 1px solid color-mix(in srgb, var(--maho-space-outline, var(--border)) 28%, transparent);
+  border-radius: 16px;
+  box-shadow:
+    0 22px 52px -14px rgb(0 0 0 / 0.5),
+    0 6px 18px -6px rgb(0 0 0 / 0.3),
+    inset 0 1px 0 color-mix(in srgb, var(--maho-space-foreground, var(--foreground)) 8%, transparent);
+}
+
+:root[data-theme="light"] .maho-mini-pane.maho-mini-card {
+  box-shadow:
+    0 18px 42px -12px rgb(15 23 42 / 0.16),
+    0 4px 14px -4px rgb(15 23 42 / 0.08),
+    inset 0 1px 0 rgb(255 255 255 / 0.55);
+}
+
+.maho-mini-pane .maho-mini-bar {
+  display: flex;
+  flex-shrink: 0;
+  height: 44px;
+  align-items: center;
+  gap: 4px;
+  padding: 0 6px;
+  font-family: "Geist", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-size: 12px;
+  background: var(--maho-space-surface, var(--card));
+  color: var(--maho-space-foreground, var(--foreground));
+  border-bottom: 1px solid color-mix(in srgb, var(--maho-space-outline, var(--border)) 22%, transparent);
+  cursor: grab;
+  touch-action: none;
+}
+
+.maho-mini-pane .maho-mini-bar:active {
+  cursor: grabbing;
+}
+
+.maho-mini-pane .maho-mini-integrated {
+  display: flex;
+  flex: 1 1 0%;
+  min-width: 96px;
+  height: 30px;
+  align-items: center;
+  gap: 3px;
+  padding: 0 2px 0 4px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--maho-space-surface-hover, var(--muted)) 85%, transparent);
+  border: 1px solid color-mix(in srgb, var(--maho-space-outline, var(--border)) 20%, transparent);
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.maho-mini-pane .maho-mini-integrated:focus-within {
+  border-color: color-mix(in srgb, var(--maho-space-accent, var(--ring)) 55%, transparent);
+}
+
+.maho-mini-pane .maho-mini-space {
+  display: inline-flex;
+  flex: 0 1 auto;
+  min-width: 24px;
+  max-width: 84px;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 4px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.25;
+  color: var(--maho-space-muted-foreground, var(--muted-foreground));
+  background: color-mix(in srgb, var(--maho-space-surface, var(--background)) 55%, transparent);
+}
+
+.maho-mini-pane .maho-mini-space svg {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+}
+
+.maho-mini-pane .maho-mini-address {
+  flex: 1 1 64px;
+  min-width: 64px;
+  max-width: none;
+  height: 24px;
+  margin-inline: 0;
+  padding: 0 3px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  text-align: left;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  color: var(--maho-space-foreground, var(--foreground));
+  caret-color: var(--maho-space-accent, var(--maho-space-foreground, var(--foreground)));
+  cursor: text;
+  outline: none;
+}
+
+.maho-mini-pane .maho-mini-address::placeholder {
+  color: var(--maho-space-muted-foreground, var(--muted-foreground));
+  font-weight: 400;
+}
+
+.maho-mini-pane .maho-mini-address:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--maho-space-accent, var(--ring));
+  border-radius: 6px;
+}
+
+.maho-mini-pane .maho-mini-copy.maho-top-bar__button {
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  border-radius: 6px;
+  color: var(--maho-space-muted-foreground, var(--muted-foreground));
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.maho-mini-pane .maho-mini-copy.maho-top-bar__button svg {
+  width: 13px;
+  height: 13px;
+}
+
+.maho-mini-pane .maho-mini-copy.maho-top-bar__button:hover {
+  background-color: color-mix(in srgb, var(--maho-space-surface, var(--background)) 65%, transparent);
+  color: var(--maho-space-foreground, var(--foreground));
+}
+
+.maho-mini-pane .maho-mini-copy.maho-top-bar__button:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--maho-space-accent, var(--ring));
+}
+
+.maho-mini-pane .maho-mini-promote-control {
+  display: inline-flex;
+  flex: 0 1 auto;
+  width: auto;
+  min-width: 0;
+  max-width: clamp(92px, 43%, 178px);
+  height: 30px;
+  align-items: stretch;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--maho-space-surface-hover, var(--muted)) 90%, transparent);
+  border: 1px solid color-mix(in srgb, var(--maho-space-outline, var(--border)) 24%, transparent);
+  color: var(--maho-space-foreground, var(--foreground));
+  overflow: hidden;
+}
+
+.maho-mini-pane .maho-mini-promote {
+  display: inline-flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 0 6px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.maho-mini-pane .maho-mini-promote > span {
+  max-width: none;
+}
+
+.maho-mini-pane .maho-mini-promote:hover {
+  background: color-mix(in srgb, var(--maho-space-foreground, var(--foreground)) 8%, transparent);
+}
+
+.maho-mini-pane .maho-mini-promote:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--maho-space-accent, var(--ring));
+  border-radius: 8px 0 0 8px;
+}
+
+.maho-mini-pane .maho-mini-promote kbd {
+  flex-shrink: 0;
+  border: 0;
+  font-family: inherit;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  color: var(--maho-space-muted-foreground, var(--muted-foreground));
+}
+
+.maho-mini-pane .maho-mini-choose {
+  display: inline-flex;
+  flex: 0 0 22px;
+  width: 22px;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  border-inline-start: 1px solid color-mix(in srgb, var(--maho-space-outline, var(--border)) 22%, transparent);
+  color: var(--maho-space-muted-foreground, var(--muted-foreground));
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.maho-mini-pane .maho-mini-choose:hover {
+  background: color-mix(in srgb, var(--maho-space-foreground, var(--foreground)) 8%, transparent);
+  color: var(--maho-space-foreground, var(--foreground));
+}
+
+.maho-mini-pane .maho-mini-choose:focus-within {
+  outline: none;
+}
+
+.maho-mini-pane .maho-mini-choose select:focus-visible {
+  outline: none;
+}
+
+.maho-mini-pane .maho-mini-choose:has(:focus-visible) {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--maho-space-accent, var(--ring));
+  border-radius: 0 8px 8px 0;
+}
+
+.maho-mini-pane .maho-mini-choose > svg {
+  width: 11px;
+  height: 11px;
+}
+
+.maho-mini-pane .maho-mini-bar > .maho-top-bar__button,
+.maho-mini-pane .maho-mini-toggle.maho-top-bar__button {
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+  border-radius: 7px;
+  color: var(--maho-space-muted-foreground, var(--muted-foreground));
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.maho-mini-pane .maho-mini-bar > .maho-top-bar__button svg,
+.maho-mini-pane .maho-mini-toggle.maho-top-bar__button svg {
+  width: 14px;
+  height: 14px;
+}
+
+.maho-mini-pane .maho-mini-bar > .maho-top-bar__button:hover,
+.maho-mini-pane .maho-mini-toggle.maho-top-bar__button:hover {
+  background-color: var(--maho-space-surface-hover, var(--surface-hover));
+  color: var(--maho-space-foreground, var(--foreground));
+}
+
+.maho-mini-pane .maho-mini-bar > .maho-top-bar__button:focus-visible,
+.maho-mini-pane .maho-mini-toggle.maho-top-bar__button:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--maho-space-accent, var(--ring));
+}
+
+.maho-mini-pane .maho-mini-page {
+  background-color: var(--background);
+}
+
+.maho-mini-pane .maho-mini-resize {
+  display: block;
+  position: absolute;
+  inset-block-end: 0;
+  inset-inline-end: 0;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px 4px 16px 4px;
+  background: transparent;
+  cursor: nwse-resize;
+  touch-action: none;
+  opacity: 0.72;
+  transition: opacity 140ms ease;
+}
+
+.maho-mini-pane .maho-mini-resize::after {
+  content: "";
+  position: absolute;
+  inset-block-end: 5px;
+  inset-inline-end: 5px;
+  width: 8px;
+  height: 8px;
+  background-image: repeating-linear-gradient(
+    135deg,
+    transparent 0,
+    transparent 2.5px,
+    color-mix(in srgb, var(--maho-space-outline, var(--border)) 68%, transparent) 2.5px,
+    color-mix(in srgb, var(--maho-space-outline, var(--border)) 68%, transparent) 3.5px
+  );
+  clip-path: polygon(100% 0, 100% 100%, 0 100%);
+  pointer-events: none;
+}
+
+.maho-mini-pane .maho-mini-resize:hover {
+  background: transparent;
+  opacity: 1;
+}
+
+.maho-mini-pane .maho-mini-resize:hover::after {
+  background-image: repeating-linear-gradient(
+    135deg,
+    transparent 0,
+    transparent 2.5px,
+    var(--maho-space-accent, var(--primary)) 2.5px,
+    var(--maho-space-accent, var(--primary)) 3.5px
+  );
+}
+
+.maho-mini-pane .maho-mini-resize:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--maho-space-accent, var(--ring));
+  opacity: 1;
+}
+
+.maho-mini-pane[data-compact="true"] .maho-mini-space,
+.maho-mini-pane[data-compact="true"] .maho-mini-copy,
+.maho-mini-pane[data-compact="true"] .maho-mini-copy.maho-top-bar__button,
+.maho-mini-pane[data-compact="true"] .maho-mini-promote-control,
+.maho-mini-pane[data-compact="true"] .maho-mini-page {
+  display: none;
+}
+
+.maho-mini-pane[data-compact="true"] .maho-mini-bar {
+  border-bottom-color: transparent;
+}
+
+.maho-mini-pane[data-compact="true"] .maho-mini-address {
+  max-width: none;
+}
+
+/* ---- Maho Now Playing Card ---------------------------------------------- */
+
+.maho-now-playing[role="group"] {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 11px;
+  border-radius: 12px;
+  font-family: "Geist", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: var(--maho-space-foreground, var(--foreground));
+  background: color-mix(in srgb, var(--maho-space-surface-hover, var(--muted)) 92%, var(--maho-space-surface, var(--sidebar)));
+  border: 1px solid color-mix(in srgb, var(--maho-space-outline, var(--border)) 22%, transparent);
+  box-shadow:
+    0 2px 8px -2px rgb(0 0 0 / 0.14),
+    inset 0 1px 0 color-mix(in srgb, var(--maho-space-foreground, var(--foreground)) 6%, transparent);
+  transition: border-color 150ms ease, background-color 150ms ease, box-shadow 150ms ease;
+}
+
+.maho-now-playing[role="group"]:hover,
+.maho-now-playing[role="group"]:focus-within {
+  border-color: color-mix(in srgb, var(--maho-space-outline, var(--border)) 34%, transparent);
+  background: var(--maho-space-surface-hover, var(--muted));
+  box-shadow:
+    0 6px 16px -4px rgb(0 0 0 / 0.2),
+    inset 0 1px 0 color-mix(in srgb, var(--maho-space-foreground, var(--foreground)) 8%, transparent);
+}
+
+:root[data-theme="light"] .maho-now-playing[role="group"] {
+  box-shadow:
+    0 2px 8px -2px rgb(15 23 42 / 0.08),
+    inset 0 1px 0 rgb(255 255 255 / 0.45);
+}
+
+:root[data-theme="light"] .maho-now-playing[role="group"]:hover,
+:root[data-theme="light"] .maho-now-playing[role="group"]:focus-within {
+  box-shadow:
+    0 6px 16px -4px rgb(15 23 42 / 0.12),
+    inset 0 1px 0 rgb(255 255 255 / 0.6);
+}
+
+.maho-now-playing .maho-now-playing__title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+  color: var(--maho-space-foreground, var(--foreground));
+}
+
+.maho-now-playing .maho-now-playing__title-row > button {
+  display: inline-flex;
+  flex: 0 0 20px;
+  width: 20px;
+  height: 20px;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--maho-space-muted-foreground, var(--muted-foreground));
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.maho-now-playing .maho-now-playing__title-row > button svg {
+  width: 12px;
+  height: 12px;
+}
+
+.maho-now-playing .maho-now-playing__title-row > button:hover {
+  background: color-mix(in srgb, var(--maho-space-surface, var(--background)) 65%, transparent);
+  color: var(--maho-space-foreground, var(--foreground));
+}
+
+.maho-now-playing .maho-now-playing__title-row > button:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--maho-space-accent, var(--ring));
+  color: var(--maho-space-foreground, var(--foreground));
+}
+
+.maho-now-playing .maho-now-playing__artist {
+  margin-top: 2px;
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.35;
+  color: var(--maho-space-muted-foreground, var(--muted-foreground));
+}
+
+.maho-now-playing .maho-now-playing__progress {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 8px;
+}
+
+.maho-now-playing .maho-now-playing__time {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+  color: var(--maho-space-muted-foreground, var(--muted-foreground));
+}
+
+.maho-now-playing .maho-now-playing__seek {
+  -webkit-appearance: none;
+  appearance: none;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 16px;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+  outline: none;
+}
+
+.maho-now-playing .maho-now-playing__seek::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 9999px;
+  background: linear-gradient(
+    to right,
+    var(--maho-space-accent, var(--primary)) 0%,
+    var(--maho-space-accent, var(--primary)) var(--maho-seek-progress, 0%),
+    color-mix(in srgb, var(--maho-space-outline, var(--border)) 28%, transparent) var(--maho-seek-progress, 0%),
+    color-mix(in srgb, var(--maho-space-outline, var(--border)) 28%, transparent) 100%
+  );
+}
+
+.maho-now-playing .maho-now-playing__seek::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 10px;
+  height: 10px;
+  margin-top: -3px;
+  border: 0;
+  border-radius: 9999px;
+  background: var(--maho-space-accent, var(--primary));
+  box-shadow:
+    0 0 0 2px var(--maho-space-surface-hover, var(--muted)),
+    0 1px 3px rgb(0 0 0 / 0.28);
+  transition: transform 140ms ease, box-shadow 140ms ease;
+}
+
+.maho-now-playing .maho-now-playing__seek:hover::-webkit-slider-thumb,
+.maho-now-playing .maho-now-playing__seek:focus-visible::-webkit-slider-thumb {
+  transform: scale(1.15);
+}
+
+.maho-now-playing .maho-now-playing__seek::-moz-range-track {
+  height: 4px;
+  border: 0;
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--maho-space-outline, var(--border)) 28%, transparent);
+}
+
+.maho-now-playing .maho-now-playing__seek::-moz-range-progress {
+  height: 4px;
+  border-radius: 9999px;
+  background: var(--maho-space-accent, var(--primary));
+}
+
+.maho-now-playing .maho-now-playing__seek::-moz-range-thumb {
+  width: 10px;
+  height: 10px;
+  border: 0;
+  border-radius: 9999px;
+  background: var(--maho-space-accent, var(--primary));
+  box-shadow:
+    0 0 0 2px var(--maho-space-surface-hover, var(--muted)),
+    0 1px 3px rgb(0 0 0 / 0.28);
+  transition: transform 140ms ease, box-shadow 140ms ease;
+}
+
+.maho-now-playing .maho-now-playing__seek:hover::-moz-range-thumb,
+.maho-now-playing .maho-now-playing__seek:focus-visible::-moz-range-thumb {
+  transform: scale(1.15);
+}
+
+.maho-now-playing .maho-now-playing__seek:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--maho-space-accent, var(--ring));
+  border-radius: 6px;
+}
+
+.maho-now-playing .maho-now-playing__controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.maho-now-playing .maho-now-playing__controls > button {
+  display: inline-flex;
+  position: relative;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--maho-space-muted-foreground, var(--muted-foreground));
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, transform 120ms ease;
+}
+
+.maho-now-playing .maho-now-playing__controls > button svg {
+  width: 14px;
+  height: 14px;
+}
+
+.maho-now-playing .maho-now-playing__controls > button:hover {
+  background: color-mix(in srgb, var(--maho-space-surface, var(--background)) 60%, transparent);
+  color: var(--maho-space-foreground, var(--foreground));
+}
+
+.maho-now-playing .maho-now-playing__controls > button:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px var(--maho-space-accent, var(--ring));
+}
+
+.maho-now-playing .maho-now-playing__controls > .maho-now-playing__source {
+  width: 26px;
+  height: 26px;
+  flex-shrink: 0;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--maho-space-surface, var(--background)) 55%, transparent);
+  border: 1px solid color-mix(in srgb, var(--maho-space-outline, var(--border)) 18%, transparent);
+  color: var(--maho-space-foreground, var(--foreground));
+}
+
+.maho-now-playing .maho-now-playing__controls > .maho-now-playing__source:hover {
+  background: color-mix(in srgb, var(--maho-space-surface, var(--background)) 82%, transparent);
+  border-color: color-mix(in srgb, var(--maho-space-outline, var(--border)) 32%, transparent);
+  color: var(--maho-space-foreground, var(--foreground));
+}
+
+.maho-now-playing .maho-now-playing__source img {
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  object-fit: contain;
+}
+
+.maho-now-playing .maho-now-playing__source svg {
+  width: 13px;
+  height: 13px;
+}
+
+.maho-now-playing .maho-now-playing__notes {
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  font-size: 9px;
+  line-height: 1;
+  color: var(--maho-space-accent, var(--primary));
+  pointer-events: none;
+}
+
+.maho-now-playing .maho-now-playing__controls > [data-testid="maho-now-playing-toggle"] {
+  width: 30px;
+  height: 30px;
+  border-radius: 9999px;
+  background: var(--maho-space-foreground, var(--foreground));
+  color: var(--maho-space-surface, var(--background));
+  box-shadow: 0 2px 6px -1px rgb(0 0 0 / 0.24);
+  transition: transform 120ms ease, opacity 120ms ease, box-shadow 120ms ease;
+}
+
+.maho-now-playing .maho-now-playing__controls > [data-testid="maho-now-playing-toggle"] svg {
+  width: 14px;
+  height: 14px;
+}
+
+.maho-now-playing .maho-now-playing__controls > [data-testid="maho-now-playing-toggle"]:hover {
+  background: var(--maho-space-foreground, var(--foreground));
+  color: var(--maho-space-surface, var(--background));
+  opacity: 0.9;
+  transform: scale(1.04);
+}
+
+.maho-now-playing .maho-now-playing__controls > [data-testid="maho-now-playing-toggle"]:active {
+  transform: scale(0.96);
+}
+
+.maho-now-playing .maho-now-playing__controls > [data-testid="maho-now-playing-toggle"]:focus-visible {
+  outline: none;
+  box-shadow:
+    inset 0 0 0 1.5px var(--maho-space-accent, var(--ring)),
+    inset 0 0 0 3px var(--maho-space-surface, var(--background)),
+    0 2px 6px -1px rgb(0 0 0 / 0.24);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .maho-mini-pane,
+  .maho-mini-pane *,
+  .maho-now-playing,
+  .maho-now-playing *,
+  .maho-now-playing .maho-now-playing__seek::-webkit-slider-thumb,
+  .maho-now-playing .maho-now-playing__seek::-moz-range-thumb {
+    transition-duration: 0s !important;
+    animation: none !important;
+  }
+}

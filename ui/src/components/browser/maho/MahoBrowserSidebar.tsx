@@ -33,6 +33,7 @@ import { MahoTodayList } from "./MahoTodayList";
 import { applyMahoDrop, parseMahoDragId } from "./mahoBrowserTabActions";
 import { spacePaletteStyle, type MahoScheme } from "./mahoSpacePalette";
 import "./maho.css";
+import "./surfaces/sidebar.css";
 
 export type MahoBrowserSidebarProps = {
   store?: BrowserStore;

@@ -47,6 +47,7 @@ import { displayHost } from "./mahoBrowserTabActions";
 import { spacePaletteStyle, type MahoScheme } from "./mahoSpacePalette";
 import { reportMahoActionFailure } from "./browserModeShortcutEvent";
 import "./maho.css";
+import "./surfaces/mini-media.css";
 
 /** Gap the docked card keeps below the window's titlebar/toolbar row. */
 const DOCKED_TOP_INSET = 64;

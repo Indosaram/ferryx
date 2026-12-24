@@ -12,7 +12,10 @@
 // underneath; returning `null` on close (or on unmount) removes the surface and the
 // observed mutation releases occlusion immediately, with no state to leak.
 
+import { Globe } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+
+import "./surfaces/overlays.css";
 
 import { onBrowserShortcutRequested } from "../../../lib/browserTauri";
 import {
@@ -52,6 +55,26 @@ function clampIndex(index: number, length: number): number {
   if (length <= 0) return 0;
   if (!Number.isFinite(index)) return 0;
   return Math.min(Math.max(Math.trunc(index), 0), length - 1);
+}
+
+function switcherHostInfo(url: string): { host: string; initial: string | null } {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      const host = parsed.hostname.replace(/^www\./i, "");
+      const parts = host.split(".").filter(Boolean);
+      const primary = parts.length >= 3 && parts[parts.length - 2].length <= 3
+        ? parts[parts.length - 3]
+        : parts.length >= 2
+          ? parts[parts.length - 2]
+          : parts[0] ?? "";
+      const initial = primary.match(/[a-z]/i)?.[0]?.toUpperCase() ?? null;
+      return { host, initial };
+    }
+  } catch {
+    // Non-HTTP or malformed URLs fall back cleanly to the Globe emblem.
+  }
+  return { host: "", initial: null };
 }
 
 // maho_ctrl_tab_layout.h: fit cards before reducing the visible count.
@@ -258,6 +281,7 @@ export function MahoTabSwitcher({
             {tabs.slice(0, visibleCount).map((tab, index) => {
               const selected = index === bounded;
               const label = tab.title.trim() || tab.url;
+              const hostInfo = switcherHostInfo(tab.url);
               return (
                 <div
                   key={tab.browserId}
@@ -278,11 +302,18 @@ export function MahoTabSwitcher({
                       <img src={thumbnails[tab.browserId]} alt="" className="maho-switcher-thumbnail" />
                     ) : tab.faviconUrl ? (
                       <img src={tab.faviconUrl} alt="" className="maho-switcher-fallback" />
-                    ) : null}
+                    ) : (
+                      <span className="maho-switcher-placeholder" aria-hidden="true">
+                        <span className="maho-switcher-emblem">
+                          {hostInfo.initial ?? <Globe className="maho-switcher-emblem-icon" />}
+                        </span>
+                        {hostInfo.host ? <span className="maho-switcher-host">{hostInfo.host}</span> : null}
+                      </span>
+                    )}
                   </span>
                   <span className="maho-switcher-footer">
-                    <span className="maho-switcher-favicon">
-                      {tab.faviconUrl ? <img src={tab.faviconUrl} alt="" /> : null}
+                    <span className="maho-switcher-favicon" aria-hidden="true">
+                      {tab.faviconUrl ? <img src={tab.faviconUrl} alt="" /> : <Globe />}
                     </span>
                     <span className="maho-switcher-title">{label}</span>
                   </span>
