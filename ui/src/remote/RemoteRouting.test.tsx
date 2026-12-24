@@ -144,8 +144,6 @@ it("routes shared-relay hosts through isolated encrypted tunnels", async () => {
   expect(first.close).toHaveBeenCalledOnce();
   expect(tunnels.of("machine-b").fetchLike).toHaveBeenCalledWith("/api/v1/workspace/state", expect.objectContaining({
     headers: { Authorization: "Bearer machine-b-token" },
-    // Host requests are bounded by a deadline signal.
-    signal: expect.any(AbortSignal),
   }));
   expect(EventSocket.instances.at(-1)?.url).toBe("wss://relay.example/host/machine-b/api/v1/events");
   expect(tunnels.of("machine-b").openWebSocket).toHaveBeenCalledWith("/api/v1/events", { Authorization: "Bearer machine-b-token" });

@@ -40,7 +40,11 @@ function relayTunnel(base: string) {
       response.headers?.forEach((value, key) => {
         headers[key] = value;
       });
-      return { status: response.status, headers, body: new Uint8Array(await response.arrayBuffer()) };
+      // Suites answer with either a real Response or a double that only offers `text()`.
+      const body = typeof response.arrayBuffer === "function"
+        ? new Uint8Array(await response.arrayBuffer())
+        : new TextEncoder().encode(await response.text());
+      return { status: response.status, headers, body };
     }),
     openWebSocket: vi.fn(async (pathAndQuery: string, _headers?: Record<string, string>) =>
       new WebSocket(`${base.replace(/^http/, "ws")}${pathAndQuery}`) as unknown as TunnelWebSocket),
