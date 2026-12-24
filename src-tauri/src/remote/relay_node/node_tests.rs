@@ -846,7 +846,7 @@ async fn a_moved_machine_gets_the_new_home_and_keeps_its_sessions() {
     let expected = node.control.refusal("authorize", caller(LOGIN, "m1")).await;
     let (status, body) = node.attach(LOGIN).await;
     assert_eq!((status, &body["code"]), (409, &json!(expected.code)));
-    assert_eq!(body["details"], expected.details.unwrap());
+    assert_eq!(body["details"], *expected.details.unwrap());
     // A bearer that control does not know hears only that the machine is not here.
     let (status, body) = node.attach("a-device-token").await;
     assert_eq!((status, &body["code"]), (409, &json!(HOME_RELAY_MOVED)));

@@ -78,7 +78,7 @@ pub struct AccountRefusal {
     pub code: String,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub details: Option<serde_json::Value>,
+    pub details: Option<Box<serde_json::Value>>,
 }
 
 impl AccountRefusal {
@@ -92,7 +92,7 @@ impl AccountRefusal {
     }
 
     pub fn with_details(mut self, details: serde_json::Value) -> Self {
-        self.details = Some(details);
+        self.details = Some(Box::new(details));
         self
     }
 }
@@ -103,7 +103,7 @@ impl From<ApiError> for AccountRefusal {
             status: error.status.as_u16(),
             code: error.code.to_string(),
             message: error.message,
-            details: error.details,
+            details: error.details.map(Box::new),
         }
     }
 }
@@ -114,7 +114,7 @@ struct ErrorBody<'a> {
     code: &'a str,
     message: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    details: &'a Option<serde_json::Value>,
+    details: &'a Option<Box<serde_json::Value>>,
 }
 
 impl IntoResponse for AccountRefusal {
@@ -1544,7 +1544,7 @@ fn answer_standby_lease(
 /// that believed it served bots would read every other bot as deleted.
 pub(crate) fn supervisor_lease_capabilities(dir: &std::path::Path) -> Vec<String> {
     let mut capabilities = vec![SUPERVISOR_LEASE_CAPABILITY.to_string()];
-    match lease::lease_read(dir, |conn| bots::registry_exists(conn)) {
+    match lease::lease_read(dir, bots::registry_exists) {
         Ok(true) => capabilities.push(SUPERVISOR_LEASE_V2_CAPABILITY.to_string()),
         Ok(false) => {}
         Err(error) => {

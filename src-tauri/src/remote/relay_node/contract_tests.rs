@@ -68,7 +68,7 @@ fn the_wire_form_is_the_documented_one() {
         status: 402,
         code: "REMOTE_SUSPENDED".into(),
         message: "stopped".into(),
-        details: Some(json!({ "plan": "free" })),
+        details: Some(Box::new(json!({ "plan": "free" }))),
     };
     let request: AuthorizeRequest = serde_json::from_value(json!({
         "kind": "caller", "bearer": "session-token", "machineId": "m1"

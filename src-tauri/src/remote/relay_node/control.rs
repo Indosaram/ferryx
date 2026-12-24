@@ -257,7 +257,7 @@ enum NodeError {
     /// The token is missing, unknown or revoked.
     Unauthorized,
     ContractUnsupported,
-    Malformed(ApiError),
+    Malformed(Box<ApiError>),
     Account(AccountGatewayError),
 }
 
@@ -338,7 +338,9 @@ fn answer<T: Serialize>(value: T) -> NodeResult<T> {
 }
 
 async fn parse<T: for<'de> serde::Deserialize<'de>>(body: Bytes) -> Result<T, NodeError> {
-    parse_json(body).await.map_err(NodeError::Malformed)
+    parse_json(body)
+        .await
+        .map_err(|error| NodeError::Malformed(Box::new(error)))
 }
 
 async fn blocking<T: Send + 'static>(
