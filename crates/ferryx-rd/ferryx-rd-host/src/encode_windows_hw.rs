@@ -1622,10 +1622,18 @@ mod tests {
         /// Far above any teardown that works, far below the driver's 5 s stall.
         const MAX_TEARDOWN: Duration = Duration::from_secs(1);
 
+        // One seed always gives the same frame counts and drop points, so repeating it
+        // adds little: give each run its own seed.
+        let seed: u64 = match std::env::var("FERRYX_STRESS_SEED") {
+            Ok(value) => value.parse().expect("FERRYX_STRESS_SEED must be a number"),
+            Err(_) => rand::random(),
+        };
+        println!("seed {seed}");
+
         let _timer = super::super::TimerResolution::new();
         let (width, height) = (2560, 1440);
         let (device, luid, frames) = nvidia_frames(width, height);
-        let mut rng = rand::rngs::StdRng::seed_from_u64(1);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
         // Frames queue up without pacing, so each pace has its own typical encode time.
         let mut encode_times = [Duration::from_millis(5); 2];
         let (mut busy, mut idle) = (Vec::new(), Vec::new());
