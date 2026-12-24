@@ -34,6 +34,14 @@ else
   chmod 700 "$private_dir"
   export XDG_RUNTIME_DIR="$private_dir" PIPEWIRE_RUNTIME_DIR="$private_dir"
   unset PIPEWIRE_REMOTE
+  # wireplumber exits without a session bus, which a headless machine does not have.
+  if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-daemon >/dev/null; then
+    # --fork prints both lines once the bus is listening.
+    { read -r DBUS_SESSION_BUS_ADDRESS && read -r dbus_pid; } < <(dbus-daemon --session --fork --print-address=1 --print-pid=1)
+    [ -n "${dbus_pid:-}" ] || { echo "with-pipewire: private dbus-daemon never came up" >&2; exit 2; }
+    export DBUS_SESSION_BUS_ADDRESS
+    private_pids+=("$dbus_pid")
+  fi
   pipewire >"$private_dir/pipewire.log" 2>&1 & private_pids+=($!)
   # Wait for the socket by asking the daemon, bounded at 10 s.
   deadline=$((SECONDS + 10))
