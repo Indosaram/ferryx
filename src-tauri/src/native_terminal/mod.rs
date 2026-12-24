@@ -35,7 +35,7 @@ pub(crate) use ferryx_native_terminal::surface_error;
 #[cfg(feature = "native-terminal")]
 pub mod surface_host;
 #[cfg(feature = "native-terminal")]
-pub use ferryx_native_terminal::surface_shell;
+pub mod surface_shell;
 #[cfg(feature = "native-terminal")]
 use ferryx_native_terminal::surface_snapshot;
 #[cfg(feature = "native-terminal")]

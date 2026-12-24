@@ -3,7 +3,67 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use super::composition::{LogicalBounds, SurfaceCompositionLayout};
-use super::surface_host::{NativeTerminalSurfaceReceipt, SessionRenderInput};
+use super::composition::CellMetrics;
+use super::renderer::SelectionSnapshot;
+use super::scroll::ScrollbarOverlayState;
+use ferryx_native_vt::snapshot::RenderSnapshot;
+use serde::Serialize;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NativeTerminalSurfaceReceipt {
+    pub presented: bool,
+    pub render_deferred: bool,
+    /// The surface is not visible; no retry may be armed until visibility returns.
+    pub render_suspended: bool,
+    /// The GPU renderer (pipelines, glyph atlas, image textures) was dropped because the surface
+    /// is suspended; it is rebuilt lazily on the next frame.
+    pub renderer_released: bool,
+    pub cols: u16,
+    pub rows: u16,
+    pub rebuilt_rows: u16,
+    pub reused_rows: u16,
+    pub cursor_col: u16,
+    pub cursor_row: u16,
+    pub cell_width_px: u32,
+    pub cell_height_px: u32,
+    pub effective_scale_factor: Option<f64>,
+}
+
+impl NativeTerminalSurfaceReceipt {
+    pub fn from_snapshot(
+        layout: SurfaceCompositionLayout,
+        snapshot: &RenderSnapshot,
+        rebuilt_rows: u16,
+        reused_rows: u16,
+        cell_metrics: CellMetrics,
+        logical_bounds: Option<LogicalBounds>,
+    ) -> Self {
+        Self {
+            presented: false,
+            render_deferred: false,
+            render_suspended: false,
+            renderer_released: false,
+            cols: layout.cols,
+            rows: layout.rows,
+            rebuilt_rows,
+            reused_rows,
+            cursor_col: snapshot.cursor.x,
+            cursor_row: snapshot.cursor.y,
+            cell_width_px: cell_metrics.width_px,
+            cell_height_px: cell_metrics.height_px,
+            effective_scale_factor: logical_bounds.map(|bounds| bounds.scale_factor),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionRenderInput {
+    pub snapshot: Arc<RenderSnapshot>,
+    pub selection: Option<SelectionSnapshot>,
+    pub scrollbar_overlay: Option<ScrollbarOverlayState>,
+    pub attention_frame: bool,
+    pub synchronized_output: bool,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PublishedFrame {
@@ -69,7 +129,7 @@ pub struct SnapshotSlot {
     /// restores compressed pages, so the pump re-arms idle compression.
     history_read: tokio::sync::Notify,
     /// Test hook: every idle wait the session pump armed, in order.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     idle_wakeups: Mutex<Vec<std::time::Duration>>,
 }
 
@@ -93,19 +153,19 @@ impl SnapshotSlot {
             frame_builder: Mutex::new(None),
             animation_wake: tokio::sync::Notify::new(),
             history_read: tokio::sync::Notify::new(),
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(test)]
             idle_wakeups: Mutex::new(Vec::new()),
         }
     }
 
     /// Records an idle wait the session pump armed (test hook).
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn note_idle_wakeup(&self, wakeup: std::time::Duration) {
         self.idle_wakeups.lock().push(wakeup);
     }
 
     /// The idle waits the session pump armed so far (test hook).
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn idle_wakeups(&self) -> Vec<std::time::Duration> {
         self.idle_wakeups.lock().clone()
     }

@@ -60,9 +60,9 @@ pub struct NativeTerminalRenderer {
     vertex_buffers: FrameVertexBuffers,
     viewport_bg_scratch: Vec<RectInstance>,
     overlay_scratch: Vec<RectInstance>,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     preparation_attempts: usize,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     fail_rebuild_after: Option<usize>,
     // Keep the instance owner alive until all renderer GPU resources have dropped.
     gpu: GpuContext,
@@ -124,9 +124,9 @@ impl NativeTerminalRenderer {
             vertex_buffers: FrameVertexBuffers::default(),
             viewport_bg_scratch: Vec::new(),
             overlay_scratch: Vec::new(),
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(test)]
             preparation_attempts: 0,
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(test)]
             fail_rebuild_after: None,
         })
     }
@@ -148,7 +148,7 @@ impl NativeTerminalRenderer {
         snapshot: &RenderSnapshot,
         selection: Option<&SelectionSnapshot>,
     ) -> Result<(u16, u16), NativeTerminalError> {
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(test)]
         {
             self.preparation_attempts = 1;
         }
@@ -180,7 +180,7 @@ impl NativeTerminalRenderer {
         let prepared = prepare_visible_glyphs(snapshot, &self.config);
         let dimension = atlas.rebuild_dimension(self.atlas_holder, &prepared, &self.config)?;
         atlas.reset_for_rebuild(&self.gpu.device, &self.pipelines.atlas_layout, dimension);
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(test)]
         {
             self.preparation_attempts = 2;
             atlas.atlas.fail_after_insertions = self.fail_rebuild_after;
@@ -670,7 +670,7 @@ impl NativeTerminalRenderer {
         Ok(frame)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     fn reset_atlas_layers_for_test(&mut self, dimension: u32, layer_count: u32) {
         self.atlas.lock().reset_layers_for_test(
             &self.gpu.device,
@@ -680,7 +680,7 @@ impl NativeTerminalRenderer {
         );
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     fn atlas(&self) -> parking_lot::MappedMutexGuard<'_, super::atlas::GlyphAtlas> {
         parking_lot::MutexGuard::map(self.atlas.lock(), |shared| &mut shared.atlas)
     }

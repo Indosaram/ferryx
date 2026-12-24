@@ -8,7 +8,7 @@ use crate::composition::PhysicalBounds;
 struct GrowableVertexBuffer {
     buffer: Option<wgpu::Buffer>,
     capacity_bytes: u64,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     allocations: usize,
 }
 
@@ -37,7 +37,7 @@ impl GrowableVertexBuffer {
                 mapped_at_creation: false,
             }));
             self.capacity_bytes = aligned_capacity;
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(test)]
             {
                 self.allocations += 1;
             }
@@ -65,7 +65,7 @@ pub struct FrameVertexBuffers {
     occluder: GrowableVertexBuffer,
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 impl FrameVertexBuffers {
     pub fn allocation_counts(&self) -> (usize, usize, usize, usize) {
         (

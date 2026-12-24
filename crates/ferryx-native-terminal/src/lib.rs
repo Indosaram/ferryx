@@ -13,7 +13,6 @@ pub mod renderer;
 pub mod scroll;
 pub mod snapshot_slot;
 pub mod surface_error;
-pub mod surface_shell;
 pub mod surface_snapshot;
 pub mod wheel;
 
@@ -47,5 +46,5 @@ pub use scroll::{
     ATTENTION_FRAME_THICKNESS_LOGICAL_PX, ATTENTION_HALO_COLOR,
 };
 pub use wheel::{compute_wheel_outcome, TerminalWheelOutcome};
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 pub use ferryx_native_vt::instances_created_on_this_thread;

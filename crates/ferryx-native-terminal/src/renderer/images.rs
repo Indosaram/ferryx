@@ -11,9 +11,9 @@ use wgpu::util::DeviceExt;
 pub struct ImageTextures {
     textures: HashMap<u64, wgpu::BindGroup>,
     sampler: Option<wgpu::Sampler>,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub upload_count: usize,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub sampler_create_count: usize,
 }
 
@@ -122,7 +122,7 @@ impl ImageTextures {
                     ..Default::default()
                 });
                 let sampler = self.sampler.get_or_insert_with(|| {
-                    #[cfg(any(test, feature = "test-support"))]
+                    #[cfg(test)]
                     {
                         self.sampler_create_count += 1;
                     }
@@ -152,7 +152,7 @@ impl ImageTextures {
                     ],
                 });
                 entry.insert(binding);
-                #[cfg(any(test, feature = "test-support"))]
+                #[cfg(test)]
                 {
                     self.upload_count += 1;
                 }

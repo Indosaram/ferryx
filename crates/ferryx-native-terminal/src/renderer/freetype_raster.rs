@@ -105,7 +105,7 @@ unsafe extern "C" {
         value: *mut c_int,
     ) -> c_int;
     fn FcPatternDestroy(pattern: *mut c_void);
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     fn FcConfigAppFontAddDir(config: *mut c_void, dir: *const u8) -> c_int;
 }
 
@@ -141,7 +141,7 @@ fn fontconfig() -> Option<&'static FontConfig> {
             // SAFETY: FcInitLoadConfigAndFonts returns a config owned by this cache, which keeps
             // it alive for the process lifetime instead of leaking one per lookup.
             let handle = unsafe { FcInitLoadConfigAndFonts() };
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(test)]
             if !handle.is_null() {
                 register_fixture_fonts(handle);
             }
@@ -153,7 +153,7 @@ fn fontconfig() -> Option<&'static FontConfig> {
 /// Test builds add `tests/fixtures/fonts` (a Noto Sans KR variable-font Hangul subset and a
 /// MesloLGS NF subset) to the application font set, so rasterization tests resolve the same
 /// faces on every Linux host instead of depending on which fonts happen to be installed.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 fn register_fixture_fonts(config: *mut c_void) {
     let dir = CString::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../src-tauri/tests/fixtures/fonts"))
         .expect("fixture font directory has no interior NUL");
