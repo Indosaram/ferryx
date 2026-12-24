@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { envelope, instabox, launchCommand, parseEnvdStream, runFleet, shardProblem } from "./sandbox.mjs";
+import { daytona, envelope, instabox, launchCommand, parseEnvdStream, runFleet, shardProblem } from "./sandbox.mjs";
 
 const frame = (value, flags = 0) => {
   const bytes = envelope(value);
@@ -40,7 +40,7 @@ test("the launch command writes the box script with its settings after the sheba
 
 const REV = "a".repeat(40);
 const BOX = join(import.meta.dir, "box.sh");
-const TIMING = { pollMs: 5, everyMs: 5, probeMs: 60_000, confirmMs: 50, lateMs: 500, attempts: 3 };
+const TIMING = { pollMs: 5, everyMs: 5, probeMs: 60_000, confirmMs: 50, deleteMs: 0, lateMs: 500, attempts: 3 };
 const SHARD = { index: 0, shards: 2, commit: REV, listSha: "L", tests: ["a"], passed: 1, ignored: 0, failed: [], complete: true, seconds: 1 };
 let dir, bundle;
 
@@ -214,6 +214,59 @@ test("a delete that fails once is retried", async () => {
   const cloud = fakeCloud({ hooks: { destroy: async (id, drop) => { if (++calls === 1) throw new Error("500"); drop(); } } });
   expect(await fleet({ fake: cloud }).code).toBe(0);
   expect([...cloud.boxes.keys()]).toEqual(["foreign"]);
+});
+
+test("a box the list does not show yet is not counted as deleted while the provider still knows it", async () => {
+  const cloud = fakeCloud({ hooks: { destroy: async () => {} } });
+  const { list } = cloud.provider;
+  cloud.provider.list = async () => (await list()).filter(b => b.id === "foreign");
+  cloud.provider.gone = async () => false;
+  const run = fleet({ fake: cloud });
+  expect(await run.code).toBe(1);
+  expect(run.read("leaks.json")).toHaveLength(1);
+});
+
+test("a delete refused while the box is being created is repeated past the attempt count", async () => {
+  let calls = 0;
+  const cloud = fakeCloud({ hooks: { destroy: async (id, drop) => { if (++calls <= TIMING.attempts * 3) throw new Error("409"); drop(); } } });
+  expect(await fleet({ fake: cloud }, fakeR2(), { timing: { ...TIMING, deleteMs: 60_000 } }).code).toBe(0);
+  expect([...cloud.boxes.keys()]).toEqual(["foreign"]);
+});
+
+test("Daytona: a signal during create deletes the box although it first refuses and is not listed", async () => {
+  const requested = Promise.withResolvers(), release = Promise.withResolvers();
+  const real = globalThis.fetch, before = process.env.DAYTONA_TEST_KEY;
+  process.env.DAYTONA_TEST_KEY = "k";
+  let alive = false, refusals = 2;
+  globalThis.fetch = async (url, init) => {
+    if (!String(url).startsWith("https://app.daytona.io/")) return real(url, init);
+    const path = new URL(url).pathname;
+    if (init.method === "POST") {
+      requested.resolve();
+      await release.promise;
+      alive = true;
+      return Response.json({ id: "new" });
+    }
+    if (init.method === "DELETE") {
+      if (refusals-- > 0) return Response.json({ statusCode: 409 }, { status: 409 });
+      alive = false;
+      return Response.json({});
+    }
+    if (path.endsWith("/sandbox")) return Response.json({ items: [] });
+    return alive ? Response.json({ state: "creating" }) : Response.json({ statusCode: 404 }, { status: 404 });
+  };
+  try {
+    const run = fleet({ daytona: { provider: daytona("DAYTONA_TEST_KEY") } });
+    await requested.promise;
+    run.signals.emit("SIGINT");
+    release.resolve();
+    expect(await run.code).toBe(130);
+    expect(alive).toBe(false);
+  } finally {
+    globalThis.fetch = real;
+    if (before === undefined) delete process.env.DAYTONA_TEST_KEY;
+    else process.env.DAYTONA_TEST_KEY = before;
+  }
 });
 
 test("only a complete, clean shard of this build counts", () => {
