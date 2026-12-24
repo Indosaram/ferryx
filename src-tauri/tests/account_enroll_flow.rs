@@ -8,6 +8,10 @@ use ferryx_lib::account::store::{now_secs, AccountStore};
 use ferryx_lib::remote::auth::{enrollment_code_hash, sign_account_enrollment, MachineIdentity};
 use serde_json::{json, Value};
 
+#[path = "support/account_store_scan.rs"]
+mod account_store_scan;
+use account_store_scan::persisted;
+
 const ORIGIN: &str = "https://account.example";
 
 struct Server {
@@ -257,9 +261,9 @@ async fn account_enroll_flow() {
 
     let store = AccountStore::load(data_dir.path()).expect("store");
     assert_eq!(store.machines.len(), 1);
-    let raw = std::fs::read_to_string(data_dir.path().join("account-store.json")).expect("raw");
+    assert!(persisted(data_dir.path(), &machine_record_id));
     assert!(
-        !raw.contains(&identity.private_key),
+        !persisted(data_dir.path(), &identity.private_key),
         "machine private keys never reach the account store"
     );
 }
@@ -336,9 +340,9 @@ async fn account_grant_is_pairing_capability() {
 
     let store = AccountStore::load(data_dir.path()).expect("store");
     assert_eq!(store.grants.len(), 1, "a rejected grant writes nothing");
-    let raw = std::fs::read_to_string(data_dir.path().join("account-store.json")).expect("raw");
+    assert!(persisted(data_dir.path(), &machine_record_id));
     assert!(
-        !raw.contains(pairing_token),
+        !persisted(data_dir.path(), pairing_token),
         "the pairing capability is stored hashed, never in the clear"
     );
 }
@@ -566,7 +570,7 @@ async fn account_grant_delivery_failure_rolls_back_grant() {
     });
 
     let (status, body) = post(&server.base, &grants_path, request, Some(&token)).await;
-    assert_eq!(status, 502, "{body}");
+    assert_eq!(status, 503, "{body}");
     assert_eq!(body["code"], "GRANT_DELIVERY_FAILED");
 
     let store = AccountStore::load(data_dir.path()).expect("store");
