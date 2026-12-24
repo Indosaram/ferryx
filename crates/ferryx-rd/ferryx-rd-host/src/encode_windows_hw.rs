@@ -1279,6 +1279,16 @@ mod tests {
     }
 
     fn fake_encoder(frames: usize) -> (FakeEncoder, EventSender, mpsc::Receiver<&'static str>) {
+        // `tracing` remembers "nobody listens" for a log line first reached without a
+        // subscriber, which would silence `report` for the test that checks it.
+        static LISTENING: std::sync::Once = std::sync::Once::new();
+        LISTENING.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_writer(std::io::sink)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber).unwrap();
+        });
         let (event_tx, events) = mpsc::channel();
         let (log_tx, log) = mpsc::channel();
         let mut scheduler = MftScheduler::new(166_666);
@@ -1450,7 +1460,10 @@ mod tests {
         let parked = tracing::subscriber::with_default(subscriber, || {
             tear_down(encoder, Instant::now(), Duration::ZERO, &PARKED)
         });
-        parked.expect("a busy encoder must be parked").join().unwrap();
+        parked
+            .expect("a busy encoder must be parked")
+            .join()
+            .unwrap();
         assert!(!output.0.lock().unwrap().is_empty());
     }
 
@@ -1703,7 +1716,9 @@ mod tests {
         );
 
         if ever > 0 {
-            failures.push(format!("{ever} encoders were parked; a working wait parks none"));
+            failures.push(format!(
+                "{ever} encoders were parked; a working wait parks none"
+            ));
         }
         if busy.len() < MIN_BUSY {
             failures.push(format!(
@@ -1717,7 +1732,9 @@ mod tests {
         }
         let slowest = at(&busy, 100).max(at(&idle, 100));
         if slowest > MAX_TEARDOWN {
-            failures.push(format!("slowest teardown {slowest:?}, limit {MAX_TEARDOWN:?}"));
+            failures.push(format!(
+                "slowest teardown {slowest:?}, limit {MAX_TEARDOWN:?}"
+            ));
         }
         assert!(failures.is_empty(), "{failures:#?}");
         println!("STRESS TEST PASSED");
