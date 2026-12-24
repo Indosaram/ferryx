@@ -3,8 +3,7 @@ use super::{
     inventory::{AuthStatus, CredentialLease, GrantScope, HostView},
     projects,
     reachability::ReachabilityState,
-    service::{PairedHostService, ServiceError},
-};
+    service::{PairedHostService}};
 use crate::{remote::machine_protocol as m, scoped_contracts::Epoch};
 use reqwest::{Method, Url};
 use serde::{de::DeserializeOwned, Deserialize};

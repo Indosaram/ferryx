@@ -16,6 +16,7 @@ use crate::remote::protocol::RemoteActiveDesktopSelection;
 use crate::remote::state::RemoteGatewayConfig;
 use crate::session::PersistedWorkspaceSession;
 use crate::terminal::TerminalSignal;
+#[cfg(test)]
 use bytes::Bytes;
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use ferryx_foundation::runtime_paths::get_socket_path;

@@ -15,4 +15,9 @@ impl Password {
     pub fn new(value: String) -> Self {
         Self(value)
     }
+
+    /// The plaintext, for the askpass channel and its validation only.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
 }
