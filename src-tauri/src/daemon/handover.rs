@@ -1,6 +1,7 @@
 use crate::daemon::manifest::{HandoverManifest, HandoverRoute};
-use crate::daemon::server::{get_runtime_dir, DaemonLockFiles};
+use crate::daemon::instance_lock::DaemonLockFiles;
 use crate::terminal::TerminalService;
+use ferryx_foundation::runtime_paths::get_runtime_dir;
 use parking_lot::{Mutex, RwLock};
 use std::fs;
 #[cfg(unix)]

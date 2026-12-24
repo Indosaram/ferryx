@@ -91,7 +91,7 @@ impl HandoverManifest {
 }
 
 pub fn get_manifest_path() -> PathBuf {
-    crate::daemon::server::get_runtime_dir().join("handover_routes.json")
+    ferryx_foundation::runtime_paths::get_runtime_dir().join("handover_routes.json")
 }
 
 #[cfg(test)]

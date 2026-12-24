@@ -1,0 +1,191 @@
+use super::*;
+
+fn worktree(slug: &str) -> WorktreeIdentity {
+    WorktreeIdentity {
+        ws_id: "ws-declared".into(),
+        slug: slug.into(),
+    }
+}
+
+fn owner_record(workspace_id: &str, worktree: Option<WorktreeIdentity>) -> StoredSessionMeta {
+    StoredSessionMeta {
+        lineage: None,
+        spawned_agent: None,
+        machine_session: None,
+        client_request_id: format!("req-{workspace_id}"),
+        workspace_id: workspace_id.to_owned(),
+        worktree: worktree.clone(),
+        cwd: PathBuf::from("/repo"),
+        provider_claim: None,
+        spawn_fingerprint: SpawnRequestFingerprint {
+            workspace_id: workspace_id.to_owned(),
+            worktree,
+            cwd: None,
+            cols: 80,
+            rows: 24,
+            shell: None,
+            provider_claim: None,
+            startup: None,
+            requested_session_id: None,
+        },
+    }
+}
+
+fn declared(
+    workspace_id: Option<&str>,
+    worktree: Option<WorktreeIdentity>,
+    incarnation: Option<&str>,
+) -> DaemonSessionDetails {
+    let mut details =
+        DaemonSessionDetails::new(crate::daemon::protocol::DaemonSessionDetailsParams {
+            session_id: "session-owned".into(),
+            workspace_id: workspace_id.map(str::to_owned),
+            worktree,
+            cwd: Some("/repo".into()),
+            cols: 80,
+            rows: 24,
+            running: true,
+            start_sequence: None,
+            end_sequence: None,
+            last_output_age_ms: None,
+            suspended: false,
+        });
+    details.incarnation = incarnation.map(str::to_owned);
+    details
+}
+
+fn metadata() -> RwLock<SessionMetaTable> {
+    RwLock::new(SessionMetaTable::default())
+}
+
+/// The successor has no record of its own for a session it never spawned, so the record the
+/// predecessor exports is the one that must end up owning the session here.
+#[test]
+fn pane_liveness_adoption_installs_the_exported_owner_record() {
+    let metadata = metadata();
+    let record = owner_record("ws-declared", None);
+    adopt_transferred_ownership(
+        &metadata,
+        "session-owned",
+        &declared(Some("ws-declared"), None, Some("incarnation-a")),
+        Some(serde_json::to_value(&record).unwrap()),
+    )
+    .expect("an exported record that matches the declaration is adopted");
+    let installed = metadata
+        .read()
+        .get("session-owned")
+        .cloned()
+        .expect("the adopted session must have an authoritative workspace owner");
+    assert_eq!(installed.workspace_id, "ws-declared");
+    assert_eq!(installed.client_request_id, "req-ws-declared");
+}
+
+#[test]
+fn pane_liveness_adoption_refuses_a_record_from_another_workspace() {
+    let metadata = metadata();
+    let result = adopt_transferred_ownership(
+        &metadata,
+        "session-owned",
+        &declared(Some("ws-declared"), None, Some("incarnation-a")),
+        Some(serde_json::to_value(owner_record("ws-other", None)).unwrap()),
+    );
+    assert!(
+        result.is_err(),
+        "an export outside the declared workspace is refused"
+    );
+    assert!(
+        metadata.read().is_empty(),
+        "a refused session must not leave a workspace owner behind"
+    );
+}
+
+#[test]
+fn pane_liveness_adoption_refuses_a_worktree_domain_mismatch() {
+    let metadata = metadata();
+    let result = adopt_transferred_ownership(
+        &metadata,
+        "session-owned",
+        &declared(
+            Some("ws-declared"),
+            Some(worktree("main")),
+            Some("incarnation-a"),
+        ),
+        Some(
+            serde_json::to_value(owner_record("ws-declared", Some(worktree("other")))).unwrap(),
+        ),
+    );
+    assert!(
+        result.is_err(),
+        "a different worktree is a different identity domain"
+    );
+    assert!(metadata.read().is_empty());
+}
+
+#[test]
+fn pane_liveness_adoption_refuses_a_missing_owner_record() {
+    let metadata = metadata();
+    let result = adopt_transferred_ownership(
+        &metadata,
+        "session-owned",
+        &declared(Some("ws-declared"), None, Some("incarnation-a")),
+        None,
+    );
+    assert!(
+        result.is_err(),
+        "a session with no exported record cannot be owned"
+    );
+    assert!(metadata.read().is_empty());
+}
+
+#[test]
+fn pane_liveness_adoption_refuses_a_predecessor_without_an_incarnation() {
+    let metadata = metadata();
+    let result = adopt_transferred_ownership(
+        &metadata,
+        "session-owned",
+        &declared(Some("ws-declared"), None, None),
+        Some(serde_json::to_value(owner_record("ws-declared", None)).unwrap()),
+    );
+    assert!(
+        result.is_err(),
+        "an unprovable incarnation is not an identity domain"
+    );
+    assert!(metadata.read().is_empty());
+}
+
+#[test]
+fn pane_liveness_adoption_refuses_a_declaration_without_a_workspace_owner() {
+    let metadata = metadata();
+    let result = adopt_transferred_ownership(
+        &metadata,
+        "session-owned",
+        &declared(None, None, Some("incarnation-a")),
+        Some(serde_json::to_value(owner_record("ws-declared", None)).unwrap()),
+    );
+    assert!(
+        result.is_err(),
+        "a session with no declared workspace owner cannot be adopted"
+    );
+    assert!(metadata.read().is_empty());
+}
+
+/// Relinquishing a session hands it back to the predecessor; keeping the installed record would
+/// leave this daemon claiming a workspace it does not own.
+#[test]
+fn pane_liveness_relinquished_sessions_lose_their_installed_ownership() {
+    let metadata = metadata();
+    for session in ["session-a", "session-b"] {
+        adopt_transferred_ownership(
+            &metadata,
+            session,
+            &declared(Some("ws-declared"), None, Some("incarnation-a")),
+            Some(serde_json::to_value(owner_record("ws-declared", None)).unwrap()),
+        )
+        .unwrap();
+    }
+    assert_eq!(metadata.read().len(), 2);
+    release_adopted_ownership(&metadata, &["session-a".to_string()]);
+    let remaining = metadata.read();
+    assert!(!remaining.contains_key("session-a"));
+    assert!(remaining.contains_key("session-b"));
+}

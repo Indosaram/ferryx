@@ -10,8 +10,9 @@ use crate::daemon::protocol::{
     LocalSplitEnvelope, PreparedLocalSplit, SplitDelivery, SplitIdentity, SplitOperationResult,
     LOCAL_SPLIT_LIFECYCLE_CAPABILITY, LOCAL_SPLIT_VALIDITY_MS,
 };
-use crate::daemon::server::{get_socket_path, validate_runtime_socket_path};
+use crate::daemon::runtime_fs::validate_runtime_socket_path;
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
+use ferryx_foundation::runtime_paths::get_socket_path;
 use crate::remote::auth::{DeviceInfo, DevicePermission};
 use crate::remote::protocol::RemoteActiveDesktopSelection;
 use crate::remote::state::RemoteGatewayConfig;
@@ -1451,7 +1452,7 @@ where
 /// machine has no daemon", which is a real failure worth a non-zero exit and a supervisor restart.
 #[cfg(unix)]
 pub async fn endpoint_owner_pid() -> Option<u32> {
-    endpoint_owner_pid_at(&crate::daemon::server::get_socket_path()).await
+    endpoint_owner_pid_at(&ferryx_foundation::runtime_paths::get_socket_path()).await
 }
 
 /// [`endpoint_owner_pid`] against an explicit socket path, so the probe is testable without a
@@ -1486,7 +1487,7 @@ pub async fn endpoint_owner_pid_at(socket_path: &Path) -> Option<u32> {
 
 #[cfg(not(unix))]
 pub async fn endpoint_owner_pid() -> Option<u32> {
-    endpoint_owner_pid_at(&crate::daemon::server::get_socket_path()).await
+    endpoint_owner_pid_at(&ferryx_foundation::runtime_paths::get_socket_path()).await
 }
 
 /// [`endpoint_owner_pid`] against an explicit `daemon.port` path on Windows/non-Unix, using the
@@ -1684,7 +1685,7 @@ fn read_transport_token_at(path: &Path) -> Option<String> {
 /// is rejected by the daemon exactly like a wrong one.
 #[cfg(not(unix))]
 pub(crate) fn read_transport_token() -> Option<String> {
-    read_transport_token_at(&crate::daemon::server::get_transport_token_path())
+    read_transport_token_at(&crate::daemon::runtime_fs::get_transport_token_path())
 }
 
 /// Unix authenticates the transport by socket ownership and mode, so it presents no token and
@@ -3459,7 +3460,7 @@ where
 /// Stages this executable's daemon runtime (todo 3) for a RequestUpgrade.
 pub(crate) async fn stage_own_runtime(
 ) -> Result<crate::daemon::runtime_stage::StagedRuntime, String> {
-    let root = crate::daemon::server::daemon_runtime_root()
+    let root = crate::daemon::runtime_fs::daemon_runtime_root()
         .ok_or_else(|| "Cannot determine the daemon runtime directory".to_string())?;
     let exe =
         std::env::current_exe().map_err(|e| format!("Failed to get current exe path: {e}"))?;
@@ -5304,7 +5305,7 @@ impl DaemonClient {
         self.socket_path
             .parent()
             .map(Path::to_path_buf)
-            .unwrap_or_else(crate::daemon::server::get_runtime_dir)
+            .unwrap_or_else(ferryx_foundation::runtime_paths::get_runtime_dir)
     }
 
     pub fn epoch(&self) -> Option<u64> {
@@ -5335,7 +5336,7 @@ impl DaemonClient {
         path: &Path,
         expected_uid: libc::uid_t,
     ) -> Result<(), IpcError> {
-        crate::daemon::server::validate_runtime_socket_path_for_uid(path, expected_uid)
+        crate::daemon::runtime_fs::validate_runtime_socket_path_for_uid(path, expected_uid)
             .map_err(daemon_socket_trust_error)
     }
 
@@ -5462,7 +5463,7 @@ impl DaemonClient {
         let own_exe = std::env::current_exe().ok();
         let own_mtime = own_exe
             .as_ref()
-            .and_then(|exe| crate::daemon::server::get_file_mtime_ms(exe));
+            .and_then(|exe| ferryx_foundation::runtime_paths::get_file_mtime_ms(exe));
 
         if !should_request_upgrade(
             daemon_version.as_deref(),
@@ -5713,8 +5714,8 @@ impl DaemonClient {
             // instead of reporting it busy, until it is upgraded.
             #[cfg(unix)]
             if self.socket_path == get_socket_path() {
-                if let Some(legacy) = crate::daemon::server::legacy_owner_socket_path() {
-                    if crate::daemon::server::validate_runtime_socket_path(&legacy).is_ok() {
+                if let Some(legacy) = crate::daemon::runtime_fs::legacy_owner_socket_path() {
+                    if crate::daemon::runtime_fs::validate_runtime_socket_path(&legacy).is_ok() {
                         return Self::connect_socket(&legacy).await;
                     }
                 }
@@ -11316,7 +11317,7 @@ mod tests {
             .open(dir.path().join("daemon.lock"))
             .unwrap();
         let _held =
-            crate::daemon::server::DaemonLockFile::try_lock(lock).expect("take the daemon lock");
+            crate::daemon::instance_lock::DaemonLockFile::try_lock(lock).expect("take the daemon lock");
         let pid = std::process::id();
         let start_time = owner_admission::process_start_time(pid).expect("own start time");
         owner_admission::write_record_atomic(
