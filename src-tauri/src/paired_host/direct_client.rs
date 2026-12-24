@@ -394,21 +394,22 @@ mod tests {
                 Json, Router,
             };
 
-            let relay_gateway = Router::new().route(
-                "/api/v1/remote-desktop/pair",
-                post(|| async { Json(serde_json::json!({ "transport": "relay" })) }),
-            )
-            .route(
-                "/api/v1/direct/offer",
-                post(|headers: axum::http::HeaderMap| async move {
-                    assert_eq!(headers["authorization"], "Bearer rd-bearer");
-                    let code = super::super::direct_connect::DIRECT_SYMMETRIC_NAT_CODE;
-                    (
-                        axum::http::StatusCode::CONFLICT,
-                        Json(serde_json::json!({ "error": { "code": code } })),
-                    )
-                }),
-            );
+            let relay_gateway = Router::new()
+                .route(
+                    "/api/v1/remote-desktop/pair",
+                    post(|| async { Json(serde_json::json!({ "transport": "relay" })) }),
+                )
+                .route(
+                    "/api/v1/direct/offer",
+                    post(|headers: axum::http::HeaderMap| async move {
+                        assert_eq!(headers["authorization"], "Bearer rd-bearer");
+                        let code = super::super::direct_connect::DIRECT_SYMMETRIC_NAT_CODE;
+                        (
+                            axum::http::StatusCode::CONFLICT,
+                            Json(serde_json::json!({ "error": { "code": code } })),
+                        )
+                    }),
+                );
             let relay = crate::paired_host::test_e2e_relay::MockE2eRelay::spawn_with_relay_delay(
                 "rd-host",
                 relay_gateway,

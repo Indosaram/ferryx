@@ -324,10 +324,11 @@ impl RelayProcess {
             "FERRYX_RELAY_DATA_DIR",
             "FERRYX_RELAY_MACHINE_TOKENS",
             "FERRYX_RELAY_PORT",
-            "RUST_LOG",
         ] {
             command.env_remove(name);
         }
+        // The relay announces its listener at this level.
+        command.env("RUST_LOG", "info");
         match self.session_secs {
             Some(seconds) => command.env("FERRYX_TEST_RELAY_SESSION_SECS", seconds.to_string()),
             None => command.env_remove("FERRYX_TEST_RELAY_SESSION_SECS"),

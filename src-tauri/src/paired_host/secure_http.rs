@@ -1748,8 +1748,12 @@ pub async fn shared_request(
             {
                 Ok(response) => return Ok(response),
                 Err((error, reached)) if error.code == "HOST_UNAVAILABLE" => {
-                    let evicted =
-                        relay_mux::evict_dead_slot(lane, target.host_id, target.generation, slot_id);
+                    let evicted = relay_mux::evict_dead_slot(
+                        lane,
+                        target.host_id,
+                        target.generation,
+                        slot_id,
+                    );
                     mark_direct_disconnected_if_evicted(target.host_id, path, evicted);
                     if may_replay(idempotent, reached) {
                         // One fresh mux dial (or fresh channel when the mux stayed alive and only
@@ -1774,7 +1778,12 @@ pub async fn shared_request(
                                     {
                                         Ok(response) => return Ok(response),
                                         Err((error, sent)) if error.code == "HOST_UNAVAILABLE" => {
-                                            let evicted = relay_mux::evict_dead_slot(lane, target.host_id, target.generation, fresh_slot_id);
+                                            let evicted = relay_mux::evict_dead_slot(
+                                                lane,
+                                                target.host_id,
+                                                target.generation,
+                                                fresh_slot_id,
+                                            );
                                             mark_direct_disconnected_if_evicted(
                                                 target.host_id,
                                                 fresh_path,
@@ -1941,8 +1950,12 @@ pub async fn open_secure_websocket_with_path(
                     return Err(websocket_upgrade_error(error));
                 }
                 _ if reused => {
-                    let evicted =
-                        relay_mux::evict_dead_slot(lane, target.host_id, target.generation, slot_id);
+                    let evicted = relay_mux::evict_dead_slot(
+                        lane,
+                        target.host_id,
+                        target.generation,
+                        slot_id,
+                    );
                     mark_direct_disconnected_if_evicted(target.host_id, path, evicted);
                     if let OpenChannelOutcome::Stream {
                         stream,
@@ -1967,12 +1980,22 @@ pub async fn open_secure_websocket_with_path(
                                 Err(websocket_upgrade_error(error))
                             }
                             Err(_) => {
-                                let evicted = relay_mux::evict_dead_slot(lane, target.host_id, target.generation, retry_slot_id);
+                                let evicted = relay_mux::evict_dead_slot(
+                                    lane,
+                                    target.host_id,
+                                    target.generation,
+                                    retry_slot_id,
+                                );
                                 mark_direct_disconnected_if_evicted(target.host_id, path, evicted);
                                 Err(ClientError::local("TIMEOUT"))
                             }
                             Ok(Err(error)) => {
-                                let evicted = relay_mux::evict_dead_slot(lane, target.host_id, target.generation, retry_slot_id);
+                                let evicted = relay_mux::evict_dead_slot(
+                                    lane,
+                                    target.host_id,
+                                    target.generation,
+                                    retry_slot_id,
+                                );
                                 mark_direct_disconnected_if_evicted(target.host_id, path, evicted);
                                 Err(websocket_upgrade_error(error))
                             }
@@ -1980,14 +2003,22 @@ pub async fn open_secure_websocket_with_path(
                     }
                 }
                 Err(_) => {
-                    let evicted =
-                        relay_mux::evict_dead_slot(lane, target.host_id, target.generation, slot_id);
+                    let evicted = relay_mux::evict_dead_slot(
+                        lane,
+                        target.host_id,
+                        target.generation,
+                        slot_id,
+                    );
                     mark_direct_disconnected_if_evicted(target.host_id, path, evicted);
                     return Err(ClientError::local("TIMEOUT"));
                 }
                 Ok(Err(error)) => {
-                    let evicted =
-                        relay_mux::evict_dead_slot(lane, target.host_id, target.generation, slot_id);
+                    let evicted = relay_mux::evict_dead_slot(
+                        lane,
+                        target.host_id,
+                        target.generation,
+                        slot_id,
+                    );
                     mark_direct_disconnected_if_evicted(target.host_id, path, evicted);
                     return Err(websocket_upgrade_error(error));
                 }

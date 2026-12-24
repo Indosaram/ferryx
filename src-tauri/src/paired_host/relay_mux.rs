@@ -899,8 +899,9 @@ where
         >,
     >,
 {
-    let outcome = open_channel_in_inner_epoch(lane.registry(), key.clone(), mux_enabled(), None, dial)
-        .await?;
+    let outcome =
+        open_channel_in_inner_epoch(lane.registry(), key.clone(), mux_enabled(), None, dial)
+            .await?;
     let dialed = matches!(outcome, OpenChannelOutcome::Stream { reused: false, .. });
     if lane == MuxLane::Bulk && dialed {
         tokio::spawn(close_when_idle(lane.registry(), key));
