@@ -168,6 +168,34 @@ release that contains the daemon ws-bridge commit (`fbc6c8020`) and the batched-
 (`bd74c2674`), followed by each user's normal daemon rolling handover. Until then every released
 daemon keeps the duplex bridge. Never force a daemon restart to speed this up.
 
+## Paired-host connections that survive a drop
+
+Code: `src-tauri/src/remote/resume_pipe.rs`, `src-tauri/src/remote/relay_mux.rs`,
+`src-tauri/src/paired_host/resume_link.rs`, `src-tauri/src/paired_host/relay_mux.rs`.
+
+A desktop or CLI client carries all requests to a paired host as channels of one multiplexed
+connection. With `FXMUX2` that multiplexer runs on a byte stream that outlives its connection:
+
+- **Negotiation.** The client's first frame asks for `FXMUX2`. A host that predates it refuses, and
+  the client uses `FXMUX1` with that host for 10 minutes before asking again. The relay only sees
+  ciphertext and needs no change.
+- **Drop.** Each side keeps up to 4 MiB of unacknowledged bytes. After a close, a relay restart or
+  a network change the client dials again, both ends exchange positions, and only the missing
+  bytes are sent. Terminals, exec streams and requests in flight continue; nothing is lost or
+  repeated.
+- **Limits.** The client gives up after 25 s without a connection and the host frees a detached
+  stream after 45 s. A host keeps at most 64 detached or attached streams, 32 per device. After a
+  host restart the stream is unknown and its channels end as before.
+- **Silent path.** A connection with open channels is pinged after 2 s of silence. When nothing at
+  all arrives for 3 s after something was sent, the client dials a replacement next to the current
+  connection.
+- **Admission.** Every reattach is a new relay session with the usual suspension, licensing and
+  revocation checks.
+
+Transfers (`exec`, file contents, socket forwards) use a second connection of the same kind, so
+they do not queue in front of typing. It is opened on first use and closed after 60 s without a
+channel.
+
 ## Compatibility matrix
 
 Mixed versions are the normal state. Every new path switches on only when both sides advertise
@@ -187,6 +215,9 @@ it.
 | 2 | new | new | any | Frame splice |
 | 2 | new, `FERRYX_RELAY_WS_SPLICE=0` | new | any | Duplex bridge |
 | 2 | new | new, `FERRYX_RELAY_WS_BRIDGE=0` | any | No capability: duplex bridge |
+| `FXMUX2` | any | old | new | Refused once: `FXMUX1`, a drop ends its channels as before |
+| `FXMUX2` | any | new | old | `FXMUX1` as before |
+| `FXMUX2` | any | new | new | Channels survive a drop |
 | 1 QUIC | any | old host | new desktop client | No `directOfferV2`: v1 offer as before |
 | 1 QUIC | any | new host | old desktop client | v1 offer accepted as before |
 | 1 QUIC | any | new host, `FERRYX_DIRECT_OFFER_V2=0` | new | v1 only: capability absent, a v2 offer is refused with `404` |
@@ -219,6 +250,8 @@ the feature on. What turns it off differs:
 | `FERRYX_RELAY_STREAM_HTTP` | relay | `0` restores fully buffered proxied responses | per request |
 | `FERRYX_RELAY_WS_SPLICE` | relay | `0` keeps every browser bridge on the duplex path | per browser session |
 | `FERRYX_RELAY_WS_BRIDGE` | daemon | `0` stops advertising `wsBridgeV1` and `wsBridgeV2` | at each control connect |
+| `FERRYX_RELAY_MUX_RESUME` | client or daemon | `0` offers and serves `FXMUX1` only on that side | per connection |
+| `FERRYX_RELAY_MUX` | client | `0` opens one relay session per request, without a multiplexer | per request |
 | `FERRYX_DIRECT_OFFER_V2` | daemon (host) and desktop client | `0`: the host drops `directOfferV2`/`directNatClass` and refuses v2 offers; the client sends v1 | per offer / capabilities read |
 | `FERRYX_DIRECT_WEBRTC` | daemon (host) | `0` drops `directWebRtcV1`/`stunServers` and refuses `POST /api/v1/direct/webrtc/offer` with `404` | per request |
 | `ferryx.remote.directPath` (app storage) | mobile app | `0` keeps the account connection on the relay; set from the route selector (Auto / Relay) next to the route chip | on change, applied to the live connection |
@@ -320,6 +353,14 @@ section 2.2). Re-gate M6 with a paired design and more runs rather than a single
 The rollback drill (`task-9-relay-perf-wave2-rollback.json`) ran the identical binary with both
 relay switches set: responses were buffered again (identity TTFB 940 ms, a truncated body
 answered with `502`) and 5 of 5 bridges took the duplex path.
+
+## Bad-network bench
+
+`scripts/relay-perf/netem.sh` with `src-tauri/examples/relay_path_quality.rs` runs client, relay
+and host in separate network namespaces with 30 ms added each way per leg and 0, 2, 5 or 10
+percent loss, and measures typing, bulk transfer, desktop-like datagrams and recovery after a
+fault. Its header documents the options. Results on the current code and the QUIC decision they
+led to are in [relay-quic-decision.md](relay-quic-decision.md).
 
 ## Harness
 

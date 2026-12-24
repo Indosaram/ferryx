@@ -31,6 +31,15 @@ one attempt per route epoch). If the direct route drops, new attaches fall back 
 the relay. The desktop machine list shows the current route of each paired host as a
 `Direct` or `Relay` chip; an older daemon that does not report routes shows no chip.
 
+A direct route must be about as fast as the relay to be used. Before live traffic moves, both
+are timed with mux pings, and the direct route is refused when its median round trip is above
+both 1.25 times the relay's and the relay's plus 10 ms. A refusal is counted as the failure
+`slowerThanRelay` and backs off like any other failed attempt.
+
+When this machine changes network, the client notices within about 2 s by asking the OS which
+source address it would use (no packet is sent), and redials instead of waiting for the old
+connection to time out.
+
 An account-enrolled host only admits direct offers while it holds a valid signed
 account lease, so a suspended or over-limit account stays on the relay.
 
@@ -178,6 +187,10 @@ Code: `src-tauri/src/paired_host/direct_wire.rs`, `src-tauri/src/paired_host/dir
   `ferryx-direct-v1` and the certificate pinning are unchanged, and the trust model above
   applies to v2 exactly as to v1.
 
+- **Signalling.** The capabilities read and the offer (v1 and v2) go through the paired host's
+  end-to-end encrypted tunnel. The relay refuses plaintext host requests, so a pairing without the
+  machine's attach key cannot negotiate a direct route through it.
+
 ## NAT classification
 
 One UDP socket asks two STUN servers for its mapped address and compares the full `ip:port`
@@ -253,6 +266,27 @@ Reasons the route is the relay: `disabled`, `webrtc_unavailable`, `unsupported`,
 `attach_failed`). For QA, the current route, reason and counters are published as
 `window.__ferryxRouteStats`.
 
+## Remote desktop media path
+
+Code: `crates/ferryx-rd/ferryx-rd-app/src/direct_path.rs`,
+`crates/ferryx-rd/ferryx-rd-host/src/direct_path.rs`.
+
+Remote desktop starts on the tunnel and may then move its UDP media to a direct address. When
+both ends advertise `DIRECT_PATH_ECHO`, the client decides from measurements:
+
+- Every candidate address is echoed for 1.4 s, every 100 ms. One with fewer than 7 replies is out;
+  the lowest median round trip wins. A reply counts only when it comes from the address that was
+  asked.
+- The winner is used only when it is at most 1.25 times the tunnel's round trip, or at most 10 ms
+  more. Without a tunnel sample it must be at most 150 ms.
+- On the direct path the client sends one echo a second. Media returns to the tunnel after 3
+  missed echoes with nothing else received, after 6 missed echoes in any case, or after 10 s
+  with the median reply above twice the tunnel's round trip plus 20 ms.
+- After a return the next offer waits 60 s, then 300 s, then 900 s.
+
+With an older peer the previous rules apply: the path is verified by received media alone.
+`FERRYX_RD_DIRECT_PATH=0` keeps the media on the tunnel.
+
 ## Account lease, session lifetime and suspension
 
 - **Admission.** On an account-enrolled host, both offer routes (`/api/v1/direct/offer` and
@@ -275,12 +309,12 @@ current route (client side) and recent RTT samples with p50/p95. It keeps machin
 never an address. The daemon answers `DaemonRequest::DirectPathStatus` from it.
 
 Failure and skip reasons: `unsupported`, `untrusted`, `transport`, `timeout`, `suspended`,
-`capacity`, `refused`, `symmetric_nat`.
+`capacity`, `refused`, `symmetric_nat`, `slowerThanRelay`.
 
 | Command | Effect |
 |---|---|
 | `ferryx-cli direct status [--json]` | Prints the daemon's live direct-path metrics |
-| `ferryx-cli direct probe --machine <id> --route <relay\|direct> [--samples <n>]` | Times `GET /api/v1/capabilities` on exactly the named route and prints `{p50_ms, p95_ms, samples, route}`; never falls back to the other route. `--samples` defaults to 20 (1 to 1000) |
+| `ferryx-cli direct probe --machine <id> --route <relay\|direct> [--samples <n>]` | Times `GET /api/v1/capabilities` on exactly the named route and prints `{p50_ms, p95_ms, samples, route}`; never falls back to the other route. `--samples` defaults to 20 (1 to 1000). A relay probe also prints `clientRelayMs` (this machine to the relay, timed on `/healthz`), `endToEndMs` and the derived `relayHostMs`, each with p50 and p95 |
 | `ferryx-cli direct nat [--json]` | Classifies this machine's NAT: `{servers, mapped_v4, mapping, udp_out}` with `udp_out` `ok` or `blocked` |
 
 Output is JSON (pretty-printed unless `--json`). Exit codes: 0 done, 2 usage, 3 the probed route
@@ -294,6 +328,7 @@ failure.
 | `FERRYX_DIRECT_OFFER_V2` | daemon (host) and desktop client | `0`: v1 offers only on that side |
 | `FERRYX_DIRECT_WEBRTC` | daemon (host) | `0`: no `directWebRtcV1`, offers refused with `404` |
 | `FERRYX_DIRECT_AUTO_TRUST` | either machine | `0`: no account-attested pinning (above) |
+| `FERRYX_RD_DIRECT_PATH` | remote desktop client | `0`: remote desktop media stays on the tunnel |
 | `ferryx.remote.directPath` | mobile app storage | `0`: the account connection stays on the relay |
 
 Each is read at use time. `FERRYX_DIRECT_OFFER_V2` and `FERRYX_DIRECT_WEBRTC` turn off on `0`
