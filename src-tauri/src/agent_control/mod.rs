@@ -11,7 +11,7 @@
 //! 3 not found / not running / no daemon, 4 refused, 5 other or unknown outcome.
 
 use ferryx_remote_chat::types::ReferencePromptAnswer;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::Value;
 
 pub use ferryx_agent_control_proto::{
