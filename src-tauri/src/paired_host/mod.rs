@@ -16,7 +16,7 @@ pub mod inventory;
 pub mod platform_view;
 pub mod projects;
 pub mod reachability;
-pub mod relay_mux;
+pub use ferryx_paired_host::relay_mux;
 pub mod secure_http;
 pub mod service;
 pub mod socket_forward;

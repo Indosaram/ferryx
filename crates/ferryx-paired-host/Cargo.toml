@@ -14,8 +14,10 @@ test-support = []
 
 [dependencies]
 # Same versions and features src-tauri already resolves.
+ferryx-attach-core = { path = "../ferryx-attach-core" }
 ferryx-daemon-protocol = { path = "../ferryx-daemon-protocol" }
 ferryx-foundation = { path = "../ferryx-foundation" }
+ferryx-remote-core = { path = "../ferryx-remote-core" }
 base64 = "0.23"
 bytes = "1.12"
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
@@ -38,7 +40,9 @@ uuid = { version = "1.26", features = ["v4"] }
 
 [dev-dependencies]
 axum = { version = "0.8", features = ["ws"] }
+ferryx-remote-core = { path = "../ferryx-remote-core", features = ["test-support"] }
 tempfile = "3.17"
 tokio = { version = "1.53", features = ["test-util"] }
+x25519-dalek = { version = "2.0.1", features = ["static_secrets"] }
 
 [workspace]

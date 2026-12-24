@@ -5,9 +5,9 @@
 //! coalesce onto one dial; an older daemon that answers HTTP 400 to `FXMUX1` is remembered per
 //! `(host_id, generation)` and falls back to the legacy one-session-per-stream path.
 
-use super::client::ClientError;
+use crate::client_error::ClientError;
 use super::path_select::AttachPath;
-use crate::remote::relay_mux::{
+use ferryx_remote_core::relay_mux::{
     MuxHandshakeError, RelayMuxClient, RelayMuxStream, RELAY_MUX_PING_INTERVAL,
     RELAY_MUX_SILENCE_LIMIT,
 };
@@ -22,12 +22,12 @@ use tokio::sync::watch;
 const TRANSIENT_LEGACY_PIN: Duration = Duration::from_secs(60);
 
 /// Initial cooldown after a `Relay` mux is established before trying to promote to a faster path.
-pub(crate) const RELAY_PROMOTE_BASE: Duration = Duration::from_secs(30);
+pub const RELAY_PROMOTE_BASE: Duration = Duration::from_secs(30);
 /// Upper bound on the exponential backoff between failed promotion attempts.
-pub(crate) const RELAY_PROMOTE_MAX: Duration = Duration::from_secs(300);
+pub const RELAY_PROMOTE_MAX: Duration = Duration::from_secs(300);
 
 /// Cooldown before the next promotion attempt (`30s, 60s, 120s, 240s, 300s`).
-pub(crate) fn promote_backoff(failures: u32) -> Duration {
+pub fn promote_backoff(failures: u32) -> Duration {
     let shift = failures.min(4);
     (RELAY_PROMOTE_BASE * (1u32 << shift)).min(RELAY_PROMOTE_MAX)
 }
@@ -155,7 +155,7 @@ impl PromotePermit {
         self.finish_at(outcome, Instant::now())
     }
 
-    pub(crate) fn finish_at(
+    pub fn finish_at(
         mut self,
         outcome: Option<(Arc<RelayMuxClient>, AttachPath)>,
         now: Instant,
@@ -899,7 +899,7 @@ fn finish_dial_outcome(outcome: DialOutcome) -> Result<OpenChannelOutcome, Clien
 }
 
 pub async fn handshake_stream<S>(
-    secure: crate::remote::attach_crypto::SecureStream<S>,
+    secure: ferryx_attach_core::crypto::SecureStream<S>,
 ) -> Result<Arc<RelayMuxClient>, MuxHandshakeError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
