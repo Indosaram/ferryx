@@ -1,14 +1,14 @@
 use super::*;
 use serde_json::{json, Value};
 
-const WAIT: Duration = Duration::from_secs(20);
+pub(super) const WAIT: Duration = Duration::from_secs(20);
 const NODE_ORIGIN: &str = "https://node-1.relay.test";
 
-type RelaySocket = tokio_tungstenite::WebSocketStream<TcpStream>;
+pub(super) type RelaySocket = tokio_tungstenite::WebSocketStream<TcpStream>;
 
 /// What this test process logs on its own thread.
 #[derive(Clone, Default)]
-struct Log(Arc<parking_lot::Mutex<Vec<u8>>>);
+pub(super) struct Log(Arc<parking_lot::Mutex<Vec<u8>>>);
 
 impl std::io::Write for Log {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -22,7 +22,7 @@ impl std::io::Write for Log {
 }
 
 impl Log {
-    fn capture(&self) -> tracing::subscriber::DefaultGuard {
+    pub(super) fn capture(&self) -> tracing::subscriber::DefaultGuard {
         let log = self.clone();
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
@@ -32,19 +32,19 @@ impl Log {
         tracing::subscriber::set_default(subscriber)
     }
 
-    fn take(&self) -> String {
+    pub(super) fn take(&self) -> String {
         String::from_utf8(std::mem::take(&mut *self.0.lock())).unwrap()
     }
 }
 
 /// The relay side of one control connection, with the capabilities the daemon advertised.
-struct Relay {
-    socket: RelaySocket,
-    advertised: Option<String>,
+pub(super) struct Relay {
+    pub(super) socket: RelaySocket,
+    pub(super) advertised: Option<String>,
 }
 
 impl Relay {
-    async fn accept(listener: &tokio::net::TcpListener, offered: &[&str]) -> Self {
+    pub(super) async fn accept(listener: &tokio::net::TcpListener, offered: &[&str]) -> Self {
         let (tcp, _) = tokio::time::timeout(WAIT, listener.accept())
             .await
             .unwrap()
@@ -78,14 +78,14 @@ impl Relay {
         relay
     }
 
-    async fn send(&mut self, frame: &Value) {
+    pub(super) async fn send(&mut self, frame: &Value) {
         self.socket
             .send(Message::Text(frame.to_string().into()))
             .await
             .unwrap();
     }
 
-    async fn next_json(&mut self) -> Value {
+    pub(super) async fn next_json(&mut self) -> Value {
         loop {
             let frame = tokio::time::timeout(WAIT, self.socket.next())
                 .await
@@ -100,7 +100,7 @@ impl Relay {
 
     /// Returns once the daemon has read everything sent before, and proves that it sent no text
     /// frame meanwhile.
-    async fn quiet_barrier(&mut self) {
+    pub(super) async fn quiet_barrier(&mut self) {
         let mark = uuid::Uuid::new_v4().to_string();
         let ping = Message::Ping(mark.clone().into_bytes().into());
         self.socket.send(ping).await.unwrap();
@@ -117,7 +117,7 @@ impl Relay {
     }
 }
 
-fn route(node_id: &str, origin: &str, route_epoch: u64) -> HomeRoute {
+pub(super) fn route(node_id: &str, origin: &str, route_epoch: u64) -> HomeRoute {
     HomeRoute {
         node_id: node_id.into(),
         origin: origin.into(),
@@ -125,13 +125,13 @@ fn route(node_id: &str, origin: &str, route_epoch: u64) -> HomeRoute {
     }
 }
 
-fn announcement(node_id: &str, origin: &str, route_epoch: u64) -> Value {
+pub(super) fn announcement(node_id: &str, origin: &str, route_epoch: u64) -> Value {
     json!({
         "type": "homeRelayV1", "nodeId": node_id, "origin": origin, "routeEpoch": route_epoch,
     })
 }
 
-async fn listener() -> (tokio::net::TcpListener, String) {
+pub(super) async fn listener() -> (tokio::net::TcpListener, String) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     (listener, origin)
@@ -148,12 +148,12 @@ fn serve(client: &RelayClient) -> tokio::task::JoinSet<()> {
     session
 }
 
-fn client(relay_url: &str) -> RelayClient {
+pub(super) fn client(relay_url: &str) -> RelayClient {
     RelayClient::with_identity(relay_url, test_identity(), LOCAL_GATEWAY_ADDR)
 }
 
 #[tokio::test]
-async fn the_released_client_does_not_advertise_the_home_relay() {
+async fn a_client_that_follows_no_route_does_not_advertise_the_home_relay() {
     let (listener, origin) = listener().await;
     let _session = serve(&client(&origin));
     let mut relay = Relay::accept(&listener, &[HOME_RELAY_CAPABILITY]).await;

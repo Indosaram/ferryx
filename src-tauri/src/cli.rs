@@ -4856,6 +4856,15 @@ fn render_remote_live_status(remote: &RemoteLiveStatus) -> String {
     if let Some(error) = &health.relay_last_error {
         text.push_str(&format!(" relayLastError={error:?}"));
     }
+    if let (Some(node), Some(epoch)) = (&health.relay_home_node, health.relay_route_epoch) {
+        text.push_str(&format!(" relayHomeNode={node} relayRouteEpoch={epoch}"));
+        let state = match health.relay_home_state {
+            Some(crate::remote::protocol::HomeRelayState::Home) => "home",
+            Some(crate::remote::protocol::HomeRelayState::Fallback) => "fallback",
+            None => "connecting",
+        };
+        text.push_str(&format!(" relayHomeState={state}"));
+    }
     if let (Some(url), Some(source)) = (&remote.relay_url, remote.relay_url_source) {
         text.push_str(&format!(" relayUrl={url} relayUrlSource={source}"));
     }
@@ -8508,6 +8517,38 @@ mod tests {
             relay_activation_message(&activation("running", "https://relay.example/"), origin),
             live
         );
+    }
+
+    #[test]
+    fn remote_status_text_names_the_home_relay_client_route() {
+        use crate::remote::protocol::HomeRelayState;
+        let text = |node: Option<&str>, state| {
+            render_remote_live_status(&RemoteLiveStatus {
+                daemon: "running",
+                mode: crate::remote::RemoteNetworkMode::Relay,
+                relay_connected: Some(true),
+                relay_health: crate::remote::relay_client::RelayControlHealth {
+                    relay_home_node: node.map(str::to_owned),
+                    relay_route_epoch: node.map(|_| 7),
+                    relay_home_state: state,
+                    ..Default::default()
+                },
+                relay_url: None,
+                relay_url_source: None,
+            })
+        };
+        let unrouted = "daemon=running mode=relay relayConnected=true";
+        assert_eq!(text(None, None), unrouted);
+        for (state, name) in [
+            (Some(HomeRelayState::Home), "home"),
+            (Some(HomeRelayState::Fallback), "fallback"),
+            (None, "connecting"),
+        ] {
+            assert_eq!(
+                text(Some("node-1"), state),
+                format!("{unrouted} relayHomeNode=node-1 relayRouteEpoch=7 relayHomeState={name}")
+            );
+        }
     }
 
     #[test]
