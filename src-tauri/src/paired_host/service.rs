@@ -76,18 +76,21 @@ mod native_transport_tests {
                 }
             }),
         );
-        let exchange: crate::paired_host::test_e2e_relay::ExchangeHook =
-            std::sync::Arc::new(|input| {
+        let exchange: crate::paired_host::test_e2e_relay::ExchangeHook = std::sync::Arc::new(
+            |input| {
                 // The real direct gateway deserializes `PairExchangeRequest`, whose field is
                 // `code`; a fixture that reads `pin` let a mismatch in the client ship.
-                let pin = input["code"].as_str().expect("direct gateway requires code");
+                let pin = input["code"]
+                    .as_str()
+                    .expect("direct gateway requires code");
                 let machine = if pin == "other" { "b" } else { "a" };
                 (
                     pin.to_owned(),
                     machine.to_owned(),
                     json!({"id":"fixture", "name":"fixture", "permission":"control", "accessScope":"machine", "createdAt":1, "lastSeenAt":1}),
                 )
-            });
+            },
+        );
         let relay = crate::paired_host::test_e2e_relay::MockE2eRelay::spawn_with_exchange(
             "a", exchange, gateway,
         )

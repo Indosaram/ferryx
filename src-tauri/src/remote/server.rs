@@ -14020,11 +14020,9 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         )
         .route(
             "/api/v1/resources/processes/kill",
-            post(super::resources_api::kill_process).layer(
-                axum::extract::DefaultBodyLimit::max(
-                    super::machine_protocol::MACHINE_JSON_MAX_BYTES,
-                ),
-            ),
+            post(super::resources_api::kill_process).layer(axum::extract::DefaultBodyLimit::max(
+                super::machine_protocol::MACHINE_JSON_MAX_BYTES,
+            )),
         )
         .route("/api/v1/themes", get(super::theme_api::list_themes))
         .route(

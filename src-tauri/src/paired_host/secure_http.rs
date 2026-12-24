@@ -968,8 +968,7 @@ async fn establish_stream_with_path(
                     .await
                     .map_err(|cause| {
                         if path == AttachPath::Direct {
-                            if let (Some(hid), Some(epoch)) =
-                                (host_id_bg.as_deref(), direct_epoch)
+                            if let (Some(hid), Some(epoch)) = (host_id_bg.as_deref(), direct_epoch)
                             {
                                 super::direct_route::GLOBAL_DIRECT_ROUTES.mark_disconnected(
                                     hid,
