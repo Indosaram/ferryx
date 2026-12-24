@@ -36,7 +36,7 @@ const GATE = {
   clippy: "cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets --all-features",
   check: "cargo check --locked --manifest-path src-tauri/Cargo.toml --features server",
   fmt: 'bad=0; for m in src-tauri/Cargo.toml crates/*/Cargo.toml; do cargo fmt --manifest-path "$m" --all -- --check || bad=1; done; [ $bad = 0 ]',
-  ui: "bun run --cwd ui build && bun run --cwd ui typecheck:test && bun run --cwd ui test",
+  ui: "bun run --cwd ui build && { bad=0; bun run --cwd ui typecheck:test || bad=1; bun run --cwd ui test || bad=1; [ $bad = 0 ]; }",
   policy: "bun scripts/release-workflow-policy.mjs && bun scripts/native-terminal-thread-policy.mjs && bun test scripts/native-terminal-thread-policy.test.mjs && bun scripts/multi-window-policy.mjs && bun test scripts/multi-window-policy.test.mjs",
 };
 // Crates the gate tests besides the ones split out of src-tauri.
@@ -314,9 +314,11 @@ export async function onHost(batch, ctx, slug, xeno = false) {
   const log = join(ctx.dir, `host-${slug}.log`);
   let argv = ["bash", join(import.meta.dir, "../build-remote.sh"), "--os", ctx.os, "--no-preflight", slug, "--", "bash", "-c", script];
   if (xeno) {
-    const empty = join(ctx.dir, "xeno");
-    mkdirSync(empty, { recursive: true });
-    argv = ["box", "exec", "--path", empty, "--project", "ferryx-fleet", "--platform", "ios", "--no-secrets", "--no-session", "--no-save", "--timeout", "120", "--", "bash", "-c", shellWord(xenoSetup(ctx.sha) + script)];
+    // box runs a command over a project folder, so the script is the project.
+    const project = join(ctx.dir, slug);
+    mkdirSync(project, { recursive: true });
+    writeFileSync(join(project, "fleet.sh"), xenoSetup(ctx.sha) + script);
+    argv = ["box", "exec", "--path", project, "--project", "ferryx-fleet", "--platform", "ios", "--no-secrets", "--no-session", "--no-save", "--timeout", "120", "--", "bash", "fleet.sh"];
   }
   const p = Bun.spawn(["bash", "-c", 'exec "$@" >"$0" 2>&1', log, ...argv], { env: hostEnv(childEnv) });
   ctx.procs?.add(p);
@@ -333,8 +335,6 @@ export async function onHost(batch, ctx, slug, xeno = false) {
   if (!got.length && code) console.log(`fleet: ${why}`);
   return got;
 }
-
-const shellWord = s => `'${s.replaceAll("'", `'\\''`)}'`;
 
 function loadKeys() {
   childEnv = { ...process.env };
@@ -378,7 +378,7 @@ async function cleanup(ctx, providers) {
 
 function report(table, dir) {
   const v = verdict(table.jobs, { ...table, results: readResults(join(dir, "results")) });
-  for (const j of table.jobs) console.log(`fleet: ${j.id.padEnd(20)} ${j.state === "done" ? (j.ok ? "ok" : "FAILED") : j.state} ${j.machine ?? "-"} ${j.seconds ?? "-"}s`);
+  for (const j of table.jobs) console.log(`fleet: ${j.id.padEnd(20)} ${j.state === "done" ? (j.ok ? "ok" : "FAILED") : j.state} ${j.machine ?? "-"} ${j.seconds === undefined ? "-" : `${j.seconds}s`}`);
   for (const p of v.problems) console.log(`fleet: ${p}`);
   for (const d of table.dropped ?? []) console.log(`fleet: unavailable ${d}`);
   if (v.lib) console.log(`fleet: ${v.lib.total} library tests, ${v.lib.passed} passed, ${v.lib.failed.length} failed, ${v.lib.ignored} ignored`);
