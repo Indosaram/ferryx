@@ -430,15 +430,7 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foreground: Option<ForegroundProgram>,
 }
-/// A pane's foreground program as the inventory labels it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ForegroundProgram {
-    /// A short display name: the executable, plus a runner's task (`bun dev`, `cargo test`).
-    pub name: String,
-    /// The pane's own shell is at its prompt, so the cwd says more than the name does.
-    pub shell: bool,
-}
+pub use ferryx_terminal::foreground::ForegroundProgram;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Sessions {

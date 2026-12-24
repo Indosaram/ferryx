@@ -1,13 +1,12 @@
-use crate::terminal::output_hub::TerminalOutputHub;
+use crate::output_hub::TerminalOutputHub;
 #[cfg(unix)]
-use crate::terminal::session::PtySessionExport;
+use crate::session::PtySessionExport;
 #[cfg(unix)]
-use crate::terminal::session::PtySessionSnapshot;
-use crate::terminal::{
+use crate::session::PtySessionSnapshot;
+use crate::{
     session::{ChildExitWatch, PtySessionConfig},
     PtyError, PtySession, PtySessionState, TerminalSignal,
 };
-use crate::worktree::WorktreeManager;
 use parking_lot::{Mutex, RwLock};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize, PtySystem};
 use std::collections::HashMap;
@@ -19,7 +18,7 @@ use uuid::Uuid;
 
 /// The lifecycle poll for a child whose exit has no OS event (a Linux kernel without `pidfd_open`).
 /// Every other exit wakes the watcher by event, so an idle daemon runs no lifecycle timer.
-pub(crate) const EXIT_FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(1);
+pub const EXIT_FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// The OS can report an exit a moment before the status is collectable (Darwin posts `NOTE_EXIT`
 /// while the process is exiting): the reap is retried at this interval for at most the window.
 const EXIT_REAP_RETRY_INTERVAL: Duration = Duration::from_millis(5);
@@ -193,6 +192,73 @@ pub fn apply_vault_env(cmd: &mut CommandBuilder, vault_env: Option<&VaultSession
     cmd.env("KEYFERRYX_SESSION_TOKEN", &env.token);
 }
 
+/// Strips the Windows verbatim prefix from a path handed to a child or shown as text.
+pub fn normalize_process_cwd(path: &Path) -> PathBuf {
+    let Some(path_str) = path.to_str() else {
+        return path.to_path_buf();
+    };
+
+    if let Some(rest) = path_str.strip_prefix(r"\\?\") {
+        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+            return PathBuf::from(format!(r"\\{}", &rest[4..]));
+        }
+
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            return PathBuf::from(rest);
+        }
+    }
+
+    path.to_path_buf()
+}
+
+/// Name of the rendezvous record the non-unix ingress publishes beside its socket: the loopback
+/// port on the first line, the bearer token a pane must present on the second.
+pub const AGENT_STATE_RENDEZVOUS_FILE: &str = "agent-state.rendezvous";
+
+/// Runtime record carrying the non-unix ingress endpoint. `apply_agent_state_tcp_env` reads
+/// exactly this path as a pane spawns.
+pub fn get_agent_state_rendezvous_path() -> PathBuf {
+    ferryx_foundation::runtime_paths::get_runtime_dir().join(AGENT_STATE_RENDEZVOUS_FILE)
+}
+
+/// The owner of the daemon's agent integration setting; a pane reads it as it spawns.
+pub trait AgentIntegrationSetting: std::fmt::Debug + Send + Sync {
+    fn enabled(&self) -> bool;
+}
+
+/// What a manager uses until the daemon shares its setting: the integration is on by default.
+#[derive(Debug)]
+struct DefaultAgentIntegration;
+
+impl AgentIntegrationSetting for DefaultAgentIntegration {
+    fn enabled(&self) -> bool {
+        true
+    }
+}
+
+/// The worktree authority a spawn consults, implemented by the backend's worktree manager.
+pub trait SpawnWorktrees {
+    /// The canonical form of `path`, refused when it lies outside the repository's jail.
+    fn canonical_allowed_path(&self, path: &Path) -> Result<PathBuf, PtyError>;
+    /// The managed workspace id of an already canonical worktree, if it has one.
+    fn workspace_id(&self, canonical_worktree: &Path) -> Option<String>;
+}
+
+/// Windows only: the daemon places every newly spawned pane child in a job of its own.
+#[cfg(windows)]
+static PANE_ADOPTER: std::sync::OnceLock<fn(&dyn portable_pty::Child)> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+pub fn install_pane_adopter(adopt: fn(&dyn portable_pty::Child)) {
+    // The first installation wins; every caller installs the same daemon function.
+    let _ = PANE_ADOPTER.set(adopt);
+}
+
 pub fn apply_session_env(
     cmd: &mut CommandBuilder,
     session_id: &str,
@@ -205,7 +271,7 @@ pub fn apply_session_env(
     // prefix is stripped here. On unix the normalizer is a no-op for an ordinary path.
     cmd.env(
         "FERRYX_WORKTREE_PATH",
-        crate::daemon::session_service::normalize_process_cwd(Path::new(worktree_path)),
+        normalize_process_cwd(Path::new(worktree_path)),
     );
     if let Some(ws) = workspace_id {
         let trimmed = ws.trim();
@@ -221,7 +287,7 @@ pub fn apply_session_env(
 /// the extension enables TCP only when it has a usable port *and* a token.
 #[cfg(not(unix))]
 fn apply_agent_state_tcp_env(cmd: &mut CommandBuilder) {
-    let Ok(record) = std::fs::read_to_string(crate::daemon::get_agent_state_rendezvous_path())
+    let Ok(record) = std::fs::read_to_string(get_agent_state_rendezvous_path())
     else {
         return;
     };
@@ -334,18 +400,18 @@ mod agent_state_rendezvous_tests {
 }
 
 /// Authority resolved by the daemon under its worktree fence, not rediscovered here.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone)]
-pub(crate) struct ResolvedSpawnContext {
+pub struct ResolvedSpawnContext {
     pub root: std::path::PathBuf,
     pub cwd: std::path::PathBuf,
     pub managed_workspace_id: Option<String>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl ResolvedSpawnContext {
     fn apply(&self, command: &mut CommandBuilder, session_id: &str) {
-        command.cwd(crate::daemon::session_service::normalize_process_cwd(
+        command.cwd(normalize_process_cwd(
             &self.cwd,
         ));
         // A plain-root shell must not inherit the daemon's own managed identity.
@@ -648,7 +714,7 @@ mod preparation_context_tests {
         context.apply(&mut command, "backend-id");
         assert_eq!(
             command.get_cwd().unwrap().to_str().unwrap(),
-            crate::daemon::session_service::normalize_process_cwd(&cwd)
+            normalize_process_cwd(&cwd)
                 .to_str()
                 .unwrap()
         );
@@ -658,7 +724,7 @@ mod preparation_context_tests {
                 .unwrap()
                 .to_str()
                 .unwrap(),
-            crate::daemon::session_service::normalize_process_cwd(root.path())
+            normalize_process_cwd(root.path())
                 .to_str()
                 .unwrap()
         );
@@ -681,7 +747,7 @@ mod preparation_context_tests {
 #[derive(Clone, Copy)]
 enum SpawnPathPolicy {
     LegacyDiscovery,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     Inherited,
 }
 
@@ -714,7 +780,7 @@ impl Drop for LifecycleWatcherGuard {
 }
 
 /// Daemon callback that retires `(principal, session, capability)` when a pane ends.
-pub(crate) type VaultRevoker = Arc<dyn Fn(String, String, String) + Send + Sync>;
+pub type VaultRevoker = Arc<dyn Fn(String, String, String) + Send + Sync>;
 
 #[derive(Clone)]
 pub struct PtyManager {
@@ -723,7 +789,7 @@ pub struct PtyManager {
     pty_system: Arc<Mutex<Box<dyn PtySystem + Send>>>,
     output_hub: Arc<RwLock<Option<Arc<TerminalOutputHub>>>>,
     /// Whether new panes get the agent-state endpoint in their environment.
-    agent_integration: Arc<crate::daemon::agent_extension::AgentIntegration>,
+    agent_integration: Arc<dyn AgentIntegrationSetting>,
     /// Daemon callback that revokes a pane's broker capability when the pane ends.
     #[cfg(not(test))]
     vault_revoker: Option<VaultRevoker>,
@@ -764,9 +830,7 @@ impl PtyManager {
             cwd_probe_permits: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             pty_system: Arc::new(Mutex::new(native_pty_system())),
             output_hub: Arc::new(RwLock::new(None)),
-            agent_integration: Arc::new(
-                crate::daemon::agent_extension::AgentIntegration::in_memory(true),
-            ),
+            agent_integration: Arc::new(DefaultAgentIntegration),
             vault_revoker: None,
             #[cfg(test)]
             vault_revocations: Arc::new(parking_lot::Mutex::new(Vec::new())),
@@ -794,7 +858,7 @@ impl PtyManager {
     /// Shares the daemon-held agent integration setting with every pane this manager spawns.
     pub fn with_agent_integration(
         mut self,
-        setting: Arc<crate::daemon::agent_extension::AgentIntegration>,
+        setting: Arc<dyn AgentIntegrationSetting>,
     ) -> Self {
         self.agent_integration = setting;
         self
@@ -885,7 +949,7 @@ impl PtyManager {
         cols: u16,
         rows: u16,
     ) -> Result<(String, mpsc::Receiver<Vec<u8>>), PtyError> {
-        let cmd = crate::terminal::shell::resolve_shell_command(None);
+        let cmd = crate::shell::resolve_shell_command(None);
         self.spawn(cmd, cols, rows)
     }
 
@@ -899,31 +963,24 @@ impl PtyManager {
         cmd: CommandBuilder,
         cols: u16,
         rows: u16,
-        worktree_manager: &WorktreeManager,
+        worktree_manager: &(impl SpawnWorktrees + ?Sized),
         worktree_path: &Path,
     ) -> Result<(String, mpsc::Receiver<Vec<u8>>), PtyError> {
         let session_id = Uuid::new_v4().to_string();
         self.spawn_in_worktree_with_id(session_id, cmd, cols, rows, worktree_manager, worktree_path)
     }
 
-    pub(crate) fn spawn_in_worktree_with_id(
+    pub fn spawn_in_worktree_with_id(
         &self,
         session_id: String,
         cmd: CommandBuilder,
         cols: u16,
         rows: u16,
-        worktree_manager: &WorktreeManager,
+        worktree_manager: &(impl SpawnWorktrees + ?Sized),
         worktree_path: &Path,
     ) -> Result<(String, mpsc::Receiver<Vec<u8>>), PtyError> {
-        let canonical_worktree = worktree_manager
-            .canonical_allowed_path(worktree_path)
-            .map_err(|error| PtyError::Other(error.to_string()))?;
-        let workspace_id = worktree_manager
-            .find_worktree(&canonical_worktree)
-            .ok()
-            .flatten()
-            .and_then(|w| w.orca_info())
-            .map(|info| info.ws_id);
+        let canonical_worktree = worktree_manager.canonical_allowed_path(worktree_path)?;
+        let workspace_id = worktree_manager.workspace_id(&canonical_worktree);
         self.spawn_in_worktree_resolved(
             session_id,
             cmd,
@@ -939,7 +996,7 @@ impl PtyManager {
     /// resolved. Resolving them again here costs an extra `git worktree list` plus two `git
     /// rev-parse`/`symbolic-ref` subprocesses per spawn (measured 110-160 ms on a warm cache).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn spawn_in_worktree_resolved(
+    pub fn spawn_in_worktree_resolved(
         &self,
         session_id: String,
         cmd: CommandBuilder,
@@ -962,7 +1019,7 @@ impl PtyManager {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn spawn_in_worktree_resolved_with_pane_env(
+    pub fn spawn_in_worktree_resolved_with_pane_env(
         &self,
         session_id: String,
         mut cmd: CommandBuilder,
@@ -1009,8 +1066,8 @@ impl PtyManager {
         self.spawn_with_id_and_worktree(session_id.into(), cmd, cols, rows, None, None)
     }
 
-    #[cfg(test)]
-    pub(crate) fn spawn_resolved_with_id(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn spawn_resolved_with_id(
         &self,
         session_id: String,
         mut cmd: CommandBuilder,
@@ -1157,7 +1214,7 @@ impl PtyManager {
         if self.agent_integration.enabled() {
             #[cfg(unix)]
             {
-                let socket = crate::daemon::agent_state_socket_path();
+                let socket = ferryx_foundation::runtime_paths::agent_state_socket_path();
                 cmd.env("FERRYX_AGENT_STATE_SOCKET", &socket);
                 apply_herdr_env(&mut cmd, &session_id, &socket);
             }
@@ -1196,7 +1253,7 @@ impl PtyManager {
                     cmd.env("PATH", augmented);
                 }
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             SpawnPathPolicy::Inherited => {}
         }
 
@@ -1325,7 +1382,9 @@ impl PtyManager {
         // Every pane child joins the pane job, so the daemon can refuse its descendants
         // supervisor changes (daemon::supervisor_peer_win).
         #[cfg(windows)]
-        crate::daemon::supervisor_peer_win::sys::adopt_pane(&*child);
+        if let Some(adopt) = PANE_ADOPTER.get() {
+            adopt(&*child);
+        }
 
         drop(pair.slave);
 
@@ -1348,7 +1407,7 @@ impl PtyManager {
         }
         let mut child = PaneChildGuard(Some(child));
 
-        let (tx, rx) = mpsc::channel::<Vec<u8>>(crate::terminal::session::OUTPUT_QUEUE_CHUNKS);
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(crate::session::OUTPUT_QUEUE_CHUNKS);
         // Taken while the master is still in hand: the session keeps it for the whole of its life,
         // so a close can end the reader even after a failed export took the master away.
         let reader_interrupt = pair.master.interrupt_handle();
@@ -1910,7 +1969,7 @@ impl PtyManager {
         result
     }
 
-    pub(crate) async fn close_authorized(
+    pub async fn close_authorized(
         &self,
         session_id: &str,
         grace: Duration,
@@ -2193,8 +2252,8 @@ impl PtyManager {
         self.sessions.read().contains_key(session_id)
     }
 
-    #[cfg(test)]
-    pub(crate) fn try_acquire_cwd_probe(
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn try_acquire_cwd_probe(
         &self,
         session_id: &str,
     ) -> Option<tokio::sync::OwnedSemaphorePermit> {
@@ -2224,8 +2283,8 @@ impl PtyManager {
         removed
     }
 
-    #[cfg(test)]
-    pub(crate) fn removal_notify(&self) -> Arc<tokio::sync::Notify> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn removal_notify(&self) -> Arc<tokio::sync::Notify> {
         self.removal_notify.clone()
     }
 
@@ -2330,7 +2389,7 @@ impl PtyManager {
     }
 
     /// The publish ack of `session_id`'s output channel, for the task that pumps it into the hub.
-    pub(crate) fn take_publish_ack(
+    pub fn take_publish_ack(
         &self,
         session_id: &str,
     ) -> Option<super::session::OutputPublishAck> {
@@ -2732,7 +2791,7 @@ mod tests {
 
     #[test]
     fn pane_liveness_identity_rejects_wrong_incarnation_and_domain() {
-        let expected = crate::terminal::session::PtySessionSnapshot {
+        let expected = crate::session::PtySessionSnapshot {
             session_id: "session".into(),
             incarnation: Some("owner-a".into()),
             pid: Some(1),
@@ -2740,7 +2799,7 @@ mod tests {
             cols: 80,
             rows: 24,
             worktree_path: Some(std::path::PathBuf::from("workspace")),
-            state: crate::terminal::PtySessionState::Running,
+            state: crate::PtySessionState::Running,
             hub_snapshot: None,
             suspension_receipt: None,
             vault_principal: None,
@@ -3104,7 +3163,7 @@ mod tests {
         // The reader runs at most the bounded queue (about 1 MiB) ahead of its output pump.
         assert_eq!(
             rx.max_capacity(),
-            crate::terminal::session::OUTPUT_QUEUE_CHUNKS
+            crate::session::OUTPUT_QUEUE_CHUNKS
         );
 
         // `yes` fills the output channel and nothing receives from it, so the reader ends up blocked
@@ -4141,7 +4200,7 @@ mod tests {
         // The shell and its job are proven gone by their own process state, under a bound that reports
         // a regression instead of grading a loaded host: a close that reported the reap deadline still
         // killed them, and a close that signalled only one group leaves the other alive indefinitely.
-        let shell = crate::terminal::session::AdoptedProcess {
+        let shell = crate::session::AdoptedProcess {
             pid: shell_pid,
             process_group: None,
         };
@@ -4155,7 +4214,7 @@ mod tests {
         // The job ignores the SIGHUP a dying session leader sends, so it only goes away if
         // Close signalled the foreground group as well.
         let deadline = std::time::Instant::now() + LOAD_TOLERANT_BOUND;
-        let job = crate::terminal::session::AdoptedProcess {
+        let job = crate::session::AdoptedProcess {
             pid: job_group,
             process_group: None,
         };
@@ -4178,7 +4237,7 @@ mod tests {
             .arg("300")
             .spawn()
             .expect("spawn child");
-        let adopted = crate::terminal::session::AdoptedProcess {
+        let adopted = crate::session::AdoptedProcess {
             pid: child.id(),
             process_group: None,
         };

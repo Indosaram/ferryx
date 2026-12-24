@@ -517,6 +517,13 @@ impl TerminalService {
     }
 
     pub fn new(pty_manager: Arc<PtyManager>, output_hub: Arc<TerminalOutputHub>) -> Self {
+        // The PTY core reaches the daemon's pane jobs and QA recorder only through these.
+        #[cfg(windows)]
+        ferryx_terminal::pty::install_pane_adopter(
+            crate::daemon::supervisor_peer_win::sys::adopt_pane,
+        );
+        #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
+        super::qa_liveness::install_pty_hooks();
         pty_manager.set_output_hub(output_hub.clone());
         let service = Self {
             remote: Arc::new(super::remote::RemoteRuntime::new(output_hub.clone())),

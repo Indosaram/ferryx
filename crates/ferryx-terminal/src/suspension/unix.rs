@@ -3,7 +3,7 @@ use super::{Observation, Process, SuspensionError, SuspensionTarget};
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use crate::terminal::suspension::ProcessIdentity;
+    use crate::suspension::ProcessIdentity;
     use std::fs;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 

@@ -53,7 +53,7 @@ static PTY_READ_MARKS: Mutex<Option<HashMap<String, VecDeque<PtyReadMark>>>> = M
 static PENDING_BATCH_READS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 static READ_TO_CHANNEL_SEND: OnceLock<Mutex<LatencyHistogram>> = OnceLock::new();
 
-pub(crate) fn terminal_metrics_enabled() -> bool {
+pub fn terminal_metrics_enabled() -> bool {
     *METRICS_ENABLED.get_or_init(|| {
         cfg!(debug_assertions)
             && std::env::var("FERRYX_TERMINAL_METRICS")
@@ -62,7 +62,7 @@ pub(crate) fn terminal_metrics_enabled() -> bool {
     })
 }
 
-pub(crate) fn record_pty_read(session_id: &str, bytes: usize) {
+pub fn record_pty_read(session_id: &str, bytes: usize) {
     if !terminal_metrics_enabled() {
         return;
     }
@@ -78,7 +78,7 @@ pub(crate) fn record_pty_read(session_id: &str, bytes: usize) {
         .push_back(PtyReadMark { bytes, unix_micros });
 }
 
-pub(crate) fn take_pty_read_timestamp(session_id: &str, bytes: usize) -> Option<u64> {
+pub fn take_pty_read_timestamp(session_id: &str, bytes: usize) -> Option<u64> {
     if !terminal_metrics_enabled() {
         return None;
     }
@@ -100,7 +100,7 @@ pub(crate) fn take_pty_read_timestamp(session_id: &str, bytes: usize) -> Option<
     Some(mark.unix_micros)
 }
 
-pub(crate) fn clear_pty_read_timestamps(session_id: &str) {
+pub fn clear_pty_read_timestamps(session_id: &str) {
     if !terminal_metrics_enabled() {
         return;
     }
@@ -109,7 +109,7 @@ pub(crate) fn clear_pty_read_timestamps(session_id: &str) {
     }
 }
 
-pub(crate) fn note_batch_read_timestamp(session_id: &str, read_unix_micros: Option<u64>) {
+pub fn note_batch_read_timestamp(session_id: &str, read_unix_micros: Option<u64>) {
     if !terminal_metrics_enabled() {
         return;
     }
@@ -125,7 +125,7 @@ pub(crate) fn note_batch_read_timestamp(session_id: &str, read_unix_micros: Opti
         .or_insert(read_unix_micros);
 }
 
-pub(crate) fn record_channel_send_for_session(session_id: &str) {
+pub fn record_channel_send_for_session(session_id: &str) {
     if !terminal_metrics_enabled() {
         return;
     }
@@ -136,7 +136,7 @@ pub(crate) fn record_channel_send_for_session(session_id: &str) {
     record_read_to_channel_send(read_unix_micros);
 }
 
-pub(crate) fn clear_pending_batch_read(session_id: &str) {
+pub fn clear_pending_batch_read(session_id: &str) {
     if !terminal_metrics_enabled() {
         return;
     }

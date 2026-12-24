@@ -1,10 +1,10 @@
 //! Standalone harness over the production retention modules; no GUI, PTY, or Ghostty required.
 #![allow(dead_code)]
-#[path = "../../../../src-tauri/src/terminal/vt_state.rs"]
+#[path = "../../../../crates/ferryx-terminal/src/vt_state.rs"]
 mod vt_state;
-#[path = "../../../../src-tauri/src/terminal/vt_stream.rs"]
+#[path = "../../../../crates/ferryx-terminal/src/vt_stream.rs"]
 mod vt_stream;
-#[path = "../../../../src-tauri/src/terminal/retained_history.rs"]
+#[path = "../../../../crates/ferryx-terminal/src/retained_history.rs"]
 mod retained_history;
 
 use retained_history::{RetainedHistory, RetentionBudget};

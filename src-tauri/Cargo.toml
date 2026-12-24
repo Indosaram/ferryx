@@ -89,7 +89,7 @@ desktop = [
 # Task 3 private QA barrier channel for the pane-liveness diagnostic
 # classifier headless harness. Compile-time gated; never enabled in release
 # builds. No code outside #[cfg(feature = "local-split-qa")] is reachable.
-local-split-qa = ["ferryx-foundation/local-split-qa"]
+local-split-qa = ["ferryx-foundation/local-split-qa", "ferryx-terminal/local-split-qa"]
 # Gates the relay/account server binaries (`ferryx-relay`, `ferryx-account`). Off by default so
 # tauri-cli, which skips bins whose required features are off, keeps them out of the desktop
 # bundle. Build them with `--no-default-features --features server`.
@@ -106,6 +106,7 @@ qa-protocol-next = []
 # Native GPU presentation is optional; real libghostty-vt parsing is always built.
 apple-web-browser-entitlement = []
 native-terminal = [
+    "ferryx-terminal/native-terminal",
     "dep:dpi",
     "dep:wgpu",
     "dep:raw-window-handle",
@@ -153,6 +154,7 @@ ferryx-agent-control-proto = { path = "../crates/ferryx-agent-control-proto" }
 ferryx-agent-detect = { path = "../crates/ferryx-agent-detect" }
 ferryx-native-vt = { path = "../crates/ferryx-native-vt" }
 ferryx-terminal-types = { path = "../crates/ferryx-terminal-types" }
+ferryx-terminal = { path = "../crates/ferryx-terminal" }
 ferryx-calendar = { path = "../crates/ferryx-calendar" }
 keyferryx-core = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74" }
 keyferryx = { git = "https://github.com/Indosaram/keyferryx", rev = "19f74d73bf97a30d6a8bcf85a448d0af0a88ce74" }
@@ -436,6 +438,7 @@ zbus = { version = "5.19", default-features = false, features = ["async-io", "bl
 # Test-only hooks of the split terminal crates.
 ferryx-native-vt = { path = "../crates/ferryx-native-vt", features = ["test-support"] }
 ferryx-terminal-types = { path = "../crates/ferryx-terminal-types", features = ["test-support"] }
+ferryx-terminal = { path = "../crates/ferryx-terminal", features = ["test-support"] }
 ferryx-browser = { path = "../crates/ferryx-browser", features = ["test-support"] }
 ferryx-vault = { path = "../crates/ferryx-vault", features = ["test-support"] }
 # Tests need the scripted OS-presence implementation without turning it on in production.
@@ -534,6 +537,9 @@ debug = "line-tables-only"
 debug = "line-tables-only"
 
 [profile.dev.package.ferryx-terminal-types]
+debug = "line-tables-only"
+
+[profile.dev.package.ferryx-terminal]
 debug = "line-tables-only"
 
 [profile.dev.package.ferryx-foundation]

@@ -1,20 +1,6 @@
 // Canonical Windows proof run: cargo run --manifest-path src-tauri/tests/pty-input-native/Cargo.toml --bin native
-#[path = "../../src/terminal/suspension.rs"]
-pub mod suspension;
-#[path = "../../src/terminal/output_hub.rs"]
-pub mod output_hub;
-#[path = "../../src/terminal/session.rs"]
-pub mod session;
-
-pub use suspension::{ActuationReceipt, StopGuarantee, SuspensionSource, SuspensionTarget};
-
-pub mod terminal {
-    #[derive(Debug)]
-    pub enum PtyError { IoError(String), ResizeError(String), KillError(String), Other(String) }
-    pub mod metrics { pub fn record_pty_read(_: &str, _: usize) {} }
-    pub use crate::output_hub;
-    pub use crate::{session, ActuationReceipt, StopGuarantee, SuspensionSource, SuspensionTarget};
-}
+#[cfg(windows)]
+use ferryx_terminal::session;
 
 #[cfg(not(windows))]
 fn main() { panic!("native input proof requires Windows"); }

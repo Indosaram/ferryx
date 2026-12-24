@@ -27,28 +27,7 @@ use std::{
 };
 use tokio::sync::broadcast;
 
-pub(crate) fn normalize_process_cwd(path: &Path) -> PathBuf {
-    let Some(path_str) = path.to_str() else {
-        return path.to_path_buf();
-    };
-
-    if let Some(rest) = path_str.strip_prefix(r"\\?\") {
-        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
-            return PathBuf::from(format!(r"\\{}", &rest[4..]));
-        }
-
-        let bytes = rest.as_bytes();
-        if bytes.len() >= 2
-            && bytes[0].is_ascii_alphabetic()
-            && bytes[1] == b':'
-            && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/')
-        {
-            return PathBuf::from(rest);
-        }
-    }
-
-    path.to_path_buf()
-}
+pub(crate) use ferryx_terminal::pty::normalize_process_cwd;
 
 #[path = "machine_owner.rs"]
 mod machine_owner;
