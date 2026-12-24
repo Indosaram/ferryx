@@ -8,12 +8,20 @@
 //! direct socket; the tunnel transport is kept, and if the direct transport itself receives
 //! nothing authenticated within its verify window the session swaps back and tells the host to
 //! return.
+//!
+//! A host with `DIRECT_PATH_ECHO` never moves media on a probe. The client measures every
+//! candidate with echo requests against the tunnel's control round trip, names the one that is
+//! about as fast, keeps echoing it after the switch, and returns when the echoes stop or stay
+//! slow. After a return or a refusal it offers again later.
 //! No step needs user input or trust beyond the session keys the tunnel already negotiated.
 
-use std::sync::MutexGuard;
+use std::{collections::HashMap, sync::MutexGuard, time::Instant};
 
 use super::*;
-use ferryx_rd_proto::{DirectPathCandidates, DirectPathProbe, DirectPathSwitch};
+use ferryx_rd_proto::{
+    DirectPathCandidates, DirectPathEchoReply, DirectPathEchoRequest, DirectPathProbe,
+    DirectPathSwitch, DIRECT_PATH_ECHO_NONCE_LEN,
+};
 
 /// Probe rounds and their spacing: about two seconds of attempts.
 const PROBE_ROUNDS: usize = 20;
@@ -29,6 +37,37 @@ pub(super) const OVERLAY_VERIFY_WINDOW: Duration = Duration::from_millis(500);
 /// How long a verified path to a Windows host may stay silent before media returns to the
 /// tunnel. Only that host repeats frames (every 500 ms) while its screen is still.
 pub(super) const DIRECT_STALL_WINDOW: Duration = Duration::from_secs(3);
+
+/// Echo requests per candidate while measuring, their spacing, and the whole period including
+/// the 500 ms the last replies may take.
+const MEASURE_ROUNDS: u32 = 10;
+const MEASURE_INTERVAL: Duration = Duration::from_millis(100);
+const MEASURE_PERIOD: Duration = Duration::from_millis(1400);
+const MEASURE_TICK: Duration = Duration::from_millis(10);
+/// Replies a candidate needs out of [`MEASURE_ROUNDS`].
+const MIN_REPLIES: usize = 7;
+/// Control round trips sampled while measuring, and their spacing.
+const TUNNEL_SAMPLES: u32 = 3;
+const TUNNEL_SAMPLE_SPACING: Duration = Duration::from_millis(300);
+/// What a direct path may add to a tunnel so fast that a quarter of it is less than this.
+const TUNNEL_SLACK: Duration = Duration::from_millis(10);
+/// The slowest direct path taken when no control round trip was answered.
+const BLIND_CEILING: Duration = Duration::from_millis(150);
+/// After the switch: one echo per interval, unanswered once its timeout passes.
+const ECHO_INTERVAL: Duration = Duration::from_secs(1);
+const ECHO_TIMEOUT: Duration = Duration::from_secs(1);
+const TUNNEL_SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
+/// Consecutive unanswered echoes that return media when nothing else arrived either, and the
+/// number that returns it regardless.
+const QUIET_MISSES: usize = 3;
+const MAX_MISSES: usize = 6;
+/// Media returns once the median of the last replies stayed above twice the tunnel's round trip
+/// plus the slack for the whole period.
+const SLOW_REPLIES: usize = 10;
+const SLOW_SLACK: Duration = Duration::from_millis(20);
+const SLOW_PERIOD: Duration = Duration::from_secs(10);
+/// Longest UDP read on a watched echo path, so echoes leave on time while media is quiet.
+const WATCH_TICK: Duration = Duration::from_millis(100);
 
 /// Disable with `FERRYX_RD_DIRECT_PATH=0` (for example to measure the tunnel).
 fn enabled() -> bool {
@@ -50,8 +89,15 @@ pub(super) struct DirectPathClient {
     /// Whether the active direct peer is in RFC 6598 CGNAT (`100.64.0.0/10`, e.g. Tailscale).
     is_overlay: bool,
     /// Set once the path is verified: the datagrams `transport` had received and when that count
-    /// last grew.
-    heard: Option<(u64, std::time::Instant)>,
+    /// last grew. Unused on an echo path.
+    heard: Option<(u64, Instant)>,
+    /// The tunnel round trip measured before asking the host to switch.
+    tunnel_rtt: Option<Duration>,
+    /// The echo rules of a switched path, when the host answers echoes.
+    watch: Option<PathWatch>,
+    /// Offers made in this session, and when the next one is due.
+    offers: u32,
+    retry_at: Option<Instant>,
 }
 
 impl DirectPathClient {
@@ -61,13 +107,193 @@ impl DirectPathClient {
         }
     }
 
-    /// Ends the attempt, returning the tunnel transport it held so the caller can cancel it.
-    pub(super) fn reset(&mut self) -> Option<Arc<UdpTransport>> {
+    /// Ends the current attempt, returning the tunnel transport it held. The session's offer
+    /// count survives.
+    fn end_attempt(&mut self) -> Option<Arc<UdpTransport>> {
         self.stop_prober();
         let tunnel = self.tunnel.take();
-        *self = Self::default();
+        *self = Self {
+            offers: self.offers,
+            ..Self::default()
+        };
         tunnel
     }
+
+    /// Forgets the session's attempts, returning the tunnel transport so the caller can cancel
+    /// it.
+    pub(super) fn reset(&mut self) -> Option<Arc<UdpTransport>> {
+        self.offers = 0;
+        self.end_attempt()
+    }
+}
+
+/// The echo requests of one measurement and the round trips of the answered ones, per candidate.
+struct Measurement {
+    pending: HashMap<[u8; DIRECT_PATH_ECHO_NONCE_LEN], (usize, Instant)>,
+    replies: Vec<Vec<Duration>>,
+}
+
+impl Measurement {
+    fn new(candidates: usize) -> Self {
+        Self {
+            pending: HashMap::new(),
+            replies: vec![Vec::new(); candidates],
+        }
+    }
+
+    fn sent(&mut self, nonce: [u8; DIRECT_PATH_ECHO_NONCE_LEN], candidate: usize, at: Instant) {
+        self.pending.insert(nonce, (candidate, at));
+    }
+
+    /// Credits the candidate whose request carried the reply's nonce. Anything else, such as the
+    /// host's punches or a forged reply, is ignored.
+    fn reply(&mut self, datagram: &[u8], at: Instant) {
+        let Ok(reply) = DirectPathEchoReply::decode(datagram) else {
+            return;
+        };
+        if let Some((candidate, sent)) = self.pending.remove(&reply.nonce) {
+            self.replies[candidate].push(at.saturating_duration_since(sent));
+        }
+    }
+}
+
+/// An echo request awaiting its reply.
+struct SentEcho {
+    nonce: [u8; DIRECT_PATH_ECHO_NONCE_LEN],
+    at: Instant,
+    /// Datagrams the direct transport had received when the request left.
+    heard: u64,
+}
+
+/// The echoes on a switched path and the rules that send media back. Media silence alone is
+/// never a reason.
+struct PathWatch {
+    candidate_index: u8,
+    pending: VecDeque<SentEcho>,
+    /// `heard` of each request in the current run of unanswered ones, oldest first.
+    misses: Vec<u64>,
+    /// Round trips of the latest replies, oldest first, and their median.
+    recent: Vec<Duration>,
+    typical: Option<Duration>,
+    slow_since: Option<Instant>,
+    tunnel: Option<Duration>,
+    next_echo: Instant,
+    next_sample: Instant,
+}
+
+impl PathWatch {
+    fn new(candidate_index: u8, tunnel: Option<Duration>, now: Instant) -> Self {
+        Self {
+            candidate_index,
+            pending: VecDeque::new(),
+            misses: Vec::new(),
+            recent: Vec::new(),
+            typical: None,
+            slow_since: None,
+            tunnel,
+            next_echo: now,
+            next_sample: now + TUNNEL_SAMPLE_INTERVAL,
+        }
+    }
+
+    fn sent(&mut self, nonce: [u8; DIRECT_PATH_ECHO_NONCE_LEN], at: Instant, heard: u64) {
+        self.pending.push_back(SentEcho { nonce, at, heard });
+    }
+
+    fn reply(&mut self, nonce: [u8; DIRECT_PATH_ECHO_NONCE_LEN], at: Instant) {
+        let Some(position) = self.pending.iter().position(|echo| echo.nonce == nonce) else {
+            return;
+        };
+        let round_trip = at.saturating_duration_since(self.pending[position].at);
+        // A late reply leaves its request to expire as unanswered.
+        if round_trip >= ECHO_TIMEOUT {
+            return;
+        }
+        // Requests sent before an answered one no longer continue a run of misses.
+        self.pending.drain(..=position);
+        self.misses.clear();
+        self.recent.push(round_trip);
+        if self.recent.len() > SLOW_REPLIES {
+            self.recent.remove(0);
+        }
+        self.typical = median(&self.recent);
+    }
+
+    /// Why media must return to the tunnel at `now`, if it must; `heard` is the direct
+    /// transport's authenticated datagram count.
+    fn verdict(&mut self, now: Instant, heard: u64) -> Option<&'static str> {
+        while let Some(echo) = self.pending.front() {
+            if now.saturating_duration_since(echo.at) < ECHO_TIMEOUT {
+                break;
+            }
+            self.misses.push(echo.heard);
+            self.pending.pop_front();
+        }
+        let missed = self.misses.len();
+        if missed >= MAX_MISSES {
+            return Some("direct path echoes unanswered");
+        }
+        if missed >= QUIET_MISSES && self.misses[missed - QUIET_MISSES] == heard {
+            return Some("direct path silent");
+        }
+        let slow = self
+            .tunnel
+            .zip(self.typical)
+            .is_some_and(|(tunnel, direct)| direct > tunnel * 2 + SLOW_SLACK);
+        if !slow {
+            self.slow_since = None;
+            return None;
+        }
+        let since = *self.slow_since.get_or_insert(now);
+        (now.saturating_duration_since(since) >= SLOW_PERIOD)
+            .then_some("direct path stayed slower than the tunnel")
+    }
+}
+
+fn median(samples: &[Duration]) -> Option<Duration> {
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let middle = sorted.len() / 2;
+    match sorted.len() {
+        0 => None,
+        length if length % 2 == 1 => Some(sorted[middle]),
+        _ => Some((sorted[middle - 1] + sorted[middle]) / 2),
+    }
+}
+
+/// The candidate with the lowest median round trip among those that answered often enough.
+fn best_candidate(replies: &[Vec<Duration>]) -> Option<(usize, Duration)> {
+    replies
+        .iter()
+        .enumerate()
+        .filter(|(_, samples)| samples.len() >= MIN_REPLIES)
+        .filter_map(|(index, samples)| median(samples).map(|round_trip| (index, round_trip)))
+        .min_by_key(|(_, round_trip)| *round_trip)
+}
+
+/// Whether a direct round trip is about as fast as the tunnel's.
+fn about_as_fast(direct: Duration, tunnel: Option<Duration>) -> bool {
+    match tunnel {
+        Some(tunnel) => direct <= (tunnel * 5 / 4).max(tunnel + TUNNEL_SLACK),
+        None => direct <= BLIND_CEILING,
+    }
+}
+
+/// How long after a return or a refusal the next offer is due; `None` once the host's limit of
+/// four offers per session is used.
+fn retry_delay(offers: u32) -> Option<Duration> {
+    match offers {
+        1 => Some(Duration::from_secs(60)),
+        2 => Some(Duration::from_secs(300)),
+        3 => Some(Duration::from_secs(900)),
+        _ => None,
+    }
+}
+
+fn echo_nonce() -> [u8; DIRECT_PATH_ECHO_NONCE_LEN] {
+    let mut nonce = [0_u8; DIRECT_PATH_ECHO_NONCE_LEN];
+    OsRng.fill_bytes(&mut nonce);
+    nonce
 }
 
 impl ClientSession {
@@ -80,6 +306,10 @@ impl ClientSession {
         if !self.negotiated(Capabilities::DIRECT_PATH).unwrap_or(false) {
             return;
         }
+        self.spawn_direct_offer();
+    }
+
+    fn spawn_direct_offer(&self) {
         // Learning the public address waits on DNS and a STUN round trip; the session is
         // already streaming over the tunnel meanwhile.
         let session = self.clone();
@@ -128,7 +358,8 @@ impl ClientSession {
                 .direct_path
                 .lock()
                 .map_err(|_| SessionError::Poisoned)?;
-            let previous = direct.reset();
+            let previous = direct.end_attempt();
+            direct.offers += 1;
             direct.token = token;
             direct.socket = Some(socket);
             previous
@@ -147,11 +378,13 @@ impl ClientSession {
         }))
     }
 
-    /// The host's addresses: probe each from the direct socket until the host picks one.
+    /// The host's addresses: measure them when the host answers echoes, otherwise probe each
+    /// from the direct socket until the host picks one.
     pub(super) fn on_direct_path_candidates(
         &self,
         answer: DirectPathCandidates,
     ) -> Result<(), SessionError> {
+        let echo = self.negotiated(Capabilities::DIRECT_PATH_ECHO)?;
         let mut direct = self
             .direct_path
             .lock()
@@ -161,7 +394,30 @@ impl ClientSession {
         }
         if answer.candidates.is_empty() {
             tracing::info!("host offers no direct media path; staying on the tunnel");
-            direct.reset();
+            direct.end_attempt();
+            return Ok(());
+        }
+        if echo {
+            let socket = direct.socket.as_ref().expect("checked above").try_clone()?;
+            socket.set_read_timeout(Some(MEASURE_TICK))?;
+            let stop = Arc::new(AtomicBool::new(false));
+            direct.stop_prober();
+            direct.prober_stop = Some(Arc::clone(&stop));
+            direct.host_candidates = answer.candidates.clone();
+            drop(direct);
+            let session = self.clone();
+            thread::Builder::new()
+                .name("ferryx-rd-direct-measure".into())
+                .spawn(move || {
+                    if let Err(error) = session.measure_direct_path(
+                        answer.token,
+                        &socket,
+                        &answer.candidates,
+                        &stop,
+                    ) {
+                        tracing::warn!(%error, "direct path measurement failed; staying on the tunnel");
+                    }
+                })?;
             return Ok(());
         }
         let probes = {
@@ -212,6 +468,149 @@ impl ClientSession {
         Ok(())
     }
 
+    /// Echoes every candidate at once while sampling the control round trip, then asks the host
+    /// to switch to the best one, or stays on the tunnel and offers again later.
+    fn measure_direct_path(
+        &self,
+        token: u64,
+        socket: &UdpSocket,
+        candidates: &[SocketAddr],
+        stop: &AtomicBool,
+    ) -> Result<(), SessionError> {
+        // Samples left by an earlier path are not from this period.
+        self.take_path_samples()?;
+        let started = Instant::now();
+        let mut measured = Measurement::new(candidates.len());
+        let mut rounds = 0;
+        let mut samples = 0;
+        let mut buffer = [0_u8; 2048];
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            let elapsed = started.elapsed();
+            if samples < TUNNEL_SAMPLES && elapsed >= TUNNEL_SAMPLE_SPACING * samples {
+                samples += 1;
+                if let Err(error) = self.send_path_probe() {
+                    tracing::debug!(%error, "control round trip probe not sent");
+                }
+            }
+            if rounds < MEASURE_ROUNDS && elapsed >= MEASURE_INTERVAL * rounds {
+                rounds += 1;
+                for (index, address) in candidates.iter().enumerate() {
+                    let nonce = echo_nonce();
+                    let datagram = self.seal_echo(token, index as u8, nonce)?;
+                    measured.sent(nonce, index, Instant::now());
+                    if let Err(error) = socket.send_to(&datagram, address) {
+                        tracing::debug!(%error, %address, "direct path echo not sent");
+                    }
+                }
+            }
+            if elapsed >= MEASURE_PERIOD {
+                break;
+            }
+            // A read timeout only means it is time to look at the schedule again.
+            if let Ok((length, _)) = socket.recv_from(&mut buffer) {
+                measured.reply(&buffer[..length], Instant::now());
+            }
+        }
+        let tunnel = median(&self.take_path_samples()?);
+        let best = best_candidate(&measured.replies);
+        let mut direct = self
+            .direct_path
+            .lock()
+            .map_err(|_| SessionError::Poisoned)?;
+        if direct.token != token || stop.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let tunnel_ms = tunnel.map(|round_trip| round_trip.as_millis() as u64);
+        match best {
+            Some((index, round_trip)) if about_as_fast(round_trip, tunnel) => {
+                direct.tunnel_rtt = tunnel;
+                drop(direct);
+                tracing::info!(
+                    host = %candidates[index],
+                    direct_ms = round_trip.as_millis() as u64,
+                    ?tunnel_ms,
+                    "direct path measured; asking the host to switch"
+                );
+                self.send_control(ControlMessage::DirectPathSwitch(DirectPathSwitch {
+                    token,
+                    direct: true,
+                    candidate_index: index as u8,
+                }))
+            }
+            _ => {
+                direct.end_attempt();
+                self.schedule_offer(&mut direct, Instant::now());
+                drop(direct);
+                tracing::info!(
+                    host = ?best.map(|(index, _)| candidates[index]),
+                    direct_ms = ?best.map(|(_, round_trip)| round_trip.as_millis() as u64),
+                    ?tunnel_ms,
+                    "no direct path as fast as the tunnel; staying on it"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    fn seal_echo(
+        &self,
+        token: u64,
+        candidate_index: u8,
+        nonce: [u8; DIRECT_PATH_ECHO_NONCE_LEN],
+    ) -> Result<Vec<u8>, SessionError> {
+        let payload = DirectPathEchoRequest {
+            token,
+            candidate_index,
+            nonce,
+        }
+        .encode();
+        let header = PacketHeader::new(PacketType::Ping, 0, current_unix_ms() as u32, 0);
+        let mut cipher = self.udp_send.lock().map_err(|_| SessionError::Poisoned)?;
+        let cipher = cipher.as_mut().ok_or(SessionError::NotReady)?;
+        Ok(cipher.seal_datagram(&header, &payload)?)
+    }
+
+    fn take_path_samples(&self) -> Result<Vec<Duration>, SessionError> {
+        let mut state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
+        Ok(std::mem::take(&mut state.parity.path_samples))
+    }
+
+    fn schedule_offer(&self, direct: &mut DirectPathClient, now: Instant) {
+        direct.retry_at = retry_delay(direct.offers).map(|delay| now + delay);
+        self.direct_path_watched
+            .store(direct.retry_at.is_some(), Ordering::Release);
+    }
+
+    /// Consumes a plaintext echo reply that arrived on the switched direct transport.
+    pub(super) fn take_echo_reply(
+        &self,
+        udp: &Arc<UdpTransport>,
+        datagram: &[u8],
+        at: Instant,
+    ) -> Result<bool, SessionError> {
+        let Ok(reply) = DirectPathEchoReply::decode(datagram) else {
+            return Ok(false);
+        };
+        let mut direct = self
+            .direct_path
+            .lock()
+            .map_err(|_| SessionError::Poisoned)?;
+        if !direct
+            .transport
+            .as_ref()
+            .is_some_and(|transport| Arc::ptr_eq(transport, udp))
+        {
+            return Ok(false);
+        }
+        if let Some(watch) = direct.watch.as_mut() {
+            watch.reply(reply.nonce, at);
+        }
+        Ok(true)
+    }
+
     /// The host moved media to the direct socket: make it the session's datagram transport.
     pub(super) fn on_direct_path_switch(
         &self,
@@ -220,6 +619,7 @@ impl ClientSession {
         if !switch.direct {
             return Ok(());
         }
+        let echo = self.negotiated(Capabilities::DIRECT_PATH_ECHO)?;
         let mut direct = self
             .direct_path
             .lock()
@@ -243,35 +643,61 @@ impl ClientSession {
         let Some(tunnel) = udp.as_ref().cloned() else {
             return Ok(());
         };
-        let timeout = *tunnel.timeout.lock().map_err(|_| SessionError::Poisoned)?;
+        let mut timeout = *tunnel.timeout.lock().map_err(|_| SessionError::Poisoned)?;
+        if echo {
+            timeout = Some(timeout.map_or(WATCH_TICK, |timeout| timeout.min(WATCH_TICK)));
+        }
         socket.set_read_timeout(timeout)?;
         let transport = Arc::new(UdpTransport::new(socket)?);
         *udp = Some(Arc::clone(&transport));
         drop(udp);
         let is_overlay = ferryx_rd_net::direct_path::is_cgnat_overlay(host.ip());
+        let now = Instant::now();
+        let tunnel_rtt = direct.tunnel_rtt;
         direct.tunnel = Some(tunnel);
         direct.transport = Some(transport);
-        direct.switched_at = Some(std::time::Instant::now());
+        direct.switched_at = Some(now);
         direct.is_overlay = is_overlay;
         direct.heard = None;
+        direct.watch = echo.then(|| PathWatch::new(switch.candidate_index, tunnel_rtt, now));
         self.direct_path_watched.store(true, Ordering::Release);
         drop(direct);
-        tracing::info!(%host, is_overlay, "media moved to a direct UDP path");
+        tracing::info!(%host, is_overlay, echo, "media moved to a direct UDP path");
         // Guarantees authenticated traffic on the new path and repairs a frame split across it.
         self.send_control(ControlMessage::RequestKeyFrame)
     }
 
-    /// Returns media to the held tunnel transport and tells the host to send it there again.
+    /// Returns media to the held tunnel transport and tells the host to send it there again. An
+    /// echo path is offered again later.
     fn revert_direct_path(
         &self,
         mut direct: MutexGuard<'_, DirectPathClient>,
         reason: &'static str,
+        now: Instant,
     ) -> Result<(), SessionError> {
-        self.direct_path_watched.store(false, Ordering::Release);
         let token = direct.token;
-        let Some(tunnel) = direct.reset() else {
+        let echo = direct.watch.is_some();
+        let host = direct
+            .transport
+            .as_ref()
+            .and_then(|transport| transport.socket.peer_addr().ok());
+        let watch = direct.watch.as_ref();
+        let missed = watch.map(|watch| watch.misses.len());
+        let direct_ms = watch
+            .and_then(|watch| watch.typical)
+            .map(|round_trip| round_trip.as_millis() as u64);
+        let tunnel_ms = watch
+            .and_then(|watch| watch.tunnel)
+            .map(|round_trip| round_trip.as_millis() as u64);
+        let Some(tunnel) = direct.end_attempt() else {
+            self.direct_path_watched.store(false, Ordering::Release);
             return Ok(());
         };
+        if echo {
+            self.schedule_offer(&mut direct, now);
+        } else {
+            self.direct_path_watched.store(false, Ordering::Release);
+        }
         drop(direct);
         if let Some(abandoned) = self
             .udp
@@ -281,7 +707,14 @@ impl ClientSession {
         {
             abandoned.cancel.send_replace(true);
         }
-        tracing::warn!(reason, "reverting direct UDP path back to the tunnel");
+        tracing::warn!(
+            reason,
+            ?host,
+            ?missed,
+            ?direct_ms,
+            ?tunnel_ms,
+            "reverting direct UDP path back to the tunnel"
+        );
         self.send_control(ControlMessage::DirectPathSwitch(DirectPathSwitch {
             token,
             direct: false,
@@ -302,20 +735,37 @@ impl ClientSession {
             .is_some_and(|server| server.capabilities.contains(Capabilities::HOST_OS_WINDOWS)))
     }
 
-    /// Watches a switched direct path. It is verified once its own transport received an
-    /// authenticated datagram within [`OVERLAY_VERIFY_WINDOW`] (CGNAT/overlay peers) or
-    /// [`VERIFY_WINDOW`], and returns to the tunnel otherwise. A verified path to a host that
-    /// repeats frames also returns after [`DIRECT_STALL_WINDOW`] of silence.
-    pub(super) fn check_direct_path(&self, now: std::time::Instant) -> Result<(), SessionError> {
+    /// Watches the direct path, and starts a scheduled offer once it is due.
+    ///
+    /// An echo path follows its [`PathWatch`]. For a host without echoes, the path is verified
+    /// once its own transport received an authenticated datagram within
+    /// [`OVERLAY_VERIFY_WINDOW`] (CGNAT/overlay peers) or [`VERIFY_WINDOW`], and returns to the
+    /// tunnel otherwise. A verified path to a host that repeats frames also returns after
+    /// [`DIRECT_STALL_WINDOW`] of silence.
+    pub(super) fn check_direct_path(&self, now: Instant) -> Result<(), SessionError> {
         if !self.direct_path_watched.load(Ordering::Acquire) {
             return Ok(());
         }
-        let host_repeats_frames = self.host_repeats_frames()?;
         let mut direct = self
             .direct_path
             .lock()
             .map_err(|_| SessionError::Poisoned)?;
-        let (Some(switched_at), Some(transport)) = (direct.switched_at, &direct.transport) else {
+        let Some(switched_at) = direct.switched_at else {
+            if direct.retry_at.is_some_and(|due| now < due) {
+                return Ok(());
+            }
+            self.direct_path_watched.store(false, Ordering::Release);
+            let due = direct.retry_at.take().is_some();
+            drop(direct);
+            if due {
+                self.spawn_direct_offer();
+            }
+            return Ok(());
+        };
+        if direct.watch.is_some() {
+            return self.check_echo_path(direct, now);
+        }
+        let Some(transport) = &direct.transport else {
             self.direct_path_watched.store(false, Ordering::Release);
             return Ok(());
         };
@@ -340,16 +790,70 @@ impl ClientSession {
             if authenticated == 0 && elapsed < window {
                 return Ok(());
             }
-            return self.revert_direct_path(direct, "direct UDP path not verified in its window");
+            return self.revert_direct_path(
+                direct,
+                "direct UDP path not verified in its window",
+                now,
+            );
         };
         if authenticated > heard {
             direct.heard = Some((authenticated, now));
             return Ok(());
         }
-        if !host_repeats_frames || now.saturating_duration_since(heard_at) < DIRECT_STALL_WINDOW {
+        if now.saturating_duration_since(heard_at) < DIRECT_STALL_WINDOW
+            || !self.host_repeats_frames()?
+        {
             return Ok(());
         }
-        self.revert_direct_path(direct, "direct UDP path stalled")
+        self.revert_direct_path(direct, "direct UDP path stalled", now)
+    }
+
+    /// Sends the echo and the control probe that are due on a switched echo path, or returns
+    /// media to the tunnel.
+    fn check_echo_path(
+        &self,
+        mut direct: MutexGuard<'_, DirectPathClient>,
+        now: Instant,
+    ) -> Result<(), SessionError> {
+        let token = direct.token;
+        let Some(transport) = direct.transport.clone() else {
+            return Ok(());
+        };
+        let sample = self.take_path_samples()?.pop();
+        let Some(watch) = direct.watch.as_mut() else {
+            return Ok(());
+        };
+        watch.tunnel = sample.or(watch.tunnel);
+        let heard = transport.authenticated.load(Ordering::Relaxed);
+        if let Some(reason) = watch.verdict(now, heard) {
+            return self.revert_direct_path(direct, reason, now);
+        }
+        let echo = (now >= watch.next_echo).then(|| {
+            watch.next_echo = now + ECHO_INTERVAL;
+            let nonce = echo_nonce();
+            watch.sent(nonce, now, heard);
+            (watch.candidate_index, nonce)
+        });
+        let sample_due = now >= watch.next_sample;
+        if sample_due {
+            watch.next_sample = now + TUNNEL_SAMPLE_INTERVAL;
+        }
+        drop(direct);
+        // Both are retried on their next turn, and a lost echo is what the rules measure.
+        if let Some((candidate_index, nonce)) = echo {
+            let sent = self
+                .seal_echo(token, candidate_index, nonce)
+                .and_then(|datagram| Ok(transport.socket.send(&datagram)?));
+            if let Err(error) = sent {
+                tracing::debug!(%error, "direct path echo not sent");
+            }
+        }
+        if sample_due {
+            if let Err(error) = self.send_path_probe() {
+                tracing::debug!(%error, "control round trip probe not sent");
+            }
+        }
+        Ok(())
     }
 
     /// Whether the session's media currently uses a direct path (diagnostics).
@@ -549,6 +1053,223 @@ mod tests {
             assert_eq!(session.direct_path_active(), !returns);
             assert_eq!(Arc::ptr_eq(&current(&session), &tunnel), returns);
         }
+    }
+
+    fn millis(value: u64) -> Duration {
+        Duration::from_millis(value)
+    }
+
+    fn seconds(value: u64) -> Duration {
+        Duration::from_secs(value)
+    }
+
+    fn nonce(value: u8) -> [u8; DIRECT_PATH_ECHO_NONCE_LEN] {
+        [value; DIRECT_PATH_ECHO_NONCE_LEN]
+    }
+
+    #[test]
+    fn a_direct_path_must_be_about_as_fast_as_the_tunnel() {
+        assert!(!about_as_fast(seconds(2), Some(millis(60))));
+        assert!(about_as_fast(millis(40), Some(millis(66))));
+        // A very fast tunnel allows the fixed slack instead of the quarter.
+        assert!(about_as_fast(millis(15), Some(millis(5))));
+        assert!(!about_as_fast(millis(16), Some(millis(5))));
+        // Without a tunnel sample only a fast path is taken.
+        assert!(about_as_fast(millis(150), None));
+        assert!(!about_as_fast(millis(200), None));
+        // One answered sample is the tunnel's round trip.
+        assert_eq!(median(&[millis(66)]), Some(millis(66)));
+        assert_eq!(median(&[millis(70), millis(60)]), Some(millis(65)));
+        assert_eq!(median(&[]), None);
+    }
+
+    #[test]
+    fn a_candidate_needs_seven_replies_and_the_lowest_median_wins() {
+        assert_eq!(best_candidate(&[vec![millis(10); 6]]), None);
+        let replies = [
+            vec![millis(50); 7],
+            vec![millis(40); 10],
+            vec![millis(1); 6],
+        ];
+        assert_eq!(best_candidate(&replies), Some((1, millis(40))));
+    }
+
+    #[test]
+    fn candidates_measured_together_each_get_their_own_replies() {
+        let start = Instant::now();
+        let mut measured = Measurement::new(8);
+        for round in 0..10_u8 {
+            for candidate in 0..8_u8 {
+                measured.sent(nonce(round * 8 + candidate), usize::from(candidate), start);
+            }
+        }
+        for round in 0..10_u8 {
+            for candidate in (0..8_u8).rev() {
+                let reply = DirectPathEchoReply {
+                    nonce: nonce(round * 8 + candidate),
+                };
+                let at = start + millis(10 + u64::from(candidate));
+                measured.reply(&reply.encode(), at);
+            }
+        }
+        // A forged nonce, a replayed reply and a punch credit nothing.
+        for forged in [nonce(0xff), nonce(0)] {
+            measured.reply(&DirectPathEchoReply { nonce: forged }.encode(), start);
+        }
+        measured.reply(ferryx_rd_proto::DIRECT_PATH_PUNCH, start);
+        assert!(measured.replies.iter().all(|replies| replies.len() == 10));
+        assert_eq!(best_candidate(&measured.replies), Some((0, millis(10))));
+    }
+
+    #[test]
+    fn three_missed_echoes_return_only_when_nothing_else_arrived() {
+        for (heard, returns) in [(5, true), (6, false)] {
+            let start = Instant::now();
+            let mut watch = PathWatch::new(0, None, start);
+            for second in 0..3_u8 {
+                watch.sent(nonce(second), start + seconds(u64::from(second)), 5);
+            }
+            assert_eq!(watch.verdict(start + millis(2900), heard), None);
+            assert_eq!(watch.verdict(start + seconds(3), heard).is_some(), returns);
+        }
+    }
+
+    #[test]
+    fn six_missed_echoes_return_whatever_else_arrives() {
+        let start = Instant::now();
+        let mut watch = PathWatch::new(0, None, start);
+        for second in 0..6_u8 {
+            let at = start + seconds(u64::from(second));
+            assert_eq!(watch.verdict(at, u64::from(second)), None);
+            watch.sent(nonce(second), at, u64::from(second));
+        }
+        assert!(watch.verdict(start + seconds(6), 100).is_some());
+    }
+
+    #[test]
+    fn forged_and_late_replies_do_not_answer_an_echo() {
+        let start = Instant::now();
+        let mut watch = PathWatch::new(0, None, start);
+        for second in 0..3_u8 {
+            let at = start + seconds(u64::from(second));
+            watch.sent(nonce(second), at, 0);
+            watch.reply(nonce(0xff), at + millis(10));
+            watch.reply(nonce(second), at + millis(1500));
+        }
+        assert!(watch.verdict(start + seconds(3), 0).is_some());
+    }
+
+    #[test]
+    fn ten_slow_seconds_return_and_nine_do_not() {
+        let start = Instant::now();
+        let mut watch = PathWatch::new(0, Some(millis(20)), start);
+        for second in 0..=10_u8 {
+            let at = start + seconds(u64::from(second));
+            watch.sent(nonce(second), at, 0);
+            watch.reply(nonce(second), at + millis(100));
+            let verdict = watch.verdict(at + millis(100), 0);
+            assert_eq!(verdict.is_some(), second == 10, "second {second}");
+        }
+    }
+
+    #[test]
+    fn a_minute_without_media_stays_direct_while_echoes_are_answered() {
+        let start = Instant::now();
+        let mut watch = PathWatch::new(0, Some(millis(20)), start);
+        for second in 0..60_u8 {
+            let at = start + seconds(u64::from(second));
+            watch.sent(nonce(second), at, 0);
+            watch.reply(nonce(second), at + millis(30));
+            assert_eq!(watch.verdict(at + millis(30), 0), None);
+        }
+    }
+
+    #[test]
+    fn later_offers_wait_longer_and_stop_at_the_hosts_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = session(&dir);
+        let now = Instant::now();
+        let mut direct = DirectPathClient::default();
+        for (offers, delay) in [(1, 60), (2, 300), (3, 900)] {
+            direct.offers = offers;
+            session.schedule_offer(&mut direct, now);
+            assert_eq!(direct.retry_at, Some(now + seconds(delay)));
+            assert!(session.direct_path_watched.load(Ordering::Acquire));
+        }
+        direct.offers = 4;
+        session.schedule_offer(&mut direct, now);
+        assert_eq!(direct.retry_at, None);
+        assert!(!session.direct_path_watched.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn unanswered_echoes_return_to_the_tunnel_and_schedule_the_next_offer() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = session(&dir);
+        host_advertises(&session, Capabilities::DIRECT_PATH_ECHO);
+        let host = loopback_host();
+        let (tunnel, _bridge) = armed(&session, host.local_addr().unwrap());
+        session.direct_path.lock().unwrap().offers = 1;
+        let _ = session.on_direct_path_switch(switch(5));
+        assert!(session.direct_path.lock().unwrap().watch.is_some());
+
+        let start = Instant::now();
+        for second in 0..3 {
+            session.check_direct_path(start + seconds(second)).unwrap();
+            assert!(session.direct_path_active());
+        }
+        let _ = session.check_direct_path(start + seconds(3));
+        assert!(!session.direct_path_active());
+        assert!(Arc::ptr_eq(&current(&session), &tunnel));
+        assert_eq!(
+            session.direct_path.lock().unwrap().retry_at,
+            Some(start + seconds(3) + seconds(60))
+        );
+        // Ending the session forgets the offers it made.
+        session.end_direct_path().unwrap();
+        assert_eq!(session.direct_path.lock().unwrap().offers, 0);
+    }
+
+    #[test]
+    fn an_echo_reply_is_taken_only_from_the_direct_transport() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = session(&dir);
+        host_advertises(&session, Capabilities::DIRECT_PATH_ECHO);
+        let host = loopback_host();
+        let (tunnel, _bridge) = armed(&session, host.local_addr().unwrap());
+        let _ = session.on_direct_path_switch(switch(5));
+        let direct = current(&session);
+        let reply = DirectPathEchoReply { nonce: nonce(3) }.encode();
+        assert!(!session
+            .take_echo_reply(&tunnel, &reply, Instant::now())
+            .unwrap());
+
+        session
+            .direct_path
+            .lock()
+            .unwrap()
+            .watch
+            .as_mut()
+            .unwrap()
+            .sent(nonce(3), Instant::now(), 0);
+        *direct.timeout.lock().unwrap() = Some(Duration::from_secs(10));
+        host.send_to(&reply, direct.socket.local_addr().unwrap())
+            .unwrap();
+        assert_eq!(session.receive_udp_event().unwrap(), SessionEvent::Ignored);
+        assert_eq!(
+            session
+                .direct_path
+                .lock()
+                .unwrap()
+                .watch
+                .as_ref()
+                .unwrap()
+                .recent
+                .len(),
+            1
+        );
+        assert_eq!(direct.authenticated.load(Ordering::Relaxed), 0);
+        session.end_direct_path().unwrap();
     }
 
     #[test]

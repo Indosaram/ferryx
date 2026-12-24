@@ -96,6 +96,7 @@ impl SessionConfig {
             | Capabilities::UDP_INPUT
             | Capabilities::CURSOR_SHAPE
             | Capabilities::DIRECT_PATH
+            | Capabilities::DIRECT_PATH_ECHO
             | Capabilities::DISPLAY_MODE
             | Capabilities::CLIPBOARD_TEXT_CHUNK
             | Capabilities::UNICODE_TEXT
@@ -844,6 +845,26 @@ impl ClientSession {
             state.parity.probe = Some((timestamp, now));
             timestamp
         };
+        self.send_timed_probe(timestamp)
+    }
+
+    /// Sends one more control round trip probe for the direct path. Unlike the single heartbeat
+    /// slot, several may be outstanding, each matched by its own timestamp.
+    fn send_path_probe(&self) -> Result<(), SessionError> {
+        if !self.negotiated(Capabilities::RTT_PROBE)? {
+            return Ok(());
+        }
+        let timestamp = {
+            let mut state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
+            let now = std::time::Instant::now();
+            let timestamp = now.duration_since(state.parity.epoch).as_micros() as u64;
+            state.parity.add_path_probe(timestamp, now);
+            timestamp
+        };
+        self.send_timed_probe(timestamp)
+    }
+
+    fn send_timed_probe(&self, timestamp: u64) -> Result<(), SessionError> {
         if self.negotiated(Capabilities::CLOCK_CORRELATION)? {
             self.send_control(ControlMessage::ClockPing(ferryx_rd_proto::ClockProbe {
                 client_send_us: timestamp,
@@ -2001,6 +2022,11 @@ impl ClientSession {
             }
         }
         self.trace.record(received_at, record);
+        // Echo replies are plaintext: they carry only a nonce this session sent sealed.
+        if self.take_echo_reply(&udp, &datagram[..count], received_at)? {
+            self.check_direct_path(received_at)?;
+            return Ok(SessionEvent::Ignored);
+        }
         let mut cipher_guard = self
             .udp_receive
             .lock()
@@ -2845,11 +2871,7 @@ impl ClientSession {
                     }
                     ControlMessage::ClockPong(probe) => {
                         let now = std::time::Instant::now();
-                        if state
-                            .parity
-                            .probe
-                            .is_some_and(|(sent, _)| sent == probe.client_send_us)
-                        {
+                        if state.parity.awaits(probe.client_send_us) {
                             let received =
                                 now.duration_since(state.parity.epoch).as_micros() as u64;
                             self.clock
