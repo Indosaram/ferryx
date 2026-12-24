@@ -2,11 +2,6 @@ use serde_json::json;
 
 pub use ferryx_foundation::ipc_error::*;
 
-        };
-        Self::new(code, message)
-    }
-}
-
 impl From<crate::ipc::cli_install::CliInstallError> for IpcError {
     fn from(error: crate::ipc::cli_install::CliInstallError) -> Self {
         let message = error.to_string();
