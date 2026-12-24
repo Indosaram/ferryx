@@ -157,7 +157,7 @@ async fn scan_and_emit(
     let mut cached_dir = state.resolved_runs_dir.clone();
 
     let (snapshots, next_stamps, next_run_ids, next_dir, dir_present) =
-        match tokio::task::spawn_blocking(move || {
+        match ferryx_foundation::task::spawn_blocking(move || {
             // The scan observation point belongs INSIDE the blocking closure: the whole
             // point is that resolution, walk, reads and parses happen off the async worker.
             scan_hooks.scanning();
@@ -270,7 +270,7 @@ async fn run_watcher_loop_observed(
 
     let root_for_target = root.clone();
     let mut watch_target =
-        tokio::task::spawn_blocking(move || resolve_watch_target_sync(&root_for_target))
+        ferryx_foundation::task::spawn_blocking(move || resolve_watch_target_sync(&root_for_target))
             .await
             .unwrap_or_else(|_| root.clone());
 
@@ -380,7 +380,7 @@ async fn run_watcher_loop_observed(
                 // Upgrade to a native watcher once the runs directory appears on disk.
                 if dir_present && !watch_lost {
                     let root_for_upgrade = root.clone();
-                    watch_target = tokio::task::spawn_blocking(move || {
+                    watch_target = ferryx_foundation::task::spawn_blocking(move || {
                         resolve_watch_target_sync(&root_for_upgrade)
                     })
                     .await
@@ -418,7 +418,7 @@ async fn run_watcher_loop_observed(
 
 pub fn spawn_dag_watcher(project_path: PathBuf, sink: TaggedSink) -> tokio::task::JoinHandle<()> {
     let tagged = project_path.to_string_lossy().to_string();
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         run_watcher_loop(tagged, project_path, sink).await;
     })
 }

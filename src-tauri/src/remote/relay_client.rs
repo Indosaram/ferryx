@@ -494,7 +494,7 @@ impl PairingCoordinator {
             Err(_) => return Err("Timed out waiting for relay registration ACK".into()),
         }
         let coordinator = self.clone();
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             let deadline = UNIX_EPOCH + Duration::from_secs(expires_at);
             tokio::time::sleep(
                 deadline
@@ -1545,7 +1545,7 @@ impl RelayClient {
                                 let spawn_epoch = rx.borrow().0;
                                 (spawn_epoch, rx)
                             });
-                            sessions.spawn(async move {
+                            sessions.spawn(ferryx_foundation::task::boxed(async move {
                                 match client
                                     .handle_session_with_ip_watch(
                                         &session_id,
@@ -1562,7 +1562,7 @@ impl RelayClient {
                                         "relay data channel for session {session_id} failed: {err}"
                                     ),
                                 }
-                            });
+                            }));
                         }
                         Err(err) => {
                             tracing::warn!(

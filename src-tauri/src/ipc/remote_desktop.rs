@@ -4461,7 +4461,7 @@ pub mod commands {
         mut stopped: tokio::sync::watch::Receiver<bool>,
     ) {
         let mut changes = display_refresh::global_refresh_hub().subscribe();
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             use tokio::sync::broadcast::error::RecvError;
             loop {
                 if *stopped.borrow_and_update() {
@@ -4756,7 +4756,7 @@ pub mod commands {
                 host_id,
                 generation,
             } => {
-                tokio::spawn(transport::start_bridge(
+                ferryx_foundation::task::spawn(transport::start_bridge(
                     listener,
                     udp,
                     first,
@@ -4777,7 +4777,7 @@ pub mod commands {
                 ));
             }
             transport::BridgeKind::Ssh { first, host } => {
-                tokio::spawn(transport::start_ssh_stdio_bridge(
+                ferryx_foundation::task::spawn(transport::start_ssh_stdio_bridge(
                     listener,
                     udp,
                     first,
@@ -6786,7 +6786,7 @@ mod transport {
         let (mut tcp_read, mut tcp_write) = tcp.into_split();
         let (in_tx, mut in_rx) =
             tokio::sync::mpsc::channel::<std::io::Result<(StreamChannel, Vec<u8>)>>(64);
-        let reader_task = tokio::spawn(async move {
+        let reader_task = ferryx_foundation::task::spawn(async move {
             loop {
                 match read_stdio_frame(&mut input).await {
                     Ok(Some(frame)) => {

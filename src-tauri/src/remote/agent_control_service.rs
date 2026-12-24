@@ -1147,7 +1147,7 @@ async fn handle_as_async(
         crate::hub_runtime::note_agent_control_input(&op);
     }
     if let (Ok(_), Some(answer)) = (&result, owner_answer) {
-        tokio::spawn(answer.recorded());
+        ferryx_foundation::task::spawn(answer.recorded());
     }
     record_audit(
         state,
@@ -1751,7 +1751,7 @@ async fn spawn_agent(
         let state = Arc::clone(state);
         let session_id = session_id.clone();
         let request_id = format!("{request_id}:prompt");
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             deliver_spawn_prompt(&state, &session_id, prompt, request_id, authorize).await;
         });
     }
@@ -2055,7 +2055,7 @@ pub(crate) async fn team_machine(
         }
         install_draft_edges();
         team.refresh_asks().await;
-        tokio::spawn(Arc::clone(&team.worker).run());
+        ferryx_foundation::task::spawn(Arc::clone(&team.worker).run());
     }
     Ok(team)
 }
@@ -2321,7 +2321,7 @@ impl Drop for AskCallerGuard {
         let item_id = std::mem::take(&mut self.item_id);
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
-                runtime.spawn(async move { detach_ask_caller(&team, &item_id).await });
+                runtime.spawn(ferryx_foundation::task::boxed(async move { detach_ask_caller(&team, &item_id).await }));
             }
             Err(_) => {
                 tracing::warn!(%item_id, "a held ask lost its caller outside a runtime; it stays open")
@@ -2857,7 +2857,7 @@ async fn send_text_async(
     let request_id = request_id_or_new(request_id);
     let authorize = mutation_authorize(session_id.clone(), authorize);
     let state = Arc::clone(state);
-    let transaction = tokio::spawn(async move {
+    let transaction = ferryx_foundation::task::spawn(async move {
         let payload = reference_types::ReferenceSubmitPayload {
             text,
             attachment_ids: Vec::new(),
@@ -3026,7 +3026,7 @@ where
     F: FnOnce(&crate::agent_control::pending_input::Journal) -> Result<T, String> + Send + 'static,
 {
     let services = Arc::clone(state.machine_services.as_ref()?);
-    let joined = tokio::task::spawn_blocking(move || step(&services.workspaces.journal)).await;
+    let joined = ferryx_foundation::task::spawn_blocking(move || step(&services.workspaces.journal)).await;
     Some(match joined {
         Ok(result) => result,
         Err(error) => Err(format!("the pending-input task did not finish: {error}")),
@@ -3441,7 +3441,7 @@ async fn deliver_durable_answer(
         return Err(no_prompt_reader_scope());
     };
     let state_owned = Arc::clone(state);
-    let transaction = tokio::spawn(async move {
+    let transaction = ferryx_foundation::task::spawn(async move {
         let identity = reference_chat_identity(&state_owned, &target, Some(&agent)).await;
         let prompt_session = reference_chat_prompt_session(&state_owned, &identity).await;
         let payload = reference_types::ReferencePromptAnswerPayload {
@@ -3866,7 +3866,7 @@ pub(crate) async fn prompt_answer_under(
     match delivered {
         Ok(reference_input::ReferenceInputOutcome::Accepted { receipt }) => {
             if let Some(answer) = owner_answer {
-                tokio::spawn(answer.recorded());
+                ferryx_foundation::task::spawn(answer.recorded());
             }
             Ok(receipt)
         }
@@ -4942,7 +4942,7 @@ async fn forward_with(
         },
     };
     if let (Ok(_), Some(answer)) = (&result, owner_answer) {
-        tokio::spawn(answer.recorded());
+        ferryx_foundation::task::spawn(answer.recorded());
     }
     record_audit(
         state,

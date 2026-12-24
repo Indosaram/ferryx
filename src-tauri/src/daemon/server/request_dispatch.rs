@@ -1149,7 +1149,7 @@ impl DaemonServer {
                         let provider_session_id = match maybe_pid {
                             Some(pid) => {
                                 let agent_type = agent_type.clone();
-                                tokio::task::spawn_blocking(move || {
+                                ferryx_foundation::task::spawn_blocking(move || {
                                     crate::ipc::agents::discover_agent_session_id(pid, &agent_type)
                                 })
                                 .await
@@ -1226,7 +1226,7 @@ impl DaemonServer {
                             Ok(()) => {
                                 crate::remote::server::agent_control_service::note_human_keystrokes_bytes(&session_id, &observed);
                                 if let Some(answer) = typed {
-                                    tokio::spawn(answer.recorded());
+                                    ferryx_foundation::task::spawn(answer.recorded());
                                 }
                                 DaemonResponse::WriteOk
                             }
@@ -1265,7 +1265,7 @@ impl DaemonServer {
                                 crate::daemon::qa_producers::record_daemon_mutation_delivery(&session_id, "write", &tok);
                                 crate::remote::server::agent_control_service::note_human_keystrokes_bytes(&session_id, &observed);
                                 if let Some(answer) = typed {
-                                    tokio::spawn(answer.recorded());
+                                    ferryx_foundation::task::spawn(answer.recorded());
                                 }
                                 DaemonResponse::WriteOk
                             }
@@ -1282,7 +1282,7 @@ impl DaemonServer {
                                 crate::daemon::qa_producers::record_daemon_mutation_delivery(&session_id, "write", &tok);
                                 crate::remote::server::agent_control_service::note_human_keystrokes_bytes(&session_id, &observed);
                                 if let Some(answer) = typed {
-                                    tokio::spawn(answer.recorded());
+                                    ferryx_foundation::task::spawn(answer.recorded());
                                 }
                                 DaemonResponse::WriteOk
                             }
@@ -1640,7 +1640,7 @@ impl DaemonServer {
                                 // blocks for the life of the stream, so it runs on its own task.
                                 let reconcile = Arc::clone(self);
                                 let reconcile_id = session_id.clone();
-                                tokio::spawn(async move {
+                                ferryx_foundation::task::spawn(async move {
                                     reconcile
                                         .reconcile_retained_identity(&reconcile_id)
                                         .await;
@@ -2230,7 +2230,7 @@ impl DaemonServer {
                 },
                 Ok(DaemonRequest::AgentControlSettingsSet { enabled, excluded_device_ids }) => {
                     let state = Arc::clone(&self.remote_state);
-                    match tokio::task::spawn_blocking(move || state.set_agent_control(enabled, excluded_device_ids)).await {
+                    match ferryx_foundation::task::spawn_blocking(move || state.set_agent_control(enabled, excluded_device_ids)).await {
                         Ok(Ok(settings)) => DaemonResponse::AgentControlSettingsOk { settings },
                         Ok(Err(error)) => DaemonResponse::Error {
                             message: format!("Failed to save the agent control setting: {error}"),
@@ -2246,7 +2246,7 @@ impl DaemonServer {
                 }
                 Ok(DaemonRequest::AgentControlEnableOwner) => {
                     let state = Arc::clone(&self.remote_state);
-                    match tokio::task::spawn_blocking(move || state.enable_agent_control_for_owner()).await {
+                    match ferryx_foundation::task::spawn_blocking(move || state.enable_agent_control_for_owner()).await {
                         Ok(Ok(settings)) => DaemonResponse::AgentControlSettingsOk { settings },
                         Ok(Err(error)) => DaemonResponse::Error {
                             message: format!("Failed to save the agent control setting: {error}"),
@@ -2494,7 +2494,7 @@ impl DaemonServer {
                 }
                 Ok(DaemonRequest::SetAgentIntegration { enabled }) => {
                     let setting = Arc::clone(&self.agent_integration);
-                    let failure = match tokio::task::spawn_blocking(move || setting.set(enabled)).await {
+                    let failure = match ferryx_foundation::task::spawn_blocking(move || setting.set(enabled)).await {
                         Ok(Ok(())) => None,
                         Ok(Err(error)) => {
                             Some(format!("Failed to save the agent integration setting: {error}"))
@@ -2956,7 +2956,7 @@ impl DaemonServer {
                                             Ok(sources) => {
                                                 #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
                                                 let transfer_fault = crate::daemon::qa_producers::armed_transfer_fault();
-                                                tokio::task::spawn_blocking(move || {
+                                                ferryx_foundation::task::spawn_blocking(move || {
                                                     #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
                                                     let mut sources = sources;
                                                     // QA only: todo 8's authority-transfer failure

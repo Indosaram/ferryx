@@ -2999,7 +2999,7 @@ fn spawn_attach_stream_reader(
 ) {
     use crate::daemon::protocol::{DaemonStreamDecoder, DaemonStreamRead};
     let (tx, rx) = mpsc::channel(256);
-    let task = tokio::spawn(async move {
+    let task = ferryx_foundation::task::spawn(async move {
         let _keepalive = write_half;
         let mut decoder = DaemonStreamDecoder::new(binary, session_id);
         loop {
@@ -5465,7 +5465,7 @@ impl DaemonClient {
         let target_client = self.clone();
         let control_dir = self.control_runtime_dir();
 
-        tokio::spawn(Self::run_upgrade_attempt(
+        ferryx_foundation::task::spawn(Self::run_upgrade_attempt(
             temp_client,
             target_client,
             control_dir,
@@ -7296,7 +7296,7 @@ impl DaemonClient {
         }
 
         let (tx, rx) = mpsc::channel(64);
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             // Held open for the stream's life: the daemon reads EOF on it as "the desktop is gone".
             let _write_half = write_half;
             let mut line = String::new();
@@ -7384,7 +7384,7 @@ impl DaemonClient {
 
         let (incoming_tx, incoming) = mpsc::channel(8);
         let (outgoing, mut outgoing_rx) = mpsc::channel::<String>(64);
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             while let Some(text) = outgoing_rx.recv().await {
                 let Ok(len) = u32::try_from(text.len()) else {
                     break;
@@ -7398,7 +7398,7 @@ impl DaemonClient {
                 }
             }
         });
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             loop {
                 let frame = async {
                     let mut header = [0u8; 5];
@@ -7488,7 +7488,7 @@ impl DaemonClient {
         }
         let (tx, rx) = mpsc::channel(8);
         let (control_tx, mut controls) = mpsc::channel::<(u16, u16)>(8);
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             loop {
                 line.clear();
                 tokio::select! {
@@ -7632,7 +7632,7 @@ impl DaemonClient {
             }
         }
         let (tx, rx) = mpsc::channel(64);
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             let _write_half = write_half;
             loop {
                 line.clear();
@@ -7733,7 +7733,7 @@ impl DaemonClient {
             workspace_id: workspace_id.to_string(),
             project_path: project_path.to_string(),
         };
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             let mut line = String::new();
             // Consumer-driven cancellation must not wait for the next stream frame:
             // `tx.closed()` resolves as soon as the receiver is dropped, even while the

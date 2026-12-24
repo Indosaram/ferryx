@@ -56,7 +56,7 @@ impl RemoteVaultService {
             RemoteVaultAgentSurface::start_in(&runtime, Arc::clone(&broker), master).await?;
         let watcher = surface.clone();
         let revocations =
-            tokio::spawn(async move { run_master_revocations(broker, poller, watcher).await });
+            ferryx_foundation::task::spawn(async move { run_master_revocations(broker, poller, watcher).await });
         Ok(Self {
             surface,
             revocations: Arc::new(revocations),
@@ -203,7 +203,7 @@ pub async fn start_if_remote(
     // attach identity (`paired_host::secure_http::client_attach_public_key`, bound by the PIN
     // exchange or carried by the account grant), not the gateway's own attach identity. Both
     // identities are keystore/disk reads, so they load on the blocking pool.
-    let loaded = tokio::task::spawn_blocking(|| {
+    let loaded = ferryx_foundation::task::spawn_blocking(|| {
         let identity = crate::paired_host::secure_http::client_attach_dir()
             .map_err(|error| format!("attach identity: {}", error.code))
             .and_then(|dir| {
@@ -258,7 +258,7 @@ pub async fn start_if_remote(
         Ok(service) => {
             let watched = service.clone();
             let status_slot = Arc::clone(&slot);
-            tokio::spawn(async move {
+            ferryx_foundation::task::spawn(async move {
                 watched.stopping().await;
                 match watched.stop_reason() {
                     Some(reason) => {

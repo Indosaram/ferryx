@@ -71,7 +71,7 @@ impl DaemonServer {
         let pid = crate::daemon::supervisor_peer::peer_pid(stream.as_raw_fd());
         // The pid is bound to its process start time now, so a reused pid is noticed later.
         let origin =
-            tokio::task::spawn_blocking(move || crate::daemon::supervisor_peer::identify(pid))
+            ferryx_foundation::task::spawn_blocking(move || crate::daemon::supervisor_peer::identify(pid))
                 .await
                 .unwrap_or(crate::daemon::supervisor_peer::PeerOrigin::Unknown);
         // Box::pin keeps the request-loop future out of callers' layout (rustc query depth in test/example crates).
@@ -85,7 +85,7 @@ impl DaemonServer {
     pub async fn handle_tcp_client(self: Arc<Self>, stream: tokio::net::TcpStream) {
         let addresses = stream.peer_addr().ok().zip(stream.local_addr().ok());
         let origin = match addresses {
-            Some((peer, listening)) => tokio::task::spawn_blocking(move || {
+            Some((peer, listening)) => ferryx_foundation::task::spawn_blocking(move || {
                 crate::daemon::supervisor_peer_win::sys::identify(peer, listening)
             })
             .await
@@ -121,7 +121,7 @@ impl DaemonServer {
             .into_iter()
             .chain(self.test_pane_pids.lock().iter().copied())
             .collect();
-        tokio::task::spawn_blocking(move || {
+        ferryx_foundation::task::spawn_blocking(move || {
             #[cfg(windows)]
             {
                 let Some(table) = crate::daemon::supervisor_peer_win::sys::SystemWinProcs::snapshot() else {

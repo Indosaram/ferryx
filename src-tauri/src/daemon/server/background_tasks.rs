@@ -110,7 +110,7 @@ impl DaemonServer {
         };
         let setting = Arc::clone(&self.agent_integration);
         let runtime_dir = get_runtime_dir();
-        drop(tokio::spawn(async move {
+        drop(ferryx_foundation::task::spawn(async move {
             let staged =
                 crate::daemon::agent_extension::stage_git_guard(&setting, data_dir, runtime_dir)
                     .await;
@@ -127,7 +127,7 @@ impl DaemonServer {
     /// `interval`, each workspace on a blocking worker.
     pub(super) fn spawn_trash_sweeper(&self, interval: Duration) {
         let registry = self.workspace_registry.clone();
-        drop(tokio::spawn(async move {
+        drop(ferryx_foundation::task::spawn(async move {
             let mut ticks = tokio::time::interval(interval);
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -164,7 +164,7 @@ impl DaemonServer {
         let service = self.paired_hosts.clone();
         // Subscribed here, before the accept loop runs, so no route change is missed.
         let routes = crate::paired_host::direct_route::GLOBAL_DIRECT_ROUTES.subscribe();
-        tokio::spawn(crate::paired_host::client::run_probe_loop(
+        ferryx_foundation::task::spawn(crate::paired_host::client::run_probe_loop(
             service,
             cadence,
             Arc::clone(&crate::paired_host::client::PROBE_WAKE),
@@ -190,7 +190,7 @@ impl DaemonServer {
         if !workspaces.boot_scan_pending() {
             return;
         }
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             if let Err(error) = crate::ipc::run_blocking(move || {
                 workspaces.resolve_boot_availability();
                 Ok(())
@@ -216,7 +216,7 @@ impl DaemonServer {
     ) -> tokio::task::JoinHandle<()> {
         let server = Arc::downgrade(self);
         let peer_admitted = self.remote_state.auth_manager.account_peer_admitted();
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             let mut ticks = tokio::time::interval(interval);
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut last_blocked: Option<String> = None;
@@ -421,7 +421,7 @@ impl DaemonServer {
         let events = routes.subscribe();
         let server = Arc::downgrade(self);
         let service = self.paired_hosts.clone();
-        tokio::spawn(crate::paired_host::route_view::forward_route_events(
+        ferryx_foundation::task::spawn(crate::paired_host::route_view::forward_route_events(
             routes,
             events,
             self.remote_event_tx.clone(),

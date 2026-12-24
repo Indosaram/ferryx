@@ -274,7 +274,7 @@ async fn prepare_tls(tls: TlsConfig) -> Result<Option<TlsAcceptorMode>, String> 
     match tls {
         TlsConfig::Off => Ok(None),
         TlsConfig::Manual { cert, key } => {
-            let config = tokio::task::spawn_blocking(move || {
+            let config = ferryx_foundation::task::spawn_blocking(move || {
                 relay_tls::load_static_server_config(&cert, &key)
             })
             .await
@@ -298,7 +298,7 @@ async fn prepare_tls(tls: TlsConfig) -> Result<Option<TlsAcceptorMode>, String> 
                     }
                 };
             let probe_dir = cache_dir.clone();
-            tokio::task::spawn_blocking(move || relay_tls::prepare_cache_dir(&probe_dir))
+            ferryx_foundation::task::spawn_blocking(move || relay_tls::prepare_cache_dir(&probe_dir))
                 .await
                 .map_err(|err| format!("TLS setup task failed: {err}"))??;
             relay_tls::start_acme(AcmeSettings {

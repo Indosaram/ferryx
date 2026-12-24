@@ -213,7 +213,7 @@ pub async fn listen(
     let published = published_name(&path);
 
     let task_path = path.clone();
-    let task = tokio::spawn(async move {
+    let task = ferryx_foundation::task::spawn(async move {
         let bound = &listener;
         accept_until_closed(
             "cloud-socket",
@@ -222,7 +222,7 @@ pub async fn listen(
                 let client = client.clone();
                 let service = service.clone();
                 let host_id = host_id.clone();
-                tokio::spawn(async move {
+                ferryx_foundation::task::spawn(async move {
                     // Every accepted connection gets its own authenticated session: one wedged
                     // caller must not stall the next, and a revocation cancels all of them at
                     // once.

@@ -323,7 +323,7 @@ fn drain_helpers_once_with_failure_cooldown(host: &SshHost, failure_cooldown: Op
     }
     drop(drains);
     let host = host.clone();
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         let result = crate::ssh::helper_setup::drain_idle_helpers(&host).await;
         settle_drain_with_failure_cooldown(
             &mut DRAINS

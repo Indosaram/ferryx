@@ -1091,7 +1091,7 @@ impl SecureHttpSession {
         machine_id: &str,
         attach: &HostAttach,
     ) -> Result<Self, ClientError> {
-        let identity = tokio::task::spawn_blocking(|| {
+        let identity = ferryx_foundation::task::spawn_blocking(|| {
             crate::remote::attach_client::load_or_generate_client_attach_identity(
                 &client_attach_dir()?,
             )
@@ -1301,7 +1301,7 @@ fn maybe_spawn_relay_promotion(target: &SecureTarget<'_>, key: &MuxKey) {
     let attach = target.attach.clone();
     let published_origins = target.published_origins.to_vec();
 
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         let deadline = establish_deadline();
         let dialed = match establish_stream_with_path_and_epoch(
             &http,
@@ -1497,7 +1497,7 @@ fn maybe_spawn_direct_promotion(target: &SecureTarget<'_>, key: &MuxKey) {
     let attach = target.attach.clone();
     let published_origins = target.published_origins.to_vec();
 
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         let deadline = establish_deadline();
         let dialed = dial_direct_promotion_mux(
             &http,
@@ -1933,7 +1933,7 @@ pub async fn open_secure_websocket_with_path(
     .await?;
     let (local, gateway) = tokio::io::duplex(256 * 1024);
     let session_kind = target.session_kind;
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         // Ends when either side closes; dropping the socket closes `local`.
         if let Err(error) =
             crate::remote::session_transport::proxy_secure_to_gateway(secure, gateway).await

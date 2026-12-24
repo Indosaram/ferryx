@@ -1140,13 +1140,13 @@ fn install_pty_resize_dispatcher(
             tracing::warn!(session_id, %error, "Failed to queue native terminal PTY redraw");
         }
     }));
-    tauri::async_runtime::spawn(async move {
+    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
         dispatch_pty_resizes(receiver, |session_id, cols, rows| {
             let daemon_client = Arc::clone(&daemon_client);
             async move { daemon_client.resize_terminal(&session_id, cols, rows).await }
         })
         .await;
-    });
+    }));
 }
 
 /// Optional replay cursor (audit M6): when the caller knows the engine already holds
@@ -1157,11 +1157,11 @@ fn notify_session_visibility<R: Runtime>(app: &AppHandle<R>, session_id: &str, v
     };
     let daemon_client = Arc::clone(daemon_client.inner());
     let session_id = session_id.to_owned();
-    tauri::async_runtime::spawn(async move {
+    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
         let _ = daemon_client
             .set_session_visibility(&session_id, visible)
             .await;
-    });
+    }));
 }
 
 #[tauri::command]
@@ -2250,7 +2250,7 @@ fn schedule_native_terminal_input_receipt<R: Runtime>(
     let receipt_app = app.clone();
     let receipt_state = state.clone();
     let receipt_session = session_id.to_string();
-    tauri::async_runtime::spawn(async move {
+    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
         loop {
             {
                 let mut pending = PENDING_INPUT_RECEIPTS.lock();
@@ -2284,7 +2284,7 @@ fn schedule_native_terminal_input_receipt<R: Runtime>(
                 }
             }
         }
-    });
+    }));
 }
 
 /// Sessions with an input-receipt delivery task in flight; the flag is true when another
@@ -2798,7 +2798,7 @@ pub async fn cmd_native_terminal_copy_selection<R: Runtime>(
         let _ = app;
         if !text.is_empty() {
             let selection = text.clone();
-            let written = tokio::task::spawn_blocking(move || write_native_clipboard(&selection))
+            let written = ferryx_foundation::task::spawn_blocking(move || write_native_clipboard(&selection))
                 .await
                 .map_err(|err| IpcError::internal(format!("Clipboard write task failed: {err}")))?;
             if !written {
@@ -2813,7 +2813,7 @@ pub async fn cmd_native_terminal_copy_selection<R: Runtime>(
         let _ = app;
         if !text.is_empty() {
             let selection = text.clone();
-            let written = tokio::task::spawn_blocking(move || write_native_clipboard(&selection))
+            let written = ferryx_foundation::task::spawn_blocking(move || write_native_clipboard(&selection))
                 .await
                 .map_err(|err| IpcError::internal(format!("Clipboard write task failed: {err}")))?;
             if !written {
@@ -2862,7 +2862,7 @@ pub async fn cmd_clipboard_write_text<R: Runtime>(
     #[cfg(not(target_os = "macos"))]
     let written = {
         let _ = app;
-        tokio::task::spawn_blocking(move || write_native_clipboard(&text))
+        ferryx_foundation::task::spawn_blocking(move || write_native_clipboard(&text))
             .await
             .map_err(|err| IpcError::internal(format!("Clipboard write task failed: {err}")))?
     };
@@ -4373,7 +4373,7 @@ pub async fn cmd_native_terminal_clipboard_content<R: Runtime>(
     #[cfg(target_os = "windows")]
     {
         let _ = window;
-        let (content, types) = tokio::task::spawn_blocking(read_native_pasteboard)
+        let (content, types) = ferryx_foundation::task::spawn_blocking(read_native_pasteboard)
             .await
             .unwrap_or_else(|_| (NativeTerminalClipboardContent::Empty, Vec::new()));
         if cfg!(debug_assertions)
@@ -4417,7 +4417,7 @@ pub async fn cmd_native_terminal_clipboard_content<R: Runtime>(
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = window;
-        let (content, types) = tokio::task::spawn_blocking(read_native_pasteboard)
+        let (content, types) = ferryx_foundation::task::spawn_blocking(read_native_pasteboard)
             .await
             .unwrap_or_else(|_| (NativeTerminalClipboardContent::Empty, Vec::new()));
         if cfg!(debug_assertions)

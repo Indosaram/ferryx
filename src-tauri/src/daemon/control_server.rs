@@ -103,7 +103,7 @@ impl DaemonServer {
                 )?;
             }
             let server = Arc::clone(self);
-            tokio::spawn(async move {
+            ferryx_foundation::task::spawn(async move {
                 let manager = Arc::clone(&server.handover_manager);
                 loop {
                     // None: the successor serves this listener now; close this copy.
@@ -115,7 +115,7 @@ impl DaemonServer {
                         Ok((stream, _)) => {
                             manager.note_accept(AuthorityListenerRole::Control);
                             let server = Arc::clone(&server);
-                            tokio::spawn(async move {
+                            ferryx_foundation::task::spawn(async move {
                                 server.handle_control_connection(stream, None).await;
                             });
                         }
@@ -153,13 +153,13 @@ impl DaemonServer {
             self.note_published_endpoint(&runtime_dir.join(control::CONTROL_TOKEN_FILE));
             let token = Arc::new(token);
             let server = Arc::clone(self);
-            tokio::spawn(async move {
+            ferryx_foundation::task::spawn(async move {
                 loop {
                     match listener.accept().await {
                         Ok((stream, _)) => {
                             let server = Arc::clone(&server);
                             let token = Arc::clone(&token);
-                            tokio::spawn(async move {
+                            ferryx_foundation::task::spawn(async move {
                                 server
                                     .handle_control_connection(stream, Some(token.as_str()))
                                     .await;
@@ -186,7 +186,7 @@ impl DaemonServer {
     pub(crate) fn spawn_control_retirement_task_in(self: &Arc<Self>, runtime_dir: PathBuf) {
         let server = Arc::clone(self);
         let ready = self.handover_manager.retiring_ready();
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             ready.notified().await;
             let reason = if server.handover_manager.control_shutdown_requested() {
                 "control-v1 Shutdown"
@@ -670,7 +670,7 @@ impl DaemonServer {
     pub(crate) fn abandon_handover_if_never_transferred(self: Arc<Self>) {
         let prepared = self.handover_manager.prepared_legacy_path();
         let transfers = crate::daemon::handover_request::transfers_started();
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             tokio::time::sleep(Duration::from_millis(
                 crate::daemon::handover_request::REQUEST_TTL_MS,
             ))
@@ -696,7 +696,7 @@ impl DaemonServer {
         attempt_counter: &'static std::sync::atomic::AtomicU64,
         attempt_seq: u64,
     ) {
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             tokio::time::sleep(Duration::from_millis(
                 crate::daemon::handover_request::REQUEST_TTL_MS,
             ))

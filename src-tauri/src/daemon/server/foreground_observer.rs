@@ -173,7 +173,7 @@ impl DaemonServer {
     ) {
         let server = Arc::downgrade(self);
         let mut activity = self.terminal_service.output_hub().subscribe_activity();
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             let mut transitions =
                 HashMap::<String, crate::terminal::foreground::ProcessTransition>::new();
             // Per session: whether a program other than the shell held the terminal. When the

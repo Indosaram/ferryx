@@ -3925,7 +3925,7 @@ impl StreamingResponse {
         }
         let state = state.clone();
         let machine = machine.to_owned();
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             let _guard = guard;
             match pump_streamed_body(self, &tx, &mut suspension, max_response).await {
                 Ok(reusable) => {
@@ -4683,7 +4683,7 @@ async fn healthz_handler(State(state): State<RelayState>) -> Response {
 /// Spawns the background task that periodically evicts sessions which
 /// never paired within [`SESSION_PAIRING_TIMEOUT`].
 pub fn spawn_session_reaper(state: RelayState) {
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         loop {
             tokio::time::sleep(SESSION_SWEEP_INTERVAL).await;
             state.sweep_expired_sessions();
@@ -4705,7 +4705,7 @@ fn spawn_suspension_sweeper_with_interval(
     state: RelayState,
     interval: Duration,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         loop {
             tokio::time::sleep(interval).await;
             let now = crate::account::billing::routes::billing_now();

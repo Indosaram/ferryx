@@ -1162,7 +1162,7 @@ pub(super) fn reference_chat_sweep_recorded_staging(state: &RemoteGatewayState) 
     let Some(ledger) = reference_chat_staging_ledger(state) else {
         return;
     };
-    tokio::spawn(crate::ipc::run_blocking(move || {
+    ferryx_foundation::task::spawn(crate::ipc::run_blocking(move || {
         reference_files::reference_prune_recorded_staging_bases(
             &ledger,
             reference_files::reference_unreferenced_ttl_ms(),

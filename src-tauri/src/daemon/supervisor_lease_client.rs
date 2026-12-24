@@ -1424,7 +1424,7 @@ where
         recorded_sync: config.recorded_sync,
         sync_retry: parking_lot::Mutex::new(None),
     };
-    let task = tokio::spawn(driver.run(initial, command_rx, capability));
+    let task = ferryx_foundation::task::spawn(driver.run(initial, command_rx, capability));
     (SupervisorLeaseHandle { state, commands }, task)
 }
 

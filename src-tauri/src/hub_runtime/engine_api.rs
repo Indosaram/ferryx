@@ -689,9 +689,9 @@ pub(crate) fn supervisor_read_apart(
     let bot = admitted_bot();
     Box::pin(async move {
         let mut task = tokio::task::JoinSet::new();
-        task.spawn(with_admitted(bot, async move {
+        task.spawn(ferryx_foundation::task::boxed(with_admitted(bot, async move {
             supervisor_read(&state, request).await
-        }));
+        })));
         match task.join_next().await {
             Some(Ok((answer, None))) => answer,
             Some(Ok((_, Some(refusal)))) => Err(refusal),

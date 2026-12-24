@@ -315,11 +315,11 @@ pub fn announce_lease_changes<R: tauri::Runtime>(app: &AppHandle<R>) {
     }
     if let Some(at) = wake {
         let app = app.clone();
-        tauri::async_runtime::spawn(async move {
+        tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
             tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
             LEASE_WATCH.lock().woke(at);
             announce_lease_changes(&app);
-        });
+        }));
     }
 }
 
@@ -1057,7 +1057,7 @@ pub async fn request_grant<R: tauri::Runtime>(
 /// a restart. The approvals event is sent again once a new request's lifetime has passed.
 fn notify_when_expired<R: tauri::Runtime>(app: &AppHandle<R>) {
     let app = app.clone();
-    tauri::async_runtime::spawn(after_approval_lifetime(move || notify_approvals(&app)));
+    tauri::async_runtime::spawn(ferryx_foundation::task::boxed(after_approval_lifetime(move || notify_approvals(&app))));
 }
 
 async fn after_approval_lifetime(notify: impl FnOnce()) {

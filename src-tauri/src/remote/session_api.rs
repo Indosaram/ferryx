@@ -262,7 +262,7 @@ async fn mutation(
         Ok(())
     });
     let id = operation_id.clone();
-    let task = tokio::spawn(async move {
+    let task = ferryx_foundation::task::spawn(async move {
         let auth_state = state.clone();
         let auth_headers = headers.clone();
         let device = ferryx_foundation::blocking::run_blocking(move || {
@@ -500,7 +500,7 @@ async fn read(
         Arc::new(tokio::sync::Notify::new()),
     );
     let cancelled = cancel.0.clone();
-    let task = tokio::spawn(async move {
+    let task = ferryx_foundation::task::spawn(async move {
         let check = || {
             if *admission.revoked.borrow() {
                 return Err("UNAUTHORIZED".to_string());

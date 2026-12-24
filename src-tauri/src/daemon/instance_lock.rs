@@ -301,7 +301,7 @@ pub(super) async fn acquire_daemon_locks_off_runtime(
     legacy_path: PathBuf,
     deadline: Option<std::time::Instant>,
 ) -> Result<DaemonLockFiles, String> {
-    tokio::task::spawn_blocking(move || {
+    ferryx_foundation::task::spawn_blocking(move || {
         acquire_daemon_locks_until(persistent_path.as_deref(), &legacy_path, deadline)
     })
     .await

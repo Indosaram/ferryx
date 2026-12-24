@@ -385,7 +385,7 @@ where
 {
     let tx = tx.clone();
     let mut exited = exited.clone();
-    tokio::spawn(async move {
+    ferryx_foundation::task::spawn(async move {
         let mut buf = vec![0u8; EXEC_CHUNK_MAX_BYTES];
         let mut draining = *exited.borrow();
         loop {
@@ -428,7 +428,7 @@ fn spawn_stdin_writer(
     mut pipe: tokio::process::ChildStdin,
 ) -> (mpsc::Sender<Vec<u8>>, tokio::task::JoinHandle<()>) {
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(EXEC_STDIN_QUEUE);
-    let task = tokio::spawn(async move {
+    let task = ferryx_foundation::task::spawn(async move {
         while let Some(chunk) = rx.recv().await {
             if pipe.write_all(&chunk).await.is_err() {
                 break;
@@ -442,7 +442,7 @@ async fn serve_exec(socket: WebSocket, machine: Arc<crate::daemon::MachineServic
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(64);
 
-    let writer_task = tokio::spawn(async move {
+    let writer_task = ferryx_foundation::task::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
             if ws_tx.send(msg).await.is_err() {
                 break;

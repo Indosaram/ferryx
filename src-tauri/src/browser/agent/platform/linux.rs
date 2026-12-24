@@ -224,9 +224,9 @@ pub async fn capture_webview_snapshot_with_coordinator<R: tauri::Runtime>(
                         .and_then(copy_snapshot_surface);
                     match raw {
                         Ok(raw) => {
-                            let _encoding = tauri::async_runtime::spawn_blocking(move || {
+                            let _encoding = tauri::async_runtime::spawn_blocking(ferryx_foundation::task::boxed_job(move || {
                                 let _ = coordinator.complete(encode_raw(raw, options));
-                            });
+                            }));
                         }
                         Err(error) => {
                             let _ = coordinator.complete(Err(error));

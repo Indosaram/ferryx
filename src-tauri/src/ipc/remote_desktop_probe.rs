@@ -315,7 +315,7 @@ pub async fn run(options: ProbeOptions) -> Result<serde_json::Value, String> {
     let transport_mode = Arc::new(parking_lot::Mutex::new(String::from(route)));
     let mode_sink = Arc::clone(&transport_mode);
     let route_session = Arc::clone(&session);
-    tokio::spawn(transport::start_bridge(
+    ferryx_foundation::task::spawn(transport::start_bridge(
         listener,
         udp,
         first,
@@ -345,7 +345,7 @@ pub async fn run(options: ProbeOptions) -> Result<serde_json::Value, String> {
         });
     }
     let probe_options = options.clone();
-    let report = tokio::task::spawn_blocking(move || {
+    let report = ferryx_foundation::task::spawn_blocking(move || {
         decode_for(
             &probe_session,
             pairing,

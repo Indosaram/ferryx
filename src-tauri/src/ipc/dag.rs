@@ -169,7 +169,7 @@ pub async fn dag_watch_project<R: tauri::Runtime>(
         let (tx, mut rx) = tokio::sync::mpsc::channel::<(String, DagRunSnapshot)>(100);
         crate::dag::watcher::spawn_dag_watcher(PathBuf::from(&canonical), tx);
         let watched_key = canonical.clone();
-        tauri::async_runtime::spawn(async move {
+        tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
             loop {
                 tokio::select! {
                     changed = cancel_rx.changed() => {
@@ -195,7 +195,7 @@ pub async fn dag_watch_project<R: tauri::Runtime>(
                 }
             }
             unregister_watcher(&watched_key, generation);
-        });
+        }));
     }
     let snapshot_project = canonical.clone();
     let runs = run_blocking(move || Ok(load_current_snapshots(&snapshot_project))).await?;
@@ -432,7 +432,7 @@ pub async fn dag_watch_paired_project<R: tauri::Runtime>(
         .or_else(|| watcher_generation(&synthetic_key));
 
     if let Some((generation, cancel_rx)) = registration {
-        tauri::async_runtime::spawn(run_paired_dag_watch(
+        tauri::async_runtime::spawn(ferryx_foundation::task::boxed(run_paired_dag_watch(
             app.clone(),
             Arc::clone(&daemon_client),
             PairedDagWatch {
@@ -444,7 +444,7 @@ pub async fn dag_watch_paired_project<R: tauri::Runtime>(
             },
             generation,
             cancel_rx,
-        ));
+        )));
     }
 
     Ok(DagWatchProjectResponse {
@@ -968,7 +968,7 @@ pub async fn dag_watch_ssh_project<R: tauri::Runtime>(
         .map(|(generation, _)| *generation)
         .or_else(|| watcher_generation(&synthetic_key));
     if let Some((generation, cancel_rx)) = registration {
-        tauri::async_runtime::spawn(run_paired_dag_watch(
+        tauri::async_runtime::spawn(ferryx_foundation::task::boxed(run_paired_dag_watch(
             app.clone(),
             Arc::clone(&daemon_client),
             PairedDagWatch {
@@ -980,7 +980,7 @@ pub async fn dag_watch_ssh_project<R: tauri::Runtime>(
             },
             generation,
             cancel_rx,
-        ));
+        )));
     }
 
     Ok(DagWatchProjectResponse {

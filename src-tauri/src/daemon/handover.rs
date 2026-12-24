@@ -2404,7 +2404,7 @@ impl HandoverManager {
         // vault writer lock and write CommitHandoverOk; exiting on a fixed delay cut that short.
         let reply = self.commit_reply.lock().take();
         if tokio::runtime::Handle::try_current().is_ok() {
-            tokio::spawn(async move {
+            ferryx_foundation::task::spawn(async move {
                 if let Some(reply) = reply {
                     if tokio::time::timeout(COMMIT_REPLY_DEADLINE, reply)
                         .await
@@ -2522,7 +2522,7 @@ impl HandoverManager {
         self.set_accept_gate(false);
         let legacy_path = self.legacy_socket_path.write().take();
         let retirement_action = self.retirement_action.read().clone();
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             let cleanup = ferryx_foundation::blocking::run_blocking(move || {
                 if let Some(path) = legacy_path {
                     fs::remove_file(&path).map_err(|error| {

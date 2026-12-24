@@ -375,7 +375,7 @@ pub async fn fleet_sessions(state: &Arc<RemoteGatewayState>) -> Vec<FleetSession
     // switch is read fresh from the hub env file, so off the runtime.
     if let Some(installed) = current() {
         let enabled =
-            ferryx_hub::running_bot::spawn_blocking(ferryx_hub::sessions::summary::enabled_now)
+            ferryx_hub::running_bot::spawn_blocking(ferryx_foundation::task::boxed_job(ferryx_hub::sessions::summary::enabled_now))
                 .await
                 .unwrap_or(false);
         ferryx_hub::fleet::apply_summaries(&installed.hub.pool, &mut overlaid, enabled).await;
@@ -643,7 +643,7 @@ pub fn observed(
         return;
     }
     let (state, session_id) = (Arc::clone(state), observation.session_id.clone());
-    ferryx_hub::running_bot::spawn(async move { observe(&state, &session_id).await });
+    ferryx_hub::running_bot::spawn(ferryx_foundation::task::boxed(async move { observe(&state, &session_id).await }));
 }
 
 #[cfg(test)]

@@ -208,7 +208,7 @@ impl SocketTransport {
         if let Some((_, previous)) = presence.take() {
             previous.abort();
         }
-        let task = tokio::spawn(crate::ipc::browser_cli::hold_agent_presence(auth.clone()));
+        let task = ferryx_foundation::task::spawn(crate::ipc::browser_cli::hold_agent_presence(auth.clone()));
         *presence = Some((auth.id.clone(), task));
     }
 }

@@ -592,7 +592,7 @@ pub async fn ensure_forward_origin(host: &SshHost, remote_port: u16) -> Option<S
     }
     // Spawned under the lock, so the record below exists before the accept loop can end and
     // forget it.
-    let task = tokio::spawn(serve_forward(
+    let task = ferryx_foundation::task::spawn(serve_forward(
         listener,
         host.clone(),
         remote_port,
@@ -630,7 +630,7 @@ async fn serve_forward(
         move || async move { bound.accept().await.map(|(tcp, _)| tcp) },
         move |tcp: tokio::net::TcpStream| {
             let _ = tcp.set_nodelay(true);
-            tokio::spawn(pump_stdio_forward(
+            ferryx_foundation::task::spawn(pump_stdio_forward(
                 tcp,
                 served.clone(),
                 remote_port,
@@ -1118,10 +1118,10 @@ where
         .unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let connector = Arc::new(connector);
-    let handle = tokio::spawn(async move {
+    let handle = ferryx_foundation::task::spawn(async move {
         while let Ok((mut tcp, _)) = listener.accept().await {
             let connector = Arc::clone(&connector);
-            tokio::spawn(async move {
+            ferryx_foundation::task::spawn(async move {
                 if let Ok(mut remote) = connector().await {
                     let _ = tokio::io::copy_bidirectional(&mut tcp, &mut remote).await;
                 }

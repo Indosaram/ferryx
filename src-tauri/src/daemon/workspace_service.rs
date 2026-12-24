@@ -652,7 +652,7 @@ impl Drop for DesktopStreamGuard {
         };
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
-                runtime.spawn_blocking(move || service.desktop_stream_closed());
+                runtime.spawn_blocking(ferryx_foundation::task::boxed_job(move || service.desktop_stream_closed()));
             }
             Err(_) => service.desktop_stream_closed(),
         }

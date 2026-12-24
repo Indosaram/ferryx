@@ -338,7 +338,7 @@ async fn execute_remote(cmd: ExecCliCommand) -> i32 {
         std::thread::spawn(move || pump_stdin(std::io::stdin(), tx_stdin));
     }
 
-    let writer_task = tokio::spawn(async move {
+    let writer_task = ferryx_foundation::task::spawn(async move {
         while let Some((kind, payload)) = rx_in.recv().await {
             if write_uds_frame(&mut write_half, kind, &payload)
                 .await
@@ -351,7 +351,7 @@ async fn execute_remote(cmd: ExecCliCommand) -> i32 {
 
     // Frames are read on their own task so the select below never cancels a half-read frame.
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<(u8, Vec<u8>)>(32);
-    let reader_task = tokio::spawn(async move {
+    let reader_task = ferryx_foundation::task::spawn(async move {
         while let Ok(Some(frame)) = read_uds_frame(&mut uds_read).await {
             if frame_tx.send(frame).await.is_err() {
                 break;
@@ -361,7 +361,7 @@ async fn execute_remote(cmd: ExecCliCommand) -> i32 {
 
     // The first Ctrl-C is forwarded as SIGINT; a second one gives up on the remote command.
     let (interrupt_tx, mut interrupt_rx) = tokio::sync::mpsc::channel::<()>(4);
-    let interrupt_task = tokio::spawn(async move {
+    let interrupt_task = ferryx_foundation::task::spawn(async move {
         while tokio::signal::ctrl_c().await.is_ok() {
             if interrupt_tx.send(()).await.is_err() {
                 break;

@@ -164,10 +164,10 @@ pub async fn install_and_start(server: &Arc<super::server::DaemonServer>) {
     };
     let _ = BOOT_FAULT_REQUEST.set(requested_handover_fault(&channel).await);
     let server = Arc::clone(server);
-    tokio::spawn(run_write_ack_hold_watcher(Arc::clone(&channel)));
+    ferryx_foundation::task::spawn(run_write_ack_hold_watcher(Arc::clone(&channel)));
     let channel_for_held = Arc::clone(&channel);
-    tokio::spawn(async move { run_held_rpc_watcher(server, channel_for_held).await });
-    tokio::spawn(async move { run_daemon_owner_audit_watcher(channel).await });
+    ferryx_foundation::task::spawn(async move { run_held_rpc_watcher(server, channel_for_held).await });
+    ferryx_foundation::task::spawn(async move { run_daemon_owner_audit_watcher(channel).await });
 }
 
 /// Process-local daemon owner audit watcher managing commandSeq acks and physical audit packets.
@@ -946,7 +946,7 @@ pub async fn note_authority_stage(stage: &str, manager: &crate::daemon::handover
     });
     let stage = stage.to_string();
     // The flock probes and the socket stat are filesystem work: keep them off the Tokio workers.
-    let settlement = match tokio::task::spawn_blocking(move || {
+    let settlement = match ferryx_foundation::task::spawn_blocking(move || {
         let legacy = crate::daemon::server::get_lock_path();
         let persistent = crate::daemon::server::get_persistent_lock_path();
         let probe = |path: &Path| match crate::daemon::handover_socket::lock_is_held_elsewhere(path)
@@ -1315,7 +1315,7 @@ async fn hold_unrelated_remote_rpc(
         .local_addr()
         .map_err(|error| format!("remote gateway address unknown: {error}"))?;
     let router = crate::remote::create_remote_router(Arc::clone(&state));
-    let serve = tokio::spawn(async move {
+    let serve = ferryx_foundation::task::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
 

@@ -2141,7 +2141,7 @@ async fn dispatch_armed_presentation_barrier<W: SurfaceWindow>(
         let spec_held = spec.clone();
         let session_held = session_id_clone.clone();
         let coordinator_for_held = Arc::clone(&coordinator_held);
-        let held_res = tokio::task::spawn_blocking(move || {
+        let held_res = ferryx_foundation::task::spawn_blocking(move || {
             // The held verdict is the REAL classifier over the measured
             // coordinator state: a frame that is no longer pending is
             // reported as what it is instead of as a literal.
@@ -2237,7 +2237,7 @@ async fn dispatch_armed_presentation_barrier<W: SurfaceWindow>(
                     ),
                     None => None,
                 };
-                let settle_res = tokio::task::spawn_blocking(move || {
+                let settle_res = ferryx_foundation::task::spawn_blocking(move || {
                     emit_presentation_released_settlement_qa(
                         &channel_settle,
                         &session_settle,
@@ -2257,7 +2257,7 @@ async fn dispatch_armed_presentation_barrier<W: SurfaceWindow>(
                 let channel_deadline = Arc::clone(&channel_clone);
                 let session_deadline = session_id_clone.clone();
                 let op_id_deadline = spec.operation_id.clone();
-                let dead_res = tokio::task::spawn_blocking(move || {
+                let dead_res = ferryx_foundation::task::spawn_blocking(move || {
                     channel_deadline.append_receipt(
                         crate::ipc::qa_barrier::PRESENTATION_BARRIER,
                         &op_id_deadline,
@@ -5783,7 +5783,7 @@ impl NativeTerminalSurfaceHostState {
             ferryx_terminal_types::remote_status_key::RemoteStatusDedup::default(),
         ));
         let remote_status_pump = Arc::clone(&remote_status);
-        let pump_task = tokio::spawn(async move {
+        let pump_task = ferryx_foundation::task::spawn(async move {
             let schedule_render = || {
                 // A detached slot has no surface to present: the render would hop to the main
                 // thread only to find nothing to consume. The slot stays stale, and the reattach
@@ -6615,7 +6615,7 @@ impl NativeTerminalSurfaceHostState {
             let app_handle_for_writer = app.clone();
             let remote_gen_notify_writer = Arc::clone(&remote_gen_notify);
             let remote_status_writer = Arc::clone(&remote_status);
-            Some(tokio::spawn(async move {
+            Some(ferryx_foundation::task::spawn(async move {
                 while let Some(record) = rx.recv().await {
                     let crate::native_terminal::bell::PtyWriteRecord {
                         generation: orig_gen,

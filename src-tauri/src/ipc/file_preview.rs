@@ -658,7 +658,7 @@ impl FilePreviewService {
         // sweeper revokes expired handles so descriptors never outlive their
         // lease, independent of client cleanup.
         let sweeper = Arc::clone(&service);
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             let mut tick = tokio::time::interval(HANDLE_TTL_CHECK_INTERVAL);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -672,7 +672,7 @@ impl FilePreviewService {
                 on(MethodFilter::GET.or(MethodFilter::HEAD), serve_capability),
             )
             .with_state(Arc::clone(&service));
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             if let Err(error) = axum::serve(listener, router).await {
                 tracing::warn!(%error, "file preview capability server stopped");
             }
@@ -1982,7 +1982,7 @@ fn chunk_stream(
             let want = state.remaining.min(limits::STREAM_CHUNK_BYTES as u64) as usize;
             let file = Arc::clone(&state.file);
             let offset = state.offset;
-            let read = tokio::task::spawn_blocking(move || read_chunk(&file, offset, want))
+            let read = ferryx_foundation::task::spawn_blocking(move || read_chunk(&file, offset, want))
                 .await
                 .unwrap_or_else(|error| Err(std::io::Error::other(error)));
             let buffer = match read {

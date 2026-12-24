@@ -333,7 +333,7 @@ impl ReferenceScreenCache {
         if !slots.sweeper_running {
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 slots.sweeper_running = true;
-                runtime.spawn(sweep_until_empty(Arc::downgrade(self)));
+                runtime.spawn(ferryx_foundation::task::boxed(sweep_until_empty(Arc::downgrade(self))));
             }
         }
         reconstruction

@@ -21,7 +21,7 @@ impl DaemonSessionService {
     pub(crate) async fn machine_only_async(self: &Arc<Self>, id: &str) -> Result<bool, String> {
         let service = self.clone();
         let id = id.to_owned();
-        tokio::task::spawn_blocking(move || service.machine_only(&id))
+        ferryx_foundation::task::spawn_blocking(move || service.machine_only(&id))
             .await
             .map_err(machine_service_join_failed)
     }

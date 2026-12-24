@@ -492,7 +492,7 @@ fn spawn_login_shell_path_check(inputs: crate::terminal::spawn_env::PaneEnvInput
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/bin/sh"));
     let inherited: Vec<(String, String)> = std::env::vars().collect();
-    drop(tokio::spawn(async move {
+    drop(ferryx_foundation::task::spawn(async move {
         match check_login_shell_path_order(shell, inherited, inputs).await {
             ShimPathStatus::InOrder { .. } => {
                 tracing::debug!("Login shell resolves git to the Ferryx shim")

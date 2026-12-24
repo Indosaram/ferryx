@@ -234,7 +234,7 @@ pub(crate) async fn seed_with_roots(
         max_turns_per_session: bounds.max_turns_per_session * 3,
         ..bounds
     };
-    let joined = tokio::task::spawn_blocking(move || {
+    let joined = ferryx_foundation::task::spawn_blocking(move || {
         let configured_root =
             configured_root.unwrap_or_else(|| ferryx_hub::hub_env::var("OMON_WORKSPACE_ROOT").ok());
         let configured_workspace = configured_root

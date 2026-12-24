@@ -73,7 +73,7 @@ pub(super) fn handover_failure_response(context: Option<&str>, message: String) 
 /// keep this process from exiting, so the caller must report it.
 #[cfg(unix)]
 pub(super) async fn wake_handover_accept(path: PathBuf) -> std::io::Result<()> {
-    tokio::task::spawn_blocking(move || std::os::unix::net::UnixStream::connect(&path).map(drop))
+    ferryx_foundation::task::spawn_blocking(move || std::os::unix::net::UnixStream::connect(&path).map(drop))
         .await
         .map_err(std::io::Error::other)?
 }
@@ -277,10 +277,10 @@ impl DaemonServer {
 
     #[cfg(unix)]
     pub fn spawn_legacy_listener(self: Arc<Self>, listener: UnixListener) {
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let s = Arc::clone(&self);
-                tokio::spawn(async move {
+                ferryx_foundation::task::spawn(async move {
                     s.handle_unix_client(stream).await;
                 });
             }
@@ -293,10 +293,10 @@ impl DaemonServer {
     /// sessions this daemon still owns are served on it.
     #[cfg(unix)]
     pub(crate) fn serve_legacy_handover_socket(self: Arc<Self>, listener: UnixListener) {
-        tokio::spawn(async move {
+        ferryx_foundation::task::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let s = Arc::clone(&self);
-                tokio::spawn(async move {
+                ferryx_foundation::task::spawn(async move {
                     s.handle_unix_client(stream).await;
                 });
             }
@@ -371,7 +371,7 @@ impl DaemonServer {
             }
         };
         tracing::info!(path = %path.display(), "Also serving the pre-rename daemon socket");
-        runtime.spawn(async move {
+        runtime.spawn(ferryx_foundation::task::boxed(async move {
             let manager = Arc::clone(&self.handover_manager);
             loop {
                 // None: this daemon handed over; the successor binds the legacy path itself.
@@ -382,7 +382,7 @@ impl DaemonServer {
                 match accepted {
                     Ok((stream, _)) => {
                         let server = Arc::clone(&self);
-                        tokio::spawn(async move {
+                        ferryx_foundation::task::spawn(async move {
                             server.handle_unix_client(stream).await;
                         });
                     }
@@ -392,7 +392,7 @@ impl DaemonServer {
                     }
                 }
             }
-        });
+        }));
     }
 
     /// Takes the legacy lock (see [`take_legacy_lock`]), then binds the legacy socket with the

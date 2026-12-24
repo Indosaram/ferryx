@@ -1207,7 +1207,7 @@ impl AuthManager {
         }
         let manager = Arc::clone(self);
         let token = token.to_owned();
-        tokio::task::spawn_blocking(move || manager.validate_token(&token))
+        ferryx_foundation::task::spawn_blocking(move || manager.validate_token(&token))
             .await
             .map_err(|error| {
                 AuthError::Storage(format!("auth validation worker failed: {error}"))
@@ -1377,7 +1377,7 @@ impl AuthManager {
             match tokio::runtime::Handle::try_current() {
                 Ok(runtime) => {
                     let manager = self.clone();
-                    drop(runtime.spawn_blocking(move || manager.persist_best_effort()));
+                    drop(runtime.spawn_blocking(ferryx_foundation::task::boxed_job(move || manager.persist_best_effort())));
                 }
                 Err(_) => self.persist_best_effort(),
             }
