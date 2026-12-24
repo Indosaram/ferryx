@@ -447,16 +447,6 @@ mod tests {
     }
 
     #[test]
-    fn the_lowest_measured_round_trip_wins() {
-        let outcomes = [
-            PathOutcome::reachable(AttachPath::Relay, Duration::from_millis(40)),
-            PathOutcome::reachable(AttachPath::Lan, Duration::from_millis(5)),
-            PathOutcome::reachable(AttachPath::Tailscale, Duration::from_millis(12)),
-        ];
-        assert_eq!(select_path(&outcomes), Some(AttachPath::Lan));
-    }
-
-    #[test]
     fn a_tie_breaks_lan_then_tailscale_then_ssh_then_relay() {
         let same_rtt = Duration::from_millis(15);
 

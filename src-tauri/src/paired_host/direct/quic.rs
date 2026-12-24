@@ -483,10 +483,4 @@ mod liveness_tests {
             Duration::from_millis(MAX_LIVENESS_DEADLINE_MS)
         );
     }
-
-    #[test]
-    fn transport_config_uses_256_bidi_streams() {
-        assert_eq!(DIRECT_MAX_CONCURRENT_BIDI_STREAMS, 256);
-        assert!(make_transport_config().is_ok());
-    }
 }

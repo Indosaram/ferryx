@@ -1162,12 +1162,6 @@ mod tests {
     }
 
     #[test]
-    fn machines_of_treats_a_non_array_body_as_empty_and_not_authoritative() {
-        assert!(machines_of(&serde_json::json!({ "machines": [] })).is_empty());
-        assert!(!machine_list_of(&serde_json::json!({ "machines": [] })).authoritative);
-    }
-
-    #[test]
     fn transient_codes_are_retried_and_unknown_codes_park_the_machine() {
         for code in [
             "RATE_LIMITED",

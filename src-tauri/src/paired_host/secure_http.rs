@@ -2013,34 +2013,35 @@ mod tests {
     }
 
     #[test]
-    fn an_e2e_required_refusal_is_a_repair_prompt() {
-        let body = br#"{"error":{"code":"E2E_REQUIRED","message":"x","retryable":false,"requestId":"","details":{}}}"#;
-        assert_eq!(allocation_error(426, body).code, "REPAIR_REQUIRED");
-        assert_eq!(allocation_error(401, b"{}").code, "E2E_UNSUPPORTED");
-        assert_eq!(
-            allocation_error(409, br#"{"code":"MACHINE_OFFLINE"}"#).code,
-            "HOST_UNAVAILABLE"
-        );
-    }
-
-    #[test]
     fn an_old_relay_refusal_is_e2e_unsupported() {
-        assert_eq!(allocation_error(404, b"").code, "E2E_UNSUPPORTED");
-        assert_eq!(allocation_error(405, b"").code, "E2E_UNSUPPORTED");
-        assert_eq!(
-            allocation_error(401, br#"{"code":"UNAUTHORIZED"}"#).code,
-            "E2E_UNSUPPORTED"
-        );
-        assert_eq!(
-            allocation_error(401, br#"{"code":"TOKEN_REVOKED"}"#).code,
-            "UNAUTHORIZED"
-        );
-        assert_eq!(
-            allocation_error(404, br#"{"code":"MACHINE_NOT_FOUND"}"#).code,
-            "PAIRED_HOST_WRONG_MACHINE"
-        );
-        assert_eq!(allocation_error(426, b"").code, "REPAIR_REQUIRED");
-        assert_eq!(allocation_error(409, b"").code, "HOST_UNAVAILABLE");
+        let e2e_required = br#"{"error":{"code":"E2E_REQUIRED","message":"x","retryable":false,"requestId":"","details":{}}}"#;
+        for (status, body, expected_code) in [
+            (404u16, &b""[..], "E2E_UNSUPPORTED"),
+            (405, &b""[..], "E2E_UNSUPPORTED"),
+            (401, &b"{}"[..], "E2E_UNSUPPORTED"),
+            (401, &br#"{"code":"UNAUTHORIZED"}"#[..], "E2E_UNSUPPORTED"),
+            (401, &br#"{"code":"TOKEN_REVOKED"}"#[..], "UNAUTHORIZED"),
+            (
+                404,
+                &br#"{"code":"MACHINE_NOT_FOUND"}"#[..],
+                "PAIRED_HOST_WRONG_MACHINE",
+            ),
+            (426, &b""[..], "REPAIR_REQUIRED"),
+            (426, &e2e_required[..], "REPAIR_REQUIRED"),
+            (409, &b""[..], "HOST_UNAVAILABLE"),
+            (
+                409,
+                &br#"{"code":"MACHINE_OFFLINE"}"#[..],
+                "HOST_UNAVAILABLE",
+            ),
+        ] {
+            assert_eq!(
+                allocation_error(status, body).code,
+                expected_code,
+                "status={status} body={}",
+                String::from_utf8_lossy(body)
+            );
+        }
     }
 
     /// A relay that answers 429 pauses every allocation to it for its `Retry-After`, so a

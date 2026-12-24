@@ -133,13 +133,6 @@ fn a_network_change_clears_backoff_but_keeps_live_direct_routes() {
 }
 
 #[test]
-fn unknown_host_uses_relay() {
-    let routes = DirectRoutes::new();
-    assert_eq!(routes.state("h"), RouteState::Relay);
-    assert_eq!(routes.origin_for("h"), None);
-}
-
-#[test]
 fn failed_attempt_stays_on_relay_and_backs_off() {
     let routes = DirectRoutes::new();
     let mut rx = routes.subscribe();

@@ -4602,28 +4602,6 @@ mod websocket_upgrade_error_tests {
     }
 
     #[test]
-    fn plain_text_400_capacity_exceeded_preserves_code_and_is_not_transport_failure() {
-        let err = map_websocket_upgrade_error(
-            http_error(
-                400,
-                Some("text/plain; charset=utf-8"),
-                Some(b"CAPACITY_EXCEEDED"),
-            ),
-            false,
-        );
-        assert_eq!(err.code, "CAPACITY_EXCEEDED");
-        let machine = err.machine_error.as_deref().expect("machine_error");
-        assert_eq!(machine.code, "CAPACITY_EXCEEDED");
-        assert_eq!(machine.details["status"], serde_json::json!(400));
-        assert_eq!(machine.details["httpStatus"], serde_json::json!(400));
-        assert_eq!(
-            machine.details["contentTypeClass"],
-            serde_json::json!("text")
-        );
-        assert!(!is_transport_failure(&err));
-    }
-
-    #[test]
     fn json_400_capacity_exceeded_preserves_machine_error_without_leaking_prose() {
         let compact = br#"{"code":"CAPACITY_EXCEEDED","message":"secret-prose-compact"}"#;
         let err = map_websocket_upgrade_error(
@@ -4666,6 +4644,7 @@ mod websocket_upgrade_error_tests {
     fn http_4xx_and_500_refusals_keep_typed_codes_and_never_trigger_transport_failure() {
         for (status, body, expected_code) in [
             (400u16, Some(&b"INVALID_REQUEST"[..]), "INVALID_REQUEST"),
+            (400, Some(&b"CAPACITY_EXCEEDED"[..]), "CAPACITY_EXCEEDED"),
             (400, Some(&b"HOST_UNAVAILABLE"[..]), "HOST_UNAVAILABLE"),
             (400, Some(&b"UNKNOWN_SPOOFED_CODE"[..]), "INVALID_REQUEST"),
             (401, Some(&b"UNAUTHORIZED"[..]), "UNAUTHORIZED"),
@@ -4698,19 +4677,33 @@ mod websocket_upgrade_error_tests {
             (429, None, "RATE_LIMITED"),
             (500, None, "PAIRED_HOST_REMOTE_ERROR"),
         ] {
+            // A charset parameter must not change how a plain-text wire code is read.
+            let content_type = if expected_code == "CAPACITY_EXCEEDED" {
+                "text/plain; charset=utf-8"
+            } else {
+                "text/plain"
+            };
             for is_relay in [false, true] {
                 let err = map_websocket_upgrade_error(
-                    http_error(status, Some("text/plain"), body),
+                    http_error(status, Some(content_type), body),
                     is_relay,
                 );
                 assert_eq!(
                     err.code, expected_code,
                     "is_relay={is_relay} status={status} body={body:?}"
                 );
-                assert!(
-                    err.machine_error.is_some(),
-                    "is_relay={is_relay} status={status} must carry machine_error"
-                );
+                let machine = err.machine_error.as_deref().unwrap_or_else(|| {
+                    panic!("is_relay={is_relay} status={status} must carry machine_error")
+                });
+                if expected_code == "CAPACITY_EXCEEDED" {
+                    assert_eq!(machine.code, "CAPACITY_EXCEEDED");
+                    assert_eq!(machine.details["status"], serde_json::json!(400));
+                    assert_eq!(machine.details["httpStatus"], serde_json::json!(400));
+                    assert_eq!(
+                        machine.details["contentTypeClass"],
+                        serde_json::json!("text")
+                    );
+                }
                 assert!(
                     !is_transport_failure(&err),
                     "is_relay={is_relay} status={status} must not be classified as transport"
