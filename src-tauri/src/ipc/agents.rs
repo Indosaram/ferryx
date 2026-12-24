@@ -52,7 +52,7 @@ pub async fn cmd_agent_state_reset<R: tauri::Runtime>(
     if let Some(host) =
         app.try_state::<crate::native_terminal::surface_host::NativeTerminalSurfaceHostState>()
     {
-        host.reset_agent_state::<R>(&session_id, Some(&app));
+        host.reset_agent_state::<tauri::AppHandle<R>>(&session_id, Some(&app));
     }
     #[cfg(not(feature = "native-terminal"))]
     let _ = app;

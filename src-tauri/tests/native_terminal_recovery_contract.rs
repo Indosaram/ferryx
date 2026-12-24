@@ -63,14 +63,14 @@ async fn resident_reattach_with_contiguous_delta_keeps_earlier_scrollback() {
 
     let (_first_tx, first) = attachment(session_id, b"resident-origin-line\r\n", Some(1), Some(5));
     state
-        .attach_daemon_attachment::<tauri::Wry>(session_id, first, None)
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, first, None)
         .expect("initial resident attach");
 
     // Sequences 6..=7 continue 5 exactly, so the resident grid stays authoritative through 5.
     let (_second_tx, second) =
         attachment(session_id, b"reconnect-delta-line\r\n", Some(6), Some(7));
     state
-        .attach_daemon_attachment::<tauri::Wry>(session_id, second, None)
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, second, None)
         .expect("reattach with contiguous delta");
 
     assert_eq!(
@@ -92,14 +92,14 @@ async fn resident_reattach_without_new_sequences_leaves_the_screen_untouched() {
 
     let (_first_tx, first) = attachment(session_id, b"already-applied-line\r\n", Some(1), Some(4));
     state
-        .attach_daemon_attachment::<tauri::Wry>(session_id, first, None)
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, first, None)
         .expect("initial resident attach");
 
     // The ring still ends at sequence 4: the resident grid has already applied every byte offered.
     let (_second_tx, second) =
         attachment(session_id, b"already-applied-line\r\n", Some(1), Some(4));
     state
-        .attach_daemon_attachment::<tauri::Wry>(session_id, second, None)
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, second, None)
         .expect("reattach with a fully-applied history");
 
     assert_eq!(
@@ -116,7 +116,7 @@ async fn resident_reattach_with_overlapping_history_applies_each_sequence_once()
 
     let (_first_tx, first) = attachment(session_id, b"overlap-marker-line\r\n", Some(1), Some(5));
     state
-        .attach_daemon_attachment::<tauri::Wry>(session_id, first, None)
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, first, None)
         .expect("initial resident attach");
 
     // 3..=7 straddles the applied boundary and the blob carries no per-sequence offsets, so the
@@ -128,7 +128,7 @@ async fn resident_reattach_with_overlapping_history_applies_each_sequence_once()
         Some(7),
     );
     state
-        .attach_daemon_attachment::<tauri::Wry>(session_id, second, None)
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, second, None)
         .expect("reattach with an overlapping history");
 
     assert_eq!(
@@ -150,7 +150,7 @@ async fn lagged_recovery_with_contiguous_delta_keeps_resident_history() {
 
     let (tx, initial) = attachment(session_id, b"pre-lag-resident-line\r\n", Some(1), Some(3));
     state
-        .attach_daemon_attachment::<tauri::Wry>(session_id, initial, None)
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, initial, None)
         .expect("initial resident attach");
 
     let mut updates = state
@@ -212,7 +212,7 @@ async fn lagged_recovery_with_genuine_gap_rebuilds_from_supplied_history() {
 
     let (tx, initial) = attachment(session_id, b"unreachable-stale-line\r\n", Some(1), Some(2));
     state
-        .attach_daemon_attachment::<tauri::Wry>(session_id, initial, None)
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, initial, None)
         .expect("initial resident attach");
 
     let mut updates = state
@@ -271,7 +271,7 @@ async fn contiguous_delta_preserves_a_scrolled_back_viewport() {
     }
     let (_first_tx, first) = attachment(session_id, &history, Some(1), Some(5));
     state
-        .attach_daemon_attachment::<tauri::Wry>(session_id, first, None)
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, first, None)
         .expect("initial resident attach");
 
     state
@@ -289,7 +289,7 @@ async fn contiguous_delta_preserves_a_scrolled_back_viewport() {
 
     let (_second_tx, second) = attachment(session_id, b"delta-after-scroll\r\n", Some(6), Some(7));
     state
-        .attach_daemon_attachment::<tauri::Wry>(session_id, second, None)
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, second, None)
         .expect("reattach with contiguous delta");
 
     let after = state
@@ -308,7 +308,7 @@ async fn legacy_lagged_without_delta_marker_rebuilds_conservatively() {
 
     let (tx, initial) = attachment(session_id, b"legacy-resident-line\r\n", Some(1), Some(3));
     state
-        .attach_daemon_attachment::<tauri::Wry>(session_id, initial, None)
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, initial, None)
         .expect("initial resident attach");
 
     let mut updates = state
@@ -364,7 +364,7 @@ async fn resize_allocated_sequence_hole_is_not_mistaken_for_a_gap() {
 
     let (tx, initial) = attachment(session_id, b"pre-resize-line\r\n", Some(1), Some(4));
     state
-        .attach_daemon_attachment::<tauri::Wry>(session_id, initial, None)
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, initial, None)
         .expect("initial resident attach");
 
     let mut updates = state
@@ -410,7 +410,7 @@ async fn attach_from_a_new_daemon_epoch_rebuilds_even_when_sequences_look_lower(
     let (_first_tx, first) =
         attachment_at_epoch(session_id, b"old-epoch-line\r\n", Some(1), Some(900), 1);
     state
-        .attach_daemon_attachment::<tauri::Wry>(session_id, first, None)
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, first, None)
         .expect("initial resident attach");
 
     // A restarted daemon numbers from scratch, so sequence 1 under epoch 2 is not covered by the
@@ -418,7 +418,7 @@ async fn attach_from_a_new_daemon_epoch_rebuilds_even_when_sequences_look_lower(
     let (_second_tx, second) =
         attachment_at_epoch(session_id, b"new-epoch-line\r\n", Some(1), Some(2), 2);
     state
-        .attach_daemon_attachment::<tauri::Wry>(session_id, second, None)
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, second, None)
         .expect("reattach under a new daemon epoch");
 
     assert_eq!(
@@ -445,14 +445,14 @@ async fn stale_duplicate_end_sequence_never_rewinds_the_replay_cursor() {
 
     let (_first_tx, first) = attachment(session_id, b"cursor-origin-line\r\n", Some(1), Some(10));
     state
-        .attach_daemon_attachment::<tauri::Wry>(session_id, first, None)
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, first, None)
         .expect("initial resident attach");
 
     // A snapshot that raced the pump reports an older end. Replaying it would duplicate applied
     // bytes, and adopting its cursor would duplicate them again on the following attach.
     let (_second_tx, second) = attachment(session_id, b"cursor-origin-line\r\n", Some(1), Some(6));
     state
-        .attach_daemon_attachment::<tauri::Wry>(session_id, second, None)
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, second, None)
         .expect("reattach with a stale end sequence");
 
     assert_eq!(
@@ -474,7 +474,7 @@ async fn output_at_or_below_the_watermark_is_discarded_instead_of_replayed() {
 
     let (tx, initial) = attachment(session_id, b"watermark-line\r\n", Some(1), Some(8));
     state
-        .attach_daemon_attachment::<tauri::Wry>(session_id, initial, None)
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, initial, None)
         .expect("initial resident attach");
 
     let mut updates = state
@@ -543,7 +543,7 @@ async fn an_overlapping_replay_preserves_the_older_marker_semantics() {
             Some(5),
         );
         state
-            .attach_daemon_attachment::<tauri::Wry>(session_id, initial, None)
+            .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, initial, None)
             .expect("initial resident attach");
         assert_eq!(
             occurrences(&state, session_id, "resident-only-marker"),
@@ -609,14 +609,14 @@ async fn a_new_epoch_without_an_end_sequence_clears_the_stale_cursor() {
     let (_first_tx, first) =
         attachment_at_epoch(session_id, b"old-epoch-body\r\n", Some(1), Some(900), 1);
     state
-        .attach_daemon_attachment::<tauri::Wry>(session_id, first, None)
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, first, None)
         .expect("initial resident attach");
 
     // A restarted daemon with an empty ring reports no sequences at all. Preserving 900 from the
     // retired epoch would fence out the new epoch's first 900 chunks as "already applied".
     let (tx, second) = attachment_at_epoch(session_id, b"", None, None, 2);
     state
-        .attach_daemon_attachment::<tauri::Wry>(session_id, second, None)
+        .attach_daemon_attachment::<tauri::AppHandle<tauri::Wry>>(session_id, second, None)
         .expect("reattach under an empty new epoch");
 
     assert_eq!(
