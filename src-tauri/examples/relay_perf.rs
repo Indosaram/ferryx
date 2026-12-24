@@ -1008,8 +1008,8 @@ fn field_f64(row: &Value, key: &str) -> Result<f64, String> {
 
 fn read_meta(args: &Args) -> Result<Value, String> {
     let path = args.text("meta")?;
-    let text = std::fs::read_to_string(path)
-        .map_err(|err| format!("cannot read --meta {path}: {err}"))?;
+    let text =
+        std::fs::read_to_string(path).map_err(|err| format!("cannot read --meta {path}: {err}"))?;
     serde_json::from_str(&text).map_err(|err| format!("malformed --meta {path}: {err}"))
 }
 

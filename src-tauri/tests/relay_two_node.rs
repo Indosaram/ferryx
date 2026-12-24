@@ -513,13 +513,15 @@ async fn sign_in(origin: &str, identity: &MachineIdentity, route_epoch: u64) -> 
 
 /// Waits until the relay answers new sessions with `refusal`.
 async fn refused(relay: &str, bearer: &str, machine: &Machine, refusal: &str) {
-    until(&format!("{refusal} from {relay}"), CLOSING, async || {
-        match attach(relay, bearer, machine.id()).await {
+    until(
+        &format!("{refusal} from {relay}"),
+        CLOSING,
+        async || match attach(relay, bearer, machine.id()).await {
             Err(answer) if answer == refusal => Ok(()),
             Err(answer) => Err(answer),
             Ok(_) => Err("a session".into()),
-        }
-    })
+        },
+    )
     .await;
 }
 
@@ -846,7 +848,9 @@ async fn a_revocation_closes_access_on_every_relay() {
         let record_id = &machine.record_id;
         let revoke = format!("{relay}/api/account/v1/machines/{record_id}/revoke");
         let revoked = Instant::now();
-        answer(http().post(revoke).bearer_auth(LOGIN)).await.unwrap();
+        answer(http().post(revoke).bearer_auth(LOGIN))
+            .await
+            .unwrap();
         let access = async {
             refused(origin, LOGIN, machine, "404 MACHINE_NOT_FOUND").await;
             revoked.elapsed()

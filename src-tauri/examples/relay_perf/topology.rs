@@ -434,9 +434,8 @@ impl World {
         self.attach(topology).await?;
         let (socket, attach) = self.attach(topology).await?;
         let relays = self.relays(topology);
-        let usage = || -> Result<Vec<Usage>, String> {
-            relays.iter().map(|relay| relay.usage()).collect()
-        };
+        let usage =
+            || -> Result<Vec<Usage>, String> { relays.iter().map(|relay| relay.usage()).collect() };
         let limit = |spec: &StreamSpec| Duration::from_secs(spec.secs) + WAIT;
 
         let open = usage()?;
@@ -806,7 +805,10 @@ mod tests {
         assert_eq!(count_lines(&session, TUNNEL_FORWARDED), 1);
         assert_eq!(count_lines(&session, SESSION_PAIRED), 1);
         // The node refused the allocation, or a client dialed the node.
-        assert_eq!(count_lines(&format!("{allocation}{paired}"), TUNNEL_FORWARDED), 0);
+        assert_eq!(
+            count_lines(&format!("{allocation}{paired}"), TUNNEL_FORWARDED),
+            0
+        );
     }
 
     #[test]

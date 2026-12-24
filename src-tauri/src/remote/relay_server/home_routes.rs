@@ -61,7 +61,10 @@ impl HomeRoutes {
 
     /// Whether the kill switch is on.
     pub(super) fn is_switched_off(&self) -> bool {
-        self.store.lock().as_ref().is_some_and(|store| !store.routing)
+        self.store
+            .lock()
+            .as_ref()
+            .is_some_and(|store| !store.routing)
     }
 }
 

@@ -838,7 +838,11 @@ async fn a_routes_file_that_cannot_be_read_is_not_replaced() {
         route_epoch: 1,
     };
     learn(host, Some(home.clone())).await;
-    assert_eq!(dialed_home(host), Some(home), "it still serves this process");
+    assert_eq!(
+        dialed_home(host),
+        Some(home),
+        "it still serves this process"
+    );
     assert!(load(&file).is_err());
     assert!(save(&file, host).is_err());
     assert!(file.is_dir());

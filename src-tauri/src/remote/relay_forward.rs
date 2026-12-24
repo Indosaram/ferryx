@@ -93,9 +93,8 @@ pub(super) async fn accept_forwarded_peer(
 ) -> Response {
     if let Some(value) = request.headers_mut().remove(FORWARD_HEADER) {
         let path = request.uri().path();
-        let peer = key.and_then(|key| {
-            key.verify(&value, request.method(), path, current_time_secs())
-        });
+        let peer =
+            key.and_then(|key| key.verify(&value, request.method(), path, current_time_secs()));
         // A session id is a capability, so it is not logged.
         let route = if path.starts_with(OPAQUE_PREFIX) {
             OPAQUE_PREFIX
@@ -108,7 +107,10 @@ pub(super) async fn accept_forwarded_peer(
                 let peer = ConnectInfo(SocketAddr::new(peer, 0));
                 request.extensions_mut().insert(peer);
             }
-            None => tracing::warn!(route, "ignored a forwarded address that control did not sign"),
+            None => tracing::warn!(
+                route,
+                "ignored a forwarded address that control did not sign"
+            ),
         }
     }
     next.run(request).await
@@ -239,9 +241,9 @@ impl RelayState {
         let home = self.home_node(&request.machine_id).await?;
         let (machine_id, node_id) = (request.machine_id.as_str(), home.node_id.as_str());
         let query = if e2e { "?e2e=1" } else { "" };
-        let signed =
-            home.forward_key()
-                .sign(&Method::POST, ATTACH_PATH, peer, current_time_secs());
+        let signed = home
+            .forward_key()
+            .sign(&Method::POST, ATTACH_PATH, peer, current_time_secs());
         let mut call = self
             .inner
             .forwards
@@ -263,7 +265,9 @@ impl RelayState {
             }
             Err(error) if error.is_timeout() => {
                 tracing::warn!(machine_id, node_id, "home node did not answer in time");
-                return Some(relay_timeout_response(RELAY_STAGE_UPSTREAM_TRANSFER_TIMEOUT));
+                return Some(relay_timeout_response(
+                    RELAY_STAGE_UPSTREAM_TRANSFER_TIMEOUT,
+                ));
             }
             Err(error) => Err(error.without_url().to_string()),
         };
@@ -276,7 +280,11 @@ impl RelayState {
             }
         };
         if is_not_served(status, &body) {
-            tracing::info!(machine_id, node_id, "home node lost the machine; serving here");
+            tracing::info!(
+                machine_id,
+                node_id,
+                "home node lost the machine; serving here"
+            );
             return None;
         }
         if status.is_success() {
@@ -395,10 +403,10 @@ impl ForwardedTunnel {
             tracing::warn!(node_id = %self.home.node_id, %error, "home node has no usable origin");
             StatusCode::BAD_GATEWAY
         })?;
-        let signed =
-            self.home
-                .forward_key()
-                .sign(&Method::GET, &path, peer, current_time_secs());
+        let signed = self
+            .home
+            .forward_key()
+            .sign(&Method::GET, &path, peer, current_time_secs());
         request.headers_mut().insert(FORWARD_HEADER, signed);
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_MESSAGE_SIZE))
@@ -426,8 +434,7 @@ async fn splice(
 ) -> anyhow::Result<()> {
     let (mut client_tx, mut client_rx) = client.split();
     let (node_tx, node_rx) = node.split();
-    let mut node_tx =
-        node_tx.with(|message| ready(Ok::<_, tungstenite::Error>(to_wire(message))));
+    let mut node_tx = node_tx.with(|message| ready(Ok::<_, tungstenite::Error>(to_wire(message))));
     let mut node_rx = node_rx.filter_map(|frame| ready(frame.map(from_wire).transpose()));
     let mut no_suspension = None;
     let mut client_suspension = Some(suspension);
