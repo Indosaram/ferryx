@@ -332,9 +332,11 @@ test("a command past its deadline moves although its machine still answers, and 
       alive("box", working);
     }
   };
-  let signal;
-  const stuck = { cls: "gha", name: "stuck", silence: 10, deadline: 25, run: (batch, alive, s) => { signal = s; alive("stuck-box"); queueMicrotask(() => beat(alive, true)); return new Promise(() => {}); } };
-  const queued = { cls: "gha", name: "queued", silence: 10, deadline: 25, run: async (batch, alive) => { beat(alive, false); return batch.map(j => ({ id: j.id, ok: true, machine: "queued", seconds: 1 })); } };
+  let signal, gone;
+  // Both lanes move the one clock, so the queued one waits for the stuck one to be given up on.
+  const givenUp = new Promise(resolve => { gone = resolve; });
+  const stuck = { cls: "gha", name: "stuck", silence: 10, deadline: 25, run: (batch, alive, s) => { signal = s; s.addEventListener("abort", gone); alive("stuck-box"); beat(alive, true); return new Promise(() => {}); } };
+  const queued = { cls: "gha", name: "queued", silence: 1000, deadline: 25, run: async (batch, alive) => { await givenUp; beat(alive, false); return batch.map(j => ({ id: j.id, ok: true, machine: "queued", seconds: 1 })); } };
   expect(await dispatch(jobs, [stuck, queued], { timer: time.timer })).toEqual(["stuck: over its deadline"]);
   expect(signal.aborted).toBe(true);
   expect(jobs.map(j => [j.state, j.ok, j.machine, j.attempts])).toEqual([["done", true, "queued", 1], ["done", true, "queued", 0]]);
