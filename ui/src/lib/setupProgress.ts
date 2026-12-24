@@ -4,13 +4,13 @@ import {
   type OnboardingStepId,
 } from "./onboarding";
 
-/** Ordered goals, each judged by the wizard's own predicate; "features" and "try" are informational and excluded. */
+/** Ordered goals, judged by the wizard's predicates; "features" and "try" are informational and excluded. */
 export const SETUP_PROGRESS_STEPS: readonly OnboardingStepId[] = [
   "project",
   "agents",
   "cli",
-  "phone",
   "supervisor",
+  "phone",
   "account",
 ];
 
@@ -41,7 +41,11 @@ export function buildSetupProgress(
   completedSteps: readonly OnboardingStepId[] = []
 ): SetupProgressItem[] {
   const completed = new Set<OnboardingStepId>(completedSteps);
-  return SETUP_PROGRESS_STEPS.map((id) => {
+  return SETUP_PROGRESS_STEPS.filter((id) => {
+    if (id === "cli" && ctx.cli !== null && !ctx.cli.isSupported) return false;
+    if (id === "supervisor" && ctx.advancedFeatures === false) return false;
+    return true;
+  }).map((id) => {
     const copy = COPY[id];
     return {
       id,

@@ -1199,19 +1199,26 @@ pub(super) async fn spawn_generation(
         let owner = launch.hub.owner_session().storage_key();
         let marker_bot = bot.clone();
         tasks.push(tokio::spawn(async move {
-            let denied = crate::permissions::check_full_disk_access()
-                == crate::permissions::PermissionStatus::Denied;
-            let identity = std::env::current_exe()
-                .and_then(std::fs::metadata)
-                .map(|meta| {
-                    let modified = meta
-                        .modified()
-                        .ok()
-                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map_or(0, |since| since.as_secs());
-                    format!("{}:{modified}", meta.len())
-                })
-                .unwrap_or_default();
+            let Ok((denied, identity)) = crate::ipc::run_blocking(|| {
+                let denied = crate::permissions::check_full_disk_access()
+                    == crate::permissions::PermissionStatus::Denied;
+                let identity = std::env::current_exe()
+                    .and_then(std::fs::metadata)
+                    .map(|meta| {
+                        let modified = meta
+                            .modified()
+                            .ok()
+                            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map_or(0, |since| since.as_secs());
+                        format!("{}:{modified}", meta.len())
+                    })
+                    .unwrap_or_default();
+                Ok((denied, identity))
+            })
+            .await
+            else {
+                return;
+            };
             let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
                 return;
             };

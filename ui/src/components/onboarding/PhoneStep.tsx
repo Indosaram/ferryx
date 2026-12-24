@@ -117,9 +117,11 @@ export function PhoneStep({ paired, onPaired }: PhoneStepProps): JSX.Element {
         </div>
       ) : null}
       {status?.enabled ? <PairDeviceCard disabled={false} className="space-y-3" /> : null}
-      <p data-testid="onboarding-phone-waiting" className="text-[11px] text-muted-foreground">
-        This step finishes when the phone appears in your device list.
-      </p>
+      {status?.enabled && !statusError ? (
+        <p data-testid="onboarding-phone-waiting" className="text-[11px] text-muted-foreground">
+          This step finishes when the phone appears in your device list.
+        </p>
+      ) : null}
     </div>
   );
 }

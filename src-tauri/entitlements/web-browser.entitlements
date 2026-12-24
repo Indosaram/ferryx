@@ -2,6 +2,13 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <!-- Preserves the base desktop Hardened Runtime grants alongside Apple's web-browser entitlement. -->
+  <key>com.apple.security.device.camera</key>
+  <true/>
+  <key>com.apple.security.device.audio-input</key>
+  <true/>
+  <key>com.apple.security.personal-information.calendars</key>
+  <true/>
   <!-- Granted by Apple on request only; see docs/browser/APPLE_BROWSER_ENTITLEMENT.md. -->
   <key>com.apple.developer.web-browser</key>
   <true/>

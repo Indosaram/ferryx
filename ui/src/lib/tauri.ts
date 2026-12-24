@@ -1853,6 +1853,13 @@ export type RemoteGatewayStatus = {
   /** True while the relay is connected or an insecure transport mode is in effect. */
   publicExposure?: boolean;
   pairingWindow?: { open: boolean; secondsLeft: number };
+  /** This machine's attach public key (base64), carried by invite QR payloads. */
+  machineAttachPubkey?: string;
+  /** Published direct/LAN/tailnet route hints for invite QRs. */
+  routeHints?: Array<{
+    kind: "tailscale" | "mdns" | "lan";
+    origin: string;
+  }>;
 };
 
 export type RemoteBindScope = "loopback" | "lan" | "relay";
@@ -1873,6 +1880,9 @@ export type DeviceInfo = {
 export type CreatePairingCodeResponse = {
   code: string;
   expiresInSeconds: number;
+  pairingToken?: string;
+  machineId?: string;
+  relayUrl?: string;
 };
 
 export async function getRemoteStatus(): Promise<RemoteGatewayStatus> {
@@ -2030,6 +2040,13 @@ export async function openNotificationSystemSettings(): Promise<import('./types'
   return invokeCommand<import('./types').OpenSystemSettingsResult>('cmd_notification_open_system_settings');
 }
 
+export async function getHostPlatformFromBackend(): Promise<string> {
+  if (!isTauri()) {
+    return 'web';
+  }
+  return invokeCommand<string>('cmd_permissions_get_platform');
+}
+
 export async function getSystemPermissionsStatus(): Promise<import('./types').SystemPermissionsStatus> {
   if (!isTauri()) {
     return {
@@ -2048,6 +2065,13 @@ export async function getSystemPermissionsStatus(): Promise<import('./types').Sy
         canOpenSettings: false,
         description: 'Permissions are managed by the host desktop application.',
       },
+      screenRecording: {
+        status: 'unsupported',
+        granted: false,
+        canRequest: false,
+        canOpenSettings: false,
+        description: 'Permissions are managed by the host desktop application.',
+      },
       notifications: {
         status: 'unsupported',
         granted: false,
@@ -2056,13 +2080,15 @@ export async function getSystemPermissionsStatus(): Promise<import('./types').Sy
         description: 'Permissions are managed by the host desktop application.',
       },
       allGranted: true,
+      daemonTccSource: 'not_applicable',
+      daemonBundleName: null,
     };
   }
   return invokeCommand<import('./types').SystemPermissionsStatus>('cmd_permissions_get_status');
 }
 
 export async function openPermissionsSystemSettings(
-  target: 'full_disk_access' | 'accessibility' | 'notifications' | string
+  target: 'full_disk_access' | 'accessibility' | 'screen_recording' | 'notifications' | 'calendars' | 'microphone' | 'camera' | 'local_network' | string
 ): Promise<import('./types').OpenPermissionsSettingsResult> {
   if (!isTauri()) {
     return { opened: false, target, reason: 'unsupported outside desktop environment' };
@@ -2075,6 +2101,13 @@ export async function requestAccessibilityPermission(): Promise<boolean> {
     return false;
   }
   return invokeCommand<boolean>('cmd_permissions_request_accessibility');
+}
+
+export async function requestScreenRecordingPermission(): Promise<boolean> {
+  if (!isTauri()) {
+    return false;
+  }
+  return invokeCommand<boolean>('cmd_permissions_request_screen_recording');
 }
 
 export async function playNotificationSound(args: {

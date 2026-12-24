@@ -63,7 +63,19 @@ export function VoiceSection() {
       // state itself comes from the save response: re-reading it here would race the write.
       await readStatus();
     } catch (error) {
-      setSave({ kind: "error", message: error instanceof Error ? error.message : String(error) });
+      const structuredMessage =
+        typeof error === "object" &&
+        error !== null &&
+        "message" in error &&
+        typeof (error as { message?: unknown }).message === "string" &&
+        (error as { message: string }).message.trim().length > 0
+          ? (error as { message: string }).message
+          : null;
+      const message =
+        error instanceof Error && error.message
+          ? error.message
+          : structuredMessage ?? "Could not save speech API key.";
+      setSave({ kind: "error", message });
     }
   }, [readStatus]);
 

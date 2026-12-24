@@ -187,7 +187,7 @@ describe("WelcomeWizard", () => {
     expect(onRemindLater).toHaveBeenCalledTimes(2);
   });
 
-  it('project step Add Project button calls onStepCompleted("project") then onAddProject', () => {
+  it("project step Add Project button opens the dialog without prematurely marking project completed", () => {
     const onStepCompleted = vi.fn();
     const onAddProject = vi.fn();
     const props = createDefaultProps({
@@ -198,16 +198,11 @@ describe("WelcomeWizard", () => {
     });
     render(<WelcomeWizard {...props} />);
 
-    const callOrder: string[] = [];
-    onStepCompleted.mockImplementation(() => callOrder.push("stepCompleted"));
-    onAddProject.mockImplementation(() => callOrder.push("addProject"));
-
     const addProjectBtn = screen.getByTestId("onboarding-add-project");
     fireEvent.click(addProjectBtn);
 
-    expect(onStepCompleted).toHaveBeenCalledWith("project");
+    expect(onStepCompleted).not.toHaveBeenCalled();
     expect(onAddProject).toHaveBeenCalledTimes(1);
-    expect(callOrder).toEqual(["stepCompleted", "addProject"]);
   });
 
   it("project step has no machine registration entry point", () => {
@@ -565,7 +560,7 @@ describe("WelcomeWizard", () => {
       remoteCalls.createWorktree.mockReset();
     });
 
-    it("creates try-ferryx from HEAD, starts the default agent, then finishes", async () => {
+    it("creates try-ferryx from HEAD, starts the default agent, then advances to the next step", async () => {
       remoteCalls.createWorktree.mockResolvedValue(created);
       const props = renderTry();
 
@@ -583,6 +578,19 @@ describe("WelcomeWizard", () => {
         baseRef: "HEAD",
       });
       expect(props.onTryWorktreeCreated).toHaveBeenCalledWith(created, { agentId: "codex" });
+      expect(props.onStepCompleted).toHaveBeenCalledWith("try");
+      expect(props.onFinish).not.toHaveBeenCalled();
+      expect(screen.getByTestId("onboarding-rail-phone").getAttribute("aria-current")).toBe("step");
+    });
+
+    it("calls onFinish when try is the final step in the wizard", async () => {
+      remoteCalls.createWorktree.mockResolvedValue(created);
+      const props = renderTry({ steps: ["project", "try"], initialStepIndex: 1 });
+
+      await act(async () => {
+        fireEvent.click(screen.getByTestId("onboarding-try-create"));
+      });
+
       expect(props.onStepCompleted).toHaveBeenCalledWith("try");
       expect(props.onFinish).toHaveBeenCalledTimes(1);
     });
@@ -657,7 +665,8 @@ describe("WelcomeWizard", () => {
         "try-ferryx-3",
       ]);
       expect(props.onTryWorktreeCreated).toHaveBeenCalledWith(created, { agentId: "codex" });
-      expect(props.onFinish).toHaveBeenCalledTimes(1);
+      expect(props.onStepCompleted).toHaveBeenCalledWith("try");
+      expect(screen.getByTestId("onboarding-rail-phone").getAttribute("aria-current")).toBe("step");
     });
 
     it("retries to try-ferryx-2 when only the try-ferryx branch is left behind", async () => {
@@ -679,7 +688,8 @@ describe("WelcomeWizard", () => {
         "try-ferryx",
         "try-ferryx-2",
       ]);
-      expect(props.onFinish).toHaveBeenCalledTimes(1);
+      expect(props.onStepCompleted).toHaveBeenCalledWith("try");
+      expect(screen.getByTestId("onboarding-rail-phone").getAttribute("aria-current")).toBe("step");
     });
 
     it("does not retry a non-collision error", async () => {
@@ -734,7 +744,8 @@ describe("WelcomeWizard", () => {
 
       expect(remoteCalls.createWorktree).toHaveBeenCalledTimes(1);
       expect(toastMock.error).toHaveBeenCalledWith(expect.stringContaining("spawn failed"));
-      expect(props.onFinish).toHaveBeenCalledTimes(1);
+      expect(props.onStepCompleted).toHaveBeenCalledWith("try");
+      expect(screen.getByTestId("onboarding-rail-phone").getAttribute("aria-current")).toBe("step");
     });
 
     it("starts the first launchable agent when no default is set, like the new-tab menu", () => {

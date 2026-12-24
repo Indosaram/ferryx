@@ -14,7 +14,7 @@ import {
   saveTerminalSettings,
   type TerminalRightClickAction,
 } from "../../lib/terminalSettings";
-import { getSystemPermissionsStatus } from "../../lib/tauri";
+import * as tauriApi from "../../lib/tauri";
 
 type ShellPreset = { value: string; label: string };
 
@@ -106,9 +106,23 @@ export function TerminalSection({
 
   useEffect(() => {
     let cancelled = false;
-    void getSystemPermissionsStatus()
-      .then((status) => {
-        if (!cancelled) setHostPlatform(status?.platform ?? null);
+    void Promise.resolve()
+      .then(() => {
+        try {
+          if (
+            typeof window !== "undefined" &&
+            "__TAURI_INTERNALS__" in window &&
+            typeof tauriApi.getHostPlatformFromBackend === "function"
+          ) {
+            return tauriApi.getHostPlatformFromBackend();
+          }
+        } catch {
+          // Partial mocks in tests may only expose getSystemPermissionsStatus.
+        }
+        return tauriApi.getSystemPermissionsStatus().then((status) => status?.platform ?? null);
+      })
+      .then((platform) => {
+        if (!cancelled) setHostPlatform(platform ?? null);
       })
       .catch(() => {
         if (!cancelled) setHostPlatform(null);

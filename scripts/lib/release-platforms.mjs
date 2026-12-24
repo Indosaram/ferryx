@@ -39,9 +39,13 @@ import {
 } from "./release-dsym.mjs";
 import {
   HELPER_BUNDLE_NAME,
+  REQUIRED_APP_ENTITLEMENT_KEYS,
+  REQUIRED_DAEMON_ENTITLEMENT_KEYS,
   assembleDaemonBundleFromBinary,
   assembleDaemonHelper,
+  assertEmbeddedEntitlements,
   codesignArgs,
+  helperBundlePath,
   readEntitlementsXml,
   sameEntitlements,
 } from "../macos-daemon-helper.mjs";
@@ -1692,6 +1696,11 @@ function assertNoRetiredPayload(appPath) {
       throw new Error(`bundle ${appPath} carries Contents/Resources/${dir}: ${what}, so that payload must not ship`);
     }
   }
+  if (existsSync(join(appPath, "Contents", "MacOS", "ferryx-cli"))) {
+    throw new Error(
+      `bundle ${appPath} carries Contents/MacOS/ferryx-cli: desktop-linked ferryx-cli must be pruned from the macOS app bundle`,
+    );
+  }
 }
 
 /**
@@ -1727,10 +1736,20 @@ export function finalizeMacosBundle({
   notaryProfile = null,
   approveNotarization = false,
   entitlements = null,
+  daemonEntitlements = null,
+  requiredAppEntitlements = null,
+  requiredDaemonEntitlements = null,
   exec = macExec,
 }) {
   const recordedEntitlements = entitlements === null ? null : readFileSync(entitlements, "utf8");
   const bundleEntitlements = recordedEntitlements && recordedEntitlements.trim() !== "" ? entitlements : null;
+  const helperEntitlements = daemonEntitlements && existsSync(daemonEntitlements) ? daemonEntitlements : bundleEntitlements;
+
+  // Prune any accidental desktop-linked ferryx-cli binary copied by tauri-bundler into the app.
+  const accidentalBundleCli = join(appPath, "Contents", "MacOS", "ferryx-cli");
+  if (existsSync(accidentalBundleCli)) {
+    rmSync(accidentalBundleCli, { force: true });
+  }
 
   assertNoRetiredPayload(appPath);
 
@@ -1763,7 +1782,9 @@ export function finalizeMacosBundle({
       signLooseMachO(itemPath);
     }
     for (const bundlePath of nestedHelperBundles(appPath)) {
-      exec("codesign", [...codesignArgs(signingIdentity, bundleEntitlements), bundlePath]);
+      const targetEntitlements =
+        basename(bundlePath) === HELPER_BUNDLE_NAME ? helperEntitlements : bundleEntitlements;
+      exec("codesign", [...codesignArgs(signingIdentity, targetEntitlements), bundlePath]);
     }
   }
 
@@ -1778,6 +1799,14 @@ export function finalizeMacosBundle({
         `Outer app entitlements changed while signing ${appPath}: recorded ${JSON.stringify(recordedEntitlements.trim())}, now ${JSON.stringify(after)}`,
       );
     }
+  }
+
+  if (signingIdentity && requiredAppEntitlements?.length) {
+    assertEmbeddedEntitlements(appPath, requiredAppEntitlements, exec);
+  }
+  const daemonHelperPath = helperBundlePath(appPath);
+  if (signingIdentity && requiredDaemonEntitlements?.length && existsSync(daemonHelperPath)) {
+    assertEmbeddedEntitlements(daemonHelperPath, requiredDaemonEntitlements, exec);
   }
 
   // The FerryxMic driver keeps the Developer ID seal and stapled ticket build-macos-mic.sh gave
@@ -2029,6 +2058,9 @@ export function packageMacosCliBundle({
   stageDir,
   signingIdentity = null,
   version,
+  daemonEntitlements = null,
+  notaryProfile = null,
+  approveNotarization = false,
   exec = macExec,
 }) {
   if (!existsSync(cliPath)) {
@@ -2073,15 +2105,27 @@ export function packageMacosCliBundle({
     exec("codesign", ["--verify", "--strict", stagedCli]);
 
     const stagedDaemonBundle = join(stageDir, HELPER_BUNDLE_NAME);
+    const daemonEntPath = daemonEntitlements && existsSync(daemonEntitlements) ? daemonEntitlements : null;
     assembleDaemonBundleFromBinary({
       executablePath: cliPath,
       bundlePath: stagedDaemonBundle,
       version,
       identity: signingIdentity,
+      entitlementsPath: daemonEntPath,
       exec,
     });
     exec("codesign", ["--verify", "--strict", stagedDaemonBundle]);
     archiveMembers.push(HELPER_BUNDLE_NAME);
+
+    if (approveNotarization && notaryProfile && signingIdentity !== "-") {
+      const notaryZip = join(stageDir, ".cli-bundle-notary.zip");
+      exec("rm", ["-f", notaryZip]);
+      exec("ditto", ["-c", "-k", stageDir, notaryZip]);
+      submitForNotarization({ path: notaryZip, notaryProfile, exec });
+      exec("rm", ["-f", notaryZip]);
+      exec("xcrun", ["stapler", "staple", stagedDaemonBundle]);
+      exec("xcrun", ["stapler", "validate", stagedDaemonBundle]);
+    }
 
     exec(
       "tar",
@@ -2663,7 +2707,7 @@ export async function buildHost({
           for (const binName of ["ferryx", "ferryx-cli", "ferryx-account", "ferryx-relay"]) {
             const targetBin = join(aarch64Rel, binName);
             if (existsSync(targetBin)) {
-              execFileSync("codesign", ["--force", "--options", "runtime", "--sign", hostConfig.signingIdentity, targetBin], {
+              execFileSync("codesign", [...codesignArgs(hostConfig.signingIdentity), targetBin], {
                 stdio: "pipe",
               });
             }
@@ -2778,7 +2822,7 @@ export async function buildHost({
       if (hostConfig.signingIdentity) {
         for (const entry of shipped) {
           if (entry.binary.startsWith(`${appPath}${sep}`)) continue;
-          execFileSync("codesign", ["--force", "--options", "runtime", "--sign", hostConfig.signingIdentity, entry.binary], {
+          execFileSync("codesign", [...codesignArgs(hostConfig.signingIdentity), entry.binary], {
             stdio: "pipe",
           });
         }
@@ -2796,7 +2840,15 @@ export async function buildHost({
       // The daemon helper bundle is assembled first so it is signed inside-out
       // and shipped inside the notarized app and the updater archive.
       const outerEntitlements = join(workspaceDir, "outer-entitlements.plist");
-      assembleDaemonHelper({ appPath, identity: macSigningIdentity, entitlements: outerEntitlements });
+      const appEntitlementsSource = join(isolatedSource, "src-tauri", "Entitlements.plist");
+      const daemonEntitlementsSource = join(isolatedSource, "src-tauri", "DaemonEntitlements.plist");
+      assembleDaemonHelper({
+        appPath,
+        identity: macSigningIdentity,
+        entitlements: outerEntitlements,
+        sourceEntitlements: existsSync(appEntitlementsSource) ? appEntitlementsSource : null,
+        daemonEntitlements: existsSync(daemonEntitlementsSource) ? daemonEntitlementsSource : null,
+      });
       const dmgDir = join(bundleDir, "dmg");
       // The bundler no longer produces a DMG (see the --bundles app note above), so the
       // destination is named here and filled in by recreateDmgFromApp inside
@@ -2820,6 +2872,9 @@ export async function buildHost({
         notaryProfile: hostConfig.notaryProfile ?? null,
         approveNotarization,
         entitlements: outerEntitlements,
+        daemonEntitlements: existsSync(daemonEntitlementsSource) ? daemonEntitlementsSource : null,
+        requiredAppEntitlements: existsSync(appEntitlementsSource) ? REQUIRED_APP_ENTITLEMENT_KEYS : null,
+        requiredDaemonEntitlements: existsSync(daemonEntitlementsSource) ? REQUIRED_DAEMON_ENTITLEMENT_KEYS : null,
       });
 
       // 4a. dSYM archive manifest. The UUIDs are unchanged by signing (signing appends a signature
@@ -2879,6 +2934,9 @@ export async function buildHost({
           stageDir: join(isolatedSource, ".ferryx-cli-bundle-darwin-arm64"),
           signingIdentity: macSigningIdentity,
           version: plan.appVersion,
+          daemonEntitlements: existsSync(daemonEntitlementsSource) ? daemonEntitlementsSource : null,
+          notaryProfile: hostConfig.notaryProfile ?? null,
+          approveNotarization,
         });
       }
       // Signed with the Developer ID above, after its strip, like every standalone executable.
@@ -2894,11 +2952,22 @@ export async function buildHost({
           stageDir: join(isolatedSource, ".ferryx-cli-bundle-darwin-amd64"),
           signingIdentity: macSigningIdentity,
           version: plan.appVersion,
+          daemonEntitlements: existsSync(daemonEntitlementsSource) ? daemonEntitlementsSource : null,
+          notaryProfile: hostConfig.notaryProfile ?? null,
+          approveNotarization,
         });
       }
       const arm64RdClient = join(aarch64Rel, "ferryx-rd-client");
       if (existsSync(arm64RdClient)) {
-        execFileSync("cp", [arm64RdClient, join(artifactsOutDir, "ferryx-rd-client-darwin-arm64")]);
+        const rdOut = join(artifactsOutDir, "ferryx-rd-client-darwin-arm64");
+        execFileSync("cp", [arm64RdClient, rdOut]);
+        if (approveNotarization && hostConfig.notaryProfile && macSigningIdentity !== "-") {
+          const rdZip = join(workspaceDir, "ferryx-rd-client-notary.zip");
+          execFileSync("rm", ["-f", rdZip], { stdio: "pipe" });
+          execFileSync("ditto", ["-c", "-k", rdOut, rdZip], { stdio: "pipe" });
+          submitForNotarization({ path: rdZip, notaryProfile: hostConfig.notaryProfile });
+          execFileSync("rm", ["-f", rdZip], { stdio: "pipe" });
+        }
       }
     } else {
       const scpCommand = process.env.FERRYX_SCP_COMMAND || "scp";
