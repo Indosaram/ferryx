@@ -10,8 +10,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::json;
+use tokio::sync::broadcast::error::RecvError;
 
-use super::ops::{run_op, ChatCaller, ChatOp};
+use super::ops::{run_op, ActivityState, ChatCaller, ChatEvent, ChatOp};
 use crate::http::HttpState;
 use crate::supervisor::request::RequestFailure;
 use crate::supervisor_chat::{self, CreateThreadInput, SendTurnInput, ThreadListQuery};
@@ -24,6 +25,8 @@ pub fn router() -> Router<HttpState> {
             "/threads/{id}/turns",
             post(send_turn).layer(DefaultBodyLimit::max(supervisor_chat::SEND_TURN_BODY_MAX)),
         )
+        .route("/threads/{id}/turns/{request_id}/cancel", post(cancel_turn))
+        .route("/threads/{id}/stream", get(resume_stream))
         .route("/threads/{id}/children", post(create_child_thread))
         .route("/threads/{id}/events", get(list_thread_events))
         .route("/threads/{id}/ws", get(ws_thread))
@@ -111,22 +114,348 @@ async fn send_turn(
     .await
 }
 
-async fn ws_thread(Path(id): Path<String>, ws: WebSocketUpgrade) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| serve_ws_thread(socket, id))
+async fn cancel_turn(
+    State(state): State<HttpState>,
+    Path((thread_id, request_id)): Path<(String, String)>,
+) -> Response {
+    answer(
+        &state,
+        ChatOp::CancelTurn {
+            thread_id,
+            request_id,
+        },
+        StatusCode::OK,
+    )
+    .await
 }
 
-async fn serve_ws_thread(mut socket: WebSocket, thread_id: String) {
-    let mut rx = supervisor_chat::chat_bus().subscribe();
-    while let Ok(evt) = rx.recv().await {
-        if evt.thread_id != thread_id && evt.parent_thread_id.as_deref() != Some(thread_id.as_str())
-        {
+#[derive(Debug, Default, Deserialize)]
+struct StreamResumeQuery {
+    #[serde(default, alias = "afterSeq")]
+    after_seq: Option<u64>,
+}
+
+async fn resume_stream(
+    State(state): State<HttpState>,
+    Path(thread_id): Path<String>,
+    Query(query): Query<StreamResumeQuery>,
+) -> Response {
+    answer(
+        &state,
+        ChatOp::ResumeStream {
+            thread_id,
+            after_seq: query.after_seq,
+        },
+        StatusCode::OK,
+    )
+    .await
+}
+
+async fn ws_thread(
+    Path(id): Path<String>,
+    Query(query): Query<StreamResumeQuery>,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    let scope = crate::running_bot::BotScope::current();
+    ws.on_upgrade(move |socket| async move {
+        scope
+            .scope(serve_ws_thread(socket, id, query.after_seq))
+            .await;
+    })
+}
+
+fn live_event_matches_thread(event: &ChatEvent, thread_id: &str) -> bool {
+    match event {
+        ChatEvent::TurnUser {
+            thread_id: tid,
+            parent_thread_id,
+            ..
+        }
+        | ChatEvent::TurnAssistant {
+            thread_id: tid,
+            parent_thread_id,
+            ..
+        }
+        | ChatEvent::TurnError {
+            thread_id: tid,
+            parent_thread_id,
+            ..
+        }
+        | ChatEvent::TurnCancelled {
+            thread_id: tid,
+            parent_thread_id,
+            ..
+        } => tid == thread_id || parent_thread_id.as_deref() == Some(thread_id),
+        ChatEvent::TurnDelta { thread_id: tid, .. }
+        | ChatEvent::ActivityChanged { thread_id: tid, .. }
+        | ChatEvent::ToolCallUpdated { thread_id: tid, .. } => tid == thread_id,
+        ChatEvent::OutboxChanged { .. } | ChatEvent::MemoryChanged { .. } => false,
+    }
+}
+
+async fn send_chat_event(socket: &mut WebSocket, event: &ChatEvent) -> bool {
+    let Ok(payload) = serde_json::to_string(event) else {
+        return true;
+    };
+    socket.send(Message::Text(payload.into())).await.is_ok()
+}
+
+fn event_seq_key(event: &ChatEvent) -> Option<(&str, u64)> {
+    match event {
+        ChatEvent::TurnDelta { turn_id, seq, .. }
+        | ChatEvent::ToolCallUpdated { turn_id, seq, .. } => Some((turn_id.as_str(), *seq)),
+        _ => None,
+    }
+}
+
+fn live_event_turn_id(event: &ChatEvent) -> Option<&str> {
+    match event {
+        ChatEvent::TurnDelta { turn_id, .. }
+        | ChatEvent::ToolCallUpdated { turn_id, .. }
+        | ChatEvent::ActivityChanged { turn_id, .. }
+        | ChatEvent::TurnAssistant { turn_id, .. } => Some(turn_id.as_str()),
+        ChatEvent::TurnCancelled { turn_id, .. } | ChatEvent::TurnError { turn_id, .. } => {
+            turn_id.as_deref()
+        }
+        _ => None,
+    }
+}
+
+fn terminal_event_turn_id(event: &ChatEvent) -> Option<&str> {
+    match event {
+        ChatEvent::TurnAssistant { turn_id, .. } => Some(turn_id.as_str()),
+        ChatEvent::TurnCancelled { turn_id, .. } | ChatEvent::TurnError { turn_id, .. } => {
+            turn_id.as_deref()
+        }
+        _ => None,
+    }
+}
+
+struct WsReplayCursor {
+    last_sent_seq: u64,
+    active_stream_id: Option<String>,
+    active_turn_id: Option<String>,
+    seen_event_seqs: std::collections::HashMap<String, u64>,
+    seen_terminal_turns: std::collections::HashSet<String>,
+}
+
+impl WsReplayCursor {
+    fn new(after_seq: Option<u64>) -> Self {
+        Self {
+            last_sent_seq: after_seq.unwrap_or(0),
+            active_stream_id: None,
+            active_turn_id: None,
+            seen_event_seqs: std::collections::HashMap::new(),
+            seen_terminal_turns: std::collections::HashSet::new(),
+        }
+    }
+
+    fn note_terminal(&mut self, turn_id: &str) {
+        if self.seen_terminal_turns.len() >= 64 {
+            self.seen_terminal_turns.clear();
+        }
+        self.seen_terminal_turns.insert(turn_id.to_owned());
+        self.last_sent_seq = 0;
+        if self.active_turn_id.as_deref() == Some(turn_id) {
+            self.active_turn_id = None;
+        }
+    }
+}
+
+async fn replay_missed_frames(
+    socket: &mut WebSocket,
+    thread_id: &str,
+    after_seq: Option<u64>,
+    cursor: &mut WsReplayCursor,
+    emit_setting_up: bool,
+) -> bool {
+    let snapshot = supervisor_chat::cancel::resume_stream(thread_id, after_seq);
+    if snapshot.stream_id.is_some() && cursor.active_stream_id != snapshot.stream_id {
+        if cursor.active_stream_id.is_some() {
+            cursor.last_sent_seq = 0;
+        }
+        cursor.active_stream_id = snapshot.stream_id.clone();
+    }
+    if let Some(turn_id) = snapshot.turn_id.as_deref() {
+        if cursor.active_turn_id.as_deref() != Some(turn_id) {
+            cursor.active_turn_id = Some(turn_id.to_owned());
+        }
+    }
+    if emit_setting_up && snapshot.state == "setting_up" && snapshot.frames.is_empty() {
+        if let Some(turn_id) = snapshot.turn_id {
+            let setting_up = ChatEvent::ActivityChanged {
+                thread_id: thread_id.to_owned(),
+                turn_id,
+                state: ActivityState::Thinking,
+                label: None,
+            };
+            if !send_chat_event(socket, &setting_up).await {
+                return false;
+            }
+        }
+    }
+    if snapshot.gap && after_seq.is_some_and(|after| after > snapshot.last_seq) {
+        cursor.last_sent_seq = 0;
+    }
+    for frame in snapshot.frames {
+        if frame.seq <= cursor.last_sent_seq {
             continue;
         }
-        let Ok(payload) = serde_json::to_string(&evt) else {
-            continue;
-        };
-        if socket.send(Message::Text(payload.into())).await.is_err() {
-            break;
+        if let Some((turn_id, seq)) = event_seq_key(&frame.event) {
+            if cursor
+                .seen_event_seqs
+                .get(turn_id)
+                .is_some_and(|seen| seq <= *seen)
+            {
+                cursor.last_sent_seq = cursor.last_sent_seq.max(frame.seq);
+                continue;
+            }
+        }
+        if let Some(turn_id) = terminal_event_turn_id(&frame.event) {
+            if cursor.seen_terminal_turns.contains(turn_id) {
+                cursor.last_sent_seq = cursor.last_sent_seq.max(frame.seq);
+                continue;
+            }
+        }
+        if !send_chat_event(socket, &frame.event).await {
+            return false;
+        }
+        if let Some((turn_id, seq)) = event_seq_key(&frame.event) {
+            let entry = cursor
+                .seen_event_seqs
+                .entry(turn_id.to_owned())
+                .or_insert(0);
+            *entry = (*entry).max(seq);
+        }
+        if let Some(turn_id) = terminal_event_turn_id(&frame.event) {
+            cursor.note_terminal(turn_id);
+        } else {
+            cursor.last_sent_seq = frame.seq;
+        }
+    }
+    if snapshot.state != "idle" {
+        cursor.last_sent_seq = cursor.last_sent_seq.max(snapshot.last_seq);
+    }
+    true
+}
+
+async fn serve_ws_thread(mut socket: WebSocket, thread_id: String, after_seq: Option<u64>) {
+    // Subscribe to both buses BEFORE reading StreamReplayStore so frames emitted during replay
+    // cannot slip between snapshot and live streaming.
+    let mut chat_rx = supervisor_chat::chat_bus().subscribe();
+    let mut live_rx = supervisor_chat::cancel::live_bus().subscribe();
+    let mut cursor = WsReplayCursor::new(after_seq);
+
+    if !replay_missed_frames(&mut socket, &thread_id, after_seq, &mut cursor, true).await {
+        return;
+    }
+
+    let mut chat_open = true;
+    let mut live_open = true;
+    while chat_open || live_open {
+        tokio::select! {
+            res = chat_rx.recv(), if chat_open => match res {
+                Ok(evt) => {
+                    if evt.thread_id != thread_id
+                        && evt.parent_thread_id.as_deref() != Some(thread_id.as_str())
+                    {
+                        continue;
+                    }
+                    let is_terminal = matches!(
+                        evt.event_type.as_str(),
+                        "turn_assistant" | "turn_cancelled" | "turn_error"
+                    );
+                    if is_terminal {
+                        if let Some(tid) = evt.turn_id.as_deref() {
+                            if cursor.seen_terminal_turns.contains(tid) {
+                                continue;
+                            }
+                            cursor.note_terminal(tid);
+                        } else {
+                            cursor.last_sent_seq = 0;
+                        }
+                    }
+                    let Ok(payload) = serde_json::to_string(&evt) else {
+                        continue;
+                    };
+                    if socket.send(Message::Text(payload.into())).await.is_err() {
+                        break;
+                    }
+                }
+                Err(RecvError::Lagged(_)) => {
+                    if !replay_missed_frames(
+                        &mut socket,
+                        &thread_id,
+                        Some(cursor.last_sent_seq),
+                        &mut cursor,
+                        false,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                }
+                Err(RecvError::Closed) => chat_open = false,
+            },
+            res = live_rx.recv(), if live_open => match res {
+                Ok(evt) => {
+                    if !live_event_matches_thread(&evt, &thread_id) {
+                        continue;
+                    }
+                    if let Some(turn_id) = live_event_turn_id(&evt) {
+                        if cursor.active_turn_id.as_deref() != Some(turn_id) {
+                            cursor.active_turn_id = Some(turn_id.to_owned());
+                            cursor.last_sent_seq = 0;
+                        }
+                    }
+                    if let Some((turn_id, seq)) = event_seq_key(&evt) {
+                        let entry = cursor
+                            .seen_event_seqs
+                            .entry(turn_id.to_owned())
+                            .or_insert(0);
+                        if seq <= *entry {
+                            continue;
+                        }
+                        *entry = seq;
+                    }
+                    if let Some(turn_id) = terminal_event_turn_id(&evt) {
+                        if cursor.seen_terminal_turns.contains(turn_id) {
+                            continue;
+                        }
+                    }
+                    if !send_chat_event(&mut socket, &evt).await {
+                        break;
+                    }
+                    if let Some(turn_id) = terminal_event_turn_id(&evt) {
+                        cursor.note_terminal(turn_id);
+                    } else if event_seq_key(&evt).is_some() {
+                        cursor.last_sent_seq = cursor.last_sent_seq.saturating_add(1);
+                    }
+                }
+                Err(RecvError::Lagged(_)) => {
+                    if !replay_missed_frames(
+                        &mut socket,
+                        &thread_id,
+                        Some(cursor.last_sent_seq),
+                        &mut cursor,
+                        false,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                }
+                Err(RecvError::Closed) => live_open = false,
+            },
+            incoming = socket.recv() => match incoming {
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                Some(Ok(Message::Ping(payload))) => {
+                    if socket.send(Message::Pong(payload)).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Ok(_)) => {}
+            },
         }
     }
 }

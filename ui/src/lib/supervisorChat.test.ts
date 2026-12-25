@@ -281,3 +281,134 @@ describe("wave 0 streaming, cancel, and staging contracts", () => {
     await expect(fakeClient.cancelTurn("t1", "r1")).resolves.toEqual({ ok: true, value: { cancelled: false, status: "not_running" } });
   });
 });
+
+describe("wave 1 and wave 4 contracts (resumeStream, MCP, turnCancelled, toolCallUpdated, ErrorAction)", () => {
+  it("extracts userMessage and structured ErrorAction from desktop IPC and phone HTTP errors", async () => {
+    const action = { kind: "openSettings", section: "harnesses", label: "Open settings" } as const;
+    const invoke = vi.fn(async () => {
+      throw {
+        code: "CONFLICT",
+        message: "raw message",
+        details: {
+          code: "HARNESS_IN_USE",
+          message: "harness busy",
+          userMessage: "Wait for the active turn to finish.",
+          action,
+        },
+      };
+    });
+    const desktop = desktopChatTransport({ invoke, listen: fakeListen().listen });
+    const desktopRes = await desktop.run({ op: "deleteHarness", harnessId: "h1" });
+    expect(desktopRes).toEqual({
+      ok: false,
+      error: {
+        code: "HARNESS_IN_USE",
+        message: "harness busy",
+        status: null,
+        holderMachineId: null,
+        holderLabel: null,
+        userMessage: "Wait for the active turn to finish.",
+        action,
+      },
+    });
+
+    const linkAction = { kind: "link", url: "https://ferryx.dev/docs", label: "Read docs" } as const;
+    const phone = phoneChatTransport({
+      fetch: fetchReturning(403, {
+        error: {
+          code: "FORBIDDEN",
+          message: "forbidden",
+          details: { userMessage: "Sign in again to continue.", action: linkAction },
+        },
+      }),
+      machineId: "m1",
+      bus: createSupervisorFrameBus(),
+    });
+    const phoneRes = await phone.run({ op: "listMcpServers" });
+    expect(phoneRes).toEqual({
+      ok: false,
+      error: {
+        code: "FORBIDDEN",
+        message: "forbidden",
+        status: 403,
+        holderMachineId: null,
+        holderLabel: null,
+        userMessage: "Sign in again to continue.",
+        action: linkAction,
+      },
+    });
+  });
+
+  it("maps resumeStream and listMcpServers onto camelCase phone routes and forbids phone MCP writes", () => {
+    expect(phoneChatRoute({ op: "resumeStream", threadId: "t/1", afterSeq: 7, supervisorId: "bot-a" })).toEqual({
+      method: "GET",
+      path: "/api/v1/supervisor/chat/threads/t%2F1/stream?afterSeq=7&supervisorId=bot-a",
+    });
+    expect(phoneChatRoute({ op: "listMcpServers", supervisorId: "bot-a" })).toEqual({
+      method: "GET",
+      path: "/api/v1/supervisor/mcp-servers?supervisorId=bot-a",
+    });
+    expect(
+      phoneChatRoute({
+        op: "upsertMcpServer",
+        input: { name: "x", url: "https://mcp.example", authScheme: "no_auth" },
+      }),
+    ).toBeNull();
+    expect(phoneChatRoute({ op: "deleteMcpServer", id: "mcp-1" })).toBeNull();
+  });
+
+  it("parses and routes turnCancelled and toolCallUpdated events", () => {
+    const cancelled = parseChatEvent({
+      kind: "turnCancelled",
+      threadId: "t1",
+      parentThreadId: "p1",
+      turnId: "u1",
+      assistantTurnId: "a1",
+      requestId: "r1",
+      partialContent: "partial",
+      createdAt: "2026-12-25T00:00:00Z",
+    });
+    const tool = parseChatEvent({
+      kind: "toolCallUpdated",
+      threadId: "t1",
+      turnId: "a1",
+      requestId: "r1",
+      callId: "c1",
+      name: "bash",
+      status: "running",
+      summary: "cargo test",
+      seq: 2,
+    });
+    expect(cancelled).toMatchObject({ kind: "turnCancelled", assistantTurnId: "a1" });
+    expect(tool).toMatchObject({ kind: "toolCallUpdated", callId: "c1", name: "bash" });
+    expect(cancelled && chatEventTouchesThread(cancelled, "t1")).toBe(true);
+    expect(cancelled && chatEventTouchesThread(cancelled, "p1")).toBe(true);
+    expect(cancelled && chatEventTouchesThread(cancelled, "other")).toBe(false);
+    expect(tool && chatEventTouchesThread(tool, "t1")).toBe(true);
+    expect(tool && chatEventTouchesThread(tool, "other")).toBe(false);
+  });
+
+  it("supports resumeStream and MCP server CRUD on fake transport", async () => {
+    const fake = createFakeChatTransport();
+    const client = createSupervisorChatClient(fake);
+
+    const resume = await client.resumeStream("t1", 3);
+    expect(resume).toEqual({
+      ok: true,
+      value: { state: "idle", streamId: null, requestId: null, turnId: null, lastSeq: 3, frames: [], gap: false },
+    });
+
+    const created = await client.upsertMcpServer({
+      name: "linear",
+      url: "https://mcp.linear.app",
+      authScheme: "api_key",
+      byokEnvVar: "FERRYX_MCP_LINEAR",
+    });
+    expect(created.ok && created.value.server.name).toBe("linear");
+    const listed = await client.listMcpServers();
+    expect(listed.ok && listed.value.servers).toHaveLength(1);
+    const id = created.ok ? created.value.server.id : "";
+    const deleted = await client.deleteMcpServer(id);
+    expect(deleted).toEqual({ ok: true, value: { deleted: true, id } });
+  });
+});

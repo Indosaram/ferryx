@@ -38,6 +38,10 @@ pub enum HubError {
     /// `MEMORY_TOO_LARGE`.
     #[error("MEMORY_TOO_LARGE: {0}")]
     MemoryTooLarge(String),
+    /// A harness profile cannot be removed while a turn is actively running on it; wire code
+    /// `HARNESS_IN_USE`.
+    #[error("harness {0} is currently in use by a running turn")]
+    HarnessInUse(String),
 }
 
 pub type Result<T> = std::result::Result<T, HubError>;
@@ -97,6 +101,7 @@ impl HubError {
         match self {
             Self::LegacyLaneHistorical(_) => Some(crate::lanes::runner::LEGACY_LANE_HISTORICAL),
             Self::MemoryTooLarge(_) => Some(crate::sync::MEMORY_TOO_LARGE),
+            Self::HarnessInUse(_) => Some("HARNESS_IN_USE"),
             _ => None,
         }
     }

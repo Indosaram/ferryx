@@ -1233,3 +1233,143 @@ describe("a send that was not confirmed", () => {
     expect(screen.queryByTestId("chat-unconfirmed-turn")).toBeNull();
   });
 });
+
+describe("Wave 1 & Wave 4 UI deltas (tool-call strips, cancelled turns, ErrorAction)", () => {
+  it("renders live toolCallUpdated strips, collapsible settled toolCalls, caution failed tools, and cancelled partial turns", async () => {
+    const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-a", "Tool run");
+    fake.state.turns.push(
+      {
+        turnId: "t-user-1",
+        threadId: "thr-a",
+        role: "user",
+        content: "run tests",
+        status: "completed",
+        stampId: null,
+        stamp: null,
+        recalledMemoryIds: [],
+        durationMs: null,
+        error: null,
+        createdAt: "2026-12-25T00:00:01Z",
+      },
+      {
+        turnId: "t-asst-1",
+        threadId: "thr-a",
+        role: "assistant",
+        content: "All checks passed.",
+        status: "completed",
+        stampId: null,
+        stamp: null,
+        recalledMemoryIds: [],
+        durationMs: 2400,
+        error: null,
+        createdAt: "2026-12-25T00:00:02Z",
+        toolCalls: [
+          { callId: "c1", name: "bash", status: "completed", summary: "cargo test", ok: true },
+        ],
+      },
+      {
+        turnId: "t-asst-2",
+        threadId: "thr-a",
+        role: "assistant",
+        content: "Partial output before stop",
+        status: "cancelled",
+        stampId: null,
+        stamp: null,
+        recalledMemoryIds: [],
+        durationMs: 900,
+        error: null,
+        createdAt: "2026-12-25T00:00:03Z",
+        failureNote: true,
+        toolCalls: [
+          { callId: "c2", name: "deploy", status: "error", summary: "exit 1", ok: false },
+        ],
+      },
+    );
+
+    render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" threadId="thr-a" />);
+
+    // Completed turn folds its successful tool-call strip under the Worked for toggle.
+    const workedToggle = await screen.findByTestId("worked-for-toggle");
+    expect(workedToggle).toHaveTextContent("Worked for");
+    fireEvent.click(workedToggle);
+    expect(screen.getByText(/Ran bash · cargo test/)).toBeInTheDocument();
+
+    // Cancelled partial turn shows Stopped badge, partial content, and caution failed tool row inline.
+    expect(screen.getByText("Partial output before stop")).toBeInTheDocument();
+    expect(screen.getByTestId("chat-turn-status")).toHaveTextContent("Stopped");
+    expect(screen.getByText(/Couldn't run deploy · exit 1/)).toBeInTheDocument();
+
+    // Live toolCallUpdated renders tense-aware Running strip in streaming turn.
+    act(() => {
+      fake.emit({
+        kind: "toolCallUpdated",
+        threadId: "thr-a",
+        turnId: "t-live",
+        requestId: "req-live",
+        callId: "c-live",
+        name: "grep",
+        status: "running",
+        summary: "search src/",
+        seq: 1,
+      });
+    });
+    const streaming = await screen.findByTestId("chat-streaming-turn");
+    expect(within(streaming).getByText(/Running grep · search src\//)).toBeInTheDocument();
+  });
+
+  it("renders structured ErrorAction recovery buttons for openSettings, link, and reconnect", async () => {
+    const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-a", "Action check");
+    const onOpenSettings = vi.fn();
+    const onOpenExternal = vi.fn();
+    const onReconnect = vi.fn();
+
+    render(
+      <SupervisorChatSurface
+        client={createSupervisorChatClient(fake)}
+        variant="desktop"
+        threadId="thr-a"
+        onOpenSettings={onOpenSettings}
+        onOpenExternal={onOpenExternal}
+        onReconnect={onReconnect}
+      />,
+    );
+    await screen.findByTestId("chat-turns-empty");
+
+    fake.failNext("sendTurn", {
+      code: "INVALID_REQUEST",
+      message: "raw",
+      userMessage: "Configure your harness key first.",
+      action: { kind: "openSettings", section: "supervisor", label: "Open supervisor settings" },
+    });
+    typeAndSend("hello");
+    expect(await screen.findByTestId("chat-send-error")).toHaveTextContent("Configure your harness key first.");
+    const settingsBtn = screen.getByTestId("chat-error-action");
+    expect(settingsBtn).toHaveAttribute("data-action-kind", "openSettings");
+    fireEvent.click(settingsBtn);
+    expect(onOpenSettings).toHaveBeenCalledWith("supervisor");
+
+    fake.failNext("sendTurn", {
+      code: "INVALID_REQUEST",
+      message: "raw",
+      userMessage: "Check the docs.",
+      action: { kind: "link", url: "https://ferryx.dev/docs", label: "View docs" },
+    });
+    typeAndSend("hello 2");
+    await waitFor(() => expect(screen.getByTestId("chat-error-action")).toHaveAttribute("data-action-kind", "link"));
+    fireEvent.click(screen.getByTestId("chat-error-action"));
+    expect(onOpenExternal).toHaveBeenCalledWith("https://ferryx.dev/docs");
+
+    fake.failNext("sendTurn", {
+      code: "INVALID_REQUEST",
+      message: "raw",
+      userMessage: "Connection dropped.",
+      action: { kind: "reconnect", target: "holder", label: "Reconnect" },
+    });
+    typeAndSend("hello 3");
+    await waitFor(() => expect(screen.getByTestId("chat-error-action")).toHaveAttribute("data-action-kind", "reconnect"));
+    fireEvent.click(screen.getByTestId("chat-error-action"));
+    expect(onReconnect).toHaveBeenCalledWith("holder");
+  });
+});

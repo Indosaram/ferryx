@@ -586,6 +586,31 @@ describe("supervisor panel events", () => {
   });
 });
 
+describe("sessions the supervisor cannot act on", () => {
+  const reasonOf = (overrides: Partial<FleetSession>) =>
+    buildPanelView(withSessions([fleetSession(overrides)]), options).sessions[0].reason;
+
+  it("adds why to the session's own reason", () => {
+    const supervised = reasonOf({ reason: "Build failed" });
+    expect(supervised).toBe("Build failed");
+    const reasons = (["hostUnreachable", "unknownAgent", "noAgentEvents"] as const).map((unsupervised) =>
+      reasonOf({ reason: "Build failed", unsupervised }),
+    );
+    expect(new Set([supervised, ...reasons]).size).toBe(4);
+    for (const reason of reasons) expect(reason).toContain("Build failed");
+    expect(reasonOf({ reason: null })).toBeNull();
+    expect(reasonOf({ reason: null, unsupervised: "unknownAgent" })).not.toBeNull();
+  });
+
+  it("names the paired computers it cannot see", () => {
+    const snapshot = withSessions([]);
+    expect(buildPanelView(snapshot, options).unsupervisedHosts).toBeNull();
+    const named = buildPanelView({ ...snapshot, unsupervisedHosts: ["Studio", "Lab"] }, options).unsupervisedHosts;
+    expect(named).toContain("Studio");
+    expect(named).toContain("Lab");
+  });
+});
+
 describe("session glyphs", () => {
   const health = (kind: SessionHealth["kind"], observedAtMs: number): ReadonlyMap<string, SessionHealth> =>
     new Map([["mac:one", { sessionRef: "mac:one", kind, observedAtMs }]]);

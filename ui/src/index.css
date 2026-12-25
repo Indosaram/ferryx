@@ -740,6 +740,27 @@ html.platform-macos [data-testid="remote-desktop-pane"][data-rd-native="true"][d
   }
 }
 
+/* 700ms look-delay shimmer reveal: keeps DOM layout intact while hiding sub-700ms flicker. */
+.shimmer-delay-pending {
+  opacity: 0;
+}
+
+.shimmer-delay-pending .work-shimmer-text,
+.shimmer-delay-pending [data-slot="thinking-rays"] {
+  animation-play-state: paused;
+}
+
+.shimmer-delay-visible {
+  opacity: 1;
+  transition: opacity var(--motion-duration-fast, 150ms) var(--motion-ease-out, ease-out);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .shimmer-delay-visible {
+    transition: none;
+  }
+}
+
 /* A minimized or hidden window must not keep the web content process compositing endless
    spinners and pulses; `installPageHiddenAttribute` sets the attribute (lib/pageVisibility.ts). */
 :root[data-page-hidden] :is(

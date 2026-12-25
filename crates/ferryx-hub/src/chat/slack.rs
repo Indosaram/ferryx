@@ -1594,8 +1594,9 @@ where
     F: FnMut(String) -> Fut + Send,
     Fut: std::future::Future<Output = ()> + Send,
 {
+    let state = socket_mode_state();
     run_socket_mode_tracked(
-        &SOCKET_MODE,
+        &state,
         credentials_from_env,
         SocketPace::production(),
         on_frame,
@@ -1704,11 +1705,20 @@ fn redact_socket_error(message: &str) -> String {
     out
 }
 
-static SOCKET_MODE: SocketModeState = SocketModeState::new();
+static SOCKET_MODE: crate::running_bot::BotSlot<std::sync::Arc<SocketModeState>> =
+    crate::running_bot::BotSlot::new();
 
-/// The daemon's Socket Mode state.
+#[cfg(feature = "hub-slack")]
+fn socket_mode_state() -> std::sync::Arc<SocketModeState> {
+    SOCKET_MODE.with(|state| std::sync::Arc::clone(state))
+}
+
+/// The active bot's Socket Mode state.
 pub fn socket_mode_status() -> SocketModeStatus {
-    SOCKET_MODE.snapshot()
+    SOCKET_MODE
+        .get()
+        .map(|state| state.snapshot())
+        .unwrap_or_else(|| SocketModeState::new().snapshot())
 }
 
 #[cfg(any(test, feature = "hub-slack"))]

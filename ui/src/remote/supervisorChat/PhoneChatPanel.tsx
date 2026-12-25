@@ -4,7 +4,7 @@
 // folded children. The wide remote names where chat runs in a passive pill with the latest
 // runtime stamp; the phone screen is only the chat, so there that news is a supervisor message.
 // There is no control here that moves the supervisor; `ferryx hub move-here` stays the only way.
-import { Brain, Cpu, GitBranch } from "lucide-react";
+import { Brain, Cpu, GitBranch, PanelRight } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
 import { FoldedChildrenSection } from "../../components/supervisorChat/FoldedChildrenSection";
@@ -12,9 +12,10 @@ import { RuntimeStampPill } from "../../components/supervisorChat/RuntimeStampPi
 import { SupervisorChatSurface, type ChatFeedEntry } from "../../components/supervisorChat/SupervisorChatSurface";
 import { SyncedMemoryDrawer } from "../../components/supervisorChat/SyncedMemoryDrawer";
 import { SupervisorEvent } from "../../components/supervisorPanel/SupervisorEvent";
+import { SupervisorSidePanel, type SupervisorSidePanelTab } from "../../components/supervisorPanel/SupervisorSidePanel";
 import { cn } from "../../lib/cn";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
-import type { FoldedChildSummary, HarnessView, RuntimeStamp, SupervisorTurn } from "../../lib/supervisorChatTypes";
+import type { FoldedChildSummary, RuntimeStamp, SupervisorTurn } from "../../lib/supervisorChatTypes";
 import type { VoiceCallPort } from "../../lib/voiceCall";
 import type { DecisionShelfItem } from "../chat/DockedDecisionShelf";
 import { MobileSheet } from "../chat/MobileSheet";
@@ -22,7 +23,6 @@ import type { SupervisorFrameBus } from "../home/machineSupervisorSources";
 import type { SupervisorMachineView } from "../home/phoneHomeModel";
 import type { SupervisorFetch } from "../remoteSupervisor";
 import { publishPhoneChatPresence } from "./phoneChatPresence";
-import { userFacingError } from "../userFacingError";
 import { usePhoneChatTransport, type PhoneChatRoute, type PhoneChatRouting } from "./usePhoneChatTransport";
 
 /** What the phone needs to reach supervisor chat on the account's machines. */
@@ -64,10 +64,12 @@ export type PhoneChatPanelProps = {
   readonly hideEmptyThreadHeader?: boolean;
   /** The panel is the whole screen: it fills the height it is given instead of sitting in a list. */
   readonly fill?: boolean;
+  /** Optional Activity tab content rendered inside the unified SupervisorSidePanel. */
+  readonly activityContent?: ReactNode;
   readonly nowMs?: number;
 };
 
-type Sheet = "harnesses" | "memory" | "children";
+type Sheet = "harnesses" | "inspector" | "memory" | "children";
 
 const SHEET_BUTTON =
   "inline-flex min-h-11 min-w-11 items-center justify-center gap-1.5 rounded-lg bg-chat-surface-raised px-3 text-sm font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50";
@@ -122,6 +124,7 @@ function PhoneChatView({
   active = true,
   hideEmptyThreadHeader = false,
   fill = false,
+  activityContent,
   nowMs,
   routing,
 }: PhoneChatPanelProps & { readonly routing: PhoneChatRouting }) {
@@ -136,10 +139,10 @@ function PhoneChatView({
     onThreadChangeRef.current?.(nextId);
   }, []);
   const [sheet, setSheet] = useState<Sheet | null>(null);
+  const [inspectorTab, setInspectorTab] = useState<SupervisorSidePanelTab>("harnesses");
   const [stamp, setStamp] = useState<{ stamp: RuntimeStamp; durationMs: number | null } | null>(null);
   const [children, setChildren] = useState<readonly FoldedChildSummary[]>([]);
   const [threadTitle, setThreadTitle] = useState<string | null>(null);
-  const [harnesses, setHarnesses] = useState<{ list: readonly HarnessView[]; error: string | null } | null>(null);
 
   useEffect(() => {
     if (threadId) {
@@ -177,34 +180,41 @@ function PhoneChatView({
     publishPhoneChatPresence({ threadTitle, queued: routing.queued, queueMachineLabel });
   }, [threadTitle, routing.queued, queueMachineLabel]);
 
-  useEffect(() => {
-    if (sheet !== "harnesses") return;
-    let cancelled = false;
-    setHarnesses(null);
-    void client.listHarnesses().then((result) => {
-      if (cancelled) return;
-      if (!result.ok) console.warn("supervisor chat: the harness list could not be read", result.error);
-      setHarnesses(
-        result.ok
-          ? { list: result.value.harnesses, error: null }
-          : { list: [], error: userFacingError(result.error, { action: "load the harnesses" }) },
-      );
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [client, sheet]);
-
   const closeSheet = (open: boolean) => {
     if (!open) setSheet(null);
   };
   const holderLabel = routing.holder?.label ?? "your supervisor's computer";
   const buttonClass = wide ? WIDE_HEADER_BUTTON : cn(SHEET_BUTTON, fill && "bg-transparent px-2 text-chat-foreground-secondary");
+  const openHarnessesSheet = () => {
+    setInspectorTab("harnesses");
+    setSheet("harnesses");
+  };
+  const toggleInspector = () => {
+    if (sheet === "inspector") {
+      setSheet(null);
+    } else {
+      setInspectorTab("activity");
+      setSheet("inspector");
+    }
+  };
   const harnessButton = (
-    <button type="button" data-testid="phone-chat-open-harnesses" aria-label="Harnesses" onClick={() => setSheet("harnesses")} className={buttonClass}>
+    <button type="button" data-testid="phone-chat-open-harnesses" aria-label="Harnesses" onClick={openHarnessesSheet} className={buttonClass}>
       <Cpu aria-hidden className="size-4" />
     </button>
   );
+  const inspectorButton = activityContent ? (
+    <button
+      type="button"
+      data-testid="supervisor-details-toggle"
+      aria-label="Details"
+      aria-expanded={sheet === "inspector"}
+      onClick={toggleInspector}
+      className={cn(buttonClass, sheet === "inspector" && "bg-chat-row-hover text-chat-foreground")}
+    >
+      <PanelRight aria-hidden className="size-4" />
+      {wide ? <span>Details</span> : null}
+    </button>
+  ) : null;
   // The phone screen is only the chat: where sends wait while the holder is away is a message.
   const routeText = chatRouteText(routing);
   const routeMessage = routing.queueMachine
@@ -302,62 +312,50 @@ function PhoneChatView({
           ) : null}
         </div>
       ) : null}
-      <SupervisorChatSurface
-        client={client}
-        variant={surfaceVariant}
-        threadId={activeThreadId ?? undefined}
-        onThreadChange={handleThreadChange}
-        holderUnavailableReason={routing.holderReachable ? null : `${holderLabel} is unreachable. New threads wait until it's back.`}
-        queueMachineLabel={routing.queueMachine?.label ?? null}
-        feed={routeNotice ? [...(feed ?? []), routeNotice] : feed}
-        headerActions={fill ? (
-          <>
-            {harnessButton}
-            {childrenButton}
-          </>
-        ) : undefined}
-        composerActions={composerActions}
-        voicePort={voicePort}
-        decisionItems={decisionItems}
-        hostId={routing.holder?.machineId ?? "direct"}
-        offline={!routing.holderReachable}
-        revoked={revoked}
-        active={active}
-        hideEmptyThreadHeader={!wide && hideEmptyThreadHeader}
-        nowMs={nowMs}
-        className={fill ? "min-h-0 flex-1" : undefined}
-      />
+      <div className={cn("flex min-h-0 min-w-0 flex-1", !fill && "flex-col")}>
+        <SupervisorChatSurface
+          client={client}
+          variant={surfaceVariant}
+          threadId={activeThreadId ?? undefined}
+          onThreadChange={handleThreadChange}
+          holderUnavailableReason={routing.holderReachable ? null : `${holderLabel} is unreachable. New threads wait until it's back.`}
+          queueMachineLabel={routing.queueMachine?.label ?? null}
+          feed={routeNotice ? [...(feed ?? []), routeNotice] : feed}
+          headerActions={fill ? (
+            <>
+              {inspectorButton}
+              {harnessButton}
+              {childrenButton}
+            </>
+          ) : undefined}
+          composerActions={composerActions}
+          voicePort={voicePort}
+          decisionItems={decisionItems}
+          hostId={routing.holder?.machineId ?? "direct"}
+          offline={!routing.holderReachable}
+          revoked={revoked}
+          active={active}
+          hideEmptyThreadHeader={!wide && hideEmptyThreadHeader}
+          nowMs={nowMs}
+          className={fill ? "min-h-0 flex-1" : undefined}
+        />
 
-      <MobileSheet open={sheet === "harnesses"} onOpenChange={closeSheet} title="Harnesses" ariaLabel="Harnesses" testId="phone-chat-harness-sheet">
-        <div className="flex flex-col gap-1 px-2 pb-3">
-          <p className="px-1 text-sm text-chat-foreground-secondary">Set up on {holderLabel}. Change them on that computer.</p>
-          {harnesses === null ? (
-            <p role="status" className="px-1 text-sm text-chat-foreground-secondary">Loading…</p>
-          ) : harnesses.error ? (
-            <p role="alert" className="px-1 text-sm text-chat-foreground">{harnesses.error}</p>
-          ) : harnesses.list.length === 0 ? (
-            <p className="px-1 text-sm text-chat-foreground-secondary">No harnesses yet.</p>
-          ) : (
-            <ul className="flex flex-col">
-              {harnesses.list.map((harness) => (
-                <li key={harness.id} data-testid="phone-chat-harness" className="flex min-h-11 items-center gap-3 px-1 py-2">
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate text-phone-input text-chat-foreground">{harness.name}</span>
-                    <span className="block truncate text-phone-label text-chat-foreground-secondary">
-                      {[harness.kind, harness.defaultModel, harness.byok.envVar ? `${harness.byok.envVar} ${harness.byok.configured ? "set" : "not set"}` : null]
-                        .filter(Boolean)
-                        .join(" · ")}
-                    </span>
-                  </span>
-                  <span className="shrink-0 text-phone-label text-chat-foreground-secondary">
-                    {!harness.enabled ? "Off" : harness.available ? "Ready" : "Not installed"}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      </MobileSheet>
+        <SupervisorSidePanel
+          open={sheet === "harnesses" || sheet === "inspector"}
+          onOpenChange={closeSheet}
+          activeTab={inspectorTab}
+          onTabChange={setInspectorTab}
+          client={client}
+          activityContent={activityContent}
+          threadId={activeThreadId}
+          computerLabel={holderLabel}
+          readOnly={!routing.holderReachable}
+          forceSheet={!wide || sheet === "harnesses"}
+          title={sheet === "harnesses" ? "Harnesses" : "Details"}
+          testId={sheet === "harnesses" ? "phone-chat-harness-sheet" : "supervisor-details"}
+          variant={surfaceVariant}
+        />
+      </div>
 
       <SyncedMemoryDrawer
         client={client}

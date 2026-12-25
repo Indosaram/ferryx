@@ -10,8 +10,7 @@ use super::store::{
     ensure_run_in, load, load_in, note_fingerprint, record_usage_total, store_deadline_in, totals,
 };
 use super::{
-    deadline, decide, reminder_text, stuck, stuck_text, AgentEvent, AgentState, Backend, Due,
-    StateSource, SupervisionTracker,
+    deadline, decide, reminder_text, stuck, stuck_text, AgentState, Backend, Due, StateSource,
 };
 use crate::agent_control::{AgentControl, AgentOp, LOCAL_HOST_ID};
 use crate::error::Result;
@@ -45,9 +44,8 @@ pub struct LaneReading {
     pub state: AgentState,
     /// Where the state came from: only [`StateSource::TypedEvent`] is acted on.
     pub source: StateSource,
-    /// The newest typed event sequence, and whether the reading is a full snapshot.
+    /// The newest typed event sequence.
     pub sequence: Option<u64>,
-    pub snapshot: bool,
     /// Since when the agent has been in `state` (typed provider time).
     pub since_ms: Option<i64>,
     /// The worker's cumulative token usage from its own typed usage records, when known.
@@ -64,7 +62,6 @@ impl From<(Backend, AgentState)> for LaneReading {
             state,
             source: StateSource::TypedEvent,
             sequence: Some(1),
-            snapshot: true,
             since_ms: None,
             usage_tokens: None,
             usage_source: None,
@@ -98,8 +95,6 @@ pub struct Oversight {
     pub clock: Arc<dyn Clock>,
     pub states: Arc<dyn LaneStates>,
     pub effects: Arc<dyn OversightEffects>,
-    /// Per-lane typed stream supervision: a sequence gap is unknown until a snapshot.
-    pub streams: std::sync::Mutex<SupervisionTracker>,
 }
 
 impl Oversight {
@@ -116,33 +111,7 @@ impl Oversight {
             clock,
             states,
             effects,
-            streams: std::sync::Mutex::new(SupervisionTracker::new()),
         }
-    }
-
-    /// The state a decision may rely on: typed, outside a sequence gap; anything else Unknown.
-    fn trusted(&self, lane: &str, reading: &LaneReading) -> AgentState {
-        let mut streams = self
-            .streams
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(sequence) = reading
-            .sequence
-            .filter(|_| reading.source == StateSource::TypedEvent)
-        else {
-            streams.forget(lane);
-            return AgentState::Unknown;
-        };
-        let event = AgentEvent::state(
-            sequence,
-            reading.state,
-            StateSource::TypedEvent,
-            reading.snapshot,
-        );
-        if !streams.apply(reading.backend, lane, event) {
-            return AgentState::Unknown;
-        }
-        streams.state(lane).trusted_state()
     }
 }
 
@@ -208,7 +177,12 @@ impl Oversight {
 
     async fn pass(&self, lane: &LaneRef, reading: &LaneReading, now: i64) -> Result<Option<i64>> {
         let backend = reading.backend;
-        let state = self.trusted(&lane.key, reading);
+        // Only a typed reading of an agent that reports its own events is acted on.
+        let state = if reading.source == StateSource::TypedEvent && reading.backend.typed_events() {
+            reading.state
+        } else {
+            AgentState::Unknown
+        };
         let row = match load(&self.pool, &lane.key).await? {
             Some(row) if row.backend == backend => row,
             _ => {
@@ -476,10 +450,6 @@ pub(super) fn reading_of(pane: &serde_json::Value, host: &str, pane_id: &str) ->
         state: AgentState::of_pane(field("state")),
         source,
         sequence,
-        snapshot: pane
-            .get("eventIsSnapshot")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false),
         since_ms: pane.get("stateSince").and_then(serde_json::Value::as_i64),
         usage_tokens,
         usage_source: Some(format!("pane:{host}:{pane_id}")),

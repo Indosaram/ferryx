@@ -395,6 +395,25 @@ pub(super) async fn hub_running(state: &RemoteGatewayState) -> bool {
     running.lock().await.is_some() && !HUB_TASKS.is_retired()
 }
 
+/// The paired computers whose sessions never reach the supervisor: the fleet watcher follows only
+/// computers it may act on ([`crate::paired_host::client::is_probe_target`]).
+async fn unsupervised_hosts(state: &Arc<RemoteGatewayState>) -> Vec<String> {
+    let Some(service) = state.paired_hosts() else {
+        return Vec::new();
+    };
+    match service.list_unfenced().await {
+        Ok(hosts) => hosts
+            .into_iter()
+            .filter(|host| !crate::paired_host::client::is_probe_target(host))
+            .map(|host| host.display_label)
+            .collect(),
+        Err(error) => {
+            tracing::warn!(code = %error.code, "the paired computers were not listed for the panel");
+            Vec::new()
+        }
+    }
+}
+
 /// Everything the Supervisor panel renders, in one snapshot. With no hub running it asks for
 /// setup (`setupRequired`); the fleet still lists this computer's sessions.
 pub async fn supervisor_panel(
@@ -415,7 +434,7 @@ pub async fn supervisor_panel(
         }
         Err(_) => PANEL_PAUSED.get().unwrap_or(false),
     };
-    let snapshot = ferryx_hub::fleet::assemble_panel(
+    let mut snapshot = ferryx_hub::fleet::assemble_panel(
         &sources,
         sessions,
         paused,
@@ -423,6 +442,7 @@ pub async fn supervisor_panel(
         unix_ms() - PANEL_LOG_WINDOW_MS,
     )
     .await;
+    snapshot.unsupervised_hosts = unsupervised_hosts(state).await;
     let panel = with_pr_lane(snapshot, supervisor_prs().as_ref());
     admitted_is_hosted();
     panel

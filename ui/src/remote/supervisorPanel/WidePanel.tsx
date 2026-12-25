@@ -2,15 +2,20 @@
 // renders the unified desktop-density PhoneChatPanel with pending decisions docked in
 // DockedDecisionShelf (no duplicate legacy Composer or TranscriptSection above it). When setup is
 // required or no chat source is wired, falls back cleanly to PanelSurface (which draws SetupCard).
-import { useMemo, type ReactNode } from "react";
+import { useEffect, useMemo, type ReactNode } from "react";
 
 import type { ChatFeedEntry } from "../../components/supervisorChat/SupervisorChatSurface";
-import { LogLine } from "../../components/supervisorPanel/ActionLog";
+import { ActionLog, LogLine } from "../../components/supervisorPanel/ActionLog";
+import { SUPERVISOR_COPY } from "../../components/supervisorPanel/copy";
 import { LiveDecision } from "../../components/supervisorPanel/LiveDecision";
 import { logLine, PanelSurface } from "../../components/supervisorPanel/PanelSurface";
 import { StatusGlyph } from "../../components/supervisorPanel/StatusGlyph";
 import { SupervisorEvent } from "../../components/supervisorPanel/SupervisorEvent";
+import { activeRuleCount, SupervisorRulesList } from "../../components/supervisorPanel/SupervisorRulesList";
+import { TranscriptSection } from "../../components/supervisorPanel/TranscriptSection";
 import { cn } from "../../lib/cn";
+import { DEFAULT_BOT_ID } from "../../lib/supervisorBots";
+import { setSupervisorDecisions } from "../../lib/supervisorMoodStore";
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import { buildPanelView } from "../../lib/supervisorPanel/model";
 import type { TranscriptSource } from "../../lib/supervisorPanel/useTranscript";
@@ -54,6 +59,10 @@ export function WidePanel({
     () => (state.kind === "ready" ? buildPanelView(state.snapshot, { nowMs: now }) : null),
     [state, now],
   );
+  const moodBotId = chat?.botId ?? DEFAULT_BOT_ID;
+  useEffect(() => {
+    setSupervisorDecisions(moodBotId, view?.decisions.length ?? 0, view?.handling.length ?? 0);
+  }, [moodBotId, view?.decisions.length, view?.handling.length]);
   const useChat = Boolean(state.kind === "ready" && chat && view && !state.snapshot.setupRequired);
 
   let body: ReactNode;
@@ -99,6 +108,25 @@ export function WidePanel({
         ),
       })),
     ];
+    const rulesOnCount = activeRuleCount(state.snapshot.rules);
+    const wideActivityContent = (
+      <>
+        <ActionLog
+          entries={view.log.all.map((entry) => logLine(entry, now))}
+          onUndo={(id) => void actions.undo(id)}
+        />
+        <section aria-label={SUPERVISOR_COPY.rules} className="flex flex-col gap-2">
+          <div className="flex items-center justify-between px-0.5 text-xs font-medium uppercase tracking-wide text-muted-foreground">
+            <span>{SUPERVISOR_COPY.rules}</span>
+            <span className="tabular-nums">{rulesOnCount} on</span>
+          </div>
+          <SupervisorRulesList rules={state.snapshot.rules} onChangeRule={(instruction) => actions.converse(instruction, [])} />
+        </section>
+        {transcript && transcript.messages.length > 0 ? (
+          <TranscriptSection messages={transcript.messages} onExport={transcript.exportFile} />
+        ) : null}
+      </>
+    );
     body = (
       <PhoneChatPanel
         chat={chat}
@@ -106,6 +134,7 @@ export function WidePanel({
         variant="wide"
         decisionItems={decisionItems}
         feed={feed}
+        activityContent={wideActivityContent}
         revoked={revoked}
         nowMs={now}
         fill

@@ -67,10 +67,6 @@ pub const WEBHOOK_TAINTED_KIND: &str = "webhook_tainted";
 /// Explicit taint marker prefixed onto every inbound webhook lane event body.
 pub const WEBHOOK_TAINT_MARKER: &str = "[TAINTED:webhook]";
 
-/// Maximum raw webhook payload bytes embedded into a lane event body so a 256 KiB webhook
-/// never bloats SQLite or lead prompts.
-const MAX_WEBHOOK_EVENT_PAYLOAD_BYTES: usize = 8 * 1024;
-
 /// Returns true when a lane event originates from an untrusted external webhook and must
 /// propagate taint into any proposed outward actions (matching `autonomy.rs` / `effect.rs`).
 pub fn is_tainted_event(kind: &str, body: &str) -> bool {
@@ -91,26 +87,16 @@ pub async fn enqueue_tainted_webhook(
     delivery_id: &str,
     raw_payload: &[u8],
 ) -> Result<i64> {
-    let truncated = raw_payload.len() > MAX_WEBHOOK_EVENT_PAYLOAD_BYTES;
-    let slice = if truncated {
-        &raw_payload[..MAX_WEBHOOK_EVENT_PAYLOAD_BYTES]
-    } else {
-        raw_payload
-    };
-    let mut payload_text = String::from_utf8_lossy(slice).into_owned();
-    if truncated {
-        payload_text.push_str(&format!(
-            "\n...[truncated {} bytes]",
-            raw_payload.len() - MAX_WEBHOOK_EVENT_PAYLOAD_BYTES
-        ));
-    }
-    let origin = format!(
-        "webhook provider={provider} hook_id={hook_id} delivery_id={delivery_id} tainted=true"
+    let raw_text = String::from_utf8_lossy(raw_payload);
+    let origin_meta =
+        format!("provider={provider} hook_id={hook_id} delivery_id={delivery_id} tainted=true");
+    let formatted = crate::webhooks::format_untrusted_event_payload(
+        "webhook",
+        &origin_meta,
+        &raw_text,
+        crate::webhooks::DEFAULT_UNTRUSTED_MAX_CHARS,
     );
-    let fenced = crate::chat::fence::fence_untrusted(&origin, &payload_text);
-    let body = format!(
-        "{WEBHOOK_TAINT_MARKER} provider={provider} hook_id={hook_id} delivery_id={delivery_id} tainted=true\n{fenced}"
-    );
+    let body = format!("{WEBHOOK_TAINT_MARKER} {origin_meta}\n{formatted}");
     let source_event_id = format!("webhook:{hook_id}:{delivery_id}");
     let subject_id = format!("webhook:{hook_id}");
     let result = sqlx::query(

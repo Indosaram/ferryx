@@ -219,12 +219,17 @@ pub(crate) enum AbsentBot {
 /// and `Some(Unreadable(_))` are distinct from `default` so foreign-bot checks refuse every id.
 #[cfg(not(test))]
 static HOSTED_BOT: std::sync::RwLock<Option<HostedBot>> = std::sync::RwLock::new(None);
+#[cfg(not(test))]
+static HOSTED_BOTS: std::sync::RwLock<Option<Vec<ferryx_hub::supervisor_home::SupervisorId>>> =
+    std::sync::RwLock::new(None);
 
 // Unit tests run on their own thread (and their current-thread runtime), so a test never sees
 // another test's bot, and a panicking test leaves nothing behind.
 #[cfg(test)]
 thread_local! {
     static HOSTED_BOT: std::cell::RefCell<Option<HostedBot>> =
+        const { std::cell::RefCell::new(None) };
+    static HOSTED_BOTS: std::cell::RefCell<Option<Vec<ferryx_hub::supervisor_home::SupervisorId>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -235,14 +240,58 @@ fn with_hosted<T>(use_slot: impl FnOnce(&mut Option<HostedBot>) -> T) -> T {
     return HOSTED_BOT.with(|slot| use_slot(&mut slot.borrow_mut()));
 }
 
+fn with_hosted_bots<T>(
+    use_slot: impl FnOnce(&mut Option<Vec<ferryx_hub::supervisor_home::SupervisorId>>) -> T,
+) -> T {
+    #[cfg(not(test))]
+    return use_slot(&mut HOSTED_BOTS.write().unwrap_or_else(|e| e.into_inner()));
+    #[cfg(test)]
+    return HOSTED_BOTS.with(|slot| use_slot(&mut slot.borrow_mut()));
+}
+
 /// The full [`HostedBot`] state (`default` before any read).
 pub(crate) fn hosted_state() -> HostedBot {
     with_hosted(|slot| slot.clone())
         .unwrap_or_else(|| HostedBot::Bot(ferryx_hub::supervisor_home::SupervisorId::default()))
 }
 
+/// Every supervisor bot currently hosted on this machine (1..N for multi-bot hosts, empty when
+/// unhosted or unreadable, `[default]` before any read).
+pub(crate) fn hosted_bots() -> Vec<ferryx_hub::supervisor_home::SupervisorId> {
+    if let Some(bots) = with_hosted_bots(|slot| slot.clone()) {
+        return bots;
+    }
+    hosted_state().bot().cloned().into_iter().collect()
+}
+
+/// True when `bot` is declared in this machine's hosted bot set (`supervisors.json`, used for
+/// relay hosting reports and local delete protection).
+pub(crate) fn is_bot_hosted(bot: &ferryx_hub::supervisor_home::SupervisorId) -> bool {
+    match hosted_state() {
+        HostedBot::Bot(primary) => primary == *bot || hosted_bots().contains(bot),
+        HostedBot::Unhosted | HostedBot::Unreadable(_) => false,
+    }
+}
+
+/// True when `bot` is backed by an opened, isolated runtime in this daemon process.
+/// Until per-bot isolated `Hub`/`SqlitePool`/`MemoryStore`/`Generation` lookup is wired for
+/// secondary bots, only the active primary bot is served so secondary bot requests fail closed
+/// instead of reading or mutating the primary bot's database.
+pub(crate) fn is_bot_served(bot: &ferryx_hub::supervisor_home::SupervisorId) -> bool {
+    hosted_state().bot() == Some(bot)
+}
+
 /// Updates the daemon's hosted bot state (and the hub env active bot outside unit tests).
 pub(crate) fn set_hosted_state(hosted: HostedBot) {
+    let bots: Vec<_> = hosted.bot().cloned().into_iter().collect();
+    set_hosted_bots_state(hosted, bots);
+}
+
+/// Updates both the primary [`HostedBot`] state and the full multi-bot hosted list.
+pub(crate) fn set_hosted_bots_state(
+    hosted: HostedBot,
+    bots: Vec<ferryx_hub::supervisor_home::SupervisorId>,
+) {
     // First, so no bot is ever served whose tokens the gate takes for an unenrolled machine's.
     super::chat_tokens::install_enrollment();
     #[cfg(not(test))]
@@ -251,6 +300,7 @@ pub(crate) fn set_hosted_state(hosted: HostedBot) {
         // Its hub closed: nothing it left in this process reaches the next one.
         None => ferryx_hub::running_bot::leave(),
     }
+    with_hosted_bots(|slot| *slot = Some(bots));
     with_hosted(|slot| *slot = Some(hosted));
 }
 
@@ -262,6 +312,10 @@ pub(crate) static HOSTED_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex:
 /// while active). Returns the previous slot value to restore.
 #[cfg(test)]
 pub(crate) fn set_hosted_state_for_test(next: Option<HostedBot>) -> Option<HostedBot> {
+    let bots = next
+        .as_ref()
+        .map(|h| h.bot().cloned().into_iter().collect());
+    with_hosted_bots(|slot| *slot = bots);
     with_hosted(|slot| std::mem::replace(slot, next))
 }
 
@@ -437,10 +491,10 @@ pub(crate) fn admitted_is_hosted() -> bool {
             let Some(bot) = admission.bot.clone() else {
                 return true;
             };
-            let hosted = hosted_state();
-            if hosted.bot() == Some(&bot) {
+            if is_bot_served(&bot) {
                 return true;
             }
+            let hosted = hosted_state();
             admission.refused = Some(not_hosted_failure(&bot, &hosted));
             false
         })
@@ -462,7 +516,7 @@ pub(crate) fn mark_committed() {
 
 /// Marks the current request as committed, unless `answer` says the operation changed nothing.
 pub(crate) fn mark_changed(answer: &Value) {
-    if ["recorded", "discarded", "deleted"]
+    if ["recorded", "discarded", "deleted", "cancelled"]
         .iter()
         .all(|field| answer[*field] != false)
     {
@@ -534,18 +588,27 @@ pub(crate) async fn require_hosted_bot_async(
 /// Reads the hosted bot from `<home>/.ferryx/supervisors.json` (blocking file I/O). No home
 /// directory hosts `default`, as a missing file does.
 pub(crate) fn read_hosted_bot_in(home: Option<&std::path::Path>) -> HostedBot {
+    read_hosted_bots_and_primary_in(home).0
+}
+
+pub(crate) fn read_hosted_bots_and_primary_in(
+    home: Option<&std::path::Path>,
+) -> (HostedBot, Vec<ferryx_hub::supervisor_home::SupervisorId>) {
     let read = match home {
         None => Ok(ferryx_hub::supervisor_home::MachineSupervisors::default()),
         Some(home) => ferryx_hub::supervisor_home::load_supervisors_in(home),
     };
     match read {
-        Ok(settings) => match settings.hosted_bot {
-            Some(bot) => HostedBot::Bot(bot),
-            None => HostedBot::Unhosted,
-        },
+        Ok(settings) => {
+            let hosted = match settings.hosted_bot() {
+                Some(bot) => HostedBot::Bot(bot),
+                None => HostedBot::Unhosted,
+            };
+            (hosted, settings.hosted_bots)
+        }
         Err(error) => {
             tracing::warn!(%error, "the hosted supervisor bot is unknown; no lease is followed");
-            HostedBot::Unreadable(error.code())
+            (HostedBot::Unreadable(error.code()), Vec::new())
         }
     }
 }
@@ -557,20 +620,24 @@ pub(crate) async fn read_hosted_bot() -> HostedBot {
 }
 
 pub(super) async fn read_hosted_bot_for_home(home: Option<std::path::PathBuf>) -> HostedBot {
-    let read =
-        ferryx_foundation::blocking::run_blocking(move || Ok(read_hosted_bot_in(home.as_deref())))
-            .await;
-    let hosted = match read {
-        Ok(hosted) => hosted,
+    let read = ferryx_foundation::blocking::run_blocking(move || {
+        Ok(read_hosted_bots_and_primary_in(home.as_deref()))
+    })
+    .await;
+    let (hosted, bots) = match read {
+        Ok(pair) => pair,
         Err(error) => {
             tracing::warn!(%error, "the hosted supervisor bot was not read; no lease is followed");
-            HostedBot::Unreadable("SUPERVISORS_FILE_UNREADABLE")
+            (
+                HostedBot::Unreadable("SUPERVISORS_FILE_UNREADABLE"),
+                Vec::new(),
+            )
         }
     };
     // The first read names a process's bot (CLI, MCP). After that only boot and a switch change
     // it, so reading the file while a switch is under way never renames a running hub.
     if with_hosted(|slot| slot.is_none()) {
-        set_hosted_state(hosted.clone());
+        set_hosted_bots_state(hosted.clone(), bots);
     }
     hosted
 }

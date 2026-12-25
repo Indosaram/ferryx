@@ -671,6 +671,14 @@ fn apply_slim(row: &mut FleetSession, frame: &Value) {
     if frame.get("promptId").is_some_and(Value::is_null) {
         row.pending_prompt = None;
     }
+    // A frame is one reading of the host's bus; only a provider reading is the agent's own event.
+    row.event_sequence = frame
+        .get("sequence")
+        .and_then(Value::as_u64)
+        .filter(|_| row.state_source == "provider");
+    if row.state != "idle" {
+        row.health = None;
+    }
     let read = frame.get("read").and_then(Value::as_bool);
     if let Some(attention) = row.attention.as_mut() {
         let axes = &mut attention.axes;
@@ -1130,9 +1138,15 @@ impl HostTask {
             .update(&host.host_id, &id, |row| apply_slim(row, frame))
         {
             Some(before) => {
+                // Why a turn ended (`health`) is only in the full entry, as a new prompt's body is.
+                let settled = before.state != "idle"
+                    && frame.get("state").and_then(Value::as_str) == Some("idle");
                 let before = before.pending_prompt.map(|pending| pending.prompt_id);
                 // A read in flight answers with the state it saw; a frame after it needs another.
-                if self.inflight.contains_key(&id) || (prompt.is_some() && prompt != before) {
+                if self.inflight.contains_key(&id)
+                    || settled
+                    || (prompt.is_some() && prompt != before)
+                {
                     self.request_read(&id);
                 }
             }

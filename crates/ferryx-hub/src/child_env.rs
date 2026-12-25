@@ -80,6 +80,94 @@ impl ProcessTree {
     pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }
+
+    /// Cooperatively terminates the spawned child's process tree, waiting up to `grace` for
+    /// graceful exit before escalating to a forced kill, then disarms the drop guard.
+    pub(crate) async fn terminate_gracefully(
+        &mut self,
+        child: &mut tokio::process::Child,
+        grace: Duration,
+    ) {
+        let Some(pid) = self.pid.filter(|_| self.armed) else {
+            return;
+        };
+        #[cfg(unix)]
+        if let Some(pgid) = libc::pid_t::try_from(pid).ok().filter(|&pgid| pgid > 0) {
+            // SAFETY: `process_group(0)` made the child a group leader, so its pid is the group
+            // id; a positive pgid targets only that group.
+            unsafe {
+                libc::killpg(pgid, libc::SIGTERM);
+            }
+            let deadline = Instant::now() + grace;
+            let mut child_exited = false;
+            loop {
+                if !child_exited {
+                    match child.try_wait() {
+                        Ok(Some(_)) | Err(_) => child_exited = true,
+                        Ok(None) => {}
+                    }
+                }
+                // SAFETY: signal 0 probes whether any process remains in the process group.
+                let group_gone = unsafe { libc::killpg(pgid, 0) } != 0
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+                if child_exited && group_gone {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    // SAFETY: escalates to SIGKILL for any surviving members of the group.
+                    unsafe {
+                        libc::killpg(pgid, libc::SIGKILL);
+                    }
+                    if !child_exited {
+                        let _ = child.wait().await;
+                    }
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let _ = tokio::process::Command::new("taskkill")
+                .args(["/T", "/PID", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .await;
+            let deadline = Instant::now() + grace;
+            let mut child_exited = false;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) | Err(_) => {
+                        child_exited = true;
+                        break;
+                    }
+                    Ok(None) => {}
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            if !child_exited {
+                let _ = tokio::process::Command::new("taskkill")
+                    .args(["/T", "/F", "/PID", &pid.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status()
+                    .await;
+                let _ = child.wait().await;
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        let _ = (pid, child, grace);
+        self.disarm();
+    }
 }
 
 impl Drop for ProcessTree {

@@ -18,8 +18,10 @@ use ferryx_hub::supervisor::recovery::{
 };
 use ferryx_hub::supervisor::session_control::AgentSessionControl;
 use ferryx_hub::supervisor::Admission;
+use tokio::sync::broadcast::{self, error::RecvError};
 
 use super::HubLaunch;
+use crate::paired_host::fleet_watcher::FleetChange;
 use crate::remote::state::RemoteGatewayState;
 use ferryx_agent_control_proto::AgentControlOp;
 
@@ -496,20 +498,143 @@ pub(super) async fn install(launch: &HubLaunch) {
     );
 }
 
-/// One pane observation: read the session in the fleet shape and let autonomy answer or
-/// escalate its pending prompt. Event driven, called from the daemon's observer loop.
-pub async fn observe(state: &Arc<RemoteGatewayState>, session_id: &str) {
-    let Some(autonomy) = installed() else { return };
-    match super::local_fleet_session(state, session_id).await {
-        Some(session) => autonomy.observe(&session).await,
-        None => {
-            let session_ref = SessionRef::new(
-                &crate::remote::reference_chat::files::reference_host_id(),
-                session_id,
-            );
-            autonomy.clear(&session_ref);
+/// The supervisor's one intake of session changes. Every session of this computer and of every
+/// paired computer reaches [`Autonomy`] here, whichever feed announced it, so a prompt is judged
+/// by the same rules wherever its pane runs. The whole fleet is read at the start and again
+/// whenever a feed dropped changes, so a prompt that opened while nobody listened is still
+/// answered. Runs until its generation ends.
+pub(crate) async fn supervise_sessions(state: Arc<RemoteGatewayState>, autonomy: Arc<Autonomy>) {
+    let mut local = state.agent_events.subscribe();
+    let watcher = state.paired_fleet();
+    let mut paired = watcher.as_ref().map(|watcher| watcher.subscribe());
+    let intake = Intake {
+        autonomy,
+        waiting: Arc::default(),
+    };
+    supervise_fleet(&state, &intake).await;
+    loop {
+        tokio::select! {
+            observation = local.recv() => match observation {
+                Ok(observation) => supervise_local(&state, &intake, &observation),
+                Err(RecvError::Lagged(_)) => supervise_fleet(&state, &intake).await,
+                Err(RecvError::Closed) => return,
+            },
+            change = next_change(&mut paired) => match change {
+                Ok(FleetChange::Upserted(session)) => supervise(&intake, session),
+                Ok(FleetChange::Removed(session_ref)) => intake.settled(&session_ref),
+                Err(RecvError::Lagged(_)) => supervise_fleet(&state, &intake).await,
+                Err(RecvError::Closed) => paired = None,
+            },
         }
     }
+}
+
+/// The next paired change; never resolves without a paired-host watcher.
+async fn next_change(
+    paired: &mut Option<broadcast::Receiver<FleetChange>>,
+) -> Result<FleetChange, RecvError> {
+    match paired {
+        Some(changes) => changes.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The sessions that wait on a prompt, each with the turn of its newest change. Sessions are judged
+/// in their own tasks, so a slow reading of a prompt could otherwise land after the change that says
+/// the prompt is gone.
+#[derive(Clone)]
+struct Intake {
+    autonomy: Arc<Autonomy>,
+    waiting: Arc<std::sync::Mutex<Waiting>>,
+}
+
+#[derive(Default)]
+struct Waiting {
+    /// Counts every change taken in, so a session that waits again never reuses a turn.
+    turn: u64,
+    sessions: std::collections::HashMap<SessionRef, u64>,
+}
+
+impl Intake {
+    fn waiting(&self) -> std::sync::MutexGuard<'_, Waiting> {
+        self.waiting
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// The session waits; answers the turn its reading is judged under.
+    fn take(&self, session_ref: &SessionRef) -> u64 {
+        let mut waiting = self.waiting();
+        waiting.turn += 1;
+        let turn = waiting.turn;
+        waiting.sessions.insert(session_ref.clone(), turn);
+        turn
+    }
+
+    fn newest_of(&self, session_ref: &SessionRef) -> Option<u64> {
+        self.waiting().sessions.get(session_ref).copied()
+    }
+
+    /// The session waits on nothing any more.
+    fn settled(&self, session_ref: &SessionRef) {
+        self.waiting().sessions.remove(session_ref);
+        self.autonomy.clear(session_ref);
+    }
+
+    /// Judges the reading taken as `turn`, unless a newer change already replaced it.
+    async fn judge(&self, turn: u64, session: &FleetSession) {
+        if self.newest_of(&session.session_ref) != Some(turn) {
+            return;
+        }
+        self.autonomy.observe(session).await;
+        if self.newest_of(&session.session_ref).is_none() {
+            self.autonomy.clear(&session.session_ref);
+        }
+    }
+}
+
+async fn supervise_fleet(state: &Arc<RemoteGatewayState>, intake: &Intake) {
+    for session in raw_fleet_sessions(state).await {
+        supervise(intake, session);
+    }
+}
+
+/// Judges one session in its own task: a model may be asked, and the intake never waits on it.
+fn supervise(intake: &Intake, session: FleetSession) {
+    if session.pending_prompt.is_none() {
+        intake.settled(&session.session_ref);
+        return;
+    }
+    let turn = intake.take(&session.session_ref);
+    let intake = intake.clone();
+    ferryx_hub::running_bot::spawn(async move { intake.judge(turn, &session).await });
+}
+
+/// A reading of this computer's pane carries no prompt body, so a waiting pane is read first.
+fn supervise_local(
+    state: &Arc<RemoteGatewayState>,
+    intake: &Intake,
+    observation: &crate::agent_control::events::AgentObservation,
+) {
+    let host = crate::remote::reference_chat::files::reference_host_id();
+    let session_ref = SessionRef::new(&host, &observation.session_id);
+    let waiting = observation.prompt_id.is_some()
+        || observation.state == crate::agent_control::AgentControlState::Blocked;
+    if !waiting {
+        intake.settled(&session_ref);
+        return;
+    }
+    let turn = intake.take(&session_ref);
+    let (state, session_id) = (Arc::clone(state), observation.session_id.clone());
+    let intake = intake.clone();
+    ferryx_hub::running_bot::spawn(async move {
+        match super::local_fleet_session(&state, &session_id).await {
+            Some(session) => intake.judge(turn, &session).await,
+            // The pane is gone; a newer change of it is judged on its own.
+            None if intake.newest_of(&session_ref) == Some(turn) => intake.settled(&session_ref),
+            None => {}
+        }
+    });
 }
 
 /// An answer typed into a pane (card tap, phone, desktop or terminal) by anyone but the
@@ -625,30 +750,6 @@ pub(crate) fn typed_answer_with(
     })
 }
 
-/// One daemon observation: a blocked or prompting pane is read and handed to autonomy; any
-/// other reading only clears the card of a prompt that is gone. The read runs in its own task
-/// so the observer loop never waits on it.
-pub fn observed(
-    state: &Arc<RemoteGatewayState>,
-    observation: &crate::agent_control::events::AgentObservation,
-) {
-    let Some(autonomy) = installed() else { return };
-    let blocked = observation.prompt_id.is_some()
-        || matches!(
-            observation.state,
-            ferryx_agent_control_proto::AgentControlState::Blocked
-        );
-    if !blocked {
-        let host = crate::remote::reference_chat::files::reference_host_id();
-        autonomy.clear(&SessionRef::new(&host, &observation.session_id));
-        return;
-    }
-    let (state, session_id) = (Arc::clone(state), observation.session_id.clone());
-    ferryx_hub::running_bot::spawn(ferryx_foundation::task::boxed(async move {
-        observe(&state, &session_id).await
-    }));
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -691,7 +792,6 @@ pub(crate) mod tests {
             state_source: "screen".into(),
             screen_readable: true,
             event_sequence: None,
-            event_is_snapshot: false,
             state_since_ms: None,
             screen_changed_at_ms: None,
             pending_prompt: Some(PendingPrompt {
@@ -731,6 +831,7 @@ pub(crate) mod tests {
             host_resource_ref: None,
             delivery_state: None,
             draft_held: None,
+            unsupervised: None,
         }
     }
 
@@ -1341,7 +1442,6 @@ pub(crate) mod tests {
             state_source: "provider".into(),
             screen_readable: true,
             event_sequence: Some(1),
-            event_is_snapshot: true,
             state_since_ms: Some(START_MS),
             screen_changed_at_ms: Some(START_MS),
             pending_prompt: None,
@@ -1370,6 +1470,7 @@ pub(crate) mod tests {
             host_resource_ref: None,
             delivery_state: None,
             draft_held: None,
+            unsupervised: None,
         }
     }
 
@@ -1502,6 +1603,8 @@ pub(crate) mod tests {
     /// the event socket's first inventory boundary; the socket then stays open.
     struct PairedPeers {
         hosts: Vec<crate::paired_host::fleet_watcher::WatchedHost>,
+        /// The prompt the host's session waits on, as its daemon lists it.
+        pending: Option<serde_json::Value>,
     }
 
     impl PairedPeers {
@@ -1513,6 +1616,7 @@ pub(crate) mod tests {
                     label: "Peer".into(),
                     online: true,
                 }],
+                pending: None,
             }
         }
     }
@@ -1523,6 +1627,13 @@ pub(crate) mod tests {
             Some(self.hosts.clone())
         }
         async fn list(&self, _: &str) -> Result<serde_json::Value, String> {
+            if let Some(pending) = &self.pending {
+                return Ok(
+                    serde_json::json!({"sessions": [{"sessionId": "s1", "state": "blocked",
+                    "stateSource": "provider", "eventSequence": 1, "cwd": "/work/ferryx",
+                    "agent": "claude", "observedAt": 1_000, "pending": pending}]}),
+                );
+            }
             Ok(
                 serde_json::json!({"sessions": [{"sessionId": "s1", "state": "working",
                 "stateSource": "provider", "cwd": "/work/ferryx", "agent": "claude", "observedAt": 1_000}]}),
@@ -1588,6 +1699,44 @@ pub(crate) mod tests {
         .expect("the watcher seeds the paired host's rows");
     }
 
+    /// A paired host's session was already waiting before the supervisor started: no event will
+    /// announce it again, and it still reaches the owner by the same path as a local one.
+    #[tokio::test]
+    async fn a_question_already_open_on_a_paired_computer_reaches_the_owner() {
+        let state = one_pane_gateway();
+        let mut peers = PairedPeers::one();
+        peers.pending = Some(serde_json::json!({
+            "id": "q1", "kind": "question", "question": "Which package manager should I use?",
+            "options": [{"label": "npm"}, {"label": "pnpm"}],
+        }));
+        let session_ref = SessionRef::new(&peers.hosts[0].host_id, "s1");
+        let watcher = watch(&state, peers);
+        seeded(&watcher).await;
+        let autonomy = Autonomy::open(
+            ferryx_hub::storage::memory().await.unwrap(),
+            Arc::new(NoControl),
+            Arc::new(OwnerChannel::default()),
+        )
+        .await
+        .unwrap();
+        let mut frames = super::super::subscribe_panel_events();
+        let running = tokio::spawn(supervise_sessions(Arc::clone(&state), autonomy));
+        let opened = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let frame = frames.recv().await.expect("the owner channel stays open");
+                if frame["type"] == super::super::PANEL_DECISION_EVENT
+                    && frame["sessionRef"] == session_ref.as_str()
+                {
+                    return frame;
+                }
+            }
+        })
+        .await
+        .expect("the paired question reaches the owner");
+        assert_eq!(opened["decision"]["prompt"]["promptId"], "q1");
+        running.abort();
+    }
+
     /// The hub never started on this daemon and no autonomy service is installed: the panel still
     /// lists the paired host's session from the daemon's fleet watcher, next to this computer's.
     #[tokio::test]
@@ -1623,7 +1772,13 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn with_no_paired_host_the_panel_lists_only_this_computer() {
         let state = one_pane_gateway();
-        let watcher = watch(&state, PairedPeers { hosts: Vec::new() });
+        let watcher = watch(
+            &state,
+            PairedPeers {
+                hosts: Vec::new(),
+                pending: None,
+            },
+        );
 
         let snapshot = super::super::supervisor_panel(&state).await;
         let refs: Vec<_> = snapshot

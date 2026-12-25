@@ -25,7 +25,7 @@
 //! 409 writes nothing); `depend` checks the revision inside the wait's transaction.
 use std::sync::Arc;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
@@ -71,15 +71,33 @@ pub const OWNER_CONFIRMED_RUN_PREFIX: &str = "owner-confirmed:";
 /// Longest correction or teach text.
 const MAX_TEXT_CHARS: usize = 64_000;
 
+/// Structured recovery action attached to a [`RequestFailure`] so desktop/mobile clients can
+/// render a guided remediation alongside the error message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ErrorAction {
+    Link { url: String, label: String },
+    Reconnect { target: String, label: String },
+    OpenSettings { section: String, label: String },
+}
+
 /// A typed refusal with its stable wire code and HTTP status.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(rename_all = "camelCase")]
 #[error("{code}: {message}")]
 pub struct RequestFailure {
     pub code: String,
     pub status: u16,
     pub message: String,
     /// SUPERVISOR_STANDBY only: the lease holder `(machine id, label)` the caller should use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holder: Option<(Option<String>, Option<String>)>,
+    /// Optional human-facing message suitable for direct UI display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_message: Option<String>,
+    /// Optional structured recovery action for the client UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<ErrorAction>,
 }
 
 impl RequestFailure {
@@ -89,7 +107,28 @@ impl RequestFailure {
             status: status_for_code(code),
             message: message.into(),
             holder: None,
+            user_message: None,
+            action: None,
         }
+    }
+
+    pub fn with_holder(
+        mut self,
+        holder_machine_id: Option<String>,
+        holder_label: Option<String>,
+    ) -> Self {
+        self.holder = Some((holder_machine_id, holder_label));
+        self
+    }
+
+    pub fn with_user_message(mut self, user_message: impl Into<String>) -> Self {
+        self.user_message = Some(user_message.into());
+        self
+    }
+
+    pub fn with_action(mut self, action: ErrorAction) -> Self {
+        self.action = Some(action);
+        self
     }
 
     fn invalid(message: impl std::fmt::Display) -> Self {
@@ -102,6 +141,12 @@ impl RequestFailure {
         if let Some((holder_machine_id, holder_label)) = &self.holder {
             value["holderMachineId"] = json!(holder_machine_id);
             value["holderLabel"] = json!(holder_label);
+        }
+        if let Some(user_message) = &self.user_message {
+            value["userMessage"] = json!(user_message);
+        }
+        if let Some(action) = &self.action {
+            value["action"] = json!(action);
         }
         value
     }
@@ -135,6 +180,7 @@ pub fn status_for_code(code: &str) -> u16 {
         | "RUN_MISMATCH"
         | "SESSION_MISMATCH"
         | "TURN_IN_FLIGHT"
+        | "HARNESS_IN_USE"
         | NOTHING_TO_RELEASE
         | super::memory::MEMORY_CONTENT_RETAINED
         | super::memory::MEMORY_REFUSED
@@ -167,6 +213,7 @@ pub fn status_for_code(code: &str) -> u16 {
         // the hub handed over): a conflict the caller can see, never a server fault.
         "INVALID_STATE" => 409,
         "STORAGE" | "INTERNAL" => 500,
+        "CAPABILITY_UNAVAILABLE" => 501,
         "SUPERVISOR_UNAVAILABLE"
         | "JUDGE_UNAVAILABLE"
         | "INVENTORY_INCOMPLETE"

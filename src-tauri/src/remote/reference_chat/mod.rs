@@ -12,6 +12,7 @@ pub mod payload;
 pub mod prompts;
 pub mod screen;
 pub mod screen_cache;
+pub mod turn_fault;
 pub mod watch;
 
 pub use ferryx_remote_chat::{

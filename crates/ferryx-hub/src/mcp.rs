@@ -32,6 +32,17 @@ pub struct McpContext {
     /// pane. `None` serves them here (in-process callers and tests); goal control and memory
     /// are then refused outright when this process runs in a pane (`FERRYX_SESSION_ID` set).
     pub owner_route: Option<Arc<dyn OwnerRoute>>,
+    /// Forwards explicit cron `deliver_output` tool calls to the running hub daemon's
+    /// `POST /api/cron/runs/{run_id}/deliver` endpoint.
+    pub cron_deliver: Option<Arc<dyn CronDeliverRoute>>,
+}
+
+impl McpContext {
+    /// Attaches a daemon route for forwarding explicit cron `deliver_output` tool calls.
+    pub fn with_cron_deliver(mut self, route: Arc<dyn CronDeliverRoute>) -> Self {
+        self.cron_deliver = Some(route);
+        self
+    }
 }
 
 /// Where `supervisor.request` writes go when the MCP process is not the authority itself:
@@ -40,6 +51,18 @@ pub struct McpContext {
 pub trait OwnerRoute: Send + Sync {
     async fn forward(&self, envelope: Value)
         -> std::result::Result<Value, request::RequestFailure>;
+}
+
+/// Where explicit cron `deliver_output` calls go so `mcp.rs` stays free of `reqwest` /
+/// `hub-*` delivery features while still reaching the running daemon's delivery endpoint.
+#[async_trait::async_trait]
+pub trait CronDeliverRoute: Send + Sync {
+    async fn deliver_output(
+        &self,
+        run_id: &str,
+        message: &str,
+        channels: Option<Vec<String>>,
+    ) -> std::result::Result<Value, String>;
 }
 
 pub async fn serve(context: Arc<McpContext>) -> Result<()> {
@@ -312,6 +335,19 @@ pub(crate) fn tool_list() -> Vec<Value> {
             ),
         ),
         (
+            "deliver_output",
+            "Deliver explicit output once for the currently running cron job via the daemon delivery endpoint. Resolves run_id from arguments or FERRYX_CRON_RUN_ID.",
+            schema(
+                json!({
+                    "message": {"type": "string", "description": "Message text to deliver"},
+                    "runId": {"type": "string", "description": "Running cron run id (defaults to FERRYX_CRON_RUN_ID)"},
+                    "run_id": {"type": "string", "description": "Alias for runId"},
+                    "channels": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of configured target channels or platforms"}
+                }),
+                &["message"],
+            ),
+        ),
+        (
             "apply_directive",
             "Apply a standing owner instruction as a configuration change (owner meta-agent channel only). Use this, never a memory note or supervisor.request teach, for an instruction that changes behaviour: muting, digesting or resuming a whole report source, a collector's sign-in method, a cron job setting, the default project. text is the owner's exact words. effect is optional and typed: {kind: mute_source, sources: [mail|kakao|imessage|github]} | {kind: notify_policy, source, policy: mute|digest|send} | {kind: job_config, jobId, patch: {...}} (RFC 7396 merge into the job's settings; command/script and pause fields are refused) | {kind: login_method, site: kmong|freemoa|fiverr, method: kakao|google|naver} | {kind: project_default, project}. Without effect the hub reads the words itself. The result's reply says what changed; noteOnly=true means no setting matched and the words were only saved as a note, so tell the owner the behaviour did not change.",
             schema(
@@ -443,7 +479,8 @@ async fn call_tool(
     // the holder's. `supervisor.request` still goes to the daemon (which refuses or forwards
     // it to the holder); agent tools act on this machine's panes through the daemon.
     if let Some(refusal) = crate::holder::standby_refusal() {
-        let routed = name == "supervisor.request" && context.owner_route.is_some();
+        let routed = (name == "supervisor.request" && context.owner_route.is_some())
+            || (name == "deliver_output" && context.cron_deliver.is_some());
         if !routed && !name.starts_with("agents.") {
             return Err(RpcError::server(format!(
                 "{}: {}",
@@ -981,8 +1018,62 @@ async fn call_standard_tool(
             )
         }
         "message_context" => message_context(context, args).await,
+        "deliver_output" => deliver_output(context, args).await,
         other => Err(format!("unknown tool {other}")),
     }
+}
+
+/// Forwards an explicit cron output delivery to the running daemon via [`McpContext::cron_deliver`].
+/// Resolves the run id from `runId` / `run_id` arguments or `FERRYX_CRON_RUN_ID`.
+async fn deliver_output(context: &McpContext, args: &Value) -> std::result::Result<Value, String> {
+    let message = required(args, "message")?;
+    if message.trim().is_empty() {
+        return Err("INVALID_REQUEST: message must not be empty".to_owned());
+    }
+    let run_id = args
+        .get("runId")
+        .or_else(|| args.get("run_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            std::env::var(crate::cron_exec::CRON_RUN_ENV)
+                .ok()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        })
+        .ok_or_else(|| {
+            format!(
+                "NO_ACTIVE_CRON_RUN: deliver_output requires runId/run_id or {}",
+                crate::cron_exec::CRON_RUN_ENV
+            )
+        })?;
+    let channels = match args.get("channels") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let value = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        "INVALID_REQUEST: channels must be an array of non-empty strings".to_owned()
+                    })?;
+                out.push(value.to_owned());
+            }
+            Some(out)
+        }
+        Some(_) => return Err("INVALID_REQUEST: channels must be an array of strings".to_owned()),
+    };
+    let Some(route) = &context.cron_deliver else {
+        return Err(
+            "DAEMON_ROUTE_UNAVAILABLE: deliver_output requires a daemon cron delivery route"
+                .to_owned(),
+        );
+    };
+    route.deliver_output(&run_id, &message, channels).await
 }
 
 /// `message_context`: the gateway tool of the same name, on the hub's own Slack API and bot
@@ -1238,6 +1329,7 @@ mod tests {
             meta_session_id: "meta".into(),
             tracker_token: "t".into(),
             owner_route: None,
+            cron_deliver: None,
         };
         let send = |session: &str| {
             json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"agents.send",
@@ -1285,6 +1377,7 @@ mod tests {
             meta_session_id: "meta".into(),
             tracker_token: "t".into(),
             owner_route: None,
+            cron_deliver: None,
         };
         let drive = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"lane.drive",
             "arguments":{"key":"ledger"}}});
@@ -1325,6 +1418,7 @@ mod tests {
             meta_session_id: "meta".into(),
             tracker_token: "t".into(),
             owner_route: None,
+            cron_deliver: None,
         };
         let standby = Some(crate::holder::standby_failure(
             Some("mach-b"),
@@ -1357,6 +1451,7 @@ mod tests {
             meta_session_id: "meta".into(),
             tracker_token: "t".into(),
             owner_route: None,
+            cron_deliver: None,
         };
         let args = json!({"channelId":"C1", "text":"요청한 문서가 승인됐습니다.",
             "topic":"document:alpha", "state":"approved"});
@@ -1419,6 +1514,7 @@ mod tests {
             meta_session_id: "meta".into(),
             tracker_token: "t".into(),
             owner_route: None,
+            cron_deliver: None,
         };
         let listed = dispatch(
             &context,
@@ -1455,6 +1551,7 @@ mod tests {
             meta_session_id: "meta".into(),
             tracker_token: "t".into(),
             owner_route: None,
+            cron_deliver: None,
         }
     }
 
@@ -1586,13 +1683,15 @@ mod tests {
             meta_session_id: "meta".into(),
             tracker_token: "t".into(),
             owner_route: None,
+            cron_deliver: None,
         };
         let tools = tool_list();
         // 22 before `lane_goal_approve` went with the legacy goal loop (hardening plan B2);
         // 23 with `message_context` (todo 22) and `apply_directive` (todo 23);
         // 28 with `browser.navigate`, `browser.snapshot`, `browser.eval`, `browser.screenshot`,
-        // and `browser.upload`.
-        assert_eq!(tools.len(), 28);
+        // and `browser.upload`;
+        // 29 with `deliver_output`.
+        assert_eq!(tools.len(), 29);
         for tool in tools {
             let name = tool["name"].as_str().unwrap();
             let response = dispatch(
@@ -1617,6 +1716,7 @@ mod tests {
             meta_session_id: "meta".into(),
             tracker_token: "t".into(),
             owner_route: None,
+            cron_deliver: None,
         };
         // Inside a Ferryx pane nothing is applied.
         let in_pane = apply_owner_directive(&context, &json!({"text": "메일 알림 꺼"}), true).await;
@@ -1703,6 +1803,7 @@ mod tests {
             meta_session_id: "meta".into(),
             tracker_token: "t".into(),
             owner_route: None,
+            cron_deliver: None,
         };
         let wait = |arguments: Value| {
             json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
@@ -1767,6 +1868,7 @@ mod tests {
             meta_session_id: "meta".into(),
             tracker_token: "t".into(),
             owner_route: None,
+            cron_deliver: None,
         };
         let call = |name: &str, arguments: Value| json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name": name, "arguments": arguments}});
         let set = dispatch(
@@ -1809,6 +1911,7 @@ mod tests {
             meta_session_id: "meta".into(),
             tracker_token: "t".into(),
             owner_route: None,
+            cron_deliver: None,
         };
         let call = |arguments: Value| json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name": "lane_goal_set", "arguments": arguments}});
         let first = dispatch(
@@ -1885,6 +1988,7 @@ mod tests {
             meta_session_id: "meta".into(),
             tracker_token: "t".into(),
             owner_route: None,
+            cron_deliver: None,
         };
         let call = |name: &str, arguments: Value| json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name": name, "arguments": arguments}});
         let text = |response: &Value| -> Value {
@@ -1936,6 +2040,7 @@ mod tests {
             meta_session_id: "meta".into(),
             tracker_token: "t".into(),
             owner_route: Some(route.clone()),
+            cron_deliver: None,
         };
         for (action, payload) in [("approve", json!({})), ("pause", json!({}))] {
             let call_args = json!({"requestId": format!("mcp-{action}"), "goalId": goal_id, "expectedRevision": 1,
@@ -2109,6 +2214,7 @@ mod tests {
             meta_session_id: "meta".into(),
             tracker_token: "t".into(),
             owner_route: None,
+            cron_deliver: None,
         };
         let response = dispatch(
             &context,
@@ -2308,6 +2414,7 @@ mod tests {
             meta_session_id: "meta".into(),
             tracker_token: "t".into(),
             owner_route: None,
+            cron_deliver: None,
         };
 
         let call = |id: u64, name: &str, arguments: Value| {
@@ -2529,6 +2636,7 @@ mod tests {
             meta_session_id: "meta".into(),
             tracker_token: "t".into(),
             owner_route: None,
+            cron_deliver: None,
         };
 
         crate::holder::scope_standby(
@@ -2637,5 +2745,132 @@ mod tests {
         .await;
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn deliver_output_tool_forwards_to_cron_deliver_route_and_handles_missing_route_or_run() {
+        use std::sync::Mutex;
+
+        struct FakeDeliverRoute {
+            calls: Mutex<Vec<(String, String, Option<Vec<String>>)>>,
+        }
+
+        #[async_trait::async_trait]
+        impl CronDeliverRoute for FakeDeliverRoute {
+            async fn deliver_output(
+                &self,
+                run_id: &str,
+                message: &str,
+                channels: Option<Vec<String>>,
+            ) -> std::result::Result<Value, String> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((run_id.to_owned(), message.to_owned(), channels));
+                Ok(json!({ "ok": true, "delivered": true, "runId": run_id }))
+            }
+        }
+
+        let pool = crate::storage::memory().await.unwrap();
+        let base_ctx = McpContext {
+            runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
+            control: Arc::new(RecordingControl::default()),
+            launcher: Arc::new(FixedLauncher::new("pane")),
+            pool: pool.clone(),
+            meta_session_id: "meta".into(),
+            tracker_token: "t".into(),
+            owner_route: None,
+            cron_deliver: None,
+        };
+
+        // Tool is listed in tools/list.
+        assert!(tool_list()
+            .iter()
+            .any(|tool| tool["name"] == json!("deliver_output")));
+
+        // Without cron_deliver route -> clear error.
+        let no_route = dispatch(
+            &base_ctx,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "deliver_output",
+                    "arguments": { "runId": "run-1", "message": "hello" }
+                }
+            }),
+        )
+        .await;
+        assert!(
+            no_route["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("DAEMON_ROUTE_UNAVAILABLE"),
+            "{no_route}"
+        );
+
+        // With cron_deliver route via builder -> forwards args cleanly.
+        let route = Arc::new(FakeDeliverRoute {
+            calls: Mutex::new(Vec::new()),
+        });
+        let routed_ctx = base_ctx.with_cron_deliver(route.clone());
+
+        // Missing run id (when env var absent) -> clear NO_ACTIVE_CRON_RUN error.
+        if std::env::var_os(crate::cron_exec::CRON_RUN_ENV).is_none() {
+            let no_run = dispatch(
+                &routed_ctx,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "deliver_output",
+                        "arguments": { "message": "hello" }
+                    }
+                }),
+            )
+            .await;
+            assert!(
+                no_run["error"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("NO_ACTIVE_CRON_RUN"),
+                "{no_run}"
+            );
+        }
+
+        let ok = dispatch(
+            &routed_ctx,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "deliver_output",
+                    "arguments": {
+                        "run_id": "run-42",
+                        "message": "daily digest",
+                        "channels": ["slack", "telegram:4242"]
+                    }
+                }
+            }),
+        )
+        .await;
+        assert!(ok.get("error").is_none(), "{ok}");
+        let parsed: Value =
+            serde_json::from_str(ok["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed["delivered"], json!(true));
+        assert_eq!(parsed["runId"], json!("run-42"));
+
+        let recorded = route.calls.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![(
+                "run-42".to_owned(),
+                "daily digest".to_owned(),
+                Some(vec!["slack".to_owned(), "telegram:4242".to_owned()])
+            )]
+        );
     }
 }

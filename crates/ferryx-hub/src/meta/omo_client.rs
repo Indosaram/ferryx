@@ -923,6 +923,9 @@ async fn spawn_engine(
 
     // An inherited `NO_FALLBACK=1` would turn mhc's configured retry fallback off.
     cmd.env_remove("NO_FALLBACK");
+    if let Some(run_id) = crate::cron_exec::exported_run() {
+        cmd.env(crate::cron_exec::CRON_RUN_ENV, run_id);
+    }
     if let Some(path) = session_path.as_deref() {
         cmd.arg("--session").arg(path);
     }

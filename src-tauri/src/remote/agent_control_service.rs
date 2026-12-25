@@ -468,13 +468,26 @@ async fn observe_entry(
     // The transcript and branch reads have no timeout and decide nothing about the state, so no
     // other observer of this session waits for them.
     drop(observing);
+    let mut turn_fault = None;
     if let Some(agent) = agent.as_ref().filter(|_| with_last_line) {
         let ticket = state.agent_events.begin_line_read();
         let identity = reference_chat_identity(state, &target, Some(agent)).await;
-        let line = last_assistant_line(state, session_id, identity).await;
+        let stream = local_history_stream(state, session_id, &identity).await;
+        let line = match &stream {
+            Some(stream) => last_assistant_line(stream, &identity).await,
+            None => None,
+        };
         state
             .agent_events
             .finish_line_read(session_id, ticket, line);
+        // Only a settled turn can have failed; a working one may still be retrying by itself.
+        // Codex writes the failure in the record that ends the turn, and has no failure hook, so
+        // its transcript is read whatever state its hooks last reported.
+        if status.state == AgentControlState::Idle || agent == "codex" {
+            if let Some(stream) = stream {
+                turn_fault = read_turn_fault(stream).await;
+            }
+        }
     }
     // Only a local PTY's worktree is on this machine; an SSH or legacy pane's path is not.
     let local_pty = state
@@ -529,6 +542,17 @@ async fn observe_entry(
     });
     if failed {
         entry["health"] = serde_json::json!({ "type": "failed", "reason": "the agent exited in the middle of a turn" });
+    } else if let Some(fault) = &turn_fault {
+        entry["health"] = serde_json::json!(fault);
+    }
+    // The newest of the agent's own events this entry reflects. The supervisor acts only on a
+    // session that has one.
+    if let Some(seen) = state
+        .agent_events
+        .latest(session_id)
+        .filter(|_| status.source == AgentStateSource::Provider)
+    {
+        entry["eventSequence"] = serde_json::json!(seen.sequence);
     }
     let has_agent_signal = agent.is_some()
         || provider_outcome.is_some()
@@ -561,10 +585,15 @@ async fn observe_entry(
         entry["lastAssistantLine"] = serde_json::json!(last_assistant_line);
         entry["reason"] = serde_json::json!(reason);
     }
+    // A rejected login, model or request: only the person can clear it.
+    let rejected = matches!(
+        turn_fault,
+        Some(ferryx_hub::supervisor::panel_contract::HealthKind::Failed { .. })
+    );
     let axes = attention_axes(
         status.state,
         pending.as_ref().map(|prompt| prompt.kind),
-        failed,
+        failed || rejected,
         completed,
         if record.read {
             ferryx_hub::supervisor::panel_contract::AttentionRead::Read
@@ -844,7 +873,7 @@ pub(crate) enum InboxDemand {
 
 /// The attention axes of one reading. A pending prompt is the demand (an approval or a plan
 /// asks for approval, anything else is a question), else a blocking inbox ask is a question,
-/// else an agent that died mid-turn is an error. A non-blocking inbox ask demands nothing: it
+/// else an agent that died mid-turn, or whose turn was rejected for good, is an error. A non-blocking inbox ask demands nothing: it
 /// is reported and unread. A turn counts as completed once the agent left working (an
 /// observer edge) or reported an outcome.
 fn attention_axes(
@@ -906,30 +935,37 @@ const LAST_ASSISTANT_LINE_MAX_CHARS: usize = 200;
 /// How many newest turn boundaries are read to find the last assistant message.
 const LAST_ASSISTANT_LINE_TURNS: usize = 4;
 
-/// The last line of the session's newest assistant text, from the same history reader the phone
-/// chat uses. `None` when the store is unavailable, remote, scrollback-only or holds no
-/// assistant text yet; a missing line never fails a list or read.
-async fn last_assistant_line(
+/// The session's own transcript on this machine. `None` when the store is unavailable, remote or
+/// not written yet; a missing transcript never fails a list or read.
+async fn local_history_stream(
     state: &Arc<RemoteGatewayState>,
     session_id: &str,
-    identity: reference_history::ReferenceHistoryIdentity,
-) -> Option<String> {
+    identity: &reference_history::ReferenceHistoryIdentity,
+) -> Option<reference_history::ReferenceHistoryStream> {
     if reference_chat_session_is_remote(state, session_id).await {
         return None;
     }
     let home = reference_chat_history_home(state)?;
     let siblings = reference_chat_siblings(state, session_id).await;
-    let stream = reference_chat_resolve_history(
+    reference_chat_resolve_history(
         home,
         identity.clone(),
         siblings,
         reference_history::resolve_reference_history_stream,
     )
     .await
-    .ok()?;
+    .ok()
+}
+
+/// The last line of the session's newest assistant text, from the same history reader the phone
+/// chat uses. `None` when the page is scrollback-only or holds no assistant text yet.
+async fn last_assistant_line(
+    stream: &reference_history::ReferenceHistoryStream,
+    identity: &reference_history::ReferenceHistoryIdentity,
+) -> Option<String> {
     let page = reference_history::read_reference_history_page(
-        &stream,
-        &identity,
+        stream,
+        identity,
         LAST_ASSISTANT_LINE_TURNS,
         None,
     )
@@ -939,6 +975,22 @@ async fn last_assistant_line(
         return None;
     }
     last_assistant_line_of(&page.turns)
+}
+
+/// Why the session's newest turn failed, from the agent's own transcript.
+async fn read_turn_fault(
+    stream: reference_history::ReferenceHistoryStream,
+) -> Option<ferryx_hub::supervisor::panel_contract::HealthKind> {
+    crate::ipc::run_blocking(move || {
+        Ok(stream.file_path().and_then(|path| {
+            crate::remote::reference_chat::turn_fault::read_turn_fault(stream.kind, path)
+        }))
+    })
+    .await
+    .unwrap_or_else(|error| {
+        tracing::warn!(%error, "an agent transcript was not read for its last failure");
+        None
+    })
 }
 
 /// The last non-empty line of the newest assistant text part, cut to
@@ -5493,7 +5545,6 @@ mod tests {
             state_source: "screen".into(),
             screen_readable: true,
             event_sequence: None,
-            event_is_snapshot: false,
             state_since_ms: None,
             screen_changed_at_ms: None,
             pending_prompt: Some(PendingPrompt {
@@ -5533,6 +5584,7 @@ mod tests {
             host_resource_ref: None,
             delivery_state: None,
             draft_held: None,
+            unsupervised: None,
         }
     }
 

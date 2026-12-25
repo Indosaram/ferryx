@@ -7433,7 +7433,10 @@ pub(crate) mod tests {
         server.abort();
     }
     use super::*;
-    use crate::remote::protocol::{DAEMON_WS_BRIDGE_CAPABILITIES, SUPERVISOR_LEASE_V2_CAPABILITY};
+    use crate::remote::protocol::{
+        DAEMON_WS_BRIDGE_CAPABILITIES, SUPERVISOR_LEASE_V2_CAPABILITY,
+        SUPERVISOR_LEASE_V3_CAPABILITY,
+    };
     use axum::body::to_bytes;
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::Message as TMessage;
@@ -14097,6 +14100,7 @@ pub(crate) mod tests {
             &SupervisorBotRequest::SupervisorBotList(SupervisorBotList {
                 request_id: "list".into(),
                 hosting: None,
+                hosting_bots: None,
             }),
             LEASE_T0 + 2,
         );
@@ -14131,6 +14135,7 @@ pub(crate) mod tests {
             let request = SupervisorBotRequest::SupervisorBotList(SupervisorBotList {
                 request_id: "list".into(),
                 hosting: hosting.map(str::to_owned),
+                hosting_bots: None,
             });
             let ack = state.answer_supervisor_bot("owned-machine", &request, LEASE_T0);
             assert_eq!(ack.outcome, SupervisorBotOutcome::Ok, "{ack:?}");
@@ -14158,6 +14163,75 @@ pub(crate) mod tests {
         assert_eq!(list(Some("")), Some(Vec::new()));
         assert_eq!(delete().outcome, SupervisorBotOutcome::Ok);
         assert_eq!(list(None), None);
+    }
+
+    #[test]
+    fn a_machine_that_reports_multiple_hosted_bots_blocks_deleting_each() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, account) = lease_relay(tmp.path());
+        state.answer_supervisor_bot("owned-machine", &create_bot_req("work"), LEASE_T0);
+        let list_hosts = |hosting_bots: Option<Vec<String>>| {
+            let request = SupervisorBotRequest::SupervisorBotList(SupervisorBotList {
+                request_id: "list-v3".into(),
+                hosting: None,
+                hosting_bots,
+            });
+            let ack = state.answer_supervisor_bot("owned-machine", &request, LEASE_T0);
+            assert_eq!(ack.outcome, SupervisorBotOutcome::Ok, "{ack:?}");
+            ack.bots
+                .unwrap()
+                .into_iter()
+                .map(|bot| (bot.supervisor_id, bot.hosted_by))
+                .collect::<Vec<_>>()
+        };
+        let delete_work = || {
+            let request = SupervisorBotRequest::SupervisorBotDelete(SupervisorBotDelete {
+                request_id: "delete".into(),
+                supervisor_id: "work".into(),
+            });
+            state.answer_supervisor_bot("second-machine", &request, LEASE_T0)
+        };
+
+        // A read-only standby lists and records nothing even for hostingBots.
+        set_standby(&account, true);
+        assert_eq!(
+            list_hosts(Some(vec!["default".into(), "work".into()])),
+            vec![("default".into(), Vec::new()), ("work".into(), Vec::new()),]
+        );
+        set_standby(&account, false);
+
+        assert_eq!(
+            list_hosts(Some(vec!["default".into(), "work".into()])),
+            vec![
+                ("default".into(), vec!["owned-machine".into()]),
+                ("work".into(), vec!["owned-machine".into()]),
+            ]
+        );
+        // Plain list keeps the multi-bot hosting records intact.
+        assert_eq!(
+            list_hosts(None),
+            vec![
+                ("default".into(), vec!["owned-machine".into()]),
+                ("work".into(), vec!["owned-machine".into()]),
+            ]
+        );
+        let refused = delete_work();
+        assert_eq!(refused.outcome, SupervisorBotOutcome::Refused);
+        assert_eq!(refused.reason_code.as_deref(), Some("SUPERVISOR_HOSTED"));
+
+        // Narrowing hosted bots releases `work` while keeping `default` hosted.
+        assert_eq!(
+            list_hosts(Some(vec!["default".into()])),
+            vec![
+                ("default".into(), vec!["owned-machine".into()]),
+                ("work".into(), Vec::new()),
+            ]
+        );
+        assert_eq!(delete_work().outcome, SupervisorBotOutcome::Ok);
+        assert_eq!(
+            list_hosts(Some(Vec::new())),
+            vec![("default".into(), Vec::new())]
+        );
     }
 
     /// `SupervisorHolderLookup` is read-only: it reports the holder but never makes the asker a
@@ -14356,7 +14430,8 @@ pub(crate) mod tests {
             supervisor_lease_capabilities(&account.data_dir),
             vec![
                 SUPERVISOR_LEASE_CAPABILITY.to_string(),
-                SUPERVISOR_LEASE_V2_CAPABILITY.to_string()
+                SUPERVISOR_LEASE_V2_CAPABILITY.to_string(),
+                SUPERVISOR_LEASE_V3_CAPABILITY.to_string(),
             ]
         );
         // Turn the store into a pre-v9 replica: drop the registry tables and stop migrations.
@@ -15129,7 +15204,8 @@ pub(crate) mod tests {
             challenge.capabilities,
             vec![
                 SUPERVISOR_LEASE_CAPABILITY.to_string(),
-                SUPERVISOR_LEASE_V2_CAPABILITY.to_string()
+                SUPERVISOR_LEASE_V2_CAPABILITY.to_string(),
+                SUPERVISOR_LEASE_V3_CAPABILITY.to_string(),
             ]
         );
         let auth = ControlAuth {
@@ -15839,6 +15915,7 @@ pub(crate) mod tests {
                     crate::remote::protocol::SupervisorBotList {
                         request_id: "req-unavail-bot".into(),
                         hosting: None,
+                        hosting_bots: None,
                     },
                 ),
                 1000,
