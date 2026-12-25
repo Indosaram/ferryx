@@ -19,12 +19,15 @@ use std::{path::Path, sync::Arc, time::Duration};
 
 struct TestSink {
     records: parking_lot::Mutex<Vec<AgentState>>,
+    /// Provider ids that arrived marked as read from the launch arguments.
+    launch_argv_ids: parking_lot::Mutex<Vec<String>>,
 }
 
 impl TestSink {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             records: parking_lot::Mutex::new(Vec::new()),
+            launch_argv_ids: parking_lot::Mutex::new(Vec::new()),
         })
     }
 
@@ -37,6 +40,12 @@ impl crate::terminal::remote::AgentStateSink for TestSink {
     fn accept(&self, state: AgentState) -> bool {
         self.records.lock().push(state);
         true
+    }
+
+    fn accept_launch_argv(&self, state: AgentState) -> bool {
+        let id = state.provider_session.as_ref().map(|ps| ps.id.clone());
+        self.launch_argv_ids.lock().extend(id);
+        self.accept(state)
     }
 }
 
@@ -338,7 +347,10 @@ async fn machine_terminal_websocket_publishes_authoritative_agent_state_and_igno
             outcome: None,
             kind: None,
         };
-        host_session_service.publish_agent_state_for_test(initial_agent_state);
+        // The host knows this conversation only from the agent's launch arguments.
+        host_session_service
+            .agent_state_hub()
+            .publish_canonical_launch_argv(initial_agent_state);
 
         let unrelated_session_id = uuid::Uuid::new_v4().to_string();
         host_session_service.publish_agent_state_for_test(AgentState {
@@ -483,6 +495,8 @@ async fn machine_terminal_websocket_publishes_authoritative_agent_state_and_igno
             all_recorded[1].provider_session.as_ref().unwrap().id,
             "rotated-provider-id-99"
         );
+        // The mark crosses the wire with the id it describes, and only with that one.
+        assert_eq!(*sink.launch_argv_ids.lock(), ["initial-provider-id-42"]);
 
         let close_req = m::CloseSessionRequest {
             request_id: uuid::Uuid::new_v4().to_string(),

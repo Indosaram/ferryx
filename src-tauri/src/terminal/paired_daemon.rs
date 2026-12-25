@@ -1167,7 +1167,9 @@ impl Proxy {
                     }
                     if let Some(sink) = &self.agent_sink {
                         let origin = msg.origin();
-                        sink.accept(crate::daemon::agent_state::AgentState {
+                        let launch_argv = msg.state_source
+                            == Some(crate::daemon::protocol::AgentStateWireSource::LaunchArgv);
+                        let state = crate::daemon::agent_state::AgentState {
                             session_id: self.id.clone(),
                             state: msg.state,
                             agent: msg.agent,
@@ -1176,7 +1178,12 @@ impl Proxy {
                             origin,
                             outcome: msg.outcome,
                             kind: msg.kind,
-                        });
+                        };
+                        if launch_argv {
+                            sink.accept_launch_argv(state);
+                        } else {
+                            sink.accept(state);
+                        }
                     }
                 }
                 Ok(Some(value))

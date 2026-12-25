@@ -256,6 +256,20 @@ impl AgentStateHub {
         self.publish_canonical_with_action(state, None);
     }
 
+    /// [`Self::publish_canonical`] for a paired host's frame that marked its provider session as
+    /// read from the launch arguments: the mark goes on to this hub's clients.
+    pub(crate) fn publish_canonical_launch_argv(&self, state: AgentState) {
+        self.publish_report(state, None, true);
+    }
+
+    /// Whether `state` is retained already with an identity that is not marked as read from the
+    /// launch arguments. While it is marked, an unmarked report of the same state is still news:
+    /// it confirms the conversation.
+    pub(crate) fn retains_confirmed(&self, state: &AgentState) -> bool {
+        let retained = self.retained.lock();
+        retained.get(&state.session_id) == Some(state) && !self.names_launch_argv(state)
+    }
+
     /// Publishes an agent's own report together with the action it named. `None` (or blank)
     /// keeps the previously reported action: a state change without one did not undo it.
     pub(crate) fn publish_canonical_with_action(
@@ -263,6 +277,10 @@ impl AgentStateHub {
         state: AgentState,
         last_action: Option<String>,
     ) {
+        self.publish_report(state, last_action, false);
+    }
+
+    fn publish_report(&self, state: AgentState, last_action: Option<String>, launch_argv: bool) {
         let mut retained = self.retained.lock();
         self.note_last_action_locked(&state.session_id, last_action);
         let previous = retained.get(&state.session_id);
@@ -271,8 +289,8 @@ impl AgentStateHub {
             return;
         };
         let state = state.with_activity(activity);
-        if state.provider_session.is_some() {
-            self.note_launch_argv_locked(&state.session_id, None);
+        if let Some(provider) = &state.provider_session {
+            self.note_launch_argv_locked(&state.session_id, Some(provider).filter(|_| launch_argv));
         }
         retained.insert(state.session_id.clone(), state.clone());
         self.broadcast(state, false);
@@ -838,6 +856,36 @@ mod tests {
         // An id read from the running agent is not marked.
         assert!(hub.publish_discovered(discovered("s2", "claude", "live"), None));
         assert!(!hub.subscribe("s2").snapshot_launch_argv);
+    }
+
+    #[test]
+    fn a_paired_hosts_launch_argument_mark_lasts_until_an_unmarked_frame_confirms_the_id() {
+        use crate::terminal::remote::AgentStateSink;
+
+        let hub = Arc::new(AgentStateHub::new(8));
+        let mut updates = hub.subscribe("s1").receiver;
+        let frame = AgentState {
+            provider_session: Some(provider("same")),
+            ..state("s1", "idle")
+        };
+        assert!(hub.accept_launch_argv(frame.clone()));
+        assert!(updates.try_recv().unwrap().launch_argv);
+        assert!(hub.subscribe("s1").snapshot_launch_argv);
+        // A reattach replays the same frame; it is not news.
+        assert!(hub.accept_launch_argv(frame.clone()));
+        assert!(updates.try_recv().is_err());
+
+        // The agent's own report of the same id is, because clients may now store it.
+        assert!(hub.accept(frame.clone()));
+        let confirmed = updates.try_recv().unwrap();
+        assert_eq!(confirmed.state, frame);
+        assert!(!confirmed.launch_argv);
+
+        // Neither producer has anything to add after that.
+        assert!(hub.accept(frame.clone()));
+        assert!(hub.accept_launch_argv(frame));
+        assert!(updates.try_recv().is_err());
+        assert!(!hub.subscribe("s1").snapshot_launch_argv);
     }
 
     #[test]

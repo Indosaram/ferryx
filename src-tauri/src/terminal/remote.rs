@@ -107,18 +107,27 @@ pub(crate) use ferryx_terminal::output_hub::clean_replay;
 pub(crate) trait AgentStateSink: Send + Sync {
     /// Synchronously accept an agent state update. Returns true if accepted (or already in that state).
     fn accept(&self, state: crate::daemon::agent_state::AgentState) -> bool;
+    /// [`Self::accept`] for a state whose provider session the host read only from the agent's
+    /// launch arguments, so it may not name the current conversation.
+    fn accept_launch_argv(&self, state: crate::daemon::agent_state::AgentState) -> bool {
+        self.accept(state)
+    }
     /// Release retained remote agent activity when the remote target exits or disconnects permanently.
     fn release(&self, _session_id: &str) {}
 }
 
 impl AgentStateSink for crate::daemon::agent_state::AgentStateHub {
     fn accept(&self, state: crate::daemon::agent_state::AgentState) -> bool {
-        if let Some(current) = self.current(&state.session_id) {
-            if current == state {
-                return true;
-            }
+        if !self.retains_confirmed(&state) {
+            self.publish_canonical(state);
         }
-        self.publish_canonical(state);
+        true
+    }
+
+    fn accept_launch_argv(&self, state: crate::daemon::agent_state::AgentState) -> bool {
+        if self.current(&state.session_id).as_ref() != Some(&state) {
+            self.publish_canonical_launch_argv(state);
+        }
         true
     }
 

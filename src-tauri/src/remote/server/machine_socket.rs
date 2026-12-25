@@ -392,6 +392,7 @@ pub(super) fn machine_control_message(value: serde_json::Value) -> Message {
 pub(super) async fn send_machine_agent_state<S>(
     sender: &mut S,
     state: &crate::daemon::agent_state::AgentState,
+    launch_argv: bool,
     target: &crate::remote::machine_protocol::RemoteTerminalTarget,
     termination: &mut tokio::sync::watch::Receiver<
         Option<crate::terminal::output_hub::machine_output::MachineOutputError>,
@@ -407,7 +408,7 @@ where
         state.provider_session.clone(),
         state.detail.clone(),
     )
-    .with_report_marks(state);
+    .with_report_marks(state, launch_argv);
     let json_str = serde_json::to_string(&msg).map_err(|_| ())?;
     // Guard against oversized metadata without dropping the PTY terminal connection:
     // If the full message (e.g. carrying an unusually long detail question or path)
@@ -431,7 +432,7 @@ where
                     state.agent.clone(),
                     bounded_provider,
                 )
-                .with_report_marks(state);
+                .with_report_marks(state, launch_argv);
             let compact_json = serde_json::to_string(&compact_msg).map_err(|_| ())?;
             match machine_control(Message::Text(compact_json.into())) {
                 Ok(control) => {
@@ -584,9 +585,15 @@ pub(super) async fn handle_machine_terminal_socket(
                 .validate_machine_target(target)
                 .await
                 .is_ok()
-            && send_machine_agent_state(&mut sender, initial_state, target, &mut termination)
-                .await
-                .is_err()
+            && send_machine_agent_state(
+                &mut sender,
+                initial_state,
+                agent_subscription.snapshot_launch_argv,
+                target,
+                &mut termination,
+            )
+            .await
+            .is_err()
         {
             return;
         }
@@ -735,7 +742,7 @@ pub(super) async fn handle_machine_terminal_socket(
                             if services.sessions.validate_machine_target(target).await.is_err() {
                                 return;
                             }
-                            if send_machine_agent_state(&mut sender, &update.state, target, &mut termination).await.is_err() {
+                            if send_machine_agent_state(&mut sender, &update.state, update.launch_argv, target, &mut termination).await.is_err() {
                                 return;
                             }
                         }
@@ -744,7 +751,7 @@ pub(super) async fn handle_machine_terminal_socket(
                             if let Some(current) = agent_subscription.resynchronize(&target.session_id) {
                                 if current.session_id == target.session_id
                                     && services.sessions.validate_machine_target(target).await.is_ok()
-                                    && send_machine_agent_state(&mut sender, &current, target, &mut termination).await.is_err()
+                                    && send_machine_agent_state(&mut sender, &current, agent_subscription.snapshot_launch_argv, target, &mut termination).await.is_err()
                                 {
                                     return;
                                 }

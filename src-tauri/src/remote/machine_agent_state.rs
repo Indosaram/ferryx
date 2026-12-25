@@ -11,8 +11,9 @@ pub struct MachineAgentStateMessage {
     pub detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata_truncated: Option<bool>,
-    /// `protocol` when the state came from the pane program's OSC 7501 report. Older peers ignore
-    /// it and keep reading the frame as an agent report.
+    /// `protocol` when the state came from the pane program's OSC 7501 report, `launchArgv` when
+    /// the provider session was read only from the agent's launch arguments. Older peers ignore it
+    /// and keep reading the frame as an agent report.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -80,12 +81,19 @@ impl MachineAgentStateMessage {
     }
 
     /// Carries the state's producer marker, outcome and blocked kind. They are a few bytes, so a
-    /// truncated frame keeps them and drops only the detail and transcript path.
+    /// truncated frame keeps them and drops only the detail and transcript path. An identity the
+    /// marker cannot describe is left out (see `wire_identity`).
     pub(crate) fn with_report_marks(
         mut self,
         state: &crate::daemon::agent_state::AgentState,
+        launch_argv: bool,
     ) -> Self {
-        self.state_source = state.origin.wire_source();
+        let (identity, state_source) =
+            crate::daemon::agent_state::wire_identity(state, launch_argv);
+        if identity.is_none() {
+            self.provider_session = None;
+        }
+        self.state_source = state_source;
         self.outcome = state.outcome;
         self.kind = state.kind;
         self
@@ -104,7 +112,10 @@ impl MachineAgentStateMessage {
 mod tests {
     use super::*;
     use crate::daemon::agent_state::AgentState;
-    use crate::daemon::protocol::{AgentBlockedKind, AgentOutcome, AgentStateOrigin};
+    use crate::daemon::protocol::{
+        AgentBlockedKind, AgentOutcome, AgentProviderSession, AgentProviderSessionKey,
+        AgentStateOrigin,
+    };
 
     fn target() -> crate::remote::machine_protocol::RemoteTerminalTarget {
         crate::remote::machine_protocol::RemoteTerminalTarget {
@@ -151,7 +162,7 @@ mod tests {
             None,
             state.detail.clone(),
         )
-        .with_report_marks(&state);
+        .with_report_marks(&state, false);
         let json = serde_json::to_string(&msg).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(value["stateSource"], "protocol");
@@ -181,7 +192,7 @@ mod tests {
             ..protocol_state()
         };
         let msg = MachineAgentStateMessage::new(target(), "idle".into(), None, None, None)
-            .with_report_marks(&agent);
+            .with_report_marks(&agent, false);
         let json = serde_json::to_string(&msg).unwrap();
         for key in ["stateSource", "outcome", "kind"] {
             assert!(!json.contains(key), "{json}");
@@ -205,9 +216,58 @@ mod tests {
             ..protocol_state()
         };
         let msg = MachineAgentStateMessage::truncated(target(), state.state.clone(), None, None)
-            .with_report_marks(&state);
+            .with_report_marks(&state, false);
         assert_eq!(msg.detail, None);
         assert_eq!(msg.outcome, Some(AgentOutcome::Error));
         assert_eq!(msg.origin(), AgentStateOrigin::Protocol);
+    }
+
+    #[test]
+    fn a_launch_argument_identity_is_marked_and_an_older_peer_still_decodes_the_frame() {
+        let full = AgentProviderSession {
+            launcher: None,
+            key: AgentProviderSessionKey::SessionId,
+            id: "old".into(),
+            transcript_path: Some("/stores/old.jsonl".into()),
+        };
+        let bounded = AgentProviderSession {
+            transcript_path: None,
+            ..full.clone()
+        };
+        let state = AgentState {
+            state: "idle".into(),
+            provider_session: Some(full),
+            origin: AgentStateOrigin::ProcessDiscovered,
+            kind: None,
+            ..protocol_state()
+        };
+        let frame = |state: &AgentState| {
+            MachineAgentStateMessage::truncated(
+                target(),
+                state.state.clone(),
+                state.agent.clone(),
+                Some(bounded.clone()),
+            )
+            .with_report_marks(state, true)
+        };
+        let msg = frame(&state);
+        // The marks do not bring back what the truncated frame dropped.
+        assert_eq!(msg.provider_session, Some(bounded.clone()));
+        let json = serde_json::to_string(&msg).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["stateSource"], "launchArgv");
+        let back: MachineAgentStateMessage = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, msg);
+        assert_eq!(back.origin(), AgentStateOrigin::Agent);
+        let old: PreProtocolMachineAgentState = serde_json::from_str(&json).unwrap();
+        assert_eq!(old.provider_session, Some(bounded.clone()));
+
+        // A protocol report has no room for the second mark, so it names no conversation.
+        let protocol = frame(&AgentState {
+            origin: AgentStateOrigin::Protocol,
+            ..state
+        });
+        assert_eq!(protocol.provider_session, None);
+        assert_eq!(protocol.origin(), AgentStateOrigin::Protocol);
     }
 }
