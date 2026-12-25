@@ -2,7 +2,8 @@
 # Relay perf runner (plan relay-perf-wave2, todo 1). Measures M1 (one 8 MiB-class host
 # response inside an end-to-end session, identity and chunked), M2 (a paced browser terminal stream
 # with an echo RTT probe) and M6 (harness daemon CPU and relay-link bytes for the M2 stream)
-# against a transient staging relay on the production relay host. Run it from a Ferryx checkout; this machine only drives ssh:
+# against a transient staging relay on the production relay host. Run it from a Ferryx checkout;
+# this machine only drives ssh:
 #   - the staging relay is a `systemd-run --user` unit of the relay's service user with its own
 #     HOME, account dir and key file, so production account and key data are never opened, and
 #     an iptables DROP keeps its port (the relay always binds 0.0.0.0) off the network;
@@ -45,7 +46,7 @@ MACHINE_ID=relay-perf-harness
 # Evaluated on the relay host: run as the relay's service user against its user manager.
 AS_FERRYX='sudo -n -u ferryx env XDG_RUNTIME_DIR=/run/user/$(id -u ferryx)'
 
-usage() { sed -n '2,34p' "$0" >&2; exit 2; }
+usage() { sed -n '2,35p' "$0" >&2; exit 2; }
 
 case "${1:-}" in --topology|--write-doc) exec bash "$HERE/topology.sh" "$@" ;; esac
 
