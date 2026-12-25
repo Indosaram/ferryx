@@ -42,6 +42,9 @@ pub enum HubError {
     /// `HARNESS_IN_USE`.
     #[error("harness {0} is currently in use by a running turn")]
     HarnessInUse(String),
+    /// An agent harness call that failed; `code` is its stable wire code.
+    #[error("{code}: {message}")]
+    Agent { code: &'static str, message: String },
 }
 
 pub type Result<T> = std::result::Result<T, HubError>;
@@ -102,6 +105,7 @@ impl HubError {
             Self::LegacyLaneHistorical(_) => Some(crate::lanes::runner::LEGACY_LANE_HISTORICAL),
             Self::MemoryTooLarge(_) => Some(crate::sync::MEMORY_TOO_LARGE),
             Self::HarnessInUse(_) => Some("HARNESS_IN_USE"),
+            Self::Agent { code, .. } => Some(code),
             _ => None,
         }
     }

@@ -39,6 +39,7 @@ use super::request::{RequestContext, RequestFailure};
 use super::ChannelProvider;
 use crate::meta::mhc_fault::SupervisorFault;
 use crate::meta::mhc_profile::ConversationScope;
+use super::core_agent::{AgentCore, SupervisorCore};
 use crate::meta::mhc_supervisor::MhcSupervisor;
 
 /// The conversation channel of the app transcript.
@@ -130,6 +131,19 @@ impl AppConversation for MhcSupervisor {
         message: &str,
     ) -> Result<String, SupervisorFault> {
         self.converse_in_turn(scope, None, message).await
+    }
+}
+
+#[async_trait]
+impl AppConversation for AgentCore {
+    async fn converse(
+        &self,
+        scope: &ConversationScope,
+        message: &str,
+    ) -> Result<String, SupervisorFault> {
+        SupervisorCore::turn(self, scope, message, None)
+            .await
+            .map_err(|error| SupervisorFault::provider(&error.to_string()))
     }
 }
 
@@ -644,15 +658,17 @@ pub async fn converse(ctx: &Converse<'_>, input: &ConverseInput) -> Outcome {
 /// Runs an app request again: its earlier turn failed or was cut off. The answer lands in the
 /// transcript, where every panel surface reads it.
 pub(crate) async fn resume(pool: &SqlitePool, adapter: &str, input: &ConverseInput) {
-    let (Some(engine), Some(adapter)) = (
-        crate::meta::mhc_supervisor::installed(),
-        adapter.parse::<ChannelProvider>().ok(),
-    ) else {
+    let engine: Option<std::sync::Arc<dyn AppConversation>> = match super::core_agent::installed() {
+        Some(core) => Some(core),
+        None => crate::meta::mhc_supervisor::installed()
+            .map(|mhc| std::sync::Arc::new(mhc) as std::sync::Arc<dyn AppConversation>),
+    };
+    let (Some(engine), Some(adapter)) = (engine, adapter.parse::<ChannelProvider>().ok()) else {
         return;
     };
     let ctx = Converse {
         pool,
-        engine: &engine,
+        engine: engine.as_ref(),
         adapter,
         rules: None,
         flights: &Flights::default(),

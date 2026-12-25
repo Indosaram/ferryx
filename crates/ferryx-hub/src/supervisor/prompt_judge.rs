@@ -16,6 +16,7 @@
 use async_trait::async_trait;
 use sqlx::SqlitePool;
 
+use super::core_agent::{AgentCore, SupervisorCore};
 use super::panel_contract::{FleetSession, PendingPrompt};
 use crate::error::{HubError, Result};
 use crate::meta::mhc_supervisor::MhcSupervisor;
@@ -102,6 +103,14 @@ impl PromptJudge for EnginePromptJudge {
                 HubError::message(format!("the judge could not decide: {fault}"))
             })?;
         parse_verdict(&answer)
+    }
+}
+
+/// A configured core as a [`PromptJudge`]: one fresh thread per prompt.
+#[async_trait]
+impl PromptJudge for AgentCore {
+    async fn judge(&self, prompt: &str) -> Result<JudgeVerdict> {
+        parse_verdict(&SupervisorCore::decide(self, prompt).await?)
     }
 }
 
