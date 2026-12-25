@@ -1,5 +1,6 @@
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import { isTauri } from "@tauri-apps/api/core";
+import { isDesktopShell, isMobileCompanion } from "./clientRuntime";
 import { normalizeMenuEntries } from "./menuEntries";
 import {
   openNativePopupMenu,
@@ -64,7 +65,7 @@ export function dismissActiveDomContextMenu(): void {
 
 /**
  * Unified context menu entry point across desktop (OS native popup above native terminal/browser
- * child surfaces) and web/remote/test runtimes (viewport-clamped portaled DOM fallback via
+ * child surfaces) and web/remote/mobile/test runtimes (viewport-clamped portaled DOM fallback via
  * `ContextMenuHost`).
  */
 export async function openContextMenu(
@@ -83,7 +84,9 @@ export async function openContextMenu(
     options?.onDismiss?.();
     return () => undefined;
   }
-  if ((isTauri() || domListeners.size === 0) && !options?.preferDom) {
+  // The mobile app is a Tauri shell too, but it registers no native menu commands.
+  const useNativeMenu = isDesktopShell(isTauri()) || (domListeners.size === 0 && !isMobileCompanion());
+  if (useNativeMenu && !options?.preferDom) {
     return options?.onDismiss
       ? openNativePopupMenu(command, normalized, position, onAction, options.signal, options.onDismiss)
       : openNativePopupMenu(command, normalized, position, onAction, options?.signal);

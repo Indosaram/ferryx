@@ -33,6 +33,7 @@ beforeEach(() => {
 afterEach(() => {
   dismissActiveDomContextMenu();
   cleanup();
+  vi.unstubAllEnvs();
 });
 
 describe("normalizeMenuEntries", () => {
@@ -180,6 +181,40 @@ describe("openContextMenu DOM fallback", () => {
       "cmd_native_terminal_context_menu",
       expect.objectContaining({ position: { x: 15, y: 25 } }),
     );
+  });
+
+  it("uses the DOM menu in the mobile app, which has no native menu commands", async () => {
+    vi.stubEnv("VITE_FERRYX_MOBILE", "1");
+    tauriMocks.isTauri.mockReturnValue(true);
+    render(<ContextMenuHost />);
+    const onAction = vi.fn();
+    await act(async () => {
+      await openContextMenu(
+        "cmd_native_sidebar_context_menu",
+        [{ kind: "item", id: "open", label: "Open Worktree" }],
+        { x: 10, y: 10 },
+        onAction,
+      );
+    });
+
+    fireEvent.click(screen.getByRole("menuitem", { name: "Open Worktree" }));
+    expect(onAction).toHaveBeenCalledWith("open");
+    expect(tauriMocks.invoke).not.toHaveBeenCalled();
+  });
+
+  it("dismisses instead of calling a native menu in the mobile app without a mounted host", async () => {
+    vi.stubEnv("VITE_FERRYX_MOBILE", "1");
+    tauriMocks.isTauri.mockReturnValue(true);
+    const onDismiss = vi.fn();
+    await openContextMenu(
+      "cmd_native_sidebar_context_menu",
+      [{ kind: "item", id: "open", label: "Open Worktree" }],
+      { x: 10, y: 10 },
+      vi.fn(),
+      { onDismiss },
+    );
+    expect(onDismiss).toHaveBeenCalledOnce();
+    expect(tauriMocks.invoke).not.toHaveBeenCalled();
   });
 
   it("formats raw Tauri accelerator strings in ContextMenuHost instead of showing CmdOrCtrl literally", async () => {
