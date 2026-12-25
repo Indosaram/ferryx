@@ -802,6 +802,15 @@ impl AppWorkTools {
                 let actor = turn_actor(turns, &self.channel, &owner, turn).ok_or_else(no_turn)?;
                 crate::secretary::handle_installed(&self.pool, &actor, call).await
             }
+            WorkToolCall::Memory(call) => {
+                // The owner's memory is his: his own live turn only.
+                turn_actor(turns, &self.channel, &owner, turn).ok_or_else(no_turn)?;
+                crate::supervisor::memory::handle_call(&self.pool, call)
+                    .await
+                    .map_err(|error| {
+                        WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
+                    })
+            }
             WorkToolCall::Directive { text, effect } => {
                 // A setting is the owner's to change: his own live turn only.
                 turn_actor(turns, &self.channel, &owner, turn).ok_or_else(no_turn)?;

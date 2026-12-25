@@ -5,6 +5,7 @@ use serde_json::Value;
 
 use crate::meta::mhc_fault::redact;
 use crate::meta::mhc_profile::ConversationScope;
+use crate::supervisor::memory::MemoryCall;
 use crate::supervisor::panel_contract::SessionRef;
 
 /// Worker kind a conversation asked for; the hub decides.
@@ -93,6 +94,8 @@ pub enum WorkToolCall {
         text: String,
         effect: Option<crate::owner_directives::DirectiveEffect>,
     },
+    /// Reading or writing the owner memory the hub keeps for every core.
+    Memory(MemoryCall),
 }
 
 /// A work-tool call with the scope the hub resolved for the calling conversation. Actor,
@@ -271,6 +274,25 @@ pub(crate) fn parse_work_call(data: &Value) -> Result<WorkToolCall, WorkToolReje
                 effect,
             })
         }
+        Some("remember") => {
+            let payload: RememberPayload = serde_json::from_value(payload).map_err(invalid)?;
+            Ok(WorkToolCall::Memory(MemoryCall::Remember {
+                text: payload.text,
+                replaces: payload.replaces,
+            }))
+        }
+        Some("forget") => {
+            let payload: ForgetMemoryPayload = serde_json::from_value(payload).map_err(invalid)?;
+            Ok(WorkToolCall::Memory(MemoryCall::Forget {
+                memory_id: payload.memory_id,
+            }))
+        }
+        Some("recall") => {
+            let payload: RecallPayload = serde_json::from_value(payload).map_err(invalid)?;
+            Ok(WorkToolCall::Memory(MemoryCall::Recall {
+                query: payload.query,
+            }))
+        }
         Some(action) if crate::secretary::is_action(action) => {
             crate::secretary::parse(action, payload).map(WorkToolCall::Secretary)
         }
@@ -284,6 +306,27 @@ pub(crate) fn parse_work_call(data: &Value) -> Result<WorkToolCall, WorkToolReje
 fn session_ref(raw: &str) -> Result<SessionRef, WorkToolRejection> {
     SessionRef::parse(raw)
         .map_err(|error| WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string()))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RememberPayload {
+    text: String,
+    #[serde(default)]
+    replaces: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ForgetMemoryPayload {
+    memory_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecallPayload {
+    #[serde(default)]
+    query: Option<String>,
 }
 
 #[derive(Deserialize)]

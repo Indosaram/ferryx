@@ -216,6 +216,71 @@ impl OwnerMemory for HubMemory {
     }
 }
 
+/// Most memories one recall returns.
+const RECALL_LIMIT: usize = 20;
+
+/// An owner-memory operation a core's tools ask for in the owner's turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryCall {
+    Remember {
+        text: String,
+        replaces: Option<String>,
+    },
+    Forget {
+        memory_id: String,
+    },
+    /// What matches `query`, or the newest memories without one.
+    Recall {
+        query: Option<String>,
+    },
+}
+
+/// Runs a tool's [`MemoryCall`] against hub storage.
+pub async fn handle_call(pool: &SqlitePool, call: MemoryCall) -> Result<Value, MemoryRequestError> {
+    let memory = HubMemory::new(pool.clone());
+    match call {
+        MemoryCall::Remember { text, replaces } => {
+            let source = format!("tool:{}", owner_memory::memory_id(&text));
+            let (name, data) = match replaces {
+                None => (
+                    "memory_receipts",
+                    json!({"action": "teach", "sourceId": source, "text": text}),
+                ),
+                Some(receipt) => (
+                    "memory_correct",
+                    json!({"sourceId": source, "receiptId": receipt, "replacement": text}),
+                ),
+            };
+            memory.memory_request(name, data).await
+        }
+        MemoryCall::Forget { memory_id } => {
+            let changed = memory.forget_receipt(&memory_id).await?;
+            Ok(json!({"memoryId": memory_id, "forgotten": true, "changed": changed}))
+        }
+        MemoryCall::Recall { query } => {
+            let found: Vec<Value> = match query {
+                Some(query) => {
+                    owner_memory::relevant(pool, &[&query], None, RECALL_LIMIT, 1)
+                        .await
+                        .map_err(storage)?
+                        .into_iter()
+                        .map(|line| {
+                            json!({"memoryId": line.memory_id, "kind": line.kind, "text": line.text})
+                        })
+                        .collect()
+                }
+                None => owner_memory::newest(pool, RECALL_LIMIT as i64)
+                    .await
+                    .map_err(storage)?
+                    .into_iter()
+                    .map(|(id, kind, text)| json!({"memoryId": id, "kind": kind, "text": text}))
+                    .collect(),
+            };
+            Ok(json!({ "memories": found }))
+        }
+    }
+}
+
 /// No owner memory is reachable from this process (the MCP server and CLI serve none).
 pub const MEMORY_UNAVAILABLE: &str = "MEMORY_UNAVAILABLE";
 /// A forget or correction could not remove every restatement; the receipt stays open (409).
@@ -995,6 +1060,41 @@ pub async fn recent_ingests(pool: &SqlitePool, limit: i64) -> Result<Vec<Value>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_forgotten_memory_stays_forgotten_until_it_is_taught_again() {
+        let pool = crate::storage::memory().await.unwrap();
+        let remember = || MemoryCall::Remember {
+            text: "Kim reviews the mobile builds.".to_owned(),
+            replaces: None,
+        };
+        let taught = handle_call(&pool, remember()).await.unwrap();
+        let id = taught["receipt"]["receiptId"].as_str().unwrap().to_owned();
+        let forget = MemoryCall::Forget {
+            memory_id: id.clone(),
+        };
+        handle_call(&pool, forget.clone()).await.unwrap();
+
+        // Old text arriving again (a mirror pass, a digest) is not stored.
+        let replayed = owner_memory::remember(
+            &pool,
+            NewMemory {
+                kind: MemoryKind::Fact,
+                text: "Kim reviews the mobile builds.",
+                source: owner_memory::SOURCE_DIGEST,
+                source_ref: "digest:x",
+                project_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!replayed);
+        assert!(owner_memory::newest(&pool, 10).await.unwrap().is_empty());
+        assert_eq!(handle_call(&pool, forget).await.unwrap()["changed"], false);
+
+        handle_call(&pool, remember()).await.unwrap();
+        assert_eq!(owner_memory::newest(&pool, 10).await.unwrap()[0].0, id);
+    }
 
     #[test]
     fn task_only_prefixes_are_recognized_in_every_owner_language() {
