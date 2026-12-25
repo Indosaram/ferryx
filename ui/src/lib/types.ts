@@ -706,6 +706,8 @@ export type RemoteBrowserPaneContent = {
   readonly kind: "remoteBrowser";
   readonly hostId: string;
   readonly browserId: string;
+  /** The last page title, so the pane can name a tab of its own. */
+  readonly title?: string;
 };
 
 export type MailPaneContent = {
@@ -729,8 +731,8 @@ export function createRemoteDesktopPaneContent(hostId: string): RemoteDesktopPan
   return { kind: "remoteDesktop", hostId };
 }
 
-export function createRemoteBrowserPaneContent(hostId: string, browserId: string): RemoteBrowserPaneContent {
-  return { kind: "remoteBrowser", hostId, browserId };
+export function createRemoteBrowserPaneContent(hostId: string, browserId: string, title?: string): RemoteBrowserPaneContent {
+  return { kind: "remoteBrowser", hostId, browserId, ...(title !== undefined ? { title } : {}) };
 }
 
 export function createFilePaneContent(file: Omit<FilePaneContent, "kind">): FilePaneContent {

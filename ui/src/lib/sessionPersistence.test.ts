@@ -145,7 +145,7 @@ describe("sessionPersistence v3 serialization and migration", () => {
     });
     const paneLayout = restored?.layout.layoutsByTabId["tab-rb"];
     const leafId = paneLayout?.activeLeafId ?? "";
-    expect(paneLayout?.contentsByLeafId?.[leafId]).toEqual({ kind: "remoteBrowser", hostId: "host-1", browserId: "browser-1" });
+    expect(paneLayout?.contentsByLeafId?.[leafId]).toEqual({ kind: "remoteBrowser", hostId: "host-1", browserId: "browser-1", title: "Docs" });
     expect(paneLayout?.sessionIdsByLeafId[leafId]).toBe("");
   });
 
