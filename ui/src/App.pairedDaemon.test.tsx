@@ -134,7 +134,7 @@ const split = vi.hoisted(() => ({ props: null as null | {
   sessions: Record<string, import("./lib/types").TerminalSession>;
   onNewChat?: (agent: { name: string; command: string; args: string }) => Promise<void>;
   onSetPaneView?: (tabId: string, leafId: string, view: "terminal" | "chat") => void;
-  onSplitPane?: (tabId: string, leafId: string, direction: "horizontal" | "vertical", options?: { startup?: import("./lib/types").SpawnTerminalRequest["startup"]; agentType?: string }) => void;
+  onSplitPane?: (tabId: string, leafId: string, direction: "horizontal" | "vertical", options?: { startup?: import("./lib/tauri").SpawnTerminalRequest["startup"]; agentType?: string }) => void;
   chatViewAvailable?: boolean;
   chatRemoteProject?: boolean;
   remoteHostLabel?: string;
