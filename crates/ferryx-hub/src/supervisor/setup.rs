@@ -187,6 +187,9 @@ pub struct MemoryImportStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetupStatus {
+    /// Whether the supervisor core can take a turn on this computer, and why not.
+    #[serde(default)]
+    pub core: super::core_agent::CoreStatus,
     pub engine_enabled: bool,
     pub engine_installed: bool,
     /// `absent`, `starting`, `ready`, `sleeping`, `waiting`, `degraded`, `stopped` or `exited`.
@@ -616,6 +619,7 @@ pub async fn setup_status(
         }
     };
     Ok(SetupStatus {
+        core: super::core_agent::status().await,
         engine_enabled: engine.enabled,
         engine_installed: engine.installed,
         engine_state,

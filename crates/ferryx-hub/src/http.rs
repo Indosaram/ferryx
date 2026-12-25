@@ -269,7 +269,8 @@ async fn ready(State(state): State<HttpState>) -> Json<Value> {
         "ok": true,
         "status": status,
         "disk": disk,
-        "liveness": liveness
+        "liveness": liveness,
+        "core": crate::supervisor::core_agent::status().await
     }))
 }
 

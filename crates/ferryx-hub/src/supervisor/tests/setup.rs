@@ -521,6 +521,7 @@ mod status {
             [
                 "adoptable",
                 "autoCutover",
+                "core",
                 "engineEnabled",
                 "engineFault",
                 "engineInstalled",

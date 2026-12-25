@@ -140,7 +140,7 @@ struct Running {
 }
 
 /// Whether the configured core can take a turn, and why not.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CoreStatus {
     pub harness: Option<String>,
@@ -996,6 +996,22 @@ pub fn install(core: Arc<AgentCore>) {
 
 pub fn installed() -> Option<Arc<AgentCore>> {
     CORE.get()
+}
+
+/// [`SupervisorCore::readiness`] of this bot's core for the screens that show it: a core that
+/// has not started, or cannot be asked, is unavailable with that reason.
+pub async fn status() -> CoreStatus {
+    let reason = match installed() {
+        Some(core) => match core.readiness().await {
+            Ok(status) => return status,
+            Err(error) => error.to_string(),
+        },
+        None => "the supervisor core has not started on this computer".to_owned(),
+    };
+    CoreStatus {
+        reason: Some(reason),
+        ..CoreStatus::default()
+    }
 }
 
 /// What an installation without a core setting is given.
