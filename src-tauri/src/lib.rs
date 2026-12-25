@@ -1212,6 +1212,12 @@ fn macos_flags_to_rd_modifiers(flags: objc2_app_kit::NSEventModifierFlags) -> u1
     bits
 }
 
+/// The palette chord toggles, so a held key must act once; every other chord may repeat.
+#[cfg(any(all(target_os = "macos", feature = "desktop"), test))]
+fn macos_drops_repeat(action: &str, repeated: bool) -> bool {
+    repeated && action == "menu_command_palette"
+}
+
 #[cfg(feature = "desktop")]
 #[cfg(target_os = "macos")]
 fn install_macos_key_monitor<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::Result<()> {
@@ -1428,8 +1434,7 @@ fn install_macos_key_monitor<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::R
         };
 
         if let Some((action, digit)) = monitor_hit {
-            // The palette chord toggles, so a held key must act once.
-            if action == "menu_command_palette" && event.isARepeat() {
+            if macos_drops_repeat(action, event.isARepeat()) {
                 return ptr::null_mut();
             }
             if trace_chord {
@@ -3449,6 +3454,13 @@ mod tests {
     use tokio::sync::Mutex;
 
     static FERRYX_DATA_DIR_LOCK: Mutex<()> = Mutex::const_new(());
+
+    #[test]
+    fn only_the_held_palette_chord_is_dropped() {
+        assert!(macos_drops_repeat("menu_command_palette", true));
+        assert!(!macos_drops_repeat("menu_command_palette", false));
+        assert!(!macos_drops_repeat("menu_next_tab", true));
+    }
 
     /// The predicate chain the macOS key monitor ran before todo 18, in its original order.
     #[cfg(target_os = "macos")]
