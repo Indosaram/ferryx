@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 use super::core_agent::{save_settings, AgentCore, CoreChoice, CoreSettings};
 use super::fap_host::{CoreHost, McpServer};
@@ -24,6 +24,10 @@ pub(crate) struct FakeCoreHost {
     /// Scripted answers, by a marker the message holds.
     replies: Mutex<Vec<(String, String)>>,
     failing: AtomicBool,
+    /// A message holding this marker starts a run that never ends.
+    hold: Mutex<Option<String>>,
+    held: Mutex<Vec<mpsc::Sender<RunEvent>>>,
+    asked: Notify,
 }
 
 impl FakeCoreHost {
@@ -37,6 +41,16 @@ impl FakeCoreHost {
         let mut replies = self.replies.lock().expect("lock");
         replies.retain(|(known, _)| known != marker);
         replies.push((marker.to_owned(), text.to_owned()));
+    }
+
+    /// Leaves every later run of a message holding `marker` unfinished.
+    pub(crate) fn hold(&self, marker: &str) {
+        *self.hold.lock().expect("lock") = Some(marker.to_owned());
+    }
+
+    /// Waits until the core has asked for a run not yet waited for.
+    pub(crate) async fn asked(&self) {
+        self.asked.notified().await;
     }
 
     /// Every later run fails to start.
@@ -78,8 +92,19 @@ impl AgentHost for FakeCoreHost {
             None if message.contains("SAY_NOTHING") => "NO_REPLY".to_owned(),
             None => format!("answer: {message}"),
         };
+        let held = self
+            .hold
+            .lock()
+            .expect("lock")
+            .as_ref()
+            .is_some_and(|marker| message.contains(marker.as_str()));
         self.messages.lock().expect("lock").push(message);
+        self.asked.notify_one();
         let (events, receiver) = mpsc::channel(2);
+        if held {
+            self.held.lock().expect("lock").push(events);
+            return Ok(receiver);
+        }
         for event in [
             RunEvent::Started {
                 thread: request.thread.unwrap_or(request.run_id),
