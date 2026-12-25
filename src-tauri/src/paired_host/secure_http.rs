@@ -43,11 +43,36 @@ pub const CLIENT_BUILD: &str = concat!("ferryx/", env!("CARGO_PKG_VERSION"));
 pub const CLIENT_BUILD_HEADER: &str = "x-ferryx-client-build";
 /// Bound on one allocation + tunnel dial + handshake.
 pub const ESTABLISH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum time a single mux dial attempt may spend inside `shared_request` or
+/// `open_secure_websocket_with_path`, leaving room inside `ESTABLISH_TIMEOUT` for the legacy
+/// single-stream fallback when a mux dial stalls.
+const MUX_ESTABLISH_BUDGET: Duration = Duration::from_secs(15);
+/// Maximum time the single fresh mux redial after a dead reused mux may spend, leaving room
+/// inside `ESTABLISH_TIMEOUT` for legacy fallback if the redial also fails.
+const MUX_REDIAL_BUDGET: Duration = Duration::from_secs(10);
+/// Delay with zero response/upgrade bytes before sending an immediate channel-0 Ping probe on the
+/// underlying mux. Healthy long-polls answer Pong and keep waiting; half-open muxes die within
+/// `RELAY_MUX_REPROBE_GRACE` instead of waiting out `RELAY_MUX_SILENCE_LIMIT`.
+const MUX_SILENT_PROBE_DELAY: Duration = Duration::from_secs(4);
 
 /// The deadline of one establishment that starts now. A caller that may establish more than once
 /// for one request (the mux, then the legacy tunnel) passes the same deadline to every attempt.
 pub fn establish_deadline() -> tokio::time::Instant {
     tokio::time::Instant::now() + ESTABLISH_TIMEOUT
+}
+
+fn is_terminal_mux_error(code: &str) -> bool {
+    matches!(
+        code,
+        "RATE_LIMITED"
+            | "UNAUTHORIZED"
+            | "PERMISSION_DENIED"
+            | "E2E_UNSUPPORTED"
+            | "REPAIR_REQUIRED"
+            | "PAIRED_HOST_WRONG_MACHINE"
+            | "REMOTE_SUSPENDED"
+            | "CAPACITY_EXCEEDED"
+    )
 }
 /// Bound on a response status line plus headers.
 const MAX_RESPONSE_HEAD: usize = 64 * 1024;
@@ -1550,21 +1575,27 @@ fn mux_lane(path_and_query: &str) -> MuxLane {
     }
 }
 
-/// Opens one channel on the host's mux of `lane`, dialing it when absent. Waiting on another
-/// caller's dial, on a detached mux, the dial itself and the mux handshake all end at
-/// `deadline`.
+/// Opens one channel on the host's mux of `lane`, dialing it when absent. The shared dial runs in a
+/// detached task with its own full establishment budget so one expiring or cancelled caller cannot
+/// abort or poison concurrent waiters; this caller's wait, on that dial or on a detached mux, still
+/// ends at `wait_deadline`.
 async fn open_mux_channel(
     target: &SecureTarget<'_>,
     lane: MuxLane,
-    deadline: tokio::time::Instant,
+    wait_deadline: tokio::time::Instant,
 ) -> Result<OpenChannelOutcome, ClientError> {
+    if tokio::time::Instant::now() >= wait_deadline {
+        return Err(ClientError::local("TIMEOUT"));
+    }
     let key = MuxKey {
         host_id: target.host_id.to_owned(),
         generation: target.generation,
     };
     let route = HostRoute::of(target, CandidateScope::All);
-    let open = relay_mux::open_lane_channel_with(lane, key.clone(), || route.dial_mux(deadline));
-    let outcome = tokio::time::timeout_at(deadline, open)
+    let open = relay_mux::open_lane_channel_with(lane, key.clone(), move || async move {
+        route.dial_mux(establish_deadline()).await
+    });
+    let outcome = tokio::time::timeout_at(wait_deadline, open)
         .await
         .unwrap_or_else(|_| Err(ClientError::local("TIMEOUT")))?;
     if let OpenChannelOutcome::Stream { path, reused, .. } = &outcome {
@@ -1677,6 +1708,27 @@ pub(crate) async fn mux_http_request(
     body: Option<&[u8]>,
     limit: usize,
 ) -> Result<HttpResponse, (ClientError, bool)> {
+    mux_http_request_with_probe_delay(
+        stream,
+        method,
+        path_and_query,
+        headers,
+        body,
+        limit,
+        MUX_SILENT_PROBE_DELAY,
+    )
+    .await
+}
+
+async fn mux_http_request_with_probe_delay(
+    stream: &mut RelayMuxStream,
+    method: &str,
+    path_and_query: &str,
+    headers: &[(&str, String)],
+    body: Option<&[u8]>,
+    limit: usize,
+    probe_delay: Duration,
+) -> Result<HttpResponse, (ClientError, bool)> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let bytes =
         encode_request(method, path_and_query, headers, body).map_err(|error| (error, false))?;
@@ -1690,13 +1742,31 @@ pub(crate) async fn mux_http_request(
     // connection with no response. Dropping the stream closes the channel afterwards.
     let mut buf = Vec::new();
     let mut chunk = vec![0u8; 16 * 1024];
+    let mut probed = probe_delay.is_zero();
+    let probe_sleep = tokio::time::sleep(probe_delay);
+    tokio::pin!(probe_sleep);
     loop {
         if let Some((response, _consumed)) =
             parse_response(&buf, limit).map_err(|error| (error, true))?
         {
             return Ok(response);
         }
-        match stream.read(&mut chunk).await {
+        let read_result = if !probed && buf.is_empty() {
+            tokio::select! {
+                result = stream.read(&mut chunk) => Some(result),
+                () = &mut probe_sleep => {
+                    probed = true;
+                    stream.probe_liveness_now();
+                    None
+                }
+            }
+        } else {
+            Some(stream.read(&mut chunk).await)
+        };
+        let Some(read_result) = read_result else {
+            continue;
+        };
+        match read_result {
             Ok(0) => {
                 tracing::warn!(
                     buffered = buf.len(),
@@ -1732,12 +1802,13 @@ pub async fn shared_request(
     // replayed only when it is idempotent.
     //
     // Every establishment below - the mux, its one fresh redial and the legacy tunnel - shares
-    // ONE deadline: a fallback that started its own 30 s after a mux attempt had spent 30 s
-    // outlasted every caller's budget, which then saw TIMEOUT having waited for nothing.
+    // ONE deadline: each mux step is capped below the total budget so a stalled mux leaves room
+    // for the legacy tunnel without outlasting the caller's 30 s budget.
     let deadline = establish_deadline();
+    let initial_mux_deadline = deadline.min(tokio::time::Instant::now() + MUX_ESTABLISH_BUDGET);
     let mut mux_error: Option<ClientError> = None;
     let lane = mux_lane(path_and_query);
-    match open_mux_channel(target, lane, deadline).await {
+    match open_mux_channel(target, lane, initial_mux_deadline).await {
         Ok(OpenChannelOutcome::Stream {
             mut stream,
             path,
@@ -1759,7 +1830,9 @@ pub async fn shared_request(
                         // One fresh mux dial (or fresh channel when the mux stayed alive and only
                         // this single channel hit EOF) before falling back to a legacy session.
                         if reused {
-                            match open_mux_channel(target, lane, deadline).await {
+                            let redial_deadline =
+                                deadline.min(tokio::time::Instant::now() + MUX_REDIAL_BUDGET);
+                            match open_mux_channel(target, lane, redial_deadline).await {
                                 Ok(OpenChannelOutcome::Stream {
                                     stream: mut fresh,
                                     path: fresh_path,
@@ -1817,9 +1890,9 @@ pub async fn shared_request(
         Err(error) => mux_error = Some(error),
     }
     if let Some(error) = mux_error {
-        // A rate-limited relay refuses the legacy session's allocation too; dialing it anyway
-        // only spends the source IP's admission budget that remote desktop also needs.
-        if error.code == "RATE_LIMITED" {
+        // Definitive refusals and rate limits cannot be cured by a legacy tunnel, and an already
+        // spent budget cannot wait for one.
+        if is_terminal_mux_error(&error.code) || tokio::time::Instant::now() >= deadline {
             return Err(error);
         }
         tracing::warn!(
@@ -1900,6 +1973,47 @@ pub async fn open_secure_websocket(
         .map(|(socket, _)| socket)
 }
 
+async fn upgrade_mux_websocket(
+    request: tungstenite::handshake::client::Request,
+    stream: RelayMuxStream,
+    config: WebSocketConfig,
+    lane: MuxLane,
+    host_id: &str,
+    generation: u64,
+    slot_id: u64,
+    upgrade_deadline: tokio::time::Instant,
+    probe_delay: Duration,
+) -> Result<
+    Result<(PairedSocket, tungstenite::handshake::client::Response), tungstenite::Error>,
+    tokio::time::error::Elapsed,
+> {
+    let upgrade = tokio_tungstenite::client_async_with_config(
+        request,
+        MaybeTlsStream::Plain(PairedStream::Mux(stream)),
+        Some(config),
+    );
+    tokio::pin!(upgrade);
+    let probe_sleep = tokio::time::sleep(probe_delay);
+    tokio::pin!(probe_sleep);
+    let mut probed = probe_delay.is_zero();
+    tokio::time::timeout_at(upgrade_deadline, async {
+        loop {
+            if !probed {
+                tokio::select! {
+                    result = &mut upgrade => return result,
+                    () = &mut probe_sleep => {
+                        probed = true;
+                        relay_mux::probe_slot_liveness(lane, host_id, generation, slot_id);
+                    }
+                }
+            } else {
+                return upgrade.await;
+            }
+        }
+    })
+    .await
+}
+
 pub async fn open_secure_websocket_with_path(
     target: &SecureTarget<'_>,
     path_and_query: &str,
@@ -1926,104 +2040,137 @@ pub async fn open_secure_websocket_with_path(
 
     let deadline = establish_deadline();
     let lane = mux_lane(path_and_query);
+    let mut mux_error: Option<ClientError> = None;
     if target.session_kind != SessionKind::RemoteDesktop {
-        if let OpenChannelOutcome::Stream {
-            stream,
-            path,
-            slot_id,
-            reused,
-        } = open_mux_channel(target, lane, deadline).await?
-        {
-            let request = build_request()?;
-            let first = tokio::time::timeout_at(
-                deadline,
-                tokio_tungstenite::client_async_with_config(
+        let initial_mux_deadline = deadline.min(tokio::time::Instant::now() + MUX_ESTABLISH_BUDGET);
+        match open_mux_channel(target, lane, initial_mux_deadline).await {
+            Ok(OpenChannelOutcome::Stream {
+                stream,
+                path,
+                slot_id,
+                reused,
+            }) => {
+                let request = build_request()?;
+                let upgrade_deadline =
+                    deadline.min(tokio::time::Instant::now() + MUX_ESTABLISH_BUDGET);
+                let first = upgrade_mux_websocket(
                     request,
-                    MaybeTlsStream::Plain(PairedStream::Mux(stream)),
-                    Some(config),
-                ),
-            )
-            .await;
-            match first {
-                Ok(Ok((socket, _))) => return Ok((socket, path)),
-                Ok(Err(error @ tungstenite::Error::Http(_))) => {
-                    return Err(websocket_upgrade_error(error));
-                }
-                _ if reused => {
-                    let evicted = relay_mux::evict_dead_slot(
-                        lane,
-                        target.host_id,
-                        target.generation,
-                        slot_id,
-                    );
-                    mark_direct_disconnected_if_evicted(target.host_id, path, evicted);
-                    if let OpenChannelOutcome::Stream {
-                        stream,
-                        path,
-                        slot_id: retry_slot_id,
-                        ..
-                    } = open_mux_channel(target, lane, deadline).await?
-                    {
-                        let request = build_request()?;
-                        let retry = tokio::time::timeout_at(
-                            deadline,
-                            tokio_tungstenite::client_async_with_config(
-                                request,
-                                MaybeTlsStream::Plain(PairedStream::Mux(stream)),
-                                Some(config),
-                            ),
-                        )
-                        .await;
-                        return match retry {
-                            Ok(Ok((socket, _))) => Ok((socket, path)),
-                            Ok(Err(error @ tungstenite::Error::Http(_))) => {
-                                Err(websocket_upgrade_error(error))
-                            }
-                            Err(_) => {
-                                let evicted = relay_mux::evict_dead_slot(
-                                    lane,
-                                    target.host_id,
-                                    target.generation,
-                                    retry_slot_id,
-                                );
-                                mark_direct_disconnected_if_evicted(target.host_id, path, evicted);
-                                Err(ClientError::local("TIMEOUT"))
-                            }
-                            Ok(Err(error)) => {
-                                let evicted = relay_mux::evict_dead_slot(
-                                    lane,
-                                    target.host_id,
-                                    target.generation,
-                                    retry_slot_id,
-                                );
-                                mark_direct_disconnected_if_evicted(target.host_id, path, evicted);
-                                Err(websocket_upgrade_error(error))
-                            }
+                    stream,
+                    config,
+                    lane,
+                    target.host_id,
+                    target.generation,
+                    slot_id,
+                    upgrade_deadline,
+                    MUX_SILENT_PROBE_DELAY,
+                )
+                .await;
+                match first {
+                    Ok(Ok((socket, _))) => return Ok((socket, path)),
+                    Ok(Err(error @ tungstenite::Error::Http(_))) => {
+                        return Err(websocket_upgrade_error(error));
+                    }
+                    first_failure => {
+                        let timed_out = first_failure.is_err();
+                        let first_client_err = match first_failure {
+                            Err(_) => ClientError::local("TIMEOUT"),
+                            Ok(Err(error)) => websocket_upgrade_error(error),
+                            Ok(Ok(_)) => unreachable!(),
                         };
+                        let evicted =
+                            relay_mux::evict_dead_slot(lane, target.host_id, target.generation, slot_id);
+                        mark_direct_disconnected_if_evicted(target.host_id, path, evicted);
+                        // Retry on a fresh mux channel once when the reused mux died or closed; if
+                        // the reused mux timed out while still answering Ping, skip reusing the
+                        // same slot and let the legacy tunnel below answer within `deadline`.
+                        if reused && (evicted.is_some() || !timed_out) {
+                            let redial_deadline =
+                                deadline.min(tokio::time::Instant::now() + MUX_REDIAL_BUDGET);
+                            match open_mux_channel(target, lane, redial_deadline).await {
+                                Ok(OpenChannelOutcome::Stream {
+                                    stream,
+                                    path,
+                                    slot_id: retry_slot_id,
+                                    ..
+                                }) => {
+                                    let request = build_request()?;
+                                    let retry_upgrade_deadline = deadline
+                                        .min(tokio::time::Instant::now() + MUX_REDIAL_BUDGET);
+                                    let retry = upgrade_mux_websocket(
+                                        request,
+                                        stream,
+                                        config,
+                                        lane,
+                                        target.host_id,
+                                        target.generation,
+                                        retry_slot_id,
+                                        retry_upgrade_deadline,
+                                        MUX_SILENT_PROBE_DELAY,
+                                    )
+                                    .await;
+                                    match retry {
+                                        Ok(Ok((socket, _))) => return Ok((socket, path)),
+                                        Ok(Err(error @ tungstenite::Error::Http(_))) => {
+                                            return Err(websocket_upgrade_error(error));
+                                        }
+                                        Err(_) => {
+                                            let evicted = relay_mux::evict_dead_slot(
+                                                lane,
+                                                target.host_id,
+                                                target.generation,
+                                                retry_slot_id,
+                                            );
+                                            mark_direct_disconnected_if_evicted(
+                                                target.host_id,
+                                                path,
+                                                evicted,
+                                            );
+                                            mux_error = Some(ClientError::local("TIMEOUT"));
+                                        }
+                                        Ok(Err(error)) => {
+                                            let evicted = relay_mux::evict_dead_slot(
+                                                lane,
+                                                target.host_id,
+                                                target.generation,
+                                                retry_slot_id,
+                                            );
+                                            mark_direct_disconnected_if_evicted(
+                                                target.host_id,
+                                                path,
+                                                evicted,
+                                            );
+                                            mux_error = Some(websocket_upgrade_error(error));
+                                        }
+                                    }
+                                }
+                                Ok(OpenChannelOutcome::UseLegacy) => {
+                                    mux_error = Some(first_client_err);
+                                }
+                                Err(fresh_err) => {
+                                    mux_error = Some(fresh_err);
+                                }
+                            }
+                        } else {
+                            mux_error = Some(first_client_err);
+                        }
                     }
                 }
-                Err(_) => {
-                    let evicted = relay_mux::evict_dead_slot(
-                        lane,
-                        target.host_id,
-                        target.generation,
-                        slot_id,
-                    );
-                    mark_direct_disconnected_if_evicted(target.host_id, path, evicted);
-                    return Err(ClientError::local("TIMEOUT"));
-                }
-                Ok(Err(error)) => {
-                    let evicted = relay_mux::evict_dead_slot(
-                        lane,
-                        target.host_id,
-                        target.generation,
-                        slot_id,
-                    );
-                    mark_direct_disconnected_if_evicted(target.host_id, path, evicted);
-                    return Err(websocket_upgrade_error(error));
-                }
             }
+            Ok(OpenChannelOutcome::UseLegacy) => {}
+            Err(error) => mux_error = Some(error),
         }
+    }
+
+    if let Some(error) = mux_error {
+        if is_terminal_mux_error(&error.code) || tokio::time::Instant::now() >= deadline {
+            return Err(error);
+        }
+        tracing::warn!(
+            host = %target.host_id,
+            generation = target.generation,
+            code = %error.code,
+            "paired host mux websocket failed; falling back to the legacy tunnel"
+        );
     }
 
     let (secure, path) = establish_stream_with_path(
@@ -2858,5 +3005,376 @@ mod tests {
         let mapped = websocket_upgrade_error(tungstenite::Error::Http(Box::new(response)));
         assert_eq!(mapped.code, "CAPACITY_EXCEEDED");
         assert!(mapped.machine_error.is_some());
+    }
+
+    #[test]
+    fn terminal_mux_errors_never_attempt_legacy_fallback_while_transport_errors_do() {
+        for terminal in [
+            "RATE_LIMITED",
+            "UNAUTHORIZED",
+            "PERMISSION_DENIED",
+            "E2E_UNSUPPORTED",
+            "REPAIR_REQUIRED",
+            "PAIRED_HOST_WRONG_MACHINE",
+            "REMOTE_SUSPENDED",
+            "CAPACITY_EXCEEDED",
+        ] {
+            assert!(
+                is_terminal_mux_error(terminal),
+                "{terminal} must not dial legacy fallback"
+            );
+        }
+        for recoverable in ["TIMEOUT", "HOST_UNAVAILABLE"] {
+            assert!(
+                !is_terminal_mux_error(recoverable),
+                "{recoverable} must be eligible for legacy fallback"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mux_http_request_probes_silent_mux_quickly_and_preserves_healthy_slow_endpoint() {
+        use crate::remote::attach_crypto::AttachInitiator;
+        use crate::remote::attach_identity::AttachIdentity;
+        use crate::remote::relay_mux::{RelayMuxClient, RELAY_MUX_HELLO, RELAY_MUX_HELLO_OK};
+        use crate::remote::session_transport::{
+            establish_session, serve_secure_gateway, SessionTransport,
+        };
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let gen_identity = || {
+            let secret = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
+            AttachIdentity {
+                public_key: STANDARD.encode(x25519_dalek::PublicKey::from(&secret).as_bytes()),
+                private_key: STANDARD.encode(secret.to_bytes()),
+            }
+        };
+
+        // 1. Silent half-open mux: probe_delay triggers Ping; no Pong -> marked dead rapidly.
+        {
+            let machine = gen_identity();
+            let dev_secret = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let server_task = tokio::spawn({
+                let machine = machine.clone();
+                async move {
+                    let SessionTransport::Attached { mut secure, .. } =
+                        establish_session(server_io, true, Some(&machine), "m1", "s1", "1", |_| {
+                            true
+                        })
+                        .await
+                        .unwrap()
+                    else {
+                        panic!("expected attached")
+                    };
+                    let hello = secure.recv_frame().await.unwrap();
+                    assert_eq!(hello.as_slice(), RELAY_MUX_HELLO);
+                    secure.send_frame(RELAY_MUX_HELLO_OK).await.unwrap();
+                    std::future::pending::<()>().await;
+                }
+            });
+            let init =
+                AttachInitiator::new(&dev_secret.to_bytes(), &machine.public_key, "m1", "s1", "1")
+                    .unwrap();
+            let (client_secure, _) = init.connect(client_io).await.unwrap();
+            let mux = RelayMuxClient::handshake(
+                client_secure,
+                Duration::from_secs(30),
+                Duration::from_millis(240),
+            )
+            .await
+            .unwrap();
+            let mut stream = mux.open_stream().unwrap();
+
+            let err = tokio::time::timeout(
+                Duration::from_secs(2),
+                mux_http_request_with_probe_delay(
+                    &mut stream,
+                    "GET",
+                    "/api/v1/capabilities",
+                    &[],
+                    None,
+                    4096,
+                    Duration::from_millis(30),
+                ),
+            )
+            .await
+            .expect("silent mux request must end via reprobe grace, not 30s/45s silence")
+            .unwrap_err();
+            assert_eq!(err.0.code, "HOST_UNAVAILABLE");
+            assert!(
+                !mux.is_live(),
+                "silent mux must be marked dead for eviction"
+            );
+            server_task.abort();
+        }
+
+        // 2. Healthy mux with a slow HTTP endpoint (e.g. long-poll): Ping gets Pong, so the
+        // request waits cleanly and succeeds without evicting the mux.
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let gw_addr = listener.local_addr().unwrap();
+            let gw_task = tokio::spawn(async move {
+                if let Ok((mut s, _)) = listener.accept().await {
+                    let mut req = vec![0u8; 1024];
+                    let _ = s.read(&mut req).await;
+                    tokio::time::sleep(Duration::from_millis(160)).await;
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await;
+                }
+            });
+
+            let machine = gen_identity();
+            let dev_secret = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let server_task = tokio::spawn({
+                let machine = machine.clone();
+                async move {
+                    let SessionTransport::Attached { secure, .. } =
+                        establish_session(server_io, true, Some(&machine), "m1", "s1", "1", |_| {
+                            true
+                        })
+                        .await
+                        .unwrap()
+                    else {
+                        panic!("expected attached")
+                    };
+                    let _ = serve_secure_gateway(secure, move || async move {
+                        tokio::net::TcpStream::connect(gw_addr).await
+                    })
+                    .await;
+                }
+            });
+            let init =
+                AttachInitiator::new(&dev_secret.to_bytes(), &machine.public_key, "m1", "s1", "1")
+                    .unwrap();
+            let (client_secure, _) = init.connect(client_io).await.unwrap();
+            let mux = RelayMuxClient::handshake(
+                client_secure,
+                Duration::from_secs(30),
+                Duration::from_millis(240),
+            )
+            .await
+            .unwrap();
+            let mut stream = mux.open_stream().unwrap();
+
+            let resp = tokio::time::timeout(
+                Duration::from_secs(3),
+                mux_http_request_with_probe_delay(
+                    &mut stream,
+                    "GET",
+                    "/api/v1/layout",
+                    &[],
+                    None,
+                    4096,
+                    Duration::from_millis(30),
+                ),
+            )
+            .await
+            .expect("slow endpoint on healthy mux completes")
+            .expect("healthy mux returns 200 OK");
+            assert_eq!(resp.status, 200);
+            assert_eq!(resp.body, b"ok");
+            assert!(mux.is_live(), "healthy mux must remain live after Pong");
+            server_task.abort();
+            gw_task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn open_secure_websocket_falls_back_to_legacy_tunnel_when_mux_channel_fails() {
+        use crate::remote::attach_identity::AttachIdentity;
+        use crate::remote::relay_mux::{
+            decode_mux_frame, encode_mux_frame, MuxKind, RelayMuxClient, RELAY_MUX_HELLO,
+            RELAY_MUX_HELLO_OK,
+        };
+        use crate::remote::session_transport::{
+            establish_session, serve_secure_gateway, SessionTransport,
+        };
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use futures_util::{SinkExt, StreamExt};
+
+        let host_id = "ws-legacy-fallback-host";
+        let machine_id = "machine-ws-legacy-fallback";
+        relay_mux::evict_host(host_id);
+        super::super::direct_route::GLOBAL_DIRECT_ROUTES.reset(host_id);
+
+        // Local gateway that accepts a WebSocket upgrade and sends one greeting frame.
+        let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let gw_task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = gw_listener.accept().await {
+                tokio::spawn(async move {
+                    if let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await {
+                        let _ = ws
+                            .send(tungstenite::Message::Text("legacy-ws-ok".into()))
+                            .await;
+                        let _ = ws.close(None).await;
+                    }
+                });
+            }
+        });
+
+        let secret = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let machine_identity = AttachIdentity {
+            public_key: STANDARD.encode(x25519_dalek::PublicKey::from(&secret).as_bytes()),
+            private_key: STANDARD.encode(secret.to_bytes()),
+        };
+
+        // Seed a live mux whose server immediately closes any opened channel (simulating a
+        // broken mux channel while Ping/Pong stays alive, forcing fallback past the mux).
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let broken_mux_server = tokio::spawn({
+            let machine_identity = machine_identity.clone();
+            async move {
+                let SessionTransport::Attached { mut secure, .. } = establish_session(
+                    server_io,
+                    true,
+                    Some(&machine_identity),
+                    machine_id,
+                    "seeded-broken-mux",
+                    "1",
+                    |_| true,
+                )
+                .await
+                .unwrap() else {
+                    panic!("expected attached");
+                };
+                assert_eq!(
+                    secure.recv_frame().await.unwrap().as_slice(),
+                    RELAY_MUX_HELLO
+                );
+                secure.send_frame(RELAY_MUX_HELLO_OK).await.unwrap();
+                while let Ok(frame) = secure.recv_frame().await {
+                    if let Some((ch, kind, _)) = decode_mux_frame(&frame) {
+                        if kind == MuxKind::Open {
+                            let _ = secure
+                                .send_frame(&encode_mux_frame(ch, MuxKind::Close, &[]))
+                                .await;
+                        }
+                    }
+                }
+            }
+        });
+        let dev_secret = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let init = crate::remote::attach_crypto::AttachInitiator::new(
+            &dev_secret.to_bytes(),
+            &machine_identity.public_key,
+            machine_id,
+            "seeded-broken-mux",
+            "1",
+        )
+        .unwrap();
+        let (client_secure, _) = init.connect(client_io).await.unwrap();
+        let broken_mux = RelayMuxClient::handshake(
+            client_secure,
+            Duration::from_secs(30),
+            Duration::from_secs(90),
+        )
+        .await
+        .unwrap();
+        let _ = relay_mux::open_channel_with(
+            MuxKey {
+                host_id: host_id.to_owned(),
+                generation: 1,
+            },
+            move || async move { Ok((broken_mux, AttachPath::Relay)) },
+        )
+        .await
+        .unwrap();
+
+        // Local Axum relay serving allocation + `/tunnel/opaque/{session}` backed by `gw_addr`.
+        let relay_allocs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let alloc_counter = Arc::clone(&relay_allocs);
+        let relay_identity = Arc::new(machine_identity.clone());
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/attach/session",
+                axum::routing::post(move || {
+                    let n = alloc_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "sessionId": format!("legacy-ws-session-{n}"),
+                            "machineId": machine_id,
+                            "opaque": true,
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/tunnel/opaque/{session_id}",
+                axum::routing::get(
+                    move |axum::extract::Path(session_id): axum::extract::Path<String>,
+                          ws: axum::extract::ws::WebSocketUpgrade| {
+                        let identity = Arc::clone(&relay_identity);
+                        async move {
+                            ws.on_upgrade(move |socket| async move {
+                                let adapter =
+                                    crate::remote::attach_router::AxumWebSocketStream::new(socket);
+                                let Ok(SessionTransport::Attached { secure, .. }) =
+                                    establish_session(
+                                        adapter,
+                                        true,
+                                        Some(&identity),
+                                        machine_id,
+                                        &session_id,
+                                        "1",
+                                        |_| true,
+                                    )
+                                    .await
+                                else {
+                                    return;
+                                };
+                                let _ = serve_secure_gateway(secure, move || async move {
+                                    tokio::net::TcpStream::connect(gw_addr).await
+                                })
+                                .await;
+                            })
+                        }
+                    },
+                ),
+            );
+        let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_origin = format!("http://{}", relay_listener.local_addr().unwrap());
+        let relay_task = tokio::spawn(async move { axum::serve(relay_listener, app).await });
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let attach = HostAttach {
+            machine_attach_public_key: machine_identity.public_key.clone(),
+            enrollment_epoch: "1".to_owned(),
+        };
+        let target = SecureTarget {
+            http: &http,
+            host_id,
+            generation: 1,
+            relay_origin: &relay_origin,
+            machine_id,
+            display_label: "ws-fallback",
+            ssh_host_id: None,
+            attach: &attach,
+            bearer: "token",
+            published_origins: &[],
+            session_kind: SessionKind::Http,
+        };
+
+        let (mut socket, path) =
+            open_secure_websocket_with_path(&target, "/api/v1/ws", WebSocketConfig::default())
+                .await
+                .expect("websocket must fall back to legacy E2E tunnel when mux channel closes");
+        assert_eq!(path, AttachPath::Relay);
+        assert!(
+            relay_allocs.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "legacy tunnel fallback must allocate a relay session"
+        );
+        let msg = socket.next().await.unwrap().unwrap();
+        assert_eq!(msg.into_text().unwrap(), "legacy-ws-ok");
+
+        relay_mux::evict_host(host_id);
+        super::super::direct_route::GLOBAL_DIRECT_ROUTES.reset(host_id);
+        broken_mux_server.abort();
+        relay_task.abort();
+        gw_task.abort();
     }
 }

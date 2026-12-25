@@ -1383,6 +1383,15 @@ pub struct RelayMuxStream {
     write_closed: AtomicBool,
 }
 
+impl RelayMuxStream {
+    /// Triggers an immediate channel-0 Ping probe on the underlying mux so a half-open
+    /// transport is marked dead within `RELAY_MUX_REPROBE_GRACE` instead of waiting out
+    /// `RELAY_MUX_SILENCE_LIMIT`.
+    pub fn probe_liveness_now(&self) {
+        self.mux.probe_liveness_now();
+    }
+}
+
 impl Drop for RelayMuxStream {
     fn drop(&mut self) {
         if !self.write_closed.swap(true, Ordering::AcqRel) {

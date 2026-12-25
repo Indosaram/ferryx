@@ -959,3 +959,162 @@ async fn evict_dead_slot_requires_exact_slot_id_and_returns_recorded_direct_epoc
         Some(Some(20))
     );
 }
+
+#[tokio::test]
+async fn detached_dial_survives_leader_timeout_and_delivers_mux_to_waiter() {
+    let registry = Arc::new(Mutex::new(Registry::new()));
+    let dials = Arc::new(AtomicUsize::new(0));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let key = MuxKey {
+        host_id: "host-detached-dial".into(),
+        generation: 1,
+    };
+
+    // Leader starts the shared single-flight dial but times out after 20 ms.
+    let leader_result = tokio::time::timeout(
+        Duration::from_millis(20),
+        open_channel_detached_in_epoch(
+            RegistryRef::Local(Arc::clone(&registry)),
+            key.clone(),
+            true,
+            None,
+            {
+                let dials = Arc::clone(&dials);
+                let started = Arc::clone(&started);
+                let release = Arc::clone(&release);
+                move || async move {
+                    dials.fetch_add(1, Ordering::SeqCst);
+                    started.notify_one();
+                    release.notified().await;
+                    let (mux, _srv) = make_mux_pair().await;
+                    Ok((mux, AttachPath::Relay, None))
+                }
+            },
+        ),
+    )
+    .await;
+    assert!(
+        leader_result.is_err(),
+        "leader must time out on its own wait"
+    );
+    assert_eq!(dials.load(Ordering::SeqCst), 1);
+
+    // Waiter joins the still-running detached dial, which must not have been aborted.
+    let waiter = tokio::spawn({
+        let registry = Arc::clone(&registry);
+        let key = key.clone();
+        let dials = Arc::clone(&dials);
+        async move {
+            open_channel_detached_in_epoch(
+                RegistryRef::Local(registry),
+                key,
+                true,
+                None,
+                move || {
+                    dials.fetch_add(1, Ordering::SeqCst);
+                    async { unreachable!("waiter must coalesce onto the surviving detached dial") }
+                },
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    release.notify_one();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("waiter completes once detached dial settles")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        OpenChannelOutcome::Stream {
+            path: AttachPath::Relay,
+            reused: false,
+            ..
+        }
+    ));
+    assert_eq!(dials.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn probe_slot_liveness_targets_only_matching_live_slot() {
+    let registry = Arc::new(Mutex::new(Registry::new()));
+    let key = MuxKey {
+        host_id: "host-probe-slot".into(),
+        generation: 1,
+    };
+
+    let machine = random_attach_identity();
+    let dev_secret = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let server_task = tokio::spawn({
+        let machine = machine.clone();
+        async move {
+            let SessionTransport::Attached { mut secure, .. } =
+                establish_session(server_io, true, Some(&machine), "m1", "s1", "1", |_| true)
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected attached")
+            };
+            let hello = secure.recv_frame().await.unwrap();
+            assert_eq!(hello.as_slice(), RELAY_MUX_HELLO);
+            secure
+                .send_frame(crate::remote::relay_mux::RELAY_MUX_HELLO_OK)
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        }
+    });
+    let init =
+        AttachInitiator::new(&dev_secret.to_bytes(), &machine.public_key, "m1", "s1", "1").unwrap();
+    let (client_secure, _) = init.connect(client_io).await.unwrap();
+    let silent_mux = RelayMuxClient::handshake(
+        client_secure,
+        Duration::from_secs(30),
+        Duration::from_millis(240),
+    )
+    .await
+    .unwrap();
+    let mux_ref = Arc::clone(&silent_mux);
+
+    let OpenChannelOutcome::Stream { slot_id, .. } =
+        open_channel_in_inner_epoch(&registry, key.clone(), true, None, || async move {
+            Ok((silent_mux, AttachPath::Relay, None))
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected stream");
+    };
+
+    assert!(!probe_slot_liveness_in(
+        &registry,
+        &key.host_id,
+        key.generation,
+        slot_id + 1
+    ));
+    assert!(probe_slot_liveness_in(
+        &registry,
+        &key.host_id,
+        key.generation,
+        slot_id
+    ));
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while mux_ref.is_live() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("matching slot probe must mark silent mux dead within reprobe grace");
+    assert!(!probe_slot_liveness_in(
+        &registry,
+        &key.host_id,
+        key.generation,
+        slot_id
+    ));
+    server_task.abort();
+}

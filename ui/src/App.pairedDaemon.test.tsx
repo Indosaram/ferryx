@@ -385,6 +385,58 @@ describe("App paired desktop shell", () => {
     );
   });
 
+  it("shows connecting/opening status while a paired terminal spawns and offers Retry on failure", async () => {
+    remoteHostStore.setState(s => ({
+      ...s,
+      nativeStatus: "ready",
+      machineFeaturesEnabled: true,
+      hosts: {
+        "host-a": {
+          hostId: "host-a",
+          name: "Host A",
+          displayName: "Host A",
+          address: "127.0.0.1",
+          transport: "relay",
+          online: true,
+          authStatus: "paired",
+          grantScope: "machine",
+          generation: "1",
+          machineId: "m-1",
+        },
+      },
+    }));
+    seed([paired], paired.workspaceId);
+    await mount();
+
+    let rejectSpawn!: (error: unknown) => void;
+    native.spawnTerminalDetailed.mockImplementationOnce(
+      () => new Promise((_resolve, reject) => { rejectSpawn = reject; }),
+    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Select paired worktree" }));
+    });
+
+    const pendingStatus = screen.getByTestId("paired-workspace-status");
+    expect(pendingStatus).toHaveAttribute("aria-busy", "true");
+    expect(pendingStatus).toHaveTextContent("Opening terminal...");
+
+    await act(async () => {
+      rejectSpawn({ code: "TIMEOUT", message: "Relay timed out", details: {} });
+      await Promise.resolve();
+    });
+
+    const errorStatus = screen.getByTestId("paired-workspace-status");
+    expect(errorStatus).toHaveAttribute("aria-busy", "false");
+    expect(errorStatus).toHaveTextContent("Could not connect to Host A");
+    expect(errorStatus).toHaveTextContent("TIMEOUT: Relay timed out");
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Retry connection" }));
+    });
+    expect(native.spawnTerminalDetailed).toHaveBeenCalledTimes(2);
+    expect(screen.queryByTestId("paired-workspace-status")).not.toBeInTheDocument();
+  });
+
   describe("chat on paired panes", () => {
     const claude = { name: "claude", command: "claude", args: "" };
     function readyHostA() {
