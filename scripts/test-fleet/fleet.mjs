@@ -529,6 +529,21 @@ git clone -q https://github.com/${REPO}.git "$HOME/code/ferryx"; cd "$HOME/code/
 . scripts/farm-test/lib.sh; ensure_rustup; ensure_bun; ensure_zig 0.17.0
 `;
 
+const stopped = new WeakSet();
+
+// Ends a host run: the whole process group, because bash runs build-remote.sh's trap, which releases
+// the host claim, only once the ssh in its foreground is gone. Once, so that the trap is left alone.
+function stopHost(p) {
+  if (stopped.has(p)) return;
+  stopped.add(p);
+  try {
+    process.kill(-p.pid, "SIGTERM");
+  } catch (e) {
+    // Already gone; macOS answers EPERM for a group that has only zombies left.
+    if (e.code !== "ESRCH" && e.code !== "EPERM") throw e;
+  }
+}
+
 export async function onHost(batch, ctx, slug, xeno = false, signal) {
   const work = batch[0].kind === "shard" ? { shards: ctx.shards, index: batch.map(j => j.index) } : { jobs: batch };
   const script = hostScript({ sha: ctx.sha, slug, ...work });
@@ -543,9 +558,9 @@ export async function onHost(batch, ctx, slug, xeno = false, signal) {
     writeFileSync(join(project, "fleet.sh"), xenoSetup(ctx.sha) + script);
     argv = ["box", "exec", "--path", project, "--project", "ferryx-fleet", "--platform", "ios", "--no-secrets", "--no-session", "--no-save", "--timeout", "120", "--", "bash", "fleet.sh"];
   }
-  const p = Bun.spawn(["bash", "-c", 'exec "$@" >"$0" 2>&1', log, ...argv], { env: hostEnv(childEnv) });
+  const p = Bun.spawn(["bash", "-c", 'exec "$@" >"$0" 2>&1', log, ...argv], { env: hostEnv(childEnv), detached: true });
   ctx.procs?.add(p);
-  signal?.addEventListener("abort", () => p.kill("SIGTERM"), { once: true });
+  signal?.addEventListener("abort", () => stopHost(p), { once: true });
   const code = await p.exited, text = readFileSync(log, "utf8");
   ctx.procs?.delete(p);
   const reports = [...text.matchAll(/^FLEET_RESULT (\S+)/gm)].map(m => shardResult(unpack(m[1])));
@@ -712,8 +727,11 @@ async function main() {
   };
   // Stops what is still out there: on a signal, and at the end for lanes given up on.
   const halt = async (signal, limit) => {
-    for (const p of ctx.procs) p.kill("SIGTERM");
+    const hosts = [...ctx.procs];
+    hosts.forEach(stopHost);
     ctx.signals.emit(signal, signal);
+    // Releasing a claim is quick, but it may also have a codespace to stop.
+    await Promise.race([Promise.all(hosts.map(p => p.exited)), Bun.sleep(60_000)]);
     await Promise.allSettled(ctx.sandboxRuns);
     return cancelRuns(ctx, limit);
   };

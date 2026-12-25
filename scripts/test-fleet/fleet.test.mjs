@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
-import { resolve } from "node:path";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { featureFlag } from "../lib/crate-features.mjs";
-import { cancelRuns, dispatch, failedTests, jobList, select, verdict } from "./fleet.mjs";
+import { cancelRuns, dispatch, failedTests, jobList, onHost, select, verdict } from "./fleet.mjs";
 import { cargoStack, inside, integrationTargets } from "./shard.mjs";
 
 const SHA = "a".repeat(40);
@@ -380,6 +382,28 @@ test("runs that GitHub does not let us cancel are named instead of waited for", 
   const list = async () => [{ ...run, status: asked.length ? "completed" : "in_progress" }];
   expect(await stop(list, async (...a) => asked.push(a.join(" ")))).toEqual([]);
   expect(asked).toEqual(["POST /actions/runs/7/cancel"]);
+});
+
+test("giving up on a host ends the ssh its script waits for, so that the script's trap runs", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fleet-host-")), path = process.env.PATH;
+  try {
+    // Stands for build-remote.sh: a trap, and a child in the foreground that never ends by itself.
+    writeFileSync(join(dir, "box"), `#!/usr/bin/env bash\ntrap 'echo released; exit 143' TERM\n: >'${dir}/ready'\ntail -f /dev/null\n`);
+    chmodSync(join(dir, "box"), 0o755);
+    process.env.PATH = `${dir}:${path}`;
+    const ready = new Promise(resolve => {
+      const watcher = watch(dir, () => existsSync(join(dir, "ready")) && (watcher.close(), resolve()));
+    });
+    const abort = new AbortController();
+    const done = onHost([{ id: "fmt", kind: "cmd", group: "fmt", cmd: "true" }], { sha: SHA, os: "darwin", dir }, "slug", true, abort.signal);
+    await ready;
+    abort.abort();
+    expect(await done).toEqual([]);
+    expect(readFileSync(join(dir, "host-slug.log"), "utf8")).toContain("released");
+  } finally {
+    process.env.PATH = path;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("a build output outside the checkout is recognised, so that it is copied before packing", () => {
