@@ -270,8 +270,9 @@ struct FakeBox {
 }
 
 impl FakeBox {
-    async fn start(upstream: std::net::SocketAddr) -> Self {
-        let rule = format!("TOKEN@bound.test:{}=echo {SECRET}", upstream.port());
+    /// `host` is how the binding names `upstream`.
+    async fn start(upstream: std::net::SocketAddr, host: &str) -> Self {
+        let rule = format!("TOKEN@{host}:{}=echo {SECRET}", upstream.port());
         let credential = Credential::new(
             parse_inject_command(&rule).unwrap(),
             Duration::from_secs(600),
@@ -333,7 +334,7 @@ impl FakeBox {
 async fn a_forged_open_is_refused_and_a_flood_ends_the_session() {
     let (_listener, address) = listener().await;
     let port = address.port();
-    let mut fake = FakeBox::start(address).await;
+    let mut fake = FakeBox::start(address, "bound.test").await;
     let targets = [
         ("127.0.0.1", port),
         ("localhost", port),
@@ -357,6 +358,19 @@ async fn a_forged_open_is_refused_and_a_flood_ends_the_session() {
     assert!(error.contains("window"), "{error}");
 }
 
+#[tokio::test]
+async fn a_plain_request_from_the_box_never_makes_the_upstream_call_cleartext() {
+    let (listener, address) = listener().await;
+    let mut fake = FakeBox::start(address, "bound.test").await;
+    assert_eq!(fake.open(16, "bound.test", address.port()).await, OPENED);
+    let request = b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    fake.send(DATA, 16, request).await;
+    let accepted = tokio::time::timeout(Duration::from_secs(60), listener.accept());
+    let (mut upstream, _) = accepted.await.expect("an upstream call").unwrap();
+    // A TLS handshake record, not the start of an HTTP request.
+    assert_eq!(upstream.read_u8().await.unwrap(), 0x16);
+}
+
 async fn answer(mut stream: TcpStream) {
     let head = request_head(&mut stream).await;
     let body = if head.starts_with("GET /large") {
@@ -377,7 +391,7 @@ async fn a_stalled_stream_does_not_block_another() {
             tokio::spawn(answer(stream));
         }
     });
-    let mut fake = FakeBox::start(address).await;
+    let mut fake = FakeBox::start(address, "http://bound.test").await;
     let request =
         |path: &str| format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
     assert_eq!(fake.open(20, "bound.test", address.port()).await, OPENED);

@@ -13,6 +13,8 @@ use zeroize::Zeroizing;
 const HOST_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 /// Below this, redacting the value from replies would damage unrelated text.
 const MIN_SECRET_LEN: usize = 8;
+/// Marks a binding whose upstream really speaks plain HTTP.
+const CLEARTEXT: &str = "http://";
 /// Re-resolve this long before a stated expiry, so a request never leaves with a dying token.
 const EXPIRY_MARGIN: Duration = Duration::from_secs(30);
 
@@ -45,22 +47,35 @@ impl Injection {
     }
 }
 
-/// `host`, `*.host`, or either with `:port`. Without a port only HTTPS on 443 matches.
+/// `host`, `*.host`, or either with `:port`; without a port, 443. The upstream is called over HTTPS
+/// on every port unless the operator wrote `http://` in front (then the default port is 80).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostPattern {
+    pub tls: bool,
     pub host: String,
     pub port: u16,
 }
 
+impl std::fmt::Display for HostPattern {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let scheme = if self.tls { "https" } else { "http" };
+        write!(f, "{scheme}://{}:{}", self.host, self.port)
+    }
+}
+
 impl HostPattern {
     fn parse(text: &str) -> Result<Self, String> {
-        let (host, port) = match text.rsplit_once(':') {
+        let (tls, target) = match text.strip_prefix(CLEARTEXT) {
+            Some(target) => (false, target),
+            None => (true, text),
+        };
+        let (host, port) = match target.rsplit_once(':') {
             Some((host, port)) => (
                 host,
                 port.parse()
                     .map_err(|_| format!("invalid port in `{text}`"))?,
             ),
-            None => (text, 443),
+            None => (target, if tls { 443 } else { 80 }),
         };
         let name = host.strip_prefix("*.").unwrap_or(host);
         let valid = !name.is_empty()
@@ -72,6 +87,7 @@ impl HostPattern {
             return Err(format!("invalid host `{text}`"));
         }
         Ok(Self {
+            tls,
             host: host.to_ascii_lowercase(),
             port,
         })
@@ -159,6 +175,7 @@ fn preset(name: &str) -> Option<SecretSpec> {
             .into_iter()
             .map(|(host, injection)| {
                 let pattern = HostPattern {
+                    tls: true,
                     host: host.into(),
                     port: 443,
                 };
@@ -195,7 +212,7 @@ pub fn parse_secret(text: &str) -> Result<SecretSpec, String> {
     Ok(spec)
 }
 
-/// `--inject ENV@host[:port][,host...][:<shape>]`: the value of this process's own `ENV`.
+/// `--inject ENV@[http://]host[:port][,host...][:<shape>]`: the value of this process's own `ENV`.
 pub fn parse_inject(text: &str) -> Result<SecretSpec, String> {
     let env = text.split('@').next().unwrap_or_default().to_string();
     parse_target(text, Source::HostEnv(env))
@@ -218,8 +235,9 @@ pub fn parse_inject_command(text: &str) -> Result<SecretSpec, String> {
     parse_target(target, Source::HostCommand(argv))
 }
 
-/// `ENV@host[:port][,host[:port]...][:shape]`, where shape is `Header[:Prefix]`,
-/// `basic[:user]` or `query:<name>`. The default is `Authorization: Bearer <value>`.
+/// `ENV@host[:port][,host[:port]...][:shape]`, where any host may start with `http://` and shape is
+/// `Header[:Prefix]`, `basic[:user]` or `query:<name>`. The default is
+/// `Authorization: Bearer <value>`.
 fn parse_target(text: &str, source: Source) -> Result<SecretSpec, String> {
     let (env, rest) = text
         .split_once('@')
@@ -235,8 +253,13 @@ fn parse_target(text: &str, source: Source) -> Result<SecretSpec, String> {
         Some((hosts, last)) => (hosts.split(',').collect(), last),
         None => (Vec::new(), rest),
     };
+    // The marker's own colon does not separate a port or a shape.
+    let (marker, last) = match last.strip_prefix(CLEARTEXT) {
+        Some(last) => (CLEARTEXT, last),
+        None => ("", last),
+    };
     let mut parts = last.splitn(2, ':');
-    let mut last_host = parts.next().unwrap_or_default().to_string();
+    let mut last_host = format!("{marker}{}", parts.next().unwrap_or_default());
     let mut shape = parts.next();
     if let Some(text) = shape {
         let (head, tail) = match text.split_once(':') {
@@ -319,12 +342,11 @@ impl Credential {
         })
     }
 
-    pub fn injection_for(&self, host: &str, port: u16) -> Option<&Injection> {
+    pub fn rule_for(&self, host: &str, port: u16) -> Option<&(HostPattern, Injection)> {
         self.spec
             .rules
             .iter()
             .find(|(pattern, _)| pattern.matches(host, port))
-            .map(|(_, injection)| injection)
     }
 
     /// Whether a rejected value can be replaced without asking the owner again.
@@ -439,11 +461,14 @@ async fn vault_item(
     use crate::daemon::protocol::{DaemonRequest, DaemonResponse};
     let shapes: Vec<String> = spec.rules.iter().map(|(_, how)| how.describe()).collect();
     let hosts: Vec<&str> = spec.rules.iter().map(|(at, _)| at.host.as_str()).collect();
+    let targets: Vec<String> = spec.rules.iter().map(|(at, _)| at.to_string()).collect();
     let op = serde_json::json!({
         "method": "cloud.run_secret",
         "params": {
             "item": item,
+            // A daemon older than `targets` reads only `hosts`.
             "hosts": hosts,
+            "targets": targets,
             "injection": shapes.join(", "),
             "ttl_seconds": ttl.as_secs(),
         },
@@ -482,9 +507,29 @@ mod tests {
             prefix: "Token ".into(),
         };
         assert_eq!(spec.rules[1].1, header);
+        let mixed = parse_inject("T@http://a.example,*.b.example:8443,http://c.example:81:X-Key");
+        let targets: Vec<String> = mixed
+            .unwrap()
+            .rules
+            .iter()
+            .map(|(at, _)| at.to_string())
+            .collect();
+        assert_eq!(
+            targets,
+            [
+                "http://a.example:80",
+                "https://*.b.example:8443",
+                "http://c.example:81"
+            ]
+        );
         let shape = |text: &str| parse_inject(text).unwrap().rules[0].1.clone();
         assert_eq!(shape("T@h.example"), bearer());
         assert_eq!(shape("T@h.example:80"), bearer());
+        assert_eq!(shape("T@http://h.example"), bearer());
+        assert_eq!(
+            shape("T@http://h.example:basic:me"),
+            Injection::Basic { user: "me".into() }
+        );
         assert_eq!(
             shape("T@h.example:basic:me"),
             Injection::Basic { user: "me".into() }
@@ -499,6 +544,8 @@ mod tests {
             "1T@h",
             "T@",
             "T@h/x",
+            "T@http://",
+            "T@https://h",
             "T@*.",
             "T@h:query",
             "T@h:bad name",

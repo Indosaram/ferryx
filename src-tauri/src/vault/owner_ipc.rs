@@ -1272,6 +1272,9 @@ fn dispatch_cloud_secrets(
             struct Params {
                 item: String,
                 hosts: Vec<String>,
+                /// Scheme, host and port of each binding. An older CLI sends only `hosts`.
+                #[serde(default)]
+                targets: Vec<String>,
                 injection: String,
                 ttl_seconds: u64,
             }
@@ -1285,7 +1288,11 @@ fn dispatch_cloud_secrets(
                 presence,
                 &cloud_run_secret::RunSecretRequest {
                     item: params.item,
-                    hosts: params.hosts,
+                    targets: if params.targets.is_empty() {
+                        params.hosts
+                    } else {
+                        params.targets
+                    },
                     injection: params.injection,
                     ttl: std::time::Duration::from_secs(params.ttl_seconds),
                 },

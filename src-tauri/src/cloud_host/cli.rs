@@ -227,7 +227,8 @@ reconcile                (the reaper entry calls this every 5 minutes)\n\
 --inject ENV@host[:port][,host][:<shape>]            (value of ENV on this host)\n  \
 --inject-cmd ENV@host[:port][,host][:<shape>]=<cmd>  (output of a command on this host)\n  \
 --base-url                                           (also point SDK base URLs at the proxy)\n  \
-<shape>: <Header>[:<prefix>] | basic[:<user>] | query:<name>; default Authorization: Bearer";
+<shape>: <Header>[:<prefix>] | basic[:<user>] | query:<name>; default Authorization: Bearer\n  \
+a host is called over HTTPS on every port; write http://host[:port] only for a service without TLS";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloudCliCommand {

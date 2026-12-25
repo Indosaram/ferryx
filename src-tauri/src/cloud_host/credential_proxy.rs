@@ -145,7 +145,23 @@ impl CredentialProxy {
     pub fn binds(&self, host: &str, port: u16) -> bool {
         self.credentials
             .iter()
-            .any(|credential| credential.injection_for(host, port).is_some())
+            .any(|credential| credential.rule_for(host, port).is_some())
+    }
+
+    /// How the upstream is called. Only the operator's bindings decide: the box is not trusted, and
+    /// a request in clear text would show the credential to the network. When bindings of one
+    /// target disagree, HTTPS wins.
+    fn scheme(&self, host: &str, port: u16) -> &'static str {
+        let cleartext = self
+            .credentials
+            .iter()
+            .filter_map(|credential| credential.rule_for(host, port))
+            .all(|(at, _)| !at.tls);
+        if cleartext {
+            "http"
+        } else {
+            "https"
+        }
     }
 
     /// Serve one connection the box opened to `host:port`. The caller has checked [`Self::binds`].
@@ -160,8 +176,8 @@ impl CredentialProxy {
             Ok(head) => head[0] == 0x16,
             Err(error) => return Err(error.to_string()),
         };
-        // Base-URL mode sends plain HTTP inside the tunnel for an HTTPS upstream on 443.
-        let scheme = if tls || port == 443 { "https" } else { "http" };
+        // The box side may be plain HTTP inside the tunnel (base-URL mode) for an HTTPS upstream.
+        let scheme = self.scheme(host, port);
         let target = Arc::new(Target {
             host: host.to_string(),
             port,
@@ -302,7 +318,7 @@ impl CredentialProxy {
         let mut used = Vec::new();
         for fill in [false, true] {
             for (index, credential) in self.credentials.iter().enumerate() {
-                let Some(how) = credential.injection_for(&target.host, target.port) else {
+                let Some((_, how)) = credential.rule_for(&target.host, target.port) else {
                     continue;
                 };
                 let done = used.iter().any(|(seen, _)| *seen == index);
