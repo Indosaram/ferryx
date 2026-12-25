@@ -620,9 +620,10 @@ pub(crate) async fn read_hosted_bot() -> HostedBot {
 }
 
 pub(super) async fn read_hosted_bot_for_home(home: Option<std::path::PathBuf>) -> HostedBot {
-    let read =
-        ferryx_foundation::blocking::run_blocking(move || Ok(read_hosted_bots_and_primary_in(home.as_deref())))
-            .await;
+    let read = ferryx_foundation::blocking::run_blocking(move || {
+        Ok(read_hosted_bots_and_primary_in(home.as_deref()))
+    })
+    .await;
     let (hosted, bots) = match read {
         Ok(pair) => pair,
         Err(error) => {

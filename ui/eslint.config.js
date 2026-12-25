@@ -5,6 +5,7 @@ import ferryxPlugin from "./eslint-rules/ferryx-rules.js";
 
 const VERIFIED_RAW_FETCH_ALLOWLIST = [
   "**/*.test.{ts,tsx}",
+  "**/*.check.{ts,tsx}",
   "src/components/automations/cronClient.ts",
   "src/remote/remoteClient.ts",
   "src/remote/relayE2E.ts",

@@ -662,6 +662,8 @@ mod bot_spawn_carry_tests {
             "tokio::task::spawn(",
             "tokio::task::spawn_blocking(",
             "tokio::task::spawn_local(",
+            "ferryx_foundation::task::spawn(",
+            "ferryx_foundation::task::spawn_blocking(",
             "std::thread::spawn(",
         ] {
             for (at, _) in text.match_indices(call) {
