@@ -38,7 +38,7 @@ const VIEW = {
     { id: "h2", label: "Beta", available: false, unavailableReason: "not signed in", models: [] },
   ],
   harnessError: null,
-  core: { core: null, fallback: null },
+  core: { core: null, coreModel: null, fallback: null, fallbackModel: null, state: "none", reason: null },
   limits: [],
   projects: [],
   ruleActions: ["merge"],
@@ -79,8 +79,43 @@ describe("OrchestrationPanel", () => {
     ]);
     fireEvent.change(core, { target: { value: "h1" } });
     await waitFor(() =>
-      expect(request.mock.calls.at(-1)?.[0].payload).toEqual({ op: "setCore", core: "h1", fallback: null }),
+      expect(request.mock.calls.at(-1)?.[0].payload).toEqual({ op: "setCore", core: "h1", coreModel: null, fallback: null, fallbackModel: null }),
     );
+  });
+
+  const chosen = { ...VIEW.core, core: "h1", coreModel: "m1", state: "running" };
+  const withModels = { ...VIEW, harnesses: [{ ...VIEW.harnesses[0], models: ["m1", "m2"] }, VIEW.harnesses[1]], core: chosen };
+
+  it("offers the chosen harness's models and clears the model with the harness", async () => {
+    const { client, request } = clientAnswering(() => ok(withModels));
+    render(<OrchestrationPanel client={client} changed={0} surface="desktop" />);
+
+    const model = (await screen.findByLabelText("Core model")) as HTMLSelectElement;
+    expect(Array.from(model.options, (option) => option.value)).toEqual(["", "m1", "m2"]);
+    fireEvent.change(model, { target: { value: "m2" } });
+    await waitFor(() => expect(request.mock.calls.at(-1)?.[0].payload).toMatchObject({ core: "h1", coreModel: "m2" }));
+    await waitFor(() => expect((screen.getByLabelText("Core") as HTMLSelectElement).disabled).toBe(false));
+    fireEvent.change(screen.getByLabelText("Core"), { target: { value: "h2" } });
+    await waitFor(() => expect(request.mock.calls.at(-1)?.[0].payload).toMatchObject({ core: "h2", coreModel: null }));
+  });
+
+  it("takes a typed model id when the harness reports none", async () => {
+    const { client, request } = clientAnswering(() => ok({ ...VIEW, core: { ...chosen, coreModel: null } }));
+    render(<OrchestrationPanel client={client} changed={0} surface="phone" />);
+
+    fireEvent.change(await screen.findByLabelText("Core model"), { target: { value: " custom " } });
+    fireEvent.click(screen.getByRole("button", { name: "Save Core model" }));
+    await waitFor(() => expect(request.mock.calls.at(-1)?.[0].payload).toMatchObject({ core: "h1", coreModel: "custom" }));
+  });
+
+  it.each(["none", "running", "fallback", "stopped"])("shows the %s core state", async (state) => {
+    const reason = state === "fallback" || state === "stopped" ? "quota exhausted" : null;
+    const { client } = clientAnswering(() => ok({ ...VIEW, core: { ...chosen, fallback: "h2", state, reason } }));
+    render(<OrchestrationPanel client={client} changed={0} surface="desktop" />);
+
+    const line = await screen.findByTestId("orchestration-core");
+    expect(line.getAttribute("data-state")).toBe(state);
+    if (reason) expect(line.textContent).toContain(reason);
   });
 
   it("stops everything and offers resume from the hub's answer", async () => {

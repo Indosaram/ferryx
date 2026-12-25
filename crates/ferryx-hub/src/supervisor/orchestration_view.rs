@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
 use super::autonomy_rules::{self, Action, Decision};
-use super::core_agent::{self, CoreChoice, CoreSettings};
+use super::core_agent::{self, CoreChoice, CoreSettings, CoreStatus, SupervisorCore};
 use super::orchestration::HarnessInfo;
 use super::usage_limits::{self, Scope};
 use crate::error::{HubError, Result};
@@ -21,12 +21,17 @@ const MAX_PARENTS: i64 = 30;
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "op")]
 pub enum OwnerChange {
-    #[serde(rename = "setCore")]
+    #[serde(rename = "setCore", rename_all = "camelCase")]
     Core {
         #[serde(default)]
         core: Option<String>,
+        /// `None` is the harness's own default model, here and for the fallback.
+        #[serde(default)]
+        core_model: Option<String>,
         #[serde(default)]
         fallback: Option<String>,
+        #[serde(default)]
+        fallback_model: Option<String>,
     },
     #[serde(rename = "setLimit", rename_all = "camelCase")]
     Limit {
@@ -65,7 +70,12 @@ fn registered<'a>(harnesses: &'a [HarnessInfo], id: &str) -> Result<&'a HarnessI
 /// be available.
 pub async fn apply(pool: &SqlitePool, change: OwnerChange, harnesses: &[HarnessInfo]) -> Result<()> {
     match change {
-        OwnerChange::Core { core, fallback } => {
+        OwnerChange::Core {
+            core,
+            core_model,
+            fallback,
+            fallback_model,
+        } => {
             let core = core.ok_or_else(|| HubError::config("choose a core harness"))?;
             if fallback.as_ref() == Some(&core) {
                 return Err(HubError::config("the fallback core must differ from the core"));
@@ -75,22 +85,27 @@ pub async fn apply(pool: &SqlitePool, change: OwnerChange, harnesses: &[HarnessI
                 Some(settings) => (Some(settings.core), settings.fallback),
                 None => (None, None),
             };
-            // A harness already chosen keeps its model and stays choosable while unavailable.
-            let choose = |id: String, was: Option<CoreChoice>| -> Result<CoreChoice> {
-                if let Some(was) = was.filter(|was| was.harness == id) {
-                    return Ok(was);
-                }
-                if !registered(harnesses, &id)?.available {
+            // A harness already chosen stays choosable while unavailable.
+            let choose = |id: String,
+                          model: Option<String>,
+                          was: Option<CoreChoice>|
+             -> Result<CoreChoice> {
+                let kept = was.is_some_and(|was| was.harness == id);
+                if !kept && !registered(harnesses, &id)?.available {
                     return Err(HubError::config(format!("harness {id} is not available")));
                 }
                 Ok(CoreChoice {
                     harness: id,
-                    model: None,
+                    model: model
+                        .map(|model| model.trim().to_owned())
+                        .filter(|model| !model.is_empty()),
                 })
             };
             let settings = CoreSettings {
-                core: choose(core, was_core)?,
-                fallback: fallback.map(|id| choose(id, was_fallback)).transpose()?,
+                core: choose(core, core_model, was_core)?,
+                fallback: fallback
+                    .map(|id| choose(id, fallback_model, was_fallback))
+                    .transpose()?,
             };
             core_agent::save_settings(pool, &settings).await?;
         }
@@ -296,6 +311,34 @@ async fn parents(pool: &SqlitePool) -> Result<Vec<Value>> {
     Ok(parents)
 }
 
+/// Whether the core can take a turn: `none` (none configured), `running`, `fallback` (the core
+/// cannot run and the fallback can) or `stopped`, with why the core cannot run. `status` is the
+/// installed core's answer; `None` when this hub runs none.
+fn live_core(
+    settings: Option<&CoreSettings>,
+    status: Option<std::result::Result<CoreStatus, String>>,
+    harnesses: &[HarnessInfo],
+) -> (&'static str, Option<String>) {
+    if settings.is_none() {
+        return ("none", None);
+    }
+    let status = match status {
+        Some(Ok(status)) => status,
+        Some(Err(error)) => return ("stopped", Some(error)),
+        None => return ("stopped", Some("the core is not running in this hub".to_owned())),
+    };
+    if status.available {
+        return ("running", None);
+    }
+    let fallback_ready = status.fallback.is_some_and(|id| {
+        harnesses
+            .iter()
+            .any(|harness| harness.id == id && harness.available)
+    });
+    let state = if fallback_ready { "fallback" } else { "stopped" };
+    (state, status.reason)
+}
+
 /// The whole orchestration view (camelCase). `harnesses` is the agent host's answer, or why it
 /// gave none.
 pub async fn view(
@@ -321,6 +364,11 @@ pub async fn view(
     let day_limit = usage_limits::limit(pool, Scope::Day).await?;
     let tokens_today = usage_limits::used_today(pool, Utc::now()).await?;
     let core = core_agent::load_settings(pool).await?;
+    let status = match core_agent::installed() {
+        Some(installed) => Some(installed.status().await.map_err(|error| error.to_string())),
+        None => None,
+    };
+    let (core_state, core_reason) = live_core(core.as_ref(), status, &harnesses);
     let stopped_at: Option<String> =
         sqlx::query_scalar("SELECT stopped_at FROM supervisor_stop WHERE id = 1")
             .fetch_optional(pool)
@@ -331,9 +379,15 @@ pub async fn view(
         "harnessError": harness_error,
         "core": {
             "core": core.as_ref().map(|settings| &settings.core.harness),
+            "coreModel": core.as_ref().and_then(|settings| settings.core.model.as_ref()),
             "fallback": core.as_ref()
                 .and_then(|settings| settings.fallback.as_ref())
                 .map(|choice| &choice.harness),
+            "fallbackModel": core.as_ref()
+                .and_then(|settings| settings.fallback.as_ref())
+                .and_then(|choice| choice.model.as_ref()),
+            "state": core_state,
+            "reason": core_reason,
         },
         "limits": limits.into_iter().map(|(harness, account, max)| json!({
             "harnessId": harness, "accountId": account, "maxRunning": max,
@@ -496,10 +550,63 @@ mod tests {
         ] {
             let change = OwnerChange::Core {
                 core: core.map(Into::into),
+                core_model: None,
                 fallback: fallback.map(Into::into),
+                fallback_model: None,
             };
             assert!(apply(&pool, change, &harnesses).await.is_err());
         }
         assert_eq!(core_agent::load_settings(&pool).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn saves_the_models_and_drops_a_blank_one() {
+        let pool = fixture().await;
+        let harnesses = [harness("a", true), harness("b", true)];
+        let change = serde_json::from_value::<OwnerChange>(json!({
+            "op": "setCore", "core": "a", "coreModel": " m1 ", "fallback": "b", "fallbackModel": " ",
+        }))
+        .unwrap();
+        apply(&pool, change, &harnesses).await.unwrap();
+
+        let saved = core_agent::load_settings(&pool).await.unwrap().unwrap();
+        assert_eq!(saved.core.model.as_deref(), Some("m1"));
+        assert_eq!(saved.fallback.unwrap().model, None);
+    }
+
+    #[test]
+    fn reports_the_live_core_state() {
+        let choice = |id: &str| CoreChoice {
+            harness: id.into(),
+            model: None,
+        };
+        let settings = CoreSettings {
+            core: choice("a"),
+            fallback: Some(choice("b")),
+        };
+        let status = |available: bool| {
+            Some(Ok(CoreStatus {
+                harness: Some("a".into()),
+                available,
+                reason: (!available).then(|| "down".to_owned()),
+                fallback: Some("b".into()),
+            }))
+        };
+        let ready = [harness("b", true)];
+
+        assert_eq!(live_core(None, None, &ready), ("none", None));
+        assert_eq!(
+            live_core(Some(&settings), status(true), &ready),
+            ("running", None)
+        );
+        assert_eq!(
+            live_core(Some(&settings), status(false), &ready),
+            ("fallback", Some("down".into()))
+        );
+        assert_eq!(
+            live_core(Some(&settings), status(false), &[]),
+            ("stopped", Some("down".into()))
+        );
+        assert_eq!(live_core(Some(&settings), None, &ready).0, "stopped");
     }
 }
