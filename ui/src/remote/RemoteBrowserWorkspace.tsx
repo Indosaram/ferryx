@@ -207,7 +207,7 @@ export const RemoteBrowserWorkspace: React.FC<RemoteBrowserWorkspaceProps> = ({
   const handlePointClick = (point: RemoteBrowserPointClickEvent) => {
     if (!canPointClick || !pointClickEnabled) return;
     // Text typed before a click belongs to the old field, text typed after it to the clicked one.
-    if (directInput) return inputQueue.run(async () => ((await takeControl()) ? clickPoint(point) : undefined));
+    if (directInput) return inputQueue.run(async () => ((await takeControl()) ? clickPoint(onLatestFrame(point)) : undefined));
     if (driver.driverState === "driving") return clickPoint(point);
   };
   const supportsInput = ["scroll", "insertText"].every((command) => hello?.supportedCommands?.includes(command));
@@ -218,6 +218,22 @@ export const RemoteBrowserWorkspace: React.FC<RemoteBrowserWorkspaceProps> = ({
     const { driverState, claim } = driverRef.current;
     if (driverState === "viewing") await claim();
     return driverState === "viewing" || driverState === "driving";
+  };
+  const frameRef = useRef(frame);
+  frameRef.current = frame;
+  /**
+   * The host refuses a click on a frame older than the last one shown, and newer frames arrive while
+   * a click waits its turn. The same page in the same viewport may be named by its newest frame; a
+   * click on anything else keeps its own frame and is refused.
+   */
+  const onLatestFrame = (point: RemoteBrowserPointClickEvent): RemoteBrowserPointClickEvent => {
+    const latest = frameRef.current;
+    const samePage =
+      latest?.metadata.streamId === point.streamId &&
+      latest.metadata.browserInstanceId === point.browserInstanceId &&
+      latest.metadata.documentGeneration === point.documentGeneration &&
+      latest.metadata.viewportRevision === point.viewportRevision;
+    return samePage ? { ...point, seq: latest.seq, sequenceNumber: latest.seq } : point;
   };
   const [inputQueue] = useState(() =>
     createRemoteInputQueue(
