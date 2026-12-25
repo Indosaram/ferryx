@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, watch, writeF
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { featureFlag } from "../lib/crate-features.mjs";
-import { cancelRuns, dispatch, failedTests, jobList, onHost, select, verdict } from "./fleet.mjs";
+import { cancelRuns, dispatch, failedTests, jobList, jobResults, onHost, packScript, select, verdict } from "./fleet.mjs";
 import { cargoStack, inside, integrationTargets } from "./shard.mjs";
 
 const SHA = "a".repeat(40);
@@ -369,6 +369,21 @@ test("a job that failed once and then passed is listed as unstable, and still pa
   expect([v.problems, v.moves]).toEqual([[], []]);
   expect(v.unstable).toEqual(["UNSTABLE fmt: failed (mod::flaky) on g1, then passed on g2"]);
   expect(failedTests("test a::b ... ok\ntest a::c ... FAILED\n(fail) suite > name [1.23ms]\n")).toEqual(["a::c", "suite > name"]);
+});
+
+test("a stuck job of a pack is stopped by itself, and the jobs after it still run", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fleet-pack-"));
+  try {
+    // timeout -k 30 SEC bash -c CMD, without the wait.
+    writeFileSync(join(dir, "timeout"), `#!/bin/sh\n[ "$1 $2 $3" = "-k 30 7" ] || exit 1\ncase "$6" in *stuck*) exit 124;; esac\nshift 3\nexec "$@"\n`);
+    chmodSync(join(dir, "timeout"), 0o755);
+    const jobs = [{ id: "a", cmd: "echo stuck" }, { id: "b", cmd: "x='1 2'; [ \"$x\" = '1 2' ]" }, { id: "c", cmd: "set -e; false; true" }];
+    const r = Bun.spawnSync(["bash", "-c", `rc=0\n${packScript(jobs, 7)}`], { env: { ...process.env, PATH: `${dir}:${process.env.PATH}` } });
+    expect(r.exitCode).toBe(1);
+    expect(jobResults(r.stdout.toString()).map(j => [j.id, j.ok, j.failed])).toEqual([["a", false, ["stopped at its deadline"]], ["b", true, undefined], ["c", false, []]]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("runs that GitHub does not let us cancel are named instead of waited for", async () => {

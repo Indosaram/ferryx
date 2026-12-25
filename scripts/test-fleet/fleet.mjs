@@ -353,16 +353,20 @@ async function runLog(ctx, id) {
   return bytes ? new TextDecoder().decode(bytes).replaceAll("\r", "") : "";
 }
 
-// Several command jobs in one shell; each reports by itself, so one failure hides none of the rest.
-const packScript = jobs => [...jobs.map(j => `s=$SECONDS; r=0; (
-${j.cmd}
-) || r=$?; [ $r = 0 ] || rc=1; echo "FLEET_JOB ${j.id} exit=$r seconds=$((SECONDS - s)) machine=$(uname -n)"`), "exit $rc"].join("\n");
+// Several command jobs in one shell; each reports by itself, so one failure hides none of the rest,
+// and each may run for deadline seconds, so a stuck one does not hold up the rest. macOS has no
+// timeout command; there only the lane's deadline ends a stuck job.
+export const packScript = (jobs, deadline = LIMITS.linux.deadline) => [
+  `fleet_job() { if command -v timeout >/dev/null; then timeout -k 30 ${deadline} bash -c "$1"; else bash -c "$1"; fi </dev/null; }`,
+  ...jobs.map(j => `s=$SECONDS; r=0; fleet_job '${j.cmd.replaceAll("'", "'\\''")}' || r=$?; [ $r = 0 ] || rc=1; echo "FLEET_JOB ${j.id} exit=$r seconds=$((SECONDS - s)) machine=$(uname -n)"`),
+  "exit $rc",
+].join("\n");
 
 export function jobResults(text) {
   let from = 0;
   return [...text.matchAll(/FLEET_JOB (\S+) exit=(\d+) seconds=(\d+) machine=(\S+)/g)].map(m => {
     // A job's output is what the log holds since the previous job's line.
-    const failed = m[2] === "0" ? undefined : failedTests(text.slice(from, m.index));
+    const failed = m[2] === "0" ? undefined : [...(m[2] === "124" ? ["stopped at its deadline"] : []), ...failedTests(text.slice(from, m.index))];
     from = m.index + m[0].length;
     return { id: m[1], ok: m[2] === "0", machine: m[4], seconds: Number(m[3]), failed };
   });
@@ -374,7 +378,7 @@ export async function onGha(batch, ctx, alive, signal) {
   const bundle = `${PREFIX}/${ctx.tag}/fleet-${++ctx.seq}.tgz`;
   const cmd = job.kind === "build"
     ? `bun scripts/test-fleet/shard.mjs build --out fleet-out --bundle fleet.tgz && bun scripts/test-fleet/fleet.mjs put ${bundle} fleet.tgz`
-    : batch.length > 1 ? `rc=0\n${packScript(batch)}` : job.cmd;
+    : batch.length > 1 ? `rc=0\n${packScript(batch, ctx.deadline)}` : job.cmd;
   const name = batch.length > 1 ? `${job.id}+${batch.length - 1}` : job.id;
   const { id, ran } = await farmRun(ctx, { cmd: FIXTURES + cmd, no_preflight: true, job: name }, alive, signal);
   const log = await runLog(ctx, id);
@@ -457,9 +461,9 @@ async function onSandbox(provider, batch, ctx, alive) {
 // The submodule checkout the batch gate uses too.
 const SUBMODULE_LIB = readFileSync(join(import.meta.dir, "../lib/batch-setup.sh"), "utf8");
 
-export function hostScript({ sha, shards, index, slug, jobs }) {
+export function hostScript({ sha, shards, index, slug, jobs, deadline }) {
   const payload = jobs
-    ? packScript(jobs)
+    ? packScript(jobs, deadline)
     : `bun scripts/test-fleet/shard.mjs build --out fleet-out
 rc=0; FLEET_MACHINE="$(uname -n)" bun scripts/test-fleet/shard.mjs run --from fleet-out --shards ${shards} --index ${index.join(",")} --out fleet-results || rc=$?
 for f in fleet-results/shard-*.log; do [ -e "$f" ] || continue; n="$(basename "$f" .log)"; j="fleet-results/$n.json"; grep -q '"failed":\\[\\]' "$j" 2>/dev/null && grep -q '"complete":true' "$j" && continue; echo "FLEET_LOG $n $(gzip -c "$f" | base64 | tr -d '\\r\\n')"; done
@@ -546,7 +550,7 @@ function stopHost(p) {
 
 export async function onHost(batch, ctx, slug, xeno = false, signal) {
   const work = batch[0].kind === "shard" ? { shards: ctx.shards, index: batch.map(j => j.index) } : { jobs: batch };
-  const script = hostScript({ sha: ctx.sha, slug, ...work });
+  const script = hostScript({ sha: ctx.sha, slug, deadline: ctx.deadline, ...work });
   // Written as it runs, so a stuck host can be looked at.
   mkdirSync(ctx.dir, { recursive: true });
   const log = join(ctx.dir, `host-${slug}.log`);
@@ -670,7 +674,7 @@ async function main() {
   const jobs = select(jobList({ os: o.os, shards: o.shards, crates, gha: o.gha > 0, integration: o["integration-jobs"] }), o.only);
   const tag = `fleet-${Date.now().toString(36)}`, dir = join(homedir(), ".cache/test-fleet", tag);
   mkdirSync(join(dir, "results"), { recursive: true });
-  const ctx = { sha, os: o.os, shards: o.shards, dir, tag, ttl: o.ttl, workflowRef: o["workflow-ref"], seq: 0, boxes: new Map(), leftovers: [], sandboxRuns: new Set(), procs: new Set(), signals: new EventEmitter() };
+  const ctx = { sha, os: o.os, shards: o.shards, dir, tag, ttl: o.ttl, deadline: o.deadline, workflowRef: o["workflow-ref"], seq: 0, boxes: new Map(), leftovers: [], sandboxRuns: new Set(), procs: new Set(), signals: new EventEmitter() };
   const needsBundle = jobs.some(j => j.kind === "build");
   let unusable;
   // A runner puts the bundle into R2 even without a sandbox lane, so the cleanup needs the store.
