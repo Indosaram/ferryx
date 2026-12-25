@@ -93,7 +93,7 @@ async fn serves_only_itself(
         slack_turn::installed().is_none(),
         "a hub that did not install yet answers with nothing of the last one"
     );
-    slack_turn::install(SlackTurnConfig::from_env("mhc", None));
+    slack_turn::install(SlackTurnConfig::from_env(None));
     let config = slack_turn::installed().unwrap();
     assert_eq!(config.allowed_users, [bot.owner]);
     assert_eq!(config.free_channels, [bot.channel]);
@@ -227,7 +227,7 @@ fn a_switch_to_another_bot_and_back_uses_nothing_of_the_other() {
         assert!(slack_turn::installed().is_some());
         slack_turn::clear_if(&again);
         assert!(slack_turn::installed().is_none());
-        slack_turn::install(SlackTurnConfig::from_env("mhc", None));
+        slack_turn::install(SlackTurnConfig::from_env(None));
         ferryx_hub::running_bot::leave();
         assert!(
             slack_turn::installed().is_none(),

@@ -85,7 +85,7 @@ fn split_list(raw: Option<String>) -> Vec<String> {
 impl SlackTurnConfig {
     /// Reads hub config (which can load the hub env file) and creates the Slack workspace
     /// root: blocking file IO, so async callers run it on the blocking pool.
-    pub fn from_env(_binary: &str, owner: Option<&str>) -> Self {
+    pub fn from_env(owner: Option<&str>) -> Self {
         let var = |name: &str| crate::hub_env::var(name).ok();
         let mut allowed_users = split_list(var("SLACK_ALLOWED_USERS"));
         if let Some(owner) = owner.map(str::trim).filter(|owner| !owner.is_empty()) {
@@ -2200,7 +2200,7 @@ async fn take_delivery(
         forwarded_from: shared.then(|| "a Slack share".to_owned()),
     };
     let owner = owner_id(config).unwrap_or_default();
-    match intake(pool, control, &super::slack::SlackAdapter, owner, &message).await {
+    match intake(pool, control, &super::slack_transport::SlackChannel, owner, &message).await {
         Intake::Ignored
             if !super::intake::take(pool, PLATFORM, &message.chat, &message.message_id).await =>
         {

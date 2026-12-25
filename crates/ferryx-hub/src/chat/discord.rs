@@ -1410,6 +1410,8 @@ fn gateway(context: &ListenContext) -> Option<Listener> {
                 }
             })
         }),
+        beside: Vec::new(),
+        installed: None,
     })
 }
 

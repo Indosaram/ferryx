@@ -151,6 +151,11 @@ pub struct Listener {
     pub tokens: Box<dyn Fn() -> Vec<Option<String>> + Send + Sync>,
     /// Connects and receives until it fails or the future is dropped.
     pub run: Box<dyn FnMut() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>,
+    /// Work that runs beside the connection for as long as the generation does; what needs a
+    /// token takes the chat token gate itself.
+    pub beside: Vec<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    /// Withdraws what connecting installed for the process when the generation drops it.
+    pub installed: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 /// One messenger's transport.

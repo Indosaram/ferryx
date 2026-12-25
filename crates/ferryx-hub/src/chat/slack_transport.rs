@@ -1,5 +1,5 @@
-//! Slack in the adapter table: the Slack client's posting ([`super::slack::SlackAdapter`]) plus the
-//! transport every messenger offers (connection, inbound events, edits, files).
+//! Slack in the adapter table: its posting, its Socket Mode connection with what runs beside it
+//! (turns, missed-message backfill, outbox sweeps), inbound events, edits and files.
 use async_trait::async_trait;
 use serde_json::Value;
 use sqlx::SqlitePool;
@@ -11,7 +11,10 @@ use super::adapter::{
 use super::intake::Incoming;
 use super::reply::PostedMessage;
 use super::session::SessionKey;
-use super::slack::{SlackAdapter, SlackSend};
+use super::slack::{
+    approval_blocks, deliver_omo, finish_outbox_post, outbox_chunks, post_chunk, publish_posted,
+    SlackSend,
+};
 use crate::config::HubConfig;
 #[cfg(feature = "hub-slack")]
 use crate::error::HubError;
@@ -28,15 +31,19 @@ pub struct SlackChannel;
 #[async_trait]
 impl ChannelAdapter for SlackChannel {
     fn provider(&self) -> ChannelProvider {
-        SlackAdapter.provider()
+        ChannelProvider::SLACK
     }
 
     fn available(&self) -> bool {
-        SlackAdapter.available()
+        cfg!(feature = "hub-slack")
     }
 
     fn abilities(&self) -> Abilities {
-        SlackAdapter.abilities()
+        Abilities {
+            buttons: true,
+            max_text: 3900,
+            unit: LengthUnit::Bytes,
+        }
     }
 
     fn configured_owner<'a>(&self, config: &'a HubConfig) -> Option<&'a str> {
@@ -56,7 +63,7 @@ impl ChannelAdapter for SlackChannel {
     async fn connect(&self, context: &ListenContext) -> Option<Listener> {
         #[cfg(feature = "hub-slack")]
         {
-            socket_mode(context)
+            connection(context).await
         }
         #[cfg(not(feature = "hub-slack"))]
         {
@@ -208,50 +215,165 @@ impl ChannelAdapter for SlackChannel {
     }
 
     fn split(&self, text: &str, card: bool) -> Vec<String> {
-        SlackAdapter.split(text, card)
+        if card {
+            vec![text.to_owned()]
+        } else {
+            outbox_chunks(text)
+        }
     }
 
     fn posts_in_parts(&self) -> bool {
-        SlackAdapter.posts_in_parts()
+        false
     }
 
     async fn send(&self, session: &SessionKey, text: &str) -> Result<Option<PostedMessage>> {
-        SlackAdapter.send(session, text).await
+        publish_posted(session, text).await
     }
 
-    async fn send_part(
-        &self,
-        session: &SessionKey,
-        part: &str,
-        buttons: Option<Value>,
-    ) -> SlackSend {
-        SlackAdapter.send_part(session, part, buttons).await
+    async fn send_part(&self, session: &SessionKey, part: &str, buttons: Option<Value>) -> SlackSend {
+        post_chunk(session, part, buttons).await
     }
 
     async fn reply(&self, channel: &str, message_id: &str, text: &str) -> Result<()> {
-        SlackAdapter.reply(channel, message_id, text).await
+        deliver_omo(channel, Some(message_id), text).await.map(drop)
     }
 
     fn buttons(&self, text: &str, card: &ApprovalCard) -> Option<Value> {
-        SlackAdapter.buttons(text, card)
+        approval_blocks(text, card)
     }
 
+    /// The voice reply and table images, and, for what the hub posted on its own (notices,
+    /// alerts, reports), a mirror into the conversation as context. The supervisor's own turn
+    /// replies are already there.
     async fn delivered(
         &self,
-        pool: &SqlitePool,
+        pool: &sqlx::SqlitePool,
         id: i64,
         session: &SessionKey,
         posted: &PostedMessage,
         plain: bool,
     ) {
-        SlackAdapter.delivered(pool, id, session, posted, plain).await;
+        let mirrored: Result<()> = async {
+            let text: String = sqlx::query_scalar("SELECT text FROM chat_outbox WHERE id = ?")
+                .bind(id)
+                .fetch_one(pool)
+                .await?;
+            finish_outbox_post(session, &text, plain).await;
+            let turn_reply: bool = sqlx::query_scalar(
+                "SELECT direct OR EXISTS(SELECT 1 FROM report_delivery_parts p
+                    WHERE p.outbox_id = chat_outbox.id
+                      AND json_extract(p.report_json, '$.source') IN ('slack_turn', 'kibitzer'))
+                   FROM chat_outbox WHERE id = ?",
+            )
+            .bind(id)
+            .fetch_one(pool)
+            .await?;
+            if !turn_reply {
+                crate::mirror::mirror_hub_delivery(
+                    pool,
+                    &session.platform,
+                    &posted.channel,
+                    session.thread_id.as_deref(),
+                    (!session.user_id.is_empty()).then_some(session.user_id.as_str()),
+                    &text,
+                    "hub:outbox",
+                )
+                .await?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = mirrored {
+            tracing::warn!(%error, outbox_id = id, channel = %posted.channel, "hub outbox delivery was not mirrored to session");
+        }
     }
 }
 
-/// The Socket Mode connection, when an app token is configured.
+/// Withdraws the turn config this connection installed.
 #[cfg(feature = "hub-slack")]
-fn socket_mode(context: &ListenContext) -> Option<Listener> {
-    crate::config::configured_secret("SLACK_APP_TOKEN")?;
+struct InstalledTurns(std::sync::Arc<super::slack_turn::SlackTurnConfig>);
+
+#[cfg(feature = "hub-slack")]
+impl Drop for InstalledTurns {
+    fn drop(&mut self) {
+        super::slack_turn::clear_if(&self.0);
+    }
+}
+
+/// Whether this generation runs Slack turns: not beside a supervisor pane, and not turned off.
+#[cfg(feature = "hub-slack")]
+fn turns_enabled(config: &HubConfig) -> bool {
+    !config.supervisor_pane
+        && !matches!(
+            crate::hub_env::var("FERRYX_HUB_SLACK_TURNS")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("0" | "off" | "false" | "no")
+        )
+}
+
+/// The Socket Mode connection when an app token is configured, and beside it the turns, the
+/// missed-message backfill and the outbox sweeps. `None` when there is neither.
+#[cfg(feature = "hub-slack")]
+async fn connection(context: &ListenContext) -> Option<Listener> {
+    let app = crate::config::configured_secret("SLACK_APP_TOKEN").is_some();
+    let mut beside: Vec<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>> =
+        Vec::new();
+    let mut installed: Option<Box<dyn std::any::Any + Send + Sync>> = None;
+    if turns_enabled(&context.config) {
+        let owner = context.config.owner_slack_id.clone();
+        // from_env reads the hub env file and creates the Slack workspace root.
+        let read = crate::running_bot::spawn_blocking(move || {
+            super::slack_turn::SlackTurnConfig::from_env(owner.as_deref())
+        })
+        .await;
+        match read {
+            Ok(config) => {
+                let config = super::slack_turn::install(config);
+                tracing::info!("slack turn path is armed");
+                installed = Some(Box::new(InstalledTurns(config.clone())));
+                let pool = context.pool.clone();
+                beside.push(Box::pin(async move {
+                    // omo's startup sweep: claims a restart left pending are never re-run.
+                    match super::report_claims::recover_stale(&pool).await {
+                        Ok(0) => {}
+                        Ok(swept) => {
+                            tracing::info!(swept, "stale report claims marked unmeasurable")
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "stale report claims were not swept")
+                        }
+                    }
+                    super::slack_turn::serve_slack_delivery(pool).await;
+                }));
+                if app {
+                    // omo's missed-message backfill: answer what arrived while the hub was
+                    // down, then reconcile every few minutes. It reads with the bot token.
+                    let pool = context.pool.clone();
+                    beside.push(Box::pin(async move {
+                        crate::chat_gate::gate()
+                            .supervise(
+                                || vec![crate::secret_from_env("SLACK_BOT_TOKEN")],
+                                || {
+                                    super::slack_backfill::run_forever(
+                                        config.clone(),
+                                        pool.clone(),
+                                    )
+                                },
+                            )
+                            .await;
+                    }));
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "the slack turn config was not read; slack turns stay off")
+            }
+        }
+    }
+    if !app && installed.is_none() {
+        return None;
+    }
     let context = context.clone();
     Some(Listener {
         tokens: Box::new(|| {
@@ -289,5 +411,7 @@ fn socket_mode(context: &ListenContext) -> Option<Listener> {
                 }
             })
         }),
+        beside,
+        installed,
     })
 }

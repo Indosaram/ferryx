@@ -424,8 +424,8 @@ struct Generation {
 struct Installed {
     paired: Option<Arc<dyn ferryx_hub::paired_lane::PairedLaneHost>>,
     fence_gate: Option<Arc<ferryx_hub::supervisor::fence_gate::FenceGate>>,
-    #[cfg(feature = "hub-slack")]
-    slack_turns: Option<Arc<ferryx_hub::chat::slack_turn::SlackTurnConfig>>,
+    /// What the messengers' connections installed; dropping it withdraws that.
+    connections: Vec<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 hub_slot! {

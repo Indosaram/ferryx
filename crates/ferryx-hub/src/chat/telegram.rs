@@ -1674,6 +1674,8 @@ impl ChannelAdapter for TelegramAdapter {
             Some(Listener {
                 tokens: Box::new(|| vec![bot_token()]),
                 run: Box::new(move || Box::pin(telegram.clone().serve())),
+                beside: Vec::new(),
+                installed: None,
             })
         }
         #[cfg(not(feature = "hub-telegram"))]

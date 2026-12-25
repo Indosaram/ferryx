@@ -6,7 +6,7 @@ pub(super) fn takeover_wait() -> std::time::Duration {
 }
 
 /// Spawns `future` once the previous holder's lease deadline (+5s) has passed on this
-/// machine's monotonic clock, so a messenger's connection (and the Slack backfill) of a new
+/// machine's monotonic clock, so a messenger's connection (and what runs beside it) of a new
 /// holder never overlaps the old holder's. The wait is read from the lease now, at spawn.
 pub(super) fn spawn_after_takeover<F>(future: F) -> tokio::task::JoinHandle<F::Output>
 where
@@ -81,8 +81,8 @@ impl Generation {
     /// reconciles only after the predecessor dispatcher stopped. On every platform: a setup
     /// restart, a lease stand-down and `hub stop` end the generation before the next starts.
     /// Once its tasks ended, what it installed for the process goes with it: the paired-lane
-    /// transport, the dispatcher's fence gate, the Slack turn config and its supervisor runtime as
-    /// the requests' one.
+    /// transport, the dispatcher's fence gate, what its messengers installed and its supervisor
+    /// runtime as the requests' one.
     pub(super) async fn end(self) {
         self.supervisor.cancel_generation();
         let cancelled = ferryx_hub::supervisor_chat::cancel::cancel_all_active();
@@ -112,10 +112,8 @@ impl Generation {
         }
         #[cfg(feature = "hub-discord")]
         ferryx_hub::discord_voice::end_calls().await;
-        #[cfg(feature = "hub-slack")]
-        if let Some(mine) = &self.installed.slack_turns {
-            ferryx_hub::chat::slack_turn::clear_if(mine);
-        }
+        // Dropping them withdraws what the messengers' connections installed.
+        drop(self.installed.connections);
         if slot_get(&SUPERVISOR_RUNTIME).is_some_and(|current| current.id() == self.supervisor.id())
         {
             slot_set(&SUPERVISOR_RUNTIME, None);
@@ -591,7 +589,6 @@ pub(super) async fn spawn_generation(
         converted,
         agent_host.clone(),
     ));
-    #[cfg_attr(not(feature = "hub-slack"), allow(unused_mut))]
     let mut installed = Installed {
         paired: ferryx_hub::paired_lane::installed_host(),
         fence_gate: slot_get(&FENCE_GATE),
@@ -652,75 +649,6 @@ pub(super) async fn spawn_generation(
             }
         }),
     ));
-    // Each Slack turn owns a short-lived mhc stdio RPC child. There is no shared
-    // app-server, token file, readiness probe, or supervisor restart loop.
-    #[cfg(feature = "hub-slack")]
-    if !launch.config.supervisor_pane
-        && !matches!(
-            ferryx_hub::hub_env::var("FERRYX_HUB_SLACK_TURNS")
-                .ok()
-                .as_deref()
-                .map(str::trim),
-            Some("0" | "off" | "false" | "no")
-        )
-    {
-        let owner = launch.config.owner_slack_id.clone();
-        // mhc_bin and from_env read the hub env file, and from_env creates the Slack workspace
-        // root: off the async runtime threads.
-        let armed = ferryx_hub::running_bot::spawn_blocking(ferryx_foundation::task::boxed_job(
-            move || {
-                let binary = ferryx_hub::meta::supervisor::mhc_bin();
-                let config = ferryx_hub::chat::slack_turn::SlackTurnConfig::from_env(
-                    &binary,
-                    owner.as_deref(),
-                );
-                (binary, config)
-            },
-        ))
-        .await;
-        match armed {
-            Ok((binary, config)) => {
-                tracing::info!(
-                    binary = %binary,
-                    workspace = config.omo.workspace.is_some(),
-                    idle_secs = config.omo.idle_timeout.as_secs(),
-                    total_secs = config.omo.total_timeout.as_secs(),
-                    "slack turn path is armed (mhc RPC)"
-                );
-                installed.slack_turns = Some(ferryx_hub::chat::slack_turn::install(config));
-            }
-            Err(error) => {
-                tracing::warn!(%error, "the slack turn config was not read; slack turns stay off")
-            }
-        }
-        // omo's startup sweep: claims a restart left pending are never re-run.
-        match ferryx_hub::chat::report_claims::recover_stale(&launch.hub.pool).await {
-            Ok(0) => {}
-            Ok(swept) => tracing::info!(swept, "stale report claims marked unmeasurable"),
-            Err(error) => tracing::warn!(%error, "stale report claims were not swept"),
-        }
-        // omo's missed-message backfill: answer what arrived while the hub was down, then
-        // reconcile every few minutes. It reads with the bot token; Socket Mode is untouched.
-        if let Some(config) = installed.slack_turns.clone() {
-            if ferryx_hub::config::configured_secret("SLACK_APP_TOKEN").is_some() {
-                // After a takeover the backfill waits out the old holder's lease like the socket.
-                let pool = launch.hub.pool.clone();
-                tasks.push(spawn_after_takeover(async move {
-                    ferryx_hub::chat_gate::gate()
-                        .supervise(
-                            || vec![ferryx_hub::secret_from_env("SLACK_BOT_TOKEN")],
-                            || {
-                                ferryx_hub::chat::slack_backfill::run_forever(
-                                    Arc::clone(&config),
-                                    pool.clone(),
-                                )
-                            },
-                        )
-                        .await;
-                }));
-            }
-        }
-    }
     // Upgrade path: an installation that resolves no mhc installs the pinned runtime once in
     // the background; then mhc's resolved models are recorded for the setup status.
     tasks.push(ferryx_foundation::task::spawn(
@@ -822,6 +750,8 @@ pub(super) async fn spawn_generation(
     let context = listen_context(launch);
     for adapter in ferryx_hub::chat::adapter::available() {
         if let Some(listener) = adapter.connect(&context).await {
+            installed.connections.extend(listener.installed);
+            tasks.extend(listener.beside.into_iter().map(spawn_after_takeover));
             tasks.push(spawn_after_takeover(async move {
                 ferryx_hub::chat_gate::gate()
                     .supervise(listener.tokens, listener.run)
@@ -966,16 +896,6 @@ pub(super) async fn spawn_generation(
                 );
                 assistant.serve().await;
             }),
-        ));
-    }
-    // The Slack side of delivery: commitment and report-lesson sweeps and the Slack outbox.
-    #[cfg(feature = "hub-slack")]
-    if installed.slack_turns.is_some() {
-        let pool = launch.hub.pool.clone();
-        tasks.push(ferryx_foundation::task::spawn(
-            ferryx_hub::running_bot::carry(ferryx_hub::chat::slack_turn::serve_slack_delivery(
-                pool,
-            )),
         ));
     }
     tasks.push(ferryx_foundation::task::spawn(
