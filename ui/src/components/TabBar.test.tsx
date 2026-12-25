@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ActivitySummary } from "../lib/activity";
 import { saveAdvancedFeatures } from "../lib/advancedFeatures";
-import { readLastUsedAccount, type AgentAccountProfile } from "../lib/agentAccounts";
+import type { AgentAccountProfile } from "../lib/agentAccounts";
 import { saveBrowserSettings, setChromiumEngineAvailable } from "../lib/browserSettings";
 import { clearSleepingSessions } from "../lib/sessionLifecycle";
 import { saveShortcutOverrides } from "../lib/shortcutOverrides";
@@ -1494,8 +1494,6 @@ describe("TabBar account launch", () => {
 
     clickMenuItem("agent-account:claude:work-claude");
     expect(onLaunchAgent).toHaveBeenCalledWith(agents[0], "work-claude");
-    expect(readLastUsedAccount("claude")).toBe("work-claude");
-    expect(screen.queryByTestId("agent-account-launch-dialog")).toBeNull();
   });
 
   it("drops stale async listOtherWindows replies when another tab menu opens first", async () => {

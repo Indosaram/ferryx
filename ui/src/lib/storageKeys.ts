@@ -54,8 +54,6 @@ export const LEGACY_REMOTE_DIRECT_CANDIDATES_PREFIX = "ferryx_remote_direct_cand
 export const REMOTE_PHONE_ALERTS_PREFIX = "ferryx.remote.phoneAlerts.";
 /** Voice dictation vocabulary hints (project and agent names) passed to the recognizer. */
 export const VOICE_DICTIONARY_HINTS_STORAGE_KEY = "ferryx.voice.dictionaryHints";
-/** The agent account the user picked last, preselected the next time an account is chosen. */
-export const AGENT_ACCOUNT_LAST_USED_STORAGE_KEY = "ferryx.agentAccount.lastUsed";
 /** Remote terminal typing surface: "direct" (keystrokes stream) or "line" (edit, then send). */
 export const REMOTE_TERMINAL_INPUT_MODE_STORAGE_KEY = "ferryx.remote.terminalInputMode";
 /** Web/mobile WebRTC direct path to an account machine: "0" turns it off; on when unset. */
@@ -261,6 +259,7 @@ export const RETIRED_STORAGE_KEYS: readonly string[] = [
   "ferryx.notifications.history:v1",
   "rorca.notifications.history:v1",
   "orca.notifications.history:v1",
+  "ferryx.agentAccount.lastUsed",
 ];
 
 /**

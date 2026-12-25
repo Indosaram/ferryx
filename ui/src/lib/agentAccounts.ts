@@ -1,8 +1,6 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { AGENT_ACCOUNT_LAST_USED_STORAGE_KEY, getMigratedItem } from "./storageKeys";
-
 // DTOs mirror `src-tauri/src/agent_accounts` and `src-tauri/src/ipc/agent_accounts.rs`. Accounts
 // are named by opaque id only: no request built here ever carries a filesystem path.
 
@@ -359,51 +357,6 @@ export function isQuotaExhausted(quota: QuotaSnapshot | null | undefined): boole
 
 export function isQuotaBlocked(profile: Pick<AgentAccountProfile, "quotaBlockedUntilMs">, nowMs: number): boolean {
   return profile.quotaBlockedUntilMs !== null && profile.quotaBlockedUntilMs !== undefined && nowMs < profile.quotaBlockedUntilMs;
-}
-
-type StorageLike = Pick<Storage, "getItem" | "setItem">;
-
-function defaultStorage(): StorageLike | null {
-  return typeof window !== "undefined" && window.localStorage ? window.localStorage : null;
-}
-
-function readLastUsedMap(storage: StorageLike | null): Partial<Record<AccountProvider, string>> {
-  const raw = getMigratedItem(AGENT_ACCOUNT_LAST_USED_STORAGE_KEY, storage);
-  if (!raw) return {};
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    const map: Partial<Record<AccountProvider, string>> = {};
-    for (const provider of ACCOUNT_PROVIDERS) {
-      const id = (parsed as Record<string, unknown>)[provider];
-      if (typeof id === "string" && isValidAccountId(id)) map[provider] = id;
-    }
-    return map;
-  } catch {
-    return {};
-  }
-}
-
-/** The account the person picked last for `provider` (`ferryx.agentAccount.lastUsed`). */
-export function readLastUsedAccount(provider: AccountProvider, storage: StorageLike | null = defaultStorage()): string | null {
-  return readLastUsedMap(storage)[provider] ?? null;
-}
-
-/** Remembers a manual pick; `null` (the default account) forgets it. */
-export function writeLastUsedAccount(
-  provider: AccountProvider,
-  accountId: string | null,
-  storage: StorageLike | null = defaultStorage(),
-): void {
-  if (!storage) return;
-  const map = readLastUsedMap(storage);
-  if (accountId === null || !isValidAccountId(accountId)) delete map[provider];
-  else map[provider] = accountId;
-  try {
-    storage.setItem(AGENT_ACCOUNT_LAST_USED_STORAGE_KEY, JSON.stringify(map));
-  } catch {
-    // Disabled or full storage: the pick still applies to this launch.
-  }
 }
 
 /** Enables or disables one account on one host; rejects with a structured error or code. */

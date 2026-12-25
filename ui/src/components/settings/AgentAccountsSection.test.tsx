@@ -9,8 +9,6 @@ import type {
   QuotaStatus,
   UpsertAccountRequest,
 } from "../../lib/agentAccounts";
-import { AGENT_ACCOUNT_LAST_USED_STORAGE_KEY } from "../../lib/storageKeys";
-import { AgentAccountPicker } from "../AgentAccountPicker";
 import { AgentAccountsSection } from "./AgentAccountsSection";
 
 afterEach(() => {
@@ -198,57 +196,5 @@ describe("AgentAccountsSection", () => {
     const alert = await screen.findByTestId("agent-accounts-error");
     expect(alert).toHaveTextContent("ACCOUNT_NOT_FOUND");
     expect(alert).not.toHaveTextContent("/Users");
-  });
-});
-
-describe("AgentAccountPicker", () => {
-  function memoryStorage(initial: Record<string, string> = {}) {
-    const values = new Map(Object.entries(initial));
-    return {
-      getItem: (key: string) => values.get(key) ?? null,
-      setItem: (key: string, value: string) => {
-        values.set(key, value);
-      },
-      values,
-    };
-  }
-
-  const pickerProfiles = [
-    profile("x-exhausted", { label: "Exhausted", lastQuota: quota({ state: "fresh" }, 0, 0) }),
-    profile("x-blocked", { label: "Blocked", quotaBlockedUntilMs: NOW + 60_000 }),
-    profile("x-stale", { label: "Stale one", lastQuota: quota({ state: "stale" }, 10, 10) }),
-    profile("x-disabled", { label: "Switched off", enabled: false }),
-    profile("c-other", { provider: "claude", label: "Claude only" }),
-  ];
-
-  it("never disables a manual launch, whatever the quota or routing state", () => {
-    const onLaunch = vi.fn();
-    render(
-      <AgentAccountPicker provider="codex" profiles={pickerProfiles} onLaunch={onLaunch} now={() => NOW} storage={memoryStorage()} />,
-    );
-    const radios = screen.getAllByRole("radio");
-    expect(radios).toHaveLength(5);
-    radios.forEach((radio) => expect(radio).toBeEnabled());
-    expect(screen.queryByText("Claude only")).not.toBeInTheDocument();
-
-    const statuses = screen.getAllByTestId("agent-account-status").map((badge) => badge.textContent);
-    expect(statuses).toEqual(expect.arrayContaining(["Exhausted", "Auto-routing paused", "Stale", "Off for automatic routing"]));
-
-    fireEvent.click(screen.getByRole("radio", { name: /Blocked/ }));
-    const launch = screen.getByRole("button", { name: "Launch Codex" });
-    expect(launch).toBeEnabled();
-    fireEvent.click(launch);
-    expect(onLaunch).toHaveBeenCalledWith("x-blocked");
-  });
-
-  it("remembers the last manual pick per provider", () => {
-    const storage = memoryStorage({ [AGENT_ACCOUNT_LAST_USED_STORAGE_KEY]: JSON.stringify({ codex: "x-stale", claude: "c-other" }) });
-    const onChange = vi.fn();
-    render(<AgentAccountPicker provider="codex" profiles={pickerProfiles} onChange={onChange} now={() => NOW} storage={storage} />);
-    expect(screen.getByRole("radio", { name: /Stale one/ })).toBeChecked();
-
-    fireEvent.click(screen.getByRole("radio", { name: /Exhausted/ }));
-    expect(onChange).toHaveBeenCalledWith("x-exhausted");
-    expect(JSON.parse(storage.values.get(AGENT_ACCOUNT_LAST_USED_STORAGE_KEY)!)).toEqual({ codex: "x-exhausted", claude: "c-other" });
   });
 });
