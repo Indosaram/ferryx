@@ -1428,6 +1428,10 @@ fn install_macos_key_monitor<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::R
         };
 
         if let Some((action, digit)) = monitor_hit {
+            // The palette chord toggles, so a held key must act once.
+            if action == "menu_command_palette" && event.isARepeat() {
+                return ptr::null_mut();
+            }
             if trace_chord {
                 tracing::info!(
                     event = "shortcut.native.forward",

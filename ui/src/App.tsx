@@ -7517,7 +7517,9 @@ function WorkspaceApp({
         return;
       }
       if (action === "command-palette") {
-        handleOpenCommandPalette();
+        // Opens only: the open palette takes focus from the page, so a repeat that still arrives
+        // here is a held key, not a request to close.
+        setIsCommandPaletteOpen(true);
         return;
       }
       if (action === "sidebar-toggle") {

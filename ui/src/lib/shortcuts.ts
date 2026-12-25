@@ -1201,6 +1201,9 @@ export function useShortcuts(
           continue;
         }
         event.preventDefault();
+        // The palette chord toggles, so a held key must act once. Other actions (tab stepping,
+        // zoom) are meant to repeat.
+        if (event.repeat && shortcut.id === "commandPalette.open") return;
         traceShortcutAction(shortcut.id, () => dispatch(shortcut.id, "keydown"), { registration, source: "keydown" });
         return;
       }
