@@ -1425,6 +1425,7 @@ mod tests {
         assert_eq!(trace.settled(), 1);
         trace.window("ws-a", BadgeWindowEvent::Closed).await;
         assert_eq!(trace.settled(), 1);
+        write_badge_trace("badge_order.blurred_close.valid.ndjson", &trace.events);
     }
 
     #[tokio::test]

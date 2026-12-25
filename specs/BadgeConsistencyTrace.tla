@@ -152,7 +152,7 @@ ApplyEvent(e) ==
             /\ UNCHANGED Counts
        [] e.event = "close" ->
             LET past == Without(history, e.window)
-                led == Leader = e.window \/ Last(history) = e.window
+                led == Leader = e.window
             IN
             /\ latest' = IF e.window \in DOMAIN latest
                          THEN [latest EXCEPT ![e.window].count = NoCount] ELSE latest
