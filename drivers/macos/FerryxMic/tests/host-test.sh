@@ -17,7 +17,7 @@ check() {
   if [ "$1" = 0 ]; then echo "PASS: $2"; else echo "FAIL: $2"; failures=$((failures + 1)); fi
 }
 profiler_count() { system_profiler SPAudioDataType 2>/dev/null | grep -c "^ *$1:\$"; }
-# coreaudiod reloads plug-ins asynchronously after a kickstart; wait for the
+# coreaudiod reloads plug-ins asynchronously after a restart; wait for the
 # expected probe outcome instead of sleeping a fixed time.
 wait_probe() {
   local want=$1 deadline=$(( $(date +%s) + 20 ))

@@ -24,5 +24,6 @@ chmod -R go-w "$stage/$name"
 rm -rf "${hal:?}/$name"
 mv "$stage/$name" "$hal/$name"
 
-launchctl kickstart -k system/com.apple.audio.coreaudiod
+# macOS 14.4 and later refuse `kickstart -k` on coreaudiod; launchd starts a killed one again.
+killall coreaudiod || launchctl kickstart -k system/com.apple.audio.coreaudiod
 echo "installed $hal/$name"
