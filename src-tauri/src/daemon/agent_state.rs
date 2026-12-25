@@ -736,12 +736,17 @@ impl AgentStateHub {
         self.retained.lock().get(session_id).cloned()
     }
 
-    /// Every session's [`Self::current`] state.
-    pub(crate) fn retained(&self) -> Vec<AgentState> {
+    /// Every session's state, for deciding whether a conversation may be continued elsewhere. An
+    /// agent that still runs may be writing the conversation it was started with, so that one
+    /// counts too; once the agent left the pane, only a conversation learned from it does.
+    pub(crate) fn continue_sources(&self) -> Vec<AgentState> {
         let retained = self.retained.lock();
         retained
             .values()
-            .map(|state| self.without_launch_argv(state))
+            .map(|state| match state.origin {
+                AgentStateOrigin::ProcessReleased => self.without_launch_argv(state),
+                _ => state.clone(),
+            })
             .collect()
     }
 
@@ -900,10 +905,11 @@ mod tests {
         let source = Some(AgentStateWireSource::LaunchArgv);
         let marked = (Some(provider("old")), source);
         assert_eq!(wire_identity(&update.state, update.launch_argv), marked);
-        // Readers that act on the id (the chat's target check, a refused continue) get none; one
-        // that only shows a conversation asks for the hint.
+        // The chat's target check gets none, one that only shows a conversation asks for the hint,
+        // and a continue elsewhere is checked against it while the agent runs.
         assert_eq!(hub.current("s1").unwrap().provider_session, None);
-        assert!(hub.retained().iter().all(|s| s.provider_session.is_none()));
+        let continued = || hub.continue_sources()[0].provider_session.clone();
+        assert_eq!(continued(), Some(provider("old")));
         assert_eq!(hub.launch_argv_session("s1"), Some(provider("old")));
         assert_eq!(
             hub.retained_state("s1").unwrap().provider_session,
@@ -920,6 +926,10 @@ mod tests {
 
         // A release keeps the identity, and what is known about it.
         hub.release_foreground("s1");
+        assert!(hub
+            .continue_sources()
+            .iter()
+            .all(|state| state.session_id != "s1" || state.provider_session.is_none()));
         let attached = hub.subscribe("s1");
         let snapshot = attached.snapshot.unwrap();
         assert_eq!(

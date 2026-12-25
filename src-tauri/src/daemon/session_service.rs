@@ -2067,7 +2067,7 @@ impl DaemonSessionService {
                 });
             }
         }
-        for state in self.agent_states.retained() {
+        for state in self.agent_states.continue_sources() {
             let same_id = state
                 .provider_session
                 .as_ref()
@@ -2289,7 +2289,7 @@ impl DaemonSessionService {
     }
 
     /// The conversation this session's agent was started with, when that is all this daemon knows
-    /// (`AgentStateHub::launch_argv_session`). It may pick what to show, never what to refuse.
+    /// (`AgentStateHub::launch_argv_session`). It only picks what to show.
     pub(crate) fn session_launch_provider_session(
         &self,
         session_id: &str,
@@ -2355,6 +2355,21 @@ impl DaemonSessionService {
         }
     }
 
+    /// The conversation whose first prompt titles this row: the one the row names, else the one
+    /// shown for the session. The hub's copy of the row's own conversation may add its transcript.
+    fn thread_title_provider(
+        &self,
+        session: &crate::remote::machine_protocol::Session,
+    ) -> Option<crate::daemon::protocol::AgentProviderSession> {
+        let shown = self.session_shown_provider_session(&session.target.session_id);
+        match &session.provider_session {
+            Some(named) if shown.as_ref().is_none_or(|shown| shown.id != named.id) => {
+                Some(named.clone())
+            }
+            _ => shown,
+        }
+    }
+
     /// The first prompt of the conversation `agent` holds in this pane, read from the same store
     /// the reference-chat history route resolves. A conversation's first prompt never changes, so
     /// a found title is kept per provider session and the store is read once.
@@ -2365,7 +2380,7 @@ impl DaemonSessionService {
     ) -> Option<String> {
         static TITLES: std::sync::OnceLock<Mutex<HashMap<(String, String), String>>> =
             std::sync::OnceLock::new();
-        let provider = self.session_shown_provider_session(&session.target.session_id)?;
+        let provider = self.thread_title_provider(session)?;
         let key = (agent.to_owned(), provider.id.clone());
         let titles = TITLES.get_or_init(Default::default);
         if let Some(title) = titles.lock().get(&key) {
@@ -5360,7 +5375,7 @@ impl DaemonSessionService {
                             });
                         }
                     }
-                    for state in agent_states.retained() {
+                    for state in agent_states.continue_sources() {
                         let same_id = state
                             .provider_session
                             .as_ref()

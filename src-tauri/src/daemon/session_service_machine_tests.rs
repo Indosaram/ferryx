@@ -565,6 +565,82 @@ async fn a_session_the_keeper_recovered_blocks_a_duplicate_requested_id() {
     drop(root);
 }
 
+/// After a daemon replacement the launch arguments may be all this daemon learned about a pane.
+#[tokio::test]
+async fn a_launch_argument_conversation_titles_no_other_row_and_is_not_resumed_twice() {
+    use crate::daemon::protocol::{
+        AgentProviderSession, AgentProviderSessionKey, AgentStateOrigin, ContinueMode,
+        TerminalStartup,
+    };
+    let (_root, owner, request) = fixture().await;
+    let service = owner.session_service.clone();
+    let id = service
+        .spawn_machine(
+            request,
+            "device".into(),
+            "digest".into(),
+            target(),
+            Instant::now() + Duration::from_secs(10),
+            Arc::new(|| Ok(())),
+        )
+        .await
+        .unwrap();
+    let provider = |id: &str| AgentProviderSession {
+        launcher: None,
+        key: AgentProviderSessionKey::SessionId,
+        id: id.into(),
+        transcript_path: None,
+    };
+    let hub = service.agent_state_hub();
+    assert!(hub.publish_launch_argv(
+        crate::daemon::agent_state::AgentState {
+            session_id: id.clone(),
+            state: "idle".into(),
+            agent: Some("claude".into()),
+            provider_session: Some(provider("started")),
+            detail: None,
+            origin: AgentStateOrigin::ProcessDiscovered,
+            outcome: None,
+            kind: None,
+        },
+        None,
+    ));
+
+    let mut row = service.session_metadata.read()[&id]
+        .machine_session
+        .clone()
+        .unwrap();
+    assert_eq!(
+        service.thread_title_provider(&row),
+        Some(provider("started"))
+    );
+    // The journal knows the conversation the agent switched to.
+    row.provider_session = Some(provider("switched"));
+    assert_eq!(
+        service.thread_title_provider(&row),
+        Some(provider("switched"))
+    );
+
+    let resume = |conversation: &str| {
+        service.refuse_unsafe_continue(Some(&TerminalStartup::AgentContinue {
+            agent_type: "claude".into(),
+            provider_session: provider(conversation),
+            mode: ContinueMode::Resume,
+        }))
+    };
+    assert!(matches!(
+        resume("started"),
+        Err(SpawnError::ContinueConflict { existing_session_id }) if existing_session_id == id
+    ));
+    assert!(resume("switched").is_ok());
+    // The agent left; its shell still runs.
+    hub.release_foreground(&id);
+    assert!(resume("started").is_ok());
+
+    service.terminal_service.close_session(&id).await.unwrap();
+    service.wait_machine_lifecycle(&id).await.unwrap();
+}
+
 #[tokio::test]
 async fn a_close_names_its_target_by_the_issued_epoch_and_never_by_the_serving_one() {
     // A target keeps the epoch it was issued under, while the daemon serving it after a rolling
