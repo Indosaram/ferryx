@@ -732,6 +732,12 @@ pub fn read_published_themes_in(
     }
 }
 
+/// Whether both paths name one existing file, also through a relative or symlinked spelling.
+/// Paths that cannot be resolved are different files unless they are spelled the same.
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    a == b || matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+}
+
 /// Removes the theme's backgrounds in every format but `kept_ext`; lookup returns the first
 /// format it finds, so an earlier publish's image would otherwise keep being served.
 fn remove_other_backgrounds_in(
@@ -834,9 +840,7 @@ pub fn set_environment_theme_in(
                 if let Some(bg) = find_theme_background_in(src_dir, src_stem) {
                     if let Some(ext) = bg.path.extension().and_then(|e| e.to_str()) {
                         let bg_dest = themes_dir.join(format!("{theme_id}.{ext}"));
-                        // Canonical paths: a relative or symlinked target can name the
-                        // published file itself, which must be left alone.
-                        if fs::canonicalize(&bg_dest).ok() != fs::canonicalize(&bg.path).ok() {
+                        if !is_same_file(&bg_dest, &bg.path) {
                             let bg_bytes = fs::read(&bg.path).map_err(|e| {
                                 format!(
                                     "Failed to read background image {}: {e}",
@@ -1165,9 +1169,19 @@ mod tests {
 
         // Publishing a file already in the themes directory deletes nothing.
         fs::write(themes_dir.join("inkgrid.png"), b"added png").unwrap();
-        publish(&themes_dir.join("inkgrid.json"));
-        assert!(themes_dir.join("inkgrid.png").exists());
-        assert!(themes_dir.join("inkgrid.webp").exists());
+        for target in ["inkgrid.json", "../themes/inkgrid.json"] {
+            publish(&themes_dir.join(target));
+            assert!(themes_dir.join("inkgrid.png").exists(), "{target}");
+            assert!(themes_dir.join("inkgrid.webp").exists(), "{target}");
+        }
+    }
+
+    #[test]
+    fn unresolvable_paths_are_not_the_same_file() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("missing.png");
+        assert!(!is_same_file(&missing, &dir.path().join("other.png")));
+        assert!(is_same_file(&missing, &missing));
     }
 
     const MOON_HAZE: &str = r####"{
