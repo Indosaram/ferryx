@@ -48,12 +48,8 @@ pub const MODEL_REQUIRED_KEY: &str = "supervisor_core_model_required";
 /// How far back the recorded engine calls are read, and how many of the newest count.
 const CALL_WINDOW_MINUTES: i64 = 30;
 const CALL_WINDOW_CALLS: i64 = 20;
-/// This many newest calls ending in [`EXITED`] make the engine degraded on their own.
-const EXITED_STREAK: usize = 3;
-
 /// `supervisor_model_calls.outcome` of a turn the engine answered.
 const CALL_OK: &str = "ok";
-const EXITED: &str = "MHC_ENGINE_EXITED";
 
 /// What the caller knows about the supervisor core of this process.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -231,36 +227,22 @@ fn dominant_code<'a>(failures: &[&'a str]) -> Option<&'a str> {
 /// The fault the recorded calls imply, `None` while they do not say the engine is failing.
 ///
 /// No call in the window is an unknown engine, not a broken one: it stays as its own health
-/// reports it. More than half the newest calls failing makes the engine degraded, as does a
-/// newest run of [`EXITED_STREAK`] exits.
+/// reports it. More than half the newest calls failing makes the engine degraded.
 fn call_fault(outcomes: &[String]) -> Option<SetupFault> {
     let failures: Vec<&str> = outcomes
         .iter()
         .map(String::as_str)
         .filter(|outcome| call_failed(outcome))
         .collect();
-    let exited_run = outcomes.len() >= EXITED_STREAK
-        && outcomes[..EXITED_STREAK]
-            .iter()
-            .all(|outcome| outcome.as_str() == EXITED);
-    let mostly_failing = failures.len() * 2 > outcomes.len();
-    if !exited_run && !mostly_failing {
+    if failures.len() * 2 <= outcomes.len() {
         return None;
     }
-    let code = if exited_run {
-        EXITED
-    } else {
-        dominant_code(&failures).unwrap_or(EXITED)
-    };
-    let message = if exited_run {
-        format!("the supervisor core exited on the last {EXITED_STREAK} calls")
-    } else {
-        format!(
-            "{} of the last {} supervisor core calls failed",
-            failures.len(),
-            outcomes.len()
-        )
-    };
+    let code = dominant_code(&failures)?;
+    let message = format!(
+        "{} of the last {} supervisor core calls failed",
+        failures.len(),
+        outcomes.len()
+    );
     Some(SetupFault {
         code: code.to_owned(),
         message: format!("{message} ({code})"),

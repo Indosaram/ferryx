@@ -636,26 +636,20 @@ mod status {
     }
 
     #[tokio::test]
-    async fn cancelled_turns_are_not_engine_failures_but_three_exits_are() {
+    async fn cancelled_turns_are_not_core_failures() {
         let pool = crate::storage::memory().await.unwrap();
-        for outcome in [
-            "ok",
-            "ok",
-            "MHC_CANCELLED",
-            "MHC_CANCELLED",
-            "MHC_CANCELLED",
-        ] {
+        for outcome in ["ok", "cancelled", "cancelled", "cancelled"] {
             record_call(&pool, outcome, 1).await;
         }
         let cancelled = setup_status(&pool, ready()).await.unwrap();
         assert!(cancelled.supervisor_healthy);
 
-        for _ in 0..3 {
-            record_call(&pool, "MHC_ENGINE_EXITED", 0).await;
+        for _ in 0..5 {
+            record_call(&pool, "failed", 0).await;
         }
-        let exited = setup_status(&pool, ready()).await.unwrap();
-        assert!(!exited.supervisor_healthy);
-        assert_eq!(exited.fault.unwrap().code, "MHC_ENGINE_EXITED");
+        let failing = setup_status(&pool, ready()).await.unwrap();
+        assert!(!failing.supervisor_healthy);
+        assert_eq!(failing.fault.unwrap().code, "failed");
     }
 
     async fn goal_in(pool: &SqlitePool, message_id: &str, state: &str, detail: &str) -> String {
