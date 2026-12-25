@@ -2612,12 +2612,20 @@ mod tests {
                 explode()
             });
 
-            let failure = settle_turn_task(pool.clone(), turn.turn_id, run)
-                .await
-                .expect_err("a panicked turn fails");
+            let failure = settle_turn_task(
+                pool.clone(),
+                turn.turn_id,
+                thread.thread_id.clone(),
+                thread.parent_thread_id.clone(),
+                request_id.clone(),
+                run,
+            )
+            .await
+            .expect_err("a panicked turn fails");
             assert_eq!(failure.code, "INTERNAL");
             assert_eq!(user_status(&pool, &request_id).await, "error");
             assert!(!in_flight_request_ids().contains(&request_id));
+            assert_eq!(cancel::resume_stream(&thread.thread_id, None).state, "idle");
         }
 
         #[cfg(unix)]
