@@ -284,6 +284,10 @@ pub async fn handle(
     }
     let prompt = prompt(inbound, message.facts);
     let turn = owner_message(pool, inbound, message.facts, &message_id, &prompt);
+    // Redelivered after a crash: its stored request is answered or runs again by itself.
+    if owner_turn::already_owned(pool, turn.exchange.adapter, &turn.exchange.source_message_id).await {
+        return Handled::Silent;
+    }
     // A message addressed to a lane pane does not run again.
     let resumable = !matches!(route, Route::Lane { .. });
     let request = open(&turn, inbound, message.facts, resumable).await;

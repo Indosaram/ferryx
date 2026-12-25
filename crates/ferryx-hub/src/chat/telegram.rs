@@ -10,10 +10,11 @@
 //!   user, a bot) is ignored and logged at debug, and nothing is ever sent back to it.
 //! - **Long polling only.** `getUpdates` with `offset`, `timeout=50` and
 //!   `allowed_updates=["message","callback_query"]`; no webhook and no public endpoint. The
-//!   next offset is written to `hub_meta.telegram_update_offset` before any update of a batch
-//!   is handled, so a restart never replays one; an owner message cut short by a crash runs
-//!   again from its stored request ([`Resume`]). HTTP 409 (another poller or a webhook holds the bot) backs off and
-//!   warns; the hub keeps running.
+//!   next offset is written to `hub_meta.telegram_update_offset` only once every owner message
+//!   of the batch is stored as a request or finished. A crash before that replays the batch,
+//!   where a stored request is not taken again; an unfinished one runs again from storage
+//!   ([`Resume`]). HTTP 409 (another poller or a webhook holds the bot) backs off and warns; the
+//!   hub keeps running.
 //! - **Conversation.** An owner message is one turn of the retained supervisor conversation in
 //!   scope `telegram:<chat id>` ([`scope`]). The chat is bound once in
 //!   `supervisor_channel_bindings` (provider `telegram`, no thread), and the turn's work tools
@@ -66,7 +67,7 @@ use crate::meta::mhc_supervisor::{
     SessionTools, WorkToolCall, WorkToolHandler, WorkToolRejection, WorkToolRequest,
 };
 use crate::supervisor::app_work::{AppWorkTools, OwnerChannel};
-use crate::supervisor::obligations::Resume;
+use crate::supervisor::obligations::{OpenRequest, Resume};
 use crate::supervisor::ChannelProvider;
 
 pub const PLATFORM: &str = "telegram";
@@ -773,6 +774,17 @@ pub struct OwnerText {
     pub owner_authored: bool,
 }
 
+/// An owner message whose request is stored and whose turn has not run yet.
+pub struct Queued {
+    message: OwnerText,
+    request: OpenRequest,
+}
+
+enum Accepted {
+    Done(Handled),
+    Turn(Queued),
+}
+
 /// The connector: the hub database, the pane control approvals answer through, the owner's
 /// numeric user id and the conversation engine.
 #[derive(Clone)]
@@ -805,6 +817,17 @@ impl Telegram {
     /// Acts on one update. Only the owner's private-chat messages and the owner's button clicks
     /// do anything; everything else is ignored without a reply.
     pub async fn handle_update(&self, update: Update) -> Result<Handled> {
+        match self.accept(update).await? {
+            Accepted::Done(handled) => Ok(handled),
+            Accepted::Turn(queued) => Ok(self.run(queued).await),
+        }
+    }
+
+    /// Everything an update needs before its offset may be stored: a click is answered, and an
+    /// owner message is stored as a request that a crash runs again. A command, which waits for
+    /// no turn, and a message whose request could not be stored are finished here instead.
+    async fn accept(&self, update: Update) -> Result<Accepted> {
+        let done = |handled| Ok(Accepted::Done(handled));
         match update {
             Update::Message {
                 chat_id,
@@ -828,7 +851,7 @@ impl Telegram {
                     reply_to: reply_to.map(|id| id.to_string()),
                     forwarded_from,
                 };
-                match intake(
+                let (prompt, owner_authored) = match intake(
                     &self.pool,
                     Some(self.control.as_ref()),
                     &ADAPTER,
@@ -839,21 +862,43 @@ impl Telegram {
                 {
                     Intake::Ignored => {
                         tracing::debug!(chat_id, private, "telegram message ignored");
-                        Ok(Handled::Ignored)
+                        return done(Handled::Ignored);
                     }
-                    Intake::Duplicate => Ok(Handled::Ignored),
-                    Intake::NoticeReply => Ok(Handled::NoticeReply),
+                    Intake::Duplicate => return done(Handled::Ignored),
+                    Intake::NoticeReply => return done(Handled::NoticeReply),
                     Intake::Turn {
                         prompt,
                         owner_authored,
-                    } => Ok(self
-                        .converse(&OwnerText {
-                            chat,
-                            message_id,
-                            text: prompt,
-                            owner_authored,
-                        })
-                        .await),
+                    } => (prompt, owner_authored),
+                };
+                let message = OwnerText {
+                    chat,
+                    message_id,
+                    text: prompt,
+                    owner_authored,
+                };
+                let id = message.message_id.to_string();
+                let turn = self.owner_message(&message, &id);
+                if owner_turn::already_owned(&self.pool, ChannelProvider::Telegram, &turn.exchange.source_message_id)
+                    .await {
+                    super::intake::keep(&self.pool, PLATFORM, &message.chat, &id).await;
+                    return done(Handled::Ignored);
+                }
+                acknowledge_receipt(&message.chat, message.message_id).await;
+                let request = self.open(&turn, &message).await;
+                if let Some(ended) = turn.command(&request).await {
+                    return done(match ended {
+                        Ended::Answered { posted } | Ended::Failed { posted } => {
+                            Handled::Conversed { posted }
+                        }
+                        Ended::Silent | Ended::Nothing => Handled::Silent,
+                        Ended::NoOwner => Handled::Unavailable,
+                    });
+                }
+                if request.recorded() {
+                    Ok(Accepted::Turn(Queued { message, request }))
+                } else {
+                    done(self.run(Queued { message, request }).await)
                 }
             }
             Update::Callback {
@@ -863,12 +908,40 @@ impl Telegram {
                     tracing::debug!(
                         "telegram button click from someone other than the owner ignored"
                     );
-                    return Ok(Handled::Ignored);
+                    return done(Handled::Ignored);
                 }
-                self.answer_click(&id, &data).await
+                Ok(Accepted::Done(self.answer_click(&id, &data).await?))
             }
-            Update::Other { .. } => Ok(Handled::Ignored),
+            Update::Other { .. } => done(Handled::Ignored),
         }
+    }
+
+    fn owner_message<'a>(&'a self, message: &'a OwnerText, message_id: &'a str) -> OwnerMessage<'a> {
+        let channel = if message.owner_authored {
+            owner_channel(&message.chat)
+        } else {
+            quoted_channel(&message.chat)
+        };
+        OwnerMessage::new(
+            &self.pool,
+            channel,
+            Self::session(&message.chat),
+            message_id,
+            &message.chat,
+            &message.text,
+        )
+    }
+
+    /// Opens the message's request; once stored, a redelivery is not taken again.
+    async fn open(&self, turn: &OwnerMessage<'_>, message: &OwnerText) -> OpenRequest {
+        let request = turn
+            .exchange
+            .open(Some(&Resume::Telegram(message.clone())))
+            .await;
+        if request.recorded() {
+            super::intake::keep(&self.pool, PLATFORM, &message.chat, turn.message_id).await;
+        }
+        request
     }
 
     /// The owner's private chat, as an outbox session: the chat id is the owner's user id.
@@ -889,45 +962,21 @@ impl Telegram {
         owner_turn::bind(&self.pool, &address).await
     }
 
-    /// Runs the owner's message in the chat's conversation ([`super::owner_turn`]) after a read
-    /// receipt.
-    async fn converse(&self, message: &OwnerText) -> Handled {
-        let message_id = message.message_id.to_string();
-        let channel = if message.owner_authored {
-            owner_channel(&message.chat)
-        } else {
-            quoted_channel(&message.chat)
-        };
-        let turn = OwnerMessage::new(
-            &self.pool,
-            channel,
-            Self::session(&message.chat),
-            &message_id,
-            &message.chat,
-            &message.text,
-        );
-        acknowledge_receipt(&message.chat, message.message_id).await;
-        let request = turn
-            .exchange
-            .open(Some(&Resume::Telegram(message.clone())))
-            .await;
-        // The request is durable: a restart runs it again instead of taking a redelivery.
-        super::intake::keep(&self.pool, PLATFORM, &message.chat, &message_id).await;
-        if let Some(ended) = turn.command(&request).await {
-            return match ended {
-                Ended::Answered { posted } | Ended::Failed { posted } => {
-                    Handled::Conversed { posted }
-                }
-                Ended::Silent | Ended::Nothing => Handled::Silent,
-                Ended::NoOwner => Handled::Unavailable,
-            };
-        }
+    /// Runs an accepted message in the chat's conversation ([`super::owner_turn`]).
+    pub async fn run(&self, queued: Queued) -> Handled {
+        let Queued { message, request } = queued;
+        let id = message.message_id.to_string();
+        let turn = self.owner_message(&message, &id);
         let Some(engine) = self.engine.resolve() else {
             turn.unavailable(&request).await;
             return Handled::Unavailable;
         };
         let binding = self.binding(&message.chat).await;
-        match turn.answer(&request, engine.as_ref(), binding).await {
+        let ended = turn.answer(&request, engine.as_ref(), binding).await;
+        if !request.recorded() {
+            super::intake::keep(&self.pool, PLATFORM, &message.chat, &id).await;
+        }
+        match ended {
             Ended::Answered { posted } | Ended::Failed { posted } => Handled::Conversed { posted },
             Ended::Silent | Ended::Nothing => Handled::Silent,
             Ended::NoOwner => Handled::Unavailable,
@@ -980,9 +1029,14 @@ impl Telegram {
 
 /// Runs the owner's message again: its earlier turn failed or was cut off.
 pub(crate) async fn resume(pool: &SqlitePool, control: Arc<dyn AgentControl>, message: &OwnerText) {
-    Telegram::new(pool.clone(), control, &message.chat, Engine::Installed)
-        .converse(message)
-        .await;
+    let telegram = Telegram::new(pool.clone(), control, &message.chat, Engine::Installed);
+    let id = message.message_id.to_string();
+    let turn = telegram.owner_message(message, &id);
+    let request = telegram.open(&turn, message).await;
+    if turn.command(&request).await.is_none() {
+        let message = message.clone();
+        telegram.run(Queued { message, request }).await;
+    }
 }
 
 /// Posts every due Telegram outbox row: rows queued without a post of their own (system-turn
@@ -1441,10 +1495,12 @@ pub async fn deliver(chat_id: &str, text: &str) -> crate::Result<bool> {
 
 #[cfg(feature = "hub-telegram")]
 impl Telegram {
-    /// One `getUpdates` round: stores the next offset before acting on any update and answers
-    /// button clicks at once. Returns the owner messages, in `update_id` order, for the caller
-    /// to take as turns one at a time, so a long turn never stops the next click from being read.
-    pub async fn poll_once(&self, api: &Api) -> std::result::Result<Vec<Update>, PollError> {
+    /// One `getUpdates` round. Button clicks and owner commands are answered at once. Returns the
+    /// other owner messages, in `update_id` order, for the caller to run one at a time, so a long
+    /// turn never stops the next click from being read. The next offset is stored only after
+    /// every message of the batch is stored as a request or finished: a crash before that has
+    /// Telegram deliver the batch again, and a stored request is never taken twice.
+    pub async fn poll_once(&self, api: &Api) -> std::result::Result<Vec<Queued>, PollError> {
         let mut body = json!({
             "timeout": POLL_TIMEOUT_SECONDS,
             "allowed_updates": ALLOWED_UPDATES,
@@ -1464,23 +1520,17 @@ impl Telegram {
             .map(|updates| updates.iter().filter_map(parse_update).collect())
             .unwrap_or_default();
         updates.sort_by_key(Update::update_id);
-        if let Some(next) = updates.iter().map(Update::update_id).max() {
-            store_offset(&self.pool, next + 1, fresh.is_none()).await?;
-        }
+        let next = updates.iter().map(Update::update_id).max();
         let mut turns = Vec::new();
         for update in updates {
-            // An owner command is taken at once: "stop everything" never waits for a turn.
-            let queued = match &update {
-                Update::Message { text, .. } => {
-                    !crate::supervisor::owner_commands::is_immediate(&self.pool, text).await
-                }
-                _ => false,
-            };
-            if queued {
-                turns.push(update);
-            } else if let Err(error) = self.handle_update(update).await {
-                tracing::warn!(%error, "telegram update was not handled");
+            match self.accept(update).await {
+                Ok(Accepted::Turn(queued)) => turns.push(queued),
+                Ok(Accepted::Done(_)) => {}
+                Err(error) => tracing::warn!(%error, "telegram update was not handled"),
             }
+        }
+        if let Some(next) = next {
+            store_offset(&self.pool, next + 1, fresh.is_none()).await?;
         }
         Ok(turns)
     }
@@ -1495,10 +1545,8 @@ impl Telegram {
     pub async fn poll_forever(self, backoff: fn(u32) -> std::time::Duration) {
         let (queue, mut messages) = tokio::sync::mpsc::unbounded_channel();
         let turns = async {
-            while let Some(update) = messages.recv().await {
-                if let Err(error) = self.handle_update(update).await {
-                    tracing::warn!(%error, "telegram owner message was not handled");
-                }
+            while let Some(queued) = messages.recv().await {
+                self.run(queued).await;
             }
         };
         tokio::join!(self.poll_into(queue, backoff), turns);
@@ -1506,7 +1554,7 @@ impl Telegram {
 
     async fn poll_into(
         &self,
-        queue: tokio::sync::mpsc::UnboundedSender<Update>,
+        queue: tokio::sync::mpsc::UnboundedSender<Queued>,
         backoff: fn(u32) -> std::time::Duration,
     ) {
         let connector = connector_state();
@@ -1520,9 +1568,9 @@ impl Telegram {
             };
             let wait = match self.poll_once(&api).await {
                 Ok(turns) => {
-                    for update in turns {
+                    for queued in turns {
                         // The receiver lives as long as this loop's caller.
-                        let _ = queue.send(update);
+                        let _ = queue.send(queued);
                     }
                     connector.polled();
                     failures = 0;
@@ -2026,7 +2074,7 @@ pub(crate) mod stub_tests {
     }
 
     #[tokio::test]
-    async fn the_offset_is_stored_before_handling_and_a_restart_resumes_after_it() {
+    async fn the_offset_is_stored_once_the_request_is_and_a_restart_resumes_after_it() {
         let pool = owner_pool().await;
         let (base, calls) = serve_stub(vec![(
             "getUpdates",
@@ -2040,8 +2088,8 @@ pub(crate) mod stub_tests {
         let (telegram, _) = connector(&pool, Engine::Fixed(conversation.clone()));
         with_test_api(base, TOKEN.into(), async {
             let api = Api::current().unwrap();
-            for message in telegram.poll_once(&api).await.unwrap() {
-                telegram.handle_update(message).await.unwrap();
+            for queued in telegram.poll_once(&api).await.unwrap() {
+                telegram.run(queued).await;
             }
             // A restarted connector reads the stored offset: update 8 is never fetched again.
             let (restarted, _) = connector(&pool, Engine::Fixed(conversation.clone()));
@@ -2067,6 +2115,41 @@ pub(crate) mod stub_tests {
         let sent = calls_of(&calls, "sendMessage");
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0]["chat_id"], "4242");
+    }
+
+    #[tokio::test]
+    async fn a_batch_delivered_again_after_a_crash_is_answered_once() {
+        let pool = owner_pool().await;
+        let update = json!({"ok": true, "result": [private(8, OWNER_ID, 2, "status?")]});
+        let (base, calls) = serve_stub(vec![(
+            "getUpdates",
+            vec![(200, update.clone()), (200, update)],
+        )])
+        .await;
+        let conversation = scripted(&pool, "all quiet");
+        let (telegram, _) = connector(&pool, Engine::Fixed(conversation.clone()));
+        with_test_api(base, TOKEN.into(), async {
+            let api = Api::current().unwrap();
+            // The process dies with the turn still queued, before the offset reached Telegram.
+            let queued = telegram.poll_once(&api).await.unwrap();
+            assert_eq!(queued.len(), 1);
+            drop(queued);
+            for lost in [
+                "DELETE FROM hub_meta WHERE key LIKE 'telegram_update_offset%'",
+                "DELETE FROM slack_inbound_seen",
+            ] {
+                sqlx::query(lost).execute(&pool).await.unwrap();
+            }
+            assert!(telegram.poll_once(&api).await.unwrap().is_empty());
+        })
+        .await;
+        assert_eq!(
+            count(&pool, "SELECT COUNT(*) FROM owner_answer_obligations").await,
+            1
+        );
+        assert_eq!(stored_offset(&pool).await.unwrap(), Some(9));
+        assert!(conversation.seen.lock().unwrap().is_empty());
+        assert!(calls_of(&calls, "sendMessage").is_empty());
     }
 
     #[tokio::test]
@@ -3034,8 +3117,8 @@ pub(crate) mod stub_tests {
         let (telegram, _) = connector(&pool, Engine::Fixed(conversation.clone()));
         with_test_api(base, TOKEN.into(), async {
             let api = Api::current().unwrap();
-            for message in telegram.poll_once(&api).await.unwrap() {
-                telegram.handle_update(message).await.unwrap();
+            for queued in telegram.poll_once(&api).await.unwrap() {
+                telegram.run(queued).await;
             }
             assert!(telegram.poll_once(&api).await.unwrap().is_empty());
         })

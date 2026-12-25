@@ -11,6 +11,14 @@ pub enum HubError {
     SlackRejected { method: String, code: String },
     #[error("telegram refused the call: {code} {description}")]
     TelegramRefused { code: u16, description: String },
+    /// `code` is Discord's JSON error code, 0 when the body carried none.
+    #[error("discord {what} failed: {status} {code} {detail}")]
+    DiscordRefused {
+        what: &'static str,
+        status: u16,
+        code: u64,
+        detail: String,
+    },
     #[error("Slack attachment was not shared: {0}")]
     SlackNotShared(String),
     #[error(transparent)]
@@ -84,6 +92,18 @@ impl HubError {
                 "msg_too_long" | "no_text" | "invalid_blocks" | "invalid_blocks_format" => {
                     Some(PermanentRefusal::Content)
                 }
+                _ => None,
+            },
+            // Discord's own code says why where the status alone does not. A rejected token
+            // (401), a rate limit (429) and a server error keep the message retryable.
+            Self::DiscordRefused { status, code, .. } => match (*status, *code) {
+                (401 | 429 | 500.., _) => None,
+                (_, 10003 | 10004 | 10013 | 50001 | 50007 | 50008 | 50013) => {
+                    Some(PermanentRefusal::Address)
+                }
+                (_, 40005 | 50006 | 50035) => Some(PermanentRefusal::Content),
+                (403 | 404, _) => Some(PermanentRefusal::Address),
+                (400 | 413, _) => Some(PermanentRefusal::Content),
                 _ => None,
             },
             Self::TelegramRefused { code: 403, .. } => Some(PermanentRefusal::Address),

@@ -337,6 +337,29 @@ impl Exchange<'_> {
     }
 }
 
+/// Whether the hub already owns the message `source_message_id`: it is answered, or stored so
+/// that it runs again by itself ([`obligations::resume_forever`]). A redelivery runs no second
+/// turn.
+pub(crate) async fn already_owned(
+    pool: &SqlitePool,
+    adapter: ChannelProvider,
+    source_message_id: &str,
+) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM owner_answer_obligations
+          WHERE adapter = ? AND source_message_id = ?
+            AND (resume_json IS NOT NULL OR answered_at IS NOT NULL))",
+    )
+    .bind(adapter.as_str())
+    .bind(source_message_id)
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|error| {
+        tracing::warn!(%error, "an owner request was not looked up");
+        false
+    })
+}
+
 /// An owner message of a channel whose turns register in the shared turn registry
 /// ([`AppTurnGuard`]): Telegram and Discord.
 pub(crate) struct OwnerMessage<'a> {
