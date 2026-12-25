@@ -173,7 +173,7 @@ pub mod macos {
     /// geometry tests resolve the same faces on every Mac (as `freetype_raster` does on Linux)
     /// instead of falling back to system fonts. An installed copy wins so two faces never share
     /// the family name.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn register_fixture_fonts() {
         extern "C" {
             fn CFURLCreateFromFileSystemRepresentation(
@@ -547,7 +547,7 @@ pub mod macos {
                 .filter(|name| !name.is_empty())
                 .collect();
 
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             register_fixture_fonts();
             let fs = font_size as f64;
             let (primary_name, configured_fallbacks) =
