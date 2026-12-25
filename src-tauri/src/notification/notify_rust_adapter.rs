@@ -569,11 +569,12 @@ pub(super) fn submit_notification(
 
     #[cfg(target_os = "windows")]
     {
-        use windows::core::HSTRING;
+        use windows::core::{IInspectable, HSTRING};
         use windows::Data::Xml::Dom::XmlDocument;
         use windows::Foundation::TypedEventHandler;
         use windows::UI::Notifications::{
-            ToastDismissalReason, ToastNotification, ToastNotificationManager,
+            ToastDismissalReason, ToastDismissedEventArgs, ToastFailedEventArgs, ToastNotification,
+            ToastNotificationManager,
         };
 
         let resolved_app_id = detect_windows_app_id(app_id);
@@ -619,18 +620,23 @@ pub(super) fn submit_notification(
             {
                 let tx = Arc::clone(&resp_tx);
                 toast
-                    .Activated(&TypedEventHandler::new(move |_sender, _args| {
-                        if let Some(sender) = tx.lock().take() {
-                            let _ = sender.send(ActivationAction::Default);
-                        }
-                        Ok(())
-                    }))
+                    .Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
+                        move |_sender, _args| {
+                            if let Some(sender) = tx.lock().take() {
+                                let _ = sender.send(ActivationAction::Default);
+                            }
+                            Ok(())
+                        },
+                    ))
                     .map_err(|e| e.to_string())?;
             }
             {
                 let tx = Arc::clone(&resp_tx);
                 toast
-                    .Dismissed(&TypedEventHandler::new(move |_sender, args| {
+                    .Dismissed(&TypedEventHandler::<
+                        ToastNotification,
+                        ToastDismissedEventArgs,
+                    >::new(move |_sender, args| {
                         let should_finish = args
                             .as_ref()
                             .and_then(|a| a.Reason().ok())
@@ -647,12 +653,16 @@ pub(super) fn submit_notification(
             {
                 let tx = Arc::clone(&resp_tx);
                 toast
-                    .Failed(&TypedEventHandler::new(move |_sender, _args| {
-                        if let Some(sender) = tx.lock().take() {
-                            let _ = sender.send(ActivationAction::Dismiss);
-                        }
-                        Ok(())
-                    }))
+                    .Failed(
+                        &TypedEventHandler::<ToastNotification, ToastFailedEventArgs>::new(
+                            move |_sender, _args| {
+                                if let Some(sender) = tx.lock().take() {
+                                    let _ = sender.send(ActivationAction::Dismiss);
+                                }
+                                Ok(())
+                            },
+                        ),
+                    )
                     .map_err(|e| e.to_string())?;
             }
             Some(resp_rx)
