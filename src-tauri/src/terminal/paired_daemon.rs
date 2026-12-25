@@ -38,9 +38,13 @@ const ACK_OP: &str = "acknowledgeAgentOutcome";
 const BACKFILL_MAX_BYTES: usize = 2 * super::preferences::MAX_SESSION_HISTORY_BYTES;
 /// Slice size for republishing a rebuilt history into the local hub.
 const BACKFILL_PUBLISH_BYTES: usize = 64 * 1024;
-/// Live output kept while nobody has asked for the older history. Past this the history is
-/// fetched anyway, because a later rebuild needs all the output that followed the attach.
+/// Live output kept while nobody has asked for the older history. Past this the unrequested
+/// backfill state is dropped rather than pulling up to 64 MiB of stale scrollback over the relay.
 const UNREQUESTED_LIVE_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// How long an attached stream must survive before its loss resets the reconnect backoff.
+/// Rapid consecutive drops (e.g. ownership ping-pong or immediate relay cuts) keep escalating
+/// backoff instead of reconnecting and replaying every 500 ms.
+const STREAM_STABLE_HOLD: Duration = Duration::from_secs(30);
 pub(crate) use ferryx_terminal_types::session::HISTORY_REBUILT;
 /// The codes an owner without operation-tagged error frames answers a rejected
 /// acknowledgement with while its session lives. Such an owner admits its machine
@@ -145,6 +149,8 @@ pub struct Proxy {
     remote_pid: Option<crate::ssh::bridge::RemotePid>,
     desired_geometry: Option<(u16, u16)>,
     reconnect_delay: Duration,
+    attached_at: Option<tokio::time::Instant>,
+    rapid_drop_streak: bool,
     blocked: Option<String>,
     exit_code: Option<i32>,
     /// Send instants of outcome acknowledgements whose rejection may still arrive.
@@ -218,6 +224,8 @@ impl Proxy {
             remote_pid: None,
             desired_geometry: None,
             reconnect_delay: Duration::from_millis(500),
+            attached_at: None,
+            rapid_drop_streak: false,
             blocked: None,
             exit_code: None,
             pending_acks: VecDeque::new(),
@@ -278,6 +286,7 @@ impl Proxy {
     }
     pub(crate) fn rearm(&mut self) {
         self.blocked = None;
+        self.reset_recovery_backoff();
     }
     pub(crate) fn retry_admission(&mut self) -> std::result::Result<(), String> {
         if self.exited {
@@ -321,6 +330,15 @@ impl Proxy {
         true
     }
     pub(crate) fn recovery_failed(&mut self, failure: &ClientError) {
+        if let Some(attached_at) = self.attached_at.take() {
+            if attached_at.elapsed() >= STREAM_STABLE_HOLD {
+                self.reset_recovery_backoff();
+            } else if self.rapid_drop_streak {
+                self.backoff_recovery();
+            } else {
+                self.rapid_drop_streak = true;
+            }
+        }
         self.mark_disconnected();
         match failure.code.as_str() {
             "PAIRED_SESSION_EXITED" => self.exited = true,
@@ -464,7 +482,10 @@ impl Proxy {
         self.controller = Some(generation);
         self.pending_acks.clear();
         self.blocked = None;
-        self.reconnect_delay = Duration::from_millis(500);
+        if explicit {
+            self.reset_recovery_backoff();
+        }
+        self.attached_at = Some(tokio::time::Instant::now());
         self.replay_pending = true;
         if transport.remote_pid.is_some() {
             self.remote_pid = transport.remote_pid;
@@ -499,8 +520,10 @@ impl Proxy {
     }
     pub(crate) fn reset_recovery_backoff(&mut self) {
         self.reconnect_delay = Duration::from_millis(500);
+        self.rapid_drop_streak = false;
     }
     pub(crate) fn backoff_recovery(&mut self) {
+        self.rapid_drop_streak = true;
         self.reconnect_delay = self
             .reconnect_delay
             .saturating_mul(2)
@@ -515,6 +538,7 @@ impl Proxy {
     pub(crate) fn mark_disconnected(&mut self) {
         self.transport = None;
         self.controller = None;
+        self.attached_at = None;
         self.backfill = None;
         if let Some(sink) = &self.agent_sink {
             sink.release(&self.id);
@@ -637,6 +661,7 @@ impl Proxy {
     }
     pub async fn detach(&mut self) -> Result<()> {
         self.controller = None;
+        self.attached_at = None;
         self.backfill = None;
         // Dropping the exact socket preempts IO; no remote close command is sent.
         self.transport = None;
@@ -891,9 +916,16 @@ impl Proxy {
                 self.hub.publish(&self.id, frame.terminal_bytes.to_vec());
                 if live {
                     if let Some(backfill) = self.backfill.as_mut() {
-                        backfill.append(true, frame.terminal_bytes);
-                        if backfill.live.len() > UNREQUESTED_LIVE_MAX_BYTES {
-                            self.load_history().await?;
+                        if !backfill.requested
+                            && backfill
+                                .live
+                                .len()
+                                .saturating_add(frame.terminal_bytes.len())
+                                > UNREQUESTED_LIVE_MAX_BYTES
+                        {
+                            self.backfill = None;
+                        } else {
+                            backfill.append(true, frame.terminal_bytes);
                         }
                     }
                 }
@@ -980,6 +1012,7 @@ impl Proxy {
                     self.exited = true;
                     self.exit_code = exit.code;
                     self.controller = None;
+                    self.attached_at = None;
                     self.transport = None;
                 } else if value["type"].as_str() == Some("error") {
                     if self.consumes_ack_rejection(&value) {
@@ -1119,5 +1152,37 @@ mod tests {
         assert!(hub.has_session(second.id()));
         assert!(Proxy::new(descriptor(), hub.clone()).is_err());
         drop(second);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rapid_drop_backoff_escalates_and_resets_after_stable_hold() {
+        let hub = Arc::new(TerminalOutputHub::new(1024));
+        let mut proxy = Proxy::new(descriptor(), hub).unwrap();
+        let failure = error("SESSION_OWNERSHIP_CHANGED");
+
+        // Rapid drops (< STREAM_STABLE_HOLD) escalate backoff: 500ms -> 1s -> 2s -> 4s.
+        let mut delays = Vec::new();
+        for _ in 0..4 {
+            proxy.attached_at = Some(tokio::time::Instant::now());
+            tokio::time::advance(Duration::from_secs(1)).await;
+            proxy.recovery_failed(&failure);
+            delays.push(proxy.recovery_delay());
+        }
+        assert_eq!(
+            delays,
+            vec![
+                Duration::from_millis(500),
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_secs(4),
+            ]
+        );
+
+        // Once the stream survives >= STREAM_STABLE_HOLD, the next drop resets back to 500ms.
+        proxy.attached_at = Some(tokio::time::Instant::now());
+        tokio::time::advance(STREAM_STABLE_HOLD).await;
+        proxy.recovery_failed(&failure);
+        assert_eq!(proxy.recovery_delay(), Duration::from_millis(500));
+        assert!(!proxy.rapid_drop_streak);
     }
 }

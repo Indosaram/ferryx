@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
-import { resolve } from "node:path";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { featureFlag } from "../lib/crate-features.mjs";
-import { dispatch, failedTests, jobList, select, verdict } from "./fleet.mjs";
-import { cargoStack, inside, integrationTargets } from "./shard.mjs";
+import { dispatch, failedTests, jobList, KNOWN_FAILURES, select, shardResult, verdict } from "./fleet.mjs";
+import { cargoStack, inside, integrationTargets, osOnly, testTargets } from "./shard.mjs";
 
 const SHA = "a".repeat(40);
 const crates = ["browser", "new", "hub", "rd", "core"].map(n => `crates/ferryx-${n}/Cargo.toml`);
@@ -258,7 +260,15 @@ test("a split crate is tested with the features src-tauri enables for it", () =>
 
 test("integration targets come from cargo, with required features and own harnesses", () => {
   const meta = { packages: [{ id: "s", manifest_path: resolve("src-tauri/Cargo.toml"), targets: [{ name: "b", kind: ["test"], "required-features": ["desktop", "qa"] }, { name: "lib", kind: ["lib"] }, { name: "a", kind: ["test"] }] }], resolve: { nodes: [{ id: "s", features: ["desktop"] }] } };
-  expect(integrationTargets(meta, { test: [{ name: "a", harness: false }] })).toEqual([{ name: "a", missing: [], harness: false }, { name: "b", missing: ["qa"], harness: true }]);
+  expect(integrationTargets(meta, { test: [{ name: "a", harness: false }] })).toMatchObject([{ name: "a", features: [], harness: false }, { name: "b", features: ["qa"], harness: true }]);
+});
+
+test("off Linux an integration target runs only if it gates something on that OS", () => {
+  const mac = '#[cfg(target_os = "macos")]\n#[test]\nfn t() {}', win = "#![cfg(windows)]", not = '#[cfg(not(target_os = "macos"))]\n#[cfg(any(unix, windows))]';
+  expect([mac, win, not].map(s => osOnly(s, "darwin"))).toEqual([true, false, false]);
+  expect([mac, win, not].map(s => osOnly(s, "win32"))).toEqual([false, true, false]);
+  expect(osOnly(not, "linux")).toBe(true);
+  expect(ids(list({ os: "windows", integration: 2 })).slice(0, 3)).toEqual(["itest-0", "itest-1", "lib-build"]);
 });
 
 // A gha lane whose machine keeps answering GitHub and never ends its job unless told to.
@@ -348,4 +358,201 @@ test("a build output outside the checkout is recognised, so that it is copied be
 
 test("test binaries run directly get the stack size cargo would give them", () => {
   expect(Number(cargoStack().RUST_MIN_STACK)).toBeGreaterThan(2 * 1024 * 1024);
+});
+
+const cli = (...args) => {
+  const p = Bun.spawnSync(["bun", "scripts/test-fleet/fleet.mjs", ...args], { cwd: resolve(import.meta.dir, "../.."), stdout: "pipe", stderr: "pipe" });
+  return { code: p.exitCode, out: p.stdout.toString(), err: p.stderr.toString() };
+};
+
+test("a numeric option that is not an integer of its minimum is refused with the usage", () => {
+  // The revision does not exist, so an accepted value fails later and never starts a fleet.
+  const run = (name, value) => cli("--ref", "no-such-revision", name, value);
+  for (const [name, value] of [["--shards", "2O"], ["--shards", "0"], ["--integration-jobs", "0"], ["--integration-jobs", "1.5"], ["--gha", "-1"], ["--hosts", "x"], ["--batch", "0"], ["--host-jobs", ""], ["--host-shards", "0"], ["--ttl", "5"], ["--deadline", "0"]]) {
+    const { code, err } = run(name, value);
+    expect([name, value, code]).toEqual([name, value, 2]);
+    expect(err).toContain(`${name} needs an integer`);
+    expect(err).toContain("usage: fleet.mjs");
+  }
+  expect(run("--gha", "0").code).not.toBe(2);
+});
+
+test("a selected group without a job and a suite that listed no test never pass", () => {
+  const judge = (jobs, more) => verdict(jobs, { sha: SHA, shards: 0, results: [], integration: [], ...more }).problems.join("\n");
+  const done = jobs => jobs.map(j => ({ ...j, state: "done", ok: true }));
+  expect(judge(done(select(list({ shards: 0 }), "fmt")), { groups: ["fmt", "lib", "integration"] })).toBe("lib was selected and has no job\nintegration was selected and has no job");
+  const shards = done(list({ os: "darwin", shards: 1, gha: false }));
+  expect(judge(shards, { shards: 1, results: [shard(0, { shards: 1, total: 0, tests: [], passed: 0 })] })).toContain("no library test was listed");
+  const slices = done(select(list({ integration: 1 }), "integration"));
+  expect(judge(slices, { integration: [slice(0, { shards: 1, total: 1, tests: ["a"], listed: 0, passed: 0, ignored: 0 })] })).toContain("integration: no test was listed");
+});
+
+test("every integration target of the revision runs a test or has a written exception", () => {
+  const targets = testTargets(["src-tauri/tests/a.rs", "src-tauri/tests/b/main.rs", "src-tauri/tests/b/part.rs", "src-tauri/tests/support/x.rs", "src-tauri/tests/keeper_adopt_real_launchd.rs"], '[[test]]\nname = "declared"\n');
+  expect(targets).toEqual(["a", "b", "declared", "keeper_adopt_real_launchd"]);
+  const slices = select(list({ integration: 1 }), "integration").map(j => ({ ...j, state: "done", ok: true }));
+  const report = slice(0, { shards: 1, total: 2, tests: ["a", "b"], ran: ["a", "b"] });
+  expect(verdict(slices, { sha: SHA, shards: 6, results: [], integration: [report], targets }).problems).toEqual(["integration: no test of declared ran and it has no written exception"]);
+});
+
+test("a verdict read again fails when the leftover checks never ran", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fleet-test-"));
+  try {
+    const table = { sha: SHA, shards: 6, jobs: [{ id: "fmt", group: "fmt", kind: "cmd", state: "done", ok: true, reports: 1 }] };
+    const replay = more => {
+      writeFileSync(join(dir, "jobs.json"), JSON.stringify({ ...table, ...more }));
+      return cli("verdict", dir);
+    };
+    const killed = replay({});
+    expect(killed.code).toBe(1);
+    expect(killed.out).toContain("leftover boxes and R2 objects were never checked");
+    expect(replay({ leftovers: [] }).code).toBe(0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// A clock that jumps to its next timer, and drives a dispatch with it until that ends.
+function virtual() {
+  let now = 0;
+  const timers = new Set();
+  const timer = (ms, fn) => {
+    const t = { at: now + ms, fn };
+    timers.add(t);
+    return () => timers.delete(t);
+  };
+  const drive = async promise => {
+    let ended = false;
+    const result = promise.finally(() => { ended = true; });
+    for (let step = 0; ; step++) {
+      await new Promise(setImmediate);
+      if (ended) return result;
+      const next = [...timers].sort((a, b) => a.at - b.at)[0];
+      if (!next || step > 20_000) throw new Error(next ? "the fleet did not end" : "the fleet waits and nothing can wake it");
+      timers.delete(next);
+      now = next.at;
+      next.fn();
+    }
+  };
+  return { timer, drive };
+}
+
+// What a lane's run does with a batch: answers, beats for ever, says nothing, waits in a queue.
+function behaving(time, lane, plan) {
+  return {
+    ...lane,
+    run: (batch, alive, signal) => {
+      const how = plan(batch, signal);
+      const answer = (ok = true) => batch.map(j => ({ id: j.id, ok, machine: lane.name, seconds: 1, shard: j.kind === "shard" ? shard(j.index, { machine: lane.name, ...(ok ? {} : { passed: 0, failed: ["t"] }) }) : undefined }));
+      if (how === "throw") return Promise.reject(new Error("unavailable"));
+      alive(`${lane.name}-box`, how !== "queued");
+      return new Promise(resolve => {
+        const beat = () => { if (!signal?.aborted) { alive(undefined, how !== "queued"); time.timer(5, beat); } };
+        // Only a lane with a deadline keeps beating while stuck: a sandbox lane beats once.
+        if (how === "silent" || (how === "stuck" && !lane.deadline)) return;
+        if (how === "stuck" || how === "queued") return how === "stuck" || lane.queue ? void time.timer(5, beat) : resolve([]);
+        time.timer(how === "late" ? 1000 : 10, () => resolve(how === "lost" ? [] : answer(how !== "fail")));
+      });
+    },
+  };
+}
+
+const limited = { gha: { silence: 40, deadline: 100, hedge: 30, queue: 200, renew: true }, "gha-shard": { silence: 40, deadline: 100, queue: 200, renew: true }, sandbox: { silence: 40 }, host: { silence: 40, deadline: 100 } };
+
+test("the order that left a fleet waiting ends with every job run, and says what it waits for", async () => {
+  const time = virtual(), jobs = list({ shards: 2, integration: 1 }).filter(j => ["itest-0", "ui", "lib-build", "lib-0", "lib-1"].includes(j.id));
+  const tries = {};
+  const once = (id, how) => batch => (batch.some(j => j.id === id) && !(tries[id] ??= 0, tries[id]++) ? how : undefined);
+  const plan = batch => once("itest-0", "lost")(batch) ?? once("lib-build", "stuck")(batch) ?? once("ui", "stuck")(batch) ?? once("lib-0", "stuck")(batch) ?? "ok";
+  // No spare lane: every slot given up on has to open again.
+  const lanes = [["gha", "g1"], ["gha", "g2"], ["gha-shard", "s1"]].map(([cls, name]) => behaving(time, { cls, name, ...limited[cls] }, plan));
+  const said = [], log = console.log;
+  console.log = line => said.push(line);
+  try {
+    expect(await time.drive(dispatch(jobs, lanes, { timer: time.timer, every: 50 }))).toEqual([]);
+  } finally {
+    console.log = log;
+  }
+  expect(jobs.map(j => [j.id, j.state, j.ok, j.reports])).toEqual(jobs.map(j => [j.id, "done", true, 1]));
+  expect(said.join("\n")).toContain("fleet: waiting for lib-0,lib-1 on s1-box");
+});
+
+test("in any order of lost, late, hedged, failed, queued and unavailable lanes every job ends with one verdict", async () => {
+  let seed = 7;
+  const pick = n => (seed = (seed * 48271) % 2147483647) % n;
+  const hows = ["ok", "ok", "ok", "fail", "lost", "late", "silent", "stuck", "queued", "throw"];
+  const log = console.log;
+  for (let round = 0; round < 400; round++) {
+    const time = virtual(), jobs = list({ shards: 4, integration: 0 }), counted = [];
+    const classes = ["gha", "gha-shard", "sandbox", "host"];
+    const lanes = Array.from({ length: 1 + pick(6) }, (_, n) => {
+      const cls = classes[pick(classes.length)];
+      // How often this round's machines misbehave.
+      const rough = pick(4);
+      return behaving(time, { cls, name: `${cls}-${n}`, ...limited[cls] }, () => (pick(4) < rough ? hows[pick(hows.length)] : "ok"));
+    });
+    const said = [];
+    console.log = line => said.push(line);
+    try {
+      await time.drive(dispatch(jobs, lanes, { timer: time.timer, every: 500, record: results => counted.push(...results.map(r => r.id)) }))
+        .catch(e => { throw new Error(`round ${round}: ${e.message}: ${said.slice(-4).join(" | ")}`); });
+    } finally {
+      console.log = log;
+    }
+    const unrun = jobs.filter(j => j.state === "pending").map(j => j.id);
+    expect([round, jobs.filter(j => !["done", "lost", "pending"].includes(j.state)).map(j => j.id)]).toEqual([round, []]);
+    expect([round, counted.sort()]).toEqual([round, jobs.filter(j => j.state === "done").map(j => j.id).sort()]);
+    for (const j of jobs) expect([round, j.id, j.reports]).toEqual([round, j.id, j.state === "done" ? 1 : 0]);
+    if (unrun.length) expect([round, said.at(-1)]).toEqual([round, `fleet: ERROR no machine can run ${unrun.join(", ")}`]);
+  }
+});
+
+test("a known failure is named and passes, and its entry has to go once it no longer fails", () => {
+  const known = [{ test: "a::broken", os: "linux", reason: "why", date: "2026-12-25" }];
+  const done = select(list({ shards: 1, integration: 1 }), "lib,integration").map(j => ({ ...j, state: "done", ok: true }));
+  const lib = shard(0, { shards: 1, total: 1, tests: ["m::t"] });
+  const itest = over => slice(0, { shards: 1, total: 1, tests: ["a"], ran: ["a"], names: ["a::broken", "a::fine"], listed: 2, passed: 1, ignored: 0, ...over });
+  const judge = (over, more) => verdict(done, { sha: SHA, shards: 1, results: [lib], integration: [itest(over)], known, ...more });
+  const failing = judge({ failed: ["a::broken"] });
+  expect([failing.problems, failing.knownFailures]).toEqual([[], ["KNOWN FAILURE a::broken: why"]]);
+  expect(judge({ failed: ["a::broken", "a::fine"] }).problems).toEqual(["integration: FAILED a::fine (shard 0 on m)"]);
+  expect(judge({ failed: [] }).problems).toEqual(["known failure a::broken did not fail on m: remove its entry"]);
+  expect(judge({ names: ["a::fine"] }).problems).toEqual(["known failure a::broken did not run or no longer exists: remove its entry"]);
+  // On another OS the entry says nothing: the failure fails the run.
+  expect(judge({ failed: ["a::broken"] }, { os: "darwin" }).problems).toEqual(["integration: FAILED a::broken (shard 0 on m)"]);
+  // A run that left a suite out cannot say the test is gone.
+  expect(verdict(select(list({ integration: 0, shards: 1 }), "fmt").map(j => ({ ...j, state: "done", ok: true })), { sha: SHA, shards: 0, results: [], known }).problems).toEqual([]);
+});
+
+test("an entry for hosted runners holds only there, and a slice with only known failures is not run again", () => {
+  const known = [{ test: "a::broken", os: "darwin", machine: "gha-", reason: "why", date: "2026-12-25" }];
+  const slices = select(list({ os: "darwin", integration: 1, shards: 1 }), "integration").map(j => ({ ...j, state: "done", ok: true }));
+  const judge = (machine, failed) => verdict(slices, { sha: SHA, shards: 1, results: [], os: "darwin", known, integration: [slice(0, { shards: 1, total: 1, tests: ["a"], names: ["a::broken"], machine, failed })] }).problems;
+  expect(judge("gha-macos-15#1", ["a::broken"])).toEqual([]);
+  expect(judge("maho-mac", ["a::broken"])).toEqual(["integration: FAILED a::broken (shard 0 on maho-mac)"]);
+  expect(judge("maho-mac", [])).toEqual([]);
+  const entry = KNOWN_FAILURES.find(k => k.machine === "gha-");
+  const report = { kind: "integration", index: 0, complete: true, failed: [entry.test], machine: "gha-macos-15#1", seconds: 1 };
+  expect(shardResult(report, "darwin").ok).toBe(true);
+  expect(shardResult({ ...report, machine: "maho-mac" }, "darwin").ok).toBe(false);
+  expect(shardResult({ ...report, failed: [entry.test, "a::other"] }, "darwin").ok).toBe(false);
+  expect(shardResult({ ...report, complete: false }, "darwin").ok).toBe(false);
+});
+
+test("the final line of a run with a known failure is never a plain PASS", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fleet-test-"));
+  try {
+    const entry = KNOWN_FAILURES.find(k => k.machine === "gha-");
+    const [target] = entry.test.split("::");
+    mkdirSync(join(dir, "results"));
+    writeFileSync(join(dir, "results", "0-itest-0.json"), JSON.stringify(slice(0, { machine: "gha-macos-15#1", shards: 1, total: 1, tests: [target], ran: [target], names: [entry.test], listed: 1, passed: 0, ignored: 0, failed: [entry.test] })));
+    writeFileSync(join(dir, "jobs.json"), JSON.stringify({ sha: SHA, os: "darwin", shards: 0, leftovers: [], targets: [target], jobs: [{ id: "itest-0", group: "integration", kind: "cmd", state: "done", ok: true, reports: 1 }] }));
+    const { code, out } = cli("verdict", dir);
+    expect(code).toBe(0);
+    expect(out).toContain(`fleet: KNOWN FAILURE ${entry.test}: ${entry.reason}`);
+    expect(out).toContain("PASS with 1 known failures");
+    expect(out).not.toMatch(/: PASS$/m);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

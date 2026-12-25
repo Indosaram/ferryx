@@ -982,6 +982,8 @@ mod tests {
     }
 
     // (b) Every host-mutation row: counted calls, not beliefs.
+    // Unix only: Windows refuses every tunnel command before forwarding it (no control socket).
+    #[cfg(unix)]
     #[tokio::test]
     async fn host_mutation_invalidation_is_counted() {
         let fake = FakeDaemon::advertised();
@@ -1291,6 +1293,8 @@ mod tests {
     }
 
     // (f) f1/f2/f3: a host mutation is never hostage to the tunnel service.
+    // Unix only: Windows refuses every tunnel command before forwarding it (no control socket).
+    #[cfg(unix)]
     #[tokio::test]
     async fn host_mutation_tears_down_and_marks_host_changed() {
         let identity = host_identity(&host("host-a"));
@@ -1359,6 +1363,8 @@ mod tests {
     // (r) reset forwards, returns the daemon's path verbatim, and maps a healthy-file
     // refusal to `store_not_corrupt` rather than quarantining good data. The rename is the
     // daemon arm's work and is not claimed here.
+    // Unix only: Windows refuses every tunnel command before forwarding it (no control socket).
+    #[cfg(unix)]
     #[tokio::test]
     async fn reset_forwards_and_maps_quarantined_path() {
         let fake = FakeDaemon::advertised();

@@ -97,6 +97,11 @@ export const ACCOUNT_SIDEBAR_REJECTED_PREFIX = "ferryx.account.sidebarRejected."
  */
 export const ACCOUNT_SIDEBAR_UNKEYED_PREFIX = "ferryx.account.sidebarUnkeyed.";
 /**
+ * Account project keys this desktop has already seen in, backfilled to, or removed from the
+ * account sidebar document, per account: `<prefix><accountId>`, a JSON list of `<machineId>/<workspaceId>`.
+ */
+export const ACCOUNT_SIDEBAR_SYNCED_KEYS_PREFIX = "ferryx.account.sidebarSyncedKeys.";
+/**
  * Collapse changes this desktop made by itself (an empty group, a reveal, a new unsynced project)
  * while the account sidebar document is the source, per account: `<prefix><accountId>`. Local only.
  */
@@ -123,6 +128,10 @@ export function accountSidebarRejectedStorageKey(accountId: string): string {
 
 export function accountSidebarUnkeyedStorageKey(accountId: string): string {
   return `${ACCOUNT_SIDEBAR_UNKEYED_PREFIX}${accountId}`;
+}
+
+export function accountSidebarSyncedKeysStorageKey(accountId: string): string {
+  return `${ACCOUNT_SIDEBAR_SYNCED_KEYS_PREFIX}${accountId}`;
 }
 
 export function accountSidebarCollapseOverridesStorageKey(accountId: string): string {

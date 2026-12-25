@@ -1,4 +1,5 @@
 //! One owned mhc stdio JSONL RPC process per hub turn.
+use super::mhc_fault::{ENGINE_RESTARTED_PREFIX_EN, ENGINE_RESTARTED_PREFIX_KO};
 use super::protocol;
 use crate::effect::Effect;
 use crate::error::{HubError, Result};
@@ -366,8 +367,6 @@ pub fn retry_request(request: &TurnRequest, first: &Result<TurnOutcome>) -> Turn
         ..request.clone()
     }
 }
-
-pub(crate) use super::{ENGINE_RESTARTED_PREFIX_EN, ENGINE_RESTARTED_PREFIX_KO};
 
 /// The owner-facing line for a turn that failed with no automatic resume left (the raw error
 /// stays in the logs). It never asks the owner to resend.

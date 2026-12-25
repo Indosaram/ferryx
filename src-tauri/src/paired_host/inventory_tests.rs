@@ -1121,3 +1121,58 @@ fn a_write_never_clobbers_a_file_another_process_wrote() {
     assert_eq!(fs::read(path(root.path())).unwrap(), b"newer-authority");
     root.close().unwrap();
 }
+
+#[test]
+fn repairing_existing_host_preserves_ssh_host_link_until_unlinked_or_forgotten() {
+    let root = fixture();
+    let mut store = Inventory::open(root.path()).unwrap();
+    let initial = store
+        .pair_ssh_attached(
+            &pairing("omarchy-reenroll"),
+            Some("dev-1".into()),
+            host_attach(),
+            "ssh-omarchy".into(),
+        )
+        .unwrap();
+    assert_eq!(initial.ssh_host_id.as_deref(), Some("ssh-omarchy"));
+    assert!(
+        store.account_sourced_host_ids().is_empty(),
+        "SSH-linked row must stay protected from account prune"
+    );
+
+    let mut refreshed_attach = host_attach();
+    refreshed_attach.enrollment_epoch = "2".into();
+    let repaired = store
+        .pair_attached(
+            &pairing("omarchy-reenroll"),
+            Some("dev-2".into()),
+            refreshed_attach,
+        )
+        .unwrap();
+    assert_eq!(
+        repaired.ssh_host_id.as_deref(),
+        Some("ssh-omarchy"),
+        "account re-pair must preserve existing ssh_host_id link"
+    );
+    assert!(
+        store.account_sourced_host_ids().is_empty(),
+        "preserved ssh_host_id keeps the row protected from account prune"
+    );
+
+    // Explicit unlink clears it, and forgetting + fresh pairing starts unlinked.
+    store
+        .set_ssh_host_id(&repaired.host_id, repaired.generation, None)
+        .unwrap();
+    assert_eq!(store.list()[0].ssh_host_id, None);
+    let current = store.list().pop().unwrap();
+    store.forget(&current.host_id, current.generation).unwrap();
+    let fresh = store
+        .pair_attached(
+            &pairing("omarchy-reenroll"),
+            Some("dev-3".into()),
+            host_attach(),
+        )
+        .unwrap();
+    assert_eq!(fresh.ssh_host_id, None);
+    root.close().unwrap();
+}

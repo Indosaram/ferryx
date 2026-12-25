@@ -9,7 +9,7 @@ scc_build_env=$(cat "$HERE/sccache/build-env.sh") || { echo "build-remote: sccac
 scc_build_env="fx_scc_sum=$(cksum <"$HERE/sccache/sccache-wrap" | tr ' ' -)
 $scc_build_env"
 # The revision the local daemon's handshake must name: DAEMON_PROTOCOL_VERSION in
-# src-tauri/src/daemon/protocol.rs. Change both together.
+# crates/ferryx-daemon-client/src/daemon/protocol.rs. Change both together.
 FX_DAEMON_PROTOCOL_VERSION=6
 # The relay transport's markers: the first line an exec'd command prints, and the line a
 # terminal-session run prints when it failed before the command could have been typed.
@@ -312,6 +312,8 @@ if [ -f "$HERE/lib/gate-preflight.sh" ]; then
   fi
 fi
 
+# A build host runs Ferryx itself; the command it is sent must not inherit that daemon's settings.
+env_scrub=$(. "$HERE/lib/test-env.sh"; fx_scrub_script "$HERE/lib/test-inputs.txt") || { echo "build-remote: cannot read $HERE/lib/test-inputs.txt" >&2; exit 2; }
 preflight_env=""
 if [ "$no_preflight" = "1" ]; then
   preflight_env="export FERRYX_NO_PREFLIGHT=1; "
@@ -329,7 +331,8 @@ fi
 # so no build started another way gets in between two of its cargo calls.
 host_lock='[ ! -x "$HOME/.local/bin/ferryx-build-lock" ] || "$HOME/.local/bin/ferryx-build-lock" hold "$$" || exit 75'
 if [ -n "$gate_preflight" ]; then
-  quoted="$host_lock
+  quoted="$env_scrub
+$host_lock
 $slot_env
 $prune_target
 $scc_build_env
@@ -360,7 +363,8 @@ $batch_remote_leave
 (exit \$_fx_cmd_rc)
 fx_scc_report \"\$?\""
 else
-  quoted="$host_lock
+  quoted="$env_scrub
+$host_lock
 $slot_env
 $prune_target
 $scc_build_env

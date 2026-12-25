@@ -89,6 +89,37 @@ pub async fn register_remote_project(
     })
 }
 
+pub async fn list_remote_projects(
+    host_store: PathBuf,
+) -> Result<Vec<RegisteredRemoteProject>, IpcError> {
+    run_blocking(move || {
+        let entries = projects::list_enabled_with_hosts(&host_store)?;
+        Ok(entries
+            .into_iter()
+            .map(|(project, host)| RegisteredRemoteProject {
+                workspace_id: project.workspace_id,
+                repo_root: project.repo_root,
+                git_root: project.git_root,
+                git_remote: project.git_remote,
+                git_common_dir: None,
+                git_branch: project.git_branch,
+                git_head: project.git_head,
+                host_id: project.host_id,
+                host_label: host.label,
+            })
+            .collect())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn cmd_project_list_remote<R: Runtime>(
+    app: AppHandle<R>,
+) -> Result<Vec<RegisteredRemoteProject>, IpcError> {
+    let path = super::ssh::get_ssh_store_path(&app)?;
+    list_remote_projects(path).await
+}
+
 #[tauri::command]
 pub async fn cmd_project_register_remote<R: Runtime>(
     app: AppHandle<R>,
