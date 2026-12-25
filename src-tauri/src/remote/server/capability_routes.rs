@@ -310,7 +310,9 @@ pub(super) async fn get_capabilities(
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(document)).into_response())
 }
 
-pub(super) fn gateway_identity_dir(state: &RemoteGatewayState) -> Result<std::path::PathBuf, String> {
+pub(super) fn gateway_identity_dir(
+    state: &RemoteGatewayState,
+) -> Result<std::path::PathBuf, String> {
     match &state.identity_dir {
         Some(dir) => Ok(dir.clone()),
         None => crate::remote::auth::canonical_identity_dir(),

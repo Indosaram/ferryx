@@ -91,12 +91,11 @@ impl Slot {
 }
 
 /// The routes of the hosts this process has opened. Never held across I/O.
-static ROUTES: LazyLock<parking_lot::Mutex<HashMap<String, Slot>>> =
-    LazyLock::new(|| {
-        // Every route is recorded through this map, so the check is installed before any exists.
-        ferryx_paired_host::relay_mux::set_home_currency(home_current);
-        Default::default()
-    });
+static ROUTES: LazyLock<parking_lot::Mutex<HashMap<String, Slot>>> = LazyLock::new(|| {
+    // Every route is recorded through this map, so the check is installed before any exists.
+    ferryx_paired_host::relay_mux::set_home_currency(home_current);
+    Default::default()
+});
 
 /// A missing or invalid file holds no routes. A file that cannot be read is an error: it may hold
 /// the routes of other hosts.

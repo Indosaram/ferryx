@@ -5169,7 +5169,8 @@ async fn the_gateway_home_relay_client_starts_from_the_route_beside_its_identity
     .unwrap();
     let identity = crate::remote::auth::load_or_generate_machine_identity(&dir).unwrap();
     let gateway = "127.0.0.1:8899".parse().unwrap();
-    let client = super::gateway_listener::machine_key_relay_client(&state, &relay_url, identity, gateway);
+    let client =
+        super::gateway_listener::machine_key_relay_client(&state, &relay_url, identity, gateway);
     let mut running = tokio::task::JoinSet::new();
     running.spawn(async move { client.run().await });
 
@@ -5177,8 +5178,7 @@ async fn the_gateway_home_relay_client_starts_from_the_route_beside_its_identity
     let seen = Arc::clone(&offered);
     let inspect = crate::remote::InspectHandshake(
         move |request: &tokio_tungstenite::tungstenite::handshake::server::Request| {
-            let header =
-                &request.headers()[crate::remote::protocol::DAEMON_CAPABILITIES_HEADER];
+            let header = &request.headers()[crate::remote::protocol::DAEMON_CAPABILITIES_HEADER];
             *seen.lock() = header.to_str().unwrap().to_owned();
         },
     );

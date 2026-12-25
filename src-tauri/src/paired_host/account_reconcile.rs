@@ -15,8 +15,8 @@ use serde::Deserialize;
 use tokio::sync::Mutex;
 
 use super::service::{PairedHostService, RedeemGrantRequest, Secret};
-pub use ferryx_daemon_client::paired_host::account_reconcile::{ReconcileReport, ReconcileSkip};
 use crate::remote::protocol::HomeRelay;
+pub use ferryx_daemon_client::paired_host::account_reconcile::{ReconcileReport, ReconcileSkip};
 
 const RECONCILE_CONCURRENCY: usize = 4;
 

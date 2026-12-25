@@ -653,9 +653,14 @@ pub(super) async fn start_remote_server_inner(
                     token,
                     primary_local_addr.to_string(),
                 ),
-                None => machine_key_relay_client(&state, &url, relay_identity
+                None => machine_key_relay_client(
+                    &state,
+                    &url,
+                    relay_identity
                         .clone()
-                        .expect("relay identity loaded before binding"), primary_local_addr),
+                        .expect("relay identity loaded before binding"),
+                    primary_local_addr,
+                ),
             };
             if let Some(identity) = &relay_identity {
                 client = client.with_machine_id(&identity.machine_id);

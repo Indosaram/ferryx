@@ -1164,10 +1164,9 @@ pub(super) async fn spawn_generation(
             ferryx_hub::secretary::runner::serve(pool, secretary_supervisor, Some(home)).await;
         }));
     }
-    tasks.push(ferryx_foundation::task::spawn(ferryx_hub::retention::serve(
-        launch.hub.pool.clone(),
-        super::checkpoint::daemon_hub_dir(),
-    )));
+    tasks.push(ferryx_foundation::task::spawn(
+        ferryx_hub::retention::serve(launch.hub.pool.clone(), super::checkpoint::daemon_hub_dir()),
+    ));
     // T7: hourly supervisor measurement rollup (see docs/supervisor/measurements.md).
     tasks.push(ferryx_foundation::task::spawn(
         ferryx_hub::supervisor::measurements::serve(launch.hub.pool.clone()),
