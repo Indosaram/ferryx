@@ -340,6 +340,25 @@ describe("SupervisorChatSurface", () => {
     expect(screen.queryByTestId("chat-composer-attach-note")).toBeNull();
   });
 
+  it("lets the supervisor take images before its models are listed", async () => {
+    Object.assign(URL, { createObjectURL: vi.fn((file: File) => `blob:${file.name}`), revokeObjectURL: vi.fn() });
+    const fake = createFakeChatTransport();
+    fake.state.harnesses = [{ ...harnessView("mhc", "Supervisor", "", []), kind: "mhc", defaultModel: null }];
+    await fake.run({ op: "createThread", input: { threadId: "thr-a", title: "Release plan", harnessId: "mhc" } });
+    fake.calls.splice(0);
+    render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" threadId="thr-a" />);
+    await screen.findByTestId("chat-turns-empty");
+    await waitFor(() => expect(screen.getByTestId("chat-attach")).toBeEnabled());
+
+    const shot = new File(["PNG"], "shot.png", { type: "image/png" });
+    fireEvent.change(screen.getByTestId("chat-composer-file-input"), { target: { files: [shot] } });
+    typeAndSend("what is this");
+
+    expect(await screen.findByText("echo: what is this")).toBeInTheDocument();
+    expect(sends(fake)[0].input.attachments).toHaveLength(1);
+    expect(sends(fake)[0].input.modelOverride ?? null).toBeNull();
+  });
+
   it("retries a refused send with the same requestId", async () => {
     const fake = createFakeChatTransport();
     await seedThread(fake, "thr-a", "Release plan");

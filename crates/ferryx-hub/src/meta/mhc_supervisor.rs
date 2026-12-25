@@ -136,6 +136,25 @@ pub enum MhcStreamEvent {
     },
 }
 
+/// How long the model picker waits for the engine's model list.
+const MODEL_LIST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// One entry of the engine's `get_available_models` answer.
+fn engine_model(model: &Value) -> Option<crate::harness::HarnessModel> {
+    let provider = model["provider"].as_str()?;
+    let id = model["id"].as_str()?;
+    Some(crate::harness::HarnessModel {
+        id: format!("{provider}/{id}"),
+        name: model["name"].as_str().unwrap_or(id).to_owned(),
+        context_tokens: model["contextWindow"].as_u64().unwrap_or_default(),
+        images: model["input"]
+            .as_array()
+            .is_some_and(|input| input.iter().any(|kind| kind == "image")),
+        efforts: Vec::new(),
+        default_effort: None,
+    })
+}
+
 /// What an owner's turn carries besides its text.
 #[derive(Clone, Default)]
 pub struct TurnExtras {
@@ -1057,6 +1076,39 @@ impl MhcSupervisor {
         .await
     }
 
+    /// The models the running engine can use, and the default one, each as `provider/model`.
+    /// Never launches an engine: with none running, or no open session to ask, there are none.
+    pub async fn models(&self) -> (Option<String>, Vec<crate::harness::HarnessModel>) {
+        let default = self.inner.profile.default_model().await;
+        let default = default.map(|(provider, model)| format!("{provider}/{model}"));
+        let engine = self
+            .inner
+            .engine
+            .try_lock()
+            .ok()
+            .and_then(|state| state.current.clone());
+        let Some(engine) = engine else {
+            return (default, Vec::new());
+        };
+        let Some(handle) = engine.handles().values().next().map(|o| o.handle.clone()) else {
+            return (default, Vec::new());
+        };
+        let command = json!({"type": "get_available_models", "sessionId": handle});
+        let answer = engine.client.request(command, MODEL_LIST_TIMEOUT).await;
+        let models = match answer {
+            Ok(data) => data["models"]
+                .as_array()
+                .map(|models| models.iter().filter_map(engine_model).collect())
+                .unwrap_or_default(),
+            Err(error) => {
+                let fault = request_fault("get_available_models", error);
+                tracing::warn!(%fault, "the supervisor engine did not list its models");
+                Vec::new()
+            }
+        };
+        (default, models)
+    }
+
     /// Streaming variant of [`Self::converse_in_turn`]: emits incremental deltas and tool
     /// execution events via `on_event`, aborts cleanly on `cancel` or `generation_cancel` while
     /// returning any partial text streamed so far, and optionally skips `owner_memory` injection
@@ -1614,6 +1666,10 @@ mod stream_tests {
             )
             .await
             .unwrap();
+        let (_, models) = supervisor.models().await;
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "gateway/vision");
+        assert!(models[0].images);
         let moved = harness.peer.of_type("set_model");
         assert_eq!(moved[0]["provider"], "gateway");
         assert_eq!(moved[0]["modelId"], "vision");

@@ -39,11 +39,9 @@ async fn discover() -> Response {
 }
 
 async fn list(State(state): State<HttpState>) -> Response {
-    match list_harnesses(&state.pool).await {
-        Ok(items) => {
-            let views: Vec<_> = items.iter().map(|h| h.to_view()).collect();
-            Json(json!({ "harnesses": views })).into_response()
-        }
+    let listed = async { super::views(list_harnesses(&state.pool).await?).await };
+    match listed.await {
+        Ok(views) => Json(json!({ "harnesses": views })).into_response(),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": err.to_string() })),

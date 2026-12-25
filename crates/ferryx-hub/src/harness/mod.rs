@@ -195,6 +195,29 @@ impl HarnessProfile {
     }
 }
 
+/// The views of `profiles`, a supervisor's with the models its running engine lists.
+pub async fn views(profiles: Vec<HarnessProfile>) -> Result<Vec<HarnessView>> {
+    // `to_view` looks each command up on PATH: filesystem work, off the async workers.
+    let mut views = crate::running_bot::spawn_blocking(move || {
+        profiles
+            .iter()
+            .map(HarnessProfile::to_view)
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|error| HubError::message(format!("harness view: {error}")))?;
+    if views.iter().any(|view| view.kind == HarnessKind::Mhc) {
+        if let Some(mhc) = crate::meta::mhc_supervisor::installed() {
+            let (default, models) = mhc.models().await;
+            for view in views.iter_mut().filter(|v| v.kind == HarnessKind::Mhc) {
+                view.default_model.clone_from(&default);
+                view.models.clone_from(&models);
+            }
+        }
+    }
+    Ok(views)
+}
+
 /// Input payload to register or update a BYO harness profile.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

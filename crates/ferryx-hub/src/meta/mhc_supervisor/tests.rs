@@ -304,6 +304,9 @@ impl Peer {
                 *self.saved_model.lock().unwrap() = Some((text("provider"), text("modelId")));
                 self.emit(ok(Value::Null));
             }
+            "get_available_models" => self.emit(ok(json!({"models": [{
+                "provider": "gateway", "id": "vision", "name": "Vision",
+                "contextWindow": 200_000, "input": ["text", "image"]}]}))),
             "prompt" => {
                 let handle = session.clone().expect("a prompt is routed to a session");
                 let message = frame["message"].as_str().unwrap_or_default().to_owned();

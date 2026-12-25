@@ -190,7 +190,8 @@ export type HarnessView = {
   readonly args: readonly string[];
   readonly defaultModel: string | null;
   /**
-   * The models the harness's kind runs, from the hub's per-kind catalog (Claude Code and Codex). Empty
+   * The models the harness's kind runs, from the hub's per-kind catalog (Claude Code and Codex)
+   * or, for the supervisor, from its running engine. Empty
    * (or absent, from an older hub) for a kind it has no catalog for: the picker then offers only
    * `defaultModel`.
    */

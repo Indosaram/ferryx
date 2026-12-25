@@ -734,6 +734,8 @@ export function SupervisorChatSurface({
   const threadModel = hubModel ?? harnessModels(threadHarness)[0]?.id ?? null;
   const modelId = modelByThread[threadKey] ?? threadModel;
   const composerModel = harnessModels(threadHarness).find((model) => model.id === modelId) ?? null;
+  // The supervisor answers for its own model when the hub has not listed it yet.
+  const imagesAccepted = composerModel?.images ?? threadHarness?.kind === "mhc";
   const nextModelOverride = (key: string) => modelByThread[key] ?? (hubModel === null ? modelId : null);
 
   // A staged image's preview URL is released once the image leaves the composer, and on unmount.
@@ -927,7 +929,7 @@ export function SupervisorChatSurface({
       setSendError(`${CHAT_ATTACHMENTS_NOT_QUEUEABLE}: Attachments can't be queued while offline. Your draft and attachments are kept.`);
       return;
     }
-    if (staged.length > 0 && !composerModel?.images) return;
+    if (staged.length > 0 && !imagesAccepted) return;
     const imageIds = staged.map((image) => image.id);
     const effortOverride = resolveEffort(composerModel, effortByThread[threadKey] ?? null);
     const sentFrom = threadKey;
@@ -1330,7 +1332,6 @@ export function SupervisorChatSurface({
   const efforts = composerModel?.efforts ?? [];
   const shownEffort = efforts.length > 1 ? resolveEffort(composerModel, effortByThread[threadKey] ?? null) : null;
   const hasImages = images.length > 0;
-  const imagesAccepted = composerModel?.images === true;
   const modelName = composerModel?.name ?? modelId ?? "This model";
   const access = ACCESS_MODES[accessMode];
   const AccessIcon = accessMode === "full_access" ? ShieldAlert : Shield;

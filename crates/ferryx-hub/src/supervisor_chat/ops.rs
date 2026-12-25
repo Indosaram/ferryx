@@ -656,12 +656,7 @@ pub async fn run_op(
         }
         ChatOp::ListHarnesses {} => {
             let harnesses = harness::list_harnesses(pool).await.map_err(hub_failure)?;
-            // `to_view` looks each command up on PATH: filesystem work, off the async workers.
-            let views = crate::running_bot::spawn_blocking(move || {
-                harnesses.iter().map(|h| h.to_view()).collect::<Vec<_>>()
-            })
-            .await
-            .map_err(|error| RequestFailure::new("INTERNAL", error.to_string()))?;
+            let views = harness::views(harnesses).await.map_err(hub_failure)?;
             Ok(json!({ "harnesses": views }))
         }
         ChatOp::DiscoverHarnesses {} => {
