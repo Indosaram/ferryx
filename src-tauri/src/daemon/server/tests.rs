@@ -1798,15 +1798,27 @@ async fn test_subscribe_remote_events_emits_terminal_alerts_attention_delta_and_
     assert!(server.remote_state.desktop_window_focus_suppresses_push());
 
     // 4. AcknowledgeAgentOutcome notifies RemoteGatewayState::acknowledge_push.
+    let mut ack_cmd = portable_pty::CommandBuilder::new("sh");
+    ack_cmd.args(["-c", "sleep 30"]);
+    let (ack_sid, mut ack_output) = server
+        .terminal_service
+        .pty_manager()
+        .spawn(ack_cmd, 80, 24)
+        .expect("spawn ack test session");
+    server
+        .terminal_service
+        .output_hub()
+        .register_session(&ack_sid);
+    let ack_drain = tokio::spawn(async move { while ack_output.recv().await.is_some() {} });
     server.remote_state.decision_gate.admit(
-        "sess-alerts",
+        &ack_sid,
         "p-ack",
         false,
         false,
         std::time::Instant::now(),
     );
     let ack_req = DaemonRequest::AcknowledgeAgentOutcome {
-        session_id: "sess-alerts".into(),
+        session_id: ack_sid.clone(),
         expected_episode: None,
     };
     let mut ack_line = serde_json::to_string(&ack_req).unwrap();
@@ -1814,15 +1826,15 @@ async fn test_subscribe_remote_events_emits_terminal_alerts_attention_delta_and_
     req_w.write_all(ack_line.as_bytes()).await.unwrap();
     resp_line.clear();
     req_reader.read_line(&mut resp_line).await.unwrap();
-    assert!(matches!(
-        serde_json::from_str::<DaemonResponse>(resp_line.trim()).unwrap(),
-        DaemonResponse::AcknowledgeAgentOutcomeOk
-    ));
+    let ack_resp = serde_json::from_str::<DaemonResponse>(resp_line.trim()).unwrap();
+    let _ = server.terminal_service.pty_manager().kill(&ack_sid);
+    ack_drain.abort();
     assert!(
-        !server
-            .remote_state
-            .decision_gate
-            .left_needs_you("sess-alerts"),
+        matches!(ack_resp, DaemonResponse::AcknowledgeAgentOutcomeOk),
+        "expected AcknowledgeAgentOutcomeOk, got {ack_resp:?}"
+    );
+    assert!(
+        !server.remote_state.decision_gate.left_needs_you(&ack_sid),
         "AcknowledgeAgentOutcome must trigger remote_state.acknowledge_push"
     );
 }

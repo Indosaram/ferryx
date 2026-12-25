@@ -6994,13 +6994,40 @@ mod forwarded_timeout_tests {
 mod desktop_presence_tests {
     use super::*;
 
+    #[derive(Clone)]
+    struct TestLifecycle;
+
+    impl DaemonLifecycle for TestLifecycle {
+        async fn connect_or_spawn(client: &DaemonClient<Self>) -> Result<DaemonStream, IpcError> {
+            DaemonClient::<Self>::connect_socket(&client.socket_path)
+                .await
+                .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))
+        }
+        async fn classify_silent_handshake(_socket_path: &Path) -> IpcError {
+            IpcError::new(IpcErrorCode::DaemonBusy, "silent handshake")
+        }
+        async fn report_daemon_busy(_error: &IpcError) {}
+        async fn enter_update_pending(
+            _client: &DaemonClient<Self>,
+            _running_version: Option<String>,
+        ) -> IpcError {
+            IpcError::new(IpcErrorCode::DaemonUpgradeRequired, "update pending")
+        }
+        fn trigger_upgrade_if_stale(
+            _client: &DaemonClient<Self>,
+            _daemon_version: Option<String>,
+            _daemon_mtime_ms: Option<u64>,
+        ) {
+        }
+    }
+
     #[tokio::test]
     async fn update_desktop_presence_uses_new_request_and_falls_back_on_legacy_daemon() {
         for legacy in [false, true] {
             let root = tempfile::tempdir().unwrap();
             let socket = root.path().join("presence.sock");
             let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-            let client = DaemonClient::new_with_socket(socket);
+            let client = DaemonClient::<TestLifecycle>::new_with_socket(socket);
             let peer = async move {
                 let (stream, _) = listener.accept().await.unwrap();
                 let (reader, mut writer) = stream.into_split();
