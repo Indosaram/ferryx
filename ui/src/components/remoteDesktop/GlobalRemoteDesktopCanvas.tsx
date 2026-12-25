@@ -1,5 +1,5 @@
 import { useMemo, useState, useSyncExternalStore } from "react";
-import { LayoutGrid, Maximize2, Monitor, PanelRight, ScreenShare, Search, X } from "lucide-react";
+import { LayoutGrid, Maximize2, Monitor, Moon, PanelRight, ScreenShare, Search, X } from "lucide-react";
 
 import { cn } from "../../lib/cn";
 import { rdErrorMessage, rdWakeOnLan } from "../../lib/remoteDesktop";
@@ -33,7 +33,10 @@ function tabStatusDotClass(status: RemoteDesktopSession["status"]): string {
   }
 }
 
-function ComputerLibrary({ onSelectHost }: Pick<GlobalRemoteDesktopCanvasProps, "onSelectHost">) {
+function ComputerLibrary({
+  onSelectHost,
+  onOpenBesideTerminal,
+}: Pick<GlobalRemoteDesktopCanvasProps, "onSelectHost" | "onOpenBesideTerminal">) {
   const inventory = useSyncExternalStore(remoteHostStore.subscribe, remoteHostStore.getState, remoteHostStore.getState);
   const [query, setQuery] = useState("");
   const [availableOnly, setAvailableOnly] = useState(false);
@@ -75,41 +78,44 @@ function ComputerLibrary({ onSelectHost }: Pick<GlobalRemoteDesktopCanvasProps, 
   };
 
   return (
-    <div data-testid="remote-desktop-library" className="h-full overflow-y-auto px-4 py-5 sm:px-6 sm:py-6">
-      <div className="mx-auto flex max-w-6xl flex-col gap-6">
-        <header className="flex flex-wrap items-end justify-between gap-3">
-          <div className="min-w-0 space-y-1">
-            <div className="flex items-center gap-2">
-              <h1 className="text-[20px] font-semibold tracking-tight text-foreground">Computers</h1>
-              <span className="rounded-full border border-border bg-panel px-2 py-0.5 text-[11px] font-medium tabular-nums text-muted-foreground">
-                {filtered.length}
-              </span>
-            </div>
-            <p className="text-[12.5px] text-muted-foreground">
-              Connect to paired or SSH-reachable desktops, or share this machine with your devices.
-            </p>
-          </div>
-        </header>
-
-        {wakeStatus ? (
-          <p
-            role={wakeStatus.tone === "error" ? "alert" : "status"}
-            data-testid="rd-wake-status"
-            className={cn(
-              "rounded-lg border px-3 py-2 text-[12px]",
-              wakeStatus.tone === "error"
-                ? "border-destructive/30 bg-destructive/10 text-destructive"
-                : "border-border bg-panel text-foreground",
-            )}
-          >
-            {wakeStatus.text}
-          </p>
-        ) : null}
-
-        <div className="grid items-start gap-6 xl:grid-cols-[minmax(0,1fr)_340px]">
+    <div data-testid="remote-desktop-library" className="h-full min-w-0 overflow-y-auto px-4 py-5 sm:px-6 sm:py-6">
+      <div className="mx-auto w-full min-w-0 max-w-6xl">
+        <div className="grid grid-cols-1 items-start gap-6 xl:grid-cols-[minmax(0,1fr)_340px]">
           <div className="min-w-0 space-y-5">
+            <header className="space-y-1.5">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <h1 className="text-[24px] font-semibold leading-tight tracking-[-0.02em] text-foreground">
+                  Computers
+                </h1>
+                <span
+                  aria-label={`${filtered.length} ${filtered.length === 1 ? "computer" : "computers"}`}
+                  className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full border border-border bg-panel px-2 text-[12px] font-medium tabular-nums text-muted-foreground md:text-[11px]"
+                >
+                  {filtered.length}
+                </span>
+              </div>
+              <p className="max-w-[62ch] text-pretty text-[12.5px] leading-relaxed text-muted-foreground">
+                Connect to paired or SSH-reachable desktops, or share this machine with your devices.
+              </p>
+            </header>
+
+            {wakeStatus ? (
+              <p
+                role={wakeStatus.tone === "error" ? "alert" : "status"}
+                data-testid="rd-wake-status"
+                className={cn(
+                  "break-words rounded-lg border px-3 py-2 text-[12.5px] leading-snug md:text-[12px]",
+                  wakeStatus.tone === "error"
+                    ? "border-destructive/30 bg-destructive/10 text-destructive"
+                    : "border-border bg-panel text-foreground",
+                )}
+              >
+                {wakeStatus.text}
+              </p>
+            ) : null}
+
             <div className="flex flex-wrap items-center gap-2">
-              <div className="relative min-w-[200px] flex-1">
+              <div className="relative min-w-0 flex-1 basis-[170px]">
                 <Search aria-hidden="true" className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
                 <Input
                   type="search"
@@ -117,16 +123,16 @@ function ComputerLibrary({ onSelectHost }: Pick<GlobalRemoteDesktopCanvasProps, 
                   placeholder="Search computers by name or address…"
                   value={query}
                   onChange={(event) => setQuery(event.target.value)}
-                  className="h-8 bg-panel pl-8 pr-7 text-[12.5px]"
+                  className="h-9 bg-panel pl-8 pr-9 text-[13px] md:h-8 md:pr-8 md:text-[12.5px]"
                 />
                 {query ? (
                   <button
                     type="button"
                     aria-label="Clear search"
                     onClick={() => setQuery("")}
-                    className="absolute right-1.5 top-1/2 inline-flex size-6 -translate-y-1/2 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    className="absolute right-0 top-1/2 inline-flex size-9 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-surface-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:right-1 md:size-6"
                   >
-                    <X aria-hidden="true" className="size-3" />
+                    <X aria-hidden="true" className="size-3.5 md:size-3" />
                   </button>
                 ) : null}
               </div>
@@ -135,10 +141,10 @@ function ComputerLibrary({ onSelectHost }: Pick<GlobalRemoteDesktopCanvasProps, 
                 aria-pressed={availableOnly}
                 onClick={() => setAvailableOnly((value) => !value)}
                 className={cn(
-                  "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md border px-3 text-[12px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                  "inline-flex h-9 shrink-0 items-center gap-1.5 rounded-md border px-3 text-[12.5px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:h-8 md:text-[12px]",
                   availableOnly
-                    ? "border-border bg-accent text-foreground"
-                    : "border-border bg-panel text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+                    ? "border-border bg-accent text-foreground shadow-elevation-1"
+                    : "border-border bg-panel text-foreground/80 shadow-sm hover:bg-surface-hover hover:text-foreground",
                 )}
               >
                 <span
@@ -153,19 +159,27 @@ function ComputerLibrary({ onSelectHost }: Pick<GlobalRemoteDesktopCanvasProps, 
               <div
                 data-testid="remote-desktop-empty"
                 role="status"
-                className="flex flex-col items-center gap-3 rounded-xl border border-dashed border-border bg-panel/60 px-6 py-10 text-center"
+                className="flex min-w-0 flex-col items-center gap-4 rounded-xl border border-border bg-panel px-6 py-10 text-center shadow-elevation-1 sm:px-8 sm:py-12"
               >
-                <span className="flex size-10 items-center justify-center rounded-xl border border-border/60 bg-background/70 text-muted-foreground">
-                  <Monitor aria-hidden="true" className="size-5" />
+                <span className="flex size-11 items-center justify-center rounded-xl border border-border/80 bg-background text-foreground shadow-elevation-1">
+                  {hosts.length === 0 ? (
+                    <Monitor aria-hidden="true" className="size-5" />
+                  ) : (
+                    <Search aria-hidden="true" className="size-5 text-muted-foreground" />
+                  )}
                 </span>
-                <div className="space-y-1">
-                  <p className="text-[13px] font-medium text-foreground">
+                <div className="space-y-1.5">
+                  <p className="text-[15px] font-semibold tracking-[-0.01em] text-foreground">
                     {hosts.length === 0 ? "No paired computers yet" : "No computers match these filters"}
                   </p>
-                  <p className="max-w-sm text-[12px] text-muted-foreground">
+                  <p className="mx-auto max-w-md text-pretty text-[12.5px] leading-relaxed text-muted-foreground">
                     {hosts.length === 0
                       ? "Sign in with your Ferryx account on both computers, or add an SSH host in Settings > Remote."
-                      : "Clear your search or show offline computers to see all machines."}
+                      : query.trim() && availableOnly
+                        ? `No online computers match “${query.trim()}”. Clear your search or include offline machines.`
+                        : query.trim()
+                          ? `No computers match “${query.trim()}”. Try another name or address, or reset your search.`
+                          : "All paired computers are currently offline. Show offline computers to view or wake them."}
                   </p>
                 </div>
                 {hasFilters ? (
@@ -173,7 +187,7 @@ function ComputerLibrary({ onSelectHost }: Pick<GlobalRemoteDesktopCanvasProps, 
                     type="button"
                     size="sm"
                     variant="outline"
-                    className="h-8 text-[12px]"
+                    className="h-9 px-3.5 text-[12.5px] md:h-8 md:px-3 md:text-[12px]"
                     onClick={() => {
                       setQuery("");
                       setAvailableOnly(false);
@@ -188,16 +202,16 @@ function ComputerLibrary({ onSelectHost }: Pick<GlobalRemoteDesktopCanvasProps, 
                 {[true, false].map((online) => {
                   const group = filtered.filter((host) => host.online === online);
                   return group.length ? (
-                    <section key={String(online)} aria-label={online ? "Available computers" : "Offline computers"} className="space-y-2.5">
+                    <section key={String(online)} aria-label={online ? "Available computers" : "Offline computers"} className="min-w-0 space-y-2.5">
                       <div className="flex items-center gap-2">
                         <span
                           aria-hidden="true"
                           className={cn("size-1.5 rounded-full", online ? "bg-status-success" : "bg-status-idle")}
                         />
-                        <h2 className="text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground">
+                        <h2 className="text-[12px] font-semibold uppercase tracking-[0.06em] text-muted-foreground md:text-[11px]">
                           {online ? "Available" : "Offline"}
                         </h2>
-                        <span className="text-[11px] tabular-nums text-muted-foreground">
+                        <span className="text-[12px] font-medium tabular-nums text-muted-foreground md:text-[11px]">
                           {group.length}
                         </span>
                       </div>
@@ -209,6 +223,7 @@ function ComputerLibrary({ onSelectHost }: Pick<GlobalRemoteDesktopCanvasProps, 
                             active={false}
                             library
                             onSelect={onSelectHost}
+                            onOpenBesideTerminal={onOpenBesideTerminal}
                             onWake={handleWakeRequest}
                             onConnect={(target) => {
                               onSelectHost(target.hostId);
@@ -226,11 +241,11 @@ function ComputerLibrary({ onSelectHost }: Pick<GlobalRemoteDesktopCanvasProps, 
 
           <section
             aria-label="This Computer (Host)"
-            className="rounded-xl border border-border bg-panel p-4 shadow-elevation-1 xl:sticky xl:top-6"
+            className="min-w-0 rounded-xl border border-border bg-panel p-4 shadow-elevation-1 xl:sticky xl:top-6"
           >
-            <h2 className="mb-2 flex items-center gap-2 text-[14px] font-semibold text-foreground">
-              <ScreenShare aria-hidden="true" className="size-4 text-muted-foreground" />
-              This Computer (Host)
+            <h2 className="mb-2 flex items-center gap-2 text-[15px] font-semibold tracking-[-0.01em] text-foreground">
+              <ScreenShare aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+              <span className="truncate">This Computer (Host)</span>
             </h2>
             <RemoteDesktopHostSection embedded />
           </section>
@@ -238,15 +253,74 @@ function ComputerLibrary({ onSelectHost }: Pick<GlobalRemoteDesktopCanvasProps, 
       </div>
 
       <Dialog open={wakeTarget !== null} onOpenChange={(open) => { if (!open) setWakeTarget(null); }}>
-        <DialogContent data-testid="rd-wake-dialog" className="max-w-[420px] gap-3 border-border bg-popover p-5 shadow-elevation-4">
-          <DialogTitle>Wake {wakeTarget?.displayName ?? wakeTarget?.name ?? "computer"}</DialogTitle>
-          <DialogDescription>Enter this computer&apos;s MAC address to send a Wake-on-LAN magic packet.</DialogDescription>
-          <Input aria-label="MAC address" value={wakeMacDraft} onChange={(event) => setWakeMacDraft(event.target.value)} placeholder="AA:BB:CC:DD:EE:FF" className="font-mono" />
-          {wakeStatus?.tone === "error" ? <p role="alert" className="text-[12px] text-destructive">{wakeStatus.text}</p> : null}
-          <div className="flex justify-end gap-2">
-            <Button type="button" variant="outline" size="sm" disabled={wakeBusy} onClick={() => setWakeTarget(null)}>Cancel</Button>
-            <Button type="button" size="sm" disabled={wakeBusy || !wakeMacDraft.trim()} onClick={() => { if (wakeTarget) void triggerWake(wakeTarget, wakeMacDraft); }}>Send Wake packet</Button>
+        <DialogContent
+          data-testid="rd-wake-dialog"
+          closeDisabled={wakeBusy}
+          className="w-[calc(100vw-2rem)] max-w-[430px] gap-5 border-border bg-popover p-5 shadow-elevation-4 sm:p-6"
+        >
+          <div className="flex items-start gap-3 pr-7">
+            <span className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-border/70 bg-background/70 text-foreground">
+              <Moon aria-hidden="true" className="size-4" />
+            </span>
+            <div className="min-w-0 space-y-1">
+              <DialogTitle className="truncate text-[15px] font-semibold leading-snug tracking-[-0.01em] text-foreground">
+                Wake {wakeTarget?.displayName ?? wakeTarget?.name ?? "computer"}
+              </DialogTitle>
+              <DialogDescription className="text-pretty text-[12.5px] leading-relaxed text-muted-foreground">
+                Enter this computer&apos;s MAC address to send a Wake-on-LAN magic packet.
+              </DialogDescription>
+            </div>
           </div>
+          <form
+            className="flex flex-col gap-3.5"
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (wakeTarget && wakeMacDraft.trim() && !wakeBusy) {
+                void triggerWake(wakeTarget, wakeMacDraft);
+              }
+            }}
+          >
+            <label className="block space-y-1.5">
+              <span className="block text-[12px] font-medium text-foreground">MAC address</span>
+              <Input
+                aria-label="MAC address"
+                value={wakeMacDraft}
+                onChange={(event) => setWakeMacDraft(event.target.value)}
+                placeholder="AA:BB:CC:DD:EE:FF"
+                autoCapitalize="characters"
+                spellCheck={false}
+                className="h-9 bg-background/70 font-mono text-[13px] tracking-[0.06em] md:h-8 md:text-[12.5px]"
+              />
+            </label>
+            {wakeStatus?.tone === "error" ? (
+              <p
+                role="alert"
+                className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-[12px] leading-snug text-destructive"
+              >
+                {wakeStatus.text}
+              </p>
+            ) : null}
+            <div className="mt-1 flex items-center justify-end gap-2 border-t border-border/60 pt-4">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-9 px-3.5 text-[12.5px] md:h-8 md:px-3 md:text-[12px]"
+                disabled={wakeBusy}
+                onClick={() => setWakeTarget(null)}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="submit"
+                size="sm"
+                className="h-9 px-3.5 text-[12.5px] md:h-8 md:px-3 md:text-[12px]"
+                disabled={wakeBusy || !wakeMacDraft.trim()}
+              >
+                Send Wake packet
+              </Button>
+            </div>
+          </form>
         </DialogContent>
       </Dialog>
     </div>
@@ -326,7 +400,7 @@ export function GlobalRemoteDesktopCanvas({
           tabs[nextIndex]?.focus();
           tabs[nextIndex]?.click();
         }}
-        className="flex h-titlebar shrink-0 items-center gap-1 overflow-x-auto border-b border-border bg-card px-2"
+        className="flex h-11 min-w-0 shrink-0 items-center gap-1 overflow-x-auto border-b border-border bg-card px-2 md:h-titlebar"
       >
         <button
           type="button"
@@ -334,10 +408,10 @@ export function GlobalRemoteDesktopCanvas({
           aria-selected={selectedId === null}
           onClick={() => onSelectHost(null)}
           className={cn(
-            "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2.5 text-[12px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+            "inline-flex h-9 shrink-0 items-center gap-1.5 rounded-md border px-3 text-[12.5px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:h-7 md:px-2.5 md:text-[12px]",
             selectedId === null
-              ? "bg-accent text-foreground shadow-elevation-1"
-              : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+              ? "border-border/80 bg-accent text-foreground shadow-elevation-1"
+              : "border-transparent text-muted-foreground hover:bg-surface-hover hover:text-foreground",
           )}
         >
           <LayoutGrid aria-hidden="true" className="size-3.5 shrink-0" />
@@ -345,25 +419,31 @@ export function GlobalRemoteDesktopCanvas({
         </button>
 
         {sessions.length > 0 ? (
-          <span aria-hidden="true" className="mx-0.5 h-3.5 w-px shrink-0 bg-border" />
+          <span aria-hidden="true" className="mx-1 h-4 w-px shrink-0 bg-border/80" />
         ) : null}
 
         {sessions.map((session) => {
           const selected = session.hostId === selectedId;
           const name = session.label || session.hostId;
+          const tabIconClass = cn(
+            "inline-flex size-9 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:size-6",
+            selected
+              ? "hover:bg-background/70 hover:text-foreground"
+              : "hover:bg-surface-hover hover:text-foreground",
+          );
           return (
             <span
               key={session.hostId}
               className={cn(
-                "flex h-7 shrink-0 items-center gap-1 rounded-md pl-2.5 pr-1 transition-colors",
+                "flex h-[38px] shrink-0 items-center gap-0.5 rounded-md border pl-2.5 pr-0.5 transition-colors md:h-7 md:gap-1 md:pr-1",
                 selected
-                  ? "bg-accent text-foreground shadow-elevation-1"
-                  : "text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+                  ? "border-border/80 bg-accent text-foreground shadow-elevation-1"
+                  : "border-transparent text-muted-foreground hover:bg-surface-hover hover:text-foreground",
               )}
             >
               <span
                 aria-hidden="true"
-                className={cn("size-1.5 shrink-0 rounded-full", tabStatusDotClass(session.status))}
+                className={cn("mr-1 size-1.5 shrink-0 rounded-full md:mr-0.5", tabStatusDotClass(session.status))}
               />
               <button
                 type="button"
@@ -372,7 +452,7 @@ export function GlobalRemoteDesktopCanvas({
                 data-testid={`rd-tab-${session.hostId}`}
                 data-rd-tab-status={session.status}
                 onClick={() => onSelectHost(session.hostId)}
-                className="inline-flex h-7 max-w-[180px] items-center gap-1 rounded px-0.5 text-[12px] font-medium focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                className="inline-flex h-9 max-w-[160px] items-center gap-1 rounded px-0.5 text-[12.5px] font-medium focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:h-full md:max-w-[180px] md:text-[12px]"
               >
                 <span className="truncate">{name}</span>{" "}
                 <RdMicIndicator
@@ -388,9 +468,9 @@ export function GlobalRemoteDesktopCanvas({
                   title={`Open ${name} beside terminal`}
                   data-testid={`rd-tab-open-beside-${session.hostId}`}
                   onClick={() => onOpenBesideTerminal(session.hostId)}
-                  className="inline-flex size-6 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-background/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  className={tabIconClass}
                 >
-                  <PanelRight aria-hidden="true" className="size-3" />
+                  <PanelRight aria-hidden="true" className="size-3.5 md:size-3" />
                 </button>
               ) : null}
               <button
@@ -402,30 +482,34 @@ export function GlobalRemoteDesktopCanvas({
                   remoteDesktopStore.requestFullscreen(session.hostId);
                   onSelectHost(session.hostId);
                 }}
-                className="inline-flex size-6 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-background/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                className={tabIconClass}
               >
-                <Maximize2 aria-hidden="true" className="size-3" />
+                <Maximize2 aria-hidden="true" className="size-3.5 md:size-3" />
               </button>
               <button
                 type="button"
                 aria-label={`Disconnect ${name}`}
+                title={`Disconnect ${name}`}
                 data-testid={`rd-tab-close-${session.hostId}`}
                 onClick={() => {
                   if (selected) onSelectHost(null);
                   void remoteDesktopStore.disconnect(session.hostId);
                 }}
-                className="inline-flex size-6 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-background/60 hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                className="inline-flex size-9 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:size-6"
               >
-                <X aria-hidden="true" className="size-3" />
+                <X aria-hidden="true" className="size-3.5 md:size-3" />
               </button>
             </span>
           );
         })}
       </div>
 
-      <div className="relative min-h-0 flex-1">
+      <div className="relative min-h-0 min-w-0 flex-1">
         {selectedId === null ? (
-          <ComputerLibrary onSelectHost={onSelectHost} />
+          <ComputerLibrary
+            onSelectHost={onSelectHost}
+            onOpenBesideTerminal={onOpenBesideTerminal}
+          />
         ) : null}
         {sessions.map((session) => {
           const selected = session.hostId === selectedId;

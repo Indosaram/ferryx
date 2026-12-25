@@ -2319,14 +2319,14 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
   }, [detailsOpen, openMenu, launcherPinned, showOverlay, confirmDisconnect, launcherVisible]);
 
   const toolbarBtn = (active = false) =>
-    `inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-[11.5px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-45 ${
+    `inline-flex h-9 min-w-9 items-center justify-center gap-1.5 rounded-md px-2 text-[12px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-45 md:h-7 md:min-w-0 md:text-[11.5px] ${
       active
         ? "bg-accent text-accent-foreground"
-        : "text-muted-foreground hover:bg-surface-hover hover:text-foreground"
+        : "text-foreground/80 hover:bg-surface-hover hover:text-foreground"
     }`;
 
   const detailSelectClass =
-    "h-7 w-full appearance-none rounded-md border border-input bg-background px-2.5 pr-7 text-[11.5px] font-medium text-foreground transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50";
+    "h-9 w-full appearance-none rounded-md border border-input bg-background px-2.5 pr-7 text-[12px] font-medium text-foreground transition-colors hover:border-foreground/30 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 md:h-7 md:text-[11.5px]";
 
   const menuPositionClass = `${menuPlacement.vertical === "up" ? "bottom-full mb-1.5" : "top-full mt-1.5"} ${menuPlacement.horizontal === "left" ? "left-0" : "right-0"}`;
 
@@ -2356,12 +2356,23 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
       onPaste={handleClipboardPaste}
     >
       <Dialog open={confirmDisconnect} onOpenChange={setConfirmDisconnect}>
-        <DialogContent className="max-w-sm border-border bg-popover shadow-elevation-4">
-          <DialogTitle>End this session?</DialogTitle>
-          <DialogDescription>Disconnect from {label} and return to Computers.</DialogDescription>
-          <div className="flex justify-end gap-2 pt-1">
-            <Button type="button" variant="outline" size="sm" onClick={() => setConfirmDisconnect(false)}>Cancel</Button>
-            <Button type="button" variant="destructive" size="sm" onClick={() => { setConfirmDisconnect(false); handleDisconnect(); }}>End session</Button>
+        <DialogContent className="max-w-sm gap-4 border-border bg-popover p-5 shadow-elevation-4">
+          <div className="flex items-start gap-3 pr-6">
+            <span className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg border border-destructive/25 bg-destructive/10 text-destructive">
+              <Power className="size-4" aria-hidden="true" />
+            </span>
+            <div className="space-y-1">
+              <DialogTitle className="text-[14px] font-semibold tracking-tight text-foreground">
+                End this session?
+              </DialogTitle>
+              <DialogDescription className="text-[12.5px] leading-relaxed text-foreground/75">
+                Disconnect from <span className="font-medium text-foreground">{label}</span> and return to Computers.
+              </DialogDescription>
+            </div>
+          </div>
+          <div className="flex justify-end gap-2 border-t border-border pt-3">
+            <Button type="button" variant="outline" size="sm" className="h-9 md:h-8" onClick={() => setConfirmDisconnect(false)}>Cancel</Button>
+            <Button type="button" variant="destructive" size="sm" className="h-9 md:h-8" onClick={() => { setConfirmDisconnect(false); handleDisconnect(); }}>End session</Button>
           </div>
         </DialogContent>
       </Dialog>
@@ -2373,7 +2384,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
         className={
           dockControlsInFlow
             ? cn(
-              "relative z-30 flex shrink-0 border-b border-border/60 bg-background px-3 py-1.5",
+              "relative z-40 flex shrink-0 border-b border-border bg-background px-3 py-1.5",
               toolbarPosition
                 ? toolbarPosition.x < 0.34
                   ? "justify-start"
@@ -2384,10 +2395,10 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
             )
             : toolbarPosition
               ? cn(
-                "pointer-events-none absolute z-30",
-                launcherVisible ? "w-fit max-w-[min(56rem,calc(100%-1.5rem))]" : "w-max",
+                "pointer-events-none absolute z-40",
+                launcherVisible ? "w-fit max-w-[min(70rem,calc(100%-1.5rem))]" : "w-max",
               )
-              : "pointer-events-none absolute inset-x-3 top-3 z-30 mx-auto w-fit max-w-[min(56rem,calc(100%-1.5rem))]"
+              : "pointer-events-none absolute inset-x-3 top-3 z-40 mx-auto w-fit max-w-[min(70rem,calc(100%-1.5rem))]"
         }
         style={!dockControlsInFlow && toolbarPosition ? { left: controlsOffset?.left ?? 0, top: controlsOffset?.top ?? 0 } : undefined}
         onPointerDown={handleControlsPointerDown}
@@ -2426,20 +2437,32 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
               setLauncherVisible(true);
             }}
             className={cn(
-              "pointer-events-auto flex h-8 items-center gap-2 rounded-full border border-border bg-popover/90 px-3 text-[12px] font-medium text-popover-foreground shadow-elevation-3 backdrop-blur-sm transition-colors hover:bg-popover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+              "pointer-events-auto flex h-9 items-center gap-2 rounded-full border border-border bg-popover pl-2.5 pr-3 text-[12px] font-medium text-popover-foreground shadow-elevation-3 transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:h-8",
               !dockControlsInFlow && "mx-auto",
             )}
           >
             <span className={`size-2 shrink-0 rounded-full ${statusDotClass(status, wireState)}`} aria-hidden />
-            <span className="max-w-[180px] truncate">{meta?.hostName || label}</span>
-            <ChevronDown aria-hidden="true" className="size-3.5 text-muted-foreground" />
+            <span className="max-w-[180px] truncate font-semibold text-foreground">{meta?.hostName || label}</span>
+            {meta?.route ? (
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-border bg-background px-1.5 py-0.5 text-[12px] font-medium leading-none text-foreground/80 md:text-[10px]">
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    "size-1.5 rounded-full",
+                    meta.route === "direct" ? "bg-status-success" : "bg-status-warning",
+                  )}
+                />
+                {meta.route === "direct" ? "Direct" : "Relay"}
+              </span>
+            ) : null}
+            <ChevronDown aria-hidden="true" className="size-3.5 text-foreground/75" />
           </button>
         ) : null}
 
         <div
           hidden={!launcherVisible}
           className={cn(
-            "pointer-events-auto overflow-visible rounded-xl border border-border bg-popover/95 text-popover-foreground shadow-elevation-4 backdrop-blur-sm",
+            "pointer-events-auto overflow-visible rounded-xl border border-border bg-popover text-popover-foreground shadow-elevation-4",
             dockControlsInFlow && "w-fit max-w-full",
           )}
         >
@@ -2449,30 +2472,30 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
             role="group"
             aria-label="Session controls"
             className={cn(
-              "relative z-30 flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-2 px-3 py-1.5 text-[12px]",
+              "relative z-30 flex min-h-10 shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1.5 px-2.5 py-1.5 text-[12px]",
               !dockControlsInFlow && "cursor-grab active:cursor-grabbing",
             )}
             title={dockControlsInFlow ? undefined : "Drag to move, double-click to reset"}
           >
-            <div className="flex min-w-0 items-center gap-2">
+            <div className="flex min-w-0 items-center gap-1.5">
               {!dockControlsInFlow ? (
-                <GripVertical aria-hidden="true" className="-ml-1 size-3.5 shrink-0 text-muted-foreground" />
+                <GripVertical aria-hidden="true" className="-ml-0.5 size-3.5 shrink-0 text-foreground/55" />
               ) : null}
               <span
                 className={`size-2 shrink-0 rounded-full ${statusDotClass(status, wireState)}`}
                 aria-hidden
               />
-              <span className="truncate font-semibold text-foreground">
+              <span className="max-w-[150px] truncate font-semibold text-foreground">
                 {meta?.hostName || label}
               </span>
-              <span data-testid="rd-connection-state" className="shrink-0 text-[11px] text-muted-foreground">
+              <span data-testid="rd-connection-state" className="shrink-0 text-[12px] font-medium text-foreground/75 md:text-[11px]">
                 {wireState ? STATUS_LABEL[wireState] : status === "error" ? "Failed" : status === "idle" ? "Disconnected" : "Connecting…"}
               </span>
               {meta?.route ? (
                 <span
                   data-testid="rd-route-badge"
                   className={cn(
-                    "shrink-0 rounded-full border px-2 py-0.5 text-[10.5px] font-medium leading-none",
+                    "shrink-0 rounded-full border px-2 py-0.5 text-[12px] font-medium leading-none md:text-[10.5px]",
                     meta.route === "direct"
                       ? "border-status-success-border/40 bg-status-success-container text-status-success-on"
                       : "border-status-warning-border/40 bg-status-warning-container text-status-warning-on",
@@ -2486,7 +2509,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                 // under the pointer when numbers arrive or change.
                 <span
                   data-testid="rd-telemetry"
-                  className="hidden w-[28ch] truncate font-mono text-[11px] tabular-nums text-muted-foreground sm:inline-block"
+                  className="hidden w-[28ch] shrink-0 truncate font-mono text-[12px] tabular-nums text-foreground/80 sm:inline-block md:text-[11px]"
                 >
                   {isConnected ? telemetry : null}
                 </span>
@@ -2495,14 +2518,16 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                 <span
                   data-testid="rd-toolbar-notice"
                   role={notice.tone === "error" ? "alert" : "status"}
-                  className={`truncate text-[11px] ${
-                    notice.tone === "error" ? "text-destructive" : "text-muted-foreground"
+                  className={`max-w-[180px] truncate text-[12px] font-medium md:text-[11px] ${
+                    notice.tone === "error" ? "text-destructive" : "text-foreground/80"
                   }`}
                 >
                   {notice.text}
                 </span>
               ) : null}
             </div>
+
+            <span className="hidden h-4 w-px shrink-0 bg-border lg:block" aria-hidden />
 
             <div className="flex shrink-0 items-center gap-0.5">
               <button
@@ -2546,67 +2571,80 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                     data-menu-vertical={menuPlacement.vertical}
                     data-menu-horizontal={menuPlacement.horizontal}
                     className={cn(
-                      "absolute z-40 w-60 rounded-lg border border-border bg-popover p-1.5 text-popover-foreground shadow-elevation-4 animate-enter motion-reduce:animate-none",
+                      "absolute z-40 max-h-[min(65vh,calc(100vh-8rem))] w-80 overflow-y-auto rounded-xl border border-border bg-popover p-2 text-popover-foreground shadow-elevation-4 scrollbar-sleek animate-enter motion-reduce:animate-none",
                       menuPositionClass,
                     )}
                   >
-                    <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.06em] text-muted-foreground/80">
+                    <div className="px-2 pb-1 pt-0.5 text-[12px] font-semibold uppercase tracking-[0.06em] text-foreground/75 md:text-[10.5px]">
                       Remote displays
                     </div>
                     {displays.length === 0 ? (
-                      <div className="px-2 py-1.5 text-[11px] text-muted-foreground">
+                      <div className="px-2 py-1.5 text-[12px] text-foreground/75 md:text-[11.5px]">
                         Primary display ({frameSize ? `${frameSize.width}×${frameSize.height}` : "active"})
                       </div>
                     ) : (
-                      displays.map((d) => {
-                        const active = (meta?.activeDisplay ?? 0) === d.index;
-                        return (
-                          <button
-                            key={d.index}
-                            type="button"
-                            data-testid={`rd-display-option-${d.index}`}
-                            disabled={!meta?.supportsStreamOptions && !active}
-                            className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
-                            onClick={() => handleSelectDisplay(d.index)}
-                          >
-                            <span className="truncate">
-                              {d.name || `Display ${d.index + 1}`}
-                              {d.primary ? " (Primary)" : ""}
-                            </span>
-                            <span className="flex shrink-0 items-center gap-1.5 font-mono text-[11px] tabular-nums text-muted-foreground">
-                              {d.width}×{d.height}
-                              {active ? <Check className="size-3.5 text-foreground" aria-hidden /> : null}
-                            </span>
-                          </button>
-                        );
-                      })
+                      <div className="space-y-0.5">
+                        {displays.map((d) => {
+                          const active = (meta?.activeDisplay ?? 0) === d.index;
+                          return (
+                            <button
+                              key={d.index}
+                              type="button"
+                              data-testid={`rd-display-option-${d.index}`}
+                              disabled={!meta?.supportsStreamOptions && !active}
+                              className={cn(
+                                "flex min-h-9 w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12px] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50 md:min-h-0",
+                                active
+                                  ? "bg-accent/60 font-medium text-foreground"
+                                  : "text-foreground/90 hover:bg-surface-hover",
+                              )}
+                              onClick={() => handleSelectDisplay(d.index)}
+                            >
+                              <span className="flex min-w-0 items-center gap-1.5">
+                                <span className="truncate">{d.name || `Display ${d.index + 1}`}</span>
+                                {d.primary ? (
+                                  <span className="shrink-0 rounded border border-border bg-background px-1.5 py-0.5 text-[12px] font-medium leading-none text-foreground/80 md:text-[10px]">
+                                    Primary
+                                  </span>
+                                ) : null}
+                              </span>
+                              <span className="flex shrink-0 items-center gap-1.5 font-mono text-[12px] tabular-nums text-foreground/75 md:text-[11px]">
+                                {d.width}×{d.height}
+                                {active ? <Check className="size-3.5 text-foreground" aria-hidden /> : null}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
                     )}
                     {activeDisplayModes ? (
-                      <div data-testid="rd-resolution-section" className="mt-1 border-t border-border pt-1">
-                        <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.06em] text-muted-foreground/80">
+                      <div data-testid="rd-resolution-section" className="mt-2 border-t border-border pt-2">
+                        <div className="px-2 pb-1 text-[12px] font-semibold uppercase tracking-[0.06em] text-foreground/75 md:text-[10.5px]">
                           Host resolution
                         </div>
-                        <button
-                          type="button"
-                          data-testid="rd-resolution-match"
-                          disabled={!isConnected}
-                          className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
-                          onClick={() => handleMatchWindowResolution(activeDisplayModes.displayIndex)}
-                        >
-                          Match this window
-                        </button>
-                        {activeDisplayModes.changed ? (
+                        <div className="mb-1.5 space-y-0.5 border-b border-border/60 pb-1.5">
                           <button
                             type="button"
-                            data-testid="rd-resolution-restore"
+                            data-testid="rd-resolution-match"
                             disabled={!isConnected}
-                            className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
-                            onClick={() => handleSelectDisplayMode(activeDisplayModes.displayIndex, null)}
+                            className="flex min-h-9 w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12px] font-medium text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50 md:min-h-0"
+                            onClick={() => handleMatchWindowResolution(activeDisplayModes.displayIndex)}
                           >
-                            Restore original
+                            Match this window
                           </button>
-                        ) : null}
-                        <div className="max-h-56 overflow-y-auto">
+                          {activeDisplayModes.changed ? (
+                            <button
+                              type="button"
+                              data-testid="rd-resolution-restore"
+                              disabled={!isConnected}
+                              className="flex min-h-9 w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12px] font-medium text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50 md:min-h-0"
+                              onClick={() => handleSelectDisplayMode(activeDisplayModes.displayIndex, null)}
+                            >
+                              Restore original
+                            </button>
+                          ) : null}
+                        </div>
+                        <div className="max-h-56 space-y-0.5 overflow-y-auto scrollbar-sleek">
                           {activeDisplayModes.modes.map((mode, index) => {
                             const current = rdDisplayModesEqual(mode, activeDisplayModes.current);
                             return (
@@ -2615,7 +2653,12 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                                 type="button"
                                 data-testid={`rd-resolution-option-${index}`}
                                 disabled={!isConnected || current}
-                                className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left font-mono text-[11px] tabular-nums text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-60"
+                                className={cn(
+                                  "flex min-h-9 w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left font-mono text-[12px] tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:min-h-0 md:text-[11px]",
+                                  current
+                                    ? "cursor-default bg-accent/60 font-medium text-foreground"
+                                    : "text-foreground/90 hover:bg-surface-hover disabled:opacity-50",
+                                )}
                                 onClick={() => handleSelectDisplayMode(activeDisplayModes.displayIndex, mode)}
                               >
                                 <span className="truncate">{formatRdDisplayMode(mode)}</span>
@@ -2650,85 +2693,97 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                     data-menu-vertical={menuPlacement.vertical}
                     data-menu-horizontal={menuPlacement.horizontal}
                     className={cn(
-                      "absolute z-40 w-56 rounded-lg border border-border bg-popover p-1.5 text-popover-foreground shadow-elevation-4 animate-enter motion-reduce:animate-none",
+                      "absolute z-40 max-h-[min(65vh,calc(100vh-8rem))] w-64 overflow-y-auto rounded-xl border border-border bg-popover p-2 text-popover-foreground shadow-elevation-4 scrollbar-sleek animate-enter motion-reduce:animate-none",
                       menuPositionClass,
                     )}
                   >
-                    <button
-                      type="button"
-                      data-testid="rd-capture-shortcuts-toggle"
-                      className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                      onClick={() => setCaptureShortcuts((cur) => !cur)}
-                    >
-                      <span>Capture app shortcuts</span>
-                      {captureShortcuts ? <Check className="size-3.5 text-status-success" aria-hidden /> : null}
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="rd-remap-cmd-ctrl-toggle"
-                      aria-pressed={remapCmdToCtrl}
-                      className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                      onClick={() => {
-                        setRemapCmdToCtrl((cur) => {
-                          const next = !cur;
-                          writeRdInputPreference("remapCmdToCtrl", next);
-                          return next;
-                        });
-                      }}
-                    >
-                      <span className="flex flex-col">
-                        <span>Remap Cmd ↔ Ctrl</span>
-                        {isCrossOsRemapApplicable(isMacHost(), meta?.hostOs) ? (
-                          <span data-testid="rd-remap-active-hint" className="text-[10.5px] text-muted-foreground">
-                            {remapCmdToCtrl ? "Active for cross-OS host" : "Off for cross-OS host"}
-                          </span>
-                        ) : null}
-                      </span>
-                      {remapCmdToCtrl ? <Check className="size-3.5 shrink-0 text-status-success" aria-hidden /> : null}
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="rd-ime-mode-toggle"
-                      className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                      onClick={() => {
-                        setImeMode((cur) => {
-                          const next: RdImeMode = cur === "local" ? "remote" : "local";
-                          writeRdInputPreference("imeMode", next);
-                          return next;
-                        });
-                      }}
-                    >
-                      <span className="flex flex-col">
-                        <span>IME mode</span>
-                        <span data-testid="rd-ime-mode-label" className="text-[10.5px] text-muted-foreground">
-                          {imeMode === "local" ? "Local IME (Unicode)" : "Remote IME (Raw keys)"}
+                    <div className="space-y-0.5">
+                      <button
+                        type="button"
+                        data-testid="rd-capture-shortcuts-toggle"
+                        className="flex min-h-9 w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12px] font-medium text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:min-h-0"
+                        onClick={() => setCaptureShortcuts((cur) => !cur)}
+                      >
+                        <span>Capture app shortcuts</span>
+                        {captureShortcuts ? <Check className="size-3.5 shrink-0 text-status-success" aria-hidden /> : null}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="rd-remap-cmd-ctrl-toggle"
+                        aria-pressed={remapCmdToCtrl}
+                        className="flex min-h-9 w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:min-h-0"
+                        onClick={() => {
+                          setRemapCmdToCtrl((cur) => {
+                            const next = !cur;
+                            writeRdInputPreference("remapCmdToCtrl", next);
+                            return next;
+                          });
+                        }}
+                      >
+                        <span className="flex flex-col">
+                          <span className="font-medium">Remap Cmd ↔ Ctrl</span>
+                          {isCrossOsRemapApplicable(isMacHost(), meta?.hostOs) ? (
+                            <span data-testid="rd-remap-active-hint" className="text-[12px] text-foreground/75 md:text-[10.5px]">
+                              {remapCmdToCtrl ? "Active for cross-OS host" : "Off for cross-OS host"}
+                            </span>
+                          ) : null}
                         </span>
-                      </span>
-                    </button>
-                    <div className="my-1.5 h-px bg-border/60" />
-                    <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.06em] text-muted-foreground/80">
+                        {remapCmdToCtrl ? <Check className="size-3.5 shrink-0 text-status-success" aria-hidden /> : null}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="rd-ime-mode-toggle"
+                        className="flex min-h-9 w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:min-h-0"
+                        onClick={() => {
+                          setImeMode((cur) => {
+                            const next: RdImeMode = cur === "local" ? "remote" : "local";
+                            writeRdInputPreference("imeMode", next);
+                            return next;
+                          });
+                        }}
+                      >
+                        <span className="flex flex-col">
+                          <span className="font-medium">IME mode</span>
+                          <span data-testid="rd-ime-mode-label" className="text-[12px] text-foreground/75 md:text-[10.5px]">
+                            {imeMode === "local" ? "Local IME (Unicode)" : "Remote IME (Raw keys)"}
+                          </span>
+                        </span>
+                      </button>
+                    </div>
+                    <div className="my-2 h-px bg-border" />
+                    <div className="px-1.5 pb-1.5 text-[12px] font-semibold uppercase tracking-[0.06em] text-foreground/75 md:text-[10.5px]">
                       Send key chord
                     </div>
-                    {SPECIAL_KEY_ITEMS.map((item) => (
-                      <button
-                        key={item.action}
-                        type="button"
-                        data-testid={`rd-key-${item.action}`}
-                        className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                        onClick={() => handleSendSpecialKey(item.action, item.label)}
-                      >
-                        <span>{item.label}</span>
-                        {item.hint ? (
-                          <span className="font-mono text-[10.5px] text-muted-foreground">{item.hint}</span>
-                        ) : null}
-                      </button>
-                    ))}
-                    <div className="my-1.5 h-px bg-border/60" />
-                    <div className="space-y-1.5 px-1.5 pb-1">
-                      <span className="block text-[10px] font-semibold uppercase tracking-[0.06em] text-muted-foreground">
+                    <div className="grid grid-cols-2 gap-1 px-0.5">
+                      {SPECIAL_KEY_ITEMS.map((item) => {
+                        const isSas = item.action === "ctrlAltDel";
+                        return (
+                          <button
+                            key={item.action}
+                            type="button"
+                            data-testid={`rd-key-${item.action}`}
+                            className={cn(
+                              "flex min-h-9 items-center rounded-md border border-border/80 bg-background px-2 py-1.5 text-left text-[12px] font-medium text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:min-h-0 md:text-[11.5px]",
+                              isSas ? "col-span-2 justify-between gap-2" : "justify-center text-center",
+                            )}
+                            onClick={() => handleSendSpecialKey(item.action, item.label)}
+                          >
+                            <span className="truncate">{item.label}</span>
+                            {item.hint ? (
+                              <span className="shrink-0 rounded border border-border bg-muted/70 px-1.5 py-0.5 font-mono text-[12px] font-medium leading-none text-foreground/80 md:text-[10px]">
+                                {item.hint}
+                              </span>
+                            ) : null}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <div className="my-2 h-px bg-border" />
+                    <div className="space-y-1.5 px-1 pb-0.5">
+                      <span className="block text-[12px] font-semibold uppercase tracking-[0.06em] text-foreground/75 md:text-[10.5px]">
                         Unicode / IME input
                       </span>
-                      <div className="flex items-center gap-1">
+                      <div className="flex items-center gap-1.5">
                         <Input
                           type="text"
                           data-testid="rd-ime-input"
@@ -2742,12 +2797,12 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                               handleSendUnicodeText(imeDraft);
                             }
                           }}
-                          className="h-7 text-[12px]"
+                          className="h-9 text-[12px] md:h-7"
                         />
                         <Button
                           type="button"
                           size="sm"
-                          className="h-7 px-2 text-[11px]"
+                          className="h-9 px-2.5 text-[12px] md:h-7 md:text-[11.5px]"
                           data-testid="rd-ime-send"
                           disabled={!imeDraft}
                           onClick={() => handleSendUnicodeText(imeDraft)}
@@ -2780,96 +2835,123 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                     data-menu-vertical={menuPlacement.vertical}
                     data-menu-horizontal={menuPlacement.horizontal}
                     className={cn(
-                      "absolute z-40 w-64 rounded-lg border border-border bg-popover p-1.5 text-popover-foreground shadow-elevation-4 animate-enter motion-reduce:animate-none",
+                      "absolute z-40 max-h-[min(65vh,calc(100vh-8rem))] w-72 overflow-y-auto rounded-xl border border-border bg-popover p-2 text-popover-foreground shadow-elevation-4 scrollbar-sleek animate-enter motion-reduce:animate-none",
                       menuPositionClass,
                     )}
                   >
-                    <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.06em] text-muted-foreground/80">
+                    <div className="px-2 pb-1 pt-0.5 text-[12px] font-semibold uppercase tracking-[0.06em] text-foreground/75 md:text-[10.5px]">
                       View scale
                     </div>
-                    <button
-                      type="button"
-                      data-testid="rd-scale-fit"
-                      className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-[12px] text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                      onClick={() => changePresentation("fit")}
-                    >
-                      <span>Fit to pane</span>
-                      {fitMode === "fit" ? <Check className="size-3.5" aria-hidden /> : null}
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="rd-scale-actual"
-                      className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-[12px] text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                      onClick={() => changePresentation("actual")}
-                    >
-                      <span>1:1 Actual size</span>
-                      {fitMode === "actual" ? <Check className="size-3.5" aria-hidden /> : null}
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="rd-scale-stretch"
-                      className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-[12px] text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                      onClick={() => changePresentation("stretch")}
-                    >
-                      <span>Stretch</span>
-                      {fitMode === "stretch" ? <Check aria-hidden="true" className="size-3.5" /> : null}
-                    </button>
+                    <div className="space-y-0.5">
+                      <button
+                        type="button"
+                        data-testid="rd-scale-fit"
+                        className={cn(
+                          "flex min-h-9 w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-[12px] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:min-h-0",
+                          fitMode === "fit"
+                            ? "bg-accent/60 font-medium text-foreground"
+                            : "text-foreground/90 hover:bg-surface-hover",
+                        )}
+                        onClick={() => changePresentation("fit")}
+                      >
+                        <span>Fit to pane</span>
+                        {fitMode === "fit" ? <Check className="size-3.5 text-foreground" aria-hidden /> : null}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="rd-scale-actual"
+                        className={cn(
+                          "flex min-h-9 w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-[12px] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:min-h-0",
+                          fitMode === "actual"
+                            ? "bg-accent/60 font-medium text-foreground"
+                            : "text-foreground/90 hover:bg-surface-hover",
+                        )}
+                        onClick={() => changePresentation("actual")}
+                      >
+                        <span>1:1 Actual size</span>
+                        {fitMode === "actual" ? <Check className="size-3.5 text-foreground" aria-hidden /> : null}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="rd-scale-stretch"
+                        className={cn(
+                          "flex min-h-9 w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-[12px] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:min-h-0",
+                          fitMode === "stretch"
+                            ? "bg-accent/60 font-medium text-foreground"
+                            : "text-foreground/90 hover:bg-surface-hover",
+                        )}
+                        onClick={() => changePresentation("stretch")}
+                      >
+                        <span>Stretch</span>
+                        {fitMode === "stretch" ? <Check aria-hidden="true" className="size-3.5 text-foreground" /> : null}
+                      </button>
+                    </div>
 
-                    <div className="my-1.5 h-px bg-border/60" />
-                    <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-[0.06em] text-muted-foreground/80">
+                    <div className="my-2 h-px bg-border" />
+                    <div className="px-2 pb-1 text-[12px] font-semibold uppercase tracking-[0.06em] text-foreground/75 md:text-[10.5px]">
                       Stream quality
                     </div>
-                    {RD_QUALITY_PRESETS.map((preset) => (
-                      <button
-                        key={preset.id}
-                        type="button"
-                        data-testid={`rd-quality-${preset.id}`}
-                        disabled={!meta?.supportsStreamOptions}
-                        title={!meta?.supportsStreamOptions ? "This host does not support stream quality changes" : undefined}
-                        className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
-                        onClick={() => {
-                          handleSelectQuality(preset.id);
-                          setOpenMenu(null);
-                        }}
-                      >
-                        <span className="flex flex-col">
-                          <span>{preset.label}</span>
-                          <span className="text-[11px] text-muted-foreground">{preset.description}</span>
-                        </span>
-                        {qualityPreset === preset.id ? <Check className="size-3.5 shrink-0" aria-hidden /> : null}
-                      </button>
-                    ))}
+                    <div className="space-y-0.5">
+                      {RD_QUALITY_PRESETS.map((preset) => {
+                        const selected = qualityPreset === preset.id;
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            data-testid={`rd-quality-${preset.id}`}
+                            disabled={!meta?.supportsStreamOptions}
+                            title={!meta?.supportsStreamOptions ? "This host does not support stream quality changes" : undefined}
+                            className={cn(
+                              "flex min-h-9 w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[12px] transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50 md:min-h-0",
+                              selected
+                                ? "bg-accent/60 text-foreground"
+                                : "text-foreground/90 hover:bg-surface-hover",
+                            )}
+                            onClick={() => {
+                              handleSelectQuality(preset.id);
+                              setOpenMenu(null);
+                            }}
+                          >
+                            <span className="flex min-w-0 flex-col">
+                              <span className="font-medium leading-tight">{preset.label}</span>
+                              <span className="text-[12px] leading-snug text-foreground/75 md:text-[10.5px]">{preset.description}</span>
+                            </span>
+                            {selected ? <Check className="size-3.5 shrink-0 text-foreground" aria-hidden /> : null}
+                          </button>
+                        );
+                      })}
+                    </div>
 
-                    <div className="my-1.5 h-px bg-border/60" />
-                    <fieldset disabled={!meta?.supportsStreamOptions} className="space-y-2.5 px-2 py-1.5 text-[12px] disabled:opacity-50">
-                      <legend className="text-[10px] font-semibold uppercase tracking-[0.06em] text-muted-foreground/80">
+                    <div className="my-2 h-px bg-border" />
+                    <fieldset disabled={!meta?.supportsStreamOptions} className="space-y-2.5 px-2 py-1 text-[12px] disabled:opacity-50">
+                      <legend className="text-[12px] font-semibold uppercase tracking-[0.06em] text-foreground/75 md:text-[10.5px]">
                         Stream settings
                       </legend>
-                      <label className="flex items-center justify-between gap-2 text-[11.5px] text-foreground">
+                      <label className="flex items-center justify-between gap-2 text-[12px] font-medium text-foreground md:text-[11.5px]">
                         <span>Frame rate</span>
                         <span className="relative">
                           <select
                             aria-label="Stream frame rate"
-                            className="h-7 appearance-none rounded-md border border-input bg-background px-2 pr-6 text-[11px] font-medium tabular-nums text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                            className="h-9 appearance-none rounded-md border border-input bg-background px-2.5 pr-7 text-[12px] font-medium tabular-nums text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:h-7 md:text-[11.5px]"
                             value={meta?.targetFps ?? 60}
                             onChange={(event) => changeStreamSetting({ fps: Number(event.target.value) })}
                           >
                             {[30, 60, 120].map((fps) => <option key={fps} value={fps}>{fps} fps</option>)}
                             {meta?.targetFps && ![30, 60, 120].includes(meta.targetFps) ? <option value={meta.targetFps}>{meta.targetFps} fps</option> : null}
                           </select>
-                          <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-1.5 top-1/2 size-3 -translate-y-1/2 text-muted-foreground" />
+                          <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2 top-1/2 size-3 -translate-y-1/2 text-foreground/70" />
                         </span>
                       </label>
                       <div role="group" aria-label="Bitrate ceiling" className="space-y-1.5">
-                        <p className="text-[11.5px] text-muted-foreground">Bitrate ceiling</p>
-                        <div className="grid grid-cols-2 gap-1">
+                        <p className="text-[12px] font-medium text-foreground/80 md:text-[11.5px]">Bitrate ceiling</p>
+                        <div className="grid grid-cols-2 gap-1.5">
                           {[8, 25, 50, 100].map((mbps) => (
                             <Button
                               key={mbps}
                               type="button"
                               size="sm"
                               variant="outline"
-                              className="h-7 px-2 text-[11px] tabular-nums"
+                              className="h-9 w-full justify-center rounded-md px-2 font-mono text-[12px] font-medium tabular-nums text-foreground md:h-7 md:text-[11px]"
                               onClick={() => changeStreamSetting({ bitrate: mbps * 1_000_000 })}
                             >
                               {mbps} Mbps
@@ -2879,14 +2961,14 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                       </div>
                     </fieldset>
 
-                    <div className="my-1.5 h-px bg-border/60" />
+                    <div className="my-2 h-px bg-border" />
                     <button
                       type="button"
                       data-testid="rd-request-keyframe"
-                      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                      className="flex min-h-9 w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12px] font-medium text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:min-h-0"
                       onClick={handleRefreshFrame}
                     >
-                      <RefreshCw className="size-3.5" aria-hidden />
+                      <RefreshCw className="size-3.5 text-foreground/80" aria-hidden />
                       <span>Refresh keyframe</span>
                     </button>
                   </div>
@@ -2923,14 +3005,14 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                     data-menu-vertical={menuPlacement.vertical}
                     data-menu-horizontal={menuPlacement.horizontal}
                     className={cn(
-                      "absolute z-40 w-72 rounded-lg border border-border bg-popover p-3 text-popover-foreground shadow-elevation-4 animate-enter motion-reduce:animate-none",
+                      "absolute z-40 max-h-[min(65vh,calc(100vh-8rem))] w-72 overflow-y-auto rounded-xl border border-border bg-popover p-3 text-popover-foreground shadow-elevation-4 scrollbar-sleek animate-enter motion-reduce:animate-none",
                       menuPositionClass,
                     )}
                   >
                     <div className="mb-2.5 flex items-center justify-between">
                       <span className="text-[12px] font-semibold text-foreground">Clipboard</span>
                       {!clipboardAllowed ? (
-                        <span className="text-[11px] text-muted-foreground">Disabled on host</span>
+                        <span className="text-[12px] font-medium text-foreground/75 md:text-[11px]">Disabled on host</span>
                       ) : null}
                     </div>
                     <div className="flex flex-col gap-2">
@@ -2941,9 +3023,10 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                           variant="outline"
                           data-testid="rd-clipboard-send-local"
                           disabled={!clipboardAllowed}
-                          className="h-7 justify-center px-2 text-[11px]"
+                          className="h-9 justify-center gap-1.5 px-2 text-[12px] md:h-7 md:text-[11.5px]"
                           onClick={handleSendLocalClipboard}
                         >
+                          <Clipboard className="size-3.5" aria-hidden="true" />
                           Send text
                         </Button>
                         <Button
@@ -2952,10 +3035,10 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                           variant="outline"
                           data-testid="rd-clipboard-send-image"
                           disabled={!clipboardAllowed}
-                          className="h-7 justify-center gap-1 px-2 text-[11px]"
+                          className="h-9 justify-center gap-1.5 px-2 text-[12px] md:h-7 md:text-[11.5px]"
                           onClick={() => handleSendLocalClipboardImage()}
                         >
-                          <ImageIcon className="size-3" aria-hidden="true" />
+                          <ImageIcon className="size-3.5" aria-hidden="true" />
                           Send image
                         </Button>
                       </div>
@@ -2974,12 +3057,12 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                               handleSendClipboardText(clipboardDraft);
                             }
                           }}
-                          className="h-7 text-[12px]"
+                          className="h-9 text-[12px] md:h-7"
                         />
                         <Button
                           type="button"
                           size="sm"
-                          className="h-7 px-2.5 text-[11.5px]"
+                          className="h-9 px-2.5 text-[12px] md:h-7 md:text-[11.5px]"
                           data-testid="rd-clipboard-send-text"
                           disabled={!clipboardAllowed || !clipboardDraft}
                           onClick={() => handleSendClipboardText(clipboardDraft)}
@@ -2988,15 +3071,15 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                         </Button>
                       </div>
                       {remoteClipboardImage !== null ? (
-                        <div className="rounded-md border border-border bg-background/80 p-2">
+                        <div className="rounded-lg border border-border/80 bg-background/85 p-2.5">
                           <div className="mb-1.5 flex items-center justify-between gap-2">
-                            <span className="text-[11px] font-medium text-muted-foreground">
+                            <span className="text-[12px] font-medium text-foreground/75 md:text-[11px]">
                               Remote image ({formatByteSize(remoteClipboardImage.bytes)})
                             </span>
                             <button
                               type="button"
                               data-testid="rd-clipboard-copy-remote-image"
-                              className="text-[11px] font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                              className="inline-flex h-9 items-center rounded-md border border-border bg-popover px-2 text-[12px] font-medium text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:h-6 md:text-[10.5px]"
                               onClick={handleCopyRemoteClipboardImage}
                             >
                               Copy image
@@ -3007,12 +3090,12 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                               src={remoteClipboardImage.url}
                               alt="Remote clipboard preview"
                               data-testid="rd-clipboard-remote-image-preview"
-                              className="max-h-28 w-full rounded border border-border/60 object-contain"
+                              className="max-h-28 w-full rounded border border-border object-contain"
                             />
                           ) : (
                             <p
                               data-testid="rd-clipboard-remote-image-preview"
-                              className="text-[11px] text-muted-foreground"
+                              className="text-[12px] text-foreground/75 md:text-[11px]"
                             >
                               PNG image ready ({formatByteSize(remoteClipboardImage.bytes)})
                             </p>
@@ -3020,13 +3103,13 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                         </div>
                       ) : null}
                       {remoteClipboard !== null ? (
-                        <div className="rounded-md border border-border bg-background/80 p-2">
-                          <div className="mb-1 flex items-center justify-between gap-2">
-                            <span className="text-[11px] font-medium text-muted-foreground">From remote</span>
+                        <div className="rounded-lg border border-border/80 bg-background/85 p-2.5">
+                          <div className="mb-1.5 flex items-center justify-between gap-2">
+                            <span className="text-[12px] font-medium text-foreground/75 md:text-[11px]">From remote</span>
                             <button
                               type="button"
                               data-testid="rd-clipboard-copy-remote"
-                              className="text-[11px] font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                              className="inline-flex h-9 items-center rounded-md border border-border bg-popover px-2 text-[12px] font-medium text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:h-6 md:text-[10.5px]"
                               onClick={handleCopyRemoteClipboard}
                             >
                               Copy
@@ -3034,7 +3117,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                           </div>
                           <p
                             data-testid="rd-clipboard-remote-preview"
-                            className="max-h-20 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] text-foreground"
+                            className="max-h-20 overflow-auto whitespace-pre-wrap break-words font-mono text-[12px] text-foreground md:text-[11px]"
                           >
                             {remoteClipboard}
                           </p>
@@ -3074,39 +3157,39 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                     data-menu-vertical={menuPlacement.vertical}
                     data-menu-horizontal={menuPlacement.horizontal}
                     className={cn(
-                      "absolute z-40 w-80 rounded-lg border border-border bg-popover p-3 text-popover-foreground shadow-elevation-4 animate-enter motion-reduce:animate-none",
+                      "absolute z-40 max-h-[min(65vh,calc(100vh-8rem))] w-80 overflow-y-auto rounded-xl border border-border bg-popover p-3 text-popover-foreground shadow-elevation-4 scrollbar-sleek animate-enter motion-reduce:animate-none",
                       menuPositionClass,
                     )}
                   >
                     <div className="mb-2.5 flex items-center justify-between gap-2">
                       <span className="text-[12px] font-semibold text-foreground">File transfer</span>
                       {transferBusy ? (
-                        <span className="text-[11px] text-muted-foreground">Transferring…</span>
+                        <span className="text-[12px] font-medium text-foreground/75 md:text-[11px]">Transferring…</span>
                       ) : null}
                     </div>
                     <div className="space-y-3">
-                      <div className="space-y-1.5">
+                      <div className="space-y-2 rounded-lg border border-dashed border-border bg-background/75 p-2.5 text-center">
                         <Button
                           type="button"
                           size="sm"
                           variant="outline"
                           data-testid="rd-files-upload-btn"
                           disabled={transferBusy}
-                          className="h-7 w-full justify-center gap-1.5 text-[11.5px]"
+                          className="h-9 w-full justify-center gap-1.5 text-[12px] md:h-7 md:text-[11.5px]"
                           onClick={() => fileInputRef.current?.click()}
                         >
                           <Upload className="size-3.5" aria-hidden="true" />
                           Choose files to upload
                         </Button>
-                        <p className="text-[11px] text-muted-foreground">
+                        <p className="text-[12px] leading-snug text-foreground/75 md:text-[11px]">
                           Or drag and drop files anywhere onto the remote desktop.
                         </p>
                       </div>
 
-                      <div className="h-px bg-border/60" />
+                      <div className="h-px bg-border" />
 
                       <div className="space-y-1.5">
-                        <span className="block text-[11px] font-medium text-muted-foreground">
+                        <span className="block text-[12px] font-semibold text-foreground/80 md:text-[11px]">
                           Download from remote
                         </span>
                         <div className="flex items-center gap-1.5">
@@ -3124,12 +3207,12 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                                 handleDownloadRemoteFile();
                               }
                             }}
-                            className="h-7 font-mono text-[11.5px]"
+                            className="h-9 font-mono text-[12px] md:h-7 md:text-[11.5px]"
                           />
                           <Button
                             type="button"
                             size="sm"
-                            className="h-7 gap-1 px-2.5 text-[11.5px]"
+                            className="h-9 gap-1 px-2.5 text-[12px] md:h-7 md:text-[11.5px]"
                             data-testid="rd-files-download-btn"
                             disabled={transferBusy || !downloadPathDraft.trim()}
                             onClick={handleDownloadRemoteFile}
@@ -3142,33 +3225,37 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
 
                       {fileTransfers.length > 0 ? (
                         <>
-                          <div className="h-px bg-border/60" />
+                          <div className="h-px bg-border" />
                           <ul
                             data-testid="rd-files-history"
                             aria-label="Recent file transfers"
-                            className="max-h-36 space-y-1.5 overflow-y-auto"
+                            className="max-h-36 space-y-1.5 overflow-y-auto scrollbar-sleek"
                           >
                             {fileTransfers.map((item) => (
                               <li
                                 key={item.id}
-                                className="rounded-md border border-border/70 bg-background/70 px-2 py-1.5 text-[11px]"
+                                className="rounded-lg border border-border/80 bg-background/85 px-2.5 py-2 text-[12px] md:text-[11px]"
                               >
                                 <div className="flex items-center justify-between gap-2">
-                                  <span className="truncate font-medium text-foreground">
-                                    {item.direction === "upload" ? "↑ " : "↓ "}
-                                    {item.name}
+                                  <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-foreground">
+                                    {item.direction === "upload" ? (
+                                      <Upload className="size-3 shrink-0 text-foreground/75" aria-hidden="true" />
+                                    ) : (
+                                      <Download className="size-3 shrink-0 text-foreground/75" aria-hidden="true" />
+                                    )}
+                                    <span className="truncate">{item.name}</span>
                                   </span>
-                                  <span className="shrink-0 font-mono tabular-nums text-muted-foreground">
+                                  <span className="shrink-0 font-mono tabular-nums text-foreground/75">
                                     {formatByteSize(item.bytes)}
                                   </span>
                                 </div>
-                                <div className="mt-0.5 flex items-center justify-between gap-2">
-                                  <span className="truncate font-mono text-muted-foreground" title={item.path}>
+                                <div className="mt-1 flex items-center justify-between gap-2">
+                                  <span className="truncate font-mono text-foreground/75" title={item.path}>
                                     {item.path}
                                   </span>
                                   <button
                                     type="button"
-                                    className="shrink-0 font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                                    className="inline-flex h-9 shrink-0 items-center rounded border border-border bg-popover px-2 text-[12px] font-medium text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:h-5 md:px-1.5 md:text-[10.5px]"
                                     onClick={() => {
                                       void rdWriteLocalClipboard(item.path).then(
                                         () => showNotice("info", "Copied file path"),
@@ -3188,6 +3275,8 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                   </div>
                 ) : null}
               </div>
+
+              <span className="mx-1 h-4 w-px bg-border" aria-hidden />
 
               <button
                 type="button"
@@ -3252,7 +3341,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                   data-testid="rd-disconnect-btn"
                   aria-label="Disconnect remote desktop"
                   title="Disconnect"
-                  className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11.5px] font-medium text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  className="inline-flex h-9 min-w-9 items-center justify-center gap-1 rounded-md px-2 text-[12px] font-medium text-foreground/80 transition-colors hover:bg-destructive/15 hover:text-destructive focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:h-7 md:min-w-0 md:text-[11.5px]"
                   onClick={() => {
                     if (isConnected) { releasePressedKeys(); exitPointerLock(); setConfirmDisconnect(true); }
                     else handleDisconnect();
@@ -3268,9 +3357,9 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
           <div
             hidden={!detailsOpen}
             data-testid="rd-session-details"
-            className="relative z-20 shrink-0 rounded-b-xl border-t border-border/70 px-3 py-2.5"
+            className="relative z-20 max-h-[calc(100vh-24rem)] shrink-0 overflow-y-auto scrollbar-sleek rounded-b-xl border-t border-border bg-popover px-3.5 py-3 md:max-h-none md:overflow-visible"
           >
-            <h2 className="mb-2 text-[11px] font-semibold uppercase tracking-[0.06em] text-muted-foreground">
+            <h2 className="mb-2 text-[12px] font-semibold uppercase tracking-[0.06em] text-foreground/75 md:text-[10.5px]">
               Session details
             </h2>
             <RemoteDesktopToolbar
@@ -3289,8 +3378,8 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
               onToggleStats={toggleStats}
               onTogglePointerLock={togglePointerLock}
             />
-            <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
-              <label className="flex flex-col gap-1 text-[11px] font-medium text-muted-foreground">
+            <div className="mt-2.5 grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
+              <label className="flex flex-col gap-1 text-[12px] font-medium text-foreground/80 md:text-[11px]">
                 <span>Cursor</span>
                 <span className="relative">
                   <select
@@ -3303,11 +3392,11 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                     <option value="remote">Remote</option>
                     <option value="hidden">Hidden</option>
                   </select>
-                  <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                  <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2 top-1/2 size-3.5 -translate-y-1/2 text-foreground/70" />
                 </span>
               </label>
 
-              <label className="flex flex-col gap-1 text-[11px] font-medium text-muted-foreground">
+              <label className="flex flex-col gap-1 text-[12px] font-medium text-foreground/80 md:text-[11px]">
                 <span>Scroll</span>
                 <span className="relative">
                   <select
@@ -3318,11 +3407,11 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                   >
                     {[0.25, 0.5, 1, 2, 4].map((value) => <option key={value} value={value}>{value}x</option>)}
                   </select>
-                  <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                  <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2 top-1/2 size-3.5 -translate-y-1/2 text-foreground/70" />
                 </span>
               </label>
 
-              <label className="flex flex-col gap-1 text-[11px] font-medium text-muted-foreground">
+              <label className="flex flex-col gap-1 text-[12px] font-medium text-foreground/80 md:text-[11px]">
                 <span>Codec</span>
                 <span className="relative">
                   <select
@@ -3339,11 +3428,11 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                     <option value="h264">H.264</option>
                     <option value="hevc">HEVC</option>
                   </select>
-                  <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                  <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2 top-1/2 size-3.5 -translate-y-1/2 text-foreground/70" />
                 </span>
               </label>
 
-              <label className="flex flex-col gap-1 text-[11px] font-medium text-muted-foreground">
+              <label className="flex flex-col gap-1 text-[12px] font-medium text-foreground/80 md:text-[11px]">
                 <span>Audio output</span>
                 <span className="relative">
                   <select
@@ -3362,7 +3451,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                       <option key={device.name} value={device.name}>{device.isDefault ? `${device.name} (Default)` : device.name}</option>
                     ))}
                   </select>
-                  <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                  <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2 top-1/2 size-3.5 -translate-y-1/2 text-foreground/70" />
                 </span>
               </label>
 
@@ -3375,7 +3464,12 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
               />
 
               <div className="flex flex-col justify-end">
-                <label className="flex h-7 cursor-pointer items-center gap-2 rounded-md border border-input bg-background px-2.5 text-[11.5px] font-medium text-foreground transition-colors hover:bg-surface-hover">
+                <label
+                  className={cn(
+                    "relative flex h-9 cursor-pointer select-none items-center gap-2 rounded-md border border-input bg-background px-2.5 text-[12px] font-medium text-foreground transition-colors hover:bg-surface-hover md:h-7 md:text-[11.5px]",
+                    !isConnected && "cursor-not-allowed opacity-50",
+                  )}
+                >
                   <input
                     type="checkbox"
                     aria-label="Share clipboard"
@@ -3386,8 +3480,14 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                       if (!rdSessionId) return;
                       void rdSetOptions(rdSessionId, { clipboardEnabled: enabled }).then(() => setClipboardEnabled(enabled), (error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))));
                     }}
-                    className="size-3.5 rounded border-border accent-primary"
+                    className="peer sr-only"
                   />
+                  <span
+                    aria-hidden="true"
+                    className="flex size-4 shrink-0 items-center justify-center rounded border border-input bg-popover text-transparent transition-colors peer-checked:border-primary peer-checked:bg-primary peer-checked:text-primary-foreground peer-focus-visible:ring-1 peer-focus-visible:ring-ring"
+                  >
+                    <Check className="size-3 stroke-[2.5]" />
+                  </span>
                   <span className="truncate">Share clipboard</span>
                 </label>
               </div>
@@ -3463,7 +3563,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
           <div
             data-testid="rd-ime-preedit"
             aria-live="polite"
-            className="pointer-events-none absolute bottom-4 left-1/2 z-30 -translate-x-1/2 rounded-md border border-border bg-popover/95 px-2.5 py-1 text-[13px] font-medium text-popover-foreground shadow-elevation-3 backdrop-blur-sm"
+            className="pointer-events-none absolute bottom-4 left-1/2 z-30 -translate-x-1/2 rounded-md border border-border bg-popover px-2.5 py-1 text-[13px] font-medium text-popover-foreground shadow-elevation-3"
           >
             {preeditText}
           </div>
@@ -3471,22 +3571,27 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
         {fileDragActive ? (
           <div
             data-testid="rd-file-drop-overlay"
-            className="pointer-events-none absolute inset-4 z-30 flex flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-border bg-popover/90 p-6 text-center shadow-elevation-4 backdrop-blur-sm"
+            className="pointer-events-none absolute inset-4 z-30 flex flex-col items-center justify-center gap-2 rounded-2xl border border-dashed border-border bg-popover p-6 text-center shadow-elevation-4"
           >
             <Upload aria-hidden="true" className="size-7 text-foreground" />
             <p className="text-[14px] font-semibold text-foreground">
               Drop files to upload to {label}
             </p>
-            <p className="text-[12px] text-muted-foreground">
+            <p className="text-[12px] text-foreground/75">
               Files are uploaded securely to the remote host&apos;s temporary paste folder.
             </p>
           </div>
         ) : null}
-        <RemoteDesktopStatsOverlay rdSessionId={rdSessionId} open={statsOpen} visible={surfaceVisible} />
+        <RemoteDesktopStatsOverlay
+          rdSessionId={rdSessionId}
+          open={statsOpen}
+          visible={surfaceVisible}
+          className={detailsOpen ? "hidden md:block" : undefined}
+        />
         {renderError ? (
           <div role="alert" className="absolute bottom-4 left-4 z-20 flex items-center gap-3 rounded-lg border border-border bg-popover px-3.5 py-2.5 text-[12.5px] text-destructive shadow-elevation-3">
             <p>{renderError}</p>
-            <Button type="button" size="sm" variant="outline" className="h-7 shrink-0 text-[11px]" onClick={() => { setRenderError(null); handleRefreshFrame(); }}>
+            <Button type="button" size="sm" variant="outline" className="h-9 shrink-0 text-[12px] md:h-7 md:text-[11px]" onClick={() => { setRenderError(null); handleRefreshFrame(); }}>
               Retry video
             </Button>
           </div>
@@ -3496,27 +3601,27 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
             data-testid="remote-desktop-overlay"
             data-scrim={scrim ? "true" : "false"}
             className={cn(
-              "absolute inset-0 z-20 flex flex-col items-center justify-center p-6 text-center bg-background/95",
+              "absolute inset-0 z-30 flex flex-col items-center justify-center p-6 text-center bg-background/95",
               scrim && "bg-background/95 backdrop-blur-sm",
             )}
           >
-            <div className="flex w-full max-w-sm flex-col items-center gap-3.5 rounded-2xl border border-border bg-panel/95 p-6 shadow-elevation-3">
-              <span className="flex size-12 items-center justify-center rounded-xl border border-border/60 bg-background/80">
+            <div className="flex w-full max-w-sm flex-col items-center gap-3.5 rounded-2xl border border-border bg-panel p-6 shadow-elevation-4">
+              <span className="flex size-12 items-center justify-center rounded-xl border border-border bg-background">
                 {status === "error" ? (
                   <AlertCircle aria-hidden="true" className="size-6 text-destructive" />
                 ) : canRetry ? (
-                  <Monitor aria-hidden="true" className="size-6 text-muted-foreground" />
+                  <Monitor aria-hidden="true" className="size-6 text-foreground/75" />
                 ) : (
                   <LoaderCircle aria-hidden="true" className="size-6 animate-spin text-primary motion-reduce:animate-none" />
                 )}
               </span>
 
               <div className="space-y-1">
-                <p className="text-[12px] font-medium text-muted-foreground">{label}</p>
+                <p className="text-[12px] font-medium text-foreground/75">{label}</p>
                 <p
                   role={status === "error" ? "alert" : "status"}
                   data-testid="remote-desktop-status"
-                  className={cn("max-w-xs text-[15px] font-semibold leading-snug", statusColor)}
+                  className={cn("max-w-xs text-[20px] font-semibold leading-snug tracking-tight", statusColor)}
                 >
                   {statusText}
                 </p>
@@ -3524,10 +3629,10 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
 
               {!canRetry ? (
                 <>
-                  <p className="text-[12.5px] text-muted-foreground">
+                  <p className="text-[12.5px] text-foreground/75">
                     {waitingForVideo ? "Connected. Waiting for the first frame." : "Establishing a secure session"}
                   </p>
-                  <ol aria-label="Connection progress" className="flex items-center gap-2 text-[11.5px]">
+                  <ol aria-label="Connection progress" className="flex items-center text-[12px] md:text-[11.5px]">
                     <li
                       aria-current={!waitingForVideo ? "step" : undefined}
                       className={cn(
@@ -3541,12 +3646,19 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                       Connect
                     </li>
                     <li
+                      aria-hidden="true"
+                      className={cn(
+                        "h-px w-6 shrink-0 transition-colors",
+                        waitingForVideo ? "bg-status-success-border/60" : "bg-border",
+                      )}
+                    />
+                    <li
                       aria-current={waitingForVideo ? "step" : undefined}
                       className={cn(
                         "inline-flex items-center gap-1 rounded-full border px-3 py-1 font-medium",
                         waitingForVideo
                           ? "border-border bg-accent text-foreground"
-                          : "border-border/60 bg-background/50 text-muted-foreground",
+                          : "border-border bg-background text-foreground/75",
                       )}
                     >
                       First frame
@@ -3556,7 +3668,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                     type="button"
                     size="sm"
                     variant="outline"
-                    className="mt-1 h-8 px-4 text-[12px]"
+                    className="mt-1 h-9 px-4 text-[12px] md:h-8"
                     data-testid="rd-cancel-connect"
                     onClick={handleDisconnect}
                   >
@@ -3570,7 +3682,7 @@ export function RemoteDesktopPane({ hostId, label, visible, occluded = false }: 
                   type="button"
                   size="sm"
                   variant="default"
-                  className="pointer-events-auto mt-1 h-8 px-4 text-[12px]"
+                  className="pointer-events-auto mt-1 h-9 px-4 text-[12px] md:h-8"
                   onClick={handleReconnect}
                 >
                   Reconnect

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import * as SliderPrimitive from "@radix-ui/react-slider";
-import { Activity, MousePointer2, Volume2, VolumeX } from "lucide-react";
+import { Activity, AlertTriangle, MousePointer2, Volume2, VolumeX } from "lucide-react";
 
 import { cn } from "../lib/cn";
 import { rdErrorMessage, type RdPlayoutMode, type RdScaleMode } from "../lib/remoteDesktop";
@@ -303,37 +303,41 @@ export function RemoteDesktopToolbar({
       data-native-terminal-yield="off"
       role="toolbar"
       aria-label="Remote desktop controls"
-      className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-border/50 pb-2.5 text-[11px] text-foreground"
+      className="flex flex-wrap items-center gap-x-1.5 gap-y-2 border-b border-border/50 pb-2.5 text-[12px] text-foreground md:text-[11px]"
     >
-      <div className="flex items-center gap-2">
-        <span className="text-[11px] font-medium text-muted-foreground">Playout</span>
-        <SegmentedControl
-          label="Playout preset"
-          value={activePlayout}
-          options={PLAYOUT_OPTIONS}
-          onChange={changePlayout}
-          disabled={disabled}
-          className="w-[196px] shrink-0"
-        />
+      <div className="flex w-full flex-wrap items-center gap-x-2 gap-y-2 sm:w-auto">
+        <div className="flex w-full shrink-0 items-center gap-1.5 sm:w-auto">
+          <span className="w-12 shrink-0 text-[12px] font-medium text-foreground/75 sm:w-auto md:text-[11px]">Playout</span>
+          <SegmentedControl
+            label="Playout preset"
+            value={activePlayout}
+            options={PLAYOUT_OPTIONS}
+            onChange={changePlayout}
+            disabled={disabled}
+            className="min-w-0 flex-1 border border-border sm:w-[244px] sm:flex-none [&>button]:min-h-9 [&>button]:px-1.5 [&>button]:text-[12px] md:[&>button]:min-h-0 md:[&>button]:text-[11px]"
+          />
+        </div>
+
+        <div className="flex w-full shrink-0 items-center gap-1.5 sm:w-auto">
+          <span className="w-12 shrink-0 text-[12px] font-medium text-foreground/75 sm:w-auto md:text-[11px]">Scale</span>
+          <SegmentedControl
+            label="Resolution scale"
+            value={activeScale}
+            options={SCALE_OPTIONS}
+            onChange={changeScale}
+            disabled={disabled}
+            className="min-w-0 flex-1 border border-border sm:w-[200px] sm:flex-none [&>button]:min-h-9 [&>button]:px-1.5 [&>button]:text-[12px] md:[&>button]:min-h-0 md:[&>button]:text-[11px]"
+          />
+        </div>
       </div>
 
-      <div className="flex items-center gap-2">
-        <span className="text-[11px] font-medium text-muted-foreground">Scale</span>
-        <SegmentedControl
-          label="Resolution scale"
-          value={activeScale}
-          options={SCALE_OPTIONS}
-          onChange={changeScale}
-          disabled={disabled}
-          className="w-[164px] shrink-0"
-        />
-      </div>
+      <span aria-hidden="true" className="hidden h-4 w-px shrink-0 bg-border/70 sm:block" />
 
-      <div className="flex shrink-0 items-center gap-1.5">
+      <div className="flex shrink-0 items-center gap-1">
         <RdMicButton
           rdSessionId={rdSessionId}
           connected={!disabled}
-          className="hover:bg-surface-hover hover:text-foreground"
+          className="h-9 w-9 text-foreground/75 hover:bg-surface-hover hover:text-foreground md:h-7 md:w-7"
           onError={showMicError}
           afterClick={blurFocusedControl}
         />
@@ -342,7 +346,7 @@ export function RemoteDesktopToolbar({
           variant="ghost"
           size="sm"
           className={cn(
-            "h-7 w-7 px-0 text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+            "h-9 w-9 px-0 text-foreground/75 hover:bg-surface-hover hover:text-foreground md:h-7 md:w-7 [&_svg]:size-3.5",
             activeAudio.muted && "bg-accent text-foreground",
           )}
           aria-label={activeAudio.muted ? "Unmute audio" : "Mute audio"}
@@ -353,7 +357,7 @@ export function RemoteDesktopToolbar({
           {activeAudio.muted ? <VolumeX className="size-3.5" aria-hidden="true" /> : <Volume2 className="size-3.5" aria-hidden="true" />}
         </Button>
         <SliderPrimitive.Root
-          className="relative flex h-5 w-20 shrink-0 touch-none select-none items-center"
+          className="relative flex h-9 w-16 shrink-0 touch-none select-none items-center data-[disabled]:opacity-50 md:h-5"
           min={0}
           max={100}
           step={1}
@@ -378,19 +382,21 @@ export function RemoteDesktopToolbar({
             if (wasDrag) blurFocusedControl();
           }}
         >
-          <SliderPrimitive.Track className="relative h-1 w-full grow overflow-hidden rounded-full bg-primary/20">
+          <SliderPrimitive.Track className="relative h-1.5 w-full grow overflow-hidden rounded-full bg-muted">
             <SliderPrimitive.Range className="absolute h-full bg-primary" />
           </SliderPrimitive.Track>
           <SliderPrimitive.Thumb
             aria-label="Audio volume"
-            className="block size-3.5 rounded-full border border-primary/50 bg-background shadow transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className="block size-3.5 rounded-full border border-border bg-foreground shadow-elevation-1 outline-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-popover"
           />
         </SliderPrimitive.Root>
         <span
           data-testid="remote-desktop-volume-readout"
-          className="w-8 text-right font-mono text-[11px] tabular-nums text-muted-foreground"
+          className="w-9 text-right font-mono text-[12px] font-medium tabular-nums text-foreground/75 md:w-[30px] md:text-[11px]"
         >{`${volumePercent}%`}</span>
       </div>
+
+      <span aria-hidden="true" className="hidden h-4 w-px shrink-0 bg-border/70 sm:block" />
 
       <div className="flex shrink-0 items-center gap-1">
         <Button
@@ -398,7 +404,7 @@ export function RemoteDesktopToolbar({
           variant="ghost"
           size="sm"
           className={cn(
-            "h-7 gap-1.5 px-2 text-[11px] text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+            "h-9 gap-1 px-2.5 text-[12px] font-medium text-foreground/75 hover:bg-surface-hover hover:text-foreground md:h-7 md:px-1.5 md:text-[11px] [&_svg]:size-3.5",
             statsOpen && "bg-accent text-foreground",
           )}
           aria-label="Toggle stats overlay"
@@ -415,7 +421,7 @@ export function RemoteDesktopToolbar({
           variant="ghost"
           size="sm"
           className={cn(
-            "h-7 gap-1.5 px-2 text-[11px] text-muted-foreground hover:bg-surface-hover hover:text-foreground",
+            "h-9 gap-1 px-2.5 text-[12px] font-medium text-foreground/75 hover:bg-surface-hover hover:text-foreground md:h-7 md:px-1.5 md:text-[11px] [&_svg]:size-3.5",
             pointerLocked && "bg-accent text-foreground",
           )}
           aria-label="Toggle pointer lock"
@@ -428,19 +434,23 @@ export function RemoteDesktopToolbar({
         </Button>
       </div>
 
-      {warning ? (
-        <span role="status" className="min-w-0 truncate text-[11px] text-status-warning">
-          {warning}
-        </span>
-      ) : null}
-
       {refreshHz !== null && refreshHz !== undefined && Number.isFinite(refreshHz) && refreshHz > 0 ? (
         <span
           data-testid="remote-desktop-refresh-badge"
-          className="ml-auto shrink-0 rounded-md border border-border bg-muted/40 px-2 py-0.5 font-mono text-[10px] tabular-nums text-muted-foreground"
+          className="ml-auto shrink-0 rounded-md border border-border/80 bg-background/75 px-2 py-0.5 font-mono text-[12px] font-medium tabular-nums text-foreground/80 md:text-[11px]"
         >
           {formatRefreshHz(refreshHz)}
         </span>
+      ) : null}
+
+      {warning ? (
+        <div
+          role="status"
+          className="flex basis-full items-center gap-1.5 rounded-md border border-status-warning-border/35 bg-status-warning-container px-2.5 py-1 text-[12px] font-medium text-status-warning-on md:text-[11.5px]"
+        >
+          <AlertTriangle className="size-3.5 shrink-0" aria-hidden="true" />
+          <span className="min-w-0">{warning}</span>
+        </div>
       ) : null}
 
       <RdMicNotice rdSessionId={rdSessionId} connected={!disabled} onError={showMicError} />
