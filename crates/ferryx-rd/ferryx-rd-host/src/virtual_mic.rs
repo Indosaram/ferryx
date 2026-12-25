@@ -444,7 +444,7 @@ impl MicInstallError {
             // TRUST_E_* and CERT_E_*: WinVerifyTrust refused the catalog.
             0x800B_0000..=0x800B_01FF
             // SPAPI_E_NO_AUTHENTICODE_CATALOG ..= SPAPI_E_ONLY_VALIDATE_VIA_AUTHENTICODE
-            | 0x800F_0223..=0x800F_0229
+            | 0x800F_023F..=0x800F_0245
             // SPAPI_E_NO_CATALOG_FOR_OEM_INF, SPAPI_E_FILE_HASH_NOT_IN_CATALOG
             | 0x800F_022F
             | 0x800F_024B => Self::SignatureRejected(detail),
@@ -763,11 +763,17 @@ mod tests {
         assert_eq!(kind(0x800B_0100), "MIC_INSTALL_SIGNATURE_REJECTED");
         assert_eq!(kind(0x800B_0109), "MIC_INSTALL_SIGNATURE_REJECTED");
         // SPAPI_E_NO_AUTHENTICODE_CATALOG, raw and as an HRESULT
-        assert_eq!(kind(0xE000_0223), "MIC_INSTALL_SIGNATURE_REJECTED");
-        assert_eq!(kind(0x800F_0223), "MIC_INSTALL_SIGNATURE_REJECTED");
+        assert_eq!(kind(0xE000_023F), "MIC_INSTALL_SIGNATURE_REJECTED");
+        assert_eq!(kind(0x800F_023F), "MIC_INSTALL_SIGNATURE_REJECTED");
+        // SPAPI_E_AUTHENTICODE_TRUST_NOT_ESTABLISHED
+        assert_eq!(kind(0xE000_0242), "MIC_INSTALL_SIGNATURE_REJECTED");
+        assert_eq!(kind(0x800F_0245), "MIC_INSTALL_SIGNATURE_REJECTED");
         assert_eq!(kind(0x800F_024B), "MIC_INSTALL_SIGNATURE_REJECTED");
         // SPAPI_E_NO_SUCH_DEVINST is not a signature problem.
         assert_eq!(kind(0xE000_020B), "MIC_INSTALL_FAILED");
+        // SPAPI_E_NO_CONFIGMGR_SERVICES, SPAPI_E_NO_COMPAT_DRIVERS
+        assert_eq!(kind(0xE000_0223), "MIC_INSTALL_FAILED");
+        assert_eq!(kind(0xE000_0228), "MIC_INSTALL_FAILED");
         assert_eq!(kind(0x8000_4005), "MIC_INSTALL_FAILED");
     }
 }
