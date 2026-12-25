@@ -354,48 +354,17 @@ async fn serve_ws_thread(mut socket: WebSocket, thread_id: String, after_seq: Op
     let mut live_open = true;
     while chat_open || live_open {
         tokio::select! {
-            res = chat_rx.recv(), if chat_open => match res {
-                Ok(evt) => {
-                    if evt.thread_id != thread_id
-                        && evt.parent_thread_id.as_deref() != Some(thread_id.as_str())
-                    {
-                        continue;
-                    }
-                    let is_terminal = matches!(
-                        evt.event_type.as_str(),
-                        "turn_assistant" | "turn_cancelled" | "turn_error"
-                    );
-                    if is_terminal {
-                        if let Some(tid) = evt.turn_id.as_deref() {
-                            if cursor.seen_terminal_turns.contains(tid) {
-                                continue;
-                            }
-                            cursor.note_terminal(tid);
-                        } else {
-                            cursor.last_sent_seq = 0;
-                        }
-                    }
-                    let Ok(payload) = serde_json::to_string(&evt) else {
-                        continue;
-                    };
-                    if socket.send(Message::Text(payload.into())).await.is_err() {
+            // Live frames before chat events: a turn's terminal event is sent after everything it
+            // streamed. The socket goes first so a busy stream cannot hold up its close.
+            biased;
+            incoming = socket.recv() => match incoming {
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                Some(Ok(Message::Ping(payload))) => {
+                    if socket.send(Message::Pong(payload)).await.is_err() {
                         break;
                     }
                 }
-                Err(RecvError::Lagged(_)) => {
-                    if !replay_missed_frames(
-                        &mut socket,
-                        &thread_id,
-                        Some(cursor.last_sent_seq),
-                        &mut cursor,
-                        false,
-                    )
-                    .await
-                    {
-                        break;
-                    }
-                }
-                Err(RecvError::Closed) => chat_open = false,
+                Some(Ok(_)) => {}
             },
             res = live_rx.recv(), if live_open => match res {
                 Ok(evt) => {
@@ -447,14 +416,48 @@ async fn serve_ws_thread(mut socket: WebSocket, thread_id: String, after_seq: Op
                 }
                 Err(RecvError::Closed) => live_open = false,
             },
-            incoming = socket.recv() => match incoming {
-                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                Some(Ok(Message::Ping(payload))) => {
-                    if socket.send(Message::Pong(payload)).await.is_err() {
+            res = chat_rx.recv(), if chat_open => match res {
+                Ok(evt) => {
+                    if evt.thread_id != thread_id
+                        && evt.parent_thread_id.as_deref() != Some(thread_id.as_str())
+                    {
+                        continue;
+                    }
+                    let is_terminal = matches!(
+                        evt.event_type.as_str(),
+                        "turn_assistant" | "turn_cancelled" | "turn_error"
+                    );
+                    if is_terminal {
+                        if let Some(tid) = evt.turn_id.as_deref() {
+                            if cursor.seen_terminal_turns.contains(tid) {
+                                continue;
+                            }
+                            cursor.note_terminal(tid);
+                        } else {
+                            cursor.last_sent_seq = 0;
+                        }
+                    }
+                    let Ok(payload) = serde_json::to_string(&evt) else {
+                        continue;
+                    };
+                    if socket.send(Message::Text(payload.into())).await.is_err() {
                         break;
                     }
                 }
-                Some(Ok(_)) => {}
+                Err(RecvError::Lagged(_)) => {
+                    if !replay_missed_frames(
+                        &mut socket,
+                        &thread_id,
+                        Some(cursor.last_sent_seq),
+                        &mut cursor,
+                        false,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                }
+                Err(RecvError::Closed) => chat_open = false,
             },
         }
     }

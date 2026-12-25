@@ -154,6 +154,20 @@ pub(crate) fn spawn(state: Arc<RemoteGatewayState>) -> tokio::task::JoinHandle<(
         let mut live_open = true;
         while bus_open || live_open {
             tokio::select! {
+                // Everything a turn streamed was sent before its terminal event, so the live bus is
+                // read first: a frame that trails the end would bring the finished reply back.
+                biased;
+                res = live.recv(), if live_open => match res {
+                    Ok(event) => {
+                        if tracker.accept(&event) {
+                            publish(&state, &event);
+                        }
+                    }
+                    Err(RecvError::Lagged(skipped)) => {
+                        tracing::debug!(skipped, "supervisor live chat events lagged");
+                    }
+                    Err(RecvError::Closed) => live_open = false,
+                },
                 res = events.recv(), if bus_open => match res {
                     Ok(event) => {
                         if let Some(chat) = chat_event(&event) {
@@ -165,17 +179,6 @@ pub(crate) fn spawn(state: Arc<RemoteGatewayState>) -> tokio::task::JoinHandle<(
                         tracing::debug!(skipped, "supervisor chat events lagged");
                     }
                     Err(RecvError::Closed) => bus_open = false,
-                },
-                res = live.recv(), if live_open => match res {
-                    Ok(event) => {
-                        if tracker.accept(&event) {
-                            publish(&state, &event);
-                        }
-                    }
-                    Err(RecvError::Lagged(skipped)) => {
-                        tracing::debug!(skipped, "supervisor live chat events lagged");
-                    }
-                    Err(RecvError::Closed) => live_open = false,
                 },
             }
         }
@@ -570,5 +573,61 @@ mod tests {
         })
         .await
         .expect("both live frames arrive");
+    }
+
+    #[tokio::test]
+    async fn everything_a_turn_streamed_is_forwarded_before_its_reply() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let mut owner_channel = crate::hub_runtime::subscribe_panel_events();
+        let daemon = crate::daemon::server::DaemonServer::new_with_paths(
+            Some(root.path().join("config")),
+            Some(root.path().join("auth")),
+        );
+        let forwarder = spawn(Arc::clone(daemon.remote_state()));
+        let marker = format!("thr-{}", uuid::Uuid::new_v4().simple());
+
+        // Both buses hold every event before the forwarder first runs.
+        let mut expected = Vec::new();
+        for turn in 0..8 {
+            let turn_id = format!("turn-{turn}");
+            ferryx_hub::supervisor_chat::cancel::live_bus()
+                .send(delta(&marker, &turn_id, 1, "chunk"))
+                .expect("the forwarder listens");
+            ferryx_hub::supervisor_chat::chat_bus()
+                .send(ChatStreamEvent {
+                    thread_id: marker.clone(),
+                    turn_id: Some(turn_id.clone()),
+                    ..stream("turn_assistant", Some("chunk"))
+                })
+                .expect("the forwarder listens");
+            expected.push(turn_id);
+        }
+
+        let mut streamed = Vec::new();
+        let mut settled = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while settled.len() < expected.len() {
+                let frame = owner_channel.recv().await.expect("owner channel open");
+                if frame["payload"]["threadId"] != marker.as_str() {
+                    continue;
+                }
+                let turn_id = frame["payload"]["turnId"]
+                    .as_str()
+                    .expect("turn id")
+                    .to_owned();
+                match frame["payload"]["kind"].as_str() {
+                    Some("turnDelta") => streamed.push(turn_id),
+                    Some("turnAssistant") => {
+                        assert!(streamed.contains(&turn_id), "{turn_id} settled too early");
+                        settled.push(turn_id);
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("every turn settles");
+        forwarder.abort();
+        assert_eq!(settled, expected);
     }
 }

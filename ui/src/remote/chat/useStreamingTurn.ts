@@ -247,6 +247,15 @@ export function useStreamingTurn({
 
   const applyChatEvent = useCallback(
     (currentKey: string, currentThreadId: string, event: ChatEvent): { terminal: boolean } => {
+      // Frames and the terminal event travel on separate channels, so a frame can arrive after its
+      // turn ended. It must not bring the finished reply back.
+      if (
+        (event.kind === "turnDelta" || event.kind === "toolCallUpdated" || event.kind === "activityChanged") &&
+        event.threadId === currentThreadId &&
+        entriesRef.current.get(currentKey)?.settledTurnIds.has(event.turnId)
+      ) {
+        return { terminal: false };
+      }
       observeSupervisorChatEvent(supervisorId, event);
 
       if (event.kind === "turnDelta") {
@@ -353,7 +362,9 @@ export function useStreamingTurn({
       if (event.kind === "turnCancelled") {
         if (event.threadId !== currentThreadId) return { terminal: false };
         const entry = getOrCreateEntry(currentKey);
+        // `turnId` is the user's turn; the frames carried the assistant's.
         recordSettledTurn(entry, event.turnId);
+        recordSettledTurn(entry, event.assistantTurnId);
         clearStream(entry);
         entry.lastError = null;
         commitIfActive(currentKey, entry);
@@ -365,6 +376,10 @@ export function useStreamingTurn({
         if (event.threadId !== currentThreadId) return { terminal: false };
         const entry = getOrCreateEntry(currentKey);
         recordSettledTurn(entry, event.turnId);
+        // The error names only the user's turn: the reply it ended is the one held for that request.
+        if (!event.requestId || !entry.requestId || event.requestId === entry.requestId) {
+          recordSettledTurn(entry, entry.turnId);
+        }
         clearStream(entry);
         entry.lastError = event.error;
         commitIfActive(currentKey, entry);

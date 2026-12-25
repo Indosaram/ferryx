@@ -683,4 +683,38 @@ describe("useStreamingTurn", () => {
     await act(async () => answerFirst(snapshot("streaming", "turn-2", all.slice(2))));
     expect(result.current.streamingText).toBe("one two three");
   });
+
+  it.each([
+    ["reply", reply],
+    ["cancel", {
+      kind: "turnCancelled", threadId: "thr-1", turnId: "user-1", assistantTurnId: "turn-1",
+      requestId: "req-turn-1", createdAt: "2026-12-25T00:00:00Z",
+    }],
+    ["error", {
+      kind: "turnError", threadId: "thr-1", turnId: "user-1", requestId: "req-turn-1", error: "boom",
+      createdAt: "2026-12-25T00:00:00Z",
+    }],
+  ] satisfies readonly (readonly [string, ChatEvent])[])(
+    "ignores frames of a turn that arrive after its %s",
+    (_name, terminal) => {
+      const { client, emit } = makeMockClient();
+      const { result } = renderHook(() => useStreamingTurn({ client, supervisorId: "sup-1", threadId: "thr-1" }));
+      act(() => {
+        emit(delta("turn-1", 1, "Hello "));
+        emit({ kind: "activityChanged", threadId: "thr-1", turnId: "turn-1", state: "idle" });
+        emit(terminal);
+        emit(delta("turn-1", 2, "world"));
+        emit({
+          kind: "toolCallUpdated", threadId: "thr-1", turnId: "turn-1", requestId: "req-turn-1",
+          callId: "call-1", name: "bash", status: "running", seq: 3,
+        });
+        emit({ kind: "activityChanged", threadId: "thr-1", turnId: "turn-1", state: "thinking" });
+      });
+      expect(result.current.isStreaming).toBe(false);
+      expect(result.current.activeRequestId).toBeNull();
+
+      act(() => emit(delta("turn-2", 1, "Next")));
+      expect(result.current.streamingText).toBe("Next");
+    },
+  );
 });
