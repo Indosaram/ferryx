@@ -633,6 +633,15 @@ describe("shortcut registry", () => {
     terminalHost.remove();
   });
 
+  it("gives focus back after browser commands that act on the page in place", () => {
+    const context = { isMac: true } as Parameters<typeof buildPaletteCommandsFromRegistry>[1];
+    const commands = new Map(buildPaletteCommandsFromRegistry(SHORTCUTS, context, {}).map((command) => [command.id as string, command]));
+    for (const id of ["reload", "hardReload", "bookmarkPage", "zoomIn", "zoomOut", "zoomReset"]) {
+      expect(commands.get(`browser.${id}`)?.keepsFocus, id).toBe(true);
+    }
+    expect(commands.get("browser.showHistory")?.keepsFocus).toBeFalsy();
+  });
+
   it("toggles the palette once while its chord is held, and still repeats tab stepping", () => {
     const handlers = { "commandPalette.open": vi.fn(), "tab.next": vi.fn() };
     renderHook(() => useShortcuts(handlers, { isMac: true }));

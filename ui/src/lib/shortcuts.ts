@@ -162,6 +162,7 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = ([
     title: "Reload browser tab",
     group: "Tabs",
     binding: { key: "r", mod: true },
+    palette: { include: true, keepsFocus: true },
     source: "ferryx",
   },
   {
@@ -169,6 +170,7 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = ([
     title: "Reload browser tab bypassing the cache",
     group: "Tabs",
     binding: { key: "r", mod: true, shift: true },
+    palette: { include: true, keepsFocus: true },
     source: "ferryx",
   },
   {
@@ -199,6 +201,7 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = ([
     title: "Bookmark this page",
     group: "Tabs",
     binding: { key: "d", mod: true },
+    palette: { include: true, keepsFocus: true },
     source: "ferryx",
   },
   {
@@ -248,6 +251,7 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = ([
     group: "View",
     binding: { key: "=", mod: true },
     aliases: [{ key: "+", mod: true, shift: true }],
+    palette: { include: true, keepsFocus: true },
     source: "ferryx",
   },
   {
@@ -255,6 +259,7 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = ([
     title: "Zoom out browser page",
     group: "View",
     binding: { key: "-", mod: true },
+    palette: { include: true, keepsFocus: true },
     source: "ferryx",
   },
   {
@@ -262,6 +267,7 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = ([
     title: "Reset browser page zoom",
     group: "View",
     binding: { key: "0", mod: true },
+    palette: { include: true, keepsFocus: true },
     source: "ferryx",
   },
   {
