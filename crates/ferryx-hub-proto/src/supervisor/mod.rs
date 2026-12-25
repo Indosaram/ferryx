@@ -317,7 +317,7 @@ pub fn status_for_code(code: &str) -> u16 {
 
 /// One owner message sent to the supervisor's app-channel conversation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ConverseInput {
     pub text: String,
     /// `@session` mentions: SessionRefs the owner's text addresses.
