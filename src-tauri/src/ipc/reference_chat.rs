@@ -72,23 +72,32 @@ fn desktop_reference_chat_requires_v2(kind: DesktopReferenceChatKind) -> bool {
     )
 }
 
-#[tauri::command]
-pub async fn cmd_desktop_reference_chat(
-    daemon: State<'_, Arc<DaemonClient>>,
-    request: DesktopReferenceChatRequest,
-) -> Result<DesktopReferenceChatReply, IpcError> {
-    let is_read = request.kind.is_read();
-    let needs_v2 = desktop_reference_chat_requires_v2(request.kind);
-    let paired = crate::terminal::paired_runtime::Runtime::owns(
-        request.target.target.backend_session_id.as_str(),
-    );
-    if needs_v2
+/// Refuses a V2 request on a daemon that says it does not serve V2. A daemon that could not be
+/// asked is an outage, so its own error is returned instead.
+async fn require_daemon_support(
+    daemon: &DaemonClient,
+    kind: DesktopReferenceChatKind,
+) -> Result<(), IpcError> {
+    if desktop_reference_chat_requires_v2(kind)
         && !daemon
             .supports_capability(DESKTOP_REFERENCE_CHAT_V2_CAPABILITY)
             .await?
     {
         return Err(crate::daemon::client::local_daemon_too_old_for_chat());
     }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn cmd_desktop_reference_chat(
+    daemon: State<'_, Arc<DaemonClient>>,
+    request: DesktopReferenceChatRequest,
+) -> Result<DesktopReferenceChatReply, IpcError> {
+    let is_read = request.kind.is_read();
+    let paired = crate::terminal::paired_runtime::Runtime::owns(
+        request.target.target.backend_session_id.as_str(),
+    );
+    require_daemon_support(&daemon, request.kind).await?;
     let daemon_request = DaemonRequest::ReferenceChat { request };
     let response = if paired {
         daemon.send_pane_chat_forward(daemon_request).await?
@@ -855,6 +864,22 @@ mod tests {
             .expect("an unanswered capability check is final");
         assert_eq!(refusal.status, 503);
         assert_eq!(wire_code(&refusal), "HOST_UNAVAILABLE");
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_daemon_is_an_outage_for_a_v2_request_not_too_old() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let daemon = DaemonClient::existing_only_at(
+            dir.path().join("daemon.sock"),
+            std::time::Duration::ZERO,
+        );
+        let error = require_daemon_support(&daemon, DesktopReferenceChatKind::WorkspaceFiles)
+            .await
+            .expect_err("support is unknown while the daemon is unreachable");
+        assert_eq!(error.code, IpcErrorCode::HostUnavailable);
+        require_daemon_support(&daemon, DesktopReferenceChatKind::History)
+            .await
+            .expect("a V1 request needs no capability check");
     }
 
     #[test]
