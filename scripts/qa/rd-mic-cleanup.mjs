@@ -27,7 +27,8 @@ export function cleanupStack(report) {
     // code of its own.
     if (signalExit !== null) process.exit(signalExit);
   };
-  const run = () => (running ??= drain());
+  // Deferred, so `running` is set before the first step: a step may call `add` or `run` itself.
+  const run = () => (running ??= Promise.resolve().then(drain));
 
   for (const [signal, code] of Object.entries(SIGNALS)) {
     process.once(signal, () => {
