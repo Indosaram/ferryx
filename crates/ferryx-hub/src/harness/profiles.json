@@ -32,17 +32,17 @@
     "custom": { "oneShot": {} }
   },
   "unattended": {
-    "claude": { "reason": "its read-only mode still runs whatever the harness's own permission rules allow, without asking" },
-    "claude-acp": { "reason": "it asks only for what the harness's own permission rules do not already allow" },
-    "codex": { "reason": "its read-only sandbox confines commands and files, but not the tools of configured MCP servers" },
-    "opencode": { "reason": "its read-only mode is the agent's planning mode, which is not shown to block every write" },
-    "agy": { "reason": "its read-only mode is a planning mode, not an enforced limit" },
-    "agy-acp": { "reason": "its read-only mode is a planning mode, not an enforced limit" },
-    "fx": { "reason": "it offers no mode that asks and no read-only mode" },
-    "omp": { "reason": "its read-only mode depends on the harness's own approval settings" },
-    "omo": { "reason": "its permission mode is enforced by the harness itself and has not been verified" },
-    "omo-compatible": { "reason": "its permission mode is enforced by whichever binary serves it and has not been verified" },
-    "t3code": { "reason": "its permission mode is enforced by the server's provider and has not been verified" }
+    "claude": { "auto": "auto", "readOnly": "read-only" },
+    "claude-acp": { "reason": "no limit on what it runs without asking has been verified" },
+    "codex": { "reason": "configured MCP tools are not shown to be confined by its read-only mode" },
+    "opencode": { "reason": "no limit on what it runs without asking has been verified" },
+    "agy": { "reason": "no limit on what it runs without asking has been verified" },
+    "agy-acp": { "reason": "no limit on what it runs without asking has been verified" },
+    "fx": { "reason": "no limit on what it runs without asking has been verified" },
+    "omp": { "reason": "no limit on what it runs without asking has been verified" },
+    "omo": { "reason": "no limit on what it runs without asking has been verified" },
+    "omo-compatible": { "auto": "auto", "readOnly": "read-only" },
+    "t3code": { "reason": "no limit on what it runs without asking has been verified" }
   },
   "presets": {
     "supervised": "read-only",

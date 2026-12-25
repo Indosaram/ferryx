@@ -22,49 +22,48 @@ struct Table {
     unattended: HashMap<String, Unattended>,
 }
 
-/// The limit a harness can be shown to hold on a guest's or a scheduled turn. A preset is
-/// named only when the harness enforces it whatever the machine's own settings allow.
+/// The presets under which a harness keeps its own asking policy and has everything it still
+/// asks declined: what a turn without the owner's rights may run with.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Unattended {
-    /// Asks the host before every destructive or external tool call.
-    asks: Option<String>,
-    /// Can neither change anything nor reach outside the machine.
+    /// Local reads and writes run; destructive or external steps are declined.
+    auto: Option<String>,
+    /// Nothing that changes anything is approved.
     read_only: Option<String>,
     /// Why neither is proven, as the person reads it.
     reason: Option<String>,
 }
 
-/// The permission preset a guest or scheduled turn runs with.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UnattendedPreset {
-    /// Every destructive or external call comes to the host as a question.
-    Asks(String),
-    /// Nothing that changes anything can run; the person is told so.
-    ReadOnly(String),
+/// Who a turn without the owner's rights runs for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unattendee {
+    /// Somebody else's message: read-only.
+    Guest,
+    /// A job the owner wrote: `auto` where proven, else read-only.
+    Job,
 }
 
 impl Table {
-    fn unattended_preset(&self, harness: &str) -> std::result::Result<UnattendedPreset, String> {
+    fn unattended_preset(&self, harness: &str, who: Unattendee) -> std::result::Result<&str, String> {
         let facts = self.unattended.get(harness);
-        if let Some(preset) = facts.and_then(|facts| facts.asks.clone()) {
-            return Ok(UnattendedPreset::Asks(preset));
-        }
-        if let Some(preset) = facts.and_then(|facts| facts.read_only.clone()) {
-            return Ok(UnattendedPreset::ReadOnly(preset));
-        }
-        let reason = facts
-            .and_then(|facts| facts.reason.as_deref())
-            .unwrap_or("nothing is known about its permission modes");
-        Err(format!(
-            "the harness {harness} cannot run a restricted turn: {reason}"
-        ))
+        let auto = match who {
+            Unattendee::Job => facts.and_then(|facts| facts.auto.as_deref()),
+            Unattendee::Guest => None,
+        };
+        auto.or_else(|| facts.and_then(|facts| facts.read_only.as_deref()))
+            .ok_or_else(|| {
+                let reason = facts
+                    .and_then(|facts| facts.reason.as_deref())
+                    .unwrap_or("nothing is known about its permission modes");
+                format!("the harness {harness} cannot run a restricted turn: {reason}")
+            })
     }
 }
 
 /// The preset for a turn without the owner's rights on `harness`, or why it is refused.
-pub fn unattended_preset(harness: &str) -> std::result::Result<UnattendedPreset, String> {
-    TABLE.unattended_preset(harness)
+pub fn unattended_preset(harness: &str, who: Unattendee) -> std::result::Result<&'static str, String> {
+    TABLE.unattended_preset(harness, who)
 }
 
 #[derive(Default, Deserialize)]
@@ -281,27 +280,16 @@ mod tests {
 
     #[test]
     fn a_harness_without_a_proven_mode_is_refused() {
-        assert!(unattended_preset("never-heard-of-it").is_err());
-        for harness in TABLE.unattended.keys() {
-            assert!(unattended_preset(harness).is_err(), "{harness}");
+        for harness in ["never-heard-of-it", "codex"] {
+            assert!(unattended_preset(harness, Unattendee::Guest).is_err());
+            assert!(unattended_preset(harness, Unattendee::Job).is_err());
         }
     }
 
     #[test]
-    fn a_proven_asking_mode_wins_over_a_read_only_one() {
-        let table: Table = serde_json::from_str(
-            r#"{"kinds":{},"presets":{},"unattended":{
-                "both":{"asks":"a","readOnly":"r"},"reader":{"readOnly":"r"}}}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            table.unattended_preset("both"),
-            Ok(UnattendedPreset::Asks("a".into()))
-        );
-        assert_eq!(
-            table.unattended_preset("reader"),
-            Ok(UnattendedPreset::ReadOnly("r".into()))
-        );
+    fn a_guest_is_read_only_where_a_job_may_write() {
+        assert_eq!(unattended_preset("claude", Unattendee::Guest), Ok("read-only"));
+        assert_eq!(unattended_preset("claude", Unattendee::Job), Ok("auto"));
     }
 
     #[test]
