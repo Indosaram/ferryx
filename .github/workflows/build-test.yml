@@ -990,6 +990,7 @@ jobs:
           bun scripts/run-tlc.mjs --trace AgentStateTrace $T/agent_state.hub.ndjson
           bun scripts/run-tlc.mjs --trace AgentStateTrace $T/agent_state.ingress.ndjson
           bun scripts/run-tlc.mjs --trace BadgeConsistencyTrace $T/badge_order.valid.ndjson
+          bun scripts/run-tlc.mjs --trace BadgeConsistencyTrace $T/badge_order.blurred_close.valid.ndjson
           bun scripts/run-tlc.mjs --trace NotificationDeliveryTrace $T/notification_fence.valid.ndjson
 
       # What each row expects is described in the script.
