@@ -1092,11 +1092,15 @@ impl Telegram {
         let _turn = turn_lock().lock().await;
         request.started().await;
         let storage_key = session.storage_key();
+        // Each bot numbers a chat's messages itself, so the number alone may name an earlier
+        // bot's message.
+        let bot = Api::current().map_or_else(String::new, |api| api.bot_id().to_owned());
+        let transcript_source = format!("{bot}:{source}");
         if let Err(error) = super::transcript::record_owner_message(
             &self.pool,
             &storage_key,
             PLATFORM,
-            &source,
+            &transcript_source,
             text,
         )
         .await
@@ -1573,6 +1577,11 @@ impl Api {
                 token: bot_token()?,
             })
         }
+    }
+
+    /// The bot's own user id, the part of its token before the colon.
+    fn bot_id(&self) -> &str {
+        self.token.split(':').next().unwrap_or_default()
     }
 
     fn client() -> &'static reqwest::Client {
@@ -2645,6 +2654,33 @@ pub(crate) mod stub_tests {
         assert_eq!(roles, ["user", "assistant", "assistant"]);
     }
 
+    /// Another bot numbers the same chat from the start again: its message is a new one.
+    #[tokio::test]
+    async fn a_new_bot_reusing_a_message_number_still_has_its_message_stored() {
+        let pool = owner_pool().await;
+        let (base, _calls) = serve_stub(Vec::new()).await;
+        let (telegram, _) = connector(&pool, Engine::Fixed(scripted(&pool, "all quiet")));
+        for (token, text) in [
+            (TOKEN, "to the old bot"),
+            ("654321:stub-token", "to the new bot"),
+        ] {
+            let message = OwnerText {
+                chat: OWNER_ID.to_string(),
+                message_id: 5,
+                text: text.into(),
+                owner_authored: true,
+            };
+            with_test_api(base.clone(), token.into(), telegram.converse(&message)).await;
+        }
+        let stored: Vec<String> = sqlx::query_scalar(
+            "SELECT content FROM messages WHERE role = 'user' ORDER BY sequence",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, ["to the old bot", "to the new bot"]);
+    }
+
     /// The owner's message gets the read receipt at once (the typing action where the chat
     /// takes no reaction) and an obligation that its reply closes.
     #[tokio::test]
@@ -3583,6 +3619,8 @@ pub(crate) mod stub_tests {
         let long = "a".repeat(MESSAGE_LIMIT + 1);
         for (text, script, unsent) in [
             ("short", vec![(400, refused.clone())], true),
+            // Accepted, but the answer cannot be read.
+            ("short", vec![(200, json!("garbled"))], false),
             (long.as_str(), vec![posted, (400, refused)], false),
         ] {
             let (base, _calls) = serve_stub(vec![("sendMessage", script)]).await;

@@ -104,11 +104,12 @@ impl HubError {
     }
 
     /// Whether a failed chat post certainly left nothing in the chat, so posting it again cannot
-    /// duplicate it. False when the outcome is unknown (a timeout, an unreadable answer).
+    /// duplicate it. False when the outcome is unknown (a timeout, an unreadable answer, which
+    /// Telegram's client reports as a refusal with the HTTP status).
     pub fn certainly_unsent(&self) -> bool {
         match self {
             Self::Unsent(_) | Self::SlackRejected { .. } => true,
-            Self::TelegramRefused { code, .. } => *code < 500,
+            Self::TelegramRefused { code, .. } => (400..500).contains(code),
             _ => false,
         }
     }
