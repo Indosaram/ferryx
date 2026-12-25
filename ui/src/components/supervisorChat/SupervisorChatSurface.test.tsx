@@ -1052,6 +1052,50 @@ describe("a sent message and the stored draft", () => {
     render(<SupervisorChatSurface client={client} variant="desktop" threadId="thr-a" />);
     expect(screen.getByTestId("chat-composer-input")).toHaveValue("deploy it");
   });
+
+  it.each([
+    ["is gone from the composer while the reply runs, and a follow-up stays when it ends", false, "then run the tests"],
+    ["returns above the follow-up when the send is refused", true, "deploy it\nthen run the tests"],
+  ])("%s", async (_name, refuse, expected) => {
+    const { client, answer } = await sendAndLeave("thr-a");
+    await act(async () => answer(false));
+    render(<SupervisorChatSurface client={client} variant="desktop" threadId="thr-a" />);
+    await screen.findByText("echo: deploy it");
+    const input = screen.getByTestId("chat-composer-input");
+    typeAndSend("deploy it");
+    await waitFor(() => expect(input).toHaveValue(""));
+    await screen.findByTestId("chat-stop");
+    fireEvent.change(input, { target: { value: "then run the tests" } });
+
+    await act(async () => answer(refuse));
+
+    await waitFor(() => expect(screen.queryByTestId("chat-stop")).toBeNull());
+    expect(input).toHaveValue(expected);
+    expect(stored()).toContain(JSON.stringify(expected));
+  });
+
+  it.each([
+    ["sendTurn", "THREAD_BUSY", "thr-a"],
+    ["createThread", "INTERNAL", undefined],
+  ] as const)("keeps what was said in the composer when %s is refused", async (op, code, threadId) => {
+    const fake = createFakeChatTransport();
+    if (threadId) await seedThread(fake, threadId, "Deploy");
+    render(
+      <SupervisorChatSurface
+        client={createSupervisorChatClient(fake)}
+        variant="desktop"
+        voicePort={fakeVoicePort("run the smoke suite")}
+        {...(threadId ? { threadId } : {})}
+      />,
+    );
+    const talk = await screen.findByTestId("voice-conversation-button");
+    await waitFor(() => expect(talk).toBeEnabled());
+    fake.failNext(op, { code, message: "refused" });
+    await act(async () => {
+      fireEvent.click(talk);
+    });
+    await waitFor(() => expect(screen.getByTestId("chat-composer-input")).toHaveValue("run the smoke suite"));
+  });
 });
 
 // A lost answer leaves open whether the send ran: it stays whole, in the thread, not in the composer.

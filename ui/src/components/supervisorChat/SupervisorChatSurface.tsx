@@ -666,19 +666,21 @@ export function SupervisorChatSurface({
   const draftRef = useRef(draft);
   draftRef.current = draft;
 
-  // A sent message leaves the stored draft at the moment it is sent: the surface may be gone (another
-  // bot chosen) before the answer arrives, and a stored copy would offer the same message again.
+  // A sent message leaves the composer and the stored draft at the moment it is sent: what is typed
+  // while the reply runs is a new message, and the surface may be gone (another bot chosen) before the
+  // answer arrives, when a stored copy would offer the same message again.
   const storedTarget = (threadId: string) => ({ hostId, supervisorId: supervisorKey, threadId });
   const clearStoredDraft = (threadId: string) => {
     if (typeof window !== "undefined") saveDraft(window.localStorage, storedTarget(threadId), { text: "", attachments: [] });
   };
-  /** Puts a refused message back under the bot and thread it was sent from. */
+  /** Puts a refused message back under the bot and thread it was sent from, above anything typed since. */
   const restoreDraft = (threadId: string, text: string) => {
     if (revoked || typeof window === "undefined") return;
+    const withNewer = (newer: string) => (newer ? `${text}\n${newer}` : text);
     const target = storedTarget(threadId);
-    if (!loadDraft(window.localStorage, target).text) saveDraft(window.localStorage, target, { text, attachments: [] });
+    saveDraft(window.localStorage, target, { text: withNewer(loadDraft(window.localStorage, target).text), attachments: [] });
     const shown = draftTargetRef.current;
-    if (shown.supervisorId === supervisorKey && shown.threadId === threadId) setDraft((current) => current || text);
+    if (shown.supervisorId === supervisorKey && shown.threadId === threadId) setDraft(withNewer);
   };
   const handleDraftChange = useCallback(
     (next: string) => {
@@ -792,6 +794,14 @@ export function SupervisorChatSurface({
       return null;
     }
     const thread = result.value;
+    // A send opened this thread: text typed while it opened follows it there.
+    if (title && !revoked && typeof window !== "undefined") {
+      const typed = loadDraft(window.localStorage, storedTarget(NEW_THREAD_KEY));
+      if (typed.text) {
+        saveDraft(window.localStorage, storedTarget(thread.threadId), typed);
+        clearStoredDraft(NEW_THREAD_KEY);
+      }
+    }
     setThreads((current) => [thread, ...current.filter((t) => t.threadId !== thread.threadId)]);
     selectThread(thread.threadId);
     return thread.threadId;
@@ -811,13 +821,17 @@ export function SupervisorChatSurface({
    */
   const runSend = async (
     send: PendingSend,
-    options: { readonly retry?: boolean; readonly clearDraft?: boolean } = {},
+    options: { readonly retry?: boolean } = {},
   ): Promise<string> => {
     const retry = options.retry ?? false;
-    const shouldClearDraft = options.clearDraft ?? !retry;
-    if (sendingRef.current || effectiveReadOnly) return "";
+    if (sendingRef.current || effectiveReadOnly) {
+      if (!retry) {
+        dropSentTurnImages(send.requestId);
+        restoreDraft(send.threadId, send.prompt);
+      }
+      return "";
+    }
     sendingRef.current = true;
-    if (shouldClearDraft) clearStoredDraft(send.threadId);
     if (!revoked && typeof window !== "undefined") {
       const earlier =
         ownSends.current.get(send.requestId)?.send ??
@@ -856,9 +870,8 @@ export function SupervisorChatSurface({
       ? isDeferredTurn(result.value) && result.value.status === "running"
       : result.error.code === TURN_IN_PROGRESS;
     if (!stillRunning) setRunningTurn(null);
-    // The composer lets go of what was sent, but not of anything typed meanwhile.
+    // The sent images leave the composer; the text left it when it was sent.
     const releaseComposer = () => {
-      if (shouldClearDraft) setDraft((current) => (current.trim() === send.prompt ? "" : current));
       if (send.imageIds.length > 0) setImages((current) => current.filter((image) => !send.imageIds.includes(image.id)));
     };
     if (!result.ok) {
@@ -866,7 +879,7 @@ export function SupervisorChatSurface({
         // It did not run: the text is the composer's again, and nothing is left to retry.
         forget(send.threadId, [send.requestId]);
         dropSentTurnImages(send.requestId);
-        if (shouldClearDraft) restoreDraft(send.threadId, send.prompt);
+        restoreDraft(send.threadId, send.prompt);
       } else {
         // It may have run: it stays in the thread as unconfirmed, with its images, until the thread
         // shows it. Left in the composer, Send would run it a second time under a new id.
@@ -932,6 +945,7 @@ export function SupervisorChatSurface({
     const effortOverride = resolveEffort(composerModel, effortByThread[threadKey] ?? null);
     const sentFrom = threadKey;
     clearStoredDraft(sentFrom);
+    setDraft("");
     let attachments: readonly TurnAttachment[];
     try {
       attachments = await Promise.all(staged.map((image) => encodeTurnAttachment(image.file)));
@@ -971,37 +985,38 @@ export function SupervisorChatSurface({
   };
 
   const sendVoiceTurn = async (text: string): Promise<string> => {
-    if (sendingRef.current || effectiveReadOnly) return "";
     const prompt = text.trim();
-    if (!prompt) return "";
+    if (!prompt || effectiveReadOnly) return "";
     const currentThreadId = selectedRef.current;
+    // What was said is kept in the composer whenever it cannot be sent.
+    if (sendingRef.current) {
+      restoreDraft(currentThreadId ?? NEW_THREAD_KEY, prompt);
+      return "";
+    }
     const effortOverride = resolveEffort(composerModel, effortByThread[currentThreadId ?? NEW_THREAD_KEY] ?? null);
     const requestId = newRequestId();
     if (!currentThreadId) {
       const modelOverride = nextModelOverride(NEW_THREAD_KEY);
       const created = await createThread(threadTitleFrom(prompt));
-      if (!created) return "";
+      if (!created) {
+        restoreDraft(NEW_THREAD_KEY, prompt);
+        return "";
+      }
       setAccessByThread(({ [NEW_THREAD_KEY]: _carried, ...rest }) => rest);
       setModelByThread(({ [NEW_THREAD_KEY]: carried, ...rest }) => (carried ? { ...rest, [created]: carried } : rest));
       setEffortByThread(({ [NEW_THREAD_KEY]: carried, ...rest }) => (carried ? { ...rest, [created]: carried } : rest));
-      return runSend(
-        { requestId, prompt, threadId: created, modelOverride, effortOverride, permissionOverride: null, attachments: [], imageIds: [] },
-        { clearDraft: false },
-      );
+      return runSend({ requestId, prompt, threadId: created, modelOverride, effortOverride, permissionOverride: null, attachments: [], imageIds: [] });
     }
-    return runSend(
-      {
-        requestId,
-        prompt,
-        threadId: currentThreadId,
-        modelOverride: nextModelOverride(currentThreadId),
-        effortOverride,
-        permissionOverride,
-        attachments: [],
-        imageIds: [],
-      },
-      { clearDraft: false },
-    );
+    return runSend({
+      requestId,
+      prompt,
+      threadId: currentThreadId,
+      modelOverride: nextModelOverride(currentThreadId),
+      effortOverride,
+      permissionOverride,
+      attachments: [],
+      imageIds: [],
+    });
   };
 
   const surfaceVoice = useVoiceConversation({
