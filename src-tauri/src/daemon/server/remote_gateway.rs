@@ -467,12 +467,22 @@ impl DaemonServer {
             return Ok(());
         };
         self.release_gateway().await;
-        let Some(addresses) = released.filter(|_| prev_config.mode != RemoteNetworkMode::Off)
-        else {
+        let Some(addresses) = released else {
             *self.remote_state.config.write() = prev_config;
             return Err(error);
         };
         crate::remote::server::wait_until_released(&addresses).await;
+        if prev_config.mode == RemoteNetworkMode::Off {
+            // Off with a listener: the loopback-only gateway that SSH-paired clients use.
+            *self.remote_state.config.write() = prev_config;
+            let port = addresses.first().map_or(0, |address| address.port());
+            return match self.ensure_grant_gateway_locked(port).await {
+                Ok(_) => Err(error),
+                Err((_, restore)) => Err(format!(
+                    "{error}. The gateway for SSH-paired devices could not be restarted: {restore}"
+                )),
+            };
+        }
         match self.start_gateway(prev_config).await {
             Ok(()) => Err(format!(
                 "{error}. The previous remote access mode is running again"
