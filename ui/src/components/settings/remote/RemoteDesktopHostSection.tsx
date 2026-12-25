@@ -117,14 +117,19 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
   const [busy, setBusy] = useState(false);
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
   const mountedRef = useRef(true);
-  // The owner turned the microphone off here. The host may go on reporting it as on.
+  // The owner turned the microphone off here and the host has reported it as on ever since.
   const micRevokedRef = useRef(false);
+
+  const showState = useCallback((next: RdHostState) => {
+    if (!next.allowMicrophone) micRevokedRef.current = false;
+    if (mountedRef.current) setState(next);
+  }, []);
 
   const refresh = useCallback(() => {
     rdHostState().then(
       (next) => {
         if (!mountedRef.current) return;
-        setState(next);
+        showState(next);
         setError(null);
       },
       (err: unknown) => {
@@ -139,7 +144,7 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
         () => undefined,
       );
     }
-  }, [hideTrustedDevices]);
+  }, [hideTrustedDevices, showState]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -165,39 +170,40 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
     };
   }, [refresh]);
 
-  const handleToggle = (key: ToggleKey, value: boolean) => {
+  const handleToggle = async (key: ToggleKey, value: boolean) => {
     if (!state) return;
-    if (key === "allowMicrophone") micRevokedRef.current = !value;
-    const settings: RdHostSettings = {
-      enabled: state.enabled,
-      allowInput: state.allowInput,
-      allowClipboard: state.allowClipboard,
-      allowMicrophone: !micRevokedRef.current && (state.allowMicrophone ?? false),
-      [key]: value,
-    };
     setBusy(true);
-    rdHostSet(settings)
-      .then(
-        (next) => {
-          if (!mountedRef.current) return;
-          setState(next);
-          setError(null);
-        },
-        async (err: unknown) => {
-          if (!mountedRef.current) return;
-          setError(rdErrorMessage(toIpcError(err)));
-          // The host can save a change and still fail to apply it.
-          try {
-            const next = await rdHostState();
-            if (mountedRef.current) setState(next);
-          } catch {
-            // The failed change is already on screen.
-          }
-        },
-      )
-      .finally(() => {
-        if (mountedRef.current) setBusy(false);
+    try {
+      let current = state;
+      if (key === "allowMicrophone") {
+        micRevokedRef.current = !value;
+      } else {
+        // The change goes out with every other setting, and another copy of this card or another
+        // window may have changed those since this one read them.
+        current = await rdHostState();
+        showState(current);
+      }
+      const next = await rdHostSet({
+        enabled: current.enabled,
+        allowInput: current.allowInput,
+        allowClipboard: current.allowClipboard,
+        allowMicrophone: !micRevokedRef.current && (current.allowMicrophone ?? false),
+        [key]: value,
       });
+      showState(next);
+      if (mountedRef.current) setError(null);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setError(rdErrorMessage(toIpcError(err)));
+      // The host can save a change and still fail to apply it.
+      try {
+        showState(await rdHostState());
+      } catch {
+        // The failed change is already on screen.
+      }
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
   };
 
   const handleRespondPending = (requestId: string, approve: boolean) => {
@@ -303,7 +309,7 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
                 aria-label={label}
                 checked={state ? (state[key] ?? false) : false}
                 disabled={disabled}
-                onCheckedChange={(value) => handleToggle(key, value)}
+                onCheckedChange={(value) => void handleToggle(key, value)}
               />
             </div>
           );
@@ -316,9 +322,7 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
           granted={state.allowMicrophone ?? false}
           embedded={embedded}
           disabled={busy}
-          onState={(next) => {
-            if (mountedRef.current) setState(next);
-          }}
+          onState={showState}
           onSettled={refresh}
         />
       ) : null}

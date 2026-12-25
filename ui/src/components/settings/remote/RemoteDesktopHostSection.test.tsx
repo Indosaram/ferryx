@@ -101,6 +101,45 @@ describe("RemoteDesktopHostSection", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("The microphone was not turned off.");
   });
 
+  it("does not bring back a microphone revoked in another copy of the card", async () => {
+    let state: RdHostState = { ...baseState, enabled: true, running: true, allowMicrophone: true, mic: readyMic };
+    serveHost(state, {
+      cmd_rd_host_state: () => state,
+      cmd_rd_host_set: (args) => (state = { ...state, ...args }),
+    });
+    render(<><RemoteDesktopHostSection /><RemoteDesktopHostSection /></>);
+    await waitFor(() => expect(screen.getAllByRole("switch", { name: "Allow microphone" })).toHaveLength(2));
+    fireEvent.click(screen.getAllByRole("switch", { name: "Allow microphone" })[0]);
+    await waitFor(() => expect(screen.getAllByRole("switch", { name: "Allow microphone" })[0]).not.toBeChecked());
+    // Nothing told the second card.
+    expect(screen.getAllByRole("switch", { name: "Allow microphone" })[1]).toBeChecked();
+    fireEvent.click(screen.getAllByRole("switch", { name: "Allow input" })[1]);
+    await waitFor(() => expect(state.allowInput).toBe(true));
+    expect(state.allowMicrophone).toBe(false);
+    await waitFor(() => expect(screen.getAllByRole("switch", { name: "Allow microphone" })[1]).not.toBeChecked());
+  });
+
+  it("keeps a microphone granted elsewhere after it was turned off here", async () => {
+    let state: RdHostState = { ...baseState, enabled: true, running: true, allowMicrophone: true, mic: readyMic };
+    serveHost(state, {
+      cmd_rd_host_state: () => state,
+      cmd_rd_host_set: (args) => (state = { ...state, ...args }),
+    });
+    render(<RemoteDesktopHostSection />);
+    const microphone = await screen.findByRole("switch", { name: "Allow microphone" });
+    await waitFor(() => expect(listeners.has("rd-host-mic")).toBe(true));
+    fireEvent.click(microphone);
+    await waitFor(() => expect(microphone).not.toBeChecked());
+    state = { ...state, allowMicrophone: true };
+    act(() => listeners.get("rd-host-mic")?.({ payload: { activeGuests: [] } }));
+    await waitFor(() => expect(microphone).toBeChecked());
+    const input = screen.getByRole("switch", { name: "Allow input" });
+    await waitFor(() => expect(input).toBeEnabled());
+    fireEvent.click(input);
+    await waitFor(() => expect(state.allowInput).toBe(true));
+    expect(state.allowMicrophone).toBe(true);
+  });
+
   it("renders nothing when the build does not support remote desktop", async () => {
     invoke.mockImplementation(async (command: string) => (command === "cmd_rd_supported" ? false : baseState));
     render(<RemoteDesktopHostSection />);
