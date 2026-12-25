@@ -776,7 +776,6 @@ export function DesktopSupervisorWorkspace({
             voicePort={chatVoicePort}
             hostId={chatHostId}
             offline={readOnly}
-            revoked={false}
             active={visible}
             readOnly={false}
             holderUnavailableReason={chat.holderUnavailableReason ?? (readOnly ? CHAT_HOLDER_AWAY : null)}

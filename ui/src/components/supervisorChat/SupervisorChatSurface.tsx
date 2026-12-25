@@ -21,7 +21,7 @@ import { type DecisionShelfItem } from "../../remote/chat/DockedDecisionShelf";
 import { type ChatAttachment, type ChatWorkItem, type ToolStatus } from "../../remote/chat/MobileChatComponents";
 import { MobileSheet } from "../../remote/chat/MobileSheet";
 import { imageActionHandlers } from "../../remote/chat/messages/imageActions";
-import { draftRevocation, dropUnconfirmed, keepUnconfirmed, loadDraft, loadUnconfirmed, revokeDrafts, saveDraft, type UnconfirmedSend } from "../../remote/chat/composer/draftStorage";
+import { draftRevocation, dropUnconfirmed, keepUnconfirmed, loadDraft, loadUnconfirmed, saveDraft, type UnconfirmedSend } from "../../remote/chat/composer/draftStorage";
 import { formatDurationCompact } from "../../remote/chat/useLiveStopwatch";
 import { useStreamingTurn } from "../../remote/chat/useStreamingTurn";
 import { encodeTurnAttachment, newRequestId, type SupervisorChatClient } from "../../lib/supervisorChat";
@@ -97,8 +97,6 @@ export type SupervisorChatSurfaceProps = {
   readonly hostId?: string;
   /** True when the supervisor holder is currently unreachable / offline. */
   readonly offline?: boolean;
-  /** True when device access is revoked; immediately wipes all persisted drafts. */
-  readonly revoked?: boolean;
   /** Whether this chat surface is visible/active for window-level Find hotkey scoping (defaults to true). */
   readonly active?: boolean;
   /** Desktop compact/embedded layout (e.g. narrow sidebar): omits the 264px thread sidebar for a header thread picker. */
@@ -330,7 +328,6 @@ export function SupervisorChatSurface({
   outboxCap = DEFAULT_OUTBOX_CAP,
   hostId = "local",
   offline = false,
-  revoked = false,
   active = true,
   compact = false,
   hideEmptyThreadHeader = false,
@@ -367,7 +364,7 @@ export function SupervisorChatSurface({
   const supervisorKey = client.botId ?? DEFAULT_BOT_ID;
   // Choosing a bot mounts a new surface for it, so what was typed for that bot comes back here.
   const [draft, setDraft] = useState(() =>
-    revoked || typeof window === "undefined"
+    typeof window === "undefined"
       ? ""
       : loadDraft(window.localStorage, { hostId, supervisorId: supervisorKey, threadId: initialSelected ?? NEW_THREAD_KEY }).text,
   );
@@ -681,7 +678,6 @@ export function SupervisorChatSurface({
   }, [decisionItems, supervisorKey]);
 
   const threadKey = selectedId ?? NEW_THREAD_KEY;
-  const effectiveReadOnly = readOnly || revoked;
 
   // Target-scoped draft persistence across bot and thread switches (T2).
   const draftTarget = useMemo<DraftTarget>(
@@ -695,12 +691,6 @@ export function SupervisorChatSurface({
   const leftTargets = useRef<readonly DraftTarget[]>([]);
   useEffect(() => {
     const storage = typeof window !== "undefined" ? window.localStorage : null;
-    if (revoked) {
-      if (storage) revokeDrafts(storage);
-      setDraft("");
-      setImages([]);
-      return;
-    }
     const previous = lastDraftTarget.current;
     if (!sameTarget(previous, draftTarget)) {
       lastDraftTarget.current = draftTarget;
@@ -727,7 +717,7 @@ export function SupervisorChatSurface({
       }
       setImages([]);
     }
-  }, [draftTarget, reloadDetail, revoked]);
+  }, [draftTarget, reloadDetail]);
 
   const draftRef = useRef(draft);
   draftRef.current = draft;
@@ -744,7 +734,7 @@ export function SupervisorChatSurface({
   const revocation = draftRevocation();
   /** Puts a refused message back under the bot and thread it was sent from, above anything typed since. */
   const restoreDraft = (threadId: string, text: string) => {
-    if (revoked || typeof window === "undefined") return;
+    if (typeof window === "undefined") return;
     const withNewer = (newer: string) => (newer ? `${text}\n${newer}` : text);
     const target = storedTarget(threadId);
     if (revocation === draftRevocation()) {
@@ -756,10 +746,10 @@ export function SupervisorChatSurface({
   const handleDraftChange = useCallback(
     (next: string) => {
       setDraft(next);
-      if (revoked || typeof window === "undefined") return;
+      if (typeof window === "undefined") return;
       saveDraft(window.localStorage, draftTargetRef.current, { text: next, attachments: [] });
     },
-    [revoked],
+    [],
   );
 
   // Live streaming TurnDelta + ActivityState + idempotent cancelTurn (T4).
@@ -848,7 +838,7 @@ export function SupervisorChatSurface({
   }, []);
 
   const createThread = async (title?: string): Promise<string | null> => {
-    if (creating || effectiveReadOnly || holderUnavailableReason) return null;
+    if (creating || readOnly || holderUnavailableReason) return null;
     setCreating(true);
     setCreateError(null);
     const harnessId = resolveSupervisorHarness(harnesses, readSupervisorHarnessId())?.id;
@@ -866,7 +856,7 @@ export function SupervisorChatSurface({
     }
     const thread = result.value;
     // A send opened this thread: text typed while it opened follows it there.
-    if (title && !revoked && typeof window !== "undefined") {
+    if (title && typeof window !== "undefined") {
       const typed = loadDraft(window.localStorage, storedTarget(NEW_THREAD_KEY));
       if (typed.text) {
         saveDraft(window.localStorage, storedTarget(thread.threadId), typed);
@@ -898,7 +888,7 @@ export function SupervisorChatSurface({
     options: { readonly retry?: boolean } = {},
   ): Promise<string> => {
     const retry = options.retry ?? false;
-    if (sendingRef.current || effectiveReadOnly) {
+    if (sendingRef.current || readOnly) {
       if (!retry) {
         dropSentTurnImages(send.requestId);
         restoreDraft(send.threadId, send.prompt);
@@ -906,7 +896,7 @@ export function SupervisorChatSurface({
       return "";
     }
     sendingRef.current = true;
-    if (!revoked && typeof window !== "undefined") {
+    if (typeof window !== "undefined") {
       const earlier =
         ownSends.current.get(send.requestId)?.send ??
         loadUnconfirmed(window.localStorage, storedTarget(send.threadId)).find((item) => item.requestId === send.requestId);
@@ -1012,7 +1002,7 @@ export function SupervisorChatSurface({
   };
 
   const submit = async () => {
-    if (sending || effectiveReadOnly) return;
+    if (sending || readOnly) return;
     const prompt = draft.trim();
     if (!prompt) return;
     const staged = images;
@@ -1070,7 +1060,7 @@ export function SupervisorChatSurface({
 
   const sendVoiceTurn = async (text: string): Promise<string> => {
     const prompt = text.trim();
-    if (!prompt || effectiveReadOnly) return "";
+    if (!prompt || readOnly) return "";
     const currentThreadId = selectedRef.current;
     // What was said is kept in the composer whenever it cannot be sent.
     if (sendingRef.current) {
@@ -1104,20 +1094,20 @@ export function SupervisorChatSurface({
   };
 
   const surfaceVoice = useVoiceConversation({
-    port: effectiveReadOnly ? null : voicePort,
+    port: readOnly ? null : voicePort,
     send: sendVoiceTurn,
   });
 
   const cycleAccessMode = useCallback(() => {
-    if (effectiveReadOnly) return;
+    if (readOnly) return;
     const idx = OFFERED_ACCESS_MODES.indexOf(accessMode);
     const next = OFFERED_ACCESS_MODES[(idx + 1) % OFFERED_ACCESS_MODES.length] ?? "supervised";
     setAccessByThread((current) => ({ ...current, [threadKey]: next }));
-  }, [accessMode, effectiveReadOnly, threadKey]);
+  }, [accessMode, readOnly, threadKey]);
 
   const stageFiles = useCallback(
     (files: readonly File[]) => {
-      if (effectiveReadOnly) return;
+      if (readOnly) return;
       // A reply reads images only. A long pasted text arrives as a text file: it goes in the message.
       for (const file of files.filter(isPlainText)) {
         const reader = new FileReader();
@@ -1150,7 +1140,7 @@ export function SupervisorChatSurface({
         })),
       ]);
     },
-    [effectiveReadOnly, handleDraftChange, images.length],
+    [readOnly, handleDraftChange, images.length],
   );
 
   const removeImage = useCallback((id: string) => {
@@ -1207,15 +1197,14 @@ export function SupervisorChatSurface({
   const queuedEntries = useMemo(() => threadOutbox.filter((entry) => entry.state === "queued"), [threadOutbox]);
   const failedEntries = threadOutbox.filter((entry) => entry.state === "failed");
   const unconfirmed = useMemo(() => {
-    if (revoked) ownSends.current.clear();
-    if (selectedId === null || revoked || typeof window === "undefined") return [];
+    if (selectedId === null || typeof window === "undefined") return [];
     const target: DraftTarget = { hostId, supervisorId: supervisorKey, threadId: selectedId };
     const stored = loadUnconfirmed(window.localStorage, target);
     const unsaved = [...ownSends.current.values()]
       .filter((own) => sameTarget(own.target, target) && !stored.some((item) => item.requestId === own.send.requestId))
       .map((own) => own.send);
     return [...stored, ...unsaved];
-  }, [hostId, revoked, selectedId, supervisorKey, unconfirmedRevision, sendingId]);
+  }, [hostId, selectedId, supervisorKey, unconfirmedRevision, sendingId]);
   // A send the thread or the queue shows is confirmed.
   const shownIds = [
     ...(detail && detail.thread.threadId === selectedId ? detail.turns.map((turn) => turn.requestId) : []),
@@ -1609,7 +1598,7 @@ export function SupervisorChatSurface({
               : "Not confirmed: it may have run."}
           </span>
           <span className="flex gap-2">
-            {effectiveReadOnly || (send.hadImages && !ownSends.current.get(send.requestId)?.images.attachments.length) ? null : (
+            {readOnly || (send.hadImages && !ownSends.current.get(send.requestId)?.images.attachments.length) ? null : (
               <Button type="button" size="sm" variant="outline" data-testid="chat-retry" disabled={sending} onClick={() => retry(send, selectedId!)} className={cn(mobile && "min-h-11 text-phone-body")}>
                 Retry
               </Button>
@@ -1887,7 +1876,7 @@ export function SupervisorChatSurface({
       title={mobile ? access.label : access.description}
       aria-haspopup={mobile ? "dialog" : "menu"}
       aria-expanded={composerMenu === "access"}
-      disabled={effectiveReadOnly}
+      disabled={readOnly}
       onClick={(event) => {
         if (mobile) setSheetHost(event.currentTarget.closest(".remote-app-root"));
         setComposerMenu((open) => (open === "access" ? null : "access"));
@@ -1915,7 +1904,7 @@ export function SupervisorChatSurface({
           title={composerModel?.name ?? modelId ?? undefined}
           aria-haspopup="dialog"
           aria-expanded={composerMenu === "model"}
-          disabled={effectiveReadOnly}
+          disabled={readOnly}
           onClick={(event) => {
             if (mobile) setSheetHost(event.currentTarget.closest(".remote-app-root"));
             setComposerMenu((open) => (open === "model" ? null : "model"));
@@ -1942,7 +1931,7 @@ export function SupervisorChatSurface({
             aria-label={`Effort: ${effortLabel(shownEffort)}`}
             title={`Effort: ${effortLabel(shownEffort)}`}
             aria-haspopup="dialog"
-            disabled={effectiveReadOnly}
+            disabled={readOnly}
             onClick={(event) => {
               if (mobile) setSheetHost(event.currentTarget.closest(".remote-app-root"));
               setComposerMenu((open) => (open === "model" ? null : "model"));
@@ -2134,7 +2123,7 @@ export function SupervisorChatSurface({
       </div>
     ) : null;
 
-  const emptyPrimaryVoiceAction = !effectiveReadOnly
+  const emptyPrimaryVoiceAction = !readOnly
     ? (composerActions ?? (surfaceVoice ? <VoiceConversationButton {...surfaceVoice} /> : undefined))
     : undefined;
 
@@ -2143,7 +2132,7 @@ export function SupervisorChatSurface({
       ref={mainPanelRef}
       data-testid="chat-main-panel"
       onKeyDownCapture={(event) => {
-        if (effectiveReadOnly || event.altKey || event.nativeEvent.isComposing) return;
+        if (readOnly || event.altKey || event.nativeEvent.isComposing) return;
         if ((event.metaKey || event.ctrlKey) && event.shiftKey && (event.key === "A" || event.key === "a")) {
           event.preventDefault();
           cycleAccessMode();
@@ -2188,13 +2177,13 @@ export function SupervisorChatSurface({
         streamRole="log"
         streamAriaLabel="Turn feed"
         composerToolbar={composerToolbar}
-        composerPlaceholder={effectiveReadOnly ? "Read-only view" : "Message Supervisor"}
-        disabled={effectiveReadOnly}
+        composerPlaceholder={readOnly ? "Read-only view" : "Message Supervisor"}
+        disabled={readOnly}
         showAttachments={true}
         onAttachFiles={(files) => stageFiles(files)}
         composerOffline={offline}
         composerStopping={stream.isStopping && stream.activeRequestId === stoppable}
-        composerAttachDisabled={effectiveReadOnly || !imagesAccepted || images.length >= MAX_TURN_IMAGES}
+        composerAttachDisabled={readOnly || !imagesAccepted || images.length >= MAX_TURN_IMAGES}
         composerAttachTitle={imagesAccepted ? "Attach images" : `${modelName} can't read images`}
         composerAttachAccept="image/png,image/jpeg,image/webp"
         composerLeftControls={composerLeftControls}
@@ -2210,7 +2199,7 @@ export function SupervisorChatSurface({
         composerAttachTestId="chat-attach"
         composerFileInputTestId="chat-composer-file-input"
         dictationFence={threadKey}
-        dictationSuspended={effectiveReadOnly}
+        dictationSuspended={readOnly}
         className="flex-1"
       />
       {!mobile && composerMenu === "access" ? (

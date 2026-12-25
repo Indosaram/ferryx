@@ -56,8 +56,6 @@ export type PhoneChatPanelProps = {
   readonly voicePort?: VoiceCallPort | null;
   /** Pending decisions (approvals, questions, goal contracts) pinned above the composer. */
   readonly decisionItems?: readonly DecisionShelfItem[];
-  /** True when device access is revoked; wipes persisted drafts immediately. */
-  readonly revoked?: boolean;
   /** Whether this chat surface is visible/active for Find hotkey scoping. */
   readonly active?: boolean;
   /** Mobile: hide the empty "New chat" workspace header when the host already renders a top header. */
@@ -124,7 +122,6 @@ function PhoneChatView({
   composerActions,
   voicePort = null,
   decisionItems,
-  revoked = false,
   active = true,
   hideEmptyThreadHeader = false,
   fill = false,
@@ -343,7 +340,6 @@ function PhoneChatView({
           decisionItems={decisionItems}
           hostId={routing.holder?.machineId ?? "direct"}
           offline={!routing.holderReachable}
-          revoked={revoked}
           active={active}
           hideEmptyThreadHeader={!wide && hideEmptyThreadHeader}
           nowMs={nowMs}

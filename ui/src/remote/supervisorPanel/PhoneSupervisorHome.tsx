@@ -113,8 +113,6 @@ export type PhoneSupervisorHomeProps = {
   readonly chat?: PhoneChatSource | null;
   /** A chat deep link's thread, opened in the chat panel. */
   readonly chatThreadId?: string | null;
-  /** True when device access is revoked; forwarded to PhoneChatPanel to wipe persisted drafts. */
-  readonly revoked?: boolean;
 };
 
 type PhoneSupervisorSubview = "home" | "sessions" | "activity" | "conversation" | "rules";
@@ -932,7 +930,6 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                 </>
               ) : undefined
             }
-            revoked={props.revoked}
             voicePort={props.noCall ? null : (props.voice?.port ?? null)}
             hideEmptyThreadHeader
             nowMs={judgedNow}

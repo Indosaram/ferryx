@@ -790,7 +790,6 @@ export function SupervisorPanelHost({
           voicePort={awayBot || readOnlySidebar ? null : resolvedVoicePort}
           hostId={chatHostId}
           offline={readOnlySidebar}
-          revoked={false}
           active={isVisible}
           readOnly={false}
           holderUnavailableReason={

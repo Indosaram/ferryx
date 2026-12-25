@@ -5,7 +5,6 @@ import { SupervisorChatSurface } from "../../components/supervisorChat/Superviso
 import { createSupervisorChatClient } from "../../lib/supervisorChat";
 import { createFakeChatTransport } from "../../lib/supervisorChatFake";
 import { CHAT_ATTACHMENTS_NOT_QUEUEABLE } from "../../lib/supervisorChatTypes";
-import { DRAFT_KEY_PREFIX, loadDraft } from "../chat/composer/draftStorage";
 import type { DecisionShelfItem } from "../chat/DockedDecisionShelf";
 import { PhoneChatPanel } from "./PhoneChatPanel";
 
@@ -99,7 +98,7 @@ describe.each(["desktop", "mobile"] as const)("PSL chat unification integration 
     ];
 
     // As the hosts do: the surface is keyed by the chosen bot, whose client it is given.
-    function Harness({ bot = "alpha", offline = false, revoked = false }: { bot?: "alpha" | "beta"; offline?: boolean; revoked?: boolean }) {
+    function Harness({ bot = "alpha", offline = false }: { bot?: "alpha" | "beta"; offline?: boolean }) {
       const client = clients[bot];
       if (surface === "desktop") {
         return (
@@ -110,7 +109,6 @@ describe.each(["desktop", "mobile"] as const)("PSL chat unification integration 
             threadId="thr-1"
             hostId="mach-1"
             offline={offline}
-            revoked={revoked}
             decisionItems={decisions}
           />
         );
@@ -121,7 +119,6 @@ describe.each(["desktop", "mobile"] as const)("PSL chat unification integration 
           chat={{ direct: { client, holderLabel: "Mac Studio" } }}
           variant="phone"
           threadId="thr-1"
-          revoked={revoked}
           decisionItems={decisions}
         />
       );
@@ -212,20 +209,6 @@ describe.each(["desktop", "mobile"] as const)("PSL chat unification integration 
     await waitFor(() => {
       const cancelCalls = transport.calls.filter((call) => call.op === "cancelTurn");
       expect(cancelCalls).toHaveLength(1);
-    });
-
-    fireEvent.change(screen.getByTestId("chat-composer-input"), { target: { value: "written before the revoke" } });
-    // 6. Revoke access (revokeDrafts) -> drafts wiped immediately.
-    const beforeRevokeKeys = Object.keys(window.localStorage).filter((k) => k.startsWith(DRAFT_KEY_PREFIX));
-    expect(beforeRevokeKeys.length).toBeGreaterThan(0);
-
-    rerender(<Harness revoked />);
-
-    await waitFor(() => {
-      const afterRevokeKeys = Object.keys(window.localStorage).filter((k) => k.startsWith(DRAFT_KEY_PREFIX));
-      expect(afterRevokeKeys).toHaveLength(0);
-      expect((screen.getByTestId("chat-composer-input") as HTMLTextAreaElement).value).toBe("");
-      expect(loadDraft(window.localStorage, { hostId: "mach-1", supervisorId: "bot-alpha", threadId: "thr-1" }).text).toBe("");
     });
   });
 });

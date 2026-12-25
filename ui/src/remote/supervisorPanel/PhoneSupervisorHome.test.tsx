@@ -307,11 +307,11 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
     expect(onSelectTab).toHaveBeenCalledWith("worktrees");
   });
 
-  it("shows only the supervisor chat on home, docks decisions in the shelf, hides double header in a thread, and forwards revoked", async () => {
+  it("shows only the supervisor chat on home, docks decisions in the shelf, and hides double header in a thread", async () => {
     const holder = fakeMachine("mach-holder", "Studio", {
       "GET /api/v1/supervisor/chat/threads/thr-123": () => json(200, { thread: THREAD, turns: [], children: [] }),
     });
-    renderHome({ chat: chatInputs([holder], "mach-holder"), chatThreadId: "thr-123", revoked: true });
+    renderHome({ chat: chatInputs([holder], "mach-holder"), chatThreadId: "thr-123" });
     const panel = screen.getByTestId("phone-chat-panel");
     expect(panel).toHaveAttribute("data-variant", "phone");
     expect(within(panel).getByTestId("chat-surface")).toHaveAttribute("data-thread", "thr-123");
@@ -321,7 +321,6 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
     // Pending decisions route to DockedDecisionShelf (decisionItems), never into the scrollable feed.
     expect(lastSurface()?.decisionItems).toHaveLength(2);
     expect((lastSurface()?.feed ?? []).some((entry) => entry.key.startsWith("decision:"))).toBe(false);
-    expect(lastSurface()?.revoked).toBe(true);
     for (const button of within(panel).getAllByRole("button")) {
       expect(button.className).toMatch(/min-h-11/);
     }
@@ -371,7 +370,6 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
         actions={actionsMock()}
         chat={chatInputs([fakeMachine("mach-holder", "Studio", {})], "mach-holder")}
         chatThreadId="thr-9"
-        revoked
       />,
     );
     const panel = screen.getByTestId("phone-chat-panel");
@@ -382,7 +380,6 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
     expect(screen.queryByRole("textbox", { name: "Tell the supervisor anything" })).toBeNull();
     expect(screen.queryByTestId("phone-chat-open-memory")).toBeNull();
     expect(lastSurface()?.decisionItems).toHaveLength(2);
-    expect(lastSurface()?.revoked).toBe(true);
   });
 
   it("names the computers it does not supervise in the wide chat", () => {

@@ -1358,13 +1358,6 @@ describe("a send that was not confirmed", () => {
     }
   });
 
-  it("goes with a revoked account", async () => {
-    const { client } = await lose();
-    cleanup();
-    render(<SupervisorChatSurface client={client} variant="desktop" threadId="thr-a" revoked />);
-    await waitFor(() => expect(Object.keys(window.localStorage).filter((key) => key.endsWith(".sent"))).toEqual([]));
-  });
-
   it("does not take over a send made before the thread has loaded", async () => {
     const { fake, client } = await lose("OFFLINE", undefined, () => {
       fireEvent.click(screen.getByTestId("chat-access-mode"));

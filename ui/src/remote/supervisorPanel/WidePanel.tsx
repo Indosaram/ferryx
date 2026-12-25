@@ -42,8 +42,6 @@ export type WidePanelProps = {
   readonly chat?: PhoneChatInputs | null;
   /** A chat deep link's thread, opened in the chat panel. */
   readonly chatThreadId?: string | null;
-  /** True when device access is revoked; forwarded to PhoneChatPanel to wipe persisted drafts. */
-  readonly revoked?: boolean;
 };
 
 export function WidePanel({
@@ -56,7 +54,6 @@ export function WidePanel({
   lease,
   chat,
   chatThreadId,
-  revoked = false,
 }: WidePanelProps) {
   const view = useMemo(
     () => (state.kind === "ready" ? buildPanelView(state.snapshot, { nowMs: now }) : null),
@@ -182,7 +179,6 @@ export function WidePanel({
           />
         }
         activityContent={wideActivityContent}
-        revoked={revoked}
         nowMs={now}
         fill
       />

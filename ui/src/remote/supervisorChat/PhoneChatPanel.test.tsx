@@ -127,7 +127,6 @@ describe("PhoneChatPanel", () => {
         chat={{ ...chatInputs([fakeMachine("mach-holder", "Studio", {})], "mach-holder"), botId: "work" }}
         variant="phone"
         decisionItems={decisionItems}
-        revoked
         active={false}
       />,
     );
@@ -135,7 +134,6 @@ describe("PhoneChatPanel", () => {
     const props = lastSurface();
     expect(props.client.botId).toBe("work");
     expect(props.decisionItems).toEqual(decisionItems);
-    expect(props.revoked).toBe(true);
     expect(props.active).toBe(false);
   });
 
