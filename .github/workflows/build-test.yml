@@ -340,12 +340,13 @@ jobs:
           secret-access-key: ${{ secrets.SCCACHE_S3_SECRET_ACCESS_KEY }}
           endpoint: ${{ vars.SCCACHE_S3_ENDPOINT }}
 
-      # The other two features are test seams for the app crate; test-env-isolation hides the hub
-      # env file that the integration tests here write and read.
+      # Every feature the app ships. The two left out, telegram-stub-api and test-env-isolation, are
+      # test seams for the app crate; test-env-isolation hides the hub env file that the integration
+      # tests here write and read.
       - name: Test the supervisor hub
         run: >-
           cargo test --manifest-path crates/ferryx-hub/Cargo.toml --no-fail-fast --lib --tests
-          --features hub-slack,hub-discord,hub-voice,hub-telegram
+          --features hub-slack,hub-discord,hub-voice,hub-telegram,hub-mcp-client
 
   # =========================================================================
   # LEGACY MATRIX: MANUAL DISPATCH ONLY
