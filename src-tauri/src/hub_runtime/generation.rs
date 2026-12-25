@@ -212,6 +212,7 @@ pub(super) fn spawn_supervisor_dispatcher(
     supervisor: &Arc<ferryx_hub::supervisor::SupervisorRuntime>,
     idle: Arc<ferryx_hub::supervisor::receipts::IdleLedger>,
     mut converted: tokio::sync::watch::Receiver<bool>,
+    agent_host: Option<Arc<dyn ferryx_hub::supervisor::orchestration::AgentHost>>,
 ) -> tokio::task::JoinHandle<()> {
     // Each generation is one holder term: its fence reaches every daemon before a dispatch.
     let fence_gate = crate::agent_control::fence::dispatcher_fence_gate(
@@ -219,7 +220,7 @@ pub(super) fn spawn_supervisor_dispatcher(
         launch.bridge.gateway.clone(),
     );
     slot_set(&FENCE_GATE, Some(Arc::clone(&fence_gate)));
-    let dispatcher = ferryx_hub::supervisor::dispatcher::Dispatcher::new(
+    let mut dispatcher = ferryx_hub::supervisor::dispatcher::Dispatcher::new(
         launch.hub.pool.clone(),
         Arc::clone(supervisor),
         launch.bridge.clone(),
@@ -229,6 +230,19 @@ pub(super) fn spawn_supervisor_dispatcher(
     .with_idle_ledger(idle)
     .with_fence_gate(fence_gate)
     .with_resource_probe(Arc::new(lane_launch::DaemonResourceProbe));
+    // Without a harness host, goals keep launching in panes.
+    if let Some(host) = agent_host {
+        let mut queue = ferryx_hub::supervisor::run_queue::RunQueue::new(
+            launch.hub.pool.clone(),
+            Arc::clone(supervisor),
+            host,
+        );
+        if let Some(autonomy) = panel_autonomy::installed_for(&launch.hub) {
+            queue = queue.with_prompt_gate(autonomy.gate());
+        }
+        ferryx_hub::supervisor::owner_commands::install_run_queue(queue.clone());
+        dispatcher = dispatcher.with_run_queue(queue);
+    }
     // Lanes on a paired host are launched, checked and overseen through that host.
     ferryx_hub::paired_lane::install(Arc::new(paired_lane::PairedLanes(launch.bridge.clone())));
     let wake = supervisor.dispatch_wake();
@@ -621,25 +635,6 @@ pub(super) async fn spawn_generation(
         }
         conversion_done.send_replace(true);
     })));
-    tasks.push(spawn_supervisor_dispatcher(
-        launch,
-        &supervisor,
-        idle,
-        converted,
-    ));
-    #[cfg_attr(not(feature = "hub-slack"), allow(unused_mut))]
-    let mut installed = Installed {
-        paired: ferryx_hub::paired_lane::installed_host(),
-        fence_gate: slot_get(&FENCE_GATE),
-        ..Installed::default()
-    };
-    tasks.push(spawn_supervisor_change_forwarder(launch, &supervisor));
-    tasks.push(
-        launch
-            .server
-            .remote_state()
-            .spawn_goal_report_push(&supervisor),
-    );
     // The harness host and the core conversation on it; a hub that cannot start them still runs,
     // and the core watchdog tells the owner.
     let data_dir = ferryx_hub::supervisor_home::supervisor_home_in(&home_dir(), &bot);
@@ -659,6 +654,26 @@ pub(super) async fn spawn_generation(
             None
         }
     };
+    tasks.push(spawn_supervisor_dispatcher(
+        launch,
+        &supervisor,
+        idle,
+        converted,
+        agent_host.clone(),
+    ));
+    #[cfg_attr(not(feature = "hub-slack"), allow(unused_mut))]
+    let mut installed = Installed {
+        paired: ferryx_hub::paired_lane::installed_host(),
+        fence_gate: slot_get(&FENCE_GATE),
+        ..Installed::default()
+    };
+    tasks.push(spawn_supervisor_change_forwarder(launch, &supervisor));
+    tasks.push(
+        launch
+            .server
+            .remote_state()
+            .spawn_goal_report_push(&supervisor),
+    );
     tasks.push(spawn_supervisor_wakes(
         launch,
         &supervisor,
