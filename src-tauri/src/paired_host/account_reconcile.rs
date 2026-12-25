@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use futures_util::stream::{self, StreamExt};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use super::service::{PairedHostService, RedeemGrantRequest, Secret};
@@ -323,6 +323,24 @@ impl ReconcileEnv {
         }
     }
 
+    fn account_relays_path(&self) -> Option<std::path::PathBuf> {
+        match self.remote_dir.as_deref() {
+            Some(dir) => Some(dir.join(ACCOUNT_RELAYS_FILE)),
+            None => crate::account::enroll_client::account_session_path()
+                .map(|session| session.with_file_name(ACCOUNT_RELAYS_FILE)),
+        }
+    }
+
+    /// The relays the account at `origin` was seen to list machines on.
+    fn account_relays(&self, origin: &str) -> std::collections::BTreeSet<String> {
+        self.account_relays_path()
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice::<AccountRelays>(&bytes).ok())
+            .filter(|saved| saved.account_origin == origin)
+            .map(|saved| saved.relay_origins)
+            .unwrap_or_default()
+    }
+
     fn attach_public_key(&self) -> Option<String> {
         match self.remote_dir.as_deref() {
             Some(dir) => crate::remote::attach_client::load_or_generate_client_attach_identity(dir)
@@ -339,6 +357,50 @@ impl ReconcileEnv {
             Some(dir) => crate::account::enroll_client::load_enrollment_record_in(dir),
             None => crate::account::enroll_client::load_enrollment_record(),
         }
+    }
+}
+
+const ACCOUNT_RELAYS_FILE: &str = "account-relays.json";
+
+/// Kept beside the account session: sign-out has no machine list to ask, and inventory rows only
+/// name the relay they were paired through.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountRelays {
+    account_origin: String,
+    relay_origins: std::collections::BTreeSet<String>,
+}
+
+async fn remember_listed_relays(
+    credential: &Credential,
+    listed: &[AccountMachine],
+    env: &ReconcileEnv,
+) {
+    let relays: Vec<String> = listed
+        .iter()
+        .filter_map(|machine| normalize_relay_origin(machine.relay_origin.as_deref()?))
+        .collect();
+    let (origin, env) = (credential.origin.clone(), env.clone());
+    let saved = ferryx_foundation::blocking::run_blocking(move || {
+        let mut known = env.account_relays(&origin);
+        let before = known.len();
+        known.extend(relays);
+        let Some(path) = env.account_relays_path().filter(|_| known.len() > before) else {
+            return Ok(());
+        };
+        let relays = AccountRelays {
+            account_origin: origin,
+            relay_origins: known,
+        };
+        crate::remote::auth::write_private_json(&path, &relays).map_err(|error| {
+            ferryx_foundation::ipc_error::IpcError::internal(format!(
+                "account relays were not saved: {error}"
+            ))
+        })
+    })
+    .await;
+    if let Err(error) = saved {
+        tracing::warn!(%error, "sign-out may keep hosts of a relay on another origin");
     }
 }
 
@@ -449,6 +511,8 @@ impl PairedHostService {
             .flatten();
         if let Some(listed) = &list.listed {
             self.learn_listed_homes(&credential, listed).await;
+            // Before the batch: a row it stores must be found again by a sign-out.
+            remember_listed_relays(&credential, listed, &env).await;
         }
         let mut report = self
             .reconcile_machine_batch(&credential, list.machines, &paired, local.as_deref(), &env)
@@ -819,23 +883,24 @@ impl PairedHostService {
 
     /// Forgets the account-sourced rows of the account at `origin`. Rows name the relay their
     /// machine enrolled through, which a self-hosted account serves on another origin than its
-    /// own; this machine's enrollment record says which one. The session has ended by now, so a
+    /// own; this machine's enrollment record and the lists of earlier passes say which ones. The session has ended by now, so a
     /// pass still pairing one of them can no longer store it and its claim protects nothing.
     async fn forget_account_hosts_for_origin(
         &self,
         origin: &str,
         env: &ReconcileEnv,
     ) -> Vec<String> {
-        let read_env = env.clone();
-        let (local, enrollment) = ferryx_foundation::blocking::run_blocking(move || {
+        let origin = origin.trim_end_matches('/');
+        let (read_env, account) = (env.clone(), origin.to_owned());
+        let (local, enrollment, listed_relays) = ferryx_foundation::blocking::run_blocking(move || {
             Ok((
                 read_env.installation_id(),
                 read_env.load_enrollment_record(),
+                read_env.account_relays(&account),
             ))
         })
         .await
         .unwrap_or_default();
-        let origin = origin.trim_end_matches('/');
         let enrolled_relay = enrollment
             .filter(|record| record.account_origin.trim_end_matches('/') == origin)
             .map(|record| record.relay_origin);
@@ -844,6 +909,7 @@ impl PairedHostService {
             .into_iter()
             .chain([origin])
             .filter_map(normalize_relay_origin)
+            .chain(listed_relays)
             .collect();
         let hosts = match self.account_sourced_hosts().await {
             Ok(hosts) => hosts,
@@ -2072,6 +2138,30 @@ mod tests {
                 })
                 .unwrap();
         }
+    }
+
+    /// This machine never enrolled, so only the list a pass read names the account's relay.
+    #[tokio::test]
+    async fn sign_out_forgets_the_hosts_of_a_listed_relay_without_a_local_enrollment() {
+        let fx = ReconcileAccountFixture::spawn().await;
+        let relay = "http://127.0.0.1:9";
+        fx.seed_machine("user-a", "rec-a", "machine-a", 1, None);
+        fx.account
+            .mutate(|store| {
+                store.machines.get_mut("rec-a").unwrap().relay_origin = relay.into();
+                Ok(())
+            })
+            .unwrap();
+        let service = PairedHostService::open_test_loopback(fx._tmp.path().join("inventory"));
+        let report = service.reconcile_account_machines_with(fx.env()).await;
+        assert_eq!(report.blocked, None);
+        let host = pair_attached(&service, relay, "machine-a").await;
+
+        let forgotten = service
+            .forget_account_hosts_for_origin(&fx.origin, &fx.env())
+            .await;
+
+        assert_eq!(forgotten, vec![host]);
     }
 
     /// F1 (a) + (c): when the local enrollment record is absent from the authoritative list,
