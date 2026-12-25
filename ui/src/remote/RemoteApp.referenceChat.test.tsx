@@ -4572,7 +4572,7 @@ describe("reference chat lane review fixes", () => {
     expect(busy).not.toBe("");
 
     await act(async () => {
-      submit.resolve(jsonResponse({ code: "FORBIDDEN", message: "View only" }, false, 403));
+      submit.resolve(jsonResponse({ ok: false, error: { code: "FORBIDDEN", message: "no", retryable: false } }, false, 403));
     });
     await waitFor(() => expect(warning()).not.toContain(busy));
     expect(warning()).not.toBe(before);
