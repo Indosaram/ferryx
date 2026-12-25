@@ -3014,7 +3014,7 @@ export const SCENARIOS = Object.freeze({
     notCovered: [
       { clause: 'foreign-user-in-bound-thread', reason: 'the run posts only as the owner; a stranger posting in the bound thread is not exercised against real Slack', coveredBy: 'crates/ferryx-hub/src/chat/slack_supervisor.rs owner-led thread binding tests' },
       { clause: 'real-worker', reason: 'the worker is the fixture worker (held first turn, obeys the correction); a real worker is covered by real-autonomy', coveredBy: 'real-autonomy' },
-      { clause: 'native-desktop-window-and-phone-ui', reason: 'desktop is the daemon request/snapshot the app uses (ferryx-cli supervisor request, supervisorSnapshot) and phone is the paired-device HTTP API; the rendered UIs are surfaces', coveredBy: 'surfaces' },
+      { clause: 'native-desktop-window-and-phone-ui', reason: 'desktop is the daemon request/snapshot the app uses (ferryx-cli supervisor request, supervisorSnapshot) and phone is the paired-device HTTP API; no client is rendered', coveredBy: 'scripts/qa/per-supervisor-lease/run.py (web client bot switcher and chat)' },
       { clause: 'network-isolation-proof', reason: 'peers are sampled every second from /proc on Linux only', coveredBy: null },
     ],
     run: (ctx) => loadChannels().then((module) => module.runChannels(ctx, channelsDeps)),

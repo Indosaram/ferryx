@@ -1442,7 +1442,6 @@ async function startIsolatedGateway(args, candidateRaw, ledger) {
     return await launchIsolatedGateway({
       binary: candidateRaw.binary && candidateRaw.binary.path,
       label: "chat",
-      uiDist: candidateRaw.uiDist,
       ledger,
       timeoutMs: args.timeoutMs,
       // The daemon's own output travels with this run's evidence, so a transport failure

@@ -846,7 +846,7 @@ async function runController(args) {
       session.relay = await hosts.o.helper.call('spawn-owned', { profile: session.relayRoot, key: 'relay', executable: hosts.o.relay,
         args: ['--port', String(relayListenPort({ sessionHost: { relayFront: front }, relayOrigin: config.relayOrigin })), ...tls],
         env: { FERRYX_DEPLOYMENT_MODE: 'selfhost', FERRYX_RELAY_MACHINE_TOKENS: ['o', 'v'].map(machineToken).join(','), FERRYX_ACCOUNT_DATA_DIR: remotePath(hosts.o, session.relayRoot, 'account'),
-          FERRYX_ACCOUNT_ORIGIN: origin, FERRYX_ACCOUNT_RELAY_ORIGIN: origin, ...(hosts.o.uiDist ? { FERRYX_UI_DIST_DIR: hosts.o.uiDist } : {}), RUST_LOG: 'info' },
+          FERRYX_ACCOUNT_ORIGIN: origin, FERRYX_ACCOUNT_RELAY_ORIGIN: origin, RUST_LOG: 'info' },
         ready: 'ferryx-relay listening', deadlineMs: 60_000 });
       await hosts.o.agent.call('record-pids', { entries: [{ pid: session.relay.pid, role: 'relay' }] });
       const health = await until('relay health over the public origin', () => fetch(`${origin}/healthz`, { signal: AbortSignal.timeout(10_000) }).then((r) => r.status, (e) => String(e.message ?? e)),

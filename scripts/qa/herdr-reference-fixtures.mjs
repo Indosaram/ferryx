@@ -1939,7 +1939,7 @@ async function gatewayJson(url, options, timeoutMs) {
 /**
  * Launch one isolated, authenticated gateway on a throwaway profile.
  *
- * options: { binary, label, uiDist, env, cwd, ledger, timeoutMs, extra, lease }. `lease`
+ * options: { binary, label, env, cwd, ledger, timeoutMs, extra, lease }. `lease`
  * (`{ ownerPid, createdAt, deadlineAt }`) is copied into the handle's ownership record: it is
  * what a caller sets when it intends to HAND THE DAEMON OVER to another process instead of
  * stopping it, and the adopter refuses an expired one. The returned
@@ -1960,7 +1960,6 @@ export async function launchIsolatedGateway(options) {
   seedIsolatedAgentControl(profile);
   const transport = daemonControlTransport(profile);
   const env = { ...profile.env };
-  if (settings.uiDist) env.FERRYX_UI_DIST_DIR = resolve(settings.uiDist);
   for (const [key, value] of Object.entries(settings.env || {})) env[key] = String(value);
   for (const name of LAN_EXPOSURE_ENV) {
     const value = env[name];

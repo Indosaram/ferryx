@@ -31,7 +31,7 @@ import time
 
 sys.dont_write_bytecode = True
 
-from rig import Failed, NotRun, Rig, load_config, need  # noqa: E402
+from rig import EMAIL, Failed, NotRun, Rig, load_config, need  # noqa: E402
 
 KEY = "alpha-" + hashlib.sha256(b"github.com/psl-qa/alpha").hexdigest()[:8]
 WORK = "work"
@@ -937,10 +937,10 @@ def web_chat(rig, machine, bot):
 
 def browse(rig, label, places, chat=None):
     host = rig.relay_host
-    for need_ in ("playwright", "chromium"):
+    for need_ in ("playwright", "chromium", "ui_dist"):
         if need_ not in host.bin:
             raise NotRun("no %s is configured on %s" % (need_, host.name))
-    ask = {"playwright": host.bin["playwright"], "chromium": host.bin["chromium"], "link": rig.browser_link(), "origin": rig.origin, "out": host.root, "tag": label, "bots": places, **({"chat": chat} if chat else {})}
+    ask = {"playwright": host.bin["playwright"], "chromium": host.bin["chromium"], "client": host.bin["ui_dist"], "email": EMAIL, "mail": host.root + "/relay/account/mail", "origin": rig.origin, "out": host.root, "tag": label, "bots": places, **({"chat": chat} if chat else {})}
     done = host("exec", argv=["bun", host.root + "/browser.ts", json.dumps(ask)], timeout=900, wait=960)
     for line in done["out"].splitlines():
         rig.measured("browser", line)

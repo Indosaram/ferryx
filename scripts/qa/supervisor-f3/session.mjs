@@ -85,7 +85,7 @@ export function startSession({ config, run, lane }) {
       relay = await helper.call('spawn-owned', { profile: relayRoot, key: 'relay', executable: host.relay,
         args: ['--port', String(relayListenPort(config)), ...tls],
         env: { FERRYX_DEPLOYMENT_MODE: 'selfhost', FERRYX_RELAY_MACHINE_TOKENS: [...tokens.values()].join(','), FERRYX_ACCOUNT_DATA_DIR: remotePath(host, relayRoot, 'account'),
-          FERRYX_ACCOUNT_ORIGIN: origin, FERRYX_ACCOUNT_RELAY_ORIGIN: origin, FERRYX_UI_DIST_DIR: host.uiDist, RUST_LOG: 'info' }, ready: 'ferryx-relay listening', deadlineMs: 60_000 });
+          FERRYX_ACCOUNT_ORIGIN: origin, FERRYX_ACCOUNT_RELAY_ORIGIN: origin, RUST_LOG: 'info' }, ready: 'ferryx-relay listening', deadlineMs: 60_000 });
       lane.write('relay', 'relay/relay-spawn.json', relay);
     } catch (error) {
       throw new StepFailed('RELAY_START', `relay on ${host.hostId} did not become ready: ${error.message}`);
