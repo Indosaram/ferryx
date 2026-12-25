@@ -1,10 +1,10 @@
 #[path = "support/hermetic_home.rs"]
 mod hermetic_home;
-use ferryx_lib::permissions::{
-    get_system_permissions_status, open_system_settings_for_target_with_launcher,
-};
 #[cfg(not(target_os = "macos"))]
-use ferryx_lib::permissions::{request_accessibility, PermissionStatus};
+use ferryx_lib::permissions::request_accessibility;
+use ferryx_lib::permissions::{
+    get_system_permissions_status, open_system_settings_for_target_with_launcher, PermissionStatus,
+};
 
 #[test]
 fn permissions_contract_reports_consistent_aggregate_status() {
@@ -12,21 +12,19 @@ fn permissions_contract_reports_consistent_aggregate_status() {
     #[cfg(target_os = "macos")]
     {
         assert_eq!(status.platform, "macos");
-        assert_eq!(
-            status.accessibility.can_request,
-            !status.accessibility.granted
-        );
-        assert_eq!(
-            status.screen_recording.can_request,
-            !status.screen_recording.granted
-        );
-        assert_eq!(
-            status.all_granted,
-            status.full_disk_access.granted
-                && status.accessibility.granted
-                && status.screen_recording.granted
-                && status.notifications.granted
-        );
+        // Without a daemon answer this process must not report its own grants as the daemon's.
+        assert_eq!(status.daemon_tcc_source, "daemon_unavailable");
+        for item in [
+            &status.full_disk_access,
+            &status.accessibility,
+            &status.screen_recording,
+        ] {
+            assert_eq!(item.status, PermissionStatus::Unknown);
+            assert!(!item.granted);
+            assert!(!item.can_request);
+            assert!(item.can_open_settings);
+        }
+        assert!(!status.all_granted);
     }
     #[cfg(not(target_os = "macos"))]
     {

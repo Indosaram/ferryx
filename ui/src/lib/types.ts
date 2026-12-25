@@ -1243,7 +1243,7 @@ export interface SystemPermissionsStatus {
   screenRecording?: PermissionItemStatus;
   notifications: PermissionItemStatus;
   allGranted: boolean;
-  daemonTccSource?: "daemon" | "gui_fallback" | "not_applicable" | string;
+  daemonTccSource?: "daemon" | "daemon_unavailable" | "not_applicable" | string;
   daemonBundleName?: string | null;
 }
 

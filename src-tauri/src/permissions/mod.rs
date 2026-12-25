@@ -322,16 +322,20 @@ pub fn get_system_permissions_status_with_daemon(
             snap.bundle_name
                 .or_else(|| cfg!(target_os = "macos").then(|| "Ferryx Daemon".to_string())),
         ),
+        // The daemon is a separate TCC identity: this process's own grants say nothing about it.
+        None if cfg!(target_os = "macos") => (
+            PermissionStatus::Unknown,
+            PermissionStatus::Unknown,
+            PermissionStatus::Unknown,
+            "daemon_unavailable".to_string(),
+            Some("Ferryx Daemon".to_string()),
+        ),
         None => (
             check_full_disk_access(),
             check_accessibility(),
             check_screen_recording(),
-            if cfg!(target_os = "macos") {
-                "gui_fallback".to_string()
-            } else {
-                "not_applicable".to_string()
-            },
-            cfg!(target_os = "macos").then(|| "Ferryx Daemon".to_string()),
+            "not_applicable".to_string(),
+            None,
         ),
     };
 
@@ -342,6 +346,10 @@ pub fn get_system_permissions_status_with_daemon(
     let ax_granted = ax_status == PermissionStatus::Granted;
     let sr_granted = sr_status == PermissionStatus::Granted;
     let notif_granted = notifications.granted;
+    let can_request = |status: PermissionStatus| {
+        cfg!(target_os = "macos")
+            && !matches!(status, PermissionStatus::Granted | PermissionStatus::Unknown)
+    };
 
     #[cfg(target_os = "macos")]
     let all_granted = fda_granted && ax_granted && sr_granted && notif_granted;
@@ -365,14 +373,14 @@ pub fn get_system_permissions_status_with_daemon(
         accessibility: PermissionItemStatus {
             status: ax_status,
             granted: ax_granted,
-            can_request: cfg!(target_os = "macos") && !ax_granted,
+            can_request: can_request(ax_status),
             can_open_settings: deep_links,
             description: "Allows Ferryx Daemon to inject Remote Desktop keyboard/mouse input and manage automation.".to_string(),
         },
         screen_recording: PermissionItemStatus {
             status: sr_status,
             granted: sr_granted,
-            can_request: cfg!(target_os = "macos") && !sr_granted,
+            can_request: can_request(sr_status),
             can_open_settings: deep_links,
             description: "Allows Ferryx Daemon to capture the display and system audio during Remote Desktop sessions. Restart Ferryx Daemon after granting.".to_string(),
         },
