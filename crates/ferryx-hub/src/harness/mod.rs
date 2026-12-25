@@ -1880,6 +1880,17 @@ fn prompt_with_context(context: Option<&str>, prompt: &str) -> String {
     }
 }
 
+/// Whether `prompt` is a CLI command such as `/review main`, which a CLI runs only when nothing
+/// comes before it. A path (`/tmp/a.log is empty`) is not one.
+fn is_slash_command(prompt: &str) -> bool {
+    prompt
+        .strip_prefix('/')
+        .and_then(|rest| rest.split_whitespace().next())
+        .is_some_and(|name| {
+            name.starts_with(|first: char| first.is_ascii_alphabetic()) && !name.contains('/')
+        })
+}
+
 /// The most bytes of context and prompt passed as one argument: below Windows' 32,767-character
 /// command line and Linux's 128 KiB per argument, with room for the other arguments.
 const ARG_PROMPT_MAX_BYTES: usize = if cfg!(windows) { 16 * 1024 } else { 96 * 1024 };
@@ -1915,7 +1926,7 @@ async fn execute_cli_subprocess(
     // harness reads the context from the environment instead.
     let context_in_env = matches!(profile.kind, HarnessKind::Custom | HarnessKind::Acp);
     let context = req.system_context.as_deref();
-    let prompt = if context_in_env {
+    let prompt = if context_in_env || is_slash_command(&req.prompt) {
         req.prompt.clone()
     } else if !batch_script && profile.args.iter().any(|arg| arg.contains("{prompt}")) {
         let room = ARG_PROMPT_MAX_BYTES.saturating_sub(req.prompt.len());
@@ -2218,6 +2229,13 @@ fn render_args(
             if out.contains("{effort}") {
                 out = out.replace("{effort}", effort?);
             }
+            if out.contains("{model}") {
+                out = out.replace("{model}", model.unwrap_or("default"));
+            }
+            if out.contains("{workspace}") {
+                out = out.replace("{workspace}", workspace.unwrap_or("."));
+            }
+            // Last, so a placeholder the prompt itself holds stays as written.
             if out.contains("{prompt}") {
                 if batch_script {
                     out = out.replace("{prompt}", "");
@@ -2228,12 +2246,6 @@ fn render_args(
                     prompt_in_args = true;
                     out = out.replace("{prompt}", prompt);
                 }
-            }
-            if out.contains("{model}") {
-                out = out.replace("{model}", model.unwrap_or("default"));
-            }
-            if out.contains("{workspace}") {
-                out = out.replace("{workspace}", workspace.unwrap_or("."));
             }
             Some(out)
         })
@@ -2443,6 +2455,8 @@ mod tests {
         let (batch, on_stdin) = render_args(&args, "hi\n\"there\"", Some("m1"), None, None, true);
         assert_eq!(batch, ["run", "--model=m1", "--ask="]);
         assert!(on_stdin, "a batch shim reads the prompt from stdin");
+        let (literal, _) = render_args(&args, "{model} {workspace}", Some("m1"), None, None, false);
+        assert_eq!(literal[1], "{model} {workspace}", "the prompt is not a template");
         let (none, on_stdin) = render_args(&["-p".to_owned()], "x", None, None, None, false);
         assert_eq!(none, ["-p"]);
         assert!(on_stdin);
@@ -2849,7 +2863,7 @@ mod tests {
             }
         };
         const SKIP: &[&str] = &["--dangerously-skip-permissions"];
-        let refused: [(HarnessKind, &'static [&'static str]); 9] = [
+        let refused: [(HarnessKind, &'static [&'static str]); 10] = [
             (HarnessKind::OpenCode, &[]),
             (HarnessKind::Cursor, &[]),
             (HarnessKind::Acp, &[]),
@@ -2858,6 +2872,7 @@ mod tests {
             (HarnessKind::Mhc, &[]),
             (HarnessKind::ClaudeCode, SKIP),
             (HarnessKind::ClaudeCode, &["--allowedTools=Bash"]),
+            (HarnessKind::ClaudeCode, &["--settings", "s.json"]),
             (HarnessKind::Codex, &["--full-auto"]),
             (HarnessKind::Codex, &["-s", "danger-full-access"]),
         ];
@@ -2885,10 +2900,33 @@ mod tests {
     async fn a_cli_turn_receives_its_context_once() {
         let pool = crate::storage::memory().await.unwrap();
         let script = "printf 'env=%s arg=%s in=' \"$FERRYX_SUPERVISOR_SYSTEM_CONTEXT\" \"$1\"; cat";
-        for (kind, prompt_arg, expected) in [
-            (HarnessKind::OpenCode, "{prompt}", "env= arg=ctx\n\nhi in="),
-            (HarnessKind::OpenCode, "-", "env= arg=- in=ctx\n\nhi"),
-            (HarnessKind::Custom, "-", "env=ctx arg=- in=hi"),
+        for (kind, prompt_arg, prompt, expected) in [
+            (
+                HarnessKind::OpenCode,
+                "{prompt}",
+                "hi",
+                "env= arg=ctx\n\nhi in=",
+            ),
+            (
+                HarnessKind::OpenCode,
+                "-",
+                "hi",
+                "env= arg=- in=ctx\n\nhi",
+            ),
+            (HarnessKind::Custom, "-", "hi", "env=ctx arg=- in=hi"),
+            // A CLI command runs only as the whole prompt; a path is ordinary text.
+            (
+                HarnessKind::OpenCode,
+                "-",
+                "/review a",
+                "env= arg=- in=/review a",
+            ),
+            (
+                HarnessKind::OpenCode,
+                "-",
+                "/tmp/a b",
+                "env= arg=- in=ctx\n\n/tmp/a b",
+            ),
         ] {
             upsert_harness(
                 &pool,
@@ -2911,7 +2949,7 @@ mod tests {
                 thread_id: "thread-context".into(),
                 turn_id: "turn-context".into(),
                 request_id: None,
-                prompt: "hi".into(),
+                prompt: prompt.into(),
                 system_context: Some("ctx".into()),
                 model_override: None,
                 effort_override: None,
