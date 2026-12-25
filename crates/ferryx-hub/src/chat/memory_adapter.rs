@@ -1,19 +1,24 @@
 //! A messenger that exists only in memory. Its one registration is the table entry in
 //! [`super::adapter`], which is all a new messenger adds beside its adapter.
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use serde_json::Value;
+use sqlx::SqlitePool;
 
 use super::adapter::{
     Abilities, Attachment, Capabilities, ChannelAdapter, Delivery, DeliveryError, LengthUnit,
     Received,
 };
 use super::intake::Incoming;
+use super::owner_turn::{Ended, Engine, OwnerMessage};
 use super::reply::PostedMessage;
 use super::session::SessionKey;
 use super::slack::SlackSend;
+use crate::agent_control::AgentControl;
 use crate::error::{HubError, Result};
+use crate::supervisor::app_work::OwnerChannel;
+use crate::supervisor::obligations::Resume;
 use crate::supervisor::ChannelProvider;
 
 /// What one test's memory messenger holds.
@@ -24,6 +29,8 @@ pub(super) struct Room {
     pub(super) files: Vec<(String, Vec<u8>)>,
     /// Refuse the next post for good.
     pub(super) refuse_next: bool,
+    /// Typing indicators shown.
+    pub(super) typing: usize,
 }
 
 tokio::task_local! {
@@ -69,8 +76,16 @@ impl ChannelAdapter for MemoryAdapter {
             edit: true,
             upload: true,
             download: true,
-            typing: false,
+            typing: true,
         }
+    }
+
+    async fn typing(&self, _: &str) -> Delivery<bool> {
+        Ok(with_room(|room| room.typing += 1).is_some())
+    }
+
+    async fn resume(&self, pool: &SqlitePool, _: Arc<dyn AgentControl>, data: Value) {
+        owner_turn(pool, &data, &Engine::Installed).await;
     }
 
     fn receive(&self, event: &Value) -> Vec<Received> {
@@ -164,4 +179,35 @@ impl ChannelAdapter for MemoryAdapter {
         .flatten()
         .ok_or_else(|| DeliveryError::Permanent(HubError::message("no such file")))
     }
+}
+
+/// The owner's turn on the message `event`, as a messenger's connection runs it.
+pub(super) async fn owner_turn(pool: &SqlitePool, event: &Value, engine: &Engine) -> Option<Ended> {
+    let received = MemoryAdapter.receive(event).pop()?;
+    let message = received.message;
+    let channel = OwnerChannel {
+        channel_key: format!("memory:{}", message.chat).into(),
+        adapter: MemoryAdapter.provider(),
+        owner_authored: true,
+    };
+    let session = MemoryAdapter.bound_session(&message.chat, None, &message.sender);
+    let turn = OwnerMessage::new(
+        pool,
+        channel,
+        session,
+        &message.message_id,
+        &message.chat,
+        &message.text,
+    )
+    .with_files(&received.attachments);
+    let resume = Resume::Messenger {
+        adapter: MemoryAdapter.id().to_owned(),
+        data: event.clone(),
+    };
+    let request = turn.exchange.open(Some(&resume)).await;
+    let Some(conversation) = engine.resolve() else {
+        turn.unavailable(&request).await;
+        return None;
+    };
+    Some(turn.answer(&request, conversation.as_ref(), None).await)
 }

@@ -9,7 +9,8 @@ use sqlx::SqlitePool;
 #[cfg(all(feature = "hub-telegram", feature = "hub-discord", feature = "hub-slack"))]
 use super::adapter::Attachment;
 use super::adapter::{adapter_for, available, Abilities, ChannelAdapter, DeliveryError, ADAPTERS};
-use super::memory_adapter::{Room, ROOM};
+use super::memory_adapter::{owner_turn, Room, ROOM};
+use super::owner_turn::{Ended, Engine, TEST_CONVERSATION};
 use super::intake::{intake, Incoming, Intake};
 use super::reply::{
     deliver_stored_posted, enqueue, note_owner_address, PostedMessage, STAND_IN,
@@ -17,6 +18,9 @@ use super::reply::{
 use super::session::SessionKey;
 use super::slack::SlackSend;
 use crate::agent_control::RecordingControl;
+use crate::supervisor::fake_core_host;
+use crate::supervisor::obligations::{run_again, take_due};
+use crate::supervisor::system_work::tests::owner_pool;
 use crate::supervisor::ChannelProvider;
 use crate::HubError;
 
@@ -336,46 +340,75 @@ async fn a_permanent_refusal_reaches_the_owner() {
     }
 }
 
-/// Receive, the owner's turn, the reply, an edit, a file and a refused post, on the in-memory
-/// messenger: nothing but its adapter and table entry takes part.
+/// Receive, the owner's turn on the core, the reply with its table, an edit, the received file,
+/// a refused post and a failed turn that runs again, on the in-memory messenger: nothing but its
+/// adapter and table entry takes part.
 #[tokio::test]
 async fn a_table_entry_is_a_whole_messenger() {
-    let room = std::sync::Mutex::new(Room::default());
+    let room = std::sync::Mutex::new(Room {
+        files: vec![("a.txt".into(), b"abc".to_vec())],
+        ..Room::default()
+    });
     ROOM.scope(room, async {
-        let pool = crate::storage::memory().await.unwrap();
+        let pool = owner_pool().await;
+        let (core, host, _data) = fake_core_host::core(&pool).await;
+        let engine = Engine::Fixed(core.clone());
         let adapter = adapter_for("memory").expect("registered by its table entry");
-        let event = serde_json::json!({
-            "chat": "4242", "id": "1", "sender": OWNER, "text": "hello", "file": "a.txt",
-        });
+        let message = |id: &str, text: &str| {
+            serde_json::json!({
+                "chat": "4242", "id": id, "sender": OWNER, "text": text, "file": "a.txt",
+            })
+        };
+
+        // Receive, turn and reply.
+        let event = message("1", "hello");
         let received = adapter.receive(&event).remove(0);
         assert_eq!(take(&pool, adapter, &received.message).await, turn("hello"));
         assert_eq!(take(&pool, adapter, &received.message).await, Intake::Duplicate);
+        host.reply("hello", "|a|b|\n|-|-|\n|1|2|");
+        let ended = owner_turn(&pool, &event, &engine).await;
+        assert_eq!(ended, Some(Ended::Answered { posted: true }));
+        assert!(host.messages()[0].contains("0-a.txt"), "{:?}", host.messages());
+        ROOM.with(|room| {
+            let room = room.lock().unwrap();
+            assert_eq!(room.posted.len(), 1);
+            assert!(room.typing > 0);
+            // The reply's table went up as a file of its own.
+            assert_eq!(room.files.len(), 2);
+        });
 
-        let session = SessionKey::new(adapter.id(), None::<String>, "4242", None::<String>, OWNER);
-        let id = queue(&pool, adapter.id(), "4242", "answer").await;
-        let posted = deliver_stored_posted(&pool, id, &session.storage_key(), "")
-            .await
-            .unwrap()
-            .unwrap();
-        let message = posted.ts.unwrap();
-        assert!(adapter.edit("4242", &message, "better answer").await.unwrap());
-        assert!(adapter
-            .upload("4242", None, "a.txt", b"abc".to_vec())
-            .await
-            .unwrap());
-        let bytes = adapter.download(&received.attachments[0]).await.unwrap();
-        assert_eq!(bytes, b"abc");
-        assert!(matches!(
-            adapter.typing("4242").await,
-            Err(DeliveryError::Unsupported(_))
-        ));
-
-        ROOM.with(|room| room.lock().unwrap().refuse_next = true);
-        let id = queue(&pool, adapter.id(), "4242", "lost").await;
-        assert!(deliver_stored_posted(&pool, id, &session.storage_key(), "")
-            .await
-            .is_err());
+        assert!(adapter.edit("4242", "1", "better answer").await.unwrap());
         ROOM.with(|room| assert_eq!(room.lock().unwrap().posted, ["better answer"]));
+
+        // A permanent refusal: the reply is not posted.
+        ROOM.with(|room| room.lock().unwrap().refuse_next = true);
+        host.reply("refused", "lost");
+        let ended = owner_turn(&pool, &message("2", "refused"), &engine).await;
+        assert_eq!(ended, Some(Ended::Answered { posted: false }));
+        ROOM.with(|room| assert!(!room.lock().unwrap().posted.contains(&"lost".to_owned())));
+
+        // A retryable failure: the stored turn runs again through the adapter.
+        let (failing, failing_host, _failing_data) = fake_core_host::core(&pool).await;
+        failing_host.fail_runs();
+        let ended = owner_turn(&pool, &message("3", "again"), &Engine::Fixed(failing)).await;
+        assert!(matches!(ended, Some(Ended::Failed { .. })), "{ended:?}");
+        host.reply("again", "recovered");
+        let due = take_due(&pool, chrono::Utc::now() + chrono::Duration::hours(1))
+            .await
+            .unwrap();
+        assert_eq!(due.len(), 1);
+        let control = std::sync::Arc::new(RecordingControl::default());
+        TEST_CONVERSATION
+            .scope(core, async {
+                for due in due {
+                    run_again(&pool, control.clone(), due).await;
+                }
+            })
+            .await;
+        ROOM.with(|room| {
+            let room = room.lock().unwrap();
+            assert!(room.posted.contains(&"recovered".to_owned()), "{:?}", room.posted);
+        });
     })
     .await;
 }

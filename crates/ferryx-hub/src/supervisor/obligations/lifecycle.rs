@@ -69,6 +69,12 @@ pub enum Resume {
         #[serde(default)]
         files: Vec<crate::chat::adapter::Attachment>,
     },
+    /// A turn of any messenger of the adapter table, which knows how to run it again
+    /// ([`crate::chat::adapter::ChannelAdapter::resume`]).
+    Messenger {
+        adapter: String,
+        data: serde_json::Value,
+    },
     App {
         adapter: String,
         input: crate::supervisor::transcript::ConverseInput,
@@ -480,7 +486,7 @@ pub async fn resume_forever(
     }
 }
 
-async fn run_again(
+pub(crate) async fn run_again(
     pool: &SqlitePool,
     control: Arc<dyn crate::agent_control::AgentControl>,
     due: Due,
@@ -507,6 +513,12 @@ async fn run_again(
             files,
         } => {
             crate::chat::discord_supervisor::resume(pool, &inbound, facts, &files).await;
+        }
+        Resume::Messenger { adapter, data } => {
+            match crate::chat::adapter::adapter_for(&adapter) {
+                Some(messenger) => messenger.resume(pool, control, data).await,
+                None => tracing::warn!(%adapter, "a stored turn names no messenger of this build"),
+            }
         }
         Resume::App { adapter, input } => {
             crate::supervisor::transcript::resume(pool, &adapter, &input).await;

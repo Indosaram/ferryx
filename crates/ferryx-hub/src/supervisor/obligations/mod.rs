@@ -28,6 +28,8 @@ use sqlx::SqlitePool;
 use tokio::time::{sleep_until, Instant};
 
 mod lifecycle;
+#[cfg(test)]
+pub(crate) use lifecycle::run_again;
 pub use lifecycle::{resume_forever, take_due, Due, OpenRequest, Resume, TurnEnd, FAILED, REFUSED};
 
 const HOLDING_AFTER_SECS: i64 = 60;

@@ -16,6 +16,7 @@ use super::reply::PostedMessage;
 use super::router::ProfileRouter;
 use super::session::SessionKey;
 use super::slack::SlackSend;
+use crate::agent_control::AgentControl;
 use crate::supervisor::scope::ConversationScope;
 use crate::agent_control::AgentControl;
 use crate::config::HubConfig;
@@ -370,6 +371,12 @@ pub trait ChannelAdapter: Send + Sync {
     fn scope_owner(&self, scope: &ConversationScope) -> Option<ScopeOwner> {
         let _ = scope;
         None
+    }
+
+    /// Runs again an owner turn that failed or was cut off, from the `data` it stored as
+    /// [`crate::supervisor::obligations::Resume::Messenger`].
+    async fn resume(&self, pool: &SqlitePool, control: Arc<dyn AgentControl>, data: Value) {
+        let _ = (pool, control, data);
     }
 
     /// Whether the owner's private chat here is the lead itself, with nothing to look up.
