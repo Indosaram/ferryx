@@ -254,7 +254,8 @@ pub(super) fn enforces_supervised(kind: HarnessKind, profile_args: &[String]) ->
         .filter(|flag| flag.starts_with("--"))
         .collect();
     if kind == HarnessKind::ClaudeCode {
-        markers.extend(["--allowedTools", "--allowed-tools"]);
+        // A settings file or object can pre-approve tools too, with `permissions.allow`.
+        markers.extend(["--allowedTools", "--allowed-tools", "--settings"]);
     }
     !profile_sets(profile_args, &markers, flags)
 }
