@@ -270,6 +270,51 @@ describe("DesktopCommandPalette", () => {
     expect(onRenameTab).toHaveBeenCalledWith("tab-2", "Review PR");
   });
 
+  it("leaves the tab and the remote desktop on screen out of Recent, but only in the mode that shows them", () => {
+    remoteHostStore.upsertHost({
+      hostId: "host-omarchy",
+      name: "omarchy",
+      displayName: "Omarchy Box",
+      address: "https://relay.example",
+      transport: "relay",
+      authStatus: "paired",
+      grantScope: "machine",
+      online: true,
+    });
+    recordPaletteMru("tab:ws-ferryx:tab-2");
+    recordPaletteMru("rd:host-omarchy");
+    recordPaletteMru("tab:ws-ferryx:tab-1");
+    const palette = (activityMode: "worktrees" | "remoteDesktop") => (
+      <DesktopCommandPalette
+        open
+        activityMode={activityMode}
+        projects={[activeProject]}
+        activeProject={activeProject}
+        state={makeWorkspaceState()}
+        inactiveProjectWorktrees={{}}
+        activity={stubActivity}
+        inboxItems={[]}
+        remoteDesktopHostId="host-omarchy"
+        onSelectProject={vi.fn()}
+        onSelectWorktree={vi.fn()}
+        onSelectTab={vi.fn()}
+        onSelectActivityMode={vi.fn()}
+        onFocusInboxItem={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onClose={vi.fn()}
+      />
+    );
+    const recentIds = () =>
+      within(screen.getByRole("region", { name: "Recent" }))
+        .getAllByText(/^(main|claude-agent|Omarchy Box)$/)
+        .map((node) => node.textContent);
+
+    const { rerender } = render(palette("worktrees"));
+    expect(recentIds()).toEqual(["Omarchy Box", "claude-agent"]);
+    rerender(palette("remoteDesktop"));
+    expect(recentIds()).toEqual(["main", "claude-agent"]);
+  });
+
   it("does not focus a hidden Maho browser webview when dismissed outside Browser mode", async () => {
     const browserTauri = await import("../lib/browserTauri");
     const focusBrowserSpy = vi.mocked(browserTauri.focusBrowser);

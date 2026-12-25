@@ -58,8 +58,8 @@ export function matchesPaletteScope(item: PaletteItem, scope: PaletteScope): boo
 export type BuildPaletteSectionsOptions = {
   readonly rawQuery: string;
   readonly mruKeys?: readonly string[];
-  /** Currently focused target's mruKey, excluded from Recent so Enter bounces to the previous target. */
-  readonly currentActiveKey?: string | null;
+  /** MRU keys of the targets on screen, excluded from Recent so Enter bounces to the previous target. */
+  readonly activeKeys?: ReadonlySet<string>;
   /** When set, overrides the default empty-query section order (e.g. legacy compat or mode bias). */
   readonly browseSectionOrder?: readonly string[];
   /** Suppress Recent section extraction (used by legacy standalone callers with no MRU tracking). */
@@ -83,7 +83,7 @@ export function buildPaletteSections(
     return buildBrowseSections(scoped, {
       scope,
       mruIndexByKey,
-      currentActiveKey: options.currentActiveKey ?? null,
+      activeKeys: options.activeKeys,
       browseSectionOrder: options.browseSectionOrder ?? DEFAULT_BROWSE_SECTION_ORDER,
       includeRecent: options.includeRecent ?? mruKeys.length > 0,
     });
@@ -97,12 +97,12 @@ function buildBrowseSections(
   options: {
     scope: PaletteScope;
     mruIndexByKey: ReadonlyMap<string, number>;
-    currentActiveKey: string | null;
+    activeKeys: ReadonlySet<string> | undefined;
     browseSectionOrder: readonly string[];
     includeRecent: boolean;
   },
 ): PaletteSection[] {
-  const { scope, mruIndexByKey, currentActiveKey, browseSectionOrder, includeRecent } = options;
+  const { scope, mruIndexByKey, activeKeys, browseSectionOrder, includeRecent } = options;
   const visible = items.filter((item) => {
     if (item.enabled === false) return false;
     if (scope === "all" && item.hideWhenEmpty) return false;
@@ -114,7 +114,7 @@ function buildBrowseSections(
   if (scope === "all" && includeRecent && mruIndexByKey.size > 0) {
     for (const item of visible) {
       if (!item.mruKey || item.kind === "attention") continue;
-      if (currentActiveKey && item.mruKey === currentActiveKey) continue;
+      if (activeKeys?.has(item.mruKey)) continue;
       const mruIndex = mruIndexByKey.get(item.mruKey);
       if (mruIndex !== undefined) recentEntries.push({ item, mruIndex });
     }

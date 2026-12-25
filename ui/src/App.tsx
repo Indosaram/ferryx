@@ -8619,6 +8619,7 @@ function WorkspaceApp({
                 onOpenBrowserFullscreen={handleOpenBrowserFullscreen}
                 onOpenBrowserBeside={handleOpenBrowserBeside}
                 onCloseBrowserSession={handleCloseBrowserSession}
+                remoteDesktopHostId={remoteDesktopHostId}
                 onOpenRemoteDesktop={handleOpenRemoteDesktop}
                 onOpenRemoteDesktopBeside={handleOpenRemoteDesktopBeside}
                 onOpenMail={handleOpenMail}

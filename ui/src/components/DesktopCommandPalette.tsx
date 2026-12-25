@@ -134,6 +134,8 @@ export type DesktopCommandPaletteProps = {
   onOpenBrowserFullscreen?: (browserId: string) => void;
   onOpenBrowserBeside?: (browserId: string) => void;
   onCloseBrowserSession?: (browserId: string) => void;
+  /** Machine Remote Desktop mode shows, if any. */
+  remoteDesktopHostId?: string | null;
   onOpenRemoteDesktop?: (hostId: string, label: string) => void;
   onOpenRemoteDesktopBeside?: (hostId: string) => void;
   onOpenMail?: () => void;
@@ -298,6 +300,7 @@ export function DesktopCommandPalette({
   onOpenBrowserFullscreen,
   onOpenBrowserBeside,
   onCloseBrowserSession,
+  remoteDesktopHostId = null,
   onOpenRemoteDesktop,
   onOpenRemoteDesktopBeside,
   onOpenMail,
@@ -345,14 +348,6 @@ export function DesktopCommandPalette({
   );
 
   const activeBrowserTab = browserActiveId ? browserTabs[browserActiveId] ?? null : null;
-
-  const currentActiveKey = useMemo(() => {
-    if (activityMode === "browser" && browserFocusedId) return `browser:${browserFocusedId}`;
-    if (activityMode === "worktrees" && state.activeWorktreePath) {
-      return `wt:${activeProject.workspaceId}:${state.activeWorktreePath}`;
-    }
-    return null;
-  }, [activeProject.workspaceId, activityMode, browserFocusedId, state.activeWorktreePath]);
 
   const handleRecordMru = useCallback((key: string) => {
     recordPaletteMru(key);
@@ -409,6 +404,18 @@ export function DesktopCommandPalette({
     }
     return null;
   }, [activeLayout, activeLeafId, activityMode, browserActiveId, browserFocusedId]);
+
+  // MRU keys of everything the current mode already shows; a hidden mode's target stays reachable.
+  const activeKeys = useMemo<ReadonlySet<string>>(() => {
+    const keys = new Set<string>();
+    if (restorableBrowserId) keys.add(`browser:${restorableBrowserId}`);
+    if (activityMode === "worktrees") {
+      if (state.activeWorktreePath) keys.add(`wt:${activeProject.workspaceId}:${state.activeWorktreePath}`);
+      if (activeTab) keys.add(`tab:${activeProject.workspaceId}:${activeTab.id}`);
+    }
+    if (activityMode === "remoteDesktop" && remoteDesktopHostId) keys.add(`rd:${remoteDesktopHostId}`);
+    return keys;
+  }, [activeProject.workspaceId, activeTab, activityMode, remoteDesktopHostId, restorableBrowserId, state.activeWorktreePath]);
 
   const items = useMemo<PaletteItem[]>(() => {
     const list: PaletteItem[] = [];
@@ -1360,7 +1367,7 @@ export function DesktopCommandPalette({
       appearance={appearance}
       items={items}
       mruKeys={mruKeys}
-      currentActiveKey={currentActiveKey}
+      activeKeys={activeKeys}
       onRecordMru={handleRecordMru}
       activeBrowserId={restorableBrowserId}
       placeholder="Jump to worktree, tab, browser, machine… (> commands, , settings)"

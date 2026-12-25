@@ -91,8 +91,8 @@ export type CommandPaletteProps = {
   items?: readonly PaletteItem[];
   /** Ordered MRU keys for Recent section and search tie-breaking. */
   mruKeys?: readonly string[];
-  /** Active target's MRU key, skipped in Recent so Enter bounces to the previous target. */
-  currentActiveKey?: string | null;
+  /** MRU keys of the targets on screen, skipped in Recent so Enter bounces to the previous target. */
+  activeKeys?: ReadonlySet<string>;
   /** Invoked whenever an item with an `mruKey` is activated. */
   onRecordMru?: (mruKey: string) => void;
   /** Live native browser tab id used to restore OS keyboard focus when cancelled over a page. */
@@ -161,7 +161,7 @@ export function CommandPalette({
   canOpenTabInSplit,
   items: providedItems,
   mruKeys,
-  currentActiveKey,
+  activeKeys,
   onRecordMru,
   activeBrowserId,
   browseSectionOrder,
@@ -412,11 +412,11 @@ export function CommandPalette({
     return buildPaletteSections(allItems, {
       rawQuery: query,
       mruKeys: providedItems ? mruKeys : undefined,
-      currentActiveKey: providedItems ? currentActiveKey : undefined,
+      activeKeys: providedItems ? activeKeys : undefined,
       browseSectionOrder: defaultOrder,
       includeRecent: providedItems ? undefined : false,
     });
-  }, [allItems, browseSectionOrder, currentActiveKey, mruKeys, providedItems, query]);
+  }, [activeKeys, allItems, browseSectionOrder, mruKeys, providedItems, query]);
 
   const actionTarget = useMemo(
     () => (actionTargetId ? allItems.find((item) => item.id === actionTargetId) ?? null : null),
