@@ -148,6 +148,7 @@ describe("PhoneChatPanel", () => {
     );
 
     expect(lastSurface().variant).toBe("desktop");
+    expect(lastSurface().compact).toBe(true);
     expect(screen.queryByTestId("phone-chat-open-memory")).toBeNull();
     expect(screen.getByTestId("phone-chat-route")).toHaveTextContent("Running on Studio");
   });

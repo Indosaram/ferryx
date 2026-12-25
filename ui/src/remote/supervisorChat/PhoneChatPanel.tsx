@@ -207,12 +207,12 @@ function PhoneChatView({
       type="button"
       data-testid="supervisor-details-toggle"
       aria-label="Details"
+      title="Details"
       aria-expanded={sheet === "inspector"}
       onClick={toggleInspector}
       className={cn(buttonClass, sheet === "inspector" && "bg-chat-row-hover text-chat-foreground")}
     >
       <PanelRight aria-hidden className="size-4" />
-      {wide ? <span>Details</span> : null}
     </button>
   ) : null;
   // The phone screen is only the chat: where sends wait while the holder is away is a message.
@@ -316,6 +316,8 @@ function PhoneChatView({
         <SupervisorChatSurface
           client={client}
           variant={surfaceVariant}
+          // The wide remote draws this in its session column, which has no room for a thread column.
+          compact={wide}
           threadId={activeThreadId ?? undefined}
           onThreadChange={handleThreadChange}
           holderUnavailableReason={routing.holderReachable ? null : `${holderLabel} is unreachable. New threads wait until it's back.`}
@@ -350,7 +352,7 @@ function PhoneChatView({
           threadId={activeThreadId}
           computerLabel={holderLabel}
           readOnly={!routing.holderReachable}
-          forceSheet={!wide || sheet === "harnesses"}
+          forceSheet
           title={sheet === "harnesses" ? "Harnesses" : "Details"}
           testId={sheet === "harnesses" ? "phone-chat-harness-sheet" : "supervisor-details"}
           variant={surfaceVariant}
