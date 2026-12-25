@@ -508,7 +508,7 @@ pub(crate) async fn supervise_sessions(state: Arc<RemoteGatewayState>, autonomy:
     let mut paired = watcher.as_ref().map(|watcher| watcher.subscribe());
     let intake = Intake {
         autonomy,
-        newest: Arc::default(),
+        waiting: Arc::default(),
     };
     supervise_fleet(&state, &intake).await;
     loop {
@@ -538,50 +538,55 @@ async fn next_change(
     }
 }
 
-/// The newest change taken in for each session. Sessions are judged in their own tasks, so a slow
-/// reading of a prompt could otherwise land after the change that says the prompt is gone.
+/// The sessions that wait on a prompt, each with the turn of its newest change. Sessions are judged
+/// in their own tasks, so a slow reading of a prompt could otherwise land after the change that says
+/// the prompt is gone.
 #[derive(Clone)]
 struct Intake {
     autonomy: Arc<Autonomy>,
-    newest: Arc<std::sync::Mutex<std::collections::HashMap<SessionRef, Taken>>>,
+    waiting: Arc<std::sync::Mutex<Waiting>>,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-struct Taken {
+#[derive(Default)]
+struct Waiting {
+    /// Counts every change taken in, so a session that waits again never reuses a turn.
     turn: u64,
-    waiting: bool,
+    sessions: std::collections::HashMap<SessionRef, u64>,
 }
 
 impl Intake {
-    fn take(&self, session_ref: &SessionRef, waiting: bool) -> Taken {
-        let mut newest = self.newest.lock().unwrap_or_else(|error| error.into_inner());
-        let entry = newest.entry(session_ref.clone()).or_default();
-        *entry = Taken {
-            turn: entry.turn + 1,
-            waiting,
-        };
-        *entry
+    fn waiting(&self) -> std::sync::MutexGuard<'_, Waiting> {
+        self.waiting
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
     }
 
-    fn newest_of(&self, session_ref: &SessionRef) -> Taken {
-        let newest = self.newest.lock().unwrap_or_else(|error| error.into_inner());
-        newest.get(session_ref).copied().unwrap_or_default()
+    /// The session waits; answers the turn its reading is judged under.
+    fn take(&self, session_ref: &SessionRef) -> u64 {
+        let mut waiting = self.waiting();
+        waiting.turn += 1;
+        let turn = waiting.turn;
+        waiting.sessions.insert(session_ref.clone(), turn);
+        turn
+    }
+
+    fn newest_of(&self, session_ref: &SessionRef) -> Option<u64> {
+        self.waiting().sessions.get(session_ref).copied()
     }
 
     /// The session waits on nothing any more.
     fn settled(&self, session_ref: &SessionRef) {
-        self.take(session_ref, false);
+        self.waiting().sessions.remove(session_ref);
         self.autonomy.clear(session_ref);
     }
 
-    /// Judges the reading taken as `taken`, unless a newer change already replaced it.
-    async fn judge(&self, taken: Taken, session: &FleetSession) {
-        if self.newest_of(&session.session_ref) != taken {
+    /// Judges the reading taken as `turn`, unless a newer change already replaced it.
+    async fn judge(&self, turn: u64, session: &FleetSession) {
+        if self.newest_of(&session.session_ref) != Some(turn) {
             return;
         }
         self.autonomy.observe(session).await;
-        let newest = self.newest_of(&session.session_ref);
-        if newest != taken && !newest.waiting {
+        if self.newest_of(&session.session_ref).is_none() {
             self.autonomy.clear(&session.session_ref);
         }
     }
@@ -599,9 +604,9 @@ fn supervise(intake: &Intake, session: FleetSession) {
         intake.settled(&session.session_ref);
         return;
     }
-    let taken = intake.take(&session.session_ref, true);
+    let turn = intake.take(&session.session_ref);
     let intake = intake.clone();
-    ferryx_hub::running_bot::spawn(async move { intake.judge(taken, &session).await });
+    ferryx_hub::running_bot::spawn(async move { intake.judge(turn, &session).await });
 }
 
 /// A reading of this computer's pane carries no prompt body, so a waiting pane is read first.
@@ -618,13 +623,14 @@ fn supervise_local(
         intake.settled(&session_ref);
         return;
     }
-    let taken = intake.take(&session_ref, true);
+    let turn = intake.take(&session_ref);
     let (state, session_id) = (Arc::clone(state), observation.session_id.clone());
     let intake = intake.clone();
     ferryx_hub::running_bot::spawn(async move {
         match super::local_fleet_session(&state, &session_id).await {
-            Some(session) => intake.judge(taken, &session).await,
-            None if intake.newest_of(&session_ref) == taken => intake.autonomy.clear(&session_ref),
+            Some(session) => intake.judge(turn, &session).await,
+            // The pane is gone; a newer change of it is judged on its own.
+            None if intake.newest_of(&session_ref) == Some(turn) => intake.settled(&session_ref),
             None => {}
         }
     });
