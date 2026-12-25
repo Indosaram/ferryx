@@ -2,7 +2,7 @@
 // the remember form (a secret-blocked refusal shows its error and keeps the draft), forget, and
 // a refresh on every `memoryChanged` event, and how agent memory syncs (it comes with the list).
 // The props are frozen by task 1.
-import { X } from "lucide-react";
+import { Check, ChevronDown, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 
 import { cn } from "../../lib/cn";
@@ -57,11 +57,13 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
   const [answeredOn, setAnsweredOn] = useState<string | undefined>(undefined);
   const [draft, setDraft] = useState("");
   const [draftScope, setDraftScope] = useState<MemoryScope>("all_projects");
+  const [scopeMenuOpen, setScopeMenuOpen] = useState(false);
   const [remembering, setRemembering] = useState(false);
   const [rememberError, setRememberError] = useState<string | null>(null);
   const [forgetError, setForgetError] = useState<string | null>(null);
   const [forgettingId, setForgettingId] = useState<string | null>(null);
   const requestRef = useRef(0);
+  const scopeMenuRef = useRef<HTMLDivElement | null>(null);
 
   const refresh = useCallback(async () => {
     const ticket = ++requestRef.current;
@@ -84,14 +86,29 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
 
   // A new open (or a reopened drawer) starts clean and reads fresh state.
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setScopeMenuOpen(false);
+      return;
+    }
     setSearch("");
     setFilterScope("all_projects");
     setDraft("");
+    setScopeMenuOpen(false);
     setRememberError(null);
     setForgetError(null);
     setDraftScope(projectBinding ? "project" : "all_projects");
   }, [open, projectBinding, threadId]);
+
+  useEffect(() => {
+    if (!scopeMenuOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (scopeMenuRef.current && !scopeMenuRef.current.contains(event.target as Node)) {
+        setScopeMenuOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, [scopeMenuOpen]);
 
   useEffect(() => {
     if (!open) return;
@@ -109,11 +126,16 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
   useEffect(() => {
     if (!open || mobile) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onOpenChange(false);
+      if (event.key !== "Escape") return;
+      if (scopeMenuOpen) {
+        setScopeMenuOpen(false);
+        return;
+      }
+      onOpenChange(false);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [mobile, onOpenChange, open]);
+  }, [mobile, onOpenChange, open, scopeMenuOpen]);
 
   const onRemember = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -270,22 +292,69 @@ export function SyncedMemoryDrawer({ client, open, onOpenChange, projectBinding,
           />
         </label>
         <div className="flex items-center gap-2">
-          <select
-            data-testid="memory-remember-scope"
-            aria-label="Memory scope"
-            value={draftScope}
-            onChange={(event) => setDraftScope(event.target.value as MemoryScope)}
-            className={cn(
-              "rounded-lg border border-chat-composer-border bg-chat-surface px-2 text-chat-foreground focus:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-              mobile ? "min-h-11 text-base" : "min-h-8 text-xs",
-            )}
+          <div
+            ref={scopeMenuRef}
+            className="relative"
+            onKeyDown={(event) => {
+              if (event.key === "Escape" && scopeMenuOpen) {
+                event.preventDefault();
+                event.stopPropagation();
+                setScopeMenuOpen(false);
+              }
+            }}
           >
-            {scopes.map((scope) => (
-              <option key={scope} value={scope}>
-                {SCOPE_LABEL[scope]}
-              </option>
-            ))}
-          </select>
+            <button
+              type="button"
+              data-testid="memory-remember-scope"
+              data-value={draftScope}
+              aria-label={`Memory scope: ${SCOPE_LABEL[draftScope]}`}
+              aria-haspopup="listbox"
+              aria-expanded={scopeMenuOpen}
+              disabled={scopes.length <= 1}
+              onClick={() => setScopeMenuOpen((prev) => !prev)}
+              className={cn(
+                "inline-flex items-center gap-1.5 rounded-lg border border-chat-composer-border bg-chat-surface px-2.5 text-chat-foreground transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-70",
+                mobile ? "min-h-11 text-phone-label" : "min-h-8 text-xs",
+              )}
+            >
+              <span>{SCOPE_LABEL[draftScope]}</span>
+              {scopes.length > 1 ? <ChevronDown aria-hidden className="size-3.5 text-chat-foreground-tertiary" /> : null}
+            </button>
+            {scopeMenuOpen && scopes.length > 1 ? (
+              <div
+                role="listbox"
+                aria-label="Memory scope"
+                data-testid="memory-remember-scope-menu"
+                data-native-terminal-yield="off"
+                className="absolute bottom-full left-0 z-30 mb-1 flex min-w-[10rem] flex-col gap-0.5 rounded-lg border border-chat-border bg-chat-surface p-1 shadow-lg"
+              >
+                {scopes.map((scope) => {
+                  const selected = scope === draftScope;
+                  return (
+                    <button
+                      key={scope}
+                      type="button"
+                      role="option"
+                      aria-selected={selected}
+                      data-testid={`memory-remember-scope-option-${scope}`}
+                      onClick={() => {
+                        setDraftScope(scope);
+                        setScopeMenuOpen(false);
+                      }}
+                      className={cn(
+                        "flex items-center justify-between gap-2 rounded-md px-2.5 text-left transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                        mobile ? "min-h-11 text-phone-body" : "min-h-8 text-xs",
+                        selected ? "bg-chat-surface-raised font-medium text-chat-foreground" : "text-chat-foreground-secondary",
+                      )}
+                    >
+                      <span>{SCOPE_LABEL[scope]}</span>
+                      {selected ? <Check aria-hidden className="size-3.5 shrink-0 text-chat-primary" /> : null}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
+          </div>
           <button
             type="submit"
             data-testid="memory-remember-submit"

@@ -60,10 +60,11 @@ export const ComposerSuggestionMenus: React.FC<{
             >
               {chipMenu.items.map((item, index) => (
                 <button
-                  key={item.id}
+                  key={`${item.kind}:${item.id}`}
                   type="button"
                   role="option"
                   data-testid={`composer-chip-option-${chipMenu.trigger}-${index}`}
+                  data-chip-kind={item.kind}
                   aria-selected={index === chipMenu.index}
                   aria-label={item.detail ? `${item.label}, ${item.detail}` : item.label}
                   onMouseDown={(event) => event.preventDefault()}
@@ -73,8 +74,13 @@ export const ComposerSuggestionMenus: React.FC<{
                     dc.suggestionRow,
                   )}
                 >
-                  <span className="font-medium">{item.label}</span>
+                  <span className="min-w-0 truncate font-medium">{item.label}</span>
                   {item.detail ? <span className="truncate text-chat-foreground-secondary">{item.detail}</span> : null}
+                  {chipMenu.trigger === "@" ? (
+                    <span className="ml-auto shrink-0 rounded border border-chat-border px-1 text-[10px] uppercase tracking-wide text-chat-foreground-tertiary">
+                      {item.kind}
+                    </span>
+                  ) : null}
                 </button>
               ))}
             </div>

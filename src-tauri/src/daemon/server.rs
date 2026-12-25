@@ -6434,7 +6434,11 @@ impl DaemonServer {
         capabilities.push(crate::daemon::protocol::CONTROL_STREAM_CAPABILITY.into());
         capabilities.push(crate::remote::reference_chat::REFERENCE_HISTORY_DELTA_V1.into());
         capabilities.push(crate::remote::reference_chat::REFERENCE_PAYLOAD_V1.into());
+        capabilities.push(crate::remote::reference_chat::REFERENCE_IMAGE_V1_CAPABILITY.into());
+        capabilities
+            .push(crate::remote::reference_chat::REFERENCE_WORKSPACE_FILES_V1_CAPABILITY.into());
         capabilities.push(crate::daemon::protocol::PANE_CHAT_FORWARD_CAPABILITY.into());
+        capabilities.push(crate::daemon::protocol::DESKTOP_REFERENCE_CHAT_V2_CAPABILITY.into());
         // Team-machine requests this daemon serves (the arms in `team_machine`, and the
         // inbox/triage/scheduled-send/host-resources agent-control ops).
         for capability in [
@@ -10347,15 +10351,25 @@ impl DaemonServer {
                 }
                 Ok(DaemonRequest::ReferenceChatFile { session_id, op }) => {
                     let descriptor = self.terminal_service.paired().descriptor(&session_id);
-                    DaemonResponse::ReferenceChatFileOk {
-                        reply: crate::remote::reference_chat::paired_forward::forward_file(
+                    let reply = if crate::terminal::paired_runtime::Runtime::owns(&session_id) {
+                        crate::remote::reference_chat::paired_forward::forward_file(
                             self.paired_hosts(),
                             descriptor,
                             &session_id,
                             &op,
                         )
-                        .await,
-                    }
+                        .await
+                    } else {
+                        Some(
+                            crate::remote::server::desktop_reference_chat_file(
+                                &self.remote_state,
+                                &session_id,
+                                op,
+                            )
+                            .await,
+                        )
+                    };
+                    DaemonResponse::ReferenceChatFileOk { reply }
                 }
                 Ok(DaemonRequest::AgentGuardRulesGet { request }) => team_machine::agent_guard_rules_get(request).await,
                 Ok(DaemonRequest::AgentGuardRulesSet { request }) => team_machine::agent_guard_rules_set(request).await,

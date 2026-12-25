@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useRef, useState } from "react";
 import { Code, Eye } from "lucide-react";
 import { cn } from "../../../lib/cn";
+import { chatDensityClasses, useChatDensity } from "../ChatDensityContext";
 
 /**
  * Mermaid code blocks render as diagrams (t3code MarkdownMermaidCodeBlock /
@@ -64,6 +65,7 @@ export const MermaidCodeBlock: React.FC<{
    */
   fallback?: React.ReactNode;
 }> = ({ code, className, fallback }) => {
+  const dc = chatDensityClasses(useChatDensity());
   const trimmed = code.trim();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [state, setState] = useState<"loading" | "rendered" | "failed">("loading");
@@ -119,7 +121,10 @@ export const MermaidCodeBlock: React.FC<{
               data-testid="mermaid-show-diagram"
               aria-pressed={false}
               onClick={() => setShowCode(false)}
-              className="flex min-h-9 items-center gap-1 px-2 text-xs text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className={cn(
+                "flex items-center gap-1 px-2 text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                dc.inlineControl,
+              )}
             >
               <Eye aria-hidden="true" className="size-3" />
               Show diagram
@@ -155,7 +160,10 @@ export const MermaidCodeBlock: React.FC<{
             data-testid="mermaid-show-code"
             aria-pressed={false}
             onClick={() => setShowCode(true)}
-            className="flex min-h-9 items-center gap-1 px-2 text-xs text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className={cn(
+              "flex items-center gap-1 px-2 text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+              dc.inlineControl,
+            )}
           >
             <Code aria-hidden="true" className="size-3" />
             Show code

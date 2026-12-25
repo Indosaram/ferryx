@@ -72,9 +72,11 @@ import {
 import {
   buildSessionAgentLaunchStartup,
   isChatPermissionMode,
-  LAUNCHABLE_CHAT_HARNESSES,
+  LAUNCHABLE_CHAT_AGENTS,
   normalizeLaunchAgentId,
+  resolveLaunchEffort,
   SESSION_AGENT_LAUNCH_CAPABILITY,
+  type ChatModelInfo,
   type ChatPermissionMode,
   type SessionCreateStartup,
 } from "../lib/chatLaunchTypes";
@@ -114,7 +116,7 @@ import {
 import type { MobileChatMessageProps } from "./chat/MobileChatMessage";
 import type { MobileChatComposerHandle } from "./chat/MobileChatComposer";
 import type { ComposerControlChange, ComposerControlNotice } from "./chat/MobileChatComposer";
-import { applyReferenceControl } from "./chat/referenceControl";
+import { applyReferenceControl, REFERENCE_CONTROL_EFFORT_ID } from "./chat/referenceControl";
 import { referenceDrafts } from "./chat/referenceDraft";
 import { referenceQueues, type HeldMessage } from "./chat/referenceQueue";
 import { FOLLOW_UP_DROPPED_NOTICE, referenceFollowUps, type FollowUpMessage } from "./chat/referenceFollowUp";
@@ -131,7 +133,19 @@ import { referenceAnswerAttachmentStore } from "./chat/promptAttach/referencePro
 import { answerAttachSeam, composerControlsFromCapabilities } from "./chat/workspace/seams";
 import { imageActionHandlers } from "./chat/messages/imageActions";
 import { usePaneChatPreferences } from "../lib/usePaneChatPreferences";
-import { saveRenderMath } from "../lib/paneChatPreferences";
+import {
+  ANNOUNCE_LEVELS,
+  DEFAULT_ANNOUNCE_LEVEL,
+  saveAnnounceLevel,
+  saveRenderMath,
+  saveToolCallVisibility,
+  TOOL_CALL_VISIBILITIES,
+  type ToolCallVisibility,
+} from "../lib/paneChatPreferences";
+import type { AnnounceLevel } from "./chat/messages/announcer";
+import type { ChipItem, ChipSources } from "./chat/composer/chipTypes";
+import type { HostSttOption } from "./chat/useMultiDictation";
+import { useReferenceImageCache, useStagedAttachmentPreviews } from "./chat/useReferenceImageCache";
 import {
   ReferenceFileError,
   cancelReferenceChatFile,
@@ -146,10 +160,12 @@ import {
   referenceAnswerHint,
 } from "./chat/referencePromptAnswer";
 import {
+  REFERENCE_IMAGE_V1,
   REFERENCE_OUTCOME_UNKNOWN_CODE,
   REFERENCE_SUBMIT_MAX_CHARS,
   REFERENCE_HISTORY_DELTA_V1,
   REFERENCE_PAYLOAD_V1,
+  REFERENCE_WORKSPACE_FILES_V1,
   TERMINAL_CONTINUE_V1,
   referenceAnswerIsSingleChoice,
   referenceChatRoute,
@@ -166,6 +182,7 @@ import {
   type ReferenceHistoryCursor,
   type ReferenceHistoryPage,
   type ReferenceImageRef,
+  type ReferenceImageResponse,
   type ReferencePayloadRef,
   type ReferencePrompt,
   type ReferencePromptAnswer,
@@ -175,6 +192,7 @@ import {
   type ReferenceSubmitPayload,
   type ReferenceTargetRef,
   type ReferenceTurn,
+  type ReferenceWorkspaceFilesResponse,
 } from "./chat/referenceTypes";
 import { bindReferencePayloadRoute, loadReferencePayload } from "./chat/referencePayload";
 import {
@@ -405,6 +423,105 @@ export class SelectionFailure extends Error {
   constructor(readonly code: SelectionFailureCode, readonly status?: number, readonly detail?: string | null) {
     super(detail ?? (status === undefined ? code : `${code} (${status})`));
     this.name = "SelectionFailure";
+  }
+}
+
+const NON_RETRYABLE_LAUNCH_CODES: ReadonlySet<SelectionFailureCode> = new Set([
+  "OUTCOME_UNKNOWN",
+  "AGENT_LAUNCH_CAPABILITY_MISSING",
+  "AGENT_NOT_INSTALLED",
+  "SSH_NO_TERMINAL",
+]);
+
+const TOOL_CALL_VISIBILITY_LABEL: Record<ToolCallVisibility, string> = {
+  all: "Show all tool calls",
+  "hide-successful": "Hide successful",
+  "hide-all": "Hide all",
+  zen: "Zen",
+};
+
+const TOOL_CALL_VISIBILITY_DESCRIPTION: Record<ToolCallVisibility, string> = {
+  all: "Commands, file edits, searches, and MCP tool calls stay in the conversation.",
+  "hide-successful": "A call shows while it runs and stays only if it fails.",
+  "hide-all": "Every call is hidden and Thinking shows while the agent works.",
+  zen: "In-between messages are hidden too: each turn shows your message and the agent's last reply.",
+};
+
+const ANNOUNCE_LEVEL_LABEL: Record<AnnounceLevel, string> = {
+  "status-only": "Status only",
+  "status-and-messages": "Status and messages",
+  everything: "Everything",
+};
+
+const ANNOUNCE_LEVEL_DESCRIPTION: Record<AnnounceLevel, string> = {
+  "status-only": "Says when a turn starts, needs your approval or input, and ends.",
+  "status-and-messages": "Also reads each message the agent writes and then keeps working after.",
+  everything: "Also says the step the agent is on, such as the command it is running.",
+};
+
+const CACHED_HARNESS_MODELS_STORAGE_KEY = "ferryx.mobile.cachedModels.v1";
+
+function parseModelInfoList(value: unknown): readonly ChatModelInfo[] {
+  if (!Array.isArray(value)) return [];
+  const items: ChatModelInfo[] = [];
+  const seen = new Set<string>();
+  for (const entry of value) {
+    if (entry === null || typeof entry !== "object") continue;
+    const record = entry as Record<string, unknown>;
+    const id = typeof record.id === "string" ? record.id.trim() : "";
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const label = typeof record.label === "string" && record.label.trim() ? record.label.trim() : id;
+    const efforts = Array.isArray(record.efforts)
+      ? record.efforts.filter((effort): effort is string => typeof effort === "string" && effort.length > 0)
+      : [];
+    items.push({ id, label, efforts });
+  }
+  return items;
+}
+
+function readCachedHarnessModels(): Record<string, readonly ChatModelInfo[]> {
+  try {
+    const raw = localStorage.getItem(CACHED_HARNESS_MODELS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, readonly ChatModelInfo[]> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      const models = parseModelInfoList(value);
+      if (models.length > 0) out[key] = models;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeCachedHarnessModels(cache: Readonly<Record<string, readonly ChatModelInfo[]>>): void {
+  try {
+    localStorage.setItem(CACHED_HARNESS_MODELS_STORAGE_KEY, JSON.stringify(cache));
+  } catch {
+    // Storage unavailable; keep cached models in memory only.
+  }
+}
+
+function parseDirectAgentStateEvent(raw: string) {
+  const direct = parseMachineAgentStateFrame(raw);
+  if (direct) return direct;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const record = parsed as Record<string, unknown>;
+    if (record.type !== "agent_state" || typeof record.sessionId !== "string") return null;
+    return parseMachineAgentStateFrame({
+      ...record,
+      target: {
+        sessionId: record.sessionId,
+        ...(record.daemonEpoch !== undefined ? { daemonEpoch: record.daemonEpoch } : {}),
+      },
+    });
+  } catch {
+    return null;
   }
 }
 
@@ -991,6 +1108,10 @@ export interface ChatGatewayIdentity {
   readonly machineId: string | null;
   /** Advertised host capabilities. Empty when the payload omits the list. */
   readonly capabilities: readonly string[];
+  /** Optional host-advertised installed/launchable agent ids. */
+  readonly installedAgents?: readonly string[];
+  /** Optional host-advertised discovered models keyed by normalized agent id. */
+  readonly agentModels?: Readonly<Record<string, readonly ChatModelInfo[]>>;
   readonly schemaMajor?: number;
   readonly schemaFingerprint?: string;
 }
@@ -1033,6 +1154,22 @@ export function parseChatGatewayIdentity(raw: unknown): ChatGatewayIdentity | nu
     }
   }
   const schemaFingerprint = chatText(body.schemaFingerprint);
+  const rawInstalled = body.installedAgents ?? body.launchableAgents ?? body.availableAgents;
+  const installedAgents = Array.isArray(rawInstalled)
+    ? rawInstalled.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+    : undefined;
+  const rawAgentModels = chatRecord(body.agentModels ?? body.modelsByAgent);
+  let agentModels: Record<string, readonly ChatModelInfo[]> | undefined;
+  if (rawAgentModels !== null) {
+    const parsedMap: Record<string, readonly ChatModelInfo[]> = {};
+    for (const [agentKey, rawList] of Object.entries(rawAgentModels)) {
+      const normalizedKey = normalizeLaunchAgentId(agentKey);
+      if (!normalizedKey) continue;
+      const models = parseModelInfoList(rawList);
+      if (models.length > 0) parsedMap[normalizedKey] = models;
+    }
+    if (Object.keys(parsedMap).length > 0) agentModels = parsedMap;
+  }
   return {
     daemonEpoch,
     ...(typeof body.platform === "string" ? { platform: body.platform } : {}),
@@ -1040,6 +1177,8 @@ export function parseChatGatewayIdentity(raw: unknown): ChatGatewayIdentity | nu
     referenceOwnerId: chatText(body[CHAT_OWNER_ID_FIELD]),
     machineId: chatText(body.machineId),
     capabilities: chatCapabilityList(body.capabilities),
+    ...(installedAgents !== undefined ? { installedAgents } : {}),
+    ...(agentModels !== undefined ? { agentModels } : {}),
     ...(typeof body.schemaMajor === "number" && Number.isInteger(body.schemaMajor) ? { schemaMajor: body.schemaMajor } : {}),
     ...(schemaFingerprint === null ? {} : { schemaFingerprint }),
   };
@@ -2053,6 +2192,9 @@ export const RemoteHostConnection: React.FC<{
   const [phoneAlertsOpen, setPhoneAlertsOpen] = useState(false);
   const [appearanceOpen, setAppearanceOpen] = useState(false);
   const [chatPreferencesOpen, setChatPreferencesOpen] = useState(false);
+  const [findOpenRequest, setFindOpenRequest] = useState(0);
+  const [directLaunchPollNonce, setDirectLaunchPollNonce] = useState(0);
+  const handleMachineAgentStateFrameRef = useRef<(raw: string) => void>(() => {});
   const [creationError, setCreationError] = useState<string | null>(null);
   const [signedOutNotice, setSignedOutNotice] = useState<string | null>(null);
   /** When the shell's events socket last went down; null while it is up. */
@@ -3550,6 +3692,59 @@ export const RemoteHostConnection: React.FC<{
         return;
       }
 
+      const agentStateFrame = parseDirectAgentStateEvent(text);
+      if (agentStateFrame) {
+        if (activeTunnelConnection) {
+          supervisorBus.emit(activeTunnelConnection.machine.machineId, text);
+          handleMachineAgentStateFrameRef.current(text);
+        } else {
+          supervisorBus.emit(DIRECT_SIDEBAR_MACHINE, text);
+          const updateTab = (tab: RemoteTerminalTabInfo): RemoteTerminalTabInfo => {
+            if (tab.sessionId !== agentStateFrame.sessionId) return tab;
+            const paneEpoch =
+              tab.daemonEpoch === null || tab.daemonEpoch === undefined ? null : String(tab.daemonEpoch);
+            if (agentStateFrame.daemonEpoch && paneEpoch && agentStateFrame.daemonEpoch !== paneEpoch) {
+              return tab;
+            }
+            const { activityState: _prevActivity, explicitIdle: _prevExplicitIdle, ...restTab } = tab;
+            const nextAgent = agentStateFrame.agent ?? tab.agentType;
+            const nextEpoch = agentStateFrame.daemonEpoch ?? tab.daemonEpoch;
+            if (agentStateFrame.state === "idle") {
+              return {
+                ...restTab,
+                ...(agentStateFrame.explicitIdle ? { explicitIdle: true } : {}),
+                ...(nextAgent ? { agentType: nextAgent } : {}),
+                ...(nextEpoch !== undefined && nextEpoch !== null ? { daemonEpoch: nextEpoch } : {}),
+              };
+            }
+            return {
+              ...restTab,
+              activityState: agentStateFrame.state,
+              ...(nextAgent ? { agentType: nextAgent } : {}),
+              ...(nextEpoch !== undefined && nextEpoch !== null ? { daemonEpoch: nextEpoch } : {}),
+            };
+          };
+          if (pendingDirectLaunchRef.current?.tab.sessionId === agentStateFrame.sessionId) {
+            pendingDirectLaunchRef.current = {
+              ...pendingDirectLaunchRef.current,
+              tab: updateTab(pendingDirectLaunchRef.current.tab),
+            };
+          }
+          setModel((prev) => {
+            const tabs = prev.context.terminalTabs;
+            if (!tabs || !tabs.some((tab) => tab.sessionId === agentStateFrame.sessionId)) return prev;
+            return {
+              ...prev,
+              context: {
+                ...prev.context,
+                terminalTabs: tabs.map(updateTab),
+              },
+            };
+          });
+        }
+        return;
+      }
+
       if (activeTunnelConnection) {
         supervisorBus.emit(activeTunnelConnection.machine.machineId, text);
         const inventoryEvent = parseInventoryEvent(activeTunnelConnection.machine.machineId, text);
@@ -3813,33 +4008,37 @@ export const RemoteHostConnection: React.FC<{
       if (activeTunnelConnection) {
         // In machine account mode, discover or create the machine session directly via /api/v1/sessions
         let targetSession: MinimalMachineSession | null = null;
-
-        const sessListRes = await activeTunnelConnection.transport.fetchLike("/api/v1/sessions", {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (!attemptIsCurrent()) return false;
-
-        if (sessListRes.status < 200 || sessListRes.status >= 300) {
-          throw new SelectionFailure(sessListRes.status >= 500 ? "SERVER" : "LIST_FAILED", sessListRes.status);
-        }
-
-        const sessListData = JSON.parse(new TextDecoder().decode(sessListRes.body));
-        if (!sessListData || typeof sessListData !== "object" || !Array.isArray(sessListData.sessions)) {
-          throw new SelectionFailure("LIST_FAILED");
-        }
-        const isComplete = sessListData.completeness === "complete";
-        const rows: MinimalMachineSession[] = sessListData.sessions;
         const machineId = activeTunnelConnection.machine.machineId;
-        const parsedListing = parseSessionsPayload(machineId, sessListData);
-        const inventory = parsedListing.ok
-          ? mergeSessionInventory(
-              accountDiscoveryRef.current.sessionInventories[machineId] ?? null,
-              parsedListing.inventory,
-            )
-          : accountDiscoveryRef.current.sessionInventories[machineId] ?? null;
-
         if (option.machineId && option.machineId !== machineId) {
           throw new SelectionFailure("SESSION_GONE");
+        }
+        const isExplicitAgentLaunch = createTerminal && startup.kind === "agentLaunch";
+        let isComplete = false;
+        let rows: MinimalMachineSession[] = [];
+        let parsedListing: ReturnType<typeof parseSessionsPayload> = { ok: false, error: "skipped" };
+        let inventory: RemoteSessionInventory | null =
+          accountDiscoveryRef.current.sessionInventories[machineId] ?? null;
+
+        if (!isExplicitAgentLaunch) {
+          const sessListRes = await activeTunnelConnection.transport.fetchLike("/api/v1/sessions", {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (!attemptIsCurrent()) return false;
+
+          if (sessListRes.status < 200 || sessListRes.status >= 300) {
+            throw new SelectionFailure(sessListRes.status >= 500 ? "SERVER" : "LIST_FAILED", sessListRes.status);
+          }
+
+          const sessListData = JSON.parse(new TextDecoder().decode(sessListRes.body));
+          if (!sessListData || typeof sessListData !== "object" || !Array.isArray(sessListData.sessions)) {
+            throw new SelectionFailure("LIST_FAILED");
+          }
+          isComplete = sessListData.completeness === "complete";
+          rows = sessListData.sessions;
+          parsedListing = parseSessionsPayload(machineId, sessListData);
+          inventory = parsedListing.ok
+            ? mergeSessionInventory(inventory, parsedListing.inventory)
+            : inventory;
         }
 
         const rawOptionWorktreePath = !option.worktreeSlug && option.worktreePath ? option.worktreePath : null;
@@ -3975,7 +4174,7 @@ export const RemoteHostConnection: React.FC<{
               throw new SelectionFailure("AGENT_LAUNCH_CAPABILITY_MISSING");
             }
           }
-          if (!isComplete) {
+          if (!isComplete && !isExplicitAgentLaunch) {
             throw new SelectionFailure("INVENTORY_INCOMPLETE");
           }
           if (
@@ -4375,8 +4574,9 @@ export const RemoteHostConnection: React.FC<{
       return ok;
     }
     if (!ok || source === "restore") return ok;
-    // The desktop moving its focus within this worktree is not an open; another worktree is.
-    if (source === "follow" && sameWorktree) return ok;
+    // The desktop moving its focus within this worktree is not an open, and an active Terminal
+    // view stays in Terminal while following the desktop even across worktree focus changes.
+    if (source === "follow" && (sameWorktree || viewModeRef.current === "terminal")) return ok;
     const nextView = viewModeAfterOpen(viewModeRef.current, {
       sameWorktree: sameWorktree || paneNavigation,
       createTerminal,
@@ -5232,6 +5432,19 @@ export const RemoteHostConnection: React.FC<{
   if (chatObservedIdle && effectiveSessionId !== null && launchPendingSessionsRef.current.has(effectiveSessionId)) {
     launchPendingSessionsRef.current.delete(effectiveSessionId);
   }
+  useEffect(() => {
+    if (activeTunnelConnection || !token) return;
+    if (launchPendingSessionsRef.current.size === 0) return;
+    const startedAt = Date.now();
+    const timer = setInterval(() => {
+      if (launchPendingSessionsRef.current.size === 0 || Date.now() - startedAt >= 30_000) {
+        clearInterval(timer);
+        return;
+      }
+      void refreshWorkspaceRef.current();
+    }, 1_500);
+    return () => clearInterval(timer);
+  }, [activeTunnelConnection, chatObservedIdle, directLaunchPollNonce, token]);
   const chatFollowUpQueue = chatPage?.composer?.followUp.queue === true;
   const canDrainFollowUps = chatFollowUpQueue || hasLaunchQueuedMessage;
   chatFollowUpIdleRef.current = chatObservedIdle;
@@ -5409,6 +5622,7 @@ export const RemoteHostConnection: React.FC<{
       kind: frame.kind ?? null,
     });
   }, [activeTunnelMachineId, noteSessionActivity]);
+  handleMachineAgentStateFrameRef.current = handleMachineAgentStateFrame;
 
   useEffect(() => {
     if (activeTunnelMachineId && effectiveSessionId) acknowledgeOutcome(activeTunnelMachineId, effectiveSessionId);
@@ -6595,6 +6809,8 @@ export const RemoteHostConnection: React.FC<{
     [chatMutationBody],
   );
 
+  const stagedPreviews = useStagedAttachmentPreviews(chatStagedFiles);
+
   /** Stage files on the owning host and put their mentions in the draft, at the caret. */
   const attachChatFiles = useCallback(
     async (files: readonly File[], caret: number) => {
@@ -6609,6 +6825,7 @@ export const RemoteHostConnection: React.FC<{
       // the lane has moved to by then.
       const route: ChatLaneRoute = { baseUrl: chatBaseUrlRef.current, token: chatTokenRef.current };
       const staged: ReferenceFileReceipt[] = [];
+      const stagedPairs: Array<{ readonly receipt: ReferenceFileReceipt; readonly file: File }> = [];
       let failure: string | null = null;
       const signal = chatLaneAbortRef.current.signal;
       for (const file of files) {
@@ -6622,6 +6839,7 @@ export const RemoteHostConnection: React.FC<{
             { fileCount: chatStagedFiles.length + staged.length, turnBytes: used },
           );
           staged.push(receipt);
+          stagedPairs.push({ receipt, file });
         } catch (error) {
           console.warn("Staging a chat file failed", error);
           failure = chatAttachErrorMessage(error);
@@ -6641,6 +6859,9 @@ export const RemoteHostConnection: React.FC<{
       setChatAttaching(false);
       if (failure !== null) setChatAttachError(failure);
       if (staged.length === 0) return;
+      for (const { receipt, file } of stagedPairs) {
+        stagedPreviews.registerPreview(receipt.receipt.attachmentId, file);
+      }
       chatStagedFilesRef.current = [...chatStagedFilesRef.current, ...staged];
       setChatStagedFiles((prev) => [...prev, ...staged]);
       const paths = staged.map((entry) => referenceMentionPathOf(entry.mentionText));
@@ -6656,7 +6877,7 @@ export const RemoteHostConnection: React.FC<{
       referenceDrafts.set(target, inserted);
       setChatDraftText(inserted);
     },
-    [chatFileTransport, chatStagedFiles, chatTargetIsCurrent, releaseStagedChatFiles],
+    [chatFileTransport, chatStagedFiles, chatTargetIsCurrent, releaseStagedChatFiles, stagedPreviews.registerPreview],
   );
 
   /** Delete a staged file. Explicit, and the only path that removes one. */
@@ -6678,6 +6899,7 @@ export const RemoteHostConnection: React.FC<{
         return;
       }
       if (stillCurrent) {
+        stagedPreviews.revokePreview(attachmentId);
         chatStagedFilesRef.current = chatStagedFilesRef.current.filter(
           (file) => file.receipt.attachmentId !== attachmentId,
         );
@@ -6696,7 +6918,7 @@ export const RemoteHostConnection: React.FC<{
         if (stillCurrent) setChatDraftText(next);
       }
     },
-    [chatFileTransport, chatStagedFiles, chatTargetIsCurrent],
+    [chatFileTransport, chatStagedFiles, chatTargetIsCurrent, stagedPreviews.revokePreview],
   );
 
   /** Hold a message the prompt's menu cannot take, for the user to send later. */
@@ -6886,13 +7108,14 @@ export const RemoteHostConnection: React.FC<{
     readonly prompt: string | null;
     readonly message: string;
     readonly unknownOutcome: boolean;
+    readonly retryable: boolean;
   } | null>(null);
   const chatLaunchingRef = useRef(false);
   const [preferredNewChatProvider, setPreferredNewChatProvider] = useState<HarnessId>(() => {
     try {
       const saved = localStorage.getItem("ferryx.mobile.preferredHarness.v1");
       const norm = normalizeLaunchAgentId(saved);
-      if (norm && LAUNCHABLE_CHAT_HARNESSES.has(norm)) return norm as HarnessId;
+      if (norm && LAUNCHABLE_CHAT_AGENTS.has(norm)) return norm as HarnessId;
     } catch {
       // Ignore storage failures.
     }
@@ -6918,6 +7141,10 @@ export const RemoteHostConnection: React.FC<{
     return "full-access";
   });
   const [modelSheetOpen, setModelSheetOpen] = useState(false);
+  const [modelSheetHarness, setModelSheetHarness] = useState<HarnessId | null>(null);
+  const [cachedHarnessModels, setCachedHarnessModels] = useState<Record<string, readonly ChatModelInfo[]>>(
+    () => readCachedHarnessModels(),
+  );
 
   const chatLaunchContextKey = `${effectiveSessionId ?? ""}\u0000${activeMachineId ?? ""}\u0000${model.context.workspaceId ?? ""}\u0000${model.context.worktreeSlug ?? ""}\u0000${normalizeRemoteWorktreePath(model.context.worktreePath) ?? ""}`;
   const prevChatLaunchContextKeyRef = useRef(chatLaunchContextKey);
@@ -6942,7 +7169,57 @@ export const RemoteHostConnection: React.FC<{
     chatGateway?.machineId ||
     "your computer";
   const canLaunchChatOnPlainShell =
-    !desktopSidebar && !normalizedChatProvider && Boolean(model.context.workspaceId) && hostSupportsAgentLaunch;
+    !normalizedChatProvider && Boolean(model.context.workspaceId) && hostSupportsAgentLaunch;
+  const runningChatHarnessId: HarnessId | null = normalizedChatProvider
+    ? harnessDescriptor(normalizedChatProvider).id
+    : null;
+  const openModelSheet = useCallback(() => {
+    setModelSheetHarness(runningChatHarnessId ?? preferredNewChatProvider);
+    setModelSheetOpen(true);
+  }, [preferredNewChatProvider, runningChatHarnessId]);
+  const modelCacheHostKey =
+    activeTunnelConnection?.machine.machineId ?? chatGateway?.machineId ?? hostId;
+  useEffect(() => {
+    if (!runningChatHarnessId) return;
+    const choices = chatPage?.composer?.models?.choices;
+    if (!choices || choices.length === 0) return;
+    const normalized: ChatModelInfo[] = choices.map((choice) => ({
+      id: choice.id,
+      label: choice.label || choice.id,
+      efforts: choice.efforts,
+    }));
+    const cacheKey = `${modelCacheHostKey}\u0000${runningChatHarnessId}`;
+    setCachedHarnessModels((prev) => {
+      const existing = prev[cacheKey];
+      if (
+        existing &&
+        existing.length === normalized.length &&
+        existing.every((item, index) => item.id === normalized[index]?.id && item.label === normalized[index]?.label)
+      ) {
+        return prev;
+      }
+      const next = { ...prev, [cacheKey]: normalized };
+      writeCachedHarnessModels(next);
+      return next;
+    });
+  }, [chatPage?.composer?.models?.choices, modelCacheHostKey, runningChatHarnessId]);
+  const availableChatHarnesses = useMemo<readonly HarnessId[] | undefined>(() => {
+    const advertised = chatGateway?.installedAgents;
+    if (!advertised || advertised.length === 0) return undefined;
+    const ids: HarnessId[] = [];
+    const seen = new Set<string>();
+    for (const raw of advertised) {
+      const norm = normalizeLaunchAgentId(raw);
+      if (norm && LAUNCHABLE_CHAT_AGENTS.has(norm) && !seen.has(norm)) {
+        seen.add(norm);
+        ids.push(norm as HarnessId);
+      }
+    }
+    if (runningChatHarnessId && !seen.has(runningChatHarnessId)) {
+      ids.unshift(runningChatHarnessId);
+    }
+    return ids.length > 0 ? ids : undefined;
+  }, [chatGateway?.installedAgents, runningChatHarnessId]);
 
   useEffect(() => referenceFollowUps.subscribe(() => {
     const target = chatTargetRef.current;
@@ -7020,6 +7297,7 @@ export const RemoteHostConnection: React.FC<{
   }, [canDrainFollowUps, chatObservedIdle, chatReferenceTarget, chatTargetIsCurrent, followUpIdleSeq]);
 
   const payloadCapable = chatGateway?.capabilities.includes(REFERENCE_PAYLOAD_V1) === true;
+  const imageCapable = chatGateway?.capabilities.includes(REFERENCE_IMAGE_V1) === true;
   useEffect(() => {
     if (viewMode !== "chat" || !token || !chatAgentType || !payloadCapable) {
       bindReferencePayloadRoute(null);
@@ -7033,15 +7311,41 @@ export const RemoteHostConnection: React.FC<{
     return () => bindReferencePayloadRoute(null);
   }, [chatAgentType, chatTargetKey, payloadCapable, token, transportBaseUrl, viewMode]);
 
+  const resolveChatImageUrl = useReferenceImageCache({
+    enabled:
+      imageCapable &&
+      viewMode === "chat" &&
+      Boolean(token) &&
+      Boolean(chatAgentType) &&
+      chatReferenceTarget !== null,
+    targetKey: chatTargetKey,
+    loadImage: async (image: ReferenceImageRef, signal: AbortSignal): Promise<ReferenceImageResponse | null> => {
+      const live = chatTargetRef.current;
+      const sessionId = chatSessionIdRef.current;
+      const bearer = chatTokenRef.current;
+      const registryId = chatAgentTypeRef.current;
+      if (!live || !sessionId || !bearer || !registryId || signal.aborted) return null;
+      const params = new URLSearchParams(referenceChatReadQuery(live, canonicalReferenceRegistryId(registryId)));
+      params.set("ref", image.ref);
+      const path = `${referenceChatRoute(sessionId, "image")}?${params.toString()}`;
+      const response = await remoteFetch(chatBaseUrlRef.current, path, {
+        headers: { Authorization: `Bearer ${bearer}` },
+        signal,
+      });
+      if (!response.ok) return null;
+      const body = (await response.json()) as Partial<ReferenceImageResponse> | null;
+      if (!body || typeof body.contentBase64 !== "string" || body.contentBase64.length === 0) return null;
+      return {
+        mediaType: typeof body.mediaType === "string" && body.mediaType ? body.mediaType : image.mediaType,
+        contentBase64: body.contentBase64,
+        byteLength: typeof body.byteLength === "number" ? body.byteLength : 0,
+      };
+    },
+  });
+
   const chatPartContext = useMemo<ReferencePartRenderContext>(
     () => payloadCapable ? ({
-      resolveImageUrl: (_image: ReferenceImageRef) => {
-        // An <img src> cannot carry the bearer header, and the server rejects URL-borne device
-        // tokens (they leak through logs, history and Referer). The old bare relative path was
-        // never authorized either, so render the labelled chip fallback until images are
-        // fetched with the bearer header into blob URLs.
-        return null;
-      },
+      resolveImageUrl: resolveChatImageUrl,
       onLoadPayload: (payload: ReferencePayloadRef) => {
         const live = chatTargetRef.current;
         const sessionId = chatSessionIdRef.current;
@@ -7057,9 +7361,9 @@ export const RemoteHostConnection: React.FC<{
       },
       loadingPayloadRef,
     }) : ({
-      resolveImageUrl: (_image: ReferenceImageRef) => null,
+      resolveImageUrl: resolveChatImageUrl,
     }),
-    [loadingPayloadRef, payloadCapable],
+    [loadingPayloadRef, payloadCapable, resolveChatImageUrl],
   );
 
   /** The disclosure for this page's source; null when the page is a native transcript. */
@@ -7413,6 +7717,48 @@ export const RemoteHostConnection: React.FC<{
     [applyChatControl, chatPage?.composer, chatThreadChips],
   );
 
+  const workspaceFilesCapable = chatGateway?.capabilities.includes(REFERENCE_WORKSPACE_FILES_V1) === true;
+  const searchChatWorkspaceFiles = useCallback(async (query: string): Promise<readonly ChipItem[]> => {
+    const live = chatTargetRef.current;
+    const sessionId = chatSessionIdRef.current;
+    const bearer = chatTokenRef.current;
+    if (!live || !sessionId || !bearer) return [];
+    const params = new URLSearchParams();
+    params.set("ownerId", live.target.ownerId);
+    params.set("epoch", live.target.epoch);
+    params.set("backendSessionId", live.target.backendSessionId);
+    params.set("q", query);
+    params.set("limit", "40");
+    const path = `${referenceChatRoute(sessionId, "workspace-files")}?${params.toString()}`;
+    try {
+      const response = await remoteFetch(chatBaseUrlRef.current, path, {
+        headers: { Authorization: `Bearer ${bearer}` },
+        signal: chatLaneAbortRef.current.signal,
+      });
+      if (!response.ok) return [];
+      const body = (await response.json()) as Partial<ReferenceWorkspaceFilesResponse> | null;
+      const files = Array.isArray(body?.files) ? body.files : [];
+      return files
+        .filter((entry): entry is string => typeof entry === "string" && entry.length > 0)
+        .map((filePath) => ({
+          id: filePath,
+          kind: "file" as const,
+          label: filePath,
+        }));
+    } catch {
+      return [];
+    }
+  }, []);
+
+  const chatChipSources = useMemo<ChipSources | undefined>(() => {
+    const base = chatDerivedControls.chipSources;
+    if (!workspaceFilesCapable || chatReferenceTarget === null) return base;
+    return {
+      ...base,
+      files: searchChatWorkspaceFiles,
+    };
+  }, [chatDerivedControls.chipSources, chatReferenceTarget, searchChatWorkspaceFiles, workspaceFilesCapable]);
+
   const chatVoiceFetch = useMemo<VoiceFetch | null>(() => {
     const base = transportBaseUrl;
     const bearer = token;
@@ -7433,6 +7779,18 @@ export const RemoteHostConnection: React.FC<{
     send: handleChatComposerSend,
     messages: chatTranscript,
   });
+  const chatHostStt = useMemo<HostSttOption | null>(() => {
+    if (!chatVoicePort || !chatVoiceConversation?.status) return null;
+    return {
+      port: chatVoicePort,
+      enabled: chatVoiceConversation.status.available === true,
+    };
+  }, [chatVoiceConversation?.status, chatVoicePort]);
+  const mobileKeyboardOpen =
+    !desktopSidebar &&
+    visualViewportBox !== null &&
+    typeof window !== "undefined" &&
+    visualViewportBox.height < window.innerHeight - 120;
 
   /** What the message box says while a prompt waits, so the user knows what typing does. */
   const chatComposerPlaceholder =
@@ -8420,6 +8778,19 @@ export const RemoteHostConnection: React.FC<{
     : checkoutName ?? contextName(model.context);
   const mobileAgentType = activeTerminalTab?.agentType ?? null;
   const mobileActivityState = (activeTerminalTab?.activityState as MobileTopBarActivityState) ?? null;
+  const mobileHostBadge = accountPreselection
+    ? undefined
+    : {
+        label:
+          (activeTunnelConnection ? machineDisplayLabel(activeTunnelConnection.machine) : null) ||
+          activeHost?.name?.trim() ||
+          CONNECTION_SHORT[transport.type] ||
+          transport.type,
+        transport: activeRouteKind ?? transport.type,
+        ariaLabel: `${CONNECTION_HEALTH_LABEL[connectionHealth]} ${
+          activeRouteKind === "direct" ? "Direct" : CONNECTION_BADGE_LABEL[transport.type]
+        }`,
+      };
   const launchAgentChat = async (
     providerOverride?: HarnessId,
     initialPrompt?: string,
@@ -8452,6 +8823,7 @@ export const RemoteHostConnection: React.FC<{
         prompt: trimmedPrompt,
         message: `${harnessDescriptor(agentType).label} can't be started from chat.`,
         unknownOutcome: false,
+        retryable: false,
       });
       return false;
     }
@@ -8481,6 +8853,7 @@ export const RemoteHostConnection: React.FC<{
           prompt: trimmedPrompt,
           message: `Update Ferryx on ${targetMachineName} to start a chat`,
           unknownOutcome: false,
+          retryable: false,
         });
         return false;
       }
@@ -8500,6 +8873,7 @@ export const RemoteHostConnection: React.FC<{
       requestId,
       onCreatedSession: (created) => {
         launchPendingSessionsRef.current.add(created.sessionId);
+        setDirectLaunchPollNonce((n) => n + 1);
         if (created.daemonEpoch) {
           sessionEpochsRef.current.set(created.sessionId, created.daemonEpoch);
           setSessionEpochs((prev) =>
@@ -8547,12 +8921,15 @@ export const RemoteHostConnection: React.FC<{
           if (previousTarget !== null) referenceDrafts.set(previousTarget, trimmedPrompt);
           setChatDraftText(trimmedPrompt);
         }
-        const unknownOutcome = error instanceof SelectionFailure && error.code === "OUTCOME_UNKNOWN";
+        const failureCode = error instanceof SelectionFailure ? error.code : null;
+        const unknownOutcome = failureCode === "OUTCOME_UNKNOWN";
+        const retryable = failureCode === null || !NON_RETRYABLE_LAUNCH_CODES.has(failureCode);
         setChatLaunchFailure({
           agentType,
           prompt: trimmedPrompt,
           message: selectionErrorMessage(error, targetMachineName),
           unknownOutcome,
+          retryable,
         });
       },
       onSettled: finishLaunch,
@@ -8581,6 +8958,7 @@ export const RemoteHostConnection: React.FC<{
             prompt: trimmedPrompt,
             message: `Couldn't reach ${(option as AccountWorktreeOption).machineDisplayName || "your computer"} to start a chat.`,
             unknownOutcome: false,
+            retryable: true,
           });
         }
         return handedOff;
@@ -8596,7 +8974,7 @@ export const RemoteHostConnection: React.FC<{
     );
   };
   const retryLaunchAgentChat = () => {
-    if (!chatLaunchFailure || chatLaunchFailure.unknownOutcome) return;
+    if (!chatLaunchFailure || !chatLaunchFailure.retryable || chatLaunchFailure.unknownOutcome) return;
     const retryPrompt = chatDraftText.trim() || chatLaunchFailure.prompt || undefined;
     void launchAgentChat(chatLaunchFailure.agentType, retryPrompt);
   };
@@ -9115,6 +9493,7 @@ export const RemoteHostConnection: React.FC<{
           agentType={mobileAgentType}
           activityState={mobileActivityState}
           contextLabel={mobileContextLabel}
+          hostBadge={mobileHostBadge}
           pickerOpen={selectorOpen}
           onTogglePicker={() => setSelectorOpen((open) => !open)}
           attention={phoneHome ? null : mobileAttention}
@@ -9124,7 +9503,7 @@ export const RemoteHostConnection: React.FC<{
           canSwitchSessions={phoneHome && sessionSheetTabs.length >= 1}
           switcherOpen={switcherOpen}
           onOpenSwitcher={() => setSwitcherOpen(true)}
-          onNewChat={phoneHome || (!desktopSidebar && hostSupportsAgentLaunch) ? handleMobileNewChat : undefined}
+          onNewChat={!desktopSidebar && hostSupportsAgentLaunch ? handleMobileNewChat : undefined}
           newChatDisabled={chatLaunchingAgent !== null || pending !== null || !model.context.workspaceId}
           menuOpen={menuOpen}
           onOpenMenu={() => setMenuOpen(true)}
@@ -9415,7 +9794,7 @@ export const RemoteHostConnection: React.FC<{
                 >
                   <span className="min-w-0 flex-1">{chatLaunchFailure.message}</span>
                   <div className="flex shrink-0 items-center gap-1.5">
-                    {!chatLaunchFailure.unknownOutcome ? (
+                    {chatLaunchFailure.retryable ? (
                       <button
                         type="button"
                         data-testid="remote-chat-launch-retry"
@@ -9440,13 +9819,13 @@ export const RemoteHostConnection: React.FC<{
               {(() => {
                 const activeHarness = harnessDescriptor(normalizedChatProvider || preferredNewChatProvider);
                 const effortLabel = REASONING_EFFORTS.find((e) => e.id === preferredEffort)?.label ?? "Standard";
-                const mobileHarnessTrigger = !desktopSidebar && Boolean(model.context.workspaceId) ? (
+                const mobileHarnessTrigger = !desktopSidebar && Boolean(model.context.workspaceId) && hostSupportsAgentLaunch ? (
                   <button
                     type="button"
                     data-testid="composer-harness-trigger"
                     aria-label={`Model and reasoning (${activeHarness.label})`}
                     title={`${activeHarness.label} · ${effortLabel}`}
-                    onClick={() => setModelSheetOpen(true)}
+                    onClick={openModelSheet}
                     className="inline-flex h-11 shrink-0 items-center gap-1 rounded-full px-2.5 text-xs font-medium text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                   >
                     <HarnessIcon id={activeHarness.id} className="size-4" />
@@ -9474,7 +9853,7 @@ export const RemoteHostConnection: React.FC<{
                 }
                 // Only a message the pane itself produced proves a reader: the user's own optimistic echo
                 // (`pending-` ids) appears on a plain shell too, where the banner must stay.
-                // On mobile instant-chat-ready plain shells, hide the no-reader warning so the clean T3Code hero renders.
+                // On instant-chat-ready plain shells, hide the no-reader warning so the clean launch hero renders.
                 warnings={
                   canLaunchChatOnPlainShell ||
                   chatTranscript.some((message) => !message.id.startsWith("pending-"))
@@ -9490,11 +9869,7 @@ export const RemoteHostConnection: React.FC<{
                       : "idle"
                 }
                 onSendMessage={(text) => {
-                  if (
-                    !desktopSidebar &&
-                    !normalizedChatProvider &&
-                    model.context.workspaceId
-                  ) {
+                  if (!normalizedChatProvider && model.context.workspaceId) {
                     const trimmed = text.trim();
                     if (!trimmed || chatLaunchingAgent !== null) return false;
                     void launchAgentChat(preferredNewChatProvider, trimmed);
@@ -9503,6 +9878,9 @@ export const RemoteHostConnection: React.FC<{
                   return handleChatComposerSend(text);
                 }}
                 voiceConversation={chatVoiceConversation}
+                hostStt={chatHostStt}
+                keyboardOpen={mobileKeyboardOpen}
+                findOpenRequest={findOpenRequest}
                 onStopExecution={() => void stopChatExecution()}
                 onInterrupt={() => void stopChatExecution()}
                 onOpenTerminal={() => setViewMode("terminal")}
@@ -9516,8 +9894,9 @@ export const RemoteHostConnection: React.FC<{
                   }) ?? false)
                 }
                 pageDisclosure={
-                  !desktopSidebar &&
-                  ((chatPage?.availability === "scrollback" && (!normalizedChatProvider || chatTranscript.length > 0)) ||
+                  ((!desktopSidebar &&
+                    chatPage?.availability === "scrollback" &&
+                    (!normalizedChatProvider || chatTranscript.length > 0)) ||
                     canLaunchChatOnPlainShell)
                     ? null
                     : chatPageDisclosure
@@ -9530,6 +9909,7 @@ export const RemoteHostConnection: React.FC<{
                 onDraftChange={handleChatDraftChange}
                 draftUnsaved={chatDraftUnsaved}
                 stagedFiles={chatStagedFiles}
+                attachmentPreviewUrl={stagedPreviews.previewUrl}
                 onAttachFiles={(files, caret) => void attachChatFiles(files, caret)}
                 onRemoveStagedFile={(attachmentId) => void removeChatStagedFile(attachmentId)}
                 attaching={chatAttaching}
@@ -9539,7 +9919,6 @@ export const RemoteHostConnection: React.FC<{
                 heldUnsaved={chatHeldUnsaved}
                 queuedMessages={chatQueued}
                 onCancelQueued={cancelChatFollowUp}
-                onRemoveQueued={cancelChatFollowUp}
                 onEditQueued={editChatQueued}
                 onSendQueuedNow={sendChatQueuedNow}
                 onInterruptQueued={() => void stopChatExecution()}
@@ -9568,7 +9947,7 @@ export const RemoteHostConnection: React.FC<{
                 harnessTrigger={mobileHarnessTrigger}
                 minimalEmptyState={false}
                 composerCapabilities={chatDerivedControls.capabilities}
-                chipSources={chatDerivedControls.chipSources}
+                chipSources={chatChipSources}
                 permissionControl={chatDerivedControls.permissionControl}
                 executionModeControl={chatDerivedControls.executionModeControl}
                 thinkingControl={chatDerivedControls.thinkingControl}
@@ -9585,7 +9964,7 @@ export const RemoteHostConnection: React.FC<{
                       type="button"
                       data-testid="remote-chat-open-model-sheet"
                       disabled={chatLaunchingAgent !== null}
-                      onClick={() => setModelSheetOpen(true)}
+                      onClick={openModelSheet}
                       className="inline-flex min-h-10 items-center gap-2 rounded-full border border-chat-border bg-chat-surface-raised px-4 py-1.5 text-xs font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
                     >
                       <HarnessIcon id={activeHarness.id} className="size-4" />
@@ -9722,7 +10101,7 @@ export const RemoteHostConnection: React.FC<{
           if (option) selectMirrorOption(option);
           setSwitcherOpen(false);
         }}
-        onNewChat={phoneHome || (!desktopSidebar && hostSupportsAgentLaunch) ? handleMobileNewChat : undefined}
+        onNewChat={!desktopSidebar && hostSupportsAgentLaunch ? handleMobileNewChat : undefined}
         onNewTerminal={createTerminalHere}
       />
 
@@ -9730,6 +10109,7 @@ export const RemoteHostConnection: React.FC<{
         open={menuOpen}
         onOpenChange={setMenuOpen}
         onOpenSearch={historySearchAvailable ? () => setSearchOpen(true) : undefined}
+        onOpenFindInThread={viewMode === "chat" ? () => setFindOpenRequest((n) => n + 1) : undefined}
         onOpenChat={viewMode !== "chat" ? () => setViewMode("chat") : undefined}
         onOpenTerminal={viewMode !== "terminal" ? () => setViewMode("terminal") : undefined}
         terminalOptionsRef={!desktopSidebar && viewMode === "terminal" ? setTerminalOptionsSlot : undefined}
@@ -9740,11 +10120,11 @@ export const RemoteHostConnection: React.FC<{
         onOpenPhoneAlerts={phoneHome ? undefined : token && phoneAlertsSupported ? () => setPhoneAlertsOpen(true) : undefined}
         onOpenPreview={phoneHome ? undefined : (token ? () => setPreviewOpen(true) : undefined)}
         onOpenAppearance={phoneHome ? undefined : () => setAppearanceOpen(true)}
-        onOpenChatPreferences={phoneHome ? undefined : () => setChatPreferencesOpen(true)}
-        onGitAction={phoneHome ? undefined : canRunGitActions ? setGitAction : undefined}
+        onOpenChatPreferences={() => setChatPreferencesOpen(true)}
+        onGitAction={canRunGitActions ? setGitAction : undefined}
         onSignOut={phoneHome ? undefined : (isAccountMode ? handleSignOut : undefined)}
         connectionLabel={
-          phoneHome || accountPreselection
+          accountPreselection
             ? undefined
             : (activeTunnelConnection ? machineDisplayLabel(activeTunnelConnection.machine) : null) ||
               CONNECTION_SHORT[transport.type] ||
@@ -9787,72 +10167,221 @@ export const RemoteHostConnection: React.FC<{
         onClose={() => setSearchOpen(false)}
       />
 
-      <ModelReasoningSheet
-        open={modelSheetOpen}
-        onClose={() => setModelSheetOpen(false)}
-        selectedHarness={preferredNewChatProvider}
-        selectedModelId={preferredModelId ?? (chatPage?.composer?.models?.current ?? null)}
-        selectedEffort={preferredEffort}
-        selectedPermissionMode={preferredPermissionMode}
-        liveModels={(chatPage?.composer?.models?.choices ?? []).map((choice) => ({
+      {(() => {
+        const activeSheetHarness: HarnessId =
+          modelSheetHarness ?? runningChatHarnessId ?? preferredNewChatProvider;
+        const liveChoices: readonly ChatModelInfo[] = (chatPage?.composer?.models?.choices ?? []).map((choice) => ({
           id: choice.id,
           label: choice.label || choice.id,
           efforts: choice.efforts,
-        }))}
-        liveHarnessId={normalizedChatProvider ? harnessDescriptor(normalizedChatProvider).id : null}
-        loadingModels={false}
-        onSelectHarness={(nextHarness) => {
-          if (nextHarness !== preferredNewChatProvider) {
-            setPreferredModelId(null);
-          }
-          setPreferredNewChatProvider(nextHarness);
-          try {
-            localStorage.setItem("ferryx.mobile.preferredHarness.v1", nextHarness);
-          } catch {
-            // Ignore storage failures.
-          }
-        }}
-        onSelectModel={(nextHarness, nextModelId) => {
-          setPreferredNewChatProvider(nextHarness);
-          setPreferredModelId(nextModelId);
-          try {
-            localStorage.setItem("ferryx.mobile.preferredHarness.v1", nextHarness);
-          } catch {
-            // Ignore storage failures.
-          }
-          const runningHarness = normalizedChatProvider ? harnessDescriptor(normalizedChatProvider).id : null;
-          if (runningHarness === nextHarness && nextModelId && chatPage?.composer?.models) {
-            applyChatControl({
-              controlId: "model",
-              valueId: nextModelId,
-              label: nextModelId,
-              apply: chatPage.composer.models.apply,
-            });
-          }
-        }}
-        onSelectEffort={(nextEffort) => {
-          setPreferredEffort(nextEffort);
-          try {
-            localStorage.setItem("ferryx.mobile.preferredEffort.v1", nextEffort);
-          } catch {
-            // Ignore storage failures.
-          }
-        }}
-        onSelectPermissionMode={(nextMode) => {
-          setPreferredPermissionMode(nextMode);
-          try {
-            localStorage.setItem("ferryx.mobile.preferredPermissionMode.v1", nextMode);
-          } catch {
-            // Ignore storage failures.
-          }
-        }}
-      />
+        }));
+        const cachedChoices =
+          cachedHarnessModels[`${modelCacheHostKey}\u0000${activeSheetHarness}`] ??
+          chatGateway?.agentModels?.[activeSheetHarness] ??
+          [];
+        const sheetLiveModels =
+          runningChatHarnessId === activeSheetHarness && liveChoices.length > 0
+            ? liveChoices
+            : cachedChoices;
+        const sheetLiveHarnessId: HarnessId | null =
+          runningChatHarnessId === activeSheetHarness
+            ? runningChatHarnessId
+            : cachedChoices.length > 0
+              ? activeSheetHarness
+              : runningChatHarnessId;
+        const sheetSelectedModelId =
+          runningChatHarnessId === activeSheetHarness
+            ? preferredModelId ?? (chatPage?.composer?.models?.current ?? null)
+            : activeSheetHarness === preferredNewChatProvider
+              ? preferredModelId
+              : null;
+        return (
+          <ModelReasoningSheet
+            open={modelSheetOpen}
+            onClose={() => {
+              setModelSheetOpen(false);
+              setModelSheetHarness(null);
+            }}
+            availableHarnesses={availableChatHarnesses}
+            selectedHarness={activeSheetHarness}
+            selectedModelId={sheetSelectedModelId}
+            selectedEffort={preferredEffort}
+            selectedPermissionMode={preferredPermissionMode}
+            liveModels={sheetLiveModels}
+            liveHarnessId={sheetLiveHarnessId}
+            loadingModels={false}
+            onSelectHarness={(nextHarness) => {
+              setModelSheetHarness(nextHarness);
+              if (nextHarness !== preferredNewChatProvider) {
+                setPreferredModelId(null);
+              }
+              setPreferredNewChatProvider(nextHarness);
+              try {
+                localStorage.setItem("ferryx.mobile.preferredHarness.v1", nextHarness);
+              } catch {
+                // Ignore storage failures.
+              }
+            }}
+            onSelectModel={(nextHarness, nextModelId) => {
+              setModelSheetHarness(nextHarness);
+              setPreferredNewChatProvider(nextHarness);
+              setPreferredModelId(nextModelId);
+              try {
+                localStorage.setItem("ferryx.mobile.preferredHarness.v1", nextHarness);
+              } catch {
+                // Ignore storage failures.
+              }
+              if (runningChatHarnessId === nextHarness && nextModelId && chatPage?.composer?.models) {
+                applyChatControl({
+                  controlId: "model",
+                  valueId: nextModelId,
+                  label: nextModelId,
+                  apply: chatPage.composer.models.apply,
+                });
+              }
+            }}
+            onSelectEffort={(nextEffort) => {
+              setPreferredEffort(nextEffort);
+              try {
+                localStorage.setItem("ferryx.mobile.preferredEffort.v1", nextEffort);
+              } catch {
+                // Ignore storage failures.
+              }
+              if (runningChatHarnessId === activeSheetHarness && chatPage?.composer) {
+                const effortOption = chatPage.composer.options.find(
+                  (opt) => opt.id === REFERENCE_CONTROL_EFFORT_ID && opt.apply !== "start-only" && opt.values.length > 0,
+                );
+                const thinkingLevels = chatDerivedControls.thinkingControl?.levels ?? [];
+                const levels = thinkingLevels.length > 0 ? thinkingLevels : (effortOption?.values ?? []);
+                const applyKind =
+                  thinkingLevels.length > 0
+                    ? (chatPage.composer.models?.apply ?? "command")
+                    : effortOption?.apply;
+                if (levels.length > 0 && applyKind) {
+                  const launchMapped = resolveLaunchEffort(runningChatHarnessId, nextEffort);
+                  const resolvedLevel = levels.includes(nextEffort)
+                    ? nextEffort
+                    : nextEffort === "standard" && levels.includes("medium")
+                      ? "medium"
+                      : nextEffort === "max" && levels.includes("xhigh")
+                        ? "xhigh"
+                        : launchMapped && levels.includes(launchMapped)
+                          ? launchMapped
+                          : null;
+                  if (resolvedLevel !== null) {
+                    applyChatControl({
+                      controlId: REFERENCE_CONTROL_EFFORT_ID,
+                      valueId: resolvedLevel,
+                      label: resolvedLevel,
+                      apply: applyKind,
+                    });
+                  }
+                }
+              }
+            }}
+            onSelectPermissionMode={(nextMode) => {
+              setPreferredPermissionMode(nextMode);
+              try {
+                localStorage.setItem("ferryx.mobile.preferredPermissionMode.v1", nextMode);
+              } catch {
+                // Ignore storage failures.
+              }
+              if (
+                runningChatHarnessId === activeSheetHarness &&
+                chatDerivedControls.permissionControl?.modes.includes(nextMode)
+              ) {
+                chatDerivedControls.permissionControl.onChange(nextMode);
+              }
+            }}
+          />
+        );
+      })()}
 
       <MobileSheet open={chatPreferencesOpen} onOpenChange={setChatPreferencesOpen} title="Chat preferences" ariaLabel="Chat preferences" testId="remote-chat-preferences-sheet">
-        <label className="flex min-h-11 cursor-pointer items-center justify-between gap-3 px-3 text-sm text-chat-foreground">
-          Render math in chat
-          <input type="checkbox" aria-label="Render math in chat" className="size-4" checked={paneChatPreferences.renderMath} onChange={(event) => saveRenderMath(event.target.checked)} />
-        </label>
+        <div className="space-y-4 px-1 pb-2">
+          <div className="space-y-1">
+            <p className="px-3 text-xs font-medium text-chat-foreground-secondary">Chat display</p>
+            <label className="flex min-h-11 cursor-pointer items-center justify-between gap-3 rounded-xl px-3 py-2 text-sm text-chat-foreground transition-colors hover:bg-chat-surface-hover">
+              <span className="min-w-0 flex-1">
+                <span className="block font-medium">Render math in chat</span>
+                <span className="block text-xs text-chat-foreground-secondary">
+                  Display formulas in assistant messages as formatted math.
+                </span>
+              </span>
+              <input
+                type="checkbox"
+                aria-label="Render math in chat"
+                className="size-4 shrink-0"
+                checked={paneChatPreferences.renderMath}
+                onChange={(event) => saveRenderMath(event.target.checked)}
+              />
+            </label>
+          </div>
+
+          <fieldset className="space-y-1 border-t border-chat-border/60 pt-3">
+            <legend className="px-3 text-xs font-medium text-chat-foreground-secondary">
+              Tool calls in chat
+            </legend>
+            <p className="px-3 pb-1 text-xs text-chat-foreground-tertiary">
+              Applies to this browser or device only. Approvals, questions, and errors always show.
+            </p>
+            {TOOL_CALL_VISIBILITIES.map((mode) => (
+              <label
+                key={mode}
+                className="flex min-h-11 cursor-pointer items-center justify-between gap-3 rounded-xl px-3 py-2 text-sm text-chat-foreground transition-colors hover:bg-chat-surface-hover"
+              >
+                <span className="min-w-0 flex-1">
+                  <span className="block font-medium">{TOOL_CALL_VISIBILITY_LABEL[mode]}</span>
+                  <span className="block text-xs text-chat-foreground-secondary">
+                    {TOOL_CALL_VISIBILITY_DESCRIPTION[mode]}
+                  </span>
+                </span>
+                <input
+                  type="radio"
+                  name="pane-chat-tool-call-visibility"
+                  aria-label={TOOL_CALL_VISIBILITY_LABEL[mode]}
+                  data-testid={`pane-chat-tool-call-visibility-${mode}`}
+                  className="size-4 shrink-0"
+                  checked={paneChatPreferences.toolCallVisibility === mode}
+                  onChange={() => saveToolCallVisibility(mode)}
+                />
+              </label>
+            ))}
+          </fieldset>
+
+          <fieldset className="space-y-1 border-t border-chat-border/60 pt-3">
+            <legend className="px-3 text-xs font-medium text-chat-foreground-secondary">
+              Screen reader announcements
+            </legend>
+            <p className="px-3 pb-1 text-xs text-chat-foreground-tertiary">
+              What a screen reader hears while the open thread&apos;s turn runs. Applies to this browser or device only.
+            </p>
+            {ANNOUNCE_LEVELS.map((level) => (
+              <label
+                key={level}
+                className="flex min-h-11 cursor-pointer items-center justify-between gap-3 rounded-xl px-3 py-2 text-sm text-chat-foreground transition-colors hover:bg-chat-surface-hover"
+              >
+                <span className="min-w-0 flex-1">
+                  <span className="block font-medium">{ANNOUNCE_LEVEL_LABEL[level]}</span>
+                  <span className="block text-xs text-chat-foreground-secondary">
+                    {level === DEFAULT_ANNOUNCE_LEVEL
+                      ? `${ANNOUNCE_LEVEL_DESCRIPTION[level]} (default)`
+                      : ANNOUNCE_LEVEL_DESCRIPTION[level]}
+                  </span>
+                </span>
+                <input
+                  type="radio"
+                  name="pane-chat-announce-level"
+                  aria-label={ANNOUNCE_LEVEL_LABEL[level]}
+                  data-testid={`pane-chat-announce-level-${level}`}
+                  className="size-4 shrink-0"
+                  checked={paneChatPreferences.announceLevel === level}
+                  onChange={() => saveAnnounceLevel(level)}
+                />
+              </label>
+            ))}
+          </fieldset>
+        </div>
       </MobileSheet>
 
       {token ? (

@@ -187,15 +187,18 @@ describe("SupervisorPanelHost on a standby paired to the holder", () => {
     await waitFor(() => expect(within(banner()).getByTestId("supervisor-holder-outbox")).toHaveTextContent("3 messages are queued here."));
   });
 
-  it("reads no outbox and shows no count while the holder answers", async () => {
+  it("shows no holder outbox count while the holder answers in sidebar chat", async () => {
     setHub(standbyHub());
     const transport = createFakeChatTransport();
     transport.state.outbox = [outboxEntry("req-1")];
     renderHost("sidebar", { chatClient: createSupervisorChatClient(transport) });
-    expect(await screen.findAllByTestId("decision-card")).toHaveLength(2);
+    const shelf = await screen.findByTestId("decision-shelf");
+    expect(within(shelf).getByTestId("decision-card")).toBeInTheDocument();
+    expect(within(shelf).getByTestId("decision-shelf-pager")).toHaveTextContent("1 of 2");
     expect(banner().dataset.state).toBe("live");
     expect(screen.queryByTestId("supervisor-holder-outbox")).toBeNull();
-    expect(transport.calls.filter((op) => op.op === "outboxList")).toHaveLength(0);
+    // Only the chat surface reads its thread outbox once on mount; the live holder banner does not poll it.
+    expect(transport.calls.filter((op) => op.op === "outboxList")).toHaveLength(1);
   });
 
   it("keeps the last panel read when a later read is refused because the holder is unreachable", async () => {

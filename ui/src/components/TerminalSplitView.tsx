@@ -198,6 +198,13 @@ type SplitPaneOptions = {
 
 type ChatAgent = { name: string; command: string; args: string };
 
+export type ChatPrBadge = {
+  readonly number: number;
+  readonly label?: string;
+  readonly url?: string | null;
+  readonly state?: string;
+};
+
 export type RenderChatPaneArgs = {
   tabId: string;
   leafId: string;
@@ -206,6 +213,19 @@ export type RenderChatPaneArgs = {
   active: boolean;
   visible: boolean;
   onShowTerminal: () => void;
+  title?: string;
+  workspaceLabel?: string;
+  branchName?: string | null;
+  prBadge?: ChatPrBadge | null;
+  onOpenFile?: (path: string, line?: number) => void;
+  onOpenExternal?: (url: string) => void;
+  continuationOffers?: readonly {
+    readonly mode: AgentContinueMode;
+    readonly available: boolean;
+    readonly reason: string | null;
+  }[];
+  onContinueInNewPane?: (mode: AgentContinueMode) => void;
+  continuationHeld?: boolean;
 };
 
 export type RenderChatPane = (args: RenderChatPaneArgs) => React.ReactNode;
@@ -217,6 +237,16 @@ type PaneChatProps = {
   chatRemoteProject?: boolean;
   /** Names that machine in the pane's chat notices. */
   remoteHostLabel?: string;
+  /** Workspace / project name forwarded to desktop chat header & empty hero. */
+  chatWorkspaceLabel?: string;
+  /** Active worktree branch name forwarded to desktop chat header. */
+  chatBranchName?: string | null;
+  /** Active worktree pull request badge forwarded to desktop chat header. */
+  chatPrBadge?: ChatPrBadge | null;
+  /** Open a file link from a chat turn in the desktop file preview surface. */
+  onOpenChatFile?: (session: TerminalSession, leafId: string, path: string, line?: number) => void;
+  /** Open an external link from a chat turn or PR pill. */
+  onOpenChatExternal?: (url: string) => void;
   onSetPaneView?: (tabId: string, leafId: string, view: PaneView) => void;
   /** Supplied by the owner of the chat pane. Without it no pane enters chat view. */
   renderChatPane?: RenderChatPane;
@@ -363,6 +393,11 @@ export function TerminalSplitView({
   chatViewAvailable = false,
   chatRemoteProject,
   remoteHostLabel,
+  chatWorkspaceLabel,
+  chatBranchName,
+  chatPrBadge,
+  onOpenChatFile,
+  onOpenChatExternal,
   onSetPaneView,
   renderChatPane,
   defaultAgentId,
@@ -688,6 +723,11 @@ export function TerminalSplitView({
     chatViewAvailable,
     chatRemoteProject,
     remoteHostLabel,
+    chatWorkspaceLabel,
+    chatBranchName,
+    chatPrBadge,
+    onOpenChatFile,
+    onOpenChatExternal,
     onSetPaneView,
     renderChatPane,
     defaultAgentId,
@@ -1022,6 +1062,11 @@ function TabGroupView({
   chatViewAvailable,
   chatRemoteProject,
   remoteHostLabel,
+  chatWorkspaceLabel,
+  chatBranchName,
+  chatPrBadge,
+  onOpenChatFile,
+  onOpenChatExternal,
   onSetPaneView,
   renderChatPane,
   defaultAgentId,
@@ -1300,6 +1345,11 @@ function TabGroupView({
                     chatViewAvailable={chatViewAvailable}
                     chatRemoteProject={chatRemoteProject}
                     remoteHostLabel={remoteHostLabel}
+                    chatWorkspaceLabel={chatWorkspaceLabel}
+                    chatBranchName={chatBranchName}
+                    chatPrBadge={chatPrBadge}
+                    onOpenChatFile={onOpenChatFile}
+                    onOpenChatExternal={onOpenChatExternal}
                     onSetPaneView={onSetPaneView}
                     renderChatPane={renderChatPane}
                   />
@@ -1500,6 +1550,11 @@ function arePaneRendererPropsEqual(prev: PaneRendererProps, next: PaneRendererPr
     prev.chatViewAvailable !== next.chatViewAvailable ||
     prev.chatRemoteProject !== next.chatRemoteProject ||
     prev.remoteHostLabel !== next.remoteHostLabel ||
+    prev.chatWorkspaceLabel !== next.chatWorkspaceLabel ||
+    prev.chatBranchName !== next.chatBranchName ||
+    prev.chatPrBadge !== next.chatPrBadge ||
+    Boolean(prev.onOpenChatFile) !== Boolean(next.onOpenChatFile) ||
+    Boolean(prev.onOpenChatExternal) !== Boolean(next.onOpenChatExternal) ||
     Boolean(prev.onCloseSearch) !== Boolean(next.onCloseSearch) ||
     Boolean(prev.renderChatPane) !== Boolean(next.renderChatPane) ||
     Boolean(prev.onSetPaneView) !== Boolean(next.onSetPaneView) ||
@@ -1589,6 +1644,11 @@ const PaneRenderer = React.memo(function PaneBranch(props: PaneRendererProps) {
         chatViewAvailable={props.chatViewAvailable}
         chatRemoteProject={props.chatRemoteProject}
         remoteHostLabel={props.remoteHostLabel}
+        chatWorkspaceLabel={props.chatWorkspaceLabel}
+        chatBranchName={props.chatBranchName}
+        chatPrBadge={props.chatPrBadge}
+        onOpenChatFile={props.onOpenChatFile}
+        onOpenChatExternal={props.onOpenChatExternal}
         onSetPaneView={props.onSetPaneView}
         renderChatPane={props.renderChatPane}
       />
@@ -1722,6 +1782,11 @@ function arePaneLeafPropsEqual(prev: PaneLeafViewProps, next: PaneLeafViewProps)
     prev.chatViewAvailable === next.chatViewAvailable &&
     prev.chatRemoteProject === next.chatRemoteProject &&
     prev.remoteHostLabel === next.remoteHostLabel &&
+    prev.chatWorkspaceLabel === next.chatWorkspaceLabel &&
+    prev.chatBranchName === next.chatBranchName &&
+    prev.chatPrBadge === next.chatPrBadge &&
+    Boolean(prev.onOpenChatFile) === Boolean(next.onOpenChatFile) &&
+    Boolean(prev.onOpenChatExternal) === Boolean(next.onOpenChatExternal) &&
     Boolean(prev.onCloseSearch) === Boolean(next.onCloseSearch) &&
     Boolean(prev.renderChatPane) === Boolean(next.renderChatPane) &&
     Boolean(prev.onSetPaneView) === Boolean(next.onSetPaneView) &&
@@ -1781,6 +1846,11 @@ const PaneLeafView = React.memo(function PaneLeafView({
   chatViewAvailable = false,
   chatRemoteProject = false,
   remoteHostLabel,
+  chatWorkspaceLabel,
+  chatBranchName,
+  chatPrBadge,
+  onOpenChatFile,
+  onOpenChatExternal,
   onSetPaneView,
   renderChatPane,
 }: PaneLeafViewProps) {
@@ -2062,8 +2132,10 @@ const PaneLeafView = React.memo(function PaneLeafView({
   const chatBindingFailed = chatSpawnFailed || (awaitingChatBinding && chatBindingTimedOut);
   const paneIsAgent = content.kind === "terminal" &&
     isChatSupportedAgent(session?.agentType ?? activity?.agentType);
+  // While chat is visible, MobileChatWorkspace's header already draws the Chat | Terminal switch,
+  // so the hover pane-toolbar hides its duplicate toggle.
   const showViewToggle = Boolean(onSetPaneView && renderChatPane) && content.kind === "terminal" &&
-    chatBinding === "capable" && (chatShown || (chatViewAvailable && paneIsAgent));
+    chatBinding === "capable" && !chatShown && chatViewAvailable && paneIsAgent;
   const toggleView = () => onSetPaneView?.(tab.id, leafId, chatShown ? "terminal" : "chat");
   const chatHost = remoteHostLabel || "the remote machine";
   const noticeBinding = chatBinding === "legacy" ? "legacy" : chatBindingFailed ? "failed" : "connecting";
@@ -2530,7 +2602,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
                     </div>
                   ) : null}
                   {chatShown && renderChatPane ? (
-                    <div className="absolute inset-0 z-10 bg-terminal pt-5" data-testid="pane-chat-layer">
+                    <div className="absolute inset-0 z-10 bg-terminal" data-testid="pane-chat-layer">
                       {renderChatPane({
                         tabId: tab.id,
                         leafId,
@@ -2539,6 +2611,15 @@ const PaneLeafView = React.memo(function PaneLeafView({
                         active: isActive,
                         visible: tabVisible,
                         onShowTerminal: () => onSetPaneView?.(tab.id, leafId, "terminal"),
+                        title: tab.label,
+                        workspaceLabel: chatWorkspaceLabel,
+                        branchName: chatBranchName,
+                        prBadge: chatPrBadge,
+                        onOpenFile: onOpenChatFile ? (path, line) => onOpenChatFile(session, leafId, path, line) : undefined,
+                        onOpenExternal: onOpenChatExternal,
+                        continuationOffers: continuation?.modes,
+                        onContinueInNewPane: continuation ? continueInNewPane : undefined,
+                        continuationHeld,
                       })}
                     </div>
                   ) : null}

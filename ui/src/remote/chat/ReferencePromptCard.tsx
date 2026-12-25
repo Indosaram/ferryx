@@ -28,6 +28,7 @@ import { AlertCircle, Check, Loader2, Send } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { haptic } from "../haptics";
 import { userFacingError } from "../userFacingError";
+import { chatDensityClasses, useChatDensity } from "./ChatDensityContext";
 import { isImeConfirmingKey } from "./imeKeys";
 import { decisionShortcutIndex, useDecisionCardChrome } from "./DockedDecisionShelf";
 import { referenceMentionPathIsSafe, referenceMentionPathOf } from "./referenceFiles";
@@ -39,6 +40,7 @@ import {
   referenceAnswerAttachmentStore,
 } from "./promptAttach/referencePromptAttach";
 import { ApprovalActionCard } from "./MobileChatComponents";
+import type { ApprovalExtraOption } from "./messages/approvalMoreOptions";
 import {
   referenceAnswerTextWithAttachments,
   REFERENCE_PROMPT_STALE_MESSAGE,
@@ -120,6 +122,9 @@ function queuedCopy(agent: string, queued: "open" | "collapsed"): string {
 /** An option that turns a one-off answer into a standing permission. */
 const REMEMBERS_CHOICE = /\b(always|don'?t ask again|for this session|remember)\b/i;
 
+/** An option that refuses an approval request, used to pair Decline beside Approve. */
+const DECLINE_CHOICE = /\b(no|deny|decline|reject)\b/i;
+
 const FALLBACK_HINT =
   "This session is waiting, but Ferryx can't read its question. Answer it in the terminal.";
 
@@ -138,6 +143,7 @@ export function ReferencePromptCard({
   error = null,
   className,
 }: ReferencePromptCardProps) {
+  const dc = chatDensityClasses(useChatDensity());
   const dockedChrome = useDecisionCardChrome();
   const [selected, setSelected] = useState<readonly number[]>([]);
   const [custom, setCustom] = useState("");
@@ -397,16 +403,41 @@ export function ReferencePromptCard({
     </span>
   );
 
-  // The two-option approval keeps its own Approve / Decline pair. Anything richer (Codex's
-  // three-option approval, a plan with a "tell Claude what to change" row, a multi-select) is the
-  // option list below: a tap only picks, and "Send answer" sends.
-  const twoOptionApproval =
-    prompt.kind === "approval" &&
-    !prompt.multiSelect &&
-    customIndex === null &&
-    selectableIndices.length === 2
-      ? selectableIndices
-      : null;
+  // Approvals without a custom-text row use ApprovalActionCard: the two primary accept/decline
+  // choices sit first, and any wider options (3+ such as "Always allow" / "Cancel") live inside
+  // ApprovalMoreOptionsMenu via `extraOptions` + `onChooseOption`.
+  const approvalLayout = (() => {
+    if (
+      prompt.kind !== "approval" ||
+      prompt.multiSelect ||
+      customIndex !== null ||
+      selectableIndices.length < 2
+    ) {
+      return null;
+    }
+    const acceptIndex = selectableIndices[0]!;
+    const declineIndex =
+      selectableIndices.length === 2
+        ? selectableIndices[1]!
+        : (selectableIndices.find(
+            (idx) => idx !== acceptIndex && DECLINE_CHOICE.test(prompt.options[idx]?.label ?? ""),
+          ) ?? selectableIndices[selectableIndices.length - 1]!);
+    const extraIndices = selectableIndices.filter((idx) => idx !== acceptIndex && idx !== declineIndex);
+    const extraOptions: readonly ApprovalExtraOption[] = extraIndices.map((idx) => {
+      const option = prompt.options[idx];
+      const rawLabel = option?.label ?? `Option ${idx + 1}`;
+      const remembers = REMEMBERS_CHOICE.test(rawLabel);
+      const warning = remembers
+        ? (option?.description ? `${option.description} Remembered for later requests.` : "Remembered for later requests.")
+        : option?.description ?? undefined;
+      return {
+        decision: String(idx),
+        label: rawLabel,
+        ...(warning ? { warning } : {}),
+      };
+    });
+    return { acceptIndex, declineIndex, extraOptions };
+  })();
   const approvalQuestion = prompt.question === prompt.title ? null : prompt.question;
   const shownError = localError ?? error ?? null;
   const pickedIndex = picked ?? typedAnswer?.optionIndex ?? null;
@@ -541,7 +572,7 @@ export function ReferencePromptCard({
             ? "The previous answer may have reached the agent. Choose whether to dismiss this card; no answer will be resent."
             : "The previous answer may have reached the agent; no answer will be resent."}</p>
           {onDismissAmbiguous ? (
-            <button type="button" data-testid="reference-prompt-dismiss-ambiguous" className="min-h-11 rounded border px-3" onClick={() => {
+            <button type="button" data-testid="reference-prompt-dismiss-ambiguous" className={cn("rounded border", dc.promptAction)} onClick={() => {
               if (window.confirm("Dismiss this ambiguous prompt? The previous answer may already have been applied. No answer will be resent.")) {
                 void onDismissAmbiguous();
               }
@@ -550,22 +581,33 @@ export function ReferencePromptCard({
         </div>
       )}
 
-      {twoOptionApproval !== null ? (
+      {approvalLayout !== null ? (
         <ApprovalActionCard
           bare
           description={approvalQuestion ?? prompt.body ?? prompt.title}
-          confirmLabel={prompt.options[twoOptionApproval[0] ?? 0]?.label ?? "Approve"}
-          declineLabel={prompt.options[twoOptionApproval[1] ?? 1]?.label ?? "Decline"}
+          confirmLabel={prompt.options[approvalLayout.acceptIndex]?.label ?? "Approve"}
+          declineLabel={prompt.options[approvalLayout.declineIndex]?.label ?? "Decline"}
           allowCustomFeedback={false}
           onAccept={(_feedback, event) =>
             prompt.answerStatus === "outcomeUnknown" || answerHeldForUploads
               ? undefined
-              : void submitChoice(twoOptionApproval[0] ?? 0, event, true)
+              : void submitChoice(approvalLayout.acceptIndex, event, true)
           }
           onDecline={(_feedback, event) =>
             prompt.answerStatus === "outcomeUnknown" || answerHeldForUploads
               ? undefined
-              : void submitChoice(twoOptionApproval[1] ?? 1, event, true)
+              : void submitChoice(approvalLayout.declineIndex, event, true)
+          }
+          extraOptions={approvalLayout.extraOptions.length > 0 ? approvalLayout.extraOptions : undefined}
+          onChooseOption={
+            approvalLayout.extraOptions.length > 0
+              ? (decision, event) => {
+                  if (prompt.answerStatus === "outcomeUnknown" || answerHeldForUploads) return;
+                  const idx = Number.parseInt(decision, 10);
+                  if (Number.isNaN(idx)) return;
+                  void submitChoice(idx, event, true);
+                }
+              : undefined
           }
           isSubmitting={pending || prompt.answerStatus === "outcomeUnknown"}
         />
@@ -581,7 +623,8 @@ export function ReferencePromptCard({
                     key={index}
                     data-testid={`reference-prompt-multi-${index}`}
                     className={cn(
-                      "flex min-h-11 cursor-pointer items-center gap-3 rounded-xl px-2.5 py-2 text-[14px] text-chat-foreground transition-colors has-[:focus-visible]:ring-1 has-[:focus-visible]:ring-ring",
+                      "flex cursor-pointer items-center gap-3 rounded-xl px-2.5 text-chat-foreground transition-colors has-[:focus-visible]:ring-1 has-[:focus-visible]:ring-ring",
+                      dc.promptOption,
                       checked ? "bg-chat-surface-hover" : "hover:bg-chat-surface-hover",
                     )}
                   >
@@ -628,7 +671,8 @@ export function ReferencePromptCard({
                     data-testid={`reference-prompt-option-${index}`}
                     disabled={pending || prompt.answerStatus === "outcomeUnknown"}
                     className={cn(
-                      "flex w-full min-h-11 items-center gap-3 rounded-xl px-2.5 py-2 text-left text-[14px] text-chat-foreground transition-colors disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                      "flex w-full items-center gap-3 rounded-xl px-2.5 text-left text-chat-foreground transition-colors disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                      dc.promptOption,
                       checked ? "bg-chat-surface-hover" : "hover:bg-chat-surface-hover",
                     )}
                     aria-keyshortcuts={index < 9 ? String(index + 1) : undefined}
@@ -648,7 +692,10 @@ export function ReferencePromptCard({
               disabled={
                 pending || prompt.answerStatus === "outcomeUnknown" || answerHeldForUploads || (prompt.multiSelect ? selected.length === 0 : pickedIndex === null)
               }
-              className="flex min-h-11 w-full items-center justify-center gap-2 rounded-xl bg-chat-primary px-4 text-sm font-medium text-chat-primary-foreground transition-colors hover:bg-chat-primary/90 disabled:bg-chat-surface-hover disabled:text-chat-foreground-tertiary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className={cn(
+                "flex w-full items-center justify-center gap-2 rounded-xl bg-chat-primary font-medium text-chat-primary-foreground transition-colors hover:bg-chat-primary/90 disabled:bg-chat-surface-hover disabled:text-chat-foreground-tertiary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                dc.promptAction,
+              )}
               onClick={(event) => {
                 if (prompt.multiSelect) {
                   const indices = [...selected].sort((a, b) => a - b);
@@ -698,7 +745,10 @@ export function ReferencePromptCard({
               <div className="flex items-center gap-2">
                 <input
                   data-testid="reference-prompt-custom-input"
-                  className="min-h-11 min-w-0 flex-1 rounded-lg border border-chat-border bg-chat-screen px-3 py-2 text-base text-chat-foreground placeholder:text-chat-foreground-tertiary transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  className={cn(
+                    "min-w-0 flex-1 rounded-lg border border-chat-border bg-chat-screen px-3 py-1.5 text-chat-foreground placeholder:text-chat-foreground-tertiary transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                    dc.optionInput,
+                  )}
                   value={custom}
                   disabled={pending || prompt.answerStatus === "outcomeUnknown"}
                   enterKeyHint="send"
@@ -743,7 +793,10 @@ export function ReferencePromptCard({
                     answerHeldForUploads ||
                     (custom.trim().length === 0 && attachments.length === 0)
                   }
-                  className="flex min-h-11 shrink-0 items-center gap-1.5 rounded-lg border border-chat-border bg-chat-surface-raised px-4 text-sm font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  className={cn(
+                    "flex shrink-0 items-center gap-1.5 rounded-lg border border-chat-border bg-chat-surface-raised font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                    dc.promptAction,
+                  )}
                   onClick={(event) => {
                     const typed = custom.trim();
                     const composed = attachmentsReady ? composeAnswerWithAttachments(typed) : typed;
@@ -793,7 +846,10 @@ export function ReferencePromptCard({
               disabled={
                 pending || prompt.answerStatus === "outcomeUnknown" || answerHeldForUploads
               }
-              className="flex min-h-11 w-full items-center justify-center gap-2 rounded-lg bg-chat-primary px-4 text-sm font-medium text-chat-primary-foreground transition-colors hover:bg-chat-primary/90 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className={cn(
+                "flex w-full items-center justify-center gap-2 rounded-lg bg-chat-primary font-medium text-chat-primary-foreground transition-colors hover:bg-chat-primary/90 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                dc.promptAction,
+              )}
               onClick={(event) => {
                 // the ready attachments are part of this answer too: the option's number is
                 // the text their mentions follow, exactly as a picked option sends it
@@ -820,7 +876,10 @@ export function ReferencePromptCard({
               type="button"
               data-testid="reference-prompt-confirm-cancel"
               disabled={pending || prompt.answerStatus === "outcomeUnknown"}
-              className="flex min-h-11 w-full items-center justify-center rounded-lg border border-chat-border bg-chat-surface px-4 text-sm font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className={cn(
+                "flex w-full items-center justify-center rounded-lg border border-chat-border bg-chat-surface font-medium text-chat-foreground transition-colors hover:bg-chat-surface-hover disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                dc.promptAction,
+              )}
               onClick={() => onTypedAnswerDone?.()}
             >
               Cancel

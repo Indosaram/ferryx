@@ -27,7 +27,7 @@ import {
   type MenuItem,
 } from "../../components/supervisorPanel/controls";
 import type { ChatFeedEntry } from "../../components/supervisorChat/SupervisorChatSurface";
-import { VoiceConversationButton } from "../../components/supervisor/VoiceConversationButton";
+import type { DecisionShelfItem } from "../chat/DockedDecisionShelf";
 import { LogLine } from "../../components/supervisorPanel/ActionLog";
 import { DecisionCard } from "../../components/supervisorPanel/DecisionCard";
 import { logLine } from "../../components/supervisorPanel/PanelSurface";
@@ -111,6 +111,8 @@ export type PhoneSupervisorHomeProps = {
   readonly chat?: PhoneChatSource | null;
   /** A chat deep link's thread, opened in the chat panel. */
   readonly chatThreadId?: string | null;
+  /** True when device access is revoked; forwarded to PhoneChatPanel to wipe persisted drafts. */
+  readonly revoked?: boolean;
 };
 
 type PhoneSupervisorSubview = "home" | "sessions" | "activity" | "conversation" | "rules";
@@ -149,9 +151,14 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
   const pullContent = pullContentProps(pull);
 
   const [subview, setSubview] = useState<PhoneSupervisorSubview>("home");
+  const [activeChatThreadId, setActiveChatThreadId] = useState<string | null>(props.chatThreadId ?? null);
   const [decisionIdx, setDecisionIdx] = useState(0);
   const [sessionFilter, setSessionFilter] = useState<SessionFilter>("all");
   const swipeStart = useRef<{ x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    if (props.chatThreadId !== undefined) setActiveChatThreadId(props.chatThreadId ?? null);
+  }, [props.chatThreadId]);
   // A notice keeps the time it first appeared, so it stays where it arrived in the conversation.
   const [noticeSeenAt, setNoticeSeenAt] = useState<Record<string, number>>({});
   const seenKeysSignature = useMemo(() => {
@@ -210,9 +217,15 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
     () => (snapshot?.sessions ?? []).map((s) => ({ sessionRef: s.sessionRef, title: s.title, computer: s.hostLabel })),
     [snapshot],
   );
+  const ready = Boolean(snapshot && view && !snapshot.setupRequired);
+  // Chat owns the screen when ready: voice in chat mode routes directly through SupervisorChatClient.
+  const chatFirst = Boolean(props.chat && ready && view);
   const converseText = (text: string) =>
     actions.converse(text, []).then((result) => (result.ok && result.reply ? result.reply.text : ""));
-  const voiceConversation = useVoiceConversation({ port: props.voice?.port ?? null, send: converseText });
+  const voiceConversation = useVoiceConversation({
+    port: chatFirst ? null : (props.voice?.port ?? null),
+    send: converseText,
+  });
 
   const decisionCount = view?.decisions.length ?? 0;
   const clampedDecisionIdx = decisionCount > 0 ? Math.min(decisionIdx, decisionCount - 1) : 0;
@@ -365,7 +378,6 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
     );
   };
   const rulesOnCount = snapshot ? activeRuleCount(snapshot.rules) : 0;
-  const ready = Boolean(snapshot && view && !snapshot.setupRequired);
   const messages = props.transcript?.messages ?? [];
 
 
@@ -400,8 +412,6 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
     });
   }
   if (onStartSession) supervisorMenu.push({ label: "New session", icon: <Plus aria-hidden className="size-4" />, onSelect: onStartSession });
-  // Chat owns the screen, so the sections the dashboard listed open from here.
-  const chatFirst = Boolean(props.chat && ready && view);
   if (chatFirst && view) {
     supervisorMenu.push(
       { label: `${SUPERVISOR_COPY.allSessions} (${allSessions.length})`, icon: <Layers aria-hidden className="size-4" />, onSelect: () => goSessions("all"), testId: "phone-supervisor-open-sessions" },
@@ -720,17 +730,18 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
   );
 
   if (props.chat && subview === "home") {
+    const decisionItems: DecisionShelfItem[] = !chatFirst || !snapshot || !view
+      ? []
+      : view.decisions.map((decision) => ({
+          id: `decision:${decision.promptId}`,
+          label: decision.sessionTitle
+            ? `${decision.sessionTitle}${decision.hostLabel ? ` · ${decision.hostLabel}` : ""}`
+            : "Needs your answer",
+          tone: decision.blocking ? "danger" : "warning",
+          kind: decision.origin === "inboxAsk" || decision.origin === "inboxSecret" ? "question" : "approval",
+          content: decisionNode(decision),
+        }));
     const feed: ChatFeedEntry[] = !chatFirst || !snapshot || !view ? [] : [
-      ...view.decisions.map((decision) => ({
-        key: "decision:" + decision.promptId,
-        atMs: decision.createdAtMs,
-        open: true,
-        node: (
-          <SupervisorEvent touch label="needs you" tone="warning" atMs={decision.createdAtMs}>
-            {decisionNode(decision)}
-          </SupervisorEvent>
-        ),
-      })),
       ...waitingRows.map((row) => {
         const atMs = sessionByRef.get(row.sessionRef)?.stateSinceMs ?? judgedNow;
         const chips = chipsFor(row.sessionRef);
@@ -880,16 +891,20 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
     ) : null;
     return (
       <div data-testid="phone-supervisor-home" data-subview="home" data-layout="chat" className="flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen">
-        {headerBlock}
+        {chatFirst && activeChatThreadId !== null ? null : headerBlock}
         {chatFirst ? (
           <PhoneChatPanel
             fill
             variant="phone"
             chat={props.chat}
             threadId={props.chatThreadId}
+            onThreadChange={setActiveChatThreadId}
             feed={[...feed, ...notices]}
+            decisionItems={decisionItems}
+            revoked={props.revoked}
+            voicePort={props.noCall ? null : (props.voice?.port ?? null)}
+            hideEmptyThreadHeader
             nowMs={judgedNow}
-            composerActions={voiceConversation ? <VoiceConversationButton {...voiceConversation} /> : null}
           />
         ) : (
           // No supervisor to talk to yet (still loading, off, or unreadable): only its messages.

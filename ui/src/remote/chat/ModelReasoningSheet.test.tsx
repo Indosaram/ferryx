@@ -7,7 +7,7 @@ import {
   LAUNCHABLE_CHAT_AGENTS,
   type ChatModelInfo,
 } from "../../lib/chatLaunchTypes";
-import { ModelReasoningSheet } from "./ModelReasoningSheet";
+import { HARNESS_CATALOG, ModelReasoningSheet } from "./ModelReasoningSheet";
 
 beforeEach(() => {
   cleanup();
@@ -243,5 +243,81 @@ describe("ModelReasoningSheet", () => {
       agentType: "claude",
       permissionMode: "auto-accept-edits",
     });
+  });
+
+  it("exposes all 16 launchable agents including the 6 bare launchable agents and respects availableHarnesses", () => {
+    expect(HARNESS_CATALOG).toHaveLength(16);
+    const onSelectHarness = vi.fn();
+    const { rerender } = render(
+      <ModelReasoningSheet
+        open
+        onClose={vi.fn()}
+        selectedHarness="pi"
+        selectedModelId={null}
+        selectedEffort="standard"
+        selectedPermissionMode="supervised"
+        onSelectHarness={onSelectHarness}
+        onSelectModel={vi.fn()}
+        onSelectEffort={vi.fn()}
+        onSelectPermissionMode={vi.fn()}
+      />,
+    );
+
+    for (const bare of ["aider", "crush", "gjc", "grok", "omp", "pi"] as const) {
+      expect(screen.getByTestId(`harness-tab-${bare}`)).toBeInTheDocument();
+    }
+    expect(screen.queryByLabelText("Reasoning effort")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("model-sheet-permission-button")).not.toBeInTheDocument();
+    expect(screen.getByTestId("model-sheet-live-empty")).toHaveTextContent(
+      "pi starts with its configured default model.",
+    );
+
+    rerender(
+      <ModelReasoningSheet
+        open
+        onClose={vi.fn()}
+        availableHarnesses={["claude", "pi"]}
+        selectedHarness="claude"
+        selectedModelId={null}
+        selectedEffort="standard"
+        selectedPermissionMode="supervised"
+        onSelectHarness={onSelectHarness}
+        onSelectModel={vi.fn()}
+        onSelectEffort={vi.fn()}
+        onSelectPermissionMode={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("harness-tab-claude")).toBeInTheDocument();
+    expect(screen.getByTestId("harness-tab-pi")).toBeInTheDocument();
+    expect(screen.queryByTestId("harness-tab-codex")).not.toBeInTheDocument();
+  });
+
+  it("renders on the shared MobileSheet primitive with drag handle, backdrop close, and background isolation", () => {
+    const onClose = vi.fn();
+    render(
+      <div>
+        <div data-testid="background-sibling">behind</div>
+        <ModelReasoningSheet
+          open
+          onClose={onClose}
+          selectedHarness="claude"
+          selectedModelId={null}
+          selectedEffort="standard"
+          selectedPermissionMode="supervised"
+          onSelectHarness={vi.fn()}
+          onSelectModel={vi.fn()}
+          onSelectEffort={vi.fn()}
+          onSelectPermissionMode={vi.fn()}
+        />
+      </div>,
+    );
+
+    expect(screen.getByTestId("model-reasoning-sheet")).toBeInTheDocument();
+    expect(screen.getByTestId("model-reasoning-sheet-handle")).toBeInTheDocument();
+    expect(screen.getByTestId("background-sibling")).toHaveAttribute("inert");
+    expect(document.body.style.overflow).toBe("hidden");
+
+    fireEvent.click(screen.getByTestId("model-reasoning-sheet-backdrop"));
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

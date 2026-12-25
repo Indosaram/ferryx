@@ -47,6 +47,27 @@ export const REFERENCE_HISTORY_DELTA_V1 = "referenceHistoryDeltaV1";
 /** Rev3 capability: the owning host serves a bounded payload for an opaque output ref. */
 export const REFERENCE_PAYLOAD_V1 = "referencePayloadV1";
 
+/** Capability: the owning host serves authenticated image bytes for a transcript `ReferenceImageRef`. */
+export const REFERENCE_IMAGE_V1 = "referenceImageV1";
+
+/** Capability: the owning host serves bounded `@file` workspace listings for a chat pane. */
+export const REFERENCE_WORKSPACE_FILES_V1 = "referenceWorkspaceFilesV1";
+
+/** Capability: local daemon supports `Control`, `ResolvePrompt`, `Payload`, `Image`, `WorkspaceFiles` and local `ReferenceChatFile`. */
+export const DESKTOP_REFERENCE_CHAT_V2 = "desktopReferenceChatV2";
+
+/** Wire reply for `GET /api/v1/reference-chat/{sessionId}/image?ref=`. */
+export interface ReferenceImageResponse {
+  readonly mediaType: string;
+  readonly contentBase64: string;
+  readonly byteLength: number;
+}
+
+/** Wire reply for `GET /api/v1/reference-chat/{sessionId}/workspace-files?q=&limit=`. */
+export interface ReferenceWorkspaceFilesResponse {
+  readonly files: readonly string[];
+}
+
 /** Rev3 capability: the host accepts `agentContinue` startup for a new pane. */
 export const TERMINAL_CONTINUE_V1 = "terminalContinueV1";
 

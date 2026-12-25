@@ -420,9 +420,9 @@ describe("SEO — Core Web Vitals signals", () => {
     const html = readFileSync(path.join(DIST, "index.html"), "utf8");
     const belowFoldIslands = tags(html, "astro-island").filter((island) => {
       const componentUrl = attr(island, "component-url") ?? "";
-      return /\/(Features|Benchmarks|Footer)\./.test(componentUrl);
+      return /\/(Features|Footer)\./.test(componentUrl);
     });
-    expect(belowFoldIslands.length).toBe(3);
+    expect(belowFoldIslands.length).toBe(2);
     for (const island of belowFoldIslands) {
       const componentUrl = attr(island, "component-url") ?? "";
       expect(attr(island, "client"), `${componentUrl} still hydrates eagerly`).not.toBe("load");

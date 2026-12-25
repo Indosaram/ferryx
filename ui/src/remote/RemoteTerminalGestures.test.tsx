@@ -7,6 +7,7 @@ import {
   MIN_TERMINAL_FONT_SIZE,
   RemoteTerminal,
 } from "./RemoteTerminal";
+import { EDGE_SWIPE_START_MAX_X } from "./home/useEdgeSwipeBack";
 
 class MockWebSocket {
   static readonly OPEN = 1;
@@ -520,5 +521,32 @@ describe("RemoteTerminal touch gestures", () => {
     fireEvent.touchEnd(grid, { touches: [], changedTouches: [{ clientX: 100, clientY: 180 }] });
 
     expect(rafSpy).not.toHaveBeenCalled();
+  });
+
+  it("ignores horizontal tab-swipe gestures starting within the left-edge back-swipe zone", () => {
+    const onSwipeNextTab = vi.fn();
+    const onSwipePreviousTab = vi.fn();
+
+    render(
+      <RemoteTerminal
+        sessionId="session-123"
+        token="token-abc"
+        onSwipeNextTab={onSwipeNextTab}
+        onSwipePreviousTab={onSwipePreviousTab}
+      />,
+    );
+
+    const grid = surface();
+
+    // Starting at clientX <= EDGE_SWIPE_START_MAX_X (24px) belongs to useEdgeSwipeBack.
+    swipe(grid, { x: 10, y: 100 }, { x: 150, y: 100 });
+    swipe(grid, { x: EDGE_SWIPE_START_MAX_X, y: 100 }, { x: 160, y: 100 });
+    expect(onSwipePreviousTab).not.toHaveBeenCalled();
+    expect(onSwipeNextTab).not.toHaveBeenCalled();
+
+    // Starting just outside the edge zone (> 24px) still switches tabs normally.
+    swipe(grid, { x: EDGE_SWIPE_START_MAX_X + 1, y: 100 }, { x: 160, y: 100 });
+    expect(onSwipePreviousTab).toHaveBeenCalledTimes(1);
+    expect(onSwipeNextTab).not.toHaveBeenCalled();
   });
 });
