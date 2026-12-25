@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 // §8.1 Binding overrides
 pub const MAX_VIEWERS_PER_BROWSER: usize = 2;
 pub const MAX_CAPTURED_BROWSERS: usize = 1;
-/// Capture transitions a subscriber may fall behind before it has to re-read the state.
+/// Capture transitions a subscriber may fall behind before it loses the oldest ones. Only one
+/// browser is captured at a time, so the newest one it keeps is still the current state.
 const CAPTURE_CHANNEL_CAPACITY: usize = 64;
 pub const MAX_GLOBAL_DRIVERS: usize = 1;
 
@@ -500,25 +501,6 @@ impl AdmissionController {
     /// Subscribes to capture-lifecycle transitions (R4-6).
     pub fn subscribe_capture(&self) -> tokio::sync::broadcast::Receiver<(String, bool)> {
         self.capture_tx.subscribe()
-    }
-
-    /// The capture state `browser_id` changed to according to one receive on
-    /// [`subscribe_capture`](Self::subscribe_capture), or `None` when it says nothing about it.
-    /// A lagged receiver lost transitions, so it takes the current state instead.
-    pub fn capture_change(
-        &self,
-        received: Result<(String, bool), tokio::sync::broadcast::error::RecvError>,
-        browser_id: &str,
-    ) -> Option<bool> {
-        match received {
-            Ok((changed_browser, capturing)) => {
-                (changed_browser == browser_id).then_some(capturing)
-            }
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                Some(self.should_capture(browser_id))
-            }
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
-        }
     }
 
     pub fn get_device_limiter(&self, device_id: &str, now: Instant) -> Arc<DeviceRateLimiter> {
@@ -1324,27 +1306,5 @@ pub mod tests {
             !last_state,
             "last observed capture_tx state must be false when quiescent with zero viewers"
         );
-    }
-
-    /// A socket that fell behind the shared capture channel must still learn that its browser
-    /// stopped, even though that transition is no longer in the channel.
-    #[tokio::test]
-    async fn a_lagged_capture_receiver_takes_the_current_state() {
-        let ctrl = AdmissionController::new();
-        ctrl.try_subscribe("b1", "sub-1", "dev-1", "v-1").unwrap();
-        let mut capture_rx = ctrl.subscribe_capture();
-        ctrl.set_viewer_paused("b1", "sub-1", true);
-        for _ in 0..CAPTURE_CHANNEL_CAPACITY {
-            ctrl.try_subscribe("b2", "sub-2", "dev-2", "v-2").unwrap();
-            ctrl.unsubscribe("b2", "sub-2");
-        }
-
-        let received = capture_rx.recv().await;
-
-        assert!(matches!(
-            received,
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_))
-        ));
-        assert_eq!(ctrl.capture_change(received, "b1"), Some(false));
     }
 }
