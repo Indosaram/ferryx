@@ -78,7 +78,8 @@ aside.maho-sidebar[data-maho-scheme="light"],
 .maho-sidebar .maho-create-space-pane button:not(.maho-space-colors__swatch):focus-visible,
 .maho-sidebar .maho-create-space-pane select:focus-visible,
 .maho-sidebar .maho-space-popover button:not(.maho-space-colors__swatch):focus-visible {
-  outline: none;
+  outline: 1.5px solid transparent;
+  outline-offset: -1.5px;
   box-shadow: inset 0 0 0 1.5px var(--maho-space-accent);
 }
 
