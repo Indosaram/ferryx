@@ -207,6 +207,8 @@ pub async fn try_handle(
             Ok(_) = cancel.wait_for(|stop| *stop) => Err(STOPPED.to_owned()),
         }
     });
+    // In the session's scope, so the core names its thread for `/omo-steer`.
+    let converse = super::turns::scope(storage_key.clone(), converse);
     let (reply, ()) = tokio::join!(converse, learn);
     drop(registration);
     let record = guard.record();

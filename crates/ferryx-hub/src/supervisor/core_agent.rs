@@ -301,6 +301,7 @@ pub(super) struct CallLog {
 
 impl CallLog {
     pub(super) fn ran_on(&mut self, choice: &CoreChoice) {
+        self.harness.clone_from(&choice.harness);
         if let Some(call) = self.call.as_mut() {
             call.provider = Some(choice.harness.clone());
             call.model.clone_from(&choice.model);
@@ -344,6 +345,11 @@ impl Drop for CallLog {
             crate::running_bot::spawn(async move { write_call(&pool, &runtime, &call).await });
         }
     }
+}
+
+/// The goal the calling task's model call is made for.
+fn current_goal() -> Option<String> {
+    crate::usage::current_cause().and_then(|cause| cause.goal_id)
 }
 
 async fn write_call(pool: &SqlitePool, runtime: &SupervisorRuntime, call: &ModelCall) {
@@ -478,6 +484,7 @@ impl AgentCore {
             pool: self.pool.clone(),
             runtime: self.runtime.clone(),
             call: Some(ModelCall::start(role, prompt, crate::usage::current_cause())),
+            harness: String::new(),
             started: tokio::time::Instant::now(),
             stopped: false,
         }
@@ -630,6 +637,43 @@ impl AgentCore {
         Ok(())
     }
 
+    /// `choice` as it may start: nothing stops, limits or fences it, and it names the model its
+    /// goal's lane is pinned to. A call that may not start is not recorded as a model call.
+    async fn admit(
+        &self,
+        choice: &CoreChoice,
+        log: &mut CallLog,
+    ) -> std::result::Result<CoreChoice, Failure> {
+        let goal = current_goal();
+        let goal = goal.as_deref();
+        let held = crate::spend_guard::hold(&self.pool, &choice.harness, goal)
+            .await
+            .map_err(Failure::before)?;
+        let pinned = match held {
+            Some(reason) => Err(reason),
+            None => {
+                // Only a goal has a lane, so only then are the harness's models asked for.
+                let listed = match goal {
+                    Some(_) => self.host.models(&choice.harness).await,
+                    None => Vec::new(),
+                };
+                crate::spend_guard::model_for(&self.pool, goal, &choice.harness, &listed)
+                    .await
+                    .map_err(Failure::before)?
+            }
+        };
+        match pinned {
+            Ok(model) => Ok(CoreChoice {
+                harness: choice.harness.clone(),
+                model: model.or_else(|| choice.model.clone()),
+            }),
+            Err(reason) => {
+                log.call = None;
+                Err(Failure::before(reason))
+            }
+        }
+    }
+
     /// One turn on `choice`, continuing the scope's thread where it can.
     async fn attempt(
         &self,
@@ -640,6 +684,8 @@ impl AgentCore {
     ) -> std::result::Result<Reply, Failure> {
         log.ran_on(choice);
         self.runnable()?;
+        let choice = &self.admit(choice, log).await?;
+        log.ran_on(choice);
         let scope_key = turn.scope.key();
         let _live = LiveTurn::begin(turn.scope, turn.token);
         // A message cut off by a restart is finished, not started over.
@@ -879,7 +925,7 @@ impl AgentCore {
                     self.live().insert(scope_key.to_owned(), id.clone());
                     // A chat turn registers itself, so `/omo-steer` reaches this thread.
                     if let Some(session) = crate::chat::turns::current_key() {
-                        crate::chat::turns::started(&session, &id);
+                        crate::chat::turns::started(&session, &id, true);
                     }
                     thread = id;
                     if let Some(state) = state.as_deref_mut() {
@@ -892,15 +938,40 @@ impl AgentCore {
                     }
                 }
                 RunEvent::Tool { .. } => acted = true,
-                RunEvent::NeedsAnswer { prompt, .. } => {
+                RunEvent::NeedsAnswer { request_id, prompt } => {
                     // The turn is ended here; the thread keeps the question for the answer.
                     self.interrupt(&thread).await;
+                    let offered = crate::spend_guard::observe_question(
+                        &self.pool,
+                        &log.harness,
+                        &request_id,
+                        &prompt,
+                    );
+                    match offered.await {
+                        Ok(None) => {}
+                        // A spend offer is never put to the owner.
+                        Ok(Some(refusal)) => {
+                            acted = true;
+                            break Err(Failure::before(refusal.message()));
+                        }
+                        Err(error) => break Err(Failure::before(error)),
+                    }
                     let text = question_text(&prompt);
                     question = Some(prompt);
                     break Ok(text);
                 }
                 RunEvent::Ended(RunEnd::Succeeded { response }) => break Ok(response),
                 RunEvent::Ended(RunEnd::Failed { code, message }) => {
+                    let goal = current_goal();
+                    let observed = crate::spend_guard::observe_failure(
+                        &self.pool,
+                        &log.harness,
+                        goal.as_deref(),
+                        &message,
+                    );
+                    if let Err(error) = observed.await {
+                        tracing::warn!(%error, "a failed turn was not read for a spend signal");
+                    }
                     break Err(Failure::before(format!("{code}: {message}")))
                 }
                 RunEvent::Ended(RunEnd::Stopped) => {
@@ -1129,9 +1200,13 @@ impl SupervisorCore for AgentCore {
             let role = crate::usage::current_role().unwrap_or("decision");
             let mut log = self.call_log(role, prompt);
             log.ran_on(choice);
-            let outcome = match self.runnable() {
-                Ok(()) => {
-                    let choice = self.chosen(choice).await;
+            let admitted = match self.runnable() {
+                Ok(()) => self.admit(choice, &mut log).await,
+                Err(failed) => Err(failed),
+            };
+            let outcome = match admitted {
+                Ok(admitted) => {
+                    let choice = self.chosen(&admitted).await;
                     log.ran_on(&choice);
                     let mut request = self.request(
                         &choice,
@@ -1152,7 +1227,20 @@ impl SupervisorCore for AgentCore {
                         Err(error) => Err(Failure::before(error)),
                     }
                 }
-                Err(failed) => Err(failed),
+                Err(failed) => {
+                    // A judgment has no reply to carry the reason to the owner.
+                    let goal = current_goal();
+                    let kept = crate::spend_guard::tell_held(
+                        &self.pool,
+                        &choice.harness,
+                        goal.as_deref(),
+                        &failed.reason,
+                    );
+                    if let Err(error) = kept.await {
+                        tracing::warn!(%error, "why a judgment did not start was not kept");
+                    }
+                    Err(failed)
+                }
             };
             // A question in place of a judgment is a failed call.
             let ended = match &outcome {
@@ -1542,6 +1630,54 @@ mod tests {
         assert_eq!(sent.model.as_deref(), Some("m"));
         assert_eq!(sent.cwd, "work");
         assert!(matches!(seen.try_recv(), Ok(RunEvent::Started { .. })));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_turn_is_recorded_as_cancelled_once() {
+        let host = Echo {
+            hang: true,
+            ..Echo::default()
+        };
+        let (core, _, _data) = agent_on(only("up"), host).await;
+        let core = Arc::new(core);
+        let (events, mut seen) = mpsc::channel(4);
+        let mut request = TurnRequest::new("go");
+        request.events = Some(events);
+        let turn = {
+            let core = core.clone();
+            tokio::spawn(async move { core.turn(&scope(), 1, request).await })
+        };
+        assert!(matches!(seen.recv().await, Some(RunEvent::Started { .. })));
+        turn.abort();
+        assert!(turn.await.expect_err("aborted").is_cancelled());
+        // The record is written by the task the drop spawned.
+        let rows = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let rows = recorded(&core).await;
+                if !rows.is_empty() {
+                    break rows;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the dropped call is recorded");
+        assert_eq!(rows, [("conversation".into(), "cancelled".into())]);
+    }
+
+    #[tokio::test]
+    async fn a_turn_over_the_usage_limit_does_not_start_and_says_so() {
+        use crate::supervisor::usage_limits::{set_limit, Scope};
+        let (core, host, _data) = agent(only("up")).await;
+        set_limit(&core.pool, Scope::Day, Some(0)).await.unwrap();
+        let refused = core
+            .turn(&scope(), 1, TurnRequest::new("go"))
+            .await
+            .expect_err("over the limit");
+        assert!(refused.to_string().contains("usage limit"), "{refused}");
+        assert!(core.decide("judge", Duration::from_secs(5)).await.is_err());
+        assert!(host.requests.lock().expect("lock").is_empty());
+        assert!(recorded(&core).await.is_empty());
     }
 
     #[tokio::test]

@@ -164,7 +164,7 @@ pub async fn run(core: &AgentCore, plan: &Plan, turn: RestrictedTurn) -> Result<
         match event {
             RunEvent::Started { thread: id } => {
                 if let Some(session) = &turn.session {
-                    crate::chat::turns::started(session, &id);
+                    crate::chat::turns::started(session, &id, false);
                 }
                 thread = id;
             }

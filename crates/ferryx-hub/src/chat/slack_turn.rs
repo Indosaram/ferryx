@@ -1286,7 +1286,7 @@ pub async fn run_session_turn(
         };
         let mut retry = turn_outcome::retry_request(&request, &result);
         if result.is_err() && !turn_outcome::replays_unchanged(&result) {
-            if let Some(thread) = super::turns::thread(&storage_key) {
+            if let Some((thread, _)) = super::turns::thread(&storage_key) {
                 retry.thread_id = Some(thread);
             }
         }

@@ -10,6 +10,8 @@ use tokio::sync::watch;
 struct Entry {
     channel: String,
     thread_id: Option<String>,
+    /// Set for a turn with the owner's rights.
+    owners: bool,
     cancel: watch::Sender<bool>,
     generation: u64,
     /// Tests share this registry; [`stop_all`] of one test must not end another's turn.
@@ -56,6 +58,7 @@ pub fn begin(key: &str, channel: &str) -> TurnGuard {
         Entry {
             channel: channel.to_owned(),
             thread_id: None,
+            owners: false,
             cancel,
             generation,
             #[cfg(test)]
@@ -78,9 +81,10 @@ pub fn current_key() -> Option<String> {
 }
 
 /// The harness accepted the turn: its thread is what `/omo-steer` names.
-pub fn started(key: &str, thread_id: &str) {
+pub fn started(key: &str, thread_id: &str, owners: bool) {
     if let Some(entry) = turns().lock().expect("turn registry").1.get_mut(key) {
         entry.thread_id = Some(thread_id.to_owned());
+        entry.owners = owners;
     }
     #[cfg(test)]
     registry_changes().send_modify(|version| *version += 1);
@@ -130,15 +134,12 @@ pub fn is_active(key: &str) -> bool {
     turns().lock().expect("turn registry").1.contains_key(key)
 }
 
-/// The thread of the running turn, once the harness named it.
-pub fn thread(key: &str) -> Option<String> {
-    turns()
-        .lock()
-        .expect("turn registry")
-        .1
-        .get(key)?
-        .thread_id
-        .clone()
+/// The thread of the running turn, once the harness named it, and whether the turn has the
+/// owner's rights.
+pub fn thread(key: &str) -> Option<(String, bool)> {
+    let guard = turns().lock().expect("turn registry");
+    let entry = guard.1.get(key)?;
+    Some((entry.thread_id.clone()?, entry.owners))
 }
 
 /// Sessions with a running turn in `channel`, for a slash command typed at the channel's top level.
@@ -165,8 +166,8 @@ mod tests {
         assert!(is_active("k-test-1"));
         assert_eq!(active_in_channel("C-test-1"), vec!["k-test-1".to_owned()]);
         assert_eq!(thread("k-test-1"), None);
-        started("k-test-1", "th");
-        assert_eq!(thread("k-test-1").as_deref(), Some("th"));
+        started("k-test-1", "th", false);
+        assert_eq!(thread("k-test-1"), Some(("th".to_owned(), false)));
         let mut rx = cancelled("k-test-1").unwrap();
         assert!(stop("k-test-1"));
         rx.changed().await.unwrap();
