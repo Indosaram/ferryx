@@ -26,15 +26,15 @@ export function DiscoveredList({ hosts, banner, refreshing, onSetUp, onRetryDisc
     <section aria-labelledby="remote-discovered" className="space-y-3">
       <header className="flex flex-col gap-1 border-b border-border pb-2 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          <h2 id="remote-discovered" className="text-[13px] font-semibold text-foreground">Discovered</h2>
-          <p className="text-[12.5px] text-muted-foreground">Tailscale peers on your tailnet that are not set up yet.</p>
+          <h2 id="remote-discovered" className="text-[15px] font-semibold leading-5 tracking-[-0.01em] text-foreground">Discovered</h2>
+          <p className="text-[13px] text-muted-foreground">Tailscale peers on your tailnet that are not set up yet.</p>
         </div>
         {banner && !refreshing ? (
           <Button type="button" size="sm" variant="ghost" onClick={onRetryDiscovery}>Retry discovery</Button>
         ) : null}
       </header>
       {banner ? (
-        <p role={banner.tone} className={`text-[12.5px] ${banner.tone === "alert" ? "text-status-warning" : "text-muted-foreground"}`}>
+        <p role={banner.tone} className={`text-[13px] ${banner.tone === "alert" ? "text-status-warning" : "text-muted-foreground"}`}>
           {banner.message}
         </p>
       ) : null}
@@ -44,16 +44,16 @@ export function DiscoveredList({ hosts, banner, refreshing, onSetUp, onRetryDisc
             <li key={host.id} data-discovered-id={host.id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
               <div className="min-w-0">
                 <div className="flex min-w-0 flex-wrap items-center gap-2">
-                  <span className="truncate text-[13px] font-medium text-foreground">{host.label}</span>
+                  <span className="truncate text-[14px] font-medium text-foreground">{host.label}</span>
                   <MachineStatusLabel status={status} title={target?.lastError || status.label} />
                 </div>
-                <div className="truncate font-mono text-[12px] text-muted-foreground">{host.hostname}</div>
+                <div className="truncate font-mono text-[13px] text-muted-foreground">{host.hostname}</div>
                 {target?.diagnostic ? (
-                  <p role="note" className="break-words text-[12.5px] text-muted-foreground">
+                  <p role="note" className="break-words text-[13px] text-muted-foreground">
                     {target.diagnostic.details?.stage ?? target.diagnostic.code}: {target.diagnostic.message}
                   </p>
                 ) : target && !target.reachable ? (
-                  <p className="text-[12.5px] text-muted-foreground">{target.lastError || "Offline"}</p>
+                  <p className="text-[13px] text-muted-foreground">{target.lastError || "Offline"}</p>
                 ) : null}
               </div>
               {/* Every row here is a saved SSH host, so each one also gets Details for Edit, Disable and Delete. */}
@@ -69,7 +69,7 @@ export function DiscoveredList({ hosts, banner, refreshing, onSetUp, onRetryDisc
           ))}
         </ul>
       ) : !banner ? (
-        <p className="text-[12.5px] text-muted-foreground">No machines waiting for setup.</p>
+        <p className="text-[13px] text-muted-foreground">No machines waiting for setup.</p>
       ) : null}
     </section>
   );

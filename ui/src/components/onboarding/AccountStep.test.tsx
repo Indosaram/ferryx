@@ -55,4 +55,40 @@ describe("AccountStep", () => {
     expect(screen.queryByTestId("onboarding-account-retry")).toBeNull();
     expect(screen.queryByText("Retry")).toBeNull();
   });
+
+  it("notifies onLinked when the computer is already enrolled on mount", async () => {
+    const onLinked = vi.fn();
+    render(
+      <AccountStep
+        origin={ORIGIN}
+        deps={deps({ loadStatus: vi.fn().mockResolvedValue(ENROLLED) })}
+        onLinked={onLinked}
+      />,
+    );
+    await waitFor(() => expect(onLinked).toHaveBeenCalledTimes(1));
+  });
+
+  it("surfaces an adopt error and lets the user retry linking", async () => {
+    const onLinked = vi.fn();
+    const adopt = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("daemon rejected session"))
+      .mockResolvedValueOnce(undefined);
+    render(
+      <AccountStep
+        origin={ORIGIN}
+        deps={deps({ readToken: vi.fn().mockReturnValue("tok"), adopt })}
+        onLinked={onLinked}
+      />,
+    );
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("daemon rejected session");
+    expect(onLinked).not.toHaveBeenCalled();
+    expect(screen.getByTestId("onboarding-account").dataset.phase).toBe("error");
+
+    screen.getByRole("button", { name: "Retry" }).click();
+    await waitFor(() => expect(onLinked).toHaveBeenCalledTimes(1));
+    expect(screen.getByTestId("onboarding-account").dataset.phase).toBe("linked");
+  });
 });

@@ -63,12 +63,12 @@ function AccessFactsCard({ status, statusError }: {
   const scope = status?.enabled ? status.bindScope ?? "loopback" : null;
   return (
     <section aria-label="Access" className="mb-6 space-y-3">
-      <h3 className="text-[12.5px] font-semibold">Access</h3>
+      <h3 className="text-[15px] font-semibold leading-5 tracking-[-0.01em]">Access</h3>
       <Card className="rounded-lg border border-border bg-card p-3 shadow-none">
         {statusError || !status ? (
-          <p className="text-[12.5px] text-muted-foreground">Access facts unavailable.</p>
+          <p className="text-[13px] text-muted-foreground">Access facts unavailable.</p>
         ) : (
-          <ul className="space-y-1 text-[12.5px] text-foreground">
+          <ul className="space-y-1 text-[13px] text-foreground">
             <li data-testid="access-fact-reach" data-scope={scope ?? "off"}>
               Reachable from: {scope ? REACH_LABELS[scope] : "nobody, remote access is off"}
             </li>
@@ -128,7 +128,7 @@ function AgentControlCard({ devices }: { devices: DeviceInfo[] }) {
 
   return (
     <section aria-label="Agent control" className="mt-8 space-y-3">
-      <h3 className="text-[12.5px] font-semibold">Agent control</h3>
+      <h3 className="text-[15px] font-semibold leading-5 tracking-[-0.01em]">Agent control</h3>
       <Card className="rounded-lg border border-border bg-card px-3 shadow-none">
         <SettingRow label="Allow agent control" description={AGENT_CONTROL_WARNING}>
           <Switch
@@ -141,16 +141,16 @@ function AgentControlCard({ devices }: { devices: DeviceInfo[] }) {
         </SettingRow>
         {saveError ? <AlertText className="py-2">{saveError}</AlertText> : null}
         <div className="space-y-1 border-b border-border/40 py-3">
-          <div className="text-[13px] font-medium text-foreground">Excluded devices</div>
+          <div className="text-[14px] font-medium text-foreground">Excluded devices</div>
           {controlDevices.length === 0 ? (
-            <p className="text-[12px] text-muted-foreground">No paired devices with a Control grant.</p>
+            <p className="text-[13px] text-muted-foreground">No paired devices with a Control grant.</p>
           ) : (
             <ul aria-label="Agent control devices" className="space-y-1">
               {controlDevices.map((dev) => {
                 const isExcluded = excluded.has(dev.id);
                 const name = dev.name || dev.id;
                 return (
-                  <li key={dev.id} className="flex items-center justify-between gap-4 text-[12.5px]">
+                  <li key={dev.id} className="flex items-center justify-between gap-4 text-[13px]">
                     <span>{name}{isExcluded ? " (excluded)" : ""}</span>
                     <MicroButton
                       type="button"
@@ -169,13 +169,13 @@ function AgentControlCard({ devices }: { devices: DeviceInfo[] }) {
           )}
         </div>
         <div className="space-y-1 py-3">
-          <div className="text-[13px] font-medium text-foreground">Recent activity</div>
+          <div className="text-[14px] font-medium text-foreground">Recent activity</div>
           {settings.audit.length === 0 ? (
-            <p className="text-[12px] text-muted-foreground">No agent control activity yet.</p>
+            <p className="text-[13px] text-muted-foreground">No agent control activity yet.</p>
           ) : (
             <ol aria-label="Agent control audit" className="max-h-64 space-y-1 overflow-y-auto">
               {settings.audit.slice(0, 50).map((record, index) => (
-                <li key={`${record.atMs}-${index}`} className="font-mono text-[12px] text-muted-foreground">
+                <li key={`${record.atMs}-${index}`} className="font-mono text-[13px] text-muted-foreground">
                   {new Date(record.atMs).toLocaleString()} {record.deviceId} {record.op}
                   {record.sessionId ? ` ${record.sessionId}` : ""} {record.code}
                   {record.text ? ` "${record.text}"` : ""}
@@ -305,7 +305,7 @@ export function RemoteAccessSection({ detailsOnly = false, hideTitle = false }: 
   return (
     <section aria-labelledby="settings-remote-heading" aria-label="Access to This Machine">
       {hideTitle ? (
-        <p className="mb-4 mt-2 text-[12.5px] text-muted-foreground">{ACCESS_DESCRIPTION}</p>
+        <p className="mb-4 mt-2 text-[13px] text-muted-foreground">{ACCESS_DESCRIPTION}</p>
       ) : (
         <SettingsHeading icon={<Radio />} title="Access to This Machine" description={ACCESS_DESCRIPTION} />
       )}
@@ -316,10 +316,10 @@ export function RemoteAccessSection({ detailsOnly = false, hideTitle = false }: 
       {actionError ? (
         <Alert
           variant="destructive"
-          className="mb-4 flex items-start gap-2 rounded-md border border-destructive/20 bg-destructive/10 p-2.5 text-[12px] text-destructive [&>svg]:static [&>svg~*]:pl-0"
+          className="mb-4 flex items-start gap-2 rounded-md border border-destructive/20 bg-destructive/10 p-2.5 text-[13px] text-destructive [&>svg]:static [&>svg~*]:pl-0"
         >
           <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
-          <AlertDescription className="text-[12px] leading-normal">{actionError}</AlertDescription>
+          <AlertDescription className="text-[13px] leading-normal">{actionError}</AlertDescription>
         </Alert>
       ) : null}
       {status?.enabled ? (
@@ -342,8 +342,8 @@ export function RemoteAccessSection({ detailsOnly = false, hideTitle = false }: 
 
         <div className="flex flex-col gap-2 border-b border-border/40 py-3 last:border-0 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
           <div className="max-w-[480px] space-y-0.5">
-            <div className="text-[13px] font-medium text-foreground">Relay / Signaling Server URL</div>
-            <p className="text-[12px] text-muted-foreground">
+            <div className="text-[14px] font-medium text-foreground">Relay / Signaling Server URL</div>
+            <p className="text-[13px] text-muted-foreground">
               Use an HTTPS URL for your own relay. Apply it to this machine; sign in to the same account origin separately to find its machines.
             </p>
           </div>
@@ -354,7 +354,7 @@ export function RemoteAccessSection({ detailsOnly = false, hideTitle = false }: 
               placeholder={DEFAULT_RELAY_PLACEHOLDER}
               value={relayUrl}
               onChange={(e) => { setRelayUrlDirty(true); setRelayUrl(e.target.value); }}
-              className="h-8 w-full max-w-64 rounded-md px-2 text-[12.5px] md:text-[12.5px] sm:w-64"
+              className="h-8 w-full max-w-64 rounded-md px-2 text-[13px] sm:w-64"
             />
             <Button
               type="button"
@@ -403,7 +403,7 @@ export function RemoteAccessSection({ detailsOnly = false, hideTitle = false }: 
       </div>
 
       <div className="mt-8 space-y-3">
-        <h3 className="text-[12.5px] font-semibold">Authorized Devices</h3>
+        <h3 className="text-[15px] font-semibold leading-5 tracking-[-0.01em]">Authorized Devices</h3>
         {status?.enabled && status.mode !== "relay" ? (
           <PhoneRelayNotice
             relayUrl={appliedRelayUrl}
@@ -411,30 +411,30 @@ export function RemoteAccessSection({ detailsOnly = false, hideTitle = false }: 
             onSwitch={() => void handleApplyRelay(phoneRelay(appliedRelayUrl).url)}
           />
         ) : status ? (
-          <p data-testid="phone-sign-in-hint" className="text-[12px] text-muted-foreground">
+          <p data-testid="phone-sign-in-hint" className="text-[13px] text-muted-foreground">
             To add a phone, {status.enabled ? "" : "turn on remote access, then "}open the Ferryx app on it and sign in with the same email as on this computer.
           </p>
         ) : null}
         {devicesError ? <p role="alert">Authorized devices unavailable. <Button variant="outline" size="sm" onClick={() => void refreshStatus()}>Retry</Button></p> : null}
         <Card className="divide-y divide-border rounded-lg border border-border bg-card shadow-none">
           {devices.length === 0 ? (
-            <div className="p-4 text-center text-[12.5px] text-muted-foreground">No paired devices.</div>
+            <div className="p-4 text-center text-[13px] text-muted-foreground">No paired devices.</div>
           ) : (
             devices.map((dev) => (
               <div key={dev.id} className="flex items-center justify-between gap-4 p-3">
                 <div className="min-w-0 space-y-0.5">
                   <div className="flex items-center gap-2">
-                    <span className="text-[13px] font-medium text-foreground">{dev.name || dev.id}</span>
+                    <span className="text-[14px] font-medium text-foreground">{dev.name || dev.id}</span>
                     <Badge
                       variant="secondary"
                       data-testid="device-access-scope"
                       data-scope={dev.accessScope ?? "mirror"}
-                      className="rounded bg-muted px-1.5 py-0.5 text-[12px] text-muted-foreground shadow-none"
+                      className="rounded bg-muted px-1.5 py-0.5 text-[13px] text-muted-foreground shadow-none"
                     >
                       {dev.accessScope === "machine" ? "Paired machine" : "Mirror"}
                     </Badge>
                   </div>
-                  <div className="text-[12px] text-muted-foreground">
+                  <div className="text-[13px] text-muted-foreground">
                     {dev.lastSeenAt ? `Last active ${new Date(dev.lastSeenAt).toLocaleString()}` : `Device ID: ${dev.id}`}
                   </div>
                   <SegmentedControl<DevicePermission>

@@ -20,6 +20,8 @@ pub const PAIRED_BROWSER_CAPABILITY: &str = "pairedBrowserV1";
 pub const LIST_SESSION_SUMMARIES_CAPABILITY: &str = "listSessionSummariesV1";
 /// On-demand process listing and force-termination in the Resource Viewer.
 pub const RESOURCE_PROCESSES_CAPABILITY: &str = "resourceProcessesV1";
+/// Daemon-side macOS TCC status/prompt RPCs (`PermissionsStatus`, `RequestPermission`).
+pub const DAEMON_PERMISSIONS_CAPABILITY: &str = "daemonPermissionsV1";
 /// Advertised in `HandshakeOk.capabilities` (and `GetCapabilities`) by a daemon whose
 /// handshake already carries its full capability list, so clients skip a follow-up
 /// `GetCapabilities` round trip when a capability is absent.
@@ -2054,6 +2056,13 @@ pub enum DaemonRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         started_at: Option<u64>,
     },
+    /// Sample daemon-owned OS TCC permissions (`Ferryx Daemon.app`). Gated by `daemonPermissionsV1`.
+    PermissionsStatus,
+    /// Trigger an OS TCC prompt inside the daemon process (`accessibility` or `screen_recording`). Gated by `daemonPermissionsV1`.
+    #[serde(rename_all = "camelCase")]
+    RequestPermission {
+        target: String,
+    },
     /// Compat for GUIs before mobile-standalone-diff-removal: terminal turns are no longer
     /// snapshotted, so the daemon always answers an empty `TurnSourcesOk`. Remove at the next
     /// DAEMON_PROTOCOL_VERSION bump.
@@ -3147,6 +3156,14 @@ pub enum DaemonResponse {
         snapshot: crate::daemon::resource_usage::ProcessListSnapshot,
     },
     KillProcessOk,
+    #[serde(rename_all = "camelCase")]
+    PermissionsStatusOk {
+        snapshot: crate::permissions::DaemonPermissionsSnapshot,
+    },
+    #[serde(rename_all = "camelCase")]
+    RequestPermissionOk {
+        granted: bool,
+    },
     #[serde(rename_all = "camelCase")]
     /// Always empty; see `DaemonRequest::TurnSources`.
     TurnSourcesOk {
@@ -7606,5 +7623,40 @@ mod tests {
                 "DaemonRequest::AgentControl must refuse supervisorId {bad}"
             );
         }
+    }
+
+    #[test]
+    fn daemon_permissions_rpc_round_trips() {
+        let status_req = serde_json::to_string(&DaemonRequest::PermissionsStatus).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<DaemonRequest>(&status_req).unwrap(),
+            DaemonRequest::PermissionsStatus
+        ));
+
+        let prompt_req = serde_json::to_string(&DaemonRequest::RequestPermission {
+            target: "screen_recording".into(),
+        })
+        .unwrap();
+        assert!(matches!(
+            serde_json::from_str::<DaemonRequest>(&prompt_req).unwrap(),
+            DaemonRequest::RequestPermission { target } if target == "screen_recording"
+        ));
+
+        let ok = DaemonResponse::PermissionsStatusOk {
+            snapshot: crate::permissions::DaemonPermissionsSnapshot {
+                full_disk_access: crate::permissions::PermissionStatus::Granted,
+                accessibility: crate::permissions::PermissionStatus::Denied,
+                screen_recording: crate::permissions::PermissionStatus::Denied,
+                bundle_id: Some("com.ferryx.app.daemon".into()),
+                bundle_name: Some("Ferryx Daemon".into()),
+            },
+        };
+        let encoded = serde_json::to_string(&ok).unwrap();
+        let decoded: DaemonResponse = serde_json::from_str(&encoded).unwrap();
+        assert!(matches!(
+            decoded,
+            DaemonResponse::PermissionsStatusOk { snapshot }
+                if snapshot.bundle_id.as_deref() == Some("com.ferryx.app.daemon")
+        ));
     }
 }

@@ -79,7 +79,7 @@ export function MachineStatusLabel({ status, title, testId = "machine-status" }:
         data-testid={testId}
         data-code={status.code}
         title={title ?? MACHINE_STATUS_EXPLANATIONS[status.code]}
-        className={`text-[12.5px] font-medium ${LABEL_CLASS[status.state]}`}
+        className={`text-[13px] font-medium ${LABEL_CLASS[status.state]}`}
       >
         {status.label}
       </span>
@@ -131,7 +131,7 @@ export function MachineRow({ rowKey, name, actionName, kindLabel, pathChip, stat
     >
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <span className="truncate text-[13px] font-medium text-foreground">{name}</span>
+          <span className="truncate text-[14px] font-medium text-foreground">{name}</span>
           <Badge variant="outline" className="h-4 shrink-0 px-1.5 py-0 text-[12px]">{kindLabel}</Badge>
           <MachineStatusLabel status={status} title={statusTitle} />
           <span className="shrink-0 rounded border border-border/70 bg-muted/40 px-1.5 text-[12px] text-muted-foreground">{pathChip}</span>
@@ -166,7 +166,7 @@ export function MachineRow({ rowKey, name, actionName, kindLabel, pathChip, stat
         </div>
       </div>
       {primary?.disabled !== false && disabledReason ? (
-        <p id={reasonId} data-testid="machine-disabled-reason" className="break-words text-[12.5px] text-muted-foreground">{disabledReason}</p>
+        <p id={reasonId} data-testid="machine-disabled-reason" className="break-words text-[13px] text-muted-foreground">{disabledReason}</p>
       ) : null}
       {note}
     </div>
@@ -198,16 +198,16 @@ export function CloudMachineRow({ name, provider, state, sandboxId, transport, o
     >
       <div className="min-w-0 space-y-1.5">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <span className="truncate text-[13px] font-medium text-foreground">{name}</span>
+          <span className="truncate text-[14px] font-medium text-foreground">{name}</span>
           <Badge variant="outline" className="h-4 shrink-0 px-1.5 py-0 text-[12px]" data-testid="cloud-provider-badge">{`cloud:${provider}`}</Badge>
-          <span role="status" data-code={state} className={`text-[12.5px] font-medium ${stateClass}`}>
+          <span role="status" data-code={state} className={`text-[13px] font-medium ${stateClass}`}>
             {state}
           </span>
           {transport ? (
             <span className="shrink-0 rounded border border-border/70 bg-muted/40 px-1.5 text-[12px] text-muted-foreground">{transport}</span>
           ) : null}
         </div>
-        <p className="truncate text-[12px] text-muted-foreground">{sandboxId}</p>
+        <p className="truncate text-[13px] text-muted-foreground">{sandboxId}</p>
       </div>
       {onDelete ? (
         <MicroButton
@@ -270,7 +270,7 @@ export function PairedMachineRow(props: PairedMachineRowProps) {
       note={props.lastSeenAt || props.aliases ? (
         <>
           {props.lastSeenAt ? (
-            <p data-testid="machine-last-seen" className="text-[12.5px] text-muted-foreground">Last seen {formatLastSeen(props.lastSeenAt)}</p>
+            <p data-testid="machine-last-seen" className="text-[13px] text-muted-foreground">Last seen {formatLastSeen(props.lastSeenAt)}</p>
           ) : null}
           {props.aliases}
         </>
@@ -367,7 +367,7 @@ export function SshMachineRow(props: SshMachineRowProps) {
       note={target?.diagnostic || props.aliases ? (
         <>
           {target?.diagnostic ? (
-            <p role="note" className="break-words text-[12.5px] text-muted-foreground">{target.diagnostic.details?.stage ?? target.diagnostic.code}: {target.diagnostic.message}</p>
+            <p role="note" className="break-words text-[13px] text-muted-foreground">{target.diagnostic.details?.stage ?? target.diagnostic.code}: {target.diagnostic.message}</p>
           ) : null}
           {props.aliases}
         </>

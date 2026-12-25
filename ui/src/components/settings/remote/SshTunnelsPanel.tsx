@@ -98,23 +98,23 @@ function TunnelRowView({ row, hostLabel, stale, busy, dismissible, onRestore, on
       className="space-y-1.5 rounded-lg border border-border bg-card/50 p-3"
     >
       <div className="flex flex-wrap items-center gap-2">
-        <span className="truncate text-[13px] font-medium text-foreground">{row.label}</span>
+        <span className="truncate text-[14px] font-medium text-foreground">{row.label}</span>
         <Badge variant="outline" className="h-4 shrink-0 px-1.5 py-0 text-[12px]">{hostLabel}</Badge>
         <StateBadge row={row} stale={stale} />
         {row.state === "reconnecting" ? (
-          <span className="text-[12px] text-muted-foreground" data-testid="tunnel-attempt">
+          <span className="text-[13px] text-muted-foreground" data-testid="tunnel-attempt">
             attempt {row.attempt}
           </span>
         ) : null}
-        <span className="ml-auto text-[12px] text-muted-foreground" data-testid="tunnel-since">{formatSince(row.since)}</span>
+        <span className="ml-auto text-[13px] text-muted-foreground" data-testid="tunnel-since">{formatSince(row.since)}</span>
       </div>
-      <div className="flex flex-wrap items-center gap-1.5 font-mono text-[12px] text-muted-foreground">
+      <div className="flex flex-wrap items-center gap-1.5 font-mono text-[13px] text-muted-foreground">
         <span data-testid="tunnel-local-port">localhost:{row.localPort}</span>
         <ArrowRight aria-hidden="true" className="size-3" />
         <span data-testid="tunnel-remote-target">{`${row.remoteHost}:${row.remotePort}`}</span>
       </div>
       {reason ? (
-        <p role="status" data-testid="tunnel-failure-reason" data-failure={row.failure} className="break-words text-[12.5px] text-destructive">
+        <p role="status" data-testid="tunnel-failure-reason" data-failure={row.failure} className="break-words text-[13px] text-destructive">
           {reason}
         </p>
       ) : null}
@@ -295,7 +295,7 @@ export function SshTunnelsPanel({ hosts, clock, capabilities, enabled = true, sn
   return (
     <section aria-label="SSH tunnels" data-testid="ssh-tunnels-panel" className="space-y-3">
       <div className="flex items-center justify-between gap-2">
-        <h2 className="text-[13px] font-medium text-foreground">SSH tunnels</h2>
+        <h2 className="text-[15px] font-semibold leading-5 tracking-[-0.01em] text-foreground">SSH tunnels</h2>
         <Button
           type="button"
           variant="ghost"
@@ -309,19 +309,19 @@ export function SshTunnelsPanel({ hosts, clock, capabilities, enabled = true, sn
       </div>
 
       {tunnels.error ? (
-        <p role="alert" data-testid="ssh-tunnels-error" className="break-words text-[12.5px] text-status-warning">
+        <p role="alert" data-testid="ssh-tunnels-error" className="break-words text-[13px] text-status-warning">
           {tunnels.error}
         </p>
       ) : null}
 
       {actionError ? (
-        <p role="alert" data-testid="ssh-tunnel-action-error" className="break-words text-[12.5px] text-destructive">
+        <p role="alert" data-testid="ssh-tunnel-action-error" className="break-words text-[13px] text-destructive">
           {actionError}
         </p>
       ) : null}
 
       {rows.length === 0 ? (
-        <p data-testid="ssh-tunnels-empty" className="text-[12.5px] text-muted-foreground">
+        <p data-testid="ssh-tunnels-empty" className="text-[13px] text-muted-foreground">
           {tunnels.receivedAt === null ? "Reading tunnels\u2026" : "No tunnels are running."}
         </p>
       ) : (
@@ -349,14 +349,14 @@ export function SshTunnelsPanel({ hosts, clock, capabilities, enabled = true, sn
         className="space-y-2 rounded border border-border bg-muted/30 p-3"
         onSubmit={submitAdHoc}
       >
-        <p className="text-[12.5px] font-medium text-foreground">Forward a port now</p>
+        <p className="text-[13px] font-medium text-foreground">Forward a port now</p>
         <div className="space-y-1">
-          <Label className="text-[12.5px]" htmlFor="adhoc-tunnel-host">Machine</Label>
+          <Label className="text-[13px]" htmlFor="adhoc-tunnel-host">Machine</Label>
           <Select
             value={form.hostId}
             onValueChange={(value: string) => setForm((prev) => ({ ...prev, hostId: value }))}
           >
-            <SelectTrigger id="adhoc-tunnel-host" className="h-7 text-[12.5px]">
+            <SelectTrigger id="adhoc-tunnel-host" className="h-7 text-[13px]">
               <SelectValue placeholder="Select a machine" />
             </SelectTrigger>
             <SelectContent>
@@ -370,10 +370,10 @@ export function SshTunnelsPanel({ hosts, clock, capabilities, enabled = true, sn
         </div>
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
           <div className="space-y-1">
-            <Label className="text-[12.5px]" htmlFor="adhoc-tunnel-label">Tunnel label</Label>
+            <Label className="text-[13px]" htmlFor="adhoc-tunnel-label">Tunnel label</Label>
             <Input
               id="adhoc-tunnel-label"
-              className="h-7 text-[12.5px]"
+              className="h-7 text-[13px]"
               value={form.label}
               autoComplete="off"
               spellCheck={false}
@@ -381,10 +381,10 @@ export function SshTunnelsPanel({ hosts, clock, capabilities, enabled = true, sn
             />
           </div>
           <div className="space-y-1">
-            <Label className="text-[12.5px]" htmlFor="adhoc-tunnel-local-port">Local port</Label>
+            <Label className="text-[13px]" htmlFor="adhoc-tunnel-local-port">Local port</Label>
             <Input
               id="adhoc-tunnel-local-port"
-              className="h-7 text-[12.5px]"
+              className="h-7 text-[13px]"
               inputMode="numeric"
               placeholder="auto"
               value={form.localPort}
@@ -393,10 +393,10 @@ export function SshTunnelsPanel({ hosts, clock, capabilities, enabled = true, sn
             />
           </div>
           <div className="space-y-1">
-            <Label className="text-[12.5px]" htmlFor="adhoc-tunnel-remote-host">Remote host</Label>
+            <Label className="text-[13px]" htmlFor="adhoc-tunnel-remote-host">Remote host</Label>
             <Input
               id="adhoc-tunnel-remote-host"
-              className="h-7 text-[12.5px]"
+              className="h-7 text-[13px]"
               placeholder="127.0.0.1"
               value={form.remoteHost}
               autoComplete="off"
@@ -405,10 +405,10 @@ export function SshTunnelsPanel({ hosts, clock, capabilities, enabled = true, sn
             />
           </div>
           <div className="space-y-1">
-            <Label className="text-[12.5px]" htmlFor="adhoc-tunnel-remote-port">Remote port</Label>
+            <Label className="text-[13px]" htmlFor="adhoc-tunnel-remote-port">Remote port</Label>
             <Input
               id="adhoc-tunnel-remote-port"
-              className="h-7 text-[12.5px]"
+              className="h-7 text-[13px]"
               inputMode="numeric"
               value={form.remotePort}
               autoComplete="off"
@@ -417,7 +417,7 @@ export function SshTunnelsPanel({ hosts, clock, capabilities, enabled = true, sn
           </div>
         </div>
         {formError ? (
-          <p role="alert" data-testid="ssh-tunnel-form-error" data-error-kind={formErrorKind ?? undefined} className="text-[12.5px] text-destructive">{formError}</p>
+          <p role="alert" data-testid="ssh-tunnel-form-error" data-error-kind={formErrorKind ?? undefined} className="text-[13px] text-destructive">{formError}</p>
         ) : null}
         <div className="flex justify-end">
           <Button type="submit" size="sm" disabled={busy}>Forward port</Button>

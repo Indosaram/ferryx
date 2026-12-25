@@ -206,3 +206,14 @@ it("U3 Mod+Enter sends from inside the form", async () => {
  await act(async () => { fireEvent.keyDown(screen.getByLabelText("Subj"), { key: "Enter", ...mod }); });
  expect(api.sendEmail).toHaveBeenCalled();
 });
+it("sends while a filled combobox sits outside the form, like the browser address bar", async () => {
+ const address = document.createElement("input");
+ address.setAttribute("role", "combobox");
+ address.value = "http://localhost:3000";
+ document.body.append(address);
+ try {
+  await setup();
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Send" })); });
+  expect(api.sendEmail).toHaveBeenCalled();
+ } finally { address.remove(); }
+});

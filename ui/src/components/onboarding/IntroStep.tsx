@@ -18,7 +18,7 @@ const OVERVIEW_ROWS: Record<OverviewStepId, { title: string; description: string
   },
   project: {
     title: "First project",
-    description: "Open a folder on this computer or pair another machine.",
+    description: "Add a local folder or connect another machine.",
   },
   supervisor: {
     title: "Supervisor",

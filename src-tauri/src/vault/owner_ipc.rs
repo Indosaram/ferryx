@@ -95,7 +95,7 @@ impl From<OwnerError> for IpcError {
     }
 }
 
-/// Dispatches `mcp.list` and `mcp.set` locally without consuming a broker presence approval.
+/// Dispatches `mcp.list`, `mcp.set`, and `mcp.install_detected` locally without consuming a broker presence approval.
 /// Returns `None` for any non-MCP method so callers forward it to the broker.
 pub async fn try_dispatch_mcp(op: &Value) -> Option<OwnerResult> {
     try_dispatch_mcp_in(op, None, true).await
@@ -122,7 +122,7 @@ async fn try_dispatch_mcp_in(
     use_system_cli: bool,
 ) -> Option<OwnerResult> {
     let method = op.get("method").and_then(Value::as_str)?;
-    if method != "mcp.list" && method != "mcp.set" {
+    if method != "mcp.list" && method != "mcp.set" && method != "mcp.install_detected" {
         return None;
     }
     let params = op.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -172,6 +172,55 @@ async fn dispatch_mcp_in(
                     set_agent_registration(&request, &mcp_register::NoCliRunner)?
                 };
                 serde_json::to_value(result).map_err(IpcError::internal)
+            })
+            .await?;
+            Ok(value)
+        }
+        "mcp.install_detected" => {
+            let value = crate::ipc::run_blocking(move || {
+                let outcomes = if use_system_cli {
+                    mcp_register::auto_register(
+                        home_override.as_deref(),
+                        &mcp_register::SystemCliRunner::default(),
+                    )
+                } else {
+                    mcp_register::auto_register(
+                        home_override.as_deref(),
+                        &mcp_register::NoCliRunner,
+                    )
+                };
+                let mut installed = Vec::new();
+                let mut already_enabled = Vec::new();
+                let mut failed = Vec::new();
+                for outcome in outcomes {
+                    let agent = outcome.agent.as_str().to_string();
+                    match outcome.action {
+                        mcp_register::AutoRegisterAction::Installed { .. } => {
+                            installed.push(agent);
+                        }
+                        mcp_register::AutoRegisterAction::AlreadyEnabled => {
+                            already_enabled.push(agent);
+                        }
+                        mcp_register::AutoRegisterAction::Failed { code, error } => {
+                            failed.push(json!({
+                                "agent": agent,
+                                "code": code,
+                                "error": error,
+                            }));
+                        }
+                        mcp_register::AutoRegisterAction::OptedOut
+                        | mcp_register::AutoRegisterAction::NotDetected
+                        | mcp_register::AutoRegisterAction::UserModified => {}
+                    }
+                }
+                let registrations = mcp_register::list_registrations(home_override.as_deref())
+                    .map_err(mcp_error_to_ipc)?;
+                Ok(json!({
+                    "registrations": registrations,
+                    "installed": installed,
+                    "alreadyEnabled": already_enabled,
+                    "failed": failed,
+                }))
             })
             .await?;
             Ok(value)

@@ -30,7 +30,7 @@ import {
 } from "../lib/sessionLifecycle";
 import { isMacShortcutPlatform, shortcutAccelerator, shortcutLabel } from "../lib/shortcuts";
 import { useShortcutOverrides } from "../lib/shortcutOverrides";
-import { getSystemPermissionsStatus } from "../lib/tauri";
+import * as tauriApi from "../lib/tauri";
 import { isTerminalTab, type FileTab, type WorkspaceTab } from "../lib/types";
 import type { TerminalTabDisplay } from "../state/tabDisplay";
 import { SortableTab, type TabConnectionState } from "./tab-dnd/SortableTab";
@@ -282,9 +282,22 @@ export function TabBar({
     // routes any such failure into the catch below. The platform only picks which shell presets
     // the menu offers, so an unknown platform falls back to the non-Windows list.
     void Promise.resolve()
-      .then(() => getSystemPermissionsStatus())
-      .then((status) => {
-        if (!cancelled) setHostPlatform(status?.platform ?? null);
+      .then(() => {
+        try {
+          if (
+            typeof window !== "undefined" &&
+            "__TAURI_INTERNALS__" in window &&
+            typeof tauriApi.getHostPlatformFromBackend === "function"
+          ) {
+            return tauriApi.getHostPlatformFromBackend();
+          }
+        } catch {
+          // Partial mocks in tests may only expose getSystemPermissionsStatus.
+        }
+        return tauriApi.getSystemPermissionsStatus().then((status) => status?.platform ?? null);
+      })
+      .then((platform) => {
+        if (!cancelled) setHostPlatform(platform ?? null);
       })
       .catch(() => {
         if (!cancelled) setHostPlatform(null);

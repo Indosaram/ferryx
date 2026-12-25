@@ -129,8 +129,8 @@ export function SoftwareUpdateCard() {
   if (managedExternally) {
     return (
       <Card className="rounded-lg border border-border bg-card p-4">
-        <h3 className="text-[12.5px] font-semibold">Software Update</h3>
-        <p className="mt-1 text-[12.5px] leading-5 text-muted-foreground">
+        <h3 className="text-[15px] font-semibold leading-5 tracking-[-0.01em]">Software Update</h3>
+        <p className="mt-1 text-[13px] leading-5 text-muted-foreground">
           Current version {currentVersion ?? "unknown"}. {externallyManagedUpdateMessage(externallyManagedHost())}
         </p>
       </Card>
@@ -165,17 +165,17 @@ export function SoftwareUpdateCard() {
 
   return (
     <Card className="rounded-lg border border-border bg-card p-4">
-      <h3 className="text-[12.5px] font-semibold">Software Update</h3>
-      <p className="mt-1 text-[12.5px] leading-5 text-muted-foreground">
+      <h3 className="text-[15px] font-semibold leading-5 tracking-[-0.01em]">Software Update</h3>
+      <p className="mt-1 text-[13px] leading-5 text-muted-foreground">
         Current version {currentVersion ?? "unknown"}. Updates are signed and verified before they install.
       </p>
-      <p className="mt-1 text-[12px] leading-4 text-muted-foreground">
+      <p className="mt-1 text-[13px] leading-[19px] text-muted-foreground">
         Ferryx restarts, but active agents and terminal sessions continue in the background.
       </p>
       <div className="mt-3 flex items-center justify-between gap-3">
         <div>
-          <p className="text-[12.5px] font-medium">Update channel</p>
-          <p className="text-[12px] leading-4 text-muted-foreground">
+          <p className="text-[14px] font-medium leading-5">Update channel</p>
+          <p className="text-[13px] leading-[19px] text-muted-foreground">
             Beta gets pre-release builds first. Switching back to Stable waits for the next stable release.
           </p>
         </div>
@@ -188,7 +188,7 @@ export function SoftwareUpdateCard() {
             void setUpdateChannel(next);
           }}
         >
-          <SelectTrigger aria-label="Update channel" className="h-8 w-[140px] text-[12.5px]">
+          <SelectTrigger aria-label="Update channel" className="h-8 w-[140px] text-[13px]">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -217,7 +217,7 @@ export function SoftwareUpdateCard() {
       <p
         data-testid="settings-update-status"
         aria-live="polite"
-        className={`mt-2 text-[12.5px] leading-5 ${statusClassName}`}
+        className={`mt-2 text-[13px] leading-5 ${statusClassName}`}
       >
         {isReadyToRestart ? <CheckCircle2 className="size-3.5 shrink-0" /> : null}
         <span>{updateStatusMessage(status)}</span>
@@ -238,7 +238,7 @@ export function SoftwareUpdateCard() {
           size="sm"
           onClick={() => void checkForUpdate()}
           disabled={busy || isReadyToRestart}
-          className="no-drag flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-border px-2 text-[12px] text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50"
+          className="no-drag flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-border px-2 text-[13px] text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50"
         >
           <RotateCw className="size-3" />
           Check for Updates
@@ -250,7 +250,7 @@ export function SoftwareUpdateCard() {
             size="sm"
             onClick={() => void applyStagedUpdate()}
             data-variant="primary"
-            className="no-drag flex h-7 shrink-0 items-center gap-1.5 rounded-md bg-primary px-2 text-[12px] font-medium text-primary-foreground shadow-sm transition-colors hover:bg-primary/90"
+            className="no-drag flex h-7 shrink-0 items-center gap-1.5 rounded-md bg-primary px-2 text-[13px] font-medium text-primary-foreground shadow-sm transition-colors hover:bg-primary/90"
           >
             <RotateCcw className="size-3" />
             Restart to update
@@ -263,7 +263,7 @@ export function SoftwareUpdateCard() {
             onClick={handleInstallAndRelaunch}
             disabled={!isActionable}
             data-variant={isActionable ? "primary" : "secondary"}
-            className={`no-drag flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-[12px] font-medium transition-colors ${
+            className={`no-drag flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-[13px] font-medium transition-colors ${
               isActionable
                 ? "bg-primary text-primary-foreground hover:bg-primary/90 shadow-sm"
                 : "border border-border text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50"
@@ -280,7 +280,7 @@ export function SoftwareUpdateCard() {
             size="sm"
             onClick={() => void cancelUpdateDownload()}
             disabled={status.cancelRequested === true}
-            className="no-drag flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-border px-2 text-[12px] text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50"
+            className="no-drag flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-border px-2 text-[13px] text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50"
           >
             <X className="size-3" />
             Cancel
@@ -289,6 +289,20 @@ export function SoftwareUpdateCard() {
       </div>
     </Card>
   );
+}
+
+function extractErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) return err.message;
+  if (
+    typeof err === "object" &&
+    err !== null &&
+    "message" in err &&
+    typeof (err as { message?: unknown }).message === "string" &&
+    (err as { message: string }).message.trim().length > 0
+  ) {
+    return (err as { message: string }).message;
+  }
+  return fallback;
 }
 
 export function CliLauncherCard() {
@@ -302,7 +316,7 @@ export function CliLauncherCard() {
       setError(null);
       setStatus(await getCliLauncherStatus());
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to retrieve CLI launcher status");
+      setError(extractErrorMessage(err, "Failed to retrieve CLI launcher status"));
     } finally {
       setLoading(false);
     }
@@ -318,7 +332,7 @@ export function CliLauncherCard() {
     try {
       setStatus(await installCliLauncher());
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to install CLI launcher");
+      setError(extractErrorMessage(err, "Failed to install CLI launcher"));
     } finally {
       setInstalling(false);
     }
@@ -328,12 +342,12 @@ export function CliLauncherCard() {
     <Card className="rounded-lg border border-border bg-card p-4">
       <div className="flex items-center gap-2">
         <TerminalSquare className="size-4 text-muted-foreground" />
-        <h3 className="text-[12.5px] font-semibold">Ferryx CLI</h3>
+        <h3 className="text-[15px] font-semibold leading-5 tracking-[-0.01em]">Ferryx CLI</h3>
       </div>
       {status?.isSupported !== false ? (
-        <p className="mt-1 text-[12.5px] leading-5 text-muted-foreground">
+        <p className="mt-1 text-[13px] leading-5 text-muted-foreground">
           Ferryx does not alter shell profiles or PATH. Ensure{" "}
-          <code className="rounded bg-muted px-1 py-0.5 font-mono text-[12px] text-foreground">~/.local/bin</code> is on
+          <code className="rounded bg-muted px-1 py-0.5 font-mono text-[13px] text-foreground">~/.local/bin</code> is on
           PATH, then open a new terminal.
         </p>
       ) : null}
@@ -341,15 +355,15 @@ export function CliLauncherCard() {
       {error ? (
         <Alert
           variant="destructive"
-          className="mt-3 flex items-start gap-2 rounded-md border border-destructive/20 bg-destructive/10 p-2.5 text-[12px] text-destructive [&>svg]:static [&>svg~*]:pl-0"
+          className="mt-3 flex items-start gap-2 rounded-md border border-destructive/20 bg-destructive/10 p-2.5 text-[13px] text-destructive [&>svg]:static [&>svg~*]:pl-0"
         >
           <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
-          <AlertDescription className="text-[12px] leading-normal">{error}</AlertDescription>
+          <AlertDescription className="text-[13px] leading-normal">{error}</AlertDescription>
         </Alert>
       ) : null}
 
       <div className="mt-3 flex flex-col gap-2 border-t border-border pt-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="space-y-0.5 text-[12px]">
+        <div className="space-y-0.5 text-[13px]">
           {status?.isSupported !== false ? (
             <div className="text-muted-foreground">
               Launcher location:{" "}
@@ -357,7 +371,7 @@ export function CliLauncherCard() {
             </div>
           ) : null}
           {status?.currentTarget ? (
-            <div className="truncate font-mono text-[12px] text-muted-foreground">
+            <div className="truncate font-mono text-[13px] text-muted-foreground">
               Target: {status.currentTarget}
             </div>
           ) : null}
@@ -365,7 +379,7 @@ export function CliLauncherCard() {
 
         <div className="flex items-center gap-2">
           {status?.isSupported === false && (
-            <span className="text-[12px] text-muted-foreground">Available in the Ferryx desktop app on Unix-like systems.</span>
+            <span className="text-[13px] text-muted-foreground">Available in the Ferryx desktop app on Unix-like systems.</span>
           )}
           {status?.isSupported !== false && (status?.isInstalled ? (
             <Badge variant="outline" className="inline-flex items-center gap-1 border-transparent px-0 text-[12px] font-medium text-status-success shadow-none">
@@ -379,7 +393,7 @@ export function CliLauncherCard() {
               size="sm"
               onClick={() => void handleInstall()}
               disabled={installing || loading}
-              className="no-drag flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-border px-2.5 text-[12px] font-medium text-foreground hover:bg-accent disabled:opacity-50 transition-colors"
+              className="no-drag flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-border px-2.5 text-[13px] font-medium text-foreground hover:bg-accent disabled:opacity-50 transition-colors"
             >
               {installing ? (
                 <>
@@ -521,7 +535,7 @@ export function GeneralSection() {
               value={settings.sessionRestorePolicy}
               onValueChange={(value) => updateSettings({ sessionRestorePolicy: value as typeof settings.sessionRestorePolicy })}
             >
-              <SelectTrigger aria-label="Session Restore Policy" className="h-8 w-[180px] text-[12.5px]">
+              <SelectTrigger aria-label="Session Restore Policy" className="h-8 w-[180px] text-[13px]">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>

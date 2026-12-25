@@ -144,6 +144,7 @@ import {
 } from "./state/paneBroadcast";
 import { BroadcastBanner } from "./components/BroadcastBanner";
 import { useShortcutOverrides, useShortcutPreset } from "./lib/shortcutOverrides";
+import { useAdvancedFeatures } from "./lib/advancedFeatures";
 import { initUpdateToasts } from "./lib/updateToast";
 // Wave 3a cross-platform onboarding, release notes, and getting started checklist
 import {
@@ -2049,16 +2050,27 @@ function WorkspaceApp({
   const agentSettingsRef = useRef(agentSettings);
   agentSettingsRef.current = agentSettings;
   const [agentDetections, setAgentDetections] = useState<AgentDetection[]>([]);
+  const [agentDetectionSettled, setAgentDetectionSettled] = useState(() => !isTauriRuntime());
+  const agentDetectionSettledRef = useRef(agentDetectionSettled);
+  agentDetectionSettledRef.current = agentDetectionSettled;
+  const advancedFeatures = useAdvancedFeatures();
+  const advancedFeaturesRef = useRef(advancedFeatures);
+  advancedFeaturesRef.current = advancedFeatures;
 
   useEffect(() => {
     let cancelled = false;
     async function runDetection() {
-      if (!isTauriRuntime()) return;
+      if (!isTauriRuntime()) {
+        setAgentDetectionSettled(true);
+        return;
+      }
       try {
         const results = await detectAgents(detectionTargets(agentSettings));
         if (!cancelled) setAgentDetections(results);
       } catch (error) {
         console.warn("Failed to detect agents:", error);
+      } finally {
+        if (!cancelled) setAgentDetectionSettled(true);
       }
     }
     void runDetection();
@@ -5796,9 +5808,14 @@ function WorkspaceApp({
     setIsAddProjectOpen(true);
   }, []);
   const handleCloseAddProject = useCallback(() => {
+    const resume = onboardingResumeRef.current;
     onboardingResumeRef.current = null;
     setIsAddProjectOpen(false);
     setAddProjectTarget(undefined);
+    if (resume) {
+      setOnboardingInitialStepIndex(Math.max(0, resume.steps.indexOf("project")));
+      setOnboardingSteps(resume.steps);
+    }
   }, []);
   const handleOpenCreateWorktree = useCallback((project?: RegisteredProject) => {
     if (activeRemoteHostRef.current) return;
@@ -6100,7 +6117,7 @@ function WorkspaceApp({
   }, []);
 
   useEffect(() => {
-    if (!isNativeRuntime || !isPrimary || activeRemoteHostRef.current) return;
+    if (!isNativeRuntime || !isPrimary || activeRemoteHostRef.current || !agentDetectionSettled) return;
     let cancelled = false;
     const timer = setTimeout(async () => {
       if (activeRemoteHostRef.current) return;
@@ -6117,12 +6134,13 @@ function WorkspaceApp({
       }
       const ctx: OnboardingContext = {
         permissions,
-        agents: resolvedAgentsRef.current,
+        agents: agentDetectionSettledRef.current ? resolvedAgentsRef.current : null,
         cli,
         projectCount: projectsRef.current.length,
         accountLinked: enrollment?.enrolled === true,
         pairedDeviceCount: devices ? devices.filter((device) => !device.revoked).length : null,
         supervisorReady: setup.kind === "ok" ? setupFinished(setup.status) : null,
+        advancedFeatures: advancedFeaturesRef.current,
       };
       const state = loadOnboardingState();
       if (shouldAutoOpenOnboarding(state, ctx)) {
@@ -6136,11 +6154,13 @@ function WorkspaceApp({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [isNativeRuntime, isPrimary]);
+  }, [agentDetectionSettled, isNativeRuntime, isPrimary]);
 
   useEffect(() => {
     let cancelled = false;
-    const handleOpenOnboarding = async () => {
+    const handleOpenOnboarding = async (event: Event) => {
+      const detail = event instanceof CustomEvent ? (event.detail as { startAtPending?: boolean } | null) : null;
+      handleCloseSettings();
       const [permissions, cli, enrollment, devices, setup] = await Promise.all([
         getSystemPermissionsStatus().catch(() => null),
         getCliLauncherStatus().catch(() => null),
@@ -6154,15 +6174,18 @@ function WorkspaceApp({
       }
       const ctx: OnboardingContext = {
         permissions,
-        agents: resolvedAgentsRef.current,
+        agents: agentDetectionSettledRef.current ? resolvedAgentsRef.current : null,
         cli,
         projectCount: projectsRef.current.length,
         accountLinked: enrollment?.enrolled === true,
         pairedDeviceCount: devices ? devices.filter((device) => !device.revoked).length : null,
         supervisorReady: setup.kind === "ok" ? setupFinished(setup.status) : null,
+        advancedFeatures: advancedFeaturesRef.current,
       };
-      setOnboardingDoneSteps(satisfiedOnboardingSteps(loadOnboardingState(), ctx));
-      setOnboardingRecordedSteps(loadOnboardingState().completedSteps);
+      const state = loadOnboardingState();
+      const wizard = wizardSteps(ctx);
+      setOnboardingDoneSteps(satisfiedOnboardingSteps(state, ctx));
+      setOnboardingRecordedSteps(state.completedSteps);
       // Re-read the dismissal so "Show Welcome Setup" (which clears the key) brings the sidebar
       // panel back on the same event that reopens the wizard.
       try {
@@ -6170,15 +6193,17 @@ function WorkspaceApp({
       } catch {
         // Storage unavailable: keep whatever state this launch already resolved.
       }
-      setOnboardingInitialStepIndex(0);
-      setOnboardingSteps(wizardSteps(ctx));
+      setOnboardingInitialStepIndex(
+        detail?.startAtPending ? initialWizardStepIndex(wizard, state, ctx) : 0,
+      );
+      setOnboardingSteps(wizard);
     };
     window.addEventListener(OPEN_ONBOARDING_EVENT, handleOpenOnboarding);
     return () => {
       cancelled = true;
       window.removeEventListener(OPEN_ONBOARDING_EVENT, handleOpenOnboarding);
     };
-  }, []);
+  }, [handleCloseSettings]);
 
   useEffect(() => {
     if (!isNativeRuntime || !isPrimary) return;
@@ -7843,10 +7868,15 @@ function WorkspaceApp({
   const setupProgressItems = useMemo(() => {
     if (!setupProgressCtx) return [];
     return buildSetupProgress(
-      { ...setupProgressCtx, agents: resolvedAgents, projectCount: projects.length },
+      {
+        ...setupProgressCtx,
+        agents: resolvedAgents,
+        projectCount: projects.length,
+        advancedFeatures,
+      },
       onboardingRecordedSteps
     );
-  }, [onboardingRecordedSteps, projects.length, resolvedAgents, setupProgressCtx]);
+  }, [advancedFeatures, onboardingRecordedSteps, projects.length, resolvedAgents, setupProgressCtx]);
 
   const dismissSetupProgress = useCallback(() => {
     setSetupProgressDismissed(true);
@@ -7876,8 +7906,16 @@ function WorkspaceApp({
           accountLinked: enrollment?.enrolled === true,
           pairedDeviceCount: devices ? devices.filter((device) => !device.revoked).length : null,
           supervisorReady: setup.kind === "ok" ? setupFinished(setup.status) : null,
+          advancedFeatures: advancedFeaturesRef.current,
         });
       });
+      if (projectsRef.current.length === 0) {
+        void getSystemPermissionsStatus()
+          .then((permissions) => {
+            if (!cancelled && permissions) setOnboardingPermissions(permissions);
+          })
+          .catch(() => undefined);
+      }
     };
     refresh();
     // Refreshing on focus catches goals satisfied in another window (CLI install, pairing, sign-in)
@@ -7888,7 +7926,7 @@ function WorkspaceApp({
       cancelled = true;
       for (const name of events) window.removeEventListener(name, refresh);
     };
-  }, [activeRemoteHost, isNativeRuntime, isPrimary, projects.length, resolvedAgents]);
+  }, [activeRemoteHost, advancedFeatures, isNativeRuntime, isPrimary, projects.length, resolvedAgents]);
 
   const sshHostId = activeProject.target?.kind === "ssh" ? activeProject.target.hostId : null;
   const openRemoteMachineSettings = () => handleOpenSettings("remote", {
@@ -8215,12 +8253,14 @@ function WorkspaceApp({
               onOpenMachinesChange={setSidebarOpenMachines}
               onShortcutViewChange={handleSidebarShortcutViewChange}
               footerSlot={
-                !activeRemoteHost && setupProgressCtx && !setupProgressDismissed ? (
+                !activeRemoteHost && projects.length > 0 && setupProgressCtx && !setupProgressDismissed ? (
                   <SetupProgressPanel
                     items={setupProgressItems}
                     onDismiss={dismissSetupProgress}
                     onOpenSetup={() => {
-                      window.dispatchEvent(new CustomEvent(OPEN_ONBOARDING_EVENT));
+                      window.dispatchEvent(
+                        new CustomEvent(OPEN_ONBOARDING_EVENT, { detail: { startAtPending: true } }),
+                      );
                     }}
                   />
                 ) : null
@@ -8357,6 +8397,7 @@ function WorkspaceApp({
             onOpenWelcome={() => {
               window.dispatchEvent(new CustomEvent(OPEN_ONBOARDING_EVENT));
             }}
+            onOpenPermissions={() => handleOpenSettings("permissions")}
             permissionsSummary={permissionsSummary}
           />
         ) : showSshStatus && activeProject.target?.kind === "ssh" ? (
@@ -8626,6 +8667,11 @@ function WorkspaceApp({
             doneSteps={onboardingDoneSteps}
             agents={resolvedAgents}
             isMac={isMacShortcutPlatform()}
+            advancedFeatures={advancedFeatures}
+            onCliInstalled={(status) => {
+              setCliInstalled(status.isInstalled);
+              setSetupProgressCtx((prev) => (prev ? { ...prev, cli: status } : prev));
+            }}
             onStepCompleted={(step) => {
               setOnboardingRecordedSteps(markOnboardingStepsCompleted([step]).completedSteps);
             }}
@@ -8732,10 +8778,23 @@ function WorkspaceApp({
             handleRegisteredProject(project);
             const resume = onboardingResumeRef.current;
             onboardingResumeRef.current = null;
-            if (!resume || project.target?.kind === "ssh" || project.target?.kind === "pairedDaemon") return;
-            setOnboardingAddedProject(project);
-            setOnboardingInitialStepIndex(Math.max(0, resume.steps.indexOf("try")));
+            if (!resume) return;
+            setOnboardingRecordedSteps(markOnboardingStepsCompleted(["project"]).completedSteps);
             setOnboardingDoneSteps((done) => (done.includes("project") ? done : [...done, "project"]));
+            const isRemoteTarget = project.target?.kind === "ssh" || project.target?.kind === "pairedDaemon";
+            if (!isRemoteTarget) {
+              setOnboardingAddedProject(project);
+            }
+            const projectIdx = resume.steps.indexOf("project");
+            const nextStepIndex = isRemoteTarget
+              ? (() => {
+                  const candidate = resume.steps.findIndex(
+                    (step, idx) => idx > projectIdx && step !== "try",
+                  );
+                  return candidate >= 0 ? candidate : Math.min(resume.steps.length - 1, Math.max(0, projectIdx + 1));
+                })()
+              : Math.min(resume.steps.length - 1, Math.max(0, projectIdx + 1));
+            setOnboardingInitialStepIndex(nextStepIndex);
             setOnboardingSteps(resume.steps);
           }}
           onOpenSettings={handleOpenSshSettings}

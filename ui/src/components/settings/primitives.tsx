@@ -21,14 +21,14 @@ export function SettingsHeading({
   description: string;
 }) {
   return (
-    <header className="mb-6">
-      <div className="mb-1.5 flex items-center gap-2.5">
-        <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-panel text-muted-foreground [&>svg]:size-4">
+    <header className="mb-7">
+      <div className="mb-2 flex items-center gap-2.5">
+        <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-panel text-muted-foreground [&>svg]:size-[18px]">
           {icon}
         </span>
-        <h2 className="text-[17px] font-semibold tracking-[-0.01em] text-foreground">{title}</h2>
+        <h2 className="text-[20px] font-semibold leading-7 tracking-[-0.015em] text-foreground">{title}</h2>
       </div>
-      <p className="max-w-[560px] text-[12.5px] leading-5 text-muted-foreground">{description}</p>
+      <p className="max-w-[600px] text-[14px] leading-[21px] text-muted-foreground">{description}</p>
     </header>
   );
 }
@@ -48,12 +48,12 @@ export function SettingsGroup({
   children: ReactNode;
 }) {
   return (
-    <div className="settings-card-group mb-7">
-      <div className="mb-2 flex items-end justify-between gap-3 px-1">
+    <div className="settings-card-group mb-8">
+      <div className="mb-2.5 flex items-end justify-between gap-3 px-1">
         <div className="min-w-0">
-          <h3 className="text-[12.5px] font-semibold text-foreground">{title}</h3>
+          <h3 className="text-[15px] font-semibold leading-5 tracking-[-0.01em] text-foreground">{title}</h3>
           {description ? (
-            <p className="mt-0.5 text-[12px] leading-4 text-muted-foreground">{description}</p>
+            <p className="mt-1 text-[13px] leading-[18px] text-muted-foreground">{description}</p>
           ) : null}
         </div>
         {action ? <div className="flex shrink-0 items-center gap-2">{action}</div> : null}
@@ -82,11 +82,11 @@ export function SettingRow({
 }) {
   const heading = label ?? title ?? "";
   return (
-    <div className="flex items-center justify-between gap-6 border-b border-border/50 px-4 py-3 first:rounded-t-[9px] last:rounded-b-[9px] last:border-b-0 min-h-[52px]">
-      <div className="min-w-0 max-w-[520px]">
-        <div className="text-[13px] font-medium leading-[18px] text-foreground">{heading}</div>
+    <div className="flex items-center justify-between gap-6 border-b border-border/50 px-4 py-3.5 first:rounded-t-[9px] last:rounded-b-[9px] last:border-b-0 min-h-[56px]">
+      <div className="min-w-0 max-w-[540px]">
+        <div className="text-[14px] font-medium leading-5 text-foreground">{heading}</div>
         {description ? (
-          <div className="mt-0.5 text-[12px] leading-[16px] text-muted-foreground">{description}</div>
+          <div className="mt-0.5 text-[13px] leading-[19px] text-muted-foreground">{description}</div>
         ) : null}
       </div>
       <div className="shrink-0">{children}</div>
@@ -94,7 +94,7 @@ export function SettingRow({
   );
 }
 
-/** One labeled field inside a settings card: a 12px label, the control, then helper text. */
+/** One labeled field inside a settings card: a 14px label, the control, then 13px helper text. */
 export function SettingField({
   label,
   htmlFor,
@@ -108,12 +108,12 @@ export function SettingField({
 }) {
   return (
     <div className="border-b border-border/50 px-4 py-3.5 first:rounded-t-[9px] last:rounded-b-[9px] last:border-b-0">
-      <label htmlFor={htmlFor} className="mb-1.5 block text-[12.5px] font-medium text-foreground">
+      <label htmlFor={htmlFor} className="mb-1.5 block text-[14px] font-medium leading-5 text-foreground">
         {label}
       </label>
       {children}
       {description ? (
-        <p className="mt-1.5 text-[12px] leading-[16px] text-muted-foreground">{description}</p>
+        <p className="mt-1.5 text-[13px] leading-[19px] text-muted-foreground">{description}</p>
       ) : null}
     </div>
   );
@@ -125,7 +125,7 @@ export const FieldSelectTrigger = forwardRef<
 >(({ className, ...props }, ref) => (
   <SelectTrigger
     ref={ref}
-    className={cn("h-8 w-[200px] text-[12.5px]", className)}
+    className={cn("h-8 w-[200px] text-[13px]", className)}
     {...props}
   />
 ));
@@ -136,7 +136,7 @@ export const MicroButton = forwardRef<HTMLButtonElement, ButtonProps>(
     <Button
       ref={ref}
       size={size}
-      className={cn("h-7 px-2.5 text-[12.5px]", className)}
+      className={cn("h-7 px-2.5 text-[13px]", className)}
       {...props}
     />
   ),
@@ -149,7 +149,7 @@ export const FieldLabel = forwardRef<
 >(({ className, ...props }, ref) => (
   <label
     ref={ref}
-    className={cn("text-[12.5px] font-medium text-foreground", className)}
+    className={cn("text-[14px] font-medium text-foreground", className)}
     {...props}
   />
 ));
@@ -162,7 +162,7 @@ export const AlertText = forwardRef<
   <p
     ref={ref}
     role={role}
-    className={cn("text-[12px] text-destructive", className)}
+    className={cn("text-[13px] text-destructive", className)}
     {...props}
   />
 ));
@@ -174,7 +174,7 @@ export const SubsectionHeading = forwardRef<
 >(({ className, ...props }, ref) => (
   <h4
     ref={ref}
-    className={cn("text-[12.5px] font-semibold text-foreground", className)}
+    className={cn("text-[14px] font-semibold text-foreground", className)}
     {...props}
   />
 ));

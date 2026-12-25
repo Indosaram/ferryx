@@ -1,197 +1,50 @@
+@import "baystyle/tokens.css";
+
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
 @layer base {
   :root {
-    /* Landing palette - light theme. Every landing-chrome color resolves through these.
-       RGB triplets so Tailwind can apply alpha (bg-page/85). */
-    --page-rgb: 246 244 241;
-    --page-raised-rgb: 251 250 248;
-    --surface-rgb: 255 255 255;
-    --ink-rgb: 13 13 14;
-    --ink-hover-rgb: 38 38 42;
-    --ink-soft-rgb: 86 86 90;
-    /* measured >= 4.6:1 against page, page-raised and surface (WCAG AA for 11-13px meta text). */
-    --ink-faint-rgb: 110 110 116;
-    --line-rgb: 228 224 218;
-    --line-strong-rgb: 213 208 200;
-    --mark-off-rgb: 196 191 183;
-    --code-bg-rgb: 14 14 16;
-    --code-border-rgb: 28 28 31;
-    --code-ink-rgb: 231 229 226;
+    /* Landing palette: baystyle paper. RGB triplets of the --bay-* tokens so Tailwind can
+       apply alpha (bg-page/85). Every landing-chrome colour resolves through these. */
+    --page-rgb: 255 249 239;
+    --page-raised-rgb: 249 240 226;
+    --surface-rgb: 255 253 248;
+    --ink-rgb: 16 15 16;
+    --ink-hover-rgb: 55 54 59;
+    --ink-soft-rgb: 84 77 74;
+    --ink-faint-rgb: 106 98 94;
+    --line-rgb: 231 220 203;
+    --line-strong-rgb: 205 192 173;
+    --action-rgb: 209 61 20;
+    --action-hover-rgb: 184 51 15;
 
-    --shadow-nav: 0 8px 30px rgba(13, 13, 14, 0.08);
-    --shadow-card: 0 1px 2px rgba(13, 13, 14, 0.04);
-    --shadow-menu: 0 20px 50px rgba(13, 13, 14, 0.14);
-    --shadow-window: 0 40px 80px -20px rgba(13, 13, 14, 0.45);
+    --shadow-menu: 0 20px 50px -12px rgba(16, 15, 16, 0.4);
+    --shadow-window: 0 50px 90px -40px rgba(16, 15, 16, 0.7), 0 18px 36px -24px rgba(16, 15, 16, 0.45);
 
-    --scrollbar-thumb: #d5d0c8;
-    --scrollbar-thumb-hover: #b9b3a9;
+    --scrollbar-thumb: #cdc0ad;
+    --scrollbar-thumb-hover: #aa9d8b;
 
-    /* Floating navbar fill. Pre-composited over the page so the translucent pill keeps
-       its original lightness instead of darkening against the warm page behind it. */
-    --nav-fill-rgb: 250 249 246;
-
-    /* Demo stage wash: keeps the backdrop photo readable through a mid-band plateau. */
-    --demo-wash: linear-gradient(
-      to bottom,
-      rgb(var(--page-rgb)) 0%,
-      rgb(var(--page-rgb) / 0.12) 12%,
-      rgb(var(--page-rgb) / 0.12) 58%,
-      rgb(var(--page-rgb)) 96%
-    );
-
-    /* Desktop UI Tokens for LiveFerryxDemo (synced with ui/src/index.css charcoal palette) */
-    --background: #23262d;
-    --background-rgb: 35 38 45;
-    --foreground: #fafafa;
-    --foreground-rgb: 250 250 250;
-    --card: #171717;
-    --card-rgb: 23 23 23;
-    --panel: #262a32;
-    --panel-rgb: 38 42 50;
-    --card-foreground: #fafafa;
-    --card-foreground-rgb: 250 250 250;
-    --popover: #2e323b;
-    --popover-rgb: 46 50 59;
-    --popover-foreground: #fafafa;
-    --popover-foreground-rgb: 250 250 250;
-    --primary: #e5e5e5;
-    --primary-rgb: 229 229 229;
-    --primary-foreground: #171717;
-    --primary-foreground-rgb: 23 23 23;
-    --secondary: #262626;
-    --secondary-rgb: 38 38 38;
-    --secondary-foreground: #fafafa;
-    --secondary-foreground-rgb: 250 250 250;
-    --muted: #262626;
-    --muted-rgb: 38 38 38;
-    --muted-foreground: #a1a1a1;
-    --muted-foreground-rgb: 161 161 161;
-    --accent: #404040;
-    --accent-rgb: 64 64 64;
-    --surface-hover: #40454f;
-    --surface-hover-rgb: 64 69 79;
-    --accent-foreground: #fafafa;
-    --accent-foreground-rgb: 250 250 250;
-    --destructive: #ff6568;
-    --destructive-rgb: 255 101 104;
-    --destructive-foreground: #0a0a0a;
-    --destructive-foreground-rgb: 10 10 10;
-    --border: #ffffff12;
-    --border-rgb: 255 255 255;
-    --border-alpha: 0.0706;
-    --input: #ffffff26;
-    --input-rgb: 255 255 255;
-    --input-alpha: 0.149;
-    --ring: #737373;
-    --ring-rgb: 115 115 115;
-    --radius: 0.5rem;
-    --radius-xs: 0.125rem;
-    --sidebar: #23262d;
-    --sidebar-rgb: 35 38 45;
-    --sidebar-foreground: #fafafa;
-    --sidebar-foreground-rgb: 250 250 250;
-    --sidebar-primary: #1447e6;
-    --sidebar-primary-rgb: 20 71 230;
-    --sidebar-primary-foreground: #fafafa;
-    --sidebar-primary-foreground-rgb: 250 250 250;
-    --sidebar-accent: #262626;
-    --sidebar-accent-rgb: 38 38 38;
-    --sidebar-accent-foreground: #fafafa;
-    --sidebar-accent-foreground-rgb: 250 250 250;
-    --sidebar-border: #ffffff12;
-    --sidebar-border-rgb: 255 255 255;
-    --sidebar-border-alpha: 0.0706;
-    --sidebar-ring: #525252;
-    --sidebar-ring-rgb: 82 82 82;
-    --worktree-sidebar: #23262d;
-    --worktree-sidebar-rgb: 35 38 45;
-    --worktree-sidebar-foreground: #fafafa;
-    --worktree-sidebar-foreground-rgb: 250 250 250;
-    --worktree-sidebar-accent: #404040;
-    --worktree-sidebar-accent-rgb: 64 64 64;
-    --worktree-sidebar-accent-foreground: #fafafa;
-    --worktree-sidebar-accent-foreground-rgb: 250 250 250;
-    --worktree-sidebar-border: #ffffff12;
-    --worktree-sidebar-border-rgb: 255 255 255;
-    --worktree-sidebar-border-alpha: 0.0706;
-    --worktree-sidebar-ring: #737373;
-    --worktree-sidebar-ring-rgb: 115 115 115;
-    --terminal: #282c34;
-    --terminal-rgb: 40 44 52;
-    --terminal-divider: #5c6068;
-    --terminal-divider-rgb: 92 96 104;
-    --status-working: #60a5fa;
-    --status-working-rgb: 96 165 250;
-    --status-warning: #fbbf24;
-    --status-warning-rgb: 251 191 36;
-    --status-success: #86efac;
     --status-success-rgb: 134 239 172;
-    --status-idle: #737373;
-    --status-idle-rgb: 115 115 115;
-    --status-working-solid: #60a5fa;
-    --status-working-solid-rgb: 96 165 250;
-    --status-working-container: #2c384a;
-    --status-working-container-rgb: 44 56 74;
-    --status-working-border: #60a5fa;
-    --status-working-border-rgb: 96 165 250;
-    --status-working-on-container: #60a5fa;
-    --status-working-on-container-rgb: 96 165 250;
-    --status-warning-solid: #fbbf24;
-    --status-warning-solid-rgb: 251 191 36;
-    --status-warning-container: #413b2c;
-    --status-warning-container-rgb: 65 59 44;
-    --status-warning-border: #fbbf24;
-    --status-warning-border-rgb: 251 191 36;
-    --status-warning-on-container: #fbbf24;
-    --status-warning-on-container-rgb: 251 191 36;
-    --status-success-solid: #86efac;
-    --status-success-solid-rgb: 134 239 172;
-    --status-success-container: #31423f;
-    --status-success-container-rgb: 49 66 63;
-    --status-success-border: #86efac;
-    --status-success-border-rgb: 134 239 172;
-    --status-success-on-container: #86efac;
-    --status-success-on-container-rgb: 134 239 172;
-    --status-idle-solid: #737373;
-    --status-idle-solid-rgb: 115 115 115;
-    --status-idle-container: #2e3137;
-    --status-idle-container-rgb: 46 49 55;
-    --status-idle-border: #737373;
-    --status-idle-border-rgb: 115 115 115;
-    --status-idle-on-container: #a1a1a1;
-    --status-idle-on-container-rgb: 161 161 161;
   }
 
-  /* Landing palette - dark theme. Desktop demo tokens above are theme-independent
-     because the embedded app always renders dark, exactly like the real product. */
-  .dark {
-    --page-rgb: 11 11 13;
-    --page-raised-rgb: 17 17 19;
-    --surface-rgb: 21 21 24;
-    --ink-rgb: 244 243 241;
-    --ink-hover-rgb: 217 216 212;
-    --ink-soft-rgb: 168 168 174;
-    /* measured >= 4.6:1 against page, page-raised and surface (WCAG AA for 11-13px meta text). */
-    --ink-faint-rgb: 128 128 134;
-    --line-rgb: 38 38 43;
-    --line-strong-rgb: 53 53 60;
-    --mark-off-rgb: 74 74 82;
-    --code-bg-rgb: 23 23 26;
-    --code-border-rgb: 43 43 49;
-    --code-ink-rgb: 231 229 226;
+  /* baystyle ink. The dark theme, and any band that is ink in both themes (the dock, the
+     hero, the persistence stage), resolve the same tokens to these values. */
+  .dark,
+  .band-ink {
+    --page-rgb: 16 15 16;
+    --page-raised-rgb: 21 20 25;
+    --surface-rgb: 33 31 35;
+    --ink-rgb: 255 249 239;
+    --ink-hover-rgb: 255 255 255;
+    --ink-soft-rgb: 198 191 186;
+    --ink-faint-rgb: 170 165 163;
+    --line-rgb: 48 45 45;
+    --line-strong-rgb: 78 74 75;
 
-    --shadow-nav: 0 8px 30px rgba(0, 0, 0, 0.55);
-    --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.4);
-    --shadow-menu: 0 20px 50px rgba(0, 0, 0, 0.6);
-    --shadow-window: 0 40px 80px -20px rgba(0, 0, 0, 0.75);
-
-    --nav-fill-rgb: 20 20 23;
-
-    --scrollbar-thumb: #35353c;
-    --scrollbar-thumb-hover: #4a4a52;
+    --scrollbar-thumb: #37363b;
+    --scrollbar-thumb-hover: #55535a;
   }
 }
 
@@ -212,11 +65,112 @@ code, pre, kbd {
   font-family: 'JetBrains Mono', monospace;
 }
 
-.bg-grid-pattern {
-  background-size: 32px 32px;
-  background-image: 
-    linear-gradient(to right, rgb(var(--ink-rgb) / 0.04) 1px, transparent 1px),
-    linear-gradient(to bottom, rgb(var(--ink-rgb) / 0.04) 1px, transparent 1px);
+@font-face {
+  font-family: 'Lato';
+  src: url('./assets/fonts/lato-latin-400.woff2') format('woff2');
+  font-weight: 400;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Lato';
+  src: url('./assets/fonts/lato-latin-700.woff2') format('woff2');
+  font-weight: 700;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Lato';
+  src: url('./assets/fonts/lato-latin-900.woff2') format('woff2');
+  font-weight: 900;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Archivo Black';
+  src: url('./assets/fonts/archivo-black-latin.woff2') format('woff2');
+  font-weight: 400 900;
+  font-display: swap;
+}
+
+.display {
+  font-family: 'Archivo Black', 'Arial Black', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif;
+  font-weight: 900;
+  letter-spacing: -0.035em;
+  line-height: 0.98;
+  text-wrap: balance;
+}
+
+:lang(zh) .display {
+  letter-spacing: 0;
+  line-height: 1.15;
+}
+
+/* Every section heading. The display face is kept for the closing line. */
+.section-title {
+  font-size: clamp(1.75rem, 2.9vw, 2.625rem);
+  font-weight: 600;
+  letter-spacing: -0.035em;
+  line-height: 1.12;
+  text-wrap: balance;
+}
+
+:lang(zh) .section-title {
+  letter-spacing: 0;
+  line-height: 1.3;
+}
+
+/* The plum of the film's own sky, kept flat so the film is the only thing moving. */
+.hero-sky {
+  background: #22182e;
+}
+
+.keycap {
+  box-shadow: inset 0 1px 0 rgba(255, 249, 239, 0.1), 0 4px 0 var(--bay-key-well);
+  transition: transform 140ms var(--bay-ease-snap), box-shadow 140ms var(--bay-ease-snap), background-color 140ms ease-out;
+}
+
+.keycap:hover {
+  background: #434148;
+}
+
+.keycap:active {
+  background: var(--bay-key-pressed);
+  box-shadow: inset 0 1px 0 rgba(255, 249, 239, 0.06), 0 1px 0 var(--bay-key-well);
+  transform: translateY(3px);
+}
+
+/* Something arriving in a staged scene: a message, a mail, a page change. */
+.scene-in {
+  animation: scene-in 420ms var(--bay-ease-snap) both;
+}
+
+@keyframes scene-in {
+  from { opacity: 0; transform: translateY(10px); }
+}
+
+.scene-window {
+  transition: transform 620ms var(--bay-ease-snap), opacity 320ms ease-out;
+  transform-origin: 50% 100%;
+}
+
+.scene-window[data-open='false'] {
+  transform: translateY(3.5rem) scale(0.06);
+  opacity: 0;
+  visibility: hidden;
+  transition: transform 460ms cubic-bezier(0.7, 0, 0.84, 0), opacity 160ms ease-in 300ms, visibility 0s 460ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .scene-in {
+    animation: none;
+  }
+
+  .scene-window,
+  .scene-window[data-open='false'] {
+    transform: none;
+    transition: opacity 160ms linear;
+  }
 }
 
 ::-webkit-scrollbar {
@@ -236,11 +190,4 @@ code, pre, kbd {
 
 ::-webkit-scrollbar-thumb:hover {
   background: var(--scrollbar-thumb-hover);
-}
-
-/* The landing demo is pinned to its two-pane layout. TerminalSplitView always renders
-   the pane split/close affordances, so hide them instead of forking the desktop component. */
-.demo-locked-split [data-testid="pane-toolbar"],
-.demo-locked-split [data-testid="pane-toolbar-hotspot"] {
-  display: none;
 }
