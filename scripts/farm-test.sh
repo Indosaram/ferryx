@@ -194,15 +194,16 @@ gate_rc=0
 dispatch_one "$ci_ref" "$cmd_str" || gate_rc=$?
 
 if [ "$gate_rc" -eq 0 ]; then
-  echo "batch-gate: PASS merged=$merged_sha base=$base_ref refs=${refs[*]}"
+  echo "batch-gate: PASS merged=$merged_sha base=$base_ref ($base_sha) refs=${refs[*]}"
   exit 0
 fi
 
-echo "batch-gate: FAILED (exit $gate_rc) testing merged revision $merged_sha (base=$base_ref, refs=${refs[*]})" >&2
+echo "batch-gate: FAILED (exit $gate_rc) testing merged revision $merged_sha (base=$base_ref $base_sha, refs=${refs[*]})" >&2
 echo "batch-gate: culprit not guessed" >&2
 
 if [ "$attribute" -eq 1 ]; then
   fx_batch_cleanup
+  FERRYX_BATCH_PINNED_REFS="$FX_BATCH_RESOLVED_REFS"
   echo "batch-gate: attributing failure by rerunning failing command per ref" >&2
   declare -a attr_lines=()
   any_fail=0

@@ -45,29 +45,39 @@ fx_batch_wt_path() {
   fi
 }
 
+# FERRYX_BATCH_PINNED_REFS ("<ref>=<sha> ...", as FX_BATCH_RESOLVED_REFS records them) names the
+# commits an attribution rerun must test: the ones the batch did, wherever the refs are by now.
 fx_batch_resolve_ref() {
-  local repo="$1" ref="$2" sha=""
+  local repo="$1" ref="$2" sha="" pin="" can_fetch=0
+  for pin in ${FERRYX_BATCH_PINNED_REFS:-}; do
+    if [ "${pin%=*}" = "$ref" ]; then
+      printf '%s\n' "${pin##*=}"
+      return 0
+    fi
+  done
+  if [ "${FERRYX_BATCH_FETCH:-1}" != "0" ] && git -C "$repo" remote get-url origin >/dev/null 2>&1; then
+    can_fetch=1
+  fi
+  # origin/X means the branch as it is on origin now, not as this clone last saw it.
+  case "$can_fetch$ref" in
+    1origin/*)
+      git -C "$repo" fetch --quiet origin "+refs/heads/${ref#origin/}:refs/remotes/$ref" >/dev/null 2>&1 ||
+        echo "batch-gate: cannot fetch $ref; using this clone's copy, which may be old" >&2 ;;
+  esac
   sha=$(git -C "$repo" rev-parse --verify "${ref}^{commit}" 2>/dev/null) && {
     printf '%s\n' "$sha"
     return 0
   }
-  if [ "${FERRYX_BATCH_FETCH:-1}" != "0" ] && git -C "$repo" remote get-url origin >/dev/null 2>&1; then
-    case "$ref" in
-      origin/*)
-        git -C "$repo" fetch --quiet origin "${ref#origin/}:refs/remotes/$ref" >/dev/null 2>&1 || true ;;
-      *)
-        git -C "$repo" fetch --quiet origin "$ref" >/dev/null 2>&1 || true ;;
-    esac
+  if [ "$can_fetch" = 1 ] && [ "${ref#origin/}" = "$ref" ]; then
+    git -C "$repo" fetch --quiet origin "$ref" >/dev/null 2>&1 || true
     sha=$(git -C "$repo" rev-parse --verify "${ref}^{commit}" 2>/dev/null) && {
       printf '%s\n' "$sha"
       return 0
     }
-    if [ "${ref#origin/}" = "$ref" ]; then
-      sha=$(git -C "$repo" rev-parse --verify "origin/${ref}^{commit}" 2>/dev/null) && {
-        printf '%s\n' "$sha"
-        return 0
-      }
-    fi
+    sha=$(git -C "$repo" rev-parse --verify "origin/${ref}^{commit}" 2>/dev/null) && {
+      printf '%s\n' "$sha"
+      return 0
+    }
   fi
   return 1
 }

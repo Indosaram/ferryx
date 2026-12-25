@@ -210,6 +210,42 @@ test("batch gate merges compatible refs onto origin/main, pushes ci/* ref, runs 
   expect(git(f.repo, ["worktree", "list", "--porcelain"])).not.toContain("/batch-");
 });
 
+test("batch gate merges onto origin's current main, not the copy this clone last fetched", async () => {
+  const f = setupBatchGitFixture("stale-base");
+  const other = join(f.root, "other");
+  git(f.root, ["clone", "-q", f.origin, other]);
+  git(other, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "newer main"]);
+  git(other, ["push", "-q", "origin", "main"]);
+  const newer = git(other, ["rev-parse", "HEAD"]);
+  const resolve = (ref, env = {}) => {
+    const r = Bun.spawnSync(["bash", "-c", `. '${join(SCRIPTS, "lib", "batch-gate.sh")}'; fx_batch_resolve_ref '${f.repo}' '${ref}'`], { env: { ...process.env, ...env } });
+    return { sha: r.stdout.toString().trim(), err: r.stderr.toString() };
+  };
+  expect(resolve("origin/main", { FERRYX_BATCH_FETCH: "0" }).sha).toBe(f.mainSha);
+
+  const r = await runFarmTest(
+    f.repo,
+    ["--ref", "feat/a", "--ref", "feat/b", "--logdir", f.logDir, "--", "cargo test --lib"],
+    {
+      PATH: `${f.bin}:${process.env.PATH}`,
+      TEST_ORIGIN: f.origin,
+      GH_CALLS_LOG: f.callsLog,
+      GH_STATE_DIR: f.stateDir,
+      FERRYX_BATCH_WT_ROOT: f.wtRoot,
+      FERRYX_FARM_POLL_INTERVAL: "0",
+    },
+  );
+  expect(r.code).toBe(0);
+  expect(r.out).toContain(newer);
+  // An attribution rerun keeps to the commit the batch tested.
+  expect(resolve("origin/main", { FERRYX_BATCH_PINNED_REFS: `feat/a=${newer} origin/main=${f.mainSha}` }).sha).toBe(f.mainSha);
+
+  git(f.repo, ["remote", "set-url", "origin", join(f.root, "gone.git")]);
+  const offline = resolve("origin/main");
+  expect(offline.sha).toBe(newer);
+  expect(offline.err).toContain("origin/main");
+});
+
 test("batch gate conflict names the conflicting ref and files and exits 12 without pushing or updating main", async () => {
   const f = setupBatchGitFixture("conflict");
   const r = await runFarmTest(

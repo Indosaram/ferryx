@@ -977,9 +977,10 @@ if [ "$batch_mode" -eq 1 ]; then
 fi
 trap - EXIT INT TERM HUP
 if [ "$batch_mode" -eq 1 ] && [ "${#batch_refs[@]}" -ge 2 ] && [ "$status" -ne 0 ]; then
-  echo "batch-gate: FAILED (exit $status) testing merged revision $merged_sha (base=$batch_base, refs=${batch_refs[*]})" >&2
+  echo "batch-gate: FAILED (exit $status) testing merged revision $merged_sha (base=$batch_base $batch_base_sha, refs=${batch_refs[*]})" >&2
   echo "batch-gate: culprit not guessed" >&2
   if [ "$batch_attribute" -eq 1 ]; then
+    export FERRYX_BATCH_PINNED_REFS="$FX_BATCH_RESOLVED_REFS"
     echo "batch-gate: attributing failure by rerunning failing command per ref" >&2
     declare -a attr_lines=()
     any_fail=0
