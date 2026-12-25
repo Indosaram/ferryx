@@ -294,16 +294,20 @@ fn session(prompt: Option<PendingPrompt>) -> FleetSession {
 
 /// The owner answers `option` of a fresh prompt `n` of the same question three times over.
 async fn teach(fixture: &Fixture, option: usize, times: usize) {
+    teach_agent(fixture, "claude", option, times).await;
+}
+
+/// Past answers are learned per agent.
+async fn teach_agent(fixture: &Fixture, agent: &str, option: usize, times: usize) {
     for n in 0..times {
         let prompt = question(
-            &format!("t{n}"),
+            &format!("{agent}-t{n}"),
             "Which package manager should I use?",
             None,
         );
-        fixture
-            .autonomy
-            .observe(&session(Some(prompt.clone())))
-            .await;
+        let mut asking = session(Some(prompt.clone()));
+        asking.agent = agent.to_owned();
+        fixture.autonomy.observe(&asking).await;
         fixture
             .autonomy
             .owner_answered("s1", &prompt.prompt_id, option)
@@ -748,9 +752,9 @@ async fn a_typed_prompt_event_is_answered_but_screen_text_only_is_refused() {
 #[tokio::test]
 async fn every_supported_agent_on_every_computer_is_answered_by_the_same_rules() {
     let fixture = fixture().await;
-    teach(&fixture, 1, 3).await;
     let mut expected = Vec::new();
     for agent in ["claude", "codex", "mhc", "omp"] {
+        teach_agent(&fixture, agent, 1, 3).await;
         for host in ["mac", "paired-linux"] {
             let id = format!("{agent}-taught");
             let mut live = session(Some(question(
