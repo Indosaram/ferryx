@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { featureFlag } from "../lib/crate-features.mjs";
 import { dispatch, failedTests, jobList, select, verdict } from "./fleet.mjs";
-import { cargoStack, inside, integrationTargets, testTargets } from "./shard.mjs";
+import { cargoStack, inside, integrationTargets, osOnly, testTargets } from "./shard.mjs";
 
 const SHA = "a".repeat(40);
 const crates = ["browser", "new", "hub", "rd", "core"].map(n => `crates/ferryx-${n}/Cargo.toml`);
@@ -260,7 +260,15 @@ test("a split crate is tested with the features src-tauri enables for it", () =>
 
 test("integration targets come from cargo, with required features and own harnesses", () => {
   const meta = { packages: [{ id: "s", manifest_path: resolve("src-tauri/Cargo.toml"), targets: [{ name: "b", kind: ["test"], "required-features": ["desktop", "qa"] }, { name: "lib", kind: ["lib"] }, { name: "a", kind: ["test"] }] }], resolve: { nodes: [{ id: "s", features: ["desktop"] }] } };
-  expect(integrationTargets(meta, { test: [{ name: "a", harness: false }] })).toEqual([{ name: "a", features: [], harness: false }, { name: "b", features: ["qa"], harness: true }]);
+  expect(integrationTargets(meta, { test: [{ name: "a", harness: false }] })).toMatchObject([{ name: "a", features: [], harness: false }, { name: "b", features: ["qa"], harness: true }]);
+});
+
+test("off Linux an integration target runs only if it gates something on that OS", () => {
+  const mac = '#[cfg(target_os = "macos")]\n#[test]\nfn t() {}', win = "#![cfg(windows)]", not = '#[cfg(not(target_os = "macos"))]\n#[cfg(any(unix, windows))]';
+  expect([mac, win, not].map(s => osOnly(s, "darwin"))).toEqual([true, false, false]);
+  expect([mac, win, not].map(s => osOnly(s, "win32"))).toEqual([false, true, false]);
+  expect(osOnly(not, "linux")).toBe(true);
+  expect(ids(list({ os: "windows", integration: 2 })).slice(0, 3)).toEqual(["itest-0", "itest-1", "lib-build"]);
 });
 
 // A gha lane whose machine keeps answering GitHub and never ends its job unless told to.

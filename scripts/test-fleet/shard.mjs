@@ -11,7 +11,7 @@
 // Every machine derives the same split from the sorted `--list` output, so nothing but the
 // shard number has to be agreed on. merge proves it: all shards must report the same list hash.
 import { createHash } from "node:crypto";
-import { copyFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { totalmem } from "node:os";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
@@ -36,6 +36,7 @@ export function integrationTargets(meta, manifest) {
   return pkg.targets.filter(t => t.kind.includes("test")).map(t => ({
     name: t.name,
     features: (t["required-features"] ?? []).filter(f => !features.includes(f)),
+    source: t.src_path,
     harness: manifest.test?.find(x => x.name === t.name)?.harness !== false,
   })).sort((a, b) => (a.name < b.name ? -1 : 1));
 }
@@ -45,6 +46,13 @@ export function testTargets(files, manifestText) {
   const found = files.map(f => f.match(/^src-tauri\/tests\/([^/]+)(?:\.rs|\/main\.rs)$/)?.[1]).filter(Boolean);
   const declared = (Bun.TOML.parse(manifestText).test ?? []).map(t => t.name);
   return [...new Set([...found, ...declared])].sort();
+}
+
+// Off Linux only the targets that compile something this OS alone has are run: their source gates an
+// item on it, outside not() and any(). The rest is the Linux run's, which lists them all.
+export function osOnly(source, platform) {
+  const gate = { darwin: 'target_os = "macos"', win32: "\\bwindows\\b" }[platform];
+  return !gate || new RegExp(`#!?\\[cfg(_attr)?\\((?![^\\]]*\\b(not|any)\\()[^\\]]*${gate}`).test(source);
 }
 
 export function shardOf(tests, shards, index) {
@@ -229,7 +237,8 @@ async function runNames(bin, tests, env) {
 // One compile per machine and feature set, of this slice's targets only: linked against ferryx_lib
 // they are far too big to ship in the bundle. The unit that merge() counts is the target.
 async function integration({ index, of }) {
-  const all = integrationTargets(metadata(), Bun.TOML.parse(readFileSync("src-tauri/Cargo.toml", "utf8")));
+  const all = integrationTargets(metadata(), Bun.TOML.parse(readFileSync("src-tauri/Cargo.toml", "utf8")))
+    .filter(t => osOnly(readFileSync(t.source, "utf8"), process.platform));
   const mine = shardOf(all, of, index);
   // Each target links all of ferryx_lib. Four links at once starved 16 GB GitHub runners until they
   // stopped answering, so a small machine builds two things at a time.
@@ -260,6 +269,14 @@ async function baseEnv() {
 async function runTargets(r, targets, exe) {
   const env = { ...cargoStack(), ...process.env, CARGO_MANIFEST_DIR: resolve("src-tauri") };
   for (const m of exe.built.filter(m => m.target.kind.includes("bin") && !m.profile.test)) env[`CARGO_BIN_EXE_${m.target.name}`] = m.executable;
+  // ps hides the environment of protected system programs, so the macOS provider fixture needs a
+  // user-installed shell (docs/evidence/paired-daemon/A12-session-metadata.md).
+  if (process.platform === "darwin" && !env.A12_PROVIDER_FIXTURE_SHELL) {
+    const shell = "/opt/homebrew/bin/bash";
+    // Hosted images ship only the system bash. A machine of ours is never installed into.
+    if (!existsSync(shell) && process.env.GITHUB_ACTIONS) await capture(["brew", "install", "bash"]);
+    env.A12_PROVIDER_FIXTURE_SHELL = shell;
+  }
   if (process.platform !== "win32") env.FERRYX_PTY_KEEPER_BIN = (await cargo("build", "--manifest-path", "crates/ferryx-ptykeeper/Cargo.toml"))("ferryx-ptykeeper", "bin");
   let base;
   if (process.platform !== "win32" && !env.FERRYX_BASE_BIN_DIR && targets.some(t => t.name === "relay_mixed_versions")) {

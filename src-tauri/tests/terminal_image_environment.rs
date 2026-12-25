@@ -41,6 +41,13 @@ async fn environment_from_child(overrides: &[(&str, &str)]) -> String {
     let result = tokio::time::timeout(Duration::from_secs(5), async {
         let mut bytes = Vec::new();
         while let Some(chunk) = output.recv().await {
+            // ConPTY holds the child until its startup cursor query is answered; the daemon does
+            // that in production, and nothing else does for a bare PtyManager.
+            if chunk.windows(4).any(|window| window == b"\x1b[6n") {
+                manager
+                    .write_input(&id, b"\x1b[1;1R")
+                    .expect("answer the cursor query");
+            }
             bytes.extend(chunk);
             if bytes.windows(4).any(|window| window == b":END") {
                 break;

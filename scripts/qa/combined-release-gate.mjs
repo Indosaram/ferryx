@@ -256,7 +256,7 @@ export const AUX_TEST_FILES = Object.freeze([
  * required to exist, so a document that describes a step this gate does not run is a finding.
  */
 export const PROCEDURE_DOCS = Object.freeze([
-  { path: '.omo/evidence/supervisor/GATE-COMMAND.md', step: 'phase2-launchd-chain' },
+  { path: 'docs/qa/supervisor-launchd-gate.md', step: 'phase2-launchd-chain' },
   { path: '.omo/evidence/phase4-handover-failure-injection/GATE-COMMAND.md', step: 'phase4-handover-failure' },
   { path: '.omo/evidence/keeper-shipping/GATE-PROCEDURE.md', step: 'packaging-shipped-payload' },
 ]);

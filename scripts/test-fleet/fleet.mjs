@@ -11,7 +11,8 @@
 // A job whose machine is lost or fails it runs once more elsewhere; only two such machines end it.
 // --gha: shard runners at once, 0 keeps GitHub out altogether; --hosts: builds started through
 // build-remote.sh, which picks and claims each host. A host job can compile ferryx_lib, so it only
-// takes a host with 16 GB of free RAM. --os darwin|windows runs the library suite only; --hosts
+// takes a host with 16 GB of free RAM. --os darwin|windows runs the library suite and the integration
+// targets that compile something only that OS has; --hosts
 // (maho-win) and --xeno (a Xeno CI Mac through the box CLI) are used there only when asked for.
 // Exit 0 only on a full PASS. Keys for R2 and the sandbox providers come from the environment or
 // ~/.config/sccache/s3.env and ~/.config/compute-secrets.env.
@@ -86,12 +87,13 @@ export function jobList({ os, shards, crates, gha, integration = 4 }) {
     command("clippy", GATE.clippy), command("check", GATE.check),
     ...crates.filter(m => !NOT_ON_LINUX[m]).map(m => command(m.split("/").at(-2), crateCommand(m), "crates")),
     command("bins", GATE.bins),
-    command("fmt", GATE.fmt), command("ui", GATE.ui), command("policy", GATE.policy), ...itests,
+    command("fmt", GATE.fmt), command("ui", GATE.ui), command("policy", GATE.policy),
   ];
   // Only a GitHub build can be run elsewhere: its binaries embed the runner's checkout path.
   const build = gha ? [{ id: "lib-build", group: "lib", kind: "build" }] : [];
   const lib = Array.from({ length: shards }, (_, index) => ({ id: `lib-${index}`, group: "lib", kind: "shard", index }));
-  return [...linux, ...build, ...lib].map(j => ({ ...j, state: "pending", attempts: 0, reports: 0 }));
+  // Off Linux, shard.mjs keeps only the integration targets that gate something on that OS.
+  return [...linux, ...itests, ...build, ...lib].map(j => ({ ...j, state: "pending", attempts: 0, reports: 0 }));
 }
 
 export function select(jobs, only) {
@@ -739,8 +741,9 @@ async function main() {
 
   const started = Date.now();
   // What the verdict holds the run to, taken from the request and the revision, not from the jobs.
-  const groups = o.only ? o.only.split(",") : o.os === "linux" ? [...Object.keys(GATE), "crates", "integration", "lib"] : ["lib"];
-  const targets = testTargets((await sh(["git", "ls-tree", "-r", "--name-only", sha, "src-tauri/tests"])).split("\n"), await sh(["git", "show", `${sha}:src-tauri/Cargo.toml`]));
+  const groups = o.only ? o.only.split(",") : o.os === "linux" ? [...Object.keys(GATE), "crates", "integration", "lib"] : ["integration", "lib"];
+  // Off Linux only what gates on that OS runs, so the Linux run is the one held to every target.
+  const targets = o.os !== "linux" ? [] : testTargets((await sh(["git", "ls-tree", "-r", "--name-only", sha, "src-tauri/tests"])).split("\n"), await sh(["git", "show", `${sha}:src-tauri/Cargo.toml`]));
   const table = { sha, shards: o.shards, groups, targets, jobs };
   let files = 0;
   const record = results => {
