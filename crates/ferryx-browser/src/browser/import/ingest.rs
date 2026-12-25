@@ -104,8 +104,9 @@ fn partial_pid(name: &str) -> Option<u32> {
 
 /// Returns `true` when `pid` may still be running.
 ///
-/// Only definite absence (`ESRCH`, or a value outside Unix's positive `pid_t` range)
-/// returns `false`, so a live peer process's in-progress `.partial` file is never shredded.
+/// Only definite absence returns `false` (Unix: `ESRCH`, or a value outside the positive `pid_t`
+/// range; Windows: no process object, or one that is signaled because it exited), so a live peer
+/// process's in-progress `.partial` file is never shredded.
 #[cfg(unix)]
 fn is_process_alive(pid: u32) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
@@ -125,7 +126,28 @@ fn is_process_alive(pid: u32) -> bool {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn is_process_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+    // SAFETY: returns a handle or null; the handle is closed exactly once below.
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        // SAFETY: reads this thread's last error right after the failed call.
+        return unsafe { GetLastError() } != ERROR_INVALID_PARAMETER;
+    }
+    // SAFETY: the handle is valid until CloseHandle, and a zero timeout never blocks.
+    let exited = unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0;
+    // SAFETY: closes the handle opened above.
+    unsafe { CloseHandle(handle) };
+    !exited
+}
+
+#[cfg(not(any(unix, windows)))]
 fn is_process_alive(_pid: u32) -> bool {
     // Without a cheap synchronous OS liveness probe, leave peer `.partial` files alone
     // rather than risk shredding an active writer.
