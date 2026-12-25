@@ -24,7 +24,7 @@
       "publicPort": 47930,
       "backendPort": 47931
     },
-    "$relayFront": "tailscale-serve: the run adds `tailscale serve --https=<publicPort> http://127.0.0.1:<backendPort>` and turns it off at cleanup, proving the serve config equals its pre-run snapshot. Or {\"kind\":\"tls\",\"cert\":\"<PEM>\",\"key\":\"<PEM>\"}: web-front.mjs serves that certificate itself on relayOrigin's port. binary is the headless daemon (ferryx-cli --daemon, built with --no-default-features --features local-split-qa); the manifest hashes it and uiDist."
+    "$relayFront": "tailscale-serve: the run adds `tailscale serve --https=<publicPort> http://127.0.0.1:<backendPort>` and turns it off at cleanup, proving the serve config equals its pre-run snapshot. Or {\"kind\":\"tls\",\"cert\":\"<PEM>\",\"key\":\"<PEM>\"}: web-front.mjs serves that certificate itself on relayOrigin's port. binary is the headless daemon (ferryx-cli --daemon, built with --no-default-features --features cli-full,local-split-qa); the manifest hashes it and uiDist."
   },
   "hosts": {
     "windows": {
