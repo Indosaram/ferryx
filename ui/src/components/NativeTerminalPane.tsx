@@ -3872,11 +3872,7 @@ export function NativeTerminalPane({
             error: String(error),
             retryCount,
           });
-          const isCancelledRecovery =
-            error instanceof Error && error.message === "Native recovery cancelled";
-          if (!isCancelledRecovery) {
-            reportNativeTerminalIpcFailure("cmd_native_terminal_attach", error);
-          }
+          reportNativeTerminalIpcFailure("cmd_native_terminal_attach", error);
           if (retryCount >= bannerRetryThreshold) {
             setError("Failed to attach native terminal");
           }
