@@ -775,6 +775,22 @@ describe("SupervisorChatSurface", () => {
     expect(screen.getByTestId("chat-stop-error")).toHaveTextContent("could not stop");
   });
 
+  it("keeps staged images with their thread, as the offline refusal says", async () => {
+    const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-a", "Release plan");
+    await seedThread(fake, "thr-b", "Other");
+    render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" threadId="thr-a" offline />);
+    await waitFor(() => expect(screen.getAllByTestId("chat-thread-row")).toHaveLength(2));
+    const open = (id: string) => fireEvent.click(screen.getAllByTestId("chat-thread-row").find((row) => row.dataset.threadId === id)!);
+    const shot = new File(["PNG"], "shot.png", { type: "image/png" });
+    fireEvent.change(screen.getByTestId("chat-composer-file-input"), { target: { files: [shot] } });
+    await screen.findByTestId("chat-composer-attachment");
+    open("thr-b");
+    expect(screen.queryByTestId("chat-composer-attachment")).toBeNull();
+    open("thr-a");
+    expect(screen.getByTestId("chat-composer-attachment")).toHaveTextContent("shot.png");
+  });
+
   it("draws the controls of a compact panel as icons", async () => {
     const fake = createFakeChatTransport();
     await seedThread(fake, "thr-parent", "Release plan");
