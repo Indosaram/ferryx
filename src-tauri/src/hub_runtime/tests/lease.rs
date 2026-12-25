@@ -1300,7 +1300,6 @@ async fn a_failed_move_release_restarts_the_generation_and_a_released_one_does_n
                 async {
                     Some(Generation {
                         tasks: Vec::new(),
-                        mhc_supervisor: None,
                         supervisor: ferryx_hub::supervisor::SupervisorRuntime::new(),
                         installed: Default::default(),
                     })
@@ -1337,7 +1336,6 @@ async fn a_failed_move_starts_no_generation_that_was_not_running() {
         || async {
             Some(Generation {
                 tasks: Vec::new(),
-                mhc_supervisor: None,
                 supervisor: ferryx_hub::supervisor::SupervisorRuntime::new(),
                 installed: Default::default(),
             })

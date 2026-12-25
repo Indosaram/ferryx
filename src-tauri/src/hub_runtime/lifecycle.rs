@@ -1178,7 +1178,6 @@ async fn close_hosted_hub(server: &Arc<DaemonServer>) -> Option<String> {
     set_hosted_state(HostedBot::Unreadable("SUPERVISOR_SWITCHING"));
     holder_link::LINK.note_holder(None);
     let _ = UNSENT_LINES.send_replace(UnsentLines::default());
-    ferryx_hub::meta::mhc_supervisor::clear_installed();
     if let Some((hub, _)) = slot_get(&SUPERVISOR_VIEW) {
         forget_cron_pool();
         install_lease_stop(None);

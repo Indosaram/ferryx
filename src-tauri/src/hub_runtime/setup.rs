@@ -662,51 +662,40 @@ pub(super) async fn ensure_runtime_on_start(pool: ferryx_hub::goals::SqlitePool)
     record_mhc_models(&pool).await;
 }
 
-/// The generation's automatic setup task: on an engine transition to Ready it seeds owner memory
-/// once when the owner opted in and no import finished yet. It waits on the engine's health
-/// channel, never polls, and ends with the generation that spawned it.
+/// How often [`auto_setup`] reads the core's readiness.
+const READINESS_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The generation's automatic setup task: once the supervisor core is available it seeds owner
+/// memory when the owner opted in and no import finished yet, and it ends when that is settled
+/// or with the generation that spawned it.
 pub(super) async fn auto_setup(
-    engine: ferryx_hub::meta::mhc_supervisor::MhcSupervisor,
     pool: ferryx_hub::goals::SqlitePool,
     state: std::sync::Arc<RemoteGatewayState>,
     home: PathBuf,
 ) {
-    let health = engine.subscribe_health();
-    let seeded = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let seed = || {
-        let (pool, state, home) = (pool.clone(), std::sync::Arc::clone(&state), home.clone());
-        let seeded = std::sync::Arc::clone(&seeded);
-        async move {
-            use std::sync::atomic::Ordering;
-            if !seeded.load(Ordering::SeqCst) {
-                // Seeded only once an import ran or had already finished; a skip (no owner
-                // or memory import off at that moment) leaves it to the next Ready or setup run.
-                seeded.store(seed_if_wanted(&pool, &state, home).await, Ordering::SeqCst);
-            }
-        }
-    };
-    on_each_ready(health, seed).await;
+    let ready = || async { ferryx_hub::supervisor::core_agent::status().await.available };
+    let seed = || seed_if_wanted(&pool, &state, home.clone());
+    until_seeded(READINESS_EVERY, ready, seed).await;
 }
 
-/// The loop of [`auto_setup`] over one engine health channel: runs on_ready on every
-/// transition to Ready. Returns when the channel closes.
-async fn on_each_ready<R, Fut>(
-    mut health: tokio::sync::watch::Receiver<SupervisorHealth>,
-    mut on_ready: R,
-) where
-    R: FnMut() -> Fut,
-    Fut: Future<Output = ()>,
+/// The loop of [`auto_setup`]: seeds on every transition of `ready` to true until a seeding
+/// settles. A skip (no owner or memory import off at that moment) is left to the next
+/// transition or setup run.
+async fn until_seeded<R, RF, S, SF>(every: std::time::Duration, mut ready: R, mut seed: S)
+where
+    R: FnMut() -> RF,
+    RF: Future<Output = bool>,
+    S: FnMut() -> SF,
+    SF: Future<Output = bool>,
 {
     let mut was_ready = false;
     loop {
-        let ready = health.borrow_and_update().state == HealthState::Ready;
-        if ready && !was_ready {
-            on_ready().await;
-        }
-        was_ready = ready;
-        if health.changed().await.is_err() {
+        let now = ready().await;
+        if now && !was_ready && seed().await {
             return;
         }
+        was_ready = now;
+        tokio::time::sleep(every).await;
     }
 }
 
@@ -1892,7 +1881,6 @@ mod tests {
         let task = tokio::spawn(std::future::pending::<()>());
         let running = tokio::sync::Mutex::new(Some(Generation {
             tasks: vec![task],
-            mhc_supervisor: None,
             supervisor: ferryx_hub::supervisor::SupervisorRuntime::new(),
             installed: Default::default(),
         }));
@@ -1973,73 +1961,27 @@ mod tests {
         assert_eq!(again["seedDue"], false);
     }
 
-    fn health_in(state: ferryx_hub::meta::mhc_supervisor::HealthState) -> SupervisorHealth {
-        SupervisorHealth {
-            state,
-            ..ready_health()
-        }
-    }
-
-    /// Criterion 1, the upgrade flow: setup ran while no engine was installed (restart
-    /// required); the restarted generation's engine starts and becomes Ready, and the
-    /// generation's setup loop runs its Ready task on that transition, once.
     #[tokio::test]
-    async fn the_generation_runs_its_ready_task_once_when_its_engine_turns_ready() {
-        use ferryx_hub::meta::mhc_supervisor::HealthState;
-        let temp = tempfile::tempdir().unwrap();
-        let pool = ferryx_hub::storage::memory().await.unwrap();
-        ferryx_hub::lanes::state::insert_lane(
-            &pool,
-            "nightly",
-            "Nightly",
-            "lead",
-            "/repo",
-            "file marker",
+    async fn seeding_runs_on_each_availability_transition_until_it_settles() {
+        let readings = std::cell::RefCell::new(std::collections::VecDeque::from([
+            false, true, true, false, true,
+        ]));
+        let runs = std::cell::Cell::new(0);
+        until_seeded(
+            std::time::Duration::ZERO,
+            || {
+                let reading = readings.borrow_mut().pop_front();
+                async move { reading.expect("seeding settled before the readings ran out") }
+            },
+            || {
+                runs.set(runs.get() + 1);
+                let settled = runs.get() == 2;
+                async move { settled }
+            },
         )
-        .await
-        .unwrap();
-        ferryx_hub::supervisor::cutover::note_import(&pool)
-            .await
-            .unwrap();
-        let answer = run_setup_on(
-            &pool,
-            &env_at(&temp.path().join("env")),
-            SetupRunRequest::default(),
-            &SlackOwner::default(),
-            "tester",
-            false,
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(answer["nextAction"], "restart_required");
-
-        let (sender, receiver) = tokio::sync::watch::channel(health_in(HealthState::Stopped));
-        let (ready_tx, mut ready_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-        let task = tokio::spawn(async move {
-            on_each_ready(receiver, || {
-                let ready_tx = ready_tx.clone();
-                async move {
-                    let _ = ready_tx.send(());
-                }
-            })
-            .await;
-        });
-        sender.send(health_in(HealthState::Ready)).unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(10), ready_rx.recv())
-            .await
-            .expect("the Ready transition is handled")
-            .expect("loop alive");
-        // A second Ready reading is not a transition.
-        sender.send(health_in(HealthState::Ready)).unwrap();
-
-        // Ending the generation closes the channel and the loop ends.
-        drop(sender);
-        tokio::time::timeout(std::time::Duration::from_secs(10), task)
-            .await
-            .expect("loop ends with its channel")
-            .unwrap();
-        assert!(ready_rx.try_recv().is_err(), "the Ready task ran once");
+        .await;
+        assert_eq!(runs.get(), 2);
+        assert!(readings.borrow().is_empty());
     }
 
     /// An engine stand-in that answers a teach as the pinned mhc 2026.11.x does: `persisted`.

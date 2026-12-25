@@ -150,9 +150,6 @@ impl Generation {
     /// transport, the dispatcher's fence gate, the Slack turn config and its supervisor runtime as
     /// the requests' one.
     pub(super) async fn end(self) {
-        if let Some(mhc) = &self.mhc_supervisor {
-            mhc.begin_stop();
-        }
         self.supervisor.cancel_generation();
         let cancelled = ferryx_hub::supervisor_chat::cancel::cancel_all_active();
         if !ferryx_hub::supervisor_chat::drain_in_flight_turns(std::time::Duration::from_secs(5))
@@ -191,16 +188,6 @@ impl Generation {
         }
         ferryx_hub::supervisor::SupervisorRuntime::clear_current(self.supervisor.id());
         ferryx_hub::supervisor::core_agent::stop(self.supervisor.id()).await;
-        if let Some(mhc) = self.mhc_supervisor {
-            if tokio::time::timeout(std::time::Duration::from_secs(2), mhc.stop_engine())
-                .await
-                .is_err()
-            {
-                tracing::warn!(
-                    "mhc supervisor engine did not finish stopping within 2s during generation teardown"
-                );
-            }
-        }
     }
 }
 
@@ -793,12 +780,6 @@ pub(super) async fn spawn_generation(
             }
         }
     }
-    // The retained mhc supervisor engine: one owned `mhc --mode rpc --multi-session` stdio host
-    // in `<data>/mhc-supervisor` with role-scoped sessions. Off unless FERRYX_HUB_MHC_SUPERVISOR
-    // in the hub env file turns it on. Hub generations share the one process-wide instance;
-    // each generation supervises it (launch, owned-exit watch, 5s..300s relaunch backoff).
-    // Aborting the generation's tasks (hub stop, handover retirement) closes the engine's stdin
-    // and kills it after a short grace; the next generation's supervise call re-enables it.
     // Upgrade path: an installation that resolves no mhc installs the pinned runtime once in
     // the background; then mhc's resolved models are recorded for the setup status.
     tasks.push(ferryx_foundation::task::spawn(
@@ -812,45 +793,6 @@ pub(super) async fn spawn_generation(
             launch.config.owner_slack_id.clone(),
         )),
     ));
-    // from_env reads the hub env file: off the async runtime threads.
-    let mhc_config =
-        match ferryx_hub::running_bot::spawn_blocking(ferryx_foundation::task::boxed_job(
-            ferryx_hub::meta::mhc_profile::MhcProfileConfig::from_env,
-        ))
-        .await
-        {
-            Ok(config) => config,
-            Err(error) => {
-                tracing::warn!(%error, "the mhc supervisor engine config was not read");
-                None
-            }
-        };
-    let hosted_bot = match super::hosted_state() {
-        super::HostedBot::Bot(_) => Some(bot.clone()),
-        super::HostedBot::Unhosted => None,
-        super::HostedBot::Unreadable(code) => {
-            tracing::warn!(
-                %code,
-                "supervisors.json cannot be read; mhc supervisor engine stays off"
-            );
-            None
-        }
-    };
-    let mhc_supervisor = mhc_config.zip(hosted_bot).map(|(config, bot)| {
-        ferryx_hub::meta::mhc_supervisor::install_with(|| {
-            let bot = bot.clone();
-            let data_dir = ferryx_hub::hub_env::home_dir()
-                .map(|home| ferryx_hub::supervisor_home::supervisor_home_in(&home, &bot))
-                .unwrap_or_else(|| {
-                    ferryx_hub::supervisor_home::supervisor_home_in(std::path::Path::new(""), &bot)
-                });
-            ferryx_hub::meta::mhc_supervisor::MhcSupervisor::new(
-                ferryx_hub::meta::mhc_profile::MhcProfile::new(&data_dir, config)
-                    .with_supervisor_id(bot),
-                std::sync::Arc::new(ferryx_hub::meta::mhc_supervisor::ProcessLauncher::new()),
-            )
-        })
-    });
     // Each conversation scope has exactly one work-tool handler, registered with the router:
     // the app conversation (`AppWorkTools`, independent of Slack), the hub's own events in the
     // system scope (`SystemWorkTools`), and the owner's Telegram, Discord and Slack chats
@@ -910,46 +852,17 @@ pub(super) async fn spawn_generation(
         #[cfg(feature = "hub-slack")]
         router.register(WorkScopeKind::Slack, chats);
     }
-    // Every conversation engine calls the same router: a core turn's tools and, when it is
-    // configured, the mhc engine.
-    let router: std::sync::Arc<dyn ferryx_hub::supervisor::work_call::WorkToolHandler> =
-        std::sync::Arc::new(router);
-    ferryx_hub::supervisor::core_tools::install(std::sync::Arc::clone(&router));
-    if let Some(runtime) = &mhc_supervisor {
-        tracing::info!(cwd = %runtime.profile().cwd().display(), "mhc supervisor engine is configured");
-        // Every engine call (decision, convergence, conversation, ingest) is recorded with its
-        // cause and usage in this hub's `supervisor_model_calls`.
-        runtime.set_work_handler(router, Arc::clone(&supervisor));
-        // An owner message that names a project gets its Project picture, live sessions read
-        // from this computer and the paired hosts.
-        runtime.set_fleet(Arc::new(panel_autonomy::FullFleet {
-            state: Arc::clone(launch.server.remote_state()),
-        }));
-        // Bound with no await since the engine was configured, and before any connector of
-        // this generation starts: a turn always takes this generation's runtime.
-        runtime
-            .set_usage_sink(launch.hub.pool.clone(), Arc::clone(&supervisor))
-            .await;
-        // What keeps the lead awake: an open lane, an open owner question, a waking message
-        // nobody consumed. With nothing outstanding the lead sleeps after five idle minutes and
-        // the next message relaunches it into the same sessions.
-        runtime.set_lead_activity(std::sync::Arc::new(
-            ferryx_hub::meta::mhc_supervisor::SqliteLeadActivity::new(launch.hub.pool.clone()),
-        ));
-        tasks.push(ferryx_foundation::task::spawn(
-            ferryx_hub::running_bot::carry(runtime.clone().supervise()),
-        ));
-        // Owner memory seeding runs as this generation's task: only on
-        // the lease holder, and a stand-down ends them with the generation.
-        tasks.push(ferryx_foundation::task::spawn(
-            ferryx_hub::running_bot::carry(setup::auto_setup(
-                runtime.clone(),
-                launch.hub.pool.clone(),
-                Arc::clone(launch.server.remote_state()),
-                home_dir(),
-            )),
-        ));
-    }
+    // Every core turn's tools call this one router.
+    ferryx_hub::supervisor::core_tools::install(std::sync::Arc::new(router));
+    // Owner memory seeding runs as this generation's task: only on
+    // the lease holder, and a stand-down ends it with the generation.
+    tasks.push(ferryx_foundation::task::spawn(
+        ferryx_hub::running_bot::carry(setup::auto_setup(
+            launch.hub.pool.clone(),
+            Arc::clone(launch.server.remote_state()),
+            home_dir(),
+        )),
+    ));
     // Owner memory is kept up as this generation's task, whatever core runs: the retired
     // engine's memory is imported once, the agent-memory mirror and the digest run hourly.
     let (pool, pass_bot) = (launch.hub.pool.clone(), bot.clone());
@@ -1433,7 +1346,6 @@ pub(super) async fn spawn_generation(
     }
     Generation {
         tasks,
-        mhc_supervisor,
         supervisor,
         installed,
     }

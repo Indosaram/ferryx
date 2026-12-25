@@ -310,7 +310,6 @@ async fn one_telegram_poller_runs_per_generation_and_none_without_a_token() {
         ));
         let running = Generation {
             tasks: vec![poller],
-            mhc_supervisor: None,
             supervisor: ferryx_hub::supervisor::SupervisorRuntime::new(),
             installed: Default::default(),
         };

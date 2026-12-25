@@ -411,7 +411,6 @@ struct HubLaunch {
 
 struct Generation {
     tasks: Vec<tokio::task::JoinHandle<()>>,
-    mhc_supervisor: Option<ferryx_hub::meta::mhc_supervisor::MhcSupervisor>,
     /// This generation's supervisor state ([`ferryx_hub::supervisor::SupervisorRuntime`]):
     /// every task above acts in it, and none of it reaches the next generation.
     supervisor: Arc<ferryx_hub::supervisor::SupervisorRuntime>,

@@ -92,23 +92,25 @@ impl From<ferryx_hub::goals::GoalError> for SupervisorEngineError {
     }
 }
 
-/// The engine side of [`supervisor_engine`]: the installed engine's snapshot, and for
+/// The engine side of [`supervisor_engine`]: the supervisor core's readiness, and for
 /// `Assess` one structured judgment through the supervisor judge, which records its
 /// `judge_calls` row in `pool` (an assessment without the hub pool is refused, never left
-/// unrecorded). Only the installed mhc engine answers; with none installed the action is
+/// unrecorded). Only the running core answers; with none running the action is
 /// `MHC_NOT_RUNNING` and no other model is asked. Nothing is written to goals or dispatches
 /// and nothing is typed into a pane.
 pub(super) async fn engine_view(
-    installed: Option<ferryx_hub::meta::mhc_supervisor::MhcSupervisor>,
+    installed: Option<Arc<ferryx_hub::supervisor::core_agent::AgentCore>>,
     pool: Option<ferryx_hub::goals::SqlitePool>,
     control: Option<Arc<dyn AgentControl>>,
     action: crate::daemon::protocol::SupervisorEngineAction,
 ) -> Result<Value, SupervisorEngineError> {
     use crate::daemon::protocol::SupervisorEngineAction as Action;
-    let Some(supervisor) = installed else {
+    use ferryx_hub::supervisor::core_agent::SupervisorCore;
+    use ferryx_hub::supervisor::core_model::{CoreModel, JUDGE_DEADLINE};
+    let Some(core) = installed else {
         return Err(SupervisorEngineError::Fault(
             ferryx_hub::meta::mhc_fault::SupervisorFault::not_running(
-                "no mhc supervisor engine is installed in this daemon",
+                "the supervisor core is not running in this daemon",
             ),
         ));
     };
@@ -118,7 +120,7 @@ pub(super) async fn engine_view(
             let pool = pool.ok_or(SupervisorEngineError::Unavailable)?;
             let judge =
                 ferryx_hub::judge::Judge::from_config(ferryx_hub::judge::typesafe_from_env())
-                    .with_fallback(Arc::new(supervisor.model()))
+                    .with_fallback(Arc::new(CoreModel::new(core.clone(), JUDGE_DEADLINE)))
                     .with_pool(pool);
             let reply = ferryx_hub::usage::with_cause(
                 ferryx_hub::usage::CallCause::new("owner_probe"),
@@ -139,12 +141,16 @@ pub(super) async fn engine_view(
             let control = control.ok_or(SupervisorEngineError::Unavailable)?;
             let judge =
                 ferryx_hub::judge::Judge::from_config(ferryx_hub::judge::typesafe_from_env())
-                    .with_fallback(Arc::new(supervisor.model()))
+                    .with_fallback(Arc::new(CoreModel::new(core.clone(), JUDGE_DEADLINE)))
                     .with_pool(pool.clone());
             Some(assess_goal(&pool, &judge, control.as_ref(), &goal_id).await?)
         }
     };
-    let mut view = json!({ "engine": supervisor.engine_snapshot().await });
+    let status = core
+        .readiness()
+        .await
+        .map_err(|error| SupervisorEngineError::Judge(error.to_string()))?;
+    let mut view = json!({ "engine": status });
     if let (Some(assessment), Some(fields)) = (assessment, view.as_object_mut()) {
         fields.insert("assessment".into(), assessment);
     }
@@ -190,7 +196,7 @@ pub(super) async fn assess_goal(
     }))
 }
 
-/// Reads the retained mhc supervisor engine or asks it for one structured judgment, and adds
+/// Reads the supervisor core's readiness or asks it for one structured judgment, and adds
 /// the supervisor's recent pane input (`actions`, as in [`supervisor_snapshot`]) so a caller
 /// can see that nothing was typed. `hubOpen` says whether the hub database is open, which an
 /// assessment needs to record its `judge_calls` row. `supervisorIdentities` are the hub's
@@ -210,10 +216,10 @@ pub async fn supervisor_engine(
         action,
         crate::daemon::protocol::SupervisorEngineAction::Status
     );
-    // engine_view refuses first (MHC_NOT_RUNNING) when no engine is installed, so the identity
+    // engine_view refuses first (MHC_NOT_RUNNING) when no core is running, so the identity
     // rows are read only for a view that is returned.
     let mut view = engine_view(
-        ferryx_hub::meta::mhc_supervisor::installed().filter(|_| admitted_is_hosted()),
+        ferryx_hub::supervisor::core_agent::installed().filter(|_| admitted_is_hosted()),
         pool.clone(),
         control,
         action,
