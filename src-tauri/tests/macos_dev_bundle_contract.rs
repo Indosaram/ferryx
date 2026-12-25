@@ -85,12 +85,28 @@ fn development_runner_synthesizes_missing_dev_info_plist() {
 
 #[test]
 fn development_runner_rewrites_dev_plist_missing_the_ats_exception() {
-    // A target/ assembled before the ATS exception keeps its old plist unless the runner also
-    // rewrites a plist that lacks the key; dev then fails every plain-http page with `ats`.
+    // A target/ assembled before the ATS exception keeps its old plist unless the runner rewrites
+    // it; dev then fails every plain-http page with `ats`. The runner looks for a key added after
+    // the exception, so a plist that old lacks it too.
     assert!(
         DEV_RUNNER.contains(
-            "if [[ ! -f \"$DEV_PLIST\" ]] || ! grep -q '<key>NSAllowsArbitraryLoadsInWebContent</key>' \"$DEV_PLIST\"; then"
+            "if [[ ! -f \"$DEV_PLIST\" ]] || ! grep -q '<key>NSCalendarsFullAccessUsageDescription</key>' \"$DEV_PLIST\"; then"
         ),
-        "an existing dev plist without NSAllowsArbitraryLoadsInWebContent must be regenerated"
+        "an existing dev plist from before the ATS exception must be regenerated"
+    );
+    let synthesized = DEV_RUNNER
+        .split_once("cat > \"$DEV_PLIST\" <<'PLIST'\n")
+        .and_then(|(_, rest)| rest.split_once("\nPLIST\n"))
+        .map(|(plist, _)| plist)
+        .expect("the runner writes the dev plist from a heredoc");
+    assert!(
+        synthesized.contains("<key>NSCalendarsFullAccessUsageDescription</key>"),
+        "the rewritten plist must hold the key the runner looks for"
+    );
+    assert!(
+        synthesized.contains(
+            "<key>NSAppTransportSecurity</key><dict><key>NSAllowsArbitraryLoadsInWebContent</key><true/></dict>"
+        ),
+        "the rewritten plist must carry the ATS exception"
     );
 }
