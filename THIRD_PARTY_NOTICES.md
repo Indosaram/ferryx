@@ -3,6 +3,8 @@
 This file covers third-party components that Ferryx ships as separate files or absorbed source
 trees. Rust and JavaScript dependencies compiled into the app are listed in the CycloneDX SBOMs
 attached to every release (see `docs/releases/LOCAL_RELEASE_RUNBOOK.md`, "Release provenance").
+Desktop installs carry this file and the abseil-cpp license in `Ferryx.app/Contents/Resources/legal/`
+(macOS), `usr/lib/Ferryx/legal/` (deb and AppImage) or `legal/` next to `ferryx.exe` (Windows).
 
 ## FFmpeg (remote desktop builds only)
 
@@ -95,7 +97,8 @@ microphone) statically link Google's WebRTC AudioProcessing module (AEC3) and ab
 - abseil-cpp 20240722.0, Apache License 2.0, downloaded at build time by meson's wrap from
   github.com/abseil/abseil-cpp with the wrapdb.mesonbuild.com patch (both pinned by sha256 in the
   bundled meson wrap file). The full license text is in
-  `docs/legal/third-party/abseil-cpp-20240722.0-LICENSE.txt`; abseil ships no NOTICE file.
+  `docs/legal/third-party/abseil-cpp-20240722.0-LICENSE.txt` in the source tree and next to this
+  file in an installed app; abseil ships no NOTICE file.
 
 License of the Rust bindings and of WebRTC AudioProcessing:
 

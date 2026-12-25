@@ -846,6 +846,8 @@ function parseBuildResult(stdout) {
  * FFMPEG_DIR at that prefix, which overrides the dev SDK path in .cargo/config.toml.
  */
 export const FFMPEG_PAYLOAD_REL = "src-tauri/resources/ffmpeg/payload";
+/** License notices tauri.conf.json bundles under `legal/` in the resource directory. */
+const LEGAL_NOTICES = ["THIRD_PARTY_NOTICES.md", "abseil-cpp-20240722.0-LICENSE.txt"];
 
 /**
  * Linux FFmpeg prelude: builds (or reuses a cached) LGPL FFmpeg prefix with
@@ -1165,7 +1167,7 @@ export function createLinuxBuildScript({ workspaceDir, plan, hostConfig, env = p
   const ffmpegBundleCheck = `deb_listing="$(dpkg-deb -c "${"${debs[0]}"}")"
 grep 'usr/lib/Ferryx/ffmpeg/libavcodec\\.so\\.' <<<"$deb_listing" >/dev/null
 grep 'usr/lib/Ferryx/ffmpeg-legal/build-receipt\\.txt' <<<"$deb_listing" >/dev/null
-`;
+${LEGAL_NOTICES.map((name) => `grep -F 'usr/lib/Ferryx/legal/${name}' <<<"$deb_listing" >/dev/null\n`).join("")}`;
   return `set -euo pipefail
 umask 077
 ${pathPrefix}workspace=${quoteSh(workspaceDir)}
@@ -1763,6 +1765,12 @@ export function finalizeMacosBundle({
         "Put the signed package in src-tauri/resources/drivers/macos/signed (scripts/drivers/build-macos-mic.sh) " +
         "and rebuild the app",
     );
+  }
+  for (const name of LEGAL_NOTICES) {
+    const notice = join(appPath, "Contents", "Resources", "legal", name);
+    if (isDistributable && !existsSync(notice)) {
+      throw new Error(`Refusing to produce a macOS release without its license notices: ${notice} is missing; rebuild the app`);
+    }
   }
 
   // Re-sign inside-out: the loose Mach-O files, the nested helper bundles, and finally the outer

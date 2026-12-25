@@ -458,9 +458,12 @@ bun scripts/stage-ffmpeg.mjs --target x86_64-unknown-linux-gnu --prefix "$PWD/.f
 bun scripts/stage-ffmpeg.mjs --target <triple> --check
 ```
 
-**LGPL obligations per release.** Ship `THIRD_PARTY_NOTICES.md` with the release notes, and
-attach the corresponding FFmpeg source to the GitHub release: the tarball named in `pin.json`
-`source.url` (sha256 `source.sha256`); it is the source of all three platforms. Every bundle
+**License obligations per release.** Every desktop package installs `THIRD_PARTY_NOTICES.md` and the
+abseil license under `legal/` (`bundle.resources` in `src-tauri/tauri.conf.json`,
+`scripts/build-msix.ps1` for the MSIX); the release stops when the macOS app, the `.deb` or the MSIX
+lacks one. The CLI archives do not carry them, so also ship `THIRD_PARTY_NOTICES.md` with the release
+notes, and attach the corresponding FFmpeg source to the GitHub release: the tarball named in
+`pin.json` `source.url` (sha256 `source.sha256`); it is the source of all three platforms. Every bundle
 already carries `ffmpeg-legal/build-receipt.txt` (exact configure flags) and `SOURCE.txt` (source
 location and written offer). Never enable `--enable-gpl`, `--enable-nonfree` or
 `--enable-libopenh264`: the stage step refuses it. To move FFmpeg, update `ffmpeg_version` and

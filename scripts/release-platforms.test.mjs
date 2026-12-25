@@ -1484,7 +1484,7 @@ fi
     chmodSync(join(binDir, "sha256sum"), 0o755);
     writeFileSync(
       join(binDir, "dpkg-deb"),
-      "#!/usr/bin/env bash\nprintf '%s\\n' './usr/lib/Ferryx/ffmpeg/libavcodec.so.63' './usr/lib/Ferryx/ffmpeg-legal/build-receipt.txt'\n",
+      "#!/usr/bin/env bash\nprintf '%s\\n' './usr/lib/Ferryx/ffmpeg/libavcodec.so.63' './usr/lib/Ferryx/ffmpeg-legal/build-receipt.txt' './usr/lib/Ferryx/legal/THIRD_PARTY_NOTICES.md' './usr/lib/Ferryx/legal/abseil-cpp-20240722.0-LICENSE.txt'\n",
     );
     chmodSync(join(binDir, "dpkg-deb"), 0o755);
 
@@ -1612,6 +1612,9 @@ function createMacFinalizeFixture(tmp, { notaryStatus = "Accepted", micDriver = 
     mkdirSync(driver, { recursive: true });
     writeFileSync(join(driver, "FerryxMic"), "macho:mic");
   }
+  const legalDir = join(appPath, "Contents", "Resources", "legal");
+  mkdirSync(legalDir, { recursive: true });
+  for (const name of ["THIRD_PARTY_NOTICES.md", "abseil-cpp-20240722.0-LICENSE.txt"]) writeFileSync(join(legalDir, name), "text:notice");
 
   const dmgDir = join(tmp, "bundle", "dmg");
   mkdirSync(dmgDir, { recursive: true });
@@ -2195,6 +2198,9 @@ test("remote builders: every release builds, stages and checks the LGPL FFmpeg p
   assert.ok(linux.indexOf("--check") < linux.indexOf("bun tauri build"), "payload check precedes the build");
   assert.match(linux, /dpkg-deb -c /);
   assert.match(linux, /grep 'usr\/lib\/Ferryx\/ffmpeg\/libavcodec/);
+  for (const name of ["THIRD_PARTY_NOTICES.md", "abseil-cpp-20240722.0-LICENSE.txt"]) {
+    assert.ok(linux.includes(`grep -F 'usr/lib/Ferryx/legal/${name}' <<<"$deb_listing" >/dev/null\n`), `the .deb must carry ${name}`);
+  }
   assert.match(linux, /'\/srv\/rel\/ffmpeg-cache'/);
 
   const windows = createWindowsBuildScript(args);
@@ -2325,6 +2331,32 @@ test("finalizeMacosBundle: a Developer ID release without the mic driver fails b
     finalizeMacosBundle({ ...args, signingIdentity: null });
   } finally {
     rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("finalizeMacosBundle: a Developer ID release without a license notice fails before signing", () => {
+  for (const name of ["THIRD_PARTY_NOTICES.md", "abseil-cpp-20240722.0-LICENSE.txt"]) {
+    const tmp = mkdtempSync(join(tmpdir(), "ferryx-notices-required-"));
+    try {
+      const fixture = createMacFinalizeFixture(tmp);
+      rmSync(join(fixture.appPath, "Contents", "Resources", "legal", name));
+      assert.throws(
+        () =>
+          finalizeMacosBundle({
+            appPath: fixture.appPath,
+            dmgPath: null,
+            workspaceDir: fixture.workspaceDir,
+            signingIdentity: "Developer ID Application: Indo Yoon (5DUM8WPB4C)",
+            notaryProfile: "FerryxNotary",
+            approveNotarization: true,
+            exec: fixture.exec,
+          }),
+        (error) => error.message.includes("without its license notices") && error.message.includes(name),
+      );
+      assert.deepEqual(fixture.calls, [], "nothing is signed or submitted");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   }
 });
 

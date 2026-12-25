@@ -284,6 +284,16 @@ try {
 
     # Match tauri.conf.json resource destinations; never depend on caller CWD.
     $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
+    # License notices of the code linked into ferryx.exe (WebRTC, abseil) -> legal/.
+    New-Item -ItemType Directory -Path (Join-Path $stagingDir "legal") | Out-Null
+    foreach ($notice in @("THIRD_PARTY_NOTICES.md", "docs/legal/third-party/abseil-cpp-20240722.0-LICENSE.txt")) {
+        $noticeSource = Join-Path $repoRoot $notice
+        if (-not (Test-Path -LiteralPath $noticeSource -PathType Leaf)) {
+            throw "ERROR: License notice missing: $noticeSource"
+        }
+        Copy-Item -LiteralPath $noticeSource -Destination (Join-Path $stagingDir "legal")
+    }
+
     # The bundled Chromium engine payload (browser-engine-automation T1), as tauri.conf.json's
     # bundle resources lay it out: src-tauri/resources/browser-engine/payload -> browser-engine/.
     # The Windows package carries windows-x86_64 only; the release pipeline stages it with

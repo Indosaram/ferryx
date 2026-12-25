@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -150,6 +150,16 @@ test("build-msix.ps1: validates packaged MSIX manifest identity (Name, Version, 
     /ProcessorArchitecture.*x64|x64.*ProcessorArchitecture/i,
     "Script must validate Identity ProcessorArchitecture is x64 in the packaged manifest",
   );
+});
+
+test("build-msix.ps1: ships every license notice the Tauri bundles ship", () => {
+  const { resources } = JSON.parse(readFileSync(resolve(__dirname, "../src-tauri/tauri.conf.json"), "utf8")).bundle;
+  const notices = Object.entries(resources).filter(([, target]) => target.startsWith("legal/"));
+  assert.deepEqual(notices.map(([, target]) => target).sort(), ["legal/THIRD_PARTY_NOTICES.md", "legal/abseil-cpp-20240722.0-LICENSE.txt"]);
+  for (const [source] of notices) {
+    assert.ok(existsSync(resolve(__dirname, "../src-tauri", source)), `${source} exists`);
+    assert.ok(scriptContent.includes(`"${source.replace("../", "")}"`), `build-msix.ps1 copies ${source}`);
+  }
 });
 
 test("build-msix.ps1: stages the verified mhc + bun under mhc/<triple> only with -BundleMhc", () => {
