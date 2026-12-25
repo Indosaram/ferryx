@@ -1385,7 +1385,7 @@ async fn release_target(
     // instruction queued again.
     let waiting_plan: bool = !pending.is_empty()
         && matches!(latest.as_deref(), Some("ready" | "superseded" | "released"))
-        && sqlx::query_scalar(
+        && sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM supervisor_goal_parts
               WHERE child_goal_id = ?1 OR parent_goal_id = ?1)",
         )
