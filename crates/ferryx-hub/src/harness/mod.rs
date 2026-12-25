@@ -101,6 +101,9 @@ pub struct HarnessProfile {
 pub struct HarnessView {
     pub id: String,
     pub name: String,
+    /// What the harness host calls the harness this profile runs; the profile's own name for a
+    /// custom command.
+    pub label: String,
     pub kind: HarnessKind,
     pub command: String,
     pub args: Vec<String>,
@@ -110,6 +113,8 @@ pub struct HarnessView {
     pub models: Vec<HarnessModel>,
     pub byok: ByokStatus,
     pub permission_mode: PermissionMode,
+    /// The permission modes the harness takes; empty when the host does not say.
+    pub permission_modes: Vec<PermissionMode>,
     pub enabled: bool,
     pub available: bool,
     pub created_at: String,
@@ -160,7 +165,32 @@ impl HarnessProfile {
         }
     }
 
-    fn view(&self, available: bool, models: Vec<HarnessModel>) -> HarnessView {
+    fn view(
+        &self,
+        available: bool,
+        models: Vec<HarnessModel>,
+        info: Option<&HarnessInfo>,
+    ) -> HarnessView {
+        let label = match (&self.kind, info) {
+            (HarnessKind::Custom, _) => self.name.clone(),
+            (_, Some(info)) => info.label.clone(),
+            (kind, None) => kind.as_str().to_owned(),
+        };
+        let permission_modes = info.map_or_else(Vec::new, |info| {
+            [
+                PermissionMode::Supervised,
+                PermissionMode::Auto,
+                PermissionMode::Plan,
+                PermissionMode::FullAccess,
+            ]
+            .into_iter()
+            .filter(|mode| {
+                self.kind
+                    .preset(*mode)
+                    .is_some_and(|preset| info.permissions.contains(&preset))
+            })
+            .collect()
+        });
         HarnessView {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -171,6 +201,8 @@ impl HarnessProfile {
             models,
             byok: self.byok(),
             permission_mode: self.permission_mode,
+            permission_modes,
+            label,
             enabled: self.enabled,
             available,
             created_at: self.created_at.clone(),
@@ -190,8 +222,24 @@ pub async fn views(profiles: Vec<HarnessProfile>) -> Result<Vec<HarnessView>> {
         }
     }
     let mut catalogs: HashMap<String, Vec<HarnessModel>> = HashMap::new();
+    let core_harness = match &core {
+        Some(core) => core
+            .readiness()
+            .await
+            .inspect_err(|error| tracing::warn!(%error, "the core's readiness was not read"))
+            .ok(),
+        None => None,
+    };
     let mut views = Vec::with_capacity(profiles.len());
     for profile in profiles {
+        let harness = if profile.kind.is_core() {
+            core_harness
+                .as_ref()
+                .and_then(|status| status.harness.as_deref())
+        } else {
+            Some(profile.kind.as_str())
+        };
+        let info = listed.iter().find(|info| Some(info.id.as_str()) == harness);
         let (available, models) = match (&profile.kind, &core) {
             (kind, _) if kind.one_shot().is_some() => {
                 let command = profile.command.clone();
@@ -202,15 +250,12 @@ pub async fn views(profiles: Vec<HarnessProfile>) -> Result<Vec<HarnessView>> {
                 (found, Vec::new())
             }
             (_, None) => (false, Vec::new()),
-            (kind, Some(core)) if kind.is_core() => match core.readiness().await {
-                Ok(status) => (status.available, core_models(core.as_ref()).await),
-                Err(error) => {
-                    tracing::warn!(%error, "the core's readiness was not read");
-                    (false, Vec::new())
-                }
+            (kind, Some(core)) if kind.is_core() => match &core_harness {
+                Some(status) => (status.available, core_models(core.as_ref()).await),
+                None => (false, Vec::new()),
             },
             (HarnessKind::Registered(id), Some(core)) => {
-                match listed.iter().find(|info| info.id == *id) {
+                match info {
                     Some(info) if info.available => {
                         if !catalogs.contains_key(id) {
                             let models = core.host().catalog(id).await;
@@ -226,7 +271,7 @@ pub async fn views(profiles: Vec<HarnessProfile>) -> Result<Vec<HarnessView>> {
                 }
             }
         };
-        views.push(profile.view(available, models));
+        views.push(profile.view(available, models, info));
     }
     Ok(views)
 }
@@ -1063,7 +1108,8 @@ pub async fn execute_turn_with_control(
         .or_else(|| profile.default_model.clone());
     let effective_permission = req.permission_override.unwrap_or(profile.permission_mode);
     if !req.images.is_empty() {
-        host_turn::check_images(&profile.kind).await?;
+        let host = core_agent::installed().map(|core| core.host());
+        host_turn::check_images(host, &profile.kind).await?;
     }
     let byok = profile.byok();
     let stamp = RuntimeStamp {
@@ -1143,7 +1189,11 @@ pub async fn execute_turn_with_control(
             .await
         }
         kind => {
+            let core = core_agent::installed().ok_or_else(core_stopped)?;
             let turn = host_turn::HostTurn {
+                host: core.host(),
+                cwd: core.cwd(),
+                idle: host_turn::ANSWER_IDLE,
                 kind,
                 req: &req,
                 model: effective_model.clone(),

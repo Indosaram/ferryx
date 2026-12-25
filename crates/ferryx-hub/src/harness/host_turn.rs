@@ -1,10 +1,13 @@
 //! A chat turn of a profile on a registered harness: one new thread per turn, closed when the
 //! turn ends. The conversation so far arrives in the request's system context.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use tokio::sync::watch;
+use serde_json::{json, Value};
+use tokio::sync::{mpsc, watch};
 
 use super::core_turn::Forward;
 use super::{
@@ -12,14 +15,77 @@ use super::{
     HarnessStreamEvent, HarnessTurnRequest, PermissionMode,
 };
 use crate::error::{HubError, Result};
-use crate::supervisor::core_agent;
+use crate::supervisor::core_agent::question_text;
+use crate::supervisor::fap_host::CoreHost;
 use crate::supervisor::orchestration::{RunEnd, RunEvent, RunRequest};
 use crate::supervisor_chat::cancel::TurnCancelHandle;
 
-/// The error code of a turn whose harness stopped to ask something a chat turn cannot answer.
-const NEEDS_ANSWER: &str = "HARNESS_NEEDS_ANSWER";
+/// How long a thread waiting for the owner's answer is kept.
+pub(super) const ANSWER_IDLE: Duration = Duration::from_secs(30 * 60);
+
+/// A thread that asked a question, with the stream its turn goes on in once answered.
+struct Parked {
+    id: String,
+    thread: String,
+    request_id: String,
+    prompt: Value,
+    events: mpsc::Receiver<RunEvent>,
+}
+
+/// Parked threads by chat thread and harness.
+static PARKED: crate::running_bot::BotSlot<HashMap<String, Parked>> =
+    crate::running_bot::BotSlot::new();
+
+async fn close(host: &dyn CoreHost, thread: &str) {
+    if let Err(error) = host.close(thread).await {
+        tracing::warn!(%error, thread, "a chat turn's thread was not closed");
+    }
+}
+
+/// Keeps `parked` for the next message, and closes it if none comes within `idle`.
+fn park(host: Arc<dyn CoreHost>, key: String, parked: Parked, idle: Duration) {
+    let id = parked.id.clone();
+    PARKED.with(|map| map.insert(key.clone(), parked));
+    crate::running_bot::spawn(async move {
+        tokio::time::sleep(idle).await;
+        let expired = PARKED.with(|map| {
+            map.get(&key)
+                .is_some_and(|parked| parked.id == id)
+                .then(|| map.remove(&key))
+                .flatten()
+        });
+        if let Some(parked) = expired {
+            close(host.as_ref(), &parked.thread).await;
+        }
+    });
+}
+
+/// The owner's message as the answer: the option it names, else its text.
+fn answer(prompt: &Value, message: &str) -> Value {
+    let said = message.trim();
+    let option = prompt["options"].as_array().into_iter().flatten().find(|option| {
+        ["label", "name", "optionId", "id"]
+            .iter()
+            .filter_map(|key| option[*key].as_str())
+            .chain(option.as_str())
+            .any(|name| name.eq_ignore_ascii_case(said))
+    });
+    match option.and_then(|option| {
+        option["optionId"]
+            .as_str()
+            .or_else(|| option["id"].as_str())
+            .or_else(|| option.as_str())
+    }) {
+        Some(id) => json!({ "optionId": id }),
+        None => json!(said),
+    }
+}
 
 pub(super) struct HostTurn<'a> {
+    pub host: Arc<dyn CoreHost>,
+    /// The folder of a turn with no workspace.
+    pub cwd: &'a str,
+    pub idle: Duration,
     pub kind: &'a HarnessKind,
     pub req: &'a HarnessTurnRequest,
     pub model: Option<String>,
@@ -29,14 +95,13 @@ pub(super) struct HostTurn<'a> {
 }
 
 /// Refuses images for a profile whose harness does not take them.
-pub(super) async fn check_images(kind: &HarnessKind) -> Result<()> {
+pub(super) async fn check_images(host: Option<Arc<dyn CoreHost>>, kind: &HarnessKind) -> Result<()> {
     // The core answers for what its own harness takes.
     if kind.is_core() {
         return Ok(());
     }
     if let HarnessKind::Registered(id) = kind {
-        let core = core_agent::installed().ok_or_else(core_stopped)?;
-        let listed = core.host().listing().await?;
+        let listed = host.ok_or_else(core_stopped)?.listing().await?;
         if listed.iter().any(|info| info.id == *id && info.images) {
             return Ok(());
         }
@@ -65,10 +130,25 @@ pub(super) async fn execute(
     mut generation_cancel: watch::Receiver<bool>,
     on_event: Arc<dyn Fn(HarnessStreamEvent) + Send + Sync>,
 ) -> Result<CliExecutionOutcome> {
-    let core = core_agent::installed().ok_or_else(core_stopped)?;
-    let host = core.host();
+    let host = turn.host.clone();
     let req = turn.req;
     let harness = turn.kind.as_str();
+    let key = format!("{}\n{harness}", req.thread_id);
+    let waiting = PARKED.with(|map| map.contains_key(&key));
+    if waiting && !turn.images.is_empty() {
+        return Err(HubError::message("an answer to a question cannot carry images"));
+    }
+    let deadline = tokio::time::Instant::now() + req.timeout;
+    let (mut events, mut thread) = match PARKED.with(|map| map.remove(&key)) {
+        Some(parked) => {
+            let said = answer(&parked.prompt, &req.prompt);
+            if let Err(error) = host.answer(&parked.thread, &parked.request_id, said).await {
+                close(host.as_ref(), &parked.thread).await;
+                return Err(error);
+            }
+            (parked.events, Some(parked.thread))
+        }
+        None => {
     let model = match turn.model {
         Some(model) => Some(model),
         None => host.default_model(harness).await,
@@ -77,7 +157,6 @@ pub(super) async fn execute(
         Some(context) if !context.trim().is_empty() => format!("{context}\n\n{}", req.prompt),
         _ => req.prompt.clone(),
     };
-    let deadline = tokio::time::Instant::now() + req.timeout;
     let mut events = host
         .run(RunRequest {
             run_id: req.turn_id.clone(),
@@ -86,7 +165,7 @@ pub(super) async fn execute(
             cwd: req
                 .workspace_path
                 .clone()
-                .unwrap_or_else(|| core.cwd().to_owned()),
+                .unwrap_or_else(|| turn.cwd.to_owned()),
             prompt,
             thread: None,
             image_paths: turn
@@ -99,6 +178,9 @@ pub(super) async fn execute(
             effort: req.effort_override.clone(),
         })
         .await?;
+            (events, None)
+        }
+    };
     let mut forward = Forward {
         on_event,
         text: String::new(),
@@ -112,14 +194,18 @@ pub(super) async fn execute(
     };
     tokio::pin!(stopped);
     // The thread id is the first event, so a stopped turn always has a thread to close.
-    let thread = match events.recv().await {
-        Some(RunEvent::Started { thread }) => thread,
-        _ => {
-            return Err(HubError::message(format!(
-                "harness '{harness}' did not start a thread"
-            )));
-        }
+    if thread.is_none() {
+        thread = match events.recv().await {
+            Some(RunEvent::Started { thread }) => Some(thread),
+            _ => None,
+        };
+    }
+    let Some(thread) = thread else {
+        return Err(HubError::message(format!(
+            "harness '{harness}' did not start a thread"
+        )));
     };
+    let mut asked = None;
     // `None` once the owner or the hub stopped the turn.
     let outcome: Option<Result<String>> = loop {
         let event = tokio::select! {
@@ -142,11 +228,10 @@ pub(super) async fn execute(
                     )))),
                 };
             }
-            Some(RunEvent::NeedsAnswer { prompt, .. }) => {
-                break Some(Err(HubError::Agent {
-                    code: NEEDS_ANSWER,
-                    message: format!("harness '{harness}' asked for an answer: {prompt}"),
-                }));
+            Some(RunEvent::NeedsAnswer { request_id, prompt }) => {
+                let text = question_text(&prompt);
+                asked = Some((request_id, prompt));
+                break Some(Ok(text));
             }
             Some(event) => forward.take(event),
             None => {
@@ -156,9 +241,19 @@ pub(super) async fn execute(
             }
         }
     };
-    // Closing also stops a turn that is still running.
-    if let Err(error) = host.close(&thread).await {
-        tracing::warn!(%error, thread, "a chat turn's thread was not closed");
+    match asked {
+        Some((request_id, prompt)) => {
+            let parked = Parked {
+                id: req.turn_id.clone(),
+                thread,
+                request_id,
+                prompt,
+                events,
+            };
+            park(host, key, parked, turn.idle);
+        }
+        // Closing also stops a turn that is still running.
+        None => close(host.as_ref(), &thread).await,
     }
     let tool_calls = forward.tool_calls();
     match outcome {
@@ -174,3 +269,7 @@ pub(super) async fn execute(
         }),
     }
 }
+
+#[cfg(test)]
+#[path = "host_turn/tests.rs"]
+mod tests;

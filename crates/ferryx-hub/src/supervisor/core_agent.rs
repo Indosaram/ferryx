@@ -791,7 +791,7 @@ fn stopped(reason: impl std::fmt::Display) -> HubError {
 }
 
 /// A harness's question as the owner reads it in a chat.
-fn question_text(prompt: &Value) -> String {
+pub(crate) fn question_text(prompt: &Value) -> String {
     let mut out = ["title", "message", "question"]
         .iter()
         .find_map(|key| prompt[*key].as_str())
