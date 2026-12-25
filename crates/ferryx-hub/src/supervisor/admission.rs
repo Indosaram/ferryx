@@ -25,7 +25,7 @@
 //! from the durable ready intent by the dispatcher's rescan.
 use std::collections::BTreeSet;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sqlx::SqlitePool;
 
 use super::dispatcher::{OWNER_APPROVAL_REQUIRED, TURN_LIMIT};
@@ -153,6 +153,12 @@ impl From<sqlx::Error> for AdmissionError {
 impl From<GoalError> for AdmissionError {
     fn from(error: GoalError) -> Self {
         AdmissionError::Store(SupervisorError::Goal(error))
+    }
+}
+
+impl From<ferryx_hub_proto::ProtoError> for AdmissionError {
+    fn from(error: ferryx_hub_proto::ProtoError) -> Self {
+        AdmissionError::Store(SupervisorError::Goal(error.into()))
     }
 }
 

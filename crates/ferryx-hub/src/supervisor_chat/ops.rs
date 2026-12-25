@@ -36,12 +36,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
-use super::{CreateThreadInput, SendTurnInput, ThreadListQuery};
 use crate::error::HubError;
-use crate::harness::{self, HarnessUpsert, PermissionMode};
+use crate::harness::{self, PermissionMode};
 use crate::storage::WriteTx;
 use crate::supervisor::request::RequestFailure;
-use crate::sync::{self, MemoryQuery, MemoryScope, MemoryStore, MemoryWriteInput};
+use crate::sync::{self, MemoryStore, MemoryWriteInput};
 
 /// A standby was asked to run something only the lease holder runs (409, names the holder).
 pub use ferryx_hub_proto::supervisor_chat::{

@@ -676,7 +676,7 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
                 delete(supervisor_chat_api::http_forget_memory),
             );
     }
-    router = router
+    let mut router = router
         .route(
             "/api/v1/workspace/sidebar",
             get(super::workspace_api::sidebar),

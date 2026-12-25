@@ -269,6 +269,7 @@ impl DaemonServer {
                     // control of a paired pane keeps the paired path the holder's agent-control
                     // switch gates, on standby too. One call site: each `.await` here adds its
                     // future to this function's poll frame (see `DAEMON_WORKER_STACK_BYTES`).
+                    #[cfg(feature = "hub")]
                     let pause_peer_refusal = if matches!(req.as_ref(), Ok(DaemonRequest::SupervisorSetPaused { .. }))
                         || (is_local
                             && matches!(req.as_ref(), Ok(DaemonRequest::AgentControl { host_id: Some(_), .. }))
@@ -278,6 +279,7 @@ impl DaemonServer {
                     } else {
                         None
                     };
+                    #[cfg(feature = "hub")]
                     let pane_peer = pause_peer_refusal.is_some();
                     let retirement_guard = if holds_retirement_guard {
                         match self
@@ -394,6 +396,7 @@ impl DaemonServer {
                     };
                     #[cfg(not(feature = "hub"))]
                     let mut holder_answer: Option<DaemonResponse> = None;
+                    #[cfg_attr(not(feature = "hub"), allow(unused_mut))]
                     let mut resp = match req {
                 _ if busy_refusal.is_some() => busy_refusal.take().expect("checked above"),
                 _ if recovery_refusal.is_some() => recovery_refusal.expect("checked above"),

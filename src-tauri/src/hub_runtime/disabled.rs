@@ -16,6 +16,7 @@ use crate::daemon::server::DaemonServer;
 use crate::paired_host::service::PairedHostService;
 use crate::remote::state::RemoteGatewayState;
 
+#[cfg(test)]
 pub(crate) use ferryx_daemon_client::hub_runtime::holder_link;
 
 /// Wire code returned when a caller invokes a supervisor hub feature on a thin build.
