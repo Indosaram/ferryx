@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type FocusEvent, type ReactNode } from "react";
 import {
   Bell,
   CheckCheck,
@@ -110,6 +110,30 @@ export function SmartInboxList({
     return ordered.filter((section) => section.emails.length > 0);
   }, [emails, pinnedIds, t]);
 
+  // Pinning moves a mail to another section, which mounts a new row for it: when the old row held
+  // focus, hand it to the new row, or to the section's header while that section is collapsed.
+  const listRef = useRef<HTMLDivElement>(null);
+  const focusedRowRef = useRef<{ row: HTMLElement; target: HTMLElement } | null>(null);
+  const trackFocusedRow = (event: FocusEvent<HTMLDivElement>) => {
+    const row = event.target.closest<HTMLElement>("[data-email-row-id]");
+    focusedRowRef.current = row ? { row, target: event.target } : null;
+  };
+  useLayoutEffect(() => {
+    const focused = focusedRowRef.current;
+    if (!focused || focused.row.isConnected) return;
+    focusedRowRef.current = null;
+    if (document.activeElement !== document.body) return;
+    const emailId = focused.row.dataset.emailRowId;
+    const section = sections.find((candidate) => candidate.emails.some((email) => email.id === emailId));
+    if (!section) return;
+    const rows = listRef.current?.querySelectorAll<HTMLElement>("[data-email-row-id]") ?? [];
+    const next =
+      Array.from(rows).find((row) => row.dataset.emailRowId === emailId) ??
+      listRef.current?.querySelector<HTMLElement>(`[data-smart-section="${section.key}"] button`);
+    // A click on a button inside the row must not scroll the list away from the pointer.
+    next?.focus({ preventScroll: focused.target !== focused.row });
+  }, [sections]);
+
   const toggleSection = (key: SmartSectionKey, currentOpen: boolean) => {
     setCollapsed((prev) => ({ ...prev, [key]: currentOpen }));
   };
@@ -117,7 +141,13 @@ export function SmartInboxList({
   let flatIndex = 0;
 
   return (
-    <div data-testid="smart-inbox-list" className="divide-y divide-border">
+    <div
+      ref={listRef}
+      data-testid="smart-inbox-list"
+      className="divide-y divide-border"
+      onFocus={trackFocusedRow}
+      onBlur={() => { focusedRowRef.current = null; }}
+    >
       {sections.map((section) => {
         const isCollapsed = collapsed[section.key] ?? !section.defaultExpanded;
         const isOpen = !isCollapsed;

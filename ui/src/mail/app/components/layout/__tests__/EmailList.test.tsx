@@ -200,6 +200,32 @@ describe("EmailList", () => {
     });
   });
 
+  it("keeps focus on a mail that Pin moves to another Smart inbox section", async () => {
+    render(
+      <EmailList
+        emails={[createMockEmail({ id: "e1", subject: "Pin me" }), createMockEmail({ id: "e2", subject: "Other" })]}
+        selectedEmailId={null}
+        onSelectEmail={vi.fn()}
+        onToggleStar={vi.fn()}
+        onPin={vi.fn().mockResolvedValue(undefined)}
+        loading={false}
+        isInboxView
+      />,
+      { wrapper: TestProviders },
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Smart" }));
+    const rowOf = (subject: string) => screen.getByText(subject).closest<HTMLElement>('[role="row"]')!;
+    const oldRow = rowOf("Pin me");
+    oldRow.focus();
+    fireEvent.contextMenu(oldRow, { clientX: 0, clientY: 0 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Pin" }));
+
+    await waitFor(() => expect(rowOf("Pin me").closest("[data-smart-section]")).toHaveAttribute("data-smart-section", "pinned"));
+    expect(oldRow).not.toBeInTheDocument();
+    expect(rowOf("Pin me")).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Classic" }));
+  });
+
   it("shows unpinned state immediately after clicking an active pin", async () => {
     const onPin = vi.fn().mockResolvedValue(undefined);
     const emails = [createMockEmail({ id: "e1", subject: "Unpin me", from_name: "Alice" })];
