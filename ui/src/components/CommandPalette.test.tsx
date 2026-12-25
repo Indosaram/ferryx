@@ -477,6 +477,58 @@ describe("CommandPalette", () => {
     expect(screen.getByText("Split right with browser")).toBeInTheDocument();
   });
 
+  it("keeps the highlighted item selected when an attention item is inserted above it", () => {
+    const runs = { first: vi.fn(), second: vi.fn(), attention: vi.fn() };
+    const worktreeItems: PaletteItem[] = [
+      { id: "wt:first", kind: "worktree", section: "Worktrees", title: "first", icon: GitBranch, run: runs.first },
+      { id: "wt:second", kind: "worktree", section: "Worktrees", title: "second", icon: GitBranch, run: runs.second },
+    ];
+    const attentionItem: PaletteItem = {
+      id: "att:1",
+      kind: "attention",
+      section: "Needs Attention",
+      title: "agent done",
+      icon: TerminalSquare,
+      run: runs.attention,
+    };
+    const palette = (items: PaletteItem[]) => (
+      <CommandPalette
+        open
+        worktrees={[]}
+        tabs={[]}
+        items={items}
+        onSelectWorktree={vi.fn()}
+        onSelectTab={vi.fn()}
+        onClose={vi.fn()}
+      />
+    );
+    const { rerender } = render(palette(worktreeItems));
+    const input = screen.getByRole("combobox", { name: "Search commands" });
+
+    // The initial highlight stays on its row too, before any arrow key.
+    rerender(palette([attentionItem, ...worktreeItems]));
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(runs.first).toHaveBeenCalledOnce();
+
+    rerender(palette(worktreeItems));
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    rerender(palette([attentionItem, ...worktreeItems]));
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(runs.second).toHaveBeenCalledOnce();
+    expect(runs.attention).not.toHaveBeenCalled();
+
+    // A row that disappears leaves the selection at the same place in the list.
+    rerender(palette([attentionItem, worktreeItems[0]]));
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(runs.first).toHaveBeenCalledTimes(2);
+
+    // A new query starts at its first row.
+    rerender(palette([attentionItem, ...worktreeItems]));
+    fireEvent.change(input, { target: { value: "#" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(runs.attention).toHaveBeenCalledOnce();
+  });
+
   it("drills into item sub-actions via ArrowRight or Mod+., filters them, and pops back on Backspace/Escape", () => {
     const onDelete = vi.fn();
     const onRename = vi.fn();

@@ -107,6 +107,7 @@ export type CommandPaletteProps = {
 type PaletteMode = "default" | "themes" | "actions" | "prompt";
 
 type PaletteRow = {
+  id: string;
   enabled: boolean;
   primaryLabel?: string;
   secondaryLabel?: string;
@@ -174,7 +175,7 @@ export function CommandPalette({
   const [promptSpec, setPromptSpec] = useState<PalettePromptSpec | null>(null);
   const [promptValue, setPromptValue] = useState("");
   const [promptReturnMode, setPromptReturnMode] = useState<"default" | "actions">("default");
-  const [activeIndex, setActiveIndex] = useState(0);
+  const [selection, setSelection] = useState<{ index: number; id: string | null }>({ index: 0, id: null });
   const listId = useId();
   const inputRef = useRef<HTMLInputElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -554,6 +555,7 @@ export function CommandPalette({
   const rows = useMemo<PaletteRow[]>(() => {
     if (mode === "themes") {
       return themePickerItems.map(({ item }) => ({
+        id: item.key,
         enabled: true,
         primaryLabel: "Apply",
         preview: item.onPreview,
@@ -566,6 +568,7 @@ export function CommandPalette({
     }
     if (mode === "actions") {
       return filteredSubActions.map(({ item: action }) => ({
+        id: action.id,
         enabled: action.enabled !== false,
         primaryLabel: "Run",
         activate: () => executeSubAction(action),
@@ -579,6 +582,7 @@ export function CommandPalette({
       for (const { item } of section.items) {
         const hasSubActions = Boolean(item.subActions && item.subActions.length > 0);
         flattened.push({
+          id: item.id,
           enabled: item.enabled !== false,
           primaryLabel: isRichMode ? primaryVerbForKind(item.kind) : "Open",
           secondaryLabel: item.secondaryAction?.enabled ? item.secondaryAction.label : undefined,
@@ -611,12 +615,24 @@ export function CommandPalette({
     themePickerItems,
   ]);
 
-  const active = rows.length === 0 ? -1 : Math.min(activeIndex, rows.length - 1);
+  // The selection follows its row: an attention item arriving above it must not leave Enter on a
+  // neighbour. The remembered index is used only when that row is gone.
+  const anchored = rows[selection.index]?.id === selection.id
+    ? selection.index
+    : rows.findIndex((row) => row.id === selection.id);
+  const active = anchored >= 0 ? anchored : Math.min(selection.index, rows.length - 1);
   const activeRow = active >= 0 ? rows[active] : undefined;
   const rowId = (index: number) => `${listId}-row-${index}`;
 
+  const activeRowId = activeRow?.id ?? null;
   useEffect(() => {
-    setActiveIndex(0);
+    if (activeRowId === null || (selection.index === active && selection.id === activeRowId)) return;
+    setSelection({ index: active, id: activeRowId });
+  }, [active, activeRowId, selection]);
+
+  // Runs after the effect above, so a new query or mode starts at the first row.
+  useEffect(() => {
+    setSelection({ index: 0, id: null });
   }, [actionQuery, mode, query]);
 
   useEffect(() => {
@@ -625,12 +641,14 @@ export function CommandPalette({
     if (row && typeof row.scrollIntoView === "function") row.scrollIntoView({ block: "nearest" });
   }, [active, listId]);
 
+  const selectRow = (index: number) => setSelection({ index, id: rows[index]?.id ?? null });
+
   const moveActive = (next: number, clamp = false) => {
     if (rows.length === 0) return;
     const index = clamp
       ? Math.max(0, Math.min(rows.length - 1, next))
       : ((next % rows.length) + rows.length) % rows.length;
-    setActiveIndex(index);
+    selectRow(index);
     rows[index]?.preview?.();
   };
 
@@ -1034,7 +1052,7 @@ export function CommandPalette({
                     type="button"
                     data-active={index === active ? "true" : undefined}
                     onMouseEnter={() => {
-                      setActiveIndex(index);
+                      selectRow(index);
                       item.onPreview();
                     }}
                     onFocus={item.onPreview}
@@ -1074,7 +1092,7 @@ export function CommandPalette({
                       data-action-id={action.id}
                       data-active={index === active ? "true" : undefined}
                       aria-disabled={disabled ? "true" : undefined}
-                      onMouseEnter={() => setActiveIndex(index)}
+                      onMouseEnter={() => selectRow(index)}
                       onClick={() => rows[index]?.activate()}
                       className={rowClassName(index === active, tone)}
                     >
@@ -1122,7 +1140,7 @@ export function CommandPalette({
                           <div
                             key={`${section.id}:${item.id}`}
                             data-active={isActive ? "true" : undefined}
-                            onMouseEnter={() => setActiveIndex(index)}
+                            onMouseEnter={() => selectRow(index)}
                             className={`flex items-center gap-1 rounded-md pr-1 transition-colors ${isActive ? "bg-accent" : "hover:bg-accent"}`}
                           >
                             <button
@@ -1186,7 +1204,7 @@ export function CommandPalette({
                           data-command-id={item.commandId}
                           data-active={isActive ? "true" : undefined}
                           aria-disabled={disabled ? "true" : undefined}
-                          onMouseEnter={() => setActiveIndex(index)}
+                          onMouseEnter={() => selectRow(index)}
                           onClick={() => rows[index]?.activate()}
                           className={rowClassName(
                             isActive,
