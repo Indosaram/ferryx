@@ -1424,6 +1424,8 @@ struct CliStreamParser {
     line_buf: String,
     reply: String,
     saw_incremental_deltas: bool,
+    /// The text so far ended a block: the next text starts a new paragraph.
+    block_ended: bool,
     tool_calls: Vec<SupervisorToolCall>,
 }
 
@@ -1441,6 +1443,7 @@ impl CliStreamParser {
             line_buf: String::new(),
             reply: String::new(),
             saw_incremental_deltas: false,
+            block_ended: false,
             tool_calls: Vec::new(),
         }
     }
@@ -1535,14 +1538,26 @@ impl CliStreamParser {
         if incremental {
             self.saw_incremental_deltas = true;
         }
-        self.reply.push_str(text);
-        (self.on_event)(HarnessStreamEvent::TextDelta(text.to_owned()));
+        let separator = if !std::mem::take(&mut self.block_ended)
+            || self.reply.is_empty()
+            || self.reply.ends_with("\n\n")
+        {
+            ""
+        } else if self.reply.ends_with('\n') {
+            "\n"
+        } else {
+            "\n\n"
+        };
+        let delta = format!("{separator}{text}");
+        self.reply.push_str(&delta);
+        (self.on_event)(HarnessStreamEvent::TextDelta(delta));
     }
 
     fn record_tool_start(&mut self, call_id: String, name: String, summary: Option<String>) {
         if self.tool_calls.iter().any(|t| t.call_id == call_id) {
             return;
         }
+        self.block_ended = true;
         self.tool_calls.push(SupervisorToolCall {
             call_id: call_id.clone(),
             name: name.clone(),
@@ -1643,6 +1658,7 @@ impl CliStreamParser {
             }
             "content_block_start" => {
                 if let Some(block) = obj.get("content_block") {
+                    self.block_ended = true;
                     if block.get("type").and_then(|v| v.as_str()) == Some("tool_use") {
                         let call_id = block
                             .get("id")
@@ -1670,6 +1686,10 @@ impl CliStreamParser {
                                 if !self.saw_incremental_deltas {
                                     if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
                                         self.emit_delta(text, false);
+                                        // Cursor can be asked to send a message in fragments.
+                                        if self.kind == HarnessKind::ClaudeCode {
+                                            self.block_ended = true;
+                                        }
                                     }
                                 }
                             }
@@ -1802,6 +1822,7 @@ impl CliStreamParser {
                                     self.emit_delta(text, false);
                                 }
                             }
+                            self.block_ended = true;
                         }
                         "command_execution" | "mcp_tool_call" | "tool_call" | "function_call" => {
                             let call_id = item
@@ -2379,6 +2400,7 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
+    use serde_json::{json, Value};
     use tower::ServiceExt;
 
     #[test]
@@ -3146,6 +3168,94 @@ mod tests {
                 validate_byok_env_var(rejected).is_err(),
                 "expected {rejected} to be rejected"
             );
+        }
+    }
+
+    /// Text, a tool, then text again are two paragraphs, live and stored alike; pieces of one
+    /// message stay joined.
+    #[test]
+    fn a_new_text_block_starts_a_new_paragraph() {
+        let claude_text = |text: &str| {
+            json!({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}})
+        };
+        let claude_tool = json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "a.rs"}}
+        ]}});
+        let claude_delta = |text: &str| {
+            json!({"type": "stream_event", "event": {
+                "type": "content_block_delta", "delta": {"type": "text_delta", "text": text}
+            }})
+        };
+        let claude_start = |block: Value| {
+            json!({"type": "stream_event", "event": {
+                "type": "content_block_start", "content_block": block
+            }})
+        };
+        let codex_item = |event: &str, item: Value| json!({"type": event, "item": item});
+        let cases = [
+            (
+                HarnessKind::ClaudeCode,
+                vec![
+                    claude_text("Checking the file."),
+                    claude_tool,
+                    claude_text("# Result"),
+                ],
+                "Checking the file.\n\n# Result",
+            ),
+            (
+                HarnessKind::ClaudeCode,
+                vec![
+                    claude_start(json!({"type": "text"})),
+                    claude_delta("Checking "),
+                    claude_delta("the file."),
+                    claude_start(json!({"type": "tool_use", "id": "t1", "name": "Read"})),
+                    claude_start(json!({"type": "text"})),
+                    claude_delta("# Res"),
+                    claude_delta("ult"),
+                ],
+                "Checking the file.\n\n# Result",
+            ),
+            (
+                HarnessKind::Codex,
+                vec![
+                    codex_item(
+                        "item.completed",
+                        json!({"type": "agent_message", "text": "Checking the file.\n"}),
+                    ),
+                    codex_item(
+                        "item.started",
+                        json!({"type": "command_execution", "id": "c1", "command": "ls"}),
+                    ),
+                    codex_item(
+                        "item.completed",
+                        json!({"type": "agent_message", "text": "# Result"}),
+                    ),
+                ],
+                "Checking the file.\n\n# Result",
+            ),
+            (
+                HarnessKind::Cursor,
+                vec![claude_text("Checking "), claude_text("the file.")],
+                "Checking the file.",
+            ),
+        ];
+        for (kind, lines, expected) in cases {
+            let live = Arc::new(Mutex::new(String::new()));
+            let on_event: Arc<dyn Fn(HarnessStreamEvent) + Send + Sync> = {
+                let live = Arc::clone(&live);
+                Arc::new(move |event| {
+                    if let HarnessStreamEvent::TextDelta(delta) = event {
+                        live.lock().unwrap().push_str(&delta);
+                    }
+                })
+            };
+            let mut parser = CliStreamParser::new(kind, true, on_event);
+            for line in lines {
+                parser.push_bytes(format!("{line}\n").as_bytes());
+            }
+            parser.finish();
+            assert_eq!(parser.into_output().0, expected, "{kind:?}");
+            assert_eq!(*live.lock().unwrap(), expected, "{kind:?}");
         }
     }
 
