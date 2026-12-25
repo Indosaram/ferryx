@@ -155,7 +155,8 @@ impl CredentialProxy {
         let cleartext = self
             .credentials
             .iter()
-            .filter_map(|credential| credential.rule_for(host, port))
+            .flat_map(|credential| &credential.spec.rules)
+            .filter(|(at, _)| at.matches(host, port))
             .all(|(at, _)| !at.tls);
         if cleartext {
             "http"
@@ -765,6 +766,22 @@ mod tests {
         ] {
             assert!(!proxy.binds(host, port), "{host}:{port}");
         }
+    }
+
+    #[test]
+    fn https_wins_when_bindings_of_one_target_disagree() {
+        let proxy = |rules: &[&str]| {
+            let credentials = rules
+                .iter()
+                .map(|rule| Credential::new(parse_inject(rule).unwrap(), Duration::from_secs(60)))
+                .collect();
+            CredentialProxy::new(credentials, Default::default()).unwrap()
+        };
+        let one = proxy(&["T@http://*.corp:8080,api.corp:8080"]);
+        assert_eq!(one.scheme("api.corp", 8080), "https");
+        assert_eq!(one.scheme("docs.corp", 8080), "http");
+        let two = proxy(&["A@http://api.corp:8080", "B@api.corp:8080"]);
+        assert_eq!(two.scheme("api.corp", 8080), "https");
     }
 
     #[tokio::test]
