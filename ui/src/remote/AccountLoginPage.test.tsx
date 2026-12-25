@@ -18,17 +18,6 @@ describe("AccountLoginPage", () => {
     vi.useRealTimers();
   });
 
-  it("does not render the legacy device PIN pairing button", () => {
-    const onLoginSuccess = vi.fn();
-    const { queryByTestId } = render(
-      <AccountLoginPage
-        relayUrl={relayUrl}
-        onLoginSuccess={onLoginSuccess}
-      />
-    );
-    expect(queryByTestId("use-legacy-pin-btn")).toBeNull();
-  });
-
   describe("magic link auto sign-in polling", () => {
     beforeEach(() => {
       vi.useFakeTimers();

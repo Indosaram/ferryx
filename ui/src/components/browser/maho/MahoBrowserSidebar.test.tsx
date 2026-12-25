@@ -34,6 +34,8 @@ import {
   parseMahoDragId,
 } from "./mahoBrowserTabActions";
 import { DEFAULT_SPACE_PRESET_ID, SPACE_PRESETS, deriveSpacePalette } from "./mahoSpacePalette";
+import { resolveMahoThemeBase } from "./mahoThemeBase";
+import { resetAppearanceSettings, saveAppearanceSettings } from "../../../lib/appearanceSettings";
 
 const toastMocks = vi.hoisted(() => ({
   success: vi.fn(),
@@ -209,6 +211,30 @@ describe("Space creation and switching", () => {
     expect(rail().style.getPropertyValue("--maho-space-surface")).toBe(palette.surface);
     expect(rail().style.getPropertyValue("--maho-space-foreground")).toBe(palette.foreground);
     expect(rail().style.getPropertyValue("--maho-space-gradient")).toContain(palette.gradientFrom);
+  });
+
+  it("repaints live when the active t3code theme changes", () => {
+    const store = makeStore();
+    try {
+      const { container } = sidebar(store);
+      const rail = () => container.querySelector("aside.maho-sidebar") as HTMLElement;
+      const beforeSurface = rail().style.getPropertyValue("--maho-space-surface");
+
+      act(() => {
+        saveAppearanceSettings({ activeCustomThemeId: "grove" });
+      });
+
+      const space = store.getState().spaces[DEFAULT_SPACE_ID];
+      const expected = deriveSpacePalette(
+        space.color,
+        "dark",
+        resolveMahoThemeBase({ theme: "charcoal", customThemes: [], activeCustomThemeId: "grove" }, "dark"),
+      );
+      expect(rail().style.getPropertyValue("--maho-space-surface")).toBe(expected.surface);
+      expect(rail().style.getPropertyValue("--maho-space-surface")).not.toBe(beforeSurface);
+    } finally {
+      resetAppearanceSettings();
+    }
   });
 
   it("renames and recolors the active Space from the header popover", () => {

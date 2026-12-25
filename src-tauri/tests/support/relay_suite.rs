@@ -229,17 +229,23 @@ impl Control {
         Process::start(id, command(&self.relay, &home, &env), "listening on").await
     }
 
-    /// The caller's machine `machine_id` as the account's machine list shows it.
-    pub async fn machine(&self, login: &str, machine_id: &str) -> Result<Value, String> {
+    /// The account's machine list.
+    pub async fn machines(&self, login: &str) -> Result<Vec<Value>, String> {
         let list = http()
             .get(format!("{}/api/account/v1/machines", self.origin))
             .bearer_auth(login);
-        let list = answer(list).await?;
-        let machines = list.as_array().ok_or("the machine list is no list")?;
+        match answer(list).await? {
+            Value::Array(machines) => Ok(machines),
+            other => Err(format!("the machine list is no list: {other}")),
+        }
+    }
+
+    /// The caller's machine `machine_id` as the account's machine list shows it.
+    pub async fn machine(&self, login: &str, machine_id: &str) -> Result<Value, String> {
+        let machines = self.machines(login).await?;
         machines
-            .iter()
+            .into_iter()
             .find(|machine| machine["machineId"] == machine_id)
-            .cloned()
             .ok_or_else(|| "the machine is not listed".into())
     }
 

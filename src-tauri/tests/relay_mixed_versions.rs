@@ -144,24 +144,10 @@ impl Daemon {
             .unwrap_or_else(|error| panic!("the answer to {kind} is not JSON: {error}"))
     }
 
-    /// A PIN and the machine's id. Refused until the daemon is connected to its relay.
-    async fn pin(&mut self) -> (String, String) {
-        let request = json!({ "type": "remoteCreateMachinePairingCode" });
-        let pin = until("a PIN", REQUEST, async || {
-            let answer = self.ask(&request).await;
-            match (answer["code"].as_str(), answer["machineId"].as_str()) {
-                (Some(pin), Some(machine)) if answer["type"] == "remotePairingCodeOk" => {
-                    Ok((pin.to_owned(), machine.to_owned()))
-                }
-                _ => Err(answer.to_string()),
-            }
-        });
-        pin.await.0
-    }
-
     /// Asks this client to pair and returns its id for the machine, or the code of the refusal.
-    async fn pair(&mut self, kind: &str, request: Value) -> Result<String, String> {
-        let answer = self.ask(&json!({ "type": kind, "request": request })).await;
+    async fn redeem(&mut self, request: Value) -> Result<String, String> {
+        let request = json!({ "type": "pairedHostRedeemGrant", "request": request });
+        let answer = self.ask(&request).await;
         match answer["type"].as_str() {
             Some("pairedHostPairOk") => Ok(answer["host"]["hostId"].as_str().unwrap().into()),
             Some("pairedHostError") => Err(answer["error"]["code"].as_str().unwrap().into()),
@@ -190,8 +176,16 @@ impl<'a> Site<'a> {
         let login = sign_in(&control, &dir.path().join("account/mail")).await;
         let machine = User::new(machine, dir.path().join("m"), &control);
         machine.enroll(&login).await;
-        let mut daemon = machine.daemon("machine").await;
-        let (_, machine_id) = daemon.pin().await;
+        let daemon = machine.daemon("machine").await;
+        let machine_id = until("the machine on its relay", REQUEST, async || {
+            match control.machines(&login).await?.as_slice() {
+                [machine] if machine["online"] == true => {
+                    Ok(machine["machineId"].as_str().unwrap().to_owned())
+                }
+                machines => Err(format!("{machines:?}")),
+            }
+        });
+        let machine_id = machine_id.await.0;
         Self {
             relay,
             control,
@@ -220,36 +214,23 @@ impl<'a> Site<'a> {
         Ok(node)
     }
 
-    /// Lets every client pair in every way while the machine is at `home`.
+    /// Lets every client pair while the machine is at `home`.
     async fn try_clients(&mut self, clients: [&Build; 2], home: &str, report: &mut Report) {
         for client in clients {
-            for way in [Way::Pin, Way::Account] {
-                let case = format!("{} client, paired by {way:?}, home {home}", client.name);
-                let expected = match (way, client.name, self.machine.build.name) {
-                    // It checks its token unencrypted, which neither relay carries.
-                    (Way::Pin, "old", _) => "E2E_REQUIRED",
-                    // The old daemon does not tell the key that the client must encrypt to.
-                    (Way::Pin, _, "old") => "REPAIR_REQUIRED",
-                    _ => WORKS,
-                };
-                let seen = self.outcome(client, way).await;
-                report.add(self, case, expected, &seen);
-            }
+            let case = format!("{} client, home {home}", client.name);
+            let seen = self.outcome(client).await;
+            report.add(self, case, WORKS, &seen);
         }
     }
 
-    /// Pairs a new client by `way` and runs a command with it. Returns what came of that.
-    async fn outcome(&mut self, client: &Build, way: Way) -> String {
+    /// Pairs a new client and runs a command with it. Returns what came of that.
+    async fn outcome(&mut self, client: &Build) -> String {
         self.clients += 1;
         // The path of the owner socket has to stay short.
         let home = self.dir.path().join(format!("c{}", self.clients));
         let user = User::new(client, home, &self.control);
         let mut client = user.daemon("client").await;
-        let paired = match way {
-            Way::Pin => self.pair_by_pin(&mut client).await,
-            Way::Account => self.pair_by_account(&mut client).await,
-        };
-        let worked = match paired {
+        let worked = match self.pair(&mut client).await {
             Ok(host_id) => user.exec(&host_id, &self.machine.home).await,
             Err(code) => Err(code),
         };
@@ -257,18 +238,8 @@ impl<'a> Site<'a> {
         worked.map_or_else(|refusal| refusal, |()| WORKS.into())
     }
 
-    async fn pair_by_pin(&mut self, client: &mut Daemon) -> Result<String, String> {
-        let (pin, _) = self.daemon.pin().await;
-        let request = json!({
-            "relayOrigin": self.control.origin,
-            "pin": pin,
-            "displayLabel": "machine",
-        });
-        client.pair("pairedHostPair", request).await
-    }
-
     /// Pairs as an app does whose user is signed in to the account of the machine.
-    async fn pair_by_account(&self, client: &mut Daemon) -> Result<String, String> {
+    async fn pair(&self, client: &mut Daemon) -> Result<String, String> {
         let origin = &self.control.origin;
         let key = json!({ "type": "pairedHostClientAttachKey" });
         let key = client.ask(&key).await;
@@ -298,7 +269,7 @@ impl<'a> Site<'a> {
             "enrollmentEpoch": epoch,
             "accountSessionToken": self.login,
         });
-        client.pair("pairedHostRedeemGrant", request).await
+        client.redeem(request).await
     }
 }
 
@@ -314,13 +285,6 @@ async fn sign_in(control: &Control, mail: &Path) -> String {
     let consume = api("login/consume").json(&json!({ "code": code }));
     let session = answer(consume).await.expect("control must take the code");
     session["token"].as_str().unwrap().into()
-}
-
-/// How a client pairs.
-#[derive(Clone, Copy, Debug)]
-enum Way {
-    Pin,
-    Account,
 }
 
 /// The cases that ran, each with what was expected and what was seen.

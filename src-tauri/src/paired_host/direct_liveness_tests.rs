@@ -5,7 +5,7 @@ use crate::paired_host::client::{MachineClient, Operation, OperationRequest, Ope
 use crate::paired_host::direct::bridge::bridge_quic_connection_to_tcp;
 use crate::paired_host::direct::quic::LIVENESS_DEADLINE;
 use crate::paired_host::direct_route::{RouteState, GLOBAL_DIRECT_ROUTES};
-use crate::paired_host::service::{PairRequest, PairedHostService, Secret};
+use crate::paired_host::service::PairedHostService;
 use axum::{routing::get, Json, Router};
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -183,14 +183,7 @@ async fn blackholed_direct_route_falls_back_to_relay_within_3s() {
         .await
         .unwrap();
     let service = PairedHostService::open_test_loopback(root.path().join("data"));
-    let host = service
-        .pair(PairRequest {
-            relay_origin: relay.origin.clone(),
-            pin: Secret("fixture".into()),
-            display_label: "fixture".into(),
-        })
-        .await
-        .unwrap();
+    let host = relay.pair(&service).await;
 
     // The host gateway takes the request and never answers: it is in flight when the path dies.
     let (arrived_tx, mut arrived) = tokio::sync::mpsc::unbounded_channel();

@@ -30,16 +30,14 @@ import {
   getRemoteAuthToken,
   setRemoteAuthToken,
 } from "../lib/remoteClient";
-import { accountHomeRelayRoute, dialRelay, homeRelayOf } from "../lib/homeRelay";
+import { accountHomeRelayRoute, dialRelay } from "../lib/homeRelay";
 import {
   getHostTransportPreference,
   hostHomeRelayRoute,
-  remoteHostKey,
   remoteHostStore,
   replaceHostPublishedOrigins,
   selectActiveHost,
   setCachedDirectRoute,
-  setHostHomeRelay,
   setHostTransportPreference,
 } from "../state/remoteHostStore";
 import { MobileHostDrawer } from "./MobileHostDrawer";
@@ -63,7 +61,7 @@ import {
 import { BUILD_STAMP } from "../lib/buildStamp";
 import { stripTabs } from "./RemoteTerminalTabStrip";
 import { sidebarAttentionByMachine } from "./remoteSidebarLive";
-import { isIosCompanion, isMobileCompanion } from "../lib/clientRuntime";
+import { isIosCompanion } from "../lib/clientRuntime";
 import { MobileTopBar, type MobileTopBarActivityState } from "./chat/MobileTopBar";
 import {
   harnessDescriptor,
@@ -214,13 +212,6 @@ import {
 
 import { AccountLoginPage } from "./AccountLoginPage";
 import {
-  isPairRoute,
-  PAIR_ROUTE_PATH,
-  PairingCompletionError,
-  PairingPage,
-  RELAY_PAIRING_INCOMPLETE,
-} from "./PairingPage";
-import {
   connectionFailureGraceMs,
   rankConnectionFailure,
   isAutoScopeUnsupported,
@@ -306,7 +297,6 @@ import {
   clearCarPlayCredentials,
   clearNativeMachineAttachPin,
   deleteAccount,
-  getConfiguredAccountOrigin,
   writeCarPlayCredentials,
 } from "./accountSession";
 import { paneSupervision } from "../lib/supervisorModel";
@@ -1892,57 +1882,6 @@ export const RemoteApp: React.FC = () => {
     setViewModeHostKey(openedHostKey);
     setViewMode("chat");
   }
-  const [pairRoute, setPairRoute] = useState(() => isPairRoute(window.location.pathname));
-  useEffect(() => {
-    const onPopState = () => setPairRoute(isPairRoute(window.location.pathname));
-    window.addEventListener("popstate", onPopState);
-    return () => window.removeEventListener("popstate", onPopState);
-  }, []);
-  if (pairRoute) {
-    const viaRelay = isMobileCompanion();
-    const origin = isMobileCompanion() ? getConfiguredAccountOrigin() : window.location.origin;
-    return (
-      <PairingPage
-        transportUrl={origin}
-        onUseAccount={() => {
-          window.history.replaceState(null, "", "/");
-          setPairRoute(false);
-        }}
-        onPaired={(token, metadata) => {
-          const machineId = optionalString(metadata?.machineId);
-          // displayName is cosmetic: default it rather than failing after the single-use code is spent.
-          const displayName = optionalString(metadata?.displayName);
-          if (viaRelay && !machineId) {
-            /* A relay host is addressed as /host/<machineId>: storing the token under a
-               page-origin slot would write a credential no host can ever use, so refuse and
-               let PairingPage report it instead. */
-            throw new PairingCompletionError(RELAY_PAIRING_INCOMPLETE);
-          }
-          if (viaRelay && machineId) {
-            remoteHostStore.upsertHost({
-              machineId,
-              displayName: displayName ?? machineId,
-              relayOrigin: origin,
-              deviceToken: token,
-              lastSeenAt: Date.now(),
-              directHints: [],
-            });
-            setHostHomeRelay(remoteHostKey(origin, machineId), homeRelayOf(metadata, origin));
-            remoteHostStore.setActiveHost(remoteHostKey(origin, machineId));
-          } else {
-            // A direct gateway serves its API at the page origin: the same-origin connection reads this slot.
-            remoteHostStore.setActiveHost(null);
-            setRemoteAuthToken(token, `local:${origin}`);
-          }
-        }}
-        onContinue={() => {
-          // Leave the pairing route so a reload opens the paired host, not a fresh code form.
-          window.history.replaceState(null, "", "/");
-          setPairRoute(false);
-        }}
-      />
-    );
-  }
   const host = selectActiveHost(state);
   const hostId = state.activeHostId ?? `local:${window.location.origin}`;
   const address = host?.address ?? window.location.origin;
@@ -1955,10 +1894,6 @@ export const RemoteApp: React.FC = () => {
       readUrlHints={state.activeHostId === null}
       viewMode={viewMode}
       onViewModeChange={setViewMode}
-      onPairWithCode={() => {
-        window.history.pushState(null, "", PAIR_ROUTE_PATH);
-        setPairRoute(true);
-      }}
     />
   );
 };
@@ -2065,8 +2000,7 @@ export const RemoteHostConnection: React.FC<{
   // same chat default from the local fallback.
   viewMode?: "chat" | "terminal" | "browser" | "mail";
   onViewModeChange?: (mode: "chat" | "terminal" | "browser" | "mail") => void;
-  onPairWithCode?: () => void;
-}> = ({ hostId, relayUrl, readUrlHints, viewMode: controlledViewMode, onViewModeChange, onPairWithCode }) => {
+}> = ({ hostId, relayUrl, readUrlHints, viewMode: controlledViewMode, onViewModeChange }) => {
   const desktopSidebar = useRemoteDesktopSidebar();
   const [token, setToken] = useState<string | null>(() => {
     const storedHost = remoteHostStore.getState().hosts[hostId];
@@ -3247,7 +3181,7 @@ export const RemoteHostConnection: React.FC<{
       });
       if (!response.ok) {
         if (response.status === 401 || response.status === 403) {
-          setSignedOutNotice("This phone was signed out of your computer. Pair it again or sign in to continue.");
+          setSignedOutNotice("This phone was signed out of your computer. Sign in to continue.");
           disconnect();
         }
         return null;
@@ -8098,7 +8032,6 @@ export const RemoteHostConnection: React.FC<{
     return (
       <AccountLoginPage
         relayUrl={relayUrl}
-        onPairWithCode={onPairWithCode}
         notice={signedOutNotice}
         onLoginSuccess={(tok, email) => {
           setSignedOutNotice(null);
@@ -9357,8 +9290,8 @@ export const RemoteHostConnection: React.FC<{
             {relayRepairConfirming
               ? "Signing in again removes this phone's current pairing. You'll pick your computer again after you sign in."
               : relayRepairError
-                ? "Your relay requires encryption, and this phone can't connect until it's secured. Sign in to your Ferryx account to secure it."
-                : "This phone's connection to your computer isn't fully encrypted. Sign in to your account to secure it."}
+                ? "This computer was added in a way Ferryx no longer supports, so this phone can't connect to it. Sign in to your Ferryx account to add it again."
+                : "This computer was added in a way Ferryx no longer supports. Sign in to your Ferryx account to add it again."}
           </p>
           <div className="mt-2 flex flex-wrap gap-2">
             <button
@@ -9374,7 +9307,7 @@ export const RemoteHostConnection: React.FC<{
                 disconnect();
               }}
             >
-              {relayRepairConfirming ? "Sign in again" : "Secure this phone"}
+              {relayRepairConfirming ? "Sign in again" : "Sign in"}
             </button>
             {relayRepairConfirming ? (
               <button

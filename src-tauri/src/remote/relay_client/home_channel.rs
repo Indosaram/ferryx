@@ -1,8 +1,8 @@
 //! The control channel to the machine's home relay node, beside the directory channel.
 //!
 //! The directory channel ([`RelayClient::run_directory_channel`]) announces the route; this
-//! module follows it. A node only announces sessions: pairing PINs, account grants, supervisor
-//! leases and bots, session allocation and the home relay frames stay on the directory channel.
+//! module follows it. A node only announces sessions: account grants, supervisor leases and bots,
+//! session allocation and the home relay frames stay on the directory channel.
 
 use super::*;
 use tokio::task::JoinSet;
@@ -98,7 +98,7 @@ impl Follower<'_> {
         let report = |state| client.report_home_relay_state(route.route_epoch, state);
         if route.node_id == CONTROL_NODE_ID {
             // The directory channel reaches that relay already. A second control channel to the
-            // same process would displace it and drop its PINs.
+            // same process would displace it.
             self.directory_admitted().await;
             self.current = None;
             report(HomeRelayState::Home);

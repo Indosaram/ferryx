@@ -4,7 +4,7 @@ import { createPairedHostInventory, type PairedHostCommands } from "../../lib/pa
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke: vi.fn() }));
 it("native inventory readiness alone enables machine features; there is no rollout gate", async () => {
   const store = createRemoteHostStore();
-  const commands: PairedHostCommands = { list: vi.fn().mockResolvedValue([]), capabilities: vi.fn().mockResolvedValue({ pairedHostInventoryV1: true, pairedDaemonProxyV1: true }), pair: vi.fn(), forget: vi.fn(), migrate: vi.fn(), read: vi.fn() };
+  const commands: PairedHostCommands = { list: vi.fn().mockResolvedValue([]), capabilities: vi.fn().mockResolvedValue({ pairedHostInventoryV1: true, pairedDaemonProxyV1: true }), forget: vi.fn(), migrate: vi.fn(), read: vi.fn() };
   const inventory = createPairedHostInventory(store, commands);
   await inventory.refresh();
   expect(store.getState().nativeStatus).toBe("ready");
@@ -12,7 +12,7 @@ it("native inventory readiness alone enables machine features; there is no rollo
 });
 it("an unreachable local inventory still fails closed and marks retained rows offline", async () => {
   const store = createRemoteHostStore();
-  const commands: PairedHostCommands = { list: vi.fn().mockResolvedValue([]), capabilities: vi.fn().mockRejectedValue(new Error("unknown request")), pair: vi.fn(), forget: vi.fn(), migrate: vi.fn(), read: vi.fn() };
+  const commands: PairedHostCommands = { list: vi.fn().mockResolvedValue([]), capabilities: vi.fn().mockRejectedValue(new Error("unknown request")), forget: vi.fn(), migrate: vi.fn(), read: vi.fn() };
   const inventory = createPairedHostInventory(store, commands);
   await inventory.refresh();
   expect(store.getState().nativeStatus).toBe("unavailable");

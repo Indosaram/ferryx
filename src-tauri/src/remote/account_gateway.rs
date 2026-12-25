@@ -337,9 +337,9 @@ pub trait AccountGateway: Send + Sync {
         request: AuthorizeCallerRequest,
     ) -> Result<CallerAuthorization, AccountGatewayError>;
 
-    /// The billing gate for a caller that is not an account session (a device token or a
-    /// pairing code): it applies to the machine's enrolled owner, and a machine that never
-    /// enrolled with this account is outside billing.
+    /// The billing gate for a caller that is not an account session but holds a device token: it
+    /// applies to the machine's enrolled owner, and a machine that never enrolled with this
+    /// account is outside billing.
     async fn check_machine_entitlement(
         &self,
         request: MachineEntitlementRequest,

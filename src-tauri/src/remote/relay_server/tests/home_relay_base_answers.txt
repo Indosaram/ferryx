@@ -1,5 +1,4 @@
 controlChallenge {"nonce":<nonce>,"timestamp":<timestamp>,"audience":"relay","capabilities":["supervisorLeaseV1","supervisorLeaseV2"]}
 machines [{"machineRecordId":"rec-m1","machineId":"m1","displayName":"m1","publicKey":"iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w=","attachPublicKey":"pOCSkrZRwni5dyxWn1+puxPZBrRqtoyd+dwrRAn4ogk=","relayOrigin":"<origin>","platform":"linux","online":true,"enrollmentEpoch":1,"lastSeenAt":<lastSeenAt>,"enrolledAt":1,"ownedByCaller":true}]
 grant {"grantId":<grantId>,"machineId":"m1","relayOrigin":"<origin>","pairingToken":<pairingToken>,"machineAttachPublicKey":"pOCSkrZRwni5dyxWn1+puxPZBrRqtoyd+dwrRAn4ogk=","grantScope":"machine","expiresAt":<expiresAt>,"sealedOffer":{"machineId":"m1","enrollmentEpoch":"1","sealed":<sealed>}}
-pairExchange {"token":"device-token","device":{"id":"d1","name":"phone"},"machineId":"m1"}
 attachSession {"sessionId":<sessionId>,"machineId":"m1","opaque":true,"sessionKind":"http"}

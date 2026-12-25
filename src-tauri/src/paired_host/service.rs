@@ -56,7 +56,17 @@ mod native_transport_tests {
         // Each delayed HTTP request publishes its release gate before awaiting it.
         let (arrived, mut arrivals) =
             tokio::sync::mpsc::channel::<tokio::sync::oneshot::Sender<()>>(2);
-        let gateway = axum::Router::new().route(
+        let exchange = axum::routing::post(|Json(input): Json<serde_json::Value>| async move {
+            let code = input["code"]
+                .as_str()
+                .expect("the grant travels as code")
+                .to_owned();
+            let machine = if code == "other" { "b" } else { "a" };
+            Json(
+                json!({"token":code,"machineId":machine,"device":{"id":"fixture","name":"fixture","permission":"control","accessScope":"machine","createdAt":1,"lastSeenAt":1}}),
+            )
+        });
+        let gateway = axum::Router::new().route("/api/v1/pair/exchange", exchange).route(
             "/api/v1/capabilities",
             get(move |headers: axum::http::HeaderMap| {
                 let arrived = arrived.clone();
@@ -76,41 +86,30 @@ mod native_transport_tests {
                 }
             }),
         );
-        let exchange: crate::paired_host::test_e2e_relay::ExchangeHook = std::sync::Arc::new(
-            |input| {
-                // The real direct gateway deserializes `PairExchangeRequest`, whose field is
-                // `code`; a fixture that reads `pin` let a mismatch in the client ship.
-                let pin = input["code"]
-                    .as_str()
-                    .expect("direct gateway requires code");
-                let machine = if pin == "other" { "b" } else { "a" };
-                (
-                    pin.to_owned(),
-                    machine.to_owned(),
-                    json!({"id":"fixture", "name":"fixture", "permission":"control", "accessScope":"machine", "createdAt":1, "lastSeenAt":1}),
-                )
-            },
-        );
-        let relay = crate::paired_host::test_e2e_relay::MockE2eRelay::spawn_with_exchange(
-            "a", exchange, gateway,
-        )
-        .await;
+        let relay =
+            crate::paired_host::test_e2e_relay::MockE2eRelay::spawn_enrolled("a", "1", gateway)
+                .await;
         let address = relay.addr;
         let origin = relay.origin.clone();
         let service = PairedHostService::open_test_loopback(root.path().join("data"));
-        let pair = |pin: &str| PairRequest {
+        let grant = |code: &str| RedeemGrantRequest {
             relay_origin: origin.clone(),
-            pin: Secret(pin.into()),
+            machine_id: if code == "other" { "b" } else { "a" }.into(),
             display_label: "fixture".into(),
+            pairing_token: Secret(code.into()),
+            machine_attach_public_key: relay.attach_public_key.clone(),
+            enrollment_epoch: "1".into(),
+            account_session_token: Secret("fixture-session".into()),
         };
         let result = tokio::time::timeout(Duration::from_secs(20), async {
-            let other = service.pair(pair("other")).await.unwrap();
-            let initial = service.pair(pair("initial")).await.unwrap();
+            let other = service.redeem_grant(grant("other")).await.unwrap();
+            let initial = service.redeem_grant(grant("initial")).await.unwrap();
+            assert_eq!(initial.device_id.as_deref(), Some("fixture"));
             for forget in [false, true] {
-                let pending = service.pair(pair("delayed"));
+                let pending = service.redeem_grant(grant("delayed"));
                 let mutation = async {
                     let release = arrivals.recv().await.unwrap();
-                    let replacement = service.pair(pair("replacement")).await.unwrap();
+                    let replacement = service.redeem_grant(grant("replacement")).await.unwrap();
                     if forget {
                         service
                             .forget(replacement.host_id.clone(), replacement.generation)
@@ -152,16 +151,20 @@ mod native_transport_tests {
     }
     #[test]
     fn secret_debug_and_production_origin_policy() {
-        let request = PairRequest {
+        let request = RedeemGrantRequest {
             relay_origin: "https://relay.example".into(),
-            pin: Secret("secret-pin".into()),
+            machine_id: "a".into(),
             display_label: "host".into(),
+            pairing_token: Secret("secret-grant".into()),
+            machine_attach_public_key: String::new(),
+            enrollment_epoch: "1".into(),
+            account_session_token: Secret("secret-session".into()),
         };
-        assert!(!format!(
+        let shown = format!(
             "{:?}",
-            crate::daemon::protocol::DaemonRequest::PairedHostPair { request }
-        )
-        .contains("secret-pin"));
+            crate::daemon::protocol::DaemonRequest::PairedHostRedeemGrant { request }
+        );
+        assert!(!shown.contains("secret-"), "{shown}");
         for origin in [
             "http://127.0.0.1:1234",
             "http://public.example",
@@ -170,6 +173,35 @@ mod native_transport_tests {
             "https://relay.example/host/a",
         ] {
             assert!(inventory::normalize_origin(origin).is_err());
+        }
+    }
+
+    #[test]
+    fn a_refused_exchange_maps_to_its_typed_code() {
+        use reqwest::StatusCode;
+        for (status, body, code) in [
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                r#"{"code":"pairing_rate_limited"}"#,
+                "RATE_LIMITED",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                r#"{"message":"Gateway down"}"#,
+                "SERVICE_UNAVAILABLE",
+            ),
+            (
+                StatusCode::UNAUTHORIZED,
+                r#"{"message":"expired"}"#,
+                "UNAUTHORIZED",
+            ),
+            (StatusCode::BAD_REQUEST, "", "PAIRED_HOST_INVALID_INPUT"),
+        ] {
+            assert_eq!(
+                map_http_error(status, body.as_bytes()).code,
+                code,
+                "{status} {body}"
+            );
         }
     }
 
@@ -212,67 +244,6 @@ mod native_transport_tests {
             .unwrap()
             .contains("0123456789abcdef"));
     }
-
-    /// Direct pairing posts to the machine's own gateway, whose `PairExchangeRequest`
-    /// deserializes `code`. Sending only `pin` (which the relay accepts) made every direct
-    /// pairing fail with a 422 that surfaced as a generic invalid-input refusal.
-    #[tokio::test]
-    async fn direct_pairing_posts_the_code_field_the_gateway_deserializes() {
-        let root = tempfile::tempdir().unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<serde_json::Value>();
-        let seen_tx = Arc::new(std::sync::Mutex::new(Some(seen_tx)));
-        let router = axum::Router::new().route(
-            "/api/v1/pair/exchange",
-            axum::routing::post(move |axum::Json(input): axum::Json<serde_json::Value>| {
-                let seen_tx = Arc::clone(&seen_tx);
-                async move {
-                    // Mirror the real handler: the body must deserialize a `code` string.
-                    let code = input["code"]
-                        .as_str()
-                        .expect("direct gateway requires `code`")
-                        .to_owned();
-                    let _ = seen_tx
-                        .lock()
-                        .unwrap()
-                        .take()
-                        .map(|tx| tx.send(input.clone()));
-                    axum::Json(serde_json::json!({
-                        "token": "issued-token",
-                        "machineId": "machine-direct",
-                        "code": code,
-                        "device": {
-                            "id": "device-direct",
-                            "name": "Ferryx Desktop",
-                            "permission": "control",
-                            "accessScope": "machine",
-                            "createdAt": 1,
-                            "lastSeenAt": 1,
-                        },
-                    }))
-                }
-            }),
-        );
-        let mut tasks = tokio::task::JoinSet::new();
-        tasks.spawn(async move { axum::serve(listener, router).await });
-        let service = PairedHostService::open_test_loopback(root.path().join("data"));
-        // Reachability/capability probes are not what this test asserts, so let them 404 and
-        // only require that the exchange itself carried `code`.
-        let _ = tokio::time::timeout(
-            Duration::from_secs(10),
-            service.pair(PairRequest {
-                relay_origin: origin,
-                pin: Secret("abc123".into()),
-                display_label: "direct".into(),
-            }),
-        )
-        .await;
-        let body = seen_rx.await.expect("the gateway saw a pair exchange");
-        tasks.abort_all();
-        assert_eq!(body["code"].as_str(), Some("abc123"));
-        assert_eq!(body["pin"].as_str(), Some("abc123"));
-    }
 }
 
 use super::direct_connect::stop_direct;
@@ -285,7 +256,7 @@ use super::reachability::{
     now_ms, HostReachability, ReachabilityBook, ReachabilitySink, ReachabilityState,
 };
 use crate::scoped_contracts::Epoch;
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -299,13 +270,6 @@ impl std::fmt::Debug for Secret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("[REDACTED]")
     }
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PairRequest {
-    pub relay_origin: String,
-    pub pin: Secret,
-    pub display_label: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -414,6 +378,10 @@ type VerificationGate = Arc<
         )>,
     >,
 >;
+
+/// Told to the owner of a machine whose stored pairing has no end-to-end key.
+pub const ADD_AGAIN_MESSAGE: &str =
+    "This machine was added with a method Ferryx no longer supports. Add it again with your account.";
 
 #[derive(Clone)]
 pub struct PairedHostService {
@@ -638,7 +606,7 @@ impl PairedHostService {
         service.loopback_http = true;
         service
     }
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) async fn test_capture(
         &self,
         host: String,
@@ -844,8 +812,7 @@ impl PairedHostService {
         self.run(|store| Ok(store.paired_machine_epochs())).await
     }
     /// The rows this account's reconcile may forget: every paired host the inventory itself
-    /// says came from an account attach ([`inventory::Record::attach`] is set), which is how a
-    /// manual PIN pairing is never pruned. The snapshot's generation is the one `forget` must
+    /// says came from an account grant ([`Inventory::account_sourced_host_ids`]). The snapshot's generation is the one `forget` must
     /// name; a host re-paired between the snapshot and the forget fails that fence and stays.
     pub(crate) async fn account_sourced_hosts(&self) -> Result<Vec<HostView>> {
         self.run(|store| {
@@ -905,7 +872,7 @@ impl PairedHostService {
     }
     /// Records what the host advertised about itself during a round-trip that just succeeded.
     ///
-    /// Best-effort by construction: the pairing or migration it follows has already been
+    /// Best-effort by construction: the pairing it follows has already been
     /// committed, so a refused publication (a concurrent re-pair bumped the generation) must
     /// not fail the caller. The origins are only a routing hint, and the relay still covers a
     /// host whose hints could not be stored.
@@ -1020,295 +987,10 @@ impl PairedHostService {
             }
         }
     }
-    async fn json<T: DeserializeOwned>(&self, request: reqwest::RequestBuilder) -> Result<T> {
-        let response = match request.send().await {
-            Ok(resp) => resp,
-            Err(e) => {
-                if e.is_timeout() {
-                    return Err(ServiceError {
-                        code: "TIMEOUT".into(),
-                        message: "Request timed out".into(),
-                        details: None,
-                        retryable: Some(true),
-                    });
-                }
-                return Err(ServiceError {
-                    code: "TRANSPORT".into(),
-                    message: "Transport connection failed".into(),
-                    details: None,
-                    retryable: Some(true),
-                });
-            }
-        };
-
-        let status = response.status();
-        const LIMIT: usize = 64 * 1024;
-        if response
-            .content_length()
-            .is_some_and(|size| size > LIMIT as u64)
-        {
-            if !status.is_success() {
-                return Err(map_http_error(status, &[]));
-            }
-            return Err(ServiceError {
-                code: "MALFORMED_RESPONSE".into(),
-                message: "Response payload exceeds maximum allowed size".into(),
-                details: None,
-                retryable: Some(false),
-            });
-        }
-
-        let mut bytes = Vec::new();
-        let mut stream = response;
-        while let Some(chunk) = stream.chunk().await.map_err(|e| {
-            if e.is_timeout() {
-                ServiceError {
-                    code: "TIMEOUT".into(),
-                    message: "Response stream timed out".into(),
-                    details: None,
-                    retryable: Some(true),
-                }
-            } else {
-                ServiceError {
-                    code: "TRANSPORT".into(),
-                    message: "Transport stream error".into(),
-                    details: None,
-                    retryable: Some(true),
-                }
-            }
-        })? {
-            if bytes.len() + chunk.len() > LIMIT {
-                if !status.is_success() {
-                    return Err(map_http_error(status, &bytes));
-                }
-                return Err(ServiceError {
-                    code: "MALFORMED_RESPONSE".into(),
-                    message: "Response payload exceeds maximum allowed size".into(),
-                    details: None,
-                    retryable: Some(false),
-                });
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-
-        if !status.is_success() {
-            return Err(map_http_error(status, &bytes));
-        }
-
-        serde_json::from_slice(&bytes).map_err(|e| ServiceError {
-            code: "MALFORMED_RESPONSE".into(),
-            message: format!("Failed to parse response JSON: {e}"),
-            details: None,
-            retryable: Some(false),
-        })
-    }
-    pub async fn pair(&self, request: PairRequest) -> Result<HostView> {
-        let mut host = tokio::time::timeout(Duration::from_secs(30), self.pair_inner(request))
-            .await
-            .map_err(|_| ServiceError {
-                code: "TIMEOUT".into(),
-                message: "Pairing operation timed out after 30 seconds".into(),
-                details: None,
-                retryable: Some(true),
-            })??;
-        // The authenticate round-trip just reached the host.
-        if self
-            .record_reachability(
-                host.host_id.clone(),
-                host.generation,
-                ReachabilityState::Online,
-                None,
-            )
-            .await
-        {
-            host.online = true;
-        }
-        // Re-pair supersedes every older credential generation; keep the fresh one.
-        stop_direct(
-            &GLOBAL_DIRECT_ROUTES,
-            &host.host_id,
-            host.generation.0.saturating_sub(1),
-        );
-        self.authority_changed(&host.host_id);
-        if let Some(sink) = &self.event_sink {
-            sink(InventoryChangeEvent {
-                r#type: "pair".into(),
-                host: Some(host.clone()),
-                host_id: Some(host.host_id.clone()),
-                generation: Some(host.generation.0.to_string()),
-            });
-        }
-        Ok(host)
-    }
-    async fn pair_inner(&self, request: PairRequest) -> Result<HostView> {
-        let origin = self.origin(&request.relay_origin)?;
-        let label = &request.display_label;
-        if label.is_empty() || label.len() > 256 || label.chars().any(char::is_control) {
-            return Err(ServiceError::invalid());
-        }
-        if request.pin.0.is_empty()
-            || request.pin.0.len() > 256
-            || !request
-                .pin
-                .0
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        {
-            return Err(ServiceError::invalid());
-        }
-        let snapshot = self.run(|store| store.generation_snapshot()).await?;
-        // Fail fast before spending the single-use PIN if the client's E2E attach key cannot be
-        // loaded: E2E pairing requires the client attach key to complete verification below.
-        let attach_public_key =
-            tokio::task::spawn_blocking(super::secure_http::client_attach_public_key)
-                .await
-                .map_err(|_| ServiceError::unavailable())?
-                .map_err(|error| {
-                    ServiceError::new(error.code, "Client attach identity is unavailable")
-                        .with_retryable(false)
-                })?;
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Exchange {
-            token: Secret,
-            machine_id: String,
-            device: crate::remote::auth::DeviceInfo,
-            #[serde(default)]
-            machine_attach_public_key: Option<String>,
-            #[serde(default)]
-            enrollment_epoch: Option<String>,
-            #[serde(flatten)]
-            home: Option<crate::remote::protocol::HomeRelay>,
-        }
-        let exchanged: Exchange = self.json(self.http.post(format!("{origin}/api/v1/pair/exchange"))
-            .header("content-type", "application/json")
-            .header(super::secure_http::CLIENT_BUILD_HEADER, super::secure_http::CLIENT_BUILD)
-            // The relay reads `pin`; the direct gateway's `PairExchangeRequest` requires
-            // `code`, so send both. `normalize_origin` admits a loopback http origin only
-            // under the insecure opt-in, which is exactly the direct-pairing path.
-            .body(serde_json::to_vec(&serde_json::json!({"pin": request.pin.0, "code": request.pin.0, "deviceName": "Ferryx Desktop", "attachPublicKey": attach_public_key})).map_err(|_| ServiceError::invalid())?)).await?;
-        if !token_ok(&exchanged.token.0) {
-            return Err(InventoryError::Unauthorized.into());
-        }
-        let attach = exchanged
-            .machine_attach_public_key
-            .map(|key| super::inventory::HostAttach {
-                machine_attach_public_key: key,
-                enrollment_epoch: exchanged.enrollment_epoch.unwrap_or_default(),
-            })
-            .filter(super::inventory::HostAttach::is_valid_ssh_grant)
-            .ok_or_else(|| ServiceError {
-                code: "REPAIR_REQUIRED".into(),
-                message: "This host does not support end-to-end encrypted pairing; update Ferryx on that host.".into(),
-                details: None,
-                retryable: Some(false),
-            })?;
-        // Verify the issued credential inside an end-to-end encrypted attach session — never
-        // over plaintext relay HTTP. Direct loopback gateways expose `GET /api/v1/attach` rather
-        // than relay session allocation (`POST /api/v1/attach/session`), so loopback origins
-        // whose relay allocation returns `E2E_UNSUPPORTED` verify over direct `/api/v1/attach`.
-        let mut session = match super::secure_http::SecureHttpSession::establish(
-            &self.http,
-            None,
-            &origin,
-            &exchanged.token.0,
-            &exchanged.machine_id,
-            &attach,
-            &[],
-        )
-        .await
-        {
-            Ok(session) => session,
-            Err(error)
-                if error.code == "E2E_UNSUPPORTED"
-                    && reqwest::Url::parse(&origin).ok().is_some_and(|u| {
-                        u.host_str()
-                            .is_some_and(|h| h == "127.0.0.1" || h == "localhost" || h == "[::1]")
-                    }) =>
-            {
-                super::secure_http::SecureHttpSession::establish_forward(
-                    &origin,
-                    &exchanged.machine_id,
-                    &attach,
-                )
-                .await
-                .map_err(|forward_err| {
-                    ServiceError::new(
-                        forward_err.code,
-                        "Failed to establish end-to-end encrypted session with host",
-                    )
-                    .with_retryable(false)
-                })?
-            }
-            Err(error) => {
-                return Err(ServiceError::new(
-                    error.code,
-                    "Failed to establish end-to-end encrypted session with host",
-                )
-                .with_retryable(false));
-            }
-        };
-        const LIMIT: usize = 64 * 1024;
-        let (caps_response, _) = session
-            .request(
-                "GET",
-                "/api/v1/capabilities",
-                &[
-                    ("Authorization", format!("Bearer {}", exchanged.token.0)),
-                    (
-                        "X-Ferryx-Client-Build",
-                        super::secure_http::CLIENT_BUILD.to_owned(),
-                    ),
-                ],
-                None,
-                LIMIT,
-            )
-            .await
-            .map_err(|(error, _)| {
-                ServiceError::new(
-                    error.code,
-                    "Failed to verify paired host capabilities over encrypted session",
-                )
-                .with_retryable(false)
-            })?;
-        drop(session);
-        let (caps, grant_scope) = read_capabilities(&caps_response, &exchanged.machine_id)?;
-        let advertised_origins = caps.published_origins;
-        let issued_scope = match exchanged.device.access_scope {
-            crate::remote::auth::DeviceAccessScope::Machine => GrantScope::Machine,
-            crate::remote::auth::DeviceAccessScope::Mirror => GrantScope::Mirror,
-        };
-        if issued_scope != grant_scope {
-            return Err(InventoryError::Unauthorized.into());
-        }
-        let host_id = inventory::host_key(&origin, &exchanged.machine_id)?;
-        let device_id = Some(exchanged.device.id);
-        let pairing = Pairing {
-            relay_origin: origin,
-            machine_id: exchanged.machine_id,
-            display_label: request.display_label,
-            grant_scope,
-            device_token: exchanged.token.0,
-        };
-        let host_id_for_origins = host_id.clone();
-        let host = self
-            .run(move |store| {
-                if store.generation_snapshot()?.get(&host_id) != snapshot.get(&host_id) {
-                    return Err(InventoryError::StaleGeneration);
-                }
-                store.pair_attached(&pairing, device_id, attach)
-            })
-            .await?;
-        self.adopt_advertised_origins(host_id_for_origins, host.generation, advertised_origins)
-            .await;
-        self.learn_homes(vec![(host.host_id.clone(), exchanged.home)])
-            .await;
-        Ok(host)
-    }
     pub async fn migrate_legacy(&self, _request: MigrationRequest) -> Result<MigrationReceipt> {
         Err(ServiceError {
             code: "REPAIR_REQUIRED".into(),
-            message: "Legacy plaintext credentials are no longer supported; re-pair this host over an encrypted connection.".into(),
+            message: ADD_AGAIN_MESSAGE.into(),
             details: None,
             retryable: Some(false),
         })
@@ -1416,6 +1098,21 @@ impl PairedHostService {
     ) -> Result<HostView> {
         self.run(move |store| store.pair_attached(&pairing, None, attach))
             .await
+    }
+    /// Stores an issued grant and announces it, as [`Self::redeem_grant`] does after its
+    /// round trips over the attach tunnel.
+    #[cfg(test)]
+    pub(crate) async fn test_pair_announced(
+        &self,
+        pairing: Pairing,
+        device_id: &str,
+        attach: inventory::HostAttach,
+    ) -> Result<HostView> {
+        let device_id = Some(device_id.to_owned());
+        let host = self
+            .run(move |store| store.pair_attached(&pairing, device_id, attach))
+            .await?;
+        Ok(self.announce_paired(host).await)
     }
     async fn redeem_inner(&self, request: RedeemGrantRequest) -> Result<HostView> {
         use super::secure_http::SecureHttpSession;
@@ -1652,9 +1349,6 @@ fn map_http_error(status: reqwest::StatusCode, bytes: &[u8]) -> ServiceError {
     // Map to canonical code and retryable flag
     let (code, retryable) = if let Some(code) = explicit_code {
         match code {
-            "PIN_EXPIRED" | "EXPIRED_PIN" => ("PIN_EXPIRED", false),
-            "INVALID_PIN" | "INVALID_CODE" => ("INVALID_PIN", false),
-            "PIN_NOT_FOUND" => ("PIN_NOT_FOUND", false),
             "pairing_rate_limited" | "RATE_LIMITED" => ("RATE_LIMITED", true),
             "WRONG_RELAY" | "INVALID_RELAY_ORIGIN" => ("WRONG_RELAY", false),
             "MACHINE_GRANT_REQUIRED" => ("MACHINE_GRANT_REQUIRED", false),
@@ -1665,24 +1359,8 @@ fn map_http_error(status: reqwest::StatusCode, bytes: &[u8]) -> ServiceError {
         }
     } else {
         match status.as_u16() {
-            400 => {
-                if raw_message.is_some_and(|m| {
-                    let lower = m.to_ascii_lowercase();
-                    lower.contains("pin") || lower.contains("code")
-                }) {
-                    ("INVALID_PIN", false)
-                } else {
-                    ("PAIRED_HOST_INVALID_INPUT", false)
-                }
-            }
-            401 | 403 => {
-                if raw_message.is_some_and(|m| m.to_ascii_lowercase().contains("expired")) {
-                    ("PIN_EXPIRED", false)
-                } else {
-                    ("UNAUTHORIZED", false)
-                }
-            }
-            404 => ("PIN_NOT_FOUND", false),
+            400 => ("PAIRED_HOST_INVALID_INPUT", false),
+            401 | 403 => ("UNAUTHORIZED", false),
             429 => ("RATE_LIMITED", true),
             502 | 503 => ("SERVICE_UNAVAILABLE", true),
             504 => ("TIMEOUT", true),
@@ -1694,12 +1372,9 @@ fn map_http_error(status: reqwest::StatusCode, bytes: &[u8]) -> ServiceError {
         sanitize_error_text(truncate_utf8_boundary(msg.trim(), 512))
     } else {
         match code {
-            "PIN_NOT_FOUND" => "The pairing PIN was not found or is invalid".into(),
             "RATE_LIMITED" => "Pairing rate limited, please wait and retry".into(),
             "SERVICE_UNAVAILABLE" => "Pairing relay or host service unavailable".into(),
             "UNAUTHORIZED" => "Pairing authorization was rejected".into(),
-            "PIN_EXPIRED" => "The pairing PIN has expired".into(),
-            "INVALID_PIN" => "Invalid pairing PIN".into(),
             "TIMEOUT" => "The pairing request timed out".into(),
             "TRANSPORT" => "Transport error connecting to relay or host".into(),
             _ => format!("Pairing failed with status {}", status.as_u16()),

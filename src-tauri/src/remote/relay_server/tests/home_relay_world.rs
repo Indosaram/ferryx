@@ -269,46 +269,6 @@ impl World {
         tokio::join!(self.call(Method::POST, path, Some(request)), daemon).0
     }
 
-    pub(super) async fn exchange(&self, control: &mut TestSocket) -> String {
-        let registration = RegisterPairingPin {
-            generation: None,
-            pin: "123456".into(),
-            pairing_token: "pairing-secret-one".into(),
-            machine_id: "m1".into(),
-            expires_at: current_time_secs() + 60,
-        };
-        send_text(control, serde_json::to_string(&registration).unwrap()).await;
-        let ack: RegisterPairingPinAck = serde_json::from_str(&next_text(control).await).unwrap();
-        assert_eq!(ack.status, "ready");
-        let daemon = async {
-            let notice: IncomingSessionNotice =
-                serde_json::from_str(&next_text(control).await).unwrap();
-            let base = self.origin.replace("http", "ws");
-            let url = format!("{base}/tunnel/data/{}", notice.session_id);
-            let mut data = tokio_tungstenite::connect_async(url).await.unwrap().0;
-            let request = timeout(WAIT, data.next()).await.unwrap().unwrap().unwrap();
-            assert!(request
-                .into_data()
-                .starts_with(b"POST /api/v1/pair/exchange HTTP/1.1\r\n"));
-            let body =
-                r#"{"token":"device-token","device":{"id":"d1","name":"phone"},"machineId":"m1"}"#;
-            let answer = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            );
-            data.send(TMessage::Binary(answer.into_bytes().into()))
-                .await
-                .unwrap();
-            data.close(None).await.unwrap();
-        };
-        let request = json!({ "pin": "123456", "deviceName": "phone" });
-        tokio::join!(
-            self.call(Method::POST, "/api/v1/pair/exchange", Some(request)),
-            daemon
-        )
-        .0
-    }
-
     /// Every answer the contract extends and the control challenge, for a machine on `node-0`
     /// behind a daemon as released. Values that differ in every run become `<field>`; every
     /// other byte is as sent.
@@ -324,7 +284,6 @@ impl World {
             ("controlChallenge", challenge),
             ("machines", self.list().await),
             ("grant", self.grant(&mut control).await),
-            ("pairExchange", self.exchange(&mut control).await),
             ("attachSession", self.attach(&mut control).await),
         ];
         answers

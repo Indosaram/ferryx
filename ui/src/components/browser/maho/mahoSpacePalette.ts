@@ -1,39 +1,40 @@
-// Maho Space palette derivation, ported from Maho Browser's sidebar palette
-// resolver: `maho-chromium/browser/ui/theme/maho_theme_helper.cc`
-// (`ResolveMahoSidebarPalette`) and its contract in
-// `maho-chromium/browser/ui/theme/maho_sidebar_palette_unittest.cc`.
+// Maho Space palette derivation, anchored to the active Ferryx / t3code app theme.
 //
-// What is ported, one to one:
-//   * Base surfaces: kSidebarBackgroundDark `#272336` / kSidebarBackgroundLight
-//     `#e4e5ee`.
-//   * Tinted stops: Maho's `MakeTintedStop` — the Space HSV tint blended into the
-//     base at the Zen kind blend (0.09, the default-opacity value of
-//     `SidebarBlendForOpacity`). Maho lays Zen stops at hue −50 / 0 / +50; the port
-//     keeps the outer two as `gradientFrom` / `gradientTo` and the middle one as
-//     `surface`.
+// How a Space tints the browser chrome without carrying a separate browser-only base theme:
+//   * Base surface & text roles come from the active Ferryx / t3code theme (`MahoThemeBase`:
+//     `--sidebar`, `--sidebar-foreground`, `--sidebar-muted-foreground`, `--primary`), falling
+//     back to Ferryx's built-in Charcoal (`#23262d`) / Light (`#f6f7f9`) sidebar palette when
+//     no theme base is passed.
+//   * Tinted stops: the Space HSV tint blended into the active theme's sidebar base at the Zen
+//     blend (0.09) across hue −50 / 0 / +50 (`gradientFrom`, `surface`, `gradientTo`).
 //   * Light family: saturation * 0.85 (capped 0.95), value * 1.08. Dark family:
 //     value + 0.02, saturation unchanged.
-//   * Row hover: white at alpha 26 over the surface (dark), black at alpha 20
-//     (light) — Maho's `row_hover`.
-//   * Readable roles: Maho's `ResolveRoleColors` candidates (`#f3f3f7` / `#2d334a`
-//     primary, `#8f8f9f` / `#8088a6` secondary), walked toward the family's contrast
-//     endpoint until they clear the threshold on every surface they can land on.
-//
-// Thresholds: primary and muted text hold 4.5:1 (WCAG AA, and Maho's
-// `kMinimumReadableContrastRatio`) against all four surfaces; the accent holds
-// 3:1 (Maho's `kMinimumVisibleContrastRatio`, the rule for functional glyphs and
-// essential boundaries — an accent is not body text).
+//   * Row hover: white at alpha 26 over the surface (dark), black at alpha 20 (light).
+//   * Readable roles: the active theme's primary/secondary text candidates walked toward the
+//     family's contrast endpoint until they clear WCAG AA (4.5:1) on every derived surface, and
+//     3:1 for the Space accent on `surface` and `surfaceHover`.
 //
 // Determinism: pure arithmetic on the inputs — no clock, no randomness, no locale
-// formatting, no CSS parsing. Same (hex, scheme) always yields the same palette.
+// formatting, no DOM access. Same `(hex, scheme, themeBase)` always yields the same palette.
 //
 // Scope: these values paint a `[data-maho-space]` container only. They never
 // redefine a Ferryx global theme token; `maho.css` falls back to those tokens
 // whenever a Space palette is absent.
 
-import { contrastRatio, mixRgb, rgbToHex, type ThemeRgbColor } from "../../../lib/themePalettes";
+import { contrastRatio, mixRgb, parseColorToRgb, rgbToHex, type ThemeRgbColor } from "../../../lib/themePalettes";
 
 export type MahoScheme = "light" | "dark";
+
+export type MahoThemeBase = Readonly<{
+  /** Active app / t3code sidebar surface (any valid CSS color). */
+  surface: string;
+  /** Active app / t3code primary text color. */
+  foreground?: string;
+  /** Active app / t3code secondary / muted text color. */
+  mutedForeground?: string;
+  /** Active app / t3code accent color (used for neutral Space fallback). */
+  accent?: string;
+}>;
 
 export type MahoSpacePalette = Readonly<{
   /** Top-left stop of the Space gradient (Space hue − 50°). */
@@ -92,26 +93,26 @@ export const SPACE_PRESET_COLORS: readonly string[] = SPACE_PRESETS.map((preset)
 /** Maho's default swatch (blue, `kColorPresets` index 7), mapped onto this list. */
 export const DEFAULT_SPACE_PRESET_ID = "sky";
 
-/** kSidebarBackgroundDark / kSidebarBackgroundLight. */
+/** Ferryx default sidebar surfaces (`index.css` Charcoal dark / `settings-runtime.css` light). */
 const BASE_SURFACE: Readonly<Record<MahoScheme, ThemeRgbColor>> = {
-  dark: { r: 0x27, g: 0x23, b: 0x36 },
-  light: { r: 0xe4, g: 0xe5, b: 0xee },
+  dark: { r: 0x23, g: 0x26, b: 0x2d },
+  light: { r: 0xf6, g: 0xf7, b: 0xf9 },
 };
 
-/** Maho's primary/secondary role candidates, before contrast resolution. */
+/** Ferryx default primary/secondary role candidates, before contrast resolution. */
 const PRIMARY_CANDIDATE: Readonly<Record<MahoScheme, ThemeRgbColor>> = {
-  dark: { r: 0xf3, g: 0xf3, b: 0xf7 },
-  light: { r: 0x2d, g: 0x33, b: 0x4a },
+  dark: { r: 0xfa, g: 0xfa, b: 0xfa },
+  light: { r: 0x17, g: 0x17, b: 0x17 },
 };
 const SECONDARY_CANDIDATE: Readonly<Record<MahoScheme, ThemeRgbColor>> = {
-  dark: { r: 0x8f, g: 0x8f, b: 0x9f },
-  light: { r: 0x80, g: 0x88, b: 0xa6 },
+  dark: { r: 0xa1, g: 0xa1, b: 0xa1 },
+  light: { r: 0x66, g: 0x6b, b: 0x74 },
 };
 
 /** Accent seeds for the neutral (invalid-hex) fallback. */
 const NEUTRAL_ACCENT: Readonly<Record<MahoScheme, ThemeRgbColor>> = {
-  dark: { r: 0x8f, g: 0x8f, b: 0x9f },
-  light: { r: 0x6b, g: 0x72, b: 0x80 },
+  dark: { r: 0x60, g: 0xa5, b: 0xfa },
+  light: { r: 0x25, g: 0x63, b: 0xeb },
 };
 
 const WHITE: ThemeRgbColor = { r: 255, g: 255, b: 255 };
@@ -247,6 +248,28 @@ function resolveForContrast(
   return endpoint;
 }
 
+type ResolvedThemeBase = Readonly<{
+  surface: ThemeRgbColor;
+  foreground: ThemeRgbColor;
+  mutedForeground: ThemeRgbColor;
+  accent: ThemeRgbColor;
+}>;
+
+function parseThemeBaseRgb(value: string | undefined, fallback: ThemeRgbColor): ThemeRgbColor {
+  if (!value) return fallback;
+  const parsed = parseColorToRgb(value);
+  return parsed ? quantize(parsed) : fallback;
+}
+
+function resolveThemeBase(scheme: MahoScheme, themeBase?: MahoThemeBase): ResolvedThemeBase {
+  return {
+    surface: parseThemeBaseRgb(themeBase?.surface, BASE_SURFACE[scheme]),
+    foreground: parseThemeBaseRgb(themeBase?.foreground, PRIMARY_CANDIDATE[scheme]),
+    mutedForeground: parseThemeBaseRgb(themeBase?.mutedForeground, SECONDARY_CANDIDATE[scheme]),
+    accent: parseThemeBaseRgb(themeBase?.accent, NEUTRAL_ACCENT[scheme]),
+  };
+}
+
 function buildPalette(
   raw: {
     gradientFrom: ThemeRgbColor;
@@ -256,6 +279,7 @@ function buildPalette(
     accentCandidate: ThemeRgbColor;
   },
   scheme: MahoScheme,
+  base: ResolvedThemeBase,
 ): MahoSpacePalette {
   const endpoint = scheme === "dark" ? WHITE : BLACK;
   const gradientFrom = quantize(raw.gradientFrom);
@@ -274,47 +298,52 @@ function buildPalette(
     surfaceHover: rgbToHex(surfaceHover),
     rowActive: rgbToHex(rowActive),
     rowSelected: rgbToHex(rowSelected),
-    neutralGlyph: rgbToHex(resolveForContrast(SECONDARY_CANDIDATE[scheme], all, endpoint, scheme === "dark" ? MIN_VISIBLE_CONTRAST : MIN_READABLE_CONTRAST)),
-    foreground: rgbToHex(resolveForContrast(PRIMARY_CANDIDATE[scheme], all, endpoint, MIN_READABLE_CONTRAST)),
-    mutedForeground: rgbToHex(resolveForContrast(SECONDARY_CANDIDATE[scheme], all, endpoint, MIN_READABLE_CONTRAST)),
+    neutralGlyph: rgbToHex(resolveForContrast(base.mutedForeground, all, endpoint, scheme === "dark" ? MIN_VISIBLE_CONTRAST : MIN_READABLE_CONTRAST)),
+    foreground: rgbToHex(resolveForContrast(base.foreground, all, endpoint, MIN_READABLE_CONTRAST)),
+    mutedForeground: rgbToHex(resolveForContrast(base.mutedForeground, all, endpoint, MIN_READABLE_CONTRAST)),
     accent: rgbToHex(resolveForContrast(quantize(raw.accentCandidate), [surface, surfaceHover], endpoint, MIN_VISIBLE_CONTRAST)),
   };
 }
 
-function neutralPalette(scheme: MahoScheme): MahoSpacePalette {
-  const surface = BASE_SURFACE[scheme];
+function neutralPalette(scheme: MahoScheme, base: ResolvedThemeBase): MahoSpacePalette {
+  const surface = base.surface;
   return buildPalette(
     {
       gradientFrom: surface,
       gradientTo: surface,
       surface,
       surfaceHover: mixRgb(surface, hoverOverlay(scheme), HOVER_OVERLAY_ALPHA[scheme]),
-      accentCandidate: NEUTRAL_ACCENT[scheme],
+      accentCandidate: base.accent,
     },
     scheme,
+    base,
   );
 }
 
 /**
- * Resolve a Space color into a full sidebar palette for one appearance.
+ * Resolve a Space color into a full sidebar palette layered onto the active Ferryx / t3code theme.
  *
  * `hex` is the Space's primary color (any `#rgb` / `#rrggbb`). Anything else —
  * empty, a named color, a malformed string — resolves to the neutral palette built
- * from Maho's base surface and role candidates, so a corrupt persisted value still
- * paints a readable Space instead of throwing.
+ * from the active theme's base surface and role candidates, so a corrupt persisted
+ * value still paints a readable Space instead of throwing.
  */
-export function deriveSpacePalette(hex: string, scheme: MahoScheme): MahoSpacePalette {
+export function deriveSpacePalette(
+  hex: string,
+  scheme: MahoScheme,
+  themeBase?: MahoThemeBase,
+): MahoSpacePalette {
+  const base = resolveThemeBase(scheme, themeBase);
   const rgb = parseMahoHex(hex);
-  if (!rgb) return neutralPalette(scheme);
+  if (!rgb) return neutralPalette(scheme, base);
 
   const hsv = rgbToHsv(rgb);
-  const base = BASE_SURFACE[scheme];
-  const surface = blendTint(base, tintedStop(hsv, scheme));
+  const surface = blendTint(base.surface, tintedStop(hsv, scheme));
 
   return buildPalette(
     {
-      gradientFrom: blendTint(base, tintedStop({ ...hsv, h: hsv.h - GRADIENT_HUE_SPREAD }, scheme)),
-      gradientTo: blendTint(base, tintedStop({ ...hsv, h: hsv.h + GRADIENT_HUE_SPREAD }, scheme)),
+      gradientFrom: blendTint(base.surface, tintedStop({ ...hsv, h: hsv.h - GRADIENT_HUE_SPREAD }, scheme)),
+      gradientTo: blendTint(base.surface, tintedStop({ ...hsv, h: hsv.h + GRADIENT_HUE_SPREAD }, scheme)),
       surface,
       surfaceHover: mixRgb(surface, hoverOverlay(scheme), HOVER_OVERLAY_ALPHA[scheme]),
       accentCandidate: hsvToRgb({
@@ -324,6 +353,7 @@ export function deriveSpacePalette(hex: string, scheme: MahoScheme): MahoSpacePa
       }),
     },
     scheme,
+    base,
   );
 }
 
@@ -358,6 +388,10 @@ export const MAHO_SPACE_ATTRIBUTE = "data-maho-space";
  * Returning the vars rather than mutating a node keeps this pure and testable while
  * still being a one-liner at the call site.
  */
-export function spacePaletteStyle(hex: string, scheme: MahoScheme): Record<string, string> {
-  return spacePaletteCssVars(deriveSpacePalette(hex, scheme));
+export function spacePaletteStyle(
+  hex: string,
+  scheme: MahoScheme,
+  themeBase?: MahoThemeBase,
+): Record<string, string> {
+  return spacePaletteCssVars(deriveSpacePalette(hex, scheme, themeBase));
 }

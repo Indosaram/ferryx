@@ -3,7 +3,6 @@
 //! It knows one relay, the canonical one, and nothing about home nodes. No current client code
 //! writes these requests, so a change of ours cannot change what an old client is taken to send.
 
-use ferryx_lib::remote::attach_identity::generate_attach_identity;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -11,18 +10,8 @@ use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::protocol::Role;
 use tokio_tungstenite::WebSocketStream;
 
-use crate::clients::{Live, MachineKey, Phone};
+use crate::clients::{Live, Phone};
 use crate::suite::{refusal, DIAL};
-
-const PAIR: &str = "\
-POST /api/v1/pair/exchange HTTP/1.1
-content-type: application/json
-x-ferryx-client-build: ferryx/2026.1208.2
-accept: */*
-host: {host}
-content-length: {length}
-
-{\"attachPublicKey\":\"{key}\",\"code\":\"{pin}\",\"deviceName\":\"Ferryx Desktop\",\"pin\":\"{pin}\"}";
 
 const ALLOCATE: &str = "\
 POST /api/v1/attach/session?e2e=1 HTTP/1.1
@@ -84,14 +73,6 @@ Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
 ",
     ),
 ];
-
-/// Pairs an old client with a PIN at the canonical relay.
-pub async fn pair(relay: &str, pin: &str, machine: &MachineKey) -> Result<Phone, String> {
-    let key = generate_attach_identity();
-    let values = [("key", key.public_key.as_str()), ("pin", pin)];
-    let answer = json(relay, PAIR, &values).await?;
-    Phone::paired(key, machine, &answer)
-}
 
 /// Opens an encrypted session at the canonical relay and reads numbers from `port` through it.
 pub async fn open(relay: &str, phone: &Phone, port: u16) -> Result<Live, String> {

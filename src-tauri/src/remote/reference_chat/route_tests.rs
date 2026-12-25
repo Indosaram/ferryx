@@ -311,7 +311,7 @@ async fn fixture() -> ReferenceRouteFixture {
     };
     let control_pin = state
         .auth_manager
-        .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+        .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
         .expect("control pin");
     let (control, _) = state
         .auth_manager
@@ -323,7 +323,7 @@ async fn fixture() -> ReferenceRouteFixture {
     // is machine-created, so that Mirror device is refused as if the session were unknown.
     let view_pin = state
         .auth_manager
-        .create_pairing_code(DevicePermission::View);
+        .issue_mirror_test_grant(DevicePermission::View);
     let (view, _) = state
         .auth_manager
         .exchange_pairing_code(&view_pin, "reference-route-view")
@@ -766,8 +766,10 @@ impl ReferenceRouteFixture {
 
 #[tokio::test]
 async fn a_reference_chat_submit_through_the_relay_reaches_the_real_pane() {
-    use crate::paired_host::inventory::HostAttach;
-    use crate::paired_host::secure_http::{client_attach_public_key, SecureHttpSession};
+    use crate::paired_host::{
+        secure_http::SecureHttpSession, service::PairedHostService,
+        test_e2e_relay::pair_running_host,
+    };
     use crate::remote::relay_client::RelayClient;
     use crate::remote::relay_server::{relay_router, RelayState};
     use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -799,58 +801,37 @@ async fn a_reference_chat_submit_through_the_relay_reaches_the_real_pane() {
         public_key: STANDARD.encode(key.verifying_key().to_bytes()),
         private_key: STANDARD.encode(key.to_bytes()),
     };
-    let client = RelayClient::with_identity_and_auth(
+    let client = RelayClient::with_identity(
         format!("ws://{addr}"),
         identity,
         fixture.server.addr.to_string(),
-        (*fixture.state.auth_manager).clone(),
     )
+    .with_auth_manager((*fixture.state.auth_manager).clone())
     .with_enrollment_token("reference-route-enrollment");
-    let coordinator = client.pairing_coordinator();
-    tasks.spawn(async move { client.run().await });
+    let running = client.clone();
+    tasks.spawn(async move { running.run().await });
     let outcome = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(async {
-        // The registration ACK is the readiness barrier; no sleeps or polling.
-        let pin = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            coordinator.generate_pairing(std::time::Duration::from_secs(60)),
+        let service = PairedHostService::open_test_loopback(fixture._root.path().join("desktop"));
+        let host = pair_running_host(
+            &service,
+            &client,
+            &fixture.state.auth_manager,
+            &format!("http://{addr}"),
+            crate::remote::auth::DeviceAccessScope::Machine,
         )
         .await
-        .expect("relay ready deadline")
-        .expect("relay registration ACK");
-        let client_pubkey = crate::ipc::run_blocking(|| {
-            client_attach_public_key().map_err(|error| crate::ipc::IpcError::internal(error.code))
-        })
-        .await
-        .expect("client attach public key");
+        .expect("pair over the relay");
+        let lease = service
+            .test_capture(host.host_id, host.generation)
+            .await
+            .expect("paired credential");
+        let token = lease.token().expect("live credential").to_owned();
+        let attach = lease.attach().expect("attach identity").clone();
         let http = reqwest::Client::builder()
             .no_proxy()
             .timeout(std::time::Duration::from_secs(15))
             .build()
             .expect("http client");
-        let exchange: serde_json::Value = http
-            .post(format!("http://{addr}/api/v1/pair/exchange"))
-            .json(&serde_json::json!({
-                "pin": pin.pin,
-                "deviceName": "reference-e2e-test",
-                "attachPublicKey": client_pubkey,
-            }))
-            .send()
-            .await
-            .expect("pair exchange")
-            .json()
-            .await
-            .expect("pair exchange json");
-        let token = exchange["token"].as_str().expect("token").to_owned();
-        let attach = HostAttach {
-            machine_attach_public_key: exchange["machineAttachPublicKey"]
-                .as_str()
-                .expect("machineAttachPublicKey")
-                .to_owned(),
-            enrollment_epoch: exchange["enrollmentEpoch"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned(),
-        };
         let marker = "RELAY_REFERENCE_ROUTE_MARKER";
         let attachment = fixture
             .state
@@ -2338,7 +2319,7 @@ async fn r23_repeated_accepted_route_turns_obey_aggregate_preview_budget() {
     *state.agent_history_home.write() = Some(root.path().join("history"));
     let pin = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (control, _) = state
         .auth_manager
         .exchange_pairing_code(&pin, "budget")
@@ -2701,7 +2682,7 @@ async fn reference_provider_rotation_case(rotation: &str, named: Option<&str>) {
     publish_reference_provider(&state, &session_id, "provider-a");
     let pin = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (control, _) = state
         .auth_manager
         .exchange_pairing_code(&pin, "provider-test")
@@ -2806,7 +2787,7 @@ async fn reference_attachment_cleanup_case(outcome: &str, delete_first: bool) {
     *state.agent_history_home.write() = Some(root.path().join("history"));
     let pin = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (control, _) = state
         .auth_manager
         .exchange_pairing_code(&pin, "attachment-test")
@@ -2991,7 +2972,7 @@ async fn a_chat_submit_is_refused_when_the_screen_cannot_be_read_whole() {
     ));
     let pin = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (control, _) = state
         .auth_manager
         .exchange_pairing_code(&pin, "reference-route-truncated")
@@ -3056,7 +3037,7 @@ async fn a_chat_submit_without_a_registry_id_is_still_delivered() {
     ));
     let pin = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (control, _) = state
         .auth_manager
         .exchange_pairing_code(&pin, "reference-route-no-registry")
@@ -3129,7 +3110,7 @@ fn unhubbed_pane(
     ));
     let pin = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (control, _) = state
         .auth_manager
         .exchange_pairing_code(&pin, session_id)
@@ -3409,7 +3390,7 @@ async fn r25_history_and_prompt_preserve_real_resolver_selection_matrix() {
         }
         let pin = state
             .auth_manager
-            .create_pairing_code(DevicePermission::Control);
+            .issue_mirror_test_grant(DevicePermission::Control);
         let (control, _) = state
             .auth_manager
             .exchange_pairing_code(&pin, case)
@@ -3715,7 +3696,7 @@ async fn an_answer_whose_caller_leaves_after_navigation_still_finishes_its_keys(
     *state.agent_history_home.write() = Some(home.path().to_path_buf());
     let pin = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (control, _) = state
         .auth_manager
         .exchange_pairing_code(&pin, session_id)
@@ -3964,7 +3945,7 @@ async fn a_chat_submit_is_refused_when_the_screen_history_has_a_replay_gap() {
     ));
     let pin = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (control, _) = state
         .auth_manager
         .exchange_pairing_code(&pin, "reference-route-post-gap")
@@ -4029,7 +4010,7 @@ async fn a_chat_submit_to_an_agent_without_a_prompt_detector_ignores_a_replay_ga
     ));
     let pin = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (control, _) = state
         .auth_manager
         .exchange_pairing_code(&pin, "reference-route-post-gap-no-detector")
@@ -4852,7 +4833,7 @@ async fn a_device_downgraded_from_the_desktop_can_no_longer_type() {
     let pin = fixture
         .state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (phone, device) = fixture
         .state
         .auth_manager
@@ -5058,7 +5039,7 @@ async fn history_after_negotiates_a_delta_and_leaves_rev2_bytes_unchanged() {
     std::fs::write(folder.join("native-delta.jsonl"), &jsonl).expect("transcript");
     let pin = state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (control, _) = state
         .auth_manager
         .exchange_pairing_code(&pin, session)
@@ -5375,7 +5356,7 @@ async fn a_mirror_device_cannot_see_a_machine_only_session() {
     let mirror_pin = fixture
         .state
         .auth_manager
-        .create_pairing_code(DevicePermission::Control);
+        .issue_mirror_test_grant(DevicePermission::Control);
     let (mirror, mirror_device) = fixture
         .state
         .auth_manager
@@ -5556,7 +5537,7 @@ async fn durable_phone_pane(
     let state = Arc::new(gateway);
     let pin = state
         .auth_manager
-        .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+        .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
         .expect("control pin");
     let (control, _) = state
         .auth_manager

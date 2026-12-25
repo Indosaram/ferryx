@@ -745,17 +745,8 @@ struct WorkspaceCacheEntry {
 pub(crate) const WORKSPACE_SNAPSHOT_REFRESH_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(2);
 
-/// A pairing coordinator published by one relay owner.
-///
-/// `epoch` identifies the publishing owner so a stopping relay clears only its
-/// own entry and never a newer owner's.
-pub struct PublishedPairing {
-    pub coordinator: crate::remote::relay_client::PairingCoordinator,
-    pub epoch: u64,
-}
-
-/// Monotonic source for PublishedPairing::epoch.
-pub static RELAY_PAIRING_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// Monotonic source for [`RemoteGatewayState::relay_epoch`].
+pub static RELAY_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[cfg(test)]
 type SnapshotPostBuildHook = Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>;
@@ -852,13 +843,9 @@ pub struct RemoteGatewayState {
     pub published_origins: RwLock<Vec<crate::paired_host::inventory::PublishedOrigin>>,
     config_path: Option<PathBuf>,
     pub desktop_event_sink: RwLock<Option<DesktopEventSink>>,
-    /// The single relay pairing authority owned by the running gateway.
-    ///
-    /// Populated when the relay client starts. A pairing code is only redeemable
-    /// remotely if the PIN was registered with the relay, so GUI and CLI pairing must
-    /// go through this one coordinator instead of each minting a local-only code or
-    /// standing up a competing RelayClient for the same machine identity.
-    pub relay_pairing: RwLock<Option<PublishedPairing>>,
+    /// Which relay owner published `relay_client`, so a stopping relay clears only its own
+    /// entry and never a newer owner's.
+    pub relay_epoch: RwLock<Option<u64>>,
     /// The relay client owned by the running gateway. The daemon asks it to mint an attach
     /// session, so a client can reach this machine without holding any relay credential.
     pub relay_client: RwLock<Option<crate::remote::relay_client::RelayClient>>,
@@ -1278,7 +1265,7 @@ impl RemoteGatewayState {
             published_origins: RwLock::new(Vec::new()),
             config_path,
             desktop_event_sink: RwLock::new(None),
-            relay_pairing: RwLock::new(None),
+            relay_epoch: RwLock::new(None),
             relay_client: RwLock::new(None),
             #[cfg(feature = "remote-desktop")]
             remote_desktop,
@@ -2703,138 +2690,6 @@ mod tests {
         *TEST_CLI_PROBE_OVERRIDE.lock() = None;
     }
 
-    /// A pairing requested as View must not redeem into a Control device. The relay
-    /// capability carries the permission that `exchange_pairing_code` copies onto the
-    /// issued device, so dropping it silently escalates the recipient.
-    #[tokio::test]
-    async fn relay_pairing_preserves_the_requested_permission() {
-        use crate::remote::auth::{AuthManager, DevicePermission};
-        use crate::remote::relay_client::PairingCoordinator;
-
-        for permission in [DevicePermission::View, DevicePermission::Control] {
-            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-            let auth = AuthManager::with_persistence(None);
-            let coordinator = PairingCoordinator::new_with_auth("perm-machine", tx, auth.clone());
-
-            let relay = tokio::spawn(async move {
-                let request = rx.recv().await.expect("registration reaches the relay");
-                let ack = crate::remote::protocol::RegisterPairingPinAck {
-                    generation: request.registration.generation,
-                    pin: request.registration.pin.clone(),
-                    machine_id: request.registration.machine_id.clone(),
-                    status: "ready".into(),
-                };
-                let token = request.registration.pairing_token.clone();
-                let _ = request.ack.send(Ok(ack));
-                token
-            });
-
-            coordinator
-                .generate_pairing_with_permission(std::time::Duration::from_secs(60), permission)
-                .await
-                .expect("pairing generation succeeds once the relay ACKs");
-            let token = relay.await.unwrap();
-
-            let (_, device) = auth
-                .exchange_pairing_code(&token, "paired device")
-                .expect("the relay capability must be redeemable");
-            assert_eq!(
-                device.permission, permission,
-                "the issued device must carry the permission the pairing requested"
-            );
-        }
-    }
-
-    /// A stopped relay must not leave a dead coordinator selected: pairing would fail
-    /// with "Relay registration channel closed" instead of falling back to local.
-    #[test]
-    fn stopping_a_relay_clears_only_its_own_published_coordinator() {
-        use crate::remote::relay_client::PairingCoordinator;
-        use std::sync::atomic::Ordering;
-
-        let published = |epoch: u64| {
-            let (tx, _rx) = tokio::sync::mpsc::channel(1);
-            PublishedPairing {
-                coordinator: PairingCoordinator::new("m", tx),
-                epoch,
-            }
-        };
-        let slot = parking_lot::RwLock::new(Some(published(1)));
-
-        // A newer owner replaced the publication; the older handle's cleanup must be
-        // a no-op rather than clearing the live coordinator.
-        *slot.write() = Some(published(2));
-        let stale_epoch = 1;
-        {
-            let mut guard = slot.write();
-            if guard.as_ref().is_some_and(|c| c.epoch == stale_epoch) {
-                *guard = None;
-            }
-        }
-        assert!(
-            slot.read().is_some(),
-            "an older handle must not clear a newer owner's coordinator"
-        );
-
-        // The owning handle clears its own publication.
-        let owning_epoch = slot.read().as_ref().unwrap().epoch;
-        {
-            let mut guard = slot.write();
-            if guard.as_ref().is_some_and(|c| c.epoch == owning_epoch) {
-                *guard = None;
-            }
-        }
-        assert!(
-            slot.read().is_none(),
-            "a stopping relay must clear the coordinator it published"
-        );
-
-        assert!(RELAY_PAIRING_EPOCH.fetch_add(1, Ordering::Relaxed) >= 1);
-    }
-
-    /// The pairing authority the daemon serves GUI/CLI requests from must be the one
-    /// registered with the relay. A code minted only in the local AuthManager is not
-    /// redeemable remotely, because the relay never learns its PIN.
-    #[tokio::test]
-    async fn relay_pairing_coordinator_registers_the_pin_with_the_relay() {
-        use crate::remote::relay_client::PairingCoordinator;
-
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        let coordinator = PairingCoordinator::new("daemon-machine", tx);
-
-        // Answer the registration the way a connected relay control channel would.
-        let relay = tokio::spawn(async move {
-            let request = rx
-                .recv()
-                .await
-                .expect("pairing must be registered with the relay");
-            let pin = request.registration.pin.clone();
-            let machine = request.registration.machine_id.clone();
-            let _ = request
-                .ack
-                .send(Ok(crate::remote::protocol::RegisterPairingPinAck {
-                    generation: request.registration.generation,
-                    pin: pin.clone(),
-                    machine_id: machine.clone(),
-                    status: "ready".into(),
-                }));
-            (pin, machine)
-        });
-
-        let info = coordinator
-            .generate_pairing(std::time::Duration::from_secs(60))
-            .await
-            .expect("pairing generation must succeed once the relay ACKs");
-
-        let (registered_pin, machine) = relay.await.unwrap();
-        assert_eq!(
-            registered_pin, info.pin,
-            "the PIN handed to the user must be the PIN registered with the relay"
-        );
-        assert_eq!(machine, "daemon-machine");
-        assert_eq!(info.pin.len(), 6);
-    }
-
     use super::*;
     use crate::remote::auth::DevicePermission;
     use crate::terminal::{PtyManager, TerminalOutputHub};
@@ -2938,7 +2793,7 @@ mod tests {
         let device_id = {
             let auth = AuthManager::with_persistence(Some(auth_path.clone()));
             let pin = auth
-                .create_scoped_pairing_code(
+                .issue_test_grant(
                     DevicePermission::Control,
                     crate::remote::auth::DeviceAccessScope::Machine,
                 )
@@ -3199,7 +3054,7 @@ mod tests {
         *state.bound_address.write() = Some("0.0.0.0:45678".into());
         let code = state
             .auth_manager
-            .create_pairing_code(DevicePermission::Control);
+            .issue_mirror_test_grant(DevicePermission::Control);
         let (token, device) = state
             .auth_manager
             .exchange_pairing_code(&code, "Phone")

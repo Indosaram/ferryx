@@ -354,7 +354,6 @@ async fn control_traffic_never_goes_to_a_node() {
         replace: false,
         release_before_revision: None,
     });
-    let pairing = client.pairing_coordinator();
     let mut requests = tokio::task::JoinSet::new();
     {
         let (client, lease) = (client.clone(), lease.clone());
@@ -377,24 +376,17 @@ async fn control_traffic_never_goes_to_a_node() {
         });
     }
     assert_eq!(directory.next_json().await["type"], "AllocateSession");
-    requests.spawn(async move {
-        let _ = pairing.generate_pairing(WAIT).await;
-    });
-    let registration = directory.next_json().await;
-    let pin = registration["pin"].as_str().unwrap();
 
     // The node gets none of it, and what only the canonical relay may send means nothing here.
     on_a.quiet_barrier().await;
     log.take();
-    let pairing = client.pairing_coordinator();
-    let before = pairing.state();
-    let claimed = json!({ "pin": pin, "machineId": "test-machine", "claimedAt": 1 });
-    let acknowledged = json!({ "pin": pin, "machineId": "test-machine", "status": "ready",
-        "generation": registration["generation"] });
+    let granted = json!({ "machineId": "test-machine",
+        "envelope": { "machineId": "test-machine", "enrollmentEpoch": "1", "sealed": "x" } });
+    let rejected = json!({ "type": "AllocateSessionRejected", "reason": "busy" });
     let answered = json!({ "type": "SupervisorLeaseAck", "requestId": "lease-1" });
     let foreign = [
-        claimed,
-        acknowledged,
+        granted,
+        rejected,
         answered,
         announcement("node-b", "http://127.0.0.1:9", 9),
     ];
@@ -408,7 +400,6 @@ async fn control_traffic_never_goes_to_a_node() {
             .count(),
         foreign.len()
     );
-    assert_eq!(pairing.state(), before);
     assert_eq!(client.control_health().relay_route_epoch, Some(1));
 
     // The node channel does not stand in for a directory channel that is gone.

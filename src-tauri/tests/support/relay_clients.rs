@@ -5,22 +5,24 @@
 //! session that ends.
 
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
+use ferryx_lib::paired_host::client::{MachineClient, Operation, OperationRequest};
 use ferryx_lib::paired_host::inventory::HostAttach;
 use ferryx_lib::paired_host::secure_http::{
     client_attach_dir, open_secure_websocket, SecureTarget,
 };
-use ferryx_lib::paired_host::service::{PairRequest, PairedHostService, Secret};
+use ferryx_lib::paired_host::service::{PairedHostService, RedeemGrantRequest, Secret};
 use ferryx_lib::remote::attach_client::{
     attach_opaque_session, load_or_generate_client_attach_identity,
 };
 use ferryx_lib::remote::attach_identity::AttachIdentity;
+use ferryx_lib::remote::auth::{AuthManager, DeviceAccessScope, DevicePermission};
 use ferryx_lib::remote::relay_server::SessionKind;
 use ferryx_lib::remote::session_transport::proxy_secure_to_gateway;
 use futures_util::StreamExt as _;
-use serde_json::{json, Value};
+use serde_json::json;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -60,41 +62,60 @@ pub struct MachineKey {
     pub enrollment_epoch: String,
 }
 
+/// A machine's own gateway, where a device trades a grant of the machine's account for its token.
+pub struct Gateway {
+    pub origin: String,
+    pub auth: Arc<AuthManager>,
+}
+
+impl Gateway {
+    /// A single-use grant for the device with `key`, as the machine gets it from its account.
+    /// Without a key it takes the one of the device that redeems it.
+    pub fn grant(&self, key: Option<&AttachIdentity>) -> String {
+        let grant = uuid::Uuid::new_v4().to_string();
+        self.auth
+            .register_account_machine_capability(
+                &grant,
+                DevicePermission::Control,
+                DeviceAccessScope::Machine,
+                key.map(|key| key.public_key.clone()),
+                None,
+            )
+            .unwrap();
+        grant
+    }
+}
+
 /// A paired device.
 pub struct Phone {
     pub machine: MachineKey,
     pub key: AttachIdentity,
     pub token: String,
+    /// Its id at the machine.
+    pub device_id: String,
 }
 
 impl Phone {
-    /// Redeems `pin` at the canonical relay. Returns the relay's answer too.
-    pub async fn redeem(
-        relay: &str,
-        pin: &str,
+    /// Redeems a grant of the machine at its gateway.
+    pub async fn pair(
+        gateway: &Gateway,
         name: &str,
         key: AttachIdentity,
         machine: &MachineKey,
-    ) -> Result<(Self, Value), String> {
-        let body = json!({ "pin": pin, "deviceName": name, "attachPublicKey": key.public_key });
+    ) -> Result<Self, String> {
+        let grant = gateway.grant(Some(&key));
+        let body = json!({ "code": grant, "deviceName": name, "attachPublicKey": key.public_key });
         let request = http()
-            .post(format!("{relay}/api/v1/pair/exchange"))
+            .post(format!("{}/api/v1/pair/exchange", gateway.origin))
             .json(&body);
         let answer = answer(request).await?;
-        Ok((Self::paired(key, machine, &answer)?, answer))
-    }
-
-    /// The device that the answer to a pairing request made.
-    pub fn paired(
-        key: AttachIdentity,
-        machine: &MachineKey,
-        answer: &Value,
-    ) -> Result<Self, String> {
         let token = answer["token"].as_str().ok_or("no token in the answer")?;
+        let device_id = answer["device"]["id"].as_str().ok_or("no device id")?;
         Ok(Self {
             machine: machine.clone(),
             key,
             token: token.into(),
+            device_id: device_id.into(),
         })
     }
 
@@ -151,31 +172,47 @@ pub struct Desktop {
 }
 
 impl Desktop {
-    /// Pairs the desktop with the machine and keeps its host list in `dir`. `pin` makes one PIN; a
-    /// machine honours only its latest, and the second one is for a token that this test can read.
+    /// Pairs the desktop of the account session `login` with the machine and keeps its host list in
+    /// `dir`.
     pub async fn pair(
         dir: &Path,
         relay: &str,
+        login: &str,
+        gateway: &Gateway,
         machine: &MachineKey,
-        pin: impl AsyncFn() -> String,
     ) -> Result<Self, String> {
         LazyLock::force(&DATA);
         std::fs::create_dir_all(dir).unwrap();
         let service = PairedHostService::open(dir.into());
-        let request = PairRequest {
-            relay_origin: relay.into(),
-            pin: Secret(pin().await),
-            display_label: "suite".into(),
-        };
-        let paired = timeout(DESKTOP_DIAL, service.pair(request)).await;
-        let host = paired
-            .map_err(|_| format!("no pairing within {DESKTOP_DIAL:?}"))?
-            .map_err(|error| format!("{}: {}", error.code, error.message))?;
         let key = client_attach_dir()
             .map_err(|error| error.code)
             .and_then(|dir| load_or_generate_client_attach_identity(&dir))?;
-        let pin = pin().await;
-        let phone = Phone::redeem(relay, &pin, "desktop", key, machine).await?.0;
+        let request = RedeemGrantRequest {
+            relay_origin: relay.into(),
+            machine_id: machine.machine_id.clone(),
+            display_label: "suite".into(),
+            pairing_token: Secret(gateway.grant(Some(&key))),
+            machine_attach_public_key: machine.attach_public_key.clone(),
+            enrollment_epoch: machine.enrollment_epoch.clone(),
+            account_session_token: Secret(login.into()),
+        };
+        let paired = timeout(DESKTOP_DIAL, service.redeem_grant(request)).await;
+        let host = paired
+            .map_err(|_| format!("no pairing within {DESKTOP_DIAL:?}"))?
+            .map_err(|error| format!("{}: {}", error.code, error.message))?;
+        // The first request goes to the canonical relay, whose answer names the machine's home.
+        let projects = OperationRequest {
+            host_id: host.host_id.clone(),
+            generation: host.generation,
+            operation: Operation::Projects,
+        };
+        let client = MachineClient::new();
+        timeout(DESKTOP_DIAL, client.execute(&service, projects))
+            .await
+            .map_err(|_| format!("no projects within {DESKTOP_DIAL:?}"))?
+            .map_err(|error| format!("projects: {}", error.code))?;
+        // This test cannot read the token of that host, so it pairs the same key once more.
+        let phone = Phone::pair(gateway, "desktop", key, machine).await?;
         Ok(Self {
             http: http(),
             host_id: host.host_id,

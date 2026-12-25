@@ -5,7 +5,7 @@ use crate::account::relay_routes::{
 };
 use crate::account::store::store_sqlite::{lease_read, lease_transaction};
 use crate::remote::protocol::{
-    HomeRelayFrame, HomeRelayState, HomeRoute, PairingPinClaimed, DAEMON_WS_BRIDGE_CAPABILITIES,
+    HomeRelayFrame, HomeRelayState, HomeRoute, DAEMON_WS_BRIDGE_CAPABILITIES,
 };
 use serde_json::{json, Value};
 
@@ -517,15 +517,12 @@ fn home_frames_and_existing_control_frames_never_parse_as_each_other() {
         assert_eq!(&serde_json::to_value(&frame).unwrap(), wire);
         // What a relay and a daemon from before the contract try on an unknown frame.
         assert!(serde_json::from_str::<ControlRequest>(&text).is_err());
-        assert!(serde_json::from_str::<RegisterPairingPin>(&text).is_err());
         assert!(serde_json::from_str::<AccountGrantOfferDelivered>(&text).is_err());
         assert!(serde_json::from_str::<ControlAuth>(&text).is_err());
         assert!(serde_json::from_str::<ControlAuthResponse>(&text).is_err());
         assert!(serde_json::from_str::<ControlChallenge>(&text).is_err());
         assert!(serde_json::from_str::<SupervisorLeaseAck>(&text).is_err());
         assert!(serde_json::from_str::<SupervisorBotAck>(&text).is_err());
-        assert!(serde_json::from_str::<RegisterPairingPinAck>(&text).is_err());
-        assert!(serde_json::from_str::<PairingPinClaimed>(&text).is_err());
         assert!(serde_json::from_str::<AccountGrantOfferDelivery>(&text).is_err());
         assert!(serde_json::from_str::<IncomingSessionNotice>(&text).is_err());
     }
@@ -536,9 +533,6 @@ fn home_frames_and_existing_control_frames_never_parse_as_each_other() {
         json!({ "success": true }),
         json!({ "type": "AllocateSession", "opaque": true }),
         json!({ "type": "AllocateSessionRejected", "reason": "busy" }),
-        json!({ "pin": "123456", "pairingToken": "t", "machineId": "m", "expiresAt": 1 }),
-        json!({ "generation": 1, "pin": "123456", "machineId": "m", "status": "ready" }),
-        json!({ "machineId": "m", "pin": "123456" }),
         json!({ "session_id": "s", "opaque": false }),
         json!({ "machineId": "m", "envelope": { "machineId": "m", "enrollmentEpoch": "1", "sealed": "x" } }),
         json!({ "grantId": "g", "status": "ready" }),

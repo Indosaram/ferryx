@@ -26,7 +26,7 @@ async fn r1_topology_after_gate_http() {
         let service = &state.machine_services.as_ref().unwrap().workspaces;
         let pin = state
             .auth_manager
-            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
             .unwrap();
         let (token, _) = state
             .auth_manager
@@ -165,7 +165,7 @@ async fn project_http_fixture(inject_request_failure: bool) {
     let state = server.remote_state().clone();
     let pin = state
         .auth_manager
-        .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+        .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
         .unwrap();
     let (token, _) = state
         .auth_manager
@@ -251,7 +251,7 @@ async fn project_http_fixture(inject_request_failure: bool) {
             let state = server.remote_state();
             let pin = state
                 .auth_manager
-                .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+                .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
                 .unwrap();
             let (other, device) = state
                 .auth_manager
@@ -472,7 +472,7 @@ async fn r12_unreadable_root() {
     let state = server.remote_state().clone();
     let pin = state
         .auth_manager
-        .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+        .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
         .unwrap();
     let (token, _) = state
         .auth_manager
@@ -542,7 +542,7 @@ async fn r12_revocation_fences() {
         };
         let pin = state
             .auth_manager
-            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
             .unwrap();
         let (token, device) = state
             .auth_manager
@@ -641,7 +641,7 @@ fn r12_crash_owner() {
     } else {
         let pin = state
             .auth_manager
-            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
             .unwrap();
         let (token, _) = state
             .auth_manager
@@ -859,7 +859,7 @@ async fn a_read_waits_for_a_busy_read_slot_instead_of_failing() {
     let service = state.machine_services.as_ref().unwrap().workspaces.clone();
     let pin = state
         .auth_manager
-        .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+        .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
         .unwrap();
     let (token, _) = state
         .auth_manager
@@ -910,7 +910,7 @@ async fn r12_list_gate_and_admission() {
     let service = &state.machine_services.as_ref().unwrap().workspaces;
     let pin = state
         .auth_manager
-        .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+        .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
         .unwrap();
     let (token, _) = state
         .auth_manager
@@ -947,7 +947,7 @@ async fn r12_list_gate_and_admission() {
     assert_eq!(denied.status().as_u16(), 401);
     let pin = state
         .auth_manager
-        .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Mirror)
+        .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Mirror)
         .unwrap();
     let (mirror, _) = state
         .auth_manager
@@ -978,7 +978,7 @@ async fn r12_list_gate_and_admission() {
     ] {
         let pin = bare
             .auth_manager
-            .create_scoped_pairing_code(DevicePermission::Control, scope)
+            .issue_test_grant(DevicePermission::Control, scope)
             .unwrap();
         let (token, _) = bare
             .auth_manager
@@ -1053,7 +1053,7 @@ async fn r12_router_incomplete_body() {
     let state = server.remote_state().clone();
     let pin = state
         .auth_manager
-        .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+        .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
         .unwrap();
     let (token, _) = state
         .auth_manager
@@ -1148,7 +1148,7 @@ async fn r12_router_auth_admission() {
     let service = &state.machine_services.as_ref().unwrap().workspaces;
     let pin = state
         .auth_manager
-        .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+        .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
         .unwrap();
     let (token, device) = state
         .auth_manager
@@ -1255,7 +1255,7 @@ async fn desktop_scope_retains_offline_members_without_registering_or_deleting_l
         let state = server.remote_state();
         let pin = state
             .auth_manager
-            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
             .unwrap();
         let (token, _) = state
             .auth_manager

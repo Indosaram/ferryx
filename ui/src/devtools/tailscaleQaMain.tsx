@@ -242,7 +242,6 @@ if (mode === "account") {
 
 const commands: PairedHostCommands = {
   ...nativePairedHostCommands,
-  pair: async () => { throw new Error("Fixture pairing is disabled"); },
   migrate: async () => { throw new Error("Fixture migration is disabled"); },
   read: async () => { throw new Error("Fixture credentials are unavailable"); },
 };

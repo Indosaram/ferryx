@@ -277,7 +277,7 @@ impl Harness {
             .fixture
             .state
             .auth_manager
-            .create_scoped_pairing_code(DevicePermission::Control, scope)
+            .issue_test_grant(DevicePermission::Control, scope)
             .expect("scoped pairing code");
         let (token, device) = self
             .fixture

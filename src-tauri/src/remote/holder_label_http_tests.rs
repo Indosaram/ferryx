@@ -35,7 +35,7 @@ async fn refusal_body_for_holder_named_with(
         let code = fixture
             .state
             .auth_manager
-            .create_scoped_pairing_code(DevicePermission::Control, DeviceAccessScope::Machine)
+            .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
             .unwrap();
         let (_, holder) = fixture
             .state

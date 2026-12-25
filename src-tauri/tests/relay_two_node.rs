@@ -26,8 +26,7 @@ use ferryx_lib::remote::attach_identity::{
     generate_attach_identity, load_or_generate_canonical_attach_identity,
 };
 use ferryx_lib::remote::auth::{
-    load_or_generate_machine_identity, sign_control_challenge, AuthManager, DeviceAccessScope,
-    DevicePermission, MachineIdentity,
+    load_or_generate_machine_identity, sign_control_challenge, MachineIdentity,
 };
 use ferryx_lib::remote::protocol::{
     ControlAuth, ControlAuthResponse, ControlChallenge, HomeRelayState, HomeRoute,
@@ -50,7 +49,7 @@ use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest as _, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
-use clients::{Desktop, Live, MachineKey, Numbers, Phone, DATA};
+use clients::{Desktop, Gateway, Live, MachineKey, Numbers, Phone, DATA};
 use suite::{answer, evidence, free_port, http, until, Control, Process, DIAL, RELAY, WAIT};
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -220,11 +219,10 @@ impl Node {
 struct Machine {
     record_id: String,
     identity: MachineIdentity,
-    auth: Arc<AuthManager>,
+    gateway: Gateway,
     client: RelayClient,
-    /// A device that is paired with the machine, and its id there.
+    /// A device that is paired with the machine.
     phone: Phone,
-    device_id: String,
     _tasks: JoinSet<()>,
 }
 
@@ -265,15 +263,19 @@ impl Machine {
         );
         let auth = Arc::clone(&state.auth_manager);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let gateway = listener.local_addr().unwrap().to_string();
+        let address = listener.local_addr().unwrap().to_string();
+        let gateway = Gateway {
+            origin: format!("http://{address}"),
+            auth,
+        };
         let router = create_remote_router(Arc::new(state));
         let mut tasks = JoinSet::new();
         tasks.spawn(async move {
             let service = router.into_make_service_with_connect_info::<SocketAddr>();
             axum::serve(listener, service).await.unwrap();
         });
-        let client = RelayClient::with_identity(&control.origin, identity.clone(), gateway)
-            .with_auth_manager((*auth).clone())
+        let client = RelayClient::with_identity(&control.origin, identity.clone(), address)
+            .with_auth_manager((*gateway.auth).clone())
             .with_home_route_dir(&home);
         let running = client.clone();
         tasks.spawn(async move { running.run().await });
@@ -291,14 +293,13 @@ impl Machine {
             attach_public_key,
             enrollment_epoch: "1".into(),
         };
-        let (phone, paired) = pair(&client, &key, &control.origin).await;
+        let phone = pair(&gateway, &key).await;
         Self {
             record_id,
             identity,
-            auth,
+            gateway,
             client,
             phone,
-            device_id: paired["device"]["id"].as_str().unwrap().into(),
             _tasks: tasks,
         }
     }
@@ -313,34 +314,24 @@ impl Machine {
     }
 }
 
-async fn pin(client: &RelayClient) -> String {
-    let pairing = client.pairing_coordinator();
-    let pairing = pairing.generate_scoped_pairing(
-        Duration::from_secs(300),
-        DevicePermission::Control,
-        DeviceAccessScope::Machine,
-    );
-    let pairing = timeout(WAIT, pairing).await;
-    pairing
-        .expect("control must register the PIN")
-        .expect("the machine must get a PIN")
-        .pin
-}
-
-/// Pairs a phone at the canonical relay and returns it with the relay's answer.
-async fn pair(client: &RelayClient, machine: &MachineKey, relay: &str) -> (Phone, Value) {
-    let (key, pin) = (generate_attach_identity(), pin(client).await);
-    let paired = Phone::redeem(relay, &pin, "phone", key, machine).await;
+/// Pairs a phone with the machine behind `gateway`.
+async fn pair(gateway: &Gateway, machine: &MachineKey) -> Phone {
+    let paired = Phone::pair(gateway, "phone", generate_attach_identity(), machine).await;
     paired.expect("the phone must pair")
 }
 
-/// Allocates an encrypted session at one relay, as every current client does.
-async fn attach(relay: &str, bearer: &str, machine_id: &str) -> Result<String, String> {
+/// What one relay answers to a request for an encrypted session, as every current client sends it.
+async fn allocate(relay: &str, bearer: &str, machine_id: &str) -> Result<Value, String> {
     let request = http()
         .post(format!("{relay}/api/v1/attach/session?e2e=1"))
         .bearer_auth(bearer)
         .json(&json!({ "machineId": machine_id }));
-    let session = answer(request).await?;
+    answer(request).await
+}
+
+/// Allocates an encrypted session at one relay and returns its id.
+async fn attach(relay: &str, bearer: &str, machine_id: &str) -> Result<String, String> {
+    let session = allocate(relay, bearer, machine_id).await?;
     let id = session["sessionId"].as_str().ok_or("no session id")?;
     Ok(id.into())
 }
@@ -446,11 +437,10 @@ impl World {
 
     /// Pairs this build's desktop client with `m1`.
     async fn desktop(&self) -> Desktop {
-        let (dir, key) = (self.dir.path().join("desktop"), &self.m1.phone.machine);
-        let desktop = Desktop::pair(&dir, &self.control.origin, key, async || {
-            pin(&self.m1.client).await
-        });
-        desktop.await.expect("the desktop must pair")
+        let (dir, m1) = (self.dir.path().join("desktop"), &self.m1);
+        let relay = &self.control.origin;
+        let desktop = Desktop::pair(&dir, relay, LOGIN, &m1.gateway, &m1.phone.machine).await;
+        desktop.expect("the desktop must pair")
     }
 
     /// Starts this build's web client with `m1` and returns once its terminal is open at the home.
@@ -467,7 +457,9 @@ impl World {
             .env("CHECK_MACHINE_KEY", &machine.attach_public_key)
             .env("CHECK_ENROLLMENT_EPOCH", &machine.enrollment_epoch)
             .env("CHECK_NUMBERS_PORT", self.numbers.port.to_string())
-            .env("CHECK_PIN", pin(&self.m1.client).await)
+            .env("CHECK_LOGIN", LOGIN)
+            .env("CHECK_GATEWAY_ORIGIN", &self.m1.gateway.origin)
+            .env("CHECK_GRANT", self.m1.gateway.grant(None))
             .envs(env.iter().copied())
             .kill_on_drop(true);
         Process::start("web", bun, "OPEN").await
@@ -581,9 +573,9 @@ async fn every_client_reaches_a_homed_machine() {
     let (m1, front) = (&world.m1, &world.node1.front);
     let relay = world.control.origin.as_str();
 
-    let (_, paired) = pair(&m1.client, &m1.phone.machine, relay).await;
-    assert_eq!(paired["homeOrigin"], json!(front.origin));
-    assert_eq!(paired["routeEpoch"], json!(m1.route().route_epoch));
+    let session = allocate(relay, &m1.phone.token, m1.id()).await.unwrap();
+    assert_eq!(session["homeOrigin"], json!(front.origin));
+    assert_eq!(session["routeEpoch"], json!(m1.route().route_epoch));
 
     let mut home = world.dial(m1, &front.origin).await.unwrap();
     home.advance(50).await.unwrap();
@@ -593,9 +585,7 @@ async fn every_client_reaches_a_homed_machine() {
     desktop.advance(50).await.unwrap();
 
     // An old client dials only the canonical relay, which passes its session on to the home.
-    let old_pin = pin(&m1.client).await;
-    let old = base_client::pair(relay, &old_pin, &m1.phone.machine);
-    let old = old.await.expect("an old client must pair");
+    let old = pair(&m1.gateway, &m1.phone.machine).await;
     let before = front.forwarded();
     let session = base_client::open(relay, &old, world.numbers.port).await;
     session.unwrap().advance(50).await.unwrap();
@@ -916,12 +906,13 @@ async fn a_revocation_closes_access_on_every_relay() {
     let mut report = json!({ "limitSecs": CLOSING.as_secs() });
     for (name, machine, origin) in relays {
         // A second phone, which the first one's revocation leaves alone.
-        let (second, _) = pair(&machine.client, &machine.phone.machine, relay).await;
+        let second = pair(&machine.gateway, &machine.phone.machine).await;
         let mut other = open(&second, origin, LOGIN, &world.numbers).await.unwrap();
 
         let mut session = world.dial(machine, origin).await.unwrap();
         let revoked = Instant::now();
-        assert!(machine.auth.revoke_device(&machine.device_id).unwrap());
+        let device_id = &machine.phone.device_id;
+        assert!(machine.gateway.auth.revoke_device(device_id).unwrap());
         let device_closed = ended(&mut session, CLOSING, revoked).await;
         refused(origin, &machine.phone.token, machine, "401 UNAUTHORIZED").await;
         let device_refused = revoked.elapsed();

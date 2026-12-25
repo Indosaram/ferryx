@@ -9,7 +9,9 @@ use super::home_relay_contract::WAIT;
 use super::*;
 use crate::account::relay_routes::{assign_machine_in, register_node_in};
 use crate::account::{mailer::FileMailer, origin::DeploymentMode, service::AccountState};
+use crate::paired_host::test_e2e_relay::relay_ready;
 use crate::remote::attach_client::load_or_generate_client_attach_identity;
+use crate::remote::auth::DevicePermission;
 use crate::remote::relay_server::{relay_router, relay_router_with_account, RelayState};
 use crate::remote::state::RemoteGatewayState;
 use axum::http::StatusCode;
@@ -122,6 +124,8 @@ struct World {
     gateway: Arc<RemoteGatewayState>,
     terminal: Arc<crate::terminal::TerminalService>,
     registry: crate::worktree::WorkspaceRegistry,
+    /// Where the daemon's own gateway listens.
+    gateway_origin: String,
     http: reqwest::Client,
     _tasks: JoinSet<()>,
 }
@@ -167,6 +171,7 @@ impl World {
         ));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
+        let gateway_origin = format!("http://{address}");
         let router = crate::remote::server::create_remote_router(Arc::clone(&gateway));
         let client = RelayClient::with_identity(&canonical.origin, test_identity(), address)
             .with_auth_manager((*gateway.auth_manager).clone())
@@ -185,12 +190,13 @@ impl World {
             gateway,
             terminal,
             registry,
+            gateway_origin,
             http: reqwest::Client::builder().timeout(WAIT).build().unwrap(),
             _tasks: tasks,
         };
-        // Control answers a PIN after it handled the frames before it, the saved route among them.
-        // An assignment made earlier would get a new epoch when that report arrives.
-        world.pin().await;
+        // Control answers an allocation after it handled the frames before it, the saved route
+        // among them. An assignment made earlier would get a new epoch when that report arrives.
+        relay_ready(&world.client).await.unwrap();
         world
     }
 
@@ -239,33 +245,38 @@ impl World {
         self.dir.path().join("phone")
     }
 
-    /// Redeems a PIN at the canonical relay, as a phone does, and returns what the phone keeps:
-    /// its device token and the machine's attach key.
-    async fn redeem(&self, pin: &str) -> Value {
+    /// Trades a grant for a device token at the daemon's gateway and returns what the phone keeps:
+    /// that token and the machine's attach key.
+    async fn pair_phone(&self) -> Value {
+        let auth = &self.gateway.auth_manager;
         let phone = load_or_generate_client_attach_identity(&self.phone_dir()).unwrap();
         let body = json!({
-            "pin": pin,
+            "code": auth.issue_mirror_test_grant(DevicePermission::Control),
             "deviceName": "phone",
             "attachPublicKey": phone.public_key,
         });
         let answer = self
-            .post(&self.canonical.origin, "/api/v1/pair/exchange", None, body)
+            .post(&self.gateway_origin, "/api/v1/pair/exchange", None, body)
             .await;
         let token = answer["token"].as_str().unwrap();
-        let device = self.gateway.auth_manager.validate_token(token).unwrap();
-        assert_eq!(device.name, "phone");
+        assert_eq!(auth.validate_token(token).unwrap().name, "phone");
         answer
     }
 
-    async fn pin(&self) -> String {
-        let pairing = self.client.pairing_coordinator();
-        let lifetime = Duration::from_secs(60);
-        pairing.generate_pairing(lifetime).await.unwrap().pin
+    /// Asks `relay` for an end-to-end session. The relay checks the device token with the machine
+    /// and announces the session on the machine's control channel there.
+    async fn allocate(&self, relay: &Process, phone: &Value) -> String {
+        let path = "/api/v1/attach/session?e2e=1";
+        let body = json!({ "machineId": MACHINE });
+        let answer = self
+            .post(&relay.origin, path, phone["token"].as_str(), body)
+            .await;
+        answer["sessionId"].as_str().unwrap().to_owned()
     }
 }
 
 #[tokio::test]
-async fn after_a_return_to_node_0_one_control_channel_serves_the_earlier_pin() {
+async fn after_a_return_to_node_0_one_control_channel_serves_the_earlier_phone() {
     let mut world = World::start().await;
     let a = world.node("node-a").await;
     let mut controls = a.controls.clone();
@@ -277,7 +288,7 @@ async fn after_a_return_to_node_0_one_control_channel_serves_the_earlier_pin() {
     };
     assert_eq!(a.controls(), on_a);
 
-    let pin = world.pin().await;
+    let phone = world.pair_phone().await;
     let returned = world.assign("node-0");
     world.reported(returned, HomeRelayState::Home).await;
     tokio::time::timeout(WAIT, controls.wait_for(|controls| controls.live == 0))
@@ -291,7 +302,7 @@ async fn after_a_return_to_node_0_one_control_channel_serves_the_earlier_pin() {
         opened: vec![None],
     };
     assert_eq!(world.canonical.controls(), one);
-    world.redeem(&pin).await;
+    world.allocate(&world.canonical, &phone).await;
     assert_eq!(world.canonical.controls(), one);
     assert_eq!(a.controls().opened, on_a.opened);
 }
@@ -339,18 +350,9 @@ mod numbered_output {
         /// Opens a terminal socket through `relay` inside an end-to-end session. No direct path
         /// is offered, so every line crosses that relay.
         async fn attach(&self, relay: &Process, phone: &Value, session: &str) -> ClientSocket {
-            let token = phone["token"].as_str().unwrap();
-            let allocated = self
-                .post(
-                    &relay.origin,
-                    "/api/v1/attach/session?e2e=1",
-                    Some(token),
-                    json!({ "machineId": MACHINE }),
-                )
-                .await;
             let secure = attach_relay_session(
                 &relay.origin,
-                allocated["sessionId"].as_str().unwrap(),
+                &self.allocate(relay, phone).await,
                 MACHINE,
                 phone["machineAttachPublicKey"].as_str().unwrap(),
                 phone["enrollmentEpoch"].as_str().unwrap(),
@@ -363,6 +365,7 @@ mod numbered_output {
             let mut request = format!("ws://localhost/api/v1/terminal/{session}")
                 .into_client_request()
                 .unwrap();
+            let token = phone["token"].as_str().unwrap();
             let bearer = format!("Bearer {token}").parse().unwrap();
             request.headers_mut().insert("authorization", bearer);
             let upgraded = tokio_tungstenite::client_async(request, local).await;
@@ -485,7 +488,7 @@ mod numbered_output {
         let a = world.node("node-a").await;
         let b = world.node("node-b").await;
         let shell = world.start_shell();
-        let phone = world.redeem(&world.pin().await).await;
+        let phone = world.pair_phone().await;
         let first = world.assign("node-a");
         world.reported(first, HomeRelayState::Home).await;
         let mut stream = Stream::start(world.attach(&a, &phone, &shell).await).await;
@@ -531,7 +534,7 @@ mod numbered_output {
     async fn qa_an_unreachable_node_leaves_the_canonical_channel_usable() {
         let mut world = World::start().await;
         let shell = world.start_shell();
-        let phone = world.redeem(&world.pin().await).await;
+        let phone = world.pair_phone().await;
         let socket = world.attach(&world.canonical, &phone, &shell).await;
         let mut stream = Stream::start(socket).await;
         println!(
@@ -558,16 +561,17 @@ mod numbered_output {
             "QA the daemon took the route to unreachable {origin}, epoch {epoch}, at line {}",
             stream.progress().await
         );
-        // Both a new session and a new PIN work before the fallback and after it.
+        // The canonical relay takes sessions of a phone and of the daemon itself before the
+        // fallback and after it.
         let during = world.attach(&world.canonical, &phone, &shell).await;
-        world.redeem(&world.pin().await).await;
+        world.client.allocate_opaque_session().await.unwrap();
         world.reported(epoch, HomeRelayState::Fallback).await;
         println!(
             "QA the daemon reported fallback at line {}",
             *stream.lines.borrow()
         );
         let after = world.attach(&world.canonical, &phone, &shell).await;
-        world.redeem(&world.pin().await).await;
+        world.client.allocate_opaque_session().await.unwrap();
         let opened_at = stream.progress().await;
         for viewer in [during, after] {
             let mut viewer = Lines::new(viewer);

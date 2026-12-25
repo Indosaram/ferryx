@@ -39,15 +39,20 @@ const numbersPath = `/api/v1/tunnel/tcp?host=127.0.0.1&port=${setting("CHECK_NUM
 setTimeout(() => fail(`not done after ${LIMIT_MS} ms`), LIMIT_MS);
 
 const attachKey = await getOrCreateAttachKey();
-const pairing = await fetch(`${relayOrigin}/api/v1/pair/exchange`, {
+const pairing = await fetch(`${setting("CHECK_GATEWAY_ORIGIN")}/api/v1/pair/exchange`, {
   method: "POST",
   headers: { "Content-Type": "application/json" },
-  body: JSON.stringify({ pin: setting("CHECK_PIN"), deviceName: "web", attachPublicKey: attachKey.publicKey }),
+  body: JSON.stringify({ code: setting("CHECK_GRANT"), deviceName: "web", attachPublicKey: attachKey.publicKey }),
 });
 if (!pairing.ok) fail(`pairing answered ${pairing.status}`);
 const paired = (await pairing.json()) as { token: string };
-const home = homeRelayOf(paired, relayOrigin);
-if (home?.homeOrigin !== homeOrigin) fail(`pairing named the home ${home?.homeOrigin}`);
+const listing = await fetch(`${relayOrigin}/api/account/v1/machines`, {
+  headers: { Authorization: `Bearer ${setting("CHECK_LOGIN")}` },
+});
+if (!listing.ok) fail(`the machine list answered ${listing.status}`);
+const machines = (await listing.json()) as { machineId: string }[];
+const home = homeRelayOf(machines.find((machine) => machine.machineId === machineId), relayOrigin);
+if (home?.homeOrigin !== homeOrigin) fail(`the machine list named the home ${home?.homeOrigin}`);
 
 const host: HostEndpoint = {
   hostId: machineId,

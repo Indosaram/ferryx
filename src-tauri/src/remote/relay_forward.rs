@@ -2,8 +2,8 @@
 //!
 //! Control passes an attach allocation on to the home node and splices the opaque tunnel of the
 //! session that the node issued. Both ends of that tunnel are encrypted end to end; control sees
-//! what it sees of a session of its own. Everything else stays here: a pairing PIN is claimed over
-//! the directory channel (D12). No relay takes plaintext requests to a machine.
+//! what it sees of a session of its own. Everything else stays here: an account grant is offered
+//! over the directory channel. No relay takes plaintext requests to a machine.
 //!
 //! An allocation is sent to the node at most once. Control serves the machine itself, over the
 //! directory channel, only when the node was not reached or refused before it did anything.

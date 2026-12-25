@@ -1,11 +1,7 @@
 import { useMemo, useState, useSyncExternalStore } from "react";
-import { LayoutGrid, Maximize2, Monitor, PanelRight, PlugZap, ScreenShare, Search, X } from "lucide-react";
+import { LayoutGrid, Maximize2, Monitor, PanelRight, ScreenShare, Search, X } from "lucide-react";
 
 import { cn } from "../../lib/cn";
-import {
-  DEFAULT_RELAY_ORIGIN,
-  nativePairedHostCommands,
-} from "../../lib/pairedHostInventory";
 import { rdErrorMessage, rdWakeOnLan } from "../../lib/remoteDesktop";
 import { loadRdHostMacs, saveRdHostMac } from "../../lib/remoteDesktopPrefs";
 import { toIpcError } from "../../lib/tauri";
@@ -41,12 +37,6 @@ function ComputerLibrary({ onSelectHost }: Pick<GlobalRemoteDesktopCanvasProps, 
   const inventory = useSyncExternalStore(remoteHostStore.subscribe, remoteHostStore.getState, remoteHostStore.getState);
   const [query, setQuery] = useState("");
   const [availableOnly, setAvailableOnly] = useState(false);
-  const [directOpen, setDirectOpen] = useState(false);
-  const [directOrigin, setDirectOrigin] = useState(DEFAULT_RELAY_ORIGIN);
-  const [directPin, setDirectPin] = useState("");
-  const [directLabel, setDirectLabel] = useState("");
-  const [directBusy, setDirectBusy] = useState(false);
-  const [directError, setDirectError] = useState<string | null>(null);
   const [hostMacs, setHostMacs] = useState<Record<string, string>>(() => loadRdHostMacs());
   const [wakeTarget, setWakeTarget] = useState<HostEndpoint | null>(null);
   const [wakeMacDraft, setWakeMacDraft] = useState("");
@@ -57,32 +47,6 @@ function ComputerLibrary({ onSelectHost }: Pick<GlobalRemoteDesktopCanvasProps, 
   const filtered = hosts.filter((host) => (!availableOnly || host.online) &&
     `${host.displayName ?? host.name} ${host.address}`.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()));
   const hasFilters = Boolean(query.trim()) || availableOnly;
-
-  const submitDirectConnect = async () => {
-    const pin = directPin.trim();
-    if (!pin) {
-      setDirectError("Enter the 6-digit pairing PIN.");
-      return;
-    }
-    setDirectBusy(true);
-    setDirectError(null);
-    try {
-      const host = await nativePairedHostCommands.pair({
-        relayOrigin: directOrigin.trim() || DEFAULT_RELAY_ORIGIN,
-        pin,
-        displayLabel: directLabel.trim() || "Computer",
-      });
-      setDirectOpen(false);
-      setDirectPin("");
-      setDirectLabel("");
-      onSelectHost(host.hostId);
-      void remoteDesktopStore.connect(host.hostId, host.displayLabel || host.hostId);
-    } catch (err: unknown) {
-      setDirectError(rdErrorMessage(toIpcError(err)));
-    } finally {
-      setDirectBusy(false);
-    }
-  };
 
   const triggerWake = async (target: HostEndpoint, mac: string) => {
     setWakeBusy(true);
@@ -125,17 +89,6 @@ function ComputerLibrary({ onSelectHost }: Pick<GlobalRemoteDesktopCanvasProps, 
               Connect to paired or SSH-reachable desktops, or share this machine with your devices.
             </p>
           </div>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            className="h-8 gap-1.5 px-3 text-[12px]"
-            data-testid="rd-direct-connect-open"
-            onClick={() => { setDirectError(null); setDirectOpen(true); }}
-          >
-            <PlugZap aria-hidden="true" className="size-3.5" />
-            Direct connect
-          </Button>
         </header>
 
         {wakeStatus ? (
@@ -211,7 +164,7 @@ function ComputerLibrary({ onSelectHost }: Pick<GlobalRemoteDesktopCanvasProps, 
                   </p>
                   <p className="max-w-sm text-[12px] text-muted-foreground">
                     {hosts.length === 0
-                      ? "Pair a machine with Direct connect or configure an SSH host in Settings > Remote."
+                      ? "Sign in with your Ferryx account on both computers, or add an SSH host in Settings > Remote."
                       : "Clear your search or show offline computers to see all machines."}
                   </p>
                 </div>
@@ -228,18 +181,7 @@ function ComputerLibrary({ onSelectHost }: Pick<GlobalRemoteDesktopCanvasProps, 
                   >
                     Reset filters
                   </Button>
-                ) : (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="default"
-                    className="h-8 gap-1.5 text-[12px]"
-                    onClick={() => { setDirectError(null); setDirectOpen(true); }}
-                  >
-                    <PlugZap aria-hidden="true" className="size-3.5" />
-                    Direct connect
-                  </Button>
-                )}
+                ) : null}
               </div>
             ) : (
               <div className="space-y-6">
@@ -294,32 +236,6 @@ function ComputerLibrary({ onSelectHost }: Pick<GlobalRemoteDesktopCanvasProps, 
           </section>
         </div>
       </div>
-
-      <Dialog open={directOpen} onOpenChange={setDirectOpen}>
-        <DialogContent data-testid="rd-direct-connect-dialog" className="max-w-[420px] gap-3 border-border bg-popover p-5 shadow-elevation-4">
-          <DialogTitle>Direct connect</DialogTitle>
-          <DialogDescription>Pair with a computer using its address and one-time 6-digit PIN.</DialogDescription>
-          <div className="space-y-2.5 text-[12px]">
-            <label className="block space-y-1">
-              <span className="font-medium text-foreground">Host or relay address</span>
-              <Input aria-label="Host address" value={directOrigin} onChange={(event) => setDirectOrigin(event.target.value)} placeholder="https://relay.ferryx.dev" />
-            </label>
-            <label className="block space-y-1">
-              <span className="font-medium text-foreground">6-digit PIN</span>
-              <Input aria-label="Pairing PIN" value={directPin} onChange={(event) => setDirectPin(event.target.value)} placeholder="123456" inputMode="numeric" className="font-mono tracking-widest" />
-            </label>
-            <label className="block space-y-1">
-              <span className="font-medium text-foreground">Display name (optional)</span>
-              <Input aria-label="Display name" value={directLabel} onChange={(event) => setDirectLabel(event.target.value)} placeholder="Studio Mac" />
-            </label>
-          </div>
-          {directError ? <p role="alert" className="text-[12px] text-destructive">{directError}</p> : null}
-          <div className="flex justify-end gap-2">
-            <Button type="button" variant="outline" size="sm" disabled={directBusy} onClick={() => setDirectOpen(false)}>Cancel</Button>
-            <Button type="button" size="sm" disabled={directBusy} onClick={() => void submitDirectConnect()}>Pair &amp; connect</Button>
-          </div>
-        </DialogContent>
-      </Dialog>
 
       <Dialog open={wakeTarget !== null} onOpenChange={(open) => { if (!open) setWakeTarget(null); }}>
         <DialogContent data-testid="rd-wake-dialog" className="max-w-[420px] gap-3 border-border bg-popover p-5 shadow-elevation-4">

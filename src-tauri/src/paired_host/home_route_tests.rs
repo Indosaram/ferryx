@@ -5,7 +5,7 @@ use crate::{
         direct_route::{DirectGuard, RouteState, GLOBAL_DIRECT_ROUTES},
         inventory::{GrantScope, HostAttach, HostView, Pairing},
         relay_mux,
-        service::{PairRequest, PairedHostService, Secret},
+        service::PairedHostService,
     },
     remote::{
         attach_identity::AttachIdentity,
@@ -258,25 +258,6 @@ impl Relay {
                         "sessionId": uuid::Uuid::new_v4().to_string(),
                         "machineId": "a",
                         "opaque": true
-                    }))
-                }),
-            )
-            .route(
-                "/api/v1/pair/exchange",
-                post(|State(relay): State<RelayState>| async move {
-                    relay.with_home(json!({
-                        "token": TOKEN,
-                        "machineId": "a",
-                        "machineAttachPublicKey": relay.machine.identity.public_key,
-                        "enrollmentEpoch": "1",
-                        "device": {
-                            "id": "d",
-                            "name": "d",
-                            "permission": "control",
-                            "accessScope": "machine",
-                            "createdAt": 1,
-                            "lastSeenAt": 1
-                        }
                     }))
                 }),
             )
@@ -584,31 +565,29 @@ async fn a_machine_that_moved_back_is_dialed_on_the_canonical_relay() {
 }
 
 #[tokio::test]
-async fn pairing_takes_the_published_home() {
+async fn a_new_host_takes_the_published_home_until_it_is_forgotten() {
     let machine = Machine::start().await;
     let canonical = Relay::start(&machine).await;
     let home = Relay::start(&machine).await;
     canonical.answer(Answer::Serve(Some(home.home(9))));
-    let directory = tempfile::tempdir().unwrap();
-    let service = PairedHostService::open_test_loopback(directory.path().to_owned());
-    let host = service
-        .pair(PairRequest {
-            relay_origin: canonical.origin.clone(),
-            pin: Secret("fixture".into()),
-            display_label: "fixture".into(),
-        })
-        .await
-        .unwrap();
+    let desktop = Desktop::paired(&canonical, &machine).await;
+    let host = &desktop.host;
     assert_eq!(host.relay_origin, canonical.origin);
+    // The canonical relay names the home beside the first session.
+    desktop.request("GET").await.unwrap();
+    assert_eq!(canonical.take_seen(), [ATTACH]);
     let dial = dial_origin(Some(&host.host_id), &host.relay_origin);
     assert_eq!(dial.home, Some(home.home(9)));
     assert_eq!(dial.origin, home.origin);
 
-    service
+    assert_eq!(desktop.saved_route(), Some(home.home(9)));
+
+    desktop
+        .service
         .forget(host.host_id.clone(), host.generation)
         .await
         .unwrap();
-    let disk = std::fs::read_to_string(directory.path().join(FILE_NAME)).unwrap();
+    let disk = desktop.file(FILE_NAME).unwrap().to_string();
     assert!(!disk.contains(&host.host_id));
     let dial = dial_origin(Some(&host.host_id), &host.relay_origin);
     assert_eq!(dial, DialOrigin::canonical(&canonical.origin));

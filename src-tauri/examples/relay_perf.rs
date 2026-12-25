@@ -49,7 +49,7 @@ use ferryx_lib::paired_host::attach::attach_relay_session;
 use ferryx_lib::remote::attach_identity::{
     load_or_generate_attach_identity, load_or_generate_canonical_attach_identity,
 };
-use ferryx_lib::remote::auth::{AuthManager, DevicePermission, MachineIdentity};
+use ferryx_lib::remote::auth::{AuthManager, DeviceAccessScope, DevicePermission, MachineIdentity};
 use ferryx_lib::remote::relay_client::RelayClient;
 use ferryx_lib::remote::session_transport::proxy_secure_to_gateway;
 use futures_util::{SinkExt, StreamExt};
@@ -393,8 +393,16 @@ fn fresh_identity(machine_id: String) -> MachineIdentity {
 fn auth_manager() -> Result<AuthManager, String> {
     let identity = load_or_generate_canonical_attach_identity()?;
     let auth = AuthManager::new();
-    let code = auth.create_pairing_code(DevicePermission::Control);
-    auth.exchange_pairing_code_from(&code, "relay-perf", None, Some(&identity.public_key), None)
+    let grant = uuid::Uuid::new_v4().to_string();
+    auth.register_account_machine_capability(
+        &grant,
+        DevicePermission::Control,
+        DeviceAccessScope::Machine,
+        Some(identity.public_key),
+        None,
+    )
+    .map_err(|err| format!("grant the client access: {err}"))?;
+    auth.exchange_pairing_code_from(&grant, "relay-perf", None, None, None)
         .map_err(|err| format!("pair the client: {err}"))?;
     Ok(auth)
 }

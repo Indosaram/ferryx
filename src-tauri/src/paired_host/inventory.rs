@@ -581,12 +581,13 @@ impl Inventory {
             .collect()
     }
     /// The host ids whose row carries an account attach binding. Only those may ever be
-    /// forgotten by the account reconcile: a manual PIN pairing has no attach and is kept.
+    /// forgotten by the account reconcile: a machine that is enrolled nowhere has no
+    /// enrollment epoch, so its row came from an SSH login or an earlier pairing method and is kept.
     pub fn account_sourced_host_ids(&self) -> Vec<String> {
         self.disk
             .hosts
             .iter()
-            .filter(|(_, row)| row.attach.is_some())
+            .filter(|(_, row)| row.attach.as_ref().is_some_and(HostAttach::is_valid))
             .map(|(host_id, _)| host_id.clone())
             .collect()
     }
@@ -601,7 +602,7 @@ impl Inventory {
             .find(|row| row.host_id == id)
             .ok_or(InventoryError::StaleGeneration)
     }
-    /// Capture live and forgotten identities before an issuer resolves a PIN.
+    /// Capture live and forgotten identities before a grant is redeemed.
     pub fn generation_snapshot(&self) -> Result<BTreeMap<String, Epoch>> {
         if self.fenced.is_some() {
             return Err(InventoryError::Unavailable);
@@ -825,7 +826,7 @@ impl Inventory {
     }
     /// Like [`Self::pair_with_device`], also recording the machine attach key and epoch the
     /// pairing was verified against, so relay traffic to this host can be end-to-end encrypted.
-    /// Accepts both enrolled epochs and an empty epoch for standalone (unenrolled) PIN pairings.
+    /// Accepts both enrolled epochs and an empty epoch for standalone (unenrolled) machines reached over SSH.
     pub fn pair_attached(
         &mut self,
         pairing: &Pairing,

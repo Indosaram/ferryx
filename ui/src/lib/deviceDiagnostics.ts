@@ -3,7 +3,7 @@
  *
  * Privacy is enforced by schema, not by scrubbing: an event is a closed set of kinds and typed
  * fields, every string is a short identifier matching a strict pattern, and any other key is
- * dropped. Screen text, transcripts, URLs, query strings, fragments, tokens, PINs and host paths
+ * dropped. Screen text, transcripts, URLs, query strings, fragments, tokens, pairing codes and host paths
  * therefore cannot be represented at all. The ring keeps at most 512 events and 256 KiB of
  * serialized UTF-8, dropping the oldest first, and is uploaded only inside the paired
  * end-to-end channel.
@@ -56,7 +56,7 @@ export const DEVICE_DIAGNOSTICS_ENABLED_STORAGE_KEY = "ferryx.remote.deviceDiagn
 const CODE_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
 // Lower-camel read names (`accountWorktrees`, `sidebar.section`).
 const READ_PATTERN = /^[a-z][A-Za-z0-9_.-]{0,47}$/;
-// A run of six digits is how a pairing PIN would leak into an identifier; refuse it outright.
+// A run of six digits is how a pairing code would leak into an identifier; refuse it outright.
 const PIN_LIKE = /\d{6}/;
 const MAX_DURATION_MS = 86_400_000;
 
