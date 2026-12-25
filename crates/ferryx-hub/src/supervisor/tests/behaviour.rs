@@ -1059,7 +1059,9 @@ mod slack {
 
 #[tokio::test]
 async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
-    use crate::supervisor::transcript::{converse, page, Converse, ConverseInput, Flights};
+    use crate::supervisor::transcript::{
+        converse, page, AppTurnEngine, Converse, ConverseInput, Flights,
+    };
     use crate::supervisor::ChannelProvider;
     // One scripted engine answers NO_REPLY to a message that needs no answer.
     let harness = Harness::new("behaviour-silence", all_capabilities());
@@ -1070,10 +1072,16 @@ async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
     let flights = Flights::default();
     let now = || 7_i64;
     let changed = || {};
+    let input = ConverseInput {
+        text: "SAY_NOTHING, thanks".into(),
+        mentions: Vec::new(),
+        request_id: "app-silent-1".into(),
+        question_id: None,
+    };
     let done = converse(
         &Converse {
             pool: &pool,
-            engine: &supervisor,
+            engine: &AppTurnEngine::new(supervisor.clone(), &input),
             adapter: ChannelProvider::Desktop,
             rules: None,
             flights: &flights,
@@ -1081,12 +1089,7 @@ async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
             changed: &changed,
             learning: None,
         },
-        &ConverseInput {
-            text: "SAY_NOTHING, thanks".into(),
-            mentions: Vec::new(),
-            request_id: "app-silent-1".into(),
-            question_id: None,
-        },
+        &input,
     )
     .await
     .unwrap();
