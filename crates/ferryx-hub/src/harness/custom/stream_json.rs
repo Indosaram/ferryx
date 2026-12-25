@@ -191,7 +191,7 @@ mod tests {
         let output = kind.one_shot().and_then(|line| line.output.as_ref()).unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&seen);
-        let on_event = Arc::new(move |event| sink.lock().unwrap().push(event));
+        let on_event = Arc::new(move |event: HarnessStreamEvent| sink.lock().unwrap().push(event));
         let mut reply = Reply::new(Some(output.format), true, on_event);
         for bytes in stdout.as_bytes().chunks(chunk) {
             reply.push(bytes);

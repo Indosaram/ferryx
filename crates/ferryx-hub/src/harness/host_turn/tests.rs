@@ -125,7 +125,7 @@ async fn turn(
     let (stop, generation) = watch::channel(false);
     let seen = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&seen);
-    let on_event = Arc::new(move |event| {
+    let on_event = Arc::new(move |event: HarnessStreamEvent| {
         locked(&sink).push(event);
         if cancel {
             stop.send_replace(true);
