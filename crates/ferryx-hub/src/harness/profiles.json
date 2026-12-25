@@ -19,8 +19,12 @@
       "oneShot": {
         "command": "cursor-agent",
         "args": ["-p", "--output-format", "text", "{prompt}"],
-        "modelFlag": "--model",
-        "permissionFlags": { "full_access": ["--force"] }
+        "output": {
+          "format": "stream-json",
+          "flag": "--output-format",
+          "replaces": "text",
+          "after": ["-p", "--print"]
+        }
       },
       "byok": { "provider": "cursor", "envVar": "CURSOR_API_KEY" }
     },

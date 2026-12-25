@@ -44,31 +44,80 @@ struct Kind {
 pub struct OneShot {
     pub command: String,
     pub args: Vec<String>,
-    pub model_flag: Option<String>,
-    /// Flags per stored permission mode.
-    pub permission_flags: HashMap<String, Vec<String>>,
+    /// Set when the command can report its turn as a structured stream.
+    pub output: Option<Output>,
 }
 
-impl OneShot {
-    /// `args` (the table's when empty) with the model and permission flags they do not set.
-    pub fn args(&self, args: &[String], model: Option<&str>, mode: PermissionMode) -> Vec<String> {
-        let mut out = if args.is_empty() {
-            self.args.clone()
-        } else {
-            args.to_vec()
-        };
-        let sets = |out: &[String], flag: &str| out.iter().any(|arg| arg.split('=').next() == Some(flag));
-        if let (Some(flag), Some(model)) = (&self.model_flag, model) {
-            if !sets(&out, flag) && !out.iter().any(|arg| arg.contains("{model}")) {
-                out.extend([flag.clone(), model.to_owned()]);
+/// The formats the one-shot runner reads; a kind without one replies in plain text.
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Format {
+    StreamJson,
+}
+
+impl Format {
+    fn name(self) -> &'static str {
+        match self {
+            Self::StreamJson => "stream-json",
+        }
+    }
+}
+
+/// How a command line is asked for its structured format.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Output {
+    pub format: Format,
+    flag: String,
+    /// The flag's plain value, which is switched to the format.
+    replaces: String,
+    /// A missing flag goes after the first of these arguments, else in front.
+    after: Vec<String>,
+}
+
+impl Output {
+    /// `args` asking for the format, unless they name another one.
+    pub fn request(&self, args: &[String]) -> Vec<String> {
+        let (flag, name) = (self.flag.as_str(), self.format.name());
+        let mut out = Vec::with_capacity(args.len() + 2);
+        let mut named = false;
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            if arg == flag {
+                named = true;
+                out.push(arg.clone());
+                if let Some(value) = iter.next() {
+                    let value = if *value == self.replaces { name } else { value };
+                    out.push(value.to_owned());
+                }
+            } else if let Some(value) = arg.strip_prefix(flag).and_then(|v| v.strip_prefix('=')) {
+                named = true;
+                if value == self.replaces {
+                    out.extend([flag.to_owned(), name.to_owned()]);
+                } else {
+                    out.push(arg.clone());
+                }
+            } else {
+                out.push(arg.clone());
             }
         }
-        for flag in self.permission_flags.get(mode.as_str()).into_iter().flatten() {
-            if !sets(&out, flag) {
-                out.push(flag.clone());
-            }
+        if !named {
+            let at = out
+                .iter()
+                .position(|arg| self.after.contains(arg))
+                .map_or(0, |at| at + 1);
+            out.splice(at..at, [flag.to_owned(), name.to_owned()]);
         }
         out
+    }
+
+    /// Whether `args` ask for the format, so stdout has to be parsed.
+    pub fn requested(&self, args: &[String]) -> bool {
+        let (flag, name) = (self.flag.as_str(), self.format.name());
+        args.windows(2).any(|pair| pair[0] == flag && pair[1] == name)
+            || args.iter().any(|arg| {
+                arg.strip_prefix(flag).and_then(|v| v.strip_prefix('=')) == Some(name)
+            })
     }
 }
 

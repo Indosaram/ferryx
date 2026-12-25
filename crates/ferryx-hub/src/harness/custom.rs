@@ -1,9 +1,11 @@
 //! The one-shot runner of a `custom` profile: an arbitrary command of the owner, which no
 //! registered harness can stand in for.
 
+mod stream_json;
+
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -15,23 +17,31 @@ use super::{
     HarnessStreamEvent, HarnessTurnRequest, PermissionMode,
 };
 use crate::error::{HubError, Result};
+use super::profiles::Format;
 use crate::supervisor_chat::cancel::TurnCancelHandle;
+use crate::supervisor_chat::ops::SupervisorToolCall;
 
-/// Stdout as it arrives, split only at UTF-8 boundaries.
+/// Stdout as it arrives, split only at UTF-8 boundaries and read as `format`.
 struct Reply {
     stream: bool,
     on_event: Arc<dyn Fn(HarnessStreamEvent) + Send + Sync>,
     carry: Vec<u8>,
     text: String,
+    format: Option<Format>,
+    lines: stream_json::Lines,
+    tools: Mutex<Vec<SupervisorToolCall>>,
 }
 
 impl Reply {
-    fn new(stream: bool, on_event: Arc<dyn Fn(HarnessStreamEvent) + Send + Sync>) -> Self {
+    fn new(format: Option<Format>, stream: bool, on_event: Arc<dyn Fn(HarnessStreamEvent) + Send + Sync>) -> Self {
         Self {
             stream,
             on_event,
             carry: Vec::new(),
             text: String::new(),
+            format,
+            lines: stream_json::Lines::default(),
+            tools: Mutex::default(),
         }
     }
 
@@ -61,22 +71,37 @@ impl Reply {
                 }
             }
         }
-        self.emit(text);
+        self.read(&text);
     }
 
     fn finish(&mut self) {
         let rest = std::mem::take(&mut self.carry);
-        self.emit(String::from_utf8_lossy(&rest).into_owned());
+        self.read(&String::from_utf8_lossy(&rest));
+        if self.format.is_some() {
+            self.last_line();
+        }
     }
 
-    fn emit(&mut self, text: String) {
+    fn read(&mut self, text: &str) {
+        match self.format {
+            Some(Format::StreamJson) => self.stream_json(text),
+            None => self.emit(text),
+        }
+    }
+
+    fn emit(&mut self, text: &str) {
         if text.is_empty() {
             return;
         }
-        self.text.push_str(&text);
+        self.text.push_str(text);
         if self.stream {
-            (self.on_event)(HarnessStreamEvent::TextDelta(text));
+            (self.on_event)(HarnessStreamEvent::TextDelta(text.to_owned()));
         }
+    }
+
+    fn into_output(self) -> (String, Vec<SupervisorToolCall>) {
+        let tools = self.tools.into_inner().unwrap_or_else(PoisonError::into_inner);
+        (self.text.trim().to_owned(), tools)
     }
 }
 
@@ -106,10 +131,23 @@ pub(super) async fn execute(
     .map_err(|error| HubError::message(format!("resolve harness program: {error}")))?;
     let effort = req.effort_override.as_deref();
     let prompt = req.prompt.clone();
-    let args = profile
-        .kind
-        .one_shot()
-        .map_or_else(|| profile.args.clone(), |line| line.args(&profile.args, model, permission));
+    let stream_turns = crate::hub_env::var("FERRYX_HUB_STREAM_TURNS")
+        .ok()
+        .as_deref()
+        != Some("0");
+    let line = profile.kind.one_shot();
+    let mut args = match line {
+        Some(line) if profile.args.is_empty() => line.args.clone(),
+        _ => profile.args.clone(),
+    };
+    let output = line.and_then(|line| line.output.as_ref());
+    if let Some(output) = output.filter(|_| stream_turns) {
+        args = output.request(&args);
+    }
+    // Arguments that ask for the format are parsed even with streaming off.
+    let format = output
+        .filter(|output| output.requested(&args))
+        .map(|output| output.format);
     let (resolved_args, prompt_on_stdin) = render_args(
         &args,
         &prompt,
@@ -118,10 +156,6 @@ pub(super) async fn execute(
         req.workspace_path.as_deref(),
         discovery::is_batch_script(&program),
     );
-    let stream_turns = crate::hub_env::var("FERRYX_HUB_STREAM_TURNS")
-        .ok()
-        .as_deref()
-        != Some("0");
 
     let mut cmd = Command::new(&program);
     crate::child_env::bot_env(cmd.as_std_mut());
@@ -182,7 +216,7 @@ pub(super) async fn execute(
         crate::running_bot::spawn(async move { read_pipe(stderr).await.unwrap_or_default() });
 
     let deadline = tokio::time::Instant::now() + req.timeout;
-    let mut reply = Reply::new(stream_turns, on_event);
+    let mut reply = Reply::new(format, stream_turns, on_event);
     let mut buf = [0_u8; 4096];
     let mut cancelled = false;
     let mut timed_out = false;
@@ -232,10 +266,10 @@ pub(super) async fn execute(
         stderr_task.abort();
         tree.terminate_gracefully(&mut child, Duration::from_secs(3))
             .await;
-        let partial_reply = reply.text;
+        let (partial_reply, tool_calls) = reply.into_output();
         return Ok(CliExecutionOutcome::Cancelled {
             partial_reply,
-            tool_calls: Vec::new(),
+            tool_calls,
         });
     }
 
@@ -261,10 +295,10 @@ pub(super) async fn execute(
             }
             stderr_task.abort();
             tree.terminate_gracefully(&mut child, Duration::from_secs(3)).await;
-            let partial_reply = reply.text;
+            let (partial_reply, tool_calls) = reply.into_output();
             return Ok(CliExecutionOutcome::Cancelled {
                 partial_reply,
-                tool_calls: Vec::new(),
+                tool_calls,
             });
         }
         () = wait_generation_cancel(&mut generation_cancel) => {
@@ -273,10 +307,10 @@ pub(super) async fn execute(
             }
             stderr_task.abort();
             tree.terminate_gracefully(&mut child, Duration::from_secs(3)).await;
-            let partial_reply = reply.text;
+            let (partial_reply, tool_calls) = reply.into_output();
             return Ok(CliExecutionOutcome::Cancelled {
                 partial_reply,
-                tool_calls: Vec::new(),
+                tool_calls,
             });
         }
         () = tokio::time::sleep_until(deadline) => {
@@ -307,7 +341,7 @@ pub(super) async fn execute(
         .and_then(|res| res.ok())
         .unwrap_or_default();
     let code = status.code().unwrap_or(-1);
-    let reply = reply.text;
+    let (reply, tool_calls) = reply.into_output();
     let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
     if !status.success() {
         return Err(HubError::message(format!(
@@ -319,7 +353,7 @@ pub(super) async fn execute(
     Ok(CliExecutionOutcome::Completed {
         reply,
         exit_code: code,
-        tool_calls: Vec::new(),
+        tool_calls,
     })
 }
 
