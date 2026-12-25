@@ -381,9 +381,49 @@ describe("ios patches", () => {
     const patched = patchInfoPlist(plist);
     expect(patched).toMatch(/<key>ITSAppUsesNonExemptEncryption<\/key>\n\t<false\/>/);
     expect(patched).toMatch(/<key>NSSupportsLiveActivities<\/key>\n\t<true\/>/);
+    expect(patched).toMatch(/<key>UIBackgroundModes<\/key>\n\t<array>\n\t\t<string>remote-notification<\/string>\n\t<\/array>/);
     expect(patched).toContain("<string>ferryx</string>");
+    expect(patchInfoPlist(patched)).toBe(patched);
     const existing = plist.replace("</dict>", "\t<key>ITSAppUsesNonExemptEncryption</key>\n\t<true/>\n</dict>");
     expect(patchInfoPlist(existing)).toMatch(/<key>ITSAppUsesNonExemptEncryption<\/key>\n\t<false\/>/);
+  });
+
+  test("Info.plist merges remote-notification into existing UIBackgroundModes idempotently", () => {
+    const withAudio = basePlist.replace(
+      "</dict>\n</plist>",
+      "\t<key>UIBackgroundModes</key>\n\t<array>\n\t\t<string>audio</string>\n\t</array>\n</dict>\n</plist>",
+    );
+    const merged = patchInfoPlist(withAudio);
+    expect(merged).toMatch(
+      /<key>UIBackgroundModes<\/key>\n\t<array>\n\t\t<string>audio<\/string>\n\t\t<string>remote-notification<\/string>\n\t<\/array>/,
+    );
+    expect(merged.match(/<key>UIBackgroundModes<\/key>/g)).toHaveLength(1);
+    expect(merged.match(/<string>remote-notification<\/string>/g)).toHaveLength(1);
+    expect(patchInfoPlist(merged)).toBe(merged);
+
+    const alreadyPresent = basePlist.replace(
+      "</dict>\n</plist>",
+      "\t<key>UIBackgroundModes</key>\n\t<array>\n\t\t<string>remote-notification</string>\n\t\t<string>fetch</string>\n\t</array>\n</dict>\n</plist>",
+    );
+    const preserved = patchInfoPlist(alreadyPresent);
+    expect(preserved).toContain("<string>fetch</string>");
+    expect(preserved.match(/<string>remote-notification<\/string>/g)).toHaveLength(1);
+    expect(patchInfoPlist(preserved)).toBe(preserved);
+
+    const selfClosing = basePlist.replace(
+      "</dict>\n</plist>",
+      "\t<key>UIBackgroundModes</key>\n\t<array/>\n</dict>\n</plist>",
+    );
+    const expanded = patchInfoPlist(selfClosing);
+    expect(expanded).not.toContain("<array/>");
+    expect(expanded).toMatch(/<key>UIBackgroundModes<\/key>\n\t<array>\n\t\t<string>remote-notification<\/string>\n\t<\/array>/);
+    expect(patchInfoPlist(expanded)).toBe(expanded);
+
+    const malformed = basePlist.replace(
+      "</dict>\n</plist>",
+      "\t<key>UIBackgroundModes</key>\n\t<string>audio</string>\n</dict>\n</plist>",
+    );
+    expect(() => patchInfoPlist(malformed)).toThrow(/UIBackgroundModes array/);
   });
 
   test("launch screen uses #0a0a0a instead of the system background", () => {

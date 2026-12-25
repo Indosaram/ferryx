@@ -9,14 +9,15 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use parking_lot::Mutex;
+use regex::Regex;
 use tokio::sync::{broadcast, watch};
 
 use crate::agent_control::events::{classify_screen, AgentEventBus, AgentObservation};
-use crate::agent_control::{AgentControlState, ProviderReport};
+use crate::agent_control::{AgentControlState, AgentStateSource, ProviderReport};
 use crate::daemon::agent_state::AgentStateHub;
 use crate::terminal::screen_mirror::VisibleScreen;
 use crate::terminal::TerminalService;
@@ -250,6 +251,30 @@ fn publish_if_changed(
         &screen.title,
         flags.quiet_elapsed,
     );
+    // Lowest-priority fallback: OSC 0/2 title heuristics (absorbed from JS `agentTitle.ts`).
+    // Never overrides provider reports or manifest-based screen detection.
+    if provider.is_none() && draft.state_source != AgentStateSource::Provider {
+        let should_fallback = draft.state == AgentControlState::Unknown
+            || (flags.quiet_elapsed
+                && draft.state == AgentControlState::Idle
+                && draft.prompt_id.is_none()
+                && crate::agent_detect::default_engine()
+                    .detect(
+                        &crate::agent_detect::ScreenInput {
+                            rows: screen.text.lines().map(str::to_string).collect(),
+                            title: screen.title.clone(),
+                        },
+                        None,
+                    )
+                    .is_none());
+        if should_fallback {
+            if let Some(title_state) = classify_title_fallback(&screen.title) {
+                draft.state = title_state;
+                draft.state_source = AgentStateSource::Screen;
+                draft.tier = crate::agent_control::AgentTier::Screen;
+            }
+        }
+    }
     let live = is_live(draft.state);
     let expires = live.then(|| bus.lease_deadline(SESSION_STALE_MS));
     draft.outcome = provider.and_then(|report| report.outcome);
@@ -454,6 +479,156 @@ async fn observe_session(
         }
     }
     bus.set_verified_lease(&session_id, None);
+}
+
+fn is_spinner_glyph(ch: char) -> bool {
+    matches!(ch, '\u{2800}'..='\u{28FF}' | '✦' | '✳' | '⏲')
+}
+
+fn normalize_terminal_title(raw: &str) -> String {
+    static ANSI_ESCAPE_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\x1b\[[0-9;]*[a-zA-Z]").expect("valid ansi regex"));
+    let stripped = raw
+        .strip_prefix("\x1b]0;")
+        .or_else(|| raw.strip_prefix("\x1b]2;"))
+        .unwrap_or(raw);
+    let stripped = stripped.strip_suffix('\x07').unwrap_or(stripped);
+    let no_ansi = ANSI_ESCAPE_RE.replace_all(stripped, "");
+    no_ansi
+        .chars()
+        .filter(|&c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn parse_omp_title(normalized: &str) -> Option<(Option<char>, &str)> {
+    let rest = normalized.strip_prefix('π')?;
+    if let Some(after_colon) = rest.strip_prefix(':') {
+        return Some((None, after_colon.trim()));
+    }
+    let after_space = rest.strip_prefix(' ')?;
+    let mut chars = after_space.chars();
+    let marker = chars.next()?;
+    let is_marker = matches!(
+        marker,
+        '>' | '!' | ':' | '○' | '◔' | '◑' | '◕' | '●' | '|' | '/' | '\\' | '-'
+    ) || ('\u{2800}'..='\u{28FF}').contains(&marker);
+    if !is_marker {
+        return None;
+    }
+    let tail = chars.as_str();
+    if tail.is_empty() {
+        Some((Some(marker), ""))
+    } else if let Some(label) = tail.strip_prefix(' ') {
+        Some((Some(marker), label.trim()))
+    } else {
+        None
+    }
+}
+
+fn known_agent_matchers_re() -> &'static Regex {
+    static KNOWN_AGENT_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)(?:\b(?:agy|antigravity|maho|omo|gjc|claude code|claude|codex|opencode|omp|oh-my-pi|pi|aider|cursor|grok|devin|droid|hermes|kimi|goose|cline|codebuff|rovo|openclaw|copilot|crush|mimo)\b|\bOC \| |\bsenpi - | - grok$|⛬(?:\s+droid\b)?)",
+        )
+        .expect("valid known agent regex")
+    });
+    &KNOWN_AGENT_RE
+}
+
+fn status_segment(normalized: &str) -> &str {
+    static AGENT_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)^(?:agy|antigravity|maho|omo|gjc|claude code|claude|codex|opencode|OC|omp|oh-my-pi|senpi|pi|aider|cursor|grok|devin|droid|⛬(?:\s+droid)?|hermes|kimi|goose|cline|codebuff|rovo|openclaw|copilot|crush|mimo)\s*[:\-–—|]?\s*",
+        )
+        .expect("valid agent prefix regex")
+    });
+    let without_decor = normalized.trim_start_matches(|c: char| !c.is_alphanumeric());
+    if let Some(m) = AGENT_PREFIX_RE.find(without_decor) {
+        let rest = without_decor[m.end()..].trim();
+        if !rest.is_empty() {
+            return rest;
+        }
+    }
+    without_decor.trim()
+}
+
+/// Lowest-priority OSC 0/2 title fallback heuristics absorbed from `agentTitle.ts`.
+pub(crate) fn classify_title_fallback(raw_title: &str) -> Option<AgentControlState> {
+    static WAITING_AT_END_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)\b(?:waiting|awaiting|needs? input|requires? input|permission|action required|approval|confirm(?:ation)?|user input)(?:\.{3}|[.!\u{2026}]|\s)*$",
+        )
+        .expect("valid waiting end regex")
+    });
+    static DONE_AT_END_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:done|completed?|finished|idle)(?:\.{3}|[.!\u{2026}]|\s)*$")
+            .expect("valid done end regex")
+    });
+    static WAITING_AT_SEGMENT_START_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)^(?:waiting|awaiting|needs? input|requires? input|permission|action required|approval|confirm(?:ation)?|user input)(?:$|[^\w-])",
+        )
+        .expect("valid waiting start regex")
+    });
+    static DONE_AT_SEGMENT_START_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:done|completed?|finished|idle)(?:$|[^\w-])")
+            .expect("valid done start regex")
+    });
+    static DONE_GLYPH_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[◇*](?:\s|$)").expect("valid done glyph regex"));
+    static ACTION_REQUIRED_LEAD_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^action required\b").expect("valid action required regex")
+    });
+    static WORKING_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:working|thinking|running|executing|processing)\b")
+            .expect("valid working regex")
+    });
+
+    let normalized = normalize_terminal_title(raw_title);
+    if normalized.is_empty() {
+        return None;
+    }
+
+    if let Some((marker, _label)) = parse_omp_title(&normalized) {
+        return match marker {
+            Some('!') => Some(AgentControlState::Blocked),
+            None | Some('>') => None,
+            Some(_) => Some(AgentControlState::Working),
+        };
+    }
+
+    let has_spinner = normalized.chars().any(is_spinner_glyph);
+    let is_agent_title =
+        has_spinner || normalized == "✳" || known_agent_matchers_re().is_match(&normalized);
+    if !is_agent_title {
+        return None;
+    }
+
+    let without_decor = normalized.trim_start_matches(|c: char| !c.is_alphanumeric());
+    if normalized.contains('✋')
+        || WAITING_AT_END_RE.is_match(&normalized)
+        || ACTION_REQUIRED_LEAD_RE.is_match(without_decor)
+    {
+        return Some(AgentControlState::Blocked);
+    }
+    if DONE_AT_END_RE.is_match(&normalized) || DONE_GLYPH_RE.is_match(&normalized) {
+        return Some(AgentControlState::Idle);
+    }
+    if !has_spinner {
+        let segment = status_segment(&normalized);
+        if WAITING_AT_SEGMENT_START_RE.is_match(segment) {
+            return Some(AgentControlState::Blocked);
+        }
+        if DONE_AT_SEGMENT_START_RE.is_match(segment) {
+            return Some(AgentControlState::Idle);
+        }
+    }
+    if has_spinner || WORKING_RE.is_match(&normalized) {
+        return Some(AgentControlState::Working);
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1348,5 +1523,72 @@ mod tests {
         observers.unwatch(&id);
         terminals.close_session(&id).await.unwrap();
         drop(directory);
+    }
+
+    #[test]
+    fn osc_title_fallback_classifies_agent_titles_and_ignores_bare_or_shell_titles() {
+        assert_eq!(
+            classify_title_fallback("maho: working on patch"),
+            Some(AgentControlState::Working)
+        );
+        assert_eq!(
+            classify_title_fallback("hermes: permission required"),
+            Some(AgentControlState::Blocked)
+        );
+        assert_eq!(
+            classify_title_fallback("codex: done (3 files)"),
+            Some(AgentControlState::Idle)
+        );
+        assert_eq!(
+            classify_title_fallback("π ⠋ fixing build"),
+            Some(AgentControlState::Working)
+        );
+        assert_eq!(
+            classify_title_fallback("π ! approve tool"),
+            Some(AgentControlState::Blocked)
+        );
+        assert_eq!(classify_title_fallback("π > ready"), None);
+        assert_eq!(classify_title_fallback("Claude Code"), None);
+        assert_eq!(classify_title_fallback("vim - done"), None);
+        assert_eq!(classify_title_fallback("cargo running"), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn title_fallback_is_lowest_priority_behind_provider_and_screen_rules() {
+        let (terminals, bus, observers) = hub();
+        let states = Arc::new(AgentStateHub::default());
+        let session = "observer-title-fallback";
+        terminals.output_hub().register_session(session);
+        observers.attach(
+            Arc::clone(&states),
+            Arc::new(crate::remote::machine_events::MachineEvents::new(8)),
+        );
+        let mut readings = bus.subscribe();
+        assert!(observers.watch(session));
+
+        // 1. Unmatched manifest agent title (`hermes`) triggers fallback Working.
+        terminals
+            .output_hub()
+            .publish(session, b"\x1b]2;hermes: processing files\x07".to_vec());
+        next_reading(&mut readings, session, AgentControlState::Working).await;
+
+        // 2. Title transitions to waiting -> Blocked.
+        terminals
+            .output_hub()
+            .publish(session, b"\x1b]2;hermes: approval needed\x07".to_vec());
+        next_reading(&mut readings, session, AgentControlState::Blocked).await;
+
+        // 3. Provider self-report overrides title fallback completely.
+        terminals
+            .output_hub()
+            .publish(session, b"\x1b]2;hermes: approval needed\x07".to_vec());
+        states.publish_canonical(report(session, "working"));
+        next_reading(&mut readings, session, AgentControlState::Working).await;
+        assert_eq!(
+            bus.latest(session).unwrap().state_source,
+            AgentStateSource::Provider
+        );
+
+        observers.unwatch(session);
     }
 }

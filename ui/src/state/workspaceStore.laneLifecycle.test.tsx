@@ -50,7 +50,7 @@ describe("project-root lifecycle persistence", () => {
     await act(async () => { result.current.restoreWorkspace({
       workspaceId: "ferryx", worktrees: [root], activeWorktreePath: root.path, sessions: {},
       layout: createLayoutState([{ id: "tab", kind: "browser", label: "Browser", browserId: "browser", url: "about:blank", worktreePath: root.path }]),
-      unreadTabIds: {}, unreadWorktreePaths: {},
+
     }); });
     await act(async () => { result.current.setTabPinned("tab", true); });
     expect(api.writePinTabs).toHaveBeenCalledWith({ worktreeKey: saved.worktreeKey, workspaceId: "ferryx", path: root.path, pinnedTabs: ["tab"] });

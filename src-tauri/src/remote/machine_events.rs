@@ -981,7 +981,10 @@ mod panel_frame_tests {
 
     #[test]
     fn an_owner_panel_frame_carries_the_fleet_session_with_its_question() {
-        let session = session();
+        let mut session = session();
+        session.settled_at_ms = Some(1234);
+        session.snooze_until_ms = Some(5678);
+        session.triage_revision = Some(2);
         let frame: Value =
             serde_json::from_str(&panel_session_frame("mac", &observation(), Some(&session)))
                 .unwrap();
@@ -991,6 +994,9 @@ mod panel_frame_tests {
             "Run the migration?"
         );
         assert_eq!(frame["session"]["sessionRef"], "mac:s1");
+        assert_eq!(frame["session"]["settledAtMs"], 1234);
+        assert_eq!(frame["session"]["snoozeUntilMs"], 5678);
+        assert_eq!(frame["session"]["triageRevision"], 2);
     }
 
     #[test]

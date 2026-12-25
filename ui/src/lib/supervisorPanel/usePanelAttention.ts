@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { toast } from "sonner";
 
-import { attentionBySessionIdOf, type AttentionBySessionId } from "../attentionGroup";
+import { attentionBySessionIdOf, type AttentionBySessionId, type SessionAttention } from "./sessionAttention";
 import { useSessionStatusSnapshot } from "../sessionStatusStore";
 import type { FleetSession, PanelEvent, PanelSnapshot, SessionRef, UndoHandle } from "./contract";
 import {
@@ -43,6 +43,25 @@ export type PanelAttentionSource = {
 
 const EMPTY: AttentionBySessionId = {};
 
+function sameSessionAttention(a: SessionAttention | undefined, b: SessionAttention | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.group === b.group &&
+    a.episodeId === b.episodeId &&
+    a.lastSeenAtMs === b.lastSeenAtMs &&
+    a.completedAtMs === b.completedAtMs &&
+    a.leaseExpiresAtMs === b.leaseExpiresAtMs &&
+    a.stale === b.stale &&
+    a.read === b.read &&
+    a.failed === b.failed &&
+    a.outcome === b.outcome &&
+    a.kind === b.kind &&
+    a.exited === b.exited &&
+    a.pairedClock === b.pairedClock
+  );
+}
+
 export function sameAttentionMap(prev: AttentionBySessionId, next: AttentionBySessionId): boolean {
   if (prev === next) return true;
   const prevKeys = Object.keys(prev);
@@ -50,7 +69,7 @@ export function sameAttentionMap(prev: AttentionBySessionId, next: AttentionBySe
   if (prevKeys.length !== nextKeys.length) return false;
   for (const key of prevKeys) {
     if (!Object.prototype.hasOwnProperty.call(next, key)) return false;
-    if (prev[key]?.group !== next[key]?.group) return false;
+    if (!sameSessionAttention(prev[key], next[key])) return false;
   }
   return true;
 }

@@ -88,8 +88,6 @@ function twoGroupState(): WorkspaceState {
       focusedGroupId: GROUP_A,
       layoutsByTabId: { [TAB_A]: paneLayout("session-a"), [TAB_B]: paneLayout("session-b") },
     },
-    unreadTabIds: {},
-    unreadWorktreePaths: {},
     activityBySessionId: {},
   };
 }

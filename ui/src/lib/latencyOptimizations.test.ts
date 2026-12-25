@@ -126,12 +126,11 @@ describe("focusedTerminalOf", () => {
     const state: WorkspaceState = {
       workspaceId: "project", worktrees: [], activeWorktreePath: null, sessions: {},
       layout: createLayoutState([{ id: "tab", label: "shell", sessionId: "session" }]),
-      unreadTabIds: {}, unreadWorktreePaths: {},
     };
     const views: WorkspaceActivityViews = {
       state, parkedSnapshots: [], attentionBySessionId: {}, sessionStatus: getSessionStatusSnapshot(),
       agents: [], tabActivity: {}, worktreeActivity: {}, worktreeActivityByKey: {},
-      unreadBadgeCount: 0, activityNotificationTargets: [], paneActivityBySessionId: undefined,
+      paneActivityBySessionId: undefined,
     };
     const initial = focusedTerminalOf(views, "project", state);
     const cached = focusedTerminalOf({ ...views }, "project", state);

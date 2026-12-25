@@ -13,6 +13,16 @@ import { shortcutContext, traceShortcutAction } from "./shortcutDiagnostics";
 import { getDurableNativeBinding } from "./nativeTerminalLifecycle";
 import { currentWindowLabel } from "./windowIdentity";
 import { decodeSharedLayout, type SharedLayout, type SharedTab } from "../state/layoutSync";
+import {
+  EMPTY_ATTENTION_SNAPSHOT,
+  type AttentionAction,
+  type AttentionSnapshot,
+  type LocalAttentionInput,
+  type NavigationTarget,
+  type NotificationDiagnostics,
+  type NotificationSettings as RustNotificationSettings,
+  type ObserveAttentionArgs,
+} from "./attentionTypes";
 
 /**
  * Listens for an event the backend routes to one window with `emit_to(label)` (session-owner and
@@ -1967,41 +1977,60 @@ export async function setDirectAutoTrustDisabled(disabled: boolean): Promise<Dir
 }
 
 
-export async function dispatchNotification(req: import('./types').DispatchNotificationArgs): Promise<import('./types').DispatchNotificationResult> {
-  const stamp = await takePageStamp().catch(() => ({}));
-  return invokeCommand<import('./types').DispatchNotificationResult>('cmd_notification_dispatch', {
-    request: req,
-    ...stamp,
-  });
+export async function getAttentionSnapshot(): Promise<AttentionSnapshot> {
+  if (!isTauri()) return EMPTY_ATTENTION_SNAPSHOT;
+  return invokeCommand<AttentionSnapshot>("cmd_attention_get_snapshot");
 }
 
-/**
- * Remove the banner delivered for `target`. Rust fences the recall against that pane's own
- * dispatch sequence, so a late withdrawal can never delete a newer banner that replaced it.
- */
-export async function withdrawNotification(target: import('./types').NotificationTarget): Promise<void> {
+export async function observeAttention(args: ObserveAttentionArgs): Promise<void> {
   if (!isTauri()) return;
-  const stamp = await takePageStamp().catch(() => ({}));
-  await invokeCommand<void>('cmd_notification_withdraw', { target, ...stamp });
+  await invokeCommand<void>("cmd_attention_observe", { args });
 }
 
-/**
- * Wake signal fired app-wide when the user clicks an OS notification. The payload is
- * intentionally ignored: the drain queue is the source of truth. Outside Tauri this is a
- * no-op so callers can register unconditionally.
- */
-export async function onNotificationActivated(listener: () => void): Promise<UnlistenFn> {
+export async function dispatchAttentionAction(action: AttentionAction): Promise<void> {
+  if (!isTauri()) return;
+  await invokeCommand<void>("cmd_attention_action", { action });
+}
+
+export async function submitLocalAttention(input: LocalAttentionInput): Promise<void> {
+  if (!isTauri()) return;
+  await invokeCommand<void>("cmd_attention_submit_local", { input });
+}
+
+export async function markAttentionNavigationReady(): Promise<void> {
+  if (!isTauri()) return;
+  await invokeCommand<void>("cmd_attention_navigation_ready");
+}
+
+export async function onAttentionSnapshotUpdated(
+  handler: (snapshot: AttentionSnapshot) => void,
+): Promise<UnlistenFn> {
   if (!isTauri()) return () => undefined;
-  return listen<unknown>('notification_activated', () => listener());
+  return listen<AttentionSnapshot>("attention_snapshot_updated", (event) => handler(event.payload));
 }
 
-/**
- * Atomically drain and return the queued notification navigation targets. Outside Tauri
- * this resolves to an empty list per the drain contract.
- */
-export async function takeNotificationActivations(): Promise<import('./types').NotificationTarget[]> {
-  if (!isTauri()) return [];
-  return invokeCommand<import('./types').NotificationTarget[]>('cmd_notification_take_activations');
+export async function onAttentionNavigate(
+  handler: (target: NavigationTarget) => void,
+): Promise<UnlistenFn> {
+  if (!isTauri()) return () => undefined;
+  return listenToThisWindow<NavigationTarget>("attention_navigate", (event) => handler(event.payload));
+}
+
+export async function getNotificationSettings(): Promise<RustNotificationSettings> {
+  return invokeCommand<RustNotificationSettings>("cmd_notification_settings_get");
+}
+
+export async function setNotificationSettings(
+  settings: RustNotificationSettings,
+): Promise<RustNotificationSettings> {
+  return invokeCommand<RustNotificationSettings>("cmd_notification_settings_set", { settings });
+}
+
+export async function onNotificationSettingsChanged(
+  handler: (settings: RustNotificationSettings) => void,
+): Promise<UnlistenFn> {
+  if (!isTauri()) return () => undefined;
+  return listen<RustNotificationSettings>("notification_settings_changed", (event) => handler(event.payload));
 }
 
 export async function getNotificationPermissionStatus(): Promise<import('./types').NotificationPermissionStatus> {
@@ -2113,49 +2142,8 @@ export async function pickNotificationAudio(): Promise<import('./types').PickedA
   return invokeCommand<import('./types').PickedAudioFile | null>('cmd_notification_pick_audio');
 }
 
-const MAX_U32_BADGE_COUNT = 4_294_967_295;
-
-export function normalizeBadgeCount(count: number): number {
-  if (!Number.isFinite(count)) return 0;
-  return Math.min(MAX_U32_BADGE_COUNT, Math.max(0, Math.floor(count)));
-}
-
-/** This window's badge write order, stamped at send: the backend drops a write not newer than
- * the last one from the same window, since invokes may arrive in any order. */
-let pageClientSeq = 0;
-let pageGenerationPromise: Promise<number> | undefined;
-
-/** Fetches a monotonically increasing page generation from the backend process once per page
- * and memoizes the promise; a failed fetch is cleared so a later call can retry. */
-function getPageGeneration(): Promise<number> {
-  if (!pageGenerationPromise) {
-    pageGenerationPromise = invokeCommand<number>("cmd_notification_page_generation").catch((err) => {
-      pageGenerationPromise = undefined;
-      throw err;
-    });
-  }
-  return pageGenerationPromise;
-}
-
-/** This page's own order of a backend write. clientSeq is taken synchronously before awaiting
- * the backend page generation so request order is preserved even across concurrent calls. */
-async function takePageStamp(): Promise<{ pageGeneration: number; clientSeq: number }> {
-  const clientSeq = ++pageClientSeq;
-  const pageGeneration = await getPageGeneration();
-  return { pageGeneration, clientSeq };
-}
-
-/** Sends this window's attention count; the backend shows the badge leader's newest count. */
-export async function setBadgeCount(count: number): Promise<SetBadgeCountResult & { readonly stale?: boolean; readonly shown?: boolean }> {
-  const normalizedCount = normalizeBadgeCount(count);
-  if (!isTauri()) {
-    return { supported: false, count: normalizedCount };
-  }
-  const stamp = await takePageStamp();
-  return invokeCommand("cmd_notification_set_badge_count", {
-    count: normalizedCount,
-    ...stamp,
-  });
+export async function getNotificationDiagnostics(): Promise<NotificationDiagnostics> {
+  return invokeCommand<NotificationDiagnostics>('cmd_notification_diagnostics');
 }
 
 export async function saveSession(session: import('./types').PersistedWorkspaceSession): Promise<void> {

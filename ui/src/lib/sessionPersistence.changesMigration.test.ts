@@ -19,8 +19,6 @@ function workspaceState(): WorkspaceState {
       "sess-2": session("sess-2", "backend-2"),
       "sess-3": session("sess-3", "backend-3"),
     },
-    unreadTabIds: {},
-    unreadWorktreePaths: {},
     activityBySessionId: {},
     layout: {
       tabs: [

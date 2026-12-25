@@ -104,8 +104,6 @@ function stateWithSplitSource(): WorkspaceState {
         },
       },
     },
-    unreadTabIds: { "tab-source": true },
-    unreadWorktreePaths: {},
     activityBySessionId: {},
   };
 }
@@ -166,7 +164,6 @@ describe("useWorkspaceStore pane-targeted tab drop", () => {
     expect(result.current.state.sessions["session-source-active"].backendSessionId).toBe("backend-session-source-active");
     expect(result.current.state.sessions["session-source-active"].agentType).toBe("claude");
     expect(result.current.state.sessions["session-source-active"].agentSessionId).toBe("claude-session-rep-1");
-    expect(result.current.state.unreadTabIds["tab-source"]).toBeUndefined();
     expect(workspaceServices.spawnTerminal).not.toHaveBeenCalled();
     expect(workspaceServices.closeTerminal).not.toHaveBeenCalled();
   });

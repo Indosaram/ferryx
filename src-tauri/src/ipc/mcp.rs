@@ -11,9 +11,9 @@ use crate::mcp::config::mcp_config_path_in_dir;
 use crate::mcp::protocol::McpToolCallResult;
 use crate::mcp::tools::{McpBackend, McpToolError, McpToolFuture};
 use crate::mcp::{McpClientSnippetsDto, McpManager, McpRotateTokenDto, McpStatusDto};
-use crate::notification::model::DispatchNotificationRequest;
 use crate::terminal::TerminalSignal;
 use crate::worktree::{WorkspaceRegistry, WorktreeIdentity};
+use ferryx_notify::{NavigationTarget, SystemNoticeKind};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -551,57 +551,59 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(str::to_string);
+                        .unwrap_or("MCP Notification")
+                        .to_string();
                     let body = args
                         .get("body")
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(str::to_string);
+                        .unwrap_or("")
+                        .to_string();
                     let session_id = args
                         .get("sessionId")
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .unwrap_or("mcp")
-                        .to_string();
+                        .map(str::to_string);
                     let workspace_id = args
                         .get("workspaceId")
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .unwrap_or("mcp")
-                        .to_string();
-                    let request: DispatchNotificationRequest = DispatchNotificationRequest {
-                        source: crate::notification::model::NotificationSource::AgentTaskComplete,
-                        sound: crate::notification::model::NotificationSound::System,
-                        attention_reason:
-                            crate::notification::model::NotificationAttentionReason::Done,
-                        workspace_label: Some(workspace_id.clone()),
-                        worktree_label: body,
-                        terminal_title: title,
-                        agent_label: Some("MCP".to_string()),
-                        target: Some(crate::notification::model::NotificationTarget {
-                            workspace_id,
-                            session_id,
-                            mail: None,
-                        }),
-                        ..Default::default()
+                        .map(str::to_string);
+                    let target = session_id
+                        .as_deref()
+                        .filter(|sid| *sid != "mcp")
+                        .map(|sid| NavigationTarget::Session {
+                            host_id: "local".to_string(),
+                            backend_session_id: sid.to_string(),
+                            workspace_hint: workspace_id.clone(),
+                        });
+                    let sanitized_title = crate::notification::truncate_text(
+                        &crate::notification::sanitize_text(&title),
+                        crate::notification::MAX_TITLE_LEN,
+                    );
+                    let sanitized_body = crate::notification::truncate_text(
+                        &crate::notification::sanitize_text(&body),
+                        crate::notification::MAX_BODY_LEN,
+                    );
+                    let id = format!("mcp-{}", uuid::Uuid::new_v4());
+                    let submitted = if let Some(actor) =
+                        app.try_state::<crate::notification::DesktopNotificationActor>()
+                    {
+                        actor.submit_system_notice(
+                            SystemNoticeKind::Mcp,
+                            id,
+                            sanitized_title,
+                            sanitized_body,
+                            target,
+                        );
+                        true
+                    } else {
+                        false
                     };
-                    let seq = crate::ipc::notifications::notification_order_fence().next_seq();
-                    let result = run_blocking(move || {
-                        Ok(
-                            crate::ipc::notifications::service_for(&app).dispatch_sequenced(
-                                &request,
-                                crate::ipc::notifications::notification_order_fence(),
-                                seq,
-                            ),
-                        )
-                    })
-                    .await
-                    .map_err(ipc_to_mcp)?;
-                    let value = serde_json::to_value(result)
-                        .map_err(|e| McpToolError::internal("SERIALIZE_ERROR", e.to_string()))?;
+                    let value = serde_json::json!({ "submitted": submitted });
                     Ok(McpToolCallResult::ok_json(&value))
                 }
 

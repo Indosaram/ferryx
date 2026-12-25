@@ -1401,4 +1401,74 @@ mod tests {
             vec!["sess-h3", "sess-h1", "sess-h2"]
         );
     }
+
+    #[test]
+    fn merge_sessions_propagates_triage_and_inbox_prompt_origins() {
+        use crate::supervisor::panel_contract::PromptOrigin;
+        let labels = HashMap::from([("local".to_string(), "This Mac".to_string())]);
+        let entries = vec![host_entry(
+            "local",
+            vec![
+                json!({
+                    "sessionId": "s-ask",
+                    "state": "blocked",
+                    "settledAtMs": 1234,
+                    "snoozeUntilMs": 5678,
+                    "triageRevision": 3,
+                    "pending": {
+                        "id": "inbox-v1:1",
+                        "kind": "question",
+                        "question": "Deploy now?",
+                        "options": [{ "label": "yes" }, { "label": "no" }],
+                        "origin": "inboxAsk",
+                        "replaceKey": "deploy",
+                        "blocking": true,
+                    }
+                }),
+                json!({
+                    "sessionId": "s-secret",
+                    "state": "blocked",
+                    "triageRevision": 1,
+                    "pending": {
+                        "id": "inbox-v1:2",
+                        "kind": "question",
+                        "question": "Provide GITHUB_TOKEN",
+                        "options": [],
+                        "origin": "inboxSecret",
+                        "blocking": true,
+                        "secretMeta": {
+                            "name": "GITHUB_TOKEN",
+                            "ephemeralPubkeyB64": "pub-a",
+                            "machineAttachPubkeyB64": "pub-b",
+                        }
+                    }
+                }),
+            ],
+            None,
+            false,
+        )];
+
+        let merged = merge_sessions(&labels, &entries, 99);
+        assert_eq!(merged.len(), 2);
+
+        let ask = &merged[0];
+        assert_eq!(ask.settled_at_ms, Some(1234));
+        assert_eq!(ask.snooze_until_ms, Some(5678));
+        assert_eq!(ask.triage_revision, Some(3));
+        let p_ask = ask.pending_prompt.as_ref().expect("ask prompt");
+        assert_eq!(p_ask.origin, PromptOrigin::InboxAsk);
+        assert_eq!(p_ask.replace_key.as_deref(), Some("deploy"));
+        assert!(p_ask.blocking);
+        assert_eq!(p_ask.options, vec!["yes", "no"]);
+
+        let secret = &merged[1];
+        assert_eq!(secret.triage_revision, Some(1));
+        let p_secret = secret.pending_prompt.as_ref().expect("secret prompt");
+        assert_eq!(p_secret.origin, PromptOrigin::InboxSecret);
+        assert!(p_secret.blocking);
+        assert_eq!(
+            p_secret.secret_meta.as_ref().map(|m| m.name.as_str()),
+            Some("GITHUB_TOKEN")
+        );
+    }
 }

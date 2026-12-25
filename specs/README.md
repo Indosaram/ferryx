@@ -10,9 +10,7 @@ This directory holds TLA+ specifications and trace-validation harnesses verified
 | `SessionReplayGap` | output ring eviction and `ReplayGap` (`ferryx-core::ring_buffer`) | `crates/ferryx-core/tests/trace_export_protocols.rs` |
 | `RemoteDesktopLock` | active desktop session lock | `crates/ferryx-core/tests/trace_export_protocols.rs` |
 | `AgentState` | agent activity precedence: origins, state words, outcome, whitelist (`ferryx-core::protocol_kernels`, called by `src-tauri/src/daemon/agent_state.rs`) | ferryx-core kernel tests, plus the daemon hub and ingress paths in src-tauri |
-| `AttentionGroup` | daemon attention judgment (`ferryx-hub` `panel_contract.rs`) and the UI fusion (`ui/src/lib/attentionGroup.ts`, `activity.ts`) | ferryx-hub lib test and `ui/src/lib/attentionGroup.trace.test.ts` |
-| `NotificationDelivery` | notification edges, settle timer, bell suppression, window leadership and withdrawals (`ui/src/lib/notificationCoordinator.ts`) plus the backend order fence (`src-tauri/src/notification/service.rs`) | `ui/src/lib/notificationCoordinator.trace.test.ts` and the service test module |
-| `BadgeConsistency` | Dock badge count, page-ordered window writes, backend-owned leader, window close, page reload and failed Dock updates (`ui/src/lib/attentionProjection.ts`, `src-tauri/src/notification/badge.rs`, `src-tauri/src/ipc/notifications.rs`) | `ui/src/lib/attentionProjection.trace.test.ts` and the `ipc::notifications` tests |
+| `AttentionLifecycle` | unified single-actor notification & attention lifecycle: Bell/Agent coalescing, unfocused observation safety, settle/ack withdrawals, Dock/Tray badge scope, and mobile `CaptureGuard` push arbitration (`crates/ferryx-notify`) | `crates/ferryx-notify/src/kernel.rs` (`trace_export_attention_lifecycle`) |
 
 Not covered: whether the OS actually shows a banner (Focus modes are invisible to Ferryx), mail notification triggers, and Windows taskbar overlay drawing.
 
@@ -29,7 +27,7 @@ JARs are downloaded on demand into `.cache/tlaplus/` (gitignored via `.cache/` i
 
 | Artifact | Release | Source | SHA-256 |
 | --- | --- | --- | --- |
-| `tla2tools.jar` | `v1.8.0` | `tlaplus/tlaplus` GitHub Releases | `b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7` |
+| `tla2tools.jar` | `v1.8.0` | `tlaplus/tlaplus` GitHub Releases | `9b36e67cd0e1200c7c9cb7cb33ee3b23ace9df55d15e90a9a939f04a5a771ea1` |
 | `CommunityModules-deps.jar` | `202612160103` | `tlaplus/CommunityModules` GitHub Releases | `60d010f11a2711cd9848d52add7cee0493e235e6b67f00b078c594626cf48eb8` |
 
 `CommunityModules-deps.jar` provides `Json`, `IOUtils`, and `ndJsonDeserialize` (plus transitive dependencies) for loading runtime NDJSON traces directly inside TLC trace-validation specs.

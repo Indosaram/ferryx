@@ -10,8 +10,6 @@ import type { FleetSession } from "../lib/supervisorPanel/contract";
 import { worktreeActivityKey } from "../components/sidebar/sidebarModel";
 import {
   ATTENTION_SUPPRESSION_WINDOW_MS,
-  selectActivityNotificationTargets,
-  selectGlobalUnreadBadgeCount,
   selectTabActivitySummaries,
   selectWorktreeActivitySummaries,
   useWorkspaceStore,
@@ -19,7 +17,7 @@ import {
   type WorkspaceServices,
   type WorkspaceState,
 } from "./workspaceStore";
-import { clearWorkspaceSnapshot, setWorkspaceSnapshot } from "./workspaceSnapshotCache";
+import { clearWorkspaceSnapshot } from "./workspaceSnapshotCache";
 
 const worktree: Worktree = {
   path: "/repo/main",
@@ -85,7 +83,6 @@ describe("workspace activity tracking", () => {
         });
         expect(result.current.state.activityBySessionId?.[session.id]).toMatchObject({ state: "done", seen: focused });
         expect(result.current.worktreeActivity[worktree.path].doneCount).toBe(focused ? 0 : source === "screen" ? 1 : 2);
-        if (!focused) expect(result.current.unreadBadgeCount).toBeGreaterThanOrEqual(1);
       }
     } finally {
       unmount();
@@ -186,8 +183,6 @@ describe("workspace activity tracking", () => {
           },
         },
       },
-      unreadTabIds: { "tab-a": true },
-      unreadWorktreePaths: { [featureWorktree.path]: true },
       activityBySessionId: {
         "session-a": { state: "working", title: "⠋ omo: build", isAgent: true, agentType: "omo" },
         "session-b": { state: "waiting", title: "✋ codex: permission", isAgent: true, agentType: "codex" },
@@ -201,7 +196,6 @@ describe("workspace activity tracking", () => {
       runningCount: 1,
       hasWorking: true,
       hasWaiting: true,
-      hasUnread: true,
     });
 
     const worktreeSummary = selectWorktreeActivitySummaries(state)[featureWorktree.path];
@@ -211,11 +205,10 @@ describe("workspace activity tracking", () => {
       runningCount: 1,
       hasWorking: true,
       hasWaiting: true,
-      hasUnread: true,
     });
   });
 
-  it("turns a background working-to-done title transition into unread and clears it on activation", async () => {
+  it("turns a background working-to-done title transition into unseen done and marks seen on activation", async () => {
     const workspaceServices = services();
     const { result } = renderHook(() =>
       useWorkspaceStore({ initialWorktrees: [worktree, featureWorktree], services: workspaceServices }),
@@ -236,18 +229,14 @@ describe("workspace activity tracking", () => {
       result.current.updateSessionTitleActivity(backgroundTabId, "✳ omo: done");
     });
 
-    expect(result.current.state.unreadTabIds[backgroundTabId]).toBe(true);
-    expect(result.current.state.unreadWorktreePaths[worktree.path]).toBe(true);
-    expect(result.current.tabActivity[backgroundTabId]).toMatchObject({ hasDone: true, hasUnread: true });
-    expect(result.current.worktreeActivity[worktree.path]).toMatchObject({ hasDone: true, hasUnread: true });
+    expect(result.current.tabActivity[backgroundTabId]).toMatchObject({ hasDone: true });
+    expect(result.current.worktreeActivity[worktree.path]).toMatchObject({ hasDone: true });
 
     act(() => {
       result.current.activateTab(backgroundTabId);
     });
 
-    expect(result.current.state.unreadTabIds[backgroundTabId]).toBeUndefined();
-    expect(result.current.state.unreadWorktreePaths[worktree.path]).toBeUndefined();
-    expect(result.current.tabActivity[backgroundTabId].hasUnread).toBe(false);
+    expect(result.current.tabActivity[backgroundTabId].hasDone).toBe(false);
   });
 
   it("does not treat ordinary shell titles as agent activity", async () => {
@@ -296,7 +285,7 @@ describe("workspace activity tracking", () => {
     });
   });
 
-  it("does not mark a tab unread when it is the activeTabId of a secondary visible tab group", () => {
+  it("marks a tab seen when it is the activeTabId of a secondary visible tab group", () => {
     const state: WorkspaceState = {
       worktrees: [worktree],
       activeWorktreePath: worktree.path,
@@ -340,13 +329,11 @@ describe("workspace activity tracking", () => {
         },
         layoutsByTabId: {},
       },
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
       activityBySessionId: {
         "session-b": { state: "working", title: "⠋ omo: build", isAgent: true, agentType: "omo" },
         "session-c": { state: "working", title: "⠋ omo: build", isAgent: true, agentType: "omo" },
       },
-    };
+    } as unknown as WorkspaceState;
 
     const nextStateB = workspaceReducer(state, {
       type: "SESSION_TITLE_ACTIVITY",
@@ -354,7 +341,7 @@ describe("workspace activity tracking", () => {
       sessionId: "session-b",
       title: "✳ omo: done",
     });
-    expect(nextStateB.unreadTabIds["tab-b"]).toBeUndefined();
+    expect(nextStateB.activityBySessionId?.["session-b"]?.seen).toBe(true);
 
     const nextStateC = workspaceReducer(state, {
       type: "SESSION_TITLE_ACTIVITY",
@@ -362,90 +349,7 @@ describe("workspace activity tracking", () => {
       sessionId: "session-c",
       title: "✳ omo: done",
     });
-    expect(nextStateC.unreadTabIds["tab-c"]).toBe(true);
-  });
-
-  it("resolves notification targets with worktreeLabel, agentLabel, and skips unowned sessions", () => {
-    const state: WorkspaceState = {
-      worktrees: [featureWorktree],
-      activeWorktreePath: featureWorktree.path,
-      sessions: {
-        "session-a": {
-          id: "session-a",
-          cwd: featureWorktree.path,
-          workspaceId: "default",
-          worktree: { wsId: "ws-main", slug: "feature" },
-          backendSessionId: "backend-a",
-          lifecycle: "working",
-        },
-        "session-unowned": {
-          id: "session-unowned",
-          cwd: featureWorktree.path,
-          workspaceId: "default",
-          worktree: { wsId: "ws-main", slug: "feature" },
-          backendSessionId: "backend-unowned",
-          lifecycle: "working",
-        },
-      },
-      layout: {
-        tabs: [{ id: "tab-a", label: "feature", sessionId: "session-a" }],
-        activeTabId: "tab-a",
-        layoutsByTabId: {},
-      },
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
-      activityBySessionId: {
-        "session-a": { state: "working", title: "⠋ omo: build", isAgent: true, agentType: "omo" },
-        "session-unowned": { state: "waiting", title: "✋ codex: permission", isAgent: true, agentType: "codex" },
-      },
-    };
-
-    const targets = selectActivityNotificationTargets(state);
-    expect(targets).toEqual([
-      {
-        sessionId: "session-a",
-        tabId: "tab-a",
-        worktreePath: featureWorktree.path,
-        worktreeLabel: "feature",
-        agentLabel: "OMO",
-        terminalTitle: "⠋ omo: build",
-        state: "working",
-      },
-    ]);
-  });
-
-  it("labels a notification target from agentType when the extension reported state and the title carries no agent name", () => {
-    const state: WorkspaceState = {
-      workspaceId: "default",
-      worktrees: [featureWorktree],
-      activeWorktreePath: featureWorktree.path,
-      sessions: {
-        "session-a": {
-          id: "session-a",
-          cwd: featureWorktree.path,
-          workspaceId: "default",
-          worktree: { wsId: "default", slug: "feature" },
-          backendSessionId: "backend-a",
-          lifecycle: "working",
-        },
-      },
-      layout: {
-        tabs: [{ id: "tab-a", label: "feature", sessionId: "session-a" }],
-        activeTabId: "tab-a",
-        layoutsByTabId: {},
-      },
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
-      activityBySessionId: {
-        // The extension reports state directly; omo's own title is just a bare name, so the
-        // notification label can only come from agentType.
-        "session-a": { state: "done", title: "", isAgent: true, agentType: "omo", source: "screen" },
-      },
-    } as unknown as WorkspaceState;
-
-    const targets = selectActivityNotificationTargets(state);
-    expect(targets).toHaveLength(1);
-    expect(targets[0]?.agentLabel).toBe("OMO");
+    expect(nextStateC.activityBySessionId?.["session-c"]?.seen).toBe(false);
   });
 
   it("memoizes selector outputs when renderedState does not change", () => {
@@ -457,14 +361,12 @@ describe("workspace activity tracking", () => {
     const initialAgents = result.current.agents;
     const initialTabActivity = result.current.tabActivity;
     const initialWorktreeActivity = result.current.worktreeActivity;
-    const initialTargets = result.current.activityNotificationTargets;
 
     rerender();
 
     expect(result.current.agents).toBe(initialAgents);
     expect(result.current.tabActivity).toBe(initialTabActivity);
     expect(result.current.worktreeActivity).toBe(initialWorktreeActivity);
-    expect(result.current.activityNotificationTargets).toBe(initialTargets);
   });
 
   it("retains unseen activity on a completion in an unfocused split pane of an active tab so the pane gets attention highlight", () => {
@@ -509,8 +411,6 @@ describe("workspace activity tracking", () => {
           },
         },
       },
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
       activityBySessionId: {
         "session-background": {
           state: "working",
@@ -564,8 +464,6 @@ describe("workspace activity tracking", () => {
         activeTabId: "tab-1",
         layoutsByTabId: {},
       },
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
       activityBySessionId: {
         "session-bg-tab": {
           state: "working",
@@ -586,38 +484,7 @@ describe("workspace activity tracking", () => {
 
     const bgActivity = nextState.activityBySessionId?.["session-bg-tab"];
     expect(bgActivity?.state).toBe("waiting");
-    expect(nextState.unreadTabIds["tab-2"]).toBe(true);
-    expect(nextState.unreadWorktreePaths[worktree.path]).toBe(true);
-  });
-
-  it("aggregates unread tab count across current and parked workspace snapshots for badge", () => {
-    clearWorkspaceSnapshot();
-    const currentState: WorkspaceState = {
-      workspaceId: "ws-1",
-      worktrees: [worktree],
-      activeWorktreePath: worktree.path,
-      sessions: {},
-      layout: { tabs: [], activeTabId: "", layoutsByTabId: {} },
-      unreadTabIds: { "tab-1": true, "tab-2": true },
-      unreadWorktreePaths: {},
-    } as unknown as WorkspaceState;
-
-    const parkedState: WorkspaceState = {
-      workspaceId: "ws-2",
-      worktrees: [featureWorktree],
-      activeWorktreePath: featureWorktree.path,
-      sessions: {},
-      layout: { tabs: [], activeTabId: "", layoutsByTabId: {} },
-      unreadTabIds: { "tab-parked-1": true },
-      unreadWorktreePaths: {},
-    } as unknown as WorkspaceState;
-
-    setWorkspaceSnapshot("ws-2", parkedState);
-
-    const totalBadgeCount = selectGlobalUnreadBadgeCount(currentState, "ws-1");
-    expect(totalBadgeCount).toBe(3);
-
-    clearWorkspaceSnapshot();
+    expect(bgActivity?.seen).toBe(false);
   });
 
   it("lets a stale auto-resume suppression through so the first genuine completion still notifies", () => {
@@ -647,8 +514,6 @@ describe("workspace activity tracking", () => {
           activeTabId: "tab-1",
           layoutsByTabId: {},
         },
-        unreadTabIds: {},
-        unreadWorktreePaths: {},
         attentionSuppressions: { "session-resumed": armedAt },
         activityBySessionId: {
           "session-resumed": {
@@ -675,10 +540,8 @@ describe("workspace activity tracking", () => {
         state: "done",
         seen: false,
       });
-      // The stale flag is consumed, and the background tab raises unread.
+      // The stale flag is consumed.
       expect(next.attentionSuppressions?.["session-resumed"]).toBeUndefined();
-      expect(next.unreadTabIds["tab-2"]).toBe(true);
-      expect(next.unreadWorktreePaths[worktree.path]).toBe(true);
     } finally {
       vi.useRealTimers();
     }
@@ -704,8 +567,6 @@ describe("workspace activity tracking", () => {
           activeTabId: "tab-1",
           layoutsByTabId: {},
         },
-        unreadTabIds: {},
-        unreadWorktreePaths: {},
         activityBySessionId: {
           "session-resumed": {
             state: "working",
@@ -731,13 +592,11 @@ describe("workspace activity tracking", () => {
       const atBoundary = workspaceReducer(armed, { ...idleAction });
       expect(atBoundary.activityBySessionId?.["session-resumed"]).toMatchObject({ state: "done", seen: true });
       expect(atBoundary.attentionSuppressions?.["session-resumed"]).toBeUndefined();
-      expect(atBoundary.unreadTabIds["tab-2"]).toBeUndefined();
 
-      // One millisecond later the same transition is genuine and notifies.
+      // One millisecond later the same transition is genuine.
       vi.setSystemTime(armedAt + ATTENTION_SUPPRESSION_WINDOW_MS + 1);
       const pastWindow = workspaceReducer(armed, { ...idleAction });
       expect(pastWindow.activityBySessionId?.["session-resumed"]).toMatchObject({ state: "done", seen: false });
-      expect(pastWindow.unreadTabIds["tab-2"]).toBe(true);
     } finally {
       vi.useRealTimers();
     }
@@ -759,8 +618,6 @@ describe("workspace activity tracking", () => {
         activeTabId: "tab-1",
         layoutsByTabId: {},
       },
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
       attentionSuppressions: { "session-resumed": true },
       activityBySessionId: {
         "session-resumed": {
@@ -786,9 +643,6 @@ describe("workspace activity tracking", () => {
     });
     // Suppression is consumed by the first attention transition.
     expect(next.attentionSuppressions?.["session-resumed"]).toBeUndefined();
-    // And no unread tab/worktree flags are raised for it either.
-    expect(next.unreadTabIds["tab-2"]).toBeUndefined();
-    expect(next.unreadWorktreePaths[worktree.path]).toBeUndefined();
 
     clearWorkspaceSnapshot();
   });
@@ -800,8 +654,6 @@ describe("workspace activity tracking", () => {
       activeWorktreePath: worktree.path,
       sessions: {},
       layout: { tabs: [], activeTabId: "", layoutsByTabId: {} },
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
       activityBySessionId: {
         "session-waiting": {
           state: "waiting",
@@ -819,30 +671,5 @@ describe("workspace activity tracking", () => {
     });
 
     expect(next.activityBySessionId?.["session-waiting"]?.seen).toBe(true);
-  });
-
-  it("counts unseen pane attention as badge even when the tab itself is visible", () => {
-    clearWorkspaceSnapshot();
-    const state: WorkspaceState = {
-      workspaceId: "ws-1",
-      worktrees: [worktree],
-      activeWorktreePath: worktree.path,
-      sessions: {},
-      layout: { tabs: [], activeTabId: "", layoutsByTabId: {} },
-      // Tab is visible: no unread tab flags — the pane attention frame is the only signal.
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
-      activityBySessionId: {
-        "s-done-unseen": { state: "done", title: "a", isAgent: true, seen: false },
-        "s-done-seen": { state: "done", title: "b", isAgent: true, seen: true },
-        "s-waiting-unseen": { state: "waiting", title: "c", isAgent: true, seen: false },
-        "s-working": { state: "working", title: "d", isAgent: true },
-      },
-    } as unknown as WorkspaceState;
-
-    // Two unseen attention sessions (done + waiting) drive the badge.
-    expect(selectGlobalUnreadBadgeCount(state, "ws-1")).toBe(2);
-
-    clearWorkspaceSnapshot();
   });
 });

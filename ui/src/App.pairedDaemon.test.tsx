@@ -83,7 +83,23 @@ vi.mock("./lib/tauri", async (importOriginal) => ({
   },
   listenDagRunUpdated: async () => () => undefined,
   publishFocusedTerminal: async () => undefined,
-  setBadgeCount: async () => ({ supported: false, count: 0 }),
+  observeAttention: async () => undefined,
+  dispatchAttentionAction: async () => undefined,
+  getAttentionSnapshot: async () => ({
+    revision: 0,
+    items: [],
+    stage: [],
+    center: [],
+    counts: { dockBadge: 0, trayCount: 0, inboxStage: 0, inboxCenter: 0, supervisorNeedsYou: 0, worktreesBadge: 0, mailBadge: 0 },
+    chattyPrompt: null,
+    mutedSessions: [],
+  }),
+  onAttentionSnapshotUpdated: async () => () => undefined,
+  onAttentionNavigate: async () => () => undefined,
+  markAttentionNavigationReady: async () => undefined,
+  onNotificationSettingsChanged: async () => () => undefined,
+  getNotificationSettings: async () => ({}),
+  setNotificationSettings: async (s: unknown) => s,
 }));
 vi.mock("./lib/remoteDirectories", () => ({
   listRemoteDirectories: vi.fn(async (_host: string, path: string | null) => ({

@@ -820,9 +820,12 @@ fn macos_submits_through_user_notifications_not_the_legacy_bridge() {
         body: "omo completed a task".into(),
         sound: NotificationSound::System,
         target: None,
+        navigation_target: None,
+        stable_tag: None,
+        present_in_foreground: false,
     };
 
-    let outcome = crate::notification::permission::macos::submit_notification(&content);
+    let outcome = super::macos_submission::submit_notification(&content);
 
     // An unbundled test binary has no bundle proxy, so UNUserNotificationCenter would raise
     // NSInternalInconsistencyException. The submitter must refuse cleanly instead of aborting.

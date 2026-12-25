@@ -158,8 +158,6 @@ describe("workspaceRestore coordinator", () => {
         { id: "tab-1", sessionId: "sess-1", label: "main", kind: "terminal" },
         { id: "tab-2", sessionId: "sess-2", label: "tab-2", kind: "terminal" },
       ]),
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
     };
 
     setHmrWorkspaceState(workspaceId, hmr2TabState);
@@ -366,8 +364,6 @@ describe("workspaceRestore coordinator", () => {
         },
       },
       layout: createLayoutState([{ id: "tab-new", sessionId: "sess-new", label: "main", kind: "terminal" }]),
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
     };
     setWorkspaceSnapshot(workspaceId, live);
     // A previous restore attempt failed, so the coordinator is allowed to read disk again.
@@ -561,8 +557,6 @@ describe("workspaceRestore coordinator", () => {
       layout: createLayoutState([
         { id: "tab-1", sessionId: "sess-stale", label: "main", kind: "terminal" },
       ]),
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
     };
 
     setHmrWorkspaceState(workspaceId, hmrWorkspaceState);
@@ -617,8 +611,6 @@ describe("workspaceRestore coordinator", () => {
       layout: createLayoutState([
         { id: "tab-1", sessionId: "sess-live", label: "main", kind: "terminal" },
       ]),
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
     };
 
     setHmrWorkspaceState(workspaceId, hmrWorkspaceState);

@@ -544,12 +544,13 @@ describe("mixed split tabs: activity, focus and session lookup", () => {
     const tab = state.layout.tabs[0];
     expect(focusedPaneSessionId(state.layout, tab)).toBe("session-terminal");
 
-    // A notification/activity write for that session must land on the browser tab. RESET_AGENT_STATE
-    // looks the owning tab up by session id, so clearing the tab's unread flag proves the mixed tab
-    // was found rather than skipped for not being a terminal tab.
-    const withUnread: WorkspaceState = { ...state, unreadTabIds: { "tab-browser": true } };
-    const cleared = workspaceReducer(withUnread, { type: "RESET_AGENT_STATE", sessionId: "session-terminal" });
-    expect(cleared.unreadTabIds["tab-browser"]).toBeUndefined();
+    // RESET_AGENT_STATE clears activity for that session inside the mixed tab.
+    const withActivity: WorkspaceState = {
+      ...state,
+      activityBySessionId: { "session-terminal": { state: "working", title: "build", isAgent: true } },
+    };
+    const cleared = workspaceReducer(withActivity, { type: "RESET_AGENT_STATE", sessionId: "session-terminal" });
+    expect(cleared.activityBySessionId?.["session-terminal"]).toBeUndefined();
   });
 
   it("keeps focusedPaneSessionId null for a browser tab with no terminal pane", () => {

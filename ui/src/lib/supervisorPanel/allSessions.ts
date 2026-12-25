@@ -1,4 +1,4 @@
-import { groupOf, isDemandLive } from "../attentionGroup";
+import { groupOf, isDemandLive } from "./sessionAttention";
 import type { FleetSession, PanelSnapshot, SessionRef } from "./contract";
 import type { PanelView } from "./model";
 import { elapsedSince } from "./timeFormat";

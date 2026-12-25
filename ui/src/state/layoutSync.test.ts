@@ -322,7 +322,7 @@ describe("createLayoutSyncLoop", () => {
       ...serializeWorkspaceState(workspaceId, "/repo", {
         workspaceId, worktrees: [], activeWorktreePath: null, layout,
         sessions: { s1: session("s1", "b1"), s2: session("s2", "b2") },
-        unreadTabIds: {}, unreadWorktreePaths: {},
+
       }).workspaces[workspaceId],
       target: kind ? { kind } : undefined,
     });

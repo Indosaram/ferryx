@@ -1476,8 +1476,6 @@ export function deserializeWorkspaceState(
     sessions: referencedSessions,
     layout: activeLayout,
     worktreeLayouts,
-    unreadTabIds: {},
-    unreadWorktreePaths: {},
     activityBySessionId: restoredActivity,
   };
 }

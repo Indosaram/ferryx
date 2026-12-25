@@ -300,7 +300,7 @@ describe("getAgentReconnectAffordance", () => {
 
   describe("workspaceReducer reconnect actions", () => {
     function createInitialWorkspace(session: TerminalSession): WorkspaceState {
-      return { worktrees: [], activeWorktreePath: null, sessions: { [session.id]: session }, layout: createLayoutState(), unreadTabIds: {}, unreadWorktreePaths: {} };
+      return { worktrees: [], activeWorktreePath: null, sessions: { [session.id]: session }, layout: createLayoutState() };
     }
 
     it("allows reconnect after a live backend reports exit without losing the provider reference", () => {

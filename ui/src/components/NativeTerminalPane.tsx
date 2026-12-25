@@ -58,6 +58,7 @@ import { acknowledgeOutcomeOnce, agentOutcomeKey, localOutcomeAckKey } from "../
 import {
   attachTerminal,
   isStructuredIpcError,
+  observeAttention,
   onNativeTerminalCopyOrInterrupt,
   onNativeTerminalFocus,
   onNativeTerminalInputReceipt,
@@ -67,6 +68,8 @@ import {
   setNativeTerminalScrollbarOverlay,
   setNativeTerminalAttentionFrame,
 } from "../lib/tauri";
+import { getNativeWindowFocused } from "../lib/nativeWindowFocus";
+import { findListedProject } from "../lib/effectiveProjects";
 import { currentWindowLabel } from "../lib/windowIdentity";
 import { decodeBase64 } from "../lib/terminalOutput";
 import { terminalEventBus } from "../lib/terminalEvents";
@@ -157,6 +160,7 @@ export interface TerminalPaneContextActions {
 }
 
 export interface NativeTerminalPaneProps {
+  hostId?: string;
   sessionId?: string;
   session?: TerminalSession;
   splitAttempt?: {
@@ -706,7 +710,21 @@ export function resetNativeTerminalPaneForTest(): void {
   resetTerminalInputDropCountsForTest();
 }
 
+function resolveAttentionHostId(explicitHostId: string | undefined, session: TerminalSession | undefined): string {
+  const trimmed = explicitHostId?.trim();
+  if (trimmed) return trimmed;
+  const wsId = session?.workspaceId;
+  if (wsId) {
+    const project = findListedProject(wsId);
+    if (project?.target?.kind === "pairedDaemon" && project.target.hostId) {
+      return project.target.hostId;
+    }
+  }
+  return "local";
+}
+
 export function NativeTerminalPane({
+  hostId,
   sessionId,
   session,
   splitAttempt,
@@ -721,6 +739,8 @@ export function NativeTerminalPane({
 }: NativeTerminalPaneProps): ReactElement {
   const sessionRef = useRef(session);
   useLayoutEffect(() => { sessionRef.current = session; }, [session]);
+  const hostIdRef = useRef(hostId);
+  useLayoutEffect(() => { hostIdRef.current = hostId; }, [hostId]);
   // Each outcome is acknowledged once (agentOutcomeAck); focus and input handlers read the current one.
   // Screen-rule activity has no daemon episode or completion time, so the pane keys it locally and
   // sends no expected episode: the daemon then clears whatever outcome the program reported.
@@ -1485,6 +1505,22 @@ export function NativeTerminalPane({
         sendFocus(!externalInputOwned);
       }
 
+      const reportObservedFocus = () => {
+        if (!targetSessionId || !isTauri()) return;
+        if (getNativeWindowFocused() === false) return;
+        if (typeof document !== "undefined" && typeof document.hasFocus === "function" && !document.hasFocus()) return;
+        const resolvedHostId = resolveAttentionHostId(hostIdRef.current, sessionRef.current);
+        if (typeof observeAttention === "function") {
+          void observeAttention({
+            windowLabel: currentWindowLabel(),
+            activityMode: "worktrees",
+            activeSessionRef: `${resolvedHostId}:${targetSessionId}`,
+            interactedAtMs: Date.now(),
+          }).catch(() => undefined);
+        }
+        acknowledgeOutcomeOnce(targetSessionId, activityAckRef.current.key, activityAckRef.current.episodeId);
+      };
+
       const handleWindowFocus = () => {
         if (externalInputOwned) return;
         // Regaining window focus must not steal it from a DOM editor (rename, search) that
@@ -1492,16 +1528,12 @@ export function NativeTerminalPane({
         const focused = document.activeElement;
         if (focused && focused !== inputRef.current && isEditableElement(focused)) return;
         inputRef.current?.focus({ preventScroll: true });
-        if (targetSessionId && isTauri()) {
-          acknowledgeOutcomeOnce(targetSessionId, activityAckRef.current.key, activityAckRef.current.episodeId);
-        }
+        reportObservedFocus();
       };
       const handleSessionInteracted = (event: Event) => {
         const interactedSessionId = (event as CustomEvent<{ sessionId?: string }>).detail?.sessionId;
         if (!interactedSessionId || interactedSessionId !== sessionRef.current?.id) return;
-        if (targetSessionId && isTauri()) {
-          acknowledgeOutcomeOnce(targetSessionId, activityAckRef.current.key, activityAckRef.current.episodeId);
-        }
+        reportObservedFocus();
       };
       window.addEventListener("focus", handleWindowFocus);
       window.addEventListener("ferryx:window-focused", handleWindowFocus);
@@ -1520,13 +1552,6 @@ export function NativeTerminalPane({
       }
     }
   }, [active, externalInputOwned, sendFocus, targetSessionId, visible]);
-
-  // A focused pane has been read: the daemon drops the program's done/error outcome. The local
-  // mark is cleared by the store marking the completion seen on the same focus.
-  useEffect(() => {
-    if (!active || !visible || !targetSessionId || !isTauri()) return;
-    acknowledgeOutcomeOnce(targetSessionId, activityAckRef.current.key, activityAckRef.current.episodeId);
-  }, [active, activityAckKey, targetSessionId, visible]);
 
   const measureGeometry = useCallback((): GeometryState | null => {
     const element = viewportRef.current;
@@ -4793,6 +4818,17 @@ export function NativeTerminalPane({
             const snapshot = writeCurrentNativeSnapshot();
             if (snapshot) void writeNativeRecoverySnapshot(snapshot).catch(() => {});
             sendFocus(true);
+            if (targetSessionId && isTauri() && getNativeWindowFocused() !== false) {
+              const resolvedHostId = resolveAttentionHostId(hostIdRef.current, sessionRef.current);
+              if (typeof observeAttention === "function") {
+                void observeAttention({
+                  windowLabel: currentWindowLabel(),
+                  activityMode: "worktrees",
+                  activeSessionRef: `${resolvedHostId}:${targetSessionId}`,
+                  interactedAtMs: Date.now(),
+                }).catch(() => undefined);
+              }
+            }
           }}
           onBlur={(event) => {
             const bounds = event.currentTarget.getBoundingClientRect();

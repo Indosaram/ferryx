@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use crate::supervisor::panel_contract::{
-    Attention, FleetSession, HealthKind, PendingPrompt, PromptOrigin, SessionRef,
+    Attention, FleetSession, HealthKind, PendingPrompt, PromptOrigin, SecretPromptMeta, SessionRef,
 };
 
 /// One host in a fleet list. A failure is an entry, not an error for the whole list.
@@ -113,9 +113,9 @@ fn fleet_session(
         lease_expires_at_ms: millis("leaseExpiresAtMs"),
         outcome: text("outcome").map(str::to_owned),
         workspace_id: text("workspaceId").map(str::to_owned),
-        settled_at_ms: None,
-        snooze_until_ms: None,
-        triage_revision: None,
+        settled_at_ms: value.get("settledAtMs").and_then(Value::as_u64),
+        snooze_until_ms: value.get("snoozeUntilMs").and_then(Value::as_u64),
+        triage_revision: value.get("triageRevision").and_then(Value::as_u64),
         last_action: None,
         summary_text: None,
         summary_updated_at_ms: None,
@@ -129,7 +129,7 @@ fn fleet_session(
     })
 }
 
-/// The daemon's `pending` card (a reference prompt) as the panel's prompt.
+/// The daemon's `pending` card (a reference prompt or open inbox ask) as the panel's prompt.
 pub fn pending_prompt(pending: &Value, screen_revision: Option<&str>) -> Option<PendingPrompt> {
     let text = |key: &str| {
         pending
@@ -137,16 +137,29 @@ pub fn pending_prompt(pending: &Value, screen_revision: Option<&str>) -> Option<
             .and_then(Value::as_str)
             .filter(|text| !text.is_empty())
     };
-    let prompt_id = text("id")?.to_owned();
+    let prompt_id = text("id").or_else(|| text("promptId"))?.to_owned();
     let kind = match text("kind") {
         Some("approval" | "plan") => "approval",
+        Some("permission") => "permission",
         _ => "question",
     };
+    let origin = pending
+        .get("origin")
+        .and_then(|value| serde_json::from_value::<PromptOrigin>(value.clone()).ok())
+        .unwrap_or(PromptOrigin::Screen);
+    let replace_key = text("replaceKey").map(str::to_owned);
+    let blocking = pending
+        .get("blocking")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let secret_meta = pending
+        .get("secretMeta")
+        .and_then(|value| serde_json::from_value::<SecretPromptMeta>(value.clone()).ok());
     Some(PendingPrompt {
-        origin: PromptOrigin::Screen,
-        replace_key: None,
-        blocking: false,
-        secret_meta: None,
+        origin,
+        replace_key,
+        blocking,
+        secret_meta,
         prompt_id,
         kind: kind.to_owned(),
         question: text("question")
@@ -154,7 +167,7 @@ pub fn pending_prompt(pending: &Value, screen_revision: Option<&str>) -> Option<
             .unwrap_or_default()
             .to_owned(),
         command: (kind == "approval")
-            .then(|| text("body").map(str::to_owned))
+            .then(|| text("body").or_else(|| text("command")).map(str::to_owned))
             .flatten(),
         options: pending
             .get("options")
@@ -162,11 +175,17 @@ pub fn pending_prompt(pending: &Value, screen_revision: Option<&str>) -> Option<
             .map(|options| {
                 options
                     .iter()
-                    .filter_map(|option| option.get("label").and_then(Value::as_str))
+                    .filter_map(|option| {
+                        option
+                            .as_str()
+                            .or_else(|| option.get("label").and_then(Value::as_str))
+                    })
                     .map(str::to_owned)
                     .collect()
             })
             .unwrap_or_default(),
-        screen_revision: screen_revision.map(str::to_owned),
+        screen_revision: screen_revision
+            .or_else(|| text("screenRevision"))
+            .map(str::to_owned),
     })
 }

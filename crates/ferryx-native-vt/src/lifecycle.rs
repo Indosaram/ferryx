@@ -6,16 +6,16 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64};
 
 use super::bell::{
     terminal_bell_callback, terminal_clipboard_write_deny_callback, terminal_color_scheme_callback,
-    terminal_size_callback, terminal_title_changed_callback, terminal_write_pty_callback,
-    TerminalContext,
+    terminal_desktop_notification_callback, terminal_size_callback,
+    terminal_title_changed_callback, terminal_write_pty_callback, TerminalContext,
 };
 use super::error::NativeTerminalError;
 use super::sys::constants::{
     GHOSTTY_TERMINAL_OPT_BELL, GHOSTTY_TERMINAL_OPT_CLIPBOARD_READ,
     GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE, GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE_MAX_BYTES,
-    GHOSTTY_TERMINAL_OPT_COLOR_SCHEME, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
-    GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES, GHOSTTY_TERMINAL_OPT_SIZE,
-    GHOSTTY_TERMINAL_OPT_TITLE_CHANGED, GHOSTTY_TERMINAL_OPT_USERDATA,
+    GHOSTTY_TERMINAL_OPT_COLOR_SCHEME, GHOSTTY_TERMINAL_OPT_DESKTOP_NOTIFICATION,
+    GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES, GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES,
+    GHOSTTY_TERMINAL_OPT_SIZE, GHOSTTY_TERMINAL_OPT_TITLE_CHANGED, GHOSTTY_TERMINAL_OPT_USERDATA,
     GHOSTTY_TERMINAL_OPT_WRITE_PTY,
 };
 use super::sys::ffi::{ghostty_terminal_free, ghostty_terminal_new, ghostty_terminal_set};
@@ -61,6 +61,8 @@ pub fn create_native_terminal(
 
     let context = Box::new(TerminalContext {
         bell_counter: AtomicU64::new(0),
+        bell_and_notify_muted: AtomicBool::new(false),
+        desktop_notifications: parking_lot::Mutex::new(Vec::new()),
         title_updated: AtomicBool::new(false),
         pty_writes_suppressed: AtomicBool::new(false),
         remote_generation: parking_lot::Mutex::new(None),
@@ -102,6 +104,20 @@ pub fn create_native_terminal(
         )
     };
     if let Err(e) = NativeTerminalError::from_c_result(reg_bell, "set(OPT_BELL)") {
+        unsafe { ghostty_terminal_free(non_null.as_ptr()) };
+        return Err(e);
+    }
+
+    let reg_desktop_notify = unsafe {
+        ghostty_terminal_set(
+            non_null.as_ptr(),
+            GHOSTTY_TERMINAL_OPT_DESKTOP_NOTIFICATION,
+            terminal_desktop_notification_callback as *const c_void,
+        )
+    };
+    if let Err(e) =
+        NativeTerminalError::from_c_result(reg_desktop_notify, "set(OPT_DESKTOP_NOTIFICATION)")
+    {
         unsafe { ghostty_terminal_free(non_null.as_ptr()) };
         return Err(e);
     }
@@ -261,6 +277,11 @@ pub fn teardown_native_terminal(handle: NonNull<GhosttyTerminalImpl>) {
     unsafe {
         let null_ptr: *const c_void = std::ptr::null();
         let _ = ghostty_terminal_set(handle.as_ptr(), GHOSTTY_TERMINAL_OPT_BELL, null_ptr);
+        let _ = ghostty_terminal_set(
+            handle.as_ptr(),
+            GHOSTTY_TERMINAL_OPT_DESKTOP_NOTIFICATION,
+            null_ptr,
+        );
         let _ = ghostty_terminal_set(
             handle.as_ptr(),
             GHOSTTY_TERMINAL_OPT_TITLE_CHANGED,

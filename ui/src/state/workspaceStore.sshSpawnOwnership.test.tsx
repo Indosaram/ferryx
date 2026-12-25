@@ -122,8 +122,6 @@ describe("SSH spawn completion ownership", () => {
           },
         },
       },
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
       activityBySessionId: {},
     };
 
@@ -241,8 +239,6 @@ describe("SSH spawn completion ownership", () => {
           },
         },
       },
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
       activityBySessionId: {},
     };
 
@@ -335,8 +331,6 @@ describe("SSH spawn completion ownership", () => {
           },
         },
       },
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
       activityBySessionId: {},
     };
 
@@ -422,8 +416,6 @@ describe("SSH spawn completion ownership", () => {
           },
         },
       },
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
       activityBySessionId: {},
     };
 
@@ -519,8 +511,6 @@ describe("SSH spawn completion ownership", () => {
         split: "none",
         layoutsByTabId: {},
       },
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
       activityBySessionId: {},
     };
     setWorkspaceSnapshot(sshWorkspaceId, initialSnapshot);
@@ -610,8 +600,6 @@ describe("SSH spawn completion ownership", () => {
           },
         },
       },
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
       activityBySessionId: {},
     };
 
@@ -672,7 +660,7 @@ describe("SSH spawn completion ownership", () => {
           [tab.id]: { root: { type: "leaf", leafId: "leaf-p" }, activeLeafId: "leaf-p", expandedLeafId: null, sessionIdsByLeafId: { "leaf-p": "session-p" } },
         },
       },
-      unreadTabIds: {}, unreadWorktreePaths: {}, activityBySessionId: {},
+activityBySessionId: {},
     });
     const hook = renderHook(
       ({ wsId, worktrees }) => useWorkspaceStore({ workspaceId: wsId, initialWorktrees: worktrees, services }),
@@ -734,7 +722,7 @@ describe("SSH spawn completion ownership", () => {
           [tab.id]: { root: { type: "leaf", leafId: "leaf-s" }, activeLeafId: "leaf-s", expandedLeafId: null, sessionIdsByLeafId: { "leaf-s": "session-s" } },
         },
       },
-      unreadTabIds: {}, unreadWorktreePaths: {}, activityBySessionId: {},
+activityBySessionId: {},
     });
     const hook = renderHook(() =>
       useWorkspaceStore({ workspaceId: sshWorkspaceId, initialWorktrees: [sshWorktree], services }),
@@ -798,7 +786,7 @@ describe("SSH spawn completion ownership", () => {
           [tab.id]: { root: { type: "leaf", leafId: "leaf-a" }, activeLeafId: "leaf-a", expandedLeafId: null, sessionIdsByLeafId: { "leaf-a": "session-a" } },
         },
       },
-      unreadTabIds: {}, unreadWorktreePaths: {}, activityBySessionId: {},
+activityBySessionId: {},
     });
     const hook = renderHook(() =>
       useWorkspaceStore({ workspaceId: sshWorkspaceId, initialWorktrees: [sshWorktree], services }),

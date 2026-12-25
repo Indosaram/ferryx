@@ -37,7 +37,12 @@ import type { ActivitySummary } from "../lib/activity";
 import { useAdvancedFeatures } from "../lib/advancedFeatures";
 import { cycleAppearanceTheme, openAppearanceSurface } from "../lib/appearanceCommands";
 import { clearThemeDraftPreview, type useAppearanceSettings } from "../lib/appearanceSettings";
-import type { UnifiedInboxItem } from "../lib/attentionProjection";
+import {
+  attentionKeyString,
+  attentionLocationLabel,
+  type AttentionItem,
+  type AttentionKind,
+} from "../lib/attentionTypes";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { useMailPaletteBridge } from "../lib/commandPalette/mailBridge";
 import { recordPaletteMru, usePaletteMru } from "../lib/commandPalette/mru";
@@ -95,7 +100,7 @@ export type DesktopCommandPaletteProps = {
   state: WorkspaceState;
   inactiveProjectWorktrees: Readonly<Record<string, readonly Worktree[]>>;
   activity: WorkspaceActivitySource;
-  inboxItems: readonly UnifiedInboxItem[];
+  inboxItems: readonly AttentionItem[];
   agents?: readonly PaletteAgent[];
   defaultAgentId?: string | null;
   chatLaunchAvailable?: boolean;
@@ -106,8 +111,8 @@ export type DesktopCommandPaletteProps = {
   onSelectWorktree: (worktree: Worktree) => void;
   onSelectTab: (tabId: string) => void;
   onSelectActivityMode: (mode: ActivityMode) => void;
-  onFocusInboxItem: (item: UnifiedInboxItem) => void;
-  onAcknowledgeInboxItem?: (item: UnifiedInboxItem) => void;
+  onFocusInboxItem: (item: AttentionItem) => void;
+  onAcknowledgeInboxItem?: (item: AttentionItem) => void;
   onAcknowledgeAllInbox?: () => void;
   onCreateWorktree?: (project?: RegisteredProject) => void;
   onDeleteWorktree?: (worktree: Worktree) => void;
@@ -192,7 +197,7 @@ function compactUrl(rawUrl: string): string {
   }
 }
 
-function attentionRankFor(kind: UnifiedInboxItem["kind"]): number {
+function attentionRankFor(kind: AttentionKind): number {
   switch (kind) {
     case "approval":
       return 50;
@@ -204,10 +209,14 @@ function attentionRankFor(kind: UnifiedInboxItem["kind"]): number {
       return 20;
     case "bell":
       return 10;
+    case "mail":
+      return 8;
+    case "system":
+      return 5;
   }
 }
 
-function attentionBadgeFor(kind: UnifiedInboxItem["kind"]): PaletteBadge {
+function attentionBadgeFor(kind: AttentionKind): PaletteBadge {
   switch (kind) {
     case "approval":
       return { label: "Approval", tone: "warning", dot: "waiting" };
@@ -219,6 +228,10 @@ function attentionBadgeFor(kind: UnifiedInboxItem["kind"]): PaletteBadge {
       return { label: "Done", tone: "success", dot: "done" };
     case "bell":
       return { label: "Bell", tone: "muted", dot: "unread" };
+    case "mail":
+      return { label: "Mail", tone: "muted", dot: "unread" };
+    case "system":
+      return { label: "Notice", tone: "muted", dot: "unread" };
   }
 }
 
@@ -416,11 +429,14 @@ export function DesktopCommandPalette({
     const revealLabel = fileManagerActionLabel();
     const splitShortcutLabel = isMac ? "⌥↵" : "Alt+↵";
 
-    // 1. Needs Attention (waiting / approval / failed / completed / bell)
+    // 1. Needs Attention (waiting / approval / failed / completed / bell / mail)
     for (const item of inboxItems) {
+      const itemKey = attentionKeyString(item.key);
+      const locationLabel = attentionLocationLabel(item);
+      const hostLabel = item.key.type === "session" && item.key.hostId !== "local" ? item.key.hostId : null;
       const subActions: PaletteSubAction[] = [
         {
-          id: `att:jump:${item.key}`,
+          id: `att:jump:${itemKey}`,
           title: "Jump to session",
           icon: Bell,
           run: () => onFocusInboxItem(item),
@@ -428,20 +444,20 @@ export function DesktopCommandPalette({
       ];
       if (onAcknowledgeInboxItem) {
         subActions.push({
-          id: `att:ack:${item.key}`,
+          id: `att:ack:${itemKey}`,
           title: "Acknowledge",
           icon: CheckCheck,
           run: () => onAcknowledgeInboxItem(item),
         });
       }
-      const subtitleParts = [item.locationLabel, item.hostLabel, item.reason].filter(Boolean);
+      const subtitleParts = [locationLabel, hostLabel, item.body && item.body !== locationLabel ? item.body : null].filter(Boolean) as string[];
       list.push({
-        id: `att:${item.key}`,
+        id: `att:${itemKey}`,
         kind: "attention",
         section: "Needs Attention",
         title: item.title,
         subtitle: subtitleParts.join(" · ") || undefined,
-        aliases: [item.locationLabel, ...(item.hostLabel ? [item.hostLabel] : []), ...(item.reason ? [item.reason] : [])],
+        aliases: [locationLabel, ...(hostLabel ? [hostLabel] : []), ...(item.body ? [item.body] : [])],
         icon: Bell,
         badge: attentionBadgeFor(item.kind),
         attentionRank: attentionRankFor(item.kind),

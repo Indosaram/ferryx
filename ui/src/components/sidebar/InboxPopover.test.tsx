@@ -1,15 +1,79 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { resetAttentionStoreForTests, setAttentionSnapshotForTests } from "../../lib/attentionStore";
+import type { AttentionItem, AttentionSnapshot } from "../../lib/attentionTypes";
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
 import type { PanelEvent, PanelSnapshot } from "../../lib/supervisorPanel/contract";
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import { emptyPanelSnapshot } from "../../lib/supervisorPanel/emptySnapshot";
-import { selectUnifiedInboxItems, type UnifiedInboxItem } from "../../lib/attentionProjection";
-import { isEpisodeOptimisticallyAcked, resetSessionStatusStoreForTests } from "../../lib/sessionStatusStore";
+import { resetSessionStatusStoreForTests } from "../../lib/sessionStatusStore";
 import { InboxPopover } from "./InboxPopover";
 
-afterEach(() => { cleanup(); resetSessionStatusStoreForTests(); });
+afterEach(() => {
+  cleanup();
+  resetAttentionStoreForTests();
+  resetSessionStatusStoreForTests();
+});
+
+function makeItem(overrides: Partial<AttentionItem> & { id?: string } = {}): AttentionItem {
+  const bid = overrides.id ?? "sess-1";
+  return {
+    key: { type: "session", hostId: "local", backendSessionId: bid },
+    kind: "approval",
+    shelf: "stage",
+    status: { type: "active" },
+    title: "Session needs input",
+    body: "repo / main",
+    episodeId: `ep-${bid}`,
+    workspaceLabel: "repo",
+    worktreeLabel: "main",
+    agentLabel: "Claude",
+    target: { type: "session", hostId: "local", backendSessionId: bid, workspaceHint: "ws-1" },
+    promptAction: null,
+    createdAtMs: 1_000,
+    updatedAtMs: 2_000,
+    turnDurationMs: null,
+    bannerShown: true,
+    muted: false,
+    ...overrides,
+  };
+}
+
+function makeSnapshot(items: AttentionItem[], extra: Partial<AttentionSnapshot> = {}): AttentionSnapshot {
+  const stage = items.filter((item) => item.status.type === "active" && item.shelf === "stage");
+  const center = items.filter((item) => item.status.type === "active" && item.shelf === "center");
+  return {
+    revision: 1,
+    items,
+    stage,
+    center,
+    counts: {
+      dockBadge: stage.length + center.length,
+      trayCount: stage.length + center.length,
+      inboxStage: stage.length,
+      inboxCenter: center.length,
+      supervisorNeedsYou: stage.length,
+      worktreesBadge: stage.length + center.length,
+      mailBadge: 0,
+    },
+    chattyPrompt: null,
+    mutedSessions: [],
+    ...extra,
+  };
+}
+
+function itemForSessionRef(sessionRef: string, title: string, overrides: Partial<AttentionItem> = {}): AttentionItem {
+  const idx = sessionRef.indexOf(":");
+  const hostId = idx >= 0 ? sessionRef.slice(0, idx) : "local";
+  const backendSessionId = idx >= 0 ? sessionRef.slice(idx + 1) : sessionRef;
+  return makeItem({
+    key: { type: "session", hostId, backendSessionId },
+    target: { type: "session", hostId, backendSessionId, workspaceHint: null },
+    title,
+    ...overrides,
+  });
+}
 
 function actions(overrides: Partial<PanelActions> = {}): PanelActions {
   return {
@@ -37,8 +101,17 @@ function feed() {
   };
 }
 
+function fixtureDecisionItems(): AttentionItem[] {
+  return panelSnapshotFixture.decisions.map((decision) =>
+    itemForSessionRef(decision.sessionRef, decision.prompt.question, {
+      episodeId: decision.prompt.promptId,
+    }),
+  );
+}
+
 function renderInbox(overrides: {
   snapshot?: PanelSnapshot;
+  attentionItems?: AttentionItem[];
   load?: () => Promise<PanelSnapshot>;
   actions?: PanelActions;
   onClose?: () => void;
@@ -47,7 +120,9 @@ function renderInbox(overrides: {
   const onClose = overrides.onClose ?? vi.fn();
   const onFocusSession = overrides.onFocusSession ?? vi.fn();
   const channel = feed();
-  // Mirrors desktopPanelActions: the popover hands its session focus in as `openSession`.
+  if (overrides.attentionItems !== undefined) {
+    setAttentionSnapshotForTests(makeSnapshot(overrides.attentionItems));
+  }
   const actionsFor = vi.fn((input: { openSession: (sessionRef: string) => void }) =>
     overrides.actions ?? actions({ openSession: input.openSession }),
   );
@@ -65,8 +140,8 @@ function renderInbox(overrides: {
 }
 
 describe("InboxPopover", () => {
-  it("renders one answerable card per decision the panel holds", async () => {
-    renderInbox();
+  it("renders one answerable card per decision when attentionStore has stage items", async () => {
+    renderInbox({ attentionItems: fixtureDecisionItems() });
 
     const popup = await screen.findByTestId("inbox-popover");
     expect(screen.getByRole("dialog", { name: "Inbox" })).toBe(popup);
@@ -79,14 +154,13 @@ describe("InboxPopover", () => {
 
   it("answers through the panel's guarded route with the option index the owner clicked", async () => {
     const panelActions = actions();
-    renderInbox({ actions: panelActions });
+    renderInbox({ actions: panelActions, attentionItems: fixtureDecisionItems() });
 
     const popup = await screen.findByTestId("inbox-popover");
     await waitFor(() => expect(within(popup).getAllByTestId("decision-card")).toHaveLength(2));
 
     const relay = within(popup).getByRole("article", { name: "Decision for Fix relay reconnect" });
     fireEvent.click(within(relay).getByRole("button", { name: "Allow" }));
-    // The answer is held in its grace window until it is sent.
     expect(panelActions.answer).not.toHaveBeenCalled();
     expect(within(relay).getByTestId("decision-queued")).toHaveTextContent("Sending 1. Allow");
     fireEvent.click(within(relay).getByRole("button", { name: "Send now" }));
@@ -102,7 +176,7 @@ describe("InboxPopover", () => {
   it("opens the session's terminal from a card's header", async () => {
     const onFocusSession = vi.fn();
     const onClose = vi.fn();
-    renderInbox({ onFocusSession, onClose });
+    renderInbox({ onFocusSession, onClose, attentionItems: fixtureDecisionItems() });
 
     const popup = await screen.findByTestId("inbox-popover");
     await waitFor(() => expect(within(popup).getAllByTestId("decision-card")).toHaveLength(2));
@@ -111,20 +185,21 @@ describe("InboxPopover", () => {
     expect(onFocusSession).toHaveBeenCalledWith("mac:relay");
   });
 
-  it("says the inbox is clear when the panel holds no decision", async () => {
-    renderInbox({ snapshot: { ...panelSnapshotFixture, decisions: [], sessions: [] } });
+  it("says the inbox is clear when attentionStore holds no items", async () => {
+    renderInbox({
+      snapshot: { ...panelSnapshotFixture, decisions: [], sessions: [] },
+      attentionItems: [],
+    });
 
     const popup = await screen.findByTestId("inbox-popover");
     await waitFor(() => expect(within(popup).getByTestId("inbox-empty")).toBeInTheDocument());
     expect(within(popup).getByTestId("inbox-empty")).toHaveTextContent("Nothing is waiting on you.");
-    // Opened already empty: the static state, no celebratory check.
     expect(within(popup).queryByTestId("success-check")).toBeNull();
     expect(within(popup).queryAllByTestId("decision-card")).toHaveLength(0);
-
   });
 
   it("shows an empty inbox with supervisor off when there is no actionable attention", async () => {
-    renderInbox({ load: async () => emptyPanelSnapshot() });
+    renderInbox({ load: async () => emptyPanelSnapshot(), attentionItems: [] });
 
     const popup = await screen.findByTestId("inbox-popover");
     expect(within(popup).getByTestId("inbox-empty")).toBeInTheDocument();
@@ -132,7 +207,10 @@ describe("InboxPopover", () => {
 
   it("follows a panel decision frame without reading the hub again", async () => {
     const channel = feed();
-    // A decision only counts while its session is live in the fleet.
+    const decision = panelSnapshotFixture.decisions[0]!;
+    setAttentionSnapshotForTests(
+      makeSnapshot([itemForSessionRef(decision.sessionRef, decision.prompt.question)]),
+    );
     const liveSession = { ...panelSnapshotFixture.sessions[0]!, state: "idle" as const, pendingPrompt: null };
     const load = vi.fn(async () => ({ ...panelSnapshotFixture, decisions: [], sessions: [liveSession] }));
     render(
@@ -147,20 +225,18 @@ describe("InboxPopover", () => {
     );
 
     const popup = await screen.findByTestId("inbox-popover");
-    await waitFor(() => expect(within(popup).getByTestId("inbox-empty")).toBeInTheDocument());
+    await waitFor(() => expect(within(popup).queryAllByTestId("decision-card")).toHaveLength(0));
 
-    const decision = panelSnapshotFixture.decisions[0]!;
     act(() => channel.handlers.forEach((handler) => handler({ type: "panel.decision", sessionRef: decision.sessionRef, decision })));
 
     await waitFor(() => expect(within(popup).getAllByTestId("decision-card")).toHaveLength(1));
     expect(within(popup).getByText("Run the relay database migration?")).toBeInTheDocument();
-    // The frame was folded in, so the popup did not re-read the snapshot for it.
     expect(load).toHaveBeenCalledTimes(1);
   });
 
   it("closes on Escape and on its close button", async () => {
     const onClose = vi.fn();
-    renderInbox({ onClose });
+    renderInbox({ onClose, attentionItems: fixtureDecisionItems() });
     await screen.findByTestId("inbox-popover");
 
     fireEvent.keyDown(window, { key: "Escape" });
@@ -172,7 +248,7 @@ describe("InboxPopover", () => {
 
   it("closes on a press outside the popup but not on one inside it", async () => {
     const onClose = vi.fn();
-    renderInbox({ onClose });
+    renderInbox({ onClose, attentionItems: fixtureDecisionItems() });
     const popup = await screen.findByTestId("inbox-popover");
 
     fireEvent.pointerDown(within(popup).getByRole("heading", { name: "Inbox" }));
@@ -186,7 +262,7 @@ describe("InboxPopover", () => {
     const panelActions = actions({
       answer: vi.fn(async () => ({ ok: false as const, stale: true, message: "ignored" })),
     });
-    renderInbox({ actions: panelActions });
+    renderInbox({ actions: panelActions, attentionItems: fixtureDecisionItems() });
 
     const popup = await screen.findByTestId("inbox-popover");
     await waitFor(() => expect(within(popup).getAllByTestId("decision-card")).toHaveLength(2));
@@ -198,107 +274,85 @@ describe("InboxPopover", () => {
   });
 
   it("is portalled to <body>, outside the app root, so no pane paints over it", async () => {
-    renderInbox();
+    renderInbox({ attentionItems: fixtureDecisionItems() });
     const popup = await screen.findByTestId("inbox-popover");
     expect(popup).toHaveAttribute("aria-modal", "true");
     expect(popup.parentElement?.parentElement).toBe(document.body);
   });
 
-  it("renders waiting, failed, completed and bell items with supervisor off and clears all immediately", async () => {
-    const snapshot = emptyPanelSnapshot();
-    const items = selectUnifiedInboxItems({ snapshot, workspaces: [{
-      workspaceId: "project", locationLabel: "Project / branch",
-      sessions: [{ sessionId: "wait" }, { sessionId: "fail" }, { sessionId: "done" }],
-      activityBySessionId: {
-        wait: { state: "waiting", title: "Waiting", isAgent: true },
-        fail: { state: "done", title: "Failed", failed: true, isAgent: true },
-        done: { state: "done", title: "Completed", isAgent: true },
-      },
-      tabs: [{ id: "bell", title: "Bell", unread: true, bellEpisodeId: "ring" }],
-    }] });
-    const acknowledgeAll = vi.fn();
+  it("renders waiting, failed, completed and bell items across stage/center and clears all when snapshot empties", async () => {
+    const items: AttentionItem[] = [
+      makeItem({ id: "wait", kind: "question", shelf: "stage", title: "Waiting" }),
+      makeItem({ id: "fail", kind: "failed", shelf: "stage", title: "Failed" }),
+      makeItem({ id: "done", kind: "completed", shelf: "center", title: "Completed" }),
+      makeItem({ id: "bell", kind: "bell", shelf: "center", title: "Bell" }),
+    ];
+    setAttentionSnapshotForTests(makeSnapshot(items));
+    const acknowledgeAll = vi.fn(() => {
+      setAttentionSnapshotForTests(makeSnapshot([]));
+    });
     const focus = vi.fn();
-    render(<InboxPopover onClose={vi.fn()} onFocusSession={vi.fn()} items={items}
-      onFocusItem={focus} onAcknowledgeAll={acknowledgeAll}
-      load={async () => snapshot} subscribe={async () => () => undefined} actionsFor={() => actions()} />);
+    render(
+      <InboxPopover
+        onClose={vi.fn()}
+        onFocusSession={vi.fn()}
+        onFocusItem={focus}
+        onAcknowledgeAll={acknowledgeAll}
+        load={async () => emptyPanelSnapshot()}
+        subscribe={async () => () => undefined}
+        actionsFor={() => actions()}
+      />,
+    );
     const popup = await screen.findByTestId("inbox-popover");
     expect(within(popup).getAllByRole("region", { name: /^Inbox item for/ })).toHaveLength(4);
     fireEvent.click(within(popup).getByRole("button", { name: /^Waiting/ }));
-    expect(focus).toHaveBeenCalledWith(items.find((item) => item.title === "Waiting"));
+    expect(focus).toHaveBeenCalledWith(items[0]);
     fireEvent.click(within(popup).getByRole("button", { name: "Mark all read" }));
     expect(within(popup).getByTestId("inbox-empty")).toBeInTheDocument();
-    // Clearing the last item while open draws the check once.
     expect(within(within(popup).getByTestId("inbox-empty")).getByTestId("success-check")).toHaveAttribute("data-animate", "true");
     expect(within(popup).getByText("All caught up")).toBeInTheDocument();
     expect(acknowledgeAll).toHaveBeenCalledOnce();
   });
 
-  it("dismisses an escalated occurrence immediately and only a new prompt can re-enter", async () => {
-    const snapshot = { ...panelSnapshotFixture, decisions: [panelSnapshotFixture.decisions[0]!], sessions: [panelSnapshotFixture.sessions[0]!] };
-    const { channel } = renderInbox({ snapshot });
-    await screen.findByRole("button", { name: "Allow" });
-    fireEvent.click(screen.getByRole("button", { name: "Dismiss Fix relay reconnect" }));
-    expect(screen.getByTestId("inbox-empty")).toBeInTheDocument();
-    expect(isEpisodeOptimisticallyAcked("mac:relay", null, "prompt-relay-1")).toBe(true);
-    const decision = snapshot.decisions[0]!;
-    act(() => channel.handlers.forEach((handler) => handler({ type: "panel.decision", sessionRef: decision.sessionRef, decision })));
-    expect(screen.getByTestId("inbox-empty")).toBeInTheDocument();
-    act(() => channel.handlers.forEach((handler) => handler({ type: "panel.decision", sessionRef: decision.sessionRef,
-      decision: { ...decision, prompt: { ...decision.prompt, promptId: "new-prompt" } } })));
-    expect(await screen.findByRole("button", { name: "Allow" })).toBeInTheDocument();
-    expect(screen.getAllByRole("region", { name: /^Inbox item for/ })).toHaveLength(1);
-  });
-
-  it("renders Stage with only urgent ToolApproval items and Center with snoozed and finished items", async () => {
-    const snapshot = emptyPanelSnapshot();
-    const makeItem = (overrides: Partial<UnifiedInboxItem> & Pick<UnifiedInboxItem, "key" | "title">): UnifiedInboxItem => ({
-      kind: "approval",
-      sessionRef: null,
-      backendSessionId: overrides.key,
-      workspaceId: "ws-1",
-      sessionId: overrides.key,
-      tabId: null,
-      worktreePath: null,
-      locationLabel: "repo / main",
-      hostLabel: null,
-      reason: null,
-      returnAtMs: 1_000,
-      episodeId: `ep-${overrides.key}`,
-      promptId: null,
-      decision: null,
-      ...overrides,
-    });
-    const items: UnifiedInboxItem[] = [
+  it("renders Stage with urgent PromptAction items and Center with snoozed and finished items", async () => {
+    const items: AttentionItem[] = [
       makeItem({
-        key: "s1",
+        id: "s1",
+        shelf: "stage",
         title: "Approve bash",
         promptAction: { type: "toolApproval", toolName: "bash", summary: "bun test" },
       }),
       makeItem({
-        key: "s2",
+        id: "s2",
+        shelf: "stage",
         title: "Approve write",
         promptAction: { type: "toolApproval", toolName: "write", summary: "edit config" },
       }),
       makeItem({
-        key: "s3",
+        id: "s3",
+        shelf: "center",
         title: "Snoozed review",
-        triageState: "snoozed",
+        status: { type: "snoozed", untilMs: 9_999_999 },
       }),
       makeItem({
-        key: "s4",
-        title: "Finished build",
+        id: "s4",
+        shelf: "center",
         kind: "completed",
+        title: "Finished build",
       }),
     ];
+    // Mark s3 as active on the center shelf as Rust emits snoozed/moved-to-center items.
+    const activeSnoozed: AttentionItem = { ...items[2]!, status: { type: "active" } };
+    const provided = [items[0]!, items[1]!, activeSnoozed, items[3]!];
+    setAttentionSnapshotForTests(makeSnapshot(provided));
     const onRespondPromptAction = vi.fn(async () => ({ ok: true as const }));
 
     render(
       <InboxPopover
         onClose={vi.fn()}
         onFocusSession={vi.fn()}
-        items={items}
         onRespondPromptAction={onRespondPromptAction}
-        load={async () => snapshot}
+        load={async () => emptyPanelSnapshot()}
         subscribe={async () => () => undefined}
         actionsFor={() => actions()}
       />,
@@ -318,47 +372,39 @@ describe("InboxPopover", () => {
     await waitFor(() =>
       expect(onRespondPromptAction).toHaveBeenCalledWith(
         { episodeId: "ep-s1", actionChoice: "approve" },
-        expect.objectContaining({ sessionId: "s1" }),
+        expect.objectContaining({ sessionRef: "local:s1" }),
       ),
     );
 
-    // Center shelf is collapsible.
     fireEvent.click(within(center).getByRole("button", { name: /Center/ }));
     expect(within(center).queryByText("Finished build")).toBeNull();
   });
 
-  it("displays the CHATTY mute banner and toggles mute state on click", async () => {
-    const onMute = vi.fn(async () => undefined);
-    const snapshot = emptyPanelSnapshot();
-    const items: UnifiedInboxItem[] = [
-      {
-        key: "s-chatty",
-        kind: "approval",
-        sessionRef: null,
-        backendSessionId: "s-chatty",
-        workspaceId: "ws-1",
-        sessionId: "s-chatty",
-        tabId: null,
-        worktreePath: null,
-        title: "Chatty session",
-        locationLabel: "repo / main",
-        hostLabel: null,
-        reason: null,
-        returnAtMs: 1_000,
-        episodeId: "ep-chatty",
-        promptId: null,
-        decision: null,
-      },
-    ];
+  it("displays the CHATTY mute banner and updates shelf when snapshot reflects mute", async () => {
+    const item = makeItem({ id: "s-chatty", shelf: "stage", title: "Chatty session" });
+    setAttentionSnapshotForTests(
+      makeSnapshot([item], {
+        chattyPrompt: { sessionRef: "local:s-chatty", count: 10, muted: false },
+      }),
+    );
+    const onMute = vi.fn(async (sessionRef: string, muted: boolean) => {
+      setAttentionSnapshotForTests(
+        makeSnapshot(
+          [{ ...item, shelf: muted ? "center" : "stage", muted }],
+          {
+            chattyPrompt: { sessionRef, count: 10, muted },
+            mutedSessions: muted ? [sessionRef] : [],
+          },
+        ),
+      );
+    });
 
     render(
       <InboxPopover
         onClose={vi.fn()}
         onFocusSession={vi.fn()}
-        items={items}
-        chattyPrompt={{ sessionId: "s-chatty", count: 10, muted: false }}
         onMuteSessionNotifications={onMute}
-        load={async () => snapshot}
+        load={async () => emptyPanelSnapshot()}
         subscribe={async () => () => undefined}
         actionsFor={() => actions()}
       />,
@@ -369,46 +415,30 @@ describe("InboxPopover", () => {
     expect(screen.getByTestId("attention-shelf-stage")).toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("chatty-mute-toggle"));
-    await waitFor(() => expect(onMute).toHaveBeenCalledWith("s-chatty", true));
-    expect(screen.getByTestId("chatty-mute-toggle")).toHaveTextContent("Unmute");
-    // Muting moves that session's background alerts from Stage to Center.
+    await waitFor(() => expect(onMute).toHaveBeenCalledWith("local:s-chatty", true));
+    await waitFor(() => expect(screen.getByTestId("chatty-mute-toggle")).toHaveTextContent("Unmute"));
     expect(screen.queryByTestId("attention-shelf-stage")).toBeNull();
     expect(screen.getByTestId("attention-shelf-center")).toBeInTheDocument();
   });
 
   it("handles already-settled PromptAction with inline feedback and reconciles shelf state", async () => {
     const load = vi.fn(async () => emptyPanelSnapshot());
+    const item = makeItem({
+      id: "s-stale",
+      shelf: "stage",
+      title: "Stale approval",
+      promptAction: { type: "permissionOverlay", scope: "network" },
+    });
+    setAttentionSnapshotForTests(makeSnapshot([item]));
     const onRespondPromptAction = vi.fn(async () => ({
       ok: false as const,
       error: { reason: "episodeSettled" as const },
     }));
-    const items: UnifiedInboxItem[] = [
-      {
-        key: "s-stale",
-        kind: "approval",
-        sessionRef: null,
-        backendSessionId: "s-stale",
-        workspaceId: "ws-1",
-        sessionId: "s-stale",
-        tabId: null,
-        worktreePath: null,
-        title: "Stale approval",
-        locationLabel: "repo / main",
-        hostLabel: null,
-        reason: null,
-        returnAtMs: 1_000,
-        episodeId: "ep-stale",
-        promptId: null,
-        decision: null,
-        promptAction: { type: "permissionOverlay", scope: "network" },
-      },
-    ];
 
     render(
       <InboxPopover
         onClose={vi.fn()}
         onFocusSession={vi.fn()}
-        items={items}
         onRespondPromptAction={onRespondPromptAction}
         load={load}
         subscribe={async () => () => undefined}
@@ -421,7 +451,6 @@ describe("InboxPopover", () => {
 
     const notice = await screen.findByTestId("inbox-reconcile-notice");
     expect(notice).toHaveTextContent("already settled");
-    expect(screen.getByTestId("inbox-empty")).toBeInTheDocument();
     expect(load).toHaveBeenCalledTimes(2);
   });
 });

@@ -82,7 +82,8 @@ export function patchProjectYml(source, team, profileName, identity) {
 
 /**
  * Info.plist: export compliance (HTTPS/WSS only uses exempt OS-provided encryption),
- * Live Activities support, and the `ferryx://` custom URL scheme.
+ * Live Activities support, `UIBackgroundModes` (`remote-notification` for silent APNs clear
+ * pushes), and the `ferryx://` custom URL scheme.
  */
 export function patchInfoPlist(source) {
   let s = source;
@@ -95,6 +96,30 @@ export function patchInfoPlist(source) {
     s = s.replace(/(<key>NSSupportsLiveActivities<\/key>\s*)<(true|false)\/>/, "$1<true/>");
   } else {
     s = replaceRequired(s, /<\/dict>\s*<\/plist>\s*$/, "\t<key>NSSupportsLiveActivities</key>\n\t<true/>\n</dict>\n</plist>\n", "Info.plist root dict");
+  }
+  const bgModesPattern = /(<key>UIBackgroundModes<\/key>\s*)(<array\s*\/>|<array>([\s\S]*?)<\/array>)/;
+  if (bgModesPattern.test(s)) {
+    s = s.replace(bgModesPattern, (match, keyPart, _arrayPart, inner) => {
+      if (inner !== undefined && /<string>\s*remote-notification\s*<\/string>/.test(inner)) {
+        return match;
+      }
+      if (inner === undefined) {
+        return `${keyPart}<array>\n\t\t<string>remote-notification</string>\n\t</array>`;
+      }
+      const trimmedInner = inner.replace(/[ \t]*$/, "");
+      const sep = trimmedInner.endsWith("\n") ? "" : "\n";
+      return `${keyPart}<array>${trimmedInner}${sep}\t\t<string>remote-notification</string>\n\t</array>`;
+    });
+  } else if (s.includes("<key>UIBackgroundModes</key>")) {
+    throw new Error("ios patch anchor missing: UIBackgroundModes array");
+  } else {
+    const bgModes = [
+      "\t<key>UIBackgroundModes</key>",
+      "\t<array>",
+      "\t\t<string>remote-notification</string>",
+      "\t</array>",
+    ].join("\n");
+    s = replaceRequired(s, /<\/dict>\s*<\/plist>\s*$/, `${bgModes}\n</dict>\n</plist>\n`, "Info.plist root dict");
   }
   if (!s.includes(`<string>${URL_SCHEME}</string>`)) {
     const urlTypes = [

@@ -11,6 +11,11 @@ use super::model::{
     NotificationPermissionRequestDto, NotificationPermissionStatusDto, NotificationPlatform,
 };
 
+/// Single-flight mutex serializing OS authorization prompts so concurrent clicks
+/// cannot spawn overlapping authorization dialogs.
+#[cfg(any(all(target_os = "macos", feature = "desktop"), test))]
+static AUTH_REQUEST_FLIGHT: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 /// How long a user-facing authorization dialog is allowed to stay open.
 ///
 /// Five minutes, not five seconds: the user is reading the macOS prompt.
@@ -25,12 +30,14 @@ pub trait MainThreadScheduler {
 }
 
 /// Start `begin` on `scheduler`, then wait for the user without blocking that thread.
+/// Serialized by [`AUTH_REQUEST_FLIGHT`] so at most one authorization prompt runs at a time.
 #[cfg(any(all(target_os = "macos", feature = "desktop"), test))]
 pub(crate) fn request_authorization_with(
     scheduler: &impl MainThreadScheduler,
     begin: impl FnOnce() -> Result<Receiver<Result<bool, String>>, String> + Send + 'static,
     timeout: Duration,
 ) -> (bool, Option<String>) {
+    let _single_flight = AUTH_REQUEST_FLIGHT.lock();
     let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
     scheduler.schedule(Box::new(move || {
         let _ = started_tx.send(begin());
@@ -65,7 +72,6 @@ pub(crate) fn wait_for_authorization(
 /// Seam over the OS permission backend.
 pub trait NotificationPermissionProvider: Send + Sync {
     fn status(&self) -> NotificationPermissionStatusDto;
-    fn request(&self) -> NotificationPermissionRequestDto;
 }
 
 /// Provider selected for the current build target.
@@ -78,6 +84,12 @@ pub fn platform_permission_provider() -> Box<dyn NotificationPermissionProvider>
     {
         Box::new(DesktopFallbackPermissionProvider)
     }
+}
+
+/// Query fresh permission status after invalidating any cached reading.
+pub fn query_fresh_permission_status() -> NotificationPermissionStatusDto {
+    invalidate_permission_cache();
+    platform_permission_provider().status()
 }
 
 /// Invalidate any cached permission status so next query is fresh.
@@ -99,8 +111,10 @@ impl NotificationPermissionProvider for DesktopFallbackPermissionProvider {
         let can_open_settings = matches!(platform, NotificationPlatform::Windows);
         NotificationPermissionStatusDto::non_authoritative(platform, can_open_settings)
     }
+}
 
-    fn request(&self) -> NotificationPermissionRequestDto {
+impl DesktopFallbackPermissionProvider {
+    pub fn request_result(&self) -> NotificationPermissionRequestDto {
         NotificationPermissionRequestDto {
             granted: false,
             status: self.status(),
@@ -111,7 +125,6 @@ impl NotificationPermissionProvider for DesktopFallbackPermissionProvider {
 
 #[cfg(target_os = "macos")]
 pub mod macos {
-    pub use super::super::macos_submission::{submit_notification, withdraw_notification};
     use super::*;
     use block2::RcBlock;
     use objc2_foundation::{NSBundle, NSError};
@@ -136,9 +149,7 @@ pub mod macos {
     }
 
     /// Exact `UNAuthorizationOptions` bit set passed to
-    /// `requestAuthorizationWithOptions_completionHandler` by [`MacosPermissionProvider::request`].
-    ///
-    /// Exposed so tests can assert the real machine-consumed option bits (not source prose).
+    /// `requestAuthorizationWithOptions_completionHandler`.
     pub fn authorization_options() -> UNAuthorizationOptions {
         UNAuthorizationOptions::Alert
             | UNAuthorizationOptions::Sound
@@ -257,53 +268,36 @@ pub mod macos {
         }
     }
 
+    /// Resolve permission status given a query result, caching ONLY authoritative
+    /// `Some(fresh)` results and never caching transient timeout/exception fallbacks.
+    pub(crate) fn status_with_query(
+        query: impl FnOnce() -> Option<NotificationPermissionStatusDto>,
+        fallback: impl FnOnce() -> NotificationPermissionStatusDto,
+    ) -> NotificationPermissionStatusDto {
+        if let Ok(guard) = STATUS_CACHE.lock() {
+            if let Some((cached, instant)) = guard.as_ref() {
+                if instant.elapsed() < STATUS_CACHE_TTL {
+                    return cached.clone();
+                }
+            }
+        }
+
+        if let Some(fresh) = query() {
+            if let Ok(mut guard) = STATUS_CACHE.lock() {
+                *guard = Some((fresh.clone(), std::time::Instant::now()));
+            }
+            fresh
+        } else {
+            fallback()
+        }
+    }
+
     #[derive(Debug, Default, Clone, Copy)]
     pub struct MacosPermissionProvider;
 
     impl NotificationPermissionProvider for MacosPermissionProvider {
         fn status(&self) -> NotificationPermissionStatusDto {
-            if let Ok(guard) = STATUS_CACHE.lock() {
-                if let Some((cached, instant)) = guard.as_ref() {
-                    if instant.elapsed() < STATUS_CACHE_TTL {
-                        return cached.clone();
-                    }
-                }
-            }
-
-            let fresh = query_settings().unwrap_or_else(dev_fallback_status);
-            if let Ok(mut guard) = STATUS_CACHE.lock() {
-                *guard = Some((fresh.clone(), std::time::Instant::now()));
-            }
-            fresh
-        }
-
-        fn request(&self) -> NotificationPermissionRequestDto {
-            if !has_bundle_identity() {
-                return NotificationPermissionRequestDto {
-                    granted: false,
-                    status: dev_fallback_status(),
-                    error: Some("notifications require a bundled .app".into()),
-                };
-            }
-
-            let started = begin_authorization_request();
-            let (granted, error) = match started {
-                Ok(rx) => wait_for_authorization(rx, authorization_wait()),
-                Err(error) => (false, Some(error)),
-            };
-
-            let status = query_settings().unwrap_or_else(dev_fallback_status);
-
-            // Invalidate permission cache so next query reads authoritative OS status
-            if let Ok(mut guard) = STATUS_CACHE.lock() {
-                *guard = None;
-            }
-
-            NotificationPermissionRequestDto {
-                granted,
-                status,
-                error,
-            }
+            status_with_query(query_settings, dev_fallback_status)
         }
     }
 }
@@ -367,6 +361,50 @@ mod authorization_wait_tests {
         let error = super::macos::begin_authorization_request()
             .expect_err("unbundled cargo test must not start a prompt");
         assert_eq!(error, "notifications require a bundled .app");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn transient_query_failure_is_never_cached() {
+        use super::super::model::{
+            NotificationAuthorization, NotificationPermissionStatusDto, NotificationPlatform,
+        };
+        use super::macos::{invalidate_status_cache, status_with_query};
+
+        invalidate_status_cache();
+        let fallback_status = status_with_query(
+            || None,
+            || {
+                NotificationPermissionStatusDto::non_authoritative(
+                    NotificationPlatform::Macos,
+                    true,
+                )
+            },
+        );
+        assert!(!fallback_status.authoritative);
+
+        // Next call must invoke query again because the fallback was NOT cached.
+        let mut called = false;
+        let fresh_status = status_with_query(
+            || {
+                called = true;
+                Some(NotificationPermissionStatusDto {
+                    platform: NotificationPlatform::Macos,
+                    supported: true,
+                    authorization: NotificationAuthorization::Authorized,
+                    alerts_enabled: Some(true),
+                    sounds_enabled: Some(true),
+                    badges_enabled: Some(true),
+                    requested: true,
+                    authoritative: true,
+                    can_open_settings: true,
+                })
+            },
+            || unreachable!(),
+        );
+        assert!(called, "transient fallback must not poison STATUS_CACHE");
+        assert!(fresh_status.authoritative);
+        invalidate_status_cache();
     }
 
     #[test]

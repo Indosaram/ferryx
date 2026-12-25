@@ -2,7 +2,7 @@ import { fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { setAdvancedFeaturesFallbackForTests } from "../lib/advancedFeatures";
-import type { UnifiedInboxItem } from "../lib/attentionProjection";
+import type { AttentionItem } from "../lib/attentionTypes";
 import { publishMailPaletteBridge } from "../lib/commandPalette/mailBridge";
 import { clearPaletteMru, loadPaletteMru, recordPaletteMru } from "../lib/commandPalette/mru";
 import type { RegisteredProject } from "../lib/tauri";
@@ -61,13 +61,10 @@ const wtSite: Worktree = {
 };
 
 const stubActivityViews = {
-  state: { unreadWorktreePaths: {}, unreadTabIds: {} },
   agents: [],
   tabActivity: {},
   worktreeActivity: {},
   worktreeActivityByKey: {},
-  unreadBadgeCount: 0,
-  activityNotificationTargets: [],
   paneActivityBySessionId: {},
   parkedSnapshots: [],
   sessionStatus: {},
@@ -160,23 +157,24 @@ describe("DesktopCommandPalette", () => {
       openCompose: mailCompose,
     });
 
-    const inboxItem: UnifiedInboxItem = {
-      key: "att-1",
+    const inboxItem: AttentionItem = {
+      key: { type: "session", hostId: "local", backendSessionId: "s-2" },
       kind: "question",
-      sessionRef: "local:s-2",
-      backendSessionId: "s-2",
-      workspaceId: "ws-ferryx",
-      sessionId: "s-2",
-      tabId: "tab-2",
-      worktreePath: wtFeature.path,
+      shelf: "stage",
+      status: { type: "active" },
       title: "Agent needs answer",
-      locationLabel: "fix-palette",
-      hostLabel: null,
-      reason: "Waiting for confirmation",
-      returnAtMs: Date.now(),
+      body: "Waiting for confirmation",
       episodeId: null,
-      promptId: "p-1",
-      decision: null,
+      workspaceLabel: "ferryx",
+      worktreeLabel: "fix-palette",
+      agentLabel: null,
+      target: { type: "session", hostId: "local", backendSessionId: "s-2", workspaceHint: "ws-ferryx" },
+      promptAction: null,
+      createdAtMs: Date.now(),
+      updatedAtMs: Date.now(),
+      turnDurationMs: null,
+      bannerShown: true,
+      muted: false,
     };
 
     render(

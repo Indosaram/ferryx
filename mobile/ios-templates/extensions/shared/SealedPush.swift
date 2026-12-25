@@ -6,10 +6,19 @@ public enum FerryxSharedConstants {
     public static let appGroupIdentifier = "group.com.ferryx.mobile"
     public static let keychainService = "com.ferryx.mobile.push-seal"
     public static let keychainMasterKeyAccount = "master-key-v1"
+    public static let keychainSealKeyAccountPrefix = "seal-key:"
     public static let urlScheme = "ferryx"
     public static let seqLedgerRelativePath = "push/seq-ledger.json"
     public static let shareInboxRelativePath = "share-inbox"
     public static let intentActionsRelativePath = "intent-actions"
+
+    public static func sealKeyAccount(grant: String) -> String {
+        let trimmed = grant.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return keychainMasterKeyAccount
+        }
+        return "\(keychainSealKeyAccountPrefix)\(trimmed)"
+    }
 }
 
 /// Errors produced by sealed push decoding and replay ledger validation.
@@ -80,23 +89,46 @@ public struct SealedEnvelope: Codable, Equatable {
 /// Decrypted push payload JSON fields consumed by `FerryxNotify`.
 public struct DecryptedPushPayload: Codable, Equatable {
     public let agent_id: String?
+    public let agent_name: String?
+    public let worktree: String?
     public let state: String?
     public let title: String?
     public let body: String?
+    public let url: String?
     public let action_url: String?
+    public let loudness: String?
 
     public init(
         agent_id: String? = nil,
+        agent_name: String? = nil,
+        worktree: String? = nil,
         state: String? = nil,
         title: String? = nil,
         body: String? = nil,
-        action_url: String? = nil
+        url: String? = nil,
+        action_url: String? = nil,
+        loudness: String? = nil
     ) {
         self.agent_id = agent_id
+        self.agent_name = agent_name
+        self.worktree = worktree
         self.state = state
         self.title = title
         self.body = body
+        self.url = url
         self.action_url = action_url
+        self.loudness = loudness
+    }
+
+    /// Canonical `"url"` primary, falling back to legacy `"action_url"`.
+    public var resolvedURL: String? {
+        if let primary = url?.trimmingCharacters(in: .whitespacesAndNewlines), !primary.isEmpty {
+            return primary
+        }
+        if let fallback = action_url?.trimmingCharacters(in: .whitespacesAndNewlines), !fallback.isEmpty {
+            return fallback
+        }
+        return nil
     }
 }
 
@@ -111,6 +143,10 @@ public enum SealedPush {
     public static let tagLength = 16
     public static let maxRecentIds = 128
     public static let pushSealInfo = Data("ferryx-push-seal-v1".utf8)
+
+    public static func sealKeyAccount(grant: String) -> String {
+        FerryxSharedConstants.sealKeyAccount(grant: grant)
+    }
 
     public static func hmacSHA256(key: Data, message: Data) -> Data {
         let symKey = SymmetricKey(data: key)

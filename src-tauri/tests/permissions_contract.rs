@@ -38,7 +38,8 @@ fn permissions_contract_reports_consistent_aggregate_status() {
                 "linux"
             }
         );
-        assert_eq!(status.all_granted, status.notifications.granted);
+        // Non-authoritative OS-managed notifications on Windows/Linux never force all_granted=false.
+        assert!(status.all_granted);
         for item in [
             &status.full_disk_access,
             &status.accessibility,

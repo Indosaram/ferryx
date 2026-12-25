@@ -1120,6 +1120,7 @@ pub(super) async fn handle_machine_terminal_socket(
                                     &state,
                                     &target.session_id,
                                 );
+                                state.acknowledge_push(&target.session_id).await;
                                 match state
                                     .session_backend
                                     .acknowledge_agent_outcome(&target.session_id)

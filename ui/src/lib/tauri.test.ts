@@ -15,8 +15,14 @@ vi.mock("@tauri-apps/api/event", () => events);
 import {
   attachTerminal,
   deliverToAgent,
-  dispatchNotification,
-  withdrawNotification,
+  getAttentionSnapshot,
+  observeAttention,
+  dispatchAttentionAction,
+  submitLocalAttention,
+  markAttentionNavigationReady,
+  getNotificationSettings,
+  setNotificationSettings,
+  getNotificationDiagnostics,
   probeNotificationDelivery,
   createWorktree,
   deleteWorktree,
@@ -59,8 +65,6 @@ import {
   saveSession,
   publishFocusedTerminal,
   onRemoteSelectionRequested,
-  normalizeBadgeCount,
-  setBadgeCount,
   toIpcError,
   getTerminalRemoteStatus,
   retryTerminalRemoteSession,
@@ -275,9 +279,6 @@ describe("Tauri IPC wrapper contract", () => {
   });
   beforeEach(async () => {
     core.isTauri.mockReturnValue(true);
-    // The page number is fetched once per page; take it here so each test sees only its own calls.
-    core.invoke.mockResolvedValue(1);
-    await setBadgeCount(0);
     core.invoke.mockReset();
     events.listen.mockReset();
   });
@@ -1064,178 +1065,72 @@ describe("Tauri IPC wrapper contract", () => {
     });
   });
 
-  it("sets native app badge count with normalized integer payload", async () => {
-    core.invoke.mockResolvedValue({ supported: true, count: 5, badgeLabel: "5" });
+  it("invokes attention IPC commands with expected Rust command names and payloads", async () => {
+    core.invoke.mockResolvedValue({ revision: 1, items: [], stage: [], center: [], counts: { dockBadge: 0, trayCount: 0, inboxStage: 0, inboxCenter: 0, supervisorNeedsYou: 0, worktreesBadge: 0, mailBadge: 0 }, mutedSessions: [] });
+    const snapshot = await getAttentionSnapshot();
+    expect(snapshot.revision).toBe(1);
+    expect(core.invoke).toHaveBeenCalledWith("cmd_attention_get_snapshot", undefined);
 
-    const result = await setBadgeCount(5);
-    expect(result).toEqual({ supported: true, count: 5, badgeLabel: "5" });
-    expect(core.invoke).toHaveBeenCalledWith("cmd_notification_set_badge_count", {
-      count: 5,
-      pageGeneration: expect.any(Number),
-      clientSeq: expect.any(Number),
+    core.invoke.mockResolvedValueOnce(undefined);
+    await observeAttention({
+      windowLabel: "main",
+      activityMode: "worktrees",
+      activeSessionRef: "local:sess-1",
+      interactedAtMs: 1234,
     });
-  });
-
-  it("normalizes boundary badge counts safely within u32 bounds", async () => {
-    expect(normalizeBadgeCount(0)).toBe(0);
-    expect(normalizeBadgeCount(3.8)).toBe(3);
-    expect(normalizeBadgeCount(-10)).toBe(0);
-    expect(normalizeBadgeCount(Number.NaN)).toBe(0);
-    expect(normalizeBadgeCount(Number.POSITIVE_INFINITY)).toBe(0);
-    expect(normalizeBadgeCount(Number.NEGATIVE_INFINITY)).toBe(0);
-    expect(normalizeBadgeCount(5_000_000_000)).toBe(4_294_967_295);
-
-    core.invoke.mockResolvedValue({ supported: true, count: 4_294_967_295 });
-    await setBadgeCount(5_000_000_000);
-    expect(core.invoke).toHaveBeenCalledWith("cmd_notification_set_badge_count", {
-      count: 4_294_967_295,
-      pageGeneration: expect.any(Number),
-      clientSeq: expect.any(Number),
-    });
-    await setBadgeCount(1);
-    const [first, second] = core.invoke.mock.calls
-      .filter(([command]: unknown[]) => command === "cmd_notification_set_badge_count")
-      .map(([, args]: unknown[]) => (args as { clientSeq: number }).clientSeq);
-    expect(second).toBe(first! + 1);
-  });
-
-  it("gives a reloaded page a newer generation even when the clock stepped back or storage is cleared", async () => {
-    let nextGen = 10;
-    core.invoke.mockImplementation((cmd: string) => {
-      if (cmd === "cmd_notification_page_generation") return Promise.resolve(nextGen++);
-      return Promise.resolve({ supported: true, count: 1 });
-    });
-    const sentGeneration = async (write: typeof setBadgeCount) => {
-      await write(1);
-      return (core.invoke.mock.calls.at(-1)![1] as { pageGeneration: number }).pageGeneration;
-    };
-    const before = await sentGeneration(setBadgeCount);
-    expect(await sentGeneration(setBadgeCount)).toBe(before);
-    window.localStorage.clear();
-    const clock = vi.spyOn(Date, "now").mockReturnValue(0);
-    vi.resetModules();
-    const reloaded = await import("./tauri");
-
-    expect(await sentGeneration(reloaded.setBadgeCount)).toBeGreaterThan(before);
-    clock.mockRestore();
-  });
-
-  it("retries page generation fetch after failure and stamps clientSeq synchronously before await", async () => {
-    let failNext = true;
-    core.invoke.mockImplementation((cmd: string) => {
-      if (cmd === "cmd_notification_page_generation") {
-        if (failNext) {
-          failNext = false;
-          return Promise.reject(new Error("transient ipc error"));
-        }
-        return Promise.resolve(42);
-      }
-      return Promise.resolve({ supported: true, count: 1 });
+    expect(core.invoke).toHaveBeenCalledWith("cmd_attention_observe", {
+      args: {
+        windowLabel: "main",
+        activityMode: "worktrees",
+        activeSessionRef: "local:sess-1",
+        interactedAtMs: 1234,
+      },
     });
 
-    vi.resetModules();
-    const fresh = await import("./tauri");
-    await expect(fresh.setBadgeCount(1)).rejects.toThrow("transient ipc error");
-    const [p1, p2] = [fresh.setBadgeCount(2), fresh.setBadgeCount(3)];
-    await Promise.all([p1, p2]);
-    const writes = core.invoke.mock.calls
-      .filter(([command]: unknown[]) => command === "cmd_notification_set_badge_count")
-      .map(([, args]: unknown[]) => args as { count: number; pageGeneration: number; clientSeq: number });
-    expect(writes).toHaveLength(2);
-    expect(writes[0]!.pageGeneration).toBe(42);
-    expect(writes[1]!.pageGeneration).toBe(42);
-    expect(writes[1]!.clientSeq).toBeGreaterThan(writes[0]!.clientSeq);
-  });
-
-  it("sends dispatchNotification and withdrawNotification unstamped when page generation fetch fails", async () => {
-    vi.resetModules();
-    core.invoke.mockImplementation((cmd: string) => {
-      if (cmd === "cmd_notification_page_generation") {
-        return Promise.reject(new Error("page gen unavailable"));
-      }
-      if (cmd === "cmd_notification_dispatch") {
-        return Promise.resolve({ delivered: true });
-      }
-      return Promise.resolve(undefined);
+    core.invoke.mockResolvedValueOnce(undefined);
+    await dispatchAttentionAction({ type: "acknowledgeAll" });
+    expect(core.invoke).toHaveBeenCalledWith("cmd_attention_action", {
+      action: { type: "acknowledgeAll" },
     });
-    const fresh = await import("./tauri");
-    const target = { workspaceId: "ws-1", sessionId: "session-1" };
-    await expect(
-      fresh.dispatchNotification({
-        target,
-        title: "Done",
-        body: "Task finished",
-        reason: "agent-completed",
-      } as never),
-    ).resolves.toEqual({ delivered: true });
-    await expect(fresh.withdrawNotification(target)).resolves.toBeUndefined();
 
-    const dispatchCall = core.invoke.mock.calls.find(([c]: unknown[]) => c === "cmd_notification_dispatch");
-    const withdrawCall = core.invoke.mock.calls.find(([c]: unknown[]) => c === "cmd_notification_withdraw");
-    expect(dispatchCall![1]).not.toHaveProperty("pageGeneration");
-    expect(dispatchCall![1]).not.toHaveProperty("clientSeq");
-    expect(withdrawCall![1]).not.toHaveProperty("pageGeneration");
-    expect(withdrawCall![1]).not.toHaveProperty("clientSeq");
-  });
-
-  it("orders immediate dispatch followed by withdraw on a fresh page", async () => {
-    vi.resetModules();
-    let resolveGen!: (v: number) => void;
-    core.invoke.mockImplementation((cmd: string) => {
-      if (cmd === "cmd_notification_page_generation") {
-        return new Promise<number>((r) => {
-          resolveGen = r;
-        });
-      }
-      if (cmd === "cmd_notification_dispatch") return Promise.resolve({ delivered: true });
-      return Promise.resolve(undefined);
+    core.invoke.mockResolvedValueOnce(undefined);
+    await submitLocalAttention({
+      type: "mailAlert",
+      accountId: "acc-1",
+      emailId: "msg-1",
+      sender: "Alice",
+      subject: "Hello",
     });
-    const fresh = await import("./tauri");
-    const target = { workspaceId: "ws-1", sessionId: "session-1" };
-    const pDispatch = fresh.dispatchNotification({
-      target,
-      title: "Done",
-      body: "Task finished",
-      reason: "agent-completed",
-    } as never);
-    const pWithdraw = fresh.withdrawNotification(target);
-    resolveGen(99);
-    await Promise.all([pDispatch, pWithdraw]);
+    expect(core.invoke).toHaveBeenCalledWith("cmd_attention_submit_local", {
+      input: expect.objectContaining({ type: "mailAlert", accountId: "acc-1", emailId: "msg-1" }),
+    });
 
-    const dispatchArgs = core.invoke.mock.calls.find(([c]: unknown[]) => c === "cmd_notification_dispatch")![1] as {
-      pageGeneration: number;
-      clientSeq: number;
-    };
-    const withdrawArgs = core.invoke.mock.calls.find(([c]: unknown[]) => c === "cmd_notification_withdraw")![1] as {
-      pageGeneration: number;
-      clientSeq: number;
-    };
-    expect(dispatchArgs.pageGeneration).toBe(99);
-    expect(withdrawArgs.pageGeneration).toBe(99);
-    expect(withdrawArgs.clientSeq).toBeGreaterThan(dispatchArgs.clientSeq);
+    core.invoke.mockResolvedValueOnce(undefined);
+    await markAttentionNavigationReady();
+    expect(core.invoke).toHaveBeenCalledWith("cmd_attention_navigation_ready", undefined);
+
+    core.invoke.mockResolvedValueOnce({ enabled: true });
+    await getNotificationSettings();
+    expect(core.invoke).toHaveBeenCalledWith("cmd_notification_settings_get", undefined);
+
+    core.invoke.mockResolvedValueOnce({ enabled: false });
+    await setNotificationSettings({ enabled: false } as never);
+    expect(core.invoke).toHaveBeenCalledWith("cmd_notification_settings_set", {
+      settings: { enabled: false },
+    });
+
+    core.invoke.mockResolvedValueOnce({ platform: "macos", permissionStatus: "granted", snapshotRevision: 2, activeItemCount: 0, bannerCount: 0, dockBadgeCount: 0, focusedWindow: "main", windowCount: 1, recentEvents: [] });
+    await getNotificationDiagnostics();
+    expect(core.invoke).toHaveBeenCalledWith("cmd_notification_diagnostics", undefined);
   });
 
-  it("does not wedge subsequent writes when an earlier setBadgeCount invoke never settles", async () => {
-    core.invoke
-      .mockImplementationOnce(() => new Promise(() => {}))
-      .mockResolvedValueOnce({ supported: true, count: 6 });
-
-    const pending = setBadgeCount(3);
-    const next = await setBadgeCount(6);
-
-    expect(next).toEqual({ supported: true, count: 6 });
-    const seqs = core.invoke.mock.calls
-      .filter(([command]: unknown[]) => command === "cmd_notification_set_badge_count")
-      .map(([, args]: unknown[]) => (args as { clientSeq: number }).clientSeq);
-    expect(seqs.slice(-2)).toEqual([seqs[seqs.length - 2]!, seqs[seqs.length - 2]! + 1]);
-    void pending;
-  });
-
-  it("handles non-tauri fallback for setBadgeCount", async () => {
+  it("handles non-tauri fallbacks safely for attention commands", async () => {
     core.isTauri.mockReturnValue(false);
 
-    const result = await setBadgeCount(2);
-    expect(result).toEqual({ supported: false, count: 2 });
+    const snapshot = await getAttentionSnapshot();
+    expect(snapshot.revision).toBe(0);
+    await expect(observeAttention({ activityMode: "worktrees", activeSessionRef: null })).resolves.toBeUndefined();
+    await expect(dispatchAttentionAction({ type: "acknowledgeAll" })).resolves.toBeUndefined();
     expect(core.invoke).not.toHaveBeenCalled();
   });
 });
@@ -1263,38 +1158,6 @@ describe("probeNotificationDelivery", () => {
       "cmd_notification_probe_delivery",
       { sendTest: true, sound: "silent" },
     );
-  });
-});
-
-describe("dispatchNotification", () => {
-  it("binds payload under 'request' parameter expected by Rust cmd_notification_dispatch", async () => {
-    core.invoke.mockResolvedValue({ submitted: true });
-    const payload = {
-      source: "agent-task-complete" as const,
-      terminalTitle: "Done",
-      agentLabel: "Claude",
-    };
-    await dispatchNotification(payload);
-    expect(core.invoke).toHaveBeenCalledWith("cmd_notification_dispatch", {
-      request: payload,
-      pageGeneration: expect.any(Number),
-      clientSeq: expect.any(Number),
-    });
-  });
-
-  it("stamps a dispatch and its recall in the order they were asked", async () => {
-    core.invoke.mockResolvedValue({ submitted: true });
-    core.invoke.mockClear();
-    core.isTauri.mockReturnValue(true);
-    const target = { workspaceId: "w", sessionId: "s" };
-    const dispatched = dispatchNotification({ source: "agent-task-complete", target });
-    const recalled = withdrawNotification(target);
-    await Promise.all([dispatched, recalled]);
-    const [first, second] = core.invoke.mock.calls.map(
-      ([, args]) => args as { pageGeneration: number; clientSeq: number },
-    );
-    expect(second.pageGeneration).toBe(first.pageGeneration);
-    expect(second.clientSeq).toBeGreaterThan(first.clientSeq);
   });
 });
 

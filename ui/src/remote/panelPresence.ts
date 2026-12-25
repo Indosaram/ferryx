@@ -6,7 +6,7 @@
 // Every report also says whether the screen is being recorded or mirrored, so the gateway can
 // keep secrets out of pushes while it is. Only the native mobile shell can tell
 // (`get_screen_captured`, iOS); the web app and PWA report `false`.
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 
 import { jsonPost, type PushRequest } from "../lib/pushSubscription";
 
@@ -77,37 +77,60 @@ export function usePanelPresence(
   request: PushRequest | null,
   shown: boolean,
   readCapture: ScreenCaptureReader = readScreenCaptured,
+  privacySilence?: boolean,
 ): void {
+  const readCaptureRef = useRef(readCapture);
+  readCaptureRef.current = readCapture;
+  const privacySilenceRef = useRef(privacySilence);
+  privacySilenceRef.current = privacySilence;
+  const reportingRef = useRef(false);
+  const reportFnRef = useRef<((visible: boolean, known?: boolean) => void) | null>(null);
+  const prevPrivacyRef = useRef(privacySilence);
+  const syncedRequestRef = useRef<PushRequest | null>(null);
+
   useEffect(() => {
-    if (!request) return;
+    if (!request) {
+      syncedRequestRef.current = null;
+      return;
+    }
+    const isNewRequest = syncedRequestRef.current !== request;
+    syncedRequestRef.current = request;
     let reporting = false;
     let timer: ReturnType<typeof setInterval> | undefined;
     // Reports waiting on a capture read; a report with nothing to wait for and nothing ahead of it
     // is sent at once, so the web app reports in the same tick as its trigger.
     let queue: Promise<unknown> | null = null;
+    const buildPrivacy = (screenCaptured: boolean): PanelPresencePrivacy =>
+      privacySilenceRef.current !== undefined
+        ? { screenCaptured, privacySilence: privacySilenceRef.current }
+        : { screenCaptured };
     const report = (visible: boolean, known?: boolean) => {
-      const capture = known === undefined ? readCapture() : null;
+      const capture = known === undefined ? readCaptureRef.current() : null;
       if (capture === null && queue === null) {
-        void reportPanelVisible(request, visible, { screenCaptured: known ?? false });
+        void reportPanelVisible(request, visible, buildPrivacy(known ?? false));
         return;
       }
       const screenCaptured = capture ?? Promise.resolve(known ?? false);
       const next: Promise<unknown> = (queue ?? Promise.resolve())
         .then(() => screenCaptured)
-        .then((captured) => reportPanelVisible(request, visible, { screenCaptured: captured }))
+        .then((captured) => reportPanelVisible(request, visible, buildPrivacy(captured)))
         .finally(() => {
           if (queue === next) queue = null;
         });
       queue = next;
     };
+    reportFnRef.current = report;
     const sync = () => {
       const visible = shown && document.visibilityState !== "hidden";
       if (visible && !reporting) {
         reporting = true;
+        reportingRef.current = true;
+        prevPrivacyRef.current = privacySilenceRef.current;
         report(true);
         timer = setInterval(() => report(true), PANEL_PRESENCE_HEARTBEAT_MS);
       } else if (!visible && reporting) {
         reporting = false;
+        reportingRef.current = false;
         clearInterval(timer);
         report(false);
       }
@@ -121,6 +144,10 @@ export function usePanelPresence(
       report(true, captured === true);
     };
     sync();
+    if (!reporting && isNewRequest && privacySilenceRef.current === true) {
+      prevPrivacyRef.current = privacySilenceRef.current;
+      report(false);
+    }
     document.addEventListener("visibilitychange", sync);
     window.addEventListener("focus", onFocus);
     window.addEventListener(SCREEN_CAPTURE_EVENT, onCaptureChanged);
@@ -129,7 +156,16 @@ export function usePanelPresence(
       window.removeEventListener("focus", onFocus);
       window.removeEventListener(SCREEN_CAPTURE_EVENT, onCaptureChanged);
       clearInterval(timer);
+      reportFnRef.current = null;
+      reportingRef.current = false;
       if (reporting) report(false);
     };
-  }, [request, shown, readCapture]);
+  }, [request, shown]);
+
+  useEffect(() => {
+    if (prevPrivacyRef.current === privacySilence) return;
+    prevPrivacyRef.current = privacySilence;
+    if (!request) return;
+    reportFnRef.current?.(reportingRef.current);
+  }, [privacySilence, request]);
 }

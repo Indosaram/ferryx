@@ -152,21 +152,19 @@ describe("a worktree refresh never destroys a session the daemon still runs", ()
 });
 
 describe("worktree sync edge cases", () => {
-  it("keeps parked layouts and unread marks keyed by a raw Windows path", () => {
+  it("keeps parked layouts keyed by a raw Windows path", () => {
     const win: Worktree = { ...alpha, path: "C:\\Users\\dev\\Repo" };
     const state = stateWithVisibleTab(win.path, { activeWorktreePath: null });
     const parked = {
       ...state,
       layout: { tabs: [], activeTabId: null, layoutsByTabId: {} } as unknown as WorkspaceState["layout"],
       worktreeLayouts: { [win.path]: state.layout },
-      unreadWorktreePaths: { [win.path]: true },
       activeWorktreePath: beta.path,
     } as unknown as WorkspaceState;
 
     const next = workspaceReducer(parked, { type: "SET_WORKTREES", worktrees: [win, beta], retainedSessionIds: [] });
 
     expect(parkedTabIds(next, win.path)).toEqual(["tab-live"]);
-    expect(next.unreadWorktreePaths[win.path]).toBe(true);
   });
 
   it("skips pruning and closing when the live inventory cannot be read", async () => {

@@ -67,8 +67,6 @@ function stateWith(sessions: TerminalSession[], workspaceId = "local"): Workspac
         kind: "terminal" as const,
       })),
     ),
-    unreadTabIds: {},
-    unreadWorktreePaths: {},
   };
 }
 

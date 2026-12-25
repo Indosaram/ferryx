@@ -50,8 +50,6 @@ function workspaceWithBrowser(tab: BrowserTab): WorkspaceState {
     sessions: {},
     layout: createLayoutState([tab], tab.id),
     worktreeLayouts: {},
-    unreadTabIds: {},
-    unreadWorktreePaths: {},
     activityBySessionId: {},
   };
 }
@@ -88,8 +86,6 @@ function workspaceWithLayout(layout: LayoutState): WorkspaceState {
     sessions: {},
     layout,
     worktreeLayouts: {},
-    unreadTabIds: {},
-    unreadWorktreePaths: {},
     activityBySessionId: {},
   };
 }
@@ -302,8 +298,6 @@ describe("browser session hydration", () => {
       worktreeLayouts: {
         "/repo/worktree-b": createLayoutState([tabB], tabB.id),
       },
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
       activityBySessionId: {},
     };
 
@@ -347,8 +341,6 @@ describe("browser session hydration", () => {
       sessions: {},
       layout: createLayoutState([tabDeletedWt, tabInvalidUrl], tabDeletedWt.id),
       worktreeLayouts: {},
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
       activityBySessionId: {},
     };
 
@@ -376,8 +368,6 @@ describe("browser session hydration", () => {
       sessions: {},
       layout: createLayoutState([tab], tab.id),
       worktreeLayouts: {},
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
       activityBySessionId: {},
     };
 
@@ -427,8 +417,6 @@ describe("browser session hydration", () => {
       sessions: {},
       layout: createLayoutState([tab], tab.id),
       worktreeLayouts: {},
-      unreadTabIds: {},
-      unreadWorktreePaths: {},
       activityBySessionId: {},
     };
 

@@ -1,4 +1,4 @@
-import { formatAttentionTime } from "../features/ferryx/attention/attentionModel";
+import { formatAttentionTime } from "../lib/formatAttentionTime";
 import { cn } from "../lib/cn";
 import { sessionPreview, type SessionPreviewSource } from "../lib/sessionPreview";
 

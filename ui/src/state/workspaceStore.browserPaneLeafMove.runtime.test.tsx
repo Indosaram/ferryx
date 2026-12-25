@@ -101,8 +101,6 @@ describe("browser pane leaf move transition", () => {
           },
         },
       },
-      unreadTabIds: { "tab-browser-source": true },
-      unreadWorktreePaths: {},
       activityBySessionId: {},
     };
 
@@ -138,7 +136,6 @@ describe("browser pane leaf move transition", () => {
     expect(updatedState.layout.layoutsByTabId["tab-browser-source"]).toBeUndefined();
     expect(updatedState.layout.tabGroups?.["group-default"].tabIds).toEqual(["tab-terminal-target"]);
     expect(updatedState.layout.activeTabId).toBe("tab-terminal-target");
-    expect(updatedState.unreadTabIds["tab-browser-source"]).toBeUndefined();
 
     // 3. Target tab pane tree contains the target terminal leaf AND the moved browser pane leaf
     const targetLayout = updatedState.layout.layoutsByTabId["tab-terminal-target"];

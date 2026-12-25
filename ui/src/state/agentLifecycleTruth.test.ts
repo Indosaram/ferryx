@@ -56,8 +56,6 @@ function stateWithWorkingSession(session: Partial<TerminalSession> = {}): Worksp
     sessions: { "session-a": terminalSession },
     layout,
     worktreeLayouts: {},
-    unreadTabIds: {},
-    unreadWorktreePaths: {},
     activityBySessionId: {
       "session-a": {
         state: "working",

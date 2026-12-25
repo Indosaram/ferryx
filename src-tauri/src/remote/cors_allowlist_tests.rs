@@ -87,6 +87,7 @@ async fn cors_rejects_an_unlisted_origin_and_allows_the_relay_origin() {
         "/api/push/apns",
         "/api/v1/push/apns",
         "/api/v1/push/apns/unsubscribe",
+        "/api/v1/push/seal-key",
         "/api/v1/push/preferences",
         "/api/v1/push/session-mute",
         "/api/v1/push/panel-presence",
