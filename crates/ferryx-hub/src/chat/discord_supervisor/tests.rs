@@ -475,6 +475,53 @@ async fn a_reply_to_the_question_message_answers_that_question() {
     );
 }
 
+#[tokio::test]
+async fn a_number_never_answers_one_of_two_questions_asked_together() {
+    let pool = owner_pool().await;
+    let supervisor_id: String = sqlx::query_scalar("SELECT supervisor_id FROM supervisor_identity")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let ids = [
+        "33333333-3333-3333-3333-333333333333",
+        "44444444-4444-4444-4444-444444444444",
+    ];
+    for id in ids {
+        sqlx::query(
+            "INSERT INTO supervisor_questions(question_id, supervisor_id, owner_principal, adapter,
+             conversation_id, channel_id, thread_id, question_message_ts, missing, options_json, draft_json, status, created_at)
+             VALUES(?, ?, ?, 'discord', 'discord:908:y', '908', '', 'q-both', 'project', '[]', '{}', 'open', ?)",
+        )
+        .bind(id)
+        .bind(&supervisor_id)
+        .bind(OWNER)
+        .bind(chrono::Utc::now().to_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    crate::chat::transcript::record(
+        &pool,
+        &session("908").storage_key(),
+        "assistant",
+        &format!("{} and {}", ids[0], ids[1]),
+    )
+    .await
+    .unwrap();
+    for reply_to in [None, Some("q-both")] {
+        let answer = owner_turn::answered_question(
+            &pool,
+            OWNER,
+            &owner_channel("908"),
+            &session("908"),
+            "2",
+            reply_to,
+        )
+        .await;
+        assert_eq!(answer, None, "{reply_to:?}");
+    }
+}
+
 #[test]
 fn ready_and_mentions_say_whether_the_bot_was_addressed() {
     observe_ready(&json!({"op": 0, "t": "READY", "d": {"user": {"id": "777", "bot": true}}}));

@@ -521,7 +521,7 @@ pub(crate) async fn bind(pool: &SqlitePool, address: &ChannelAddress) -> Option<
 
 /// The open question of the owner that his message in `channel` answers: the one whose message the owner
 /// replied to, the one whose id the text names, or, for a bare option number, the one the
-/// channel's last reply asked.
+/// channel's last reply asked. A reply or a number that fits two open questions answers none.
 pub(crate) async fn answered_question(
     pool: &SqlitePool,
     owner: &str,
@@ -546,13 +546,22 @@ pub(crate) async fn answered_question(
     .await
     .map_err(|error| tracing::warn!(%error, "open questions of an owner chat were not read"))
     .ok()?;
-    if let Some(reply_to) = reply_to {
-        if let Some((id, _)) = open.iter().find(|(_, ts)| ts.as_deref() == Some(reply_to)) {
-            return Some(QuestionAnswer::Named(id.clone()));
-        }
-    }
     if let Some((named, _)) = open.iter().find(|(id, _)| text.contains(id.as_str())) {
         return Some(QuestionAnswer::Named(named.clone()));
+    }
+    if let Some(reply_to) = reply_to {
+        let carried: Vec<&String> = open
+            .iter()
+            .filter(|(_, ts)| ts.as_deref() == Some(reply_to))
+            .map(|(id, _)| id)
+            .collect();
+        // One message may ask several questions; a reply to it then has to name one.
+        if let [only] = carried.as_slice() {
+            return Some(QuestionAnswer::Named((*only).clone()));
+        }
+        if !carried.is_empty() {
+            return None;
+        }
     }
     let number = text.trim().trim_end_matches('.');
     let bare_number =
@@ -570,10 +579,15 @@ pub(crate) async fn answered_question(
     .map_err(|error| tracing::warn!(%error, "the last reply of an owner chat was not read"))
     .ok()?;
     let last_reply = last_reply?;
-    open.into_iter()
+    let mut asked = open
+        .into_iter()
         .map(|(id, _)| id)
-        .find(|id| last_reply.contains(id.as_str()))
-        .map(QuestionAnswer::Bare)
+        .filter(|id| last_reply.contains(id.as_str()));
+    // A number after a reply that asked two questions names neither.
+    match (asked.next(), asked.next()) {
+        (Some(only), None) => Some(QuestionAnswer::Bare(only)),
+        _ => None,
+    }
 }
 
 /// Remembers which posted message carried each open question of `channel` the reply names, so
