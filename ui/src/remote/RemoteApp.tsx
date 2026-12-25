@@ -1546,6 +1546,8 @@ const CHAT_STOP_REFUSED_WARNING =
   "Stop isn't available for this agent here, so nothing was sent. Open the terminal and press Ctrl-C to interrupt it.";
 const CHAT_STOP_FAILED_WARNING = "The stop request was not delivered.";
 const CHAT_HELD_WARNING = "Not sent: answer with one of the options above.";
+const CHAT_QUEUE_BUSY_WARNING =
+  "Not sent yet: another message is still on its way or not confirmed. This one stays queued.";
 const CHAT_AMBIGUOUS_ANSWER_WARNING = "That answer did not name exactly one option, so it was not sent.";
 const CHAT_NO_SESSION_WARNING = "This session is not attached yet, so nothing was sent.";
 const CHAT_SUBMIT_TOO_LONG_WARNING = "That message is longer than the composer allows, so it was not sent.";
@@ -6647,6 +6649,7 @@ export const RemoteHostConnection: React.FC<{
               (warning) =>
                 warning !== CHAT_SEND_FAILED_WARNING &&
                 warning !== CHAT_OUTCOME_UNKNOWN_WARNING &&
+                warning !== CHAT_QUEUE_BUSY_WARNING &&
                 warning !== CHAT_VIEW_ONLY_WARNING,
             ),
           );
@@ -7172,6 +7175,11 @@ export const RemoteHostConnection: React.FC<{
     // Queued text was not written for the open question, so it never answers one.
     if (chatPromptRef.current !== null) {
       setChatWarnings((prev) => withChatWarning(prev, CHAT_HELD_WARNING));
+      return;
+    }
+    // The composer shows these states on its own button; the queue row has nothing to show them.
+    if (referenceDrafts.read(target).sending || referenceDrafts.isUnknownHeld(target)) {
+      setChatWarnings((prev) => withChatWarning(prev, CHAT_QUEUE_BUSY_WARNING));
       return;
     }
     // Send first: a refused send keeps the row and its place. An accepted one holds the draft

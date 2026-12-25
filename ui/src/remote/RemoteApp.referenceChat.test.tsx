@@ -4501,6 +4501,41 @@ describe("reference chat lane review fixes", () => {
     expect(screen.getByTestId("queued-follow-up-q1")).toHaveTextContent("first");
   });
 
+  it("T10: Send now says why a row waits while another message is on its way", async () => {
+    const submit = deferred<Response>();
+    const calls = installLane((call) => {
+      if (call.url.includes("/workspace/state")) return jsonResponse(workingState("working"));
+      if (call.url.includes("/history") && call.url.includes(SESSION_ID)) {
+        return jsonResponse(nativePage({ composer: followUpComposer(true, false) }));
+      }
+      if (call.url.includes("/submit")) return submit.promise;
+      return undefined;
+    });
+    seedFollowUps([
+      { id: "q1", text: "first", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
+      { id: "q2", text: "second", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
+    ]);
+    render(<RemoteApp />);
+    await laneReady();
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("queued-follow-up-send-now-q1"));
+    });
+    const warning = () => screen.queryByTestId("chat-history-warning")?.textContent ?? "";
+    const before = warning();
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("queued-follow-up-send-now-q2"));
+    });
+    expect(warning()).not.toBe(before);
+    expect(screen.getByTestId("queued-follow-up-q2")).toHaveTextContent("second");
+
+    await act(async () => {
+      submit.resolve(okSubmit());
+    });
+    await waitFor(() => expect(warning()).toBe(before));
+    expect(screen.getByTestId("queued-follow-up-q2")).toHaveTextContent("second");
+    expect(calls.filter((call) => call.url.includes("/submit"))).toHaveLength(1);
+  });
+
   it("T10: editing a queued row keeps its place", async () => {
     installLane((call) => {
       if (call.url.includes("/workspace/state")) return jsonResponse(workingState("working"));
