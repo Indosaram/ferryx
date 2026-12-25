@@ -635,9 +635,9 @@ pub fn write_merged(dest: &Path, incoming: &BTreeMap<String, String>) -> Result<
     Ok(entries.keys().cloned().collect())
 }
 
-/// Takes the exclusive lock file beside `dest` that [`write_merged`] holds; released when the
+/// Takes the exclusive lock file beside `dest` that every read-merge-replace of it holds; released when the
 /// returned file drops. Blocking.
-fn lock_writes(dest: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn lock_writes(dest: &Path) -> std::io::Result<std::fs::File> {
     let mut name = dest.as_os_str().to_owned();
     name.push(".lock");
     let file = std::fs::OpenOptions::new()

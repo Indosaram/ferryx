@@ -751,6 +751,11 @@ fn install_env(
     if env.is_empty() {
         return Ok(Vec::new());
     }
+    if let Some(parent) = env_file.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    // A setting saved meanwhile waits for the replacement instead of being lost.
+    let _lock = crate::hub_env::lock_writes(env_file)?;
     let mut merged = match fs::read_to_string(env_file) {
         Ok(text) => crate::hub_env::parse_env_file(&text),
         Err(error) if error.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
@@ -1948,6 +1953,23 @@ mod tests {
             b"OLD=1\n"
         );
         fs::remove_dir_all(&fx.root).unwrap();
+    }
+
+    /// The merged file replaces what was read, so no other save may run in between.
+    #[test]
+    fn installing_the_env_holds_the_lock_other_saves_take() {
+        let root = temp_root("env-lock");
+        let env_file = root.join("hub").join("env");
+        let lock_path = suffixed(&env_file, ".lock");
+        let writer: PrivateFileWriter = Arc::new(move |path: &Path, bytes: &[u8]| {
+            let lock = fs::File::open(&lock_path)?;
+            assert!(lock.try_lock().is_err(), "the env file is not locked");
+            write_private_file(path, bytes)
+        });
+        let env = BTreeMap::from([("KEY".to_owned(), "1".to_owned())]);
+        install_env(&env, &env_file, &writer, 1, &mut Undo::default()).unwrap();
+        assert_eq!(crate::hub_env::read_env_file_at(&env_file), env);
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// Windows has no mode bits: the caller's writer applies the owner-only ACL. Import must
