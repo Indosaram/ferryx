@@ -6,7 +6,10 @@ use async_trait::async_trait;
 use serde_json::Value;
 use sqlx::SqlitePool;
 
-use super::adapter::{adapter_for, available, Abilities, ChannelAdapter, ADAPTERS};
+#[cfg(all(feature = "hub-telegram", feature = "hub-discord", feature = "hub-slack"))]
+use super::adapter::Attachment;
+use super::adapter::{adapter_for, available, Abilities, ChannelAdapter, DeliveryError, ADAPTERS};
+use super::memory_adapter::{Room, ROOM};
 use super::intake::{intake, Incoming, Intake};
 use super::reply::{
     deliver_stored_posted, enqueue, note_owner_address, PostedMessage, STAND_IN,
@@ -106,7 +109,7 @@ fn long_text_is_split_within_each_limit_without_losing_any() {
 async fn a_message_that_was_not_sent_stays_queued() {
     let pool = crate::storage::memory().await.unwrap();
     for &adapter in ADAPTERS {
-        let platform = adapter.provider().as_str();
+        let platform = adapter.id();
         let session = SessionKey::new(platform, None::<String>, "4242", None::<String>, "4242");
         let id = enqueue(&mut pool.acquire().await.unwrap(), &session, "report", false)
             .await
@@ -184,6 +187,10 @@ impl StandIn {
 impl ChannelAdapter for StandIn {
     fn provider(&self) -> ChannelProvider {
         self.messenger.provider()
+    }
+
+    fn id(&self) -> &'static str {
+        self.messenger.id()
     }
 
     fn available(&self) -> bool {
@@ -266,7 +273,7 @@ async fn a_failed_part_is_retried_without_repeating_the_ones_before_it() {
         for failure in [Outcome::Transient, Outcome::Offline] {
             let pool = crate::storage::memory().await.unwrap();
             let transport = StandIn::of(adapter, [Outcome::Posted, failure]);
-            let id = queue(&pool, adapter.provider().as_str(), "4242", &text).await;
+            let id = queue(&pool, adapter.id(), "4242", &text).await;
             let first = attempt(&pool, transport, id).await;
             assert!(!matches!(first, Ok(Some(_))));
             assert_eq!(transport.parts().len(), 1);
@@ -283,7 +290,7 @@ async fn a_failed_part_is_retried_without_repeating_the_ones_before_it() {
 async fn a_later_message_is_not_held_back_by_an_earlier_failure() {
     for &adapter in ADAPTERS {
         let pool = crate::storage::memory().await.unwrap();
-        let platform = adapter.provider().as_str();
+        let platform = adapter.id();
         let transport = StandIn::of(adapter, [Outcome::Transient]);
         let earlier = queue(&pool, platform, "4242", "first").await;
         let later = queue(&pool, platform, "4242", "second").await;
@@ -298,7 +305,7 @@ async fn a_later_message_is_not_held_back_by_an_earlier_failure() {
 async fn a_permanent_refusal_reaches_the_owner() {
     for &adapter in ADAPTERS {
         let pool = crate::storage::memory().await.unwrap();
-        let platform = adapter.provider().as_str();
+        let platform = adapter.id();
         let owner = SessionKey::new(platform, None::<String>, "4242", None::<String>, "4242");
         note_owner_address(&pool, &owner.storage_key()).await.unwrap();
 
@@ -322,5 +329,165 @@ async fn a_permanent_refusal_reaches_the_owner() {
         .await
         .unwrap();
         assert!(failed);
+    }
+}
+
+/// Receive, the owner's turn, the reply, an edit, a file and a refused post, on the in-memory
+/// messenger: nothing but its adapter and table entry takes part.
+#[tokio::test]
+async fn a_table_entry_is_a_whole_messenger() {
+    let room = std::sync::Mutex::new(Room::default());
+    ROOM.scope(room, async {
+        let pool = crate::storage::memory().await.unwrap();
+        let adapter = adapter_for("memory").expect("registered by its table entry");
+        let event = serde_json::json!({
+            "chat": "4242", "id": "1", "sender": OWNER, "text": "hello", "file": "a.txt",
+        });
+        let received = adapter.receive(&event).remove(0);
+        assert_eq!(take(&pool, adapter, &received.message).await, turn("hello"));
+        assert_eq!(take(&pool, adapter, &received.message).await, Intake::Duplicate);
+
+        let session = SessionKey::new(adapter.id(), None::<String>, "4242", None::<String>, OWNER);
+        let id = queue(&pool, adapter.id(), "4242", "answer").await;
+        let posted = deliver_stored_posted(&pool, id, &session.storage_key(), "")
+            .await
+            .unwrap()
+            .unwrap();
+        let message = posted.ts.unwrap();
+        assert!(adapter.edit("4242", &message, "better answer").await.unwrap());
+        assert!(adapter
+            .upload("4242", None, "a.txt", b"abc".to_vec())
+            .await
+            .unwrap());
+        let bytes = adapter.download(&received.attachments[0]).await.unwrap();
+        assert_eq!(bytes, b"abc");
+        assert!(matches!(
+            adapter.typing("4242").await,
+            Err(DeliveryError::Unsupported(_))
+        ));
+
+        ROOM.with(|room| room.lock().unwrap().refuse_next = true);
+        let id = queue(&pool, adapter.id(), "4242", "lost").await;
+        assert!(deliver_stored_posted(&pool, id, &session.storage_key(), "")
+            .await
+            .is_err());
+        ROOM.with(|room| assert_eq!(room.lock().unwrap().posted, ["better answer"]));
+    })
+    .await;
+}
+
+/// A stand-in for the Telegram and Discord REST APIs: every call succeeds.
+#[cfg(all(feature = "hub-telegram", feature = "hub-discord", feature = "hub-slack"))]
+async fn fake_api() -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
+    let calls = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let record = std::sync::Arc::clone(&calls);
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+        let record = std::sync::Arc::clone(&record);
+        async move {
+            let path = uri.path().to_owned();
+            record
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(path.clone());
+            let answer = if path.ends_with("/getFile") {
+                serde_json::json!({"ok": true, "result": {"file_path": "f/a.txt"}})
+            } else {
+                serde_json::json!({"ok": true, "id": "9", "result": {"message_id": 9}})
+            };
+            match path.ends_with("a.txt") {
+                true => "abc".to_owned(),
+                false => answer.to_string(),
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (base, calls)
+}
+
+#[cfg(all(feature = "hub-telegram", feature = "hub-discord", feature = "hub-slack"))]
+async fn edits_and_files(adapter: &dyn ChannelAdapter, file_url: Option<String>) {
+    let file = Attachment {
+        id: "F1".into(),
+        name: "a.txt".into(),
+        url: file_url,
+    };
+    assert!(adapter.capabilities().edit && adapter.capabilities().download);
+    assert!(adapter.edit("4242", "9", "new").await.unwrap(), "{}", adapter.id());
+    assert_eq!(
+        adapter.download(&file).await.unwrap(),
+        b"abc",
+        "{}",
+        adapter.id()
+    );
+}
+
+#[cfg(all(feature = "hub-telegram", feature = "hub-discord", feature = "hub-slack"))]
+#[tokio::test]
+async fn the_real_messengers_edit_and_read_files_over_their_apis() {
+    let (base, calls) = fake_api().await;
+    super::telegram::with_test_api(base.clone(), "123456:stub".into(), async {
+        let adapter = adapter_for("telegram").unwrap();
+        edits_and_files(adapter, None).await;
+        assert!(adapter
+            .upload("4242", None, "a.txt", b"abc".to_vec())
+            .await
+            .unwrap());
+        assert!(adapter.typing("4242").await.unwrap());
+    })
+    .await;
+    super::discord::with_test_api(base.clone(), "token".into(), async {
+        let adapter = adapter_for("discord").unwrap();
+        edits_and_files(adapter, Some(format!("{base}/cdn/a.txt"))).await;
+        assert!(adapter
+            .upload("4242", None, "a.txt", b"abc".to_vec())
+            .await
+            .unwrap());
+        assert!(adapter.typing("4242").await.unwrap());
+    })
+    .await;
+    super::slack::with_test_api(base.clone(), "xoxb-test".into(), async {
+        let adapter = adapter_for("slack").unwrap();
+        edits_and_files(adapter, Some(format!("{base}/files/a.txt"))).await;
+    })
+    .await;
+    let calls = calls.lock().unwrap_or_else(PoisonError::into_inner);
+    for expected in ["editMessageText", "sendDocument", "/channels/4242/messages/9", "chat.update"] {
+        assert!(calls.iter().any(|path| path.ends_with(expected)), "{expected}: {calls:?}");
+    }
+}
+
+#[test]
+fn each_real_messenger_yields_the_same_inbound_form() {
+    let events = [
+        (
+            "slack",
+            serde_json::json!({"type": "message", "channel": "4242", "ts": "1", "user": OWNER,
+                "text": "hi", "files": [{"id": "F1", "name": "a.txt"}]}),
+        ),
+        (
+            "telegram",
+            serde_json::json!({"update_id": 1, "message": {"message_id": 1,
+                "chat": {"id": 4242, "type": "private"}, "from": {"id": 4242},
+                "text": "hi", "document": {"file_id": "F1", "file_name": "a.txt"}}}),
+        ),
+        (
+            "discord",
+            serde_json::json!({"op": 0, "t": "MESSAGE_CREATE", "d": {"id": "1",
+                "channel_id": "4242", "author": {"id": OWNER}, "content": "hi",
+                "attachments": [{"id": "F1", "filename": "a.txt"}]}}),
+        ),
+    ];
+    for (name, event) in events {
+        let received = adapter_for(name).unwrap().receive(&event).remove(0);
+        let message = received.message;
+        assert_eq!(
+            (message.chat.as_str(), message.message_id.as_str(), message.sender.as_str()),
+            ("4242", "1", OWNER),
+            "{name}"
+        );
+        assert_eq!(message.text, "hi", "{name}");
+        assert_eq!(received.attachments[0].name, "a.txt", "{name}");
     }
 }

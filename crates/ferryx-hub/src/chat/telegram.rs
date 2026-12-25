@@ -52,7 +52,10 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
-use super::adapter::{Abilities, ChannelAdapter, LengthUnit};
+use super::adapter::{
+    Abilities, Attachment, Capabilities, ChannelAdapter, Delivery, DeliveryError, LengthUnit,
+    ListenContext, Listener, Received,
+};
 use super::approval::{answer_op, ApprovalClick};
 use super::intake::{intake, Incoming, Intake};
 use super::owner_turn::{self, Ended, Engine, OwnerMessage};
@@ -60,6 +63,7 @@ use super::reply::PostedMessage;
 use super::session::SessionKey;
 use super::slack::SlackSend;
 use crate::agent_control::AgentControl;
+use crate::config::HubConfig;
 use crate::error::{HubError, Result};
 use crate::sessions::watch::ApprovalCard;
 use crate::supervisor::scope::ConversationScope;
@@ -72,6 +76,8 @@ use crate::supervisor::ChannelProvider;
 pub const PLATFORM: &str = "telegram";
 /// The secret name of the bot token.
 pub const TOKEN_KEY: &str = "FERRYX_HUB_TELEGRAM_TOKEN";
+/// The setting name of the owner's numeric user id.
+pub const OWNER_KEY: &str = "FERRYX_HUB_TELEGRAM_OWNER";
 /// `hub_meta` key of the next `getUpdates` offset.
 pub const OFFSET_KEY: &str = "telegram_update_offset";
 /// `hub_meta` key of when the offset was last stored.
@@ -278,6 +284,23 @@ pub fn bot_token() -> Option<String> {
         return Some(token);
     }
     crate::config::secret_from_env(TOKEN_KEY)
+}
+
+/// The owner id in the order the hub config reads it: the daemon environment, then the hub env
+/// file as it is on disk now, then the config the daemon opened with. Only a numeric id counts.
+pub fn owner_now(
+    process: Option<String>,
+    file: &std::collections::BTreeMap<String, String>,
+    config: Option<&str>,
+) -> Option<String> {
+    process
+        .as_deref()
+        .and_then(crate::config::telegram_owner_from)
+        .or_else(|| {
+            file.get(OWNER_KEY)
+                .and_then(|id| crate::config::telegram_owner_from(id))
+        })
+        .or_else(|| config.and_then(crate::config::telegram_owner_from))
 }
 
 /// Whether `token` has a bot token's shape, `<bot id>:<secret>` (as @BotFather issues it), so
@@ -857,16 +880,16 @@ impl Telegram {
                 ..
             } => {
                 let chat = chat_id.to_string();
-                let message = Incoming {
-                    chat: chat.clone(),
-                    message_id: message_id.to_string(),
-                    sender: from_id.map(|id| id.to_string()).unwrap_or_default(),
-                    sender_is_bot: from_bot,
+                let message = incoming(
+                    chat_id,
                     private,
+                    from_id,
+                    from_bot,
+                    message_id,
                     text,
-                    reply_to: reply_to.map(|id| id.to_string()),
+                    reply_to,
                     forwarded_from,
-                };
+                );
                 let (prompt, owner_authored) = match intake(
                     &self.pool,
                     Some(self.control.as_ref()),
@@ -1041,6 +1064,54 @@ impl Telegram {
             }
         }
     }
+}
+
+/// A parsed message update in the neutral inbound form.
+#[allow(clippy::too_many_arguments)]
+fn incoming(
+    chat_id: i64,
+    private: bool,
+    from_id: Option<i64>,
+    from_bot: bool,
+    message_id: i64,
+    text: String,
+    reply_to: Option<i64>,
+    forwarded_from: Option<String>,
+) -> Incoming {
+    Incoming {
+        chat: chat_id.to_string(),
+        message_id: message_id.to_string(),
+        sender: from_id.map(|id| id.to_string()).unwrap_or_default(),
+        sender_is_bot: from_bot,
+        private,
+        text,
+        reply_to: reply_to.map(|id| id.to_string()),
+        forwarded_from,
+    }
+}
+
+/// The files of a `message`: a document, audio, video, voice note or the largest photo size.
+fn attachments_of(message: &Value) -> Vec<Attachment> {
+    let largest_photo = message
+        .get("photo")
+        .and_then(Value::as_array)
+        .and_then(|sizes| sizes.last());
+    ["document", "audio", "video", "voice"]
+        .iter()
+        .filter_map(|kind| message.get(*kind).map(|file| (*kind, file)))
+        .chain(largest_photo.map(|file| ("photo", file)))
+        .filter_map(|(kind, file)| {
+            Some(Attachment {
+                id: file.get("file_id")?.as_str()?.to_owned(),
+                name: file
+                    .get("file_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(kind)
+                    .to_owned(),
+                url: None,
+            })
+        })
+        .collect()
 }
 
 /// Runs the owner's message again: its earlier turn failed or was cut off.
@@ -1286,15 +1357,75 @@ impl Api {
             .timeout(timeout)
             .send()
             .await
-            .map_err(|error| {
-                let definite = error.is_connect() || error.is_builder();
-                let error = error.without_url().to_string();
-                if definite {
-                    ApiError::Unsent(error)
-                } else {
-                    ApiError::Transport(error)
-                }
-            })?;
+            .map_err(Self::unsent_or_transport)?;
+        Self::answer(response).await
+    }
+
+    fn unsent_or_transport(error: reqwest::Error) -> ApiError {
+        let definite = error.is_connect() || error.is_builder();
+        let error = error.without_url().to_string();
+        if definite {
+            ApiError::Unsent(error)
+        } else {
+            ApiError::Transport(error)
+        }
+    }
+
+    /// Posts `bytes` as a document into `chat`.
+    async fn send_document(
+        &self,
+        chat: &str,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> std::result::Result<Value, ApiError> {
+        super::slack::refuse_live_endpoint(&self.base)
+            .map_err(|error| ApiError::Unsent(error.to_string()))?;
+        let form = reqwest::multipart::Form::new()
+            .text("chat_id", chat.to_owned())
+            .part(
+                "document",
+                reqwest::multipart::Part::bytes(bytes).file_name(name.to_owned()),
+            );
+        let response = Self::client()
+            .post(format!("{}/bot{}/sendDocument", self.base, self.token))
+            .multipart(form)
+            .timeout(SEND_TIMEOUT)
+            .send()
+            .await
+            .map_err(Self::unsent_or_transport)?;
+        Self::answer(response).await
+    }
+
+    /// The bytes of the file `file_id`.
+    async fn file(&self, file_id: &str) -> std::result::Result<Vec<u8>, ApiError> {
+        let file = self
+            .call("getFile", &json!({ "file_id": file_id }), SEND_TIMEOUT)
+            .await?;
+        let path = file
+            .get("file_path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ApiError::Transport("getFile returned no file_path".to_owned()))?;
+        let response = Self::client()
+            .get(format!("{}/file/bot{}/{path}", self.base, self.token))
+            .timeout(SEND_TIMEOUT)
+            .send()
+            .await
+            .map_err(Self::unsent_or_transport)?;
+        if !response.status().is_success() {
+            return Err(ApiError::Transport(format!(
+                "file download failed: {}",
+                response.status()
+            )));
+        }
+        response
+            .bytes()
+            .await
+            .map(|bytes| bytes.to_vec())
+            .map_err(|error| ApiError::Transport(error.without_url().to_string()))
+    }
+
+    /// The `result` of an `ok` answer.
+    async fn answer(response: reqwest::Response) -> std::result::Result<Value, ApiError> {
         let status = response.status();
         let text = response
             .text()
@@ -1472,6 +1603,190 @@ impl ChannelAdapter for TelegramAdapter {
         Ok(())
     }
 
+    fn configured_owner<'a>(&self, config: &'a HubConfig) -> Option<&'a str> {
+        config.owner_telegram_id.as_deref()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        let built = self.available();
+        Capabilities {
+            edit: built,
+            upload: built,
+            download: built,
+            typing: built,
+        }
+    }
+
+    /// Long polling and the outbox drain, only with a bot token and the owner's numeric id.
+    async fn connect(&self, context: &ListenContext) -> Option<Listener> {
+        #[cfg(feature = "hub-telegram")]
+        {
+            let configured = context.config.owner_telegram_id.clone();
+            // A test's stand-in is task-local: the blocking thread below does not see it.
+            #[cfg(any(test, feature = "telegram-stub-api"))]
+            let stubbed = test_api().is_some();
+            #[cfg(not(any(test, feature = "telegram-stub-api")))]
+            let stubbed = false;
+            let (token, owner) = crate::running_bot::spawn_blocking(move || {
+                // A withheld token is still configured: the connector waits for the gate.
+                let token = stubbed
+                    || bot_token().is_some()
+                    || crate::config::configured_secret(TOKEN_KEY).is_some();
+                let owner = owner_now(
+                    // The daemon environment names the owner of `default` alone.
+                    crate::hub_env::process_setting(OWNER_KEY),
+                    &crate::hub_env::read_file_env(),
+                    configured.as_deref(),
+                );
+                (token, owner)
+            })
+            .await
+            .unwrap_or_default();
+            if !token {
+                return None;
+            }
+            let Some(owner) = owner else {
+                tracing::warn!(
+                    "a Telegram bot token is set but FERRYX_HUB_TELEGRAM_OWNER is not; the Telegram connector stays off"
+                );
+                return None;
+            };
+            let telegram = Telegram::new(
+                context.pool.clone(),
+                Arc::clone(&context.control),
+                &owner,
+                Engine::Installed,
+            );
+            Some(Listener {
+                tokens: Box::new(|| vec![bot_token()]),
+                run: Box::new(move || Box::pin(telegram.clone().serve())),
+            })
+        }
+        #[cfg(not(feature = "hub-telegram"))]
+        {
+            let _ = context;
+            None
+        }
+    }
+
+    /// One `getUpdates` entry.
+    fn receive(&self, event: &Value) -> Vec<Received> {
+        let Some(Update::Message {
+            chat_id,
+            private,
+            from_id,
+            from_bot,
+            message_id,
+            text,
+            reply_to,
+            forwarded_from,
+            ..
+        }) = parse_update(event)
+        else {
+            return Vec::new();
+        };
+        vec![Received {
+            message: incoming(
+                chat_id,
+                private,
+                from_id,
+                from_bot,
+                message_id,
+                text,
+                reply_to,
+                forwarded_from,
+            ),
+            thread: None,
+            attachments: event
+                .get("message")
+                .map(attachments_of)
+                .unwrap_or_default(),
+        }]
+    }
+
+    async fn deliver(&self, chat: &str, _thread: Option<&str>, text: &str) -> Result<bool> {
+        deliver(chat, text).await
+    }
+
+    async fn edit(&self, chat: &str, message_id: &str, text: &str) -> Delivery<bool> {
+        #[cfg(feature = "hub-telegram")]
+        {
+            let Some(api) = Api::current().filter(|_| crate::holder::is_holder_now()) else {
+                return Ok(false);
+            };
+            let id: i64 = message_id.parse().map_err(|_| {
+                DeliveryError::Permanent(HubError::message("a telegram message id is a number"))
+            })?;
+            let body = json!({ "chat_id": chat, "message_id": id, "text": text });
+            api.call("editMessageText", &body, SEND_TIMEOUT)
+                .await
+                .map_err(HubError::from)?;
+            Ok(true)
+        }
+        #[cfg(not(feature = "hub-telegram"))]
+        {
+            let _ = (chat, message_id, text);
+            Err(DeliveryError::Unsupported("edit a message"))
+        }
+    }
+
+    async fn upload(
+        &self,
+        chat: &str,
+        _thread: Option<&str>,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> Delivery<bool> {
+        #[cfg(feature = "hub-telegram")]
+        {
+            let Some(api) = Api::current().filter(|_| crate::holder::is_holder_now()) else {
+                return Ok(false);
+            };
+            api.send_document(chat, name, bytes)
+                .await
+                .map_err(HubError::from)?;
+            Ok(true)
+        }
+        #[cfg(not(feature = "hub-telegram"))]
+        {
+            let _ = (chat, name, bytes);
+            Err(DeliveryError::Unsupported("send a file"))
+        }
+    }
+
+    async fn download(&self, attachment: &Attachment) -> Delivery<Vec<u8>> {
+        #[cfg(feature = "hub-telegram")]
+        {
+            let api = Api::current()
+                .ok_or_else(|| HubError::config("the Telegram bot token is not set"))?;
+            Ok(api.file(&attachment.id).await.map_err(HubError::from)?)
+        }
+        #[cfg(not(feature = "hub-telegram"))]
+        {
+            let _ = attachment;
+            Err(DeliveryError::Unsupported("read a file"))
+        }
+    }
+
+    async fn typing(&self, chat: &str) -> Delivery<bool> {
+        #[cfg(feature = "hub-telegram")]
+        {
+            let Some(api) = Api::current().filter(|_| crate::holder::is_holder_now()) else {
+                return Ok(false);
+            };
+            let body = json!({ "chat_id": chat, "action": "typing" });
+            api.call("sendChatAction", &body, SEND_TIMEOUT)
+                .await
+                .map_err(HubError::from)?;
+            Ok(true)
+        }
+        #[cfg(not(feature = "hub-telegram"))]
+        {
+            let _ = chat;
+            Err(DeliveryError::Unsupported("show typing"))
+        }
+    }
+
     fn buttons(&self, _text: &str, card: &ApprovalCard) -> Option<Value> {
         approval_keyboard(card).map(Value::Array)
     }
@@ -1645,6 +1960,21 @@ mod tests {
             screen_revision: "rev-1".into(),
             options: vec!["Yes".into(), "No".into()],
         }
+    }
+
+    /// `set-owner` writes the hub env file; the next generation reads it from disk, after the
+    /// daemon environment and before the config the daemon opened with.
+    #[test]
+    fn the_owner_is_read_fresh_in_the_hub_config_order() {
+        let file = std::collections::BTreeMap::from([(OWNER_KEY.to_owned(), "7".to_owned())]);
+        let empty = std::collections::BTreeMap::new();
+        let owner = |process: Option<&str>, file, config| {
+            owner_now(process.map(str::to_owned), file, config)
+        };
+        assert_eq!(owner(Some("5"), &file, Some("9")).as_deref(), Some("5"));
+        assert_eq!(owner(None, &file, Some("9")).as_deref(), Some("7"));
+        assert_eq!(owner(Some("@me"), &empty, Some("9")).as_deref(), Some("9"));
+        assert_eq!(owner(None, &empty, None), None);
     }
 
     #[test]

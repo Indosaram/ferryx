@@ -3,14 +3,17 @@
 //! its `_FILE` form or the bot's secrets file ([`crate::chat_gate::names_of`]).
 use serde_json::Value;
 
-use super::adapter::{split_text, Abilities, ChannelAdapter, LengthUnit};
+use super::adapter::{
+    split_text, Abilities, Attachment, Capabilities, ChannelAdapter, Delivery, DeliveryError,
+    LengthUnit, ListenContext, Listener, Received,
+};
 use super::approval::{parse_omon_approval, ApprovalClick};
 use super::intake::{intake, keep, Incoming, Intake};
 use super::reply::PostedMessage;
 use super::session::SessionKey;
 use super::slack::SlackSend;
 use super::router::Inbound;
-use crate::config::secret_from_env;
+use crate::config::{secret_from_env, HubConfig};
 use crate::error::{HubError, Result};
 use crate::supervisor::ChannelProvider;
 
@@ -26,6 +29,33 @@ pub const PAIRING_MAX_ATTEMPTS: i64 = 5;
 pub const PAIRING_LOCKOUT_SECONDS: i64 = 900;
 
 const ADAPTER: DiscordAdapter = DiscordAdapter;
+
+const API: &str = "https://discord.com/api/v10";
+
+// The REST base and token a test task talks to instead of Discord.
+#[cfg(test)]
+tokio::task_local! {
+    static DISCORD_API_TEST: (String, String);
+}
+
+/// Runs `future` with the REST API pointed at a stand-in (base URL, token).
+#[cfg(all(test, feature = "hub-discord"))]
+pub(crate) async fn with_test_api<F: std::future::Future>(
+    base: String,
+    token: String,
+    future: F,
+) -> F::Output {
+    DISCORD_API_TEST.scope((base, token), future).await
+}
+
+#[cfg(feature = "hub-discord")]
+fn api_base() -> String {
+    #[cfg(test)]
+    if let Ok((base, _)) = DISCORD_API_TEST.try_with(Clone::clone) {
+        return base;
+    }
+    API.to_owned()
+}
 
 /// `GUILDS | GUILD_MESSAGES | DIRECT_MESSAGES | MESSAGE_CONTENT`, plus voice when asked.
 
@@ -168,6 +198,10 @@ pub fn active_bot_token() -> Option<String> {
 }
 
 pub fn bot_token() -> Option<String> {
+    #[cfg(test)]
+    if let Ok((_, token)) = DISCORD_API_TEST.try_with(Clone::clone) {
+        return Some(token);
+    }
     secret_from_env("DISCORD_BOT_TOKEN")
 }
 
@@ -574,16 +608,7 @@ async fn apply_frame(
         DiscordDispatch::Inbound(inbound) => {
             let facts = super::discord_supervisor::MessageFacts::of(frame);
             if let Some(message_id) = inbound.event_id.as_deref() {
-                let message = Incoming {
-                    chat: inbound.channel_id.clone(),
-                    message_id: message_id.to_owned(),
-                    sender: inbound.user_id.clone(),
-                    sender_is_bot: false,
-                    private: inbound.guild_id.is_none(),
-                    text: inbound.text.clone(),
-                    reply_to: inbound.reply_to_message_id.clone(),
-                    forwarded_from: facts.forwarded.then(|| "a Discord forward".to_owned()),
-                };
+                let message = incoming(inbound, message_id, facts.forwarded);
                 match intake(pool, Some(control), &ADAPTER, owner_id, &message).await {
                     Intake::Duplicate => return Ok(parsed),
                     Intake::NoticeReply => {
@@ -658,6 +683,20 @@ async fn apply_frame(
         DiscordDispatch::Ignore => {}
     }
     Ok(parsed)
+}
+
+/// A parsed message in the neutral inbound form.
+fn incoming(inbound: &Inbound, message_id: &str, forwarded: bool) -> Incoming {
+    Incoming {
+        chat: inbound.channel_id.clone(),
+        message_id: message_id.to_owned(),
+        sender: inbound.user_id.clone(),
+        sender_is_bot: false,
+        private: inbound.guild_id.is_none(),
+        text: inbound.text.clone(),
+        reply_to: inbound.reply_to_message_id.clone(),
+        forwarded_from: forwarded.then(|| "a Discord forward".to_owned()),
+    }
 }
 
 /// The handled message is kept: a redelivery does not run it again.
@@ -965,7 +1004,7 @@ async fn post_one(
     }
     let (content, images) =
         crate::table_image::transform_markdown_tables(&crate::outbound_redact::redact(text));
-    let url = format!("https://discord.com/api/v10/channels/{channel}/messages");
+    let url = format!("{}/channels/{channel}/messages", api_base());
     super::slack::refuse_live_endpoint(&url)?;
     let mut body = serde_json::json!({ "content": content });
     if let Some(id) = reply_to {
@@ -1030,10 +1069,10 @@ async fn post_one(
 /// returns the same one afterwards.
 #[cfg(feature = "hub-discord")]
 async fn dm_channel(client: &reqwest::Client, token: &str, user_id: &str) -> Result<String> {
-    let url = "https://discord.com/api/v10/users/@me/channels";
-    super::slack::refuse_live_endpoint(url)?;
+    let url = format!("{}/users/@me/channels", api_base());
+    super::slack::refuse_live_endpoint(&url)?;
     let response = client
-        .post(url)
+        .post(&url)
         .header("Authorization", format!("Bot {token}"))
         .json(&serde_json::json!({ "recipient_id": user_id }))
         .send()
@@ -1087,6 +1126,181 @@ impl ChannelAdapter for DiscordAdapter {
         split_text(text, abilities.max_text, abilities.unit)
     }
 
+    fn configured_owner<'a>(&self, config: &'a HubConfig) -> Option<&'a str> {
+        config.owner_discord_id.as_deref()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        let built = self.available();
+        Capabilities {
+            edit: built,
+            upload: built,
+            download: built,
+            typing: built,
+        }
+    }
+
+    /// The gateway, only when Discord is explicitly enabled and has a token.
+    async fn connect(&self, context: &ListenContext) -> Option<Listener> {
+        #[cfg(feature = "hub-discord")]
+        {
+            gateway(context)
+        }
+        #[cfg(not(feature = "hub-discord"))]
+        {
+            let _ = context;
+            None
+        }
+    }
+
+    /// A gateway `MESSAGE_CREATE` frame.
+    fn receive(&self, event: &Value) -> Vec<Received> {
+        let Ok(DiscordDispatch::Inbound(inbound)) = handle_dispatch(event) else {
+            return Vec::new();
+        };
+        let Some(message_id) = inbound.event_id.as_deref() else {
+            return Vec::new();
+        };
+        let forwarded = super::discord_supervisor::MessageFacts::of(event).forwarded;
+        let attachments = event
+            .pointer("/d/attachments")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|file| {
+                let field = |key: &str| file.get(key).and_then(Value::as_str);
+                Some(Attachment {
+                    id: field("id")?.to_owned(),
+                    name: field("filename").unwrap_or("file").to_owned(),
+                    url: field("url").map(str::to_owned),
+                })
+            })
+            .collect();
+        vec![Received {
+            message: incoming(&inbound, message_id, forwarded),
+            thread: inbound.thread_id.clone(),
+            attachments,
+        }]
+    }
+
+    async fn deliver(&self, chat: &str, _thread: Option<&str>, text: &str) -> Result<bool> {
+        #[cfg(feature = "hub-discord")]
+        {
+            deliver(chat, text).await
+        }
+        #[cfg(not(feature = "hub-discord"))]
+        {
+            let _ = (chat, text);
+            Ok(false)
+        }
+    }
+
+    async fn edit(&self, chat: &str, message_id: &str, text: &str) -> Delivery<bool> {
+        #[cfg(feature = "hub-discord")]
+        {
+            let Some(token) = bot_token().filter(|_| crate::holder::is_holder_now()) else {
+                return Ok(false);
+            };
+            let url = format!("{}/channels/{chat}/messages/{message_id}", api_base());
+            super::slack::refuse_live_endpoint(&url)?;
+            let request = reqwest::Client::new()
+                .patch(&url)
+                .json(&channel_message_body(text));
+            rest(request, &token, "message edit").await?;
+            Ok(true)
+        }
+        #[cfg(not(feature = "hub-discord"))]
+        {
+            let _ = (chat, message_id, text);
+            Err(DeliveryError::Unsupported("edit a message"))
+        }
+    }
+
+    async fn upload(
+        &self,
+        chat: &str,
+        _thread: Option<&str>,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> Delivery<bool> {
+        #[cfg(feature = "hub-discord")]
+        {
+            let Some(token) = bot_token().filter(|_| crate::holder::is_holder_now()) else {
+                return Ok(false);
+            };
+            let url = format!("{}/channels/{chat}/messages", api_base());
+            super::slack::refuse_live_endpoint(&url)?;
+            let form = reqwest::multipart::Form::new().part(
+                "files[0]",
+                reqwest::multipart::Part::bytes(bytes).file_name(name.to_owned()),
+            );
+            let request = reqwest::Client::new().post(&url).multipart(form);
+            rest(request, &token, "file upload").await?;
+            Ok(true)
+        }
+        #[cfg(not(feature = "hub-discord"))]
+        {
+            let _ = (chat, name, bytes);
+            Err(DeliveryError::Unsupported("send a file"))
+        }
+    }
+
+    /// A CDN link is signed by Discord, so it is read without the bot token.
+    async fn download(&self, attachment: &Attachment) -> Delivery<Vec<u8>> {
+        #[cfg(feature = "hub-discord")]
+        {
+            let cdn = |url: &str| {
+                url.starts_with("https://cdn.discordapp.com/")
+                    || url.starts_with("https://media.discordapp.net/")
+                    || (cfg!(test) && url.starts_with(&api_base()))
+            };
+            let url = attachment.url.as_deref().filter(|url| cdn(url)).ok_or_else(|| {
+                DeliveryError::Permanent(HubError::message("the file has no Discord CDN URL"))
+            })?;
+            let failed =
+                |error: reqwest::Error| HubError::message(error.without_url().to_string());
+            let response = reqwest::Client::new()
+                .get(url)
+                .timeout(std::time::Duration::from_secs(60))
+                .send()
+                .await
+                .map_err(failed)?;
+            if !response.status().is_success() {
+                return Err(DeliveryError::Retryable(HubError::message(format!(
+                    "discord file download failed: {}",
+                    response.status()
+                ))));
+            }
+            Ok(response.bytes().await.map_err(failed)?.to_vec())
+        }
+        #[cfg(not(feature = "hub-discord"))]
+        {
+            let _ = attachment;
+            Err(DeliveryError::Unsupported("read a file"))
+        }
+    }
+
+    async fn typing(&self, chat: &str) -> Delivery<bool> {
+        #[cfg(feature = "hub-discord")]
+        {
+            let Some(token) = bot_token().filter(|_| crate::holder::is_holder_now()) else {
+                return Ok(false);
+            };
+            let url = format!("{}/channels/{chat}/typing", api_base());
+            super::slack::refuse_live_endpoint(&url)?;
+            let request = reqwest::Client::new()
+                .post(&url)
+                .header("Content-Length", "0");
+            rest(request, &token, "typing").await?;
+            Ok(true)
+        }
+        #[cfg(not(feature = "hub-discord"))]
+        {
+            let _ = chat;
+            Err(DeliveryError::Unsupported("show typing"))
+        }
+    }
+
     async fn send(&self, session: &SessionKey, text: &str) -> Result<Option<PostedMessage>> {
         #[cfg(feature = "hub-discord")]
         {
@@ -1122,6 +1336,72 @@ impl ChannelAdapter for DiscordAdapter {
         }
         Ok(())
     }
+}
+
+/// One authorized REST call whose answer body is not read.
+#[cfg(feature = "hub-discord")]
+async fn rest(request: reqwest::RequestBuilder, token: &str, what: &'static str) -> Result<()> {
+    let response = request
+        .header("Authorization", format!("Bot {token}"))
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|error| HubError::message(error.to_string()))?;
+    if !response.status().is_success() {
+        let status = response.status().as_u16();
+        let body = response.text().await.unwrap_or_default();
+        return Err(refusal(what, status, &body));
+    }
+    Ok(())
+}
+
+/// The gateway connection for one hub generation.
+#[cfg(feature = "hub-discord")]
+fn gateway(context: &ListenContext) -> Option<Listener> {
+    crate::config::configured_secret("DISCORD_BOT_TOKEN")?;
+    if !enabled() {
+        tracing::info!("discord is off (set FERRYX_HUB_DISCORD=1 to enable it)");
+        return None;
+    }
+    let context = context.clone();
+    Some(Listener {
+        tokens: Box::new(|| vec![bot_token()]),
+        run: Box::new(move || {
+            let context = context.clone();
+            Box::pin(async move {
+                let ended = connect_gateway(move |frame| {
+                    let context = context.clone();
+                    async move {
+                        let owner = context.config.owner_discord_id.clone().unwrap_or_default();
+                        if let Ok(DiscordDispatch::Inbound(inbound)) = handle_dispatch(&frame) {
+                            if let Err(error) =
+                                crate::inbox_watch::note_gateway(&context.pool, &inbound, &owner)
+                                    .await
+                            {
+                                tracing::warn!(%error, "discord message was not recorded for the inbox");
+                            }
+                        }
+                        if let Err(error) = apply_dispatch(
+                            &context.pool,
+                            &frame,
+                            &context.meta_session_id,
+                            &owner,
+                            &context.profiles,
+                            context.control.as_ref(),
+                        )
+                        .await
+                        {
+                            tracing::warn!(%error, "discord frame was not applied");
+                        }
+                    }
+                })
+                .await;
+                if let Err(error) = ended {
+                    tracing::warn!(%error, "discord gateway stopped");
+                }
+            })
+        }),
+    })
 }
 
 /// Adds (or removes) the bot's `emoji` reaction on `message_id` in `channel`: the read receipt

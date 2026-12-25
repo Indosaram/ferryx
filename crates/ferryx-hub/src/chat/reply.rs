@@ -445,7 +445,7 @@ tokio::task_local! {
 fn outbox_adapter(platform: &str) -> Option<&'static dyn super::adapter::ChannelAdapter> {
     #[cfg(test)]
     if let Ok(stand_in) = STAND_IN.try_with(|adapter| *adapter) {
-        if stand_in.provider().as_str() == platform {
+        if stand_in.id() == platform {
             return Some(stand_in);
         }
     }

@@ -10,6 +10,8 @@ pub mod discord;
 pub mod discord_supervisor;
 pub mod fence;
 pub mod intake;
+#[cfg(test)]
+mod memory_adapter;
 pub mod mrkdwn;
 pub mod notice_reply;
 #[cfg(all(test, unix, feature = "hub-slack"))]
@@ -28,6 +30,7 @@ pub mod slack_backfill;
 pub mod slack_ingress;
 #[cfg(feature = "hub-slack")]
 pub mod slack_supervisor;
+pub mod slack_transport;
 #[cfg(feature = "hub-slack")]
 pub mod slack_turn;
 #[cfg(feature = "hub-slack")]

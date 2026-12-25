@@ -1,15 +1,22 @@
 //! What differs between messengers, and nothing else. The outbox ([`super::reply`]), notices and
 //! owner replies ask the adapter registered for a platform; a platform with no adapter here has
 //! no messenger.
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use serde_json::Value;
 use sqlx::SqlitePool;
 
 use super::intake::Incoming;
 use super::reply::PostedMessage;
+use super::router::ProfileRouter;
 use super::session::SessionKey;
 use super::slack::SlackSend;
-use crate::error::Result;
+use crate::agent_control::AgentControl;
+use crate::config::HubConfig;
+use crate::error::{HubError, Result};
 use crate::sessions::watch::ApprovalCard;
 use crate::supervisor::ChannelProvider;
 
@@ -74,10 +81,152 @@ pub fn split_text(text: &str, max: usize, unit: LengthUnit) -> Vec<String> {
     parts
 }
 
+/// What a messenger offers beyond posting text. Shared code asks before it uses one, so a
+/// messenger that lacks it degrades instead of failing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Capabilities {
+    pub edit: bool,
+    pub upload: bool,
+    pub download: bool,
+    pub typing: bool,
+}
+
+/// A file that came with an inbound message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attachment {
+    /// The messenger's id of the file.
+    pub id: String,
+    pub name: String,
+    /// Where it is read from, when the event says; else [`ChannelAdapter::download`] asks by id.
+    pub url: Option<String>,
+}
+
+/// One inbound message in the form every messenger yields: the fields [`super::intake`] reads
+/// (`message`: id, conversation, sender, text), its thread and its files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Received {
+    pub message: Incoming,
+    pub thread: Option<String>,
+    pub attachments: Vec<Attachment>,
+}
+
+/// Why an edit, a file or a typing signal did not go through.
+#[derive(Debug, thiserror::Error)]
+pub enum DeliveryError {
+    /// The same call can never succeed.
+    #[error("{0}")]
+    Permanent(HubError),
+    #[error("{0}")]
+    Retryable(HubError),
+    #[error("this messenger cannot {0}")]
+    Unsupported(&'static str),
+}
+
+impl From<HubError> for DeliveryError {
+    fn from(error: HubError) -> Self {
+        if error.permanent_refusal().is_some() {
+            Self::Permanent(error)
+        } else {
+            Self::Retryable(error)
+        }
+    }
+}
+
+pub type Delivery<T> = std::result::Result<T, DeliveryError>;
+
+/// What a messenger needs to connect.
+#[derive(Clone)]
+pub struct ListenContext {
+    pub pool: SqlitePool,
+    pub control: Arc<dyn AgentControl>,
+    pub config: HubConfig,
+    pub profiles: ProfileRouter,
+    pub meta_session_id: String,
+}
+
+/// A configured messenger's connection. The host runs it under the chat token gate
+/// ([`crate::chat_gate::ChatGate::supervise`]).
+pub struct Listener {
+    /// The tokens it connects with, read again whenever the gate looks.
+    pub tokens: Box<dyn Fn() -> Vec<Option<String>> + Send + Sync>,
+    /// Connects and receives until it fails or the future is dropped.
+    pub run: Box<dyn FnMut() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>,
+}
+
 /// One messenger's transport.
 #[async_trait]
 pub trait ChannelAdapter: Send + Sync {
+    /// The stored supervisor channel of its conversations.
     fn provider(&self) -> ChannelProvider;
+
+    /// The platform name of its sessions and outbox rows.
+    fn id(&self) -> &'static str {
+        self.provider().as_str()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+
+    /// The owner's user id on this messenger, when the hub config names one.
+    fn configured_owner<'a>(&self, config: &'a HubConfig) -> Option<&'a str> {
+        let _ = config;
+        None
+    }
+
+    /// Its connection for one hub generation; `None` when it is not configured.
+    async fn connect(&self, context: &ListenContext) -> Option<Listener> {
+        let _ = context;
+        None
+    }
+
+    /// The messages in one raw transport event; empty for anything else.
+    fn receive(&self, event: &Value) -> Vec<Received> {
+        let _ = event;
+        Vec::new()
+    }
+
+    /// Posts one cron or lane delivery. `false` when nothing was sent: a standby, no token, or a
+    /// build without the transport.
+    async fn deliver(&self, chat: &str, thread: Option<&str>, text: &str) -> Result<bool> {
+        let _ = (chat, thread, text);
+        Ok(false)
+    }
+
+    /// Posts one of the hub's own short lines; it counts like any post.
+    async fn post_line(&self, chat: &str, thread: Option<&str>, text: &str) -> Result<bool> {
+        self.deliver(chat, thread, text).await
+    }
+
+    /// Replaces the text of a posted message. `false` when nothing was sent.
+    async fn edit(&self, chat: &str, message_id: &str, text: &str) -> Delivery<bool> {
+        let _ = (chat, message_id, text);
+        Err(DeliveryError::Unsupported("edit a message"))
+    }
+
+    /// Posts a file into a conversation. `false` when nothing was sent.
+    async fn upload(
+        &self,
+        chat: &str,
+        thread: Option<&str>,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> Delivery<bool> {
+        let _ = (chat, thread, name, bytes);
+        Err(DeliveryError::Unsupported("send a file"))
+    }
+
+    /// The bytes of a received file.
+    async fn download(&self, attachment: &Attachment) -> Delivery<Vec<u8>> {
+        let _ = attachment;
+        Err(DeliveryError::Unsupported("read a file"))
+    }
+
+    /// Shows that the bot is writing. `false` when nothing was sent.
+    async fn typing(&self, chat: &str) -> Delivery<bool> {
+        let _ = chat;
+        Err(DeliveryError::Unsupported("show typing"))
+    }
 
     /// Whether this build carries the messenger's transport.
     fn available(&self) -> bool;
@@ -159,9 +308,11 @@ pub trait ChannelAdapter: Send + Sync {
 
 /// Every messenger with an implementation.
 pub(super) static ADAPTERS: &[&dyn ChannelAdapter] = &[
-    &super::slack::SlackAdapter,
+    &super::slack_transport::SlackChannel,
     &super::telegram::TelegramAdapter,
     &super::discord::DiscordAdapter,
+    #[cfg(test)]
+    &super::memory_adapter::MemoryAdapter,
 ];
 
 /// The adapter of the messenger named `platform`.
@@ -169,7 +320,7 @@ pub fn adapter_for(platform: &str) -> Option<&'static dyn ChannelAdapter> {
     ADAPTERS
         .iter()
         .copied()
-        .find(|adapter| platform.eq_ignore_ascii_case(adapter.provider().as_str()))
+        .find(|adapter| platform.eq_ignore_ascii_case(adapter.id()))
 }
 
 /// The messengers this build can use.

@@ -589,7 +589,7 @@ pub fn messengers() -> Value {
         .map(|adapter| {
             let abilities = adapter.abilities();
             json!({
-                "id": adapter.provider().as_str(),
+                "id": adapter.id(),
                 "buttons": abilities.buttons,
                 "maxText": abilities.max_text,
             })
