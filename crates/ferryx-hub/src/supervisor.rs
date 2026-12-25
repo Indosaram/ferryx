@@ -947,6 +947,7 @@ pub mod assistant;
 pub mod autonomy;
 pub mod changes;
 pub mod completion;
+pub mod core_agent;
 pub mod cutover;
 pub mod delivery;
 pub mod discovery;

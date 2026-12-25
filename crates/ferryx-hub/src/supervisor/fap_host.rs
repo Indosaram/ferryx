@@ -4,31 +4,33 @@
 //! bun process (through [`LAUNCHER`], because `bins` is not a command line option), and a turn's
 //! progress is read from `cli.ts events`. Threads and turns are fap-drivers' records under its own
 //! state directory; the hub keeps only thread ids. Which harnesses exist, and which binary each
-//! runs, is configuration: nothing here names a product. fap-drivers does not run on Windows, so
-//! every harness is reported unavailable there.
+//! runs, is configuration: nothing here names a product. Bun and fap-drivers are the bundled ones
+//! ([`fap_assets`]); where there are none (Windows, a broken install) every harness is reported
+//! unavailable with that reason.
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sqlx::SqlitePool;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
+use super::fap_assets::{fap_assets, FapAssets, FapAssetsError};
 use super::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
 use crate::error::{HubError, Result};
 
-/// Why every harness is unavailable on an unsupported platform.
-pub const UNSUPPORTED_PLATFORM_REASON: &str =
-    "Agent harnesses need fap-drivers, which runs on macOS and Linux only; Windows is not supported yet.";
+/// The `hub_meta` key of the owner's binary per harness id.
+pub const HARNESS_BINS_KEY: &str = "supervisor_harness_bins";
 
 /// The bun script every call goes through: `connect` with the configured binaries, one call.
-const LAUNCHER: &str = r#"const [skill] = process.argv.slice(2);
-const { connect } = await import(`${skill}/scripts/sdk.ts`);
+const LAUNCHER: &str = r#"const [scripts] = process.argv.slice(2);
+const { connect } = await import(`${scripts}/sdk.ts`);
 const { op, params, bins, env } = JSON.parse(await Bun.stdin.text());
 const options = { bins, ...(Object.keys(env).length ? { env: { ...process.env, ...env } } : {}) };
 const answer = await connect(options).call(op, params);
@@ -41,31 +43,58 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(150);
 const MAX_MESSAGE_BYTES: usize = 32_000;
 const STDERR_TAIL_BYTES: usize = 2_000;
 
+/// The owner's binary per harness id. This is how a harness compatible with a built-in driver is
+/// registered.
+pub async fn load_bins(pool: &SqlitePool) -> Result<BTreeMap<String, String>> {
+    Ok(super::core_agent::read_meta(pool, HARNESS_BINS_KEY)
+        .await?
+        .unwrap_or_default())
+}
+
+pub async fn save_bins(pool: &SqlitePool, bins: &BTreeMap<String, String>) -> Result<()> {
+    super::core_agent::write_meta(pool, HARNESS_BINS_KEY, bins).await
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FapHostConfig {
-    /// The bun executable (1.5 or newer).
-    pub bun: PathBuf,
-    /// The fap-drivers checkout: the folder holding `scripts/cli.ts`.
-    pub skill_dir: PathBuf,
+    /// The bundled runtime, or why there is none.
+    pub assets: std::result::Result<FapAssets, FapAssetsError>,
     /// `FAP_DRIVERS_STATE`, under the hub data directory.
     pub state_dir: PathBuf,
-    /// A binary per harness id, ahead of what its driver locates. This is how a harness that is
-    /// compatible with a built-in driver is registered.
+    /// A binary per harness id, ahead of what its driver locates ([`load_bins`]).
     pub bins: BTreeMap<String, String>,
-    /// `PATH` of every child process; this process's own when absent.
-    pub search_path: Option<OsString>,
+    /// `PATH` of every child process, behind the bundled bun's folder.
+    pub search_path: OsString,
 }
 
 impl FapHostConfig {
-    pub fn new(hub_data_dir: &std::path::Path, bun: PathBuf, skill_dir: PathBuf) -> Self {
-        Self {
-            bun,
-            skill_dir,
+    /// The running install's configuration.
+    pub async fn bundled(pool: &SqlitePool, hub_data_dir: &Path) -> Result<Self> {
+        let bins = load_bins(pool).await?;
+        // Both check files or start a login shell.
+        let (assets, search_path) = crate::running_bot::spawn_blocking(|| {
+            (fap_assets(), crate::child_env::init().clone())
+        })
+        .await
+        .map_err(|error| failure("HARNESS_HOST_FAILED", error.to_string()))?;
+        Ok(Self {
+            assets,
             state_dir: hub_data_dir.join("fap-drivers"),
-            bins: BTreeMap::new(),
-            search_path: Some(crate::child_env::init().clone()),
-        }
+            bins,
+            search_path,
+        })
     }
+}
+
+/// fap-drivers takes whatever `bun` it finds first on `PATH`, so the bundled one leads.
+fn child_path(bun: &Path, search_path: &OsString) -> Result<OsString> {
+    let folders = bun
+        .parent()
+        .map(Path::to_path_buf)
+        .into_iter()
+        .chain(std::env::split_paths(search_path));
+    std::env::join_paths(folders)
+        .map_err(|error| failure("HARNESS_HOST_UNAVAILABLE", format!("PATH: {error}")))
 }
 
 /// An MCP server a thread's agent connects to (stdio). `command` must be absolute.
@@ -90,29 +119,29 @@ pub trait CoreHost: AgentHost {
 
 pub struct FapHost {
     config: FapHostConfig,
-    supported: bool,
 }
 
 impl FapHost {
     pub fn new(config: FapHostConfig) -> Self {
-        Self {
-            config,
-            supported: !cfg!(windows),
-        }
+        Self { config }
     }
 
-    fn require_platform(&self) -> Result<()> {
-        if self.supported {
-            Ok(())
-        } else {
-            Err(failure("HARNESS_UNSUPPORTED_PLATFORM", UNSUPPORTED_PLATFORM_REASON))
-        }
+    fn assets(&self) -> Result<&FapAssets> {
+        self.config.assets.as_ref().map_err(|error| {
+            let code = match error {
+                FapAssetsError::UnsupportedPlatform => "HARNESS_UNSUPPORTED_PLATFORM",
+                FapAssetsError::NotInstalled { .. } => "HARNESS_HOST_UNAVAILABLE",
+            };
+            failure(code, error.to_string())
+        })
     }
 
-    fn command(&self, script: PathBuf) -> Command {
-        let mut command = Command::new(&self.config.bun);
+    fn command(&self, script: PathBuf) -> Result<Command> {
+        let bun = &self.assets()?.bun;
+        let mut command = Command::new(bun);
         command
             .arg(script)
+            .env("PATH", child_path(bun, &self.config.search_path)?)
             .env("FAP_DRIVERS_STATE", &self.config.state_dir)
             // One fixed workspace: fap shows a caller only its own workspace's threads.
             .env("FAP_DRIVERS_WORKSPACE", &self.config.state_dir)
@@ -121,14 +150,12 @@ impl FapHost {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if let Some(path) = &self.config.search_path {
-            command.env("PATH", path);
-        }
-        command
+        Ok(command)
     }
 
     /// One fap call; a refusal is the typed error of its code.
     async fn call(&self, op: &str, params: Value, env: &[(String, String)]) -> Result<Value> {
+        let scripts_dir = self.assets()?.scripts_dir.clone();
         tokio::fs::create_dir_all(&self.config.state_dir).await?;
         let launcher = self.config.state_dir.join(LAUNCHER_FILE);
         if tokio::fs::read_to_string(&launcher).await.ok().as_deref() != Some(LAUNCHER) {
@@ -143,13 +170,10 @@ impl FapHost {
             .collect();
         // On stdin, so handed environment values never appear in the process list.
         let input = json!({"op": op, "params": params, "bins": self.config.bins, "env": env});
-        let mut command = self.command(launcher);
-        command.arg(&self.config.skill_dir);
+        let mut command = self.command(launcher)?;
+        command.arg(scripts_dir);
         let mut child = command.spawn().map_err(|error| {
-            failure(
-                "HARNESS_HOST_UNAVAILABLE",
-                format!("bun at {} did not start: {error}", self.config.bun.display()),
-            )
+            failure("HARNESS_HOST_UNAVAILABLE", format!("bun did not start: {error}"))
         })?;
         let mut stdin = child
             .stdin
@@ -159,7 +183,8 @@ impl FapHost {
         let output = tokio::time::timeout(CALL_TIMEOUT, async move {
             stdin.write_all(body.as_bytes()).await?;
             drop(stdin);
-            child.wait_with_output().await
+            let output = child.wait_with_output().await?;
+            Ok::<_, std::io::Error>(output)
         })
         .await
         .map_err(|_| failure("HARNESS_TIMEOUT", format!("{op} did not answer in time")))??;
@@ -259,7 +284,7 @@ impl FapHost {
 
     /// Streams the events of `turn` and later until this turn ends.
     fn follow(&self, thread: String, turn: String) -> Result<mpsc::Receiver<RunEvent>> {
-        let mut command = self.command(self.config.skill_dir.join("scripts").join("cli.ts"));
+        let mut command = self.command(self.assets()?.scripts_dir.join("cli.ts"))?;
         command
             .args(["events", &thread, "--from-turn", &turn, "--until-idle", "--vocabulary", "2"])
             .stdin(Stdio::null());
@@ -317,29 +342,16 @@ impl FapHost {
 #[async_trait]
 impl AgentHost for FapHost {
     async fn harnesses(&self) -> Result<Vec<HarnessInfo>> {
-        let answer = self.call("harnesses", json!({}), &[]).await;
-        if !self.supported {
-            let listed = match answer {
-                Ok(answer) => parse_harnesses(&answer),
-                Err(error) => {
-                    tracing::debug!(%error, "harnesses were not listed on an unsupported platform");
-                    vec![HarnessInfo {
-                        id: "fap".into(),
-                        label: "FAP harnesses".into(),
-                        ..HarnessInfo::default()
-                    }]
-                }
-            };
-            return Ok(listed
-                .into_iter()
-                .map(|info| HarnessInfo {
-                    available: false,
-                    unavailable_reason: Some(UNSUPPORTED_PLATFORM_REASON.into()),
-                    ..info
-                })
-                .collect());
+        if let Err(error) = self.assets() {
+            // Nothing can be listed without the host, so its absence is the one row.
+            return Ok(vec![HarnessInfo {
+                id: "fap".into(),
+                label: "FAP harnesses".into(),
+                unavailable_reason: Some(error.to_string()),
+                ..HarnessInfo::default()
+            }]);
         }
-        let mut listed = parse_harnesses(&answer?);
+        let mut listed = parse_harnesses(&self.call("harnesses", json!({}), &[]).await?);
         for info in listed.iter_mut().filter(|info| info.available) {
             info.models = self.models(&info.id).await;
         }
@@ -351,7 +363,6 @@ impl AgentHost for FapHost {
     }
 
     async fn steer(&self, thread: &str, text: &str) -> Result<()> {
-        self.require_platform()?;
         let receipt = self
             .call(
                 "thread_send",
@@ -368,7 +379,6 @@ impl AgentHost for FapHost {
 
     /// `answer` is `{"optionId": ..}` for a request with options, else any JSON.
     async fn answer(&self, thread: &str, request_id: &str, answer: Value) -> Result<()> {
-        self.require_platform()?;
         let mut params = json!({"thread": thread, "request_id": request_id});
         match answer["optionId"].as_str() {
             Some(option) => params["option_id"] = json!(option),
@@ -378,14 +388,12 @@ impl AgentHost for FapHost {
     }
 
     async fn stop(&self, thread: &str) -> Result<()> {
-        self.require_platform()?;
         self.call("thread_interrupt", json!({"thread": thread}), &[])
             .await
             .map(drop)
     }
 
     async fn close(&self, thread: &str) -> Result<()> {
-        self.require_platform()?;
         self.call("thread_close", json!({"thread": thread, "force": true}), &[])
             .await
             .map(drop)
@@ -399,7 +407,6 @@ impl CoreHost for FapHost {
         request: RunRequest,
         servers: &[McpServer],
     ) -> Result<mpsc::Receiver<RunEvent>> {
-        self.require_platform()?;
         let (thread, turn) = self.start(&request, servers).await?;
         self.follow(thread, turn)
     }
@@ -670,7 +677,15 @@ mod tests {
         )
         .expect("script");
         std::fs::set_permissions(&bun, std::fs::Permissions::from_mode(0o755)).expect("mode");
-        let host = FapHost::new(FapHostConfig::new(&dir, bun, dir.join("skill")));
+        let host = FapHost::new(FapHostConfig {
+            assets: Ok(FapAssets {
+                bun,
+                scripts_dir: dir.join("scripts"),
+            }),
+            state_dir: dir.join("state"),
+            bins: BTreeMap::new(),
+            search_path: std::env::var_os("PATH").unwrap_or_default(),
+        });
         let mut events = host
             .run(RunRequest {
                 run_id: "r".into(),

@@ -20,6 +20,7 @@ use crate::meta::mhc_profile::ConversationScope;
 use crate::meta::mhc_supervisor::MhcSupervisor;
 use crate::supervisor::admission::SubmitOutcome;
 use crate::supervisor::app_work::{AppTurnGuard, OwnerChannel, QuestionAnswer};
+use crate::supervisor::core_agent::{AgentCore, SupervisorCore};
 use crate::supervisor::obligations::{self, OpenRequest, Resume, TurnEnd};
 use crate::supervisor::{ChannelAddress, ChannelProvider};
 
@@ -71,6 +72,24 @@ impl Conversation for MhcSupervisor {
     }
 }
 
+#[async_trait]
+impl Conversation for AgentCore {
+    async fn converse(
+        &self,
+        scope: &ConversationScope,
+        _turn: u64,
+        message: &str,
+    ) -> std::result::Result<String, String> {
+        SupervisorCore::turn(self, scope, message, None)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    fn runtime(&self) -> Arc<crate::supervisor::SupervisorRuntime> {
+        AgentCore::runtime(self)
+    }
+}
+
 #[cfg(test)]
 tokio::task_local! {
     /// Test hook: the conversation owner turns in this scope use.
@@ -93,6 +112,10 @@ pub fn engine() -> Option<Arc<dyn Conversation>> {
     }
     #[cfg(not(test))]
     {
+        // A configured core reports its own stop as the turn's answer.
+        if let Some(core) = crate::supervisor::core_agent::installed() {
+            return Some(core);
+        }
         crate::meta::mhc_supervisor::installed()
             .filter(|supervisor| {
                 crate::supervisor::cutover::takes_turns(Some(&supervisor.health()))
