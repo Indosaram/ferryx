@@ -16,6 +16,7 @@ use serde_json::Value;
 use sqlx::{SqliteConnection, SqlitePool};
 use tokio::sync::{broadcast, Mutex};
 
+use super::autonomy::DecisionGate;
 use super::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
 use super::usage_limits::record_usage;
 use super::{
@@ -183,6 +184,8 @@ pub struct RunQueue {
     runtime: Arc<SupervisorRuntime>,
     host: Arc<dyn AgentHost>,
     default_harness: Option<String>,
+    /// Answers harness questions as it answers session prompts; `None` asks the owner all.
+    gate: Option<Arc<DecisionGate>>,
     /// Held from counting slots until the run row says `running`.
     admission: Arc<Mutex<()>>,
     /// Told the goal id after each run's end is recorded.
@@ -197,6 +200,7 @@ impl RunQueue {
             runtime,
             host,
             default_harness: None,
+            gate: None,
             admission: Arc::new(Mutex::new(())),
             #[cfg(test)]
             ended: None,
@@ -206,6 +210,12 @@ impl RunQueue {
     /// The harness of goals that name none; otherwise the first available one.
     pub fn with_default_harness(mut self, harness_id: impl Into<String>) -> Self {
         self.default_harness = Some(harness_id.into());
+        self
+    }
+
+    /// Lets `gate` answer what the owner's rules and past answers settle.
+    pub fn with_prompt_gate(mut self, gate: Arc<DecisionGate>) -> Self {
+        self.gate = Some(gate);
         self
     }
 
@@ -240,6 +250,7 @@ impl RunQueue {
             .answer(&thread, request_id, answer)
             .await
             .map_err(|error| SupervisorError::Storage(error.to_string()))?;
+        self.forget_question(goal_id, request_id).await?;
         sqlx::query(
             "UPDATE supervisor_goals SET state_detail = NULL, updated_at = ?
               WHERE goal_id = ? AND run_state = 'running' AND instr(state_detail, ?) = 1",
@@ -484,6 +495,9 @@ impl RunQueue {
     pub async fn execute(self, mut run: AdmittedRun) {
         let outcome = self.drive(&mut run).await;
         let goal_id = run.goal.goal_id.clone();
+        if let Err(error) = self.close_question(&run.goal, "the run ended").await {
+            tracing::error!(%error, %goal_id, "an unanswered question was not reported closed");
+        }
         if let Some(outcome) = outcome {
             if let Err(error) = self.finish(&run.run_id, &goal_id, &run.dispatch, outcome).await {
                 tracing::error!(%error, %goal_id, run_id = %run.run_id, "the end of a run was not recorded");
@@ -553,6 +567,7 @@ impl RunQueue {
         {
             return Some(Outcome::Stopped(error.to_string()));
         }
+        let cwd = request.cwd.clone();
         let mut events = match self.host.run(request).await {
             Ok(events) => events,
             Err(error) => return Some(Outcome::Failed(error.to_string())),
@@ -571,10 +586,18 @@ impl RunQueue {
                             return Some(Outcome::Failed(format!("the start was not recorded: {error}")));
                         }
                         thread = Some(started);
-                        stopping = self.stop_if_held(&run.goal.goal_id, thread.as_deref()).await;
+                        stopping = self.apply_changes(run, thread.as_deref()).await;
                     }
                     Some(RunEvent::NeedsAnswer { request_id, prompt }) => {
-                        if let Err(error) = self.needs_answer(&run.goal.goal_id, &request_id, &prompt).await {
+                        let asked = self.needs_answer(
+                            &run.goal.goal_id,
+                            &run.run_id,
+                            thread.as_deref().unwrap_or_default(),
+                            &cwd,
+                            &request_id,
+                            &prompt,
+                        );
+                        if let Err(error) = asked.await {
                             tracing::error!(%error, goal_id = %run.goal.goal_id, "a question of a run was not recorded");
                         }
                     }
@@ -606,7 +629,7 @@ impl RunQueue {
                         Err(broadcast::error::RecvError::Closed) => false,
                     };
                     if mine && !stopping {
-                        stopping = self.stop_if_held(&run.goal.goal_id, thread.as_deref()).await;
+                        stopping = self.apply_changes(run, thread.as_deref()).await;
                     }
                 }
             }
@@ -659,18 +682,95 @@ impl RunQueue {
         }
     }
 
-    async fn needs_answer(&self, goal_id: &str, request_id: &str, prompt: &Value) -> Result<(), SupervisorError> {
-        sqlx::query(
-            "UPDATE supervisor_goals SET state_detail = ?, updated_at = ?
-              WHERE goal_id = ? AND run_state = 'running'",
+    /// Brings a live run up to what happened to its goal: an owner hold stops it, a correction
+    /// reaches it. True once the run was told to stop.
+    async fn apply_changes(&self, run: &mut AdmittedRun, thread: Option<&str>) -> bool {
+        let Some(thread) = thread else {
+            return false;
+        };
+        if self.stop_if_held(&run.goal.goal_id, Some(thread)).await {
+            return true;
+        }
+        match self.correct_live(run, thread).await {
+            Ok(stopped) => stopped,
+            Err(error) => {
+                // The correction stays queued and is taken on the next change or after the run.
+                tracing::warn!(%error, goal_id = %run.goal.goal_id, "a correction did not reach the live run");
+                false
+            }
+        }
+    }
+
+    /// Steers a queued correction into the run when its harness can take one, which makes the
+    /// correction the run's dispatch; otherwise stops the run, and the next one gets the
+    /// stopped instruction together with the correction. True once the run was told to stop.
+    async fn correct_live(
+        &self,
+        run: &mut AdmittedRun,
+        thread: &str,
+    ) -> Result<bool, SupervisorError> {
+        let waiting: Option<(String, String)> = sqlx::query_as(
+            "SELECT d.request_id, d.instruction FROM supervisor_dispatches d
+               JOIN supervisor_goals g ON g.goal_id = d.goal_id AND g.revision = d.goal_revision
+              WHERE d.goal_id = ? AND d.state = 'ready' AND g.run_state = 'running'",
         )
-        .bind(format!("{RUN_NEEDS_ANSWER}: {request_id}: {prompt}"))
-        .bind(now_rfc3339())
-        .bind(goal_id)
+        .bind(&run.goal.goal_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((request_id, instruction)) = waiting else {
+            return Ok(false);
+        };
+        let now = now_rfc3339();
+        if run.harness.steer {
+            match self.host.steer(thread, &instruction).await {
+                Ok(()) => {
+                    let mut tx = self.pool.begin_write().await?;
+                    sqlx::query(
+                        "UPDATE supervisor_dispatches SET state = 'superseded', updated_at = ?
+                          WHERE request_id = ?",
+                    )
+                    .bind(&now)
+                    .bind(&run.dispatch.request_id)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE supervisor_dispatches SET state = 'started', updated_at = ?1,
+                                (run_id, provider_session_id, claimed_at, accepted_at, started_at) =
+                                (SELECT run_id, provider_session_id, claimed_at, accepted_at, started_at
+                                   FROM supervisor_dispatches WHERE request_id = ?2)
+                          WHERE request_id = ?3",
+                    )
+                    .bind(&now)
+                    .bind(&run.dispatch.request_id)
+                    .bind(&request_id)
+                    .execute(&mut *tx)
+                    .await?;
+                    let steered = super::require_dispatch(&mut tx, &request_id).await?;
+                    tx.commit().await?;
+                    self.runtime.revocations().forget(&run.dispatch.request_id);
+                    run.dispatch = steered;
+                    return Ok(false);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, thread, "a run was not steered; it is restarted");
+                }
+            }
+        }
+        if !self.stop(thread).await {
+            return Ok(false);
+        }
+        sqlx::query(
+            "UPDATE supervisor_dispatches SET updated_at = ?, instruction =
+                    (SELECT instruction FROM supervisor_dispatches WHERE request_id = ?)
+                    || char(10, 10) || instruction
+              WHERE request_id = ? AND state = 'ready'",
+        )
+        .bind(&now)
+        .bind(&run.dispatch.request_id)
+        .bind(&request_id)
         .execute(&self.pool)
         .await?;
-        self.runtime.changes().announce(goal_id);
-        Ok(())
+        Ok(true)
     }
 
     /// Records a run's end and what follows from it for its goal, in one transaction.
@@ -899,6 +999,12 @@ impl RunQueue {
             self.interrupt(&run_id, &goal_id, request_id.as_deref().unwrap_or_default(), "the hub restarted during the run")
                 .await?;
         }
+        // No run of an earlier process takes an answer any more.
+        for goal_id in self.asking_goals().await? {
+            if let Some(goal) = goal_of(&self.pool, &goal_id).await? {
+                self.close_question(&goal, "the hub restarted").await?;
+            }
+        }
         Ok(())
     }
 }
@@ -955,5 +1061,6 @@ async fn release_dispatch(
     clear_session(conn, goal_id).await
 }
 
+mod question;
 #[cfg(test)]
 mod tests;

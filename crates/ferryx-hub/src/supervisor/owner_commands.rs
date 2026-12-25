@@ -11,6 +11,7 @@ use sqlx::SqlitePool;
 
 use super::autonomy_rules::{self, Action, Decision};
 use super::orchestration::AgentHost;
+use super::run_queue::RunQueue;
 use super::usage_limits::{self, Scope};
 use crate::agent_control::{AgentControl, AgentOp, LOCAL_HOST_ID};
 use crate::error::Result;
@@ -19,6 +20,7 @@ use crate::storage::now_rfc3339;
 
 static HOST: BotSlot<Arc<dyn AgentHost>> = BotSlot::new();
 static CONTROL: BotSlot<Arc<dyn AgentControl>> = BotSlot::new();
+static QUEUE: BotSlot<RunQueue> = BotSlot::new();
 
 /// Gives "stop everything" the host whose runs it must stop.
 pub fn install_agent_host(host: Arc<dyn AgentHost>) {
@@ -28,6 +30,21 @@ pub fn install_agent_host(host: Arc<dyn AgentHost>) {
 /// Gives "stop everything" the control that stops workers running in terminal panes.
 pub fn install_agent_control(control: Arc<dyn AgentControl>) {
     CONTROL.set(control);
+}
+
+/// Gives `answer <code> ...` the queue whose runs ask.
+pub fn install_run_queue(queue: RunQueue) {
+    QUEUE.set(queue);
+}
+
+/// `answer <code> <reply>`, with the reply as written.
+fn parse_answer(text: &str) -> Option<(&str, &str)> {
+    let (verb, rest) = text.trim().split_once(char::is_whitespace)?;
+    if !(verb.eq_ignore_ascii_case("answer") || verb == "답") {
+        return None;
+    }
+    let (code, reply) = rest.trim().split_once(char::is_whitespace)?;
+    Some((code, reply.trim()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -344,6 +361,10 @@ async fn run(pool: &SqlitePool, command: Command) -> Result<Option<String>> {
 /// Whether `text` will be answered here, so a channel that takes messages one at a time must not
 /// queue it behind a running turn.
 pub async fn is_immediate(pool: &SqlitePool, text: &str) -> bool {
+    // The run that asked is waiting, so its answer must not wait behind a turn.
+    if parse_answer(text).is_some() && QUEUE.get().is_some() {
+        return true;
+    }
     match parse(text) {
         None => false,
         // An unreadable stop state leaves "resume" to [`handle`], which reports the failure.
@@ -355,16 +376,23 @@ pub async fn is_immediate(pool: &SqlitePool, text: &str) -> bool {
 /// Runs `text` when it is one of the owner's commands and returns the reply to post; `None` leaves
 /// the message to the normal turn. A command that fails says so instead of reaching a model.
 pub async fn handle(pool: &SqlitePool, text: &str) -> Option<String> {
+    let failed = |error: String| {
+        tracing::warn!(%error, "an owner command failed");
+        Some(crate::locale::text(
+            &format!("명령을 처리하지 못했습니다: {error}"),
+            &format!("The command failed: {error}"),
+        ))
+    };
+    if let (Some((code, reply)), Some(queue)) = (parse_answer(text), QUEUE.get()) {
+        return queue
+            .answer_by_code(code, reply)
+            .await
+            .unwrap_or_else(|error| failed(error.to_string()));
+    }
     let command = parse(text)?;
     match run(pool, command).await {
         Ok(reply) => reply,
-        Err(error) => {
-            tracing::warn!(%error, "an owner command failed");
-            Some(crate::locale::text(
-                &format!("명령을 처리하지 못했습니다: {error}"),
-                &format!("The command failed: {error}"),
-            ))
-        }
+        Err(error) => failed(error.to_string()),
     }
 }
 
