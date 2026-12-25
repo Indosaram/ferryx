@@ -582,4 +582,316 @@ describe("native terminal presentation retention", () => {
     ]);
     expect(view.getByTestId("native-terminal-pane")).toHaveAttribute("data-native-terminal-presented", "true");
   });
+
+  it("keeps a paired pane attached without flicker across direct/relay generation bumps and transient reconnects", async () => {
+    const pairedBase: TerminalSession = {
+      ...session("daemon-session:pro-1"),
+      workspaceId: "daemon:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+      daemonEpoch: "epoch-pro",
+      incarnation: "inc-pro",
+      remoteConnectionState: "connected",
+      remoteGeneration: 1,
+    };
+    const onRefreshSessionIdentity = vi.fn(() => () => undefined);
+    const view = render(
+      <NativeTerminalPane session={pairedBase} active onRefreshSessionIdentity={onRefreshSessionIdentity} />,
+    );
+    await act(async () => {});
+    const durableTuple = structuredClone(persistedBindings.get("pane-a")!.attachTuple!);
+    expect(commands("cmd_native_terminal_attach")).toHaveLength(1);
+    expect(commands("cmd_native_terminal_set_bounds")).toHaveLength(1);
+    expect(view.getByTestId("native-terminal-pane")).toHaveAttribute("data-native-terminal-presented", "true");
+
+    // Simulate Direct -> Relay fallback (`reconnecting`, generation 0), brief `disconnected`,
+    // recovery (`connected`, generation 2), and make-before-break Relay -> Direct upgrade (generation 3).
+    for (const next of [
+      { remoteConnectionState: "reconnecting" as const, remoteGeneration: 0 },
+      { remoteConnectionState: "disconnected" as const, remoteGeneration: 0 },
+      { remoteConnectionState: "connected" as const, remoteGeneration: 2 },
+      { remoteConnectionState: "connected" as const, remoteGeneration: 3 },
+    ]) {
+      await act(async () => {
+        view.rerender(
+          <NativeTerminalPane
+            session={{ ...pairedBase, ...next }}
+            active
+            onRefreshSessionIdentity={onRefreshSessionIdentity}
+          />,
+        );
+      });
+      expect(commands("cmd_native_terminal_detach")).toHaveLength(0);
+      expect(commands("cmd_native_terminal_attach")).toHaveLength(1);
+      expect(commands("cmd_native_terminal_set_bounds")).toHaveLength(1);
+      expect(onRefreshSessionIdentity).not.toHaveBeenCalled();
+      expect(view.getByTestId("native-terminal-pane")).toHaveAttribute("data-native-terminal-presented", "true");
+    }
+
+    await act(async () => { view.unmount(); });
+    expect(commands("cmd_native_terminal_detach")).toEqual([
+      ["cmd_native_terminal_detach", { sessionId: "daemon-session:pro-1", attachTuple: durableTuple }],
+    ]);
+  });
+
+  it("keeps an SSH pane attached and presented while transitioning from connected to reconnecting", async () => {
+    const sshBase: TerminalSession = {
+      ...session("ssh-backend-1"),
+      workspaceId: "ssh:host-one:project",
+      daemonEpoch: "epoch-local",
+      incarnation: "inc-ssh",
+      remoteConnectionState: "connected",
+      remoteGeneration: 1,
+    };
+    const onRefreshSessionIdentity = vi.fn(() => () => undefined);
+    const view = render(
+      <NativeTerminalPane session={sshBase} active onRefreshSessionIdentity={onRefreshSessionIdentity} />,
+    );
+    await act(async () => {});
+    expect(commands("cmd_native_terminal_attach")).toHaveLength(1);
+    expect(view.getByTestId("native-terminal-pane")).toHaveAttribute("data-native-terminal-presented", "true");
+
+    await act(async () => {
+      view.rerender(
+        <NativeTerminalPane
+          session={{ ...sshBase, remoteConnectionState: "reconnecting" }}
+          active
+          onRefreshSessionIdentity={onRefreshSessionIdentity}
+        />,
+      );
+    });
+    expect(commands("cmd_native_terminal_detach")).toHaveLength(0);
+    expect(commands("cmd_native_terminal_attach")).toHaveLength(1);
+    expect(onRefreshSessionIdentity).not.toHaveBeenCalled();
+    expect(view.getByTestId("native-terminal-pane")).toHaveAttribute("data-native-terminal-presented", "true");
+  });
+
+  it("wakes an unattached paired pane mounted during reconnecting as soon as it transitions to connected", async () => {
+    vi.useFakeTimers();
+    try {
+      const pairedReconnecting: TerminalSession = {
+        ...session("daemon-session:pro-wake"),
+        workspaceId: "daemon:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+        daemonEpoch: "epoch-pro",
+        incarnation: "inc-pro",
+        remoteConnectionState: "reconnecting",
+        remoteGeneration: 0,
+      };
+      const onRefreshSessionIdentity = vi.fn((_id, onResult) => {
+        onResult({ kind: "cancelled" });
+        return () => undefined;
+      });
+      const view = render(
+        <NativeTerminalPane
+          session={pairedReconnecting}
+          active
+          onRefreshSessionIdentity={onRefreshSessionIdentity}
+        />,
+      );
+      await act(async () => {});
+      expect(onRefreshSessionIdentity).toHaveBeenCalledTimes(1);
+      expect(commands("cmd_native_terminal_attach")).toHaveLength(0);
+
+      // Transport recovers while the pane is sleeping in retry backoff: wake without waiting for the timer.
+      await act(async () => {
+        view.rerender(
+          <NativeTerminalPane
+            session={{ ...pairedReconnecting, remoteConnectionState: "connected", remoteGeneration: 2 }}
+            active
+            onRefreshSessionIdentity={onRefreshSessionIdentity}
+          />,
+        );
+      });
+      expect(commands("cmd_native_terminal_attach")).toHaveLength(1);
+      expect(commands("cmd_native_terminal_set_bounds")).toHaveLength(1);
+      expect(view.getByTestId("native-terminal-pane")).toHaveAttribute("data-native-terminal-presented", "true");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("forces a real reattach and set_bounds when waking after a failed stream-ended recovery", async () => {
+    vi.useFakeTimers();
+    try {
+      const paired: TerminalSession = {
+        ...session("daemon-session:pro-stream-end"),
+        workspaceId: "daemon:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+        daemonEpoch: "epoch-pro",
+        incarnation: "inc-pro",
+        remoteConnectionState: "connected",
+        remoteGeneration: 1,
+      };
+      let calls = 0;
+      const onRefreshSessionIdentity = vi.fn((_id, onResult) => {
+        calls += 1;
+        if (calls === 1) {
+          onResult({ kind: "cancelled" });
+        } else {
+          onResult({ kind: "ready", session: { ...paired, remoteConnectionState: "connected", remoteGeneration: 2 } });
+        }
+        return () => undefined;
+      });
+      const view = render(
+        <NativeTerminalPane session={paired} active onRefreshSessionIdentity={onRefreshSessionIdentity} />,
+      );
+      await act(async () => {});
+      expect(commands("cmd_native_terminal_attach")).toHaveLength(1);
+      expect(commands("cmd_native_terminal_set_bounds")).toHaveLength(1);
+
+      // Stream ends while flapping -> first recovery admission cancels before performAttach runs.
+      await act(async () => {
+        for (const handler of bridge.listeners.get("native_terminal_stream_ended") ?? []) {
+          handler({ payload: { sessionId: "daemon-session:pro-stream-end", cause: "daemon_restarted" } });
+        }
+      });
+      expect(onRefreshSessionIdentity).toHaveBeenCalledTimes(1);
+      expect(commands("cmd_native_terminal_attach")).toHaveLength(1);
+
+      // Transport recovers to connected -> wake must force a fresh attach AND set_bounds, never short-circuit.
+      await act(async () => {
+        view.rerender(
+          <NativeTerminalPane
+            session={{ ...paired, remoteConnectionState: "connected", remoteGeneration: 2 }}
+            active
+            onRefreshSessionIdentity={onRefreshSessionIdentity}
+          />,
+        );
+      });
+      expect(commands("cmd_native_terminal_attach")).toHaveLength(2);
+      expect(commands("cmd_native_terminal_set_bounds")).toHaveLength(2);
+      expect(view.getByTestId("native-terminal-pane")).toHaveAttribute("data-native-terminal-presented", "true");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears a blocked admission and attaches when external paired recovery transitions to connected, while keeping exited latched", async () => {
+    const pairedBlocked: TerminalSession = {
+      ...session("daemon-session:pro-blocked"),
+      workspaceId: "daemon:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+      daemonEpoch: "epoch-pro",
+      incarnation: "inc-pro",
+      remoteConnectionState: "reconnecting",
+      remoteGeneration: 0,
+      recoveryState: { phase: "blocked", reason: "PAIRED_HOST_UNAUTHORIZED" },
+    };
+    const onRefreshBlocked = vi.fn((_id, onResult) => {
+      onResult({ kind: "blocked", reason: "PAIRED_HOST_UNAUTHORIZED" });
+      return () => undefined;
+    });
+    const view = render(
+      <NativeTerminalPane session={pairedBlocked} active onRefreshSessionIdentity={onRefreshBlocked} />,
+    );
+    await act(async () => {});
+    expect(view.getByRole("alert")).toHaveTextContent("PAIRED_HOST_UNAUTHORIZED");
+    expect(commands("cmd_native_terminal_attach")).toHaveLength(0);
+
+    await act(async () => {
+      view.rerender(
+        <NativeTerminalPane
+          session={{
+            ...pairedBlocked,
+            remoteConnectionState: "connected",
+            remoteGeneration: 2,
+            recoveryState: null,
+          }}
+          active
+          onRefreshSessionIdentity={onRefreshBlocked}
+        />,
+      );
+    });
+    expect(view.queryByRole("alert")).toBeNull();
+    expect(commands("cmd_native_terminal_attach")).toHaveLength(1);
+    expect(commands("cmd_native_terminal_set_bounds")).toHaveLength(1);
+    expect(view.getByTestId("native-terminal-pane")).toHaveAttribute("data-native-terminal-presented", "true");
+    await act(async () => { view.unmount(); });
+
+    // Negative control: an exited admission stays latched until explicit retry or identity rebind.
+    const pairedExited: TerminalSession = {
+      ...pairedBlocked,
+      id: "pane-exited-latch",
+      backendSessionId: "daemon-session:pro-exited-latch",
+      recoveryState: null,
+    };
+    const onRefreshExited = vi.fn((_id, onResult) => {
+      onResult({ kind: "exited" });
+      return () => undefined;
+    });
+    const exitedView = render(
+      <NativeTerminalPane session={pairedExited} active onRefreshSessionIdentity={onRefreshExited} />,
+    );
+    await act(async () => {});
+    expect(exitedView.getByRole("alert")).toHaveTextContent("Terminal session ended");
+    const attachesBefore = commands("cmd_native_terminal_attach").length;
+    await act(async () => {
+      exitedView.rerender(
+        <NativeTerminalPane
+          session={{ ...pairedExited, remoteConnectionState: "connected", remoteGeneration: 2 }}
+          active
+          onRefreshSessionIdentity={onRefreshExited}
+        />,
+      );
+    });
+    expect(commands("cmd_native_terminal_attach")).toHaveLength(attachesBefore);
+    expect(exitedView.getByRole("alert")).toHaveTextContent("Terminal session ended");
+  });
+
+  it("cancels a pending reconnecting admission and attaches immediately when connected arrives while in flight", async () => {
+    const unsubscribed = vi.fn();
+    const pairedReconnecting: TerminalSession = {
+      ...session("daemon-session:pro-inflight-wake"),
+      workspaceId: "daemon:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+      daemonEpoch: "epoch-pro",
+      incarnation: "inc-pro",
+      remoteConnectionState: "reconnecting",
+      remoteGeneration: 0,
+    };
+    // Admission never settles on its own (simulating an in-flight retry waiting on timeout).
+    const onRefreshSessionIdentity = vi.fn(() => unsubscribed);
+    const view = render(
+      <NativeTerminalPane
+        session={pairedReconnecting}
+        active
+        onRefreshSessionIdentity={onRefreshSessionIdentity}
+      />,
+    );
+    await act(async () => {});
+    expect(onRefreshSessionIdentity).toHaveBeenCalledTimes(1);
+    expect(unsubscribed).not.toHaveBeenCalled();
+    expect(commands("cmd_native_terminal_attach")).toHaveLength(0);
+
+    await act(async () => {
+      view.rerender(
+        <NativeTerminalPane
+          session={{ ...pairedReconnecting, remoteConnectionState: "connected", remoteGeneration: 2 }}
+          active
+          onRefreshSessionIdentity={onRefreshSessionIdentity}
+        />,
+      );
+    });
+    expect(unsubscribed).toHaveBeenCalledTimes(1);
+    expect(commands("cmd_native_terminal_attach")).toHaveLength(1);
+    expect(commands("cmd_native_terminal_set_bounds")).toHaveLength(1);
+    expect(view.queryByRole("alert")).toBeNull();
+    expect(view.getByTestId("native-terminal-pane")).toHaveAttribute("data-native-terminal-presented", "true");
+  });
+
+  it("still rebinds a paired pane when its daemonEpoch or incarnation changes", async () => {
+    const pairedBase: TerminalSession = {
+      ...session("daemon-session:pro-epoch"),
+      workspaceId: "daemon:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+      daemonEpoch: "epoch-1",
+      incarnation: "inc-1",
+      remoteConnectionState: "connected",
+      remoteGeneration: 1,
+    };
+    const view = render(<NativeTerminalPane session={pairedBase} active />);
+    await act(async () => {});
+    expect(commands("cmd_native_terminal_attach")).toHaveLength(1);
+
+    await act(async () => {
+      view.rerender(<NativeTerminalPane session={{ ...pairedBase, daemonEpoch: "epoch-2" }} active />);
+    });
+    expect(commands("cmd_native_terminal_attach")).toHaveLength(2);
+    expect(commands("cmd_native_terminal_detach")).toHaveLength(0);
+    expect(view.getByTestId("native-terminal-pane")).toHaveAttribute("data-native-terminal-presented", "true");
+  });
 });

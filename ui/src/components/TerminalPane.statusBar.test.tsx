@@ -192,4 +192,151 @@ describe("TerminalPane docked status bar", () => {
       vi.stubGlobal("ResizeObserver", OriginalResizeObserver);
     }
   });
+
+  it("holds the status bar off screen during a brief disconnect of a previously live paired pane", () => {
+    const onReconnect = vi.fn();
+    const pairedLive = sshSession({
+      workspaceId: "daemon:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+      backendSessionId: "daemon-session:pro-1",
+      remoteConnectionState: "connected",
+      remoteGeneration: 1,
+    });
+    const view = render(<TerminalPane session={pairedLive} active onReconnect={onReconnect} />);
+    expect(screen.queryByTestId("terminal-pane-overlay")).toBeNull();
+
+    // Brief disconnect within grace window leaves viewport top unchanged (no SIGWINCH) and does not intercept Enter.
+    view.rerender(
+      <TerminalPane
+        session={{
+          ...pairedLive,
+          remoteConnectionState: "disconnected",
+          remoteGeneration: 0,
+          remoteFailure: { kind: "disconnected", message: "OWNER_UNAVAILABLE" },
+        }}
+        active
+        onReconnect={onReconnect}
+      />,
+    );
+    const bar = screen.getByTestId("terminal-pane-overlay");
+    const viewport = screen.getByTestId("terminal-native-viewport");
+    expect(bar).toHaveAttribute("data-pane-status-bar", "pending");
+    expect(bar).toHaveClass("sr-only");
+    expect(bar).not.toHaveAttribute("aria-keyshortcuts");
+    expect(viewport).toHaveStyle({ top: "0px", bottom: "0px" });
+    fireEvent.keyDown(screen.getByTestId("native-terminal"), { key: "Enter" });
+    expect(onReconnect).not.toHaveBeenCalled();
+
+    // Recovery inside the grace window clears the notice without ever docking.
+    act(() => { vi.advanceTimersByTime(OUTAGE_NOTICE_GRACE_MS - 1); });
+    view.rerender(
+      <TerminalPane
+        session={{ ...pairedLive, remoteConnectionState: "connected", remoteGeneration: 2 }}
+        active
+        onReconnect={onReconnect}
+      />,
+    );
+    expect(screen.queryByTestId("terminal-pane-overlay")).toBeNull();
+    expect(viewport).toHaveStyle({ top: "0px", bottom: "0px" });
+
+    // A disconnect that outlives the grace window docks at the top and restores Enter-to-Reconnect.
+    view.rerender(
+      <TerminalPane
+        session={{ ...pairedLive, remoteConnectionState: "disconnected", remoteGeneration: 0 }}
+        active
+        onReconnect={onReconnect}
+      />,
+    );
+    expect(screen.getByTestId("terminal-pane-overlay")).toHaveAttribute("data-pane-status-bar", "pending");
+    act(() => { vi.advanceTimersByTime(OUTAGE_NOTICE_GRACE_MS); });
+    const dockedBar = screen.getByTestId("terminal-pane-overlay");
+    expect(dockedBar).toHaveAttribute("data-pane-status-bar", "docked");
+    expect(dockedBar).toHaveAttribute("aria-keyshortcuts", "Enter");
+    expect(viewport).toHaveStyle({ top: "36px", bottom: "0px" });
+
+    fireEvent.keyDown(screen.getByTestId("native-terminal"), { key: "Enter" });
+    expect(onReconnect).toHaveBeenCalledExactlyOnceWith("pane");
+
+    // Once already docked, transitioning through blocked back to disconnected does not re-hide the bar.
+    view.rerender(
+      <TerminalPane
+        session={{
+          ...pairedLive,
+          remoteConnectionState: "disconnected",
+          recoveryState: { phase: "blocked", reason: "PAIRED_HOST_UNAUTHORIZED" },
+        }}
+        active
+        onRefreshSessionIdentity={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("terminal-pane-overlay")).toHaveAttribute("data-pane-status-bar", "docked");
+    view.rerender(
+      <TerminalPane
+        session={{ ...pairedLive, remoteConnectionState: "disconnected", recoveryState: null }}
+        active
+        onReconnect={onReconnect}
+      />,
+    );
+    expect(screen.getByTestId("terminal-pane-overlay")).toHaveAttribute("data-pane-status-bar", "docked");
+    expect(viewport).toHaveStyle({ top: "36px", bottom: "0px" });
+  });
+
+  it("holds the grace window for a daemon-session paired proxy hosted in an ssh workspace", () => {
+    const proxiedSsh = sshSession({
+      workspaceId: "ssh:host-one:project",
+      backendSessionId: "daemon-session:ssh-proxy-1",
+      remoteConnectionState: "connected",
+      remoteGeneration: 1,
+    });
+    const view = render(<TerminalPane session={proxiedSsh} active onReconnect={vi.fn()} />);
+    view.rerender(
+      <TerminalPane
+        session={{ ...proxiedSsh, remoteConnectionState: "disconnected", remoteGeneration: 0 }}
+        active
+        onReconnect={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("terminal-pane-overlay")).toHaveAttribute("data-pane-status-bar", "pending");
+    expect(screen.getByTestId("terminal-native-viewport")).toHaveStyle({ top: "0px", bottom: "0px" });
+    act(() => { vi.advanceTimersByTime(OUTAGE_NOTICE_GRACE_MS); });
+    expect(screen.getByTestId("terminal-pane-overlay")).toHaveAttribute("data-pane-status-bar", "docked");
+    expect(screen.getByTestId("terminal-native-viewport")).toHaveStyle({ top: "36px", bottom: "0px" });
+  });
+
+  it("still docks an initially disconnected or permanently blocked paired pane immediately", () => {
+    const pairedBase = sshSession({
+      workspaceId: "daemon:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+      backendSessionId: "daemon-session:pro-2",
+    });
+    const view = render(
+      <TerminalPane
+        session={{ ...pairedBase, remoteConnectionState: "disconnected" }}
+        active
+        onReconnect={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("terminal-pane-overlay")).toHaveAttribute("data-pane-status-bar", "docked");
+    expect(screen.getByTestId("terminal-native-viewport")).toHaveStyle({ top: "36px", bottom: "0px" });
+
+    // A live paired pane that becomes permanently blocked also docks immediately.
+    view.rerender(
+      <TerminalPane
+        session={{ ...pairedBase, remoteConnectionState: "connected" }}
+        active
+        onReconnect={vi.fn()}
+      />,
+    );
+    view.rerender(
+      <TerminalPane
+        session={{
+          ...pairedBase,
+          remoteConnectionState: "disconnected",
+          recoveryState: { phase: "blocked", reason: "PAIRED_HOST_UNAUTHORIZED" },
+        }}
+        active
+        onRefreshSessionIdentity={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("terminal-pane-overlay")).toHaveAttribute("data-pane-status-bar", "docked");
+    expect(screen.getByTestId("terminal-native-viewport")).toHaveStyle({ top: "36px", bottom: "0px" });
+  });
 });
