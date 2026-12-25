@@ -21,7 +21,7 @@ pub struct SlackAdapter;
 #[async_trait::async_trait]
 impl ChannelAdapter for SlackAdapter {
     fn provider(&self) -> ChannelProvider {
-        ChannelProvider::Slack
+        ChannelProvider::SLACK
     }
 
     fn available(&self) -> bool {

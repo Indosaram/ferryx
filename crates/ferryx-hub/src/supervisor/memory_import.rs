@@ -375,7 +375,7 @@ pub async fn import_sessions_budgeted(
             let outcome = queue_owner_text(
                 pool,
                 principal,
-                ChannelProvider::Import,
+                ChannelProvider::IMPORT,
                 &source,
                 project.as_deref(),
                 &fenced,

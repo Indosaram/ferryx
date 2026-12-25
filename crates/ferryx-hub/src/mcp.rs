@@ -1341,7 +1341,7 @@ async fn supervisor_request(
         .map_err(|error| format!("{}: {error}", error.code()))?;
     let request_context = request::RequestContext {
         principal: owner,
-        adapter: ChannelProvider::Mcp,
+        adapter: ChannelProvider::MCP,
         channel_binding_id: None,
         control: None,
         memory: None,

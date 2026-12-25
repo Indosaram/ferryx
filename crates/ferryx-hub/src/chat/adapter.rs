@@ -228,6 +228,17 @@ pub trait ChannelAdapter: Send + Sync {
         Err(DeliveryError::Unsupported("show typing"))
     }
 
+    /// The session of a conversation a supervisor binding names, so a report lands in the same
+    /// lane as the inbound message it answers. `owner_id` is the owner's user id here.
+    fn bound_session(&self, channel: &str, thread: Option<String>, owner_id: &str) -> SessionKey {
+        SessionKey::new(self.id(), None::<String>, channel, thread, owner_id)
+    }
+
+    /// Whether owner text arriving here may teach memory.
+    fn owner_words_teach(&self) -> bool {
+        true
+    }
+
     /// Whether this build carries the messenger's transport.
     fn available(&self) -> bool;
 

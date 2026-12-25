@@ -19,6 +19,10 @@ use crate::error::Result;
 use crate::sessions::watch::ApprovalCard;
 use crate::supervisor::ChannelProvider;
 
+impl ChannelProvider {
+    pub const SLACK: Self = Self::messenger(super::slack::PLATFORM);
+}
+
 pub struct SlackChannel;
 
 #[async_trait]

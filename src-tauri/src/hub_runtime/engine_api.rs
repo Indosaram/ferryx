@@ -54,10 +54,10 @@ impl SupervisorCaller {
         use ferryx_hub::supervisor::ChannelProvider;
         match self {
             // A standby's owner works at that machine's desktop app.
-            Self::Desktop | Self::Peer { .. } => ChannelProvider::Desktop,
-            Self::Cli => ChannelProvider::Cli,
-            Self::Mcp => ChannelProvider::Mcp,
-            Self::Remote { .. } => ChannelProvider::Phone,
+            Self::Desktop | Self::Peer { .. } => ChannelProvider::DESKTOP,
+            Self::Cli => ChannelProvider::CLI,
+            Self::Mcp => ChannelProvider::MCP,
+            Self::Remote { .. } => ChannelProvider::PHONE,
         }
     }
 

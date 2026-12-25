@@ -189,10 +189,6 @@ impl ChannelAdapter for StandIn {
         self.messenger.provider()
     }
 
-    fn id(&self) -> &'static str {
-        self.messenger.id()
-    }
-
     fn available(&self) -> bool {
         true
     }

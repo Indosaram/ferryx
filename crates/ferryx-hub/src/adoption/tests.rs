@@ -25,7 +25,7 @@ fn temp_dir(name: &str) -> PathBuf {
 fn context() -> RequestContext {
     RequestContext {
         principal: OWNER.into(),
-        adapter: ChannelProvider::Desktop,
+        adapter: ChannelProvider::DESKTOP,
         channel_binding_id: None,
         control: None,
         memory: None,

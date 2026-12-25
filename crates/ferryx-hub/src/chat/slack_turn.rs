@@ -2224,7 +2224,7 @@ pub async fn handle(config: &SlackTurnConfig, pool: &SqlitePool, admitted: Admit
     }
     // Cut off between storing its request and releasing it: the request runs again by itself.
     let source = format!("{}/{}", admitted.channel, admitted.message_ts);
-    if super::owner_turn::already_owned(pool, ChannelProvider::Slack, &source).await {
+    if super::owner_turn::already_owned(pool, ChannelProvider::SLACK, &source).await {
         super::intake::keep(pool, PLATFORM, &admitted.channel, &admitted.message_ts).await;
         return false;
     }

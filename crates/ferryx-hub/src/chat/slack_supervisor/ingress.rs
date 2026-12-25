@@ -91,7 +91,7 @@ pub async fn try_handle(
         &routed.principal,
         &OwnerChannel {
             channel_key: format!("slack:{}", admitted.channel).into(),
-            adapter: ChannelProvider::Slack,
+            adapter: ChannelProvider::SLACK,
             owner_authored: true,
         },
         &admitted.key,
@@ -102,7 +102,7 @@ pub async fn try_handle(
     .await;
     let channel = OwnerChannel {
         channel_key: routed.scope.channel_key.clone().into(),
-        adapter: ChannelProvider::Slack,
+        adapter: ChannelProvider::SLACK,
         owner_authored: true,
     };
     let origin = TurnOrigin {
@@ -180,7 +180,7 @@ pub async fn try_handle(
         crate::supervisor::memory::queue_owner_text(
             pool,
             &routed.principal,
-            ChannelProvider::Slack,
+            ChannelProvider::SLACK,
             &routed.source_message_id,
             routed.project_id.as_deref(),
             &owner_text,
@@ -253,7 +253,7 @@ pub async fn try_handle(
         &routed.principal,
         &model,
         record,
-        ChannelProvider::Slack,
+        ChannelProvider::SLACK,
         admitted
             .reply_thread
             .as_deref()
@@ -337,7 +337,7 @@ fn exchange<'a>(
     let thread_id = admitted.reply_thread.as_deref();
     Exchange {
         pool,
-        adapter: ChannelProvider::Slack,
+        adapter: ChannelProvider::SLACK,
         conversation_id: admitted.channel.clone(),
         source_message_id: source_message_id.to_owned(),
         channel_id: Some(&admitted.channel),
@@ -491,7 +491,7 @@ pub(crate) async fn run_dashboard(
     let storage_key = key.storage_key();
     let exchange = Exchange {
         pool,
-        adapter: ChannelProvider::Desktop,
+        adapter: ChannelProvider::DESKTOP,
         conversation_id: crate::supervisor::app_work::APP_CHANNEL.to_owned(),
         source_message_id: request_id.to_owned(),
         channel_id: None,
@@ -565,7 +565,7 @@ async fn dashboard_turn(
         &owner,
         &answer.text,
         guard.record(),
-        ChannelProvider::Desktop,
+        ChannelProvider::DESKTOP,
         None,
     )
     .await;

@@ -956,18 +956,14 @@ pub async fn queued_owner_text(pool: &SqlitePool) -> Result<Vec<(String, String)
 }
 
 /// Whether text that arrived through `adapter` may teach. Only adapters that authenticate the
-/// owner outside every worker pane learn: the desktop app, a paired phone, and the Slack and
-/// Discord owner bindings. MCP and the CLI are reachable from inside a worker's terminal, so
+/// owner outside every worker pane learn: the desktop app, a paired phone, and the owner bindings
+/// of messengers that declare it. MCP and the CLI are reachable from inside a worker's terminal, so
 /// text arriving through them is never learned implicitly (an explicit `teach` still works
 /// there, behind the daemon's pane gate).
 pub fn learns_from(adapter: ChannelProvider) -> bool {
-    matches!(
-        adapter,
-        ChannelProvider::Desktop
-            | ChannelProvider::Phone
-            | ChannelProvider::Slack
-            | ChannelProvider::Discord
-    )
+    matches!(adapter, ChannelProvider::DESKTOP | ChannelProvider::PHONE)
+        || crate::chat::adapter::adapter_for(adapter.as_str())
+            .is_some_and(|messenger| messenger.owner_words_teach())
 }
 
 /// Queues owner learning of one accepted request's owner text (a message, a submitted

@@ -1900,7 +1900,7 @@ mod tests {
         .unwrap();
         let context = RequestContext {
             principal: "desktop:owner".into(),
-            adapter: ferryx_hub::supervisor::ChannelProvider::Desktop,
+            adapter: ferryx_hub::supervisor::ChannelProvider::DESKTOP,
             channel_binding_id: None,
             control: None,
             memory: Some(std::sync::Arc::new(PersistingMemory)

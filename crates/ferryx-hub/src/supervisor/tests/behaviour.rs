@@ -1071,14 +1071,14 @@ async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
     let app_turn = CoreAppTurn {
         core,
         pool: pool.clone(),
-        adapter: ChannelProvider::Desktop,
+        adapter: ChannelProvider::DESKTOP,
         input: input.clone(),
     };
     let done = converse(
         &Converse {
             pool: &pool,
             engine: &app_turn,
-            adapter: ChannelProvider::Desktop,
+            adapter: ChannelProvider::DESKTOP,
             rules: None,
             flights: &flights,
             now: &now,

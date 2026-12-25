@@ -74,6 +74,10 @@ use crate::supervisor::obligations::{OpenRequest, Resume};
 use crate::supervisor::ChannelProvider;
 
 pub const PLATFORM: &str = "telegram";
+
+impl ChannelProvider {
+    pub const TELEGRAM: Self = Self::messenger(PLATFORM);
+}
 /// The secret name of the bot token.
 pub const TOKEN_KEY: &str = "FERRYX_HUB_TELEGRAM_TOKEN";
 /// The setting name of the owner's numeric user id.
@@ -346,7 +350,7 @@ pub async fn with_test_api<F: std::future::Future>(
 pub(crate) fn owner_channel(chat_id: &str) -> OwnerChannel {
     OwnerChannel {
         channel_key: Cow::Owned(format!("{CHANNEL_PREFIX}{chat_id}")),
-        adapter: ChannelProvider::Telegram,
+        adapter: ChannelProvider::TELEGRAM,
         owner_authored: true,
     }
 }
@@ -918,7 +922,7 @@ impl Telegram {
                 };
                 let id = message.message_id.to_string();
                 let turn = self.owner_message(&message, &id);
-                if owner_turn::already_owned(&self.pool, ChannelProvider::Telegram, &turn.exchange.source_message_id)
+                if owner_turn::already_owned(&self.pool, ChannelProvider::TELEGRAM, &turn.exchange.source_message_id)
                     .await {
                     super::intake::keep(&self.pool, PLATFORM, &message.chat, &id).await;
                     return done(Handled::Ignored);
@@ -991,7 +995,7 @@ impl Telegram {
     /// The chat's binding to the owner's supervisor, created on first contact.
     async fn binding(&self, chat: &str) -> Option<String> {
         let address = crate::supervisor::ChannelAddress {
-            provider: ChannelProvider::Telegram,
+            provider: ChannelProvider::TELEGRAM,
             workspace_id: String::new(),
             account_id: String::new(),
             channel_id: chat.to_owned(),
@@ -1507,7 +1511,17 @@ pub struct TelegramAdapter;
 #[async_trait]
 impl ChannelAdapter for TelegramAdapter {
     fn provider(&self) -> ChannelProvider {
-        ChannelProvider::Telegram
+        ChannelProvider::TELEGRAM
+    }
+
+    /// A binding is the owner's private chat, whose id is the owner's user id; it has no
+    /// threads.
+    fn bound_session(&self, channel: &str, _: Option<String>, _: &str) -> SessionKey {
+        SessionKey::new(PLATFORM, None::<String>, channel, None::<String>, channel)
+    }
+
+    fn owner_words_teach(&self) -> bool {
+        false
     }
 
     fn available(&self) -> bool {

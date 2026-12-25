@@ -178,7 +178,7 @@ async fn correct(f: &Fixture, goal: &str) {
 async fn admit(pool: &SqlitePool, message_id: &str) -> String {
     let actor = ActorContext {
         principal: OWNER.into(),
-        source_adapter: ChannelProvider::Cli,
+        source_adapter: ChannelProvider::CLI,
         source_message_id: message_id.into(),
         source_body: "Create result.txt containing READY.".into(),
         original_body: None,

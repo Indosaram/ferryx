@@ -762,7 +762,7 @@ async fn binding_beats_conflicting_model_hint() {
 
     let actor = ActorContext {
         principal: OWNER.into(),
-        source_adapter: ChannelProvider::Desktop,
+        source_adapter: ChannelProvider::DESKTOP,
         source_message_id: format!("app:{}", turn.token()),
         source_body: WORK.into(),
         original_body: None,

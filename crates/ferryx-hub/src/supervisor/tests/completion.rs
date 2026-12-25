@@ -141,7 +141,7 @@ pub(super) async fn owner_pool() -> SqlitePool {
 fn actor(message_id: &str) -> ActorContext {
     ActorContext {
         principal: OWNER.into(),
-        source_adapter: ChannelProvider::Slack,
+        source_adapter: ChannelProvider::SLACK,
         source_message_id: message_id.into(),
         source_body: BODY.into(),
         original_body: None,

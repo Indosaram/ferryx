@@ -124,7 +124,7 @@ async fn converse_at(
         &Converse {
             pool,
             engine,
-            adapter: ChannelProvider::Desktop,
+            adapter: ChannelProvider::DESKTOP,
             rules: None,
             flights: &flights,
             now: &now,
@@ -148,7 +148,7 @@ fn ctx<'a>(
     Converse {
         pool,
         engine,
-        adapter: ChannelProvider::Desktop,
+        adapter: ChannelProvider::DESKTOP,
         rules,
         flights,
         now: NOW,
@@ -754,7 +754,7 @@ async fn a_fresh_owner_app_turn_is_learned_once_and_a_replay_learns_nothing() {
     let (pool, memory) = learn_fixture().await;
     let engine = FakeEngine::replying("noted");
     let flights = Flights::default();
-    let learning = learning_context(OWNER, ChannelProvider::Desktop, &memory);
+    let learning = learning_context(OWNER, ChannelProvider::DESKTOP, &memory);
     let context = Converse {
         learning: Some(&learning),
         ..ctx(&pool, &engine, None, &flights)
@@ -793,7 +793,7 @@ async fn a_phone_app_turn_is_learned_as_the_phone_surface() {
     let (pool, memory) = learn_fixture().await;
     let engine = FakeEngine::replying("noted");
     let flights = Flights::default();
-    let learning = learning_context(OWNER, ChannelProvider::Phone, &memory);
+    let learning = learning_context(OWNER, ChannelProvider::PHONE, &memory);
     let context = Converse {
         learning: Some(&learning),
         ..ctx(&pool, &engine, None, &flights)
@@ -817,7 +817,7 @@ async fn mention_instruction_and_rule_change_turns_teach_nothing() {
     let engine = FakeEngine::replying("ok");
     let rules = FakeRules::default();
     let flights = Flights::default();
-    let learning = learning_context(OWNER, ChannelProvider::Desktop, &memory);
+    let learning = learning_context(OWNER, ChannelProvider::DESKTOP, &memory);
     let context = Converse {
         learning: Some(&learning),
         ..ctx(&pool, &engine, Some(&rules), &flights)

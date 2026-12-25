@@ -606,7 +606,7 @@ async fn slack_two_open_questions_select_nothing() {
     };
     let actor = ActorContext {
         principal: OWNER.into(),
-        source_adapter: ChannelProvider::Slack,
+        source_adapter: ChannelProvider::SLACK,
         source_message_id: "slack:D8/7".into(),
         source_body: "1".into(),
         original_body: None,
@@ -624,7 +624,7 @@ async fn slack_two_open_questions_select_nothing() {
         .unwrap(),
         supervisor_id,
         owner_principal: OWNER.into(),
-        adapter: ChannelProvider::Slack,
+        adapter: ChannelProvider::SLACK,
         conversation_id: scope.key(),
         channel_id: "D8".into(),
         thread_id: "".into(),
@@ -644,7 +644,7 @@ async fn slack_two_open_questions_select_nothing() {
         &actor.principal,
         &crate::supervisor::app_work::OwnerChannel {
             channel_key: "slack:D8".into(),
-            adapter: ChannelProvider::Slack,
+            adapter: ChannelProvider::SLACK,
             owner_authored: true,
         },
         &crate::chat::session::SessionKey::new("slack", None::<String>, "D8", None::<String>, "UOWNER"),
@@ -788,7 +788,7 @@ async fn only_the_models_validated_recommendation_marks_a_question_option() {
     let (pool, supervisor_id, _, _) = multi_project_pool().await;
     let actor = ActorContext {
         principal: OWNER.into(),
-        source_adapter: ChannelProvider::Slack,
+        source_adapter: ChannelProvider::SLACK,
         source_message_id: "slack:D9/1".into(),
         source_body: WORK.into(),
         original_body: None,
@@ -806,7 +806,7 @@ async fn only_the_models_validated_recommendation_marks_a_question_option() {
         .unwrap(),
         supervisor_id,
         owner_principal: OWNER.into(),
-        adapter: ChannelProvider::Slack,
+        adapter: ChannelProvider::SLACK,
         conversation_id: "slack:T1:UBOT:D9:".into(),
         channel_id: "D9".into(),
         thread_id: "".into(),
@@ -882,7 +882,7 @@ async fn written_turn_engine_exit_fault_posts_interruption_notice_to_slack_threa
         &pool,
         &supervisor_id,
         &ChannelAddress {
-            provider: ChannelProvider::Slack,
+            provider: ChannelProvider::SLACK,
             workspace_id: "T1".into(),
             account_id: "UBOT".into(),
             channel_id: "C_WORK".into(),
@@ -1008,7 +1008,7 @@ async fn a_slack_follow_up_corrects_the_running_goal() {
     };
     let actor = |id: &str, body: &str| ActorContext {
         principal: OWNER.into(),
-        source_adapter: ChannelProvider::Slack,
+        source_adapter: ChannelProvider::SLACK,
         source_message_id: id.into(),
         source_body: body.into(),
         original_body: None,
@@ -1293,7 +1293,7 @@ async fn the_dashboard_chat_is_a_supervisor_turn() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(adapter, ChannelProvider::Desktop.as_str());
+    assert_eq!(adapter, ChannelProvider::DESKTOP.as_str());
 }
 
 /// The dashboard chat is the owner's own words: naming a record item with a dismiss word

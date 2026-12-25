@@ -1038,7 +1038,7 @@ mod tests {
             note: None,
             question: Some(serde_json::json!({"question": "Which?", "options": ["a", "b"]})),
         };
-        let app = ChannelProvider::Desktop;
+        let app = ChannelProvider::DESKTOP;
         record_question(&pool, owner, app, "app", "app", reply).await.unwrap();
         let id: String = sqlx::query_scalar(
             "SELECT question_id FROM supervisor_questions WHERE status = 'open'",

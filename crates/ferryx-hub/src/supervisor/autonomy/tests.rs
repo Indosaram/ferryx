@@ -1122,7 +1122,7 @@ async fn bound_goal_on(
     let request = crate::supervisor::AdmitRequest {
         supervisor_id: identity.0,
         owner_principal: identity.1,
-        source_adapter: crate::supervisor::ChannelProvider::Desktop,
+        source_adapter: crate::supervisor::ChannelProvider::DESKTOP,
         source_message_id: source_message_id.into(),
         body: body.into(),
         project_id: project,

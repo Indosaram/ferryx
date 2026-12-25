@@ -86,7 +86,7 @@ async fn a_paired_send_is_refused_when_the_goal_moved_after_its_claim() {
     let request = AdmitRequest {
         supervisor_id: identity.supervisor_id,
         owner_principal: owner.into(),
-        source_adapter: ChannelProvider::Desktop,
+        source_adapter: ChannelProvider::DESKTOP,
         source_message_id: "paired-1".into(),
         body: "Create result.txt containing READY.".into(),
         project_id: project.project_id,

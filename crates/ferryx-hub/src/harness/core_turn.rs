@@ -90,7 +90,7 @@ pub(super) async fn execute(
         runtime.turns(),
         OwnerChannel {
             channel_key: std::borrow::Cow::Owned(channel_key),
-            adapter: crate::supervisor::ChannelProvider::Desktop,
+            adapter: crate::supervisor::ChannelProvider::DESKTOP,
             owner_authored: !req.tainted,
         },
         req.request_id.as_deref().unwrap_or(&req.turn_id),

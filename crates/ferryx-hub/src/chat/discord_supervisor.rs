@@ -93,7 +93,7 @@ impl MessageFacts {
 pub(crate) fn owner_channel(channel_id: &str) -> OwnerChannel {
     OwnerChannel {
         channel_key: Cow::Owned(format!("{CHANNEL_PREFIX}{channel_id}")),
-        adapter: ChannelProvider::Discord,
+        adapter: ChannelProvider::DISCORD,
         owner_authored: true,
     }
 }
@@ -137,7 +137,7 @@ pub enum Route {
 /// The binding address of `inbound`'s channel for `owner`.
 fn address(inbound: &Inbound, owner: String) -> ChannelAddress {
     ChannelAddress {
-        provider: ChannelProvider::Discord,
+        provider: ChannelProvider::DISCORD,
         workspace_id: inbound.guild_id.clone().unwrap_or_default(),
         account_id: String::new(),
         channel_id: inbound.channel_id.clone(),

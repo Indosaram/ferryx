@@ -39,13 +39,8 @@ pub(super) struct MemoryAdapter;
 
 #[async_trait]
 impl ChannelAdapter for MemoryAdapter {
-    /// Stored under an existing channel value: the database accepts only the known ones.
     fn provider(&self) -> ChannelProvider {
-        ChannelProvider::Mcp
-    }
-
-    fn id(&self) -> &'static str {
-        "memory"
+        ChannelProvider::messenger("memory")
     }
 
     /// Never listed or started outside the tests that ask for it by name.

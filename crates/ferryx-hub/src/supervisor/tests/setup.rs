@@ -659,7 +659,7 @@ mod status {
         };
         let actor = ActorContext {
             principal: OWNER.into(),
-            source_adapter: ChannelProvider::Cli,
+            source_adapter: ChannelProvider::CLI,
             source_message_id: message_id.into(),
             source_body: "Create result.txt containing READY. Run the verifier.".into(),
             original_body: None,

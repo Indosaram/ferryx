@@ -18,6 +18,10 @@ use crate::error::{HubError, Result};
 use crate::supervisor::ChannelProvider;
 
 pub const PLATFORM: &str = "discord";
+
+impl ChannelProvider {
+    pub const DISCORD: Self = Self::messenger(PLATFORM);
+}
 pub const INTENT_GUILDS: u64 = 1;
 pub const INTENT_GUILD_VOICE_STATES: u64 = 1 << 7;
 pub const INTENT_GUILD_MESSAGES: u64 = 1 << 9;
@@ -1101,7 +1105,11 @@ pub struct DiscordAdapter;
 #[async_trait::async_trait]
 impl ChannelAdapter for DiscordAdapter {
     fn provider(&self) -> ChannelProvider {
-        ChannelProvider::Discord
+        ChannelProvider::DISCORD
+    }
+
+    fn bound_session(&self, channel: &str, thread: Option<String>, _: &str) -> SessionKey {
+        SessionKey::new(PLATFORM, Some(channel), channel, thread, "")
     }
 
     fn available(&self) -> bool {
@@ -1691,7 +1699,7 @@ mod tests {
             .await
             .unwrap();
         let address = crate::supervisor::ChannelAddress {
-            provider: crate::supervisor::ChannelProvider::Discord,
+            provider: crate::supervisor::ChannelProvider::DISCORD,
             workspace_id: String::new(),
             account_id: String::new(),
             channel_id: "900".into(),

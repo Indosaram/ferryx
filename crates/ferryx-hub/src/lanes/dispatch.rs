@@ -1130,7 +1130,7 @@ mod tests {
             .unwrap();
         let actor = ActorContext {
             principal: owner.into(),
-            source_adapter: ChannelProvider::Slack,
+            source_adapter: ChannelProvider::SLACK,
             source_message_id: "D1/1.1".into(),
             source_body: "Create result.txt containing READY.".into(),
             original_body: None,
@@ -1373,7 +1373,7 @@ mod tests {
             async move {
                 let actor = ActorContext {
                     principal: owner.into(),
-                    source_adapter: ChannelProvider::Slack,
+                    source_adapter: ChannelProvider::SLACK,
                     source_message_id: message.into(),
                     source_body: "Create result.txt containing READY.".into(),
                     original_body: None,

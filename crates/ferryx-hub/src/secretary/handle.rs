@@ -458,7 +458,7 @@ mod tests {
     fn actor(message_id: &str, body: &str) -> ActorContext {
         ActorContext {
             principal: OWNER.into(),
-            source_adapter: ChannelProvider::Desktop,
+            source_adapter: ChannelProvider::DESKTOP,
             source_message_id: message_id.into(),
             source_body: body.into(),
             original_body: None,

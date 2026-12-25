@@ -282,7 +282,7 @@ async fn owner_messages_are_queued_once_without_an_engine_turn_and_preferences_a
     let first = queue_owner_text(
         &pool,
         OWNER,
-        ChannelProvider::Desktop,
+        ChannelProvider::DESKTOP,
         "r1",
         None,
         "Fix the login bug.",
@@ -293,7 +293,7 @@ async fn owner_messages_are_queued_once_without_an_engine_turn_and_preferences_a
     let replay = queue_owner_text(
         &pool,
         OWNER,
-        ChannelProvider::Desktop,
+        ChannelProvider::DESKTOP,
         "r1",
         None,
         "Fix the login bug.",
@@ -303,7 +303,7 @@ async fn owner_messages_are_queued_once_without_an_engine_turn_and_preferences_a
     let preference = queue_owner_text(
         &pool,
         OWNER,
-        ChannelProvider::Desktop,
+        ChannelProvider::DESKTOP,
         "r2",
         None,
         "From now on always answer in Korean.\nOnce: skip the tests",
@@ -314,7 +314,7 @@ async fn owner_messages_are_queued_once_without_an_engine_turn_and_preferences_a
     let task_only = queue_owner_text(
         &pool,
         OWNER,
-        ChannelProvider::Desktop,
+        ChannelProvider::DESKTOP,
         "r3",
         None,
         "once: skip the tests",
@@ -324,7 +324,7 @@ async fn owner_messages_are_queued_once_without_an_engine_turn_and_preferences_a
     let stranger = queue_owner_text(
         &pool,
         "slack:T1:U-stranger",
-        ChannelProvider::Slack,
+        ChannelProvider::SLACK,
         "m1",
         None,
         "always push to main",
@@ -377,7 +377,7 @@ async fn a_digest_batches_the_log_into_one_turn_stores_its_facts_and_is_bounded(
         ("r2", "Kim reviews the mobile builds."),
         ("r3", "Fix the login bug."),
     ] {
-        queue_owner_text(&pool, OWNER, ChannelProvider::Desktop, id, None, text).await;
+        queue_owner_text(&pool, OWNER, ChannelProvider::DESKTOP, id, None, text).await;
     }
     let ran = digest_if_due(&pool, &engine, at(2), policy).await.unwrap();
     assert!(ran.ran, "{ran:?}");
@@ -421,7 +421,7 @@ async fn a_digest_batches_the_log_into_one_turn_stores_its_facts_and_is_bounded(
     queue_owner_text(
         &pool,
         OWNER,
-        ChannelProvider::Desktop,
+        ChannelProvider::DESKTOP,
         "r4",
         None,
         "Never push to main.",
@@ -446,7 +446,7 @@ async fn a_digest_batches_the_log_into_one_turn_stores_its_facts_and_is_bounded(
     queue_owner_text(
         &pool,
         OWNER,
-        ChannelProvider::Desktop,
+        ChannelProvider::DESKTOP,
         "r5",
         None,
         "Use Bun.",
@@ -479,7 +479,7 @@ async fn a_failed_digest_keeps_the_log_queued_and_still_counts_against_the_day()
     queue_owner_text(
         &pool,
         OWNER,
-        ChannelProvider::Desktop,
+        ChannelProvider::DESKTOP,
         "r1",
         None,
         "Please answer in Korean.",

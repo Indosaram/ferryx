@@ -247,7 +247,7 @@ async fn only_a_status_read_of_an_owned_goal_counts_as_a_status_answer() {
     };
     let actor = ActorContext {
         principal: OWNER.into(),
-        source_adapter: ChannelProvider::Slack,
+        source_adapter: ChannelProvider::SLACK,
         source_message_id: "D10/1.1".into(),
         source_body: WORK.into(),
         original_body: None,

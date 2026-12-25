@@ -567,7 +567,7 @@ async fn populate(gateway: &Gateway) -> (ferryx_hub::goals::SqlitePool, String, 
     let request = sv::AdmitRequest {
         supervisor_id: identity.supervisor_id.clone(),
         owner_principal: OWNER.into(),
-        source_adapter: sv::ChannelProvider::Desktop,
+        source_adapter: sv::ChannelProvider::DESKTOP,
         source_message_id: "qa-fixture-1".into(),
         body: "Create result.txt containing READY.".into(),
         project_id: project.project_id.clone(),
@@ -1677,7 +1677,7 @@ async fn archived_hub() -> (tempfile::TempDir, String, String) {
     .expect("owner setup");
     let context = RequestContext {
         principal: OWNER.into(),
-        adapter: ferryx_hub::supervisor::ChannelProvider::Desktop,
+        adapter: ferryx_hub::supervisor::ChannelProvider::DESKTOP,
         channel_binding_id: None,
         control: None,
         memory: None,

@@ -98,7 +98,7 @@ fn hub_event_tool(call: &WorkToolCall) -> bool {
 /// The app conversation's channel.
 pub(crate) const APP_TURNS: OwnerChannel = OwnerChannel {
     channel_key: std::borrow::Cow::Borrowed(APP_CHANNEL),
-    adapter: ChannelProvider::Desktop,
+    adapter: ChannelProvider::DESKTOP,
     owner_authored: true,
 };
 
@@ -981,7 +981,7 @@ mod supervisor_chat_work_tools_tests {
         let tools = SupervisorChatWorkTools::new(pool.clone(), Arc::clone(&runtime));
         let channel = OwnerChannel {
             channel_key: Cow::Owned("chat:thr-1".to_owned()),
-            adapter: ChannelProvider::Desktop,
+            adapter: ChannelProvider::DESKTOP,
             owner_authored: true,
         };
         let guard = AppTurnGuard::begin_on(
@@ -1032,7 +1032,7 @@ mod supervisor_chat_work_tools_tests {
         let tools = SupervisorChatWorkTools::new(pool, Arc::clone(&runtime));
         let tainted = OwnerChannel {
             channel_key: Cow::Owned("chat:thr-hook".to_owned()),
-            adapter: ChannelProvider::Desktop,
+            adapter: ChannelProvider::DESKTOP,
             owner_authored: false,
         };
         let guard = AppTurnGuard::begin_on(
@@ -1105,7 +1105,7 @@ mod supervisor_chat_work_tools_tests {
             runtime.turns(),
             OwnerChannel {
                 channel_key: Cow::Owned("chat:thr-other".to_owned()),
-                adapter: ChannelProvider::Desktop,
+                adapter: ChannelProvider::DESKTOP,
                 owner_authored: true,
             },
             "req-other",
@@ -1131,7 +1131,7 @@ mod supervisor_chat_work_tools_tests {
             runtime.turns(),
             OwnerChannel {
                 channel_key: Cow::Owned("chat:thr-1".to_owned()),
-                adapter: ChannelProvider::Desktop,
+                adapter: ChannelProvider::DESKTOP,
                 owner_authored: true,
             },
             "req-1",

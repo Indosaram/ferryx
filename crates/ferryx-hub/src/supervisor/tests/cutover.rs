@@ -117,7 +117,7 @@ async fn owner(pool: &SqlitePool) {
 fn actor(message_id: &str, body: &str) -> ActorContext {
     ActorContext {
         principal: OWNER.into(),
-        source_adapter: ChannelProvider::Slack,
+        source_adapter: ChannelProvider::SLACK,
         source_message_id: message_id.into(),
         source_body: body.into(),
         original_body: None,
@@ -571,7 +571,7 @@ async fn blocked_legacy_lanes_with_a_dead_pane_are_adopted_and_adopt_all_drains(
         serde_json::json!({"sessions": [{"sessionId": "pane-live", "state": "working"}]});
     let context = request::RequestContext {
         principal: OWNER.into(),
-        adapter: ChannelProvider::Desktop,
+        adapter: ChannelProvider::DESKTOP,
         channel_binding_id: None,
         control: Some(control.clone()),
         memory: None,
@@ -799,7 +799,7 @@ async fn adopting_a_legacy_lane_or_session_happens_once_and_a_retry_is_a_duplica
     assert!(!duplicate_of(&first));
     let lane_goal = admitted_goal(first);
     let mut desktop = actor("d-adopt", "adopt ledger");
-    desktop.source_adapter = ChannelProvider::Desktop;
+    desktop.source_adapter = ChannelProvider::DESKTOP;
     let retry = adopt_work(
         &pool,
         &crate::supervisor::SupervisorRuntime::of_test_thread(),

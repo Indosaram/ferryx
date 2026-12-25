@@ -215,7 +215,7 @@ async fn a_desktop_goal_action_on_a_supervisor_lane_is_refused() {
     let request = AdmitRequest {
         supervisor_id: identity.supervisor_id,
         owner_principal: owner.into(),
-        source_adapter: ChannelProvider::Desktop,
+        source_adapter: ChannelProvider::DESKTOP,
         source_message_id: "d-1".into(),
         body: "Create result.txt containing READY.".into(),
         project_id: project.project_id,

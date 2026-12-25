@@ -62,7 +62,7 @@ fn request(
     AdmitRequest {
         supervisor_id: supervisor_id.into(),
         owner_principal: owner.into(),
-        source_adapter: ChannelProvider::Slack,
+        source_adapter: ChannelProvider::SLACK,
         source_message_id: message_id.into(),
         body: format!("Do {message_id}."),
         project_id: project_id.into(),
@@ -107,7 +107,7 @@ async fn admit(fixture: &Fixture, message_id: &str) -> String {
 fn context(principal: &str) -> RequestContext {
     RequestContext {
         principal: principal.into(),
-        adapter: ChannelProvider::Desktop,
+        adapter: ChannelProvider::DESKTOP,
         channel_binding_id: None,
         control: None,
         memory: None,
