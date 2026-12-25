@@ -608,8 +608,15 @@ pub fn drop_telegram_keys(incoming: &mut BTreeMap<String, String>) -> Vec<String
 }
 
 /// Merges `incoming` over the existing file at `dest` and writes it with mode 0600 through a
-/// temporary file and rename. Returns the key names written; values are never returned.
+/// temporary file and rename. An exclusive `<dest>.lock` is held from the read to the rename, so
+/// saves that overlap, in this process or another, keep each other's keys. Returns the key names
+/// written; values are never returned.
 pub fn write_merged(dest: &Path, incoming: &BTreeMap<String, String>) -> Result<Vec<String>> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| HubError::message(error.to_string()))?;
+    }
+    let _lock = lock_writes(dest)
+        .map_err(|error| HubError::message(format!("{}: {error}", dest.display())))?;
     let mut entries = match std::fs::read_to_string(dest) {
         Ok(text) => parse_env_file(&text),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
@@ -618,10 +625,6 @@ pub fn write_merged(dest: &Path, incoming: &BTreeMap<String, String>) -> Result<
     for (key, value) in incoming {
         entries.insert(key.clone(), value.clone());
     }
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| HubError::message(error.to_string()))?;
-    }
-    // This write's own file: two settings may be saved at once in one process.
     let staged = dest.with_extension(format!("tmp-{}", uuid::Uuid::new_v4().simple()));
     crate::checkpoint_import::write_private_file(&staged, render_env_file(&entries).as_bytes())
         .and_then(|()| std::fs::rename(&staged, dest))
@@ -630,6 +633,20 @@ pub fn write_merged(dest: &Path, incoming: &BTreeMap<String, String>) -> Result<
             HubError::message(format!("{}: {error}", dest.display()))
         })?;
     Ok(entries.keys().cloned().collect())
+}
+
+/// Takes the exclusive lock file beside `dest` that [`write_merged`] holds; released when the
+/// returned file drops. Blocking.
+fn lock_writes(dest: &Path) -> std::io::Result<std::fs::File> {
+    let mut name = dest.as_os_str().to_owned();
+    name.push(".lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(PathBuf::from(name))?;
+    file.lock()?;
+    Ok(file)
 }
 
 #[cfg(test)]
@@ -889,20 +906,21 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_writes_all_succeed_and_leave_no_temporary_file() {
+    fn overlapping_writes_keep_every_key_and_leave_no_temporary_file() {
         const WRITERS: usize = 8;
         const ROUNDS: usize = 25;
         let dir = scratch("overlap");
         let dest = dir.join("env");
-        let entries = BTreeMap::from([("FERRYX_HUB_MHC_SUPERVISOR".to_owned(), "1".to_owned())]);
         let start = std::sync::Barrier::new(WRITERS);
+        let entry = |writer: usize, round: usize| (format!("KEY_{writer}_{round}"), "1".to_owned());
         std::thread::scope(|scope| {
-            for _ in 0..WRITERS {
-                scope.spawn(|| {
+            for writer in 0..WRITERS {
+                let (dest, start) = (&dest, &start);
+                scope.spawn(move || {
                     let results: Vec<_> = (0..ROUNDS)
-                        .map(|_| {
+                        .map(|round| {
                             start.wait();
-                            write_merged(&dest, &entries)
+                            write_merged(dest, &BTreeMap::from([entry(writer, round)]))
                         })
                         .collect();
                     for result in results {
@@ -911,8 +929,16 @@ mod tests {
                 });
             }
         });
-        assert_eq!(read_env_file_at(&dest), entries);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let expected: BTreeMap<String, String> = (0..WRITERS)
+            .flat_map(|writer| (0..ROUNDS).map(move |round| entry(writer, round)))
+            .collect();
+        assert_eq!(read_env_file_at(&dest), expected);
+        let mut left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|file| file.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["env", "env.lock"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
