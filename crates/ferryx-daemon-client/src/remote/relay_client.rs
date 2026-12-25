@@ -1,5 +1,4 @@
-/use ferryx_remote_core::home_relay::HomeRelayState;
-/! Desktop daemon reverse tunnel client.
+//! Desktop daemon reverse tunnel client.
 //!
 //! Counterpart to [`crate::remote::relay_server`]: this is the piece that
 //! runs *on the desktop daemon*. It holds a long-lived outbound WebSocket
@@ -13,6 +12,8 @@
 //! The control connection is expected to stay up for the lifetime of the
 //! daemon process; if it drops (relay restart, network blip, ...) the
 //! client reconnects automatically with exponential backoff.
+
+use ferryx_remote_core::home_relay::HomeRelayState;
 
 /// Control-link history for this client lifetime. Times are Unix milliseconds.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
