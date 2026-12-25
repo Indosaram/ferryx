@@ -144,6 +144,12 @@ impl Daemon {
             .unwrap_or_else(|error| panic!("the answer to {kind} is not JSON: {error}"))
     }
 
+    /// The key that a grant for this client is made out to.
+    async fn attach_key(&mut self) -> Value {
+        let request = json!({ "type": "pairedHostClientAttachKey" });
+        self.ask(&request).await["publicKey"].take()
+    }
+
     /// Asks this client to pair and returns its id for the machine, or the code of the refusal.
     async fn redeem(&mut self, request: Value) -> Result<String, String> {
         let request = json!({ "type": "pairedHostRedeemGrant", "request": request });
@@ -176,17 +182,16 @@ impl<'a> Site<'a> {
         let login = sign_in(&control, &dir.path().join("account/mail")).await;
         let machine = User::new(machine, dir.path().join("m"), &control);
         machine.enroll(&login).await;
-        let daemon = machine.daemon("machine").await;
-        let machine_id = until("the machine on its relay", REQUEST, async || {
-            let machines = control.machines(&login).await?;
-            match machines.as_slice() {
-                [machine] if machine["online"] == true => {
-                    Ok(machine["machineId"].as_str().unwrap().to_owned())
-                }
-                machines => Err(format!("{machines:?}")),
-            }
-        });
-        let machine_id = machine_id.await.0;
+        let mut daemon = machine.daemon("machine").await;
+        let listed = control.machines(&login).await.expect("the machine list");
+        let machine_id = listed[0]["machineId"].as_str().unwrap().to_owned();
+        // The list calls a machine online as soon as it is enrolled. The relay issues a grant only
+        // once the connected daemon has taken it.
+        let key = daemon.attach_key().await;
+        until("a grant from the connected machine", REQUEST, async || {
+            grant(&control, &login, &machine_id, &key).await
+        })
+        .await;
         Self {
             relay,
             control,
@@ -241,28 +246,10 @@ impl<'a> Site<'a> {
 
     /// Pairs as an app does whose user is signed in to the account of the machine.
     async fn pair(&self, client: &mut Daemon) -> Result<String, String> {
-        let origin = &self.control.origin;
-        let key = json!({ "type": "pairedHostClientAttachKey" });
-        let key = client.ask(&key).await;
-        let machine = self.control.machine(&self.login, &self.machine_id).await?;
-        let record_id = machine["machineRecordId"].as_str().ok_or("no record id")?;
-        let epoch = machine["enrollmentEpoch"].to_string();
-        let grant = http()
-            .post(format!(
-                "{origin}/api/account/v1/machines/{record_id}/grants"
-            ))
-            .bearer_auth(&self.login)
-            .json(&json!({
-                "machineRecordId": record_id,
-                "enrollmentEpoch": epoch,
-                "deviceLabel": "client",
-                "installationId": "client",
-                "grantScope": "machine",
-                "attachPublicKey": key["publicKey"],
-            }));
-        let grant = answer(grant).await?;
+        let key = client.attach_key().await;
+        let (grant, epoch) = grant(&self.control, &self.login, &self.machine_id, &key).await?;
         let request = json!({
-            "relayOrigin": origin,
+            "relayOrigin": self.control.origin,
             "machineId": self.machine_id,
             "displayLabel": "machine",
             "pairingToken": grant["pairingToken"],
@@ -272,6 +259,34 @@ impl<'a> Site<'a> {
         });
         client.redeem(request).await
     }
+}
+
+/// A grant of the account for its machine and the machine's enrollment epoch. The client that holds
+/// `key` can redeem it.
+async fn grant(
+    control: &Control,
+    login: &str,
+    machine_id: &str,
+    key: &Value,
+) -> Result<(Value, String), String> {
+    let machine = control.machine(login, machine_id).await?;
+    let record_id = machine["machineRecordId"].as_str().ok_or("no record id")?;
+    let epoch = machine["enrollmentEpoch"].to_string();
+    let origin = &control.origin;
+    let request = http()
+        .post(format!(
+            "{origin}/api/account/v1/machines/{record_id}/grants"
+        ))
+        .bearer_auth(login)
+        .json(&json!({
+            "machineRecordId": record_id,
+            "enrollmentEpoch": epoch,
+            "deviceLabel": "client",
+            "installationId": "client",
+            "grantScope": "machine",
+            "attachPublicKey": key,
+        }));
+    Ok((answer(request).await?, epoch))
 }
 
 /// Signs an account in at control, with the code from the mail that control writes to `mail`.
