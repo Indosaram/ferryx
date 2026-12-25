@@ -197,6 +197,8 @@ const ALREADY_RAN = "This message had already run. It was not run again.";
 
 const QUEUED_COPY = "Queued, will be delivered automatically";
 const DEFAULT_OUTBOX_CAP = 200;
+/** One array, so that a surface without a feed keeps its drawn timeline between renders. */
+const EMPTY_FEED: readonly ChatFeedEntry[] = [];
 /** Composer choices made before any thread is open, carried into the thread the first send starts. */
 const NEW_THREAD_KEY = "";
 
@@ -302,7 +304,7 @@ export function SupervisorChatSurface({
   holderUnavailableReason,
   queueMachineLabel,
   readOnly = false,
-  feed = [],
+  feed = EMPTY_FEED,
   sidebarHeader,
   headerActions,
   banner,
@@ -1139,8 +1141,12 @@ export function SupervisorChatSurface({
   const now = nowMs ?? Date.now();
   const selectedThreadInList = selectedId ? (threads.find((t) => t.threadId === selectedId) ?? null) : null;
   const title = detail?.thread.title ?? selectedThreadInList?.title ?? (selectedId ? "" : "New chat");
-  const threadOutbox = selectedId && outbox ? outbox.entries.filter((entry) => entry.threadId === selectedId) : [];
-  const queuedEntries = threadOutbox.filter((entry) => entry.state === "queued");
+  // The drawn messages are built from these: a new array on every key press would draw the whole thread again.
+  const threadOutbox = useMemo(
+    () => (selectedId && outbox ? outbox.entries.filter((entry) => entry.threadId === selectedId) : []),
+    [outbox, selectedId],
+  );
+  const queuedEntries = useMemo(() => threadOutbox.filter((entry) => entry.state === "queued"), [threadOutbox]);
   const failedEntries = threadOutbox.filter((entry) => entry.state === "failed");
   const unconfirmed = useMemo(() => {
     if (revoked) ownSends.current.clear();

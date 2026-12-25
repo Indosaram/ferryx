@@ -12,6 +12,18 @@ import { createApprovalShelfItem, createGoalContractShelfItem } from "../../remo
 import { RuntimeStampPill } from "./RuntimeStampPill";
 import { SupervisorChatSurface } from "./SupervisorChatSurface";
 
+const drawn = vi.hoisted(() => ({ stamps: 0 }));
+vi.mock("./RuntimeStampPill", async (importOriginal) => {
+  const original = await importOriginal<typeof import("./RuntimeStampPill")>();
+  return {
+    ...original,
+    RuntimeStampPill: (props: Parameters<typeof original.RuntimeStampPill>[0]) => {
+      drawn.stamps += 1;
+      return original.RuntimeStampPill(props);
+    },
+  };
+});
+
 const AT = "2026-12-16T00:00:00Z";
 
 afterEach(() => {
@@ -405,6 +417,23 @@ describe("SupervisorChatSurface", () => {
     expect(screen.getAllByTestId("runtime-stamp-pill")).toHaveLength(1);
     expect(screen.getAllByTestId("chat-turn")[2].dataset.status).toBe("running");
     expect(screen.getByText("Running…")).toBeInTheDocument();
+  });
+
+  it("does not draw the thread again for typing in the composer", async () => {
+    const fake = createFakeChatTransport();
+    await seedThread(fake, "thr-a", "Release plan");
+    fake.state.turns = [turn({ turnId: "turn-a2", threadId: "thr-a", role: "assistant", content: "Done.", stampId: "stamp-1", stamp: STAMP })];
+    fake.state.outbox = [outboxEntry("req-1", "queued")];
+    render(<SupervisorChatSurface client={createSupervisorChatClient(fake)} variant="desktop" threadId="thr-a" />);
+    await screen.findByText("Done.");
+    await screen.findByTestId("chat-queued-turn");
+    const before = drawn.stamps;
+    expect(before).toBeGreaterThan(0);
+
+    fireEvent.change(screen.getByTestId("chat-composer-input"), { target: { value: "next" } });
+
+    expect(screen.getByTestId("chat-composer-input")).toHaveValue("next");
+    expect(drawn.stamps).toBe(before);
   });
 
   it("falls back to the CLI and drops the duration on a compact pill", () => {
