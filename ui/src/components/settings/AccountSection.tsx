@@ -229,7 +229,7 @@ export function AccountSection({
                   <span>{signedInEmail || "Ferryx Account"}</span>
                   <Badge
                     variant="outline"
-                    className="h-5 border-status-success-border/40 bg-status-success-container px-1.5 py-0 text-[11px] font-medium text-status-success-on"
+                    className="h-5 border-status-success-border/40 bg-status-success-container px-1.5 py-0 text-[12px] font-medium text-status-success-on"
                   >
                     Account Active
                   </Badge>
@@ -300,7 +300,7 @@ export function AccountSection({
                 type="url"
                 value={accountOriginDraft}
                 onChange={(e) => setAccountOriginDraft(e.target.value)}
-                className="h-8 w-full max-w-80 font-mono text-[12.5px]"
+                className="h-8 w-full max-w-80 font-mono text-[13px]"
               />
               <Button
                 type="button"
