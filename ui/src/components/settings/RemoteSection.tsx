@@ -15,6 +15,7 @@ import {
   ACCOUNT_SESSION_CHANGED_EVENT,
   AccountSessionError,
   clearStoredAccountSessionToken,
+  getAccountSessionExpiredOrigin,
   getConfiguredAccountOrigin,
   getStoredAccountSessionToken,
   approveMachineRequest,
@@ -23,6 +24,8 @@ import {
   listMachines,
   listPendingMachineRequests,
   lookupMachineRequest,
+  markAccountSessionExpired,
+  normalizeAccountOrigin,
   revokeMachine,
   type AccountMachineView,
   type PendingMachineRequest,
@@ -173,6 +176,7 @@ export function RemoteSection({
   }, [accountSessionTokenProp]);
 
   const [accountMachines, setAccountMachines] = useState<AccountMachineView[]>([]);
+  const [expiredOrigin, setExpiredOrigin] = useState<string | null>(() => getAccountSessionExpiredOrigin());
   const [cloudRefreshSignal, setCloudRefreshSignal] = useState(0);
   const [deletingCloudName, setDeletingCloudName] = useState<string | null>(null);
   // Monotonic id of the newest account-machine list request. A response is applied only while
@@ -184,6 +188,7 @@ export function RemoteSection({
       const nextOrigin = accountOriginProp ?? accountOriginResolver();
       const nextToken = getStoredAccountSessionToken(nextOrigin);
       if (accountOriginProp === undefined) setConfiguredOrigin(nextOrigin);
+      setExpiredOrigin(getAccountSessionExpiredOrigin());
       if (accountSessionTokenProp === undefined || nextToken === null) {
         if (nextToken === null) {
           machinesRequestRef.current += 1;
@@ -225,6 +230,8 @@ export function RemoteSection({
           err instanceof AccountSessionError &&
           err.code === "UNAUTHORIZED"
         ) {
+          markAccountSessionExpired(accountOrigin);
+          setExpiredOrigin(normalizeAccountOrigin(accountOrigin));
           endAccountSession();
           return;
         }
@@ -252,6 +259,8 @@ export function RemoteSection({
       if (err instanceof AccountSessionError && err.code === "UNAUTHORIZED") {
         // The account no longer accepts this session, so the daemon must stop using it too;
         // otherwise it keeps retrying pairing with a token the server already rejected.
+        markAccountSessionExpired(origin);
+        setExpiredOrigin(normalizeAccountOrigin(origin));
         void adoptAccountSession(origin, null);
         clearStoredAccountSessionToken();
         setAccountToken(null);
@@ -893,6 +902,9 @@ export function RemoteSection({
     };
   }
 
+  const normalizedAccountOrigin = normalizeAccountOrigin(accountOrigin);
+  const sessionExpired = !accountToken && expiredOrigin !== null && expiredOrigin === normalizedAccountOrigin;
+
   return (
     <section aria-label="Remote">
       <SettingsHeading
@@ -904,11 +916,25 @@ export function RemoteSection({
       {!accountToken ? (
         <div
           data-testid="remote-signed-out-notice"
-          className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-border bg-panel/70 px-4 py-2.5 text-[12px] text-muted-foreground"
+          role={sessionExpired ? "alert" : undefined}
+          className={
+            sessionExpired
+              ? "mb-5 flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-status-warning-border bg-status-warning-container px-4 py-2.5 text-[12px] text-status-warning-on"
+              : "mb-5 flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-border bg-panel/70 px-4 py-2.5 text-[12px] text-muted-foreground"
+          }
         >
           <span className="min-w-0 flex-1">
-            Not signed in. SSH machines still work; sign in under{" "}
-            <span className="font-medium text-foreground">Account</span> to auto-pair computers and connect from your phone.
+            {sessionExpired ? (
+              <>
+                Your account session expired. Already-paired machines stay connected, but new machines will not appear until you sign in again under{" "}
+                <span className="font-medium">Account</span>.
+              </>
+            ) : (
+              <>
+                Not signed in. SSH machines still work; sign in under{" "}
+                <span className="font-medium text-foreground">Account</span> to auto-pair computers and connect from your phone.
+              </>
+            )}
           </span>
           {onOpenAccount ? (
             <MicroButton type="button" variant="outline" onClick={onOpenAccount}>

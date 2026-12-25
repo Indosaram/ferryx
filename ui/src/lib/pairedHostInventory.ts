@@ -136,6 +136,7 @@ export interface PairedHostCommands {
 export interface AccountSessionHandoff {
   accountOrigin: string;
   sessionToken: string | null;
+  forgetAccountHosts?: boolean;
 }
 
 /** What one pairing pass did. Every field is a count or a sanitized code, never free text. */
@@ -174,10 +175,18 @@ export const nativePairedHostCommands: PairedHostCommands = {
   // sessionToken directly, so this one bypasses the shared `command` shaper.
   adoptAccountSession: async (request) => {
     try {
-      return await invoke<ReconcileReport>("paired_host_adopt_account_session", {
+      const payload: {
+        accountOrigin: string;
+        sessionToken: string | null;
+        forgetAccountHosts?: boolean;
+      } = {
         accountOrigin: request.accountOrigin,
         sessionToken: request.sessionToken,
-      });
+      };
+      if (request.forgetAccountHosts) {
+        payload.forgetAccountHosts = true;
+      }
+      return await invoke<ReconcileReport>("paired_host_adopt_account_session", payload);
     } catch (err) {
       const structured = extractPairedHostError(err);
       const error = new Error(structured.message) as Error & PairedHostError;

@@ -1,5 +1,7 @@
 use super::*;
 use crate::daemon::protocol::AgentLauncher;
+#[cfg(unix)]
+use crate::test_support::{await_mhc_running, mhc_command};
 
 fn report_provider(launcher: Option<AgentLauncher>) -> AgentProviderSession {
     AgentProviderSession {
@@ -143,46 +145,6 @@ fn a_store_file_alone_never_raises_a_report_to_an_admitted_identity() {
             "{agent}: its own store file is the proof when nothing else can be"
         );
     }
-}
-
-/// A pane program that runs as `mhc`: `cat` under that name prints a marker, then idles on the PTY.
-///
-/// A spawn returns once the child's exec is under way, which on Linux is before the new argv is
-/// in place: the process table then shows `[comm]` and the owner walk proves nothing. The marker
-/// is written by the program itself, so reading it is proof the walk can see `mhc`.
-#[cfg(unix)]
-fn mhc_command(bin: &std::path::Path) -> portable_pty::CommandBuilder {
-    let marker = bin.join("running");
-    std::fs::write(&marker, MHC_RUNNING).unwrap();
-    let mhc = bin.join("mhc");
-    std::os::unix::fs::symlink("/bin/cat", &mhc).unwrap();
-    let mut command = portable_pty::CommandBuilder::new(&mhc);
-    command.arg(&marker);
-    command.arg("-");
-    command
-}
-
-#[cfg(unix)]
-const MHC_RUNNING: &str = "mhc-pane-running";
-
-#[cfg(unix)]
-async fn await_mhc_running(server: &DaemonServer, session_id: &str) {
-    let (mut output, mut live) = server
-        .terminal_service()
-        .output_hub()
-        .observe_for_test(session_id)
-        .expect("the pane publishes output");
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        while !output
-            .windows(MHC_RUNNING.len())
-            .any(|window| window == MHC_RUNNING.as_bytes())
-        {
-            let chunk = live.recv().await.expect("the pane stays open");
-            output.extend_from_slice(&chunk.bytes);
-        }
-    })
-    .await
-    .expect("the pane runs mhc");
 }
 
 /// Registers a workspace and spawns one pane whose PTY root really is `mhc`, so the process

@@ -1,15 +1,19 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowRight, LogOut, User } from "lucide-react";
 
-import { adoptAccountSession } from "../../lib/accountPairing";
+import { adoptAccountSession, adoptAccountSessionWithReport } from "../../lib/accountPairing";
 import { getAccountEnrollmentStatus, type AccountEnrollmentStatus } from "../../lib/tauri";
 import {
   ACCOUNT_SESSION_CHANGED_EVENT,
+  clearAccountSessionExpired,
   clearStoredAccountSessionToken,
+  getAccountSessionExpiredOrigin,
   getConfiguredAccountOrigin,
   getStoredAccountSessionToken,
   getStoredAccountTokenOrigin,
   logoutAccountSession,
+  markAccountSessionExpired,
+  normalizeAccountOrigin,
   storeAccountOrigin,
 } from "../../remote/accountSession";
 import { Badge } from "../ui/badge";
@@ -92,6 +96,7 @@ export function AccountSection({
   const [signedInEmail, setSignedInEmail] = useState<string>("");
   const [enrollment, setEnrollment] = useState<AccountEnrollmentStatus | null>(null);
   const [autoPair, setAutoPairState] = useState<boolean>(readAutoPairEnabled);
+  const [expiredOrigin, setExpiredOrigin] = useState<string | null>(() => getAccountSessionExpiredOrigin());
 
   useEffect(() => {
     if (accountSessionTokenProp !== undefined) {
@@ -134,8 +139,31 @@ export function AccountSection({
   }, []);
 
   useEffect(() => {
+    const syncExpired = () => {
+      setExpiredOrigin(getAccountSessionExpiredOrigin());
+    };
+    window.addEventListener(ACCOUNT_SESSION_CHANGED_EVENT, syncExpired);
+    window.addEventListener("storage", syncExpired);
+    return () => {
+      window.removeEventListener(ACCOUNT_SESSION_CHANGED_EVENT, syncExpired);
+      window.removeEventListener("storage", syncExpired);
+    };
+  }, []);
+
+  useEffect(() => {
     if (!accountToken || !autoPair) return;
-    void adoptAccountSession(accountOrigin, accountToken);
+    let active = true;
+    void adoptAccountSessionWithReport(accountOrigin, accountToken).then((report) => {
+      if (!active) return;
+      if (report?.blocked === "UNAUTHORIZED" || report?.blocked === "SESSION_EXPIRED") {
+        markAccountSessionExpired(accountOrigin);
+        setExpiredOrigin(normalizeAccountOrigin(accountOrigin));
+        endAccountSession(accountOrigin, { preserveExpiredNotice: true });
+      }
+    });
+    return () => {
+      active = false;
+    };
   }, [accountToken, accountOrigin, autoPair]);
 
   useEffect(() => {
@@ -156,12 +184,23 @@ export function AccountSection({
     };
   }, [accountToken]);
 
-  const endAccountSession = (originForDaemon: string = accountOrigin) => {
+  const endAccountSession = (
+    originForDaemon: string = accountOrigin,
+    options?: { forgetAccountHosts?: boolean; preserveExpiredNotice?: boolean },
+  ) => {
+    if (!options?.preserveExpiredNotice) {
+      clearAccountSessionExpired();
+      setExpiredOrigin(null);
+    }
     clearStoredAccountSessionToken();
     setAccountToken(null);
     setSignedInEmail("");
     setEnrollment(null);
-    void adoptAccountSession(originForDaemon, null);
+    void adoptAccountSession(
+      originForDaemon,
+      null,
+      options?.forgetAccountHosts ? { forgetAccountHosts: true } : undefined,
+    );
   };
 
   const handleSignOut = () => {
@@ -169,7 +208,7 @@ export function AccountSection({
       const issuerOrigin = getStoredAccountTokenOrigin() || accountOrigin;
       void logoutAccountSession(issuerOrigin, accountToken);
     }
-    endAccountSession(accountOrigin);
+    endAccountSession(accountOrigin, { forgetAccountHosts: true });
   };
 
   const handleAutoPairChange = (enabled: boolean) => {
@@ -186,12 +225,14 @@ export function AccountSection({
     setAccountOriginError(null);
     if (result.origin === accountOrigin) return;
     storeAccountOrigin(result.origin);
-    endAccountSession(accountOrigin);
+    endAccountSession(accountOrigin, { forgetAccountHosts: true });
     setConfiguredOrigin(result.origin);
     setAccountOriginDraft(result.origin);
   };
 
   const host = formatOriginHost(accountOrigin);
+  const normalizedAccountOrigin = normalizeAccountOrigin(accountOrigin);
+  const sessionExpired = !accountToken && expiredOrigin !== null && expiredOrigin === normalizedAccountOrigin;
 
   return (
     <section aria-labelledby="settings-account-heading">
@@ -206,11 +247,22 @@ export function AccountSection({
 
       {!accountToken ? (
         <SettingsGroup title="Sign in" bare>
+          {sessionExpired ? (
+            <div
+              role="alert"
+              data-testid="account-session-expired-notice"
+              className="mb-3 rounded-[10px] border border-status-warning-border bg-status-warning-container px-4 py-2.5 text-[12px] text-status-warning-on"
+            >
+              Your account session expired. Sign in again to sync new machines across your devices.
+            </div>
+          ) : null}
           <AccountSignIn
             key={accountOrigin}
             origin={accountOrigin}
             onSignIn={(tok, email) => {
               if (getConfiguredAccountOrigin() === accountOrigin || accountOriginProp === accountOrigin) {
+                clearAccountSessionExpired();
+                setExpiredOrigin(null);
                 setAccountToken(tok);
                 setSignedInEmail(email ?? "");
               }
