@@ -119,7 +119,7 @@ test("a machine that was asked for runs the commands when it finds no share of t
   await dispatch(jobs, lanes);
   expect(jobs.map(j => [j.state, j.ok, ranOn(j.id)])).toEqual([["done", true, ["h"]], ["done", true, ["h"]]]);
 
-  // The first host takes every shard and fails a slice, which the second one, without a share, then runs.
+  // The first host takes every shard and cannot run a slice, so the second one, left without a share, has to.
   const both = list({ os: "windows", gha: false, integration: 2 });
   const two = fleet([["host", "h1", j => j.kind === "shard"], ["host", "h2"]]);
   for (const l of two.lanes) l.share = 6;
