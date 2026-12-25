@@ -2972,7 +2972,7 @@ mod tests {
 
         // Seed a live SshForward mux into GLOBAL_RELAY_MUXES.
         let (mux, srv) = ferryx_remote_core::test_support::make_mux_pair().await;
-        let seeded = relay_mux::open_channel_with(key, || async move {
+        let seeded = relay_mux::open_lane_channel_with(MuxLane::Interactive, key, || async move {
             Ok((mux, AttachPath::SshForward.into()))
         })
         .await
@@ -3437,7 +3437,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let _ = relay_mux::open_channel_with(
+        let _ = relay_mux::open_lane_channel_with(
+            MuxLane::Interactive,
             MuxKey {
                 host_id: host_id.to_owned(),
                 generation: 1,

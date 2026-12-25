@@ -906,21 +906,8 @@ pub enum OpenChannelOutcome {
     UseLegacy,
 }
 
-pub async fn open_channel_with<F, Fut>(
-    key: MuxKey,
-    dial: F,
-) -> Result<OpenChannelOutcome, ClientError>
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<
-        Output = Result<(Arc<RelayMuxClient>, DialedVia), Result<MuxHandshakeError, ClientError>>,
-    >,
-{
-    open_channel_in(&GLOBAL_RELAY_MUXES, key, mux_enabled(), dial).await
-}
-
-/// [`open_channel_with`] on the mux of `lane`, dialed on its first use. The shared single-flight
-/// dial runs in a detached task, so one caller timing out or cancelling its wait never aborts it
+/// Opens a channel on the mux of `lane`, dialed on its first use. The shared single-flight dial
+/// runs in a detached task, so one caller timing out or cancelling its wait never aborts it
 /// for concurrent waiters or later requests.
 pub async fn open_lane_channel_with<F, Fut>(
     lane: MuxLane,
@@ -1088,8 +1075,7 @@ where
             OpenAction::Reattach(client) => client.wait_attached().await,
             OpenAction::Dial(tx, mut wait_rx) => {
                 tokio::spawn(async move {
-                    let _ =
-                        run_dial_owned(registry.clone(), key.clone(), tx, now_override, dial).await;
+                    run_dial(registry.clone(), key.clone(), tx, now_override, dial).await;
                     if let RegistryRef::Global(lane @ MuxLane::Bulk) = registry {
                         close_when_idle(lane.registry(), key).await;
                     }
@@ -1113,109 +1099,13 @@ where
     }
 }
 
-async fn open_channel_in<F, Fut>(
-    registry: &Mutex<Registry>,
-    key: MuxKey,
-    enabled: bool,
-    dial: F,
-) -> Result<OpenChannelOutcome, ClientError>
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<
-        Output = Result<(Arc<RelayMuxClient>, DialedVia), Result<MuxHandshakeError, ClientError>>,
-    >,
-{
-    open_channel_in_inner(registry, key, enabled, None, dial).await
-}
-
-#[cfg(test)]
-async fn open_channel_in_at<F, Fut>(
-    registry: &Mutex<Registry>,
-    key: MuxKey,
-    enabled: bool,
-    now: Instant,
-    dial: F,
-) -> Result<OpenChannelOutcome, ClientError>
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<
-        Output = Result<(Arc<RelayMuxClient>, DialedVia), Result<MuxHandshakeError, ClientError>>,
-    >,
-{
-    open_channel_in_inner(registry, key, enabled, Some(now), dial).await
-}
-
-async fn open_channel_in_inner<F, Fut>(
-    registry: &Mutex<Registry>,
-    key: MuxKey,
-    enabled: bool,
-    now_override: Option<Instant>,
-    dial: F,
-) -> Result<OpenChannelOutcome, ClientError>
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<
-        Output = Result<(Arc<RelayMuxClient>, DialedVia), Result<MuxHandshakeError, ClientError>>,
-    >,
-{
-    if !enabled {
-        return Ok(OpenChannelOutcome::UseLegacy);
-    }
-
-    loop {
-        let action = {
-            let mut guard = registry.lock().unwrap_or_else(|p| p.into_inner());
-            let now = now_override.unwrap_or_else(Instant::now);
-            prepare_open_action(&mut guard, &key, now)
-        };
-
-        match action {
-            OpenAction::Done(outcome) => return Ok(outcome),
-            OpenAction::Reattach(client) => client.wait_attached().await,
-            OpenAction::Dial(tx, _wait_rx) => {
-                let outcome = run_dial(registry, &key, tx, now_override, dial).await;
-                return finish_dial_outcome(outcome);
-            }
-            OpenAction::Wait(mut rx) => {
-                let _ = rx.wait_for(|v| v.is_some()).await;
-                let outcome = rx
-                    .borrow()
-                    .clone()
-                    .unwrap_or_else(|| DialOutcome::Failed(ClientError::local("HOST_UNAVAILABLE")));
-                return finish_dial_outcome(outcome);
-            }
-        }
-    }
-}
-
-struct DialCleanup<'a> {
-    registry: &'a Mutex<Registry>,
-    key: MuxKey,
-    tx: Option<watch::Sender<Option<DialOutcome>>>,
-}
-
-impl Drop for DialCleanup<'_> {
-    fn drop(&mut self) {
-        if let Some(tx) = self.tx.take() {
-            self.registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .dialing
-                .remove(&self.key);
-            let _ = tx.send(Some(DialOutcome::Failed(ClientError::local(
-                "HOST_UNAVAILABLE",
-            ))));
-        }
-    }
-}
-
-struct DialCleanupOwned {
+struct DialCleanup {
     registry: RegistryRef,
     key: MuxKey,
     tx: Option<watch::Sender<Option<DialOutcome>>>,
 }
 
-impl Drop for DialCleanupOwned {
+impl Drop for DialCleanup {
     fn drop(&mut self) {
         if let Some(tx) = self.tx.take() {
             self.registry.lock().dialing.remove(&self.key);
@@ -1304,49 +1194,18 @@ fn settle_dial_outcome(
 }
 
 async fn run_dial<F, Fut>(
-    registry: &Mutex<Registry>,
-    key: &MuxKey,
+    registry: RegistryRef,
+    key: MuxKey,
     tx: watch::Sender<Option<DialOutcome>>,
     now_override: Option<Instant>,
     dial: F,
-) -> DialOutcome
-where
+) where
     F: FnOnce() -> Fut,
     Fut: Future<
         Output = Result<(Arc<RelayMuxClient>, DialedVia), Result<MuxHandshakeError, ClientError>>,
     >,
 {
     let mut cleanup = DialCleanup {
-        registry,
-        key: key.clone(),
-        tx: Some(tx),
-    };
-    let result = dial().await;
-    let settled_at = now_override.unwrap_or_else(Instant::now);
-    let outcome = {
-        let mut reg = registry.lock().unwrap_or_else(|p| p.into_inner());
-        settle_dial_outcome(&mut reg, key, settled_at, result)
-    };
-    if let Some(tx) = cleanup.tx.take() {
-        let _ = tx.send(Some(outcome.clone()));
-    }
-    outcome
-}
-
-async fn run_dial_owned<F, Fut>(
-    registry: RegistryRef,
-    key: MuxKey,
-    tx: watch::Sender<Option<DialOutcome>>,
-    now_override: Option<Instant>,
-    dial: F,
-) -> DialOutcome
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<
-        Output = Result<(Arc<RelayMuxClient>, DialedVia), Result<MuxHandshakeError, ClientError>>,
-    >,
-{
-    let mut cleanup = DialCleanupOwned {
         registry: registry.clone(),
         key: key.clone(),
         tx: Some(tx),
@@ -1358,9 +1217,8 @@ where
         settle_dial_outcome(&mut reg, &key, settled_at, result)
     };
     if let Some(tx) = cleanup.tx.take() {
-        let _ = tx.send(Some(outcome.clone()));
+        let _ = tx.send(Some(outcome));
     }
-    outcome
 }
 
 fn finish_dial_outcome(outcome: DialOutcome) -> Result<OpenChannelOutcome, ClientError> {

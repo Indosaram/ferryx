@@ -261,8 +261,17 @@ async fn open_channel(
     key: &MuxKey,
     host: &Arc<FakeHost>,
 ) -> Result<OpenChannelOutcome, ClientError> {
-    relay_mux::open_channel_with(key.clone(), || {
-        relay_mux::dial_mux(key, Arc::clone(host), true, deadline())
+    open_lane_channel(MuxLane::Interactive, key, host).await
+}
+
+async fn open_lane_channel(
+    lane: MuxLane,
+    key: &MuxKey,
+    host: &Arc<FakeHost>,
+) -> Result<OpenChannelOutcome, ClientError> {
+    let (dial_key, dial_host) = (key.clone(), Arc::clone(host));
+    relay_mux::open_lane_channel_with(lane, key.clone(), move || async move {
+        relay_mux::dial_mux(&dial_key, dial_host, true, deadline()).await
     })
     .await
 }
@@ -558,11 +567,7 @@ async fn a_moved_home_takes_new_channels_while_the_old_mux_keeps_its_own() {
 }
 
 async fn open_on(lane: MuxLane, key: &MuxKey, host: &Arc<FakeHost>) -> (RelayMuxStream, bool) {
-    let (dial_key, dial_host) = (key.clone(), Arc::clone(host));
-    let opened = relay_mux::open_lane_channel_with(lane, key.clone(), move || async move {
-        relay_mux::dial_mux(&dial_key, dial_host, true, deadline()).await
-    })
-    .await;
+    let opened = open_lane_channel(lane, key, host).await;
     let Ok(OpenChannelOutcome::Stream { stream, reused, .. }) = opened else {
         panic!("expected a channel");
     };
