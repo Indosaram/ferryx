@@ -32,7 +32,12 @@ async fn all_local_git_boundaries_reject_remote_namespace_even_without_loaded_me
     let listed = cmd_worktree_list(app.handle().clone(), app.state(), id.clone())
         .await
         .unwrap_err();
-    assert_eq!(listed.code, IpcErrorCode::WorkspaceNotFound, "{}", listed.message);
+    assert_eq!(
+        listed.code,
+        IpcErrorCode::WorkspaceNotFound,
+        "{}",
+        listed.message
+    );
     assert_eq!(
         cmd_project_refs(
             app.state(),
