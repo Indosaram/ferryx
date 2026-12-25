@@ -112,6 +112,23 @@ type ProcessKillTarget = {
   readonly process: ProcessResourceInfo;
 };
 
+/**
+ * These hosts answer the same way until someone updates or re-adds them, so ask less often, but keep
+ * asking: the panel recovers on its own once they do.
+ */
+function awaitsUserFix(result: PairedResourceResult | PairedProcessListResult): boolean {
+  return result.status === "update-required" || result.status === "repair-required";
+}
+
+/** Keeps Tab and Shift+Tab inside a confirmation: focus wraps around its enabled buttons. */
+function wrapTabWithin(event: KeyboardEvent, container: HTMLElement) {
+  const buttons = Array.from(container.querySelectorAll<HTMLButtonElement>("button:not([disabled])"));
+  const index = buttons.findIndex((button) => button === document.activeElement);
+  const next = event.shiftKey ? (index <= 0 ? buttons.length - 1 : index - 1) : (index + 1) % buttons.length;
+  event.preventDefault();
+  (buttons[next] ?? container).focus();
+}
+
 type MachineEntry = {
   readonly machineKey: string;
   readonly title: string;
@@ -774,12 +791,7 @@ const MachineSection = memo(function MachineSection({
         if (!cancelled) setHostProcessesLoading(false);
       }
       if (cancelled || isHidden()) return;
-      if (
-        result &&
-        (result.status === "update-required" ||
-          result.status === "repair-required" ||
-          result.status === "unsupported")
-      ) {
+      if (result?.status === "unsupported") {
         stopped = true;
         return;
       }
@@ -787,7 +799,7 @@ const MachineSection = memo(function MachineSection({
       timer = window.setTimeout(() => {
         timer = undefined;
         void poll();
-      }, intervalMs);
+      }, result && awaitsUserFix(result) ? SSH_RESOURCE_SAMPLE_INTERVAL_MS : intervalMs);
     };
     const onVisibilityChange = () => {
       if (cancelled || stopped) return;
@@ -836,40 +848,32 @@ const MachineSection = memo(function MachineSection({
     const poll = async () => {
       if (cancelled || stopped || inFlight || isHidden()) return;
       inFlight = true;
-      let shouldStop = false;
+      let results: PairedProcessListResult[] = [];
       try {
         const entries = await Promise.all(
           sessionIds.map(async (sid) => [sid, await sampleProcessesOnce(sid)] as const),
         );
         if (cancelled) return;
+        results = entries.map(([, result]) => result);
         setSessionProcesses((prev) => {
           const next = { ...prev };
           for (const [sid, res] of entries) next[sid] = res;
           return next;
         });
-        if (
-          entries.every(
-            ([, res]) =>
-              res.status === "update-required" ||
-              res.status === "repair-required" ||
-              res.status === "unsupported",
-          )
-        ) {
-          shouldStop = true;
-        }
       } finally {
         inFlight = false;
       }
       if (cancelled || isHidden()) return;
-      if (shouldStop) {
+      if (results.every((result) => result.status === "unsupported")) {
         stopped = true;
         return;
       }
+      const waiting = results.every((result) => result.status === "unsupported" || awaitsUserFix(result));
       clear();
       timer = window.setTimeout(() => {
         timer = undefined;
         void poll();
-      }, RESOURCE_SAMPLE_INTERVAL_MS);
+      }, waiting ? SSH_RESOURCE_SAMPLE_INTERVAL_MS : RESOURCE_SAMPLE_INTERVAL_MS);
     };
     const onVisibilityChange = () => {
       if (cancelled || stopped) return;
@@ -1734,6 +1738,10 @@ export function SystemResourcesDialog({
   const killingProcessRef = useRef(false);
   const killCancelRef = useRef<HTMLButtonElement>(null);
   const processKillCancelRef = useRef<HTMLButtonElement>(null);
+  /** The open kill confirmation, session or process. */
+  const confirmRef = useRef<HTMLDivElement>(null);
+  /** What asked for the confirmation; focus returns there when it closes. */
+  const confirmOpenerRef = useRef<HTMLElement | null>(null);
   const localReqIdRef = useRef(0);
   const pairedReqIdRef = useRef<Map<string, number>>(new Map());
   const sshReqIdRef = useRef<Map<string, number>>(new Map());
@@ -1930,7 +1938,6 @@ export function SystemResourcesDialog({
     let cancelled = false;
     const timers = new Map<string, number>();
     const inFlight = new Set<string>();
-    const stoppedHosts = new Set<string>();
     const isHidden = () => typeof document !== "undefined" && document.hidden;
     const targets = pairedSampleKey.split("\n").map((entry) => {
       const [hostId, generation] = entry.split("\u0000");
@@ -1941,7 +1948,7 @@ export function SystemResourcesDialog({
       timers.clear();
     };
     const sample = async (target: { hostId: string; generation: string }) => {
-      if (cancelled || stoppedHosts.has(target.hostId) || inFlight.has(target.hostId) || isHidden()) return;
+      if (cancelled || inFlight.has(target.hostId) || isHidden()) return;
       inFlight.add(target.hostId);
       const reqId = nextPairedReqId(target.hostId);
       let result: PairedResourceResult | null = null;
@@ -1953,10 +1960,7 @@ export function SystemResourcesDialog({
         inFlight.delete(target.hostId);
       }
       if (cancelled || isHidden()) return;
-      if (result && (result.status === "update-required" || result.status === "repair-required")) {
-        stoppedHosts.add(target.hostId);
-        return;
-      }
+      const intervalMs = result && awaitsUserFix(result) ? SSH_RESOURCE_SAMPLE_INTERVAL_MS : RESOURCE_SAMPLE_INTERVAL_MS;
       const existing = timers.get(target.hostId);
       if (existing !== undefined) window.clearTimeout(existing);
       timers.set(
@@ -1964,7 +1968,7 @@ export function SystemResourcesDialog({
         window.setTimeout(() => {
           timers.delete(target.hostId);
           void sample(target);
-        }, RESOURCE_SAMPLE_INTERVAL_MS),
+        }, intervalMs),
       );
     };
     const onVisibilityChange = () => {
@@ -1974,7 +1978,7 @@ export function SystemResourcesDialog({
         return;
       }
       targets.forEach((target) => {
-        if (!stoppedHosts.has(target.hostId) && !timers.has(target.hostId) && !inFlight.has(target.hostId)) {
+        if (!timers.has(target.hostId) && !inFlight.has(target.hostId)) {
           void sample(target);
         }
       });
@@ -2164,16 +2168,36 @@ export function SystemResourcesDialog({
     });
   }, []);
 
-  const handleRequestKill = useCallback((session: SessionResourceUsage) => {
-    setKillError(null);
-    setKillTarget(session);
+  const rememberConfirmOpener = useCallback(() => {
+    const active = document.activeElement;
+    confirmOpenerRef.current =
+      active instanceof HTMLElement && dialogRef.current?.contains(active) ? active : null;
   }, []);
 
+  const handleRequestKill = useCallback((session: SessionResourceUsage) => {
+    if (killingRef.current || killingProcessRef.current) return;
+    rememberConfirmOpener();
+    setKillError(null);
+    setKillTarget(session);
+  }, [rememberConfirmOpener]);
+
   const handleRequestKillProcess = useCallback((target: ProcessKillTarget) => {
-    if (target.process.protected) return;
+    if (target.process.protected || killingRef.current || killingProcessRef.current) return;
+    rememberConfirmOpener();
     setProcessKillError(null);
     setProcessKillTarget(target);
-  }, []);
+  }, [rememberConfirmOpener]);
+
+  const confirming = killTarget !== null || processKillTarget !== null;
+  useEffect(() => {
+    if (!confirming) return;
+    return () => {
+      const opener = confirmOpenerRef.current;
+      confirmOpenerRef.current = null;
+      if (opener?.isConnected) opener.focus();
+      else dialogRef.current?.focus();
+    };
+  }, [confirming]);
 
   useEffect(() => {
     if (killTarget) killCancelRef.current?.focus();
@@ -2200,6 +2224,8 @@ export function SystemResourcesDialog({
         throw { code: "HOST_UNAVAILABLE", message: "Host target unavailable." };
       }
       if (!alive.current) return;
+      // The killed row is about to leave the list, so focus goes to the dialog instead.
+      confirmOpenerRef.current = null;
       setProcessKillTarget(null);
       setProcessRefreshNonce((prev) => ({
         ...prev,
@@ -2236,6 +2262,7 @@ export function SystemResourcesDialog({
     try {
       await killSession(killTarget.sessionId);
       if (!alive.current) return;
+      confirmOpenerRef.current = null;
       setKillTarget(null);
       void refresh();
     } catch (cause) {
@@ -2248,6 +2275,10 @@ export function SystemResourcesDialog({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Tab" && confirmRef.current) {
+        wrapTabWithin(event, confirmRef.current);
+        return;
+      }
       if (event.key !== "Escape") return;
       if (processKillTarget) {
         event.preventDefault();
@@ -2470,9 +2501,10 @@ export function SystemResourcesDialog({
         aria-modal="true"
         aria-label="System resources"
         data-testid="system-resources-dialog"
+        tabIndex={-1}
         className={floatingSurface(
           cn(
-            "relative flex h-[82vh] max-h-[760px] w-full max-w-5xl flex-col overflow-hidden rounded-xl motion-reduce:animate-none",
+            "relative flex outline-none h-[82vh] max-h-[760px] w-full max-w-5xl flex-col overflow-hidden rounded-xl motion-reduce:animate-none",
             closing
               ? "animate-out fade-out-0 zoom-out-[0.96] fill-mode-forwards duration-quick ease-out-expo"
               : "animate-in fade-in-0 zoom-in-[0.96] duration-base ease-out-expo",
@@ -2765,10 +2797,12 @@ export function SystemResourcesDialog({
         {killTarget ? (
           <div className="absolute inset-0 z-10 flex items-center justify-center bg-black/50 p-6">
             <div
+              ref={confirmRef}
               role="alertdialog"
               aria-modal="true"
               aria-label="Kill session"
-              className={floatingSurface("w-full max-w-sm rounded-xl p-4")}
+              tabIndex={-1}
+              className={floatingSurface("w-full max-w-sm rounded-xl p-4 outline-none")}
             >
               <h2 className="truncate text-sm font-semibold text-foreground">
                 Kill{" "}
@@ -2807,10 +2841,12 @@ export function SystemResourcesDialog({
         {processKillTarget ? (
           <div className="absolute inset-0 z-10 flex items-center justify-center bg-black/50 p-6">
             <div
+              ref={confirmRef}
               role="alertdialog"
               aria-modal="true"
               aria-label="Kill process"
-              className={floatingSurface("w-full max-w-sm rounded-xl p-4")}
+              tabIndex={-1}
+              className={floatingSurface("w-full max-w-sm rounded-xl p-4 outline-none")}
             >
               <h2 className="truncate text-sm font-semibold text-foreground">
                 Kill {displaySafeText(processKillTarget.process.name) || `pid-${processKillTarget.process.pid}`} (PID {processKillTarget.process.pid})?

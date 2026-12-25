@@ -620,16 +620,19 @@ pub fn write_theme_settings_in(
     atomic_write(settings_path, &payload)
 }
 
+/// Extension and MIME type of each background format, in lookup order.
+const BACKGROUND_FORMATS: [(&str, &str); 4] = [
+    ("jpg", "image/jpeg"),
+    ("jpeg", "image/jpeg"),
+    ("png", "image/png"),
+    ("webp", "image/webp"),
+];
+
 pub fn find_theme_background_in(themes_dir: &Path, theme_id: &str) -> Option<ThemeBackgroundAsset> {
     if !is_valid_theme_id(theme_id) {
         return None;
     }
-    for (ext, mime) in [
-        ("jpg", "image/jpeg"),
-        ("jpeg", "image/jpeg"),
-        ("png", "image/png"),
-        ("webp", "image/webp"),
-    ] {
+    for (ext, mime) in BACKGROUND_FORMATS {
         let candidate = themes_dir.join(format!("{theme_id}.{ext}"));
         let Ok(meta) = fs::metadata(&candidate) else {
             continue;
@@ -729,6 +732,38 @@ pub fn read_published_themes_in(
     }
 }
 
+/// Whether both paths name one existing file, also through a relative or symlinked spelling.
+/// Paths that cannot be resolved are different files unless they are spelled the same.
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    a == b || matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Removes the theme's backgrounds in every format but `kept_ext`; lookup returns the first
+/// format it finds, so an earlier publish's image would otherwise keep being served.
+fn remove_other_backgrounds_in(
+    themes_dir: &Path,
+    theme_id: &str,
+    kept_ext: &str,
+) -> Result<(), String> {
+    for (ext, _) in BACKGROUND_FORMATS {
+        if ext == kept_ext {
+            continue;
+        }
+        let stale = themes_dir.join(format!("{theme_id}.{ext}"));
+        match fs::remove_file(&stale) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "Failed to remove old background image {}: {e}",
+                    stale.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn set_environment_theme_in(
     themes_dir: &Path,
     settings_path: &Path,
@@ -805,7 +840,7 @@ pub fn set_environment_theme_in(
                 if let Some(bg) = find_theme_background_in(src_dir, src_stem) {
                     if let Some(ext) = bg.path.extension().and_then(|e| e.to_str()) {
                         let bg_dest = themes_dir.join(format!("{theme_id}.{ext}"));
-                        if bg_dest != bg.path {
+                        if !is_same_file(&bg_dest, &bg.path) {
                             let bg_bytes = fs::read(&bg.path).map_err(|e| {
                                 format!(
                                     "Failed to read background image {}: {e}",
@@ -813,6 +848,7 @@ pub fn set_environment_theme_in(
                                 )
                             })?;
                             atomic_write(&bg_dest, &bg_bytes)?;
+                            remove_other_backgrounds_in(themes_dir, &theme_id, ext)?;
                         }
                     }
                 }
@@ -1092,6 +1128,60 @@ mod tests {
             "variants": {"light": {}}
         });
         assert!(cli_publish(dir.path(), &empty_variant).is_err());
+    }
+
+    #[test]
+    fn republishing_with_another_background_format_replaces_the_old_image() {
+        let dir = tempdir().unwrap();
+        let themes_dir = dir.path().join("themes");
+        let settings_path = dir.path().join("theme-settings.json");
+        let src_json = dir.path().join("inkgrid.json");
+        fs::write(
+            &src_json,
+            r##"{"version":1,"name":"Inkgrid","appearance":"dark","colors":{"canvas":"#111318","accent":"#5e6ad2"}}"##,
+        )
+        .unwrap();
+        let publish = |path: &Path| {
+            set_environment_theme_in(
+                &themes_dir,
+                &settings_path,
+                Some(path.to_str().unwrap()),
+                None,
+            )
+            .expect("publish")
+        };
+
+        let old_bg = dir.path().join("inkgrid.jpg");
+        fs::write(&old_bg, b"old jpg").unwrap();
+        publish(&src_json);
+
+        fs::remove_file(&old_bg).unwrap();
+        let new_bg = dir.path().join("inkgrid.webp");
+        fs::write(&new_bg, b"new webp").unwrap();
+        publish(&src_json);
+        let (bytes, mime, _rev) = read_theme_background_bytes_in(&themes_dir, "inkgrid").unwrap();
+        assert_eq!((bytes.as_slice(), mime), (&b"new webp"[..], "image/webp"));
+        assert!(!themes_dir.join("inkgrid.jpg").exists());
+
+        // JSON alone keeps the wallpaper.
+        fs::remove_file(&new_bg).unwrap();
+        assert!(publish(&src_json).themes[0].has_background);
+
+        // Publishing a file already in the themes directory deletes nothing.
+        fs::write(themes_dir.join("inkgrid.png"), b"added png").unwrap();
+        for target in ["inkgrid.json", "../themes/inkgrid.json"] {
+            publish(&themes_dir.join(target));
+            assert!(themes_dir.join("inkgrid.png").exists(), "{target}");
+            assert!(themes_dir.join("inkgrid.webp").exists(), "{target}");
+        }
+    }
+
+    #[test]
+    fn unresolvable_paths_are_not_the_same_file() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("missing.png");
+        assert!(!is_same_file(&missing, &dir.path().join("other.png")));
+        assert!(is_same_file(&missing, &missing));
     }
 
     const MOON_HAZE: &str = r####"{

@@ -1,15 +1,7 @@
-import type { PersistedWorkspaceSession, RegisteredProject, Worktree } from "./types";
+import type { RegisteredProject, Worktree } from "./types";
 
 export const DEMO_WORKSPACE_ID = "ferryx-demo";
 export const DEMO_REPO_ROOT = "/demo/ferryx-demo";
-
-export type DemoStorageAdapter = {
-  getItem: (key: string) => string | null;
-  setItem: (key: string, value: string) => void;
-  removeItem: (key: string) => void;
-  clear: () => void;
-  keys: () => string[];
-};
 
 export type DemoAgentPane = {
   id: string;
@@ -33,18 +25,6 @@ export type DemoWorkspaceFixture = {
   worktrees: Worktree[];
   panes: DemoAgentPane[];
   previewTab: DemoPreviewTab;
-  session: PersistedWorkspaceSession;
-};
-
-export type DemoWorkspaceServices = {
-  readonly isDemo: true;
-  readonly storage: DemoStorageAdapter;
-  readonly listWorktrees: (workspaceId: string) => Promise<Worktree[]>;
-  readonly saveSession: (session: PersistedWorkspaceSession) => Promise<void>;
-  readonly loadSession: () => Promise<PersistedWorkspaceSession>;
-  readonly clearSession: () => Promise<void>;
-  readonly getPersistedSessionSnapshot: () => PersistedWorkspaceSession;
-  readonly getWriteCount: () => number;
 };
 
 /**
@@ -55,26 +35,6 @@ export function isDemoModeSearch(search: string | null | undefined): boolean {
   const params = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
   const raw = params.get("demo")?.trim().toLowerCase();
   return raw === "1" || raw === "true";
-}
-
-/**
- * Creates an isolated in-memory storage adapter so `--demo` never mutates real `localStorage` keys.
- */
-export function createInMemoryDemoStorage(): DemoStorageAdapter {
-  const store = new Map<string, string>();
-  return {
-    getItem: (key) => store.get(key) ?? null,
-    setItem: (key, value) => {
-      store.set(key, String(value));
-    },
-    removeItem: (key) => {
-      store.delete(key);
-    },
-    clear: () => {
-      store.clear();
-    },
-    keys: () => Array.from(store.keys()),
-  };
 }
 
 /**
@@ -153,68 +113,5 @@ export function createDemoWorkspaceFixture(): DemoWorkspaceFixture {
     worktreeSlug: "wt-auth-refactor",
   };
 
-  const session: PersistedWorkspaceSession = {
-    version: 3,
-    timestamp: 0,
-    activeWorkspaceId: DEMO_WORKSPACE_ID,
-    workspaces: {
-      [DEMO_WORKSPACE_ID]: {
-        workspaceId: DEMO_WORKSPACE_ID,
-        repoRoot: DEMO_REPO_ROOT,
-        worktrees: worktrees.map((wt) => wt.path),
-        layout: {
-          groups: [{ id: "demo-group-1", tabIds: ["demo-tab-agents", previewTab.id] }],
-          activeGroupId: "demo-group-1",
-          tabs: [
-            {
-              id: "demo-tab-agents",
-              label: "Parallel Agents",
-              kind: "terminal",
-              worktreePath: worktrees[0].path,
-            },
-            {
-              id: previewTab.id,
-              label: previewTab.title,
-              kind: "browser",
-              url: previewTab.url,
-              worktreePath: worktrees[0].path,
-            },
-          ],
-        },
-      } as unknown as PersistedWorkspaceSession["workspaces"][string],
-    },
-  };
-
-  return { workspace, worktrees, panes, previewTab, session };
-}
-
-/**
- * Self-contained in-memory workspace services for isolated `--demo` mode.
- * All session persistence calls are safe in-memory no-ops and never touch disk,
- * `localStorage`, or a running user daemon.
- */
-export function createDemoWorkspaceServices(
-  fixture: DemoWorkspaceFixture = createDemoWorkspaceFixture(),
-): DemoWorkspaceServices {
-  const storage = createInMemoryDemoStorage();
-  let currentSession: PersistedWorkspaceSession = structuredClone(fixture.session);
-  let writeCount = 0;
-
-  return {
-    isDemo: true,
-    storage,
-    listWorktrees: async (workspaceId: string) =>
-      workspaceId === DEMO_WORKSPACE_ID ? fixture.worktrees.map((wt) => ({ ...wt })) : [],
-    saveSession: async (session: PersistedWorkspaceSession) => {
-      writeCount += 1;
-      currentSession = structuredClone(session);
-    },
-    loadSession: async () => structuredClone(currentSession),
-    clearSession: async () => {
-      writeCount += 1;
-      currentSession = structuredClone(fixture.session);
-    },
-    getPersistedSessionSnapshot: () => structuredClone(currentSession),
-    getWriteCount: () => writeCount,
-  };
+  return { workspace, worktrees, panes, previewTab };
 }

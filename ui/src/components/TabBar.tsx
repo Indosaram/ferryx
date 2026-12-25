@@ -10,7 +10,6 @@ import {
   accountProviderOf,
   formatAccountMenuLabel,
   useAgentAccountProfiles,
-  writeLastUsedAccount,
   type AgentAccountProfile,
 } from "../lib/agentAccounts";
 import { resolveAgentLogo } from "../lib/agentIcon";
@@ -507,10 +506,7 @@ export function TabBar({
               label: formatAccountMenuLabel(base, profile, nowMs),
               icon: `agent:${agent.name}`,
             });
-            actions[id] = () => {
-              writeLastUsedAccount(provider, profile.id);
-              onLaunchAgent(agent, profile.id);
-            };
+            actions[id] = () => onLaunchAgent(agent, profile.id);
           }
         }
         if (accountItems.length > 0) {

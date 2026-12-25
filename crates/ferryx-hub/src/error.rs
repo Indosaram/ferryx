@@ -19,6 +19,9 @@ pub enum HubError {
         code: u64,
         detail: String,
     },
+    /// A chat request that certainly posted nothing: it never left, or the platform refused it.
+    #[error("{0}")]
+    Unsent(String),
     #[error("Slack attachment was not shared: {0}")]
     SlackNotShared(String),
     #[error(transparent)]
@@ -53,6 +56,10 @@ pub enum HubError {
     /// An agent harness call that failed; `code` is its stable wire code.
     #[error("{code}: {message}")]
     Agent { code: &'static str, message: String },
+    /// A turn from an untrusted trigger (an inbound webhook) refused because its harness cannot be
+    /// held to supervised access; wire code `PERMISSION_UNENFORCED`.
+    #[error("harness {0} cannot be held to supervised access, so it takes no webhook turns")]
+    PermissionUnenforced(String),
 }
 
 pub type Result<T> = std::result::Result<T, HubError>;
@@ -125,6 +132,18 @@ impl HubError {
         }
     }
 
+    /// Whether a failed chat post certainly left nothing in the chat, so posting it again cannot
+    /// duplicate it. False when the outcome is unknown (a timeout, an unreadable answer, which
+    /// Telegram's client reports as a refusal with the HTTP status).
+    pub fn certainly_unsent(&self) -> bool {
+        match self {
+            Self::Unsent(_) | Self::SlackRejected { .. } => true,
+            Self::TelegramRefused { code, .. } => (400..500).contains(code),
+            Self::DiscordRefused { status, .. } => (400..500).contains(status),
+            _ => false,
+        }
+    }
+
     /// The stable wire code of a typed refusal; `None` for every other failure.
     pub fn code(&self) -> Option<&'static str> {
         match self {
@@ -132,6 +151,7 @@ impl HubError {
             Self::MemoryTooLarge(_) => Some(crate::sync::MEMORY_TOO_LARGE),
             Self::HarnessInUse(_) => Some("HARNESS_IN_USE"),
             Self::Agent { code, .. } => Some(code),
+            Self::PermissionUnenforced(_) => Some("PERMISSION_UNENFORCED"),
             _ => None,
         }
     }

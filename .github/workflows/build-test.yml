@@ -346,12 +346,13 @@ jobs:
           secret-access-key: ${{ secrets.SCCACHE_S3_SECRET_ACCESS_KEY }}
           endpoint: ${{ vars.SCCACHE_S3_ENDPOINT }}
 
-      # The other two features are test seams for the app crate; test-env-isolation hides the hub
-      # env file that the integration tests here write and read.
+      # Every feature the app ships. The two left out, telegram-stub-api and test-env-isolation, are
+      # test seams for the app crate; test-env-isolation hides the hub env file that the integration
+      # tests here write and read.
       - name: Test the supervisor hub
         run: >-
           cargo test --manifest-path crates/ferryx-hub/Cargo.toml --no-fail-fast --lib --tests
-          --features hub-slack,hub-discord,hub-voice,hub-telegram
+          --features hub-slack,hub-discord,hub-voice,hub-telegram,hub-mcp-client
 
   # =========================================================================
   # LEGACY MATRIX: MANUAL DISPATCH ONLY
@@ -661,6 +662,12 @@ jobs:
       - name: Fetch FFmpeg SDK (remote-desktop)
         run: bun scripts/fetch-ffmpeg.mjs --target ${{ matrix.target }}
 
+      # Refusals of the attestation signing script; needs no certificate, WDK or Partner Center.
+      - name: Test the Windows mic signing refusals
+        if: matrix.os_name == 'windows'
+        shell: cmd
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\drivers\test-sign-windows-mic.ps1
+
       - name: Cargo Check
         run: cargo check --manifest-path src-tauri/Cargo.toml --features server --target ${{ matrix.target }}
 
@@ -783,7 +790,7 @@ jobs:
       - name: Cargo Test (host-dependent suites excluded)
         if: matrix.os_name == 'linux'
         # The trace_export_* tests in this run write NDJSON traces of the real daemon
-        # decisions; the verify-tla-specs job checks them against the TLA+ trace specs.
+        # decisions; the verify-src-tauri-traces job checks them against the TLA+ trace specs.
         env:
           FERRYX_TRACE_OUT_DIR: ${{ runner.temp }}/ferryx-traces
         run: |
@@ -838,7 +845,7 @@ jobs:
         run: bun run --cwd ui src/remote/gridFrameSeam.check.ts
 
       - name: Upload src-tauri NDJSON traces
-        if: matrix.os_name == 'linux'
+        if: ${{ !cancelled() && matrix.os_name == 'linux' }}
         uses: actions/upload-artifact@v4
         with:
           name: src-tauri-traces
@@ -852,9 +859,6 @@ jobs:
   verify-tla-specs:
     name: Verify TLA+ Specs & Traces
     runs-on: ubuntu-latest
-    # src-tauri traces need the Ghostty submodule, Zig and the FFmpeg SDK, which only the
-    # Linux rust-check leg sets up; it exports them and this job validates them.
-    needs: rust-check
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -881,16 +885,10 @@ jobs:
             ./crates/ferryx-notify -> target
 
       - name: Run TLC runner self-tests
-        run: bun test specs/tests/run-tlc.test.mjs
+        run: bun test specs/tests/run-tlc.test.mjs specs/tests/verify-rejected-traces.test.mjs
 
       - name: Check all TLA+ model specs
         run: bun scripts/run-tlc.mjs --all
-
-      - name: Download src-tauri NDJSON traces
-        uses: actions/download-artifact@v4
-        with:
-          name: src-tauri-traces
-          path: /tmp/ferryx-traces
 
       - name: Export Rust NDJSON traces
         env:
@@ -903,6 +901,7 @@ jobs:
         run: |
           bun specs/tests/agent-state-mutants.mjs
           bun specs/tests/attention-lifecycle-mutants.mjs
+          bun specs/tests/browser-mutants.mjs
 
       - name: Validate positive NDJSON traces against TLA+ trace specs
         run: |
@@ -912,39 +911,13 @@ jobs:
           bun scripts/run-tlc.mjs --trace DaemonHandoverTrace $T/handover_rollback.ndjson
           bun scripts/run-tlc.mjs --trace SessionReplayGapTrace $T/session_replay_gap.valid.ndjson
           bun scripts/run-tlc.mjs --trace RemoteDesktopLockTrace $T/remote_desktop_lock.valid.ndjson
-          for t in agent_state.valid agent_state.hub agent_state.ingress; do
-            bun scripts/run-tlc.mjs --trace AgentStateTrace "$T/$t.ndjson"
-          done
+          bun scripts/run-tlc.mjs --trace AgentStateTrace $T/agent_state.valid.ndjson
           bun scripts/run-tlc.mjs --trace AttentionLifecycleTrace $T/attention_lifecycle.valid.ndjson
 
-      # Each mutated trace must be rejected as an invariant violation (TLC exit 12), and on
-      # the invariant it was written to break; "-" accepts any violated invariant. "~Name" is a
-      # temporal property instead (TLC exit 13): the spec cannot follow the trace to its end.
+      # What each row expects is described in the script.
       - name: Verify negative NDJSON traces are rejected
         run: |
-          set -u
-          T=/tmp/ferryx-traces
-          fail=0
-          while read -r spec trace invariant; do
-            [ -z "$spec" ] && continue
-            echo "Expecting rejection: $spec <- $trace ($invariant)"
-            case "$invariant" in
-              -) want=12 text="is violated" ;;
-              "~"*) want=13 text="Temporal property ${invariant#?} was violated" ;;
-              *) want=12 text="Invariant $invariant is violated" ;;
-            esac
-            out="$(bun scripts/run-tlc.mjs --trace "$spec" "$T/$trace" 2>&1)"
-            code=$?
-            if [ "$code" -ne "$want" ]; then
-              echo "$out" | tail -20
-              echo "ERROR: expected TLC exit $want (violation), got $code: $spec <- $trace" >&2
-              fail=1
-            elif ! printf '%s\n' "$out" | grep -qF "$text"; then
-              echo "$out" | grep -i violated
-              echo "ERROR: $trace was not rejected by $invariant" >&2
-              fail=1
-            fi
-          done <<'PAIRS'
+          bash scripts/verify-rejected-traces.sh /tmp/ferryx-traces <<'PAIRS'
           DaemonHandoverTrace invalid_active_to_retired.ndjson ~EventuallyFinished
           SessionReplayGapTrace session_replay_gap.negative.ndjson -
           RemoteDesktopLockTrace remote_desktop_lock.negative.ndjson -
@@ -955,17 +928,58 @@ jobs:
           AgentStateTrace agent_state.negative_discovery_live.ndjson DiscoveryKeepsLiveIdentity
           AgentStateTrace agent_state.negative_other_sighting.ndjson OtherSightingKeepsLiveReport
           AgentStateTrace agent_state.negative_report_after_reset.ndjson ReportAlwaysApplies
-          AgentStateTrace agent_state.hub.negative.ndjson ProtocolNeverOverridesAgent
-          AgentStateTrace agent_state.hub.negative_manual_reset.ndjson ManualResetReleases
           AttentionLifecycleTrace attention_lifecycle.negative.NoDuplicateAlertPerEpisode.ndjson NoDuplicateAlertPerEpisode
           AttentionLifecycleTrace attention_lifecycle.negative.NoBellSilencingAgentWhenBellOff.ndjson NoBellSilencingAgentWhenBellOff
           AttentionLifecycleTrace attention_lifecycle.negative.NoAutoAckWhenUnfocused.ndjson NoAutoAckWhenUnfocused
           AttentionLifecycleTrace attention_lifecycle.negative.NoStaleBannerAfterAck.ndjson NoStaleBannerAfterAck
           AttentionLifecycleTrace attention_lifecycle.negative.BadgeMatchesSnapshot.ndjson BadgeMatchesSnapshot
           AttentionLifecycleTrace attention_lifecycle.negative.CaptureGuardSuppressesAllPushKinds.ndjson CaptureGuardSuppressesAllPushKinds
+          AttentionLifecycleTrace attention_lifecycle.negative.SessionMatchesModel.ndjson SessionMatchesModel
           PAIRS
-          [ "$fail" -eq 0 ] || exit 1
-          echo "All negative traces rejected as expected."
+
+  # The traces the app crate exports need the Ghostty submodule, Zig and the FFmpeg SDK, which only
+  # the Linux rust-check leg sets up; it uploads them and this job validates them. It runs even when
+  # a rust-check leg failed: the traces are exported whether or not other tests pass.
+  verify-src-tauri-traces:
+    name: Verify src-tauri Traces (TLA+)
+    runs-on: ubuntu-latest
+    needs: rust-check
+    if: ${{ !cancelled() }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Download src-tauri NDJSON traces
+        uses: actions/download-artifact@v4
+        with:
+          name: src-tauri-traces
+          path: /tmp/ferryx-traces
+
+      - name: Validate positive NDJSON traces against TLA+ trace specs
+        run: |
+          set -eu
+          T=/tmp/ferryx-traces
+          bun scripts/run-tlc.mjs --trace AgentStateTrace $T/agent_state.hub.ndjson
+          bun scripts/run-tlc.mjs --trace AgentStateTrace $T/agent_state.ingress.ndjson
+
+      # What each row expects is described in the script.
+      - name: Verify negative NDJSON traces are rejected
+        run: |
+          bash scripts/verify-rejected-traces.sh /tmp/ferryx-traces <<'PAIRS'
+          AgentStateTrace agent_state.hub.negative.ndjson ProtocolNeverOverridesAgent
+          AgentStateTrace agent_state.hub.negative_manual_reset.ndjson ManualResetReleases
+          PAIRS
 
   # =========================================================================
   # 4. KANI BOUNDED MODEL CHECKING (ferryx-core)

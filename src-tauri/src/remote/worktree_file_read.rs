@@ -425,30 +425,6 @@ pub(crate) fn is_pure_relative(input: &str) -> bool {
         .any(|component| matches!(component, Component::Prefix(_) | Component::RootDir))
 }
 
-/// Whether a failed relative read against the session root may legitimately succeed when
-/// anchored at the shell's live working directory inside that root.
-///
-/// Only pure relative paths (no root dir or Windows drive prefix) qualify, and an
-/// `OutsideWorktree` failure only qualifies when the input contains `..` (so `../a.rs`
-/// from a subdirectory can resolve inside the root, whereas an escaping symlink like
-/// `passwd` keeps its `403 FILE_OUTSIDE_WORKTREE` refusal instead of turning into `404`).
-pub(crate) fn can_retry_from_live_cwd(input: &str, err: WorktreeFileReadError) -> bool {
-    let path = comparable(Path::new(input));
-    let mut has_parent = false;
-    for component in path.components() {
-        match component {
-            Component::Prefix(_) | Component::RootDir => return false,
-            Component::ParentDir => has_parent = true,
-            Component::CurDir | Component::Normal(_) => {}
-        }
-    }
-    match err {
-        WorktreeFileReadError::NotFound => true,
-        WorktreeFileReadError::OutsideWorktree => has_parent,
-        _ => false,
-    }
-}
-
 /// Root-relative `/`-separated path for a canonical file already proven inside `canonical_root`.
 fn relative_slash_path(canonical: &Path, canonical_root: &Path) -> Option<String> {
     if !path_starts_with(canonical, canonical_root) {

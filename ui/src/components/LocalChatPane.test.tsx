@@ -38,6 +38,13 @@ it("uses the activity registry before asynchronous provider discovery fills the 
   }) }));
 });
 
+it("forwards the agent's activity, which the terminal lifecycle does not carry", async () => {
+  render(<LocalChatPane tabId="tab" leafId="leaf" active visible agentType="claude" activityState="done"
+    onShowTerminal={vi.fn()} session={paneSession} />);
+  await screen.findByText("claude");
+  expect(api.pane).toHaveBeenLastCalledWith(expect.objectContaining({ activityState: "done" }));
+});
+
 it("wires the desktop lane's file staging from the paired-paste capability", async () => {
   render(<LocalChatPane tabId="tab" leafId="leaf" active visible agentType="claude" onShowTerminal={vi.fn()}
     session={paneSession} />);

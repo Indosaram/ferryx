@@ -7,6 +7,7 @@ import { LINE_WINDOW_ROW_ATTRIBUTE, useLineWindow } from "../../lib/useLineWindo
 import {
   CHAT_AGENT_LAUNCH_CAPABILITIES,
   normalizeLaunchAgentId,
+  resolveLaunchPermissionMode,
   supportedLaunchPermissionModes,
   supportsLaunchEffort,
   supportsLaunchModel,
@@ -228,11 +229,8 @@ export function ModelReasoningSheet({
     () => PERMISSION_OPTIONS.filter((item) => supportedPermissions.includes(item.id)),
     [supportedPermissions],
   );
-  const currentPermission =
-    permissionOptions.find((item) => item.id === selectedPermissionMode) ??
-    permissionOptions.find((item) => item.id === "supervised") ??
-    permissionOptions[0] ??
-    null;
+  const appliedPermissionMode = resolveLaunchPermissionMode(activeHarness.id, selectedPermissionMode);
+  const currentPermission = permissionOptions.find((item) => item.id === appliedPermissionMode) ?? null;
 
   useEffect(() => {
     if (permissionOptions.length === 0) setPermissionMenuOpen(false);

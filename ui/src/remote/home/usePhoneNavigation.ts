@@ -5,7 +5,7 @@
 // session, then leaves.
 // Entering and leaving the Session screen runs through runPhoneTransition (a push/pop slide
 // where the browser supports view transitions); home switches and resets stay instant.
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 
 import { runPhoneTransition } from "./phoneTransition";
 
@@ -226,8 +226,12 @@ const inFlightOverlayIds = new Set<string>();
  * before it touches the page underneath. Closing it any other way pops that entry again. When
  * one sheet closes and another opens in the same commit, the incoming sheet reuses the slot via
  * replaceState so the outgoing cleanup does not pop the incoming sheet on the next tick.
+ *
+ * `onClose` may decline (work in flight) or close only an inner menu. The back gesture has used up
+ * the entry by then, so an overlay that is still open afterwards gets a new one.
  */
 export function useOverlayHistory(open: boolean, onClose: () => void): void {
+  const [pops, countPop] = useReducer((count: number) => count + 1, 0);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
   useEffect(() => {
@@ -249,6 +253,7 @@ export function useOverlayHistory(open: boolean, onClose: () => void): void {
       inFlightOverlayIds.delete(id);
       owned = false;
       closeRef.current();
+      countPop();
     };
     window.addEventListener("popstate", onPop);
     return () => {
@@ -267,5 +272,5 @@ export function useOverlayHistory(open: boolean, onClose: () => void): void {
         });
       }
     };
-  }, [open]);
+  }, [open, pops]);
 }

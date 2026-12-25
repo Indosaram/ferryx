@@ -11,10 +11,11 @@ pub(super) struct Obs {
     /// The session's newest typed event sequence this pass.
     pub seq: u64,
     pub kind: HealthKind,
-    /// A typed event arrived since the baseline: evidence a resume produced something (H3).
+    /// A typed event arrived since the baseline and the fault handled there no longer stands:
+    /// evidence a resume produced something (H3).
     pub progress: bool,
-    /// When the hub first saw `seq`: the session's last typed activity.
-    pub last_event_ms: i64,
+    /// When the hub first saw the session's newest [`Activity`], or this pass without one.
+    pub last_activity_ms: i64,
 }
 
 fn faulted(kind: &HealthKind) -> bool {
@@ -96,6 +97,34 @@ impl State {
                 .is_none_or(|since| now - *since >= grace_ms)
     }
 
+    /// Takes everything `r` reported up to `seq`, as read at `read_at`, as known: none of it is
+    /// news again.
+    pub(super) fn consume(&mut self, r: &SessionRef, seq: u64, read_at: i64) {
+        self.base.insert(r.clone(), seq);
+        self.base_read_at.insert(r.clone(), read_at);
+        self.handle_fault(r);
+    }
+
+    /// Whether `at` (on the host clock of `r`) is not before the session's baseline.
+    fn since_base(&self, r: &SessionRef, at: Option<i64>) -> bool {
+        let base = self.base_read_at.get(r);
+        at.is_some_and(|at| base.is_none_or(|base| at >= *base))
+    }
+
+    fn handle_fault(&mut self, r: &SessionRef) {
+        if let Some(fault) = self.seen_fault.get(r) {
+            self.handled_fault.insert(r.clone(), fault.clone());
+        }
+    }
+
+    /// The owner told the supervisor to leave the sessions of `inc` alone, faults included.
+    pub(super) fn dismiss(&mut self, inc: &Incident) {
+        for r in &inc.ever {
+            self.handle_fault(r);
+            self.dismissed.insert(r.clone());
+        }
+    }
+
     /// Closes `inc`'s fault generation, so the next incident of the scope has a new key.
     pub(super) fn bump(&mut self, inc: &Incident) {
         *self.gens.entry(inc.scope.clone()).or_insert(0) += 1;
@@ -138,10 +167,14 @@ impl RecoveryScheduler {
                 continue;
             };
             let r = session.session_ref.clone();
-            let last_event_ms = match st.seen_seq.get(&r) {
-                Some((known, at)) if *known == seq => *at,
-                _ => {
-                    st.seen_seq.insert(r.clone(), (seq, now));
+            let last_activity_ms = match (Activity::of(&session), st.activity.get(&r)) {
+                (Some(activity), Some((known, at))) if *known == activity => *at,
+                (Some(activity), _) => {
+                    st.activity.insert(r.clone(), (activity, now));
+                    now
+                }
+                (None, _) => {
+                    st.activity.remove(&r);
                     now
                 }
             };
@@ -157,7 +190,7 @@ impl RecoveryScheduler {
                             seq,
                             kind: HealthKind::Healthy,
                             progress: true,
-                            last_event_ms,
+                            last_activity_ms,
                         },
                     );
                 }
@@ -166,9 +199,13 @@ impl RecoveryScheduler {
             // A session seen for the first time (startup, or back after its baseline was
             // lost) only sets the baseline: an old fault report is never news (H2). A session
             // first seen after the first pass whose typed state began since then reported while
-            // we watched: a 429 it hit between two passes is news (F1).
+            // we watched: a 429 it hit between two passes is news (F1). An older peer cannot say
+            // that the session itself ran the failed turn, so its fault only sets the baseline.
+            let fault = session.fault_id.as_ref().filter(|_| typed_fault(&session));
+            let undated = fault.is_none() && typed_fault(&session);
             let mut base = st.base.get(&r).copied();
             if base.is_none()
+                && !undated
                 && !st.known.contains(&r)
                 && session.state_since_ms.is_some_and(|at| at > since)
             {
@@ -176,16 +213,37 @@ impl RecoveryScheduler {
                 st.base.insert(r.clone(), 0);
             }
             st.known.insert(r.clone());
+            if let Some(id) = fault.filter(|id| st.seen_fault.get(&r) != Some(*id)) {
+                // First sight decides: a failure the session did not run, or one from before
+                // the baseline, is old and never news.
+                if !st.since_base(&r, session.fault_at_ms) {
+                    st.handled_fault.insert(r.clone(), id.clone());
+                }
+                st.seen_fault.insert(r.clone(), id.clone());
+            }
             let (fresh_fault, progress) = match base {
-                Some(base) => (seq > base && typed_fault(&session), seq > base),
+                Some(base) => {
+                    // An older peer names no fault: its sequence says the report is new, and an
+                    // idle session must have settled after the baseline.
+                    let old_fault = match fault {
+                        Some(id) => st.handled_fault.get(&r) == Some(id),
+                        None if undated && session.state == "idle" => {
+                            !st.since_base(&r, session.state_since_ms)
+                        }
+                        None => false,
+                    };
+                    let moved = seq > base;
+                    let fresh = !old_fault && (fault.is_some() || undated && moved);
+                    (fresh, moved && !old_fault)
+                }
                 None => {
-                    st.base.insert(r.clone(), seq);
+                    st.consume(&r, seq, session.updated_at_ms);
                     (false, false)
                 }
             };
             let typed = TypedReading {
                 fresh_fault,
-                quiet_since_ms: Some(last_event_ms),
+                quiet_since_ms: Some(last_activity_ms),
             };
             let kind = self.deps.classifier.classify(&session, &typed, &rules, now);
             obs.insert(
@@ -195,7 +253,7 @@ impl RecoveryScheduler {
                     seq,
                     kind,
                     progress,
-                    last_event_ms,
+                    last_activity_ms,
                 },
             );
         }
@@ -205,7 +263,7 @@ impl RecoveryScheduler {
         for r in st.dismissed.clone() {
             match obs.get(&r) {
                 Some(o) if faulted(&o.kind) => {
-                    st.base.insert(r, o.seq);
+                    st.consume(&r, o.seq, o.session.updated_at_ms);
                 }
                 Some(_) => {
                     st.dismissed.remove(&r);
@@ -236,7 +294,7 @@ impl RecoveryScheduler {
             for r in inc.ever.iter().chain([&inc.primary]) {
                 if let Some(o) = obs.get(r) {
                     if !faulted(&o.kind) {
-                        st.base.insert(r.clone(), o.seq);
+                        st.consume(r, o.seq, o.session.updated_at_ms);
                     }
                 }
             }
@@ -270,7 +328,10 @@ impl RecoveryScheduler {
         for r in gone {
             st.sent.remove(&r);
             st.base.remove(&r);
-            st.seen_seq.remove(&r);
+            st.base_read_at.remove(&r);
+            st.seen_fault.remove(&r);
+            st.handled_fault.remove(&r);
+            st.activity.remove(&r);
         }
     }
 
@@ -429,7 +490,7 @@ impl RecoveryScheduler {
         }
         *stopped = false;
         st.sent.insert(r.clone(), now);
-        st.base.insert(r.clone(), o.seq);
+        st.consume(r, o.seq, o.session.updated_at_ms);
         true
     }
 
@@ -545,7 +606,7 @@ impl RecoveryScheduler {
             let generation = st.gens.get(&scope).copied().unwrap_or(0);
             let key = format!("{CARD_PREFIX}{scope}:g{generation}");
             let inc = new_incident(key, scope, Fault::Stall, o, now, now);
-            st.base.insert(r.clone(), o.seq);
+            st.consume(r, o.seq, o.session.updated_at_ms);
             st.refused.insert(r.clone(), inc);
         }
     }

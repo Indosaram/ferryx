@@ -1,3 +1,4 @@
+import { exit as exitApp } from "@tauri-apps/plugin-process";
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
@@ -77,7 +78,6 @@ import { CLI_OPEN_FILE_EVENT, parseCliOpenFilePayload } from "./lib/cliOpenFile"
 import { registerBuiltInBrowserLinkOpener, registerWorktreePathOpener } from "./lib/linkRouting";
 import {
   adoptCliBrowserSession,
-  closeBrowserSessionFromSplit,
   detachBrowserFromWorktreeSplit,
   releaseHostClosedBrowserSession,
   focusAdoptedBrowser,
@@ -97,7 +97,7 @@ import { useBrowserAgentActivity } from "./components/browser/maho/MahoAgentCont
 import { registerBrowserAgentAttachHost } from "./lib/browserAgentAttach";
 import { findBrowserLeaf, planAttachedAgentSplit } from "./state/browserAgentPlacement";
 import { safeRandomUUID } from "./lib/uuid";
-import { activateMahoTab, landOnMahoTab } from "./components/browser/maho/mahoBrowserTabActions";
+import { activateMahoTab, closeMahoTab, landOnMahoTab } from "./components/browser/maho/mahoBrowserTabActions";
 import { loadRevealOnWorktreeCreate, loadSidebarShowWorktrees, useGeneralSettings } from "./lib/generalSettings";
 import { startSupervisorFeed } from "./lib/supervisor";
 import { useAttentionStore } from "./lib/attentionStore";
@@ -287,6 +287,7 @@ import {
   pairedHostMachineId,
   startPairedRemoteWatcher,
 } from "./lib/pairedRemoteWatcher";
+import { owningBackendSessionId, pairedSessionOwnersVersion, resolvePairedSessionOwners, subscribePairedSessionOwners } from "./lib/pairedSessionOwners";
 import { reconnectLocalSession, replaceExitedShellSession, restartPaneSession } from "./lib/shellReplacement";
 import { initialGridFields, measureInitialGeometry } from "./lib/initialPtyGeometry";
 import { enqueueStrictPersistence } from "./lib/persistenceQueue";
@@ -991,7 +992,7 @@ export function App() {
   if (demoMode && demoFixture) {
     const handleExitDemo = () => {
       if (isNativeRuntime) {
-        window.close();
+        void exitApp(0).catch((error: unknown) => console.warn("Could not quit the demo", error));
         return;
       }
       setDemoMode(false);
@@ -1496,6 +1497,18 @@ const worktreeSetupIo: WorktreeSetupIo = {
   getWorktreeSettings: (workspaceId) => tauriApi.getWorktreeSettings(workspaceId),
   writeTerminal: (request) => tauriApi.writeTerminal(request),
 };
+
+/** Every paired proxy with its connection, so an id the daemon could not resolve is asked again on reconnect. */
+function pairedProxyKeyOf(views: WorkspaceActivityViews): string {
+  const keys = new Set<string>();
+  for (const { sessions } of [views.state, ...views.parkedSnapshots.map(([, snapshot]) => snapshot)]) {
+    for (const session of Object.values(sessions)) {
+      const backendId = publishableBackendSessionId(session.backendSessionId);
+      if (backendId && isPairedProxySessionId(backendId)) keys.add(`${backendId}\t${session.remoteConnectionState ?? ""}`);
+    }
+  }
+  return [...keys].sort().join("\n");
+}
 
 /** Live backend id, or the retained real id of an exited agent pane. Never a standby id. */
 function publishedPaneSessionId(session: TerminalSession | undefined, exited: boolean): string | undefined {
@@ -3633,6 +3646,8 @@ function WorkspaceApp({
   // "try" step, which offers to create a first worktree there with the default agent.
   const [onboardingAddedProject, setOnboardingAddedProject] = useState<RegisteredProject | null>(null);
   const onboardingResumeRef = useRef<{ steps: OnboardingStepId[] } | null>(null);
+  // The wizard waiting behind Settings, when its Add Project step was left for SSH settings.
+  const settingsOnboardingResumeRef = useRef<{ steps: OnboardingStepId[] } | null>(null);
   const [onboardingPermissions, setOnboardingPermissions] = useState<SystemPermissionsStatus | null>(null);
   const [whatsNew, setWhatsNew] = useState<WhatsNewEntry | null>(null);
   const [settingsInitialSection, setSettingsInitialSection] = useState<SectionId | undefined>(undefined);
@@ -3702,6 +3717,12 @@ function WorkspaceApp({
   const [historyProject, setHistoryProject] = useState<RegisteredProject | null>(null);
   const attention = useAttentionStore();
 
+  const pairedProxyKey = useWorkspaceActivity(activity, pairedProxyKeyOf);
+  useEffect(() => {
+    if (pairedProxyKey) resolvePairedSessionOwners(pairedProxyKey.split("\n").map((key) => key.split("\t")[0]));
+  }, [pairedProxyKey]);
+  const pairedOwnersVersion = useSyncExternalStore(subscribePairedSessionOwners, pairedSessionOwnersVersion);
+
   const activeWindowSessionRef = useMemo(() => {
     if (activityMode !== "worktrees" || activeRemoteHost) return null;
     const focusedGroup = state.layout.focusedGroupId
@@ -3715,8 +3736,8 @@ function WorkspaceApp({
     const sessionId = (leafId && layout?.sessionIdsByLeafId?.[leafId]) || tab.sessionId;
     const backendSessionId = sessionId ? state.sessions[sessionId]?.backendSessionId : null;
     if (!backendSessionId) return null;
-    return `${hostIdForProject(activeProject)}:${backendSessionId}`;
-  }, [activeProject, activeRemoteHost, activityMode, state.layout, state.sessions]);
+    return `${hostIdForProject(activeProject)}:${owningBackendSessionId(sessionId, backendSessionId)}`;
+  }, [activeProject, activeRemoteHost, activityMode, pairedOwnersVersion, state.layout, state.sessions]);
 
   const activeWindowSessionRefLatest = useRef<string | null>(activeWindowSessionRef);
   activeWindowSessionRefLatest.current = activeWindowSessionRef;
@@ -4538,13 +4559,16 @@ function WorkspaceApp({
       refuseTerminalOpen("no-active-worktree", "Terminal was not opened: no worktree is selected.");
       return;
     }
+    if (targetWorktree) {
+      recordContinuityIntent({ workspaceId: activeProjectRef.current.workspaceId, worktreePath: targetWorktree.path });
+    }
     runTabOperation(async () => {
       const tabId = await openTab(activeWt, undefined, undefined, shell);
       // openTab discards the new terminal when the workspace changed while it was spawning.
       if (tabId === null) toast.warning("Terminal was not opened because the workspace changed while it was starting. Try again.");
       return tabId;
     });
-  }, [openTab, refuseTerminalOpen, runTabOperation]);
+  }, [openTab, recordContinuityIntent, refuseTerminalOpen, runTabOperation]);
 
   // Starts an agent in a new tab of the given worktree of the active project, which need not be
   // the active worktree (a freshly created one is not selected yet).
@@ -5302,6 +5326,7 @@ function WorkspaceApp({
   // and switch the shell there instead of opening a worktree tab that would unmount on switch.
   const handleOpenRemoteDesktop = useCallback((hostId: string, label: string) => {
     if (activeRemoteHostRef.current) return;
+    settingsOnboardingResumeRef.current = null;
     setIsSettingsOpen(false);
     setSettingsInitialSection(undefined);
     setSettingsRemoteContext(undefined);
@@ -5319,16 +5344,26 @@ function WorkspaceApp({
     setAddProjectTarget(target);
     setIsAddProjectOpen(true);
   }, []);
+  const resumeOnboardingAtProject = useCallback((resume: { steps: OnboardingStepId[] }) => {
+    setOnboardingInitialStepIndex(Math.max(0, resume.steps.indexOf("project")));
+    setOnboardingSteps(resume.steps);
+  }, []);
   const handleCloseAddProject = useCallback(() => {
     const resume = onboardingResumeRef.current;
     onboardingResumeRef.current = null;
     setIsAddProjectOpen(false);
     setAddProjectTarget(undefined);
-    if (resume) {
-      setOnboardingInitialStepIndex(Math.max(0, resume.steps.indexOf("project")));
-      setOnboardingSteps(resume.steps);
-    }
-  }, []);
+    if (resume) resumeOnboardingAtProject(resume);
+  }, [resumeOnboardingAtProject]);
+  // The wizard covers Settings, so it comes back only once Settings closes. When Settings handed a
+  // machine back to Add Project, that dialog resumes the wizard instead.
+  useEffect(() => {
+    const resume = settingsOnboardingResumeRef.current;
+    if (isSettingsOpen || !resume) return;
+    settingsOnboardingResumeRef.current = null;
+    if (isAddProjectOpen) onboardingResumeRef.current = resume;
+    else resumeOnboardingAtProject(resume);
+  }, [isAddProjectOpen, isSettingsOpen, resumeOnboardingAtProject]);
   const handleOpenCreateWorktree = useCallback((project?: RegisteredProject) => {
     if (activeRemoteHostRef.current) return;
     const target = project ?? activeProjectRef.current;
@@ -5620,7 +5655,11 @@ function WorkspaceApp({
     [handleOpenSettings, paletteAppearance.settings, paletteAppearance.updateSettings],
   );
   handleOpenSettingsRef.current = handleOpenSettings;
-  const handleOpenSshSettings = useCallback(() => handleOpenSettings("ssh"), [handleOpenSettings]);
+  const handleOpenSshSettings = useCallback(() => {
+    settingsOnboardingResumeRef.current = onboardingResumeRef.current;
+    onboardingResumeRef.current = null;
+    handleOpenSettings("ssh");
+  }, [handleOpenSettings]);
   const handleCloseSettings = useCallback(() => {
     setIsSettingsOpen(false);
     setSettingsInitialSection(undefined);
@@ -5671,6 +5710,7 @@ function WorkspaceApp({
     let cancelled = false;
     const handleOpenOnboarding = async (event: Event) => {
       const detail = event instanceof CustomEvent ? (event.detail as { startAtPending?: boolean } | null) : null;
+      settingsOnboardingResumeRef.current = null;
       handleCloseSettings();
       const [permissions, cli, enrollment, devices, setup] = await Promise.all([
         getSystemPermissionsStatus().catch(() => null),
@@ -5830,12 +5870,11 @@ function WorkspaceApp({
   /** Context menu "Close browser session": the only split path that destroys the session. */
   const handleCloseBrowserSession = useCallback(
     (browserId: string) => {
-      closeBrowserSessionFromSplit(browserId, (id) => {
-        browserTabNavigation.forget(id);
-        void closeBrowser(id).catch(reportRuntimeError);
-      }, browserStore);
+      void closeMahoTab(browserStore, browserId, (id) =>
+        dispatchWorkspaceAction({ type: "BROWSER_SESSION_GONE", browserId: id }),
+      )?.catch(reportRuntimeError);
     },
-    [reportRuntimeError],
+    [dispatchWorkspaceAction, reportRuntimeError],
   );
 
 
@@ -7026,7 +7065,9 @@ function WorkspaceApp({
         return;
       }
       if (action === "command-palette") {
-        handleOpenCommandPalette();
+        // Opens only: the open palette takes focus from the page, so a repeat that still arrives
+        // here is a held key, not a request to close.
+        setIsCommandPaletteOpen(true);
         return;
       }
       if (action === "sidebar-toggle") {
@@ -8112,6 +8153,7 @@ function WorkspaceApp({
             onOpenBrowserFullscreen={handleOpenBrowserFullscreen}
             onOpenBrowserBeside={handleOpenBrowserBeside}
             onCloseBrowserSession={handleCloseBrowserSession}
+            remoteDesktopHostId={remoteDesktopHostId}
             onOpenRemoteDesktop={handleOpenRemoteDesktop}
             onOpenRemoteDesktopBeside={handleOpenRemoteDesktopBeside}
             onOpenMail={handleOpenMail}

@@ -693,7 +693,7 @@ pub async fn converse(ctx: &Converse<'_>, input: &ConverseInput) -> Outcome {
 }
 
 /// Runs an app request again: its earlier turn failed or was cut off. The answer lands in the
-/// transcript, where every panel surface reads it.
+/// transcript, where every panel surface reads it, and is announced to the open ones.
 pub(crate) async fn resume(pool: &SqlitePool, adapter: &str, input: &ConverseInput) {
     let (Some(core), Ok(adapter)) = (
         super::core_agent::installed(),
@@ -701,6 +701,7 @@ pub(crate) async fn resume(pool: &SqlitePool, adapter: &str, input: &ConverseInp
     ) else {
         return;
     };
+    let runtime = core.runtime();
     let engine = CoreAppTurn {
         core,
         pool: pool.clone(),
@@ -714,7 +715,7 @@ pub(crate) async fn resume(pool: &SqlitePool, adapter: &str, input: &ConverseInp
         rules: None,
         flights: &Flights::default(),
         now: &now_ms,
-        changed: &|| {},
+        changed: &|| runtime.changes().announce_converse(&input.request_id),
         learning: None,
     };
     if let Err(failure) = converse(&ctx, input).await {

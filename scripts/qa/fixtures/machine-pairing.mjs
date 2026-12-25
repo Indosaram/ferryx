@@ -58,6 +58,17 @@ export function runAccountLogin({ cli, env, cwd, email, origin }) {
   });
 }
 
+/** Approves a mailed sign-in link. Opening it only shows a confirmation page; the form's POST approves. */
+export function confirmLink(link, signal = AbortSignal.timeout(30_000)) {
+  const { origin, pathname, searchParams } = new URL(link);
+  return fetch(origin + pathname, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'text/html' },
+    body: searchParams.toString(),
+    signal,
+  });
+}
+
 /** Signs one machine in: `login` starts the CLI there and resolves with its exit code, the mailed
  * link is approved here as its owner would. */
 export async function enrollMachine({ accountDataDir, login, timeoutMs = 120_000 }) {
@@ -67,14 +78,7 @@ export async function enrollMachine({ accountDataDir, login, timeoutMs = 120_000
   mail.link.catch(() => {});
   const exited = login();
   exited.then((code) => mail.cancel(new Error(`account login exited ${code} before a mail was sent`)), (error) => mail.cancel(error));
-  const target = new URL(await mail.link);
-  // Opening the link only renders the confirmation page; approval is its form's POST.
-  const approved = await fetch(target.origin + target.pathname, {
-    method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'text/html' },
-    body: target.searchParams.toString(),
-    signal: AbortSignal.timeout(30_000),
-  });
+  const approved = await confirmLink(await mail.link);
   const code = await exited;
   if (approved.status !== 200 || code !== 0) throw new Error(`account login failed: approval HTTP ${approved.status}, exit ${code}`);
 }

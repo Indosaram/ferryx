@@ -10,6 +10,7 @@ import type { ChatOp, MemoryScope, SupervisorThread, SupervisorTurn } from "../.
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
 import type { VoiceCallPort } from "../../lib/voiceCall";
+import { revokeDrafts } from "../chat/composer/draftStorage";
 import { NATIVE_OPEN_URL_EVENT, useDecisionDeepLink } from "../decisionDeepLink";
 import { SupervisorSessionStrip } from "../home/SupervisorSessionStrip";
 import type { SupervisorFetch, SupervisorHttpResponse } from "../remoteSupervisor";
@@ -180,6 +181,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  revokeDrafts(window.localStorage);
   window.history.replaceState(null, "", "/");
   act(() => publishPhoneChatPresence(null));
 });
@@ -296,6 +298,101 @@ describe("supervisor chat on the phone surfaces (real surface, fake device route
     expect(standby.fake.state.outbox).toHaveLength(1);
     expect(holder.fake.state.turns).toHaveLength(2);
     await waitFor(() => expect(screen.getByTestId("supervisor-strip-chat")).toHaveTextContent("Chat: Release notes · 1 queued on Mac mini"));
+  });
+
+  // RemoteApp keys the panel by the bot and the computer that serves it: none does while the link is down.
+  it("keeps the thread and the message being written while the link to the holder is down, and queues it", async () => {
+    const holder = machine("mach-studio", "Mac Studio");
+    const standby = machine("mach-mini", "Mac mini", { queues: true });
+    seedThread(holder.fake, "thr-latest", "Latest thread");
+    seedThread(holder.fake, "thr-older", "Older thread");
+    const chat = { ...inputs([holder, standby], holder.machineId), botId: "work" };
+    const panel = (servingId: string) => (
+      <WidePanel key={`work@${servingId}`} state={{ kind: "ready", snapshot: panelSnapshotFixture }} now={NOW} actions={actionsMock()} chat={chat} />
+    );
+    const picker = () => screen.getByTestId("chat-thread-picker");
+    const composer = () => screen.getByRole("textbox", { name: "Message Supervisor" });
+    const view = render(panel(holder.machineId));
+    await waitFor(() => expect(picker()).toHaveTextContent("Latest thread"));
+    fireEvent.click(picker());
+    fireEvent.click(within(screen.getByTestId("chat-thread-picker-menu")).getByText("Older thread"));
+    await waitFor(() => expect(picker()).toHaveTextContent("Older thread"));
+    fireEvent.change(composer(), { target: { value: "half a message" } });
+
+    holder.up = false;
+    view.rerender(panel(""));
+    expect(composer()).toHaveValue("half a message");
+    await send("the whole message");
+    await waitFor(() => expect(standby.fake.state.outbox.map((entry) => [entry.threadId, entry.prompt])).toEqual([["thr-older", "the whole message"]]));
+    fireEvent.change(composer(), { target: { value: "one more thing" } });
+
+    holder.up = true;
+    view.rerender(panel(holder.machineId));
+    await waitFor(() => expect(picker()).toHaveTextContent("Older thread"));
+    expect(composer()).toHaveValue("one more thing");
+  });
+
+  // The panel has nothing to show until the computer now serving the bot answers.
+  describe.each(["wide", "phone"] as const)("with a loading panel in between (%s)", (surface) => {
+    async function readOlder() {
+      const holder = machine("mach-studio", "Mac Studio");
+      seedThread(holder.fake, "thr-latest", "Latest thread");
+      seedThread(holder.fake, "thr-older", "Older thread");
+      const base = { ...inputs([holder], holder.machineId), botId: "work" };
+      const panel = (serving: string, ready: boolean) => {
+        const props = {
+          state: ready
+            ? { kind: "ready" as const, snapshot: { ...panelSnapshotFixture, decisions: [], handling: [] } }
+            : { kind: "loading" as const },
+          now: NOW,
+          actions: actionsMock(),
+          chat: { ...base, serving: { botId: "work", key: serving } },
+        };
+        return surface === "wide" ? <WidePanel key={serving} {...props} /> : <PhoneSupervisorHome key={serving} {...props} onRefresh={vi.fn()} />;
+      };
+      const title = () => within(screen.getByTestId("chat-main-panel")).getByRole("heading", { level: 2 });
+      const view = render(panel("studio up", true));
+      await waitFor(() => expect(title()).toHaveTextContent("Latest thread"));
+      if (surface === "wide") fireEvent.click(screen.getByTestId("chat-thread-picker"));
+      else fireEvent.click(screen.getByTestId("chat-back-to-threads"));
+      const rows = await screen.findAllByTestId("chat-thread-row");
+      fireEvent.click(rows.find((row) => row.dataset.threadId === "thr-older")!);
+      await waitFor(() => expect(title()).toHaveTextContent("Older thread"));
+      const load = (serving: string) => {
+        view.rerender(panel(serving, false));
+        expect(screen.queryByTestId("supervisor-chat-surface")).toBeNull();
+      };
+      return { title, load, show: (serving: string) => view.rerender(panel(serving, true)), away: () => view.rerender(<div />) };
+    }
+
+    it.each([
+      ["the holder changes", ["laptop up"]],
+      ["the link drops", ["studio down"]],
+      ["the link drops and returns", ["studio down", "studio up"]],
+    ])("keeps the thread being read when %s", async (_what, steps) => {
+      const { title, load, show } = await readOlder();
+      for (const serving of steps) {
+        load(serving);
+        show(serving);
+        await waitFor(() => expect(title()).toHaveTextContent("Older thread"));
+      }
+    });
+
+    it("keeps it when no chat was shown until the link returned", async () => {
+      const { title, load, show } = await readOlder();
+      load("studio down");
+      load("studio up");
+      show("studio up");
+      await waitFor(() => expect(title()).toHaveTextContent("Older thread"));
+    });
+
+    it("opens the latest thread after a tab switch", async () => {
+      const { title, load, show, away } = await readOlder();
+      away();
+      load("studio up");
+      show("studio up");
+      await waitFor(() => expect(title()).toHaveTextContent("Latest thread"));
+    });
   });
 
   it("opens the thread a chat push cold-launched the page on, and strips the link", async () => {

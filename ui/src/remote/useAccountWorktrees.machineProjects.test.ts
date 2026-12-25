@@ -3,6 +3,7 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { useAccountWorktrees } from "./useAccountWorktrees";
 import type { AccountMachineView, AccountGrantResponse, PairExchangeResponse, AllocateSessionResponse } from "./accountSession";
 import type { TunnelResponse } from "./attachTunnel";
+import { loadDraft, saveDraft, type ChatDraftTarget } from "./chat/composer/draftStorage";
 
 vi.mock("./accountSession", async (importOriginal) => ({
   ...await importOriginal<typeof import("./accountSession")>(),
@@ -30,6 +31,7 @@ vi.mock("../lib/storageKeys", async (importOriginal) => ({
 }));
 
 import {
+  AccountSessionError,
   listMachines,
   allocateSession,
   openTunnel,
@@ -377,6 +379,39 @@ describe("useAccountWorktrees machine projects discovery", () => {
   };
   const sshJson = (value: unknown): TunnelResponse => ({ status: 200, headers: {}, body: new TextEncoder().encode(JSON.stringify(value)) });
   const SSH_ID = "ssh:f41f0c2a";
+
+  it.each([
+    ["removes a computer's chat drafts once it refuses the new token too", null, ""],
+    ["removes a computer's chat drafts once it refuses pairing too", "UNAUTHORIZED", ""],
+    ["keeps a computer's chat drafts when the pairing grant ran out before it was used", "GRANT_EXPIRED", "private"],
+  ])("%s", async (_name, pairingRefusal, left) => {
+    const machine = sshMachine("revoked-machine");
+    localStorage.clear();
+    mockPairing(machine);
+    let revoked = false;
+    const fetchLike = vi.fn(async (path: string) => {
+      if (revoked) return { ...sshJson({ code: "UNAUTHORIZED" }), status: 401 };
+      if (path === "/api/v1/workspace/projects") return sshJson({ projects: [] });
+      if (path === "/api/v1/sessions") return sshJson({ revision: "1", completeness: "complete", sessions: [] });
+      return { ...sshJson({}), status: 404 };
+    });
+    vi.mocked(openTunnel).mockImplementation(async () => ({ transport: { fetchLike, openWebSocket: vi.fn(), close: vi.fn() }, close: vi.fn() }));
+    const own: ChatDraftTarget = { hostId: machine.machineId, supervisorId: "default", threadId: "thr" };
+    const other: ChatDraftTarget = { ...own, hostId: "another" };
+    for (const target of [own, other]) saveDraft(localStorage, target, { text: "private", attachments: [] });
+    const { result } = renderHook(() => useAccountWorktrees(relayUrl, sessionToken, true));
+    await waitFor(() => expect(result.current.machineStatuses[machine.machineId]?.status).toBe("ready"));
+    expect(loadDraft(localStorage, own).text).toBe("private");
+
+    revoked = true;
+    if (pairingRefusal) vi.mocked(redeemInTunnel).mockRejectedValue(new AccountSessionError(pairingRefusal, "refused", 401));
+    const paired = vi.mocked(redeemInTunnel).mock.calls.length;
+    await act(async () => { await result.current.retryMachine(machine.machineId); });
+
+    await waitFor(() => expect(vi.mocked(redeemInTunnel).mock.calls.length).toBeGreaterThan(paired));
+    await waitFor(() => expect(loadDraft(localStorage, own).text).toBe(left));
+    expect(loadDraft(localStorage, other).text).toBe("private");
+  });
 
   it("transfers tunnel ownership when detailed acquisition succeeds", async () => {
     // Given a ready machine with a pooled discovery tunnel.

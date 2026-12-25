@@ -199,6 +199,10 @@ pub(super) fn mcp_role_refusal(
     ))
 }
 
+/// Longer than the daemon decides a delivery, so its answer (a timeout included) arrives here.
+const CRON_DELIVER_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(ferryx_hub::schedule::CRON_DELIVERY_LIMIT.as_secs() + 30);
+
 /// Forwards explicit cron `deliver_output` tool calls from `ferryx-cli mcp` to the running
 /// hub daemon's loopback `POST /api/cron/runs/{run_id}/deliver` endpoint.
 pub(super) struct DaemonCronDeliverRoute {
@@ -209,7 +213,7 @@ pub(super) struct DaemonCronDeliverRoute {
 impl DaemonCronDeliverRoute {
     pub(super) fn new(tracker_addr: String) -> Self {
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
+            .timeout(CRON_DELIVER_TIMEOUT)
             .no_proxy()
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -313,7 +317,7 @@ pub(super) async fn deliver_cron_run_http(
     channels: Option<Vec<String>>,
 ) -> Result<Value, String> {
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
+        .timeout(CRON_DELIVER_TIMEOUT)
         .no_proxy()
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());

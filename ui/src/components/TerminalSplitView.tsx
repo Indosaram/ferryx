@@ -26,7 +26,7 @@ import { ContinueInNewPaneButtons } from "./ContinueInNewPaneButtons";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { clearPaneFlash, usePaneFlashToken } from "../lib/paneFlash";
 
-import type { ActivitySummary, TerminalActivity } from "../lib/activity";
+import type { ActivitySummary, TerminalActivity, TerminalActivityState } from "../lib/activity";
 import type { BrowserReloadOptions } from "../lib/browserTauri";
 import type {
   BrowserTab,
@@ -210,6 +210,8 @@ export type RenderChatPaneArgs = {
   leafId: string;
   session: TerminalSession;
   agentType?: string | null;
+  /** What the agent was last seen doing; null when nothing was observed. */
+  activityState?: TerminalActivityState | null;
   active: boolean;
   visible: boolean;
   onShowTerminal: () => void;
@@ -2228,11 +2230,15 @@ const PaneLeafView = React.memo(function PaneLeafView({
       data-tab-id={tab.id}
       data-dnd-type="pane-leaf"
       onPointerDown={(event) => {
-        if (event.button !== 0) return;
+        if (event.button > 2) return;
         // React portals bubble through this pane without belonging to its DOM surface.
         if (!event.currentTarget.contains(event.target as Node)) return;
         if (isInteractiveTarget(event.target as HTMLElement | null)) return;
-        focusPaneInput();
+        // The terminal takes keyboard focus on a middle or right press too, so shortcuts and menu
+        // commands must target this pane. It focuses its own input; the delayed refocus of a left
+        // click would pull focus back out of the context menu.
+        if (event.button === 0) focusPaneInput();
+        else onFocusPane(tab.id, leafId);
       }}
       onClick={(event) => {
         if (!event.currentTarget.contains(event.target as Node)) return;
@@ -2608,6 +2614,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
                         leafId,
                         session,
                         agentType: session.agentType ?? activity?.agentType,
+                        activityState: activity?.state ?? null,
                         active: isActive,
                         visible: tabVisible,
                         onShowTerminal: () => onSetPaneView?.(tab.id, leafId, "terminal"),

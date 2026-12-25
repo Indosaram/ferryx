@@ -21,12 +21,13 @@ describe("commandPalette buildItems", () => {
     expect(parsePaletteQuery("feature")).toEqual({ scope: "all", query: "feature" });
   });
 
-  it("orders empty-query sections with Attention -> Recent -> Worktrees -> Browser -> Commands and skips currentActiveKey from Recent", () => {
+  it("orders empty-query sections with Attention -> Recent -> Worktrees -> Browser -> Commands and skips the targets on screen from Recent", () => {
     const items: PaletteItem[] = [
       makeItem({ id: "cmd:1", kind: "command", section: "Commands", title: "Toggle sidebar" }),
       makeItem({ id: "cmd:disabled", kind: "command", section: "Commands", title: "Reload browser", enabled: false }),
       makeItem({ id: "set:term", kind: "setting", section: "Settings", title: "Settings: Terminal", hideWhenEmpty: true, icon: Settings }),
       makeItem({ id: "wt:current", mruKey: "wt:p1:/current", kind: "worktree", section: "Worktrees", title: "current", icon: GitBranch }),
+      makeItem({ id: "tab:current", mruKey: "tab:p1:t1", kind: "tab", section: "Sessions / Tabs", title: "current tab" }),
       makeItem({ id: "wt:prev", mruKey: "wt:p1:/prev", kind: "worktree", section: "Worktrees", title: "previous", icon: GitBranch }),
       makeItem({ id: "att:1", kind: "attention", section: "Needs Attention", title: "agent waiting", attentionRank: 40, icon: Bell }),
       makeItem({ id: "att:2", kind: "attention", section: "Needs Attention", title: "approval needed", attentionRank: 50, icon: Bell }),
@@ -35,25 +36,26 @@ describe("commandPalette buildItems", () => {
 
     const sections = buildPaletteSections(items, {
       rawQuery: "",
-      mruKeys: ["wt:p1:/current", "wt:p1:/prev"],
-      currentActiveKey: "wt:p1:/current",
+      mruKeys: ["tab:p1:t1", "wt:p1:/current", "wt:p1:/prev"],
+      activeKeys: new Set(["wt:p1:/current", "tab:p1:t1"]),
     });
 
     expect(sections.map((section) => section.label)).toEqual([
       "Needs Attention",
       "Recent",
       "Worktrees",
+      "Sessions / Tabs",
       "Browser",
       "Commands",
     ]);
     // Attention sorted by attentionRank desc
     expect(sections[0].items.map((row) => row.item.id)).toEqual(["att:2", "att:1"]);
-    // Recent skips currentActiveKey so Enter bounces immediately to previous
+    // Recent skips the targets on screen so Enter bounces immediately to previous
     expect(sections[1].items.map((row) => row.item.id)).toEqual(["wt:prev"]);
     // Previous item is not duplicated in Worktrees
     expect(sections[2].items.map((row) => row.item.id)).toEqual(["wt:current"]);
     // Disabled command and hideWhenEmpty settings are omitted on empty browse
-    expect(sections[4].items.map((row) => row.item.id)).toEqual(["cmd:1"]);
+    expect(sections[5].items.map((row) => row.item.id)).toEqual(["cmd:1"]);
   });
 
   it("reveals hideWhenEmpty items in their dedicated scope prefix and in unified search", () => {

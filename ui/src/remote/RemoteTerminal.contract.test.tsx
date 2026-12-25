@@ -534,6 +534,32 @@ describe("remote terminal grid contract", () => {
     expect(second.send).toHaveBeenCalledTimes(1);
   });
 
+  it.each([true, false])("marks a repeated size after a reconnect when the host reads the mark: %s", async (reattachResize) => {
+    vi.useFakeTimers();
+    vi.stubGlobal("WebSocket", MockWebSocket);
+    render(<RemoteTerminal sessionId="resize-mark" token="unused" daemonEpoch="1" isAccountSession
+      createWebSocket={() => new MockWebSocket("mock://resize-mark")} />);
+    const attach = (ws: MockWebSocket, generation: string) => {
+      act(() => ws.onmessage?.({ data: JSON.stringify({ type: "attached", generation, reattachResize,
+        target: { sessionId: "resize-mark", daemonEpoch: "1" } }) }));
+      return ws.send.mock.calls
+        .filter(([payload]) => typeof payload === "string")
+        .map(([payload]) => JSON.parse(payload as string) as { type: string; reattach?: boolean })
+        .filter((message) => message.type === "resize")
+        .map((message) => message.reattach);
+    };
+    const first = socket();
+    await first.waitForHandlers();
+    expect(attach(first, "1")).toEqual([undefined]);
+
+    const created = MockWebSocket.nextCreation();
+    act(() => first.onclose?.());
+    act(() => vi.advanceTimersByTime(1000));
+    const second = await created;
+    await second.waitForHandlers();
+    expect(attach(second, "2")).toEqual([reattachResize ? true : undefined]);
+  });
+
   it.each(["CONTROL_CONFLICT", "control_conflict", "SESSION_EXPIRED"])("never offers takeover for a legacy wire outcome: %s", async (blockedReason) => {
     vi.useFakeTimers();
     mockLegacyTicketFetch();

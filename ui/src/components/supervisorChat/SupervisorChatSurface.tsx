@@ -6,8 +6,8 @@
 // effort, and images for models that read them.
 // Desktop draws the threads as a fixed left column beside the chat; the phone shows the list, then
 // one thread. The desktop workspace and the phone panel both render it.
-import { Brain, ChevronDown, Gauge, Infinity as InfinityIcon, Plus, Shield, ShieldAlert, X } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Brain, ChevronDown, CornerLeftUp, Gauge, Infinity as InfinityIcon, Plus, Shield, ShieldAlert, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
 import { cn } from "../../lib/cn";
@@ -21,7 +21,19 @@ import { type DecisionShelfItem } from "../../remote/chat/DockedDecisionShelf";
 import { type ChatAttachment, type ChatWorkItem, type ToolStatus } from "../../remote/chat/MobileChatComponents";
 import { MobileSheet } from "../../remote/chat/MobileSheet";
 import { imageActionHandlers } from "../../remote/chat/messages/imageActions";
-import { dropUnconfirmed, keepUnconfirmed, loadDraft, loadUnconfirmed, revokeDrafts, saveDraft, type UnconfirmedSend } from "../../remote/chat/composer/draftStorage";
+import {
+  adoptDraft,
+  draftRevocation,
+  dropUnconfirmed,
+  keepUnconfirmed,
+  loadDraft,
+  loadUnconfirmed,
+  onDraftsRevoked,
+  otherHostTargets,
+  saveDraft,
+  type SupervisorDraftTarget as DraftTarget,
+  type UnconfirmedSend,
+} from "../../remote/chat/composer/draftStorage";
 import { formatDurationCompact } from "../../remote/chat/useLiveStopwatch";
 import { useStreamingTurn } from "../../remote/chat/useStreamingTurn";
 import { encodeTurnAttachment, newRequestId, type SupervisorChatClient } from "../../lib/supervisorChat";
@@ -56,6 +68,20 @@ import { StatusGlyph } from "../supervisorPanel/StatusGlyph";
 import { SupervisorAvatar } from "../supervisorPanel/SupervisorAvatar";
 import { SupervisorMark } from "../supervisorPanel/StatusLine";
 import { Button } from "../ui/button";
+import {
+  chatView,
+  forgetOpenConversation,
+  holdsUnsent,
+  keepOpenConversation,
+  moveStagedImages,
+  onStagedImages,
+  openConversation,
+  ownSends,
+  safeCreateObjectUrl,
+  safeRevokeObjectUrl,
+  setStagedImages,
+  stagedImages,
+} from "./composerKeep";
 import { FoldedChildrenSection } from "./FoldedChildrenSection";
 import { RuntimeStampPill } from "./RuntimeStampPill";
 import { effortLabel, harnessModels, resolveEffort, SupervisorModelPicker, type StagedImage } from "./SupervisorModelPicker";
@@ -95,10 +121,10 @@ export type SupervisorChatSurfaceProps = {
   readonly outboxCap?: number;
   /** Host scope for persisted drafts (defaults to "local"). */
   readonly hostId?: string;
+  /** What serves the bot: its computer and the state of the link to it (defaults to `hostId`, null while not known). */
+  readonly serving?: string | null;
   /** True when the supervisor holder is currently unreachable / offline. */
   readonly offline?: boolean;
-  /** True when device access is revoked; immediately wipes all persisted drafts. */
-  readonly revoked?: boolean;
   /** Whether this chat surface is visible/active for window-level Find hotkey scoping (defaults to true). */
   readonly active?: boolean;
   /** Desktop compact/embedded layout (e.g. narrow sidebar): omits the 264px thread sidebar for a header thread picker. */
@@ -142,6 +168,21 @@ type PendingSend = {
   readonly imageIds: readonly string[];
 };
 
+type SendError = {
+  readonly threadId: string;
+  readonly message: string;
+  readonly code: string | null;
+  readonly action: ErrorAction | null;
+};
+
+/** Where a desktop composer menu is drawn inside the chat panel, in px. */
+type PopoverPosition = { readonly bottom: number; readonly width: number; readonly left?: number; readonly right?: number };
+const POPOVER_FALLBACK: Record<"access" | "model", PopoverPosition> = {
+  access: { bottom: 64, left: 16, width: 256 },
+  model: { bottom: 64, right: 16, width: 360 },
+};
+const POPOVER_MARGIN = 8;
+
 type DeferredQueuedRow = {
   readonly requestId: string;
   readonly threadId: string;
@@ -157,25 +198,6 @@ type SentTurnImageRecord = {
   readonly attachments: readonly ChatAttachment[];
 };
 
-function safeCreateObjectUrl(file: File): string | null {
-  if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return null;
-  try {
-    return URL.createObjectURL(file);
-  } catch {
-    return null;
-  }
-}
-
-function safeRevokeObjectUrl(url: string | null | undefined): void {
-  if (!url) return;
-  if (typeof URL === "undefined" || typeof URL.revokeObjectURL !== "function") return;
-  try {
-    URL.revokeObjectURL(url);
-  } catch {
-    // ignore in non-browser environments
-  }
-}
-
 /** Refusals decided before a turn could start. Any other error leaves open whether the send ran. */
 const REFUSED_BEFORE_THE_TURN: ReadonlySet<string> = new Set([
   "INVALID_REQUEST", // prompt, effort and images are checked before the turn is stored
@@ -190,6 +212,8 @@ const ALREADY_RAN = "This message had already run. It was not run again.";
 
 const QUEUED_COPY = "Queued, will be delivered automatically";
 const DEFAULT_OUTBOX_CAP = 200;
+/** One array, so that a surface without a feed keeps its drawn timeline between renders. */
+const EMPTY_FEED: readonly ChatFeedEntry[] = [];
 /** Composer choices made before any thread is open, carried into the thread the first send starts. */
 const NEW_THREAD_KEY = "";
 
@@ -265,6 +289,10 @@ function toChatWorkItems(toolCalls: readonly SupervisorToolCall[]): ChatWorkItem
   });
 }
 
+function sameTarget(a: DraftTarget, b: DraftTarget): boolean {
+  return a.hostId === b.hostId && a.supervisorId === b.supervisorId && a.threadId === b.threadId;
+}
+
 /** What a refused send tells the person, chosen by the refusal's code. */
 function sendErrorCopy(error: ChatError): string {
   if (error.userMessage) return error.userMessage;
@@ -295,7 +323,7 @@ export function SupervisorChatSurface({
   holderUnavailableReason,
   queueMachineLabel,
   readOnly = false,
-  feed = [],
+  feed = EMPTY_FEED,
   sidebarHeader,
   headerActions,
   banner,
@@ -305,8 +333,8 @@ export function SupervisorChatSurface({
   decisionItems,
   outboxCap = DEFAULT_OUTBOX_CAP,
   hostId = "local",
+  serving = hostId,
   offline = false,
-  revoked = false,
   active = true,
   compact = false,
   hideEmptyThreadHeader = false,
@@ -321,7 +349,10 @@ export function SupervisorChatSurface({
   const dc = chatDensityClasses(variant);
   const chatPreferences = usePaneChatPreferences();
   const imageActions = useMemo(() => imageActionHandlers(), []);
-  const initialSelected = threadId ?? null;
+  const supervisorKey = client.botId ?? DEFAULT_BOT_ID;
+  const view = chatView(variant, compact);
+  const [keptThread] = useState(() => (threadId === undefined ? openConversation(supervisorKey, view, serving) : null));
+  const initialSelected = threadId ?? (keptThread || null);
   const [selectedId, setSelectedId] = useState<string | null>(initialSelected);
   const selectedRef = useRef<string | null>(initialSelected);
   const lastThreadIdProp = useRef<string | null | undefined>(threadId);
@@ -340,33 +371,26 @@ export function SupervisorChatSurface({
   const [outbox, setOutbox] = useState<OutboxList | null>(null);
   const [outboxError, setOutboxError] = useState<string | null>(null);
   const [discardingId, setDiscardingId] = useState<string | null>(null);
-  const supervisorKey = client.botId ?? DEFAULT_BOT_ID;
   // Choosing a bot mounts a new surface for it, so what was typed for that bot comes back here.
   const [draft, setDraft] = useState(() =>
-    revoked || typeof window === "undefined"
+    typeof window === "undefined"
       ? ""
-      : loadDraft(window.localStorage, { hostId, supervisorId: supervisorKey, threadId: initialSelected ?? NEW_THREAD_KEY }).text,
+      : adoptDraft(window.localStorage, { hostId, supervisorId: supervisorKey, threadId: initialSelected ?? NEW_THREAD_KEY }).text,
   );
-  const [images, setImages] = useState<readonly StagedImage[]>([]);
+  const images = useSyncExternalStore(onStagedImages, () => stagedImages(supervisorKey, selectedId ?? NEW_THREAD_KEY));
   // The send in flight is not yet "unconfirmed"; the stored ones are read again on every change.
   const [sendingId, setSendingId] = useState<string | null>(null);
   const [unconfirmedRevision, setUnconfirmedRevision] = useState(0);
-  /**
-   * The unconfirmed sends this view made, with their images: storage may be full or blocked, and
-   * the message must not leave the screen with it.
-   */
-  const ownSends = useRef(new Map<string, { readonly scope: string; readonly send: UnconfirmedSend; readonly images: Pick<PendingSend, "attachments" | "imageIds"> }>());
   const [runningTurn, setRunningTurn] = useState<{ readonly threadId: string; readonly requestId: string } | null>(null);
-  const [stopError, setStopError] = useState<string | null>(null);
+  const [stopError, setStopError] = useState<{ readonly threadId: string; readonly message: string } | null>(null);
   const [sending, setSending] = useState(false);
-  const [sendError, setSendError] = useState<string | null>(null);
-  const [sendErrorCode, setSendErrorCode] = useState<string | null>(null);
-  const [sendErrorAction, setSendErrorAction] = useState<ErrorAction | null>(null);
+  /** What happened to the last send, and the thread it was for: another thread does not show it. */
+  const [sendError, setSendError] = useState<SendError | null>(null);
   const [deferredQueued, setDeferredQueued] = useState<DeferredQueuedRow | null>(null);
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [composerMenu, setComposerMenu] = useState<"access" | "model" | null>(null);
   const [sheetHost, setSheetHost] = useState<Element | null>(null);
-  const [popoverStyle, setPopoverStyle] = useState<{ readonly bottom: number; readonly left?: number; readonly right?: number } | null>(null);
+  const [popoverStyle, setPopoverStyle] = useState<PopoverPosition | null>(null);
   const [threadPickerOpen, setThreadPickerOpen] = useState(false);
   const [attachNote, setAttachNote] = useState<string | null>(null);
   const [favorites, setFavorites] = useState<readonly string[]>(readModelFavorites);
@@ -382,6 +406,10 @@ export function SupervisorChatSurface({
   const detailTicket = useRef(0);
   const threadsTicket = useRef(0);
   const outboxTicket = useRef(0);
+  /** Set while the outbox refuses sends: the entries known at the refusal, then those of the latest read. */
+  const outboxFullSince = useRef<{ entries: readonly string[] | null } | null>(null);
+  const outboxRef = useRef(outbox);
+  outboxRef.current = outbox;
   const sendingRef = useRef(false);
 
   useEffect(() => {
@@ -396,15 +424,15 @@ export function SupervisorChatSurface({
       const containerRect = container.getBoundingClientRect();
       const triggerRect = trigger.getBoundingClientRect();
       if (containerRect.width === 0 && containerRect.height === 0) {
-        setPopoverStyle(composerMenu === "access" ? { bottom: 64, left: 16 } : { bottom: 64, right: 16 });
+        setPopoverStyle(POPOVER_FALLBACK[composerMenu]);
         return;
       }
       const bottom = Math.max(12, Math.round(containerRect.bottom - triggerRect.top + 8));
-      if (composerMenu === "access") {
-        setPopoverStyle({ bottom, left: Math.max(8, Math.round(triggerRect.left - containerRect.left)) });
-      } else {
-        setPopoverStyle({ bottom, right: Math.max(8, Math.round(containerRect.right - triggerRect.right)) });
-      }
+      // The panel can be narrower than the menu: it shrinks to fit and stays between both edges.
+      const width = Math.min(POPOVER_FALLBACK[composerMenu].width, containerRect.width - 2 * POPOVER_MARGIN);
+      const wanted = composerMenu === "access" ? triggerRect.left : triggerRect.right - width;
+      const left = Math.min(wanted - containerRect.left, containerRect.width - width - POPOVER_MARGIN);
+      setPopoverStyle({ bottom, width, left: Math.max(POPOVER_MARGIN, Math.round(left)) });
     };
     updatePosition();
     window.addEventListener("resize", updatePosition);
@@ -454,19 +482,31 @@ export function SupervisorChatSurface({
     };
   }, [threadPickerOpen]);
 
-  const applySelection = useCallback((id: string | null) => {
+  const shownIn = useRef({ view, serving });
+  shownIn.current = { view, serving };
+  const remember = useCallback((threadId: string) => {
+    keepOpenConversation({ ...draftTargetRef.current, threadId }, shownIn.current.view, shownIn.current.serving);
+  }, []);
+  const applySelection = useCallback((id: string | null, automatic = false) => {
     selectedRef.current = id;
     setSelectedId(id);
-  }, []);
+    if (id === null) forgetOpenConversation(draftTargetRef.current.supervisorId, shownIn.current.view);
+    // Whether the thread shown before should come back is not decided until it is known what serves the bot.
+    else if (!automatic || shownIn.current.serving !== null) remember(id);
+  }, [remember]);
+
+  // What this view opened on, a link's thread included, is what it shows from here on.
+  useEffect(() => {
+    const shown = selectedRef.current ?? NEW_THREAD_KEY;
+    if (shown || holdsUnsent({ ...draftTargetRef.current, threadId: shown })) remember(shown);
+    else if (serving !== null) forgetOpenConversation(supervisorKey, view);
+  }, [remember, serving, supervisorKey, view]);
 
   const selectThread = useCallback(
     (id: string | null) => {
+      autoOpened.current = true;
       applySelection(id);
       setThreadPickerOpen(false);
-      setSendError(null);
-      setSendErrorCode(null);
-      setSendErrorAction(null);
-      setStopError(null);
       setDeferredQueued((row) => (row && row.threadId === id ? row : null));
       onThreadChange?.(id);
     },
@@ -479,10 +519,8 @@ export function SupervisorChatSurface({
     const next = threadId ?? null;
     if (next === lastThreadIdProp.current) return;
     lastThreadIdProp.current = next;
-    applySelection(next);
-    setSendError(null);
-    setSendErrorCode(null);
-    setSendErrorAction(null);
+    // The host names the thread this view opened itself.
+    if (next !== selectedRef.current) applySelection(next);
   }, [applySelection, threadId]);
 
   // Read through refs so a thread switch does not re-create the loader and refetch everything.
@@ -490,8 +528,12 @@ export function SupervisorChatSurface({
   threadIdProp.current = threadId;
   const onThreadChangeRef = useRef(onThreadChange);
   onThreadChangeRef.current = onThreadChange;
-  // The first list lands in the latest conversation once; after that, going back stays back.
-  const autoOpened = useRef(false);
+  // The first list lands in the latest conversation once; after that, going back stays back. A new
+  // chat that was being written before the view was drawn anew stays open too.
+  const autoOpened = useRef(keptThread === NEW_THREAD_KEY);
+  useEffect(() => {
+    if (keptThread) onThreadChangeRef.current?.(keptThread);
+  }, [keptThread]);
 
   const reloadThreads = useCallback(async () => {
     const ticket = ++threadsTicket.current;
@@ -503,15 +545,36 @@ export function SupervisorChatSurface({
       setThreadsError(null);
       // Lands in the latest conversation unless the host opens a thread itself.
       const latest = result.value.threads[0];
-      if (!autoOpened.current && threadIdProp.current === undefined && selectedRef.current === null && latest) {
+      if (!autoOpened.current && latest) {
         autoOpened.current = true;
-        applySelection(latest.threadId);
-        onThreadChangeRef.current?.(latest.threadId);
+        if (threadIdProp.current === undefined && selectedRef.current === null) {
+          applySelection(latest.threadId, true);
+          onThreadChangeRef.current?.(latest.threadId);
+        }
       }
     } else {
       setThreadsError(result.error.message);
     }
   }, [applySelection, client, projectBinding]);
+
+  // The supervisor moved to another computer, which has this thread too: the unconfirmed sends follow.
+  const bringUnconfirmed = useCallback((id: string) => {
+    const to: DraftTarget = { ...draftTargetRef.current, threadId: id };
+    let moved = false;
+    for (const from of otherHostTargets(window.localStorage, to)) {
+      const stored = loadUnconfirmed(window.localStorage, from);
+      if (stored.length === 0) continue;
+      for (const send of stored) keepUnconfirmed(window.localStorage, to, send);
+      dropUnconfirmed(window.localStorage, from, stored.map((send) => send.requestId));
+      moved = true;
+    }
+    for (const [requestId, own] of ownSends) {
+      if (own.target.supervisorId !== to.supervisorId || own.target.threadId !== id || own.target.hostId === to.hostId) continue;
+      ownSends.set(requestId, { ...own, target: to });
+      moved = true;
+    }
+    if (moved) setUnconfirmedRevision((revision) => revision + 1);
+  }, []);
 
   const reloadDetail = useCallback(
     async (id: string) => {
@@ -519,18 +582,35 @@ export function SupervisorChatSurface({
       const result = await client.threadDetail(id);
       if (ticket !== detailTicket.current || selectedRef.current !== id) return;
       if (result.ok) {
+        bringUnconfirmed(id);
         setDetail(result.value);
         setDetailError(null);
         // A reply still running after its send answered is over once the thread says so.
         if (!sendingRef.current && !result.value.turns.some((turn) => turn.status === "running")) {
           setRunningTurn((turn) => (turn?.threadId === id ? null : turn));
         }
+      } else if (
+        id === keptThread &&
+        result.error.code === "NOT_FOUND" &&
+        !draftRef.current &&
+        !holdsUnsent({ ...draftTargetRef.current, threadId: id })
+      ) {
+        // This computer does not have it and nothing is being written there: open the latest instead.
+        autoOpened.current = false;
+        applySelection(null);
+        onThreadChangeRef.current?.(null);
+        void reloadThreads();
       } else {
         setDetailError(result.error.message);
       }
     },
-    [client],
+    [applySelection, bringUnconfirmed, client, keptThread, reloadThreads],
   );
+
+  const clearOutboxFull = useCallback(() => {
+    outboxFullSince.current = null;
+    setSendError((error) => (error?.code === CHAT_OUTBOX_FULL ? null : error));
+  }, []);
 
   const reloadOutbox = useCallback(async () => {
     const ticket = ++outboxTicket.current;
@@ -539,6 +619,13 @@ export function SupervisorChatSurface({
     if (result.ok) {
       setOutbox(result.value);
       setOutboxError(null);
+      // An entry that left the full outbox made room.
+      const full = outboxFullSince.current;
+      if (full) {
+        const ids = result.value.entries.map((entry) => entry.requestId);
+        if (ids.length === 0 || full.entries?.some((id) => !ids.includes(id))) clearOutboxFull();
+        else full.entries = ids;
+      }
       // A queued answer means the send was already in the outbox, so a later read without it
       // means it was delivered or discarded: the stand-in row has nothing left to stand in for.
       setDeferredQueued((row) =>
@@ -553,7 +640,7 @@ export function SupervisorChatSurface({
     } else {
       setOutboxError(result.error.message);
     }
-  }, [client]);
+  }, [clearOutboxFull, client]);
 
   // Read again when the holder comes back: what failed while it was away must not stay on screen.
   const holderUnavailable = Boolean(holderUnavailableReason);
@@ -631,62 +718,84 @@ export function SupervisorChatSurface({
   }, [decisionItems, supervisorKey]);
 
   const threadKey = selectedId ?? NEW_THREAD_KEY;
-  const effectiveReadOnly = readOnly || revoked;
 
   // Target-scoped draft persistence across bot and thread switches (T2).
-  const draftTarget = useMemo(
+  const draftTarget = useMemo<DraftTarget>(
     () => ({ hostId, supervisorId: supervisorKey, threadId: threadKey }),
     [hostId, supervisorKey, threadKey],
   );
   const draftTargetRef = useRef(draftTarget);
   draftTargetRef.current = draftTarget;
-  const lastDraftTargetKey = useRef(`${hostId}\0${supervisorKey}\0${threadKey}`);
+  const lastDraftTarget = useRef(draftTarget);
   useEffect(() => {
     const storage = typeof window !== "undefined" ? window.localStorage : null;
-    if (revoked) {
-      if (storage) revokeDrafts(storage);
-      setDraft("");
-      setImages([]);
-      return;
-    }
-    const nextKey = `${draftTarget.hostId}\0${draftTarget.supervisorId}\0${draftTarget.threadId}`;
-    if (nextKey !== lastDraftTargetKey.current) {
-      lastDraftTargetKey.current = nextKey;
+    const previous = lastDraftTarget.current;
+    if (!sameTarget(previous, draftTarget)) {
+      lastDraftTarget.current = draftTarget;
       draftTargetRef.current = draftTarget;
+      if (storage && previous.supervisorId === draftTarget.supervisorId && previous.threadId === draftTarget.threadId) {
+        // Only the holder changed: the conversation is the same, so what is being written stays.
+        const typed = draftRef.current;
+        const kept = loadDraft(storage, draftTarget).text;
+        const text = typed && kept && typed !== kept ? `${kept}\n${typed}` : typed || kept;
+        saveDraft(storage, draftTarget, { text, attachments: [] });
+        saveDraft(storage, previous, { text: "", attachments: [] });
+        setDraft(text);
+        if (draftTarget.threadId) void reloadDetail(draftTarget.threadId);
+        return;
+      }
       if (storage) {
-        const loaded = loadDraft(storage, draftTarget);
-        setDraft(loaded.text);
+        setDraft(adoptDraft(storage, draftTarget).text);
       } else {
         setDraft("");
       }
-      setImages([]);
     }
-  }, [draftTarget, revoked]);
+  }, [draftTarget, reloadDetail]);
+  // The computer refused this device or the account signed out: nothing written here is stored again.
+  useEffect(
+    () =>
+      onDraftsRevoked((revokes) => {
+        const target = draftTargetRef.current;
+        if (!revokes(target.hostId)) return;
+        setDraft("");
+        setStagedImages(target, []);
+        setUnconfirmedRevision((revision) => revision + 1);
+      }),
+    [],
+  );
 
   const draftRef = useRef(draft);
   draftRef.current = draft;
 
-  // A sent message leaves the stored draft at the moment it is sent: the surface may be gone (another
-  // bot chosen) before the answer arrives, and a stored copy would offer the same message again.
-  const storedTarget = (threadId: string) => ({ hostId, supervisorId: supervisorKey, threadId });
+  // A sent message leaves the composer and the stored draft at the moment it is sent: what is typed
+  // while the reply runs is a new message, and the surface may be gone (another bot chosen) before the
+  // answer arrives, when a stored copy would offer the same message again.
+  // The holder is read when the target is used: the supervisor may move while a send is open.
+  const storedTarget = (threadId: string): DraftTarget => ({ hostId: draftTargetRef.current.hostId, supervisorId: supervisorKey, threadId });
   const clearStoredDraft = (threadId: string) => {
     if (typeof window !== "undefined") saveDraft(window.localStorage, storedTarget(threadId), { text: "", attachments: [] });
   };
-  /** Puts a refused message back under the bot and thread it was sent from. */
+  // Read at the render a send starts from: once the drafts were wiped (sign-out), its text is not stored again.
+  const revocation = draftRevocation(hostId);
+  /** Puts a refused message back under the bot and thread it was sent from, above anything typed since. */
   const restoreDraft = (threadId: string, text: string) => {
-    if (revoked || typeof window === "undefined") return;
+    if (typeof window === "undefined" || revocation !== draftRevocation(hostId)) return;
+    const withNewer = (newer: string) => (newer ? `${text}\n${newer}` : text);
     const target = storedTarget(threadId);
-    if (!loadDraft(window.localStorage, target).text) saveDraft(window.localStorage, target, { text, attachments: [] });
+    saveDraft(window.localStorage, target, { text: withNewer(loadDraft(window.localStorage, target).text), attachments: [] });
     const shown = draftTargetRef.current;
-    if (shown.supervisorId === supervisorKey && shown.threadId === threadId) setDraft((current) => current || text);
+    if (shown.supervisorId !== supervisorKey || shown.threadId !== threadId) return;
+    setDraft(withNewer);
+    remember(threadId);
   };
   const handleDraftChange = useCallback(
     (next: string) => {
       setDraft(next);
-      if (revoked || typeof window === "undefined") return;
+      remember(draftTargetRef.current.threadId);
+      if (typeof window === "undefined") return;
       saveDraft(window.localStorage, draftTargetRef.current, { text: next, attachments: [] });
     },
-    [revoked],
+    [remember],
   );
 
   // Live streaming TurnDelta + ActivityState + idempotent cancelTurn (T4).
@@ -712,9 +821,9 @@ export function SupervisorChatSurface({
     const result = await stream.cancelTurn(selectedId, stoppable);
     if (!result) return;
     if (!result.ok) {
-      setStopError(result.error.status === 404 ? STOP_UNSUPPORTED : result.error.message);
+      setStopError({ threadId: selectedId, message: result.error.status === 404 ? STOP_UNSUPPORTED : result.error.message });
     } else if (result.value.status === "not_running") {
-      setStopError("There is no running reply to stop. It may have just finished.");
+      setStopError({ threadId: selectedId, message: "There is no running reply to stop. It may have just finished." });
     } else {
       forget(selectedId, [stoppable]);
     }
@@ -740,15 +849,6 @@ export function SupervisorChatSurface({
   // The supervisor answers for its own model when the hub has not listed it yet.
   const imagesAccepted = composerModel?.images ?? threadHarness?.kind === "mhc";
   const nextModelOverride = (key: string) => modelByThread[key] ?? (hubModel === null ? modelId : null);
-
-  // A staged image's preview URL is released once the image leaves the composer, and on unmount.
-  const stagedRef = useRef(images);
-  useEffect(() => {
-    const kept = new Set(images.map((image) => image.url));
-    for (const old of stagedRef.current) if (old.url && !kept.has(old.url)) safeRevokeObjectUrl(old.url);
-    stagedRef.current = images;
-  }, [images]);
-  useEffect(() => () => stagedRef.current.forEach((image) => safeRevokeObjectUrl(image.url)), []);
 
   // Sent-turn preview URLs live while viewing the thread they were sent in, and are revoked on thread switch or unmount.
   useEffect(() => {
@@ -780,7 +880,7 @@ export function SupervisorChatSurface({
   }, []);
 
   const createThread = async (title?: string): Promise<string | null> => {
-    if (creating || effectiveReadOnly || holderUnavailableReason) return null;
+    if (creating || readOnly || holderUnavailableReason) return null;
     setCreating(true);
     setCreateError(null);
     const harnessId = resolveSupervisorHarness(harnesses, readSupervisorHarnessId())?.id;
@@ -797,15 +897,27 @@ export function SupervisorChatSurface({
       return null;
     }
     const thread = result.value;
+    // A send opened this thread: its images, and text typed while it opened, follow it there.
+    if (title && typeof window !== "undefined") {
+      moveStagedImages(storedTarget(NEW_THREAD_KEY), storedTarget(thread.threadId));
+      const typed = loadDraft(window.localStorage, storedTarget(NEW_THREAD_KEY));
+      if (typed.text) {
+        saveDraft(window.localStorage, storedTarget(thread.threadId), typed);
+        clearStoredDraft(NEW_THREAD_KEY);
+      }
+    }
     setThreads((current) => [thread, ...current.filter((t) => t.threadId !== thread.threadId)]);
     selectThread(thread.threadId);
     return thread.threadId;
   };
 
-  const scopeOf = (threadId: string) => `${hostId}\0${supervisorKey}\0${threadId}`;
   const forget = (threadId: string, requestIds: readonly string[]) => {
     if (typeof window === "undefined") return;
-    for (const id of requestIds) ownSends.current.delete(id);
+    for (const id of requestIds) {
+      const own = ownSends.get(id);
+      if (own) dropUnconfirmed(window.localStorage, own.target, [id]);
+      ownSends.delete(id);
+    }
     dropUnconfirmed(window.localStorage, storedTarget(threadId), requestIds);
     setUnconfirmedRevision((revision) => revision + 1);
   };
@@ -816,16 +928,20 @@ export function SupervisorChatSurface({
    */
   const runSend = async (
     send: PendingSend,
-    options: { readonly retry?: boolean; readonly clearDraft?: boolean } = {},
+    options: { readonly retry?: boolean } = {},
   ): Promise<string> => {
     const retry = options.retry ?? false;
-    const shouldClearDraft = options.clearDraft ?? !retry;
-    if (sendingRef.current || effectiveReadOnly) return "";
+    if (sendingRef.current || readOnly) {
+      if (!retry) {
+        dropSentTurnImages(send.requestId);
+        restoreDraft(send.threadId, send.prompt);
+      }
+      return "";
+    }
     sendingRef.current = true;
-    if (shouldClearDraft) clearStoredDraft(send.threadId);
-    if (!revoked && typeof window !== "undefined") {
+    if (typeof window !== "undefined") {
       const earlier =
-        ownSends.current.get(send.requestId)?.send ??
+        ownSends.get(send.requestId)?.send ??
         loadUnconfirmed(window.localStorage, storedTarget(send.threadId)).find((item) => item.requestId === send.requestId);
       const kept: UnconfirmedSend = {
         requestId: send.requestId,
@@ -836,16 +952,17 @@ export function SupervisorChatSurface({
         hadImages: earlier?.hadImages ?? send.attachments.length > 0,
         sentAt: earlier?.sentAt ?? new Date().toISOString(),
       };
-      ownSends.current.set(send.requestId, { scope: scopeOf(send.threadId), send: kept, images: send });
-      keepUnconfirmed(window.localStorage, storedTarget(send.threadId), kept);
+      if (revocation === draftRevocation(hostId)) {
+        ownSends.set(send.requestId, { target: storedTarget(send.threadId), send: kept, images: send });
+        keepUnconfirmed(window.localStorage, storedTarget(send.threadId), kept);
+      }
     }
     setSendingId(send.requestId);
     setSending(true);
     setRunningTurn({ threadId: send.threadId, requestId: send.requestId });
     setStopError(null);
+    outboxFullSince.current = null;
     setSendError(null);
-    setSendErrorCode(null);
-    setSendErrorAction(null);
     const result = await client.sendTurn(send.threadId, {
       prompt: send.prompt,
       requestId: send.requestId,
@@ -861,35 +978,45 @@ export function SupervisorChatSurface({
       ? isDeferredTurn(result.value) && result.value.status === "running"
       : result.error.code === TURN_IN_PROGRESS;
     if (!stillRunning) setRunningTurn(null);
-    // The composer lets go of what was sent, but not of anything typed meanwhile.
+    // The sent images leave the composer; the text left it when it was sent.
     const releaseComposer = () => {
-      if (shouldClearDraft) setDraft((current) => (current.trim() === send.prompt ? "" : current));
-      if (send.imageIds.length > 0) setImages((current) => current.filter((image) => !send.imageIds.includes(image.id)));
+      if (send.imageIds.length === 0) return;
+      const staged = stagedImages(supervisorKey, send.threadId);
+      setStagedImages(storedTarget(send.threadId), staged.filter((image) => !send.imageIds.includes(image.id)));
     };
     if (!result.ok) {
       if (!retry && REFUSED_BEFORE_THE_TURN.has(result.error.code)) {
         // It did not run: the text is the composer's again, and nothing is left to retry.
         forget(send.threadId, [send.requestId]);
         dropSentTurnImages(send.requestId);
-        if (shouldClearDraft) restoreDraft(send.threadId, send.prompt);
+        restoreDraft(send.threadId, send.prompt);
       } else {
         // It may have run: it stays in the thread as unconfirmed, with its images, until the thread
         // shows it. Left in the composer, Send would run it a second time under a new id.
         releaseComposer();
         if (selectedRef.current === send.threadId) void reloadDetail(send.threadId);
       }
-      setSendError(sendErrorCopy(result.error));
-      setSendErrorCode(result.error.code);
-      setSendErrorAction(result.error.action ?? null);
+      setSendError({
+        threadId: send.threadId,
+        message: sendErrorCopy(result.error),
+        code: result.error.code,
+        action: result.error.action ?? null,
+      });
+      if (result.error.code === CHAT_OUTBOX_FULL) {
+        outboxFullSince.current = { entries: outboxRef.current?.entries.map((entry) => entry.requestId) ?? null };
+        void reloadOutbox();
+      }
       return "";
     }
     const answer = result.value;
     forget(send.threadId, [send.requestId]);
-    if (isDeferredTurn(answer) === false && answer.replayed) setSendError(ALREADY_RAN);
+    if (isDeferredTurn(answer) === false && answer.replayed) {
+      setSendError({ threadId: send.threadId, message: ALREADY_RAN, code: null, action: null });
+    }
     setDeferredQueued(null);
     const settled = !isDeferredTurn(answer);
     if (settled && answer.status === "error") {
-      setSendError(answer.error ?? "The supervisor turn failed.");
+      setSendError({ threadId: send.threadId, message: answer.error ?? "The supervisor turn failed.", code: null, action: null });
     }
     // A queued or running send is no longer pending: it lives in the outbox or the thread feed.
     // A settled send (completed, or a turn that errored) spent its key and is never retried.
@@ -922,14 +1049,17 @@ export function SupervisorChatSurface({
   };
 
   const submit = async () => {
-    if (sending || effectiveReadOnly) return;
+    if (sending || readOnly) return;
     const prompt = draft.trim();
     if (!prompt) return;
     const staged = images;
     if (offline && staged.length > 0) {
-      setSendErrorCode(CHAT_ATTACHMENTS_NOT_QUEUEABLE);
-      setSendErrorAction(null);
-      setSendError(`${CHAT_ATTACHMENTS_NOT_QUEUEABLE}: Attachments can't be queued while offline. Your draft and attachments are kept.`);
+      setSendError({
+        threadId: threadKey,
+        message: `${CHAT_ATTACHMENTS_NOT_QUEUEABLE}: Attachments can't be queued while offline. Your draft and attachments are kept.`,
+        code: CHAT_ATTACHMENTS_NOT_QUEUEABLE,
+        action: null,
+      });
       return;
     }
     if (staged.length > 0 && !imagesAccepted) return;
@@ -937,12 +1067,12 @@ export function SupervisorChatSurface({
     const effortOverride = resolveEffort(composerModel, effortByThread[threadKey] ?? null);
     const sentFrom = threadKey;
     clearStoredDraft(sentFrom);
+    setDraft("");
     let attachments: readonly TurnAttachment[];
     try {
       attachments = await Promise.all(staged.map((image) => encodeTurnAttachment(image.file)));
     } catch {
-      setSendErrorAction(null);
-      setSendError("Couldn't read an attached image. Remove it and try again.");
+      setSendError({ threadId: sentFrom, message: "Couldn't read an attached image. Remove it and try again.", code: null, action: null });
       restoreDraft(sentFrom, prompt);
       return;
     }
@@ -976,41 +1106,42 @@ export function SupervisorChatSurface({
   };
 
   const sendVoiceTurn = async (text: string): Promise<string> => {
-    if (sendingRef.current || effectiveReadOnly) return "";
     const prompt = text.trim();
-    if (!prompt) return "";
+    if (!prompt || readOnly) return "";
     const currentThreadId = selectedRef.current;
+    // What was said is kept in the composer whenever it cannot be sent.
+    if (sendingRef.current) {
+      restoreDraft(currentThreadId ?? NEW_THREAD_KEY, prompt);
+      return "";
+    }
     const effortOverride = resolveEffort(composerModel, effortByThread[currentThreadId ?? NEW_THREAD_KEY] ?? null);
     const requestId = newRequestId();
     if (!currentThreadId) {
       const modelOverride = nextModelOverride(NEW_THREAD_KEY);
       const created = await createThread(threadTitleFrom(prompt));
-      if (!created) return "";
+      if (!created) {
+        restoreDraft(NEW_THREAD_KEY, prompt);
+        return "";
+      }
       setAccessByThread(({ [NEW_THREAD_KEY]: _carried, ...rest }) => rest);
       setModelByThread(({ [NEW_THREAD_KEY]: carried, ...rest }) => (carried ? { ...rest, [created]: carried } : rest));
       setEffortByThread(({ [NEW_THREAD_KEY]: carried, ...rest }) => (carried ? { ...rest, [created]: carried } : rest));
-      return runSend(
-        { requestId, prompt, threadId: created, modelOverride, effortOverride, permissionOverride: null, attachments: [], imageIds: [] },
-        { clearDraft: false },
-      );
+      return runSend({ requestId, prompt, threadId: created, modelOverride, effortOverride, permissionOverride: null, attachments: [], imageIds: [] });
     }
-    return runSend(
-      {
-        requestId,
-        prompt,
-        threadId: currentThreadId,
-        modelOverride: nextModelOverride(currentThreadId),
-        effortOverride,
-        permissionOverride,
-        attachments: [],
-        imageIds: [],
-      },
-      { clearDraft: false },
-    );
+    return runSend({
+      requestId,
+      prompt,
+      threadId: currentThreadId,
+      modelOverride: nextModelOverride(currentThreadId),
+      effortOverride,
+      permissionOverride,
+      attachments: [],
+      imageIds: [],
+    });
   };
 
   const surfaceVoice = useVoiceConversation({
-    port: effectiveReadOnly ? null : voicePort,
+    port: readOnly ? null : voicePort,
     send: sendVoiceTurn,
   });
 
@@ -1023,7 +1154,7 @@ export function SupervisorChatSurface({
 
   const stageFiles = useCallback(
     (files: readonly File[]) => {
-      if (effectiveReadOnly) return;
+      if (readOnly) return;
       // A reply reads images only. A long pasted text arrives as a text file: it goes in the message.
       for (const file of files.filter(isPlainText)) {
         const reader = new FileReader();
@@ -1047,8 +1178,9 @@ export function SupervisorChatSurface({
             : null,
       );
       if (staged.length === 0) return;
-      setImages((current) => [
-        ...current,
+      remember(draftTargetRef.current.threadId);
+      setStagedImages(draftTargetRef.current, [
+        ...images,
         ...staged.map((file, index) => ({
           id: `${Date.now()}-${index}-${file.name}`,
           file,
@@ -1056,12 +1188,13 @@ export function SupervisorChatSurface({
         })),
       ]);
     },
-    [effectiveReadOnly, handleDraftChange, images.length],
+    [readOnly, handleDraftChange, images, remember],
   );
 
   const removeImage = useCallback((id: string) => {
     setAttachNote(null);
-    setImages((current) => current.filter((image) => image.id !== id));
+    const target = draftTargetRef.current;
+    setStagedImages(target, stagedImages(target.supervisorId, target.threadId).filter((image) => image.id !== id));
   }, []);
 
   const toggleFavorite = useCallback((key: string) => {
@@ -1086,21 +1219,13 @@ export function SupervisorChatSurface({
       current ? { ...current, entries: current.entries.filter((entry) => entry.requestId !== requestId) } : current,
     );
     setDeferredQueued((row) => (row && row.requestId === requestId ? null : row));
-    const refreshed = await client.outboxList();
-    if (refreshed.ok) {
-      setOutbox(refreshed.value);
-      setOutboxError(null);
-      if (refreshed.value.entries.length < outboxCap) {
-        setSendErrorCode((code) => (code === CHAT_OUTBOX_FULL ? null : code));
-      }
-    } else {
-      await reloadOutbox();
-    }
+    clearOutboxFull();
+    await reloadOutbox();
   };
 
   const outboxEntries = outbox?.entries ?? [];
   const outboxCount = outboxEntries.length;
-  const outboxFull = sendErrorCode === CHAT_OUTBOX_FULL || outboxCount >= outboxCap;
+  const outboxFull = sendError?.code === CHAT_OUTBOX_FULL || outboxCount >= outboxCap;
   const discardTarget = useMemo(() => {
     if (outboxEntries.length === 0) return null;
     const byOldest = (a: (typeof outboxEntries)[number], b: (typeof outboxEntries)[number]) =>
@@ -1113,19 +1238,22 @@ export function SupervisorChatSurface({
   const now = nowMs ?? Date.now();
   const selectedThreadInList = selectedId ? (threads.find((t) => t.threadId === selectedId) ?? null) : null;
   const title = detail?.thread.title ?? selectedThreadInList?.title ?? (selectedId ? "" : "New chat");
-  const threadOutbox = selectedId && outbox ? outbox.entries.filter((entry) => entry.threadId === selectedId) : [];
-  const queuedEntries = threadOutbox.filter((entry) => entry.state === "queued");
+  // The drawn messages are built from these: a new array on every key press would draw the whole thread again.
+  const threadOutbox = useMemo(
+    () => (selectedId && outbox ? outbox.entries.filter((entry) => entry.threadId === selectedId) : []),
+    [outbox, selectedId],
+  );
+  const queuedEntries = useMemo(() => threadOutbox.filter((entry) => entry.state === "queued"), [threadOutbox]);
   const failedEntries = threadOutbox.filter((entry) => entry.state === "failed");
   const unconfirmed = useMemo(() => {
-    if (revoked) ownSends.current.clear();
-    if (selectedId === null || revoked || typeof window === "undefined") return [];
-    const stored = loadUnconfirmed(window.localStorage, { hostId, supervisorId: supervisorKey, threadId: selectedId });
-    const scope = `${hostId}\0${supervisorKey}\0${selectedId}`;
-    const unsaved = [...ownSends.current.values()]
-      .filter((own) => own.scope === scope && !stored.some((item) => item.requestId === own.send.requestId))
+    if (selectedId === null || typeof window === "undefined") return [];
+    const target: DraftTarget = { hostId, supervisorId: supervisorKey, threadId: selectedId };
+    const stored = loadUnconfirmed(window.localStorage, target);
+    const unsaved = [...ownSends.values()]
+      .filter((own) => sameTarget(own.target, target) && !stored.some((item) => item.requestId === own.send.requestId))
       .map((own) => own.send);
     return [...stored, ...unsaved];
-  }, [hostId, revoked, selectedId, supervisorKey, unconfirmedRevision, sendingId]);
+  }, [hostId, selectedId, supervisorKey, unconfirmedRevision, sendingId]);
   // A send the thread or the queue shows is confirmed.
   const shownIds = [
     ...(detail && detail.thread.threadId === selectedId ? detail.turns.map((turn) => turn.requestId) : []),
@@ -1136,10 +1264,10 @@ export function SupervisorChatSurface({
   useEffect(() => {
     if (selectedId && confirmedKey) forget(selectedId, confirmedKey.split("\n"));
   }, [confirmedKey, selectedId]);
-  const openSends = unconfirmed.filter((send) => send.requestId !== sendingId && !confirmed.includes(send.requestId));
+  const openSends = unconfirmed.filter((send) => !confirmed.includes(send.requestId));
 
   const retry = (send: UnconfirmedSend, threadId: string) => {
-    const images = ownSends.current.get(send.requestId)?.images ?? { attachments: [], imageIds: [] };
+    const images = ownSends.get(send.requestId)?.images ?? { attachments: [], imageIds: [] };
     void runSend({ ...send, ...images, threadId }, { retry: true });
   };
 
@@ -1316,7 +1444,7 @@ export function SupervisorChatSurface({
       )}
     >
       <Brain aria-hidden className="size-4" />
-      <span className={mobile ? "sr-only" : ""}>Memory</span>
+      <span className={mobile || compact ? "sr-only" : ""}>Memory</span>
     </Button>
   );
 
@@ -1508,17 +1636,19 @@ export function SupervisorChatSurface({
       role: "user" as const,
       content: send.prompt,
       customContent: (
-        <div data-testid="chat-unconfirmed-turn" data-request-id={send.requestId} className={cn("ml-auto flex flex-col items-end gap-1", dc.userRow)}>
+        <div data-testid={send.requestId === sendingId ? "chat-sending-turn" : "chat-unconfirmed-turn"} data-request-id={send.requestId} className={cn("ml-auto flex flex-col items-end gap-1", dc.userRow)}>
           <p className={cn("max-w-full whitespace-pre-wrap break-words rounded-2xl bg-chat-user-bubble/60 px-3.5 leading-[1.6] text-chat-foreground", mobile ? "py-2.5 text-base" : "py-2 text-sm")}>
             {send.prompt}
           </p>
           <span role="status" className="px-1 text-[11px] text-chat-foreground-secondary">
-            {send.hadImages && !ownSends.current.get(send.requestId)?.images.attachments.length
-              ? "Not confirmed: it may have run. Add the images again to send it anew."
-              : "Not confirmed: it may have run."}
+            {send.requestId === sendingId
+              ? "Sending…"
+              : send.hadImages && !ownSends.get(send.requestId)?.images.attachments.length
+                ? "Not confirmed: it may have run. Add the images again to send it anew."
+                : "Not confirmed: it may have run."}
           </span>
-          <span className="flex gap-2">
-            {effectiveReadOnly || (send.hadImages && !ownSends.current.get(send.requestId)?.images.attachments.length) ? null : (
+          {send.requestId === sendingId ? null : <span className="flex gap-2">
+            {readOnly || (send.hadImages && !ownSends.get(send.requestId)?.images.attachments.length) ? null : (
               <Button type="button" size="sm" variant="outline" data-testid="chat-retry" disabled={sending} onClick={() => retry(send, selectedId!)} className={cn(mobile && "min-h-11 text-phone-body")}>
                 Retry
               </Button>
@@ -1526,7 +1656,7 @@ export function SupervisorChatSurface({
             <Button type="button" size="sm" variant="ghost" data-testid="chat-unconfirmed-dismiss" onClick={() => forget(selectedId!, [send.requestId])} className={cn(mobile && "min-h-11 text-phone-body")}>
               Dismiss
             </Button>
-          </span>
+          </span>}
         </div>
       ),
     })),
@@ -1710,19 +1840,22 @@ export function SupervisorChatSurface({
     }
   };
 
+  const shownSendError = sendError?.threadId === threadKey ? sendError : null;
+  const sendErrorAction = shownSendError?.action ?? null;
+  const shownStopError = stopError?.threadId === selectedId ? stopError : null;
   const composerToolbar =
-    outboxFullBanner || sendError || stopError || (harnessError && !threadsError && !holderUnavailable) ? (
+    outboxFullBanner || shownSendError || shownStopError || (harnessError && !threadsError && !holderUnavailable) ? (
       <div className={cn("mx-auto flex w-full flex-col gap-1.5 pb-1.5", dc.columnWidth, mobile && "px-4")}>
         {outboxFullBanner}
-        {stopError ? (
+        {shownStopError ? (
           <p role="alert" data-testid="chat-stop-error" className={cn("px-1 text-chat-danger", textSm)}>
-            {stopError}
+            {shownStopError.message}
           </p>
         ) : null}
-        {sendError ? (
+        {shownSendError ? (
           <div className="flex flex-wrap items-center gap-2 px-1">
             <p role="alert" data-testid="chat-send-error" className={cn("min-w-0 flex-1 text-chat-danger", textSm)}>
-              {sendError}
+              {shownSendError.message}
             </p>
             {sendErrorAction ? (
               <Button
@@ -1794,7 +1927,7 @@ export function SupervisorChatSurface({
       title={mobile ? access.label : access.description}
       aria-haspopup={mobile ? "dialog" : "menu"}
       aria-expanded={composerMenu === "access"}
-      disabled={effectiveReadOnly}
+      disabled={readOnly}
       onClick={(event) => {
         if (mobile) setSheetHost(event.currentTarget.closest(".remote-app-root"));
         setComposerMenu((open) => (open === "access" ? null : "access"));
@@ -1802,12 +1935,12 @@ export function SupervisorChatSurface({
       className={cn(
         "flex shrink-0 items-center justify-center gap-1.5 rounded-lg text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40",
         controlClass,
-        mobile ? "px-0" : "px-2",
+        mobile || compact ? "px-0" : "px-2",
         accessMode === "full_access" && "text-chat-foreground",
       )}
     >
       <AccessIcon aria-hidden className="size-4" />
-      {mobile ? null : <span className="whitespace-nowrap text-xs">{access.label}</span>}
+      {mobile || compact ? null : <span className="whitespace-nowrap text-xs">{access.label}</span>}
     </button>
   );
 
@@ -1822,7 +1955,7 @@ export function SupervisorChatSurface({
           title={composerModel?.name ?? modelId ?? undefined}
           aria-haspopup="dialog"
           aria-expanded={composerMenu === "model"}
-          disabled={effectiveReadOnly}
+          disabled={readOnly}
           onClick={(event) => {
             if (mobile) setSheetHost(event.currentTarget.closest(".remote-app-root"));
             setComposerMenu((open) => (open === "model" ? null : "model"));
@@ -1849,7 +1982,7 @@ export function SupervisorChatSurface({
             aria-label={`Effort: ${effortLabel(shownEffort)}`}
             title={`Effort: ${effortLabel(shownEffort)}`}
             aria-haspopup="dialog"
-            disabled={effectiveReadOnly}
+            disabled={readOnly}
             onClick={(event) => {
               if (mobile) setSheetHost(event.currentTarget.closest(".remote-app-root"));
               setComposerMenu((open) => (open === "model" ? null : "model"));
@@ -1875,7 +2008,7 @@ export function SupervisorChatSurface({
         "flex flex-col gap-0.5",
         mobile
           ? "w-full p-1"
-          : "w-64 rounded-xl border border-chat-border bg-chat-surface p-1 shadow-[0_12px_32px_rgba(0,0,0,0.35)]",
+          : "w-full rounded-xl border border-chat-border bg-chat-surface p-1 shadow-[0_12px_32px_rgba(0,0,0,0.35)]",
       )}
     >
       {accessModes.map((mode) => {
@@ -1974,13 +2107,15 @@ export function SupervisorChatSurface({
         <button
           type="button"
           data-testid="chat-open-parent"
+          aria-label="Parent thread"
+          title="Parent thread"
           onClick={() => selectThread(parentThreadId)}
           className={cn(
             "shrink-0 rounded-md px-2 text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
             mobile ? "min-h-11 text-phone-label" : "h-7 text-xs",
           )}
         >
-          Parent thread
+          {compact && !mobile ? <CornerLeftUp aria-hidden className="size-4" /> : "Parent thread"}
         </button>
       ) : null}
       {memoryButton}
@@ -2000,13 +2135,13 @@ export function SupervisorChatSurface({
             <button
               type="button"
               data-testid="chat-thread-picker"
-              aria-label={`Thread: ${title || "New chat"}`}
+              aria-label={`Thread: ${title || "Chat"}`}
               aria-haspopup="menu"
               aria-expanded={threadPickerOpen}
               onClick={() => setThreadPickerOpen((open) => !open)}
               className="flex h-7 w-full min-w-0 items-center justify-between gap-1.5 rounded-md border border-chat-border bg-chat-surface px-2 text-left text-xs font-medium text-chat-foreground transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             >
-              <span className="min-w-0 flex-1 truncate">{title || "New chat"}</span>
+              <span className="min-w-0 flex-1 truncate">{title || "Chat"}</span>
               <ChevronDown aria-hidden className="size-3.5 shrink-0 text-chat-foreground-tertiary" />
             </button>
             {threadPickerOpen ? (
@@ -2041,7 +2176,7 @@ export function SupervisorChatSurface({
       </div>
     ) : null;
 
-  const emptyPrimaryVoiceAction = !effectiveReadOnly
+  const emptyPrimaryVoiceAction = !readOnly
     ? (composerActions ?? (surfaceVoice ? <VoiceConversationButton {...surfaceVoice} /> : undefined))
     : undefined;
 
@@ -2050,7 +2185,7 @@ export function SupervisorChatSurface({
       ref={mainPanelRef}
       data-testid="chat-main-panel"
       onKeyDownCapture={(event) => {
-        if (effectiveReadOnly || event.altKey || event.nativeEvent.isComposing) return;
+        if (readOnly || event.altKey || event.nativeEvent.isComposing) return;
         if ((event.metaKey || event.ctrlKey) && event.shiftKey && (event.key === "A" || event.key === "a")) {
           event.preventDefault();
           cycleAccessMode();
@@ -2095,13 +2230,13 @@ export function SupervisorChatSurface({
         streamRole="log"
         streamAriaLabel="Turn feed"
         composerToolbar={composerToolbar}
-        composerPlaceholder={effectiveReadOnly ? "Read-only view" : "Message Supervisor"}
-        disabled={effectiveReadOnly}
+        composerPlaceholder={readOnly ? "Read-only view" : "Message Supervisor"}
+        disabled={readOnly}
         showAttachments={true}
         onAttachFiles={(files) => stageFiles(files)}
         composerOffline={offline}
         composerStopping={stream.isStopping && stream.activeRequestId === stoppable}
-        composerAttachDisabled={effectiveReadOnly || !imagesAccepted || images.length >= MAX_TURN_IMAGES}
+        composerAttachDisabled={readOnly || !imagesAccepted || images.length >= MAX_TURN_IMAGES}
         composerAttachTitle={imagesAccepted ? "Attach images" : `${modelName} can't read images`}
         composerAttachAccept="image/png,image/jpeg,image/webp"
         composerLeftControls={composerLeftControls}
@@ -2117,7 +2252,7 @@ export function SupervisorChatSurface({
         composerAttachTestId="chat-attach"
         composerFileInputTestId="chat-composer-file-input"
         dictationFence={threadKey}
-        dictationSuspended={effectiveReadOnly}
+        dictationSuspended={readOnly}
         className="flex-1"
       />
       {!mobile && composerMenu === "access" ? (
@@ -2125,7 +2260,7 @@ export function SupervisorChatSurface({
           ref={popoverRef}
           data-slot="popover-popup"
           data-native-terminal-yield="off"
-          style={popoverStyle ?? { bottom: 64, left: 16 }}
+          style={popoverStyle ?? POPOVER_FALLBACK.access}
           className="absolute z-40"
         >
           {accessMenuOptions}
@@ -2136,7 +2271,7 @@ export function SupervisorChatSurface({
           ref={popoverRef}
           data-slot="popover-popup"
           data-native-terminal-yield="off"
-          style={popoverStyle ?? { bottom: 64, right: 16 }}
+          style={popoverStyle ?? POPOVER_FALLBACK.model}
           className="absolute z-40"
         >
           {modelPickerElement}

@@ -464,11 +464,13 @@ pub fn reveal_and_focus_window<R: Runtime>(app: &AppHandle<R>, window: &Window<R
 
 /// Reveals the target window for `target` and emits `attention_navigate` directly to it,
 /// queueing in [`AttentionNavigationQueue`] if the window is still cold-booting.
+/// `pane_session_id` is the id the windows own the pane by, when it is not the target's own.
 pub fn dispatch_attention_navigation<R: Runtime>(
     app: &AppHandle<R>,
     target: NavigationTarget,
+    pane_session_id: Option<&str>,
 ) -> Option<String> {
-    let sid = backend_session_id_for_target(&target);
+    let sid = pane_session_id.or_else(|| backend_session_id_for_target(&target));
     let target_window = resolve_attention_target_window(app, sid);
     let target_label = target_window.as_ref().map(|w| w.label().to_string());
 
@@ -815,7 +817,7 @@ mod tests {
 
         // Before readiness: queued, not emitted yet.
         assert_eq!(
-            dispatch_attention_navigation(handle, nav.clone()).as_deref(),
+            dispatch_attention_navigation(handle, nav.clone(), None).as_deref(),
             Some("ws-test")
         );
         assert!(events.try_recv().is_err());
@@ -827,7 +829,7 @@ mod tests {
         assert_eq!(delivered, nav);
 
         // Subsequent dispatches deliver immediately without queueing.
-        dispatch_attention_navigation(handle, nav.clone());
+        dispatch_attention_navigation(handle, nav.clone(), None);
         assert!(events.try_recv().is_ok());
     }
 
@@ -848,7 +850,7 @@ mod tests {
 
         // Queue while ws-test is cold-booting and main is already ready.
         assert_eq!(
-            dispatch_attention_navigation(handle, nav.clone()).as_deref(),
+            dispatch_attention_navigation(handle, nav.clone(), None).as_deref(),
             Some("ws-test")
         );
         assert!(main_events.try_recv().is_err());

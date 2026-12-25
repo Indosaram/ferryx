@@ -77,16 +77,24 @@ that host and port.
 | --- | --- |
 | `--secret anthropic\|openai\|google\|github\|npm\|pypi` | The usual variable of this host (`OPENAI_API_KEY`, `GITHUB_TOKEN`, ...) |
 | `--secret <preset>=vault:<item>`, `--secret ENV@host=vault:<item>` | One vault item, by id or title |
-| `--inject ENV@host[:port][,host][:<shape>]` | `ENV` on this host |
+| `--inject ENV@[http://]host[:port][,host][:<shape>]` | `ENV` on this host |
 | `--inject-cmd ENV@host...=<command>` | Output of a command on this host: words split on spaces or a JSON array, never a shell. It prints the value, or `{"value","expiresAt"}` with an RFC 3339 time |
 
 `<shape>` is `<Header>[:<prefix>]`, `basic[:<user>]` or `query:<name>`; the default is
-`Authorization: Bearer <value>`. A host without a port means HTTPS on 443. `--base-url` also sets
+`Authorization: Bearer <value>`. A host without a port means port 443.
+
+This host calls a bound upstream over HTTPS on every port, whatever the program on the box spoke.
+Write `http://` in front of a host (`KEY@http://build.corp:8080`, default port 80) only for a service
+that has no TLS: the credential then crosses the network in clear text. A binding to a plain HTTP
+port made before this rule fails to connect until it has the marker.
+
+`--base-url` also sets
 `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL` and `GOOGLE_GEMINI_BASE_URL` for clients that ignore proxies.
 
 A vault item is used only when the owner confirms presence, the vault policy has an `allow` rule for
 principal `ferryx:internal:cloud_run` with purpose `http` on that item, and the item names the host
-by its origin or a `cloud-run-host:<host>` tag.
+by its origin or a `cloud-run-host:<host>` tag. The confirmation names the scheme, host and port of
+each binding.
 
 What it guarantees, and what it does not:
 

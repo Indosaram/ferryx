@@ -23,9 +23,12 @@ See [the hosting runbook](../docs/SITE_DOMAIN_MIGRATION.md) for routing and
 ## Route Structure
 
 - `/` : Custom Ferryx Landing Page
-  - Includes interactive `<LiveFerryxDemo client:only="react" />` mounting the genuine desktop `Sidebar`, `TabBar`, and `TerminalSplitView` against a client-side mocked Tauri IPC layer.
-  - Truthful product feature sections (Features, Architecture comparison matrix, CTA, Footer).
+  - Hero with the product film (`src/components/landing/ProductFilm.tsx`), rendered from `film/` with `bun run film`.
+  - Feature sections with staged scenes in `src/components/landing/`: `WorkbenchStage`, `PersistenceStage` and `SlackStage`.
+  - A live preview that embeds `/demo/app/`, then the supported agents and the footer.
   - Zero fabricated benchmarks or unverifiable numeric claims.
+- `/zh-cn/` : the same landing page in Simplified Chinese
+- `/demo/app/` : the desktop app's own components (`src/demo/`) running on a mocked Tauri layer (`src/mock/`), not indexed
 - `/docs/introduction/` : Starlight Documentation Intro
 - `/docs/shortcuts/` : In-app verified keyboard shortcuts matching `ui/src/lib/shortcuts.ts`.
 

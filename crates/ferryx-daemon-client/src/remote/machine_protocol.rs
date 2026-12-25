@@ -387,6 +387,12 @@ pub struct Session {
     pub running: bool,
     #[serde(deserialize_with = "nullable_provider")]
     pub provider_session: Option<crate::daemon::protocol::AgentProviderSession>,
+    /// The conversation the agent was started with, when that is all the host knows: the agent
+    /// may have switched since. It fills in for an absent `providerSession` and never replaces an
+    /// id a client already holds. Read live when the inventory is listed and never journaled;
+    /// absent from older hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_provider_session: Option<crate::daemon::protocol::AgentProviderSession>,
     pub start_sequence: Epoch,
     pub end_sequence: Epoch,
     /// Host-scoped pid of the session's process on the serving machine (absent from older
@@ -552,6 +558,11 @@ pub enum Attached {
         /// sends `historyBackfill`. A client that never asks keeps the tail.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         deferred_history: bool,
+        /// True when the host reads `reattach` on `resize`: the size a reconnecting client
+        /// remembered, which must not take the terminal back from the desktop. A client sends
+        /// the field only to such a host, because older ones refuse unknown fields.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reattach_resize: bool,
     },
 }
 

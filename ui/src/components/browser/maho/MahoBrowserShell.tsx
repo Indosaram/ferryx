@@ -816,16 +816,19 @@ export function useMahoBrowserShell({
 
   const cycleSwitcher = useCallback(
     (direction: MahoTabSwitcherDirection) => {
-      const tabs = selectMruTabs(store.getState());
+      const state = store.getState();
+      const tabs = selectMruTabs(state);
       if (tabs.length === 0) return;
+      const focusedId = selectFocusedBrowserId(state);
       setSwitcher((current) => {
         if (!current.open) {
-          // Opening on `next` starts at the previously used tab, the way browsers do.
-          return {
-            open: true,
-            direction,
-            index: direction === "forward" ? Math.min(1, tabs.length - 1) : tabs.length - 1,
-          };
+          // Opening on `next` starts at the previously used tab, the way browsers do. The focused
+          // page is not always first: focusing the second split pane leaves the MRU order alone.
+          const last = tabs.length - 1;
+          const index = direction === "forward"
+            ? Math.max(0, tabs.findIndex((tab) => tab.browserId !== focusedId))
+            : last > 0 && tabs[last].browserId === focusedId ? last - 1 : last;
+          return { open: true, direction, index };
         }
         const step = direction === "forward" ? 1 : -1;
         return { open: true, direction, index: (current.index + step + tabs.length) % tabs.length };

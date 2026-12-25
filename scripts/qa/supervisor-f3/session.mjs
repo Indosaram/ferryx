@@ -1,8 +1,8 @@
 // Session host services of the F3 run and the facts every lane shares. The session host is its
 // own machine (`config.sessionHost`, Linux, macOS or Windows; neither desktop): it runs the
-// run-owned relay with its embedded account service, fronted either by a run-owned
-// `tailscale serve` HTTPS endpoint (public port -> loopback relay port) or by an operator PEM the
-// relay serves itself, and an isolated candidate daemon that holds the fixture panes (the agent
+// run-owned relay with its embedded account service behind web-front.mjs, which adds the web client
+// and is reached either through a run-owned `tailscale serve` HTTPS endpoint (public port ->
+// loopback front port) or directly with an operator PEM it serves itself, and an isolated candidate daemon that holds the fixture panes (the agent
 // sessions both desktops and the phone act on). It also owns the sign-in links from the relay's
 // file mailer, the decision card the fleet holds, the push store, and the gates that order the
 // lanes (the iPhone waits until both desktops recorded the same card, prompt and Reply).
@@ -13,6 +13,7 @@
 // relay root this run created, and turns off only the serve port this run added, proving the
 // serve config is back to its snapshot.
 import { randomUUID } from 'node:crypto';
+import { confirmLink } from '../fixtures/machine-pairing.mjs';
 import { rpcProcess } from '../fixtures/native-configured-adapters.mjs';
 import { SESSION_PROFILE_SUFFIX, acceptedReply, configureGateway, gatewayPortFor, hubEnv, relayListenPort, remotePath, rpcCommand, sameServeConfig, serveAddedProblems, startupDsrObserved } from './seams.mjs';
 import { connectRemoteAgent } from './remote-agent.mjs';
@@ -82,11 +83,16 @@ export function startSession({ config, run, lane }) {
     }
     const tls = front.kind === 'tls' ? ['--tls-cert', front.cert, '--tls-key', front.key] : [];
     try {
+      const { port: relayPort } = await helper.call('free-port', {});
       relay = await helper.call('spawn-owned', { profile: relayRoot, key: 'relay', executable: host.relay,
-        args: ['--port', String(relayListenPort(config)), ...tls],
+        args: ['--port', String(relayPort)],
         env: { FERRYX_DEPLOYMENT_MODE: 'selfhost', FERRYX_RELAY_MACHINE_TOKENS: [...tokens.values()].join(','), FERRYX_ACCOUNT_DATA_DIR: remotePath(host, relayRoot, 'account'),
-          FERRYX_ACCOUNT_ORIGIN: origin, FERRYX_ACCOUNT_RELAY_ORIGIN: origin, FERRYX_UI_DIST_DIR: host.uiDist, RUST_LOG: 'info' }, ready: 'ferryx-relay listening', deadlineMs: 60_000 });
+          FERRYX_ACCOUNT_ORIGIN: origin, FERRYX_ACCOUNT_RELAY_ORIGIN: origin, RUST_LOG: 'info' }, ready: 'ferryx-relay listening', deadlineMs: 60_000 });
       lane.write('relay', 'relay/relay-spawn.json', relay);
+      // The relay serves no web client: web-front.mjs adds the candidate's on the public origin.
+      lane.write('relay', 'relay/front-spawn.json', await helper.call('spawn-owned', { profile: relayRoot, key: 'web-front', executable: host.bun,
+        args: [remotePath(host, host.worktree, 'scripts', 'qa', 'supervisor-f3', 'web-front.mjs'), '--port', String(relayListenPort(config)), '--relay-port', String(relayPort), '--ui-dist', host.uiDist, ...tls],
+        ready: 'web-front listening', deadlineMs: 60_000 }));
     } catch (error) {
       throw new StepFailed('RELAY_START', `relay on ${host.hostId} did not become ready: ${error.message}`);
     }
@@ -135,19 +141,22 @@ export function startSession({ config, run, lane }) {
   const mail = mutex();
   const signIn = (trigger) => mail(async () => { const before = await mailNames(); await trigger(); return nextLink(before); });
   // A daemon joins through device authorization (`ferryx-cli account login`); the approve link
-  // is opened from the control host over the relay's HTTPS origin, as a person's browser would.
+  // is confirmed from the control host over the run's public origin, as a person's browser would.
   shared.enroll = async ({ helper: hostHelper, profile, env, cli }) => {
     let login;
     const link = await signIn(async () => {
       login = await hostHelper.call('spawn-owned', { profile, key: 'account-login', executable: cli, args: ['account', 'login', '--email', config.ownerEmail, '--origin', origin], env });
     });
     if (new URL(link).origin !== origin) throw new StepFailed('MAIL_ORIGIN', `link ${link} is not on ${origin}`);
-    const approved = await fetch(link, { signal: AbortSignal.timeout(30_000) });
+    const approved = await confirmLink(link);
     const exit = await hostHelper.call('await-exit', { key: 'account-login' });
     if (approved.status !== 200 || exit.exit?.code !== 0) throw new StepFailed('ACCOUNT_LOGIN', JSON.stringify({ approved: approved.status, exit }));
     return { login, approved: approved.status, exit: exit.exit };
   };
-  shared.signInPhone = (trigger) => signIn(trigger);
+  shared.signInPhone = async (trigger) => {
+    const confirmed = await confirmLink(await signIn(trigger));
+    if (confirmed.status !== 200) throw new StepFailed('PHONE_LOGIN', `the mailed link answered ${confirmed.status}`);
+  };
   // All-local (loopback relay): a panel shows decision cards from its own daemon's panes only
   // (the escalations are the local autonomy's, hub_runtime/panel_autonomy.rs observe), so the
   // fixture panes live on the desktop lane's daemon, which hands itself over with hostPanes.

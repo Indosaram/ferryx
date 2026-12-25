@@ -102,6 +102,41 @@ async fn an_unanswered_owner_message_gets_a_holding_line_at_60s() {
     task.abort();
 }
 
+struct Refusing;
+
+#[async_trait]
+impl crate::chat::router::Outbound for Refusing {
+    async fn send(
+        &self,
+        _session: &crate::chat::session::SessionKey,
+        _text: &str,
+    ) -> crate::error::Result<()> {
+        Err(crate::error::HubError::message("ratelimited"))
+    }
+}
+
+/// A refused holding line is never sent later, when the answer may already be in the thread, and
+/// it does not end the request's timer.
+#[tokio::test]
+async fn a_refused_holding_line_is_dropped_and_the_next_slot_still_runs() {
+    let (pool, id) = setup().await;
+    let ob = load(&pool, id).await.unwrap().unwrap();
+    let notifier = OwnerChatNotifier(pool.clone());
+    let sent = crate::chat::reply::with_transport(
+        Arc::new(Refusing),
+        notifier.send_holding(&ob, "still thinking"),
+    )
+    .await
+    .unwrap();
+    assert!(sent);
+    let rows: Vec<(bool, bool)> =
+        sqlx::query_as("SELECT delivered_at IS NULL, cancelled_at IS NULL FROM chat_outbox")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, [(true, false)], "one row, not posted and cancelled");
+}
+
 /// The regression the obligation exists for: a second owner message queued behind a turn that
 /// still holds the session lock. Its holding line must fire on its own clock, because the turn
 /// that would answer it has not even started.

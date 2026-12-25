@@ -118,6 +118,17 @@ try {
     [System.IO.File]::WriteAllText((Join-Path $fixtureMhc "mhc/mhc.exe"), 'fixture-mhc')
     [System.IO.File]::WriteAllText((Join-Path $fixtureMhc "mhc/skills/SKILL.md"), 'fixture-skill')
     [System.IO.File]::WriteAllText((Join-Path $fixtureMhc "bun/bun.exe"), 'fixture-bun')
+    $fixtureEngine = Join-Path $fixtureRoot "src-tauri/resources/browser-engine/payload/windows-x86_64"
+    New-Item -ItemType Directory -Force -Path $fixtureEngine | Out-Null
+    $fixtureEngineZip = Join-Path $fixtureEngine "engine.zip"
+    [System.IO.File]::WriteAllText($fixtureEngineZip, 'fixture-engine')
+    $engineRecord = @{ size = (Get-Item -LiteralPath $fixtureEngineZip).Length; sha256 = (Get-FileHash -LiteralPath $fixtureEngineZip -Algorithm SHA256).Hash }
+    [System.IO.File]::WriteAllText((Join-Path $fixtureEngine "payload.json"), ($engineRecord | ConvertTo-Json))
+    $fixtureNotices = Join-Path $fixtureRoot "THIRD_PARTY_NOTICES.md"
+    [System.IO.File]::WriteAllText($fixtureNotices, 'fixture-notices')
+    $fixtureAbseil = Join-Path $fixtureRoot "docs/legal/third-party/abseil-cpp-20240722.0-LICENSE.txt"
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $fixtureAbseil) | Out-Null
+    [System.IO.File]::WriteAllText($fixtureAbseil, 'fixture-abseil')
 
     # -------------------------------------------------------------
     # Test 1: Missing -ExePath parameter throws
@@ -362,7 +373,7 @@ try {
         $packOutDir = Join-Path $scratchDir "pack_out"
         New-Item -ItemType Directory -Force -Path $packOutDir | Out-Null
 
-        & powershell.exe -NoProfile -NonInteractive -Command "& '$buildMsixScript' -ExePath '$validExe' -Version 'v2026.09.08.1' -OutputDir '$packOutDir' -ManifestTemplate '$templatePath' -IconsDir '$iconsDir' -SkipSigning"
+        & powershell.exe -NoProfile -NonInteractive -Command "& '$buildMsixScript' -ExePath '$validExe' -Version 'v2026.09.08.1' -OutputDir '$packOutDir' -ManifestTemplate '$templatePath' -IconsDir '$iconsDir' -SkipSigning -BundleMhc"
         if ($LASTEXITCODE -ne 0) {
             throw "build-msix.ps1 exited with non-zero exit code $LASTEXITCODE"
         }
@@ -379,6 +390,9 @@ try {
                 "mhc/x86_64-pc-windows-msvc/mhc/mhc.exe" = (Join-Path $fixtureMhc "mhc/mhc.exe")
                 "mhc/x86_64-pc-windows-msvc/mhc/skills/SKILL.md" = (Join-Path $fixtureMhc "mhc/skills/SKILL.md")
                 "mhc/x86_64-pc-windows-msvc/bun/bun.exe" = (Join-Path $fixtureMhc "bun/bun.exe")
+                "browser-engine/windows-x86_64/engine.zip" = $fixtureEngineZip
+                "legal/THIRD_PARTY_NOTICES.md" = $fixtureNotices
+                "legal/abseil-cpp-20240722.0-LICENSE.txt" = $fixtureAbseil
             }
             if ($zip.Entries | Where-Object { $_.FullName -like "helpers/*" }) { throw "Packaged MSIX still carries the retired helpers/ payload" }
             foreach ($relative in $expectedResources.Keys) {
@@ -529,7 +543,7 @@ try {
         } "Packaged manifest Identity ProcessorArchitecture.*does not match expected 'x64'"
     }
 
-    foreach ($relative in @("src-tauri/resources/mhc/payload/x86_64-pc-windows-msvc/fetch.json", "src-tauri/resources/mhc/payload/x86_64-pc-windows-msvc/mhc/mhc.exe", "src-tauri/resources/mhc/payload/x86_64-pc-windows-msvc/bun/bun.exe")) {
+    foreach ($relative in @("src-tauri/resources/mhc/payload/x86_64-pc-windows-msvc/fetch.json", "src-tauri/resources/mhc/payload/x86_64-pc-windows-msvc/mhc/mhc.exe", "src-tauri/resources/mhc/payload/x86_64-pc-windows-msvc/bun/bun.exe", "THIRD_PARTY_NOTICES.md", "docs/legal/third-party/abseil-cpp-20240722.0-LICENSE.txt")) {
         Run-Test "Missing required resource fails before packaging: $relative" {
             $resource = Join-Path $fixtureRoot $relative
             $saved = [System.IO.File]::ReadAllBytes($resource)
@@ -537,7 +551,7 @@ try {
             try {
                 Remove-Item -LiteralPath $resource
                 Assert-Throws {
-                    & $buildMsixScript -ExePath (Join-Path $scratchDir "ferryx.exe") -Version "2026.908.1" -OutputDir $out -ManifestTemplate (Join-Path $scratchDir "AppxManifest.xml") -IconsDir (Join-Path $scratchDir "icons") -SkipSigning
+                    & $buildMsixScript -ExePath (Join-Path $scratchDir "ferryx.exe") -Version "2026.908.1" -OutputDir $out -ManifestTemplate (Join-Path $scratchDir "AppxManifest.xml") -IconsDir (Join-Path $scratchDir "icons") -SkipSigning -BundleMhc
                 } ([regex]::Escape([System.IO.Path]::GetFileName($resource)))
                 if (Test-Path (Join-Path $out "Ferryx_2026.908.1_x64.msix")) { throw "Missing resource produced a package" }
             } finally {

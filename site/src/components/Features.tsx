@@ -31,7 +31,7 @@ function Workbench({ locale }: { locale: LandingLocale }) {
           <h2 id="workbench-title" className="section-title whitespace-pre-line text-ink lg:col-span-7">{t.title}</h2>
           <p className={`lg:col-span-5 ${body}`}>{t.description}</p>
         </div>
-        <div className="mt-12"><WorkbenchStage labels={t.panes} /></div>
+        <div className="mt-12"><WorkbenchStage locale={locale} /></div>
         <dl className="mt-12 grid gap-x-12 gap-y-8 sm:grid-cols-2 lg:grid-cols-4">
           {t.points.map((point) => (
             <div key={point.name}>

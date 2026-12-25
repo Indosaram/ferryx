@@ -12,6 +12,18 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { MobileChatWorkspace, applyToolCallVisibility } from "./MobileChatWorkspace";
 import type { MobileChatMessageProps } from "./MobileChatMessage";
 
+const passed = vi.hoisted(() => ({ toolCalls: [] as unknown[] }));
+vi.mock("./MobileChatMessage", async (importOriginal) => {
+  const original = await importOriginal<typeof import("./MobileChatMessage")>();
+  return {
+    ...original,
+    MobileChatMessage: (props: MobileChatMessageProps) => {
+      passed.toolCalls.push(props.toolCalls);
+      return <original.MobileChatMessage {...props} />;
+    },
+  };
+});
+
 window.HTMLElement.prototype.scrollIntoView = vi.fn();
 
 afterEach(() => {
@@ -41,6 +53,31 @@ describe("zen and failed legacy tool calls", () => {
       <MobileChatWorkspace messages={messages} onSendMessage={vi.fn()} toolCallVisibility="zen" />,
     );
     expect(screen.getByText("FAILED_TOOL_MARKER")).toBeInTheDocument();
+  });
+
+  // A new array would draw every such reply again on each key press.
+  it("hands a reply the same filtered tool calls on every render", () => {
+    const messages: MobileChatMessageProps[] = [
+      {
+        id: "a1",
+        role: "assistant",
+        content: "done",
+        timestamp: 1,
+        toolCalls: [
+          { kind: "tool", status: "success", toolName: "bash", summary: "ok" },
+          { kind: "tool", status: "error", toolName: "bash", summary: "failed" },
+        ],
+      },
+    ];
+    const at = (draft: string) => (
+      <MobileChatWorkspace messages={messages} draft={draft} onSendMessage={vi.fn()} toolCallVisibility="hide-successful" />
+    );
+    passed.toolCalls.length = 0;
+    const view = render(at("a"));
+    view.rerender(at("ab"));
+    expect(passed.toolCalls.length).toBeGreaterThan(1);
+    expect(passed.toolCalls[0]).toHaveLength(1);
+    expect(new Set(passed.toolCalls).size).toBe(1);
   });
 
   it("keeps a turn's prose answer when a tool-only message trails it in zen", () => {

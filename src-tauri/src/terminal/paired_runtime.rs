@@ -1102,6 +1102,7 @@ impl Runtime {
             let mut route_recheck = true;
             let mut upgrade_due: Option<u64> = None;
             let mut upgrade_tried: Option<u64> = None;
+            let mut was_direct = false;
             let mut network_seen = crate::paired_host::direct_route::network_epoch();
             tokio::select! { biased;
                 _ = cancelled.wait_for(|cancelled| *cancelled) => {},
@@ -1130,6 +1131,14 @@ impl Runtime {
             #[cfg(feature = "local-split-qa")]
             let mut recovery_receipts: Vec<PairedRecoveryAttemptReceipt> = Vec::new();
             loop {
+                let mut mux_route = proxy.mux_route();
+                if let Some(route) = mux_route.as_mut() {
+                    route.borrow_and_update();
+                }
+                // A direct route published before the mux left the old one was not due then.
+                let on_relay = proxy.relay_attached();
+                route_recheck |= was_direct && on_relay;
+                was_direct = proxy.controller().is_some() && !on_relay;
                 if std::mem::take(&mut route_recheck) {
                     if let Some((_, epoch)) = crate::paired_host::direct_route::GLOBAL_DIRECT_ROUTES.direct_for(&route_host) {
                         if upgrade_tried.is_none_or(|tried| epoch > tried) { upgrade_due = upgrade_due.max(Some(epoch)); }
@@ -1193,6 +1202,8 @@ impl Runtime {
                     }
                     Ok(()) = async { mux_state.as_mut().expect("guarded").changed().await },
                         if mux_state.is_some() => {}
+                    Ok(()) = async { mux_route.as_mut().expect("guarded").changed().await },
+                        if mux_route.is_some() => {}
                     _ = async { tokio::time::sleep_until(notice_at.expect("guarded")).await },
                         if notice_at.is_some() => {}
                     command = receiver.recv() => match command {
@@ -4335,12 +4346,22 @@ mod tests {
                 .unwrap();
             let status = published_status(&mut events, &id, "blocked").await;
             assert_eq!(status.3.as_deref(), Some("SESSION_NOT_FOUND"));
+            let (reply, scheduled) = oneshot::channel();
+            runtime
+                .sender(&id)
+                .unwrap()
+                .send(Command::RecoveryScheduled(reply))
+                .await
+                .unwrap();
+            let scheduled = tokio::time::timeout(Duration::from_secs(5), scheduled)
+                .await
+                .unwrap()
+                .unwrap();
             assert!(
-                tokio::time::timeout(Duration::from_millis(800), arrivals.recv())
-                    .await
-                    .is_err(),
+                !scheduled,
                 "SESSION_NOT_FOUND must not trigger another attach attempt"
             );
+            assert!(arrivals.try_recv().is_err());
             runtime.detach(&id).await.unwrap();
             shutdown.send(()).unwrap();
             server.await.unwrap();
@@ -4414,15 +4435,30 @@ mod tests {
             .get_or_rearm(descriptor, hub.clone(), service, None)
             .unwrap();
         // Drive backoff past several seconds (0.5s -> 1s -> 2s -> 4s).
-        for _ in 0..4 {
+        for _ in 0..3 {
             let sock = tokio::time::timeout(Duration::from_secs(5), arrivals.recv())
                 .await
                 .expect("attempt arrived")
                 .unwrap();
             drop(sock);
         }
+        let last = tokio::time::timeout(Duration::from_secs(5), arrivals.recv())
+            .await
+            .expect("attempt arrived")
+            .unwrap();
+        let mut events = runtime.subscribe_recovery_events(&id).await;
+        drop(last);
+        for expected in [
+            RecoveryTestEvent::Completed { failed: true },
+            RecoveryTestEvent::Scheduled,
+        ] {
+            let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .expect("the failed attempt schedules the next one")
+                .unwrap();
+            assert_eq!(event, expected);
+        }
         // Now the proxy is sleeping for ~8s. A network change must wake it immediately.
-        tokio::time::sleep(Duration::from_millis(100)).await;
         let started = std::time::Instant::now();
         crate::paired_host::direct_route::GLOBAL_DIRECT_ROUTES.clear_backoff_all();
         let woke = tokio::time::timeout(Duration::from_secs(2), arrivals.recv())

@@ -1656,7 +1656,8 @@ fn mux_lane(path_and_query: &str) -> MuxLane {
         | "/api/v1/tunnel/tcp"
         | "/api/v1/workspace/file-read"
         | "/api/v1/workspace/worktree-file-read"
-        | "/api/v1/workspace/file-write" => MuxLane::Bulk,
+        | "/api/v1/workspace/file-write"
+        | "/api/v1/workspace/paste-upload" => MuxLane::Bulk,
         _ => MuxLane::Interactive,
     }
 }
@@ -2350,6 +2351,7 @@ mod tests {
             "/api/v1/workspace/file-read",
             "/api/v1/workspace/worktree-file-read",
             "/api/v1/workspace/file-write",
+            "/api/v1/workspace/paste-upload",
         ] {
             assert_eq!(mux_lane(path), MuxLane::Bulk, "{path}");
         }
@@ -2983,7 +2985,7 @@ mod tests {
 
         // Seed a live SshForward mux into GLOBAL_RELAY_MUXES.
         let (mux, srv) = ferryx_remote_core::test_support::make_mux_pair().await;
-        let seeded = relay_mux::open_channel_with(key, || async move {
+        let seeded = relay_mux::open_lane_channel_with(MuxLane::Interactive, key, || async move {
             Ok((mux, AttachPath::SshForward.into()))
         })
         .await
@@ -3448,7 +3450,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let _ = relay_mux::open_channel_with(
+        let _ = relay_mux::open_lane_channel_with(
+            MuxLane::Interactive,
             MuxKey {
                 host_id: host_id.to_owned(),
                 generation: 1,

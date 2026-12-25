@@ -119,8 +119,6 @@ export interface ChatDensityClasses {
   readonly decisionShelfAction: string;
   /** Decision shelf prev/next pager button sizing. */
   readonly decisionShelfPagerButton: string;
-  /** Decision shelf structured action button sizing. */
-  readonly decisionAction: string;
   /** Prompt card option row sizing and typography. */
   readonly promptOption: string;
   /** Prompt card primary/secondary action button sizing. */
@@ -202,7 +200,6 @@ const DESKTOP: ChatDensityClasses = {
   decisionShelfHeader: "min-h-9 px-3 text-xs",
   decisionShelfAction: "h-7 text-xs",
   decisionShelfPagerButton: "size-7",
-  decisionAction: "min-h-7 px-2.5 text-xs",
   promptOption: "min-h-8 py-1.5 text-[13px]",
   promptAction: "min-h-8 px-3 text-xs",
   inlineControl: "min-h-7 text-xs",
@@ -269,7 +266,6 @@ const MOBILE: ChatDensityClasses = {
   decisionShelfHeader: "min-h-10 px-3.5 text-[13px]",
   decisionShelfAction: "min-h-11",
   decisionShelfPagerButton: "size-10",
-  decisionAction: "min-h-10 px-3 text-[13px]",
   promptOption: "min-h-11 py-2 text-[14px]",
   promptAction: "min-h-11 px-4 text-sm",
   inlineControl: "min-h-9 text-xs",

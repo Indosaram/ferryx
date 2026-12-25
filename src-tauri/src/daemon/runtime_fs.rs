@@ -12,10 +12,6 @@ pub(super) use ferryx_daemon_client::daemon::runtime_fs::{
 };
 #[cfg(not(target_os = "windows"))]
 use ferryx_foundation::runtime_paths::dirs_next;
-#[cfg(not(unix))]
-use ferryx_foundation::runtime_paths::get_runtime_dir;
-#[cfg(unix)]
-use ferryx_foundation::runtime_paths::{get_legacy_socket_path, get_socket_path};
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
 #[cfg(unix)]

@@ -8,6 +8,7 @@ import type { PanelSnapshot, WorkItem } from "../../lib/supervisorPanel/contract
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
 import type { SessionTriageApi } from "../../lib/supervisorPanel/usePanelAttention";
 import type { VoiceCallPort } from "../../lib/voiceCall";
+import { revokeDrafts } from "../../remote/chat/composer/draftStorage";
 import { DesktopSupervisorWorkspace } from "./DesktopSupervisorWorkspace";
 import { PanelSurface } from "./PanelSurface";
 
@@ -27,7 +28,10 @@ function actionsMock(overrides: Partial<PanelActions> = {}): PanelActions {
   };
 }
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  revokeDrafts(window.localStorage);
+});
 
 describe("DesktopSupervisorWorkspace", () => {
   it("renders All sessions sidebar with filters, Needs you cards, In progress, Done automatically and Rules", () => {
@@ -510,6 +514,13 @@ describe("DesktopSupervisorWorkspace chat", () => {
     fireEvent.click(within(section).getByTestId("memory-remember-submit"));
     expect(await within(section).findByTestId("memory-row")).toHaveTextContent("Prefer short reviews");
     expect(fake.calls.some((op) => op.op === "createThread")).toBe(false);
+  });
+
+  it("names the computers it does not supervise in the chat layout", async () => {
+    const { chat } = await chatFixture();
+    const snapshot = { ...panelSnapshotFixture, unsupervisedHosts: ["Lab"] };
+    render(<DesktopSupervisorWorkspace snapshot={snapshot} actions={actionsMock()} nowMs={NOW} chat={chat} />);
+    expect(await screen.findByTestId("unsupervised-notice")).toHaveTextContent("Lab");
   });
 
   it("names the host's own reason for blocking new threads", async () => {

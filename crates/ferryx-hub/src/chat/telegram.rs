@@ -928,7 +928,7 @@ impl Telegram {
         } else {
             quoted_channel(&message.chat)
         };
-        OwnerMessage::new(
+        let mut turn = OwnerMessage::new(
             &self.pool,
             channel,
             Self::session(&message.chat),
@@ -936,7 +936,12 @@ impl Telegram {
             &message.chat,
             &message.text,
         )
-        .with_files(&message.files)
+        .with_files(&message.files);
+        #[cfg(feature = "hub-telegram")]
+        if let Some(api) = Api::current() {
+            turn.exchange.bot = api.bot_id().to_owned();
+        }
+        turn
     }
 
     /// Opens the message's request; once stored, a redelivery is not taken again.
@@ -1210,6 +1215,7 @@ impl From<ApiError> for HubError {
             ApiError::Refused {
                 code, description, ..
             } => HubError::TelegramRefused { code, description },
+            error @ ApiError::Unsent(_) => HubError::Unsent(error.to_string()),
             error => HubError::message(error.to_string()),
         }
     }
@@ -1322,6 +1328,11 @@ impl Api {
                 token: bot_token()?,
             })
         }
+    }
+
+    /// The bot's own user id, the part of its token before the colon.
+    fn bot_id(&self) -> &str {
+        self.token.split(':').next().unwrap_or_default()
     }
 
     fn client() -> &'static reqwest::Client {
@@ -1481,7 +1492,17 @@ impl Api {
             if let Some(rows) = keyboard.filter(|_| index == last) {
                 body["reply_markup"] = json!({ "inline_keyboard": rows });
             }
-            let sent = self.call("sendMessage", &body, SEND_TIMEOUT).await?;
+            let sent = match self.call("sendMessage", &body, SEND_TIMEOUT).await {
+                Ok(sent) => sent,
+                // Earlier parts are in the chat already, so this is no refusal of the whole text.
+                Err(error) if index > 0 => {
+                    return Err(HubError::message(format!(
+                        "telegram took {index} of {} parts: {error}",
+                        parts.len()
+                    )));
+                }
+                Err(error) => return Err(error.into()),
+            };
             if index == 0 {
                 first = sent
                     .get("message_id")
@@ -2690,6 +2711,71 @@ pub(crate) mod stub_tests {
         assert!(text.starts_with(ENGINE_UNAVAILABLE_NOTICE), "{text}");
     }
 
+    /// A message that came while no engine ran is stored by the turn that answers it, before
+    /// the answer, and a later turn of the same message does not store it again.
+    #[tokio::test]
+    async fn a_message_first_refused_without_an_engine_is_stored_once_before_its_answer() {
+        let pool = owner_pool().await;
+        let (base, _calls) = serve_stub(Vec::new()).await;
+        let (absent, _) = connector(&pool, Engine::Installed);
+        let (answering, _) = connector(&pool, Engine::Fixed(scripted(&pool, "all quiet")));
+        let message = OwnerText {
+            chat: OWNER_ID.to_string(),
+            message_id: 5,
+            text: "anything new?".into(),
+            owner_authored: true,
+            files: Vec::new(),
+            reply_to: None,
+        };
+        with_test_api(base, TOKEN.into(), async {
+            assert_eq!(absent.converse(&message).await, Handled::Unavailable);
+            // The hub runs it again once an engine is there, as a resumed request.
+            sqlx::query("UPDATE owner_answer_obligations SET attempts = 1")
+                .execute(&pool)
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                let handled = answering.converse(&message).await;
+                assert!(matches!(handled, Handled::Conversed { .. }), "{handled:?}");
+            }
+        })
+        .await;
+        let roles: Vec<String> = sqlx::query_scalar("SELECT role FROM messages ORDER BY sequence")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(roles, ["user", "assistant", "assistant"]);
+    }
+
+    /// Another bot numbers the same chat from the start again: its message is a new one.
+    #[tokio::test]
+    async fn a_new_bot_reusing_a_message_number_still_has_its_message_stored() {
+        let pool = owner_pool().await;
+        let (base, _calls) = serve_stub(Vec::new()).await;
+        let (telegram, _) = connector(&pool, Engine::Fixed(scripted(&pool, "all quiet")));
+        for (token, text) in [
+            (TOKEN, "to the old bot"),
+            ("654321:stub-token", "to the new bot"),
+        ] {
+            let message = OwnerText {
+                chat: OWNER_ID.to_string(),
+                message_id: 5,
+                text: text.into(),
+                owner_authored: true,
+                files: Vec::new(),
+                reply_to: None,
+            };
+            with_test_api(base.clone(), token.into(), telegram.converse(&message)).await;
+        }
+        let stored: Vec<String> = sqlx::query_scalar(
+            "SELECT content FROM messages WHERE role = 'user' ORDER BY sequence",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, ["to the old bot", "to the new bot"]);
+    }
+
     /// The owner's message gets the read receipt at once (the typing action where the chat
     /// takes no reaction) and an obligation that its reply closes.
     #[tokio::test]
@@ -3630,6 +3716,26 @@ pub(crate) mod stub_tests {
             .await,
             0
         );
+    }
+
+    /// A cron delivery is sent again only when nothing of it arrived.
+    #[tokio::test]
+    async fn a_delivery_refused_after_its_first_part_is_not_reported_unsent() {
+        let refused = json!({"ok": false, "error_code": 400, "description": "Bad Request"});
+        let posted = (200, json!({"ok": true, "result": {"message_id": 501}}));
+        let long = "a".repeat(MESSAGE_LIMIT + 1);
+        for (text, script, unsent) in [
+            ("short", vec![(400, refused.clone())], true),
+            // Accepted, but the answer cannot be read.
+            ("short", vec![(200, json!("garbled"))], false),
+            (long.as_str(), vec![posted, (400, refused)], false),
+        ] {
+            let (base, _calls) = serve_stub(vec![("sendMessage", script)]).await;
+            let error = with_test_api(base, TOKEN.into(), deliver("4242", text))
+                .await
+                .unwrap_err();
+            assert_eq!(error.certainly_unsent(), unsent, "{error}");
+        }
     }
 
     #[tokio::test]

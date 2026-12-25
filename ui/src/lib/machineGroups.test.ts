@@ -216,6 +216,25 @@ describe("groupMachines", () => {
     ]);
   });
 
+  it("omits this machine's own SSH entries but keeps machines that only share its name or LAN address", () => {
+    const groups = groupMachines(
+      [],
+      [
+        ssh("ssh-self-v4", "a", "100.78.73.127"),
+        ssh("ssh-self-v6", "b", "FD7A:115C:A1E0::42"),
+        ssh("ssh-self-name", "c", "ubuntu.local"),
+        ssh("ssh-same-label", "ubuntu", "10.0.0.9"),
+        ssh("ssh-same-lan", "vm", "192.168.1.10"),
+      ],
+      {
+        nowMs: NOW_MS,
+        localAddresses: ["100.78.73.127", "fd7a:115c:a1e0::42", "192.168.1.10"],
+        localHostNames: ["ubuntu"],
+      },
+    );
+    expect(shape(groups).map((group) => group.key)).toEqual(["ssh:ssh-same-label", "ssh:ssh-same-lan"]);
+  });
+
   it("does not merge a custom-port SSH target into a paired host by IP alone", () => {
     const groups = groupMachines(
       [paired("host-box", "bb0cbcf0d1d3")],

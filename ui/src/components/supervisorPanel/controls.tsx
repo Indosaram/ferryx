@@ -7,6 +7,7 @@ import { cn } from '../../lib/cn';
 import { openContextMenu, type NativeMenuEntry, type NativeMenuPoint } from '../../lib/contextMenu';
 import { useOverlayHistory } from '../../remote/home/usePhoneNavigation';
 import type { PanelActionResult, PanelActions } from '../../lib/supervisorPanel/actions';
+import type { LegacyGoal } from '../../lib/supervisorPanel/legacyGoals';
 import { stoppedNotice, SUPERVISOR_COPY } from './copy';
 
 /** How long an answer or a stop waits before it is sent, so a slip can be taken back. */
@@ -267,6 +268,22 @@ export function useSupervisorControls(actions: PanelActions, paused: boolean) {
     if (!result.ok) setSetupError(result.message);
   };
   return { feedback, pausing, togglePause, setupPending, setupError, turnOn };
+}
+
+/** Pausing and resuming one session's goal, with the lanes whose change is on its way. */
+export function useLanePause(actions: PanelActions, feedback: ActionFeedback) {
+  const [pausingLanes, setPausingLanes] = useState<ReadonlySet<string>>(() => new Set());
+  const toggleLane = async (goal: LegacyGoal) => {
+    if (pausingLanes.has(goal.laneKey)) return;
+    setPausingLanes((current) => new Set(current).add(goal.laneKey));
+    await feedback.report(actions.setLanePaused(goal.laneKey, !goal.paused));
+    setPausingLanes((current) => {
+      const next = new Set(current);
+      next.delete(goal.laneKey);
+      return next;
+    });
+  };
+  return { pausingLanes, toggleLane };
 }
 
 /**

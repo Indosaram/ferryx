@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { attachPrologue, decodeFrames, encodeFrame, MAX_ATTACH_FRAME } from "./attachFraming";
+import { attachPrologue, decodeFrames, encodeFrame, MAX_ATTACH_FRAME, MAX_ATTACH_PLAINTEXT } from "./attachFraming";
 import { openAccountTunnel } from "./attachTunnel";
 import { createNoisePrimitives } from "./noisePrimitives";
 import { concatAll, TestNoiseResponder } from "./__fixtures__/noiseResponder";
@@ -9,6 +9,8 @@ import { DATA_CHANNEL_CHUNK_BYTES, DATA_CHANNEL_HIGH_WATER_BYTES, dataChannelCar
 
 const MACHINE_ID = "machine-webrtc";
 const EPOCH = "3";
+/** The relay's WebSocket message limit for a client session (`MAX_MESSAGE_SIZE` in relay_server.rs). */
+const RELAY_MAX_MESSAGE_BYTES = 65_536;
 
 function toBase64(bytes: Uint8Array): string {
   let binary = "";
@@ -154,14 +156,15 @@ describe("tunnel carriers", () => {
     expect(RecordingWebSocket.instances).toHaveLength(1);
     expect(socket.url).toBe(`wss://relay.example.test/tunnel/opaque/${sessionId}`);
     expect(socket.binaryType).toBe("arraybuffer");
-    // One send per Noise frame, never cut: handshake, then 100 KiB as MAX_ATTACH_FRAME chunks.
+    // One send per Noise frame, never cut: handshake, then 100 KiB as MAX_ATTACH_PLAINTEXT chunks.
     expect(socket.sent).toHaveLength(3);
     for (const sent of socket.sent) {
       const { messages, rest } = decodeFrames(sent);
       expect(messages).toHaveLength(1);
       expect(rest).toHaveLength(0);
+      expect(sent.length).toBeLessThanOrEqual(RELAY_MAX_MESSAGE_BYTES);
     }
-    expect(peer.plaintext[0]).toHaveLength(MAX_ATTACH_FRAME);
+    expect(peer.plaintext[0]).toHaveLength(MAX_ATTACH_PLAINTEXT);
     expect(firstDifference(concatAll(peer.plaintext), payload)).toBe(-1);
     tunnel.close();
   });

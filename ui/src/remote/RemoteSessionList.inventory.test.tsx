@@ -234,7 +234,6 @@ describe("remote sidebar drawn by the desktop sidebar view", () => {
     const docsRow = rowButton(machineSection(MACHINE_A), "main", 1);
     expect(docsRow.querySelector('[data-status-state="waiting"]')).not.toBeNull();
     expect(rowButton(machineSection(MACHINE_A), "main", 0).querySelector("[data-status-state]")).toBeNull();
-    expect(screen.queryByTestId("sidebar-status-footer")).toBeNull();
   });
 
   it("selects a worktree with its machine identity and closes the drawer", () => {
@@ -268,6 +267,36 @@ describe("remote sidebar drawn by the desktop sidebar view", () => {
     }
     fireEvent.click(docs);
     expect(onSelect).not.toHaveBeenCalled();
+  });
+
+  it("shows the opening state on the tapped row for a session that moved in from another project", () => {
+    const model = sidebarModelFixture([
+      { workspaceId: "ws-home", slug: null, label: "home", projectLabel: "home" },
+      { workspaceId: "ws-app", slug: null, label: "app", projectLabel: "app" },
+    ]);
+    model.projects[0]!.worktrees[0]!.path = "/home/u";
+    model.projects[1]!.worktrees[0]!.path = "/home/u/app";
+    const machine: RemoteSidebarSection = {
+      ...sections()[0]!, machineId: MACHINE_A, state: "ok", model, signals: {},
+      sessions: [{
+        machineId: MACHINE_A, workspaceId: "ws-home", worktreeSlug: null, worktreeLabel: null, cwd: "/home/u/app",
+        sessionId: "moved", daemonEpoch: "1", title: "claude", running: true, agentType: "claude",
+        providerSessionId: null, activityState: null,
+      }],
+    };
+    const onSelect = vi.fn<(option: RemoteContextOption) => void>();
+    const mirror = (pending: RemoteContextOption | null) => (
+      <RemoteWorkspaceMirror inline model={mirrorModel()} pending={pending} selectorOpen onSelectorOpenChange={() => {}}
+        onSelect={onSelect} onCreateTerminal={() => {}} activeMachineId={MACHINE_A} sidebarSections={[machine]} />
+    );
+    const { rerender } = render(mirror(null));
+    fireEvent.click(screen.getByTestId("remote-sidebar-session-row"));
+    const option = onSelect.mock.calls[0]![0];
+    expect(option).toMatchObject({ workspaceId: "ws-home", sessionId: "moved" });
+
+    rerender(mirror(option));
+    const busy = screen.getAllByTestId("remote-sidebar-row").filter((row) => row.getAttribute("aria-busy") === "true");
+    expect(busy.map((row) => row.dataset.workspaceId)).toEqual(["ws-app"]);
   });
 
   it("seeds folds from the desktop and keeps this browser's folds in session storage only", () => {

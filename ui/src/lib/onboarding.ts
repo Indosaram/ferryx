@@ -223,6 +223,10 @@ export function visiblePermissionKeys(
   if (!status || status.platform === "web") {
     return [];
   }
+  // Only notifications would be left, and "1 of 1 permissions granted" would hide the unchecked rest.
+  if (status.daemonTccSource === "daemon_unavailable") {
+    return [];
+  }
   const result: PermissionKey[] = [];
   for (const key of PERMISSION_KEYS_IN_ORDER) {
     const item = status[key];

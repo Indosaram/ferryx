@@ -157,6 +157,11 @@ frames of kind `history`, the last one `historyEnd`, each with `startSequence` a
 `output` frames keep arriving between them. To rebuild, reset and replay the history, then
 the output received after the replay. A client that never asks keeps the tail.
 
+Size after a reconnect: when the `attached` message says `"reattachResize": true`, a client may
+send the size it remembered as `{ "type": "resize", "generation", "cols", "rows",
+"reattach": true }`. A terminal the desktop sized keeps its size until this client types or
+sends a `resize` without `reattach`. Older hosts refuse the field.
+
 Text messages are JSON control messages tagged by `type`:
 
 - Client: `remoteWrite`, `remoteResize`, `resize`, `signal`, `ping`, `scroll`,

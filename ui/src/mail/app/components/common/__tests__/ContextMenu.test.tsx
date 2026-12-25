@@ -71,6 +71,50 @@ describe("ContextMenu", () => {
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
   });
 
+  it.each([
+    ["Star", { is_read: false, is_starred: false }],
+    ["Pin", { is_read: false }],
+    ["Mark as read", { is_read: false }],
+    ["Mark as unread", { is_read: true }],
+  ])("returns focus to the row after %s", (name, overrides) => {
+    render(
+      <ContextMenu
+        email={createMockEmail(overrides)}
+        onMarkRead={vi.fn()}
+        onMarkUnread={vi.fn()}
+        onToggleStar={vi.fn()}
+        onPin={vi.fn()}
+      >
+        <div role="row" tabIndex={0}>mail row</div>
+      </ContextMenu>,
+    );
+    const row = screen.getByRole("row");
+    row.focus();
+    fireEvent.contextMenu(row, { clientX: 0, clientY: 0 });
+    const item = screen.getByRole("menuitem", { name });
+    item.focus();
+    fireEvent.click(item);
+
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(row).toHaveFocus();
+  });
+
+  it("leaves focus where Reply puts it", () => {
+    render(
+      <>
+        <textarea aria-label="Compose" />
+        <ContextMenu email={createMockEmail()} onReply={() => screen.getByLabelText("Compose").focus()}>
+          <div role="row" tabIndex={0}>mail row</div>
+        </ContextMenu>
+      </>,
+    );
+    const row = screen.getByRole("row");
+    row.focus();
+    fireEvent.contextMenu(row, { clientX: 0, clientY: 0 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Reply" }));
+    expect(screen.getByLabelText("Compose")).toHaveFocus();
+  });
+
   it("closes when Escape is pressed", () => {
     const email = createMockEmail();
 

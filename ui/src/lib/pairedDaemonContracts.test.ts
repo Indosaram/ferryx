@@ -16,6 +16,13 @@ describe("machine target boundary", () => {
     expect(() => decodeMachineJson("session", JSON.stringify({ ...wire, providerSession: { ...wire.providerSession, launcher: "other" } }))).toThrow();
   });
 
+  it("keeps the conversation the agent was started with apart from the learned one", () => {
+    const fixture = fixtures.find(item => item.kind === "session");
+    if (!fixture) throw new Error("Missing session fixture");
+    const wire = { ...fixture.value, providerSession: null, launchProviderSession: { key: "session_id", id: "started-with" } };
+    expect(decodeMachineJson("session", JSON.stringify(wire))).toEqual(wire);
+  });
+
   it.each(identities)("parses Rust-owned full hash identity for $hostId", fixture => {
     const digest = (parts: readonly string[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
     expect(`daemon:${digest(["pairedDaemon", fixture.hostId, fixture.remoteWorkspaceId])}`).toBe(fixture.workspaceId);

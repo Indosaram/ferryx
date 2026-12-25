@@ -11,7 +11,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::core_turn::Forward;
 use super::{
-    byok_secret, core_stopped, wait_generation_cancel, CliExecutionOutcome, HarnessKind,
+    byok_secret, core_stopped, prompt_with_context, wait_generation_cancel, CliExecutionOutcome, HarnessKind,
     HarnessStreamEvent, HarnessTurnRequest, PermissionMode,
 };
 use crate::error::{HubError, Result};
@@ -194,12 +194,7 @@ pub(super) async fn execute(
                 Some(model) => Some(model),
                 None => host.default_model(harness).await,
             };
-            let prompt = match req.system_context.as_deref() {
-                Some(context) if !context.trim().is_empty() => {
-                    format!("{context}\n\n{}", req.prompt)
-                }
-                _ => req.prompt.clone(),
-            };
+            let prompt = prompt_with_context(req.system_context.as_deref(), &req.prompt);
             let mut log = turn.core.call_log(
                 crate::usage::current_role().unwrap_or("conversation"),
                 &prompt,
@@ -245,6 +240,7 @@ pub(super) async fn execute(
     let mut forward = Forward {
         on_event,
         text: String::new(),
+        block_ended: false,
         tools: Mutex::default(),
     };
     let stopped = async {

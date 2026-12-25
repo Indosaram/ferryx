@@ -7,6 +7,8 @@
   Driver Kit (WDK) installed. Output goes to drivers/windows/FerryxMic/out/<arch>/.
   The catalog is unsigned: release signing (attestation) happens in
   scripts/drivers/sign-windows-mic.ps1; a disposable test VM signs it itself.
+  Each output directory gets a source-tree.txt with the git tree of the committed source it was
+  built from; the signing script requires it. A build from uncommitted changes gets none.
   Copyright (c) Ferryx contributors. Licensed under MS-PL; see LICENSE-MS-PL.txt.
 #>
 [CmdletBinding()]
@@ -30,6 +32,17 @@ $inf2cat = Get-ChildItem (Join-Path $kitsRoot 'bin') -Recurse -Filter Inf2Cat.ex
   Where-Object { $_.FullName -match '\\x86\\' } | Sort-Object FullName -Descending | Select-Object -First 1
 if (-not $inf2cat) { throw "Inf2Cat.exe not found under $kitsRoot (WDK required)" }
 
+# The git tree of this directory, or '' when it has uncommitted changes or is not in a git checkout.
+function Get-CommittedSourceTree {
+  if (-not (Get-Command git -ErrorAction SilentlyContinue)) { return '' }
+  $dirty = & git -C $root status --porcelain -- .
+  if ($LASTEXITCODE -ne 0 -or $dirty) { return '' }
+  $tree = & git -C $root rev-parse HEAD:./
+  if ($LASTEXITCODE -ne 0) { return '' }
+  $tree.Trim()
+}
+
+$sourceTree = Get-CommittedSourceTree
 $catalogOs = @{ 'x64' = '10_VB_X64'; 'ARM64' = '10_VB_ARM64' }
 
 foreach ($platform in $Platforms) {
@@ -55,6 +68,12 @@ foreach ($platform in $Platforms) {
     if (-not (Test-Path $file)) { throw "missing $file" }
     $hash = (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant()
     Write-Host ("  {0,-14} {1,9} bytes  sha256 {2}" -f $name, (Get-Item $file).Length, $hash)
+  }
+  # Compared again after the build, so a commit or edit made meanwhile leaves no record.
+  if ($sourceTree -and (Get-CommittedSourceTree) -eq $sourceTree) {
+    [System.IO.File]::WriteAllText((Join-Path $out 'source-tree.txt'), $sourceTree)
+  } else {
+    Write-Warning "$platform was not built from committed, unchanged source: the output cannot be release-signed"
   }
 }
 Write-Host "FERRYXMIC_BUILD_OK"

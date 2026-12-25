@@ -18,6 +18,7 @@ import {
 } from "../lib/desktopChat";
 import { PANE_CHAT_ANNOUNCE_LEVEL_STORAGE_KEY } from "../lib/paneChatPreferences";
 import type { ReferenceHistoryPage } from "../remote/chat/referenceTypes";
+import type { TerminalActivityState } from "../lib/activity";
 import type { TerminalSession } from "../lib/types";
 
 window.HTMLElement.prototype.scrollIntoView = vi.fn();
@@ -45,24 +46,25 @@ function handlers(): MockHandlers {
   };
 }
 
-function session(lifecycle: TerminalSession["lifecycle"] = "working"): TerminalSession {
+function session(): TerminalSession {
   return {
     id: "pane-announce",
     cwd: "/repo",
     workspaceId: "ws",
     worktree: null,
     backendSessionId: "be-announce",
-    lifecycle,
+    lifecycle: "running",
     ownerId: "owner",
     daemonEpoch: "1",
     agentType: "claude",
   };
 }
 
-function pane(lifecycle: TerminalSession["lifecycle"]) {
+function pane(activityState: TerminalActivityState) {
   return (
     <DesktopChatPane
-      session={session(lifecycle)}
+      session={session()}
+      activityState={activityState}
       visible
       onViewTerminal={vi.fn()}
       transport={desktopChatTransportFrom(handlers())}

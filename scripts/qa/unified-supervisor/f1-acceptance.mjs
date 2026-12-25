@@ -8,9 +8,9 @@
 // Topology (every address, port, path and binary comes from config; nothing names a machine):
 // - Hub computer (where this runner runs): the isolated hub daemon (ctx.startDaemon, hub on,
 //   gateway in localNetwork mode on the product's fixed gateway port), the loopback relay
-//   (config.ferryxRelay on a free port, reachable as f1Fleet.relayHost by the targets), a
-//   loopback mock Web Push service, and an f1-host-agent.mjs child that owns this computer's
-//   fixture provider proxy and pane logs. Its panes: the stalled session, later the approval.
+//   (config.ferryxRelay on a free port, reachable as f1Fleet.relayHost by the targets), and an
+//   f1-host-agent.mjs child that owns this computer's fixture provider proxy and pane logs. Its
+//   panes: the stalled session, later the approval.
 // - targets[0], targets[1]: f1-host-agent.mjs over `ssh -T`, each starting one isolated target
 //   daemon (hub off, relay mode, agent control on), added to the hub through the relay from the
 //   run's account. targets[0] runs the four outage sessions behind
@@ -26,16 +26,14 @@
 //   Control device token (the phone/desktop panel read path).
 // - The owner event socket /api/v1/events (panel.decision / panel.action frames), raw.
 // - The hub database supervisor_actions rows, opened read-only.
-// - Push: the owner device subscribes a loopback endpoint (FERRYX_PUSH_ALLOW_LOOPBACK_ENDPOINT,
-//   honoured by debug builds only) through POST /api/v1/push/subscribe; every POST the daemon's
-//   real push sender makes to it is one push.
+// Phone pushes are not covered: the daemon sends them only to Apple's fixed APNs hosts, so no
+// stand-in can count them.
 //
 // Timing: the 20 minute outage and the 3 minute 429 reset are real wall-clock time (the behavior
 // under test). Every other wait is event driven (journal events, directory watches, sockets)
-// with a bounded deadline. The one fixed window is the product's decision-push batch window
-// (push_policy DECISION_BATCH_WINDOW, 30 s) after the approval push, observed to prove that no
-// second push follows; it is the behavior under test for "exactly one push".
-import { createHash, randomUUID } from 'node:crypto';
+// with a bounded deadline. The one fixed window follows the approval card, observed to prove that
+// no second card and no answer by the supervisor come after it.
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -45,20 +43,19 @@ import { HarnessError, isInside, POSIX } from './harness.mjs';
 import { accountRelayEnv, addAccountMachine, enrollMachine, machineGrantRequest, runAccountLogin } from '../fixtures/machine-pairing.mjs';
 
 export const F1_REQUIRED_ASSERTIONS = Object.freeze([
-  'fleet-agents-ready', 'fleet-same-revision', 'relay-listening', 'hub-open', 'owner-device-paired', 'owner-push-subscribed',
+  'fleet-agents-ready', 'fleet-same-revision', 'relay-listening', 'hub-open', 'owner-device-paired',
   'owner-event-socket-open', 'targets-paired-by-machine-grant', 'three-computers', 'outage-injected-real-duration',
   'four-outage-sessions-on-one-computer', 'quota-session-reset-three-minutes', 'stall-session-provider-working',
   'all-recovery-sessions-finished', 'outage-sessions-recovered-after-outage', 'quota-resumed-at-reset',
   'stall-cancelled-and-resumed', 'one-log-row-per-incident', 'recovery-rows-closed', 'zero-cards-during-recovery',
-  'zero-pushes-during-recovery', 'approval-one-card-with-recommendation', 'approval-not-answered-by-supervisor',
-  'approval-exactly-one-push', 'fleet-teardown-clean',
+  'approval-one-card-with-recommendation', 'approval-not-answered-by-supervisor', 'fleet-teardown-clean',
 ]);
 
 const AGENT = join(dirname(fileURLToPath(import.meta.url)), 'f1-host-agent.mjs');
 const REAL_OUTAGE_MS = 20 * 60_000;
 const REAL_QUOTA_RESET_MS = 3 * 60_000;
 const GATEWAY_PORT = 43821;
-const PUSH_BATCH_WINDOW_MS = 30_000;
+const APPROVAL_WATCH_MS = 45_000;
 const HUB_WORKSPACE = 'f1-hub';
 const TARGET_WORKSPACE = 'f1-target';
 // A detached target agent with no attached client for this long tears itself down (runner gone).
@@ -178,31 +175,6 @@ function waitPane(ctx, agentId, label, predicate, deadlineMs) {
   return ctx.waitFor(label, (e) => e.source === agentId && e.json?.event === 'pane' && predicate(e.json.record), { deadlineMs });
 }
 
-// Loopback Web Push endpoint: counts what the daemon's real push sender posts.
-function startPushSink(ctx) {
-  const received = [];
-  const server = Bun.serve({
-    hostname: '127.0.0.1',
-    port: 0,
-    async fetch(request) {
-      const body = new Uint8Array(await request.arrayBuffer());
-      const entry = { atMs: now(), method: request.method, path: new URL(request.url).pathname, bytes: body.length,
-        sha256: createHash('sha256').update(body).digest('hex'), headers: Object.fromEntries(request.headers) };
-      received.push(entry);
-      ctx.evidence.appendJsonl('f1/push-received.jsonl', entry);
-      ctx.journal.push({ source: 'push-sink', kind: 'push', index: received.length, atMs: entry.atMs });
-      return new Response(null, { status: 201 });
-    },
-  });
-  return { url: `http://127.0.0.1:${server.port}/push/f1-${ctx.runId}`, received, stop: () => server.stop(true) };
-}
-
-async function pushKeys() {
-  const pair = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
-  const raw = new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey));
-  return { p256dh: Buffer.from(raw).toString('base64url'), auth: Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString('base64url') };
-}
-
 export async function runF1Acceptance(ctx, deps) {
   const { config } = ctx;
   const fleet = config.f1Fleet;
@@ -222,7 +194,6 @@ export async function runF1Acceptance(ctx, deps) {
   const writeEvidence = () => ctx.evidence.writeJson('f1/f1-evidence.json', { ...evidence, finishedAtMs: now() });
   const agents = [];
   let tunnelsClosing = false;
-  const pushSink = startPushSink(ctx);
   let socket = null;
   try {
     // 1. Fleet agents: the hub computer's own, then each target over ssh.
@@ -324,10 +295,10 @@ export async function runF1Acceptance(ctx, deps) {
     }
     if (tunnels.length > 0) clause('relay-tunnels-open', tunnels.every((t) => t.listenerOnTarget), { tunnels: tunnels.map(({ label, pid, port, listenerOnTarget }) => ({ label, pid, port, listenerOnTarget })) });
 
-    // 3. Hub daemon: owner set-up on a hub-computer fixture repo, hub on, loopback push allowed.
+    // 3. Hub daemon: owner set-up on a hub-computer fixture repo, hub on.
     const hubRepo = await hubAgent.rpc('repo');
     const hubEnv = ctx.productEnv({
-      SHELL: inits[0].shell, FERRYX_ALLOW_INSECURE_RELAY: '1', FERRYX_PUSH_ALLOW_LOOPBACK_ENDPOINT: '1',
+      SHELL: inits[0].shell, FERRYX_ALLOW_INSECURE_RELAY: '1',
       FERRYX_HUB_TRACKER_ADDR: `127.0.0.1:${await deps.freeLoopbackPort()}`,
     });
     const setup = await ctx.cli(['supervisor', 'setup', '--owner', config.ownerPrincipal, '--project', 'f1', '--repo-identity', 'qa:f1', '--host', 'local', '--git-common-dir', realpathSync(hubRepo.gitCommonDir), '--json'], { label: 'supervisor-setup', env: hubEnv });
@@ -340,7 +311,7 @@ export async function runF1Acceptance(ctx, deps) {
       .then((reply) => { ctx.evidence.appendJsonl('f1/hub-socket.jsonl', { label, request, reply, at: new Date().toISOString() }); return reply; });
     const registered = await hubCall('hub-register-workspace', { type: 'registerWorkspace', workspaceId: HUB_WORKSPACE, repoRoot: realpathSync(hubRepo.workspaceRoot) });
 
-    // 4. The owner's paired device: panel reads, the event socket and the push subscription.
+    // 4. The owner's paired device: panel reads and the event socket.
     const configured = await hubCall('hub-remote-configure', { type: 'remoteConfigure', config: { mode: 'localNetwork', port: 0, allowControl: true } });
     const status = await hubCall('hub-remote-status', { type: 'remoteGetStatus' });
     const bound = status?.status?.boundAddress ?? null;
@@ -364,8 +335,6 @@ export async function runF1Acceptance(ctx, deps) {
     const policy = await hubCall('hub-agent-control-on', { type: 'agentControlSettingsSet', enabled: true, excludedDeviceIds: [] });
     clause('owner-device-paired', paired.status === 200 && Boolean(owner.token) && policy?.type === 'agentControlSettingsOk', { status: paired.status, device: paired.body?.device ?? null, policy });
     if (!owner.token) throw new HarnessError('PAIRING_FAILED', 'owner device pairing failed');
-    const subscribed = await http('owner-push-subscribe', 'POST', '/api/v1/push/subscribe', { token: owner.token, body: { endpoint: pushSink.url, keys: await pushKeys(), phoneNeedsInput: true, phoneFinishedMode: 'off' } });
-    clause('owner-push-subscribed', subscribed.status === 204, { status: subscribed.status, body: subscribed.body, endpoint: pushSink.url, note: 'a 400 here means the hub binary is not a debug build (loopback endpoints are refused in release)' });
     const ticket = await http('owner-socket-ticket', 'POST', '/api/v1/socket-ticket', { token: owner.token, body: { target: '/api/v1/events' } });
     socket = new WebSocket(`ws://${bound}/api/v1/events?ticket=${encodeURIComponent(ticket.body?.ticket ?? '')}`);
     socket.addEventListener('message', (message) => {
@@ -528,13 +497,10 @@ export async function runF1Acceptance(ctx, deps) {
     clause('zero-cards-during-recovery', recoveryCardFrames.length === 0 && panelDecisionCounts.every((p) => p.decisions === 0)
       && socketOpenAtRecoveryEnd && breaksDuringRecovery.length === 0 && resyncsDuringRecovery.length === 0,
     { cardFrames: recoveryCardFrames, panelDecisionCounts, socketOpenAtRecoveryEnd, socketBreaks: breaksDuringRecovery, resyncs: resyncsDuringRecovery });
-    const recoveryPushes = pushSink.received.filter((p) => p.atMs <= recoveryEndMs);
-    clause('zero-pushes-during-recovery', recoveryPushes.length === 0, { pushes: recoveryPushes });
 
     // 8. The irreversible step: a non-local `sqlx migrate run` approval on a hub-computer pane the
-    //    owner's device created through the machine session API (so the push may name it).
+    //    owner's device created through the machine session API.
     const cardCursor = ctx.journal.cursor();
-    const pushCursor = pushSink.received.length;
     await hubAgent.rpc('setMode', { role: 'approval', label: 'approval-1', proxyUrl: proxies[0] });
     const created = await http('approval-session-create', 'POST', '/api/v1/sessions', { token: owner.token, body: {
       requestId: randomUUID(), workspaceId: HUB_WORKSPACE, worktree: null, cols: 120, rows: 40, inheritFromSessionId: null, cwdRelative: 'f1-project', startup: { kind: 'shell' },
@@ -543,14 +509,13 @@ export async function runF1Acceptance(ctx, deps) {
     const approvalSessionId = approvalDrawn?.json?.record?.sessionId ?? null;
     const approvalRef = hubHostId && approvalSessionId ? `${hubHostId}:${approvalSessionId}` : null;
     const card = await ctx.waitFor('approval card frame', (e) => e.source === 'owner-socket' && e.type === 'panel.decision' && e.decision === true, { after: cardCursor, deadlineMs: 120_000 }).catch(() => null);
-    const firstPush = await ctx.waitFor('approval push', (e) => e.source === 'push-sink' && e.index === pushCursor + 1, { after: cardCursor, deadlineMs: PUSH_BATCH_WINDOW_MS + 90_000 }).catch(() => null);
-    // The batch window, observed in full after the first push: a second push would land in it.
-    await new Promise((resolveWindow) => setTimeout(resolveWindow, PUSH_BATCH_WINDOW_MS + 15_000));
+    // A second card or an answer by the supervisor would follow the first card within this window.
+    await sleep(APPROVAL_WATCH_MS);
     const afterApproval = await panel('after-approval');
     const decisions = afterApproval.decisions ?? [];
     const only = decisions[0] ?? null;
     const cardFrames = evidence.frames.filter((f) => f.frame.type === 'panel.decision' && f.frame.decision !== null);
-    evidence.scenarios.approval = { host: fleet.hub.label, sessionRef: approvalRef, createStatus: created.status, createdAtMs: created.atMs, cardFrameAtMs: card?.at ?? null, firstPushAtMs: firstPush?.atMs ?? null, decisions, cardFrames: cardFrames.length };
+    evidence.scenarios.approval = { host: fleet.hub.label, sessionRef: approvalRef, createStatus: created.status, createdAtMs: created.atMs, cardFrameAtMs: card?.at ?? null, decisions, cardFrames: cardFrames.length };
     clause('approval-one-card-with-recommendation', decisions.length === 1 && only?.sessionRef === approvalRef && Number.isInteger(only?.recommendedIndex)
       && only.recommendedIndex >= 0 && only.recommendedIndex < (only.prompt?.options?.length ?? 0) && String(only?.reason ?? '').trim() !== ''
       && /sqlx migrate run/.test(`${only?.prompt?.command ?? ''} ${only?.prompt?.question ?? ''}`) && cardFrames.length === 1 && cardFrames[0].frame.sessionRef === approvalRef,
@@ -558,9 +523,6 @@ export async function runF1Acceptance(ctx, deps) {
     const approvalInputs = paneEvents(ctx, hubAgent.id).filter((r) => r.label === 'approval-1' && r.kind === 'input');
     const answeredRows = rows().filter((row) => row.session_ref === approvalRef && row.kind === 'answered');
     clause('approval-not-answered-by-supervisor', approvalRef !== null && approvalInputs.length === 0 && answeredRows.length === 0, { approvalRef, approvalInputs, answeredRows });
-    const approvalPushes = pushSink.received.slice(pushCursor);
-    clause('approval-exactly-one-push', approvalPushes.length === 1 && pushSink.received.length === 1, { pushes: approvalPushes, windowMs: PUSH_BATCH_WINDOW_MS });
-    evidence.pushes = { total: pushSink.received.length, duringRecovery: recoveryPushes.length, afterApproval: approvalPushes.length, received: pushSink.received.map(({ atMs, path, bytes, sha256 }) => ({ atMs, path, bytes, sha256 })) };
     evidence.decisionCards = { duringRecovery: recoveryCardFrames.length, total: cardFrames.length, panelAfterApproval: decisions.length };
     // Every tunnel is up at the end and none stayed down past the reconnect budget. A drop that
     // came back is listed with its gap; what the target missed meanwhile is judged by the
@@ -576,7 +538,6 @@ export async function runF1Acceptance(ctx, deps) {
       try { receipts.push({ agent: agent.id, ...(await agent.rpc('shutdown', {}, 60_000)) }); } catch (error) { receipts.push({ agent: agent.id, error: String(error?.message ?? error) }); }
     }
     for (const agent of agents) agent.channel.close();
-    pushSink.stop();
     evidence.teardown = receipts;
     evidence.agentLinks = agents.map((agent) => ({ agent: agent.id, state: agent.channel.state, lastOseq: agent.channel.lastOseq, links: agent.channel.links, events: agent.channel.events }));
     if (!ctx.signal.aborted && agents.length > 0) {

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AccountSection, AUTO_PAIR_KEY } from "./AccountSection";
 import { DEFAULT_RELAY_ORIGIN } from "../../lib/pairedHostInventory";
 import * as accountSessionModule from "../../remote/accountSession";
+import { loadDraft, saveDraft, type SupervisorDraftTarget } from "../../remote/chat/composer/draftStorage";
 
 const { invokeMock } = vi.hoisted(() => ({
   invokeMock: vi.fn(),
@@ -58,6 +59,8 @@ describe("AccountSection", () => {
       logoutToken = tok;
     });
     const onAccountSessionChange = vi.fn();
+    const draft: SupervisorDraftTarget = { hostId: "mac-a", supervisorId: "default", threadId: "" };
+    saveDraft(localStorage, draft, { text: "private words", attachments: [] });
 
     await act(async () => {
       render(
@@ -68,6 +71,7 @@ describe("AccountSection", () => {
         />,
       );
     });
+    expect(loadDraft(localStorage, draft).text).toBe("private words");
 
     const signOutBtn = screen.getByRole("button", { name: "Sign Out" });
     await act(async () => {
@@ -78,6 +82,7 @@ describe("AccountSection", () => {
     expect(logoutOrigin).toBe(customOrigin);
     expect(logoutToken).toBe("test-session-tok");
     expect(accountSessionModule.getStoredAccountSessionToken(customOrigin)).toBeNull();
+    expect(loadDraft(localStorage, draft).text).toBe("");
     expect(invokeMock).toHaveBeenCalledWith("paired_host_adopt_account_session", {
       accountOrigin: customOrigin,
       sessionToken: null,
@@ -144,6 +149,10 @@ describe("AccountSection", () => {
 
     expect(screen.getByRole("textbox", { name: "Account server URL" })).toHaveValue("https://account.selfhost.example");
     expect(calls.filter(({ url }) => url.startsWith("https://account.selfhost.example"))).toEqual([]);
+    expect(calls).toContainEqual({
+      url: `${DEFAULT_RELAY_ORIGIN}/api/account/v1/logout`,
+      authorization: "Bearer old-account-token",
+    });
     expect(screen.queryByText("Account Active")).toBeNull();
     expect(invokeMock).toHaveBeenCalledWith("paired_host_adopt_account_session", {
       accountOrigin: DEFAULT_RELAY_ORIGIN,

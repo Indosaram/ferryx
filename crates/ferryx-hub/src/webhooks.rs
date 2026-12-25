@@ -33,6 +33,17 @@ pub const GENERIC_TIMESTAMP_SKEW_SECS: u64 = 300;
 /// How long delivery IDs are retained in `webhook_deliveries` for replay protection.
 pub const DELIVERY_RETENTION_DAYS: i64 = 7;
 
+/// Delivery statuses recorded when a verified delivery was refused before anything ran: the sender
+/// may deliver the same id again. `not_dispatched` is a lookup or write that failed first.
+pub const UNDISPATCHED_STATUSES: [&str; 6] = [
+    "blocked_standby",
+    "blocked_paused",
+    "blocked_publishing",
+    "blocked_pinned",
+    "target_not_found",
+    "not_dispatched",
+];
+
 /// Header names for GitHub webhooks.
 pub const HEADER_GITHUB_SIGNATURE: &str = "x-hub-signature-256";
 pub const HEADER_GITHUB_DELIVERY: &str = "x-github-delivery";
@@ -576,7 +587,8 @@ pub fn load_default_key() -> WebhookKey {
 }
 
 /// Verifies an incoming webhook request and atomically records its delivery ID for 7-day
-/// replay protection.
+/// replay protection. An ID whose delivery was refused before anything ran
+/// ([`UNDISPATCHED_STATUSES`]) is accepted again, once per refusal.
 pub async fn verify_and_record_delivery(
     pool: &SqlitePool,
     key: &WebhookKey,
@@ -666,8 +678,21 @@ pub async fn verify_and_record_delivery_at(
     .await?;
 
     if inserted.rows_affected() == 0 {
-        tx.rollback().await?;
-        return Err(WebhookError::Replay { delivery_id });
+        let reopened = sqlx::query(
+            "UPDATE webhook_deliveries SET status = 'accepted', received_at = ?
+              WHERE delivery_id = ? AND hook_id = ?
+                AND status IN (SELECT value FROM json_each(?))",
+        )
+        .bind(&received_at)
+        .bind(&delivery_id)
+        .bind(&webhook.id)
+        .bind(serde_json::json!(UNDISPATCHED_STATUSES).to_string())
+        .execute(&mut *tx)
+        .await?;
+        if reopened.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Err(WebhookError::Replay { delivery_id });
+        }
     }
 
     tx.commit().await?;
@@ -1183,6 +1208,27 @@ mod tests {
             ),
             "{replay_err:?}"
         );
+
+        // 5. A delivery refused before anything ran is accepted again, once per refusal; one
+        // whose turn may have run stays closed.
+        let hook_id = created.webhook.id.as_str();
+        let deliver = || verify_and_record_delivery_at(&pool, &key, hook_id, &headers, body, now);
+        for (status, accepted) in UNDISPATCHED_STATUSES
+            .into_iter()
+            .map(|status| (status, true))
+            .chain([("dispatch_failed", false), ("accepted", false)])
+        {
+            update_delivery_status(&pool, "del-replay-1", status)
+                .await
+                .unwrap();
+            let again = deliver().await;
+            assert_eq!(again.is_ok(), accepted, "{status}: {again:?}");
+            let twice = deliver().await;
+            assert!(
+                matches!(twice, Err(WebhookError::Replay { .. })),
+                "{status}: {twice:?}"
+            );
+        }
     }
 
     #[tokio::test]

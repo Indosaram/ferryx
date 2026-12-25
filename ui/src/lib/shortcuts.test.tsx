@@ -633,6 +633,30 @@ describe("shortcut registry", () => {
     terminalHost.remove();
   });
 
+  it("gives focus back after browser commands that act on the page in place", () => {
+    const context = { isMac: true } as Parameters<typeof buildPaletteCommandsFromRegistry>[1];
+    const commands = new Map(buildPaletteCommandsFromRegistry(SHORTCUTS, context, {}).map((command) => [command.id as string, command]));
+    for (const id of ["reload", "hardReload", "bookmarkPage", "zoomIn", "zoomOut", "zoomReset"]) {
+      expect(commands.get(`browser.${id}`)?.keepsFocus, id).toBe(true);
+    }
+    expect(commands.get("browser.showHistory")?.keepsFocus).toBeFalsy();
+  });
+
+  it("toggles the palette once while its chord is held, and still repeats tab stepping", () => {
+    const handlers = { "commandPalette.open": vi.fn(), "tab.next": vi.fn() };
+    renderHook(() => useShortcuts(handlers, { isMac: true }));
+
+    fireEvent.keyDown(window, { key: "k", code: "KeyK", metaKey: true });
+    const repeated = new KeyboardEvent("keydown", { key: "k", code: "KeyK", metaKey: true, repeat: true, cancelable: true });
+    window.dispatchEvent(repeated);
+    expect(repeated.defaultPrevented).toBe(true);
+    expect(handlers["commandPalette.open"]).toHaveBeenCalledOnce();
+
+    fireEvent.keyDown(window, { key: "Tab", code: "Tab", ctrlKey: true });
+    fireEvent.keyDown(window, { key: "Tab", code: "Tab", ctrlKey: true, repeat: true });
+    expect(handlers["tab.next"]).toHaveBeenCalledTimes(2);
+  });
+
   it("does not steal typing shortcuts from editable fields except global overlays", () => {
     const handlers = {
       "tab.newTerminal": vi.fn(),

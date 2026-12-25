@@ -13,6 +13,7 @@ export function LocalChatPane({
   leafId,
   session,
   agentType,
+  activityState,
   active,
   visible,
   onShowTerminal,
@@ -106,6 +107,7 @@ export function LocalChatPane({
     <ChatDensityProvider value="desktop">
       <DesktopChatPane
         session={chatSession}
+        activityState={activityState}
         visible={visible}
         active={active}
         onViewTerminal={onShowTerminal}

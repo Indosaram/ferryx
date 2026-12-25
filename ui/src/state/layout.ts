@@ -11,6 +11,7 @@ import {
   type DagPaneState,
   type LayoutState,
   type PaneContent,
+  type RemoteBrowserPaneContent,
   type RemoteBrowserTab,
   type TabGroup,
   type TabGroupLayoutNode,
@@ -382,15 +383,28 @@ export function layoutReducer(inputState: LayoutState, action: LayoutAction): La
     }
     case "SET_REMOTE_BROWSER_TITLE": {
       const { hostId, browserId, title } = action;
-      const stale = (tab: WorkspaceTab): tab is RemoteBrowserTab =>
-        tab.kind === "remoteBrowser" && tab.hostId === hostId && tab.browserId === browserId && tab.title !== title;
-      if (!state.tabs.some(stale)) return state;
-      return {
-        ...state,
-        tabs: state.tabs.map((tab) =>
-          stale(tab) ? { ...tab, title, label: tab.label === tab.title ? title : tab.label } : tab,
-        ),
-      };
+      const isStale = (page: RemoteBrowserTab | RemoteBrowserPaneContent) =>
+        page.hostId === hostId && page.browserId === browserId && page.title !== title;
+      let changed = false;
+      const tabs = state.tabs.map((tab) => {
+        if (tab.kind !== "remoteBrowser" || !isStale(tab)) return tab;
+        changed = true;
+        return { ...tab, title, label: tab.label === tab.title ? title : tab.label };
+      });
+      // A pane inside a split has no tab of its own to name yet; it carries the title for when it gets one.
+      const layoutsByTabId = { ...state.layoutsByTabId };
+      for (const [tabId, tabLayout] of Object.entries(state.layoutsByTabId)) {
+        for (const [leafId, content] of Object.entries(tabLayout.contentsByLeafId ?? {})) {
+          if (content.kind !== "remoteBrowser" || !isStale(content)) continue;
+          changed = true;
+          const current = layoutsByTabId[tabId];
+          layoutsByTabId[tabId] = {
+            ...current,
+            contentsByLeafId: { ...current.contentsByLeafId, [leafId]: { ...content, title } },
+          };
+        }
+      }
+      return changed ? { ...state, tabs, layoutsByTabId } : state;
     }
     case "SET_TAB_PINNED": {
       if (!state.tabs.some((tab) => tab.id === action.tabId)) return state;
@@ -958,9 +972,9 @@ export function toPaneContent(raw: unknown, fallbackSessionId = ""): PaneContent
       if (typeof hostId === "string" && hostId) return createRemoteDesktopPaneContent(hostId);
     }
     if (item.kind === "remoteBrowser") {
-      const { hostId, browserId } = item as { hostId?: unknown; browserId?: unknown };
+      const { hostId, browserId, title } = item as { hostId?: unknown; browserId?: unknown; title?: unknown };
       if (typeof hostId === "string" && hostId && typeof browserId === "string" && browserId) {
-        return createRemoteBrowserPaneContent(hostId, browserId);
+        return createRemoteBrowserPaneContent(hostId, browserId, typeof title === "string" ? title : undefined);
       }
     }
     if (item.kind === "mail") return createMailPaneContent();
@@ -1004,7 +1018,7 @@ export function defaultContentForTab(tab: WorkspaceTab, sessionIdOverride?: stri
     return createRemoteDesktopPaneContent(tab.hostId);
   }
   if (tab.kind === "remoteBrowser") {
-    return createRemoteBrowserPaneContent(tab.hostId, tab.browserId);
+    return createRemoteBrowserPaneContent(tab.hostId, tab.browserId, tab.title);
   }
   if (tab.kind === "mail") {
     return createMailPaneContent();
@@ -1109,8 +1123,11 @@ export function createTabForPaneContent(
       };
     case "remoteDesktop":
       return { kind: "remoteDesktop", ...base, hostId: content.hostId, sessionId: "" };
-    case "remoteBrowser":
-      return { kind: "remoteBrowser", ...base, hostId: content.hostId, browserId: content.browserId, sessionId: "" };
+    case "remoteBrowser": {
+      // Named after its page, not the tab it leaves: equal label and title keep following the page.
+      const title = content.title ?? "Browser";
+      return { kind: "remoteBrowser", ...base, label: title, title, hostId: content.hostId, browserId: content.browserId, sessionId: "" };
+    }
     case "mail":
       return { kind: "mail", ...base, sessionId: "" };
     default:

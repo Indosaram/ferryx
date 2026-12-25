@@ -789,6 +789,11 @@ pub(crate) mod tests {
             state_source: "screen".into(),
             screen_readable: true,
             event_sequence: None,
+            fault_id: None,
+            fault_at_ms: None,
+            agent_reported_at_ms: None,
+            output_at_ms: None,
+            screen_working: None,
             state_since_ms: None,
             screen_changed_at_ms: None,
             pending_prompt: Some(PendingPrompt {
@@ -1111,6 +1116,9 @@ pub(crate) mod tests {
             s.session_ref = SessionRef::new("mac-2", &format!("card{n}"));
             s.state_since_ms = Some(START_MS - 600_000);
             s.screen_changed_at_ms = Some(START_MS - 600_000);
+            s.agent_reported_at_ms = Some(START_MS - 600_000);
+            s.output_at_ms = Some(START_MS - 600_000);
+            s.screen_working = Some(true);
             s
         };
         let clock = Arc::new(FakeClock::new(START_MS));
@@ -1439,6 +1447,11 @@ pub(crate) mod tests {
             state_source: "provider".into(),
             screen_readable: true,
             event_sequence: Some(1),
+            fault_id: None,
+            fault_at_ms: None,
+            agent_reported_at_ms: None,
+            output_at_ms: None,
+            screen_working: None,
             state_since_ms: Some(START_MS),
             screen_changed_at_ms: Some(START_MS),
             pending_prompt: None,

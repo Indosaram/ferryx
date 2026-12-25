@@ -956,6 +956,50 @@ async fn explicit_question_id_stale_or_invalid_answer_gets_refusal() {
     assert_eq!(err.code, "SUPERVISOR_QUESTION_INVALID");
 }
 
+/// A turn that answered its question and was cut off before its reply was stored runs again with
+/// the same request id: it gets the goal it admitted, not a stale-answer refusal.
+#[tokio::test]
+async fn a_question_answer_run_again_returns_the_goal_it_admitted() {
+    let pool = many_project_pool().await;
+    let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+    let tools = AppWorkTools::new(pool.clone(), runtime.clone());
+
+    let asked = AppTurnGuard::begin(runtime.turns(), "req-again1", "고쳐줘");
+    let outcome = tools
+        .handle(app(Some(asked.token()), submit()))
+        .await
+        .unwrap();
+    assert_eq!(outcome["missing"], "project");
+    let question_id: String = sqlx::query_scalar(
+        "SELECT question_id FROM supervisor_questions WHERE owner_principal = ? AND status = 'open'",
+    )
+    .bind(OWNER)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let first = AppTurnGuard::begin_for_question(runtime.turns(), "req-again2", "1", &question_id);
+    let admitted = tools
+        .handle(app(Some(first.token()), submit()))
+        .await
+        .unwrap();
+    drop(first);
+    assert_eq!(admitted["outcome"], "admitted");
+    let goal: String = sqlx::query_scalar("SELECT goal_id FROM supervisor_goals")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    let again = AppTurnGuard::begin_for_question(runtime.turns(), "req-again2", "1", &question_id);
+    let replayed = tools
+        .handle(app(Some(again.token()), submit()))
+        .await
+        .unwrap();
+    assert_eq!(replayed["outcome"], "admitted");
+    assert!(replayed.to_string().contains(&goal), "{replayed}");
+    assert_eq!(goals(&pool).await, 1);
+}
+
 /// Silence (a turn without question_id) leaves the open question unchanged.
 #[tokio::test]
 async fn silence_leaves_question_open() {

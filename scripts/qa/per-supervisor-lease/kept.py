@@ -3,7 +3,7 @@
 
   kept.py --config <the same config> [--set KEY=VALUE] <command>
 
-  link                     prints a fresh sign-in link for a browser
+  link                     prints the newest mailed sign-in link, to approve a client that asked for one
   stop <machine> [--kill]  stops the daemon of a, b, c or d
   start <machine>          starts it again
   cli <machine> <args...>  runs ferryx-cli there
@@ -57,7 +57,7 @@ def main():
     for name, machine in rig.machines.items():
         machine.dir = machine.host.root + "/" + name
     if args.command == "link":
-        print(rig.browser_link())
+        print(rig.relay_host("latest-mail")["url"])
     elif args.command == "stop":
         print(rig.machine(args.rest[0]).stop("--kill" in args.rest))
     elif args.command == "start":

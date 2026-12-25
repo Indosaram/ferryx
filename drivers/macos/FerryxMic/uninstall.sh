@@ -11,7 +11,8 @@ name=FerryxMic.driver
 rm -rf "$hal"/.FerryxMic.install.*
 if [ -e "$hal/$name" ]; then
   rm -rf "${hal:?}/$name"
-  launchctl kickstart -k system/com.apple.audio.coreaudiod
+  # macOS 14.4 and later refuse `kickstart -k` on coreaudiod; launchd starts a killed one again.
+  killall coreaudiod || launchctl kickstart -k system/com.apple.audio.coreaudiod
   echo "removed $hal/$name"
 else
   echo "FerryxMic is not installed"

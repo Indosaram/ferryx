@@ -45,7 +45,7 @@ pub struct SetMcpRequest<'a> {
 
 /// Core blocking handler for `cmd_vault_mcp_set`, injectable for isolated `TempDir` tests.
 ///
-/// Disabling an agent also opts it out of automatic registration; enabling it opts it back in.
+/// Disabling an agent also opts it out of `mcp.install_detected`; enabling it opts it back in.
 pub fn set_agent_registration(
     request: &SetMcpRequest<'_>,
     cli_runner: &dyn CliRunner,

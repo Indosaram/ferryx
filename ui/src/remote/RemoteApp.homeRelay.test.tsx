@@ -5,6 +5,8 @@ import { clearStoredAccountSessionToken } from "./accountSession";
 import * as attachTunnelModule from "./attachTunnel";
 import type { TunnelTransport } from "./attachTunnel";
 import type { PreviewMachine } from "./MobileDevPreviewSheet";
+import { loadDraft, saveDraft, type ChatDraftTarget } from "./chat/composer/draftStorage";
+import { RELAY_E2E_AWARE_HEADER } from "./relayE2E";
 import { RemoteApp } from "./RemoteApp";
 
 vi.mock("./RemoteTerminal", () => ({ RemoteTerminal: () => <div data-testid="remote-terminal" /> }));
@@ -93,6 +95,16 @@ describe("RemoteApp with a home node", () => {
     expect(new Set(relayed.map(({ url }) => url))).toEqual(new Set([`${NODE}/api/v1/attach/session?e2e=1`]));
     expect(new Set(relayed.map(({ init }) => init?.body))).toEqual(new Set([JSON.stringify({ machineId: MACHINE })]));
     expect(GlobalSocket).not.toHaveBeenCalled();
+  });
+
+  it("removes the computer's chat drafts when the relay refuses the device", async () => {
+    const own: ChatDraftTarget = { hostId: MACHINE, supervisorId: "default", threadId: "thr" };
+    const other: ChatDraftTarget = { ...own, hostId: "another" };
+    for (const target of [own, other]) saveDraft(localStorage, target, { text: "private", attachments: [] });
+    vi.stubGlobal("fetch", vi.fn<typeof fetch>(async () => Response.json({}, { status: 401, headers: { [RELAY_E2E_AWARE_HEADER]: "1" } })));
+    await act(async () => { render(<RemoteApp />); });
+    await waitFor(() => expect(loadDraft(localStorage, own).text).toBe(""));
+    expect(loadDraft(localStorage, other).text).toBe("private");
   });
 
   it("gives the preview proxy the relay that issued its session", async () => {

@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CLOUD_HOST_LIST_COMMAND,
@@ -225,6 +225,39 @@ describe("CloudProvidersSection", () => {
       note: "Fallback auto provider",
     },
   ];
+
+  it("says there are no providers only after an empty answer", async () => {
+    let answer: (rows: unknown[]) => void = () => {};
+    invokeMock.mockImplementation(
+      () =>
+        new Promise<unknown[]>((resolve) => {
+          answer = resolve;
+        }),
+    );
+
+    render(<CloudProvidersSection showEmpty />);
+
+    expect(screen.getByRole("status")).toHaveTextContent(/loading/i);
+    expect(screen.queryByText(/No cloud providers available/)).toBeNull();
+
+    await act(async () => answer([]));
+    expect(screen.getByRole("status")).toHaveTextContent(/No cloud providers available/);
+  });
+
+  it("shows a failed lookup and loads the providers on retry", async () => {
+    invokeMock.mockRejectedValueOnce("vault approval was denied");
+
+    render(<CloudProvidersSection showEmpty />);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("vault approval was denied");
+    expect(screen.queryByText(/No cloud providers available/)).toBeNull();
+
+    invokeMock.mockResolvedValueOnce(sampleProviders);
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+
+    expect(await screen.findByText("1 of 2 ready")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
 
   it("saves a provider API key through cmd_cloud_host_set_secret and updates status", async () => {
     invokeMock.mockImplementation(async (command: unknown) => {

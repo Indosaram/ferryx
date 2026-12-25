@@ -5089,6 +5089,8 @@ impl HostServer {
                                 .and_then(|id| id.parse().ok())
                                 .and_then(|id| ScreenCapture::display_info_for(id).ok())
                             {
+                                // The topology check must not reset the input again.
+                                mac_input_display = info;
                                 input.dispatch(move |input| {
                                     reset_input(input);
                                     *input = InputInjector::with_origin(

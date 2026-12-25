@@ -31,7 +31,7 @@ import time
 
 sys.dont_write_bytecode = True
 
-from rig import Failed, NotRun, Rig, load_config, need  # noqa: E402
+from rig import EMAIL, Failed, NotRun, Rig, load_config, need  # noqa: E402
 
 KEY = "alpha-" + hashlib.sha256(b"github.com/psl-qa/alpha").hexdigest()[:8]
 WORK = "work"
@@ -691,7 +691,8 @@ def steps(rig):
         looking = threading.Thread(target=look)
         try:
             looking.start()
-            rig.until("the browser has the chat open", opened, 200)
+            # The phone width runs first, so this covers both.
+            rig.until("the browser has the chat open", opened, 500)
         finally:
             machine.start()
             try:
@@ -936,10 +937,10 @@ def web_chat(rig, machine, bot):
 
 def browse(rig, label, places, chat=None):
     host = rig.relay_host
-    for need_ in ("playwright", "chromium"):
+    for need_ in ("playwright", "chromium", "ui_dist"):
         if need_ not in host.bin:
             raise NotRun("no %s is configured on %s" % (need_, host.name))
-    ask = {"playwright": host.bin["playwright"], "chromium": host.bin["chromium"], "link": rig.browser_link(), "origin": rig.origin, "out": host.root, "tag": label, "bots": places, **({"chat": chat} if chat else {})}
+    ask = {"playwright": host.bin["playwright"], "chromium": host.bin["chromium"], "client": host.bin["ui_dist"], "email": EMAIL, "mail": host.root + "/relay/account/mail", "origin": rig.origin, "out": host.root, "tag": label, "bots": places, **({"chat": chat} if chat else {})}
     done = host("exec", argv=["bun", host.root + "/browser.ts", json.dumps(ask)], timeout=900, wait=960)
     for line in done["out"].splitlines():
         rig.measured("browser", line)
@@ -971,6 +972,7 @@ def slow_syncs(rig, machine, millis):
 def first_moves(args):
     """The first move of `default` to c, each time from new homes and a new relay store."""
     outcomes = []
+    unharmed = True
     for turn in range(1, args.first_moves + 1):
         rig = Rig(load_config(args.config, args.set), args.log)
         rig.say("FIRST MOVE %d of %d, %s" % (turn, args.first_moves, " ".join(sys.argv[1:])))
@@ -993,11 +995,17 @@ def first_moves(args):
         finally:
             rig.clean()
         outcomes.append(" ".join(part for part in (rig.results["first-move"][0], rig.results["first-move"][2]) if part))
+        # Anything but PASS: a check that did not run says nothing about the owner's things.
+        safety, _, detail = rig.results["unharmed"]
+        unharmed = safety == "PASS"
+        if not unharmed:
+            rig.say("STOPPED after first move %d: unharmed is %s%s" % (turn, safety, ": " + detail if detail else ""))
+            break
     for turn, outcome in enumerate(outcomes, 1):
         rig.say("  first move %d: %s" % (turn, outcome))
     passed = sum(outcome == "PASS" for outcome in outcomes)
     rig.say("FIRST MOVES %d of %d held" % (passed, len(outcomes)))
-    return 0 if passed == len(outcomes) else 1
+    return 0 if unharmed and passed == len(outcomes) else 1
 
 
 def main():

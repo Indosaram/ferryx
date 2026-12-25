@@ -261,8 +261,17 @@ async fn open_channel(
     key: &MuxKey,
     host: &Arc<FakeHost>,
 ) -> Result<OpenChannelOutcome, ClientError> {
-    relay_mux::open_channel_with(key.clone(), || {
-        relay_mux::dial_mux(key, Arc::clone(host), true, deadline())
+    open_lane_channel(MuxLane::Interactive, key, host).await
+}
+
+async fn open_lane_channel(
+    lane: MuxLane,
+    key: &MuxKey,
+    host: &Arc<FakeHost>,
+) -> Result<OpenChannelOutcome, ClientError> {
+    let (dial_key, dial_host) = (key.clone(), Arc::clone(host));
+    relay_mux::open_lane_channel_with(lane, key.clone(), move || async move {
+        relay_mux::dial_mux(&dial_key, dial_host, true, deadline()).await
     })
     .await
 }
@@ -411,11 +420,14 @@ async fn a_stream_that_left_the_relay_moves_back_when_the_relay_is_faster() {
     host.cut();
     echo(&mut stream, b"two").await;
     assert_eq!(mux.attached_via(), Some(AttachPath::Lan.into()));
+    let mut route = stream.attached_via().expect("a resumable channel");
 
     host.relay_down.store(false, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_secs(45)).await;
 
     assert_eq!(mux.attached_via(), Some(AttachPath::Relay.into()));
+    assert!(route.has_changed().expect("a live mux"));
+    assert_eq!(*route.borrow_and_update(), AttachPath::Relay.into());
     echo(&mut stream, b"three").await;
 }
 
@@ -558,11 +570,7 @@ async fn a_moved_home_takes_new_channels_while_the_old_mux_keeps_its_own() {
 }
 
 async fn open_on(lane: MuxLane, key: &MuxKey, host: &Arc<FakeHost>) -> (RelayMuxStream, bool) {
-    let (dial_key, dial_host) = (key.clone(), Arc::clone(host));
-    let opened = relay_mux::open_lane_channel_with(lane, key.clone(), move || async move {
-        relay_mux::dial_mux(&dial_key, dial_host, true, deadline()).await
-    })
-    .await;
+    let opened = open_lane_channel(lane, key, host).await;
     let Ok(OpenChannelOutcome::Stream { stream, reused, .. }) = opened else {
         panic!("expected a channel");
     };

@@ -56,79 +56,13 @@ export function decisionShortcutIndex(event: KeyboardEvent, card: HTMLElement | 
   return digit - 1;
 }
 
-export type ApprovalAction = "accept" | "decline" | "cancel";
-
-export interface ApprovalDecisionData {
-  readonly description?: string;
-  readonly onAction: (action: ApprovalAction) => void;
-  readonly disabled?: boolean;
-}
-
-export interface QuestionOption {
-  readonly id: string;
-  readonly label: string;
-  readonly description?: string;
-}
-
-export interface QuestionDecisionData {
-  readonly prompt?: string;
-  readonly options?: readonly QuestionOption[];
-  readonly allowText?: boolean;
-  readonly secret?: boolean;
-  readonly placeholder?: string;
-  readonly onSelectOption?: (optionId: string) => void;
-  readonly onSubmitText?: (value: string) => void;
-  readonly disabled?: boolean;
-}
-
-export type GoalContractAction = "approve" | "accept-revision" | "reject-revision";
-
-export interface GoalContractDecisionData {
-  readonly summary?: string;
-  readonly criteria?: readonly string[];
-  readonly isRevision?: boolean;
-  readonly revisionNote?: string;
-  readonly onAction: (action: GoalContractAction) => void;
-  readonly disabled?: boolean;
-}
-
 export interface DecisionShelfItem {
   readonly id: string;
   /** Names the decision in the shelf header, e.g. "Allow command?". */
   readonly label: string;
   readonly tone?: "danger" | "warning";
   readonly kind?: "approval" | "question" | "goal_contract";
-  readonly approval?: ApprovalDecisionData;
-  readonly question?: QuestionDecisionData;
-  readonly goalContract?: GoalContractDecisionData;
-  readonly content?: React.ReactNode;
-}
-
-export function createApprovalShelfItem(
-  id: string,
-  label: string,
-  approval: ApprovalDecisionData,
-  tone: "danger" | "warning" = "warning",
-): DecisionShelfItem {
-  return { id, label, tone, kind: "approval", approval };
-}
-
-export function createQuestionShelfItem(
-  id: string,
-  label: string,
-  question: QuestionDecisionData,
-  tone: "danger" | "warning" = "warning",
-): DecisionShelfItem {
-  return { id, label, tone, kind: "question", question };
-}
-
-export function createGoalContractShelfItem(
-  id: string,
-  label: string,
-  goalContract: GoalContractDecisionData,
-  tone: "danger" | "warning" = "warning",
-): DecisionShelfItem {
-  return { id, label, tone, kind: "goal_contract", goalContract };
+  readonly content: React.ReactNode;
 }
 
 const InDecisionShelf = createContext(false);
@@ -141,198 +75,6 @@ export function useDecisionCardChrome(): string | null {
 const FOCUSABLE_OPTION =
   '[role="radio"]:not([disabled]), [role="option"]:not([disabled]), [role="checkbox"]:not([disabled]), button:not([disabled])';
 
-const ACTION_BUTTON_BASE =
-  "inline-flex items-center justify-center gap-1.5 rounded-lg font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50";
-
-function ApprovalDecisionBody({ data }: { data: ApprovalDecisionData }) {
-  const dc = chatDensityClasses(useChatDensity());
-  const actionClass = cn(ACTION_BUTTON_BASE, dc.decisionAction);
-  return (
-    <div data-testid="decision-approval-card" className="flex flex-col gap-2.5 p-3.5">
-      {data.description ? (
-        <p className="text-[13px] text-chat-foreground-secondary">{data.description}</p>
-      ) : null}
-      <div className="flex flex-wrap items-center gap-2">
-        <button
-          type="button"
-          data-testid="decision-approval-accept"
-          disabled={data.disabled}
-          onClick={() => data.onAction("accept")}
-          className={cn(actionClass, "bg-chat-primary text-chat-primary-foreground hover:bg-chat-primary/90")}
-        >
-          <span className="font-mono text-xs opacity-80">1</span>
-          Accept
-        </button>
-        <button
-          type="button"
-          data-testid="decision-approval-decline"
-          disabled={data.disabled}
-          onClick={() => data.onAction("decline")}
-          className={cn(actionClass, "border border-chat-border bg-chat-surface text-chat-danger hover:bg-chat-surface-hover")}
-        >
-          <span className="font-mono text-xs opacity-80">2</span>
-          Decline
-        </button>
-        <button
-          type="button"
-          data-testid="decision-approval-cancel"
-          disabled={data.disabled}
-          onClick={() => data.onAction("cancel")}
-          className={cn(actionClass, "border border-chat-border bg-transparent text-chat-foreground-secondary hover:bg-chat-surface-hover hover:text-chat-foreground")}
-        >
-          <span className="font-mono text-xs opacity-80">3</span>
-          Cancel
-        </button>
-      </div>
-    </div>
-  );
-}
-
-function QuestionDecisionBody({ data }: { data: QuestionDecisionData }) {
-  const dc = chatDensityClasses(useChatDensity());
-  const actionClass = cn(ACTION_BUTTON_BASE, dc.decisionAction);
-  const [answer, setAnswer] = useState("");
-  const showInput = Boolean(data.allowText || data.secret || !data.options || data.options.length === 0);
-
-  const submit = (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const trimmed = answer.trim();
-    if (!trimmed || !data.onSubmitText || data.disabled) return;
-    data.onSubmitText(trimmed);
-    setAnswer("");
-  };
-
-  return (
-    <div data-testid="decision-question-card" className="flex flex-col gap-2.5 p-3.5">
-      {data.prompt ? <p className="text-[13px] text-chat-foreground">{data.prompt}</p> : null}
-      {data.options && data.options.length > 0 ? (
-        <div role="group" aria-label="Answer options" className="flex flex-wrap gap-2">
-          {data.options.map((option, idx) => (
-            <button
-              key={option.id}
-              type="button"
-              data-testid={`decision-question-option-${option.id}`}
-              disabled={data.disabled}
-              onClick={() => data.onSelectOption?.(option.id)}
-              className={cn(
-                actionClass,
-                "border border-chat-border bg-chat-surface text-chat-foreground hover:bg-chat-surface-hover",
-              )}
-            >
-              {idx < 9 ? <span className="font-mono text-xs text-chat-foreground-tertiary">{idx + 1}</span> : null}
-              <span>{option.label}</span>
-            </button>
-          ))}
-        </div>
-      ) : null}
-      {showInput && data.onSubmitText ? (
-        <form onSubmit={submit} className="flex items-center gap-2">
-          <input
-            type={data.secret ? "password" : "text"}
-            data-testid="decision-question-input"
-            value={answer}
-            disabled={data.disabled}
-            autoComplete={data.secret ? "off" : undefined}
-            placeholder={data.placeholder ?? (data.secret ? "Enter secret value" : "Type your answer")}
-            onChange={(event) => setAnswer(event.target.value)}
-            className={cn(
-              "min-w-0 flex-1 rounded-lg border border-chat-composer-border bg-chat-surface px-3 text-chat-foreground placeholder:text-chat-foreground-tertiary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-              dc.optionInput,
-            )}
-          />
-          <button
-            type="submit"
-            data-testid="decision-question-submit"
-            disabled={data.disabled || answer.trim().length === 0}
-            className={cn(actionClass, "bg-chat-primary text-chat-primary-foreground hover:bg-chat-primary/90")}
-          >
-            Submit
-          </button>
-        </form>
-      ) : null}
-    </div>
-  );
-}
-
-function GoalContractDecisionBody({ data }: { data: GoalContractDecisionData }) {
-  const dc = chatDensityClasses(useChatDensity());
-  const actionClass = cn(ACTION_BUTTON_BASE, dc.decisionAction);
-  const revision = Boolean(data.isRevision);
-  return (
-    <div data-testid="decision-goal-contract-card" className="flex flex-col gap-2.5 p-3.5">
-      {data.summary ? <p className="text-[13px] font-medium text-chat-foreground">{data.summary}</p> : null}
-      {data.revisionNote ? (
-        <p data-testid="decision-goal-revision-note" className="text-[13px] text-chat-foreground-secondary">
-          {data.revisionNote}
-        </p>
-      ) : null}
-      {data.criteria && data.criteria.length > 0 ? (
-        <ul className="list-disc space-y-0.5 pl-5 text-[13px] text-chat-foreground-secondary">
-          {data.criteria.map((criterion) => (
-            <li key={criterion}>{criterion}</li>
-          ))}
-        </ul>
-      ) : null}
-      <div className="flex flex-wrap items-center gap-2">
-        {revision ? (
-          <>
-            <button
-              type="button"
-              data-testid="decision-goal-accept-revision"
-              disabled={data.disabled}
-              onClick={() => data.onAction("accept-revision")}
-              className={cn(actionClass, "bg-chat-primary text-chat-primary-foreground hover:bg-chat-primary/90")}
-            >
-              <span className="font-mono text-xs opacity-80">1</span>
-              Accept revision
-            </button>
-            <button
-              type="button"
-              data-testid="decision-goal-reject-revision"
-              disabled={data.disabled}
-              onClick={() => data.onAction("reject-revision")}
-              className={cn(actionClass, "border border-chat-border bg-chat-surface text-chat-danger hover:bg-chat-surface-hover")}
-            >
-              <span className="font-mono text-xs opacity-80">2</span>
-              Reject revision
-            </button>
-          </>
-        ) : (
-          <>
-            <button
-              type="button"
-              data-testid="decision-goal-approve"
-              disabled={data.disabled}
-              onClick={() => data.onAction("approve")}
-              className={cn(actionClass, "bg-chat-primary text-chat-primary-foreground hover:bg-chat-primary/90")}
-            >
-              <span className="font-mono text-xs opacity-80">1</span>
-              Approve contract
-            </button>
-            <button
-              type="button"
-              data-testid="decision-goal-reject-revision"
-              disabled={data.disabled}
-              onClick={() => data.onAction("reject-revision")}
-              className={cn(actionClass, "border border-chat-border bg-chat-surface text-chat-danger hover:bg-chat-surface-hover")}
-            >
-              <span className="font-mono text-xs opacity-80">2</span>
-              Reject revision
-            </button>
-          </>
-        )}
-      </div>
-    </div>
-  );
-}
-
-function renderShelfContent(item: DecisionShelfItem): React.ReactNode {
-  if (item.approval) return <ApprovalDecisionBody data={item.approval} />;
-  if (item.question) return <QuestionDecisionBody data={item.question} />;
-  if (item.goalContract) return <GoalContractDecisionBody data={item.goalContract} />;
-  return item.content ?? null;
-}
-
 /**
  * The one place a pending decision is drawn: docked directly above the message box, one at a
  * time with a "1 of N" pager. `Esc` or Later folds it to a single line so the transcript stays
@@ -343,7 +85,6 @@ export function DockedDecisionShelf({ items, className }: { items: readonly Deci
   const [index, setIndex] = useState(0);
   const [folded, setFolded] = useState(false);
   const seen = useRef<Set<string>>(new Set());
-  const shelfRef = useRef<HTMLElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
   const showRef = useRef<HTMLButtonElement | null>(null);
 
@@ -374,45 +115,6 @@ export function DockedDecisionShelf({ items, className }: { items: readonly Deci
   }, [folded]);
 
   const current = items.length > 0 ? items[Math.min(index, items.length - 1)]! : null;
-
-  // Digit shortcuts (1–9) act on structured decisions only when focus is outside inputs/composers
-  // and IME composition is not active (guarded by decisionShortcutIndex).
-  useEffect(() => {
-    if (folded || !current) return;
-    if (!current.approval && !current.question && !current.goalContract) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      const picked = decisionShortcutIndex(event, shelfRef.current);
-      if (picked === null) return;
-      if (current.approval && !current.approval.disabled) {
-        const actions: ApprovalAction[] = ["accept", "decline", "cancel"];
-        const action = actions[picked];
-        if (action) {
-          event.preventDefault();
-          current.approval.onAction(action);
-        }
-        return;
-      }
-      if (current.question && !current.question.disabled && current.question.options) {
-        const option = current.question.options[picked];
-        if (option) {
-          event.preventDefault();
-          current.question.onSelectOption?.(option.id);
-        }
-        return;
-      }
-      if (current.goalContract && !current.goalContract.disabled) {
-        const primary: GoalContractAction = current.goalContract.isRevision ? "accept-revision" : "approve";
-        const actions: GoalContractAction[] = [primary, "reject-revision"];
-        const action = actions[picked];
-        if (action) {
-          event.preventDefault();
-          current.goalContract.onAction(action);
-        }
-      }
-    };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, [current, folded]);
 
   if (!current) return null;
   const at = Math.min(index, items.length - 1);
@@ -466,7 +168,6 @@ export function DockedDecisionShelf({ items, className }: { items: readonly Deci
 
   return (
     <section
-      ref={shelfRef}
       data-testid="decision-shelf"
       data-decision-kind={current.kind ?? "custom"}
       aria-label="Decisions waiting"
@@ -536,7 +237,7 @@ export function DockedDecisionShelf({ items, className }: { items: readonly Deci
         </button>
       </header>
       <div ref={bodyRef} key={current.id} data-testid="decision-shelf-body" className="max-h-[50vh] overflow-y-auto scrollbar-sleek">
-        <InDecisionShelf.Provider value={true}>{renderShelfContent(current)}</InDecisionShelf.Provider>
+        <InDecisionShelf.Provider value={true}>{current.content}</InDecisionShelf.Provider>
       </div>
     </section>
   );

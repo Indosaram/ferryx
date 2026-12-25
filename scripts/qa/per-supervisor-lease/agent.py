@@ -6,6 +6,7 @@ Linux, macOS and Windows. Everything it starts or writes is below the run root i
 
     <root>/<instance>/{home,data,run,sessions,account,tmp,daemon.log}
     <root>/procs.json        what this run started: pid, start time and command
+    <root>/runs              the id of every run that started something here, until `clean` leaves nothing
 
 Isolation. Every process gets a clean environment built here (nothing is inherited but PATH and the
 locale), with its own HOME and FERRYX_* directories. HTTPS_PROXY names the run's fake chat server,
@@ -74,6 +75,24 @@ def powershell(script):
 class Procs:
     def __init__(self, root):
         self.path = os.path.join(root, "procs.json")
+        self.runs_path = os.path.join(root, "runs")
+
+    def runs(self):
+        try:
+            with open(self.runs_path) as file:
+                return set(file.read().split())
+        except FileNotFoundError:
+            return set()
+
+    def note_run(self, run):
+        """Written down before anything carries it: a later run cleans up after this one by it."""
+        if run not in self.runs():
+            with open(self.runs_path, "a") as file:
+                file.write(run + "\n")
+
+    def forget_runs(self):
+        if os.path.exists(self.runs_path):
+            os.unlink(self.runs_path)
 
     def read(self):
         try:
@@ -110,6 +129,7 @@ class Procs:
 def spawn(procs, name, argv, env, log, cwd=None):
     if procs.alive(name):
         raise Refused("%s already runs" % name)
+    procs.note_run(env["PSLQA_RUN"])
     # Windows: CREATE_NEW_PROCESS_GROUP and DETACHED_PROCESS, what start_new_session is elsewhere, and
     # CREATE_BREAKAWAY_FROM_JOB, or it ends with the ssh session.
     flags = 0x00000200 | 0x00000008 | 0x01000000 if WINDOWS else 0
@@ -616,6 +636,7 @@ def handle(request):
         if op in ("cli", "mhc"):
             binary = spec["cli"] if op == "cli" else spec["mhc"]
             cwd = one.path(request["cwd"]) if request.get("cwd") else None
+            procs.note_run(spec["run"])
             return one.run([binary] + request["args"], request.get("stdin", ""), cwd, request.get("timeout", 120), request.get("env"))
         if op == "git":
             return one.run(["git"] + request["args"], cwd=one.path(request["cwd"]))
@@ -749,7 +770,7 @@ def handle(request):
         stopped = {name: stop(procs, name) for name in sorted(procs.read(), key=lambda name: ("-net-" in name, name == "relay", name))}
         left = []
         if LINUX:
-            tag = ("PSLQA_RUN=" + request["run"]).encode()
+            tags = {("PSLQA_RUN=" + run).encode() for run in procs.runs() | {request["run"]}}
             for environ in glob.glob("/proc/[0-9]*/environ"):
                 pid = int(environ.split("/")[2])
                 try:
@@ -757,17 +778,19 @@ def handle(request):
                         entries = file.read().split(b"\0")
                 except OSError:
                     continue
-                # The run's own tag: only a process this run started, or its child, carries it.
-                if tag in entries and pid != os.getpid():
+                # Only what a run on this root started, or its child, carries one of these tags.
+                if tags.intersection(entries) and pid != os.getpid():
                     started = started_at(pid)
                     if started:
                         os.kill(pid, signal.SIGKILL)
                         gone(pid, started, 10) or left.append(pid)
+        if not left:
+            procs.forget_runs()
         return {"stopped": stopped, "left": left}
     if op == "fresh":
         if any(started_at(proc["pid"]) == proc["started"] for proc in procs.read().values()):
             raise Refused("processes of an earlier run still run")
-        kept = ("agent.py", "fake_chat.py", "fake_harness.py", "gate.c", "browser.ts", "procs.json")
+        kept = ("agent.py", "fake_chat.py", "fake_harness.py", "gate.c", "browser.ts", "procs.json", "runs")
         for name in os.listdir(root):
             path = os.path.join(root, name)
             if name not in kept:

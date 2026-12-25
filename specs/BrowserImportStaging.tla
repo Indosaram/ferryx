@@ -54,19 +54,23 @@ WriterCrash ==
     /\ writerState' = "Crashed"
     /\ UNCHANGED <<partialExists, finalExists, ingestedPartial, shreddedLivePart, ingestedFinal>>
 
+\* Whether ingest reads a staged file, by its suffix
+Reads(suffix) == suffix = ".jsonl"
+
 \* Ingester (PID=200) shreds .partial ONLY when !is_process_alive(pid)
 IngestFromOtherPid ==
+    /\ ingestedPartial' = (ingestedPartial \/ (partialExists /\ Reads(".partial")))
     /\ IF partialExists /\ ~writerAlive THEN
            /\ partialExists' = FALSE
            /\ shreddedLivePart' = (writerState = "WritingPartial")
        ELSE
            UNCHANGED <<partialExists, shreddedLivePart>>
-    /\ IF finalExists THEN
+    /\ IF finalExists /\ Reads(".jsonl") THEN
            /\ finalExists' = FALSE
            /\ ingestedFinal' = TRUE
        ELSE
            UNCHANGED <<finalExists, ingestedFinal>>
-    /\ UNCHANGED <<writerState, writerAlive, ingestedPartial>>
+    /\ UNCHANGED <<writerState, writerAlive>>
 
 Stutter == UNCHANGED vars
 

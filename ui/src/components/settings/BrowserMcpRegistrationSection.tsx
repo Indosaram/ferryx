@@ -31,7 +31,13 @@ export function BrowserMcpRegistrationSection() {
     setPending(agent);
     setError(null);
     void setBrowserMcpRegistration(agent, enabled)
-      .then(load, (failure: unknown) => setError(extractBrowserErrorCode(failure)))
+      .then(getBrowserMcpRegistrations)
+      .then((next) => {
+        setRows(next);
+        const left = enabled ? null : next.find((row) => row.agent === agent)?.legacyConfigPath;
+        if (left) setError(`Couldn't remove the old entry from ${left}. Check that the file can be written.`);
+      })
+      .catch((failure: unknown) => setError(extractBrowserErrorCode(failure)))
       .finally(() => setPending(null));
   };
 
@@ -65,6 +71,19 @@ export function BrowserMcpRegistrationSection() {
                         : "(not registered)"}
                 </span>
               </span>
+              {row.legacyConfigPath ? (
+                <MicroButton
+                  type="button"
+                  variant="outline"
+                  className="ml-auto"
+                  title={row.legacyConfigPath}
+                  disabled={pending !== null}
+                  onClick={() => toggle(row.agent, false)}
+                  aria-label={`Remove the old browser MCP entry for ${row.agent}`}
+                >
+                  Remove old entry
+                </MicroButton>
+              ) : null}
               {userModified || row.errorCode ? null : (
                 <MicroButton
                   type="button"

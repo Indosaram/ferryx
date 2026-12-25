@@ -26,9 +26,12 @@ export type GroupMachinesOptions = ResolveSshHostOptions & {
   includeDisabledSsh?: boolean;
   /** Account `lastSeenAt` (Unix seconds) by machine id; only Settings knows it. */
   lastSeenAtByMachineId?: ReadonlyMap<string, number>;
-  /** Private/Tailscale IPs belonging to the local machine; SSH-only entries pointing here are omitted. */
+  /**
+   * IPs belonging to the local machine; SSH-only entries pointing at one of its tailnet addresses are
+   * omitted. LAN addresses are ignored: another network can give the same one to a different machine.
+   */
   localAddresses?: readonly string[];
-  /** Hostnames belonging to the local machine; SSH-only entries matching these are omitted. */
+  /** Names of the local machine; SSH-only entries whose hostname (not label) matches are omitted. */
   localHostNames?: readonly string[];
   /**
    * Auto-discovered unprovisioned SSH hosts (e.g. raw Tailscale peers). They still bridge paired
@@ -90,6 +93,11 @@ function publishedOriginHost(origin: string): string | null {
   } catch {
     return null;
   }
+}
+
+/** A literal address Tailscale assigns: IPv4 100.64.0.0/10 or IPv6 fd7a:115c:a1e0::/48. */
+function isTailnetAddress(address: string): boolean {
+  return /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+$/.test(address) || address.startsWith("fd7a:115c:a1e0:");
 }
 
 function sshAddressKey(host: SshHost): string | null {
@@ -224,17 +232,13 @@ export function groupMachines(
   }
 
   const localAddressSet = new Set(
-    (options.localAddresses ?? []).map((addr) => addr.trim().toLowerCase()).filter(Boolean),
+    (options.localAddresses ?? []).map((addr) => addr.trim().toLowerCase()).filter(isTailnetAddress),
   );
   const localNames = (options.localHostNames ?? []).filter((name) => Boolean(normalizeMachineToken(name)));
   const isLocalMachineSsh = (host: SshHost): boolean => {
     const hostname = (host.hostname ?? "").trim().toLowerCase();
-    const port = host.port ?? DEFAULT_SSH_PORT;
-    if (hostname && port === DEFAULT_SSH_PORT && localAddressSet.has(hostname)) return true;
-    if (port === DEFAULT_SSH_PORT && localNames.length > 0) {
-      return localNames.some((localName) => machineNamesMatch(localName, host.label) || machineNamesMatch(localName, hostname));
-    }
-    return false;
+    if ((host.port ?? DEFAULT_SSH_PORT) !== DEFAULT_SSH_PORT) return false;
+    return localAddressSet.has(hostname) || localNames.some((localName) => machineNamesMatch(localName, hostname));
   };
 
   const sshOnlyGroups = new Map<string, MachineGroup>();

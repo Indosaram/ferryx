@@ -12,6 +12,7 @@ import type { SupervisorHubState } from "../../lib/supervisorModel";
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import type { PanelSnapshot } from "../../lib/supervisorPanel/contract";
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
+import { revokeDrafts } from "../../remote/chat/composer/draftStorage";
 import { DesktopSupervisorWorkspace } from "./DesktopSupervisorWorkspace";
 import { outboxCountText } from "./HolderBanner";
 import { SupervisorPanelHost } from "./SupervisorPanelHost";
@@ -21,6 +22,7 @@ const AT = "2026-12-16T00:00:00Z";
 
 afterEach(() => {
   cleanup();
+  revokeDrafts(window.localStorage);
   resetLastUnifiedSupervisorForTest();
   act(() => setSupervisorSnapshotForTest(EMPTY_SNAPSHOT));
 });

@@ -314,6 +314,7 @@ export const DESKTOP_CHAT_STOP_REFUSED =
   "Stop isn't available for this agent here, so nothing was sent. Open the terminal and press Ctrl-C to interrupt it.";
 export const DESKTOP_CHAT_STOP_FAILED = "The stop request was not delivered.";
 export const DESKTOP_CHAT_HELD = "Not sent: answer with one of the options above.";
+export const DESKTOP_CHAT_QUEUE_BUSY = "Not sent yet: another message or file is still on its way. It stays queued.";
 export const DESKTOP_CHAT_AMBIGUOUS = "That answer did not name exactly one option, so it was not sent.";
 export const DESKTOP_CHAT_NO_TARGET = "This session is not attached yet, so nothing was sent.";
 export const DESKTOP_CHAT_TOO_LONG = "That message is longer than the composer allows, so it was not sent.";

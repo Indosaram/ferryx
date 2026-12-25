@@ -5,8 +5,11 @@ import { SupervisorChatSurface } from "../../components/supervisorChat/Superviso
 import { createSupervisorChatClient } from "../../lib/supervisorChat";
 import { createFakeChatTransport } from "../../lib/supervisorChatFake";
 import { CHAT_ATTACHMENTS_NOT_QUEUEABLE } from "../../lib/supervisorChatTypes";
-import { DRAFT_KEY_PREFIX, loadDraft } from "../chat/composer/draftStorage";
+import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
+import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import type { DecisionShelfItem } from "../chat/DockedDecisionShelf";
+import { WidePanel } from "../supervisorPanel/WidePanel";
+import { chatInputs, fakeMachine } from "./phoneChatTestUtils";
 import { PhoneChatPanel } from "./PhoneChatPanel";
 
 function seedTransport(kind: "desktop" | "phone") {
@@ -99,7 +102,7 @@ describe.each(["desktop", "mobile"] as const)("PSL chat unification integration 
     ];
 
     // As the hosts do: the surface is keyed by the chosen bot, whose client it is given.
-    function Harness({ bot = "alpha", offline = false, revoked = false }: { bot?: "alpha" | "beta"; offline?: boolean; revoked?: boolean }) {
+    function Harness({ bot = "alpha", offline = false }: { bot?: "alpha" | "beta"; offline?: boolean }) {
       const client = clients[bot];
       if (surface === "desktop") {
         return (
@@ -110,7 +113,6 @@ describe.each(["desktop", "mobile"] as const)("PSL chat unification integration 
             threadId="thr-1"
             hostId="mach-1"
             offline={offline}
-            revoked={revoked}
             decisionItems={decisions}
           />
         );
@@ -121,7 +123,6 @@ describe.each(["desktop", "mobile"] as const)("PSL chat unification integration 
           chat={{ direct: { client, holderLabel: "Mac Studio" } }}
           variant="phone"
           threadId="thr-1"
-          revoked={revoked}
           decisionItems={decisions}
         />
       );
@@ -213,19 +214,31 @@ describe.each(["desktop", "mobile"] as const)("PSL chat unification integration 
       const cancelCalls = transport.calls.filter((call) => call.op === "cancelTurn");
       expect(cancelCalls).toHaveLength(1);
     });
-
-    fireEvent.change(screen.getByTestId("chat-composer-input"), { target: { value: "written before the revoke" } });
-    // 6. Revoke access (revokeDrafts) -> drafts wiped immediately.
-    const beforeRevokeKeys = Object.keys(window.localStorage).filter((k) => k.startsWith(DRAFT_KEY_PREFIX));
-    expect(beforeRevokeKeys.length).toBeGreaterThan(0);
-
-    rerender(<Harness revoked />);
-
-    await waitFor(() => {
-      const afterRevokeKeys = Object.keys(window.localStorage).filter((k) => k.startsWith(DRAFT_KEY_PREFIX));
-      expect(afterRevokeKeys).toHaveLength(0);
-      expect((screen.getByTestId("chat-composer-input") as HTMLTextAreaElement).value).toBe("");
-      expect(loadDraft(window.localStorage, { hostId: "mach-1", supervisorId: "bot-alpha", threadId: "thr-1" }).text).toBe("");
-    });
   });
+});
+
+// RemoteApp keys the panel by the bot and the computer that serves it.
+it("keeps the message being written when a routed bot moves to another computer", async () => {
+  window.localStorage.clear();
+  const machines = [fakeMachine("mach-a", "Studio", {}), fakeMachine("mach-b", "Laptop", {})];
+  const panel = (holder: string) => (
+    <WidePanel
+      key={"work@" + holder}
+      state={{ kind: "ready", snapshot: { ...panelSnapshotFixture, decisions: [], handling: [] } }}
+      now={0}
+      actions={{} as PanelActions}
+      chat={{ ...chatInputs(machines, holder), botId: "work" }}
+    />
+  );
+  const view = render(panel("mach-a"));
+  const input = await screen.findByTestId("chat-composer-input");
+  fireEvent.change(input, { target: { value: "half a message" } });
+  fireEvent.change(screen.getByTestId("chat-composer-file-input"), { target: { files: [new File(["png"], "shot.png", { type: "image/png" })] } });
+  await screen.findByTestId("chat-composer-attachment");
+
+  view.rerender(panel("mach-b"));
+
+  expect(screen.getByTestId("chat-composer-input")).not.toBe(input);
+  expect(screen.getByTestId("chat-composer-input")).toHaveValue("half a message");
+  expect(screen.getByTestId("chat-composer-attachment")).toHaveTextContent("shot.png");
 });

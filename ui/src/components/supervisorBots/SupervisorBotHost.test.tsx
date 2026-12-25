@@ -1,16 +1,20 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 
-import { createSupervisorStore } from "../../lib/supervisor";
+import { createSupervisorStore, EMPTY_SNAPSHOT } from "../../lib/supervisor";
+import { createSupervisorChatClient } from "../../lib/supervisorChat";
+import { createFakeChatTransport } from "../../lib/supervisorChatFake";
 import { resetSelectedBotForTest, selectBot } from "../../lib/supervisorBots";
 import type { DesktopBotSources } from "../../lib/supervisorDesktopBot";
 import type { PanelSnapshot } from "../../lib/supervisorPanel/contract";
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
-import { fakeDirectory, twoBots } from "./botFixtures";
+import { revokeDrafts } from "../../remote/chat/composer/draftStorage";
+import { botFixture, fakeDirectory, twoBots } from "./botFixtures";
 import { SupervisorBotHost } from "./SupervisorBotHost";
 
 afterEach(() => {
   cleanup();
+  revokeDrafts(localStorage);
   resetSelectedBotForTest();
   localStorage.clear();
 });
@@ -101,4 +105,127 @@ it("does not carry a draft from one bot to another", async () => {
   fireEvent.change(box(), { target: { value: "only for the default bot" } });
   await act(async () => selectBot("work"));
   expect(box().value).toBe("");
+});
+
+// The panel is drawn anew for the other computer; what is being written belongs to the bot.
+it("keeps the message being written when a bot moves between two other computers", async () => {
+  const transport = createFakeChatTransport();
+  const chat = createSupervisorChatClient(transport);
+  const { sourcesFor } = sources(() => Promise.resolve(quiet));
+  const withChat = (botId: string, _name: string, heldBy: string | null) =>
+    ({ ...sourcesFor(botId), chatClient: { ...chat, botId, ...(heldBy ? { computer: heldBy } : {}) } }) as DesktopBotSources;
+  const heldBy = (machineId: string) => {
+    const view = twoBots();
+    const work = botFixture({ id: "work", name: "Work", holder: { machineId, label: machineId }, hostedBy: [machineId] });
+    return fakeDirectory({ ...view, bots: [view.bots[0]!, work] }).directory;
+  };
+  const host = (machineId: string) => <SupervisorBotHost onFocusSession={vi.fn()} directory={directories[machineId]!} sourcesFor={withChat} />;
+  const directories: Record<string, ReturnType<typeof heldBy>> = { box: heldBy("box"), nas: heldBy("nas") };
+  const view = render(host("box"));
+  await act(async () => selectBot("work"));
+  const input = await screen.findByTestId<HTMLTextAreaElement>("chat-composer-input");
+  fireEvent.change(input, { target: { value: "half a message" } });
+  fireEvent.change(screen.getByTestId("chat-composer-file-input"), { target: { files: [new File(["png"], "shot.png", { type: "image/png" })] } });
+  await screen.findByTestId("chat-composer-attachment");
+
+  view.rerender(host("nas"));
+
+  await waitFor(() => {
+    expect(screen.getByTestId("chat-composer-input")).not.toBe(input);
+    expect(screen.getByTestId("chat-composer-input")).toHaveValue("half a message");
+  });
+  expect(screen.getByTestId("chat-composer-attachment")).toHaveTextContent("shot.png");
+});
+
+// The new computer's panel is read before its chat is drawn.
+it("keeps the thread being read when a bot moves between two other computers", async () => {
+  const transport = createFakeChatTransport();
+  for (const threadId of ["thr-latest", "thr-older"]) await transport.run({ op: "createThread", input: { threadId, title: threadId } });
+  transport.state.threads = [...transport.state.threads].sort((a, b) => a.threadId.localeCompare(b.threadId));
+  const chat = createSupervisorChatClient(transport);
+  const { sourcesFor } = sources(() => Promise.resolve(quiet));
+  const withChat = (botId: string, _name: string, heldBy: string | null) =>
+    ({ ...sourcesFor(botId), chatClient: { ...chat, botId, ...(heldBy ? { computer: heldBy } : {}) } }) as DesktopBotSources;
+  const heldBy = (machineId: string) => {
+    const { bots, ...view } = twoBots();
+    return fakeDirectory({ ...view, bots: [bots[0]!, botFixture({ id: "work", holder: { machineId, label: machineId }, hostedBy: [machineId] })] }).directory;
+  };
+  const directories = { box: heldBy("box"), nas: heldBy("nas") };
+  const host = (machineId: keyof typeof directories) => <SupervisorBotHost onFocusSession={vi.fn()} directory={directories[machineId]} sourcesFor={withChat} />;
+  const view = render(host("box"));
+  await act(async () => selectBot("work"));
+  const picker = () => screen.getByTestId("chat-thread-picker");
+  await waitFor(() => expect(picker()).toHaveTextContent("thr-latest"));
+  const surface = picker();
+  fireEvent.click(picker());
+  fireEvent.click(screen.getAllByTestId("chat-thread-row").find((row) => row.dataset.threadId === "thr-older")!);
+  await waitFor(() => expect(picker()).toHaveTextContent("thr-older"));
+
+  view.rerender(host("nas"));
+
+  await waitFor(() => expect(picker()).not.toBe(surface));
+  await waitFor(() => expect(picker()).toHaveTextContent("thr-older"));
+});
+
+// This computer hosts the bot too, and its hub names the holder only after the panel is drawn.
+it("opens the latest thread when the owner returns to a bot this computer stands by for", async () => {
+  const transport = createFakeChatTransport();
+  for (const threadId of ["thr-latest", "thr-older"]) await transport.run({ op: "createThread", input: { threadId, title: threadId } });
+  transport.state.threads = [...transport.state.threads].sort((a, b) => a.threadId.localeCompare(b.threadId));
+  const chat = createSupervisorChatClient(transport);
+  const { sourcesFor } = sources(() => Promise.resolve(quiet));
+  const hubOf = (holderMachineId: string) => ({
+    ...EMPTY_SNAPSHOT,
+    hub: {
+      available: true,
+      running: false,
+      role: "standby" as const,
+      holderMachineId,
+      holderLabel: holderMachineId,
+      holderPaired: true,
+      holderPairing: "paired" as const,
+      holderView: { reachedAtMs: 1, error: null },
+    },
+  });
+  let shownStore = createSupervisorStore("work");
+  const standby = (holderMachineId: string) => (botId: string) => {
+    const store = createSupervisorStore(botId);
+    shownStore = store;
+    const load = async () => {
+      if (store.getSnapshot() === EMPTY_SNAPSHOT) store.publish(hubOf(holderMachineId));
+      return quiet;
+    };
+    return { ...sourcesFor(botId), store, load, chatClient: { ...chat, botId } } as DesktopBotSources;
+  };
+  const setup = (machineId: string) => {
+    const { bots, ...view } = twoBots();
+    const work = botFixture({ id: "work", holder: { machineId, label: machineId }, hostedBy: ["mac", machineId], hostedHere: true });
+    return { directory: fakeDirectory({ ...view, bots: [bots[0]!, work] }).directory, sourcesFor: standby(machineId) };
+  };
+  const hosts = { box: setup("box"), nas: setup("nas") };
+  const host = (holder: keyof typeof hosts) => <SupervisorBotHost onFocusSession={vi.fn()} {...hosts[holder]} />;
+  const picker = () => screen.getByTestId("chat-thread-picker");
+  const openOlder = async () => {
+    await waitFor(() => expect(picker()).toHaveTextContent("thr-latest"));
+    fireEvent.click(picker());
+    fireEvent.click(screen.getAllByTestId("chat-thread-row").find((row) => row.dataset.threadId === "thr-older")!);
+    await waitFor(() => expect(picker()).toHaveTextContent("thr-older"));
+  };
+  selectBot("work");
+  const view = render(host("box"));
+  await openOlder();
+
+  view.rerender(<div />);
+  view.rerender(host("box"));
+  await openOlder();
+
+  view.rerender(<div />);
+  view.rerender(host("nas"));
+  await waitFor(() => expect(picker()).toHaveTextContent("thr-older"));
+
+  // The hub names the next holder while the bot list still says the previous one.
+  const surface = picker();
+  act(() => shownStore.publish(hubOf("tower")));
+  await waitFor(() => expect(picker()).not.toBe(surface));
+  await waitFor(() => expect(picker()).toHaveTextContent("thr-older"));
 });

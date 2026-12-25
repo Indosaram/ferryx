@@ -184,6 +184,7 @@ const {
 const { emptyPanelSnapshot } = await import("./lib/supervisorPanel/emptySnapshot");
 const { resetSessionStatusStoreForTests } = await import("./lib/sessionStatusStore");
 const { resetAttentionStoreForTests } = await import("./lib/attentionStore");
+const { resetPairedSessionOwnersForTest } = await import("./lib/pairedSessionOwners");
 
 type WorkspaceState = import("./state/workspaceStore").WorkspaceState;
 
@@ -369,6 +370,7 @@ describe("App badge synchronization from Rust AttentionSnapshot", () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+    resetPairedSessionOwnersForTest();
     resetAttentionStoreForTests();
     resetSessionStatusStoreForTests();
   });
@@ -378,6 +380,31 @@ describe("App badge synchronization from Rust AttentionSnapshot", () => {
       for (const handler of native.snapshotHandlers) handler(snapshot);
     });
   }
+
+  it("observes and opens a paired pane by the session id its owner reports", async () => {
+    const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    const original = internals.invoke;
+    vi.spyOn(internals, "invoke").mockImplementation((cmd: string) =>
+      cmd === "cmd_paired_session_owner" ? Promise.resolve("owner-wait") : original(cmd));
+    storeState = {
+      ...storeState,
+      sessions: {
+        ...storeState.sessions,
+        "sess-wait": { ...storeState.sessions["sess-wait"]!, backendSessionId: "daemon-session:wait" },
+      },
+    };
+    render(<App />);
+    await waitFor(() =>
+      expect(native.observeAttention).toHaveBeenLastCalledWith(expect.objectContaining({ activeSessionRef: "local:owner-wait" })),
+    );
+    await waitFor(() => expect(native.snapshotHandlers.length).toBeGreaterThan(0));
+    pushSnapshot(makeSnapshot(1, [makeItem("owner-wait", "question", "Paired task")]));
+
+    fireEvent.click(screen.getByTestId("inbox-open-button"));
+    const popup = await screen.findByTestId("inbox-popover");
+    fireEvent.click(within(popup).getByRole("button", { name: /^Paired task/ }));
+    expect(stableWorkspaceActions.dispatchWorkspaceAction).toHaveBeenCalledWith({ type: "FOCUS_EXISTING_SESSION", sessionId: "sess-wait" });
+  });
 
   it("keeps Inbox, Worktrees, and collapsed Supervisor badges synchronized with Rust AttentionSnapshot across waiting, failed, completed, bell, dismiss, and mark-all-read", async () => {
     render(<App />);

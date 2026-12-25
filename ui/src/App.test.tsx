@@ -232,6 +232,9 @@ const workspace = {
   },
 };
 
+const exitApp = vi.fn(async (_code?: number) => undefined);
+vi.mock("@tauri-apps/plugin-process", () => ({ exit: (code?: number) => exitApp(code), relaunch: vi.fn() }));
+
 vi.mock("./lib/tauri", () => ({
   isDemoMode: vi.fn(async () => false),
   listExternalWorktrees: vi.fn(async () => []),
@@ -860,6 +863,41 @@ describe("App project workspace flow", () => {
     expect(model.projects.flatMap((node) => node.members.map((member) => [member.workspaceId, member.kind]))).toEqual(
       expect.arrayContaining([["publish-local", "local"], ["ssh:publish-box", "ssh"], [pairedId, "paired"]]),
     );
+  });
+
+  it("renders demo mode without loading projects or saving a session", async () => {
+    const { isDemoMode } = await import("./lib/tauri");
+    vi.mocked(isDemoMode).mockResolvedValueOnce(true);
+    native.isTauriRuntime.mockReturnValue(true);
+    native.saveSession.mockClear();
+    const projects = JSON.stringify([
+      { workspaceId: "real-project", repoRoot: "/repo/real-project", gitRoot: "/repo/real-project" },
+    ]);
+    localStorage.setItem(PROJECTS_STORAGE_KEY, projects);
+    localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, "real-project");
+
+    const view = render(<App />);
+    expect(await screen.findByTestId("demo-mode-banner")).toBeInTheDocument();
+    expect(screen.getByText("ferryx-demo")).toBeInTheDocument();
+    view.unmount();
+
+    expect(native.getInitialProject).not.toHaveBeenCalled();
+    expect(native.loadSession).not.toHaveBeenCalled();
+    expect(native.registerProject).not.toHaveBeenCalled();
+    expect(native.saveSession).not.toHaveBeenCalled();
+    expect(localStorage.getItem(PROJECTS_STORAGE_KEY)).toBe(projects);
+    expect(localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY)).toBe("real-project");
+  });
+
+  it("quits the app from Exit Demo in the native runtime", async () => {
+    const { isDemoMode } = await import("./lib/tauri");
+    vi.mocked(isDemoMode).mockResolvedValueOnce(true);
+    native.isTauriRuntime.mockReturnValue(true);
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Exit Demo" }));
+
+    expect(exitApp).toHaveBeenCalledWith(0);
   });
 
   it("does not publish the sidebar model outside the native runtime", async () => {

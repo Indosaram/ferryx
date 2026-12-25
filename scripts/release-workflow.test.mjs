@@ -299,6 +299,15 @@ for (const [label, run, expected] of [
   });
 }
 
+test("allows the failure-path test of the FerryxMic signing script in a workflow", (t) => {
+  const tempDir = mkdtempSync(join(tmpdir(), "policy-test-"));
+  t.after(() => rmSync(tempDir, { recursive: true, force: true }));
+  const fixturePath = join(tempDir, "driver-signing-test.yml");
+  writeFileSync(fixturePath, `name: Driver signing test\non:\n  pull_request:\njobs:\n  test:\n    runs-on: windows-latest\n    steps:\n      - run: powershell -NoProfile -File scripts/drivers/test-sign-windows-mic.ps1\n`, "utf8");
+  const res = runPolicy([fixturePath]);
+  assert.equal(res.status, 0, res.stderr + res.stdout);
+});
+
 test("rejects the FerryxMic signing secrets in a workflow", (t) => {
   const tempDir = mkdtempSync(join(tmpdir(), "policy-test-"));
   t.after(() => rmSync(tempDir, { recursive: true, force: true }));

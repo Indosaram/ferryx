@@ -108,6 +108,20 @@ pub fn pi_image_ref(call_id: &str, index: usize) -> String {
     format!("pi:{call_id}:{index}")
 }
 
+/// The call id and image position a [`pi_image_ref`] names. The id is whatever the provider wrote
+/// (OpenAI Responses ids hold a `|` and can run to hundreds of characters) and is only compared,
+/// so its shape is not restricted.
+pub(crate) fn parse_pi_image_ref(image_ref: &str) -> Option<(&str, usize)> {
+    let (call_id, index) = image_ref.strip_prefix("pi:")?.rsplit_once(':')?;
+    if call_id.is_empty()
+        || !(1..=3).contains(&index.len())
+        || !index.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((call_id, index.parse().ok()?))
+}
+
 /// Parse one pi transcript's text into turns — the family's [`ReferenceHistoryParser`].
 ///
 /// The text is the *projected active branch* (see [`pi_transcript_segments`]); this function is
@@ -212,14 +226,12 @@ pub fn pi_tool_output(bytes: &[u8], output_ref: &str) -> Option<String> {
 /// Like the output, it is read on the active branch only: an image from a branch a `/tree`
 /// abandoned is one the chat never showed, so it is not offered.
 pub fn pi_transcript_image(bytes: &[u8], image_ref: &str) -> Option<PiImage> {
-    let captures = pi_image_ref_regex().captures(image_ref)?;
-    let call_id = captures.get(1)?.as_str().to_string();
-    let index: usize = captures.get(2)?.as_str().parse().ok()?;
+    let (call_id, index) = parse_pi_image_ref(image_ref)?;
     let segments = pi_transcript_segments(bytes)?;
     for segment in &segments {
         let text = branch_text(bytes, std::slice::from_ref(segment));
         for line in text.split('\n') {
-            if !line.contains(&call_id) {
+            if !line.contains(call_id) {
                 continue;
             }
             let Ok(entry) = serde_json::from_str::<Value>(line) else {
@@ -228,7 +240,7 @@ pub fn pi_transcript_image(bytes: &[u8], image_ref: &str) -> Option<PiImage> {
             let Some(message) = pi_message(&entry) else {
                 continue;
             };
-            let Some(image) = pi_image_block(&message, &call_id, index) else {
+            let Some(image) = pi_image_block(&message, call_id, index) else {
                 continue;
             };
             let Ok(data) = base64::engine::general_purpose::STANDARD.decode(image.data) else {
@@ -979,14 +991,6 @@ fn legacy_skill_regex() -> &'static Regex {
     })
 }
 
-fn pi_image_ref_regex() -> &'static Regex {
-    static PATTERN: OnceLock<Regex> = OnceLock::new();
-    PATTERN.get_or_init(|| {
-        Regex::new(r"^pi:([A-Za-z0-9_:.\-]{1,128}):(\d{1,3})$")
-            .expect("static pi image ref pattern")
-    })
-}
-
 /// The prompt omp/omo/pi record when the user invokes a skill (`/skill:name`, `$name`, a keyword):
 /// the whole SKILL.md before the request, tens of KB the user never typed. Mirrors pi's own
 /// `parseSkillBlock`: chained invocations, then `<user-request>`, or the legacy `<skill name
@@ -1722,6 +1726,22 @@ Style the badge.
             None
         );
         assert_eq!(pi_transcript_image(BRANCH.as_bytes(), "pi:call_x1:0"), None);
+    }
+
+    #[test]
+    fn an_openai_responses_call_id_round_trips_through_its_image_ref() {
+        let call_id = format!("call_x|fc_{}", "y".repeat(400));
+        let transcript = IMAGE.replace("call_img", &call_id);
+        let turns = parse_pi_transcript(transcript.as_bytes()).expect("readable");
+        let ReferencePart::Tool { images, .. } = parts_of(&turns[1], ReferencePartKind::Tool)[0]
+        else {
+            unreachable!("parts_of returned a tool part")
+        };
+        assert_eq!(images[0].r#ref, pi_image_ref(&call_id, 0));
+        assert!(pi_transcript_image(transcript.as_bytes(), &images[0].r#ref).is_some());
+        for malformed in ["pi::0", "pi:call_img:1000", "pi:call_img:+1"] {
+            assert_eq!(parse_pi_image_ref(malformed), None, "{malformed}");
+        }
     }
 
     #[test]

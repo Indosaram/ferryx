@@ -46,7 +46,8 @@ export function ContextMenu({
 }: ContextMenuProps) {
   const { t } = useTranslation();
   const [position, setPosition] = useState<MenuPosition | null>(null);
-  // Focus goes back to whatever opened the menu (the row, or its More actions button) when it closes.
+  // What opened the menu (the row, or its More actions button); focus returns there after an action
+  // that leaves the row in place. Escape and Tab are handled by MailFloatingContextMenu.
   const returnFocusRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
@@ -86,9 +87,13 @@ export function ContextMenu({
     close();
   };
 
-  const pinAction = (fn?: (id: string, nextPinned: boolean) => void | Promise<void>) => {
-    void fn?.(email.id, !isPinned);
+  // For star, pin and read state: the person stays in the list, so keep their place in it. The other
+  // actions open something else or remove the row.
+  const inPlaceAction = (run: () => void | Promise<void>) => {
+    const opener = returnFocusRef.current;
+    void run();
     close();
+    if (opener?.isConnected) opener.focus();
   };
 
   const hasComposeGroup = Boolean(onReply || onForward);
@@ -125,22 +130,22 @@ export function ContextMenu({
             <div className="my-1 border-t border-border" role="separator" />
           )}
           {email.is_read && onMarkUnread && (
-            <button type="button" onClick={() => action(onMarkUnread)} className="context-menu-item" role="menuitem" tabIndex={-1}>
+            <button type="button" onClick={() => inPlaceAction(() => onMarkUnread(email.id))} className="context-menu-item" role="menuitem" tabIndex={-1}>
               {t("email.row.markUnread")}
             </button>
           )}
           {!email.is_read && onMarkRead && (
-            <button type="button" onClick={() => action(onMarkRead)} className="context-menu-item" role="menuitem" tabIndex={-1}>
+            <button type="button" onClick={() => inPlaceAction(() => onMarkRead(email.id))} className="context-menu-item" role="menuitem" tabIndex={-1}>
               {t("email.row.markRead")}
             </button>
           )}
           {onToggleStar && (
-            <button type="button" onClick={() => action(onToggleStar)} className="context-menu-item" role="menuitem" tabIndex={-1}>
+            <button type="button" onClick={() => inPlaceAction(() => onToggleStar(email.id))} className="context-menu-item" role="menuitem" tabIndex={-1}>
               {email.is_starred ? t("email.row.unstar") : t("email.row.star")}
             </button>
           )}
           {onPin && (
-            <button type="button" onClick={() => pinAction(onPin)} className="context-menu-item" role="menuitem" tabIndex={-1}>
+            <button type="button" onClick={() => inPlaceAction(() => onPin(email.id, !isPinned))} className="context-menu-item" role="menuitem" tabIndex={-1}>
               {isPinned ? t("email.row.unpin") : t("email.row.pin")}
             </button>
           )}

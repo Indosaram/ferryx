@@ -13,7 +13,7 @@ use tokio::process::Command;
 use tokio::sync::watch;
 
 use super::{
-    byok_secret, discovery, wait_generation_cancel, CliExecutionOutcome, HarnessProfile,
+    byok_secret, discovery, paragraph_gap, prompt_with_context, wait_generation_cancel, CliExecutionOutcome, HarnessProfile,
     HarnessStreamEvent, HarnessTurnRequest, PermissionMode,
 };
 use crate::error::{HubError, Result};
@@ -97,9 +97,15 @@ impl Reply {
         if text.is_empty() {
             return;
         }
-        self.text.push_str(text);
+        let gap = if std::mem::take(&mut self.lines.block_ended) {
+            paragraph_gap(&self.text)
+        } else {
+            ""
+        };
+        let text = format!("{gap}{text}");
+        self.text.push_str(&text);
         if self.stream {
-            (self.on_event)(HarnessStreamEvent::TextDelta(text.to_owned()));
+            (self.on_event)(HarnessStreamEvent::TextDelta(text));
         }
     }
 
@@ -111,6 +117,21 @@ impl Reply {
         (self.text.trim().to_owned(), tools)
     }
 }
+
+/// Whether `prompt` is a CLI command such as `/review main`, which a CLI runs only when nothing
+/// comes before it. A path (`/tmp/a.log is empty`) is not one.
+fn is_slash_command(prompt: &str) -> bool {
+    prompt
+        .strip_prefix('/')
+        .and_then(|rest| rest.split_whitespace().next())
+        .is_some_and(|name| {
+            name.starts_with(|first: char| first.is_ascii_alphabetic()) && !name.contains('/')
+        })
+}
+
+/// The most bytes of context and prompt passed as one argument: below Windows' 32,767-character
+/// command line and Linux's 128 KiB per argument, with room for the other arguments.
+const ARG_PROMPT_MAX_BYTES: usize = if cfg!(windows) { 16 * 1024 } else { 96 * 1024 };
 
 /// Runs the owner's command once: the prompt fills `{prompt}` or goes to stdin, and stdout is
 /// the reply.
@@ -137,7 +158,6 @@ pub(super) async fn execute(
     .await
     .map_err(|error| HubError::message(format!("resolve harness program: {error}")))?;
     let effort = req.effort_override.as_deref();
-    let prompt = req.prompt.clone();
     let stream_turns = crate::hub_env::var("FERRYX_HUB_STREAM_TURNS")
         .ok()
         .as_deref()
@@ -146,6 +166,20 @@ pub(super) async fn execute(
     let mut args = match line {
         Some(line) if profile.args.is_empty() => line.args.clone(),
         _ => profile.args.clone(),
+    };
+    let batch_script = discovery::is_batch_script(&program);
+    // A CLI Ferryx knows starts a new session each turn and reads only its prompt; the owner's own
+    // command reads the context from the environment instead.
+    let context_in_env = line.is_none_or(|line| line.args.is_empty());
+    let context = req.system_context.as_deref();
+    let prompt = if context_in_env || is_slash_command(&req.prompt) {
+        req.prompt.clone()
+    } else if !batch_script && args.iter().any(|arg| arg.contains("{prompt}")) {
+        let room = ARG_PROMPT_MAX_BYTES.saturating_sub(req.prompt.len());
+        let bounded = context.map(|text| crate::supervisor_chat::bounded_turn_context(text, room));
+        prompt_with_context(bounded.as_deref(), &req.prompt)
+    } else {
+        prompt_with_context(context, &req.prompt)
     };
     let output = line.and_then(|line| line.output.as_ref());
     if let Some(output) = output.filter(|_| stream_turns) {
@@ -161,7 +195,7 @@ pub(super) async fn execute(
         model,
         effort,
         req.workspace_path.as_deref(),
-        discovery::is_batch_script(&program),
+        batch_script,
     );
 
     let mut cmd = Command::new(&program);
@@ -184,7 +218,7 @@ pub(super) async fn execute(
     if let Some(e) = effort {
         cmd.env("FERRYX_SUPERVISOR_EFFORT", e);
     }
-    if let Some(ctx) = req.system_context.as_deref() {
+    if let Some(ctx) = context.filter(|_| context_in_env) {
         cmd.env("FERRYX_SUPERVISOR_SYSTEM_CONTEXT", ctx);
     }
     if let Some(ws) = workspace_dir {
@@ -395,6 +429,13 @@ fn render_args(
             if out.contains("{effort}") {
                 out = out.replace("{effort}", effort?);
             }
+            if out.contains("{model}") {
+                out = out.replace("{model}", model.unwrap_or("default"));
+            }
+            if out.contains("{workspace}") {
+                out = out.replace("{workspace}", workspace.unwrap_or("."));
+            }
+            // Last, so a placeholder the prompt itself holds stays as written.
             if out.contains("{prompt}") {
                 if batch_script {
                     out = out.replace("{prompt}", "");
@@ -405,12 +446,6 @@ fn render_args(
                     prompt_in_args = true;
                     out = out.replace("{prompt}", prompt);
                 }
-            }
-            if out.contains("{model}") {
-                out = out.replace("{model}", model.unwrap_or("default"));
-            }
-            if out.contains("{workspace}") {
-                out = out.replace("{workspace}", workspace.unwrap_or("."));
             }
             Some(out)
         })
@@ -428,6 +463,20 @@ mod tests {
         let (rendered, on_stdin) = render_args(&args, "a & b", None, None, None, true);
         assert_eq!(rendered, ["-p"]);
         assert!(on_stdin);
+    }
+
+    #[test]
+    fn a_placeholder_in_the_prompt_stays_as_written() {
+        let args = vec!["{prompt}".to_owned()];
+        let (rendered, _) = render_args(&args, "{model}", Some("m1"), None, None, false);
+        assert_eq!(rendered, ["{model}"]);
+    }
+
+    #[test]
+    fn only_a_command_at_the_start_is_a_slash_command() {
+        assert!(is_slash_command("/review main"));
+        assert!(!is_slash_command("/tmp/a.log is empty"));
+        assert!(!is_slash_command("run /review"));
     }
 
     #[test]

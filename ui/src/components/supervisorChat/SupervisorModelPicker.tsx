@@ -130,7 +130,7 @@ export function SupervisorModelPicker({
         "flex overflow-hidden bg-chat-surface text-chat-foreground",
         mobile
           ? "min-h-[320px] w-full flex-col"
-          : "h-[360px] w-[360px] rounded-xl border border-chat-border shadow-[0_12px_32px_rgba(0,0,0,0.35)]",
+          : "h-[360px] w-full rounded-xl border border-chat-border shadow-[0_12px_32px_rgba(0,0,0,0.35)]",
       )}
     >
       <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">

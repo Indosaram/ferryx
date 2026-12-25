@@ -16,6 +16,7 @@ import {
   normalizeAccountOrigin,
   storeAccountOrigin,
 } from "../../remote/accountSession";
+import { revokeDrafts } from "../../remote/chat/composer/draftStorage";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
@@ -209,6 +210,8 @@ export function AccountSection({
       void logoutAccountSession(issuerOrigin, accountToken);
     }
     endAccountSession(accountOrigin, { forgetAccountHosts: true });
+    // The next account must not find what this one was writing.
+    revokeDrafts(window.localStorage);
   };
 
   const handleAutoPairChange = (enabled: boolean) => {
@@ -225,7 +228,7 @@ export function AccountSection({
     setAccountOriginError(null);
     if (result.origin === accountOrigin) return;
     storeAccountOrigin(result.origin);
-    endAccountSession(accountOrigin, { forgetAccountHosts: true });
+    handleSignOut();
     setConfiguredOrigin(result.origin);
     setAccountOriginDraft(result.origin);
   };

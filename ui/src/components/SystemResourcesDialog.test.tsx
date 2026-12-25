@@ -1,7 +1,13 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { HostResourceSnapshot, PairedResourceResult, ProcessListSnapshot } from "../lib/systemResources";
+import {
+  RESOURCE_SAMPLE_INTERVAL_MS,
+  SSH_RESOURCE_SAMPLE_INTERVAL_MS,
+  type HostResourceSnapshot,
+  type PairedResourceResult,
+  type ProcessListSnapshot,
+} from "../lib/systemResources";
 import { remoteHostStore, type HostEndpoint } from "../state/remoteHostStore";
 
 const {
@@ -233,6 +239,23 @@ describe("SystemResourcesDialog", () => {
     fireEvent.click(screen.getAllByRole("button", { name: "Kill session" }).at(-1)!);
     await waitFor(() => expect(killSession).toHaveBeenCalledWith("backend-1"));
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+  });
+
+  it("keeps Tab inside the session confirmation and returns focus to the button that opened it", async () => {
+    fetchSystemResources.mockResolvedValue(snapshot);
+    render(<SystemResourcesDialog onClose={() => undefined} killSession={vi.fn(async () => undefined)} />);
+    await screen.findAllByTestId("resource-session-row");
+
+    const opener = screen.getByRole("button", { name: "Kill session backend-1" });
+    opener.focus();
+    fireEvent.click(opener);
+    const confirm = screen.getByRole("alertdialog", { name: "Kill session" });
+    const cancel = within(confirm).getByRole("button", { name: "Cancel" });
+    fireEvent.keyDown(cancel, { key: "Tab", shiftKey: true });
+    expect(within(confirm).getByRole("button", { name: "Kill session" })).toHaveFocus();
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(opener).toHaveFocus();
   });
 
   it("keeps the confirmation open and shows the failure when the kill is refused", async () => {
@@ -1088,6 +1111,46 @@ describe("SystemResourcesDialog process viewer and kill", () => {
     await waitFor(() => expect(killSystemProcess).toHaveBeenCalledWith(4299, 101));
   });
 
+  it.each([
+    ["the Processes tab", { name: /Processes/ }, "tab"],
+    ["an expanded session", { name: "Show processes for backend-1" }, "button"],
+  ] as const)("keeps asking an update-required host for processes in %s, but less often", async (_where, query, role) => {
+    vi.useFakeTimers();
+    try {
+      fetchSystemResources.mockResolvedValue(snapshot);
+      withHosts([pairedHost("h-old", "old-box")]);
+      fetchPairedResources.mockResolvedValue({ status: "sampled", snapshot });
+      fetchPairedProcesses.mockResolvedValueOnce({ status: "update-required" });
+      fetchPairedProcesses.mockResolvedValue({ status: "sampled", snapshot: localProcs });
+
+      render(<SystemResourcesDialog onClose={() => undefined} />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      const machine = screen.getAllByTestId("resource-machine")[1]!;
+      fireEvent.click(within(machine).getByRole(role, query));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(fetchPairedProcesses).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(SSH_RESOURCE_SAMPLE_INTERVAL_MS - 1);
+      });
+      expect(fetchPairedProcesses).toHaveBeenCalledTimes(1);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(fetchPairedProcesses).toHaveBeenCalledTimes(2);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(RESOURCE_SAMPLE_INTERVAL_MS);
+      });
+      expect(fetchPairedProcesses).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("handles paired update-required, repair-required, and remote process kill while keeping session kill hidden", async () => {
     fetchSystemResources.mockResolvedValue(snapshot);
     withHosts([
@@ -1249,7 +1312,52 @@ describe("SystemResourcesDialog process viewer and kill", () => {
     await waitFor(() => expect(screen.queryByRole("alertdialog", { name: "Kill process" })).not.toBeInTheDocument());
   });
 
-  it("shows repair-required notice for paired hosts and stops resource polling for terminal statuses", async () => {
+  it("keeps Tab inside the process confirmation and returns focus to the button that opened it", async () => {
+    fetchSystemResources.mockResolvedValue(snapshot);
+    fetchSystemProcesses.mockResolvedValue(localProcs);
+    let finishKill!: () => void;
+    killSystemProcess.mockImplementation(
+      () => new Promise<void>((resolve) => {
+        finishKill = resolve;
+      }),
+    );
+    render(<SystemResourcesDialog onClose={() => undefined} />);
+    await screen.findAllByTestId("resource-session-row");
+    fireEvent.click(screen.getByRole("tab", { name: /Processes/ }));
+    await screen.findAllByTestId("resource-process-row");
+
+    const opener = screen.getByRole("button", { name: "Kill process cargo (4299)" });
+    opener.focus();
+    fireEvent.click(opener);
+    const confirm = screen.getByRole("alertdialog", { name: "Kill process" });
+    const cancel = within(confirm).getByRole("button", { name: "Cancel" });
+    const kill = within(confirm).getByRole("button", { name: "Kill process" });
+    expect(cancel).toHaveFocus();
+    fireEvent.keyDown(cancel, { key: "Tab", shiftKey: true });
+    expect(kill).toHaveFocus();
+    fireEvent.keyDown(kill, { key: "Tab" });
+    expect(cancel).toHaveFocus();
+    fireEvent.click(cancel);
+    expect(opener).toHaveFocus();
+
+    // While the kill runs, both buttons are disabled and another row cannot take over the confirmation.
+    fireEvent.click(opener);
+    const pending = screen.getByRole("alertdialog", { name: "Kill process" });
+    fireEvent.click(within(pending).getByRole("button", { name: "Kill process" }));
+    fireEvent.keyDown(document.body, { key: "Tab" });
+    expect(pending).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Kill process worker-daemon (9001)" }));
+    expect(pending).toHaveTextContent("Kill cargo (PID 4299)?");
+
+    // The killed row leaves the list, so focus lands on the dialog.
+    await act(async () => {
+      finishKill();
+    });
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "System resources" })).toHaveFocus();
+  });
+
+  it("shows repair-required notice for paired hosts and polls them less often", async () => {
     vi.useFakeTimers();
     try {
       fetchSystemResources.mockResolvedValue(snapshot);
@@ -1271,6 +1379,36 @@ describe("SystemResourcesDialog process viewer and kill", () => {
         await vi.advanceTimersByTimeAsync(6000);
       });
       expect(fetchPairedResources).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("resumes normal sampling of an update-required host once it has been updated", async () => {
+    vi.useFakeTimers();
+    try {
+      fetchSystemResources.mockResolvedValue(snapshot);
+      withHosts([pairedHost("h-old", "old-box")]);
+      fetchPairedResources.mockResolvedValueOnce({ status: "update-required" });
+      fetchPairedResources.mockResolvedValue({ status: "sampled", snapshot });
+
+      render(<SystemResourcesDialog onClose={() => undefined} />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      const notice = "Update Ferryx on old-box to see its resources.";
+      expect(screen.getAllByTestId("resource-machine")[1]).toHaveTextContent(notice);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(SSH_RESOURCE_SAMPLE_INTERVAL_MS);
+      });
+      expect(screen.getAllByTestId("resource-machine")[1]).not.toHaveTextContent(notice);
+      expect(fetchPairedResources).toHaveBeenCalledTimes(2);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(RESOURCE_SAMPLE_INTERVAL_MS);
+      });
+      expect(fetchPairedResources).toHaveBeenCalledTimes(3);
     } finally {
       vi.useRealTimers();
     }

@@ -2,9 +2,9 @@
 // - `>=1024px`: persistent push drawer (`localStorage` key `ferryx.supervisor.sidePanelOpen`,
 //   hydration-safe initial render)
 // - `<1024px` (or `forceSheet`): `MobileSheet` overlay with `inert`, `Escape`, and focus restore
-// Hosts three tabs: `Activity`, `Memory`, and `Harnesses & MCP`.
-import { Activity, Brain, Cpu, Plus, Trash2, X } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+// Hosts three tabs: `Activity`, `Memory`, and `Harnesses`.
+import { Activity, Brain, Cpu, Trash2, X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
@@ -12,7 +12,6 @@ import type { HarnessView, McpAuthScheme, McpServerView } from "../../lib/superv
 import { MobileSheet } from "../../remote/chat/MobileSheet";
 import { userFacingError } from "../../remote/userFacingError";
 import { SyncedMemoryDrawer } from "../supervisorChat/SyncedMemoryDrawer";
-import { Button } from "../ui/button";
 
 export const SUPERVISOR_SIDE_PANEL_STORAGE_KEY = "ferryx.supervisor.sidePanelOpen";
 export const SUPERVISOR_SIDE_PANEL_BREAKPOINT_PX = 1024;
@@ -98,7 +97,7 @@ export interface SupervisorSidePanelProps {
 const TABS: readonly { readonly id: SupervisorSidePanelTab; readonly label: string }[] = [
   { id: "activity", label: "Activity" },
   { id: "memory", label: "Memory" },
-  { id: "harnesses", label: "Harnesses & MCP" },
+  { id: "harnesses", label: "Harnesses" },
 ];
 
 const AUTH_SCHEME_LABEL: Record<McpAuthScheme, string> = {
@@ -137,16 +136,8 @@ function HarnessesAndMcpTab({
   } | null>(null);
   const [mcpServers, setMcpServers] = useState<{
     readonly list: readonly McpServerView[];
-    readonly unsupported: boolean;
     readonly error: string | null;
   } | null>(null);
-  const [addingMcp, setAddingMcp] = useState(false);
-  const [mcpName, setMcpName] = useState("");
-  const [mcpUrl, setMcpUrl] = useState("");
-  const [mcpAuth, setMcpAuth] = useState<McpAuthScheme>("no_auth");
-  const [mcpEnvVar, setMcpEnvVar] = useState("");
-  const [mcpDiscoveryUrl, setMcpDiscoveryUrl] = useState("");
-  const [savingMcp, setSavingMcp] = useState(false);
   const [mcpActionError, setMcpActionError] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const mcpTicketRef = useRef(0);
@@ -165,7 +156,7 @@ function HarnessesAndMcpTab({
     const targetClient = client;
     const ticket = ++mcpTicketRef.current;
     if (!targetClient || typeof targetClient.listMcpServers !== "function") {
-      setMcpServers({ list: [], unsupported: true, error: null });
+      setMcpServers({ list: [], error: null });
       return;
     }
     const result = await targetClient.listMcpServers();
@@ -173,27 +164,24 @@ function HarnessesAndMcpTab({
       return;
     }
     if (result.ok) {
-      setMcpServers({ list: result.value.servers, unsupported: false, error: null });
+      setMcpServers({ list: result.value.servers, error: null });
     } else if (isMcpUnsupported(result.error.code, result.error.status)) {
-      setMcpServers({ list: [], unsupported: true, error: null });
+      setMcpServers({ list: [], error: null });
     } else {
       setMcpServers({
         list: [],
-        unsupported: false,
         error: result.error.userMessage ?? userFacingError(result.error, { action: "load MCP servers" }),
       });
     }
   }, [client]);
 
   useEffect(() => {
-    setSavingMcp(false);
     setDeletingId(null);
     setMcpActionError(null);
-    setAddingMcp(false);
     if (!client) {
       mcpTicketRef.current += 1;
       setHarnesses({ list: [], error: null });
-      setMcpServers({ list: [], unsupported: true, error: null });
+      setMcpServers({ list: [], error: null });
       return;
     }
     let cancelled = false;
@@ -216,38 +204,6 @@ function HarnessesAndMcpTab({
       mcpTicketRef.current += 1;
     };
   }, [client, loadMcp]);
-
-  const handleSaveMcp = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const targetClient = client;
-    if (!targetClient || !canEditMcp || savingMcp) return;
-    const name = mcpName.trim();
-    const url = mcpUrl.trim();
-    if (!name || !url) return;
-    setSavingMcp(true);
-    setMcpActionError(null);
-    const result = await targetClient.upsertMcpServer({
-      name,
-      url,
-      authScheme: mcpAuth,
-      byokEnvVar: mcpAuth === "api_key" && mcpEnvVar.trim() ? mcpEnvVar.trim() : null,
-      discoveryUrl: mcpAuth === "dcr_oauth" && mcpDiscoveryUrl.trim() ? mcpDiscoveryUrl.trim() : null,
-      enabled: true,
-    });
-    if (!mountedRef.current || clientRef.current !== targetClient) return;
-    setSavingMcp(false);
-    if (!result.ok) {
-      setMcpActionError(result.error.userMessage ?? result.error.message);
-      return;
-    }
-    setMcpName("");
-    setMcpUrl("");
-    setMcpAuth("no_auth");
-    setMcpEnvVar("");
-    setMcpDiscoveryUrl("");
-    setAddingMcp(false);
-    await loadMcp();
-  };
 
   const handleDeleteMcp = async (serverId: string) => {
     const targetClient = client;
@@ -320,108 +276,12 @@ function HarnessesAndMcpTab({
         )}
       </section>
 
-      {mcpServers === null || !mcpServers.unsupported ? (
+      {/* No supervisor turn uses these servers yet, so saved ones can only be listed and removed. */}
+      {mcpServers && (mcpServers.error || mcpServers.list.length > 0) ? (
         <section aria-label="External MCP servers" className="flex flex-col gap-2 border-t border-chat-border pt-3">
-          <div className="flex items-center justify-between px-0.5">
-            <span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-              MCP servers
-            </span>
-            {canEditMcp ? (
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                data-testid="supervisor-mcp-add-toggle"
-                onClick={() => setAddingMcp((prev) => !prev)}
-                className="h-6 gap-1 px-1.5 text-xs"
-              >
-                <Plus aria-hidden className="size-3.5" />
-                {addingMcp ? "Cancel" : "Add"}
-              </Button>
-            ) : null}
-          </div>
-
-          {canEditMcp && addingMcp ? (
-            <form
-              data-testid="supervisor-mcp-form"
-              onSubmit={(event) => void handleSaveMcp(event)}
-              className="flex flex-col gap-2 rounded-lg border border-chat-border bg-chat-surface-raised p-2.5"
-            >
-              <label className="flex flex-col gap-1 text-xs text-chat-foreground-secondary">
-                <span>Name</span>
-                <input
-                  type="text"
-                  required
-                  value={mcpName}
-                  onChange={(event) => setMcpName(event.target.value)}
-                  placeholder="linear"
-                  className="h-8 rounded-md border border-chat-composer-border bg-chat-surface px-2 text-xs text-chat-foreground focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                />
-              </label>
-              <label className="flex flex-col gap-1 text-xs text-chat-foreground-secondary">
-                <span>Endpoint URL</span>
-                <input
-                  type="url"
-                  required
-                  value={mcpUrl}
-                  onChange={(event) => setMcpUrl(event.target.value)}
-                  placeholder="https://mcp.example.com"
-                  className="h-8 rounded-md border border-chat-composer-border bg-chat-surface px-2 text-xs text-chat-foreground focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                />
-              </label>
-              <div className="flex flex-wrap gap-1" role="group" aria-label="Authentication scheme">
-                {(["no_auth", "api_key", "dcr_oauth"] as const).map((scheme) => (
-                  <button
-                    key={scheme}
-                    type="button"
-                    aria-pressed={mcpAuth === scheme}
-                    onClick={() => setMcpAuth(scheme)}
-                    className={cn(
-                      "rounded-md border px-2 py-1 text-xs transition-colors",
-                      mcpAuth === scheme
-                        ? "border-chat-primary bg-chat-primary text-chat-primary-foreground"
-                        : "border-chat-border bg-chat-surface text-chat-foreground hover:bg-chat-row-hover",
-                    )}
-                  >
-                    {AUTH_SCHEME_LABEL[scheme]}
-                  </button>
-                ))}
-              </div>
-              {mcpAuth === "api_key" ? (
-                <label className="flex flex-col gap-1 text-xs text-chat-foreground-secondary">
-                  <span>Env variable (FERRYX_MCP_* or MCP_*)</span>
-                  <input
-                    type="text"
-                    value={mcpEnvVar}
-                    onChange={(event) => setMcpEnvVar(event.target.value)}
-                    placeholder="FERRYX_MCP_TOKEN"
-                    className="h-8 rounded-md border border-chat-composer-border bg-chat-surface px-2 font-mono text-xs text-chat-foreground focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                  />
-                </label>
-              ) : null}
-              {mcpAuth === "dcr_oauth" ? (
-                <label className="flex flex-col gap-1 text-xs text-chat-foreground-secondary">
-                  <span>OAuth discovery URL (optional)</span>
-                  <input
-                    type="url"
-                    value={mcpDiscoveryUrl}
-                    onChange={(event) => setMcpDiscoveryUrl(event.target.value)}
-                    placeholder="https://mcp.example.com/.well-known/oauth-authorization-server"
-                    className="h-8 rounded-md border border-chat-composer-border bg-chat-surface px-2 text-xs text-chat-foreground focus:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                  />
-                </label>
-              ) : null}
-              <Button
-                type="submit"
-                size="sm"
-                data-testid="supervisor-mcp-submit"
-                disabled={savingMcp || !mcpName.trim() || !mcpUrl.trim()}
-                className="h-7 self-end text-xs"
-              >
-                {savingMcp ? "Saving…" : "Save server"}
-              </Button>
-            </form>
-          ) : null}
+          <span className="px-0.5 text-xs font-medium uppercase tracking-wide text-muted-foreground">
+            MCP servers
+          </span>
 
           {mcpActionError ? (
             <p role="alert" data-testid="supervisor-mcp-error" className="px-0.5 text-xs text-chat-danger">
@@ -429,61 +289,55 @@ function HarnessesAndMcpTab({
             </p>
           ) : null}
 
-          {mcpServers === null ? (
-            <p role="status" className="px-0.5 text-xs text-chat-foreground-secondary">
-              Loading MCP servers…
-            </p>
-          ) : mcpServers.error ? (
+          {mcpServers.error ? (
             <p role="alert" className="px-0.5 text-xs text-chat-danger">
               {mcpServers.error}
             </p>
-          ) : mcpServers.list.length === 0 ? (
-            <p data-testid="supervisor-mcp-empty" className="px-0.5 text-xs text-chat-foreground-secondary">
-              No external MCP servers configured.
-            </p>
           ) : (
-            <ul className="flex flex-col gap-1">
-              {mcpServers.list.map((server) => (
-                <li
-                  key={server.id}
-                  data-testid="supervisor-mcp-server"
-                  className={cn(
-                    "flex items-center gap-2 rounded-lg border border-chat-border bg-chat-surface-raised px-2.5 py-2",
-                    mobile && "min-h-11",
-                  )}
-                >
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate text-[13px] font-medium text-chat-foreground">
-                      {server.name}
+            <>
+              <p className="px-0.5 text-xs text-chat-foreground-secondary">
+                Supervisors do not use these servers yet.
+              </p>
+              <ul className="flex flex-col gap-1">
+                {mcpServers.list.map((server) => (
+                  <li
+                    key={server.id}
+                    data-testid="supervisor-mcp-server"
+                    className={cn(
+                      "flex items-center gap-2 rounded-lg border border-chat-border bg-chat-surface-raised px-2.5 py-2",
+                      mobile && "min-h-11",
+                    )}
+                  >
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-[13px] font-medium text-chat-foreground">
+                        {server.name}
+                      </span>
+                      <span className="block truncate text-xs text-chat-foreground-secondary">
+                        {[
+                          AUTH_SCHEME_LABEL[server.authScheme],
+                          server.byokEnvVar,
+                          server.url,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </span>
                     </span>
-                    <span className="block truncate text-xs text-chat-foreground-secondary">
-                      {[
-                        AUTH_SCHEME_LABEL[server.authScheme],
-                        server.byokEnvVar,
-                        server.url,
-                      ]
-                        .filter(Boolean)
-                        .join(" · ")}
-                    </span>
-                  </span>
-                  <span className="shrink-0 text-xs text-chat-foreground-secondary">
-                    {server.enabled ? "On" : "Off"}
-                  </span>
-                  {canEditMcp ? (
-                    <button
-                      type="button"
-                      aria-label={`Remove ${server.name}`}
-                      data-testid="supervisor-mcp-delete"
-                      disabled={deletingId === server.id}
-                      onClick={() => void handleDeleteMcp(server.id)}
-                      className="grid size-7 shrink-0 place-items-center rounded-md text-chat-foreground-secondary hover:bg-chat-row-hover hover:text-chat-danger focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
-                    >
-                      <Trash2 aria-hidden className="size-3.5" />
-                    </button>
-                  ) : null}
-                </li>
-              ))}
-            </ul>
+                    {canEditMcp ? (
+                      <button
+                        type="button"
+                        aria-label={`Remove ${server.name}`}
+                        data-testid="supervisor-mcp-delete"
+                        disabled={deletingId === server.id}
+                        onClick={() => void handleDeleteMcp(server.id)}
+                        className="grid size-7 shrink-0 place-items-center rounded-md text-chat-foreground-secondary hover:bg-chat-row-hover hover:text-chat-danger focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50"
+                      >
+                        <Trash2 aria-hidden className="size-3.5" />
+                      </button>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            </>
           )}
         </section>
       ) : null}

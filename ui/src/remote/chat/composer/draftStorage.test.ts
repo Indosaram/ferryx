@@ -6,6 +6,9 @@ import {
   loadDraft,
   revokeDrafts,
   saveDraft,
+  keepUnconfirmed,
+  loadUnconfirmed,
+  UNKNOWN_DRAFT_HOST,
   type ChatDraftTarget,
   type DraftAttachment,
 } from "./draftStorage";
@@ -66,6 +69,34 @@ describe("draftStorage", () => {
     expect(localStorage.getItem("ferryx.other")).toBe("keep");
   });
 
+  it("revokes one computer's drafts and unconfirmed sends and keeps the others'", () => {
+    const other: ChatDraftTarget = { hostId: "host-2", supervisorId: "sup-1", threadId: "thread-a" };
+    const send = {
+      requestId: "req-1",
+      prompt: "private",
+      modelOverride: null,
+      effortOverride: null,
+      permissionOverride: null,
+      hadImages: false,
+      sentAt: "2026-12-25T00:00:00.000Z",
+    };
+    for (const target of [scopedSupervisor, other]) {
+      saveDraft(localStorage, target, { text: "private", attachments: [] });
+      keepUnconfirmed(localStorage, target, send);
+    }
+
+    const unknown: ChatDraftTarget = { ...other, hostId: UNKNOWN_DRAFT_HOST };
+    saveDraft(localStorage, unknown, { text: "private", attachments: [] });
+
+    revokeDrafts(localStorage, "host-1");
+
+    expect(loadDraft(localStorage, unknown).text).toBe("");
+    expect(loadDraft(localStorage, scopedSupervisor).text).toBe("");
+    expect(loadUnconfirmed(localStorage, scopedSupervisor)).toEqual([]);
+    expect(loadDraft(localStorage, other).text).toBe("private");
+    expect(loadUnconfirmed(localStorage, other)).toEqual([send]);
+  });
+
   it("isolates (hostId, supervisorId | sessionId, threadId) targets without collision", () => {
     expect(draftKey(scopedSupervisor)).not.toBe(draftKey(scopedSession));
     expect(draftKey(scopedSupervisor)).not.toBe(draftKey(scopedOtherThread));
@@ -124,101 +155,14 @@ describe("draftStorage", () => {
   });
 });
 
-describe("useComposerDraft target-scoped persistence", () => {
-  beforeEach(() => {
-    localStorage.clear();
-  });
-
-  it("hydrates and persists text and attachment metadata per target", () => {
-    saveDraft(localStorage, scopedSupervisor, {
-      text: "restored",
-      attachments: [sampleAttachment],
-    });
-
-    const { result, rerender } = renderHook(
-      ({ target, revoked }: { target: ChatDraftTarget; revoked?: boolean }) =>
-        useComposerDraft({
-          value: undefined,
-          onValueChange: undefined,
-          onClearDraft: undefined,
-          target,
-          storage: localStorage,
-          revoked,
-        }),
-      { initialProps: { target: scopedSupervisor, revoked: false } },
-    );
-
-    expect(result.current.text).toBe("restored");
-    expect(result.current.attachments).toEqual([sampleAttachment]);
-
-    act(() => {
-      result.current.setText("updated");
-    });
-    expect(loadDraft(localStorage, scopedSupervisor)).toEqual({
-      text: "updated",
-      attachments: [sampleAttachment],
-    });
-
-    rerender({ target: scopedOtherThread, revoked: false });
-    expect(result.current.text).toBe("");
-    expect(result.current.attachments).toEqual([]);
-  });
-
-  it("clears all stored ferryx.chatDraft.* keys immediately when revoked is true", () => {
-    saveDraft(localStorage, scopedSupervisor, { text: "secret", attachments: [sampleAttachment] });
-    saveDraft(localStorage, legacyA, { text: "legacy secret", attachments: [] });
-    localStorage.setItem("ferryx.other", "keep");
-
-    const { result, rerender } = renderHook(
-      ({ revoked }: { revoked: boolean }) =>
-        useComposerDraft({
-          value: undefined,
-          onValueChange: undefined,
-          onClearDraft: undefined,
-          target: scopedSupervisor,
-          storage: localStorage,
-          revoked,
-        }),
-      { initialProps: { revoked: false } },
-    );
-
-    expect(result.current.text).toBe("secret");
-
-    rerender({ revoked: true });
-
-    expect(localStorage.getItem(draftKey(scopedSupervisor))).toBeNull();
-    expect(localStorage.getItem(draftKey(legacyA))).toBeNull();
-    expect(localStorage.getItem("ferryx.other")).toBe("keep");
-    expect(result.current.text).toBe("");
-    expect(result.current.attachments).toEqual([]);
-  });
-
-  it("surfaces quota_exceeded without throwing and preserves IME composition guard", () => {
-    const quotaStorage: Storage = {
-      length: 0,
-      clear: vi.fn(),
-      getItem: vi.fn(() => null),
-      key: vi.fn(() => null),
-      removeItem: vi.fn(),
-      setItem: vi.fn(() => {
-        throw new DOMException("full", "QuotaExceededError");
-      }),
-    };
-
+describe("useComposerDraft", () => {
+  it("inserts nothing while the IME is composing", () => {
     const { result } = renderHook(() =>
-      useComposerDraft({
-        value: undefined,
-        onValueChange: undefined,
-        onClearDraft: undefined,
-        target: scopedSupervisor,
-        storage: quotaStorage,
-      }),
+      useComposerDraft({ value: undefined, onValueChange: undefined, onClearDraft: undefined }),
     );
-
     act(() => {
       result.current.setText("hello");
     });
-    expect(result.current.draftSaveError).toBe("quota_exceeded");
 
     act(() => {
       result.current.isComposingRef.current = true;

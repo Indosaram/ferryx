@@ -134,6 +134,7 @@ fn animation_pump_deadline(
 }
 
 pub const NATIVE_TERMINAL_SCROLLBAR_EVENT: &str = "native_terminal_scrollbar";
+pub const NATIVE_TERMINAL_HISTORY_REBUILT_EVENT: &str = "native_terminal_history_rebuilt";
 pub const NATIVE_TERMINAL_FOCUS_EVENT: &str = "native_terminal_focus";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,7 +194,8 @@ pub struct NativeTerminalAgentStatePayload {
     pub detail: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_snapshot: bool,
-    /// `protocol` when the pane program reported this state over OSC 7501.
+    /// `protocol` when the pane program reported this state over OSC 7501; `launchArgv` when
+    /// `provider_session` is only what the agent was started with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_source: Option<crate::daemon::protocol::AgentStateWireSource>,
     /// How the turn behind an `idle` ended, when the producer said so.
@@ -239,12 +241,20 @@ pub struct NativeTerminalScrollbarPayload {
     pub len: u64,
 }
 
+/// Older history was added above the rows the grid held, so rows counted from the top moved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeTerminalHistoryRebuiltPayload {
+    pub session_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeTerminalEvent {
     Title(NativeTerminalTitlePayload),
     Bell(NativeTerminalBellPayload),
     AgentState(NativeTerminalAgentStatePayload),
     Scrollbar(NativeTerminalScrollbarPayload),
+    HistoryRebuilt(NativeTerminalHistoryRebuiltPayload),
 }
 
 pub type NativeTerminalEventSink = Arc<dyn Fn(NativeTerminalEvent) + Send + Sync>;
@@ -736,6 +746,11 @@ pub struct NativeTerminalSession {
     /// Rows below a scrolled-up viewport when an output gap arrived, until
     /// [`restore_reader_after_history`] puts the reader back.
     rows_below_reader: Option<u64>,
+    /// Rows between the text a scrolled-up reader was on and the top of a rebuilt grid too short
+    /// to hold it. The reader waits at the top row for them; scrolling ends the wait.
+    rows_cut_above_reader: u64,
+    /// Older history landed in the grid and the UI has not been told yet.
+    history_rebuilt: bool,
     /// Attempt generation of the active attachment. Monotonically checked so older completions cannot overwrite newer streams.
     pub attempt_generation: u64,
     /// Incarnation identifier transferred unchanged across handovers.
@@ -3190,6 +3205,13 @@ fn take_native_terminal_events(
     if let Some(event) = take_native_terminal_scrollbar_event(session, session_id) {
         events.push(event);
     }
+    if std::mem::take(&mut session.history_rebuilt) {
+        events.push(NativeTerminalEvent::HistoryRebuilt(
+            NativeTerminalHistoryRebuiltPayload {
+                session_id: session_id.to_string(),
+            },
+        ));
+    }
 
     events
 }
@@ -3485,19 +3507,39 @@ fn feed_output_batch(
     applied
 }
 
+/// Records how far a scrolled-up reader is from the bottom, for [`restore_reader_after_history`].
+/// True when the viewport was at the bottom.
+fn remember_reader_at_gap(session: &mut NativeTerminalSession) -> bool {
+    let bar = session.terminal.scrollbar().ok();
+    if bar.is_none_or(|bar| bar.offset != 0) {
+        session.rows_cut_above_reader = 0;
+    }
+    let rows_cut = session.rows_cut_above_reader;
+    session.rows_below_reader = bar
+        .filter(|bar| {
+            let max_offset = bar.total.saturating_sub(bar.len);
+            rows_cut > 0 || bar.offset < max_offset.saturating_sub(BOTTOM_LOCK_TOLERANCE_ROWS)
+        })
+        .map(|bar| bar.total.saturating_sub(bar.offset + bar.len) + rows_cut);
+    session.rows_below_reader.is_none()
+}
+
 /// A rebuild that adds older history resets the grid, which drops a scrolled-up reader to the
 /// bottom. Older rows only grow the top, so the same distance from the bottom is the same text.
+/// A renewed tail can be shorter than that distance: the missing rows are kept for the next gap.
 fn restore_reader_after_history(session: &mut NativeTerminalSession, data: &[u8]) {
-    let Some(rows_below) = session.rows_below_reader else {
-        return;
-    };
     let marker = ferryx_terminal_types::session::HISTORY_REBUILT;
     if memchr::memmem::find(data, marker).is_none() {
         return;
     }
-    session.rows_below_reader = None;
+    session.history_rebuilt = true;
+    let Some(rows_below) = session.rows_below_reader.take() else {
+        return;
+    };
     if let Ok(bar) = session.terminal.scrollbar() {
-        let row = bar.total.saturating_sub(bar.len + rows_below) as usize;
+        let rows_needed = bar.len + rows_below;
+        session.rows_cut_above_reader = rows_needed.saturating_sub(bar.total);
+        let row = bar.total.saturating_sub(rows_needed) as usize;
         let _ = session
             .terminal
             .scroll_viewport(crate::native_terminal::ScrollViewport::Row(row));
@@ -4525,6 +4567,11 @@ fn emit_native_terminal_event<A: SurfaceApp>(
                 NATIVE_TERMINAL_SCROLLBAR_EVENT,
                 payload,
             ),
+            NativeTerminalEvent::HistoryRebuilt(payload) => app.emit_to_session_owner(
+                &payload.session_id,
+                NATIVE_TERMINAL_HISTORY_REBUILT_EVENT,
+                payload,
+            ),
         };
         if let Err(error) = result {
             tracing::debug!(%error, "Failed to emit native terminal event");
@@ -4870,6 +4917,8 @@ impl NativeTerminalSurfaceHostState {
                     pump_generation: 0,
                     active_attach_tuple: None,
                     rows_below_reader: None,
+                    rows_cut_above_reader: 0,
+                    history_rebuilt: false,
                     attempt_generation: 0,
                     incarnation: None,
                     update_sender,
@@ -5460,6 +5509,7 @@ impl NativeTerminalSurfaceHostState {
                     session.terminal.set_pty_writes_suppressed(true);
                     session.terminal.set_bell_and_notify_muted(true);
                     if verdict == ReplayVerdict::Rebuild {
+                        session.rows_cut_above_reader = 0;
                         if attachment.gap.is_some()
                             && !lifetime_changed
                             && session.last_sequence.is_some()
@@ -5620,6 +5670,8 @@ impl NativeTerminalSurfaceHostState {
                     pump_generation: initial_pump_gen,
                     active_attach_tuple: tuple,
                     rows_below_reader: None,
+                    rows_cut_above_reader: 0,
+                    history_rebuilt: false,
                     attempt_generation: attempt_gen,
                     incarnation,
                     update_sender: update_sender.clone(),
@@ -6254,20 +6306,7 @@ impl NativeTerminalSurfaceHostState {
                                         session_is_registered(&sessions, &session_id_owned, handle)
                                     })
                             }) {
-                                let was_at_bottom =
-                                    sess.terminal.scrollbar().ok().is_none_or(|sb| {
-                                        let max_offset = sb.total.saturating_sub(sb.len);
-                                        max_offset == 0
-                                            || sb.offset
-                                                >= max_offset
-                                                    .saturating_sub(BOTTOM_LOCK_TOLERANCE_ROWS)
-                                    });
-                                sess.rows_below_reader = sess
-                                    .terminal
-                                    .scrollbar()
-                                    .ok()
-                                    .filter(|_| !was_at_bottom)
-                                    .map(|sb| sb.total.saturating_sub(sb.offset + sb.len));
+                                let was_at_bottom = remember_reader_at_gap(sess);
                                 let was_bracketed = sess.bracketed_paste_seen
                                     || sess.terminal.bracketed_paste_enabled().unwrap_or(false);
                                 sess.terminal.set_pty_writes_suppressed(true);
@@ -6333,6 +6372,8 @@ impl NativeTerminalSurfaceHostState {
                             origin,
                             state_source,
                         );
+                        let launch_argv = state_source
+                            == Some(crate::daemon::protocol::AgentStateWireSource::LaunchArgv);
                         if let Some(reported) =
                             crate::agent_detect::AgentActivity::from_wire(&state)
                         {
@@ -6371,7 +6412,10 @@ impl NativeTerminalSurfaceHostState {
                                         // is a change in its own right.
                                         let provider_rotated = provider_session.is_some()
                                             && sess.last_provider_session != provider_session;
-                                        if provider_rotated {
+                                        // An id read only from the launch arguments is not
+                                        // recorded: the agent's own report of the same id is
+                                        // still news, because it may replace a stored one.
+                                        if provider_rotated && !launch_argv {
                                             sess.last_provider_session = provider_session.clone();
                                         }
                                         let repeats = sess.last_agent_activity == Some(reported);
@@ -6423,7 +6467,7 @@ impl NativeTerminalSurfaceHostState {
                                             provider_session: provider_session.clone(),
                                             detail: detail.as_ref().map(|value| value.to_string()),
                                             is_snapshot,
-                                            state_source: origin.wire_source(),
+                                            state_source,
                                             outcome,
                                             kind,
                                             authoritative_identity: agent_identity_is_authoritative(
@@ -7442,6 +7486,8 @@ impl NativeTerminalSurfaceHostState {
             pump_generation: 1,
             active_attach_tuple: None,
             rows_below_reader: None,
+            rows_cut_above_reader: 0,
+            history_rebuilt: false,
             attempt_generation: 0,
             incarnation: None,
             update_sender,
@@ -7629,6 +7675,7 @@ impl NativeTerminalSurfaceHostState {
             let _ = session
                 .terminal
                 .scroll_viewport(crate::native_terminal::ScrollViewport::Bottom);
+            session.rows_cut_above_reader = 0;
             if let Ok(sb) = session.terminal.scrollbar() {
                 session.scrollbar_overlay.metrics = Some(sb);
             }
@@ -7650,7 +7697,12 @@ impl NativeTerminalSurfaceHostState {
         if !session.surface_attached {
             return Err(NativeTerminalError::SessionDetached(session_id.to_string()));
         }
+        let prior_offset = session.terminal.scrollbar().ok().map(|bar| bar.offset);
         let result = session.terminal.scroll_viewport(behavior);
+        // A wheel still turning at the top row moves nothing and keeps the reader's place.
+        if session.terminal.scrollbar().ok().map(|bar| bar.offset) != prior_offset {
+            session.rows_cut_above_reader = 0;
+        }
         // Scrolling into compressed scrollback restores those pages; re-arm idle compression the
         // way other history reads do (`with_session_history`).
         session.snapshot_slot.mark_history_read();
@@ -7689,6 +7741,8 @@ impl NativeTerminalSurfaceHostState {
                     pump_generation: 0,
                     active_attach_tuple: None,
                     rows_below_reader: None,
+                    rows_cut_above_reader: 0,
+                    history_rebuilt: false,
                     attempt_generation: 0,
                     incarnation: None,
                     update_sender,
@@ -7720,6 +7774,7 @@ impl NativeTerminalSurfaceHostState {
             let _ = session
                 .terminal
                 .scroll_viewport(crate::native_terminal::ScrollViewport::Bottom);
+            session.rows_cut_above_reader = 0;
             if let Ok(sb) = session.terminal.scrollbar() {
                 session.scrollbar_overlay.metrics = Some(sb);
             }
@@ -8106,6 +8161,7 @@ impl NativeTerminalSurfaceHostState {
                 let _ = session
                     .terminal
                     .scroll_viewport(crate::native_terminal::ScrollViewport::Bottom);
+                session.rows_cut_above_reader = 0;
                 if let Ok(sb) = session.terminal.scrollbar() {
                     session.scrollbar_overlay.metrics = Some(sb);
                 }
@@ -9266,6 +9322,112 @@ mod tests {
         let bar = session.terminal.scrollbar().unwrap();
         assert_eq!(bar.total - bar.offset - bar.len, 50);
         assert_eq!(session.rows_below_reader, None);
+    }
+
+    #[test]
+    fn a_renewed_history_offer_keeps_a_scrolled_up_reader_through_both_resets() {
+        let state = NativeTerminalSurfaceHostState::default();
+        state
+            .attach_test_session_for_liveness("history-renewed", 1, Some(1))
+            .unwrap();
+        let handle = state.test_session("history-renewed");
+        let mut session = handle.lock();
+        let replay = |range: std::ops::Range<usize>| {
+            let mut bytes = b"\x1bc".to_vec();
+            for line in range {
+                bytes.extend_from_slice(format!("line {line}\r\n").as_bytes());
+            }
+            bytes.extend_from_slice(crate::terminal::paired_daemon::HISTORY_REBUILT);
+            bytes::Bytes::from(bytes)
+        };
+        feed_output_batch(&mut session, "history-renewed", &[(2, replay(200..400))]);
+        let bar = session.terminal.scrollbar().unwrap();
+        let row = (bar.total - bar.len - 50) as usize;
+        let scroll = crate::native_terminal::ScrollViewport::Row(row);
+        session.terminal.scroll_viewport(scroll).unwrap();
+        // The renewed offer sends the tail again and then the whole history, each after a gap.
+        for (sequence, lines) in [(3, 200..400), (4, 0..400)] {
+            assert!(!remember_reader_at_gap(&mut session));
+            let batch = [(sequence, replay(lines))];
+            feed_output_batch(&mut session, "history-renewed", &batch);
+            let bar = session.terminal.scrollbar().unwrap();
+            assert_eq!(bar.total - bar.offset - bar.len, 50);
+        }
+    }
+
+    #[test]
+    fn a_reader_above_the_renewed_tail_returns_to_the_same_text_unless_they_scroll() {
+        use crate::native_terminal::ScrollViewport;
+        let lines = |range: std::ops::Range<usize>| {
+            range.map(|n| format!("line {n}\r\n")).collect::<String>()
+        };
+        let replay = |range: std::ops::Range<usize>| {
+            let mut bytes = b"\x1bc".to_vec();
+            bytes.extend_from_slice(lines(range).as_bytes());
+            bytes.extend_from_slice(crate::terminal::paired_daemon::HISTORY_REBUILT);
+            bytes::Bytes::from(bytes)
+        };
+        let id = "history-above-tail";
+        // First line of the tail, lines printed while the history loads, wheel rows, and the row
+        // expected at the end. A wheel turning at the top row moves nothing; scrolling down three
+        // rows makes line 203 the reader's place. The second tail is shorter than the screen.
+        let cases = [(200, 10, -3, 5), (395, 0, -3, 5), (200, 10, 3, 203)];
+        for (tail_start, live, wheel_rows, expected_row) in cases {
+            let state = NativeTerminalSurfaceHostState::default();
+            state
+                .attach_test_session_for_liveness(id, 1, Some(1))
+                .unwrap();
+            let handle = state.test_session(id);
+            {
+                let mut session = handle.lock();
+                feed_output_batch(&mut session, id, &[(2, replay(0..400))]);
+                session
+                    .terminal
+                    .scroll_viewport(ScrollViewport::Row(5))
+                    .unwrap();
+                assert!(!remember_reader_at_gap(&mut session));
+                feed_output_batch(&mut session, id, &[(3, replay(tail_start..400))]);
+                assert_eq!(session.terminal.scrollbar().unwrap().offset, 0);
+            }
+            state
+                .scroll_attached_terminal(id, ScrollViewport::Delta(wheel_rows))
+                .unwrap();
+            let mut session = handle.lock();
+            let end = 400 + live;
+            feed_output_batch(&mut session, id, &[(4, lines(400..end).into())]);
+            assert!(!remember_reader_at_gap(&mut session));
+            feed_output_batch(&mut session, id, &[(5, replay(0..end))]);
+            assert_eq!(session.terminal.scrollbar().unwrap().offset, expected_row);
+        }
+    }
+
+    #[test]
+    fn rebuilt_history_is_reported_once_without_a_scrolled_up_reader() {
+        let state = NativeTerminalSurfaceHostState::default();
+        state
+            .attach_test_session_for_liveness("history-event", 1, Some(1))
+            .unwrap();
+        let handle = state.test_session("history-event");
+        let mut session = handle.lock();
+        let take_rebuilt = |session: &mut NativeTerminalSession, sequence, data: &[u8]| {
+            let batch = [(sequence, bytes::Bytes::copy_from_slice(data))];
+            feed_output_batch(session, "history-event", &batch);
+            take_native_terminal_events(session, "history-event")
+                .into_iter()
+                .filter(|event| matches!(event, NativeTerminalEvent::HistoryRebuilt(_)))
+                .collect::<Vec<_>>()
+        };
+        assert!(take_rebuilt(&mut session, 2, b"live").is_empty());
+        let marker = crate::terminal::paired_daemon::HISTORY_REBUILT;
+        assert_eq!(
+            take_rebuilt(&mut session, 3, marker),
+            [NativeTerminalEvent::HistoryRebuilt(
+                NativeTerminalHistoryRebuiltPayload {
+                    session_id: "history-event".into(),
+                }
+            )]
+        );
+        assert!(take_rebuilt(&mut session, 4, b"more").is_empty());
     }
 
     #[test]

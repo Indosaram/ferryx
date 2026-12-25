@@ -61,3 +61,32 @@ it("names its bot on every desktop command of that bot's sources", async () => {
   expect(calls.length).toBeGreaterThanOrEqual(4);
   expect(calls.filter(([, args]) => (args as { supervisorId?: string } | undefined)?.supervisorId !== "work")).toEqual([]);
 });
+
+// A poll that left before the write would answer with the state from before it.
+it("reads a remote bot again after a write even while an older read is under way", async () => {
+  const reads: ((value: unknown) => void)[] = [];
+  invoke.mockImplementation((command: string) =>
+    command === "cmd_supervisor_panel" ? new Promise((resolve) => reads.push(resolve)) : Promise.resolve({}),
+  );
+  const sources = desktopBotSources("work", "Work", "omarchy");
+  const reloads: Promise<unknown>[] = [];
+  const onChanged = () => void reloads.push(sources.load());
+
+  const poll = sources.load();
+  expect(sources.load()).toBe(poll);
+  expect(reads).toHaveLength(1);
+
+  await sources.actionsFor({ openSession: () => undefined, onChanged }).setPaused(true);
+  expect(reads).toHaveLength(2);
+  await sources.triagePortFor({ onChanged })?.send({ op: "triage", body: {} } as never);
+  expect(reads).toHaveLength(3);
+
+  // The older read ending does not drop the newer one that later polls share.
+  reads[0]({ read: "before the write" });
+  await poll;
+  expect(sources.load()).toBe(reloads[1]);
+  reads[1]({ read: "after the first write" });
+  reads[2]({ read: "after the second write" });
+  await expect(reloads[1]).resolves.toEqual({ read: "after the second write" });
+  await reloads[0];
+});

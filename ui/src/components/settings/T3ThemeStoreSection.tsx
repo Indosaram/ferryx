@@ -77,7 +77,7 @@ export function T3ThemeStoreSection({
       void installT3StoreThemeBackground(theme).then((bgResult) => {
         setInstallingId((current) => (current === theme.id ? null : current));
         if (!bgResult.ok) {
-          setError(`Installed ${theme.name}, but wallpaper download failed: ${bgResult.message}`);
+          setError(`Installed ${theme.name}, but there was a problem with its wallpaper: ${bgResult.message}`);
         }
       });
     }

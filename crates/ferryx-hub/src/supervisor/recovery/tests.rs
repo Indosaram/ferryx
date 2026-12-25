@@ -136,7 +136,10 @@ impl RecoveryEscalations for Cards {
 #[derive(Default, Clone)]
 struct Stream {
     seq: u64,
+    reported_at_ms: Option<i64>,
     fault: Option<HealthKind>,
+    fault_id: Option<String>,
+    fault_at_ms: Option<i64>,
 }
 
 /// The typed fault a scripted report stands for. The fixtures name faults the way an agent's
@@ -193,11 +196,28 @@ impl World {
     }
     /// One typed event of `session`: a fault report when `report` names one, else activity.
     fn push(&self, session: &SessionRef, report: &str) {
-        let fault = typed_fault_of(report, self.now());
+        let now = self.now();
+        let fault = typed_fault_of(report, now);
         let mut streams = self.streams.lock().unwrap();
         let stream = streams.entry(session.clone()).or_default();
         stream.seq += 1;
+        stream.reported_at_ms = Some(now);
+        stream.fault_id = fault.is_some().then(|| format!("turn-{}", stream.seq));
+        stream.fault_at_ms = fault.is_some().then_some(now);
         stream.fault = fault;
+    }
+    /// The daemon publishes `session` again though its agent reported nothing: a lease renewal,
+    /// a repaint or a read mark.
+    fn republish(&self, session: &SessionRef) {
+        let mut streams = self.streams.lock().unwrap();
+        streams.entry(session.clone()).or_default().seq += 1;
+    }
+    /// What the newest report of `session` says of its fault: the id and when it happened.
+    fn name_fault(&self, session: &SessionRef, id: Option<&str>, at_ms: Option<i64>) {
+        let mut streams = self.streams.lock().unwrap();
+        let stream = streams.get_mut(session).unwrap();
+        stream.fault_id = id.map(str::to_owned);
+        stream.fault_at_ms = at_ms;
     }
     fn ops(&self) -> Vec<String> {
         self.ops.lock().unwrap().clone()
@@ -224,9 +244,14 @@ impl World {
         } else {
             session.event_sequence = Some(stream.seq);
         }
+        session.agent_reported_at_ms = stream.reported_at_ms;
+        session.output_at_ms = session.output_at_ms.max(stream.reported_at_ms);
         if session.health.is_none() || stream.fault.is_some() {
             session.health = stream.fault;
+            session.fault_id = stream.fault_id;
+            session.fault_at_ms = stream.fault_at_ms;
         }
+        session.updated_at_ms = self.now();
         session
     }
 }
@@ -298,6 +323,11 @@ fn session(
         state_source: source.to_owned(),
         screen_readable: true,
         event_sequence: None,
+        fault_id: None,
+        fault_at_ms: None,
+        agent_reported_at_ms: None,
+        output_at_ms: Some(changed),
+        screen_working: Some(state == "working"),
         state_since_ms: Some(changed),
         screen_changed_at_ms: Some(changed),
         pending_prompt: None,
@@ -886,6 +916,101 @@ async fn a_session_that_lost_its_baseline_does_not_replay_its_old_fault() {
 }
 
 #[tokio::test]
+async fn a_repaint_or_read_mark_never_makes_an_old_fault_news() {
+    let rig = rig(
+        vec![session("mac-2", "s1", "claude", "idle", "provider", T0)],
+        BAD_GATEWAY,
+    );
+    rig.sched.tick().await;
+    for _ in 0..10 {
+        rig.world.republish(&rig.refs[0]);
+        rig.step(30_000).await;
+    }
+    assert!(rig.world.ops().is_empty(), "{:?}", rig.world.ops());
+    assert!(rig.rows().is_empty(), "{:?}", rig.rows());
+    // The same error from a later turn is a new fault.
+    rig.outbreak(BAD_GATEWAY);
+    rig.step(30_000).await;
+    assert_eq!(rig.rows().len(), 1, "{:?}", rig.rows());
+}
+
+/// `claude --resume` on a conversation that failed before, in a pane opened while the hub runs.
+/// An older peer cannot say when its turn failed, and its fault is not acted on either.
+#[tokio::test]
+async fn a_failure_from_before_the_session_started_is_never_resumed() {
+    for id in [Some("old-turn"), None] {
+        let rig = rig(Vec::new(), "");
+        rig.sched.tick().await;
+        let reopened = session("naver", "q1", "claude", "idle", "provider", T0 + 5_000);
+        let r = reopened.session_ref.clone();
+        rig.world.push(&r, BAD_GATEWAY);
+        rig.world.name_fault(&r, id, None);
+        rig.fleet.0.lock().unwrap().push(reopened);
+        for _ in 0..10 {
+            rig.step(30_000).await;
+            rig.world.republish(&r);
+        }
+        assert!(rig.world.ops().is_empty(), "{id:?}: {:?}", rig.world.ops());
+        assert!(rig.rows().is_empty(), "{id:?}: {:?}", rig.rows());
+        // A turn it runs itself and that fails is news.
+        rig.world.push(&r, BAD_GATEWAY);
+        rig.step(30_000).await;
+        assert_eq!(rig.rows().len(), 1, "{id:?}: {:?}", rig.rows());
+    }
+}
+
+/// A fault from before the baseline whose id is readable only later: the transcript could not be
+/// read at first, or the session's host was upgraded while the hub ran.
+#[tokio::test]
+async fn an_old_fault_that_gains_its_id_later_is_not_news() {
+    for (report, at_ms) in [("done", Some(T0 - 1)), (BAD_GATEWAY, None)] {
+        let rig = rig(
+            vec![session("mac-2", "s1", "claude", "idle", "provider", T0 - 1)],
+            report,
+        );
+        let r = &rig.refs[0];
+        rig.world.name_fault(r, None, None);
+        rig.sched.tick().await;
+        rig.world.push(r, BAD_GATEWAY);
+        rig.world.name_fault(r, Some("old-turn"), at_ms);
+        for _ in 0..10 {
+            rig.step(30_000).await;
+            rig.world.republish(r);
+        }
+        assert!(
+            rig.world.ops().is_empty(),
+            "{report}: {:?}",
+            rig.world.ops()
+        );
+        assert!(rig.rows().is_empty(), "{report}: {:?}", rig.rows());
+    }
+}
+
+#[tokio::test]
+async fn a_resume_that_only_repaints_is_silence_not_recovery() {
+    for fault in [BAD_GATEWAY, "Usage limit reached. Try again in 1 minutes"] {
+        let rig = rig(
+            vec![session("mac-2", "s1", "claude", "idle", "provider", T0)],
+            fault,
+        );
+        rig.world.mute.store(true, Ordering::SeqCst);
+        rig.sched.tick().await;
+        rig.outbreak(fault);
+        rig.sched.tick().await;
+        rig.step(61_000).await;
+        assert_eq!(rig.world.ops().len(), 1, "{fault}: resumed once");
+        for _ in 0..3 {
+            rig.world.republish(&rig.refs[0]);
+            rig.step(31_000).await;
+        }
+        let rows = rig.rows();
+        assert_eq!(rows.len(), 1, "{fault}: {rows:?}");
+        assert!(rows[0].live, "{fault}: {rows:?}");
+        assert_eq!(rows[0].kind, ActionKind::Retried, "{fault}: {rows:?}");
+    }
+}
+
+#[tokio::test]
 async fn thirty_seconds_of_silence_after_a_resume_does_not_close_the_outage() {
     let rig = rig(
         vec![session("mac-2", "s1", "claude", "working", "provider", T0)],
@@ -927,6 +1052,77 @@ fn provider_working(state_since: i64) -> FleetSession {
 async fn quiet_until_stalled(rig: &Rig) {
     rig.sched.tick().await;
     rig.step(5 * MIN).await;
+}
+
+#[tokio::test]
+async fn lease_renewals_do_not_hide_a_stall() {
+    let rig = rig(vec![provider_working(T0 - 10 * MIN)], "thinking...");
+    rig.sched.tick().await;
+    for _ in 0..9 {
+        rig.world.republish(&rig.refs[0]);
+        rig.step(30_000).await;
+    }
+    assert!(rig.world.ops().is_empty(), "{:?}", rig.world.ops());
+    rig.world.republish(&rig.refs[0]);
+    rig.step(30_000).await;
+    assert_eq!(rig.world.ops().len(), 2, "{:?}", rig.world.ops());
+}
+
+#[tokio::test]
+async fn a_long_tool_call_that_still_prints_is_no_stall() {
+    let rig = rig(vec![provider_working(T0 - 10 * MIN)], "running a build");
+    rig.sched.tick().await;
+    for _ in 0..40 {
+        let now = rig.clock.0.load(Ordering::SeqCst);
+        rig.fleet.0.lock().unwrap()[0].output_at_ms = Some(now);
+        rig.step(30_000).await;
+    }
+    assert!(rig.world.ops().is_empty(), "{:?}", rig.world.ops());
+    // The output stops too: now it is a stall.
+    rig.step(5 * MIN).await;
+    assert_eq!(rig.world.ops().len(), 2, "{:?}", rig.world.ops());
+}
+
+/// Claude reports no end for a turn the owner interrupts with Esc: its last report stays
+/// `working` while the screen shows no running turn. An older peer says nothing of either sign.
+#[tokio::test]
+async fn a_quiet_session_not_known_to_run_a_turn_is_never_restarted() {
+    let mut interrupted = provider_working(T0 - 10 * MIN);
+    interrupted.screen_working = Some(false);
+    let mut unread = provider_working(T0 - 10 * MIN);
+    unread.screen_working = None;
+    for quiet in [interrupted, unread] {
+        let rig = rig(vec![quiet], "thinking...");
+        rig.sched.tick().await;
+        for _ in 0..40 {
+            rig.world.republish(&rig.refs[0]);
+            rig.step(30_000).await;
+        }
+        assert!(rig.world.ops().is_empty(), "{:?}", rig.world.ops());
+        assert!(rig.rows().is_empty(), "{:?}", rig.rows());
+        // Once the screen shows the turn, the quiet time counts from then on.
+        rig.fleet.0.lock().unwrap()[0].screen_working = Some(true);
+        rig.step(30_000).await;
+        assert!(rig.world.ops().is_empty(), "{:?}", rig.world.ops());
+        rig.step(5 * MIN).await;
+        assert_eq!(rig.world.ops().len(), 2, "{:?}", rig.world.ops());
+    }
+}
+
+#[tokio::test]
+async fn a_session_whose_output_time_is_unknown_is_never_restarted() {
+    let mut quiet = provider_working(T0 - 10 * MIN);
+    quiet.output_at_ms = None;
+    let rig = rig(vec![quiet], "thinking...");
+    // Its agent never reported through a daemon that keeps the time.
+    let mut streams = rig.world.streams.lock().unwrap();
+    streams.get_mut(&rig.refs[0]).unwrap().reported_at_ms = None;
+    drop(streams);
+    rig.sched.tick().await;
+    for _ in 0..40 {
+        rig.step(30_000).await;
+    }
+    assert!(rig.world.ops().is_empty(), "{:?}", rig.world.ops());
 }
 
 #[tokio::test]
@@ -1533,7 +1729,11 @@ async fn the_stop_answer_interrupts_each_session_once_and_leaves_them_alone() {
     for s in rig.fleet.0.lock().unwrap().iter_mut() {
         s.state = "idle".into();
     }
+    // Opening or resizing a stopped pane publishes it again, its last error unchanged.
     for _ in 0..10 {
+        for r in &rig.refs {
+            rig.world.republish(r);
+        }
         rig.step(30_000).await;
     }
     assert_eq!(

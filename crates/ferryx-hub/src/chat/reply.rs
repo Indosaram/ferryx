@@ -164,14 +164,17 @@ async fn owner_address(
 }
 
 /// Sends row `id` to `session` from now on. Nothing of it was posted yet, so it is cut into
-/// messages again.
+/// messages again. Buttons are written in one platform's own format, so a row that moves to
+/// another platform goes as its text alone.
 async fn readdress(pool: &SqlitePool, id: i64, session: &SessionKey) -> Result<()> {
     sqlx::query(
         "UPDATE chat_outbox SET rerouted_from = COALESCE(rerouted_from, session_key),
-            session_key = ?, platform = ?, send_chunks_json = NULL, send_next_at = NULL
+            session_key = ?, platform = ?, send_chunks_json = NULL, send_next_at = NULL,
+            blocks_json = CASE WHEN platform = ? COLLATE NOCASE THEN blocks_json END
           WHERE id = ? AND delivered_at IS NULL AND send_chunks_done = 0",
     )
     .bind(session.storage_key())
+    .bind(&session.platform)
     .bind(&session.platform)
     .bind(id)
     .execute(pool)
@@ -327,16 +330,15 @@ pub async fn deliver_stored_posted(
     if !crate::holder::is_holder_now() {
         return Ok(None);
     }
-    let session = match (chat_address(key), SessionKey::from_storage_key(key)) {
-        (Some(session), _) => session,
-        (None, parsed) => match (owner_address(pool, None).await?, parsed) {
-            (Some(owner), _) => {
-                readdress(pool, id, &owner).await?;
-                owner
-            }
-            (None, Ok(session)) => session,
-            (None, Err(_)) => return Ok(None),
-        },
+    let session = match chat_address(key) {
+        Some(session) => session,
+        None => {
+            let Some(owner) = owner_address(pool, None).await? else {
+                return Ok(None);
+            };
+            readdress(pool, id, &owner).await?;
+            owner
+        }
     };
     let Some(claim) = claim_send(pool, id).await? else {
         return Ok(None);
@@ -877,6 +879,53 @@ mod tests {
         assert!(pending(&pool).await.unwrap().is_empty());
     }
 
+    /// Slack blocks and Telegram keyboard rows are different formats: a row keeps them only
+    /// while it stays on the platform they were written for.
+    #[tokio::test]
+    async fn a_readdressed_row_keeps_its_buttons_only_on_the_same_platform() {
+        let pool = crate::storage::memory().await.unwrap();
+        let on = |platform: &str, channel: &str| {
+            SessionKey::new(platform, None::<String>, channel, None::<String>, "owner")
+        };
+        let slack_card = r#"[{"type":"actions","elements":[]}]"#;
+        let telegram_card = r#"[[{"text":"Yes","callback_data":"a"}]]"#;
+        for (from, to, card, kept) in [
+            ("telegram", "slack", telegram_card, None),
+            ("slack", "telegram", slack_card, None),
+            ("slack", "slack", slack_card, Some(slack_card)),
+            ("telegram", "telegram", telegram_card, Some(telegram_card)),
+        ] {
+            let mut conn = pool.acquire().await.unwrap();
+            let id = enqueue(&mut conn, &on(from, "111"), "approve?", false)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE chat_outbox SET blocks_json = ? WHERE id = ?")
+                .bind(card)
+                .bind(id)
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            drop(conn);
+            readdress(&pool, id, &on(to, "222")).await.unwrap();
+            let row: (String, String, Option<String>) = sqlx::query_as(
+                "SELECT session_key, platform, blocks_json FROM chat_outbox WHERE id = ?",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                row,
+                (
+                    on(to, "222").storage_key(),
+                    to.to_owned(),
+                    kept.map(str::to_owned)
+                ),
+                "{from} to {to}"
+            );
+        }
+    }
+
     struct Counting(std::sync::atomic::AtomicUsize);
 
     #[async_trait::async_trait]
@@ -915,6 +964,35 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(flushed, 1);
+        assert_eq!(transport.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(pending(&pool).await.unwrap().is_empty());
+    }
+
+    /// A notice queued before an owner is configured carries the placeholder channel. It is not
+    /// tried there; it waits and goes out once the owner's chat is known.
+    #[tokio::test]
+    async fn a_notice_without_an_owner_waits_until_one_is_configured() {
+        let pool = crate::storage::memory().await.unwrap();
+        let unset = SessionKey::new(
+            "slack",
+            None::<String>,
+            UNADDRESSED,
+            None::<String>,
+            UNADDRESSED,
+        );
+        let owner = SessionKey::new("slack", None::<String>, "U1", None::<String>, "U1");
+        let transport = Arc::new(Counting(std::sync::atomic::AtomicUsize::new(0)));
+        with_transport(transport.clone(), async {
+            let posted = queue_and_post(&pool, &unset, "needs you").await.unwrap();
+            assert!(posted.is_none());
+            assert_eq!(transport.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(pending(&pool).await.unwrap().len(), 1, "still queued");
+            note_owner_address(&pool, &owner.storage_key())
+                .await
+                .unwrap();
+            assert_eq!(flush_pending(&pool).await.unwrap(), 1);
+        })
+        .await;
         assert_eq!(transport.0.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(pending(&pool).await.unwrap().is_empty());
     }

@@ -13,7 +13,13 @@ import {
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn<(cmd: string, args?: any) => Promise<any>>(async () => undefined),
   openContextMenu: vi.fn<typeof import("../lib/contextMenu").openContextMenu>(async () => () => undefined),
+  isMac: null as boolean | null,
 }));
+
+vi.mock("../lib/shortcuts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../lib/shortcuts")>();
+  return { ...actual, isMacShortcutPlatform: () => mocks.isMac ?? actual.isMacShortcutPlatform() };
+});
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (cmd: string, args?: any) => mocks.invoke(cmd, args),
@@ -71,6 +77,7 @@ function makeSession(id = "sess-ctx", backendSessionId = "backend-ctx"): Termina
 describe("NativeTerminalPane context menu", () => {
   beforeEach(() => {
     localStorage.clear();
+    mocks.isMac = null;
     mocks.invoke.mockReset();
     mocks.openContextMenu.mockReset();
     mocks.openContextMenu.mockResolvedValue(() => undefined);
@@ -280,6 +287,66 @@ describe("NativeTerminalPane context menu", () => {
       fireEvent.pointerDown(surface, { button: 2, pointerId: 1, clientX: 20, clientY: 20 });
       fireEvent.pointerUp(window, { button: 2, pointerId: 1, clientX: 20, clientY: 20 });
       fireEvent.contextMenu(surface, { clientX: 20, clientY: 20, shiftKey: false });
+    });
+
+    await waitFor(() => {
+      const mouseCalls = mocks.invoke.mock.calls
+        .filter(([cmd]) => cmd === "cmd_native_terminal_mouse")
+        .map(([, args]) => ({ action: args.event.action, button: args.event.button }));
+      expect(mouseCalls).toEqual([
+        { action: "Press", button: "Right" },
+        { action: "Release", button: "Right" },
+      ]);
+    });
+    expect(mocks.openContextMenu).not.toHaveBeenCalled();
+  });
+
+  it("keeps the selection for the menu on a macOS Ctrl+click", async () => {
+    mocks.isMac = true;
+    let hasSelection = true;
+    mocks.invoke.mockImplementation(async (cmd: string, args?: any) => {
+      // The host replaces the selection on every left press it receives.
+      if (cmd === "cmd_native_terminal_mouse" && args.event.button === "Left") hasSelection = false;
+      if (cmd === "cmd_native_terminal_context_probe") {
+        return { hasSelection, mouseTrackingEnabled: false, hyperlink: null };
+      }
+      return undefined;
+    });
+    const { container } = render(
+      <NativeTerminalPane sessionId="sess-ctx" session={makeSession()} active />,
+    );
+    const surface = container.firstElementChild as HTMLElement;
+
+    await act(async () => {
+      fireEvent.pointerDown(surface, { button: 0, ctrlKey: true, pointerId: 1, clientX: 20, clientY: 20 });
+    });
+    await act(async () => {
+      fireEvent.contextMenu(surface, { button: 0, ctrlKey: true, clientX: 20, clientY: 20 });
+    });
+
+    await waitFor(() => expect(mocks.openContextMenu).toHaveBeenCalledTimes(1));
+    const items = mocks.openContextMenu.mock.calls[0][1].filter((entry) => entry.kind === "item");
+    expect(items.find((item) => item.id === "copy")?.enabled).toBe(true);
+    expect(mocks.invoke.mock.calls.filter(([cmd]) => cmd === "cmd_native_terminal_mouse")).toHaveLength(0);
+  });
+
+  it("sends a macOS Ctrl+click to mouse-tracking TUIs as one right click", async () => {
+    mocks.isMac = true;
+    setSessionMouseTracking("backend-ctx", true);
+    mocks.invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "cmd_native_terminal_context_probe") {
+        return { hasSelection: false, mouseTrackingEnabled: true, hyperlink: null };
+      }
+      return undefined;
+    });
+    const { container } = render(
+      <NativeTerminalPane sessionId="sess-ctx" session={makeSession()} active />,
+    );
+    const surface = container.firstElementChild as HTMLElement;
+
+    await act(async () => {
+      fireEvent.pointerDown(surface, { button: 0, ctrlKey: true, pointerId: 1, clientX: 20, clientY: 20 });
+      fireEvent.contextMenu(surface, { button: 0, ctrlKey: true, clientX: 20, clientY: 20 });
     });
 
     await waitFor(() => {

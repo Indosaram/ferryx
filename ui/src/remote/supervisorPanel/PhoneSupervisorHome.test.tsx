@@ -18,6 +18,9 @@ vi.mock("../../components/supervisorChat/SupervisorChatSurface", () => ({
     return (
       <div data-testid="chat-surface" data-thread={props.threadId ?? ""} data-variant={props.variant}>
         {props.headerActions}
+        {/* The phone tests read the feed from the props. */}
+        {props.variant === "desktop" ? props.banner : null}
+        {props.variant === "desktop" ? props.feed?.map((entry) => <div key={entry.key}>{entry.node}</div>) : null}
       </div>
     );
   },
@@ -304,11 +307,11 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
     expect(onSelectTab).toHaveBeenCalledWith("worktrees");
   });
 
-  it("shows only the supervisor chat on home, docks decisions in the shelf, hides double header in a thread, and forwards revoked", async () => {
+  it("shows only the supervisor chat on home, docks decisions in the shelf, and hides double header in a thread", async () => {
     const holder = fakeMachine("mach-holder", "Studio", {
       "GET /api/v1/supervisor/chat/threads/thr-123": () => json(200, { thread: THREAD, turns: [], children: [] }),
     });
-    renderHome({ chat: chatInputs([holder], "mach-holder"), chatThreadId: "thr-123", revoked: true });
+    renderHome({ chat: chatInputs([holder], "mach-holder"), chatThreadId: "thr-123" });
     const panel = screen.getByTestId("phone-chat-panel");
     expect(panel).toHaveAttribute("data-variant", "phone");
     expect(within(panel).getByTestId("chat-surface")).toHaveAttribute("data-thread", "thr-123");
@@ -318,7 +321,6 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
     // Pending decisions route to DockedDecisionShelf (decisionItems), never into the scrollable feed.
     expect(lastSurface()?.decisionItems).toHaveLength(2);
     expect((lastSurface()?.feed ?? []).some((entry) => entry.key.startsWith("decision:"))).toBe(false);
-    expect(lastSurface()?.revoked).toBe(true);
     for (const button of within(panel).getAllByRole("button")) {
       expect(button.className).toMatch(/min-h-11/);
     }
@@ -328,6 +330,16 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
     // Returning to the thread list restores PhoneHomeHeader cleanly.
     act(() => lastSurface()?.onThreadChange?.(null));
     expect(screen.getByTestId("phone-home-header")).toBeInTheDocument();
+  });
+
+  it("names the computers it does not supervise as a supervisor message", () => {
+    renderHome({
+      state: { kind: "ready", snapshot: { ...panelSnapshotFixture, unsupervisedHosts: ["Lab"] } },
+      chat: chatInputs([fakeMachine("mach-holder", "Studio", {})], "mach-holder"),
+    });
+    const entry = lastSurface()?.feed?.find((item) => item.key === "notice:unsupervised");
+    render(<>{entry?.node}</>);
+    expect(screen.getByTestId("supervisor-notice")).toHaveTextContent("Lab");
   });
 
   it("tells a panel read error as a supervisor message with Try again when the chat owns the screen", () => {
@@ -358,7 +370,6 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
         actions={actionsMock()}
         chat={chatInputs([fakeMachine("mach-holder", "Studio", {})], "mach-holder")}
         chatThreadId="thr-9"
-        revoked
       />,
     );
     const panel = screen.getByTestId("phone-chat-panel");
@@ -369,7 +380,60 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
     expect(screen.queryByRole("textbox", { name: "Tell the supervisor anything" })).toBeNull();
     expect(screen.queryByTestId("phone-chat-open-memory")).toBeNull();
     expect(lastSurface()?.decisionItems).toHaveLength(2);
-    expect(lastSurface()?.revoked).toBe(true);
+  });
+
+  it("names the computers it does not supervise in the wide chat", () => {
+    render(
+      <WidePanel
+        state={{ kind: "ready", snapshot: { ...panelSnapshotFixture, unsupervisedHosts: ["Lab"] } }}
+        now={NOW}
+        actions={actionsMock()}
+        chat={chatInputs([fakeMachine("mach-holder", "Studio", {})], "mach-holder")}
+      />,
+    );
+    expect(within(screen.getByTestId("chat-surface")).getByTestId("unsupervised-notice")).toHaveTextContent("Lab");
+  });
+
+  it("shows what waits, stops, undoes, pauses and resumes from the wide chat", async () => {
+    const actions = actionsMock({ undo: vi.fn(async () => ({ ok: false, stale: false, message: "It was already reopened." }) as const) });
+    const wide = (paused: boolean) => (
+      <WidePanel
+        state={{
+          kind: "ready",
+          snapshot: {
+            ...panelSnapshotFixture,
+            paused,
+            decisions: [],
+            sessions: panelSnapshotFixture.sessions.map((session) =>
+              session.sessionRef === "mac:relay" ? { ...session, pendingPrompt: null } : session,
+            ),
+          },
+        }}
+        now={NOW}
+        actions={actions}
+        chat={chatInputs([fakeMachine("mach-holder", "Studio", {})], "mach-holder")}
+      />
+    );
+    const view = render(wide(false));
+    const waiting = screen.getByRole("article", { name: "Fix relay reconnect is waiting" });
+    fireEvent.click(within(waiting).getByRole("button", { name: "Open Fix relay reconnect terminal" }));
+    expect(actions.openSession).toHaveBeenCalledWith("mac:relay");
+
+    fireEvent.click(screen.getByRole("button", { name: "Stop Windows installer tests" }));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Stop Windows installer tests now" })));
+    await waitFor(() => expect(actions.stop).toHaveBeenCalledWith("win:wintests"));
+
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: /^Undo/ })));
+    expect(actions.undo).toHaveBeenCalledWith(4);
+    expect(screen.getByTestId("supervisor-panel-error")).toHaveTextContent("It was already reopened.");
+
+    expect(screen.queryByRole("button", { name: "Resume" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "More supervisor actions" }));
+    await act(async () => fireEvent.click(screen.getByRole("menuitem", { name: "Pause supervisor" })));
+    expect(actions.setPaused).toHaveBeenLastCalledWith(true);
+    view.rerender(wide(true));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Resume" })));
+    expect(actions.setPaused).toHaveBeenLastCalledWith(false);
   });
 
   it("keeps the setup card in WidePanel when setupRequired is true even with chat configured", () => {

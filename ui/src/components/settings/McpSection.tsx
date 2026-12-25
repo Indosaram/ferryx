@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertTriangle, Check, Copy, Plug, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
+import { AlertTriangle, Check, Copy, Eye, EyeOff, Plug, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
 
 import { copyTextToClipboard } from "../../lib/clipboard";
 import { MCP_UI_SETTINGS_STORAGE_KEY } from "../../lib/storageKeys";
@@ -114,6 +114,7 @@ export function McpSection() {
   const [warning, setWarning] = useState<string | null>(null);
   const [copyFeedback, setCopyFeedback] = useState<{ target: "token" | "snippet"; ok: boolean; message: string } | null>(null);
   const [snippetTab, setSnippetTab] = useState<SnippetClient>(() => readStoredSnippetTab());
+  const [showSnippetToken, setShowSnippetToken] = useState(false);
   const mountedRef = useRef(true);
   const requestIdRef = useRef(0);
   const rotateButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -282,6 +283,9 @@ export function McpSection() {
         ? snippets.codex
         : snippets.cursor
     : "";
+  // The `<...>` placeholder a server without a token yields is not a secret.
+  const maskedSnippet = activeSnippet.replace(/(Bearer )[^"\s<]+/g, "$1••••••••");
+  const snippetHasToken = maskedSnippet !== activeSnippet;
 
   const isRunning = Boolean(status?.running);
   const endpointUrl = status?.endpointUrl ?? snippets?.endpointUrl ?? `http://127.0.0.1:${status?.port ?? 3847}/mcp`;
@@ -442,20 +446,28 @@ export function McpSection() {
         title="Client Setup Snippets"
         description="Paste the configuration below into your MCP client."
         action={
-          <MicroButton
-            variant="outline"
-            disabled={!activeSnippet}
-            onClick={() => {
-              void handleCopy("snippet", activeSnippet);
-            }}
-          >
-            {copyFeedback?.target === "snippet" && copyFeedback.ok ? (
-              <Check className="mr-1.5 size-3.5 text-status-success" />
-            ) : (
-              <Copy className="mr-1.5 size-3.5" />
-            )}
-            Copy snippet
-          </MicroButton>
+          <>
+            {snippetHasToken ? (
+              <MicroButton variant="outline" onClick={() => setShowSnippetToken((shown) => !shown)}>
+                {showSnippetToken ? <EyeOff className="mr-1.5 size-3.5" /> : <Eye className="mr-1.5 size-3.5" />}
+                {showSnippetToken ? "Hide token" : "Show token"}
+              </MicroButton>
+            ) : null}
+            <MicroButton
+              variant="outline"
+              disabled={!activeSnippet}
+              onClick={() => {
+                void handleCopy("snippet", activeSnippet);
+              }}
+            >
+              {copyFeedback?.target === "snippet" && copyFeedback.ok ? (
+                <Check className="mr-1.5 size-3.5 text-status-success" />
+              ) : (
+                <Copy className="mr-1.5 size-3.5" />
+              )}
+              Copy snippet
+            </MicroButton>
+          </>
         }
         bare
       >
@@ -480,7 +492,7 @@ export function McpSection() {
             data-testid="mcp-snippet-code"
             className="selectable overflow-x-auto rounded-md border border-border bg-background p-3 font-mono text-[13px] leading-5 text-foreground"
           >
-            {activeSnippet || "Enable the MCP server in the desktop app to generate a client snippet."}
+            {(showSnippetToken ? activeSnippet : maskedSnippet) || "Enable the MCP server in the desktop app to generate a client snippet."}
           </pre>
         </Card>
       </SettingsGroup>

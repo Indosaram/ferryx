@@ -51,6 +51,8 @@ export function startParkedRemoteRecovery(options: ParkedRemoteRecoveryOptions):
   const pairedRetryIntervalMs = options.pairedRetryIntervalMs ?? PARKED_PAIRED_RETRY_INTERVAL_MS;
   const currentProjects = () => options.listProjects?.() ?? options.projects ?? [];
   let stopped = false;
+  let syncingSsh = false;
+  let sshResyncRequested = false;
 
   const isSessionStillRecoverable = (workspaceId: string, sessionId: string): boolean => {
     if (stopped || disposedWorkspaces.has(workspaceId) || options.isMounted(workspaceId)) return false;
@@ -116,7 +118,7 @@ export function startParkedRemoteRecovery(options: ParkedRemoteRecoveryOptions):
     disposers.set(sessionId, dispose);
   };
 
-  const syncSshWorkspaces = () => {
+  const syncSshWorkspacesOnce = () => {
     if (stopped) return;
     const activeRemoteIds = new Set<string>();
     for (const project of currentProjects()) {
@@ -160,6 +162,25 @@ export function startParkedRemoteRecovery(options: ParkedRemoteRecoveryOptions):
       stop();
       sshStops.delete(workspaceId);
       sshSessionKeys.delete(workspaceId);
+    }
+  };
+
+  // `startSsh` can change the project's snapshot before it returns its stop function, which notifies
+  // the subscription below. Such a nested sync would not see the recovery being started and would
+  // start a second one that nothing can stop, so it runs after the current pass instead.
+  const syncSshWorkspaces = () => {
+    if (syncingSsh) {
+      sshResyncRequested = true;
+      return;
+    }
+    syncingSsh = true;
+    try {
+      do {
+        sshResyncRequested = false;
+        syncSshWorkspacesOnce();
+      } while (sshResyncRequested);
+    } finally {
+      syncingSsh = false;
     }
   };
 

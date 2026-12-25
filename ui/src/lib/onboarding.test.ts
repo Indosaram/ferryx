@@ -430,6 +430,19 @@ describe("visiblePermissionKeys", () => {
     ]);
   });
 
+  it("returns empty array on macOS when the daemon's permissions could not be checked", () => {
+    const unchecked = { status: "unknown", granted: false, canRequest: false } as const;
+    expect(
+      visiblePermissionKeys({
+        ...macosAllGrantedStatus,
+        allGranted: false,
+        daemonTccSource: "daemon_unavailable",
+        fullDiskAccess: { ...macosAllGrantedStatus.fullDiskAccess, ...unchecked },
+        accessibility: { ...macosAllGrantedStatus.accessibility, ...unchecked },
+      }),
+    ).toEqual([]);
+  });
+
   it("returns empty array on Windows when notifications are non-authoritative unknown", () => {
     expect(visiblePermissionKeys(windowsPermissionsStatus)).toEqual([]);
   });

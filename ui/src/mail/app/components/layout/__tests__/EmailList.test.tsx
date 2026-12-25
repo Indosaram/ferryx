@@ -200,6 +200,49 @@ describe("EmailList", () => {
     });
   });
 
+  it.each([
+    ["scrolls to it after the keyboard", false],
+    ["leaves the list where it is after a click", true],
+  ])("keeps focus on a mail that Pin moves to another Smart inbox section and %s", async (_name, pointer) => {
+    render(
+      <EmailList
+        emails={[createMockEmail({ id: "e1", subject: "Pin me" }), createMockEmail({ id: "e2", subject: "Other" })]}
+        selectedEmailId={null}
+        onSelectEmail={vi.fn()}
+        onToggleStar={vi.fn()}
+        onPin={vi.fn().mockResolvedValue(undefined)}
+        loading={false}
+        isInboxView
+      />,
+      { wrapper: TestProviders },
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Smart" }));
+    const rowOf = (subject: string) => screen.getByText(subject).closest<HTMLElement>('[role="row"]')!;
+    const oldRow = rowOf("Pin me");
+    oldRow.focus();
+    const use = (element: HTMLElement) => (pointer ? fireEvent.pointerDown(element) : fireEvent.keyDown(element, { key: "Enter" }));
+    if (pointer) use(oldRow);
+    fireEvent.contextMenu(oldRow, pointer ? { clientX: 40, clientY: 40 } : { clientX: 0, clientY: 0 });
+    const pin = await screen.findByRole("menuitem", { name: "Pin" });
+    use(pin);
+    const staysPut = new Map<HTMLElement, boolean>();
+    const focus = HTMLElement.prototype.focus;
+    const spy = vi.spyOn(HTMLElement.prototype, "focus").mockImplementation(function (this: HTMLElement, options?: FocusOptions) {
+      staysPut.set(this, options?.preventScroll ?? false);
+      focus.call(this, options);
+    });
+    try {
+      fireEvent.click(pin);
+      await waitFor(() => expect(rowOf("Pin me").closest("[data-smart-section]")).toHaveAttribute("data-smart-section", "pinned"));
+    } finally {
+      spy.mockRestore();
+    }
+    expect(oldRow).not.toBeInTheDocument();
+    expect(rowOf("Pin me")).toHaveFocus();
+    expect(staysPut.get(rowOf("Pin me"))).toBe(pointer);
+    fireEvent.click(screen.getByRole("button", { name: "Classic" }));
+  });
+
   it("shows unpinned state immediately after clicking an active pin", async () => {
     const onPin = vi.fn().mockResolvedValue(undefined);
     const emails = [createMockEmail({ id: "e1", subject: "Unpin me", from_name: "Alice" })];

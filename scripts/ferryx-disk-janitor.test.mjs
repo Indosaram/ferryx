@@ -475,3 +475,36 @@ test("the dev and pre-rename daemon socket directories in /tmp are never candida
   expect(r.code).toBe(0);
   expect(dirs.map(existsSync)).toEqual([true, true, true]);
 });
+
+test("an idle clean worktree with a checked-out submodule is removed, one with local files is kept", async () => {
+  const env = setupJanitorEnv("submodule-wt");
+  const git = (cwd, ...args) => {
+    const r = Bun.spawnSync(["git", "-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "protocol.file.allow=always", ...args]);
+    if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr}`);
+  };
+  const module = join(env.root, "module");
+  const origin = join(env.root, "origin.git");
+  mkdirSync(module);
+  git(module, "init", "-q");
+  writeFileSync(join(module, "file"), "one");
+  git(module, "add", "file");
+  git(module, "commit", "-qm", "module");
+  git(env.root, "init", "-q", "--bare", origin);
+  git(env.canonical, "init", "-q", "-b", "main");
+  git(env.canonical, "submodule", "add", "-q", module, "vendor/module");
+  git(env.canonical, "commit", "-qm", "canonical");
+  git(env.canonical, "remote", "add", "origin", origin);
+  git(env.canonical, "push", "-q", "origin", "main");
+  const [clean, untracked, inModule] = ["clean", "untracked", "in-module"].map(name => {
+    const wt = join(env.wtRoot, name);
+    git(env.canonical, "worktree", "add", "-q", "--detach", wt);
+    git(wt, "submodule", "update", "-q", "--init");
+    return wt;
+  });
+  writeFileSync(join(untracked, "notes"), "mine");
+  writeFileSync(join(inModule, "vendor/module/notes"), "mine");
+
+  const r = await runJanitor(env, { FERRYX_JANITOR_WORKTREE_MIN: "0", FERRYX_JANITOR_TMP_DIR: join(env.root, "tmp"), DRY_RUN: "0" });
+  expect(r.code).toBe(0);
+  expect([clean, untracked, inModule].map(wt => existsSync(wt))).toEqual([false, true, true]);
+});

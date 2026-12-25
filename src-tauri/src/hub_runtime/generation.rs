@@ -289,21 +289,24 @@ pub(super) fn spawn_lane_oversight(
     ))
 }
 
-/// Forwards the generation's goal-change announcements ([`ferryx_hub::supervisor::changes`]) to
-/// the desktop and phone Supervisor views as `supervisor_changed {goalId}`, so a goal the
-/// dispatcher, a worker receipt or the wake scheduler moved is refetched without an owner
-/// action. A lagged forwarder sends one `{lagged: true}` change: the views refetch everything.
+/// Forwards the generation's change announcements ([`ferryx_hub::supervisor::changes`]) to the
+/// desktop and phone Supervisor views as `supervisor_changed {goalId}`, so a goal the dispatcher,
+/// a worker receipt or the wake scheduler moved is refetched without an owner action, and as
+/// `{supervisorConverse}` for an app request the hub answered by running it again. A lagged
+/// forwarder sends one `{lagged: true}` change: the views refetch everything.
 pub(super) fn spawn_supervisor_change_forwarder(
     launch: &HubLaunch,
     supervisor: &ferryx_hub::supervisor::SupervisorRuntime,
 ) -> tokio::task::JoinHandle<()> {
+    use ferryx_hub::supervisor::changes::Change;
     use tokio::sync::broadcast::error::RecvError;
     let state = Arc::clone(launch.server.remote_state());
     let mut changes = supervisor.changes().subscribe();
     ferryx_foundation::task::spawn(ferryx_hub::running_bot::carry(async move {
         loop {
             let payload = match changes.recv().await {
-                Ok(goal_id) => json!({ "goalId": goal_id }),
+                Ok(Change::Goal(goal_id)) => json!({ "goalId": goal_id }),
+                Ok(Change::Converse(request_id)) => json!({ "supervisorConverse": request_id }),
                 Err(RecvError::Lagged(_)) => json!({ "lagged": true }),
                 Err(RecvError::Closed) => break,
             };
@@ -360,18 +363,17 @@ async fn chat_runtime_on_generation_open(
 }
 
 /// Daemon-side delivery callback wired into [`ferryx_hub::http::router_with_cron_deliverer`]
-/// so loopback `POST /api/cron/runs/{run_id}/deliver` routes through [`post_cron_delivery`]
-/// with `ack: None` (so `schedule::run_one_claimed` runs `ack_command` once).
+/// so loopback `POST /api/cron/runs/{run_id}/deliver` routes through [`post_cron_targets`],
+/// which never acknowledges (so `schedule::run_one_claimed` runs `ack_command` once).
 struct DaemonCronDeliverer;
 
 #[async_trait]
 impl ferryx_hub::http::CronDeliverer for DaemonCronDeliverer {
-    async fn deliver(&self, mut item: ferryx_hub::schedule::DueDelivery) -> ferryx_hub::Result<()> {
-        item.ack = None;
-        match post_cron_delivery(&item).await {
-            None => Ok(()),
-            Some(error) => Err(ferryx_hub::HubError::message(error)),
-        }
+    async fn deliver(
+        &self,
+        item: ferryx_hub::schedule::DueDelivery,
+    ) -> Vec<ferryx_hub::schedule::MissedTarget> {
+        post_cron_targets(&item).await
     }
 }
 
@@ -1077,42 +1079,39 @@ async fn assistant_owner_home() -> Option<String> {
 }
 
 pub(super) async fn post_cron_delivery(item: &ferryx_hub::schedule::DueDelivery) -> Option<String> {
-    let mut errors = Vec::new();
+    let missed = post_cron_targets(item).await;
+    if !missed.is_empty() {
+        let errors: Vec<String> = missed.into_iter().map(|miss| miss.error).collect();
+        return Some(errors.join("; "));
+    }
+    let ack = item.ack.as_ref()?;
+    let ran = ferryx_hub::schedule::run_ack(ack).await;
+    ran.err().map(|error| error.to_string())
+}
+
+/// Posts `item` to every target and returns the ones it missed.
+async fn post_cron_targets(
+    item: &ferryx_hub::schedule::DueDelivery,
+) -> Vec<ferryx_hub::schedule::MissedTarget> {
+    use ferryx_hub::schedule::MissedTarget;
+    let mut missed = Vec::new();
     for target in &item.targets {
         let Some(adapter) = ferryx_hub::chat::adapter::adapter_for(&target.platform) else {
-            errors.push(format!(
-                "unconfigured delivery transport: {}",
-                target.platform
-            ));
+            missed.extend(MissedTarget::of(target, Ok(false)));
             continue;
         };
         // A token nobody answered about yet is waited for, not reported as unconfigured.
-        if let Some(reason) = chat_tokens::settle(adapter.id()).await {
-            errors.push(reason);
-            continue;
-        }
-        let posted = adapter
-            .deliver(&target.chat_id, target.thread_id.as_deref(), &item.text)
-            .await;
-        match posted {
-            Ok(true) => {}
-            Ok(false) => errors.push(format!(
-                "unconfigured delivery transport: {}",
-                target.platform
-            )),
-            Err(error) => errors.push(error.to_string()),
-        }
-    }
-    if errors.is_empty() {
-        if let Some(ack) = &item.ack {
-            if let Err(error) = ferryx_hub::schedule::run_ack(ack).await {
-                return Some(error.to_string());
+        let posted = match chat_tokens::settle(adapter.id()).await {
+            Some(reason) => Err(ferryx_hub::HubError::Unsent(reason)),
+            None => {
+                adapter
+                    .deliver(&target.chat_id, target.thread_id.as_deref(), &item.text)
+                    .await
             }
-        }
-        None
-    } else {
-        Some(errors.join("; "))
+        };
+        missed.extend(MissedTarget::of(target, posted));
     }
+    missed
 }
 
 pub(super) fn home_dir() -> std::path::PathBuf {

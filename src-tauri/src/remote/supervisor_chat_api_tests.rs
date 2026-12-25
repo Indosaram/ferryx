@@ -627,9 +627,9 @@ async fn a_malformed_request_is_400_and_runs_nothing() {
     gateway.stop().await;
 }
 
-/// The bounded wait ends well inside the relay's budget for a forwarded send.
+/// The bounded wait ends well inside the budget older relays give a forwarded send.
 #[test]
-fn the_turn_wait_ends_inside_the_relay_budget() {
+fn the_turn_wait_ends_inside_the_budget_of_older_relays() {
     let relay_budget =
         Duration::from_millis(crate::remote::reference_chat::input::REFERENCE_SUBMIT_DEADLINE_MS)
             + Duration::from_secs(15);

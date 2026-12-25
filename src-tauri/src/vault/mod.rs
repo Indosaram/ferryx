@@ -16,7 +16,6 @@ pub mod cli;
 // release binary has no scripted-presence code path.
 #[cfg(test)]
 mod device_sync_ipc_tests;
-mod mcp_on_ready;
 pub mod owner_ipc;
 #[cfg(any(test, feature = "vault-scripted-presence"))]
 pub mod qa_presence;
@@ -26,13 +25,9 @@ pub mod remote_service;
 mod remote_service_tests;
 
 pub use ferryx_vault::{
-    browser_sync_keys, cloud_run_secret, cloud_secrets, device_sync, joiner, joiner_cli, store_lock,
+    browser_sync_keys, cloud_run_secret, cloud_secrets, device_sync, joiner, joiner_cli,
+    mcp_register, store_lock,
 };
-
-pub mod mcp_register {
-    pub use super::mcp_on_ready::auto_register_on_ready;
-    pub use ferryx_vault::mcp_register::*;
-}
 
 pub use broker_host::{
     session_socket, vault_home, VaultBrokerError, VaultBrokerErrorCode, VaultBrokerHost,

@@ -146,6 +146,19 @@ pub struct FleetSession {
     pub screen_readable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_sequence: Option<u64>,
+    /// When the agent running in the session last reported its own state (epoch ms on the
+    /// session's host). A repaint, a lease renewal or a read mark never moves it. Absent while
+    /// the agent has reported nothing, and from older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_reported_at_ms: Option<i64>,
+    /// When the session's terminal last printed anything (epoch ms on the session's host), a
+    /// title or a redrawn spinner included. Absent from older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_at_ms: Option<i64>,
+    /// Whether the session's screen shows a running turn. An agent reports no end for a turn the
+    /// owner interrupts, so its own `working` alone does not prove one. Absent from older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_working: Option<bool>,
     pub state_since_ms: Option<i64>,
     pub screen_changed_at_ms: Option<i64>,
     pub pending_prompt: Option<PendingPrompt>,
@@ -154,6 +167,15 @@ pub struct FleetSession {
     pub stale: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<HealthKind>,
+    /// Which failed turn a `quota` or `upstreamError` in `health` names. The same failure read
+    /// again keeps its id and a later one has another. Absent without one and from older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault_id: Option<String>,
+    /// When that turn failed (epoch ms on the session's host), if the session itself ran it.
+    /// Absent for a failure that was already in a conversation reopened here, for one from
+    /// before the host's daemon started, and from older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention: Option<Attention>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -206,6 +228,8 @@ pub enum Unsupervised {
     HostUnreachable,
     UnknownAgent,
     NoAgentEvents,
+    /// The agent reports its state, but the prompt it waits on is known only from its screen.
+    PromptNotReported,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -492,5 +516,7 @@ pub enum WorkOrigin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TypedReading {
     pub fresh_fault: bool,
+    /// Since when the hub has seen the session's turn run without an agent report or any output:
+    /// the quiet clock a stall is judged on. `None` before the first typed event.
     pub quiet_since_ms: Option<i64>,
 }

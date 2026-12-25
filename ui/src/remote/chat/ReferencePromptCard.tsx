@@ -43,8 +43,11 @@ import { ApprovalActionCard } from "./MobileChatComponents";
 import type { ApprovalExtraOption } from "./messages/approvalMoreOptions";
 import {
   referenceAnswerTextWithAttachments,
+  referenceApprovalRows,
   REFERENCE_PROMPT_STALE_MESSAGE,
   referenceFocusFollowsAnswer,
+  referenceOptionAtNumber,
+  referenceOptionRemembers,
   referencePressOrigin,
   referencePromptErrorIsStale,
   type ReferencePressOrigin,
@@ -118,12 +121,6 @@ function queuedCopy(agent: string, queued: "open" | "collapsed"): string {
     ? `${name} keeps working meanwhile. Answer here; the question holds the terminal's input until it is answered or closed.`
     : `${name} keeps working meanwhile. Answer here; the message box still talks to ${name === "The agent" ? "the agent" : name}.`;
 }
-
-/** An option that turns a one-off answer into a standing permission. */
-const REMEMBERS_CHOICE = /\b(always|don'?t ask again|for this session|remember)\b/i;
-
-/** An option that refuses an approval request, used to pair Decline beside Approve. */
-const DECLINE_CHOICE = /\b(no|deny|decline|reject)\b/i;
 
 const FALLBACK_HINT =
   "This session is waiting, but Ferryx can't read its question. Answer it in the terminal.";
@@ -384,7 +381,7 @@ export function ReferencePromptCard({
             {option.description}
           </span>
         )}
-        {REMEMBERS_CHOICE.test(text) && (
+        {referenceOptionRemembers(text) && (
           <span className="block text-xs text-status-warning">Remembered for later requests</span>
         )}
       </span>
@@ -407,26 +404,14 @@ export function ReferencePromptCard({
   // choices sit first, and any wider options (3+ such as "Always allow" / "Cancel") live inside
   // ApprovalMoreOptionsMenu via `extraOptions` + `onChooseOption`.
   const approvalLayout = (() => {
-    if (
-      prompt.kind !== "approval" ||
-      prompt.multiSelect ||
-      customIndex !== null ||
-      selectableIndices.length < 2
-    ) {
-      return null;
-    }
-    const acceptIndex = selectableIndices[0]!;
-    const declineIndex =
-      selectableIndices.length === 2
-        ? selectableIndices[1]!
-        : (selectableIndices.find(
-            (idx) => idx !== acceptIndex && DECLINE_CHOICE.test(prompt.options[idx]?.label ?? ""),
-          ) ?? selectableIndices[selectableIndices.length - 1]!);
+    const rows = referenceApprovalRows(prompt);
+    if (rows === null) return null;
+    const { acceptIndex, declineIndex } = rows;
     const extraIndices = selectableIndices.filter((idx) => idx !== acceptIndex && idx !== declineIndex);
     const extraOptions: readonly ApprovalExtraOption[] = extraIndices.map((idx) => {
       const option = prompt.options[idx];
       const rawLabel = option?.label ?? `Option ${idx + 1}`;
-      const remembers = REMEMBERS_CHOICE.test(rawLabel);
+      const remembers = referenceOptionRemembers(rawLabel);
       const warning = remembers
         ? (option?.description ? `${option.description} Remembered for later requests.` : "Remembered for later requests.")
         : option?.description ?? undefined;
@@ -447,6 +432,7 @@ export function ReferencePromptCard({
   // the question is answerable. A single-select goes out right away, as t3code's digit
   // shortcut answers it; a multiple choice only toggles. Nothing fires from a text field
   // (type "1" into the answer freely), from an IME-confirming Enter, or under a modifier.
+  // A digit always picks the row that shows it (`referenceOptionAtNumber`).
   useEffect(() => {
     if (
       pending ||
@@ -458,8 +444,10 @@ export function ReferencePromptCard({
       return;
     }
     const handler = (event: KeyboardEvent): void => {
-      const index = decisionShortcutIndex(event, cardRef.current);
-      if (index === null || !selectableIndices.includes(index)) return;
+      const row = decisionShortcutIndex(event, cardRef.current);
+      if (row === null) return;
+      const index = referenceOptionAtNumber(prompt, row + 1);
+      if (index === null) return;
       event.preventDefault();
       if (prompt.multiSelect) toggle(index);
       else submitChoice(index);
@@ -469,12 +457,9 @@ export function ReferencePromptCard({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- re-arms on any answerability change
   }, [
     pending,
-    prompt.answerStatus,
-    prompt.fallback,
-    prompt.multiSelect,
+    prompt,
     typedAnswer,
     answerHeldForUploads,
-    selectableIndices,
     submitChoice,
   ]);
 
@@ -836,7 +821,8 @@ export function ReferencePromptCard({
             aria-live="polite"
             className="block max-h-24 overflow-y-auto text-sm text-chat-foreground break-words"
           >
-            {`Send ${typedIndex + 1}. ${prompt.options[typedIndex]?.label ?? ""}?`}
+            {/* the approval card's numbers are not the screen's: its label alone names the option */}
+            {`Send ${approvalLayout === null ? `${typedIndex + 1}. ` : ""}${prompt.options[typedIndex]?.label ?? ""}?`}
           </span>
           <span className="flex flex-col gap-3">
             <button

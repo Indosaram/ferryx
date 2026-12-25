@@ -26,9 +26,14 @@ Init ==
     /\ nativeClaimed = FALSE
     /\ tabsOpenedForClick = 0
 
+\* drops_superseded_engine_event for an address event
+DropsAddress(url) == url = supersededUrl
+
+\* The engine reports the replaced page's address only before the queued page's first event.
 EventAddressOld ==
     /\ supersededUrl = "old"
-    /\ UNCHANGED vars
+    /\ currentUrl' = IF DropsAddress("old") THEN currentUrl ELSE "old"
+    /\ UNCHANGED <<supersededUrl, loading, droppedFinishes, brokerClaimed, nativeClaimed, tabsOpenedForClick>>
 
 EventAddressNew ==
     /\ supersededUrl = "old"

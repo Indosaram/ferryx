@@ -120,6 +120,25 @@ struct Incident {
     choices: Vec<Choice>,
 }
 
+/// What moves while a running turn is alive: the agent's own reports and its terminal's output.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Activity {
+    reported_at_ms: i64,
+    output_at_ms: i64,
+}
+
+impl Activity {
+    /// `None` when the session is not known to run a turn, or either time is not known (an older
+    /// peer): such a session never counts as stalled.
+    fn of(session: &FleetSession) -> Option<Self> {
+        Some(Self {
+            reported_at_ms: session.agent_reported_at_ms?,
+            output_at_ms: session.output_at_ms?,
+        })
+        .filter(|_| session.screen_working == Some(true))
+    }
+}
+
 #[derive(Default)]
 struct State {
     incidents: Vec<Incident>,
@@ -129,9 +148,17 @@ struct State {
     /// handled fault): only a typed fault reported after it is news, and only events after it
     /// are progress.
     base: HashMap<SessionRef, u64>,
-    /// The newest typed event sequence of each session and when the hub first saw it: the
-    /// quiet clock a stall is judged on.
-    seen_seq: HashMap<SessionRef, (u64, i64)>,
+    /// When that baseline was read, on the session's host clock: a fault from before it is old
+    /// even when its id is first readable later.
+    base_read_at: HashMap<SessionRef, i64>,
+    /// The id of the newest typed fault each session reported.
+    seen_fault: HashMap<SessionRef, String>,
+    /// The fault consumed at that baseline or by the owner's choice. A transcript keeps naming
+    /// its last failure while other events move the sequence, so a fault with this id is old.
+    handled_fault: HashMap<SessionRef, String>,
+    /// The newest activity of each session and when the hub first saw it: the quiet clock a
+    /// stall is judged on.
+    activity: HashMap<SessionRef, (Activity, i64)>,
     /// Every session in the fleet this pass, readable or not.
     present: HashSet<SessionRef>,
     /// Since when a tracked session has been missing from the fleet (L2).

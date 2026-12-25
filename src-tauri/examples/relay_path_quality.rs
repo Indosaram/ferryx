@@ -12,10 +12,12 @@
 //! the paired-host client. Only library API present at b8360fa86 is used, so the same file
 //! measures the base revision and later ones.
 //!
-//! Flags: `--workload echo|echo+bulk|media|direct` (default echo), `--fault none|close|
-//! blackhole SECS|address-change|relay-restart` (default none), `--runs N` (20), `--secs N` (10),
-//! `--out DIR`. One JSON document per run, then a summary JSON with the verdict;
-//! `compare BASE NEW` checks two `echo+bulk` summaries for bulk speed.
+//! Flags: `--workload echo|echo+bulk|media|direct|direct-echo|direct-echo+bulk` (default echo),
+//! `--fault none|close|blackhole SECS|address-change|relay-restart` (default none), `--runs N`
+//! (20), `--secs N` (10), `--out DIR`. `direct` types next to the media stream; `direct-echo` and
+//! `direct-echo+bulk` are `echo` and `echo+bulk` on the direct path, and a run of theirs fails if
+//! its typing or its download went over the relay. One JSON document per run, then a summary JSON
+//! with the verdict; `compare BASE NEW` checks two `echo+bulk` summaries for bulk speed.
 //!
 //! A fault run holds a typing stream, an output-only stream and a silent stream across the fault
 //! (`media` holds its datagram stream) and reports each one's recovery. Recovery counts from the
@@ -28,6 +30,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -45,6 +48,8 @@ use ferryx_lib::paired_host::client::{MachineClient, PairedExecStream, RdBridgeT
 use ferryx_lib::paired_host::direct_route::GLOBAL_DIRECT_ROUTES;
 use ferryx_lib::paired_host::direct_trust::{self, DirectTrustStore};
 use ferryx_lib::paired_host::inventory::HostView;
+use ferryx_lib::paired_host::path_select::AttachPath;
+use ferryx_lib::paired_host::relay_mux;
 use ferryx_lib::paired_host::secure_http::client_attach_public_key;
 use ferryx_lib::paired_host::service::{PairedHostService, RedeemGrantRequest, Secret};
 use ferryx_lib::remote::auth::load_or_generate_machine_identity;
@@ -59,9 +64,9 @@ use ferryx_lib::terminal::TerminalService;
 use ferryx_lib::worktree::WorkspaceRegistry;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::Message;
@@ -89,6 +94,9 @@ const DRAIN: Duration = Duration::from_secs(30);
 /// (`HEALTHY_SESSION_UPTIME`), so relay restarts are spaced by it: otherwise the host's backoff
 /// grows from run to run and the runs do not measure the same thing.
 const HEALTHY_LINK: Duration = Duration::from_secs(31);
+/// Longest wait for typing and downloads to move to the direct path before the first run: a relay
+/// connection is not replaced in its first 30 s.
+const DIRECT_SETTLE: Duration = Duration::from_secs(180);
 /// Fewer runs than this do not decide a p95 or a bulk comparison.
 const MIN_RUNS: u64 = 20;
 const EXIT_FAIL: i32 = 1;
@@ -447,7 +455,10 @@ enum Workload {
     Echo,
     EchoBulk,
     Media,
+    /// Typing next to the media stream, on the direct path.
     Direct,
+    DirectEcho,
+    DirectEchoBulk,
 }
 
 impl Workload {
@@ -457,7 +468,21 @@ impl Workload {
             Self::EchoBulk => "echo+bulk",
             Self::Media => "media",
             Self::Direct => "direct",
+            Self::DirectEcho => "direct-echo",
+            Self::DirectEchoBulk => "direct-echo+bulk",
         }
+    }
+
+    fn is_direct(self) -> bool {
+        matches!(self, Self::Direct | Self::DirectEcho | Self::DirectEchoBulk)
+    }
+
+    fn has_media(self) -> bool {
+        matches!(self, Self::Media | Self::Direct)
+    }
+
+    fn has_bulk(self) -> bool {
+        matches!(self, Self::EchoBulk | Self::DirectEchoBulk)
     }
 }
 
@@ -505,9 +530,15 @@ impl Plan {
     fn channels(&self) -> &'static [&'static str] {
         match (self.fault, self.workload) {
             (Fault::None, _) => &[],
-            (_, Workload::Echo | Workload::EchoBulk) => &["typing", "output", "idle"],
             (_, Workload::Media) => &["media"],
             (_, Workload::Direct) => &["typing", "output", "idle", "media"],
+            (
+                _,
+                Workload::Echo
+                | Workload::EchoBulk
+                | Workload::DirectEcho
+                | Workload::DirectEchoBulk,
+            ) => &["typing", "output", "idle"],
         }
     }
 
@@ -538,6 +569,8 @@ impl Plan {
                         "echo+bulk" => Workload::EchoBulk,
                         "media" => Workload::Media,
                         "direct" => Workload::Direct,
+                        "direct-echo" => Workload::DirectEcho,
+                        "direct-echo+bulk" => Workload::DirectEchoBulk,
                         other => return Err(format!("unknown workload {other:?}")),
                     }
                 }
@@ -605,8 +638,34 @@ async fn serve_stun(socket: UdpSocket) {
     }
 }
 
-/// The `forward` role: pipes `--listen` to `--to`; a `cut` line on stdin drops every
-/// connection open at that moment.
+/// Pipes one connection both ways and adds what the relay sends to `relayed`.
+async fn pipe(
+    client: &mut TcpStream,
+    relay: &mut TcpStream,
+    relayed: &AtomicU64,
+) -> std::io::Result<()> {
+    let (mut from_client, mut to_client) = client.split();
+    let (mut from_relay, mut to_relay) = relay.split();
+    let up = async {
+        tokio::io::copy(&mut from_client, &mut to_relay).await?;
+        to_relay.shutdown().await
+    };
+    let down = async {
+        let mut buffer = vec![0u8; 8192];
+        loop {
+            let length = from_relay.read(&mut buffer).await?;
+            if length == 0 {
+                return to_client.shutdown().await;
+            }
+            relayed.fetch_add(length as u64, Ordering::Relaxed);
+            to_client.write_all(&buffer[..length]).await?;
+        }
+    };
+    tokio::try_join!(up, down).map(|_| ())
+}
+
+/// The `forward` role: pipes `--listen` to `--to`. A `cut` line on stdin drops every connection
+/// open at that moment; a `bytes` line prints how many bytes the relay has sent the client.
 async fn forward(args: &[String]) -> Result<(), String> {
     let listen = flag(args, "--listen").ok_or("forward needs --listen")?;
     let upstream = flag(args, "--to").ok_or("forward needs --to")?.to_owned();
@@ -614,6 +673,8 @@ async fn forward(args: &[String]) -> Result<(), String> {
         .await
         .map_err(|error| format!("cannot bind {listen}: {error}"))?;
     let (cut, cuts) = watch::channel(0u64);
+    let relayed = Arc::new(AtomicU64::new(0));
+    let counter = Arc::clone(&relayed);
     let accept = tokio::spawn(async move {
         loop {
             let mut inbound = match listener.accept().await {
@@ -623,12 +684,13 @@ async fn forward(args: &[String]) -> Result<(), String> {
             let mut cuts = cuts.clone();
             cuts.mark_unchanged();
             let upstream = upstream.clone();
+            let counter = Arc::clone(&counter);
             tokio::spawn(async move {
                 let piped = async {
                     let mut outbound = TcpStream::connect(&upstream).await?;
                     inbound.set_nodelay(true)?;
                     outbound.set_nodelay(true)?;
-                    tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await
+                    pipe(&mut inbound, &mut outbound, &counter).await
                 };
                 tokio::select! {
                     result = piped => if let Err(error) = result {
@@ -655,6 +717,7 @@ async fn forward(args: &[String]) -> Result<(), String> {
     {
         match line.as_str() {
             "cut" => cut.send_modify(|cuts| *cuts += 1),
+            "bytes" => println!("{}", relayed.load(Ordering::Relaxed)),
             other => return Err(format!("unknown forwarder command {other:?}")),
         }
     }
@@ -667,6 +730,7 @@ struct Bench {
     service: PairedHostService,
     host: HostView,
     forwarder: ChildStdin,
+    forwarder_replies: Lines<BufReader<ChildStdout>>,
     relay: Child,
     relay_command: RelayCommand,
     host_events: mpsc::UnboundedReceiver<Value>,
@@ -751,12 +815,12 @@ async fn setup(plan: &Plan) -> Result<Bench, String> {
         .stdin
         .take()
         .ok_or("the forwarder has no stdin")?;
-    let announced = forwarder_process
+    let forwarder_stdout = forwarder_process
         .stdout
         .take()
         .ok_or("the forwarder has no stdout")?;
-    let mut announced = BufReader::new(announced).lines();
-    match tokio::time::timeout(Duration::from_secs(30), announced.next_line()).await {
+    let mut forwarder_replies = BufReader::new(forwarder_stdout).lines();
+    match tokio::time::timeout(Duration::from_secs(30), forwarder_replies.next_line()).await {
         Ok(Ok(Some(line))) if line == "ready" => {}
         other => return Err(format!("the forwarder was not ready: {other:?}")),
     }
@@ -806,7 +870,7 @@ async fn setup(plan: &Plan) -> Result<Bench, String> {
     let dir = ferryx_foundation::remote_paths::canonical_remote_dir()
         .ok_or("cannot resolve the client data directory")?;
     private_dir(&dir)?;
-    let direct = plan.workload == Workload::Direct;
+    let direct = plan.workload.is_direct();
     if direct {
         let identity = load_or_generate_machine_identity(&dir)?;
         command
@@ -885,18 +949,81 @@ async fn setup(plan: &Plan) -> Result<Bench, String> {
         .map_err(|error| format!("cannot pin the host key: {error:?}"))?;
         establish_direct(&client, &service, &host).await?;
     }
-    Ok(Bench {
+    let mut bench = Bench {
         client,
         service,
         host,
         forwarder,
+        forwarder_replies,
         relay,
         relay_command,
         host_events,
         link_up_since_us: ready["atUs"].as_u64().unwrap_or_else(now_us),
         _host_process: host_process,
         _forwarder_process: forwarder_process,
-    })
+    };
+    if direct && !plan.workload.has_media() {
+        tokio::time::timeout(
+            DIRECT_SETTLE,
+            settle_on_direct(&mut bench, plan.workload.has_bulk()),
+        )
+        .await
+        .map_err(|_| {
+            format!(
+                "typing or downloads were still on the relay after {}s",
+                DIRECT_SETTLE.as_secs()
+            )
+        })??;
+    }
+    Ok(bench)
+}
+
+/// Bytes the relay has sent the client so far. The host reaches the relay without the forwarder
+/// and a direct path is UDP, so nothing else is counted.
+async fn relayed_bytes(
+    forwarder: &mut ChildStdin,
+    replies: &mut Lines<BufReader<ChildStdout>>,
+) -> Result<u64, String> {
+    forwarder
+        .write_all(b"bytes\n")
+        .await
+        .map_err(|error| format!("cannot ask the forwarder for its byte count: {error}"))?;
+    match tokio::time::timeout(Duration::from_secs(5), replies.next_line()).await {
+        Ok(Ok(Some(line))) => line
+            .parse()
+            .map_err(|error| format!("unreadable forwarder byte count {line:?}: {error}")),
+        other => Err(format!("no byte count from the forwarder: {other:?}")),
+    }
+}
+
+/// Opens the streams a direct run uses until they start on the direct path. A connection dialed
+/// over the relay is replaced only by a later open.
+async fn settle_on_direct(bench: &mut Bench, bulk: bool) -> Result<(), String> {
+    let mut retry = tokio::time::interval(Duration::from_secs(1));
+    retry.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        retry.tick().await;
+        let before = relayed_bytes(&mut bench.forwarder, &mut bench.forwarder_replies).await?;
+        open_exec(&bench.client, &bench.service, &bench.host, "echo").await?;
+        if bulk {
+            let mut exec = open_exec(&bench.client, &bench.service, &bench.host, "bulk").await?;
+            match exec.socket.next().await {
+                Some(Ok(_)) => {}
+                other => return Err(format!("the first download failed: {other:?}")),
+            }
+        }
+        let relayed = relayed_bytes(&mut bench.forwarder, &mut bench.forwarder_replies)
+            .await?
+            .saturating_sub(before);
+        if typing_is_direct(&bench.host) && (!bulk || relayed < EXEC_CHUNK_MAX_BYTES as u64) {
+            return Ok(());
+        }
+    }
+}
+
+/// Whether the connection that carries typing is on the direct path now.
+fn typing_is_direct(host: &HostView) -> bool {
+    relay_mux::active_path(&host.host_id) == Some(AttachPath::Direct)
 }
 
 /// Waits until a remote desktop stream opens over the direct path.
@@ -1203,12 +1330,14 @@ async fn open_exec(
     Ok(stream)
 }
 
-/// 20 keystrokes per second until `end`, then waits for the outstanding echoes.
+/// 20 keystrokes per second until `end`, then waits for the outstanding echoes. With `direct` it is
+/// an error if the stream starts or ends on another path.
 async fn type_keys(
     client: &MachineClient,
     service: &PairedHostService,
     host: &HostView,
     end: Instant,
+    direct: bool,
 ) -> Series {
     let mut series = Series::default();
     let exec = match open_exec(client, service, host, "echo").await {
@@ -1218,6 +1347,7 @@ async fn type_keys(
             return series;
         }
     };
+    let started_direct = typing_is_direct(host);
     let _lease = exec.lease;
     let (mut sink, mut source) = exec.socket.split();
     let mut tick = tokio::time::interval(KEYSTROKE_EVERY);
@@ -1267,6 +1397,9 @@ async fn type_keys(
             }
         }
     };
+    if direct && series.error.is_none() && !(started_direct && typing_is_direct(host)) {
+        series.error = Some("was not on the direct path for the whole run".into());
+    }
     series.bytes_lost = (pending.len() * RECORD) as u64;
     series
 }
@@ -1568,6 +1701,13 @@ async fn run_once(bench: &mut Bench, plan: &Plan, loss: u64) -> Value {
     } else {
         None
     };
+    let direct = plan.workload.is_direct();
+    let echo_on_direct = direct && !plan.workload.has_media();
+    let relayed_before = if echo_on_direct && plan.workload.has_bulk() {
+        Some(relayed_bytes(&mut bench.forwarder, &mut bench.forwarder_replies).await)
+    } else {
+        None
+    };
     let (fault_over, after_fault) = oneshot::channel();
     let (fault_at, length) = plan.timing();
     let started = Instant::now();
@@ -1577,32 +1717,31 @@ async fn run_once(bench: &mut Bench, plan: &Plan, loss: u64) -> Value {
         service,
         host,
         forwarder,
+        forwarder_replies,
         relay,
         relay_command,
         ..
     } = bench;
     let (client, service, host) = (&*client, &*service, &*host);
-    let direct = plan.workload == Workload::Direct;
     let was_direct = GLOBAL_DIRECT_ROUTES.direct_for(&host.host_id).is_some();
     let (stop, stopped) = watch::channel(false);
     let typing = async {
         if plan.workload == Workload::Media {
             return None;
         }
-        let series = type_keys(client, service, host, end).await;
+        let series = type_keys(client, service, host, end, echo_on_direct).await;
         stop.send_replace(true);
         Some(series)
     };
     let viewing = async {
-        match plan.workload {
-            Workload::Media | Workload::Direct => {
-                Some(watch_media(client, service, host, end, direct).await)
-            }
-            Workload::Echo | Workload::EchoBulk => None,
+        if plan.workload.has_media() {
+            Some(watch_media(client, service, host, end, direct).await)
+        } else {
+            None
         }
     };
     let downloading = async {
-        if plan.workload == Workload::EchoBulk {
+        if plan.workload.has_bulk() {
             Some(download_repeatedly(client, service, host, stopped).await)
         } else {
             None
@@ -1659,6 +1798,23 @@ async fn run_once(bench: &mut Bench, plan: &Plan, loss: u64) -> Value {
     };
     if direct && !(was_direct && GLOBAL_DIRECT_ROUTES.direct_for(&host.host_id).is_some()) {
         errors.push("the direct path was not up for the whole run".into());
+    }
+    if let (Some(before), Some(bulk)) = (relayed_before, &bulk) {
+        let relayed = match before {
+            Ok(before) => relayed_bytes(forwarder, forwarder_replies)
+                .await
+                .map(|after| after.saturating_sub(before)),
+            Err(error) => Err(error),
+        };
+        match relayed {
+            // Pings and requests may use the relay; a single download chunk is over this limit.
+            Ok(relayed) if relayed > bulk.bytes / 10 + 8192 => errors.push(format!(
+                "bulk: the relay carried {relayed} bytes of a run that received {}",
+                bulk.bytes
+            )),
+            Ok(_) => {}
+            Err(error) => errors.push(error),
+        }
     }
 
     let mut document = json!({ "route": if direct { "direct" } else { "relay" } });

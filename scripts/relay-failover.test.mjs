@@ -244,8 +244,10 @@ describe("relay-failover plans and fixtures", () => {
       "standby-litestream-config",
       "probe-primary",
       "verify-replication",
+      "sync-machine-keys",
       "fence-primary",
       "prove-last-write",
+      "final-machine-keys",
       "verify-primary-silent",
       "replica-age",
       "stop-restore-timer",
@@ -768,13 +770,24 @@ describe("fence safety and CLI flags", () => {
     expect(planned.ran.indexOf("prove-last-write")).toBeLessThan(planned.ran.indexOf("remove-marker"));
     expect(planned.ran).not.toContain("replica-age");
 
-    for (const id of ["prove-last-write", "final-restore"]) {
+    for (const id of ["prove-last-write", "final-machine-keys", "final-restore"]) {
       const { ran, error } = await promote({ fail: [id] });
       expect(ran.at(-1)).toBe(id);
       expect(error).toContain("resume-primary");
     }
     // Before the fence nothing is stopped, so there is nothing to resume.
-    expect((await promote({ fail: ["verify-replication"] })).error).not.toContain("resume-primary");
+    for (const id of ["verify-replication", "sync-machine-keys"]) {
+      const { ran, error } = await promote({ fail: [id] });
+      expect(ran.at(-1)).toBe(id);
+      expect(error).not.toContain("resume-primary");
+    }
+  });
+
+  test("a promotion copies the machine keys of a primary that has any, before and after the fence", () => {
+    const config = validateConfig(baseConfig());
+    const copy = commandOf(deployStandbyPlan(config, { newRelay: true }), "copy-relay-keys");
+    const plan = promoteStandbyPlan(config);
+    for (const id of ["sync-machine-keys", "final-machine-keys"]) expect(commandOf(plan, id)).toEndWith(copy);
   });
 
   test("a stopped promotion names the exact commands that continue it", async () => {

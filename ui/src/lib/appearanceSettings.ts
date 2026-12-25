@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
+import { applyAppearanceContrast } from "./appearanceContrast";
 import { isDesktopShell } from "./clientRuntime";
 import { deriveAccentRingHex, parseHexRgb, pickAccessibleForeground, type ThemeMode } from "./contrastAudit";
 import { isSettingsRuntimeBridgeInstalled } from "./settingsRuntimeBridge";
@@ -585,9 +586,9 @@ export function applyAppearanceSettings(
   const scopeId = activeTheme?.id ?? "custom-css";
   clearCustomAppearance(root);
   const fallbackTheme = choice.doc ? resolvedTheme(settings.theme) : choice.effectiveTheme;
-  if (settings.syncSystemAccent !== true) {
-    applyResolvedSystemAccent(null, fallbackTheme, root);
-  }
+  // The OS accent overwrites theme tokens inline. Drop it before the theme records what it replaces;
+  // the settings bridge puts a current accent back on top.
+  applyResolvedSystemAccent(null, fallbackTheme, root);
   const activeAppearance: ThemeAppearance | null = activeTheme
     ? (choice.appearance !== activeTheme.appearance && activeTheme.variants?.[choice.appearance]
         ? choice.appearance
@@ -659,6 +660,7 @@ export function applyAppearanceSettings(
       applyAppThemeCss(activeTheme.css, root.ownerDocument);
     }
   }
+  applyAppearanceContrast(root, contrast, isLight);
 
   if (draftPreviewDoc) {
     applyThemeBackgroundUrl(draftPreviewBackgroundUrl, root);

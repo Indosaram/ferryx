@@ -210,6 +210,42 @@ test("batch gate merges compatible refs onto origin/main, pushes ci/* ref, runs 
   expect(git(f.repo, ["worktree", "list", "--porcelain"])).not.toContain("/batch-");
 });
 
+test("batch gate merges onto origin's current main, not the copy this clone last fetched", async () => {
+  const f = setupBatchGitFixture("stale-base");
+  const other = join(f.root, "other");
+  git(f.root, ["clone", "-q", f.origin, other]);
+  git(other, ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "newer main"]);
+  git(other, ["push", "-q", "origin", "main"]);
+  const newer = git(other, ["rev-parse", "HEAD"]);
+  const resolve = (ref, env = {}) => {
+    const r = Bun.spawnSync(["bash", "-c", `. '${join(SCRIPTS, "lib", "batch-gate.sh")}'; fx_batch_resolve_ref '${f.repo}' '${ref}'`], { env: { ...process.env, ...env } });
+    return { sha: r.stdout.toString().trim(), err: r.stderr.toString() };
+  };
+  expect(resolve("origin/main", { FERRYX_BATCH_FETCH: "0" }).sha).toBe(f.mainSha);
+
+  const r = await runFarmTest(
+    f.repo,
+    ["--ref", "feat/a", "--ref", "feat/b", "--logdir", f.logDir, "--", "cargo test --lib"],
+    {
+      PATH: `${f.bin}:${process.env.PATH}`,
+      TEST_ORIGIN: f.origin,
+      GH_CALLS_LOG: f.callsLog,
+      GH_STATE_DIR: f.stateDir,
+      FERRYX_BATCH_WT_ROOT: f.wtRoot,
+      FERRYX_FARM_POLL_INTERVAL: "0",
+    },
+  );
+  expect(r.code).toBe(0);
+  expect(r.out).toContain(newer);
+  // An attribution rerun keeps to the commit the batch tested.
+  expect(resolve("origin/main", { FERRYX_BATCH_PINNED_REFS: `feat/a=${newer} origin/main=${f.mainSha}` }).sha).toBe(f.mainSha);
+
+  git(f.repo, ["remote", "set-url", "origin", join(f.root, "gone.git")]);
+  const offline = resolve("origin/main");
+  expect(offline.sha).toBe(newer);
+  expect(offline.err).toContain("origin/main");
+});
+
 test("batch gate conflict names the conflicting ref and files and exits 12 without pushing or updating main", async () => {
   const f = setupBatchGitFixture("conflict");
   const r = await runFarmTest(
@@ -279,6 +315,12 @@ test("batch gate failure reports tested revision without guessing culprit, and -
   // Each attribution ref is merged onto the exact base commit the batch used.
   expect(rAttr.err.split(`merged 1 refs onto ${f.mainSha} (${f.mainSha})`)).toHaveLength(3);
   expect(git(f.origin, ["for-each-ref", "--format=%(refname:short)", "refs/heads/ci/"])).toBe("");
+});
+
+test("attribution calls a ref failing only when its command ran", () => {
+  const line = (...args) => Bun.spawnSync(["bash", "-c", `. '${join(SCRIPTS, "lib", "batch-gate.sh")}'; fx_batch_attribution feat/a abc "$@"`, "-", ...args]).stdout.toString().trim().split("  ")[0];
+  expect(["0", "1", "10", "101", "124", "2", "3", "13", "75", "12"].map(rc => line(rc))).toEqual(["PASS", "FAIL", "FAIL", "FAIL", "FAIL", "FAIL", "NOT RUN", "NOT RUN", "NOT RUN", "CONFLICT"]);
+  expect([line("1", "not-run"), line("12", "not-run"), line("1", "")]).toEqual(["NOT RUN", "CONFLICT", "FAIL"]);
 });
 
 test("batch gate cleans up throwaway worktree and temporary ci/* ref on SIGTERM", async () => {
@@ -430,6 +472,80 @@ fi
   expect(sent.match(new RegExp(`export FERRYX_PREFLIGHT_BASE=[^;]*${base}`, "g"))).toHaveLength(3);
   expect(rAttr.err.match(/merged 1 refs onto/g)).toHaveLength(2);
   expect(git(f.origin, ["for-each-ref", "--format=%(refname:short)", "refs/heads/ci/"])).toBe("");
+
+  // 3) A codespace that is not provisioned yet is provisioned at the merged commit.
+  git(f.root, ["init", "-q"]);
+  writeFileSync(join(scriptsDir, "lib", "linux-build-provision.sh"), "");
+  writeFileSync(roster, "stubhost codespace o/r\n");
+  writeFileSync(
+    join(sBin, "gh"),
+    `#!/usr/bin/env bash
+case "$*" in
+  "codespace create"*) echo cs-1 ;;
+  *fx-provision.sh*) cat >/dev/null; printf '%s\\n' "$*" >"$SSH_CALLS_LOG.provision"; echo __FERRYX_PROVISIONED__ ;;
+  *"sh -s") cat >/dev/null; echo __FERRYX_SCCACHE_READY__ ;;
+  *"bash -l") cat >/dev/null; echo __FERRYX_EXIT__0 ;;
+esac
+`,
+  );
+  chmodSync(join(sBin, "gh"), 0o755);
+  const rCodespace = await runBR(["--no-preflight", "--ref", "feat/a", "cs-slug", "--", "true"]);
+  expect([rCodespace.code, rCodespace.err]).toEqual([0, expect.any(String)]);
+  expect(readFileSync(`${sshLog}.provision`, "utf8")).toContain(`'${git(f.repo, ["rev-parse", "feat/a"])}'`);
+
+  // A codespace that cannot be created never starts the command.
+  writeFileSync(join(sBin, "gh"), "#!/bin/sh\nexit 1\n");
+  expect((await runBR(["--no-preflight", "--ref", "feat/a", "cs-slug", "--", "true"])).code).toBe(13);
+
+  // 4) A cloud box whose setup fails never starts the command; the command's own status passes through.
+  const box = join(f.root, "box");
+  mkdirSync(box);
+  writeFileSync(roster, "stubhost cloud stub\n");
+  // The launch returns once the detached job has ended, and a poll without its rc file fails.
+  writeFileSync(
+    join(sBin, "ferryx-cli"),
+    `#!/usr/bin/env bash
+export HOME="${box}"
+cmd="\${*: -1}"
+case "$1 $2" in
+  "cloud acquire") echo '{"machine":"box-1","leaseId":"lease-1"}' ;;
+  "cloud exec")
+    case "$cmd" in
+      *"nohup setsid"*) rm -f "$HOME/ended"; mkfifo "$HOME/ended"; bash -c "$cmd" && cat "$HOME/ended" ;;
+      *"fxjob/rc"*) [ -e "$HOME/fxjob/rc" ] && bash -c "$cmd" ;;
+      *) bash -c "$cmd" ;;
+    esac ;;
+esac
+`,
+  );
+  writeFileSync(join(sBin, "setsid"), '#!/bin/sh\n"$@"\necho ended >"$HOME/ended"\n');
+  writeFileSync(join(sBin, "sleep"), "#!/bin/sh\n");
+  for (const stub of ["ferryx-cli", "setsid", "sleep"]) chmodSync(join(sBin, stub), 0o755);
+  const checkout = `rm -rf "$3"; git clone -q '${f.origin}' "$3"`;
+  for (const [provision, sccache, code, log] of [
+    ["exit 1", "", 13, "== provision"],
+    [checkout, "", 13, "batch-gate: cloud HEAD"],
+    [`${checkout} && git -C "$3" checkout -q "$2"`, "exit 6", 6, "== sccache"],
+    [`${checkout} && git -C "$3" checkout -q "$2"`, "", 7, "== command"],
+  ]) {
+    writeFileSync(join(scriptsDir, "lib", "linux-build-provision.sh"), `${provision}\n`);
+    writeFileSync(join(scriptsDir, "sccache", "ensure-host.sh"), `${sccache}\n`);
+    const r = await runBR(["--no-preflight", "--ref", "feat/a", "cl-slug", "--", "bash", "-c", "exit 7"]);
+    expect([r.code, r.out]).toEqual([code, expect.stringContaining(log)]);
+    expect(r.out.includes("== command")).toBe(code === 7);
+  }
+  rmSync(join(sBin, "sleep"));
+
+  // 5) A rerun that finds no idle host says nothing about its ref.
+  writeFileSync(roster, "stubhost ssh-unix stub-target\n");
+  rmSync(sshLog);
+  const picker = join(scriptsDir, "pick-build-host.sh");
+  writeFileSync(picker, readFileSync(picker, "utf8").replace("\n", `\n[ ! -e "${f.root}/picked" ] || exit 3\n: >"${f.root}/picked"\n`));
+  const rNoHost = await runBR(["--no-preflight", "--ref", "feat/a", "--ref", "feat/b", "--attribute", "n-slug", "--", "true"]);
+  expect(rNoHost.code).toBe(1);
+  for (const ref of ["feat/a", "feat/b"]) expect(rNoHost.err).toMatch(new RegExp(`NOT RUN  ${ref} .*exit 3`));
+  expect(rNoHost.err).not.toContain("FAIL  ");
+  expect(rNoHost.err).not.toContain("merge interaction");
 });
 
 test("build-remote batch mode checks out exact FX_BATCH_MERGED_SHA (never FETCH_HEAD) and fails closed if clone missing", async () => {
@@ -497,7 +613,7 @@ HOME="${remoteHome}" bash -l -s
 
   // 1) Missing remote clone must fail loudly instead of silently running in $HOME.
   const rMissing = await runBR(["--no-preflight", "--ref", "feat/a", "--ref", "feat/b", "no-clone", "--", "pwd"]);
-  expect(rMissing.code).toBe(1);
+  expect(rMissing.code).toBe(13);
   expect(rMissing.out + rMissing.err).toContain("no canonical clone with origin found");
 
   // 2) With remote canonical clone present, worktree checks out exact merged SHA and cleans up.

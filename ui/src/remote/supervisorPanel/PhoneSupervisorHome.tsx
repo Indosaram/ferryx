@@ -27,6 +27,7 @@ import {
   useSupervisorControls,
   type MenuItem,
 } from "../../components/supervisorPanel/controls";
+import { chatView, useServing } from "../../components/supervisorChat/composerKeep";
 import type { ChatFeedEntry } from "../../components/supervisorChat/SupervisorChatSurface";
 import type { DecisionShelfItem } from "../chat/DockedDecisionShelf";
 import { LogLine } from "../../components/supervisorPanel/ActionLog";
@@ -122,8 +123,6 @@ export type PhoneSupervisorHomeProps = {
   readonly chat?: PhoneChatSource | null;
   /** A chat deep link's thread, opened in the chat panel. */
   readonly chatThreadId?: string | null;
-  /** True when device access is revoked; forwarded to PhoneChatPanel to wipe persisted drafts. */
-  readonly revoked?: boolean;
 };
 
 type PhoneSupervisorSubview = "home" | "sessions" | "activity" | "conversation" | "rules" | "agents";
@@ -161,6 +160,9 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
   const pull = usePullToRefresh(scrollRef, props.onRefresh);
   const pullContent = pullContentProps(pull);
 
+  const serving = props.chat && !("direct" in props.chat) ? props.chat.serving : undefined;
+  useServing(serving?.botId ?? DEFAULT_BOT_ID, chatView("mobile", false), serving?.key ?? null);
+
   const [subview, setSubview] = useState<PhoneSupervisorSubview>("home");
   const [activeChatThreadId, setActiveChatThreadId] = useState<string | null>(props.chatThreadId ?? null);
   const [decisionIdx, setDecisionIdx] = useState(0);
@@ -179,7 +181,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
       keys.push("panel-error:" + panelErrorText(state));
     }
     if (snap && !props.suppressSetupCard) keys.push("setup");
-    if (snap) keys.push("paused");
+    if (snap) keys.push("paused", "unsupervised");
     return keys.join("\n");
   }, [props.notices, props.suppressSetupCard, state]);
   useEffect(() => {
@@ -898,6 +900,9 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
         ),
       );
     }
+    if (view?.unsupervisedHosts && !view.setupRequired) {
+      notices.push(notice("unsupervised", <p className={noticeText}>{view.unsupervisedHosts}</p>));
+    }
     if (feedback.error) {
       notices.push(notice("feedback-error:" + feedback.error, <p role="alert" className={noticeText}>{feedback.error}</p>, "warning"));
     } else if (feedback.notice) {
@@ -944,7 +949,6 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                 </>
               ) : undefined
             }
-            revoked={props.revoked}
             voicePort={props.noCall ? null : (props.voice?.port ?? null)}
             hideEmptyThreadHeader
             nowMs={judgedNow}

@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { MACOS_DRIVER_INSTALLER, REPO_ROOT, SIGNED_MANIFEST, defaultVerifiers, driverTarget, stageMicDrivers } from "./stage-mic-drivers.mjs";
+import { pathToFileURL } from "node:url";
+import { MACOS_DRIVER_INSTALLER, REPO_ROOT, SIGNED_MANIFEST, defaultVerifiers, driverTarget, macosBuildInputs, stageMicDrivers } from "./stage-mic-drivers.mjs";
 
 const STAGE_BIN = join(REPO_ROOT, "scripts/drivers/stage-mic-drivers.mjs");
 const TREE = "1111111111111111111111111111111111111111";
@@ -33,6 +34,12 @@ function signedPackage(dir, platform, files, overrides = {}) {
   const manifest = { schema: 1, platform, sourceTree: TREE, files: hashes, ...overrides };
   writeFile(join(dir, SIGNED_MANIFEST), JSON.stringify(manifest));
   return manifest;
+}
+
+function gitIn(repo, ...args) {
+  const res = spawnSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args], { encoding: "utf8" });
+  assert.equal(res.status, 0, res.stderr);
+  return res.stdout.trim();
 }
 
 const windowsFiles = {
@@ -163,6 +170,70 @@ test("a package signed from older driver source is rejected", (t) => {
   const root = tempDir(t);
   signedPackage(join(root, "signed"), "windows", windowsFiles, { sourceTree: "2".repeat(40) });
   assert.throws(() => stage(root, "x86_64-pc-windows-msvc"), /sign the current driver again/);
+});
+
+/**
+ * Stages a package signed from the first commit of a driver repository whose second commit writes
+ * `changed` under `source`. It stages in a shallow clone, which has no object of the signed source.
+ */
+function stageAfterChange(t, { platform, source, target, files, changed }) {
+  const root = tempDir(t);
+  const repo = join(root, "repo");
+  for (const path of ["FerryxMic/src/driver.cpp", "FerryxMic/install.sh", "FerryxMic/uninstall.sh", "FerryxMic/tests/checkpoint/run.sh", "install.sh"]) {
+    writeFile(join(repo, source, path), "signed");
+  }
+  gitIn(repo, "init", "--quiet");
+  gitIn(repo, "add", ".");
+  gitIn(repo, "commit", "--quiet", "-m", "driver");
+  const sourceTree = gitIn(repo, "rev-parse", `HEAD:${source}`);
+  const buildInputs = platform === "macos" ? macosBuildInputs(repo, sourceTree) : undefined;
+  signedPackage(join(root, "signed"), platform, files, { sourceTree, buildInputs });
+  for (const path of changed) writeFile(join(repo, source, path), "changed after signing");
+  gitIn(repo, "add", ".");
+  gitIn(repo, "commit", "--quiet", "-m", "change");
+  const clone = join(root, "clone");
+  gitIn(repo, "clone", "--quiet", "--depth", "1", pathToFileURL(repo).href, clone);
+  return stage(root, target, { repoRoot: clone, sourceTree: undefined });
+}
+
+const macosDriver = {
+  platform: "macos",
+  source: "drivers/macos",
+  target: "aarch64-apple-darwin",
+  files: { "FerryxMic.driver/Contents/Info.plist": "<plist/>" },
+};
+
+test("a macOS driver stays valid when only its test scripts changed after signing", (t) => {
+  const changed = ["FerryxMic/install.sh", "FerryxMic/uninstall.sh", "FerryxMic/tests/checkpoint/run.sh", "FerryxMic/tests/new.sh"];
+  assert.equal(stageAfterChange(t, { ...macosDriver, changed }).staged, true);
+});
+
+test("a macOS driver is rejected when anything else changed after signing", (t) => {
+  for (const path of ["FerryxMic/src/driver.cpp", "FerryxMic/build.sh", "third_party/libASPL/src/Device.cpp", "FerryxMic/src/install.sh", "install.sh"]) {
+    assert.throws(
+      () => stageAfterChange(t, { ...macosDriver, changed: ["FerryxMic/install.sh", path] }),
+      /sign the current driver again/,
+      path,
+    );
+  }
+});
+
+test("a macOS driver without a build input id is valid only for the very tree it was signed from", (t) => {
+  const root = tempDir(t);
+  signedPackage(join(root, "signed"), "macos", macosDriver.files, { sourceTree: "2".repeat(40) });
+  assert.throws(() => stage(root, "aarch64-apple-darwin"), /sign the current driver again/);
+});
+
+test("CLI: prints the build input id the macOS signing script records", () => {
+  const tree = gitIn(REPO_ROOT, "rev-parse", "HEAD:drivers/macos");
+  const res = spawnSync("bun", [STAGE_BIN, "--macos-build-inputs", tree], { encoding: "utf8" });
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(res.stdout.trim(), macosBuildInputs(REPO_ROOT, tree));
+});
+
+test("a Windows driver is rejected when any source file changed after signing", (t) => {
+  const windowsDriver = { platform: "windows", source: "drivers/windows/FerryxMic", target: "x86_64-pc-windows-msvc", files: windowsFiles };
+  assert.throws(() => stageAfterChange(t, { ...windowsDriver, changed: ["install.sh"] }), /sign the current driver again/);
 });
 
 test("a manifest for the other platform is rejected", (t) => {
@@ -328,6 +399,66 @@ test("macOS: a Developer ID driver the installer refuses is rejected", { skip: p
 
 test("macOS: the committed signed driver passes the gate, installer requirement included", { skip: process.platform !== "darwin" }, () => {
   defaultVerifiers.macos(join(REPO_ROOT, "src-tauri/resources/drivers/macos/signed/FerryxMic.driver"));
+});
+
+test("the runbook's macOS signing script is committed executable", () => {
+  const listed = spawnSync("git", ["-C", REPO_ROOT, "ls-files", "-s", "scripts/drivers/build-macos-mic.sh"], { encoding: "utf8" });
+  assert.equal(listed.status, 0, listed.stderr);
+  assert.match(listed.stdout, /^100755 /);
+});
+
+test("the macOS signing script refuses a prebuilt bundle not built from HEAD's driver source", { skip: process.platform === "win32" }, (t) => {
+  const root = tempDir(t);
+  const repo = join(root, "repo");
+  const env = { ...process.env };
+  for (const name of ["CI", "GITHUB_ACTIONS", "FERRYX_MAC_SIGNING_IDENTITY", "FERRYX_NOTARY_PROFILE"]) delete env[name];
+  const git = (...args) => gitIn(repo, ...args);
+  const script = join(repo, "scripts/drivers/build-macos-mic.sh");
+  const run = (...args) => spawnSync("bash", [script, ...args], { encoding: "utf8", env });
+  mkdirSync(dirname(script), { recursive: true });
+  copyFileSync(join(REPO_ROOT, "scripts/drivers/build-macos-mic.sh"), script);
+  writeFile(join(repo, "drivers/macos/FerryxMic/build.sh"), 'mkdir -p "$FERRYXMIC_BUILD_DIR/FerryxMic.driver"\n');
+  const library = join(root, "libASPL");
+  writeFile(join(library, "src/Driver.cpp"), "library");
+  gitIn(library, "init", "--quiet");
+  gitIn(library, "add", ".");
+  gitIn(library, "commit", "--quiet", "-m", "library");
+  git("init", "--quiet");
+  git("-c", "protocol.file.allow=always", "submodule", "--quiet", "add", library, "drivers/macos/third_party/libASPL");
+  git("add", ".");
+  git("commit", "--quiet", "-m", "driver");
+
+  // CMake globs the submodule's sources, so an untracked one would be compiled in unrecorded.
+  const stray = join(repo, "drivers/macos/third_party/libASPL/src/Stray.cpp");
+  writeFile(stray, "stray");
+  const dirty = run("--build-only", join(root, "build"));
+  assert.equal(dirty.status, 1);
+  assert.match(dirty.stderr, /drivers\/macos has uncommitted changes/);
+  assert.ok(!existsSync(join(root, "build")), "nothing is built or recorded");
+  rmSync(stray);
+
+  const built = run("--build-only", join(root, "build"));
+  assert.equal(built.status, 0, built.stderr);
+  const bundle = join(root, "build/FerryxMic.driver");
+  const record = `${bundle}.source-tree.txt`;
+  assert.equal(readFileSync(record, "utf8").trim(), git("rev-parse", "HEAD:drivers/macos"));
+
+  // A bundle of the current source gets past the check, to the missing platform or identity.
+  const current = run("--bundle", bundle);
+  assert.equal(current.status, 1);
+  assert.match(current.stderr, /needs macOS|no signing identity/);
+
+  writeFile(join(repo, "drivers/macos/FerryxMic/src/driver.cpp"), "changed");
+  git("add", ".");
+  git("commit", "--quiet", "-m", "change the driver");
+  const stale = run("--bundle", bundle);
+  assert.equal(stale.status, 1);
+  assert.match(stale.stderr, /was built from drivers\/macos tree/);
+
+  rmSync(record);
+  const unrecorded = run("--bundle", bundle);
+  assert.equal(unrecorded.status, 1);
+  assert.match(unrecorded.stderr, /no record of the driver source/);
 });
 
 test("tauri config bundles each driver payload only on its own platform", () => {

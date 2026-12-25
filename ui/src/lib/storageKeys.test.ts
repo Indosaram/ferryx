@@ -3,7 +3,6 @@ import { beforeEach, describe, expect, it } from "vitest";
 import * as storageKeys from "./storageKeys";
 import {
   ACTIVE_PROJECT_STORAGE_KEY,
-  AGENT_ACCOUNT_LAST_USED_STORAGE_KEY,
   GENERAL_SETTINGS_STORAGE_KEY,
   getMigratedItem,
   LEGACY_STORAGE_KEY_MAP,
@@ -40,7 +39,6 @@ describe("storageKeys unification and migration", () => {
       GENERAL_SETTINGS_STORAGE_KEY,
       REMOTE_DIRECT_CANDIDATES_PREFIX,
       VOICE_DICTIONARY_HINTS_STORAGE_KEY,
-      AGENT_ACCOUNT_LAST_USED_STORAGE_KEY,
     ];
     for (const key of keys) {
       expect(key.startsWith("ferryx.")).toBe(true);
@@ -157,10 +155,9 @@ describe("storageKeys unification and migration", () => {
     expect(Object.values(storageKeys)).not.toContain("ferryx.notifications.history:v1");
   });
 
-  it("registers the remote direct-route, voice hint and agent account keys", () => {
+  it("registers the remote direct-route and voice hint keys", () => {
     expect(REMOTE_DIRECT_CANDIDATES_PREFIX).toBe("ferryx.remote.directCandidates.");
     expect(VOICE_DICTIONARY_HINTS_STORAGE_KEY).toBe("ferryx.voice.dictionaryHints");
-    expect(AGENT_ACCOUNT_LAST_USED_STORAGE_KEY).toBe("ferryx.agentAccount.lastUsed");
     expect(remoteDirectCandidatesStorageKey("relay/host/m1")).toBe("ferryx.remote.directCandidates.relay/host/m1");
   });
 

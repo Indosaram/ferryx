@@ -2,15 +2,19 @@
 // renders the unified desktop-density PhoneChatPanel with pending decisions docked in
 // DockedDecisionShelf (no duplicate legacy Composer or TranscriptSection above it). When setup is
 // required or no chat source is wired, falls back cleanly to PanelSurface (which draws SetupCard).
+import { Pause, Play } from "lucide-react";
 import { useEffect, useMemo, type ReactNode } from "react";
 
+import { chatView, useServing } from "../../components/supervisorChat/composerKeep";
 import type { ChatFeedEntry } from "../../components/supervisorChat/SupervisorChatSurface";
 import { ActionLog, LogLine } from "../../components/supervisorPanel/ActionLog";
-import { SUPERVISOR_COPY } from "../../components/supervisorPanel/copy";
+import { BlockerSummary } from "../../components/supervisorPanel/BlockerSummary";
+import { HandlingFeedCard, PausedNotice, SessionFeedCard, UnsupervisedNotice } from "../../components/supervisorPanel/ChatFeedCards";
+import { FeedbackLine, useSupervisorControls } from "../../components/supervisorPanel/controls";
+import { SUPERVISOR_COPY, undoneNotice } from "../../components/supervisorPanel/copy";
 import { LiveDecision } from "../../components/supervisorPanel/LiveDecision";
 import { OrchestrationPanel } from "../../components/supervisorPanel/OrchestrationPanel";
 import { logLine, PanelSurface } from "../../components/supervisorPanel/PanelSurface";
-import { StatusGlyph } from "../../components/supervisorPanel/StatusGlyph";
 import { SupervisorEvent } from "../../components/supervisorPanel/SupervisorEvent";
 import { activeRuleCount, SupervisorRulesList } from "../../components/supervisorPanel/SupervisorRulesList";
 import { TranscriptSection } from "../../components/supervisorPanel/TranscriptSection";
@@ -48,8 +52,6 @@ export type WidePanelProps = {
   readonly chat?: PhoneChatInputs | null;
   /** A chat deep link's thread, opened in the chat panel. */
   readonly chatThreadId?: string | null;
-  /** True when device access is revoked; forwarded to PhoneChatPanel to wipe persisted drafts. */
-  readonly revoked?: boolean;
 };
 
 export function WidePanel({
@@ -63,16 +65,17 @@ export function WidePanel({
   orchestration,
   chat,
   chatThreadId,
-  revoked = false,
 }: WidePanelProps) {
   const view = useMemo(
     () => (state.kind === "ready" ? buildPanelView(state.snapshot, { nowMs: now }) : null),
     [state, now],
   );
   const moodBotId = chat?.botId ?? DEFAULT_BOT_ID;
+  useServing(chat?.serving?.botId ?? moodBotId, chatView("desktop", true), chat?.serving?.key ?? null);
   useEffect(() => {
     setSupervisorDecisions(moodBotId, view?.decisions.length ?? 0, view?.handling.length ?? 0);
   }, [moodBotId, view?.decisions.length, view?.handling.length]);
+  const { feedback, pausing, togglePause } = useSupervisorControls(actions, view?.paused ?? false);
   const useChat = Boolean(state.kind === "ready" && chat && view && !state.snapshot.setupRequired);
   const parts = orchestration ? <OrchestrationPanel surface="phone" client={orchestration.client} changed={orchestration.changed} messengers={orchestration.messengers} /> : null;
 
@@ -93,27 +96,48 @@ export function WidePanel({
       kind: decision.origin === "inboxAsk" || decision.origin === "inboxSecret" ? "question" : "approval",
       content: <LiveDecision decision={decision} actions={actions} showShortcuts />,
     }));
+    const undo = (id: number) => {
+      const entry = view.log.all.find((line) => line.id === id);
+      void feedback.report(actions.undo(id), entry ? undoneNotice(entry.summary) : undefined);
+    };
     const feed: ChatFeedEntry[] = [
-      ...view.handling.map((entry) => ({
-        key: "handling:" + entry.id,
-        atMs: entry.createdAtMs,
-        open: true,
-        node: (
-          <SupervisorEvent label="working on it" atMs={entry.createdAtMs}>
-            <div data-testid="handling-row" className="flex items-center gap-2.5 rounded-xl border border-chat-border bg-chat-surface-raised px-3.5 py-2.5">
-              <StatusGlyph state="working" />
-              <span className="min-w-0 flex-1 text-[13px] text-chat-foreground">{entry.summary}</span>
-            </div>
-          </SupervisorEvent>
-        ),
-      })),
+      ...view.sessions
+        .filter((row) => row.waiting)
+        .map((row) => ({
+          key: "session:" + row.sessionRef,
+          atMs: row.changedAtMs,
+          open: true,
+          node: (
+            <SupervisorEvent label={row.glyph === "failed" ? "stopped" : "waiting"} tone="warning" atMs={row.changedAtMs}>
+              <SessionFeedCard row={row} onOpen={() => actions.openSession(row.sessionRef)} />
+            </SupervisorEvent>
+          ),
+        })),
+      ...view.handling.map((entry) => {
+        const ref = entry.sessionRef;
+        return {
+          key: "handling:" + entry.id,
+          atMs: entry.createdAtMs,
+          open: true,
+          node: (
+            <SupervisorEvent label="working on it" atMs={entry.createdAtMs}>
+              <HandlingFeedCard
+                entry={entry}
+                title={state.snapshot.sessions.find((row) => row.sessionRef === ref)?.title}
+                onStop={ref ? () => actions.stop(ref) : undefined}
+                feedback={feedback}
+              />
+            </SupervisorEvent>
+          ),
+        };
+      }),
       ...view.log.all.map((entry) => ({
         key: "log:" + entry.id,
         atMs: entry.createdAtMs,
         node: (
           <SupervisorEvent compact>
             <ol className="flex flex-col">
-              <LogLine line={logLine(entry, now)} onUndo={(id) => void actions.undo(id)} />
+              <LogLine line={logLine(entry, now)} onUndo={undo} />
             </ol>
           </SupervisorEvent>
         ),
@@ -125,7 +149,7 @@ export function WidePanel({
         {parts}
         <ActionLog
           entries={view.log.all.map((entry) => logLine(entry, now))}
-          onUndo={(id) => void actions.undo(id)}
+          onUndo={undo}
         />
         <section aria-label={SUPERVISOR_COPY.rules} className="flex flex-col gap-2">
           <div className="flex items-center justify-between px-0.5 text-xs font-medium uppercase tracking-wide text-muted-foreground">
@@ -146,8 +170,23 @@ export function WidePanel({
         variant="wide"
         decisionItems={decisionItems}
         feed={feed}
+        banner={
+          <>
+            <FeedbackLine feedback={feedback} />
+            {view.paused ? <PausedNotice disabled={pausing} onResume={() => void togglePause()} /> : null}
+            {view.unsupervisedHosts ? <UnsupervisedNotice text={view.unsupervisedHosts} /> : null}
+            <BlockerSummary blockers={view.blockers.filter((line) => line.kind === "stalled")} onOpen={actions.openSession} />
+          </>
+        }
+        menuItems={[
+          {
+            label: view.paused ? SUPERVISOR_COPY.resume : SUPERVISOR_COPY.pause,
+            icon: view.paused ? <Play aria-hidden className="size-3.5" /> : <Pause aria-hidden className="size-3.5" />,
+            disabled: pausing,
+            onSelect: () => void togglePause(),
+          },
+        ]}
         activityContent={wideActivityContent}
-        revoked={revoked}
         nowMs={now}
         fill
       />

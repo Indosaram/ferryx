@@ -718,6 +718,7 @@ async function openChatPage(ctx, host, session, options) {
   const coarse = settings.coarse !== false;
   const apiBase = settings.apiBase || host.url;
   const entryUrl = settings.entryUrl || apiBase;
+  if (!ctx.candidateRaw.uiDist) throw blocked("ui-dist-missing", "the candidate names no built client (uiDist) to open");
   // A caller that paired its own device passes that bearer as deviceToken; other pages use the
   // host's provisioned credential.
   const token = settings.deviceToken || readCredentialToken(host);
@@ -756,6 +757,11 @@ async function openChatPage(ctx, host, session, options) {
     }));
     localStorage.setItem("ferryx_device_id_" + seed.hostId, seed.deviceId);
   }, { hostId: host.id, base: apiBase, token, deviceId: host.id + "-device" });
+  // The gateway serves no client: its files come from the candidate build, everything else from the gateway.
+  const clientFile = (url) => (url.origin === new URL(entryUrl).origin
+    ? join(ctx.candidateRaw.uiDist, url.pathname === "/" ? "index.html" : url.pathname) : null);
+  await context.route((url) => { const file = clientFile(url); return file !== null && existsSync(file); },
+    (route) => route.fulfill({ path: clientFile(new URL(route.request().url())) }));
   const page = await context.newPage();
   page.setDefaultTimeout(ctx.args.timeoutMs);
   const pageErrors = [];
@@ -1442,7 +1448,6 @@ async function startIsolatedGateway(args, candidateRaw, ledger) {
     return await launchIsolatedGateway({
       binary: candidateRaw.binary && candidateRaw.binary.path,
       label: "chat",
-      uiDist: candidateRaw.uiDist,
       ledger,
       timeoutMs: args.timeoutMs,
       // The daemon's own output travels with this run's evidence, so a transport failure

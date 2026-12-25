@@ -299,6 +299,15 @@ describe("resolveTokenAtCol", () => {
     });
   });
 
+  it.each([
+    "https://ko.wikipedia.org/wiki/한국",
+    "https://ko.wikipedia.org/wiki/C언어",
+    "https://ko.wikipedia.org/wiki/2026년",
+    "https://ferryx.dev/search/서울,부산",
+  ])("opens the whole mixed-script URL %s", (url) => {
+    expect(resolveTokenAtCol(`${url} 확인`, 10)).toEqual({ type: "url", target: url });
+  });
+
   it("does not false-positive on IP addresses, versions, or decimal numbers", () => {
     expect(resolveTokenAtCol("Listening on 127.0.0.1:3000 ready", 16)).toBeNull();
     expect(resolveTokenAtCol("version v1.2.3 released", 10)).toBeNull();

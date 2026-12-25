@@ -10,8 +10,9 @@
  * each with a ferryxmic-signed.json manifest (sha256 of every file, the git tree of the driver
  * source it was built from). This script empties the payload directory the platform's tauri
  * config bundles (tauri.windows.conf.json / tauri.macos.conf.json), then copies the package in
- * only when the manifest matches the files byte for byte, the source tree matches HEAD, and the
- * OS signature checks pass (on Windows: the .sys and .cat are Microsoft-signed, and the .inf and
+ * only when the manifest matches the files byte for byte, the source tree matches HEAD in
+ * everything the driver is built from (MACOS_NOT_BUILD_INPUT lists the rest), and the OS signature
+ * checks pass (on Windows: the .sys and .cat are Microsoft-signed, and the .inf and
  * .sys are both members of that signed catalog):
  *   Windows: <resources>/drivers/windows/{FerryxMic.inf,ferryxmic.sys,FerryxMic.cat} for the
  *            target architecture (NSIS/MSI; the MSIX build never copies it)
@@ -26,6 +27,8 @@
  * Usage: bun scripts/drivers/stage-mic-drivers.mjs [--target <rust triple>]
  *          [--signed-dir <dir>] [--payload-dir <dir>]
  * The target defaults to TAURI_ENV_TARGET_TRIPLE, then the host triple.
+ *        bun scripts/drivers/stage-mic-drivers.mjs --macos-build-inputs <git tree of drivers/macos>
+ * prints the build input id the macOS signing script records.
  */
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -41,11 +44,17 @@ export const MICROSOFT_SIGNER = "CN=Microsoft Windows Hardware Compatibility Pub
 export const MACOS_DRIVER_INSTALLER = join(REPO_ROOT, "src-tauri/src/ipc/remote_desktop_host_mic.sh");
 const KEEP = ".gitkeep";
 
-/** The git paths whose tree a signed package is paired with. */
+/** The git paths of the driver sources a signed package is built from. */
 export const DRIVER_SOURCE = {
   windows: "drivers/windows/FerryxMic",
   macos: "drivers/macos",
 };
+
+/**
+ * Paths under drivers/macos that FerryxMic.driver is not built from: a change to only these keeps
+ * the signed driver valid. Anything not matched here needs a new signing round.
+ */
+const MACOS_NOT_BUILD_INPUT = [/^FerryxMic\/(?:un)?install\.sh$/, /^FerryxMic\/tests\//];
 
 /** Which driver a rust target triple bundles. */
 export function driverTarget(triple) {
@@ -96,6 +105,32 @@ function clearPayload(payloadDir) {
 
 export function gitSourceTree(repoRoot, path) {
   return execFileSync("git", ["-C", repoRoot, "rev-parse", `HEAD:${path}`], { encoding: "utf8" }).trim();
+}
+
+/**
+ * Id of everything in the git tree `tree` of drivers/macos that FerryxMic.driver is built from: the
+ * sha256 of its `git ls-tree -r` lines without MACOS_NOT_BUILD_INPUT. The signing script records it,
+ * so comparing needs no older git objects and works in a shallow clone.
+ */
+export function macosBuildInputs(repoRoot, tree) {
+  const listing = execFileSync("git", ["-C", repoRoot, "ls-tree", "-r", "-z", tree], { encoding: "utf8" });
+  const hash = createHash("sha256");
+  for (const line of listing.split("\0").filter(Boolean)) {
+    const path = line.slice(line.indexOf("\t") + 1);
+    if (!MACOS_NOT_BUILD_INPUT.some((pattern) => pattern.test(path))) hash.update(`${line}\n`);
+  }
+  return hash.digest("hex");
+}
+
+/** Throws unless the signed package was built from the driver source `current`, HEAD's tree. */
+function checkSource({ manifest, repoRoot, current }) {
+  const { platform, sourceTree, buildInputs } = manifest;
+  if (sourceTree === current) return;
+  if (platform === "macos" && buildInputs && buildInputs === macosBuildInputs(repoRoot, current)) return;
+  throw new Error(
+    `the signed ${platform} package was built from ${DRIVER_SOURCE[platform]} tree ${sourceTree}, ` +
+      `but HEAD has ${current}, which builds another driver; sign the current driver again`,
+  );
 }
 
 /** Default signature checks; each throws with the reason the file is not acceptable. */
@@ -210,13 +245,7 @@ function stageSigned({ driver, repoRoot, signedDir, payloadDir, verifiers, sourc
   if (manifest.schema !== 1 || manifest.platform !== driver.platform) {
     throw new Error(`${manifestPath} is not a schema 1 ${driver.platform} manifest`);
   }
-  const expectedTree = sourceTree(DRIVER_SOURCE[driver.platform]);
-  if (manifest.sourceTree !== expectedTree) {
-    throw new Error(
-      `the signed ${driver.platform} package was built from ${DRIVER_SOURCE[driver.platform]} tree ${manifest.sourceTree}, ` +
-        `but HEAD has ${expectedTree}; sign the current driver again`,
-    );
-  }
+  checkSource({ manifest, repoRoot, current: sourceTree(DRIVER_SOURCE[driver.platform]) });
   const listed = Object.keys(manifest.files ?? {}).sort();
   const present = listFiles(signedDir).filter((name) => name !== SIGNED_MANIFEST && name !== KEEP);
   if (JSON.stringify(listed) !== JSON.stringify(present)) {
@@ -248,7 +277,7 @@ function stageSigned({ driver, repoRoot, signedDir, payloadDir, verifiers, sourc
     cpSync(bundle, staged, { recursive: true });
     verifiers.macos(staged);
   }
-  log(`staged the signed ${driver.platform}${driver.arch ? ` ${driver.arch}` : ""} driver (source tree ${expectedTree}) into ${payloadDir}`);
+  log(`staged the signed ${driver.platform}${driver.arch ? ` ${driver.arch}` : ""} driver (source tree ${manifest.sourceTree}) into ${payloadDir}`);
   return { staged: true, reason: "signed" };
 }
 
@@ -264,9 +293,14 @@ function parseArgs(argv) {
 
 if (import.meta.main) {
   try {
-    const args = parseArgs(process.argv.slice(2));
-    args.target ??= process.env.TAURI_ENV_TARGET_TRIPLE || hostTriple();
-    stageMicDrivers(args);
+    const argv = process.argv.slice(2);
+    if (argv.length === 2 && argv[0] === "--macos-build-inputs") {
+      console.log(macosBuildInputs(REPO_ROOT, argv[1]));
+    } else {
+      const args = parseArgs(argv);
+      args.target ??= process.env.TAURI_ENV_TARGET_TRIPLE || hostTriple();
+      stageMicDrivers(args);
+    }
   } catch (error) {
     console.error(`stage-mic-drivers: ${error.message}`);
     process.exit(1);

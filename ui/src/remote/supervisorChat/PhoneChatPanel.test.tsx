@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { SupervisorChatSurfaceProps } from "../../components/supervisorChat/SupervisorChatSurface";
 import type { SyncedMemoryDrawerProps } from "../../components/supervisorChat/SyncedMemoryDrawer";
-import { createApprovalShelfItem } from "../chat/DockedDecisionShelf";
+import type { DecisionShelfItem } from "../chat/DockedDecisionShelf";
 import { PhoneChatPanel } from "./PhoneChatPanel";
 import { chatInputs, fakeMachine, json, THREAD } from "./phoneChatTestUtils";
 
@@ -13,7 +13,11 @@ const drawer = vi.hoisted(() => ({ props: [] as SyncedMemoryDrawerProps[] }));
 vi.mock("../../components/supervisorChat/SupervisorChatSurface", () => ({
   SupervisorChatSurface: (props: SupervisorChatSurfaceProps) => {
     surface.props.push(props);
-    return <div data-testid="chat-surface" data-thread={props.threadId ?? ""} data-queue={props.queueMachineLabel ?? ""} />;
+    return (
+      <div data-testid="chat-surface" data-thread={props.threadId ?? ""} data-queue={props.queueMachineLabel ?? ""}>
+        {props.headerActions}
+      </div>
+    );
   },
 }));
 vi.mock("../../components/supervisorChat/SyncedMemoryDrawer", () => ({
@@ -118,15 +122,15 @@ describe("PhoneChatPanel", () => {
   });
 
   it("hands SupervisorChatSurface the shown bot's client and the decision shelf items", () => {
-    const onAction = vi.fn();
-    const decisionItems = [createApprovalShelfItem("ap-1", "Allow command?", { onAction })];
+    const decisionItems: DecisionShelfItem[] = [
+      { id: "ap-1", label: "Allow command?", kind: "approval", content: <button type="button">Approve</button> },
+    ];
 
     render(
       <PhoneChatPanel
         chat={{ ...chatInputs([fakeMachine("mach-holder", "Studio", {})], "mach-holder"), botId: "work" }}
         variant="phone"
         decisionItems={decisionItems}
-        revoked
         active={false}
       />,
     );
@@ -134,7 +138,6 @@ describe("PhoneChatPanel", () => {
     const props = lastSurface();
     expect(props.client.botId).toBe("work");
     expect(props.decisionItems).toEqual(decisionItems);
-    expect(props.revoked).toBe(true);
     expect(props.active).toBe(false);
   });
 
@@ -148,7 +151,33 @@ describe("PhoneChatPanel", () => {
     );
 
     expect(lastSurface().variant).toBe("desktop");
+    expect(lastSurface().compact).toBe(true);
     expect(screen.queryByTestId("phone-chat-open-memory")).toBeNull();
     expect(screen.getByTestId("phone-chat-route")).toHaveTextContent("Running on Studio");
+  });
+
+  // The wide column fits few buttons: one more would push the menu, and Pause in it, out of the header.
+  it("keeps harnesses and sub-threads in the menu of the wide header", async () => {
+    const pause = vi.fn();
+    const child = { ...THREAD, threadId: "thr-child", parentThreadId: "thr-123", title: "Changelog" };
+    const holder = fakeMachine("mach-holder", "Studio", {
+      [DETAIL]: () => json(200, { thread: THREAD, turns: [], children: [child] }),
+    });
+    render(
+      <PhoneChatPanel
+        chat={chatInputs([holder], "mach-holder")}
+        threadId="thr-123"
+        variant="wide"
+        fill
+        menuItems={[{ label: "Pause supervisor", onSelect: pause }]}
+      />,
+    );
+    const header = within(screen.getByTestId("chat-surface"));
+    fireEvent.click(header.getByRole("button", { name: "More supervisor actions" }));
+    await header.findByRole("menuitem", { name: "Sub-threads (1)" });
+    expect(header.getAllByRole("button")).toHaveLength(1);
+    expect(header.getAllByRole("menuitem").map((item) => item.textContent)).toEqual(["Harnesses", "Sub-threads (1)", "Pause supervisor"]);
+    fireEvent.click(header.getByRole("menuitem", { name: "Pause supervisor" }));
+    expect(pause).toHaveBeenCalledTimes(1);
   });
 });

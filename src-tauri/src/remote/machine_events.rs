@@ -62,17 +62,54 @@ pub(crate) mod panel_frame_probe {
 /// The event type of one session's state transition for the Supervisor panel.
 pub(crate) const PANEL_SESSION_EVENT: &str = "panel.session";
 
+/// What a paired supervisor needs beside an observation to tell a hung turn from one that is
+/// slow or was stopped by the owner: the fleet entry's fields of the same names.
+#[derive(Default)]
+struct TurnSigns {
+    agent_reported_at_ms: Option<i64>,
+    output_at_ms: Option<i64>,
+    screen_working: Option<bool>,
+}
+
+impl TurnSigns {
+    fn read(
+        state: &super::state::RemoteGatewayState,
+        observation: &crate::agent_control::events::AgentObservation,
+    ) -> Self {
+        let session_id = &observation.session_id;
+        // Only a working session is judged; another's screen is not worth reading.
+        let screen = match observation.state {
+            ferryx_agent_control_proto::AgentControlState::Working => state
+                .terminal_service
+                .output_hub()
+                .visible_screen_text(session_id),
+            _ => None,
+        };
+        Self {
+            agent_reported_at_ms: state.agent_observers.last_report(session_id),
+            output_at_ms: state.agent_observers.last_output(session_id),
+            screen_working: screen.map(|screen| {
+                crate::daemon::agent_observer::screen_shows_turn(&screen.text, &screen.title)
+            }),
+        }
+    }
+}
+
 /// The `panel.session` frame for one agent observation.
 ///
 /// Every machine socket gets the slim form: ids and state, never a prompt body. `session` (the
 /// fleet entry with its pending prompt and last assistant line) is passed only for an owner
 /// subscriber, which is what puts the question text on the wire for the owner alone.
-pub(crate) fn panel_session_frame(
+fn panel_session_frame(
     host_id: &str,
     observation: &crate::agent_control::events::AgentObservation,
+    signs: &TurnSigns,
     session: Option<&ferryx_hub_proto::supervisor::panel_contract::FleetSession>,
 ) -> String {
     let mut frame = observation.slim();
+    frame["agentReportedAtMs"] = json!(signs.agent_reported_at_ms);
+    frame["outputAtMs"] = json!(signs.output_at_ms);
+    frame["screenWorking"] = json!(signs.screen_working);
     frame["type"] = json!(PANEL_SESSION_EVENT);
     frame["sequence"] = json!(observation.sequence);
     frame["sessionRef"] = json!(
@@ -172,6 +209,7 @@ pub(crate) const PANEL_SESSION_READ: std::time::Duration = std::time::Duration::
 /// read did not produce one (an owner frame without `session` is invalid, so it is never sent).
 struct PanelWork {
     observation: crate::agent_control::events::AgentObservation,
+    signs: TurnSigns,
     session: Option<ferryx_hub_proto::supervisor::panel_contract::FleetSession>,
     failed: bool,
 }
@@ -194,6 +232,7 @@ fn panel_work_frame(host_id: &str, work: &PanelWork, owner: bool) -> String {
     panel_session_frame(
         host_id,
         &work.observation,
+        &work.signs,
         work.session.as_ref().filter(|_| owner),
     )
 }
@@ -489,9 +528,11 @@ pub(crate) async fn serve(
                 } else {
                     (None, false)
                 };
+                let signs = TurnSigns::read(&state, &observation);
                 if out_tx
                     .send(PanelWork {
                         observation,
+                        signs,
                         session,
                         failed,
                     })
@@ -928,6 +969,11 @@ mod panel_frame_tests {
             state_source: "screen".into(),
             screen_readable: true,
             event_sequence: None,
+            fault_id: None,
+            fault_at_ms: None,
+            agent_reported_at_ms: None,
+            output_at_ms: None,
+            screen_working: None,
             state_since_ms: None,
             screen_changed_at_ms: None,
             pending_prompt: Some(PendingPrompt {
@@ -973,8 +1019,17 @@ mod panel_frame_tests {
 
     #[test]
     fn a_non_owner_panel_frame_names_the_transition_and_carries_no_prompt_body() {
+        let signs = TurnSigns {
+            agent_reported_at_ms: Some(1),
+            output_at_ms: Some(2),
+            screen_working: Some(true),
+        };
         let frame: Value =
-            serde_json::from_str(&panel_session_frame("mac", &observation(), None)).unwrap();
+            serde_json::from_str(&panel_session_frame("mac", &observation(), &signs, None))
+                .unwrap();
+        assert_eq!(frame["agentReportedAtMs"], 1);
+        assert_eq!(frame["outputAtMs"], 2);
+        assert_eq!(frame["screenWorking"], true);
         assert_eq!(frame["type"], PANEL_SESSION_EVENT);
         assert_eq!(frame["sessionRef"], "mac:s1");
         assert_eq!(frame["state"], "blocked");
@@ -989,9 +1044,13 @@ mod panel_frame_tests {
         session.settled_at_ms = Some(1234);
         session.snooze_until_ms = Some(5678);
         session.triage_revision = Some(2);
-        let frame: Value =
-            serde_json::from_str(&panel_session_frame("mac", &observation(), Some(&session)))
-                .unwrap();
+        let frame: Value = serde_json::from_str(&panel_session_frame(
+            "mac",
+            &observation(),
+            &TurnSigns::default(),
+            Some(&session),
+        ))
+        .unwrap();
         assert_eq!(frame["type"], PANEL_SESSION_EVENT);
         assert_eq!(
             frame["session"]["pendingPrompt"]["question"],
@@ -1007,6 +1066,7 @@ mod panel_frame_tests {
     fn an_owner_frame_without_its_session_is_a_resync_never_a_session_less_panel_session() {
         let failed = PanelWork {
             observation: observation(),
+            signs: TurnSigns::default(),
             session: None,
             failed: true,
         };
@@ -1023,6 +1083,7 @@ mod panel_frame_tests {
     fn a_device_that_lost_agent_control_during_the_read_gets_the_slim_frame_without_a_body() {
         let read = PanelWork {
             observation: observation(),
+            signs: TurnSigns::default(),
             session: Some(session()),
             failed: false,
         };
@@ -1039,6 +1100,7 @@ mod panel_frame_tests {
         // A non-owner never sees a failed read either: it is just a slim transition.
         let failed = PanelWork {
             observation: observation(),
+            signs: TurnSigns::default(),
             session: None,
             failed: true,
         };
@@ -1125,7 +1187,9 @@ mod panel_frame_tests {
             transitions.moved(&acked),
             "only read flipped, and that is a transition"
         );
-        let frame: Value = serde_json::from_str(&panel_session_frame("mac", &acked, None)).unwrap();
+        let signs = TurnSigns::default();
+        let frame: Value =
+            serde_json::from_str(&panel_session_frame("mac", &acked, &signs, None)).unwrap();
         assert_eq!(frame["type"], PANEL_SESSION_EVENT);
         assert_eq!(frame["sessionRef"], "mac:s1");
         assert_eq!(frame["read"], true);

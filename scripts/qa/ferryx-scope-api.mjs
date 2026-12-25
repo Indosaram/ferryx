@@ -9,7 +9,6 @@ export async function probeApi(fixture, report) {
   const base = new URL(binding.base);
   if (base.protocol !== 'http:' || base.hostname !== '127.0.0.1' || !base.port || ['5173', '43821'].includes(base.port) || base.pathname !== '/' || base.search || base.hash || base.username || base.password) throw new Error('UNSAFE_API_BINDING');
   const routes = ['/api/v1/health', '/api/v1/sessions', '/api/v1/workspace/state', '/api/v1/agents', '/api/v1/hosts'];
-  if (report.scenario === 'push') routes.push('/api/v1/push/vapid-public-key');
   let token;
   for (const route of routes) {
     const url = new URL(route, base).href;

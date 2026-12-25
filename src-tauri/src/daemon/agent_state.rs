@@ -1,5 +1,5 @@
 use crate::daemon::protocol::{
-    AgentBlockedKind, AgentOutcome, AgentProviderSession, AgentStateOrigin,
+    AgentBlockedKind, AgentOutcome, AgentProviderSession, AgentStateOrigin, AgentStateWireSource,
 };
 use crate::terminal::program_status::{BlockedKind, ProgramState, ProgramStatusSummary};
 use ferryx_core::protocol_kernels::{
@@ -114,14 +114,34 @@ pub(crate) struct AgentStateUpdate {
     /// The newest action the session's agent reported (`AgentStateReport::last_action`), kept
     /// beside the state rather than in it so every `AgentState` literal stays unchanged.
     pub last_action: Option<String>,
+    /// Whether the state's provider session is known only from the agent's launch arguments.
+    pub launch_argv: bool,
 }
 
 pub(crate) struct AgentStateSubscription {
     pub snapshot: Option<AgentState>,
     /// The session's last reported action at the moment `snapshot` was read.
     pub snapshot_last_action: Option<String>,
+    /// [`AgentStateUpdate::launch_argv`] for `snapshot`.
+    pub snapshot_launch_argv: bool,
     pub receiver: broadcast::Receiver<AgentStateUpdate>,
     hub: Arc<AgentStateHub>,
+}
+
+/// The provider session and `stateSource` a state travels with. The marker has room for one source,
+/// so a protocol report leaves out an identity it could not mark as read from the launch arguments.
+pub(crate) fn wire_identity(
+    state: &AgentState,
+    launch_argv: bool,
+) -> (Option<AgentProviderSession>, Option<AgentStateWireSource>) {
+    match state.origin.wire_source() {
+        Some(source) if launch_argv => (None, Some(source)),
+        None if launch_argv => (
+            state.provider_session.clone(),
+            Some(AgentStateWireSource::LaunchArgv),
+        ),
+        source => (state.provider_session.clone(), source),
+    }
 }
 
 /// An identity-only change: what the caller saw, and what it proved instead.
@@ -141,6 +161,9 @@ pub(crate) struct AgentStateHub {
     /// Newest non-empty `last_action` each session's agent reported. Locked only while
     /// `retained` is held, so a broadcast always carries the action current at its state.
     last_actions: Mutex<HashMap<String, String>>,
+    /// Provider id each session holds only because its agent's launch arguments name it. Locked
+    /// only while `retained` is held, like `last_actions`.
+    launch_argv_ids: Mutex<HashMap<String, String>>,
     tx: broadcast::Sender<AgentStateUpdate>,
     #[cfg(test)]
     decisions: Mutex<Vec<AgentStateDecision>>,
@@ -158,6 +181,7 @@ impl AgentStateHub {
             retained: Mutex::new(HashMap::new()),
             protocol_revisions: Mutex::new(HashMap::new()),
             last_actions: Mutex::new(HashMap::new()),
+            launch_argv_ids: Mutex::new(HashMap::new()),
             tx: broadcast::channel(capacity).0,
             #[cfg(test)]
             decisions: Mutex::new(Vec::new()),
@@ -211,15 +235,55 @@ impl AgentStateHub {
     /// Sends one update with the session's current last action. Callers hold `retained`.
     fn broadcast(&self, state: AgentState, is_snapshot: bool) {
         let last_action = self.last_actions.lock().get(&state.session_id).cloned();
+        let launch_argv = self.names_launch_argv(&state);
         let _ = self.tx.send(AgentStateUpdate {
             state,
             is_snapshot,
             last_action,
+            launch_argv,
         });
+    }
+
+    /// Whether `state` still names the conversation read from its agent's launch arguments.
+    /// Callers hold `retained`.
+    fn names_launch_argv(&self, state: &AgentState) -> bool {
+        state.provider_session.as_ref().is_some_and(|provider| {
+            self.launch_argv_ids.lock().get(&state.session_id) == Some(&provider.id)
+        })
+    }
+
+    /// Whether `previous` holds a conversation of `state`'s agent that was learned otherwise, so
+    /// an id read from the launch arguments must not replace it. Callers hold `retained`.
+    fn holds_learned(&self, previous: Option<&AgentState>, state: &AgentState) -> bool {
+        previous.is_some_and(|previous| {
+            previous.provider_session.is_some()
+                && !self.names_launch_argv(previous)
+                && match (&previous.agent, &state.agent) {
+                    (Some(held), Some(named)) => {
+                        crate::terminal::foreground::same_agent_family(held, named)
+                    }
+                    _ => true,
+                }
+        })
     }
 
     pub fn publish_canonical(&self, state: AgentState) {
         self.publish_canonical_with_action(state, None);
+    }
+
+    /// [`Self::publish_canonical`] for a paired host's frame that marked its provider session as
+    /// read from the launch arguments: the mark goes on to this hub's clients. A conversation
+    /// learned here stays, and a frame that then changes nothing is not re-broadcast.
+    pub(crate) fn publish_canonical_launch_argv(&self, state: AgentState) {
+        self.publish_report(state, None, true);
+    }
+
+    /// Whether `state` is retained already with an identity that is not marked as read from the
+    /// launch arguments. While it is marked, an unmarked report of the same state is still news:
+    /// it confirms the conversation.
+    pub(crate) fn retains_confirmed(&self, state: &AgentState) -> bool {
+        let retained = self.retained.lock();
+        retained.get(&state.session_id) == Some(state) && !self.names_launch_argv(state)
     }
 
     /// Publishes an agent's own report together with the action it named. `None` (or blank)
@@ -229,14 +293,35 @@ impl AgentStateHub {
         state: AgentState,
         last_action: Option<String>,
     ) {
+        self.publish_report(state, last_action, false);
+    }
+
+    fn publish_report(
+        &self,
+        mut state: AgentState,
+        last_action: Option<String>,
+        mut launch_argv: bool,
+    ) {
         let mut retained = self.retained.lock();
         self.note_last_action_locked(&state.session_id, last_action);
         let previous = retained.get(&state.session_id);
+        if launch_argv {
+            if self.holds_learned(previous, &state) {
+                state.provider_session = previous.and_then(|held| held.provider_session.clone());
+                launch_argv = false;
+            }
+            if previous == Some(&state) {
+                return;
+            }
+        }
         let Some((_, activity)) = self.decide(previous, AgentStateInput::Report, Some(&state))
         else {
             return;
         };
         let state = state.with_activity(activity);
+        if let Some(provider) = &state.provider_session {
+            self.note_launch_argv_locked(&state.session_id, Some(provider).filter(|_| launch_argv));
+        }
         retained.insert(state.session_id.clone(), state.clone());
         self.broadcast(state, false);
     }
@@ -253,6 +338,35 @@ impl AgentStateHub {
             self.last_actions
                 .lock()
                 .insert(session_id.to_string(), action);
+        }
+    }
+
+    /// Records, ahead of `publish_legacy`, whether a predecessor's frame marked its provider
+    /// session as read from the launch arguments. `None` clears the mark.
+    pub(crate) fn note_launch_argv(
+        &self,
+        session_id: &str,
+        provider: Option<&AgentProviderSession>,
+    ) {
+        let retained = self.retained.lock();
+        // A conversation learned here stays learned when a peer only read it from the arguments.
+        let learned = retained.get(session_id).is_some_and(|state| {
+            state.provider_session.is_some()
+                && !self.names_launch_argv(state)
+                && state.provider_session.as_ref().map(|held| &held.id)
+                    == provider.map(|provider| &provider.id)
+        });
+        if !learned {
+            self.note_launch_argv_locked(session_id, provider);
+        }
+    }
+
+    fn note_launch_argv_locked(&self, session_id: &str, provider: Option<&AgentProviderSession>) {
+        let mut ids = self.launch_argv_ids.lock();
+        if let Some(provider) = provider {
+            ids.insert(session_id.to_string(), provider.id.clone());
+        } else {
+            ids.remove(session_id);
         }
     }
 
@@ -308,11 +422,34 @@ impl AgentStateHub {
     /// installed, nor undoes a manual reset.
     pub(crate) fn publish_discovered(
         &self,
+        state: AgentState,
+        baseline: Option<&AgentProviderSession>,
+    ) -> bool {
+        self.publish_discovered_from(state, baseline, false)
+    }
+
+    /// [`Self::publish_discovered`] for an id only the agent's launch arguments name: it reaches
+    /// clients marked, because the agent may have switched conversations since it started, and it
+    /// never replaces one learned from the agent.
+    pub(crate) fn publish_launch_argv(
+        &self,
+        state: AgentState,
+        baseline: Option<&AgentProviderSession>,
+    ) -> bool {
+        self.publish_discovered_from(state, baseline, true)
+    }
+
+    fn publish_discovered_from(
+        &self,
         mut state: AgentState,
         baseline: Option<&AgentProviderSession>,
+        launch_argv: bool,
     ) -> bool {
         let mut retained = self.retained.lock();
         let previous = retained.get(&state.session_id);
+        if launch_argv && self.holds_learned(previous, &state) {
+            return false;
+        }
         let input = AgentStateInput::Discovered {
             holds_live_provider: holds_live_provider(previous, baseline),
         };
@@ -323,6 +460,8 @@ impl AgentStateHub {
             state.detail = previous.detail.clone();
         }
         let state = state.with_activity(activity);
+        let provider = state.provider_session.as_ref();
+        self.note_launch_argv_locked(&state.session_id, provider.filter(|_| launch_argv));
         retained.insert(state.session_id.clone(), state.clone());
         self.broadcast(state, false);
         true
@@ -525,9 +664,12 @@ impl AgentStateHub {
     /// new attach starts with) never replaces a state already retained, so re-attaching cannot
     /// mint a completion. A frame equal to the retained state (the same edge delivered by a
     /// second attach stream) is not re-broadcast.
-    pub fn publish_legacy(&self, state: AgentState, is_snapshot: bool) -> bool {
+    pub fn publish_legacy(&self, mut state: AgentState, is_snapshot: bool) -> bool {
         let mut retained = self.retained.lock();
         let previous = retained.get(&state.session_id);
+        if self.names_launch_argv(&state) && self.holds_learned(previous, &state) {
+            state.provider_session = previous.and_then(|held| held.provider_session.clone());
+        }
         let input = AgentStateInput::Legacy {
             is_snapshot,
             unchanged: previous == Some(&state),
@@ -549,20 +691,63 @@ impl AgentStateHub {
         let receiver = self.tx.subscribe();
         let snapshot = retained.get(session_id).cloned();
         let snapshot_last_action = self.last_actions.lock().get(session_id).cloned();
+        let snapshot_launch_argv = snapshot
+            .as_ref()
+            .is_some_and(|state| self.names_launch_argv(state));
         AgentStateSubscription {
             snapshot,
             snapshot_last_action,
+            snapshot_launch_argv,
             receiver,
             hub: Arc::clone(self),
         }
     }
 
+    /// `state` without an identity known only from the launch arguments. Callers hold `retained`.
+    fn without_launch_argv(&self, state: &AgentState) -> AgentState {
+        let mut state = state.clone();
+        if self.names_launch_argv(&state) {
+            state.provider_session = None;
+        }
+        state
+    }
+
+    /// The session's state as readers may act on it. An identity known only from the launch
+    /// arguments is left out: the agent may have left that conversation, and a client can hold
+    /// the newer one. [`Self::launch_argv_session`] and subscribers get it as what it is.
     pub fn current(&self, session_id: &str) -> Option<AgentState> {
+        let retained = self.retained.lock();
+        let state = retained.get(session_id)?;
+        Some(self.without_launch_argv(state))
+    }
+
+    /// The conversation only the agent's launch arguments name, for a reader that shows one when
+    /// nothing better is known.
+    pub(crate) fn launch_argv_session(&self, session_id: &str) -> Option<AgentProviderSession> {
+        let retained = self.retained.lock();
+        let state = retained
+            .get(session_id)
+            .filter(|state| self.names_launch_argv(state))?;
+        state.provider_session.clone()
+    }
+
+    /// The retained state itself, for publishers that compare or replace its identity.
+    pub(crate) fn retained_state(&self, session_id: &str) -> Option<AgentState> {
         self.retained.lock().get(session_id).cloned()
     }
 
-    pub(crate) fn retained(&self) -> Vec<AgentState> {
-        self.retained.lock().values().cloned().collect()
+    /// Every session's state, for deciding whether a conversation may be continued elsewhere. An
+    /// agent that still runs may be writing the conversation it was started with, so that one
+    /// counts too; once the agent left the pane, only a conversation learned from it does.
+    pub(crate) fn continue_sources(&self) -> Vec<AgentState> {
+        let retained = self.retained.lock();
+        retained
+            .values()
+            .map(|state| match state.origin {
+                AgentStateOrigin::ProcessReleased => self.without_launch_argv(state),
+                _ => state.clone(),
+            })
+            .collect()
     }
 
     pub fn remove(&self, session_id: &str) {
@@ -570,6 +755,7 @@ impl AgentStateHub {
         retained.remove(session_id);
         self.protocol_revisions.lock().remove(session_id);
         self.last_actions.lock().remove(session_id);
+        self.launch_argv_ids.lock().remove(session_id);
     }
 }
 
@@ -610,6 +796,7 @@ impl AgentStateSubscription {
         self.receiver = fresh.receiver;
         self.snapshot = fresh.snapshot;
         self.snapshot_last_action = fresh.snapshot_last_action;
+        self.snapshot_launch_argv = fresh.snapshot_launch_argv;
         self.snapshot.clone()
     }
 }
@@ -707,6 +894,177 @@ mod tests {
         assert_eq!(current.detail.as_deref(), Some("approve?"));
         // The self-reported origin is kept, so inference stays suppressed for that pane.
         assert_eq!(current.origin, AgentStateOrigin::Agent);
+    }
+
+    #[test]
+    fn an_identity_from_the_launch_arguments_stays_marked_until_the_agent_names_one() {
+        let hub = Arc::new(AgentStateHub::new(8));
+        let mut updates = hub.subscribe("s1").receiver;
+        assert!(hub.publish_launch_argv(discovered("s1", "claude", "old"), None));
+        let update = updates.try_recv().unwrap();
+        let source = Some(AgentStateWireSource::LaunchArgv);
+        let marked = (Some(provider("old")), source);
+        assert_eq!(wire_identity(&update.state, update.launch_argv), marked);
+        // The chat's target check gets none, one that only shows a conversation asks for the hint,
+        // and a continue elsewhere is checked against it while the agent runs.
+        assert_eq!(hub.current("s1").unwrap().provider_session, None);
+        let continued = || hub.continue_sources()[0].provider_session.clone();
+        assert_eq!(continued(), Some(provider("old")));
+        assert_eq!(hub.launch_argv_session("s1"), Some(provider("old")));
+        assert_eq!(
+            hub.retained_state("s1").unwrap().provider_session,
+            Some(provider("old"))
+        );
+
+        // Launching the agent again with the same id makes it current.
+        assert!(hub.publish_launch_argv(discovered("s4", "claude", "old"), None));
+        assert!(hub.publish_discovered(discovered("s4", "claude", "old"), Some(&provider("old"))));
+        assert_eq!(
+            hub.current("s4").unwrap().provider_session,
+            Some(provider("old"))
+        );
+
+        // A release keeps the identity, and what is known about it.
+        hub.release_foreground("s1");
+        assert!(hub
+            .continue_sources()
+            .iter()
+            .all(|state| state.session_id != "s1" || state.provider_session.is_none()));
+        let attached = hub.subscribe("s1");
+        let snapshot = attached.snapshot.unwrap();
+        assert_eq!(
+            wire_identity(&snapshot, attached.snapshot_launch_argv),
+            marked
+        );
+        let protocol = AgentState {
+            origin: AgentStateOrigin::Protocol,
+            ..snapshot
+        };
+        assert_eq!(
+            wire_identity(&protocol, true),
+            (None, Some(AgentStateWireSource::Protocol))
+        );
+
+        // The agent's own report settles the conversation, even when it is the same one.
+        hub.publish_canonical(AgentState {
+            provider_session: Some(provider("old")),
+            ..state("s1", "idle")
+        });
+        let attached = hub.subscribe("s1");
+        assert_eq!(
+            wire_identity(&attached.snapshot.unwrap(), attached.snapshot_launch_argv),
+            (Some(provider("old")), None)
+        );
+        // A predecessor's frame keeps its mark across the proxy.
+        hub.note_launch_argv("s3", Some(&provider("old")));
+        assert!(hub.publish_legacy(discovered("s3", "claude", "old"), true));
+        assert!(hub.subscribe("s3").snapshot_launch_argv);
+
+        // An id read from the running agent is not marked.
+        assert!(hub.publish_discovered(discovered("s2", "claude", "live"), None));
+        assert!(!hub.subscribe("s2").snapshot_launch_argv);
+    }
+
+    #[test]
+    fn an_id_from_the_launch_arguments_never_replaces_a_learned_one() {
+        use crate::terminal::remote::AgentStateSink;
+
+        let hub = Arc::new(AgentStateHub::new(8));
+        let learned = |session: &str| {
+            hub.publish_canonical(AgentState {
+                agent: Some("claude".into()),
+                provider_session: Some(provider("switched")),
+                ..state(session, "idle")
+            });
+        };
+        let kept = |session: &str| {
+            assert_eq!(
+                hub.current(session).unwrap().provider_session,
+                Some(provider("switched")),
+                "{session}"
+            );
+            assert_eq!(hub.launch_argv_session(session), None, "{session}");
+        };
+
+        // `claude --resume old`, `/clear`, Ctrl+Z, `fg`: the same process owns the pane again.
+        learned("resumed");
+        hub.release_foreground("resumed");
+        hub.observe_foreground_agent("resumed", Some("claude"), false);
+        let baseline = Some(provider("switched"));
+        let argv = discovered("resumed", "claude", "old");
+        assert!(!hub.publish_launch_argv(argv, baseline.as_ref()));
+        kept("resumed");
+
+        // A paired host whose daemon was replaced repeats what the launch arguments say.
+        learned("paired");
+        let mut updates = hub.subscribe("paired").receiver;
+        let frame = AgentState {
+            agent: Some("claude".into()),
+            provider_session: Some(provider("old")),
+            ..state("paired", "idle")
+        };
+        assert!(hub.accept_launch_argv(frame));
+        assert!(updates.try_recv().is_err(), "nothing changed");
+        kept("paired");
+
+        // So does a predecessor's attach stream.
+        learned("legacy");
+        hub.note_launch_argv("legacy", Some(&provider("switched")));
+        kept("legacy");
+        hub.note_launch_argv("legacy", Some(&provider("old")));
+        hub.publish_legacy(
+            AgentState {
+                state: "working".into(),
+                ..discovered("legacy", "claude", "old")
+            },
+            false,
+        );
+        kept("legacy");
+
+        // Another agent's conversation is no answer for this one, and a real relaunch is news.
+        let other = discovered("resumed", "codex", "codex-id");
+        assert!(hub.publish_launch_argv(other, baseline.as_ref()));
+        assert_eq!(
+            hub.launch_argv_session("resumed"),
+            Some(provider("codex-id"))
+        );
+        hub.release_foreground("paired");
+        let relaunched = discovered("paired", "claude", "new");
+        assert!(hub.publish_discovered(relaunched, baseline.as_ref()));
+        assert_eq!(
+            hub.current("paired").unwrap().provider_session,
+            Some(provider("new"))
+        );
+    }
+
+    #[test]
+    fn a_paired_hosts_launch_argument_mark_lasts_until_an_unmarked_frame_confirms_the_id() {
+        use crate::terminal::remote::AgentStateSink;
+
+        let hub = Arc::new(AgentStateHub::new(8));
+        let mut updates = hub.subscribe("s1").receiver;
+        let frame = AgentState {
+            provider_session: Some(provider("same")),
+            ..state("s1", "idle")
+        };
+        assert!(hub.accept_launch_argv(frame.clone()));
+        assert!(updates.try_recv().unwrap().launch_argv);
+        assert!(hub.subscribe("s1").snapshot_launch_argv);
+        // A reattach replays the same frame; it is not news.
+        assert!(hub.accept_launch_argv(frame.clone()));
+        assert!(updates.try_recv().is_err());
+
+        // The agent's own report of the same id is, because clients may now store it.
+        assert!(hub.accept(frame.clone()));
+        let confirmed = updates.try_recv().unwrap();
+        assert_eq!(confirmed.state, frame);
+        assert!(!confirmed.launch_argv);
+
+        // Neither producer has anything to add after that.
+        assert!(hub.accept(frame.clone()));
+        assert!(hub.accept_launch_argv(frame));
+        assert!(updates.try_recv().is_err());
+        assert!(!hub.subscribe("s1").snapshot_launch_argv);
     }
 
     #[test]

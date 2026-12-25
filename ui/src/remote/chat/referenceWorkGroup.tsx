@@ -318,7 +318,8 @@ export function latestReferenceTokenUsage(
       typeof usage.cacheReadTokens === "number" && usage.cacheReadTokens > 0 ? usage.cacheReadTokens : 0;
     const cacheWrite =
       typeof usage.cacheWriteTokens === "number" && usage.cacheWriteTokens > 0 ? usage.cacheWriteTokens : 0;
-    const totalTokens = input + output + cacheRead + cacheWrite;
+    // Codex counts cached input inside its input tokens; the other providers report it apart.
+    const totalTokens = input + output + cacheWrite + (meta.provider === "codex" ? 0 : cacheRead);
     if (totalTokens <= 0) continue;
     const detailLabel = referenceTurnUsageText(meta) ?? `${totalTokens} tokens`;
     return {

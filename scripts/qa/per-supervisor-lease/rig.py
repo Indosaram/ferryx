@@ -335,7 +335,6 @@ class Rig:
             "FERRYX_ACCOUNT_DATA_DIR": host.root + "/relay/account",
             "FERRYX_DATA_DIR": host.root + "/relay/data",
             "FERRYX_RUNTIME_DIR": host.root + "/relay/run",
-            "FERRYX_UI_DIST_DIR": host.bin["ui_dist"],
             "RUST_LOG": "info",
         }
         return host("spawn", name="relay", argv=[host.bin["relay"]], env=env, port=self.relay_port, dirs=["relay", "relay/account", "relay/data", "relay/run"])
@@ -418,13 +417,6 @@ class Rig:
             waiting.join()
         need(done["answer"]["_rc"] == 0, "account login on %s: %s" % (machine.name, json.dumps(done["answer"])))
         return done["answer"]
-
-    def browser_link(self):
-        """A one-time link that signs a browser in, as the login page asks for it."""
-        before = self.mails()
-        status, answer = self.http("POST", "/api/account/v1/login/request", {"email": EMAIL})
-        need(status in (200, 202), "login/request answered %s: %s" % (status, answer))
-        return self.mail(before)
 
     def chat_log(self):
         return [json.loads(line) for line in self.relay_host("file", path="chat.jsonl")["text"].splitlines()]

@@ -102,6 +102,24 @@ describe("SmartInboxList", () => {
     expect(groups.promotion.map((e) => e.id)).toEqual(["pr1"]);
   });
 
+  it("moves focus to the section header when the focused mail moves into a collapsed section", () => {
+    const emails = [createMockEmail({ id: "nl1", subject: "Digest #1", smart_category: "newsletter" })];
+    const list = (pinnedIds: Set<string>) => (
+      <SmartInboxList
+        emails={emails}
+        pinnedIds={pinnedIds}
+        renderRow={(email) => <div role="row" tabIndex={0} data-email-row-id={email.id}>{email.subject}</div>}
+      />
+    );
+    const { rerender } = render(list(new Set(["nl1"])), { wrapper: TestProviders });
+    screen.getByRole("row").focus();
+
+    rerender(list(new Set()));
+
+    expect(screen.queryByRole("row")).toBeNull();
+    expect(screen.getByRole("button", { name: /^Newsletters/i })).toHaveFocus();
+  });
+
   it("renders collapsible sections and triggers one-click section Done/Archive", () => {
     const onArchiveSection = vi.fn();
     const emails = [

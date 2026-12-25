@@ -93,18 +93,16 @@ export async function runIphoneLane(lane, { device, run, shared }) {
       return tapPage(label, found.rect, found.viewport);
     };
     // Sign in the way a person does: email typed through native key events, the emailed link
-    // (read from the run-owned relay's file mailer) opened in the same Safari tab.
+    // (read from the run-owned relay's file mailer) confirmed while this tab waits for its session.
     const signedIn = await evaluate(`!!document.querySelector('[data-testid="phone-supervisor-home"]')`);
     if (!signedIn) {
       await tapSelector('email', '[data-testid="account-email-input"]');
       await page.native();
       await ios.wda.keys([...shared.ownerEmail]);
       // One mail section (shared with desktop enrolment): snapshot, tap send, wait for the one new link.
-      const link = await shared.signInPhone(async () => {
+      await shared.signInPhone(async () => {
         await tapSelector('request-link', '[data-testid="request-magic-link-btn"]');
       });
-      await page.native();
-      await ios.wda.navigate(link);
     }
     const capture = async (step, name) => {
       const png = join(lane.dir, 'tmp', `${name}.png`);

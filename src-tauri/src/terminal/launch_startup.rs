@@ -277,20 +277,6 @@ pub fn resolve_agent_launch_plan(
     })
 }
 
-pub fn ensure_launch_installed_with<F>(
-    plan: &AgentLaunchPlan,
-    is_installed: F,
-) -> Result<(), &'static str>
-where
-    F: FnOnce(&str) -> bool,
-{
-    if is_installed(&plan.command) {
-        Ok(())
-    } else {
-        Err(AGENT_NOT_INSTALLED)
-    }
-}
-
 pub fn is_launch_command_installed_in(command: &str, search_paths: &[PathBuf]) -> bool {
     let command = command.trim();
     if command.is_empty() {
@@ -300,39 +286,6 @@ pub fn is_launch_command_installed_in(command: &str, search_paths: &[PathBuf]) -
         return Path::new(command).is_file();
     }
     crate::ipc::agents::resolve_binary(command, search_paths).is_some()
-}
-
-/// Verifies that `plan.command` is installed on the host's resolved agent search paths.
-///
-/// Must be called from a blocking worker (`ferryx_foundation::blocking::run_blocking`), never on an async Tokio
-/// reactor thread, because `legacy_search_paths()` touches process PATH/login-shell caches and
-/// filesystem metadata.
-pub fn ensure_launch_installed(plan: &AgentLaunchPlan) -> Result<(), &'static str> {
-    ensure_launch_installed_with(plan, |command| {
-        is_launch_command_installed_in(command, &crate::terminal::shell::legacy_search_paths())
-    })
-}
-
-/// Whether `agent_id` has an explicit `state = "idle"` rule in the shipped detection manifests.
-///
-/// `maho` renders `omo`'s TUI and is detected by `omo.toml`; every other registry agent maps to
-/// the manifest with the same id. Currently every shipped agent except `droid` has explicit idle
-/// detection.
-pub fn has_explicit_idle_detection(agent_id: &str) -> bool {
-    let Some(spec) = crate::agent_detect::registry::by_id(agent_id) else {
-        return false;
-    };
-    let manifest_id = if spec.id == "maho" { "omo" } else { spec.id };
-    crate::agent_detect::SHIPPED_MANIFESTS
-        .iter()
-        .filter_map(|raw| crate::agent_detect::load_manifest_from_str(raw).ok())
-        .find(|manifest| manifest.id == manifest_id)
-        .is_some_and(|manifest| {
-            manifest
-                .rules
-                .iter()
-                .any(|rule| rule.state == crate::agent_detect::RuleState::Idle && rule.visible_idle)
-        })
 }
 
 #[cfg(test)]
@@ -640,14 +593,7 @@ mod tests {
     }
 
     #[test]
-    fn install_check_uses_injectable_resolver_and_path_lookup() {
-        let plan = resolve_agent_launch_plan("claude", None, None, None).unwrap();
-        assert_eq!(ensure_launch_installed_with(&plan, |_| true), Ok(()));
-        assert_eq!(
-            ensure_launch_installed_with(&plan, |_| false),
-            Err(AGENT_NOT_INSTALLED)
-        );
-
+    fn install_check_looks_up_the_command_on_the_search_paths() {
         let dir = tempfile::tempdir().unwrap();
         assert!(!is_launch_command_installed_in(
             "claude",
@@ -665,6 +611,27 @@ mod tests {
                 &[dir.path().to_path_buf()]
             ));
         }
+    }
+
+    /// Whether `agent_id` has an explicit `state = "idle"` rule in the shipped manifests. `maho`
+    /// renders `omo`'s TUI and is detected by `omo.toml`.
+    fn has_explicit_idle_detection(agent_id: &str) -> bool {
+        use crate::agent_detect::RuleState;
+
+        let Some(spec) = crate::agent_detect::registry::by_id(agent_id) else {
+            return false;
+        };
+        let manifest_id = if spec.id == "maho" { "omo" } else { spec.id };
+        crate::agent_detect::SHIPPED_MANIFESTS
+            .iter()
+            .filter_map(|raw| crate::agent_detect::load_manifest_from_str(raw).ok())
+            .find(|manifest| manifest.id == manifest_id)
+            .is_some_and(|manifest| {
+                manifest
+                    .rules
+                    .iter()
+                    .any(|rule| rule.state == RuleState::Idle && rule.visible_idle)
+            })
     }
 
     #[test]

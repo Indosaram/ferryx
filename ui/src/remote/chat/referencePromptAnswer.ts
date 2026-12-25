@@ -7,8 +7,8 @@
  * `reference` prefix the other Ferryx lanes use.
  *
  * A message typed in the chat while an agent's prompt waits answers that prompt, the way
- * the agent's own menu reads keys: an option's number, its label, or the letter it binds
- * ("Yes, proceed (y)"); several numbers for a multiple choice. Anything else is the
+ * the agent's own menu reads keys: the number the card shows on an option, its label, or the
+ * letter it binds ("Yes, proceed (y)"); several numbers for a multiple choice. Anything else is the
  * prompt's own "type something" answer when it has one.
  *
  * Frozen contract consumed, never re-declared: `ReferencePrompt`, `ReferencePromptAnswer`,
@@ -39,6 +39,53 @@ export type ReferenceTypedAnswer = ReferencePromptAnswer;
  */
 export const referenceNeedsConfirmation = referencePromptNeedsConfirmation;
 
+/** An option that turns a one-off answer into a standing permission or refusal. */
+const REMEMBERS_CHOICE =
+  /\b(always|never allow|don'?t ask again|for (this )?session|rest of the (running )?session|allowlist|run everything|auto mode|remember)\b/i;
+
+/** An option that refuses an approval request, used to pair Decline beside Approve. */
+const DECLINE_CHOICE = /\b(no|deny|decline|reject|block)\b/i;
+
+export function referenceOptionRemembers(label: string): boolean {
+  return REMEMBERS_CHOICE.test(label);
+}
+
+/** The options an approval card draws as its two numbered rows: 1 accepts, 2 declines. */
+export interface ReferenceApprovalRows {
+  readonly acceptIndex: number;
+  readonly declineIndex: number;
+}
+
+/**
+ * The accept and decline rows of an approval card, or `null` when the prompt is drawn as a list
+ * instead. The rows answer on one press and carry no warning, so a remembered choice is never one
+ * of them, whatever its place on the agent's screen.
+ */
+export function referenceApprovalRows(prompt: ReferencePrompt): ReferenceApprovalRows | null {
+  if (prompt.kind !== "approval" || prompt.multiSelect || prompt.customOptionIndex != null) return null;
+  const labelOf = (index: number): string => prompt.options[index]?.label ?? "";
+  const oneOff = referenceSelectableIndices(prompt).filter(
+    (index) => !referenceOptionRemembers(labelOf(index)),
+  );
+  const acceptIndex = oneOff.find((index) => !DECLINE_CHOICE.test(labelOf(index)));
+  const others = oneOff.filter((index) => index !== acceptIndex);
+  const declineIndex =
+    others.find((index) => DECLINE_CHOICE.test(labelOf(index))) ?? others[others.length - 1];
+  return acceptIndex === undefined || declineIndex === undefined ? null : { acceptIndex, declineIndex };
+}
+
+/**
+ * The option the card shows under a number, or `null` when it shows none: an approval card numbers
+ * only its accept and decline rows, a list numbers every option in screen order.
+ */
+export function referenceOptionAtNumber(prompt: ReferencePrompt, number: number): number | null {
+  const rows = referenceApprovalRows(prompt);
+  if (rows !== null) {
+    return number === 1 ? rows.acceptIndex : number === 2 ? rows.declineIndex : null;
+  }
+  return referenceSelectableIndices(prompt).includes(number - 1) ? number - 1 : null;
+}
+
 /** "Yes, proceed (y)" binds y; "No, and tell Codex what to do differently (esc)" binds nothing typeable. */
 function boundLetter(label: string): string | null {
   return label.match(/\(([a-z])\)$/i)?.[1]?.toLowerCase() ?? null;
@@ -59,11 +106,8 @@ export function referenceAnswerFromText(
   const value = text.trim();
   if (!value) return null;
   const valid = referenceSelectableIndices(prompt);
-  const byNumber = (token: string): number | null => {
-    if (!/^\d+$/.test(token)) return null;
-    const index = Number(token) - 1;
-    return valid.includes(index) ? index : null;
-  };
+  const byNumber = (token: string): number | null =>
+    /^\d+$/.test(token) ? referenceOptionAtNumber(prompt, Number(token)) : null;
   if (prompt.multiSelect) {
     const indices = value
       .split(/[\s,]+/)
@@ -89,6 +133,7 @@ export function referenceAnswerFromText(
 }
 
 function range(prompt: ReferencePrompt): string {
+  if (referenceApprovalRows(prompt) !== null) return "1–2";
   const numbers = referenceSelectableIndices(prompt).map((index) => index + 1);
   const first = numbers[0] ?? 1;
   const last = numbers[numbers.length - 1] ?? first;

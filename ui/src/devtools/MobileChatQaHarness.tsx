@@ -9,17 +9,13 @@ import { MobileOverflowSheet } from "../remote/chat/MobileOverflowSheet";
 import { RemoteWorkspaceMirror, type RemoteWorkspaceModel, type RemoteTerminalTabInfo } from "../remote/RemoteSessionList";
 import { MobileChatWorkspace } from "../remote/chat/MobileChatWorkspace";
 import type { MobileChatMessageProps } from "../remote/chat/MobileChatMessage";
-import type { ChatAttachment, ChatWorkItem } from "../remote/chat/MobileChatComponents";
+import { ApprovalActionCard, type ChatAttachment, type ChatWorkItem } from "../remote/chat/MobileChatComponents";
 import { MobileKeyDock } from "../components/MobileKeyDock";
 import { QA_KEYBOARD_HEIGHT, QaTerminalSurface, chatQaComposerProps, chatQaMessages, seedChatQaAnswerAttachments } from "./chatQaStates";
 import { PHONE_HOME_QA_STATES, PhoneHomeQaState, QaSessionStrip, SESSION_STRIP_QA_STATES } from "./phoneHomeQaStates";
 import { SIDEBAR_PARITY_QA_STATES, SidebarParityQaState } from "./sidebarParityQa";
 import { PHONE_NAV_QA_STATE, PhoneNavQaState } from "./phoneNavQa";
-import {
-  createApprovalShelfItem,
-  type ApprovalAction,
-  type DecisionShelfItem,
-} from "../remote/chat/DockedDecisionShelf";
+import type { DecisionShelfItem } from "../remote/chat/DockedDecisionShelf";
 import type { ReferenceFileReceipt } from "../remote/chat/referenceTypes";
 import {
   CHAT_ATTACHMENTS_NOT_QUEUEABLE,
@@ -306,12 +302,24 @@ const PslUnificationQaState: React.FC = () => {
   const decisionCards: readonly DecisionShelfItem[] = useMemo(() => {
     if (shelfActionResult !== null) return [];
     return [
-      createApprovalShelfItem("psl-decision-1", "Allow remote gate run?", {
-        description: "Run cargo clippy and unit tests on linux-dev.",
-        onAction: (action: ApprovalAction) => {
-          setShelfActionResult(action);
-        },
-      }),
+      {
+        id: "psl-decision-1",
+        label: "Allow remote gate run?",
+        tone: "warning",
+        kind: "approval",
+        content: (
+          <div className="space-y-2.5 p-3.5">
+            <p className="text-[13px] text-chat-foreground-secondary">Run cargo clippy and unit tests on linux-dev.</p>
+            <ApprovalActionCard
+              bare
+              description="Run cargo clippy and unit tests on linux-dev."
+              allowCustomFeedback={false}
+              onAccept={() => setShelfActionResult("accept")}
+              onDecline={() => setShelfActionResult("decline")}
+            />
+          </div>
+        ),
+      },
     ];
   }, [shelfActionResult]);
 

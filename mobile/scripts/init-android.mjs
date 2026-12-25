@@ -5,8 +5,8 @@ import path from "node:path";
 import {
   MAIN_ACTIVITY, NDK_VERSION, GOOGLE_SERVICES_TARGET, installAndroidExtensions, installBiometricBridge, installHapticsBridge,
   installNetworkSecurityConfig, installNotificationTapBridge, installTranscriptExportBridge, patchAgp,
-  patchAppGradle, patchAppGradleFirebaseGuard, patchBuildTask, patchColors, patchGradleProperties,
-  patchGradleWrapper, patchManifestExtensions, patchManifestNetworkSecurity, patchTheme,
+  patchAppGradle, patchAppGradleFirebaseGuard, patchBuildTask, patchColors, patchGoogleServicesClasspath,
+  patchGradleProperties, patchGradleWrapper, patchManifestExtensions, patchManifestNetworkSecurity, patchTheme,
 } from "./android-patches.mjs";
 
 const mobile = fileURLToPath(new URL("..", import.meta.url));
@@ -28,14 +28,14 @@ if (process.env.FERRYX_ANDROID_GOOGLE_SERVICES_JSON) {
 }
 const fcm = existsSync(googleServices);
 if (!fcm) {
-  console.warn(`WARNING: no ${GOOGLE_SERVICES_TARGET} (set FERRYX_ANDROID_GOOGLE_SERVICES_JSON); FCM push service skipped.`);
+  console.warn(`WARNING: no ${GOOGLE_SERVICES_TARGET} (set FERRYX_ANDROID_GOOGLE_SERVICES_JSON); FCM push service skipped. Run android:init again after adding the file: a build alone cannot apply it.`);
 }
 
 function patch(file, transform) {
   const target = path.join(gen, file);
   writeFileSync(target, transform(readFileSync(target, "utf8")));
 }
-patch("build.gradle.kts", patchAgp);
+patch("build.gradle.kts", s => (fcm ? patchGoogleServicesClasspath(patchAgp(s)) : patchAgp(s)));
 patch("buildSrc/build.gradle.kts", patchAgp);
 patch("gradle/wrapper/gradle-wrapper.properties", patchGradleWrapper);
 patch("app/build.gradle.kts", s => patchAppGradleFirebaseGuard(patchAppGradle(s)));

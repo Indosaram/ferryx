@@ -1,9 +1,9 @@
-import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { expect, spyOn, test } from "bun:test";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { featureFlag } from "../lib/crate-features.mjs";
-import { dispatch, failedTests, jobList, KNOWN_FAILURES, select, shardResult, verdict } from "./fleet.mjs";
+import { cancelRuns, dispatch, failedTests, jobList, jobResults, KNOWN_FAILURES, onHost, packScript, select, shardResult, verdict } from "./fleet.mjs";
 import { cargoStack, inside, integrationTargets, osOnly, testTargets } from "./shard.mjs";
 
 const SHA = "a".repeat(40);
@@ -100,6 +100,47 @@ test("a machine that was asked for takes its share of the suite at once", async 
   lanes[0].share = 2;
   await dispatch(jobs, lanes);
   expect([ranOn("lib-4"), ranOn("lib-5"), ranOn("lib-0")]).toEqual([["h"], ["h"], ["s"]]);
+});
+
+test("a machine that was asked for also runs the shards nothing else is left for", async () => {
+  // Without GitHub, and with a GitHub that loses the bundle build twice.
+  for (const gha of [false, true]) {
+    const jobs = list({ os: "windows", gha }), { lanes, ranOn } = fleet([["host", "h"], ...(gha ? [["gha", "g", () => undefined], ["gha-shard", "s"]] : [])]);
+    lanes[0].share = 2;
+    await dispatch(jobs, lanes);
+    for (let i = 0; i < 6; i++) expect(ranOn(`lib-${i}`)).toEqual(["h"]);
+    expect(jobs.filter(j => j.kind === "shard").every(j => j.state === "done" && j.ok)).toBe(true);
+  }
+});
+
+test("a machine that was asked for runs the commands when it finds no share of the suite", async () => {
+  const jobs = select(list({ os: "windows", gha: false, integration: 2 }), "integration"), { lanes, ranOn } = fleet([["host", "h"]]);
+  lanes[0].share = 2;
+  await dispatch(jobs, lanes);
+  expect(jobs.map(j => [j.state, j.ok, ranOn(j.id)])).toEqual([["done", true, ["h"]], ["done", true, ["h"]]]);
+
+  // The first host takes every shard and cannot run a slice, so the second one, left without a share, has to.
+  const both = list({ os: "windows", gha: false, integration: 2 });
+  const two = fleet([["host", "h1", j => j.kind === "shard"], ["host", "h2"]]);
+  for (const l of two.lanes) l.share = 6;
+  await dispatch(both, two.lanes);
+  expect(both.every(j => j.state === "done" && j.ok)).toBe(true);
+});
+
+test("a machine that quickly loses its jobs leaves them to a busy one", async () => {
+  const jobs = select(list(), "lib"), results = [];
+  let free, tries = 0;
+  const busy = new Promise(resolve => { free = resolve; });
+  const broken = { cls: "sandbox", name: "broken", run: async () => { tries++; return []; } };
+  const record = rs => {
+    collect(results)(rs);
+    // The broken machine has given its jobs back; only now does the other one get anywhere.
+    if (tries) free();
+  };
+  await dispatch(jobs, [shardLane("gha", "g"), broken, shardLane("gha-shard", "s", undefined, () => busy)], { options: { batch: 3 }, record });
+  expect(tries).toBe(1);
+  expect(jobs.map(j => j.state)).toEqual(jobs.map(() => "done"));
+  expect(verdict(jobs, { sha: SHA, shards: 6, results }).problems).toEqual([]);
 });
 
 test("the verdict passes only a complete, single, agreeing, green and clean run", async () => {
@@ -350,6 +391,70 @@ test("a job that failed once and then passed is listed as unstable, and still pa
   expect([v.problems, v.moves]).toEqual([[], []]);
   expect(v.unstable).toEqual(["UNSTABLE fmt: failed (mod::flaky) on g1, then passed on g2"]);
   expect(failedTests("test a::b ... ok\ntest a::c ... FAILED\n(fail) suite > name [1.23ms]\n")).toEqual(["a::c", "suite > name"]);
+});
+
+test("a stuck job of a pack is stopped by itself, and the jobs after it still run", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fleet-pack-"));
+  try {
+    // timeout -k 30 SEC bash -c CMD, without the wait.
+    writeFileSync(join(dir, "timeout"), `#!/bin/sh\n[ "$1" != --version ] || exit 0\necho "$1 $2 $3" >>'${dir}/limits'\ncase "$6" in *stuck*) exit 124;; esac\nshift 3\nexec "$@"\n`);
+    chmodSync(join(dir, "timeout"), 0o755);
+    const jobs = [{ id: "a", cmd: "echo stuck" }, { id: "b", cmd: "x='1 2'; [ \"$x\" = '1 2' ]" }, { id: "c", cmd: "set -e; false; true" }, { id: "itest-0", group: "integration", cmd: "true" }];
+    const r = Bun.spawnSync(["bash", "-c", `rc=0\n${packScript(jobs, 7)}`], { env: { ...process.env, PATH: `${dir}:${process.env.PATH}` } });
+    expect(r.exitCode).toBe(1);
+    expect(jobResults(r.stdout.toString()).map(j => [j.id, j.ok, j.failed])).toEqual([["a", false, ["stopped at its deadline"]], ["b", true, undefined], ["c", false, []], ["itest-0", true, undefined]]);
+    // An integration slice gets the double time its lane allows it.
+    expect(readFileSync(join(dir, "limits"), "utf8")).toBe("-k 30 7\n-k 30 7\n-k 30 7\n-k 30 14\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("runs that GitHub does not let us cancel are named instead of waited for", async () => {
+  const never = () => new Promise(() => {});
+  const run = { id: 7, display_title: "farm-test on x fleet-t-g1", status: "in_progress" };
+  const stop = (list, request) => cancelRuns({ tag: "fleet-t", gh: { request, sleep: async () => {} }, watcher: { list } }, 1);
+  expect((await stop(never, never)).join()).toContain("fleet-t-g*");
+  expect((await stop(async () => [run], never)).join()).toContain("/actions/runs/7");
+  expect((await stop(async () => { throw new Error("GitHub run list -> 401"); }, never)).join()).toContain("401");
+  const asked = [];
+  const list = async () => [{ ...run, status: asked.length ? "completed" : "in_progress" }];
+  const accept = async (...a) => (asked.push(a.join(" ")), new Response(null, { status: 202 }));
+  expect(await stop(list, accept)).toEqual([]);
+  expect(asked).toEqual(["POST /actions/runs/7/cancel"]);
+  // Refused every time, and accepted but slow to end.
+  const refused = (await stop(async () => [run], async () => new Response(null, { status: 403 }))).join();
+  expect(refused).toContain("403");
+  expect(refused).toContain("/actions/runs/7");
+  const said = spyOn(console, "log").mockImplementation(() => {});
+  try {
+    expect(await stop(async () => [run], accept)).toEqual([]);
+    expect(said.mock.calls.flat().join()).toContain("/actions/runs/7");
+  } finally {
+    said.mockRestore();
+  }
+});
+
+test("giving up on a host ends the ssh its script waits for, so that the script's trap runs", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fleet-host-")), path = process.env.PATH;
+  try {
+    // Stands for build-remote.sh: a trap, and a child in the foreground that never ends by itself.
+    writeFileSync(join(dir, "box"), `#!/usr/bin/env bash\ntrap 'echo released; exit 143' TERM\n: >'${dir}/ready'\ntail -f /dev/null\n`);
+    chmodSync(join(dir, "box"), 0o755);
+    process.env.PATH = `${dir}:${path}`;
+    const ready = new Promise(resolve => {
+      const watcher = watch(dir, () => existsSync(join(dir, "ready")) && (watcher.close(), resolve()));
+    });
+    const abort = new AbortController();
+    const done = onHost([{ id: "fmt", kind: "cmd", group: "fmt", cmd: "true" }], { sha: SHA, os: "darwin", dir }, "slug", true, abort.signal);
+    await ready;
+    abort.abort();
+    expect(await done).toEqual([]);
+    expect(readFileSync(join(dir, "host-slug.log"), "utf8")).toContain("released");
+  } finally {
+    process.env.PATH = path;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("a build output outside the checkout is recognised, so that it is copied before packing", () => {

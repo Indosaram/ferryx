@@ -777,10 +777,11 @@ pub(crate) fn search_workspace_files(root: &Path, query: &str, limit: usize) -> 
     let mut candidates = git_ls_workspace_files(root).unwrap_or_else(|| walk_workspace_files(root));
     candidates.sort();
     candidates.dedup();
+    // The git index still names a file that was deleted or renamed without being staged.
+    let exists = |path: &String| root.join(path).symlink_metadata().is_ok();
     let needle = query.trim().to_ascii_lowercase();
     if needle.is_empty() {
-        candidates.truncate(cap);
-        return candidates;
+        return candidates.into_iter().filter(exists).take(cap).collect();
     }
     let mut ranked: Vec<(u8, usize, String)> = candidates
         .into_iter()
@@ -806,8 +807,33 @@ pub(crate) fn search_workspace_files(root: &Path, query: &str, limit: usize) -> 
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
     });
-    ranked.truncate(cap);
-    ranked.into_iter().map(|(_, _, path)| path).collect()
+    ranked
+        .into_iter()
+        .map(|(_, _, path)| path)
+        .filter(exists)
+        .take(cap)
+        .collect()
+}
+
+/// The folder a file search runs in: the live process folder, else the session's bound folder.
+///
+/// A session's folder follows its processes and can leave every workspace. A Control device may
+/// follow it, because its mentions must resolve where the agent runs, and passes no `jail`; any
+/// other device is held to the session's registered workspace, as it is for file reads.
+fn workspace_search_root(
+    live_cwd: Option<PathBuf>,
+    bound_cwd: Option<PathBuf>,
+    workspace_id: Option<&str>,
+    jail: Option<&SessionRoots>,
+) -> Option<PathBuf> {
+    let allowed = |dir: &Path| match jail {
+        Some(roots) => roots.registered_session_root(workspace_id, dir).is_some(),
+        None => true,
+    };
+    live_cwd
+        .into_iter()
+        .chain(bound_cwd)
+        .find(|dir| dir.is_dir() && allowed(dir))
 }
 
 /// GET /api/v1/reference-chat/{sessionId}/workspace-files?q=&limit=
@@ -855,27 +881,28 @@ pub(super) async fn reference_chat_workspace_files(
         .flatten(),
         None => None,
     };
-    let spawn_worktree = state
+    let (workspace_id, bound_cwd) = match state
         .session_backend
         .describe_session(read.target.target.backend_session_id.as_str())
         .await
-        .ok()
-        .and_then(|details| details.worktree_path)
-        .filter(|path| path.is_dir());
-    let Some(root) = live_cwd.or(spawn_worktree) else {
-        return (
-            [(header::CACHE_CONTROL, "no-store")],
-            Json(serde_json::json!({ "files": Vec::<String>::new() })),
-        )
-            .into_response();
+    {
+        Ok(details) => (details.workspace_id, details.worktree_path),
+        Err(_) => (None, None),
     };
+    let jail =
+        (read.device.permission != DevicePermission::Control).then(|| SessionRoots::of(&state));
     let filter = query.q.unwrap_or_default();
     let limit = query
         .limit
         .unwrap_or(REFERENCE_WORKSPACE_FILES_MAX_LIMIT)
         .clamp(1, REFERENCE_WORKSPACE_FILES_MAX_LIMIT);
     let searched = crate::ipc::run_blocking(move || {
-        Ok::<_, crate::ipc::error::IpcError>(search_workspace_files(&root, &filter, limit))
+        let root =
+            workspace_search_root(live_cwd, bound_cwd, workspace_id.as_deref(), jail.as_ref());
+        Ok::<_, crate::ipc::error::IpcError>(
+            root.map(|root| search_workspace_files(&root, &filter, limit))
+                .unwrap_or_default(),
+        )
     })
     .await;
     match searched {
@@ -2085,5 +2112,38 @@ pub(super) async fn reference_chat_control(
             &body.request_id,
             reference_control::outcome_data(&disposition),
         ),
+    }
+}
+
+#[cfg(test)]
+mod workspace_search_root_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_control_device_follows_the_live_folder_out_of_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let bound = dir.path().join("workspace");
+        let inside = bound.join("src");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let registry = crate::worktree::WorkspaceRegistry::new();
+        registry.register("ws", &bound).unwrap();
+        let roots = SessionRoots {
+            registry,
+            machine: None,
+        };
+        let root = |live: &Path, jail: Option<&SessionRoots>| {
+            workspace_search_root(
+                Some(live.to_path_buf()),
+                Some(bound.clone()),
+                Some("ws"),
+                jail,
+            )
+        };
+
+        assert_eq!(root(&outside, Some(&roots)), Some(bound.clone()));
+        assert_eq!(root(&outside, None), Some(outside.clone()));
+        assert_eq!(root(&inside, Some(&roots)), Some(inside.clone()));
     }
 }

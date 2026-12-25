@@ -1,6 +1,7 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { normalizeMenuEntries } from "./menuEntries";
 import { currentWindowLabel } from "./windowIdentity";
 
 function resolveCurrentWindowLabel(): string {
@@ -36,30 +37,6 @@ export type NativeMenuCommand =
   | "cmd_native_tab_context_menu"
   | "cmd_native_new_tab_menu"
   | "cmd_native_sidebar_context_menu";
-
-/**
- * Strips leading/trailing separators, collapses consecutive separators, and drops empty submenus
- * without mutating the input array.
- */
-export function normalizeMenuEntries(entries: readonly NativeMenuEntry[]): NativeMenuEntry[] {
-  const result: NativeMenuEntry[] = [];
-  for (const entry of entries) {
-    if (entry.kind === "separator") {
-      if (result.length === 0 || result[result.length - 1]?.kind === "separator") continue;
-      result.push(entry);
-    } else if (entry.kind === "submenu") {
-      const children = normalizeMenuEntries(entry.items);
-      if (children.length === 0) continue;
-      result.push({ ...entry, items: children });
-    } else {
-      result.push(entry);
-    }
-  }
-  while (result.length > 0 && result[result.length - 1]?.kind === "separator") {
-    result.pop();
-  }
-  return result;
-}
 
 const MENU_ACTION_EVENT = "ferryx://menu-action";
 

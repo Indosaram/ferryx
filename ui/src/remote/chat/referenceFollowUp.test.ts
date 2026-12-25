@@ -29,6 +29,22 @@ function fixture() {
 }
 
 describe("reference follow-up queue", () => {
+  it("edits a queued row in place and leaves a delivering one alone", () => {
+    const { queue, storage } = fixture();
+    const pane = target();
+    const first = queue.admit(pane, "first", { requireExplicitIdle: true });
+    const second = queue.admit(pane, "second");
+    expect(queue.edit(pane, first.id, "first, edited")).toBe(true);
+    const edited = { ...first, text: "first, edited" };
+    expect(queue.read(pane)).toEqual([edited, second]);
+    expect(new ReferenceFollowUpStore(() => storage).read(pane)).toEqual([edited, second]);
+
+    expect(queue.beginDelivery(pane, () => "r1")?.id).toBe(first.id);
+    expect(queue.edit(pane, first.id, "too late")).toBe(false);
+    expect(queue.edit(pane, "missing", "nothing")).toBe(false);
+    expect(queue.read(pane).map((row) => row.text)).toEqual(["first, edited", "second"]);
+  });
+
   it("persists admitted rows on the durable draft key and delivers them once, in order", () => {
     const { queue, storage, data } = fixture();
     const pane = target();

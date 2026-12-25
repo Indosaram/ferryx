@@ -2,7 +2,7 @@ import { ChevronDown, ChevronUp, Search, X } from "lucide-react";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 
-import { loadPairedHistory, scrollNativeTerminal } from "../lib/tauri";
+import { loadPairedHistory, onNativeTerminalHistoryRebuilt, scrollNativeTerminal } from "../lib/tauri";
 import { TERMINAL_SEARCH_DOCK_HEIGHT } from "../lib/terminalSearchLayout";
 import { IconButton } from "./ui/IconButton";
 
@@ -73,6 +73,8 @@ export function TerminalSearchOverlay({
   const requestSeq = useRef(0);
   const queryRef = useRef(query);
   queryRef.current = query;
+  // The search whose matches are on display, so a refresh can keep its selection.
+  const shownRef = useRef<{ query: string; count: number } | null>(null);
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -87,7 +89,9 @@ export function TerminalSearchOverlay({
     });
   }, [sessionId]);
 
-  const performNativeSearch = useCallback((searchQuery: string) => {
+  // `refresh` reruns the query after rows were added at the top: the selected match keeps its
+  // distance from the last one and the terminal does not scroll.
+  const performNativeSearch = useCallback((searchQuery: string, refresh = false) => {
     const seq = ++requestSeq.current;
     if (!sessionId || !isTauri() || !searchQuery) {
       setResultIndex(null);
@@ -104,9 +108,16 @@ export function TerminalSearchOverlay({
       .then((response) => {
         if (seq !== requestSeq.current) return;
         const matches = parseSearchResponse(response);
+        const shown = shownRef.current;
+        shownRef.current = { query: searchQuery, count: matches.length };
         if (matches.length > 0) {
           setNativeMatches(matches);
           setResultCount(matches.length);
+          if (refresh && shown?.query === searchQuery && shown.count > 0) {
+            const added = matches.length - shown.count;
+            setResultIndex((prev) => Math.max(0, (prev ?? 0) + added));
+            return;
+          }
           setResultIndex(0);
           const first = matches[0];
           if (first) {
@@ -120,6 +131,7 @@ export function TerminalSearchOverlay({
       })
       .catch(() => {
         if (seq !== requestSeq.current) return;
+        shownRef.current = null;
         setNativeMatches([]);
         setResultCount(0);
         setResultIndex(null);
@@ -131,6 +143,7 @@ export function TerminalSearchOverlay({
   // query against the new session so the counter never shows stale results.
   useEffect(() => {
     requestSeq.current += 1;
+    shownRef.current = null;
     setResultIndex(null);
     setResultCount(null);
     setNativeMatches([]);
@@ -138,6 +151,26 @@ export function TerminalSearchOverlay({
     if (currentQuery) {
       performNativeSearch(currentQuery);
     }
+  }, [sessionId, performNativeSearch]);
+
+  // Matches are rows counted from the top, which older history arriving later pushes down.
+  useEffect(() => {
+    if (!sessionId || !isTauri()) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    onNativeTerminalHistoryRebuilt((payload) => {
+      if (disposed || payload.sessionId !== sessionId || !queryRef.current) return;
+      performNativeSearch(queryRef.current, true);
+    }).then((stop) => {
+      if (disposed) stop();
+      else unlisten = stop;
+    }).catch((error: unknown) => {
+      console.warn("Terminal history updates could not be watched", error);
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, [sessionId, performNativeSearch]);
 
   // Invalidate any pending search on unmount so a late resolution cannot set
@@ -190,6 +223,7 @@ export function TerminalSearchOverlay({
       // Clearing the query supersedes any in-flight search so its late result
       // cannot repopulate counts/matches.
       requestSeq.current += 1;
+      shownRef.current = null;
       setResultIndex(null);
       setResultCount(null);
       setNativeMatches([]);

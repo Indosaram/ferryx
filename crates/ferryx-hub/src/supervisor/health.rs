@@ -10,8 +10,10 @@
 //! is observe-only: the recovery scheduler never calls this for it.
 //!
 //! Precedence: a fresh typed fault (quota, then upstream), then stalled, then failed. A stall is
-//! a judgment, not a state (D4): provider-reported `working` whose typed event sequence has not
-//! moved for the `stallRestart` threshold.
+//! a judgment, not a state (D4): provider-reported `working`, with a running turn on the screen,
+//! while neither the agent reported nor its terminal printed anything for the `stallRestart`
+//! threshold. A long silent tool call redraws the agent's timer, and a turn the owner interrupted
+//! leaves the screen, so neither is a stall. Without that evidence there is no quiet clock.
 //!
 //! A quota fault without a reset time yields `Quota { reset_at_ms: None }`; the recovery
 //! scheduler applies the `quotaResume` fallback, not the classifier.
@@ -44,7 +46,12 @@ pub fn unsupervised(session: &FleetSession) -> Option<Unsupervised> {
     } else if !Backend::of_pane(&session.agent, true).typed_events() {
         Some(Unsupervised::UnknownAgent)
     } else if !typed_provenance(session) {
-        Some(Unsupervised::NoAgentEvents)
+        let reports = session.agent_reported_at_ms.is_some();
+        if reports && session.state_source == "screen" && session.pending_prompt.is_some() {
+            Some(Unsupervised::PromptNotReported)
+        } else {
+            Some(Unsupervised::NoAgentEvents)
+        }
     } else {
         None
     }
@@ -167,7 +174,7 @@ fn parse_reset(line: &str, now_ms: i64) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::panel_contract::{default_rules, SessionRef};
+    use super::super::panel_contract::{default_rules, PendingPrompt, PromptOrigin, SessionRef};
     use super::*;
 
     /// 2023-11-14 22:13:20 UTC.
@@ -185,6 +192,11 @@ mod tests {
             state_source: source.into(),
             screen_readable: true,
             event_sequence: typed.then_some(7),
+            fault_id: None,
+            fault_at_ms: None,
+            agent_reported_at_ms: None,
+            output_at_ms: None,
+            screen_working: None,
             state_since_ms: None,
             screen_changed_at_ms: Some(NOW - 3_600_000),
             pending_prompt: None,
@@ -372,6 +384,22 @@ mod tests {
             assert_eq!(unsupervised(&known), None, "{agent}");
             known.state_source = "screen".to_owned();
             assert_eq!(unsupervised(&known), Some(Unsupervised::NoAgentEvents));
+            known.pending_prompt = Some(PendingPrompt {
+                prompt_id: "p1".into(),
+                kind: "approval".into(),
+                question: "Run it?".into(),
+                command: None,
+                options: vec!["Yes".into(), "No".into()],
+                screen_revision: Some("r1".into()),
+                origin: PromptOrigin::Screen,
+                replace_key: None,
+                blocking: false,
+                secret_meta: None,
+            });
+            assert_eq!(unsupervised(&known), Some(Unsupervised::NoAgentEvents));
+            // The agent does report; only this prompt was read off its screen.
+            known.agent_reported_at_ms = Some(NOW - 1_000);
+            assert_eq!(unsupervised(&known), Some(Unsupervised::PromptNotReported));
             known.stale = true;
             assert_eq!(unsupervised(&known), Some(Unsupervised::HostUnreachable));
         }

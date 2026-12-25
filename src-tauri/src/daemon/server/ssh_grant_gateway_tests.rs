@@ -156,6 +156,36 @@ async fn configuring_local_network_replaces_the_grant_listener_on_its_port() {
 }
 
 #[tokio::test]
+async fn a_failed_switch_from_off_brings_the_grant_listener_back() {
+    let _guard = DIRECT_GATE_TEST_MUTEX.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let server = off_server(dir.path());
+    let grant = start_grant_gateway(&server).await;
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let held_port = held.local_addr().unwrap().port();
+
+    let error = server
+        .configure_gateway(mode_config(RemoteNetworkMode::LocalNetwork, held_port))
+        .await
+        .expect_err("another listener holds the new port");
+
+    assert!(error.contains("Failed to bind"), "{error}");
+    assert_eq!(
+        server.remote_state.config.read().mode,
+        RemoteNetworkMode::Off
+    );
+    assert_eq!(bound(&server), Some(grant));
+    tokio::net::TcpStream::connect(grant)
+        .await
+        .expect("SSH-paired devices still reach the grant listener");
+
+    server
+        .configure_gateway(mode_config(RemoteNetworkMode::Off, 0))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn configuring_off_stops_the_grant_listener() {
     let _guard = DIRECT_GATE_TEST_MUTEX.lock().await;
     let dir = tempfile::tempdir().unwrap();

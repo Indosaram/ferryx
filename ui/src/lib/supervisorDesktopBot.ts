@@ -19,19 +19,21 @@ import type { SessionTriagePort } from "./supervisorPanel/usePanelAttention";
 import type { ProjectMemoryActions } from "./projectMemory";
 import { projectMemoryActionsFor } from "./supervisorSetup";
 
-/** How often a bot held on another machine is read again. */
 const panelReads = new Map<string, ReturnType<typeof getSupervisorPanel>>();
 
 /** One read of a bot's panel at a time: the counts and the polled panel share the one under way. */
 function sharedPanelRead(botId: string): ReturnType<typeof getSupervisorPanel> {
-  let read = panelReads.get(botId);
-  if (!read) {
-    read = getSupervisorPanel(botId).finally(() => panelReads.delete(botId));
-    panelReads.set(botId, read);
-  }
+  const underWay = panelReads.get(botId);
+  if (underWay) return underWay;
+  const read: ReturnType<typeof getSupervisorPanel> = getSupervisorPanel(botId).finally(() => {
+    // A write may have replaced this read with a newer one.
+    if (panelReads.get(botId) === read) panelReads.delete(botId);
+  });
+  panelReads.set(botId, read);
   return read;
 }
 
+/** How often a bot held on another machine is read again. */
 export const REMOTE_BOT_REFRESH_MS = 5_000;
 
 const botsCommand = (request: unknown) => invoke<unknown>("cmd_supervisor_bots", { request });
@@ -114,6 +116,14 @@ export function desktopBotSources(botId: string, botName: string, heldBy: string
     invoke: (command, args) => invoke(command, { ...args, supervisorId }),
   });
   const remote = heldBy !== null;
+  // A read under way may have left before the write: the reload after it starts its own.
+  const afterWrite = (onChanged: () => void) =>
+    remote
+      ? () => {
+          panelReads.delete(supervisorId);
+          onChanged();
+        }
+      : onChanged;
   return {
     store,
     // A remote bot's read may outlast the poll: later polls share it, so its answer still lands.
@@ -131,13 +141,14 @@ export function desktopBotSources(botId: string, botName: string, heldBy: string
     actionsFor: (input) =>
       desktopPanelActions({
         ...input,
+        onChanged: afterWrite(input.onChanged),
         supervisorId,
         setLanePaused: store.setLanePaused,
         ...(remote ? { turnOnBlocked: `${botName} runs on ${heldBy}. Turn its supervisor on there.` } : {}),
       }),
     triagePortFor: ({ onChanged }) =>
       desktopSessionTriagePort({
-        onChanged,
+        onChanged: afterWrite(onChanged),
         send: (op, body) => agentControlTeam(op, body, remote ? supervisorId : undefined),
       }),
     loadTranscript: (cursor) => loadDesktopTranscriptPage(cursor, supervisorId),

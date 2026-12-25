@@ -1,4 +1,10 @@
+/** Largest encrypted message, Noise tag included, a peer puts in one frame. */
 export const MAX_ATTACH_FRAME = 65519;
+/**
+ * Largest plaintext encrypted as one message: the 16-byte Noise tag must still fit under
+ * `MAX_ATTACH_FRAME`, because the relay drops a session whose WebSocket message exceeds 65,536 bytes.
+ */
+export const MAX_ATTACH_PLAINTEXT = MAX_ATTACH_FRAME - 16;
 export const MAX_HANDSHAKE_MESSAGE = 65535;
 
 export function attachPrologue(

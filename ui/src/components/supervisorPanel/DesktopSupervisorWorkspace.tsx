@@ -32,6 +32,7 @@ import type { VoiceConversationProps } from "../supervisor/VoiceConversationButt
 import { Button } from "../ui/button";
 import { ActionLog, LogLine } from "./ActionLog";
 import { BlockerSummary } from "./BlockerSummary";
+import { UnsupervisedNotice } from "./ChatFeedCards";
 import { Composer } from "./Composer";
 import { toComposerResult } from "./composerResult";
 import { SUPERVISOR_COPY, undoneNotice } from "./copy";
@@ -220,6 +221,8 @@ export interface DesktopSupervisorWorkspaceProps {
     readonly holderUnavailableReason?: string | null;
     /** Host scope for persisted drafts; defaults to the bot's computer or computerLabel. */
     readonly hostId?: string | null;
+    /** What serves the bot; defaults to `hostId`, null while not known. */
+    readonly serving?: string | null;
   } | null;
 }
 
@@ -660,7 +663,7 @@ export function DesktopSupervisorWorkspace({
     ];
 
     const banner =
-      lease || holder || feedback || view.paused || view.blockers.some((line) => line.kind === "stalled") ? (
+      lease || holder || feedback || view.paused || view.unsupervisedHosts || view.blockers.some((line) => line.kind === "stalled") ? (
         <>
           {holder}
           {lease}
@@ -677,6 +680,7 @@ export function DesktopSupervisorWorkspace({
               </Button>
             </div>
           ) : null}
+          {view.unsupervisedHosts ? <UnsupervisedNotice text={view.unsupervisedHosts} /> : null}
           <BlockerSummary blockers={view.blockers.filter((line) => line.kind === "stalled")} onOpen={(ref) => actions.openSession(ref)} />
         </>
       ) : null;
@@ -782,8 +786,8 @@ export function DesktopSupervisorWorkspace({
             decisionItems={decisionItems}
             voicePort={chatVoicePort}
             hostId={chatHostId}
+            serving={chat.serving}
             offline={readOnly}
-            revoked={false}
             active={visible}
             readOnly={false}
             holderUnavailableReason={chat.holderUnavailableReason ?? (readOnly ? CHAT_HOLDER_AWAY : null)}

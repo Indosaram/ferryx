@@ -1411,6 +1411,7 @@ fn paired_spawn_reports_the_remote_daemon_epoch_not_the_credential_generation() 
         pid: None,
         thread_title: None,
         foreground: None,
+        launch_provider_session: None,
     };
 
     // The credential generation (what `host.generation.0` held, e.g. 4) is not a daemon epoch.
@@ -1548,6 +1549,7 @@ async fn test_p10_ambiguous_create_session_reconciles_via_journal() {
         cwd: "/remote/dir".into(),
         thread_title: None,
         foreground: None,
+        launch_provider_session: None,
     };
 
     let fixture_for_server = fixture_session.clone();
@@ -1716,6 +1718,7 @@ async fn test_p10_background_reconciler_adopts_delayed_completed_session() {
         cwd: "/remote/dir".into(),
         thread_title: None,
         foreground: None,
+        launch_provider_session: None,
     };
     let fixture_for_server = fixture_session.clone();
 
@@ -1898,6 +1901,7 @@ async fn test_p10_background_reconciler_closes_cancelled_delayed_completed_sessi
         cwd: "/remote/dir".into(),
         thread_title: None,
         foreground: None,
+        launch_provider_session: None,
     };
     let fixture_for_server = fixture_session.clone();
 
@@ -2582,6 +2586,7 @@ async fn test_p10_pending_create_reaper_resolves_still_pending_records() {
         cwd: "/remote/dir".into(),
         thread_title: None,
         foreground: None,
+        launch_provider_session: None,
     };
 
     let server = tokio::spawn(async move {

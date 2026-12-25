@@ -13,6 +13,8 @@ use super::Reply;
 pub(super) struct Lines {
     partial: String,
     saw_deltas: bool,
+    /// A tool started since the last text: the next text starts a new paragraph.
+    pub(super) block_ended: bool,
 }
 
 fn text_of<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -153,6 +155,7 @@ impl Reply {
         if self.tool_name(&call_id).is_some() {
             return;
         }
+        self.lines.block_ended = true;
         self.tool(HarnessStreamEvent::ToolStart {
             call_id,
             name: name.unwrap_or("tool").to_owned(),

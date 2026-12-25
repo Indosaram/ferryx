@@ -3013,6 +3013,14 @@ mod tests {
             "attention_lifecycle.negative.CaptureGuardSuppressesAllPushKinds.ndjson",
             &neg_guard,
         );
+
+        // A completion the kernel dropped leaves the badge at 0, as a pending one does.
+        let mut neg_session = events.clone();
+        neg_session[3].session_status = Some("none".to_string());
+        write_ndjson(
+            "attention_lifecycle.negative.SessionMatchesModel.ndjson",
+            &neg_session,
+        );
     }
 
     #[test]

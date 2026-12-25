@@ -260,9 +260,24 @@ pub(super) async fn machine_terminal_upgrade(
             // upgrades also drop the captured lease without closing the PTY.
             drop(lease);
             if let Some(services) = state.machine_services.as_ref() {
-                let _ = services
-                    .sessions
-                    .release_remote_size(&session_id, &device_id, generation);
+                let sessions = &services.sessions;
+                let controllers = sessions.machine_controllers.lock().await;
+                if sessions.release_remote_size(&session_id, &device_id, generation) {
+                    // The device moved to a newer socket while its size applied: that socket
+                    // drives now, so desktop typing still takes the size back from it.
+                    let successor = controllers.get(&session_id).filter(|current| {
+                        current.generation != generation
+                            && current.device == device_id
+                            && current.disconnected.lock().is_none()
+                    });
+                    if let Some(successor) = successor {
+                        let _ = sessions.claim_remote_size(
+                            &session_id,
+                            &device_id,
+                            successor.generation,
+                        );
+                    }
+                }
             }
             #[cfg(test)]
             let teardown_finished = machine_teardown_probe::before(&session_id).await;
@@ -392,6 +407,7 @@ pub(super) fn machine_control_message(value: serde_json::Value) -> Message {
 pub(super) async fn send_machine_agent_state<S>(
     sender: &mut S,
     state: &crate::daemon::agent_state::AgentState,
+    launch_argv: bool,
     target: &crate::remote::machine_protocol::RemoteTerminalTarget,
     termination: &mut tokio::sync::watch::Receiver<
         Option<crate::terminal::output_hub::machine_output::MachineOutputError>,
@@ -407,7 +423,7 @@ where
         state.provider_session.clone(),
         state.detail.clone(),
     )
-    .with_report_marks(state);
+    .with_report_marks(state, launch_argv);
     let json_str = serde_json::to_string(&msg).map_err(|_| ())?;
     // Guard against oversized metadata without dropping the PTY terminal connection:
     // If the full message (e.g. carrying an unusually long detail question or path)
@@ -431,7 +447,7 @@ where
                     state.agent.clone(),
                     bounded_provider,
                 )
-                .with_report_marks(state);
+                .with_report_marks(state, launch_argv);
             let compact_json = serde_json::to_string(&compact_msg).map_err(|_| ())?;
             match machine_control(Message::Text(compact_json.into())) {
                 Ok(control) => {
@@ -538,6 +554,7 @@ pub(super) async fn handle_machine_terminal_socket(
             .output_hub()
             .daemon_query_replies_enabled(&target.session_id),
         deferred_history: deferred_offered,
+        reattach_resize: true,
     };
     let Ok(boundary) = serde_json::to_string(&boundary) else {
         return;
@@ -583,9 +600,15 @@ pub(super) async fn handle_machine_terminal_socket(
                 .validate_machine_target(target)
                 .await
                 .is_ok()
-            && send_machine_agent_state(&mut sender, initial_state, target, &mut termination)
-                .await
-                .is_err()
+            && send_machine_agent_state(
+                &mut sender,
+                initial_state,
+                agent_subscription.snapshot_launch_argv,
+                target,
+                &mut termination,
+            )
+            .await
+            .is_err()
         {
             return;
         }
@@ -734,7 +757,7 @@ pub(super) async fn handle_machine_terminal_socket(
                             if services.sessions.validate_machine_target(target).await.is_err() {
                                 return;
                             }
-                            if send_machine_agent_state(&mut sender, &update.state, target, &mut termination).await.is_err() {
+                            if send_machine_agent_state(&mut sender, &update.state, update.launch_argv, target, &mut termination).await.is_err() {
                                 return;
                             }
                         }
@@ -743,7 +766,7 @@ pub(super) async fn handle_machine_terminal_socket(
                             if let Some(current) = agent_subscription.resynchronize(&target.session_id) {
                                 if current.session_id == target.session_id
                                     && services.sessions.validate_machine_target(target).await.is_ok()
-                                    && send_machine_agent_state(&mut sender, &current, target, &mut termination).await.is_err()
+                                    && send_machine_agent_state(&mut sender, &current, agent_subscription.snapshot_launch_argv, target, &mut termination).await.is_err()
                                 {
                                     return;
                                 }
@@ -1138,6 +1161,7 @@ pub(super) async fn handle_machine_terminal_socket(
                                 generation: supplied,
                                 cols,
                                 rows,
+                                reattach,
                             }) if supplied.0 == generation
                                 && cols > 0
                                 && rows > 0
@@ -1148,6 +1172,16 @@ pub(super) async fn handle_machine_terminal_socket(
                                         && rows <= REMOTE_GRID_MAX_ROWS)) =>
                             {
                                 *requested_size.lock() = Some((cols, rows));
+                                // A viewer that only reconnected gets its size back when it typed
+                                // last. Otherwise a terminal the desktop sized stays as it is
+                                // until the viewer types or resizes.
+                                if reattach
+                                    && !services
+                                        .sessions
+                                        .remote_may_resume_size(&target.session_id, &device.id)
+                                {
+                                    return Ok(());
+                                }
                                 let _ = services.sessions.claim_remote_size(
                                     &target.session_id,
                                     &device.id,

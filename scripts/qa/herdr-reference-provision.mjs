@@ -578,7 +578,6 @@ async function startIsolatedGateway(config, host, ledger, args, lease) {
     return await launchIsolatedGateway({
       binary: config.candidate && config.candidate.binary,
       label: host.id,
-      uiDist: config.candidate && config.candidate.uiDist,
       env: host.env || {},
       cwd: config.source && config.source.root ? config.source.root : repoRoot,
       ledger,

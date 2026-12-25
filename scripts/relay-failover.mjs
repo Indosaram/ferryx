@@ -570,6 +570,16 @@ const STOP_STANDBY_SYNC =
   "for u in ferryx-machine-keys-sync ferryx-tls-stage-sync; do " +
   'sudo systemctl disable --now "$u.timer" 2>/dev/null || true; sudo systemctl stop "$u.service" 2>/dev/null || true; done; ';
 
+/** Copies the primary's machine key registry to the standby once, as the sync timer does. */
+const syncMachineKeys = (config) => {
+  const { primary: p, standby: s } = config;
+  const args = [p.relayDataDir, p.dataDir, hostTarget(config, "standby"), s.dataDir, s.relayDataDir, s.user];
+  return `sudo /usr/local/bin/ferryx-machine-keys-sync.sh ${args.map((arg) => q(arg)).join(" ")}`;
+};
+/** The same for a primary that may have no registry, because no machine has enrolled yet. */
+const syncMachineKeysIfAny = (config) =>
+  `if sudo test -e ${q(`${config.primary.relayDataDir}/machine_keys.json`)}; then ${syncMachineKeys(config)}; fi`;
+
 function dnsUpdateStep(config, role) {
   const ip = hostIp(config, role);
   return {
@@ -676,7 +686,6 @@ export function deployStandbyPlan(config, { relayBin = null, newRelay = false } 
   const pushToStandby = `sudo rsync -a --rsync-path=${q("sudo rsync")} --chown=${q(`${s.user}:${s.user}`)}`;
   const enrollUrl = httpsUrl(s.directHostname, config.port, "/api/account/v1/machines/enroll");
   const binary = relayBin ?? "src-tauri/target/release/ferryx-relay";
-  const syncKeys = `sudo /usr/local/bin/ferryx-machine-keys-sync.sh ${q(p.relayDataDir)} ${q(p.dataDir)} ${q(sh)} ${q(s.dataDir)} ${q(s.relayDataDir)} ${q(s.user)}`;
   return {
     command: "deploy-standby",
     publicHostname: config.publicHostname,
@@ -727,7 +736,7 @@ export function deployStandbyPlan(config, { relayBin = null, newRelay = false } 
         ph,
         "copy-relay-keys",
         newRelay ? "same durable machine key registry; a new relay may not have one yet" : "same durable machine key registry",
-        newRelay ? `if sudo test -e ${q(`${p.relayDataDir}/machine_keys.json`)}; then ${syncKeys}; fi` : syncKeys,
+        newRelay ? syncMachineKeysIfAny(config) : syncMachineKeys(config),
       ),
       run(
         ph,
@@ -786,7 +795,8 @@ export function deployStandbyPlan(config, { relayBin = null, newRelay = false } 
 /**
  * D13 Failover:
  *   verify standby role, staged TLS and TLS target -> probe the old primary ->
- *   (answers) verify replication -> fence -> prove its last write is replicated, or
+ *   (answers) verify replication -> copy the machine keys -> fence -> prove its last write is
+ *   replicated -> copy the machine keys again, or
  *   (never connected) confirm it is silent -> read the replica's age ->
  *   stop -> restore -> remove marker -> bump epoch -> install TLS -> advance replica
  *   generation -> start -> health -> DNS -> start at boot.
@@ -844,6 +854,13 @@ export function promoteStandbyPlan(config) {
       ),
       run(
         ph,
+        "sync-machine-keys",
+        "copy the machine key registry to the standby, so that a copy that cannot work stops the promotion before anything is stopped",
+        GUARD + syncMachineKeysIfAny(config),
+        whenReachable,
+      ),
+      run(
+        ph,
         "fence-primary",
         "stop the old primary's relay, then its replicator so the last writes are shipped, and verify that both are stopped and nothing answers on the relay port",
         GUARD +
@@ -859,6 +876,13 @@ export function promoteStandbyPlan(config) {
         "prove-last-write",
         "restore the replica on the stopped primary and compare it with the stopped database",
         withReplicaCredentials(`/usr/local/bin/ferryx-replica-compare.sh ${q(`${p.dataDir}/${DB_FILENAME}`)}`),
+        whenReachable,
+      ),
+      run(
+        ph,
+        "final-machine-keys",
+        "copy the stopped relay's machine key registry, with every key it accepted since the last copy, while the standby still carries its marker",
+        GUARD + syncMachineKeysIfAny(config),
         whenReachable,
       ),
       verifySilent(config, "primary"),

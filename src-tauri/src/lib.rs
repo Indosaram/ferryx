@@ -1220,6 +1220,12 @@ fn macos_flags_to_rd_modifiers(flags: objc2_app_kit::NSEventModifierFlags) -> u1
     bits
 }
 
+/// The palette chord toggles, so a held key must act once; every other chord may repeat.
+#[cfg(any(all(target_os = "macos", feature = "desktop"), test))]
+fn macos_drops_repeat(action: &str, repeated: bool) -> bool {
+    repeated && action == "menu_command_palette"
+}
+
 #[cfg(feature = "desktop")]
 #[cfg(target_os = "macos")]
 fn install_macos_key_monitor<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::Result<()> {
@@ -1436,6 +1442,9 @@ fn install_macos_key_monitor<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::R
         };
 
         if let Some((action, digit)) = monitor_hit {
+            if macos_drops_repeat(action, event.isARepeat()) {
+                return ptr::null_mut();
+            }
             if trace_chord {
                 tracing::info!(
                     event = "shortcut.native.forward",
@@ -2185,7 +2194,7 @@ fn install_notification_activation_routing<R: tauri::Runtime>(
         if let Some(actor) = app_handle.try_state::<DesktopNotificationActor>() {
             actor.handle_os_click(target);
         } else {
-            window_registry::dispatch_attention_navigation(&app_handle, target);
+            window_registry::dispatch_attention_navigation(&app_handle, target, None);
         }
     }));
 
@@ -2598,20 +2607,23 @@ pub fn create_app_with_options<R: tauri::Runtime>(
             // Register this build for the next login and, only when no daemon owner exists, hand
             // the daemon's lifetime to the supervisor before a terminal can ask for one. An alive
             // or unidentifiable owner is never reloaded or replaced (owner admission). A failure
-            // is not fatal: the client falls back to spawning a detached daemon.
-            tauri::async_runtime::spawn_blocking(ferryx_foundation::task::boxed_job(|| {
-                match crate::daemon::supervisor::ensure_if_absent() {
-                    Ok(started) => tracing::info!(
-                        started,
-                        supported = crate::daemon::supervisor::supported(),
-                        "Daemon supervisor armed"
-                    ),
-                    Err(error) => tracing::warn!(
-                        %error,
-                        "Could not arm the daemon supervisor; the daemon will be spawned detached"
-                    ),
-                }
-            }));
+            // is not fatal: the client falls back to spawning a detached daemon. The demo runs
+            // without a daemon, so it must not register or start one.
+            if !demo_mode {
+                tauri::async_runtime::spawn_blocking(ferryx_foundation::task::boxed_job(|| {
+                    match crate::daemon::supervisor::ensure_if_absent() {
+                        Ok(started) => tracing::info!(
+                            started,
+                            supported = crate::daemon::supervisor::supported(),
+                            "Daemon supervisor armed"
+                        ),
+                        Err(error) => tracing::warn!(
+                            %error,
+                            "Could not arm the daemon supervisor; the daemon will be spawned detached"
+                        ),
+                    }
+                }));
+            }
             #[cfg(not(target_os = "linux"))]
             {
                 // A menu the platform refuses must not stop the app: the palette and the
@@ -2757,7 +2769,14 @@ pub fn create_app_with_options<R: tauri::Runtime>(
                     app.state::<WorkspaceRegistry>().inner().clone(),
                     Arc::clone(&browser_cli_manager),
                 ));
-                crate::mcp::McpManager::new(mcp_config_path, mcp_backend)
+                let manager = crate::mcp::McpManager::new(mcp_config_path, mcp_backend);
+                let startup = manager.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(error) = startup.start_if_enabled().await {
+                        tracing::warn!(%error, "Could not start the MCP server left on");
+                    }
+                });
+                manager
             };
             app.manage(mcp_manager);
             Ok(())
@@ -2832,7 +2851,6 @@ pub fn create_app_with_options<R: tauri::Runtime>(
     #[cfg(feature = "native-terminal")]
     let builder = builder.manage(native_terminal_surface_host);
 
-    #[cfg(feature = "remote-desktop")]
     let builder = builder.plugin(crate::webview_recovery::remote_desktop_pages());
 
     #[tauri::command]
@@ -3053,6 +3071,7 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         ipc::ssh_tunnel::cmd_ssh_tunnel_specs_save,
         ipc::paired_host::cmd_daemon_paste_clipboard_image,
         ipc::paired_host::cmd_paired_file_fetch,
+        ipc::paired_host::cmd_paired_session_owner,
         ipc::remote_drop::cmd_remote_upload_dropped_files,
         ipc::remote_drop::cmd_remote_upload_cancel,
         clipboard_image::cmd_local_paste_clipboard_image,
@@ -3461,6 +3480,13 @@ mod tests {
     use tokio::sync::Mutex;
 
     static FERRYX_DATA_DIR_LOCK: Mutex<()> = Mutex::const_new(());
+
+    #[test]
+    fn only_the_held_palette_chord_is_dropped() {
+        assert!(macos_drops_repeat("menu_command_palette", true));
+        assert!(!macos_drops_repeat("menu_command_palette", false));
+        assert!(!macos_drops_repeat("menu_next_tab", true));
+    }
 
     /// The predicate chain the macOS key monitor ran before todo 18, in its original order.
     #[cfg(target_os = "macos")]

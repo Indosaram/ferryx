@@ -1,17 +1,18 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, renderHook } from "@testing-library/react";
-import { desktopChatTransportFrom, type DesktopChatHandlers } from "./desktopChat";
+import { DESKTOP_CHAT_QUEUE_BUSY, desktopChatTransportFrom, type DesktopChatHandlers } from "./desktopChat";
 import {
   DESKTOP_CHAT_FILE_CAPABILITY,
   useDesktopChat,
   type DesktopChatFileStaging,
 } from "./desktopChatLane";
 import { ReferenceFileError, referenceSha256Hex } from "../remote/chat/referenceFiles";
-import type { ReferenceSubmitPayload } from "../remote/chat/referenceTypes";
+import type { ReferencePrompt, ReferenceSubmitPayload } from "../remote/chat/referenceTypes";
+import type { TerminalActivityState } from "./activity";
 import type { TerminalSession } from "./types";
 
 let sequence = 0;
-function setup(capabilities: readonly string[] | null = [DESKTOP_CHAT_FILE_CAPABILITY]) {
+function setup(capabilities: readonly string[] | null = [DESKTOP_CHAT_FILE_CAPABILITY], queue = false) {
   sequence += 1;
   const session: TerminalSession = {
     id: `attachment-pane-${sequence}`, cwd: "/repo", workspaceId: "ws", worktree: null,
@@ -27,6 +28,7 @@ function setup(capabilities: readonly string[] | null = [DESKTOP_CHAT_FILE_CAPAB
   const transport = desktopChatTransportFrom({
     history: async () => ({ ok: true, data: {
       source: "claude-transcript", availability: "native", turns: [], hasMore: false, generation: "g1",
+      ...(queue ? { composer: { models: null, options: [], slashCommands: [], followUp: { queue: true, steer: false } } } : {}),
     } }),
     prompt: async () => ({ ok: true, data: { prompt: null, screenRevision: null } }),
     submit,
@@ -53,7 +55,7 @@ function setup(capabilities: readonly string[] | null = [DESKTOP_CHAT_FILE_CAPAB
         transport: { stage, cancel: vi.fn(async () => true), remove: vi.fn(async () => true) },
       };
   const hook = renderHook(() => useDesktopChat({
-    session, identity: { hostId: "local" }, transport, visible: false, pollMs: 0, fileStaging,
+    session, activityState: queue ? "working" : null, identity: { hostId: "local" }, transport, visible: queue, pollMs: 0, fileStaging,
   }));
   return { ...hook, file, stage, submit, submitted, fileStaging };
 }
@@ -203,7 +205,7 @@ describe("desktopChatLane follow-up queue, controls, and workspace files", () =>
       workspaceId: "ws",
       worktree: null,
       backendSessionId: `queue-backend-${sequence}`,
-      lifecycle: "working",
+      lifecycle: "running",
       ownerId: "owner",
       daemonEpoch: "1",
       agentType: "claude",
@@ -238,15 +240,16 @@ describe("desktopChatLane follow-up queue, controls, and workspace files", () =>
     });
 
     const { result, rerender } = renderHook(
-      ({ session }: { session: TerminalSession }) =>
+      ({ activityState }: { activityState: TerminalActivityState }) =>
         useDesktopChat({
-          session,
+          session: baseSession,
+          activityState,
           identity: { hostId: "local" },
           transport,
           visible: true,
           pollMs: 0,
         }),
-      { initialProps: { session: baseSession } },
+      { initialProps: { activityState: "working" } as { activityState: TerminalActivityState } },
     );
 
     await vi.waitFor(() => expect(result.current.composerCapabilities?.followUp.queue).toBe(true));
@@ -257,21 +260,216 @@ describe("desktopChatLane follow-up queue, controls, and workspace files", () =>
     });
     expect(result.current.queuedMessages.map((row) => row.text)).toEqual(["first follow-up", "second follow-up"]);
 
-    const secondId = result.current.queuedMessages[1]!.id;
-    act(() => {
-      result.current.cancelQueued(secondId);
-    });
-    expect(result.current.queuedMessages.map((row) => row.text)).toEqual(["first follow-up"]);
-
     const firstId = result.current.queuedMessages[0]!.id;
     act(() => {
       result.current.editQueued(firstId, "edited follow-up");
     });
+    // An edited message keeps its place ahead of the ones queued after it.
+    expect(result.current.queuedMessages.map((row) => row.text)).toEqual(["edited follow-up", "second follow-up"]);
+
+    const secondId = result.current.queuedMessages[1]!.id;
+    act(() => {
+      result.current.cancelQueued(secondId);
+    });
     expect(result.current.queuedMessages.map((row) => row.text)).toEqual(["edited follow-up"]);
 
-    rerender({ session: { ...baseSession, lifecycle: "running" } });
+    rerender({ activityState: "done" });
     await vi.waitFor(() => expect(submitted).toEqual(["edited follow-up"]));
     await vi.waitFor(() => expect(result.current.queuedMessages).toHaveLength(0));
+  });
+
+  it.each([null, "done"] as const)(
+    "does not call a fresh pane running while its agent rests (activity %s)",
+    async (activityState) => {
+      sequence += 1;
+      const session: TerminalSession = {
+        id: `fresh-pane-${sequence}`, cwd: "/repo", workspaceId: "ws", worktree: null,
+        backendSessionId: `fresh-backend-${sequence}`,
+        // A spawned tab stays "working" for as long as its terminal process does.
+        lifecycle: "working", ownerId: "owner", daemonEpoch: "1", agentType: "claude",
+      };
+      const submitted: string[] = [];
+      const transport = desktopChatTransportFrom({
+        history: async () => ({ ok: true, data: {
+          source: "claude-transcript", availability: "native", turns: [], hasMore: false, generation: "g1",
+          composer: { models: null, options: [], slashCommands: [], followUp: { queue: true, steer: false } },
+        } }),
+        prompt: async () => ({ ok: true, data: { prompt: null, screenRevision: null } }),
+        submit: async (request) => {
+          submitted.push(request.params.text);
+          return { ok: true, data: null };
+        },
+        stop: async () => ({ ok: true, data: null }),
+        answer: async () => ({ ok: true, data: null }),
+        resolvePrompt: async () => ({ ok: true, data: null }),
+      });
+      const { result } = renderHook(() => useDesktopChat({
+        session, activityState, identity: { hostId: "local" }, transport, visible: true, pollMs: 0,
+      }));
+      await vi.waitFor(() => expect(result.current.composerCapabilities?.followUp.queue).toBe(true));
+      expect(result.current.isRunning).toBe(false);
+      expect(result.current.queueMessage("hello")).toBe(false);
+      await act(async () => { expect(result.current.send("hello")).toBe(true); });
+      await vi.waitFor(() => expect(submitted).toEqual(["hello"]));
+    },
+  );
+
+  it("keeps a queued message in place when Send now is refused, and sends it once accepted", async () => {
+    sequence += 1;
+    const session: TerminalSession = {
+      id: `send-now-pane-${sequence}`, cwd: "/repo", workspaceId: "ws", worktree: null,
+      backendSessionId: `send-now-backend-${sequence}`, lifecycle: "running",
+      ownerId: "owner", daemonEpoch: "1", agentType: "claude",
+    };
+    const submitted: string[] = [];
+    let prompt: ReferencePrompt | null = null;
+    const transport = desktopChatTransportFrom({
+      history: async () => ({ ok: true, data: {
+        source: "claude-transcript", availability: "native", turns: [], hasMore: false, generation: "g1",
+        composer: { models: null, options: [], slashCommands: [], followUp: { queue: true, steer: false } },
+      } }),
+      prompt: async () => ({ ok: true, data: { prompt, screenRevision: prompt === null ? null : "rev-1" } }),
+      submit: async (request) => {
+        submitted.push(request.params.text);
+        return { ok: true, data: null };
+      },
+      stop: async () => ({ ok: true, data: null }),
+      answer: async () => ({ ok: true, data: null }),
+      resolvePrompt: async () => ({ ok: true, data: null }),
+    });
+    const { result } = renderHook(() => useDesktopChat({
+      session, activityState: "working", identity: { hostId: "local" }, transport, visible: true, pollMs: 0,
+    }));
+    await vi.waitFor(() => expect(result.current.composerCapabilities?.followUp.queue).toBe(true));
+    act(() => {
+      result.current.queueMessage("first");
+      result.current.queueMessage("second");
+    });
+    const rows = result.current.queuedMessages;
+    expect(rows).toHaveLength(2);
+
+    // An open question holds the row, even when its text names one of the options.
+    prompt = {
+      id: "p1", agent: "claude", kind: "question", title: "Question", question: "Which?",
+      options: [{ label: "first" }, { label: "other" }], multiSelect: false,
+    };
+    await act(async () => { await result.current.refresh(); });
+    expect(result.current.prompt).not.toBeNull();
+    act(() => result.current.sendQueuedNow(rows[0]!.id));
+    expect(result.current.queuedMessages).toEqual(rows);
+    expect(submitted).toEqual([]);
+
+    prompt = null;
+    await act(async () => { await result.current.refresh(); });
+    await act(async () => { result.current.sendQueuedNow(rows[0]!.id); });
+    await vi.waitFor(() => expect(submitted).toEqual(["first"]));
+    expect(result.current.queuedMessages).toEqual([rows[1]]);
+
+    // No staging route here: attaching leaves an error, which refuses every send.
+    await act(async () => { await result.current.attachFiles([new File(["x"], "x.txt")], 0); });
+    expect(result.current.attachError).not.toBeNull();
+    act(() => result.current.sendQueuedNow(rows[1]!.id));
+    expect(result.current.queuedMessages).toEqual([rows[1]]);
+    expect(submitted).toEqual(["first"]);
+  });
+
+  it("says why Send now waits while another message is on its way, until that one lands", async () => {
+    sequence += 1;
+    const session: TerminalSession = {
+      id: `send-busy-pane-${sequence}`, cwd: "/repo", workspaceId: "ws", worktree: null,
+      backendSessionId: `send-busy-backend-${sequence}`, lifecycle: "running",
+      ownerId: "owner", daemonEpoch: "1", agentType: "claude",
+    };
+    const submitted: string[] = [];
+    let land!: () => void;
+    const transport = desktopChatTransportFrom({
+      history: async () => ({ ok: true, data: {
+        source: "claude-transcript", availability: "native", turns: [], hasMore: false, generation: "g1",
+        composer: { models: null, options: [], slashCommands: [], followUp: { queue: true, steer: false } },
+      } }),
+      prompt: async () => ({ ok: true, data: { prompt: null, screenRevision: null } }),
+      submit: (request) => {
+        submitted.push(request.params.text);
+        return new Promise((resolve) => { land = () => resolve({ ok: true, data: null }); });
+      },
+      stop: async () => ({ ok: true, data: null }),
+      answer: async () => ({ ok: true, data: null }),
+      resolvePrompt: async () => ({ ok: true, data: null }),
+    });
+    const { result } = renderHook(() => useDesktopChat({
+      session, activityState: "working", identity: { hostId: "local" }, transport, visible: true, pollMs: 0,
+    }));
+    await vi.waitFor(() => expect(result.current.composerCapabilities?.followUp.queue).toBe(true));
+    act(() => {
+      result.current.queueMessage("first");
+      result.current.queueMessage("second");
+    });
+    const rows = result.current.queuedMessages;
+    act(() => result.current.sendQueuedNow(rows[0]!.id));
+    await vi.waitFor(() => expect(submitted).toEqual(["first"]));
+    expect(result.current.warnings).not.toContain(DESKTOP_CHAT_QUEUE_BUSY);
+
+    act(() => result.current.sendQueuedNow(rows[1]!.id));
+    expect(result.current.warnings).toContain(DESKTOP_CHAT_QUEUE_BUSY);
+    expect(result.current.queuedMessages).toEqual([rows[1]]);
+
+    await act(async () => { land(); });
+    await vi.waitFor(() => expect(result.current.warnings).not.toContain(DESKTOP_CHAT_QUEUE_BUSY));
+    expect(submitted).toEqual(["first"]);
+  });
+
+  it("stops saying a queued message waits for a file once the file is attached", async () => {
+    const { result, file, stage } = setup(undefined, true);
+    await vi.waitFor(() => expect(result.current.composerCapabilities?.followUp.queue).toBe(true));
+    act(() => { result.current.queueMessage("later"); });
+    const staged = stage.getMockImplementation()!;
+    let arrive!: () => void;
+    const arrived = new Promise<void>((resolve) => { arrive = resolve; });
+    stage.mockImplementation(async (...args) => {
+      await arrived;
+      return staged(...args);
+    });
+    let attaching!: Promise<void>;
+    act(() => { attaching = result.current.attachFiles([file], 0); });
+    act(() => result.current.sendQueuedNow(result.current.queuedMessages[0]!.id));
+    expect(result.current.warnings).toContain(DESKTOP_CHAT_QUEUE_BUSY);
+    await act(async () => {
+      arrive();
+      await attaching;
+    });
+    expect(result.current.stagedFiles).toHaveLength(1);
+    expect(result.current.warnings).not.toContain(DESKTOP_CHAT_QUEUE_BUSY);
+    expect(result.current.queuedMessages).toHaveLength(1);
+  });
+
+  it.each([
+    ["the other send fails", "INTERNAL"],
+    ["the unconfirmed send is released", "OPERATION_OUTCOME_UNKNOWN"],
+  ])("stops saying a queued message waits once %s", async (_name, code) => {
+    const { result, submit } = setup(undefined, true);
+    await vi.waitFor(() => expect(result.current.composerCapabilities?.followUp.queue).toBe(true));
+    act(() => {
+      result.current.queueMessage("first");
+      result.current.queueMessage("second");
+    });
+    const rows = result.current.queuedMessages;
+    let answer!: () => void;
+    submit.mockImplementation(() => new Promise((resolve) => {
+      answer = () => resolve({ ok: false, code, message: "no" });
+    }));
+    act(() => result.current.sendQueuedNow(rows[0]!.id));
+    await vi.waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
+    act(() => result.current.sendQueuedNow(rows[1]!.id));
+    expect(result.current.warnings).toContain(DESKTOP_CHAT_QUEUE_BUSY);
+
+    await act(async () => { answer(); });
+    if (code === "OPERATION_OUTCOME_UNKNOWN") {
+      await vi.waitFor(() => expect(result.current.composerWarningAction).not.toBeNull());
+      expect(result.current.warnings).toContain(DESKTOP_CHAT_QUEUE_BUSY);
+      act(() => result.current.composerWarningAction!.onAction());
+    }
+    await vi.waitFor(() => expect(result.current.warnings).not.toContain(DESKTOP_CHAT_QUEUE_BUSY));
+    expect(result.current.queuedMessages).toEqual([rows[1]]);
   });
 
   it("applies live controls, rejects start-only controls, and holds after an unknown outcome", async () => {

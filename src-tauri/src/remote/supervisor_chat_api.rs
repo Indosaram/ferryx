@@ -14,8 +14,8 @@
 //! turn, create a thread, write or forget a memory or discard an outbox entry. No harness write
 //! route exists here, by design: a harness row names an arbitrary command.
 //!
-//! A turn may run for up to 600 s, but the relay gives a forwarded `POST .../turns` only
-//! `REFERENCE_SUBMIT_DEADLINE_MS + 15 s`. The route waits [`TURN_WAIT`] (inside that budget) and
+//! A turn may run for up to 600 s, but a relay older than `b638e0fbc`, which still forwards
+//! `POST .../turns` itself, gives it only `REFERENCE_SUBMIT_DEADLINE_MS + 15 s`. The route waits [`TURN_WAIT`] (inside that budget) and
 //! then answers `202 {status: "running", requestId}`; the turn keeps running and the client
 //! follows the `supervisorChat` frame or polls `events`.
 //!
@@ -48,8 +48,8 @@ use ferryx_hub::sync::MemoryQuery;
 use super::supervisor_api::{no_store, service_refusal};
 
 /// How long `POST .../turns` waits for the turn before answering `202 {status: "running"}`.
-/// The relay cuts a forwarded turn at `REFERENCE_SUBMIT_DEADLINE_MS + 15 s`; waiting 5 s less
-/// than the deadline leaves 20 s for admission and the answer.
+/// Relays older than `b638e0fbc` cut a forwarded turn at `REFERENCE_SUBMIT_DEADLINE_MS + 15 s`;
+/// waiting 5 s less than the deadline leaves 20 s for admission and the answer.
 pub(crate) const TURN_WAIT: Duration = Duration::from_millis(
     crate::remote::reference_chat::input::REFERENCE_SUBMIT_DEADLINE_MS - 5_000,
 );
@@ -594,73 +594,6 @@ pub(crate) async fn http_outbox_discard(
         Ok(ChatOp::OutboxDiscard { request_id }),
     )
     .await
-}
-
-/// Maps a structured attachment staging error to its HTTP status and JSON error envelope.
-pub(crate) fn attachment_error_response(
-    error: &crate::hub_runtime::chat_attachments::AttachmentStageError,
-) -> Response {
-    let status =
-        StatusCode::from_u16(error.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    (
-        status,
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(serde_json::json!({
-            "error": {
-                "code": error.code(),
-                "message": error.message(),
-            }
-        })),
-    )
-        .into_response()
-}
-
-/// `POST /api/v1/supervisor/chat/attachments`: stages one attachment outside `hub.sqlite`
-/// and returns its verified `AttachmentRef` receipt (`sha256`, `sizeBytes`).
-pub(crate) async fn http_stage_attachment(
-    State(state): State<Arc<RemoteGatewayState>>,
-    headers: HeaderMap,
-    bot: Result<Query<super::supervisor_api::SupervisorBotQuery>, QueryRejection>,
-    body: Result<Json<serde_json::Value>, JsonRejection>,
-) -> Response {
-    if let Err(response) = agent_control_service::http_device_async(&state, &headers, true).await {
-        return response;
-    }
-    let (bot_id, parsed) = parse_bot_and_body::<
-        crate::hub_runtime::chat_attachments::StageAttachmentRequest,
-    >(bot, body, "the body must be {name, mediaType, data, ...}");
-    let supervisor_id = match bot_id {
-        Ok(id) => id,
-        Err(()) => return invalid("supervisorId must be a string"),
-    };
-    if let Err(failure) = crate::hub_runtime::require_hosted_bot_async(
-        Some(&state),
-        supervisor_id.as_deref(),
-        crate::hub_runtime::AbsentBot::Hosted,
-    )
-    .await
-    {
-        return service_refusal(&failure);
-    }
-    if let Some(refusal) = crate::hub_runtime::standby_refusal() {
-        return service_refusal(&refusal);
-    }
-    let request = match parsed {
-        Ok(request) => request,
-        Err(message) => return invalid(message),
-    };
-    match crate::hub_runtime::chat_attachments::stage_attachment(request).await {
-        Ok(receipt) => match serde_json::to_value(receipt) {
-            Ok(value) => no_store(value),
-            Err(error) => crate::remote::server::machine_error_with_details(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "INTERNAL",
-                &format!("failed to serialize attachment receipt: {error}"),
-                serde_json::Map::new(),
-            ),
-        },
-        Err(error) => attachment_error_response(&error),
-    }
 }
 
 fn parse_bot_and_body<T: serde::de::DeserializeOwned>(

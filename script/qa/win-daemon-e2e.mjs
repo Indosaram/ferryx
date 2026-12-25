@@ -45,10 +45,10 @@ export function parsePtyOutput(text) {
 }
 
 const deadlines = { setTimeout, clearTimeout };
-// The revision a normal build speaks: the first DAEMON_PROTOCOL_VERSION arm in protocol.rs
-// (that file keeps the default arm first for this reader).
+// The revision a normal build speaks: the first DAEMON_PROTOCOL_VERSION arm in
+// crates/ferryx-daemon-client/src/daemon/protocol.rs (that file keeps the default arm first for this reader).
 const PROTOCOL_VERSION = Number(
-  readFileSync(new URL("../../src-tauri/src/daemon/protocol.rs", import.meta.url), "utf8")
+  readFileSync(new URL("../../crates/ferryx-daemon-client/src/daemon/protocol.rs", import.meta.url), "utf8")
     .match(/pub const DAEMON_PROTOCOL_VERSION: u32 = (\d+);/)?.[1],
 );
 // The per-boot transport token (daemon.token beside daemon.port) that the first frame of every

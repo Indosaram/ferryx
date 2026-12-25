@@ -53,6 +53,7 @@ import {
   killExactPid,
   probeProcessIdentity,
 } from './herdr-reference-fixtures.mjs';
+import { confirmLink } from './fixtures/machine-pairing.mjs';
 import { rpcProcess } from './fixtures/native-configured-adapters.mjs';
 import { acceptedReply, configureGateway, gatewayPortFor, relayListenPort, remotePath, rpcCommand, sameServeConfig, serveAddedProblems } from './supervisor-f3/seams.mjs';
 import { StepFailed, mutex, until } from './supervisor-f3/steps.mjs';
@@ -846,7 +847,7 @@ async function runController(args) {
       session.relay = await hosts.o.helper.call('spawn-owned', { profile: session.relayRoot, key: 'relay', executable: hosts.o.relay,
         args: ['--port', String(relayListenPort({ sessionHost: { relayFront: front }, relayOrigin: config.relayOrigin })), ...tls],
         env: { FERRYX_DEPLOYMENT_MODE: 'selfhost', FERRYX_RELAY_MACHINE_TOKENS: ['o', 'v'].map(machineToken).join(','), FERRYX_ACCOUNT_DATA_DIR: remotePath(hosts.o, session.relayRoot, 'account'),
-          FERRYX_ACCOUNT_ORIGIN: origin, FERRYX_ACCOUNT_RELAY_ORIGIN: origin, ...(hosts.o.uiDist ? { FERRYX_UI_DIST_DIR: hosts.o.uiDist } : {}), RUST_LOG: 'info' },
+          FERRYX_ACCOUNT_ORIGIN: origin, FERRYX_ACCOUNT_RELAY_ORIGIN: origin, RUST_LOG: 'info' },
         ready: 'ferryx-relay listening', deadlineMs: 60_000 });
       await hosts.o.agent.call('record-pids', { entries: [{ pid: session.relay.pid, role: 'relay' }] });
       const health = await until('relay health over the public origin', () => fetch(`${origin}/healthz`, { signal: AbortSignal.timeout(10_000) }).then((r) => r.status, (e) => String(e.message ?? e)),
@@ -861,7 +862,7 @@ async function runController(args) {
     });
     if (!daemonsUp) throw new StepFailed('SETUP', 'an isolated daemon did not start');
 
-    // Enrollment: session.mjs shared.enroll (mail section per sign-in, link opened from here).
+    // Enrollment: session.mjs shared.enroll (mail section per sign-in, link approved from here).
     const mailDir = remotePath(hosts.o, session.relayRoot, 'account', 'mail');
     const mailNames = async () => new Set((await hosts.o.helper.call('list-files', { profile: session.relayRoot, dir: mailDir })).map((f) => f.name));
     const nextLink = async (before) => {
@@ -881,7 +882,7 @@ async function runController(args) {
       await host.agent.call('record-pids', { entries: [{ pid: login.pid, role: 'account-login' }] });
       const link = await nextLink(before);
       if (new URL(link).origin !== origin) throw new StepFailed('MAIL_ORIGIN', `the sign-in link is not on ${origin}`);
-      const approved = await fetch(link, { signal: AbortSignal.timeout(30_000) });
+      const approved = await confirmLink(link);
       const exit = await host.helper.call('await-exit', { key: 'account-login' });
       if (approved.status !== 200 || exit.exit?.code !== 0) throw new StepFailed('ACCOUNT_LOGIN', JSON.stringify({ approved: approved.status, exit: exit.exit }));
       return { approved: approved.status, exit: exit.exit };

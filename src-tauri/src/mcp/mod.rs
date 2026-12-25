@@ -169,57 +169,71 @@ impl McpManager {
         }
     }
 
+    /// Starts the server when the saved config has it on, so a restart of the app keeps it
+    /// reachable. The check shares the lock with `set_enabled`: a switch turned off first wins.
+    pub async fn start_if_enabled(&self) -> Result<(), String> {
+        let mut guard = self.inner.lock().await;
+        if !guard.config.enabled {
+            return Ok(());
+        }
+        self.start_locked(&mut guard).await
+    }
+
+    async fn start_locked(&self, inner: &mut McpInner) -> Result<(), String> {
+        if inner.config.bearer_token.is_empty() {
+            inner.config.bearer_token = generate_bearer_token();
+        }
+        *self.live_token.write() = inner.config.bearer_token.clone();
+        inner.config.enabled = true;
+
+        if inner.server.is_none() {
+            let backend = Arc::clone(&*self.backend.read());
+            match McpHttpServer::start(
+                inner.config.port,
+                Arc::clone(&self.live_token),
+                backend,
+                self.audit.clone(),
+            )
+            .await
+            {
+                Ok(server) => {
+                    inner.config.port = server.active_port;
+                    inner.server = Some(server);
+                    inner.last_error = None;
+                }
+                Err(err) => {
+                    inner.config.enabled = false;
+                    inner.last_error = Some(err.clone());
+                    return Err(err);
+                }
+            }
+        }
+
+        if let Some(path) = inner.config_path.clone() {
+            let snapshot = inner.config.clone();
+            if let Err(err) = ferryx_foundation::blocking::run_blocking(move || {
+                save_config(&path, &snapshot)
+                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)
+            })
+            .await
+            {
+                let msg = err.message;
+                if let Some(server) = inner.server.take() {
+                    server.shutdown().await;
+                }
+                inner.config.enabled = false;
+                inner.last_error = Some(msg.clone());
+                return Err(msg);
+            }
+        }
+        Ok(())
+    }
+
     pub async fn set_enabled(&self, enabled: bool) -> Result<McpStatusDto, String> {
         let mut guard = self.inner.lock().await;
 
         if enabled {
-            if guard.config.bearer_token.is_empty() {
-                guard.config.bearer_token = generate_bearer_token();
-            }
-            *self.live_token.write() = guard.config.bearer_token.clone();
-            guard.config.enabled = true;
-
-            if guard.server.is_none() {
-                let backend = Arc::clone(&*self.backend.read());
-                match McpHttpServer::start(
-                    guard.config.port,
-                    Arc::clone(&self.live_token),
-                    backend,
-                    self.audit.clone(),
-                )
-                .await
-                {
-                    Ok(server) => {
-                        guard.config.port = server.active_port;
-                        guard.server = Some(server);
-                        guard.last_error = None;
-                    }
-                    Err(err) => {
-                        guard.config.enabled = false;
-                        guard.last_error = Some(err.clone());
-                        drop(guard);
-                        return Err(err);
-                    }
-                }
-            }
-
-            if let Some(path) = guard.config_path.clone() {
-                let snapshot = guard.config.clone();
-                if let Err(err) = ferryx_foundation::blocking::run_blocking(move || {
-                    save_config(&path, &snapshot)
-                        .map_err(ferryx_foundation::ipc_error::IpcError::internal)
-                })
-                .await
-                {
-                    let msg = err.message;
-                    if let Some(server) = guard.server.take() {
-                        server.shutdown().await;
-                    }
-                    guard.config.enabled = false;
-                    guard.last_error = Some(msg.clone());
-                    return Err(msg);
-                }
-            }
+            self.start_locked(&mut guard).await?;
         } else {
             guard.config.enabled = false;
             guard.last_error = None;
@@ -591,6 +605,38 @@ mod tests {
         assert_eq!(restarted_health.status(), reqwest::StatusCode::OK);
 
         let _ = manager.set_enabled(false).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn start_if_enabled_follows_the_saved_switch() {
+        let (dir, cfg_path) = temp_config_path();
+        let saved = |enabled| McpConfig {
+            enabled,
+            port: 0,
+            bearer_token: "saved-token".into(),
+        };
+
+        save_config(&cfg_path, &saved(false)).expect("save off config");
+        let off = McpManager::new(Some(cfg_path.clone()), Arc::new(MockBackend));
+        off.start_if_enabled().await.expect("leave it off");
+        assert!(!off.status().await.running);
+
+        save_config(&cfg_path, &saved(true)).expect("save on config");
+        let on = McpManager::new(Some(cfg_path.clone()), Arc::new(MockBackend));
+        assert!(!on.status().await.running);
+        on.start_if_enabled().await.expect("start the saved server");
+        let status = on.status().await;
+        assert!(status.enabled && status.running);
+        let health = reqwest::get(format!("{}/health", status.endpoint_url.unwrap()))
+            .await
+            .expect("health");
+        assert_eq!(health.status(), reqwest::StatusCode::OK);
+        let stored = load_config(&cfg_path).expect("stored config");
+        assert_eq!(stored.port, status.port);
+        assert_eq!(stored.bearer_token, "saved-token");
+
+        let _ = on.set_enabled(false).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 

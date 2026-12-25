@@ -4,13 +4,14 @@
 // folded children. The wide remote names where chat runs in a passive pill with the latest
 // runtime stamp; the phone screen is only the chat, so there that news is a supervisor message.
 // There is no control here that moves the supervisor; `ferryx hub move-here` stays the only way.
-import { Brain, Cpu, GitBranch, PanelRight } from "lucide-react";
+import { Brain, Cpu, Ellipsis, GitBranch, PanelRight } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
 import { FoldedChildrenSection } from "../../components/supervisorChat/FoldedChildrenSection";
 import { RuntimeStampPill } from "../../components/supervisorChat/RuntimeStampPill";
 import { SupervisorChatSurface, type ChatFeedEntry } from "../../components/supervisorChat/SupervisorChatSurface";
 import { SyncedMemoryDrawer } from "../../components/supervisorChat/SyncedMemoryDrawer";
+import { OverflowMenu, type MenuItem } from "../../components/supervisorPanel/controls";
 import { SupervisorEvent } from "../../components/supervisorPanel/SupervisorEvent";
 import { SupervisorSidePanel, type SupervisorSidePanelTab } from "../../components/supervisorPanel/SupervisorSidePanel";
 import { cn } from "../../lib/cn";
@@ -34,6 +35,8 @@ export type PhoneChatInputs = {
   readonly bus: Pick<SupervisorFrameBus, "subscribe">;
   /** The bot the requests of `fetchFor` name; null for the one the holder hosts. */
   readonly botId?: string | null;
+  /** What serves the bot (the panel's bot and computer, and whether it is linked), also while no chat is shown. */
+  readonly serving?: { readonly botId: string; readonly key: string };
 };
 
 /** A chat client already routed to the holder (the QA harness), named by the holder's label. */
@@ -56,14 +59,16 @@ export type PhoneChatPanelProps = {
   readonly voicePort?: VoiceCallPort | null;
   /** Pending decisions (approvals, questions, goal contracts) pinned above the composer. */
   readonly decisionItems?: readonly DecisionShelfItem[];
-  /** True when device access is revoked; wipes persisted drafts immediately. */
-  readonly revoked?: boolean;
   /** Whether this chat surface is visible/active for Find hotkey scoping. */
   readonly active?: boolean;
   /** Mobile: hide the empty "New chat" workspace header when the host already renders a top header. */
   readonly hideEmptyThreadHeader?: boolean;
   /** The panel is the whole screen: it fills the height it is given instead of sitting in a list. */
   readonly fill?: boolean;
+  /** Notices drawn above the conversation. */
+  readonly banner?: ReactNode;
+  /** More entries for the menu at the end of the chat's header (wide). */
+  readonly menuItems?: readonly MenuItem[];
   /** Optional Activity tab content rendered inside the unified SupervisorSidePanel. */
   readonly activityContent?: ReactNode;
   readonly nowMs?: number;
@@ -113,6 +118,7 @@ function RoutedPhoneChat(props: PhoneChatPanelProps & { readonly chat: PhoneChat
 }
 
 function PhoneChatView({
+  chat,
   threadId,
   onThreadChange,
   variant,
@@ -120,10 +126,11 @@ function PhoneChatView({
   composerActions,
   voicePort = null,
   decisionItems,
-  revoked = false,
   active = true,
   hideEmptyThreadHeader = false,
   fill = false,
+  banner,
+  menuItems = [],
   activityContent,
   nowMs,
   routing,
@@ -219,12 +226,12 @@ function PhoneChatView({
       type="button"
       data-testid="supervisor-details-toggle"
       aria-label="Details"
+      title="Details"
       aria-expanded={sheet === "inspector"}
       onClick={toggleInspector}
       className={cn(buttonClass, sheet === "inspector" && "bg-chat-row-hover text-chat-foreground")}
     >
       <PanelRight aria-hidden className="size-4" />
-      {wide ? <span>Details</span> : null}
     </button>
   ) : null;
   // The phone screen is only the chat: where sends wait while the holder is away is a message.
@@ -328,6 +335,8 @@ function PhoneChatView({
         <SupervisorChatSurface
           client={client}
           variant={surfaceVariant}
+          // The wide remote draws this in its session column, which has no room for a thread column.
+          compact={wide}
           threadId={activeThreadId ?? undefined}
           onThreadChange={handleThreadChange}
           holderUnavailableReason={routing.holderReachable ? null : `${holderLabel} is unreachable. New threads wait until it's back.`}
@@ -336,16 +345,40 @@ function PhoneChatView({
           headerActions={fill ? (
             <>
               {inspectorButton}
-              {harnessButton}
-              {childrenButton}
+              {wide ? (
+                // The wide column has no room for more buttons: the menu must not leave the header.
+                <OverflowMenu
+                  label="More supervisor actions"
+                  trigger={<Ellipsis aria-hidden className="size-4" />}
+                  items={[
+                    { label: "Harnesses", icon: <Cpu aria-hidden className="size-3.5" />, onSelect: openHarnessesSheet },
+                    ...(activeThreadId && children.length > 0
+                      ? [
+                          {
+                            label: `Sub-threads (${children.length})`,
+                            icon: <GitBranch aria-hidden className="size-3.5" />,
+                            onSelect: () => setSheet("children"),
+                          },
+                        ]
+                      : []),
+                    ...menuItems,
+                  ]}
+                />
+              ) : (
+                <>
+                  {harnessButton}
+                  {childrenButton}
+                </>
+              )}
             </>
           ) : undefined}
+          banner={banner}
           composerActions={composerActions}
           voicePort={voicePort}
           decisionItems={decisionItems}
           hostId={routing.holder?.machineId ?? "direct"}
+          serving={"direct" in chat ? undefined : chat.serving?.key}
           offline={!routing.holderReachable}
-          revoked={revoked}
           active={active}
           hideEmptyThreadHeader={!wide && hideEmptyThreadHeader}
           nowMs={nowMs}
@@ -362,7 +395,7 @@ function PhoneChatView({
           threadId={activeThreadId}
           computerLabel={holderLabel}
           readOnly={!routing.holderReachable}
-          forceSheet={!wide || sheet === "harnesses"}
+          forceSheet
           title={sheet === "harnesses" ? "Harnesses" : "Details"}
           testId={sheet === "harnesses" ? "phone-chat-harness-sheet" : "supervisor-details"}
           variant={surfaceVariant}

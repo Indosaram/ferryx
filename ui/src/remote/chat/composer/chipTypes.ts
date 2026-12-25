@@ -24,31 +24,10 @@ export interface ExecutionModeControl {
   readonly current: string | null;
   readonly onChange: (mode: string) => void;
 }
-export interface AgentControl {
-  readonly agents: readonly string[];
-  readonly current: string | null;
-  readonly onChange: (agent: string) => void;
-}
 export interface ThinkingControl {
   readonly levels: readonly string[];
   readonly current: string | null;
   readonly onChange: (level: string) => void;
-}
-export interface FastModeControl {
-  readonly enabled: boolean;
-  readonly onChange: (enabled: boolean) => void;
-}
-export interface AdditionalDirsControl {
-  readonly dirs: readonly string[];
-  readonly onAdd: (dir: string) => void;
-  readonly onRemove: (dir: string) => void;
-}
-export type QueueDeliveryMode = "all" | "one-at-a-time";
-export interface QueueModeControl {
-  readonly steeringMode: QueueDeliveryMode;
-  readonly followUpMode: QueueDeliveryMode;
-  readonly onChangeSteering: (mode: QueueDeliveryMode) => void;
-  readonly onChangeFollowUp: (mode: QueueDeliveryMode) => void;
 }
 export interface CitationInsert {
   readonly messageId: string;

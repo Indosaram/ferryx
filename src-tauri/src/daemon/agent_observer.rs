@@ -8,7 +8,7 @@
 //! Idle for a screen-only agent is a quiet-time timer, not a poll.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -18,7 +18,7 @@ use tokio::sync::{broadcast, watch};
 
 use crate::agent_control::events::{classify_screen, AgentEventBus, AgentObservation};
 use crate::agent_control::{AgentControlState, AgentStateSource, ProviderReport};
-use crate::daemon::agent_state::AgentStateHub;
+use crate::daemon::agent_state::{AgentState, AgentStateHub};
 use crate::terminal::screen_mirror::VisibleScreen;
 use crate::terminal::TerminalService;
 
@@ -49,6 +49,96 @@ struct Slot {
 }
 
 type Slots = Arc<Mutex<HashMap<String, Slot>>>;
+
+/// When one session's agent last reported its own state, and its terminal last printed anything
+/// (epoch ms).
+#[derive(Default)]
+struct PaneTimes {
+    reported_at: Option<i64>,
+    output_at: Arc<AtomicI64>,
+    /// When the newest turn the agent reported here began, and when it settled.
+    turn: Option<(i64, Option<i64>)>,
+}
+
+/// The [`PaneTimes`] of each observed session. Kept apart from the bus, whose sequence also moves
+/// for lease renewals and read marks and whose screen revision waits for output to pause.
+struct ReportTimes {
+    /// Where the readings go, and the clock the times are read from.
+    bus: Arc<AgentEventBus>,
+    panes: Mutex<HashMap<String, PaneTimes>>,
+}
+
+impl ReportTimes {
+    fn now(&self) -> i64 {
+        self.bus.lease_deadline(0)
+    }
+
+    /// The session's output time, for its observer to move. When it printed last before it was
+    /// observed is not known, so it starts at now.
+    fn output_clock(&self, session_id: &str) -> Arc<AtomicI64> {
+        let mut panes = self.panes.lock();
+        let pane = panes.entry(session_id.to_string()).or_default();
+        pane.output_at.store(self.now(), Ordering::Relaxed);
+        Arc::clone(&pane.output_at)
+    }
+
+    /// Keeps the time of an agent's own report. A process release or a manual reset ends the
+    /// agent the times belonged to.
+    fn note(&self, state: &AgentState) {
+        use ferryx_core::protocol_kernels::AgentStateWord;
+        let mut panes = self.panes.lock();
+        if state.origin.is_provider_report() {
+            let now = self.now();
+            let pane = panes.entry(state.session_id.clone()).or_default();
+            pane.reported_at = Some(now);
+            match (AgentStateWord::parse(&state.state), pane.turn) {
+                (Some(AgentStateWord::Idle), Some((began, None))) => {
+                    pane.turn = Some((began, Some(now)));
+                }
+                (None | Some(AgentStateWord::Idle), _) | (_, Some((_, None))) => {}
+                (Some(_), _) => pane.turn = Some((now, None)),
+            }
+        } else if state.origin.interrupts_turn() {
+            if let Some(pane) = panes.get_mut(&state.session_id) {
+                pane.reported_at = None;
+                pane.turn = None;
+            }
+        }
+    }
+
+    /// The agent says the turn it ran here just failed. Its own `Stop` hook can make it continue
+    /// after it reported idle, and a request that then fails reports no work first, so the turn
+    /// that looked settled ends now.
+    fn note_failed_turn(&self, session_id: &str) {
+        let mut panes = self.panes.lock();
+        let Some(pane) = panes.get_mut(session_id) else {
+            return;
+        };
+        if let Some((_, settled)) = &mut pane.turn {
+            *settled = Some(self.now());
+        }
+    }
+
+    fn ran_turn_at(&self, session_id: &str, at: i64) -> bool {
+        let panes = self.panes.lock();
+        let turn = panes.get(session_id).and_then(|pane| pane.turn);
+        turn.is_some_and(|(began, settled)| at >= began && settled.is_none_or(|end| at <= end))
+    }
+}
+
+/// Whether the screen shows an agent's running turn.
+pub(crate) fn screen_shows_turn(text: &str, title: &str) -> bool {
+    crate::agent_detect::default_engine()
+        .detect(
+            &crate::agent_detect::ScreenInput {
+                rows: text.lines().map(str::to_string).collect(),
+                title: title.to_string(),
+            },
+            None,
+        )
+        .is_some_and(|found| found.state == crate::agent_detect::AgentActivity::Working)
+}
+
 type WorkspaceLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// Observes every daemon-owned PTY.
@@ -56,6 +146,7 @@ pub struct AgentObserverHub {
     terminals: Arc<TerminalService>,
     bus: Arc<AgentEventBus>,
     slots: Slots,
+    reports: Arc<ReportTimes>,
     timing: ObserverTiming,
     sources: Mutex<Option<Arc<AgentStateHub>>>,
     workspace_of: Mutex<Option<WorkspaceLookup>>,
@@ -74,6 +165,10 @@ impl AgentObserverHub {
     ) -> Self {
         Self {
             terminals,
+            reports: Arc::new(ReportTimes {
+                bus: Arc::clone(&bus),
+                panes: Mutex::new(HashMap::new()),
+            }),
             bus,
             slots: Arc::new(Mutex::new(HashMap::new())),
             timing,
@@ -121,16 +216,16 @@ impl AgentObserverHub {
         // handle would keep that hub's sender (and with it the whole service and its runtimes)
         // alive for as long as the observer waits on it.
         let terminals = Arc::downgrade(&self.terminals);
-        let bus = Arc::clone(&self.bus);
         let sources = self.sources.lock().clone();
         let workspace_of = self.workspace_of.lock().clone();
         let timing = self.timing;
         let slots = Arc::clone(&self.slots);
+        let reports = Arc::clone(&self.reports);
         ferryx_foundation::task::spawn(async move {
             observe_session(
                 session_id.clone(),
                 terminals,
-                bus,
+                Arc::clone(&reports),
                 sources,
                 workspace_of,
                 timing,
@@ -143,6 +238,7 @@ impl AgentObserverHub {
                 .is_some_and(|slot| slot.generation == generation)
             {
                 slots.remove(&session_id);
+                reports.panes.lock().remove(&session_id);
             }
         });
         true
@@ -151,7 +247,31 @@ impl AgentObserverHub {
     pub fn unwatch(&self, session_id: &str) {
         if let Some(slot) = self.slots.lock().remove(session_id) {
             let _ = slot.stop.send(true);
+            self.reports.panes.lock().remove(session_id);
         }
+    }
+
+    /// When the agent running in `session_id` last reported its own state, or `None` while it
+    /// has reported nothing.
+    pub fn last_report(&self, session_id: &str) -> Option<i64> {
+        self.reports.panes.lock().get(session_id)?.reported_at
+    }
+
+    /// Keeps that the turn the agent of `session_id` ran here failed just now.
+    pub fn turn_failed(&self, session_id: &str) {
+        self.reports.note_failed_turn(session_id);
+    }
+
+    /// Whether `at` falls in the newest turn the agent of `session_id` reported here.
+    pub fn ran_turn_at(&self, session_id: &str, at: i64) -> bool {
+        self.reports.ran_turn_at(session_id, at)
+    }
+
+    /// When the terminal of `session_id` last printed anything, or `None` while no observer
+    /// follows it.
+    pub fn last_output(&self, session_id: &str) -> Option<i64> {
+        let panes = self.reports.panes.lock();
+        Some(panes.get(session_id)?.output_at.load(Ordering::Relaxed))
     }
 
     /// Observe every PTY the terminal service currently owns.
@@ -307,12 +427,13 @@ fn publish_if_changed(
 async fn observe_session(
     session_id: String,
     terminals: std::sync::Weak<TerminalService>,
-    bus: Arc<AgentEventBus>,
+    reports: Arc<ReportTimes>,
     sources: Option<Arc<AgentStateHub>>,
     workspace_of: Option<WorkspaceLookup>,
     timing: ObserverTiming,
     mut stop: watch::Receiver<bool>,
 ) {
+    let bus = Arc::clone(&reports.bus);
     let Some(service) = terminals.upgrade() else {
         return;
     };
@@ -322,9 +443,19 @@ async fn observe_session(
         return;
     };
     drop(service);
+    let output_at = reports.output_clock(&session_id);
     let mut agent_rx = sources
         .as_ref()
         .map(|states| states.subscribe(&session_id).receiver);
+    let note_retained = || {
+        let retained = sources
+            .as_ref()
+            .and_then(|states| states.current(&session_id));
+        if let Some(state) = retained {
+            reports.note(&state);
+        }
+    };
+    note_retained();
 
     let mut dirty = true;
     let mut quiet_done = false;
@@ -404,6 +535,7 @@ async fn observe_session(
                                 Err(broadcast::error::TryRecvError::Closed) => break 'observe,
                             }
                         }
+                        output_at.store(reports.now(), Ordering::Relaxed);
                         dirty = true;
                         quiet_done = false;
                         debounce_at = tokio::time::Instant::now() + timing.debounce;
@@ -415,6 +547,7 @@ async fn observe_session(
             update = agent_wait => {
                 match update {
                     Ok(update) if update.state.session_id == session_id => {
+                        reports.note(&update.state);
                         // Each report is an edge of its own, published now from the report
                         // itself. Sampling the retained state when the debounce fires instead
                         // would fold a turn whose Working and Idle both arrive within one
@@ -447,6 +580,7 @@ async fn observe_session(
                         if let Some(states) = sources.as_ref() {
                             agent_rx = Some(states.subscribe(&session_id).receiver);
                         }
+                        note_retained();
                         dirty = true;
                         debounce_at = tokio::time::Instant::now();
                     }
@@ -637,7 +771,6 @@ mod tests {
     use std::time::Instant;
 
     use crate::agent_control::{AgentControlState, AgentStateSource};
-    use crate::daemon::agent_state::AgentState;
     use crate::daemon::protocol::AgentStateOrigin;
 
     fn timing() -> ObserverTiming {
@@ -911,6 +1044,118 @@ mod tests {
         assert_eq!(bus.latest(session).unwrap().sequence, idle.sequence);
         assert_eq!(bus.verified_lease(session), None);
         observers.unwatch(session);
+    }
+
+    /// A conversation reopened here ends in the failure of a turn another run made.
+    #[test]
+    fn a_time_belongs_to_a_turn_only_when_the_agent_ran_it_here() {
+        let now = Arc::new(AtomicI64::new(1_000));
+        let clock = Arc::clone(&now);
+        let bus = AgentEventBus::with_clock(8, Box::new(move || clock.load(Ordering::SeqCst)));
+        let times = ReportTimes {
+            bus: Arc::new(bus),
+            panes: Mutex::new(HashMap::new()),
+        };
+        let session = "observer-turn";
+        let at = |ms: i64, state: &str| {
+            now.store(ms, Ordering::SeqCst);
+            times.note(&report(session, state));
+        };
+        at(1_000, "idle");
+        times.note_failed_turn(session);
+        assert!(!times.ran_turn_at(session, 900), "a start is no turn");
+        assert!(!times.ran_turn_at(session, 1_000));
+        at(2_000, "working");
+        at(3_000, "blocked");
+        at(4_000, "working");
+        assert!(times.ran_turn_at(session, 2_500));
+        at(5_000, "idle");
+        at(6_000, "idle");
+        assert!(times.ran_turn_at(session, 4_900));
+        assert!(!times.ran_turn_at(session, 1_900));
+        assert!(!times.ran_turn_at(session, 5_500), "another run made it");
+        // Its own Stop hook made it continue, and the next request failed before any tool call.
+        now.store(7_000, Ordering::SeqCst);
+        times.note_failed_turn(session);
+        times.note(&report(session, "idle"));
+        assert!(times.ran_turn_at(session, 6_900));
+        at(8_000, "idle");
+        assert!(!times.ran_turn_at(session, 7_500));
+        let mut released = report(session, "idle");
+        released.origin = AgentStateOrigin::ProcessReleased;
+        times.note(&released);
+        assert!(!times.ran_turn_at(session, 4_900));
+    }
+
+    #[test]
+    fn a_screen_shows_a_turn_only_while_one_runs() {
+        macro_rules! screen {
+            ($name:literal) => {
+                include_str!(concat!(
+                    "../../../crates/ferryx-agent-detect/src/fixtures/screens/",
+                    $name,
+                    ".screen"
+                ))
+            };
+        }
+        assert!(screen_shows_turn(screen!("claude/local1-working"), ""));
+        assert!(!screen_shows_turn(screen!("claude/after-turn-idle"), ""));
+        assert!(screen_shows_turn("", "⠋ Claude Code"));
+        assert!(!screen_shows_turn("", "✳ Claude Code"));
+    }
+
+    /// A heartbeat moves the bus sequence and leaves the report time; the agent's next report
+    /// moves both.
+    #[tokio::test(start_paused = true)]
+    async fn only_the_agents_own_reports_move_its_report_time() {
+        use std::sync::atomic::AtomicI64;
+        let now = Arc::new(AtomicI64::new(1_000));
+        let clock = Arc::clone(&now);
+        let bus = Arc::new(AgentEventBus::with_clock(
+            32,
+            Box::new(move || clock.load(Ordering::SeqCst)),
+        ));
+        let terminals = Arc::new(TerminalService::default());
+        let observers =
+            AgentObserverHub::with_timing(Arc::clone(&terminals), Arc::clone(&bus), timing());
+        let states = Arc::new(AgentStateHub::default());
+        let session = "observer-report-time";
+        terminals.output_hub().register_session(session);
+        observers.attach(
+            Arc::clone(&states),
+            Arc::new(crate::remote::machine_events::MachineEvents::new(8)),
+        );
+        let mut readings = bus.subscribe();
+        assert!(observers.watch(session));
+        next_reading(&mut readings, session, AgentControlState::Idle).await;
+        assert_eq!(observers.last_report(session), None);
+
+        states.publish_canonical(report(session, "working"));
+        let first = next_reading(&mut readings, session, AgentControlState::Working).await;
+        assert_eq!(observers.last_report(session), Some(1_000));
+        now.store(2_000, Ordering::SeqCst);
+        let renewed = next_reading(&mut readings, session, AgentControlState::Working).await;
+        assert!(renewed.sequence > first.sequence);
+        assert_eq!(observers.last_report(session), Some(1_000));
+        assert_eq!(observers.last_output(session), Some(1_000));
+
+        // Output moves the output time at once: a spinner that never pauses counts.
+        now.store(2_500, Ordering::SeqCst);
+        terminals
+            .output_hub()
+            .publish(session, b"compiling\r\n".to_vec());
+        next_reading(&mut readings, session, AgentControlState::Working).await;
+        assert_eq!(observers.last_output(session), Some(2_500));
+        assert_eq!(observers.last_report(session), Some(1_000));
+
+        now.store(3_000, Ordering::SeqCst);
+        states.publish_canonical(report(session, "idle"));
+        next_reading(&mut readings, session, AgentControlState::Idle).await;
+        assert_eq!(observers.last_report(session), Some(3_000));
+        assert_eq!(observers.last_output(session), Some(2_500));
+        observers.unwatch(session);
+        assert_eq!(observers.last_report(session), None);
+        assert_eq!(observers.last_output(session), None);
     }
 
     /// The observer's liveness follows every bus publish for its session, not only its own:

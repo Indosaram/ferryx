@@ -672,6 +672,176 @@ async fn deferred_history_waits_for_a_request_and_rebuilds_the_pane_after_live_o
 }
 
 #[tokio::test]
+async fn deferred_history_loads_after_a_reconnect_and_a_failed_try_keeps_the_stream() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let attaches = Arc::new(AtomicUsize::new(0));
+    let (cursors_tx, mut cursors) = tokio::sync::mpsc::unbounded_channel::<bool>();
+    let gateway = terminal_gateway(get(
+        move |axum::extract::RawQuery(query): axum::extract::RawQuery, ws: WebSocketUpgrade| {
+            let connection = attaches.fetch_add(1, SeqCst);
+            let continued = query.is_some_and(|query| query.contains("afterSequence=10"));
+            cursors_tx.send(continued).unwrap();
+            async move {
+                ws.on_upgrade(move |mut socket| async move {
+                    if connection == 2 {
+                        let refusal = json!({"type":"error","code":"HOST_BUSY"}).to_string();
+                        socket.send(Message::Text(refusal.into())).await.unwrap();
+                        return;
+                    }
+                    let attached = json!({"type":"attached","target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"generation":(7 + connection).to_string(),"cols":80,"rows":24,"startSequence":"1","endSequence":"10","replayGap":null,"deferredHistory":connection != 1});
+                    socket.send(Message::Text(attached.to_string().into())).await.unwrap();
+                    let output = |metadata, bytes: &[u8]| {
+                        Message::Binary(encode_frame(metadata, bytes, false).unwrap().into())
+                    };
+                    if connection == 1 {
+                        // Output only after the client typed, which is after its failed try.
+                        let typed = socket.recv().await;
+                        assert!(matches!(typed, Some(Ok(Message::Binary(_)))));
+                        let more = Metadata::Output { sequence: 11, gap: None };
+                        socket.send(output(more, b"MORE")).await.unwrap();
+                    } else {
+                        let end = if connection == 0 { 10 } else { 11 };
+                        let tail = Metadata::Replay { start: Some(1), end: Some(end), gap: None };
+                        socket.send(output(tail, b"TAIL")).await.unwrap();
+                    }
+                    if connection == 0 {
+                        return;
+                    }
+                    while let Some(Ok(message)) = socket.recv().await {
+                        if matches!(&message, Message::Text(text) if text.contains("historyBackfill")) {
+                            let history = Metadata::History { start: Some(1), end: Some(11), last: true };
+                            socket.send(output(history, b"OLDER")).await.unwrap();
+                        }
+                    }
+                })
+            }
+        },
+    ));
+    let root = tempfile::tempdir().unwrap();
+    let relay = super::test_e2e_relay::MockE2eRelay::spawn("a", gateway).await;
+    let service = super::service::PairedHostService::open_test_loopback(root.path().join("data"));
+    let host = relay.pair(&service).await;
+    let descriptor = Descriptor {
+        host_id: host.host_id,
+        generation: host.generation,
+        target: m::RemoteTerminalTarget {
+            machine_id: "a".into(),
+            daemon_epoch: Epoch(1),
+            session_id: "s".into(),
+        },
+        after_sequence: None,
+    };
+    let hub = Arc::new(TerminalOutputHub::new(4096));
+    let mut proxy = Proxy::new(descriptor, hub.clone()).unwrap();
+    let mut output = hub
+        .subscribe_with_sequence(proxy.id(), None)
+        .unwrap()
+        .receiver;
+    let client = MachineClient::new();
+    let bound = Duration::from_secs(5);
+
+    proxy.reattach(&client, &service).await.unwrap();
+    let tail = tokio::time::timeout(bound, proxy.receive()).await.unwrap();
+    tail.unwrap();
+    let lost = tokio::time::timeout(bound, proxy.receive()).await.unwrap();
+    assert!(lost.is_err());
+    proxy.reattach(&client, &service).await.unwrap();
+
+    assert_eq!(proxy.load_history().await.unwrap_err().code, "HOST_BUSY");
+    assert_eq!(proxy.controller(), Some(Epoch(8)));
+    assert_eq!(proxy.descriptor().after_sequence, Some(Epoch(10)));
+    proxy.write(Epoch(8), b"x").await.unwrap();
+    let more = tokio::time::timeout(bound, proxy.receive()).await.unwrap();
+    more.unwrap();
+    assert_eq!(proxy.descriptor().after_sequence, Some(Epoch(11)));
+
+    proxy.load_history().await.unwrap();
+    for _ in 0..2 {
+        let frame = tokio::time::timeout(bound, proxy.receive()).await.unwrap();
+        frame.unwrap();
+    }
+    let mut published = Vec::new();
+    while let Ok(chunk) = output.try_recv() {
+        published.extend_from_slice(&chunk.bytes);
+    }
+    let marker = crate::terminal::paired_daemon::HISTORY_REBUILT;
+    let expected = [b"TAILMORE\x1bcTAIL", marker, b"\x1bcOLDER", marker].concat();
+    assert_eq!(published, expected);
+    assert_eq!(proxy.descriptor().after_sequence, Some(Epoch(11)));
+    // Everything is here: another request must not attach again.
+    proxy.load_history().await.unwrap();
+    let mut continued = Vec::new();
+    while let Ok(cursor) = cursors.try_recv() {
+        continued.push(cursor);
+    }
+    assert_eq!(continued, [false, true, false, false]);
+    drop(proxy);
+    relay.shutdown().await;
+    drop(service);
+    root.close().unwrap();
+}
+
+#[tokio::test]
+async fn history_asked_for_while_disconnected_arrives_with_the_next_attach() {
+    let (asked_tx, mut asked) = tokio::sync::mpsc::unbounded_channel::<Option<String>>();
+    let gateway = terminal_gateway(get(
+        move |axum::extract::RawQuery(query): axum::extract::RawQuery, ws: WebSocketUpgrade| {
+            asked_tx.send(query).unwrap();
+            let first = asked_tx.clone();
+            async move {
+                ws.on_upgrade(move |mut socket| async move {
+                    let attached = json!({"type":"attached","target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"generation":"7","cols":80,"rows":24,"startSequence":"1","endSequence":"10","replayGap":null,"deferredHistory":true});
+                    socket.send(Message::Text(attached.to_string().into())).await.unwrap();
+                    let tail = Metadata::Replay { start: Some(1), end: Some(10), gap: None };
+                    let tail = encode_frame(tail, b"TAIL", false).unwrap();
+                    socket.send(Message::Binary(tail.into())).await.unwrap();
+                    // The first socket is dropped by the client; the second one asks at once.
+                    while let Some(Ok(message)) = socket.recv().await {
+                        if let Message::Text(text) = message {
+                            first.send(Some(text.to_string())).unwrap();
+                        }
+                    }
+                })
+            }
+        },
+    ));
+    let root = tempfile::tempdir().unwrap();
+    let relay = super::test_e2e_relay::MockE2eRelay::spawn("a", gateway).await;
+    let service = super::service::PairedHostService::open_test_loopback(root.path().join("data"));
+    let host = relay.pair(&service).await;
+    let descriptor = Descriptor {
+        host_id: host.host_id,
+        generation: host.generation,
+        target: m::RemoteTerminalTarget {
+            machine_id: "a".into(),
+            daemon_epoch: Epoch(1),
+            session_id: "s".into(),
+        },
+        after_sequence: None,
+    };
+    let mut proxy = Proxy::new(descriptor, Arc::new(TerminalOutputHub::new(4096))).unwrap();
+    let client = MachineClient::new();
+    let bound = Duration::from_secs(5);
+    proxy.reattach(&client, &service).await.unwrap();
+    let tail = tokio::time::timeout(bound, proxy.receive()).await.unwrap();
+    tail.unwrap();
+    proxy.mark_disconnected();
+    proxy.load_history().await.unwrap();
+    proxy.reattach(&client, &service).await.unwrap();
+
+    asked.recv().await.unwrap();
+    let query = tokio::time::timeout(bound, asked.recv()).await.unwrap();
+    assert!(!query.unwrap().unwrap().contains("afterSequence"));
+    let request = tokio::time::timeout(bound, asked.recv()).await.unwrap();
+    let request: serde_json::Value = serde_json::from_str(&request.unwrap().unwrap()).unwrap();
+    assert_eq!(request, json!({"type":"historyBackfill","generation":"7"}));
+    drop(proxy);
+    relay.shutdown().await;
+    drop(service);
+    root.close().unwrap();
+}
+
+#[tokio::test]
 async fn unrequested_live_output_past_limit_drops_deferred_backfill_without_downloading_history() {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     let backfill_requests = Arc::new(AtomicUsize::new(0));
@@ -736,6 +906,76 @@ async fn unrequested_live_output_past_limit_drops_deferred_backfill_without_down
         0,
         "unrequested live output past 4 MiB must never auto-download deferred history"
     );
+    drop(proxy);
+    relay.shutdown().await;
+    drop(service);
+    root.close().unwrap();
+}
+
+/// A paired host `a` whose session `s` answers terminal sockets with `terminal`.
+fn terminal_gateway(terminal: axum::routing::MethodRouter) -> Router {
+    Router::new()
+        .route("/api/v1/capabilities", get(|| async { Json(json!({"apiVersion":1,"machineId":"a","daemonEpoch":"1","platform":"linux","accessScope":"machine","permission":"control","capabilities":["terminalCreateV1","terminalStreamV1"],"limits":{"directoryEntries":1000,"terminalSessions":64}})) }))
+        .route("/api/v1/sessions/s", get(|| async { Json(json!({"status":"running","session":{"target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"workspaceId":"w","worktree":null,"cwd":"/fixture","cols":80,"rows":24,"running":true,"providerSession":null,"startSequence":"1","endSequence":"10"}})) }))
+        .route("/api/v1/terminal/s", terminal)
+}
+
+#[tokio::test]
+async fn a_reattach_marks_the_remembered_size_only_for_a_host_that_reads_the_mark() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let attaches = Arc::new(AtomicUsize::new(0));
+    let (resizes_tx, mut resizes) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    let gateway = terminal_gateway(get(move |ws: WebSocketUpgrade| {
+        let connection = attaches.fetch_add(1, SeqCst);
+        let resizes_tx = resizes_tx.clone();
+        async move {
+            ws.on_upgrade(move |mut socket| async move {
+                let mut attached = json!({"type":"attached","target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"generation":"7","cols":80,"rows":24,"startSequence":"1","endSequence":"1","replayGap":null});
+                // The host is replaced by an older one before the last attach.
+                if connection < 2 {
+                    attached["reattachResize"] = true.into();
+                }
+                socket.send(Message::Text(attached.to_string().into())).await.unwrap();
+                while let Some(Ok(message)) = socket.recv().await {
+                    if let Message::Text(text) = message {
+                        resizes_tx.send(serde_json::from_str(&text).unwrap()).unwrap();
+                    }
+                }
+            })
+        }
+    }));
+    let root = tempfile::tempdir().unwrap();
+    let relay = super::test_e2e_relay::MockE2eRelay::spawn("a", gateway).await;
+    let service = super::service::PairedHostService::open_test_loopback(root.path().join("data"));
+    let host = relay.pair(&service).await;
+    let descriptor = Descriptor {
+        host_id: host.host_id,
+        generation: host.generation,
+        target: m::RemoteTerminalTarget {
+            machine_id: "a".into(),
+            daemon_epoch: Epoch(1),
+            session_id: "s".into(),
+        },
+        after_sequence: None,
+    };
+    let hub = Arc::new(TerminalOutputHub::new(4096));
+    let mut proxy = Proxy::new(descriptor, hub).unwrap();
+    let client = MachineClient::new();
+    let plain = json!({"type":"resize","generation":"7","cols":100,"rows":40});
+    let mut marked = plain.clone();
+    marked["reattach"] = true.into();
+    // The user's own resize, the reattach, and the reattach to the older host.
+    for (attach, expected) in [&plain, &marked, &plain].into_iter().enumerate() {
+        proxy.reattach(&client, &service).await.unwrap();
+        if attach == 0 {
+            proxy.resize(Epoch(7), 100, 40).await.unwrap();
+        }
+        let resize = tokio::time::timeout(Duration::from_secs(5), resizes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&resize, expected);
+    }
     drop(proxy);
     relay.shutdown().await;
     drop(service);

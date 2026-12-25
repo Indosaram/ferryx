@@ -140,11 +140,20 @@ function pack(queue, seconds) {
   return [head, ...queue.slice(1).filter(j => !alone(j) && total + cost(j) <= PACK_SECONDS && (total += cost(j)))];
 }
 
+// Deadlines a job may take: an integration slice compiles up to twice more than other commands, the
+// server targets and the base programs.
+const weight = j => (j.group === "integration" ? 2 : 1);
+
 // What a free machine takes. live: every lane that can still run something.
 export function claim(lane, jobs, live, { batch = 2, hostJobs = 3, seconds } = {}) {
-  const pending = kind => jobs.filter(j => j.state === "pending" && j.kind === kind);
   const build = jobs.find(j => j.kind === "build");
   const bundle = build?.state === "done" && build.ok;
+  const prebuilt = bundle && live.some(l => l.cls === "gha-shard" || l.cls === "sandbox");
+  const serves = (l, kind) => kind === "shard" && prebuilt ? l.cls === "gha-shard" || l.cls === "sandbox"
+    : l.cls === "host" ? kind !== "build" : l.cls === "gha" && kind !== "shard";
+  // A lane that lost or failed a job leaves it to one that has not tried it, even if that one is busy.
+  const elsewhere = j => j.tried?.includes(lane.name) && live.some(l => !j.tried.includes(l.name) && serves(l, j.kind));
+  const pending = kind => jobs.filter(j => j.state === "pending" && j.kind === kind && !elsewhere(j));
   const overdue = jobs.filter(j => j.overdue);
   if (lane.cls === "gha") {
     const first = [...overdue, ...pending("build")].slice(0, 1);
@@ -152,14 +161,14 @@ export function claim(lane, jobs, live, { batch = 2, hostJobs = 3, seconds } = {
   }
   if (lane.cls === "gha-shard" || lane.cls === "sandbox") return bundle ? pending("shard").slice(0, batch) : [];
   // A machine that was asked for takes its share of the suite at once and compiles it itself.
-  if (lane.share) return lane.claimed ? [] : pending("shard").slice(-lane.share);
+  const share = lane.share && !lane.claimed ? pending("shard").slice(-lane.share) : [];
+  if (share.length) return share;
   const commands = pending("cmd").slice(0, hostJobs);
   if (commands.length) return commands;
   // Compiling the suite again pays only when no prebuilt route is left. A build that failed means
   // the revision does not build, which another machine will not change.
   const coming = build && (build.state === "running" || (build.state === "pending" && live.some(l => l.cls === "gha")));
   const broken = build?.state === "done" && !build.ok;
-  const prebuilt = bundle && live.some(l => l.cls === "gha-shard" || l.cls === "sandbox");
   return coming || broken || prebuilt ? [] : pending("shard");
 }
 
@@ -181,8 +190,9 @@ export async function dispatch(jobs, lanes, { options, record = () => {}, timer 
   const idle = [...lanes], running = new Map(), dropped = [];
   let wake = () => {};
   // A job lost or failed by one machine may be that machine's doing, so it gets one more.
-  const move = (j, why, failed) => {
+  const move = (j, lane, why, failed) => {
     if (++j.attempts > 1) return false;
+    (j.tried ??= []).push(lane.name);
     Object.assign(j, { state: "pending", hedged: false, overdue: false, moved: { from: j.machine, why, failed } });
     console.log(`fleet: job ${j.id} ${why} on ${j.machine}, running it once more`);
     return true;
@@ -215,10 +225,7 @@ export async function dispatch(jobs, lanes, { options, record = () => {}, timer 
       if (lane.silence) cancel = timer(lane.silence, () => finish({ silent: "no heartbeat" }));
       if (!working || expire) return;
       dequeue();
-      // An integration slice compiles up to twice more than other commands: the server targets, and the
-      // base programs.
-      const weight = batch.reduce((n, j) => n + (j.group === "integration" ? 2 : 1), 0);
-      expire = lane.deadline ? timer(lane.deadline * weight, () => finish({ silent: "over its deadline" })) : () => {};
+      expire = lane.deadline ? timer(lane.deadline * batch.reduce((n, j) => n + weight(j), 0), () => finish({ silent: "over its deadline" })) : () => {};
       const [build] = batch;
       if (lane.hedge && build.kind === "build" && !build.hedged) {
         unhedge = timer(lane.hedge, () => {
@@ -293,7 +300,7 @@ export async function dispatch(jobs, lanes, { options, record = () => {}, timer 
           continue;
         }
         Object.assign(j, { machine: r.machine, seconds: r.seconds, overdue: false });
-        if (!r.ok && move(j, why, true)) continue;
+        if (!r.ok && move(j, lane, why, true)) continue;
         if (other) {
           console.log(`fleet: job ${j.id} finished first on ${r.machine}, cancelling ${other[1].machine}`);
           other[1].abort();
@@ -313,7 +320,7 @@ export async function dispatch(jobs, lanes, { options, record = () => {}, timer 
           j.machine = other[1].machine;
           continue;
         }
-        if (move(j, lost)) continue;
+        if (move(j, lane, lost)) continue;
         Object.assign(j, { state: "lost", overdue: false });
         console.log(`fleet: job ${j.id} lost a second machine, ${j.machine}`);
       }
@@ -434,16 +441,21 @@ async function runLog(ctx, id) {
   return bytes ? new TextDecoder().decode(bytes).replaceAll("\r", "") : "";
 }
 
-// Several command jobs in one shell; each reports by itself, so one failure hides none of the rest.
-const packScript = jobs => [...jobs.map(j => `s=$SECONDS; r=0; (
-${j.cmd}
-) || r=$?; [ $r = 0 ] || rc=1; echo "FLEET_JOB ${j.id} exit=$r seconds=$((SECONDS - s)) machine=$(uname -n)"`), "exit $rc"].join("\n");
+// Several command jobs in one shell; each reports by itself, so one failure hides none of the rest,
+// and each may run for deadline seconds times its weight, so a stuck one does not hold up the rest.
+// macOS has no timeout command and Windows has another one of that name; without the GNU one only the
+// lane's deadline ends a stuck job.
+export const packScript = (jobs, deadline = LIMITS.linux.deadline) => [
+  `fleet_job() { if timeout --version >/dev/null 2>&1; then timeout -k 30 "$1" bash -c "$2"; else bash -c "$2"; fi </dev/null; }`,
+  ...jobs.map(j => `s=$SECONDS; r=0; fleet_job ${deadline * weight(j)} '${j.cmd.replaceAll("'", "'\\''")}' || r=$?; [ $r = 0 ] || rc=1; echo "FLEET_JOB ${j.id} exit=$r seconds=$((SECONDS - s)) machine=$(uname -n)"`),
+  "exit $rc",
+].join("\n");
 
 export function jobResults(text) {
   let from = 0;
   return [...text.matchAll(/FLEET_JOB (\S+) exit=(\d+) seconds=(\d+) machine=(\S+)/g)].map(m => {
     // A job's output is what the log holds since the previous job's line.
-    const failed = m[2] === "0" ? undefined : failedTests(text.slice(from, m.index));
+    const failed = m[2] === "0" ? undefined : [...(m[2] === "124" ? ["stopped at its deadline"] : []), ...failedTests(text.slice(from, m.index))];
     from = m.index + m[0].length;
     return { id: m[1], ok: m[2] === "0", machine: m[4], seconds: Number(m[3]), failed };
   });
@@ -455,7 +467,7 @@ export async function onGha(batch, ctx, alive, signal) {
   const bundle = `${PREFIX}/${ctx.tag}/fleet-${++ctx.seq}.tgz`;
   const cmd = job.kind === "build"
     ? `bun scripts/test-fleet/shard.mjs build --out fleet-out --bundle fleet.tgz && bun scripts/test-fleet/fleet.mjs put ${bundle} fleet.tgz`
-    : batch.length > 1 ? `rc=0\n${packScript(batch)}` : job.cmd;
+    : batch.length > 1 ? `rc=0\n${packScript(batch, ctx.deadline)}` : job.cmd;
   const name = batch.length > 1 ? `${job.id}+${batch.length - 1}` : job.id;
   const { id, ran } = await farmRun(ctx, { cmd: FIXTURES + cmd, no_preflight: true, job: name }, alive, signal);
   const log = await runLog(ctx, id);
@@ -497,6 +509,37 @@ export async function onGhaShards(batch, ctx, alive, signal) {
   return readResults(out).filter(s => ran || s.complete).map(s => shardResult({ ...s, machine: `${s.machine}#${id}` }, ctx.os));
 }
 
+// Cancels every run of this fleet and waits up to two minutes for GitHub to end them; returns the ones
+// it could not cancel. limit: ms one GitHub answer may take, for a caller that cannot wait out an outage.
+export async function cancelRuns(ctx, limit) {
+  const answer = p => (limit ? Promise.race([p, Bun.sleep(limit).then(() => { throw new Error(`no answer in ${limit / 1000} s`); })]) : p);
+  const cancelled = new Set();
+  const urls = runs => runs.map(r => `https://github.com/${REPO}/actions/runs/${r.id}`).join(" ");
+  let mine = [], why;
+  try {
+    // A runner can still upload while it is being cancelled, which the cleanup has to see.
+    for (let i = 0; ctx.gh; i++) {
+      mine = (await answer(ctx.watcher.list())).filter(r => r.display_title.includes(` ${ctx.tag}-g`) && r.status !== "completed");
+      if (!mine.length) break;
+      if (i === 12) {
+        const ending = mine.filter(r => cancelled.has(r.id)), refused = mine.filter(r => !cancelled.has(r.id));
+        if (ending.length) console.log(`fleet: cancelled, but not ended yet: ${urls(ending)}`);
+        return refused.length ? [`GitHub did not cancel (${why}): ${urls(refused)}`] : [];
+      }
+      for (const r of mine.filter(r => !cancelled.has(r.id))) {
+        const res = await answer(ctx.gh.request("POST", `/actions/runs/${r.id}/cancel`));
+        // A run that ended in the meantime is refused too, and gone from the next list.
+        if (res.ok) cancelled.add(r.id);
+        else why = `HTTP ${res.status}`;
+      }
+      await ctx.gh.sleep(10_000);
+    }
+  } catch (e) {
+    return [`GitHub runs may still be going (${e.message}): ${urls(mine.filter(r => !cancelled.has(r.id))) || `those named ${ctx.tag}-g*`}`];
+  }
+  return [];
+}
+
 async function onSandbox(provider, batch, ctx, alive) {
   const id = `${ctx.tag}-s${++ctx.seq}`;
   alive(`${NAME_PREFIX}${id}-${provider}`);
@@ -515,9 +558,9 @@ async function onSandbox(provider, batch, ctx, alive) {
 // The submodule checkout the batch gate uses too.
 const SUBMODULE_LIB = readFileSync(join(import.meta.dir, "../lib/batch-setup.sh"), "utf8");
 
-export function hostScript({ sha, shards, index, slug, jobs }) {
+export function hostScript({ sha, shards, index, slug, jobs, deadline }) {
   const payload = jobs
-    ? packScript(jobs)
+    ? packScript(jobs, deadline)
     : `bun scripts/test-fleet/shard.mjs build --out fleet-out
 rc=0; FLEET_MACHINE="$(uname -n)" bun scripts/test-fleet/shard.mjs run --from fleet-out --shards ${shards} --index ${index.join(",")} --out fleet-results || rc=$?
 for f in fleet-results/shard-*.log; do [ -e "$f" ] || continue; n="$(basename "$f" .log)"; j="fleet-results/$n.json"; grep -q '"failed":\\[\\]' "$j" 2>/dev/null && grep -q '"complete":true' "$j" && continue; echo "FLEET_LOG $n $(gzip -c "$f" | base64 | tr -d '\\r\\n')"; done
@@ -587,9 +630,24 @@ git clone -q https://github.com/${REPO}.git "$HOME/code/ferryx"; cd "$HOME/code/
 . scripts/farm-test/lib.sh; ensure_rustup; ensure_bun; ensure_zig 0.17.0
 `;
 
+const stopped = new WeakSet();
+
+// Ends a host run: the whole process group, because bash runs build-remote.sh's trap, which releases
+// the host claim, only once the ssh in its foreground is gone. Once, so that the trap is left alone.
+function stopHost(p) {
+  if (stopped.has(p)) return;
+  stopped.add(p);
+  try {
+    process.kill(-p.pid, "SIGTERM");
+  } catch (e) {
+    // Already gone; macOS answers EPERM for a group that has only zombies left.
+    if (e.code !== "ESRCH" && e.code !== "EPERM") throw e;
+  }
+}
+
 export async function onHost(batch, ctx, slug, xeno = false, signal) {
   const work = batch[0].kind === "shard" ? { shards: ctx.shards, index: batch.map(j => j.index) } : { jobs: batch };
-  const script = hostScript({ sha: ctx.sha, slug, ...work });
+  const script = hostScript({ sha: ctx.sha, slug, deadline: ctx.deadline, ...work });
   // Written as it runs, so a stuck host can be looked at.
   mkdirSync(ctx.dir, { recursive: true });
   const log = join(ctx.dir, `host-${slug}.log`);
@@ -601,9 +659,9 @@ export async function onHost(batch, ctx, slug, xeno = false, signal) {
     writeFileSync(join(project, "fleet.sh"), xenoSetup(ctx.sha) + script);
     argv = ["box", "exec", "--path", project, "--project", "ferryx-fleet", "--platform", "ios", "--no-secrets", "--no-session", "--no-save", "--timeout", "120", "--", "bash", "fleet.sh"];
   }
-  const p = Bun.spawn(["bash", "-c", 'exec "$@" >"$0" 2>&1', log, ...argv], { env: hostEnv(childEnv) });
+  const p = Bun.spawn(["bash", "-c", 'exec "$@" >"$0" 2>&1', log, ...argv], { env: hostEnv(childEnv), detached: true });
   ctx.procs?.add(p);
-  signal?.addEventListener("abort", () => p.kill("SIGTERM"), { once: true });
+  signal?.addEventListener("abort", () => stopHost(p), { once: true });
   const code = await p.exited, text = readFileSync(log, "utf8");
   ctx.procs?.delete(p);
   const reports = [...text.matchAll(/^FLEET_RESULT (\S+)/gm)].map(m => shardResult(unpack(m[1]), ctx.os));
@@ -732,7 +790,7 @@ async function main() {
   const jobs = select(jobList({ os: o.os, shards: o.shards, crates, gha: o.gha > 0, integration: o["integration-jobs"] }), o.only);
   const tag = `fleet-${Date.now().toString(36)}`, dir = join(homedir(), ".cache/test-fleet", tag);
   mkdirSync(join(dir, "results"), { recursive: true });
-  const ctx = { sha, os: o.os, shards: o.shards, dir, tag, ttl: o.ttl, workflowRef: o["workflow-ref"], seq: 0, boxes: new Map(), leftovers: [], sandboxRuns: new Set(), procs: new Set(), signals: new EventEmitter() };
+  const ctx = { sha, os: o.os, shards: o.shards, dir, tag, ttl: o.ttl, deadline: o.deadline, workflowRef: o["workflow-ref"], seq: 0, boxes: new Map(), leftovers: [], sandboxRuns: new Set(), procs: new Set(), signals: new EventEmitter() };
   const needsBundle = jobs.some(j => j.kind === "build");
   let unusable;
   // A runner puts the bundle into R2 even without a sandbox lane, so the cleanup needs the store.
@@ -793,35 +851,37 @@ async function main() {
     writeFileSync(join(dir, "jobs.json"), JSON.stringify(table, null, 2));
   };
   // Stops what is still out there: on a signal, and at the end for lanes given up on.
-  const halt = async signal => {
-    for (const p of ctx.procs) p.kill("SIGTERM");
+  const halt = async (signal, limit) => {
+    const hosts = [...ctx.procs];
+    hosts.forEach(stopHost);
     ctx.signals.emit(signal, signal);
+    // Releasing a claim is quick, but it may also have a codespace to stop.
+    await Promise.race([Promise.all(hosts.map(p => p.exited)), Bun.sleep(60_000)]);
     await Promise.allSettled(ctx.sandboxRuns);
-    // A runner can still upload while it is being cancelled, which the cleanup has to see.
-    const cancelled = new Set();
-    for (let i = 0; ctx.gh && i < 12; i++) {
-      const mine = (await ctx.watcher.list()).filter(r => r.display_title.includes(` ${tag}-g`) && r.status !== "completed");
-      if (!mine.length) break;
-      for (const r of mine.filter(r => !cancelled.has(r.id))) {
-        cancelled.add(r.id);
-        await ctx.gh.request("POST", `/actions/runs/${r.id}/cancel`);
-      }
-      await ctx.gh.sleep(10_000);
-    }
+    return cancelRuns(ctx, limit);
   };
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
-    process.on(signal, () => (ctx.stopping ??= (async () => {
-      await halt(signal);
-      for (const p of await cleanup(ctx, providers)) console.log(`fleet: ${p}`);
-      process.exit(130);
-    })()));
+    process.on(signal, () => {
+      // A closing terminal can send SIGHUP twice, which is nobody asking again.
+      if (ctx.stopping && signal !== "SIGHUP") {
+        console.log(`fleet: stopped before the cleanup of ${tag} ended`);
+        process.exit(130);
+      }
+      ctx.stopping ??= (async () => {
+        const left = await halt(signal, 30_000);
+        for (const p of [...left, ...(await cleanup(ctx, providers))]) console.log(`fleet: ${p}`);
+        process.exit(130);
+      })();
+    });
   }
   console.log(`fleet: ${sha.slice(0, 9)} ${o.os}, ${jobs.length} jobs, run directory ${dir}`);
   record([]);
   table.dropped = await dispatch(jobs, lanes, { options: { batch: o.batch, hostJobs: o["host-jobs"], seconds: SECONDS }, record, timer: clock.timer, ticker: timeout });
+  // The signal handler ends the process.
+  if (ctx.stopping) await ctx.stopping;
   if (unusable) table.dropped.push(unusable);
-  await halt("SIGTERM");
-  table.leftovers = [...ctx.leftovers, ...(await cleanup(ctx, providers))];
+  const left = await halt("SIGTERM");
+  table.leftovers = [...ctx.leftovers, ...left, ...(await cleanup(ctx, providers))];
   record([]);
   if (ctx.gh) console.log(`fleet: ${ctx.gh.requests} GitHub API requests`);
   process.exit(report(table, dir));

@@ -290,8 +290,24 @@ async fn path_bearing_report_child() {
         }),
         ..report.clone()
     };
+    // After a daemon replacement the launch arguments may be all there is: the pane answers with
+    // that id and records nothing.
+    let hinted = service
+        .validate_machine_agent_report(target.clone(), report.clone(), true)
+        .await
+        .expect("a pane with no known conversation takes the one it was started with");
+    assert_eq!(
+        hinted.provider_session.map(|provider| provider.id),
+        Some(PATH_PROBE_ID.to_string())
+    );
+    let recorded = |id: &str| {
+        let metadata = service.session_metadata.read();
+        let session = metadata[id].machine_session.as_ref().unwrap();
+        session.provider_session.clone().map(|provider| provider.id)
+    };
+    assert_eq!(recorded(&id), None);
     let admitted = service
-        .validate_machine_agent_report(target.clone(), report)
+        .validate_machine_agent_report(target.clone(), report.clone(), false)
         .await
         .expect("an mhc-owned pane admits the report");
     assert_eq!(admitted.agent_type.as_deref(), Some("omo"));
@@ -316,13 +332,23 @@ async fn path_bearing_report_child() {
     )
     .unwrap();
     let admitted = service
-        .validate_machine_agent_report(target, discovered)
+        .validate_machine_agent_report(target.clone(), discovered, false)
         .await
         .expect("the pane's mhc owner opens the omo store to a discovered maho conversation");
     assert_eq!(
         admitted.provider_session.map(|provider| provider.id),
         Some(HOME_STORE_ID.to_string())
     );
+    // The agent moved on from the conversation it was started with; the arguments still name it.
+    let kept = service
+        .validate_machine_agent_report(target, report, true)
+        .await
+        .expect("the launch arguments never cause a refusal");
+    assert_eq!(
+        kept.provider_session.map(|provider| provider.id),
+        Some(HOME_STORE_ID.to_string())
+    );
+    assert_eq!(recorded(&id).as_deref(), Some(HOME_STORE_ID));
     for id in service.terminal_service.list_sessions() {
         service.terminal_service.close_session(&id).await.unwrap();
         service.wait_machine_lifecycle(&id).await.unwrap();
@@ -384,7 +410,7 @@ async fn path_bearing_report_on_a_non_mhc_owner_is_refused() {
     };
     assert_eq!(
         service
-            .validate_machine_agent_report(target, report)
+            .validate_machine_agent_report(target, report, false)
             .await
             .unwrap_err(),
         "AGENT_RESUME_INVALID",
@@ -537,6 +563,82 @@ async fn a_session_the_keeper_recovered_blocks_a_duplicate_requested_id() {
         "the refusal must be the ownership conflict, not a spawn failure: {error}"
     );
     drop(root);
+}
+
+/// After a daemon replacement the launch arguments may be all this daemon learned about a pane.
+#[tokio::test]
+async fn a_launch_argument_conversation_titles_no_other_row_and_is_not_resumed_twice() {
+    use crate::daemon::protocol::{
+        AgentProviderSession, AgentProviderSessionKey, AgentStateOrigin, ContinueMode,
+        TerminalStartup,
+    };
+    let (_root, owner, request) = fixture().await;
+    let service = owner.session_service.clone();
+    let id = service
+        .spawn_machine(
+            request,
+            "device".into(),
+            "digest".into(),
+            target(),
+            Instant::now() + Duration::from_secs(10),
+            Arc::new(|| Ok(())),
+        )
+        .await
+        .unwrap();
+    let provider = |id: &str| AgentProviderSession {
+        launcher: None,
+        key: AgentProviderSessionKey::SessionId,
+        id: id.into(),
+        transcript_path: None,
+    };
+    let hub = service.agent_state_hub();
+    assert!(hub.publish_launch_argv(
+        crate::daemon::agent_state::AgentState {
+            session_id: id.clone(),
+            state: "idle".into(),
+            agent: Some("claude".into()),
+            provider_session: Some(provider("started")),
+            detail: None,
+            origin: AgentStateOrigin::ProcessDiscovered,
+            outcome: None,
+            kind: None,
+        },
+        None,
+    ));
+
+    let mut row = service.session_metadata.read()[&id]
+        .machine_session
+        .clone()
+        .unwrap();
+    assert_eq!(
+        service.thread_title_provider(&row),
+        Some(provider("started"))
+    );
+    // The journal knows the conversation the agent switched to.
+    row.provider_session = Some(provider("switched"));
+    assert_eq!(
+        service.thread_title_provider(&row),
+        Some(provider("switched"))
+    );
+
+    let resume = |conversation: &str| {
+        service.refuse_unsafe_continue(Some(&TerminalStartup::AgentContinue {
+            agent_type: "claude".into(),
+            provider_session: provider(conversation),
+            mode: ContinueMode::Resume,
+        }))
+    };
+    assert!(matches!(
+        resume("started"),
+        Err(SpawnError::ContinueConflict { existing_session_id }) if existing_session_id == id
+    ));
+    assert!(resume("switched").is_ok());
+    // The agent left; its shell still runs.
+    hub.release_foreground(&id);
+    assert!(resume("started").is_ok());
+
+    service.terminal_service.close_session(&id).await.unwrap();
+    service.wait_machine_lifecycle(&id).await.unwrap();
 }
 
 #[tokio::test]
@@ -742,6 +844,7 @@ async fn recover_keeper_session(
         pid: None,
         thread_title: None,
         foreground: None,
+        launch_provider_session: None,
     };
     service
         .workspace_service

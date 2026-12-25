@@ -9,10 +9,7 @@
 //! - `Claude`: `<uuid>:<index>` from user `content` base64 image blocks.
 //! - `Codex`: `codex-<sha256>` from inline `data:image/...;base64,...` values in user records.
 
-use std::sync::OnceLock;
-
 use base64::Engine as _;
-use regex::Regex;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -20,7 +17,7 @@ use crate::history_parse::{
     codex_data_image_pattern, codex_image_values, is_codex_image_ref,
     REFERENCE_CODEX_IMAGE_VALUE_LIMIT,
 };
-use crate::history_pi::pi_transcript_image;
+use crate::history_pi::{parse_pi_image_ref, pi_transcript_image};
 use crate::types::ReferenceNativeHistoryKind;
 
 const ALLOWED_IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
@@ -61,14 +58,6 @@ pub fn resolve_reference_transcript_image(
     }
 }
 
-fn pi_image_ref_pattern() -> &'static Regex {
-    static PATTERN: OnceLock<Regex> = OnceLock::new();
-    PATTERN.get_or_init(|| {
-        Regex::new(r"^pi:([A-Za-z0-9_:.\-]{1,128}):(\d{1,3})$")
-            .expect("static pi image ref pattern")
-    })
-}
-
 fn tool_call_id_of(object: &Map<String, Value>) -> Option<&str> {
     object
         .get("toolCallId")
@@ -105,9 +94,7 @@ fn collect_inline_pi_images<'a>(content: Option<&'a Value>, out: &mut Vec<(&'a s
 }
 
 fn resolve_pi_style_linear_image(bytes: &[u8], image_ref: &str) -> Option<DecodedReferenceImage> {
-    let captures = pi_image_ref_pattern().captures(image_ref)?;
-    let call_id = captures.get(1)?.as_str();
-    let index: usize = captures.get(2)?.as_str().parse().ok()?;
+    let (call_id, index) = parse_pi_image_ref(image_ref)?;
 
     for raw_line in bytes.split(|byte| *byte == b'\n') {
         let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
@@ -424,6 +411,14 @@ mod tests {
                     .expect("second nested toolResult image");
             assert_eq!(second_nested.media_type, "image/webp");
             assert_eq!(second_nested.bytes, PNG_BYTES);
+
+            let responses_id = transcript.replace("call_flat", "call_x|fc_y");
+            let image = resolve_reference_transcript_image(
+                kind,
+                responses_id.as_bytes(),
+                "pi:call_x|fc_y:0",
+            );
+            assert!(image.is_some());
         }
     }
 

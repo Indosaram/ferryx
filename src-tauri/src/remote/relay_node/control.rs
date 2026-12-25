@@ -629,14 +629,16 @@ async fn snapshot(
     let _turn = link.turn.write().await;
 
     let now = Instant::now();
-    let mut sessions: HashMap<String, Instant> = link
-        .view
-        .lock()
-        .sessions
-        .iter()
-        .filter(|(_, since)| now.duration_since(**since) < SESSION_ANSWER_TTL)
-        .map(|(session, since)| (session.clone(), *since))
-        .collect();
+    let (mut sessions, recheck) = {
+        let view = link.view.lock();
+        let sessions: HashMap<String, Instant> = view
+            .sessions
+            .iter()
+            .filter(|(_, since)| now.duration_since(**since) < SESSION_ANSWER_TTL)
+            .map(|(session, since)| (session.clone(), *since))
+            .collect();
+        (sessions, view.recheck.clone())
+    };
     for session in request.sessions {
         sessions.entry(session).or_insert(now);
     }
@@ -691,7 +693,9 @@ async fn snapshot(
         })
         .collect();
     view.machines.extend(crossed);
-    view.recheck.clear();
+    // A machine reported while billing was read may have got the older answer.
+    view.recheck
+        .retain(|machine_id| !recheck.contains(machine_id));
     view.state = Some(store.node.state);
     answer(SnapshotAnswer {
         feed_id: api.relay.nodes().feed_id.clone(),

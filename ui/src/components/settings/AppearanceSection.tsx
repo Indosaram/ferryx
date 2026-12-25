@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { Copy, FileUp, Image as ImageIcon, Palette, Pencil, Plus, RotateCcw, Sparkles } from "lucide-react";
 
 import {
@@ -31,11 +31,13 @@ import {
 } from "../../lib/themePalettes";
 import {
   deleteThemeBackground,
-  hasCachedThemeBackground,
+  hasStoredThemeBackground,
+  loadStoredThemeBackgroundIds,
   loadThemeBackgroundRecord,
   useThemeBackgroundStoreVersion,
 } from "../../lib/themeBackgroundStore";
-import { getPlatformAccent, isTauriRuntime, saveSupervisorTranscriptFile, type PlatformAccent } from "../../lib/tauri";
+import { getSystemAccent, subscribeSystemAccent } from "../../lib/settingsRuntimeBridge";
+import { isTauriRuntime, saveSupervisorTranscriptFile } from "../../lib/tauri";
 import {
   Select,
   SelectContent,
@@ -60,26 +62,7 @@ export function AppearanceSection() {
   const { settings, invalidThemes, updateSettings, resetSettings } = useAppearanceSettings();
   const resolvedTheme = useResolvedTheme(settings.theme);
   const tauriRuntime = isTauriRuntime();
-  const [systemAccent, setSystemAccent] = useState<PlatformAccent | null>(null);
-
-  useEffect(() => {
-    if (!settings.syncSystemAccent || !tauriRuntime) {
-      setSystemAccent(null);
-      return;
-    }
-    let cancelled = false;
-    void Promise.resolve(getPlatformAccent()).then(
-      (accent) => {
-        if (!cancelled) setSystemAccent(accent);
-      },
-      () => {
-        if (!cancelled) setSystemAccent({ hex: null, source: "none" });
-      },
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, [settings.syncSystemAccent, tauriRuntime]);
+  const systemAccent = useSyncExternalStore(subscribeSystemAccent, getSystemAccent, getSystemAccent);
 
   const accentDescription = !tauriRuntime
     ? "Available in the Ferryx desktop app to match your OS accent color."
@@ -311,6 +294,7 @@ export function ThemeLibrary({
 }: ThemeLibraryProps) {
   const publishedThemes = usePublishedEnvironmentThemes();
   useThemeBackgroundStoreVersion();
+  useEffect(() => { void loadStoredThemeBackgroundIds(); }, []);
   const [errors, setErrors] = useState<ThemeValidationError[]>([]);
   const [status, setStatus] = useState("");
   const [renameId, setRenameId] = useState<string | null>(null);
@@ -705,7 +689,7 @@ export function ThemeLibrary({
                 <Copy className="size-3.5" aria-hidden="true" />
                 Copy JSON
               </button>
-              {hasCachedThemeBackground(theme.id) ? (
+              {hasStoredThemeBackground(theme.id) ? (
                 <button
                   type="button"
                   className={`${controlClass} inline-flex items-center gap-1.5`}
@@ -750,7 +734,9 @@ export function ThemeLibrary({
                 aria-label={`Delete ${theme.name}`}
                 onClick={() => {
                   clearThemeDraftPreview();
-                  void deleteThemeBackground(theme.id);
+                  void deleteThemeBackground(theme.id).then((result) => {
+                    if (!result.ok) setErrors([{ path: "wallpaper", message: result.message }]);
+                  });
                   updateSettings({
                     themeHalves: {
                       ...(settings.themeHalves?.light && settings.themeHalves.light !== theme.id ? { light: settings.themeHalves.light } : {}),
@@ -802,7 +788,7 @@ export function ThemeLibrary({
       <ThemeImportDialog
         open={importDialogOpen}
         onOpenChange={setImportDialogOpen}
-        existingIds={existingIds}
+        installedThemes={settings.customThemes}
         onImport={(doc) => saveAndActivateDocument(doc)}
       />
     </SettingsGroup>

@@ -124,7 +124,6 @@ impl Drop for Running {
 pub struct OpenRequest {
     pool: SqlitePool,
     running: Running,
-    resumed: bool,
     recorded: bool,
 }
 
@@ -133,25 +132,18 @@ impl OpenRequest {
         Self {
             pool: pool.clone(),
             running: Running::hold((adapter.to_owned(), source_message_id.to_owned())),
-            resumed: false,
             recorded: false,
         }
     }
 
-    /// The request is stored; `resumed` says an earlier turn already had it.
-    pub(super) fn set_recorded(&mut self, resumed: bool) {
+    /// The request is stored.
+    pub(super) fn set_recorded(&mut self) {
         self.recorded = true;
-        self.resumed = resumed;
     }
 
     /// Whether the request is durable, so a crash from here on runs it again.
     pub fn recorded(&self) -> bool {
         self.recorded
-    }
-
-    /// Whether this is a later turn of a request an earlier turn did not answer.
-    pub fn resumed(&self) -> bool {
-        self.resumed
     }
 
     /// The turn left its queue and runs now.

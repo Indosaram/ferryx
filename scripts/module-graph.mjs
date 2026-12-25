@@ -88,6 +88,11 @@ function blank(source) {
   return out.join("");
 }
 
+// Items and statements that end at their body or `;`: a comma in one belongs to its generics or its
+// where clause. Fields, variants, arms and arguments end at the first comma outside <>.
+const COMMA_INSIDE =
+  /^(?:\s|#\[[^\]]*\])*(?:pub(?:\([^)]*\))?\s+)?(?:(?:default|async|unsafe|const|extern)\s+)*(?:fn|impl|struct|enum|union|trait|type|const|static|let)\b/;
+
 // Removes every item behind #[cfg(test)] / #[cfg(all(test, ...))] and returns the file modules
 // declared that way, so their files are skipped too.
 function stripTests(text) {
@@ -97,10 +102,20 @@ function stripTests(text) {
   let match;
   while ((match = attr.exec(text))) {
     let i = match.index + match[0].length;
+    const commaInside = COMMA_INSIDE.test(text.slice(i));
+    let angles = 0;
     let depth = 0;
     let end = text.length;
     for (; i < text.length; i++) {
       const c = text[i];
+      // rustfmt puts spaces around ->, => and the comparison and shift operators, never around <>.
+      const operator = /\s/.test(text[i - 1]) && text.slice(i, i + 4).match(/^(?:[-=]>|<<=?|>>=?|[<>]=?)(?=\s)/);
+      if (operator) {
+        i += operator[0].length - 1;
+        continue;
+      }
+      if (depth === 0 && c === "<") angles++;
+      else if (depth === 0 && c === ">") angles--;
       if (c === "{" || c === "(" || c === "[") depth++;
       else if (c === "}" || c === ")" || c === "]") {
         depth--;
@@ -108,7 +123,7 @@ function stripTests(text) {
           end = depth < 0 ? i : i + 1;
           break;
         }
-      } else if (depth === 0 && (c === ";" || c === ",")) {
+      } else if (depth === 0 && (c === ";" || (c === "," && !commaInside && angles <= 0))) {
         end = i + 1;
         break;
       }

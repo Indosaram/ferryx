@@ -109,6 +109,32 @@ describe("TerminalPane native routing contract", () => {
     expect(onReconnect).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    { name: "agent", overrides: {}, button: "Reconnect OMO session" },
+    { name: "shell", overrides: { agentType: null, providerSession: null, backendUnavailableReason: "absent" }, button: "Open new shell" },
+  ])("keeps the $name restart action usable when an automatically resumed session exits later", async ({ name, overrides, button }) => {
+    const gone = createExitedSession({ ...overrides, recoveryState: { phase: "exited", reason: "absent" } });
+    let resolve!: () => void;
+    const resume = vi.fn(() => new Promise<void>((done) => { resolve = done; }));
+    const props = name === "agent" ? { onReconnect: resume } : { onOpenNewShell: resume };
+    const { rerender } = render(<TerminalPane session={gone} active={true} {...props} />);
+    expect(resume).toHaveBeenCalledOnce();
+
+    // The store rebinds the pane to its new backend before the resume promise settles.
+    const resumed: TerminalSession = {
+      ...gone, backendSessionId: "backend-resumed", backendUnavailableReason: undefined,
+      recoveryState: undefined, lifecycle: "working",
+    };
+    rerender(<TerminalPane session={resumed} active={true} {...props} />);
+    await act(async () => { resolve(); });
+    rerender(<TerminalPane session={{ ...resumed, lifecycle: "exited" }} active={true} {...props} />);
+
+    const restart = screen.getByRole("button", { name: button });
+    expect(restart).toBeEnabled();
+    fireEvent.click(restart);
+    expect(resume).toHaveBeenCalledTimes(2);
+  });
+
   it("starts the focused shell again after the daemon confirmed its session absent", () => {
     // A crash with no pre-boot proof ends here; the pane must not sit "exited" for good.
     const session = createExitedSession({ agentType: null, providerSession: null,

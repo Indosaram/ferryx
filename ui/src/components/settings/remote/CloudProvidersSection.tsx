@@ -9,18 +9,21 @@ import {
   setCloudProviderSecret,
   type CloudProviderStatus,
 } from "../../../lib/cloudHost";
+import { extractIpcErrorMessage } from "../../../lib/sshHosts";
 
 const PLAIN_TEXT_KEYS = new Set(["BL_WORKSPACE", "FERRYX_CODESPACE_REPO", "FERRYX_CODESPACE_MACHINE"]);
 
 export interface CloudProvidersSectionProps {
   providers?: CloudProviderStatus[];
   onUpdated?: (providers: CloudProviderStatus[]) => void;
-  /** Render a clean empty card when shown as its own tab and no providers are returned. */
+  /** Render the loading, error and empty cards when shown as its own tab. */
   showEmpty?: boolean;
 }
 
 export function CloudProvidersSection({ providers: initialProviders, onUpdated, showEmpty = false }: CloudProvidersSectionProps) {
   const [providers, setProviders] = useState<CloudProviderStatus[]>(initialProviders ?? []);
+  const [loading, setLoading] = useState(!initialProviders);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [savingKey, setSavingKey] = useState<string | null>(null);
@@ -29,8 +32,15 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated, 
 
   const load = useCallback(async () => {
     if (initialProviders) return;
-    const rows = await listCloudProviders();
-    setProviders(rows);
+    setLoading(true);
+    setLoadError(null);
+    try {
+      setProviders(await listCloudProviders());
+    } catch (cause) {
+      setLoadError(extractIpcErrorMessage(cause, "Could not load cloud providers."));
+    } finally {
+      setLoading(false);
+    }
   }, [initialProviders]);
 
   useEffect(() => {
@@ -54,9 +64,22 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated, 
             Configure once. Cloud tasks pick a ready provider automatically and remove disposable boxes when done.
           </p>
         </header>
-        <div className="rounded-[10px] border border-border bg-panel px-4 py-8 text-center text-[13px] text-muted-foreground">
-          No cloud providers available in this environment.
-        </div>
+        {loadError ? (
+          <div role="alert" className="flex items-center gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-2.5 text-[12px] text-destructive">
+            <AlertCircle className="size-4 shrink-0" />
+            <span className="min-w-0 flex-1 break-words">{loadError}</span>
+            <MicroButton type="button" variant="outline" onClick={() => void load()}>
+              Retry
+            </MicroButton>
+          </div>
+        ) : (
+          <div
+            role="status"
+            className="rounded-[10px] border border-border bg-panel px-4 py-8 text-center text-[13px] text-muted-foreground"
+          >
+            {loading ? "Loading cloud providers..." : "No cloud providers available in this environment."}
+          </div>
+        )}
       </section>
     );
   }

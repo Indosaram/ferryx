@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { dragDropPositionToLogical } from "./NativeTerminalPane";
@@ -52,7 +52,12 @@ import {
   type BrowserViewportHandle,
   type BrowserViewportOperation,
 } from "../lib/browserViewportCoordinator";
-import { useNativeSurfaceOwnerOccluded, useNativeSurfaceOwnerVisible, useNativeSurfaceUnobstructed } from "../lib/nativeTerminalVisibility";
+import {
+  useNativeSurfaceOwnerOccluded,
+  useNativeSurfaceOwnerVisible,
+  useNativeSurfaceUnobstructed,
+  usePersistentToastPadding,
+} from "../lib/nativeTerminalVisibility";
 import { BrowserToolbar } from "./BrowserToolbar";
 import { BrowserEngineChromeTools } from "./browser/BrowserEngineChromeTools";
 import { BrowserBookmarkBar } from "./BrowserBookmarkBar";
@@ -89,6 +94,9 @@ interface BrowserPaneProps {
   /** `maho-minimal` drops the Ferryx-branded chrome (toolbar, bookmark bar, vault bar) for a host
    * that draws its own; the functional rows (find, downloads, errors, shelf) stay. */
   chromeMode?: "default" | "maho-minimal";
+  /** Where the host places this pane, for a host that can move it without resizing it: only a size
+   * change is observed here, so the page is measured again whenever this value changes. */
+  layoutKey?: string;
 }
 
 type BrowserStateChangedPayload = {
@@ -217,7 +225,9 @@ export function BrowserPane({
   designFeedbackTargets = [],
   surfacePriority = 0,
   chromeMode = "default",
+  layoutKey,
 }: BrowserPaneProps) {
+  const paneRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const toolbarRef = useRef<HTMLDivElement>(null);
   // The native browser surface outlives every React node here, so this pane's claim on it is
@@ -323,6 +333,8 @@ export function BrowserPane({
   askWhereToSaveRef.current = browserSettings.askWhereToSave;
   const { tree: bookmarkTree } = useBookmarks();
   const updateBoundsRef = useRef<() => void>(() => undefined);
+  // Set only while the page is on screen; unlike `updateBoundsRef` it never hides a masked page.
+  const scheduleBoundsRef = useRef<() => void>(() => undefined);
   // Latest find request wins: async find/clear responses can resolve out of order, so a stale
   // response for a superseded or cleared query must not overwrite the current result.
   const findRequestSeqRef = useRef(0);
@@ -331,6 +343,7 @@ export function BrowserPane({
   // pane is mounted, then be restored only if this owner is itself visible. A popover elsewhere
   // on screen leaves it alone.
   const surfaceVisible = useNativeSurfaceUnobstructed(containerRef);
+  const toastPadding = usePersistentToastPadding(paneRef);
   // A tab restored at launch has no webview until it is first shown; the surface waits for it.
   const [sessionPending, setSessionPending] = useState(() => browserSessionPendingOnShow(tab.browserId));
   // The store can unload this tab (or record a failed restore) after the pane mounted, so the
@@ -1071,6 +1084,7 @@ export function BrowserPane({
     };
 
     updateBoundsRef.current = () => updateBounds(true);
+    scheduleBoundsRef.current = scheduleUpdateBounds;
     updateBounds(true);
 
     const resizeObserver = new ResizeObserver(scheduleUpdateBounds);
@@ -1084,12 +1098,17 @@ export function BrowserPane({
         pendingRaf = null;
       }
       updateBoundsRef.current = () => undefined;
+      scheduleBoundsRef.current = () => undefined;
       resizeObserver.disconnect();
       window.removeEventListener("resize", scheduleUpdateBounds);
       // Hiding is the owner's release, not this effect's cleanup: an effect re-run must never
       // hide a surface another pane already claimed.
     };
   }, [pageFailed, tab.browserId, maskAwareVisible, maskedByOverlay, ownerOccluded, ownsSurface]);
+
+  useLayoutEffect(() => {
+    scheduleBoundsRef.current();
+  }, [layoutKey]);
 
   // `ensureBrowser`, not a plain create: the host refuses to create an id it still has, and a
   // failure can outlive the session it described.
@@ -1265,7 +1284,11 @@ export function BrowserPane({
   };
 
   return (
-    <div className="flex flex-col w-full h-full bg-background overflow-hidden">
+    <div
+      ref={paneRef}
+      className="box-border flex flex-col w-full h-full bg-background overflow-hidden"
+      style={{ padding: toastPadding }}
+    >
       <div ref={toolbarRef} className="relative">
         {liveTab.loading && !chromiumDrawsChrome ? (
           <div

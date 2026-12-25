@@ -97,7 +97,7 @@ describe("claim 5: digit shortcuts must not fire on the wrong card", () => {
     document.body.dispatchEvent(prevented);
     await act(async () => {});
     expect(onAnswer).not.toHaveBeenCalled();
-    fireEvent.keyDown(document.body, { key: "3" });
+    fireEvent.keyDown(document.body, { key: "2" });
     await waitFor(() => expect(onAnswer).toHaveBeenCalledTimes(1));
     expect(onAnswer.mock.calls[0]?.[0]?.answer).toEqual({ optionIndex: 2 });
   });

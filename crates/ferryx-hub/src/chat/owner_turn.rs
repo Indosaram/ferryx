@@ -317,6 +317,8 @@ pub(crate) struct Exchange<'a> {
     pub(crate) text: &'a str,
     /// The storage key of the transcript the exchange is recorded in.
     pub(crate) transcript: String,
+    /// The bot the message was sent to, where each bot numbers a chat's messages itself; else empty.
+    pub(crate) bot: String,
     /// Where the answer is posted; `None` when the owner reads it in the transcript.
     pub(crate) reply: Option<SessionKey>,
 }
@@ -391,9 +393,7 @@ impl Exchange<'_> {
     ) -> tokio::sync::OwnedMutexGuard<()> {
         let turn = session_lock(&self.transcript).lock_owned().await;
         request.started().await;
-        if !request.resumed() {
-            self.record("user", heard).await;
-        }
+        self.record_owner(heard).await;
         turn
     }
 
@@ -471,6 +471,25 @@ impl Exchange<'_> {
             }
         };
         continuation.settle(self.pool, session, end).await;
+    }
+
+    /// Stores the owner's message once, however often its request runs again.
+    pub(crate) async fn record_owner(&self, text: &str) {
+        let source = match self.bot.as_str() {
+            "" => self.source_message_id.clone(),
+            bot => format!("{bot}:{}", self.source_message_id),
+        };
+        if let Err(error) = super::transcript::record_owner_message(
+            self.pool,
+            &self.transcript,
+            self.adapter.as_str(),
+            &source,
+            text,
+        )
+        .await
+        {
+            tracing::warn!(%error, "the owner's message was not stored");
+        }
     }
 
     pub(crate) async fn record(&self, role: &str, text: &str) {
@@ -647,6 +666,7 @@ impl<'a> OwnerMessage<'a> {
                 thread_id: None,
                 text,
                 transcript: session.storage_key(),
+                bot: String::new(),
                 reply: Some(session.clone()),
             },
             channel,
@@ -692,7 +712,7 @@ impl<'a> OwnerMessage<'a> {
         )
         .await?;
         request.started().await;
-        self.exchange.record("user", text).await;
+        self.exchange.record_owner(text).await;
         let reply = Ok(Reply {
             text: reply,
             silent: false,

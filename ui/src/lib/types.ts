@@ -706,6 +706,8 @@ export type RemoteBrowserPaneContent = {
   readonly kind: "remoteBrowser";
   readonly hostId: string;
   readonly browserId: string;
+  /** The last page title, so the pane can name a tab of its own. */
+  readonly title?: string;
 };
 
 export type MailPaneContent = {
@@ -729,8 +731,8 @@ export function createRemoteDesktopPaneContent(hostId: string): RemoteDesktopPan
   return { kind: "remoteDesktop", hostId };
 }
 
-export function createRemoteBrowserPaneContent(hostId: string, browserId: string): RemoteBrowserPaneContent {
-  return { kind: "remoteBrowser", hostId, browserId };
+export function createRemoteBrowserPaneContent(hostId: string, browserId: string, title?: string): RemoteBrowserPaneContent {
+  return { kind: "remoteBrowser", hostId, browserId, ...(title !== undefined ? { title } : {}) };
 }
 
 export function createFilePaneContent(file: Omit<FilePaneContent, "kind">): FilePaneContent {
@@ -840,8 +842,12 @@ export type AgentOutcome = "done" | "error";
 /** What a blocked session needs from the user (daemon `kind`, set on `blocked` frames only). */
 export type AgentBlockedKind = "permission" | "question" | "auth";
 
-/** Producer marker the daemon adds when `origin` cannot name it (`protocol` = OSC 7501 report). */
-export type AgentStateSource = "protocol";
+/**
+ * Producer marker the daemon adds when `origin` cannot name it: `protocol` is an OSC 7501 report,
+ * `launchArgv` a `providerSession` read only from the arguments the agent was started with, which
+ * the agent may have left since.
+ */
+export type AgentStateSource = "protocol" | "launchArgv";
 
 export type ActiveAgent = {
   id: string;
@@ -1243,7 +1249,7 @@ export interface SystemPermissionsStatus {
   screenRecording?: PermissionItemStatus;
   notifications: PermissionItemStatus;
   allGranted: boolean;
-  daemonTccSource?: "daemon" | "gui_fallback" | "not_applicable" | string;
+  daemonTccSource?: "daemon" | "daemon_unavailable" | "not_applicable" | string;
   daemonBundleName?: string | null;
 }
 

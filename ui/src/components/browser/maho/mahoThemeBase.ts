@@ -8,8 +8,9 @@ import {
   usePublishedEnvironmentThemes,
   type AppearanceSettingsState,
 } from "../../../lib/appearanceSettings";
+import { contrastTextColor } from "../../../lib/appearanceContrast";
 import { parseThemeColor } from "../../../lib/themeDocument";
-import { resolveDocumentRoles, rgbToHex } from "../../../lib/themePalettes";
+import { parseColorToRgb, resolveDocumentRoles, rgbToHex } from "../../../lib/themePalettes";
 import type { MahoScheme, MahoThemeBase } from "./mahoSpacePalette";
 
 /** Built-in Ferryx sidebar bases (`index.css` Charcoal, `settings-runtime.css` Dark/Light). */
@@ -47,13 +48,28 @@ function solidHex(value: string, backdrop: string): string {
   });
 }
 
+function withContrast(base: MahoThemeBase, contrast: number | undefined): MahoThemeBase {
+  const surface = parseColorToRgb(base.surface);
+  if (contrast === undefined || !surface) return base;
+  const adjust = (value: string | undefined) => {
+    const text = value ? parseColorToRgb(value) : null;
+    return text ? rgbToHex(contrastTextColor(text, surface, contrast)) : value;
+  };
+  return {
+    ...base,
+    foreground: adjust(base.foreground),
+    mutedForeground: adjust(base.mutedForeground),
+  };
+}
+
 /**
  * Resolve the active Ferryx / t3code theme into the opaque base palette that Maho
  * Browser Space tinting layers onto.
  *
  * When a t3code ThemeFile v1 (curated, imported, environment, or live draft preview)
  * supports `scheme`, its sidebar/text/accent roles anchor the browser chrome; otherwise
- * Ferryx's built-in scheme base (`charcoal`, `dark`, or `light`) anchors it.
+ * Ferryx's built-in scheme base (`charcoal`, `dark`, or `light`) anchors it. The contrast
+ * setting applies to its text as it does to the app's own tokens.
  */
 export function resolveMahoThemeBase(
   settings: AppearanceSettingsState,
@@ -67,16 +83,16 @@ export function resolveMahoThemeBase(
       const roles = resolveDocumentRoles(choice.doc, scheme);
       const canvasHex = solidHex(roles.canvas, scheme === "light" ? "#ffffff" : "#0a0a0a");
       const surface = solidHex(roles.sidebar, canvasHex);
-      return {
+      return withContrast({
         surface,
         foreground: solidHex(roles.sidebarForeground, surface),
         mutedForeground: solidHex(roles.sidebarMutedForeground, surface),
         accent: solidHex(roles.accent, surface),
-      };
+      }, settings.appearanceContrast);
     }
   }
-  if (scheme === "light") return BUILTIN_THEME_BASES.light;
-  return choice.effectiveTheme === "dark" ? BUILTIN_THEME_BASES.dark : BUILTIN_THEME_BASES.charcoal;
+  const builtin = scheme === "light" ? "light" : choice.effectiveTheme === "dark" ? "dark" : "charcoal";
+  return withContrast(BUILTIN_THEME_BASES[builtin], settings.appearanceContrast);
 }
 
 /** Reactive hook returning the active t3code / Ferryx theme base for Maho surfaces. */

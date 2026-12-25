@@ -449,7 +449,16 @@ pub(super) async fn reference_chat_identity(
         }
     }
     if let Some(services) = state.machine_services.as_ref() {
-        if let Some(provider) = services.sessions.session_provider_session(session_id) {
+        let sessions = &services.sessions;
+        let named = target.provider_session_id.as_deref();
+        // An id read only from the launch arguments may be a conversation the agent has left, so
+        // it picks what to read only when the request names no other.
+        let provider = sessions.session_provider_session(session_id).or_else(|| {
+            sessions
+                .session_launch_provider_session(session_id)
+                .filter(|launched| named.is_none_or(|named| named == launched.id))
+        });
+        if let Some(provider) = provider {
             if let Some(path) = provider.transcript_path {
                 identity = identity.with_provider_transcript_path(path);
             }

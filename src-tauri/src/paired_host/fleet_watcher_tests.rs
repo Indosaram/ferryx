@@ -1473,6 +1473,60 @@ async fn a_fenced_inventory_keeps_the_rows_stale() {
 }
 
 #[test]
+fn a_slim_frame_carries_the_signs_of_a_running_turn() {
+    let watched = WatchedHost {
+        host_id: HOST.into(),
+        label: LABEL.into(),
+        online: true,
+    };
+    let mut working = entry("s1", "working", None);
+    working["agentReportedAtMs"] = json!(1);
+    working["outputAtMs"] = json!(1);
+    working["screenWorking"] = json!(true);
+    let mut row = rows_of(&watched, vec![working]).remove(0);
+    let signs = |row: &FleetSession| {
+        (
+            row.agent_reported_at_ms,
+            row.output_at_ms,
+            row.screen_working,
+        )
+    };
+    assert_eq!(signs(&row), (Some(1), Some(1), Some(true)));
+    let mut frame = slim(HOST, "s1", "working", None);
+    frame["agentReportedAtMs"] = json!(2);
+    frame["outputAtMs"] = json!(3);
+    frame["screenWorking"] = json!(false);
+    apply_slim(&mut row, &frame);
+    assert_eq!(signs(&row), (Some(2), Some(3), Some(false)));
+    // An older host's frame says nothing of them: what an earlier read said is not current.
+    apply_slim(&mut row, &slim(HOST, "s1", "working", None));
+    assert_eq!(signs(&row), (None, None, None));
+}
+
+#[test]
+fn a_rows_fault_id_leaves_with_its_fault() {
+    let watched = WatchedHost {
+        host_id: HOST.into(),
+        label: LABEL.into(),
+        online: true,
+    };
+    let mut failed = entry("s1", "idle", None);
+    failed["health"] = json!({"type": "upstreamError", "status": 503});
+    failed["faultId"] = json!("f1");
+    failed["faultAtMs"] = json!(900);
+    let mut row = rows_of(&watched, vec![failed]).remove(0);
+    assert_eq!(row.fault_id.as_deref(), Some("f1"));
+    apply_slim(&mut row, &slim(HOST, "s1", "idle", None));
+    assert_eq!(row.fault_id.as_deref(), Some("f1"));
+    assert_eq!(row.fault_at_ms, Some(900));
+    apply_slim(&mut row, &slim(HOST, "s1", "working", None));
+    assert_eq!(
+        (row.health, row.fault_id, row.fault_at_ms),
+        (None, None, None)
+    );
+}
+
+#[test]
 fn a_slim_frame_keeps_the_hosts_clock_domain() {
     let watched = WatchedHost {
         host_id: HOST.into(),

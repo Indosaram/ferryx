@@ -18,6 +18,7 @@ import {
 } from "../../lib/appearanceSettings";
 import { getStandardThemeColors, themeDefinitionToDocument } from "../../lib/themePalettes";
 import { APPEARANCE_SETTINGS_STORAGE_KEY } from "../../lib/storageKeys";
+import { _resetThemeBackgroundStoreForTest } from "../../lib/themeBackgroundStore";
 import { AppearanceSection } from "./AppearanceSection";
 
 function theme(id = "sample", name = "Sample") {
@@ -40,7 +41,13 @@ describe("AppearanceSection T3Code themes", () => {
     }] });
     setPublishedEnvironmentThemes([]);
   });
-  afterEach(() => { cleanup(); clearThemeDraftPreview(); setPublishedEnvironmentThemes([]); });
+  afterEach(() => {
+    cleanup();
+    clearThemeDraftPreview();
+    setPublishedEnvironmentThemes([]);
+    vi.unstubAllGlobals();
+    _resetThemeBackgroundStoreForTest();
+  });
   it("has one mode selector, a real inert five-row preview, and no legacy controls", async () => {
     const { container } = render(<AppearanceSection />);
     expect(screen.getAllByRole("combobox")).toHaveLength(1);
@@ -91,6 +98,20 @@ describe("AppearanceSection T3Code themes", () => {
     fireEvent.click(screen.getByRole("button", { name: "Reset contrast" }));
     expect(loadAppearanceSettings().glassOpacity).toBeUndefined();
     expect(loadAppearanceSettings().appearanceContrast).toBeUndefined();
+  });
+  it("offers wallpaper export for an inactive theme whose image is only on disk", async () => {
+    type Request = { result?: unknown; onsuccess?: () => void };
+    const answer = (result: unknown) => {
+      const request: Request = { result };
+      queueMicrotask(() => request.onsuccess?.());
+      return request;
+    };
+    const objectStore = () => ({ getAllKeys: () => answer(["sample"]) });
+    vi.stubGlobal("indexedDB", { open: () => answer({ transaction: () => ({ objectStore }) }) });
+    saveAppearanceSettings({ customThemes: [theme(), theme("plain", "Plain")], activeCustomThemeId: "plain" });
+    render(<AppearanceSection />);
+    expect(await screen.findByRole("button", { name: "Export Sample wallpaper" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Export Plain wallpaper" })).toBeNull();
   });
   it("dismisses migration notice, reports unsupported CSS, and retains invalid JSON", () => {
     localStorage.setItem(APPEARANCE_SETTINGS_STORAGE_KEY, JSON.stringify({ ...DEFAULT_APPEARANCE_SETTINGS,

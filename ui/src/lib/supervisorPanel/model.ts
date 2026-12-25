@@ -464,6 +464,7 @@ const UNSUPERVISED_REASON: Record<NonNullable<FleetSession["unsupervised"]>, str
   hostUnreachable: "Not supervised: this computer is not answering",
   unknownAgent: "Not supervised: the supervisor does not support this agent",
   noAgentEvents: "Not supervised: the agent has not reported its status",
+  promptNotReported: "Not supervised: the agent has not reported this prompt",
 };
 
 /** Why the session stopped, and why the supervisor cannot help when it cannot. */

@@ -7,6 +7,48 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+async fn open_channel_in<F, Fut>(
+    registry: &Arc<Mutex<Registry>>,
+    key: MuxKey,
+    enabled: bool,
+    dial: F,
+) -> Result<OpenChannelOutcome, ClientError>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<
+            Output = Result<
+                (Arc<RelayMuxClient>, DialedVia),
+                Result<MuxHandshakeError, ClientError>,
+            >,
+        > + Send
+        + 'static,
+{
+    let registry = RegistryRef::Local(Arc::clone(registry));
+    open_channel_detached_in(registry, key, enabled, None, dial).await
+}
+
+/// [`open_channel_in`] with the clock of the registry held at `now`.
+async fn open_channel_in_at<F, Fut>(
+    registry: &Arc<Mutex<Registry>>,
+    key: MuxKey,
+    enabled: bool,
+    now: Instant,
+    dial: F,
+) -> Result<OpenChannelOutcome, ClientError>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<
+            Output = Result<
+                (Arc<RelayMuxClient>, DialedVia),
+                Result<MuxHandshakeError, ClientError>,
+            >,
+        > + Send
+        + 'static,
+{
+    let registry = RegistryRef::Local(Arc::clone(registry));
+    open_channel_detached_in(registry, key, enabled, Some(now), dial).await
+}
+
 /// Offers a Lan mux `candidate_ms` away to a host whose relay mux is `relay_ms` away, and answers
 /// the promoted path, the failed promotion attempts and whether the offered mux survived.
 async fn offer_promotion(relay_ms: u64, candidate_ms: u64) -> (Option<AttachPath>, u32, bool) {
@@ -107,15 +149,16 @@ async fn transport_failure_falls_back_to_legacy_and_caches_it() {
     // A stream that breaks during the mux handshake says nothing about whether the daemon can
     // multiplex. Failing the request there would strand a host the legacy tunnel can still serve,
     // so the dial must report the legacy fallback and remember it for this generation.
-    let registry = Mutex::new(Registry::new());
-    let dials = AtomicUsize::new(0);
+    let registry = Arc::new(Mutex::new(Registry::new()));
+    let dials = Arc::new(AtomicUsize::new(0));
     let key = MuxKey {
         host_id: "broken-stream-host".into(),
         generation: 1,
     };
 
-    let first = open_channel_in(&registry, key.clone(), true, || async {
-        dials.fetch_add(1, Ordering::SeqCst);
+    let counted = Arc::clone(&dials);
+    let first = open_channel_in(&registry, key.clone(), true, move || async move {
+        counted.fetch_add(1, Ordering::SeqCst);
         // The dial reached the daemon but the stream died during the mux hello. `handshake_stream`
         // reports that as `Transport`, and the registry must treat it as "use the legacy tunnel"
         // rather than failing the request. The handshake's own error classification is covered by
@@ -129,8 +172,9 @@ async fn transport_failure_falls_back_to_legacy_and_caches_it() {
         "a transport failure must fall back, not fail the request"
     );
 
-    let second = open_channel_in(&registry, key, true, || async {
-        dials.fetch_add(1, Ordering::SeqCst);
+    let counted = Arc::clone(&dials);
+    let second = open_channel_in(&registry, key, true, move || async move {
+        counted.fetch_add(1, Ordering::SeqCst);
         unreachable!("a cached legacy host must bypass the doomed dial")
     })
     .await
@@ -143,7 +187,7 @@ async fn transport_failure_falls_back_to_legacy_and_caches_it() {
 async fn transient_legacy_pin_expires_and_the_mux_is_dialed_again() {
     // One transport blip during the handshake must not keep a mux-capable host on the legacy
     // tunnel for the rest of the generation: the pin it leaves behind expires.
-    let registry = Mutex::new(Registry::new());
+    let registry = Arc::new(Mutex::new(Registry::new()));
     let key = MuxKey {
         host_id: "flaky-host".into(),
         generation: 1,
@@ -182,15 +226,16 @@ async fn transient_legacy_pin_expires_and_the_mux_is_dialed_again() {
 
 #[tokio::test]
 async fn unsupported_host_caches_legacy_fallback_without_redialing() {
-    let registry = Mutex::new(Registry::new());
-    let dials = AtomicUsize::new(0);
+    let registry = Arc::new(Mutex::new(Registry::new()));
+    let dials = Arc::new(AtomicUsize::new(0));
     let key = MuxKey {
         host_id: "legacy-host".into(),
         generation: 2,
     };
 
-    let first = open_channel_in(&registry, key.clone(), true, || async {
-        dials.fetch_add(1, Ordering::SeqCst);
+    let counted = Arc::clone(&dials);
+    let first = open_channel_in(&registry, key.clone(), true, move || async move {
+        counted.fetch_add(1, Ordering::SeqCst);
         let machine = random_attach_identity();
         let dev_secret = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
@@ -223,8 +268,9 @@ async fn unsupported_host_caches_legacy_fallback_without_redialing() {
     .unwrap();
     assert!(matches!(first, OpenChannelOutcome::UseLegacy));
 
-    let second = open_channel_in(&registry, key, true, || async {
-        dials.fetch_add(1, Ordering::SeqCst);
+    let counted = Arc::clone(&dials);
+    let second = open_channel_in(&registry, key, true, move || async move {
+        counted.fetch_add(1, Ordering::SeqCst);
         unreachable!("legacy cache must bypass dial")
     })
     .await
@@ -235,8 +281,8 @@ async fn unsupported_host_caches_legacy_fallback_without_redialing() {
 
 #[tokio::test]
 async fn dead_mux_is_evicted_and_redialed_on_next_open() {
-    let registry = Mutex::new(Registry::new());
-    let dials = AtomicUsize::new(0);
+    let registry = Arc::new(Mutex::new(Registry::new()));
+    let dials = Arc::new(AtomicUsize::new(0));
     let key = MuxKey {
         host_id: "host-recover".into(),
         generation: 1,
@@ -244,8 +290,9 @@ async fn dead_mux_is_evicted_and_redialed_on_next_open() {
 
     let (mux1, srv1) = make_mux_pair().await;
     let mux1_ref = Arc::clone(&mux1);
-    let res1 = open_channel_in(&registry, key.clone(), true, || async {
-        dials.fetch_add(1, Ordering::SeqCst);
+    let counted = Arc::clone(&dials);
+    let res1 = open_channel_in(&registry, key.clone(), true, move || async move {
+        counted.fetch_add(1, Ordering::SeqCst);
         Ok((mux1, AttachPath::SshForward.into()))
     })
     .await
@@ -263,8 +310,9 @@ async fn dead_mux_is_evicted_and_redialed_on_next_open() {
     srv1.abort();
 
     let (mux2, _srv2) = make_mux_pair().await;
-    let res2 = open_channel_in(&registry, key, true, || async {
-        dials.fetch_add(1, Ordering::SeqCst);
+    let counted = Arc::clone(&dials);
+    let res2 = open_channel_in(&registry, key, true, move || async move {
+        counted.fetch_add(1, Ordering::SeqCst);
         Ok((mux2, AttachPath::Relay.into()))
     })
     .await
@@ -517,7 +565,7 @@ async fn non_relay_live_mux_never_triggers_promotion() {
             generation: 1,
         };
         let (mux, _srv) = make_mux_pair().await;
-        let _ = open_channel_in_at(&registry, key.clone(), true, t0, || async move {
+        let _ = open_channel_in_at(&registry, key.clone(), true, t0, move || async move {
             Ok((mux, path.into()))
         })
         .await
@@ -704,36 +752,6 @@ async fn ssh_forward_mux_promotes_directly_when_direct_route_publishes() {
 }
 
 #[tokio::test]
-async fn evict_generation_if_dead_preserves_live_mux_and_evicts_dead_mux() {
-    let registry = Arc::new(Mutex::new(Registry::new()));
-    let key = MuxKey {
-        host_id: "host-evict-guard".into(),
-        generation: 1,
-    };
-    let (mux, _srv) = make_mux_pair().await;
-    let mux_ref = Arc::clone(&mux);
-    let _ = open_channel_in(&registry, key.clone(), true, || async move {
-        Ok((mux, AttachPath::Direct.into()))
-    })
-    .await
-    .unwrap();
-
-    assert!(
-        !evict_generation_if_dead_in(&registry, &key.host_id, key.generation),
-        "live mux must survive single-channel failure"
-    );
-    assert!(mux_ref.is_live());
-    assert!(registry.lock().unwrap().live.contains_key(&key));
-
-    mux_ref.mark_dead();
-    assert!(
-        evict_generation_if_dead_in(&registry, &key.host_id, key.generation),
-        "dead mux must be evicted"
-    );
-    assert!(!registry.lock().unwrap().live.contains_key(&key));
-}
-
-#[tokio::test]
 async fn evict_direct_for_host_only_drops_direct_mux_leaving_ssh_and_relay() {
     let registry = Arc::new(Mutex::new(Registry::new()));
     let key_direct = MuxKey {
@@ -786,7 +804,7 @@ async fn evict_dead_slot_requires_exact_slot_id_and_returns_recorded_direct_epoc
     let (mux1, _srv1) = make_mux_pair().await;
     let mux1_ref = Arc::clone(&mux1);
     let OpenChannelOutcome::Stream { slot_id: slot1, .. } =
-        open_channel_in(&registry, key.clone(), true, || async move {
+        open_channel_in(&registry, key.clone(), true, move || async move {
             Ok((mux1, direct_via(10)))
         })
         .await
@@ -817,7 +835,7 @@ async fn evict_dead_slot_requires_exact_slot_id_and_returns_recorded_direct_epoc
     let (mux2, _srv2) = make_mux_pair().await;
     let mux2_ref = Arc::clone(&mux2);
     let OpenChannelOutcome::Stream { slot_id: slot2, .. } =
-        open_channel_in(&registry, key.clone(), true, || async move {
+        open_channel_in(&registry, key.clone(), true, move || async move {
             Ok((mux2, direct_via(20)))
         })
         .await
@@ -909,6 +927,61 @@ async fn detached_dial_survives_leader_timeout_and_delivers_mux_to_waiter() {
         }
     ));
     assert_eq!(dials.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_dial_evicted_while_it_runs_is_closed_and_leaves_a_newer_dial_alone() {
+    let evictions: [fn(&Mutex<Registry>, &MuxKey); 2] = [
+        |registry, key| evict_host_in(registry, &key.host_id),
+        |registry, key| evict_generation_in(registry, &key.host_id, key.generation),
+    ];
+    for evict in evictions {
+        let registry = Arc::new(Mutex::new(Registry::new()));
+        let key = MuxKey {
+            host_id: "host-evict-dial".into(),
+            generation: 1,
+        };
+        let start_dial = |mux: Arc<RelayMuxClient>| {
+            let (started_tx, started) = tokio::sync::oneshot::channel();
+            let (release, released) = tokio::sync::oneshot::channel::<()>();
+            let (registry, key) = (Arc::clone(&registry), key.clone());
+            let opened = tokio::spawn(async move {
+                open_channel_in(&registry, key, true, move || async move {
+                    started_tx.send(()).unwrap();
+                    released.await.unwrap();
+                    Ok((mux, AttachPath::Relay.into()))
+                })
+                .await
+            });
+            (started, release, opened)
+        };
+
+        let (evicted_mux, _evicted_srv) = make_mux_pair().await;
+        let (started, release_evicted, evicted) = start_dial(Arc::clone(&evicted_mux));
+        started.await.unwrap();
+        evict(&registry, &key);
+
+        let (newer_mux, _newer_srv) = make_mux_pair().await;
+        let (started, release_newer, newer) = start_dial(Arc::clone(&newer_mux));
+        started.await.unwrap();
+
+        release_evicted.send(()).unwrap();
+        assert!(evicted.await.unwrap().is_err());
+        assert!(!evicted_mux.is_live(), "the evicted dial's mux must close");
+        {
+            let reg = registry.lock().unwrap();
+            assert!(!reg.live.contains_key(&key));
+            assert!(reg.dialing.contains_key(&key), "the newer dial still runs");
+        }
+
+        release_newer.send(()).unwrap();
+        assert!(matches!(
+            newer.await.unwrap(),
+            Ok(OpenChannelOutcome::Stream { reused: false, .. })
+        ));
+        assert!(newer_mux.is_live());
+        assert!(registry.lock().unwrap().dialing.is_empty());
+    }
 }
 
 #[tokio::test]

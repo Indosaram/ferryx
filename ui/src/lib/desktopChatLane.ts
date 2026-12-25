@@ -49,6 +49,7 @@ import {
   DESKTOP_CHAT_NO_TARGET,
   DESKTOP_CHAT_OUTCOME_UNKNOWN,
   DESKTOP_CHAT_PROMPT_CHANGED,
+  DESKTOP_CHAT_QUEUE_BUSY,
   DESKTOP_CHAT_REFRESH_FAILED,
   DESKTOP_CHAT_SEND_FAILED,
   DESKTOP_CHAT_STOP_FAILED,
@@ -68,6 +69,7 @@ import {
   type DesktopChatIdentity,
   type DesktopChatTransport,
 } from "./desktopChat";
+import type { TerminalActivityState } from "./activity";
 import type { TerminalSession } from "./types";
 import { chatHostRefusalOf, sameChatHostRefusal, type ChatHostRefusal } from "./chatHostRefusal";
 import {
@@ -90,6 +92,8 @@ export const DESKTOP_CHAT_DEFAULT_POLL_MS = 2000;
 
 export interface UseDesktopChatArgs {
   readonly session: TerminalSession;
+  /** The agent's own observed turn state. Without an observation the pane is not running. */
+  readonly activityState?: TerminalActivityState | null;
   readonly identity: DesktopChatIdentity;
   readonly transport: DesktopChatTransport;
   /** Reads run only while visible; state survives being hidden. */
@@ -276,7 +280,12 @@ function sameHistoryPage(previous: ReferenceHistoryPage | null, next: ReferenceH
   );
 }
 
-const SEND_WARNINGS = [DESKTOP_CHAT_SEND_FAILED, DESKTOP_CHAT_OUTCOME_UNKNOWN, DESKTOP_CHAT_VIEW_ONLY];
+const SEND_WARNINGS = [
+  DESKTOP_CHAT_SEND_FAILED,
+  DESKTOP_CHAT_OUTCOME_UNKNOWN,
+  DESKTOP_CHAT_VIEW_ONLY,
+  DESKTOP_CHAT_QUEUE_BUSY,
+];
 const QUEUED_OUTCOME_UNKNOWN =
   "A queued message may have reached the session, but it was not confirmed. It will not be sent again on its own.";
 const WORKSPACE_FILES_LIMIT = 40;
@@ -288,12 +297,18 @@ const INITIAL_IDLE_CLOCK: FollowUpIdleClock = {
   answeredKey: null,
 };
 
-function paneActivityForIdle(session: TerminalSession, exited: boolean): string | null {
+/**
+ * What the idle check may believe about a pane. `lifecycle` describes the terminal process, never
+ * the agent's turn, so it only says that there is no agent to observe yet, or no longer.
+ */
+function paneActivityForIdle(
+  session: TerminalSession,
+  exited: boolean,
+  activityState: TerminalActivityState | null,
+): string | null {
   if (exited) return "exited";
-  if (session.lifecycle === "working") return "working";
-  if (session.lifecycle === "waiting") return "waiting";
   if (session.lifecycle === "starting") return "starting";
-  return "idle";
+  return activityState;
 }
 
 /** Mutations are never aborted: an aborted submit could still have landed. They are fenced instead. */
@@ -307,6 +322,7 @@ interface Lane {
 
 export function useDesktopChat({
   session,
+  activityState = null,
   identity,
   transport,
   visible,
@@ -400,6 +416,18 @@ export function useDesktopChat({
     }
   }, [patch, target, targetKey]);
 
+  /** An attachment or another send holds the composer, so a queued row cannot go out. */
+  const isQueueBusy = useCallback((t: ReferenceTargetRef): boolean =>
+    attachingKeys.current.has(referenceTargetKey(t)) || referenceDrafts.read(t).sending || referenceDrafts.isUnknownHeld(t), []);
+
+  /** Takes the busy warning back once nothing holds the queued rows any more. */
+  const clearQueueBusy = useCallback((t: ReferenceTargetRef): void => {
+    if (isQueueBusy(t)) return;
+    patch(referenceTargetKey(t), (prev) => prev.warnings.includes(DESKTOP_CHAT_QUEUE_BUSY)
+      ? { ...prev, warnings: prev.warnings.filter((warning) => warning !== DESKTOP_CHAT_QUEUE_BUSY) }
+      : prev);
+  }, [isQueueBusy, patch]);
+
   const read = useCallback(async (): Promise<void> => {
     const t = targetRef.current;
     const lane = laneRef.current;
@@ -426,6 +454,7 @@ export function useDesktopChat({
         if (unknown !== null && desktopChatUserTextCount(page.turns, unknown.text) > unknown.baseline) {
           referenceDrafts.settle(t, unknown.text);
           referenceDrafts.end(t);
+          clearQueueBusy(t);
         }
       }
       patch(key, (prev) => {
@@ -539,7 +568,7 @@ export function useDesktopChat({
     } finally {
       lane.reading = false;
     }
-  }, [isCurrent, patch]);
+  }, [clearQueueBusy, isCurrent, patch]);
 
   useEffect(() => {
     if (!visible || targetKey === null) return;
@@ -662,8 +691,9 @@ export function useDesktopChat({
     } finally {
       attachingKeys.current.delete(key);
       patch(key, (prev) => ({ ...prev, attaching: false }));
+      clearQueueBusy(t);
     }
-  }, [isCurrent, patch]);
+  }, [clearQueueBusy, isCurrent, patch]);
 
   const removeStagedFile = useCallback(async (attachmentId: string): Promise<void> => {
     const t = targetRef.current;
@@ -758,6 +788,7 @@ export function useDesktopChat({
       if (unknown) referenceFollowUps.holdUnknown(t, followUp.id);
       else referenceFollowUps.complete(t, followUp.id);
       referenceDrafts.end(t);
+      clearQueueBusy(t);
       if (!unknown) referenceDrafts.set(t, (current) => desktopChatRestoreDraft(current, text));
       const refusal = unknown
         ? QUEUED_OUTCOME_UNKNOWN
@@ -775,6 +806,7 @@ export function useDesktopChat({
     referenceDrafts.set(t, (current) => desktopChatRestoreDraft(current, text));
     if (unknown) referenceDrafts.holdUnknown(t);
     else referenceDrafts.end(t, text);
+    clearQueueBusy(t);
     const refusal =
       outcome.code === "FORBIDDEN" ? DESKTOP_CHAT_VIEW_ONLY : unknown ? DESKTOP_CHAT_OUTCOME_UNKNOWN : DESKTOP_CHAT_SEND_FAILED;
     patch(key, (prev) => ({
@@ -785,7 +817,7 @@ export function useDesktopChat({
       hostRefusal: chatHostRefusalOf(outcome) ?? prev.hostRefusal,
     }));
     return false;
-  }, [isCurrent, patch, read]);
+  }, [clearQueueBusy, isCurrent, patch, read]);
 
   const answerPrompt = useCallback(async (payload: ReferencePromptAnswerPayload): Promise<boolean> => {
     const t = targetRef.current;
@@ -944,7 +976,8 @@ export function useDesktopChat({
       unknown: null,
       warnings: prev.warnings.filter((warning) => warning !== DESKTOP_CHAT_OUTCOME_UNKNOWN),
     }));
-  }, [patch]);
+    clearQueueBusy(t);
+  }, [clearQueueBusy, patch]);
 
   const queueMessage = useCallback((text: string): boolean => {
     const t = targetRef.current;
@@ -977,30 +1010,25 @@ export function useDesktopChat({
     const t = targetRef.current;
     const trimmed = text.trim();
     if (t === null || !trimmed) return;
-    const existing = referenceFollowUps.read(t).find((row) => row.id === id);
-    if (!existing) return;
-    if (!referenceFollowUps.cancel(t, id)) return;
-    referenceFollowUps.admit(
-      t,
-      trimmed,
-      existing.requireExplicitIdle ? { requireExplicitIdle: true } : undefined,
-    );
+    referenceFollowUps.edit(t, id, trimmed);
   }, []);
 
   const sendQueuedNow = useCallback((id: string) => {
     const t = targetRef.current;
     if (t === null) return;
     const row = referenceFollowUps.read(t).find((item) => item.id === id);
-    if (!row) return;
-    if (!referenceFollowUps.cancel(t, id)) return;
-    if (isRunningRef.current) {
-      if (!steerMessage(row.text)) {
-        void send(row.text);
-      }
-    } else {
-      void send(row.text);
-    }
-  }, [send, steerMessage]);
+    if (row?.phase !== "queued") return;
+    const key = referenceTargetKey(t);
+    const refuse = (warning: string): void =>
+      patch(key, (prev) => ({ ...prev, warnings: withWarning(prev.warnings, warning) }));
+    // Queued text was not written for the open question, so it never answers one.
+    if (stateRef.current.prompt !== null) return refuse(DESKTOP_CHAT_HELD);
+    // The composer shows these states on its own button; the queue row has nothing to show them.
+    if (isQueueBusy(t)) return refuse(DESKTOP_CHAT_QUEUE_BUSY);
+    // Send first: a refused send keeps the row and its place. An accepted one holds the draft
+    // lock, so the drain cannot deliver the row before it is cancelled here.
+    if (send(row.text)) referenceFollowUps.cancel(t, id);
+  }, [isQueueBusy, patch, send]);
 
   const interruptQueued = useCallback((_id: string) => {
     void stop();
@@ -1235,14 +1263,14 @@ export function useDesktopChat({
   const unknownHeld = target !== null && referenceDrafts.isUnknownHeld(target);
   const draft = target === null ? looseDraft : referenceDrafts.read(target).text;
   const prompt = exited ? null : live.prompt;
-  const isRunning = !exited && (session.lifecycle === "working" || prompt !== null);
+  const isRunning = !exited && (activityState === "working" || prompt !== null);
   isRunningRef.current = isRunning;
 
   const queuedMessages = target === null ? [] : referenceFollowUps.read(target);
   const canDrainFollowUps = !exited && live.page?.composer?.followUp.queue === true;
   const observedIdle = referenceChatObservedIdle({
     tabPresent: visible && target !== null && !exited,
-    activity: paneActivityForIdle(session, exited),
+    activity: paneActivityForIdle(session, exited, activityState),
     promptPresent: prompt !== null,
     promptKnown: live.promptKnown,
     requireExplicitIdle: target !== null && referenceFollowUps.requiresExplicitIdle(target),

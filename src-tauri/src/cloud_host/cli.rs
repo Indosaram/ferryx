@@ -227,7 +227,8 @@ reconcile                (the reaper entry calls this every 5 minutes)\n\
 --inject ENV@host[:port][,host][:<shape>]            (value of ENV on this host)\n  \
 --inject-cmd ENV@host[:port][,host][:<shape>]=<cmd>  (output of a command on this host)\n  \
 --base-url                                           (also point SDK base URLs at the proxy)\n  \
-<shape>: <Header>[:<prefix>] | basic[:<user>] | query:<name>; default Authorization: Bearer";
+<shape>: <Header>[:<prefix>] | basic[:<user>] | query:<name>; default Authorization: Bearer\n  \
+a host is called over HTTPS on every port; write http://host[:port] only for a service without TLS";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloudCliCommand {
@@ -6492,13 +6493,27 @@ mod housekeeping_tests {
 
         // 2. Hung child that writes stderr and stays alive must include its stderr tail on timeout.
         let mut hung = tokio::process::Command::new("sh")
-            .args(["-c", "printf 'WAITING_ON_TUNNEL\\n' >&2; sleep 10"])
+            .args([
+                "-c",
+                "printf 'WAITING_ON_TUNNEL\\n' >&2; echo written; sleep 10",
+            ])
             .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .expect("spawn hung child");
+        // The text must be in the pipe before the short budget starts.
+        let mut stdout = tokio::io::BufReader::new(hung.stdout.take().expect("child stdout"));
+        let mut line = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            tokio::io::AsyncBufReadExt::read_line(&mut stdout, &mut line),
+        )
+        .await
+        .expect("child reports its write in time")
+        .expect("read child stdout");
+        assert_eq!(line, "written\n");
         let err = wait_for_scoped_socket(&missing_socket, &mut hung, Duration::from_millis(250))
             .await
             .expect_err("hung child must time out");

@@ -85,6 +85,30 @@ describe("TerminalSplitView pane click focus restoration", () => {
     expect(focusSpy).toHaveBeenCalled();
   });
 
+  it.each([
+    { name: "middle", button: 1 },
+    { name: "right", button: 2 },
+  ])("activates an inactive pane on $name click without scheduling a sink refocus", ({ button }) => {
+    const onFocusPane = vi.fn();
+    render(
+      <TerminalSplitView
+        layout={splitLayout()}
+        sessions={{ "session-1": session("session-1"), "session-2": session("session-2") }}
+        onFocusPane={onFocusPane}
+      />,
+    );
+    const secondLeaf = screen.getAllByTestId("pane-leaf")[1];
+    const focusSpy = vi.spyOn(screen.getAllByTestId("native-terminal-focus-sink")[1], "focus");
+
+    fireEvent.pointerDown(secondLeaf, { button: 3 });
+    expect(onFocusPane).not.toHaveBeenCalled();
+
+    fireEvent.pointerDown(secondLeaf, { button });
+    expect(onFocusPane).toHaveBeenCalledOnce();
+    expect(onFocusPane).toHaveBeenCalledWith("tab-1", "leaf-2");
+    expect(focusSpy).not.toHaveBeenCalled();
+  });
+
   it("focuses the terminal input sink and calls onFocusPane on click on a pane leaf", () => {
     const onFocusPane = vi.fn();
     const layout = splitLayout();

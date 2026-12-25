@@ -1305,7 +1305,7 @@ export function deserializeWorkspaceState(
             activeLeafId: leafId,
             expandedLeafId: null,
             sessionIdsByLeafId: { [leafId]: "" },
-            contentsByLeafId: { [leafId]: createRemoteBrowserPaneContent(target.hostId, target.browserId) },
+            contentsByLeafId: { [leafId]: createRemoteBrowserPaneContent(target.hostId, target.browserId, target.title) },
           };
         continue;
       }

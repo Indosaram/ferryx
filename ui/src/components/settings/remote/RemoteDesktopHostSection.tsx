@@ -95,6 +95,22 @@ export function micDriverSteps(mic: RdHostMicState): { primary: MicDriverStep | 
   return { primary: outdated ? MIC_UPDATE : null, uninstall: true };
 }
 
+/** How long turning the microphone off waits for the host's other settings before it goes out without them. */
+const MIC_OFF_READ_WAIT_MS = 1_000;
+
+/** The host's state, or `null` when it cannot be read before the microphone has to go off. */
+async function readHostBeforeMicOff(): Promise<RdHostState | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), MIC_OFF_READ_WAIT_MS);
+  });
+  try {
+    return await Promise.race([rdHostState().catch(() => null), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export type RemoteDesktopHostSectionProps = {
   /** When embedded inside an existing panel card (e.g. Computers library), omit the redundant outer frame and heading. */
   embedded?: boolean;
@@ -117,12 +133,19 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
   const [busy, setBusy] = useState(false);
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
   const mountedRef = useRef(true);
+  // The owner turned the microphone off here and the host has reported it as on ever since.
+  const micRevokedRef = useRef(false);
+
+  const showState = useCallback((next: RdHostState) => {
+    if (!next.allowMicrophone) micRevokedRef.current = false;
+    if (mountedRef.current) setState(next);
+  }, []);
 
   const refresh = useCallback(() => {
     rdHostState().then(
       (next) => {
         if (!mountedRef.current) return;
-        setState(next);
+        showState(next);
         setError(null);
       },
       (err: unknown) => {
@@ -137,7 +160,7 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
         () => undefined,
       );
     }
-  }, [hideTrustedDevices]);
+  }, [hideTrustedDevices, showState]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -163,30 +186,37 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
     };
   }, [refresh]);
 
-  const handleToggle = (key: ToggleKey, value: boolean) => {
+  const handleToggle = async (key: ToggleKey, value: boolean) => {
     if (!state) return;
-    const settings: RdHostSettings = {
-      enabled: state.enabled,
-      allowInput: state.allowInput,
-      allowClipboard: state.allowClipboard,
-      allowMicrophone: state.allowMicrophone ?? false,
-      [key]: value,
-    };
     setBusy(true);
-    rdHostSet(settings)
-      .then(
-        (next) => {
-          if (!mountedRef.current) return;
-          setState(next);
-          setError(null);
-        },
-        (err: unknown) => {
-          if (mountedRef.current) setError(rdErrorMessage(toIpcError(err)));
-        },
-      )
-      .finally(() => {
-        if (mountedRef.current) setBusy(false);
+    try {
+      // The change goes out with every other setting, and another copy of this card or another
+      // window may have changed those since this one read them.
+      const read = key === "allowMicrophone" && !value ? await readHostBeforeMicOff() : await rdHostState();
+      if (read) showState(read);
+      const current = read ?? state;
+      if (key === "allowMicrophone") micRevokedRef.current = !value;
+      const next = await rdHostSet({
+        enabled: current.enabled,
+        allowInput: current.allowInput,
+        allowClipboard: current.allowClipboard,
+        allowMicrophone: !micRevokedRef.current && (current.allowMicrophone ?? false),
+        [key]: value,
       });
+      showState(next);
+      if (mountedRef.current) setError(null);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setError(rdErrorMessage(toIpcError(err)));
+      // The host can save a change and still fail to apply it.
+      try {
+        showState(await rdHostState());
+      } catch {
+        // The failed change is already on screen.
+      }
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
   };
 
   const handleRespondPending = (requestId: string, approve: boolean) => {
@@ -292,7 +322,7 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
                 aria-label={label}
                 checked={state ? (state[key] ?? false) : false}
                 disabled={disabled}
-                onCheckedChange={(value) => handleToggle(key, value)}
+                onCheckedChange={(value) => void handleToggle(key, value)}
               />
             </div>
           );
@@ -305,9 +335,7 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
           granted={state.allowMicrophone ?? false}
           embedded={embedded}
           disabled={busy}
-          onState={(next) => {
-            if (mountedRef.current) setState(next);
-          }}
+          onState={showState}
           onSettled={refresh}
         />
       ) : null}

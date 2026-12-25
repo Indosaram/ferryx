@@ -116,14 +116,13 @@ pub fn tool_definitions() -> Vec<McpToolDefinition> {
         ),
         tool_def(
             "ferryx_worktree_create",
-            "Create a new Git worktree in a workspace.",
+            "Create a new Git worktree in a workspace. Ferryx picks its directory and returns it.",
             json!({
                 "type": "object",
                 "properties": {
                     "workspaceId": { "type": "string" },
                     "branch": { "type": "string" },
-                    "baseRef": { "type": "string" },
-                    "path": { "type": "string" }
+                    "baseRef": { "type": "string" }
                 },
                 "required": ["workspaceId", "branch"]
             }),
@@ -171,7 +170,8 @@ pub fn tool_definitions() -> Vec<McpToolDefinition> {
                     "cols": { "type": "integer", "minimum": 1 },
                     "rows": { "type": "integer", "minimum": 1 },
                     "workspaceId": { "type": "string" }
-                }
+                },
+                "required": ["workspaceId"]
             }),
         ),
         tool_def(
@@ -276,10 +276,15 @@ pub fn tool_definitions() -> Vec<McpToolDefinition> {
                 "type": "object",
                 "properties": {
                     "browserId": { "type": "string" },
+                    "generation": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "The generation returned by the latest ferryx_browser_snapshot of this tab. A stale value is refused, because the page has changed since."
+                    },
                     "action": { "type": "object" },
                     "postcondition": { "type": "object" }
                 },
-                "required": ["browserId", "action"]
+                "required": ["browserId", "generation", "action"]
             }),
         ),
         tool_def(
@@ -321,6 +326,20 @@ fn require_non_empty_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, McpT
         })
 }
 
+/// The page generation a browser action was planned against. It has no default: guessing the
+/// current one would let an action hit a page the client has not seen.
+pub fn require_generation(args: &Value) -> Result<u64, McpToolError> {
+    args.get("generation")
+        .and_then(Value::as_u64)
+        .filter(|generation| *generation > 0)
+        .ok_or_else(|| {
+            McpToolError::invalid_params(
+                "INVALID_PARAMS",
+                "`generation` must be the one the latest ferryx_browser_snapshot returned",
+            )
+        })
+}
+
 fn require_bool(args: &Value, key: &str) -> bool {
     args.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
@@ -347,7 +366,7 @@ pub fn dispatch_tool_call<'a>(
     let validation: Result<(), McpToolError> = match name {
         "ferryx_workspace_list" | "ferryx_terminal_list" | "ferryx_browser_list" => Ok(()),
         "ferryx_workspace_register" => require_non_empty_str(&args, "repoPath").map(|_| ()),
-        "ferryx_workspace_unregister" | "ferryx_worktree_list" => {
+        "ferryx_workspace_unregister" | "ferryx_worktree_list" | "ferryx_terminal_spawn" => {
             require_non_empty_str(&args, "workspaceId").map(|_| ())
         }
         "ferryx_worktree_create" => require_non_empty_str(&args, "workspaceId")
@@ -369,7 +388,6 @@ pub fn dispatch_tool_call<'a>(
                 }
                 Ok(())
             }),
-        "ferryx_terminal_spawn" => Ok(()),
         "ferryx_terminal_write" => require_non_empty_str(&args, "sessionId")
             .and_then(|_| {
                 args.get("data")
@@ -426,14 +444,13 @@ pub fn dispatch_tool_call<'a>(
             require_non_empty_str(&args, "browserId").map(|_| ())
         }
         "ferryx_browser_act" => require_non_empty_str(&args, "browserId").and_then(|_| {
-            if args.get("action").is_some_and(Value::is_object) {
-                Ok(())
-            } else {
-                Err(McpToolError::invalid_params(
+            if !args.get("action").is_some_and(Value::is_object) {
+                return Err(McpToolError::invalid_params(
                     "INVALID_PARAMS",
                     "missing required object argument `action`",
-                ))
+                ));
             }
+            require_generation(&args).map(|_| ())
         }),
         "ferryx_notification_send" => require_non_empty_str(&args, "title").map(|_| ()),
         other => Err(McpToolError::not_found(other)),
@@ -444,4 +461,68 @@ pub fn dispatch_tool_call<'a>(
     }
 
     backend.execute_tool(name, args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The error code of a call: `BACKEND_UNAVAILABLE` when it passed validation.
+    async fn error_code(name: &str, args: Value) -> String {
+        dispatch_tool_call(&UnavailableMcpBackend, name, args)
+            .await
+            .expect_err("no backend answers")
+            .error_code
+    }
+
+    fn schema(name: &str) -> Value {
+        tool_definitions()
+            .into_iter()
+            .find(|tool| tool.name == name)
+            .expect("tool")
+            .input_schema
+    }
+
+    #[tokio::test]
+    async fn terminal_spawn_requires_the_workspace_its_schema_names() {
+        assert_eq!(
+            schema("ferryx_terminal_spawn")["required"],
+            json!(["workspaceId"])
+        );
+        for bad in [json!({ "cwd": "/tmp" }), json!({ "workspaceId": " " })] {
+            let code = error_code("ferryx_terminal_spawn", bad).await;
+            assert_eq!(code, "INVALID_PARAMS");
+        }
+        let args = json!({ "workspaceId": "ws-1" });
+        let code = error_code("ferryx_terminal_spawn", args).await;
+        assert_eq!(code, "BACKEND_UNAVAILABLE");
+    }
+
+    #[test]
+    fn worktree_create_offers_only_arguments_the_backend_reads() {
+        let schema = schema("ferryx_worktree_create");
+        let mut offered: Vec<&String> = schema["properties"].as_object().unwrap().keys().collect();
+        offered.sort();
+        assert_eq!(offered, ["baseRef", "branch", "workspaceId"]);
+    }
+
+    #[tokio::test]
+    async fn browser_act_requires_the_generation_its_schema_names() {
+        let required = schema("ferryx_browser_act")["required"].clone();
+        assert!(required.as_array().unwrap().contains(&json!("generation")));
+
+        let call = |generation: Value| {
+            json!({
+                "browserId": "b-1",
+                "generation": generation,
+                "action": { "type": "click" }
+            })
+        };
+        for bad in [Value::Null, json!(0), json!(-1), json!("1")] {
+            let code = error_code("ferryx_browser_act", call(bad.clone())).await;
+            assert_eq!(code, "INVALID_PARAMS", "{bad}");
+        }
+        let code = error_code("ferryx_browser_act", call(json!(1))).await;
+        assert_eq!(code, "BACKEND_UNAVAILABLE");
+    }
 }

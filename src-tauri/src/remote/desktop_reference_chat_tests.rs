@@ -332,6 +332,7 @@ fn search_workspace_files_uses_git_ls_files_and_respects_gitignore() {
     std::fs::create_dir_all(repo.join("src")).expect("src");
     std::fs::write(repo.join(".gitignore"), b"ignored.rs\nbuild/\n").expect("gitignore");
     std::fs::write(repo.join("src/tracked.rs"), b"").expect("tracked");
+    std::fs::write(repo.join("src/deleted.rs"), b"").expect("deleted");
     std::fs::write(repo.join("src/untracked.rs"), b"").expect("untracked");
     std::fs::write(repo.join("ignored.rs"), b"").expect("ignored");
     std::fs::create_dir_all(repo.join("build")).expect("build");
@@ -339,9 +340,16 @@ fn search_workspace_files_uses_git_ls_files_and_respects_gitignore() {
     let _ = crate::util::no_window_command("git")
         .arg("-C")
         .arg(repo)
-        .args(["add", ".gitignore", "src/tracked.rs"])
+        .args(["add", ".gitignore", "src/tracked.rs", "src/deleted.rs"])
         .status();
+    std::fs::remove_file(repo.join("src/deleted.rs")).expect("delete a tracked file");
 
+    // A deleted file neither shows up nor takes the place of one that exists.
+    assert_eq!(search_workspace_files(repo, "src/", 1), ["src/tracked.rs"]);
+    assert_eq!(
+        search_workspace_files(repo, "", 40),
+        [".gitignore", "src/tracked.rs", "src/untracked.rs"]
+    );
     let results = search_workspace_files(repo, ".rs", 40);
     assert!(
         results.contains(&"src/tracked.rs".to_string()),

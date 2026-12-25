@@ -7,8 +7,8 @@ import {
   AGP_VERSION, BIOMETRIC_BRIDGE_PROGUARD, BIOMETRIC_BRIDGE_TARGET, BIOMETRIC_BRIDGE_TEMPLATE, BIOMETRIC_DEPENDENCY, GRADLE_VERSION, MAIN_ACTIVITY,
   NDK_VERSION, NETWORK_SECURITY_ATTRIBUTE, NETWORK_SECURITY_DEBUG_TARGET, NETWORK_SECURITY_TARGET, NETWORK_SECURITY_TEMPLATE,
   NOTIFICATION_TAP_BRIDGE_PROGUARD, NOTIFICATION_TAP_BRIDGE_TARGET, NOTIFICATION_TAP_BRIDGE_TEMPLATE, TRANSCRIPT_EXPORT_BRIDGE_PROGUARD,
-  TRANSCRIPT_EXPORT_BRIDGE_TARGET, TRANSCRIPT_EXPORT_BRIDGE_TEMPLATE, FCM_EXTENSION_FILE, installAndroidExtensions, installBiometricBridge,
-  installNetworkSecurityConfig, installNotificationTapBridge, installTranscriptExportBridge, patchAgp, patchAppGradle, patchGradleWrapper,
+  TRANSCRIPT_EXPORT_BRIDGE_TARGET, TRANSCRIPT_EXPORT_BRIDGE_TEMPLATE, FCM_EXTENSION_FILE, GOOGLE_SERVICES_CLASSPATH, installAndroidExtensions, installBiometricBridge,
+  installNetworkSecurityConfig, installNotificationTapBridge, installTranscriptExportBridge, patchAgp, patchAppGradle, patchGoogleServicesClasspath, patchGradleWrapper,
   patchManifestExtensions, patchManifestNetworkSecurity,
   patchTheme,
 } from "./android-patches.mjs";
@@ -58,6 +58,16 @@ describe("android patches", () => {
     expect(patchAgp(`classpath("com.android.tools.build:gradle:8.11.0")`)).toBe(`classpath("com.android.tools.build:gradle:${AGP_VERSION}")`);
     expect(patchGradleWrapper("distributionUrl=https\\://services.gradle.org/distributions/gradle-8.9-bin.zip"))
       .toContain(`gradle-${GRADLE_VERSION}-bin.zip`);
+  });
+
+  test("the Google Services plugin joins the root build script classpath beside AGP", () => {
+    const agp = `        classpath("com.android.tools.build:gradle:${AGP_VERSION}")\n`;
+    const kotlin = `        classpath("org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.25")\n`;
+    const root = `buildscript {\n    dependencies {\n${agp}${kotlin}    }\n}\n`;
+    const out = patchGoogleServicesClasspath(root);
+    expect(out).toBe(root.replace(agp, `${agp}        classpath("${GOOGLE_SERVICES_CLASSPATH}")\n`));
+    expect(patchGoogleServicesClasspath(out)).toBe(out);
+    expect(() => patchGoogleServicesClasspath("buildscript {}\n")).toThrow(/AGP classpath/);
   });
 
   test("theme paints the window and splash with the shell colour", () => {

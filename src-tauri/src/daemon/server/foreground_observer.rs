@@ -194,6 +194,7 @@ impl DaemonServer {
             // Re-explore-4 G2: per-pane discovery of the provider session an agent that reports
             // nothing holds. Probes run off the pass and post back whether to stop.
             let mut probes = HashMap::<String, MachineIdentityProbe>::new();
+            let mut seen_agents = HashMap::<String, std::collections::HashSet<u32>>::new();
             let (probe_done_tx, mut probe_done) =
                 tokio::sync::mpsc::unbounded_channel::<(String, u32, bool)>();
             let mut wake_at: Option<tokio::time::Instant> = None;
@@ -254,6 +255,7 @@ impl DaemonServer {
                     transitions.retain(|id, _| live_ids.contains(id.as_str()));
                     keyboard_modes.retain(|id, _| live_ids.contains(id.as_str()));
                     probes.retain(|id, _| live_ids.contains(id.as_str()));
+                    seen_agents.retain(|id, _| live_ids.contains(id.as_str()));
                     watches.retain(|id, _| live_ids.contains(id.as_str()));
                     sampled_markers.retain(|id, _| live_ids.contains(id.as_str()));
                     markers.retain(|id, _| live_ids.contains(id.as_str()));
@@ -418,6 +420,7 @@ impl DaemonServer {
                                         }) => {
                                             server.schedule_machine_identity_probe(
                                                 &mut probes,
+                                                &mut seen_agents,
                                                 &probe_done_tx,
                                                 &id,
                                                 pid,

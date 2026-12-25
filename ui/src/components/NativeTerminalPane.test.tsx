@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import type { TerminalSession } from "../lib/types";
 import type { TerminalActivity } from "../lib/activity";
 import { resetAgentOutcomeAcksForTest } from "../lib/agentOutcomeAck";
+import { resetPairedSessionOwnersForTest, resolvePairedSessionOwners, subscribePairedSessionOwners } from "../lib/pairedSessionOwners";
 import { nativeQaKnownOff, resetNativeQaCapabilityForTest } from "../lib/nativeQaReceipts";
 import {
   resetNativeTerminalLifecycleForTest,
@@ -1918,6 +1919,37 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
       });
     } finally {
       localStorage.removeItem("ferryx.projects");
+    }
+  });
+
+  it("reports a paired pane by its owner's session id on focus, input and sink focus", async () => {
+    onTestFinished(resetPairedSessionOwnersForTest);
+    tauriCoreMocks.invoke.mockImplementation(async (command: string) =>
+      command === "cmd_paired_session_owner" ? "owner-1" : undefined);
+    const resolved = new Promise<void>((resolve) => {
+      const unsubscribe = subscribePairedSessionOwners(() => { unsubscribe(); resolve(); });
+    });
+    resolvePairedSessionOwners(["daemon-session:p1"]);
+    await resolved;
+
+    const session = createSession("term-session-proxy", "daemon-session:p1");
+    const { getByTestId } = await renderNative(
+      <NativeTerminalPane hostId="omarchy" sessionId="term-session-proxy" session={session} active />,
+    );
+    const sink = getByTestId("native-terminal-focus-sink");
+    const triggers = {
+      windowFocus: () => window.dispatchEvent(new Event("focus")),
+      input: () => window.dispatchEvent(new CustomEvent("ferryx:session-interacted", { detail: { sessionId: "term-session-proxy" } })),
+      sinkFocus: () => fireEvent.focus(sink),
+    };
+    for (const [name, trigger] of Object.entries(triggers)) {
+      tauriCoreMocks.invoke.mockClear();
+      await act(async () => { trigger(); });
+      const refs = tauriCoreMocks.invoke.mock.calls
+        .filter(([command]) => command === "cmd_attention_observe")
+        .map(([, args]) => (args as { args: { activeSessionRef: string } }).args.activeSessionRef);
+      expect(refs.length, name).toBeGreaterThan(0);
+      expect(new Set(refs), name).toEqual(new Set(["omarchy:owner-1"]));
     }
   });
 

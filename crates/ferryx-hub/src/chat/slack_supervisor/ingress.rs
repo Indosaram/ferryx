@@ -351,6 +351,7 @@ fn exchange<'a>(
         thread_id,
         text,
         transcript: admitted.key.storage_key(),
+        bot: String::new(),
         reply: Some(reply_session(&admitted.channel, thread_id)),
     }
 }
@@ -382,7 +383,7 @@ async fn answer_command(
     let exchange = exchange(pool, admitted, source_message_id, owner_text);
     let request = open_request(admitted, &exchange).await;
     persist_session(pool, &admitted.key).await;
-    exchange.record("user", owner_text).await;
+    exchange.record_owner(owner_text).await;
     let answer = Ok(Reply {
         text: reply.to_owned(),
         silent: false,
@@ -505,6 +506,7 @@ pub(crate) async fn run_dashboard(
         thread_id: None,
         text,
         transcript: storage_key.clone(),
+        bot: String::new(),
         // The dashboard streams the transcript; a Slack session also reads it in its thread.
         reply: (key.platform == super::slack_turn::PLATFORM)
             .then(|| reply_session(&key.channel_id, key.thread_id.as_deref())),
@@ -524,7 +526,7 @@ pub(crate) async fn run_dashboard(
     };
     let turn = match command {
         Some(reply) => {
-            exchange.record("user", text).await;
+            exchange.record_owner(text).await;
             Ok(Reply {
                 text: reply,
                 silent: false,

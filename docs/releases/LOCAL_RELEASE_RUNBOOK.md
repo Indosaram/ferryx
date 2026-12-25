@@ -484,9 +484,12 @@ bun scripts/stage-ffmpeg.mjs --target x86_64-unknown-linux-gnu --prefix "$PWD/.f
 bun scripts/stage-ffmpeg.mjs --target <triple> --check
 ```
 
-**LGPL obligations per release.** Ship `THIRD_PARTY_NOTICES.md` with the release notes, and
-attach the corresponding FFmpeg source to the GitHub release: the tarball named in `pin.json`
-`source.url` (sha256 `source.sha256`); it is the source of all three platforms. Every bundle
+**License obligations per release.** Every desktop package installs `THIRD_PARTY_NOTICES.md` and the
+abseil license under `legal/` (`bundle.resources` in `src-tauri/tauri.conf.json`,
+`scripts/build-msix.ps1` for the MSIX); the release stops when the macOS app, the `.deb` or the MSIX
+lacks one. The CLI archives do not carry them, so also ship `THIRD_PARTY_NOTICES.md` with the release
+notes, and attach the corresponding FFmpeg source to the GitHub release: the tarball named in
+`pin.json` `source.url` (sha256 `source.sha256`); it is the source of all three platforms. Every bundle
 already carries `ffmpeg-legal/build-receipt.txt` (exact configure flags) and `SOURCE.txt` (source
 location and written offer). Never enable `--enable-gpl`, `--enable-nonfree` or
 `--enable-libopenh264`: the stage step refuses it. To move FFmpeg, update `ffmpeg_version` and
@@ -1235,7 +1238,10 @@ build and `release-macos-prebuilt.sh`). It empties
 - `src-tauri/resources/drivers/<os>/signed/ferryxmic-signed.json` exists and lists exactly the
   files present, byte for byte (sha256);
 - its `sourceTree` equals `git rev-parse HEAD:drivers/windows/FerryxMic` (Windows) or
-  `HEAD:drivers/macos` (macOS), so a driver source change needs a new signing round;
+  `HEAD:drivers/macos` (macOS), so a driver source change needs a new signing round. On macOS a
+  different tree is accepted while `buildInputs` still matches: it covers all of `drivers/macos`
+  except `FerryxMic/install.sh`, `FerryxMic/uninstall.sh` and `FerryxMic/tests/`, which the driver
+  is not built from;
 - the OS check passes: Windows `Get-AuthenticodeSignature` Valid with signer
   `CN=Microsoft Windows Hardware Compatibility Publisher` on the `.cat` and `.sys`, and the
   `.inf` and `.sys` are members of that signed catalog (`signtool verify /pa /c`); macOS
@@ -1277,7 +1283,8 @@ One-time prerequisites:
 Per driver change (on the owner's Windows machine, never on CI or a shared build host):
 
 ```powershell
-# 1. Build the unsigned x64 + ARM64 driver from a clean, committed checkout.
+# 1. Build the unsigned x64 + ARM64 driver from a clean, committed checkout. Each out\<arch>\
+#    gets a source-tree.txt with the source it was built from; a build of uncommitted source gets none.
 powershell -File drivers\windows\FerryxMic\build.ps1
 
 # 2. Build both attestation CABs, EV-sign them, submit them through the hardware API, wait for
@@ -1290,16 +1297,21 @@ powershell -File scripts\drivers\sign-windows-mic.ps1
 ```
 
 The script refuses to start (exit 1, with the reason) when the build output is missing or for
-the wrong architecture, `drivers/windows/FerryxMic` has uncommitted changes, no EV certificate is
+the wrong architecture, the build, a CAB or a resumed submission has no source record or was built from
+another driver tree than `HEAD`'s, `drivers/windows/FerryxMic` has uncommitted changes, no EV certificate is
 selected or it is not an EV code-signing certificate with a private key, the API credentials are
 missing, or it runs on CI. Microsoft typically signs within minutes; when it takes longer than
-`-TimeoutMinutes` (default 180) the script prints a `-Resume <arch>:<product>:<submission>,...`
-argument to continue polling. A failed submission prints Partner Center's messages.
+`-TimeoutMinutes` (default 180) the script prints the argument to continue polling, e.g.
+`-Resume "x64:<product>:<submission>,arm64:<product>:<submission>"`; keep the quotes, because
+PowerShell splits an unquoted list into separate arguments. Resume in the same checkout: the source
+of each submission is recorded in `drivers\windows\FerryxMic\out\submissions\`. A failed submission
+prints Partner Center's messages.
 
 Cloud HSM or a manual upload: `sign-windows-mic.ps1 -CabOnly -CertThumbprint ...` stops after
 building the CABs (`drivers\windows\FerryxMic\out\attestation\FerryxMic-{x64,arm64}.cab`); sign
-them with the HSM tool, then `sign-windows-mic.ps1 -SignedCabDir <dir>` checks the EV signature
-and submits them. In the hardware dashboard instead: Submit new hardware, leave both test-signing
+them with the HSM tool, keep each `FerryxMic-<arch>.cab.source-tree.txt` beside its CAB, then
+`sign-windows-mic.ps1 -SignedCabDir <dir>` checks the source record and the EV signature and submits
+them. In the hardware dashboard instead: Submit new hardware, leave both test-signing
 boxes unchecked, request the Windows 10 2004+ and Windows 11 signatures for the CAB's
 architecture, download the signed zip when done, then place it as described above with the same
 manifest (the script is the supported path).
@@ -1328,7 +1340,8 @@ Xcode command line tools.
 scripts/drivers/build-macos-mic.sh \
   --identity "Developer ID Application: Indo Yoon (5DUM8WPB4C)" \
   --notary-profile FerryxNotary
-# or sign a bundle built on the Darwin build host (bash drivers/macos/FerryxMic/build.sh there):
+# or sign a bundle built on the Darwin build host (scripts/drivers/build-macos-mic.sh --build-only <dir>
+# there); copy FerryxMic.driver and FerryxMic.driver.source-tree.txt back into one directory:
 scripts/drivers/build-macos-mic.sh --bundle <copied FerryxMic.driver> \
   --identity "Developer ID Application: Indo Yoon (5DUM8WPB4C)" --notary-profile FerryxNotary
 
@@ -1339,7 +1352,8 @@ git commit -m "build(rd): FerryxMic notarized driver <version>"
 
 The script re-signs the bundle with `--options runtime --timestamp`, checks it is arm64 only,
 notarizes it, staples the ticket, requires Gatekeeper's "Notarized Developer ID" assessment and
-only then replaces `signed/`. It refuses to run on CI. In the app the driver sits at
+only then replaces `signed/`. It refuses a `--bundle` whose source record is missing or names another
+tree than `HEAD:drivers/macos`. It refuses to run on CI. In the app the driver sits at
 `Contents/Resources/drivers/macos/FerryxMic.driver`; `finalizeMacosBundle` leaves its seal
 untouched (it is not re-signed) and verifies it. Host settings install it from there with the
 script compiled into the app (`src-tauri/src/ipc/remote_desktop_host_mic.sh`), which moves its own

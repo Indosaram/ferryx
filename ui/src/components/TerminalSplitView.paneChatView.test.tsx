@@ -105,6 +105,28 @@ describe("TerminalSplitView pane chat view", () => {
     expect(onSetPaneView).toHaveBeenCalledWith("tab-1", "leaf-1", "terminal");
   });
 
+  it("forwards the pane's observed agent activity to renderChatPane, and null when there is none", () => {
+    const seen: (string | null | undefined)[] = [];
+    const props = {
+      layout: layout("chat"),
+      sessions: { "session-1": agentSession() },
+      chatViewAvailable: true,
+      renderChatPane: ((args) => {
+        seen.push(args.activityState);
+        return <div data-testid="chat-pane" />;
+      }) satisfies RenderChatPane,
+    };
+    const { rerender } = render(<TerminalSplitView {...props} />);
+    expect(seen[seen.length - 1]).toBeNull();
+
+    for (const state of ["working", "waiting", "done"] as const) {
+      rerender(
+        <TerminalSplitView {...props} activityBySessionId={{ "session-1": { state, title: "Claude", isAgent: true } }} />,
+      );
+      expect(seen[seen.length - 1]).toBe(state);
+    }
+  });
+
   it("forwards workspace/branch/PR metadata and file handlers to renderChatPane", () => {
     const seenArgs: Parameters<RenderChatPane>[0][] = [];
     const onOpenChatFile = vi.fn();

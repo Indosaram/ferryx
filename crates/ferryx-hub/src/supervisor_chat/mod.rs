@@ -83,8 +83,8 @@ pub struct SupervisorThread {
 
 /// Input to create a supervisor chat thread (or delegated child thread).
 pub use ferryx_hub_proto::supervisor_chat::{
-    AttachmentRef, CreateThreadInput, SendTurnInput, ThreadListQuery, TurnAttachment,
-    MAX_TURN_IMAGES, MAX_TURN_IMAGE_BYTES, SEND_TURN_BODY_MAX,
+    CreateThreadInput, SendTurnInput, ThreadListQuery, TurnAttachment, MAX_TURN_IMAGES,
+    MAX_TURN_IMAGE_BYTES, SEND_TURN_BODY_MAX,
 };
 
 /// One persisted turn in a supervisor chat thread.
@@ -135,8 +135,6 @@ pub struct ThreadDetail {
     pub turns: Vec<SupervisorTurn>,
     pub children: Vec<FoldedChildSummary>,
 }
-
-// `SendTurnInput`, `AttachmentRef`, `TurnAttachment`, and body-size constants are re-exported above.
 
 fn invalid(message: String) -> RequestFailure {
     RequestFailure::new("INVALID_REQUEST", message)
@@ -776,6 +774,9 @@ async fn load_prior_turns(
         .collect())
 }
 
+const HISTORY_OPEN: &str = "[PRIOR_CONVERSATION_HISTORY]\n";
+const HISTORY_CLOSE: &str = "[/PRIOR_CONVERSATION_HISTORY]";
+
 fn format_turn_context(
     memories: &[SyncedMemory],
     prior_history: &[SanitizedTurn],
@@ -791,11 +792,11 @@ fn format_turn_context(
         sections.push(buf);
     }
     if !prior_history.is_empty() {
-        let mut buf = String::from("[PRIOR_CONVERSATION_HISTORY]\n");
+        let mut buf = String::from(HISTORY_OPEN);
         for turn in prior_history {
             buf.push_str(&format!("{}: {}\n", turn.role, turn.content));
         }
-        buf.push_str("[/PRIOR_CONVERSATION_HISTORY]");
+        buf.push_str(HISTORY_CLOSE);
         sections.push(buf);
     }
     if let Some(ctx) = extra.map(str::trim).filter(|s| !s.is_empty()) {
@@ -806,6 +807,39 @@ fn format_turn_context(
     } else {
         Some(sections.join("\n\n"))
     }
+}
+
+/// A turn's context ([`format_turn_context`]) cut to `max_bytes` for a harness that takes its
+/// prompt as an argument: the oldest prior turns go first, then what does not fit at the end.
+pub(crate) fn bounded_turn_context(context: &str, max_bytes: usize) -> String {
+    let mut out = context.to_owned();
+    let excess = out.len().saturating_sub(max_bytes);
+    if excess == 0 {
+        return out;
+    }
+    if let Some(open) = out.find(HISTORY_OPEN) {
+        let start = open + HISTORY_OPEN.len();
+        let end = out
+            .rfind(HISTORY_CLOSE)
+            .filter(|end| *end >= start)
+            .unwrap_or(out.len());
+        let mut cut = (start + excess).min(end);
+        while !out.is_char_boundary(cut) {
+            cut += 1;
+        }
+        // From the next whole turn on; the newest turn alone may be too long, and keeps its tail.
+        let next_turn = (cut..end).find(|&at| {
+            out.as_bytes()[at - 1] == b'\n'
+                && (out[at..].starts_with("user: ") || out[at..].starts_with("assistant: "))
+        });
+        out.drain(start..next_turn.unwrap_or(cut));
+    }
+    let mut len = max_bytes.min(out.len());
+    while !out.is_char_boundary(len) {
+        len -= 1;
+    }
+    out.truncate(len);
+    out
 }
 
 /// Sends a user prompt into a supervisor chat thread, on the lease holder only:
@@ -2880,6 +2914,33 @@ mod tests {
         assert_eq!(sliced.len(), 24);
         assert_eq!(sliced[0].role, "user");
         assert_eq!(sliced[0].content, "u6");
+    }
+
+    #[test]
+    fn a_bounded_turn_context_drops_the_oldest_turns_first() {
+        let turn = |role: &str, content: &str| SanitizedTurn {
+            role: role.to_owned(),
+            content: content.to_owned(),
+        };
+        let old = "가".repeat(100);
+        let history = [
+            turn("user", &old),
+            turn("assistant", "two"),
+            turn("user", "three"),
+        ];
+        let full = format_turn_context(&[], &history, Some("extra")).unwrap();
+        assert_eq!(bounded_turn_context(&full, full.len()), full);
+
+        let kept = format_turn_context(&[], &history[1..], Some("extra")).unwrap();
+        assert_eq!(bounded_turn_context(&full, full.len() - 1), kept);
+        // One turn longer than the limit keeps its end, cut between characters.
+        let single = format_turn_context(&[], &history[..1], None).unwrap();
+        let cut = bounded_turn_context(&single, single.len() - 100);
+        assert!(cut.starts_with(HISTORY_OPEN), "{cut}");
+        assert!(cut.ends_with(&format!("가\n{HISTORY_CLOSE}")), "{cut}");
+        assert!(cut.len() <= single.len() - 100);
+        // Without any history the end is cut.
+        assert_eq!(bounded_turn_context("한글", 4), "한");
     }
 
     #[test]

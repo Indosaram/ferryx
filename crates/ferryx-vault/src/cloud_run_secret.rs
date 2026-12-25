@@ -35,8 +35,9 @@ pub const HOST_TAG_PREFIX: &str = "cloud-run-host:";
 pub struct RunSecretRequest {
     /// Item id or exact title.
     pub item: String,
-    /// Host patterns the value will be bound to (`api.example.com`, `*.example.com`).
-    pub hosts: Vec<String>,
+    /// Upstreams the value will be bound to, shown to the owner in the prompt
+    /// (`https://api.example.com:443`, `http://*.example.com:80`). An older CLI sends bare hosts.
+    pub targets: Vec<String>,
     /// How the value is injected, shown to the owner in the prompt.
     pub injection: String,
     /// Longest lifetime the run wants; the policy may shorten it.
@@ -88,7 +89,7 @@ pub fn resolve_with_presence(
     policy_toml: &str,
     request: &RunSecretRequest,
 ) -> Result<RunSecret, CloudSecretsError> {
-    if request.hosts.is_empty() {
+    if request.targets.is_empty() {
         return Err(refused("no host was named for the item"));
     }
     presence
@@ -97,7 +98,7 @@ pub fn resolve_with_presence(
                 "let a cloud run use vault item \"{}\" as {} for {}",
                 request.item,
                 request.injection,
-                request.hosts.join(", ")
+                request.targets.join(", ")
             ),
             DEFAULT_PRESENCE_TIMEOUT,
         )
@@ -138,7 +139,8 @@ pub fn resolve_with_presence(
             "the vault policy does not allow principal {CLOUD_RUN_PRINCIPAL} to use this item over http"
         )));
     };
-    for host in &request.hosts {
+    for target in &request.targets {
+        let host = origin_host(target);
         if !item_names_host(&summary, host) {
             return Err(refused(&format!(
                 "the item does not name {host}: set its origin, or add the tag {HOST_TAG_PREFIX}{host}"
@@ -192,6 +194,7 @@ mod tests {
             origin_host("https://api.example.com:8443"),
             "api.example.com"
         );
+        assert_eq!(origin_host("http://*.example.com:80"), "*.example.com");
         assert_eq!(origin_host("api.example.com"), "api.example.com");
     }
 
@@ -215,10 +218,10 @@ item = "*"
 purpose = "http"
 "#;
 
-        fn request(hosts: &[&str]) -> RunSecretRequest {
+        fn request(targets: &[&str]) -> RunSecretRequest {
             RunSecretRequest {
                 item: "Example API".into(),
-                hosts: hosts.iter().map(|host| (*host).to_owned()).collect(),
+                targets: targets.iter().map(|at| (*at).to_owned()).collect(),
                 injection: "header Authorization".into(),
                 ttl: Duration::from_secs(3_600),
             }
@@ -262,7 +265,7 @@ purpose = "http"
             let found = attempt(
                 Ok(PresenceMethod::Scripted),
                 ALLOW,
-                &request(&["api.example.com", "files.example.com"]),
+                &request(&["api.example.com", "https://files.example.com:8443"]),
             )
             .await
             .expect("resolved");

@@ -1,8 +1,9 @@
 import { useMemo, useRef, useState } from "react";
 import { FileUp, Image as ImageIcon, Upload, X } from "lucide-react";
+import { toast } from "sonner";
 
 import type { ThemeDocumentV1, ThemeValidationError } from "../../lib/themeDocument";
-import { RESERVED_THEME_IDS, resolveDocumentRoles } from "../../lib/themePalettes";
+import { RESERVED_THEME_IDS, resolveDocumentRoles, withInstalledThemeId } from "../../lib/themePalettes";
 import { pairVsCodeThemes, parseAnyThemeImport } from "../../lib/vscodeThemeImport";
 import { getPublishedEnvironmentThemes } from "../../lib/appearanceSettings";
 import { isSupportedBackgroundFile, saveThemeBackground } from "../../lib/themeBackgroundStore";
@@ -13,7 +14,7 @@ import { ThemePreviewCircles } from "./ThemePreviewCircles";
 export type ThemeImportDialogProps = {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  existingIds: ReadonlySet<string>;
+  installedThemes: ReadonlyArray<Pick<ThemeDocumentV1, "id" | "name">>;
   onImport: (doc: ThemeDocumentV1) => void;
 };
 
@@ -24,7 +25,7 @@ const MAX_THEME_FILE_BYTES = 256 * 1024;
 export function ThemeImportDialog({
   open,
   onOpenChange,
-  existingIds,
+  installedThemes,
   onImport,
 }: ThemeImportDialogProps) {
   const [text, setText] = useState("");
@@ -36,14 +37,16 @@ export function ThemeImportDialog({
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const parsed = useMemo(() => {
-    if (pairedDoc) return { ok: true as const, doc: pairedDoc, format: "vscode" as const };
+    // A theme installed under the id an earlier version derived from its name is still the same theme.
+    if (pairedDoc) return { ok: true as const, doc: withInstalledThemeId(pairedDoc, installedThemes), format: "vscode" as const };
     if (!text.trim()) return null;
     const baseName = fileName?.replace(/\.(?:ferryx-theme\.json|t3-theme\.json|jsonc|json)$/i, "");
-    return parseAnyThemeImport(text, baseName);
-  }, [fileName, pairedDoc, text]);
+    const result = parseAnyThemeImport(text, baseName);
+    return result.ok ? { ...result, doc: withInstalledThemeId(result.doc, installedThemes) } : result;
+  }, [fileName, installedThemes, pairedDoc, text]);
 
   const protectedIds = new Set([...RESERVED_THEME_IDS, ...getPublishedEnvironmentThemes().map((theme) => theme.doc.id)]);
-  const hasCollision = (id: string) => existingIds.has(id) || protectedIds.has(id);
+  const hasCollision = (id: string) => installedThemes.some((theme) => theme.id === id) || protectedIds.has(id);
   const conflict = parsed?.ok && hasCollision(parsed.doc.id);
 
   async function readFiles(fileList: FileList | File[]) {
@@ -96,9 +99,15 @@ export function ThemeImportDialog({
       docs.push(res.doc);
     }
     const paired = pairVsCodeThemes(docs);
-    setPairedDoc(paired[0] ?? null);
-    setFileName(jsonFiles.map((f) => f.name).join(" + "));
     setText("");
+    if (paired.length > 1) {
+      setPairedDoc(null);
+      setFileName(undefined);
+      setFileError("Choose one theme, or one matching light and dark pair.");
+      return;
+    }
+    setPairedDoc(paired[0]);
+    setFileName(jsonFiles.map((f) => f.name).join(" + "));
   }
 
   function handleConfirm(mode: "replace" | "keep-both") {
@@ -118,6 +127,9 @@ export function ThemeImportDialog({
       void saveThemeBackground(doc.id, backgroundFile.file, {
         fileName: backgroundFile.file.name,
         mimeType: backgroundFile.mimeType,
+      }).then((result) => {
+        // The dialog is closed by now.
+        if (!result.ok) toast.error(`Imported ${doc.name}, but there was a problem with its wallpaper: ${result.message}`);
       });
     }
     onImport(doc);
@@ -212,6 +224,7 @@ export function ThemeImportDialog({
             value={text}
             onChange={(event) => {
               setPairedDoc(null);
+              setFileError(null);
               setText(event.target.value);
             }}
             placeholder={'{\n  "name": "Nightfall",\n  "appearance": "dark",\n  "canvas": "rgb(26 27 38)",\n  "accent": "rgb(122 162 247)"\n}'}

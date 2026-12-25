@@ -1043,12 +1043,29 @@ pub(crate) struct MachineController {
     pub disconnected: Arc<Mutex<Option<tokio::time::Instant>>>,
 }
 
+/// The size a session returns to when a remote viewer leaves.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DesktopGeometry {
+    cols: u16,
+    rows: u16,
+    /// The size a remote device spawned the session at; no desktop has sized it.
+    remote_spawn: bool,
+}
+
 /// Who sets a session's PTY size when the desktop and a paired remote view it at different sizes.
 /// The side that last typed drives; the other renders at the driver's size.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SizeDriver {
     Desktop,
-    Remote { device: String, generation: u64 },
+    Remote {
+        device: String,
+        generation: u64,
+    },
+    /// This device drove until its socket closed. The desktop size applies, and the device gets
+    /// its size back if it reconnects before anyone else types.
+    Released {
+        device: String,
+    },
 }
 
 /// Replies a terminal emulator writes on its own (cursor position, device attributes, colour and
@@ -1264,7 +1281,7 @@ pub struct DaemonSessionService {
     pub(super) paired_hosts: Mutex<Option<crate::paired_host::service::PairedHostService>>,
     pub(super) session_metadata: Arc<RwLock<SessionMetaTable>>,
     pub(super) provider_session_claims: Arc<Mutex<HashMap<ProviderSessionClaimKey, String>>>,
-    pub(super) desktop_geometries: Arc<Mutex<HashMap<String, (u16, u16)>>>,
+    pub(super) desktop_geometries: Arc<Mutex<HashMap<String, DesktopGeometry>>>,
     pub(super) size_drivers: Arc<Mutex<HashMap<String, SizeDriver>>>,
     /// Layout documents per workspace and worktree. Nothing is written to disk: the desktop
     /// republishes on start, so a fresh daemon serves every bucket at revision 0 again. LRU
@@ -1947,13 +1964,21 @@ impl DaemonSessionService {
         if cols == 0 || rows == 0 {
             return;
         }
-        self.desktop_geometries
-            .lock()
-            .insert(session_id.to_string(), (cols, rows));
+        self.desktop_geometries.lock().insert(
+            session_id.to_string(),
+            DesktopGeometry {
+                cols,
+                rows,
+                remote_spawn: false,
+            },
+        );
     }
 
     pub fn desktop_geometry(&self, session_id: &str) -> Option<(u16, u16)> {
-        self.desktop_geometries.lock().get(session_id).copied()
+        self.desktop_geometries
+            .lock()
+            .get(session_id)
+            .map(|geometry| (geometry.cols, geometry.rows))
     }
 
     /// A desktop resize applies unless a paired remote typed into the session more recently.
@@ -1964,13 +1989,18 @@ impl DaemonSessionService {
         )
     }
 
-    /// Desktop input takes the size back. Returns the desktop geometry to restore when a remote held it.
+    /// Desktop input takes the size back. Returns the desktop geometry to restore when a
+    /// remote held it, or had it last: a viewer whose socket another device replaced leaves the
+    /// PTY at its own size.
     pub fn claim_desktop_size(&self, session_id: &str) -> Option<(u16, u16)> {
         let previous = self
             .size_drivers
             .lock()
             .insert(session_id.to_string(), SizeDriver::Desktop);
-        if matches!(previous, Some(SizeDriver::Remote { .. })) {
+        if matches!(
+            previous,
+            Some(SizeDriver::Remote { .. } | SizeDriver::Released { .. })
+        ) {
             self.desktop_geometry(session_id)
         } else {
             None
@@ -1991,22 +2021,22 @@ impl DaemonSessionService {
         true
     }
 
-    /// A remote resize applies when that socket drives, or when no one has claimed a session
-    /// that no desktop window sized (a headless or remote-only session).
-    pub fn remote_drives_size(&self, session_id: &str, device: &str, generation: u64) -> bool {
+    /// Whether a reconnecting device gets the size it remembered: it typed last, or no desktop
+    /// sized the session or typed into it since a remote device spawned it.
+    pub fn remote_may_resume_size(&self, session_id: &str, device: &str) -> bool {
         let driver = self.size_drivers.lock().get(session_id).cloned();
-        match driver {
-            Some(SizeDriver::Remote {
-                device: d,
-                generation: g,
-            }) => d == device && g == generation,
-            Some(SizeDriver::Desktop) => false,
-            None => self.desktop_geometry(session_id).is_none(),
-        }
+        let typed_last = matches!(
+            &driver,
+            Some(SizeDriver::Remote { device: d, .. } | SizeDriver::Released { device: d })
+                if d == device
+        );
+        let desktop_typed = driver == Some(SizeDriver::Desktop);
+        let geometry = self.desktop_geometries.lock().get(session_id).copied();
+        typed_last || geometry.is_none_or(|size| size.remote_spawn && !desktop_typed)
     }
 
-    /// A closing remote socket hands the size back to the desktop. True when it was the driver,
-    /// so the caller restores the desktop geometry.
+    /// A closing remote socket hands the size back to the desktop until its device returns.
+    /// True when it was the driver.
     pub fn release_remote_size(&self, session_id: &str, device: &str, generation: u64) -> bool {
         let mut drivers = self.size_drivers.lock();
         let held = matches!(
@@ -2014,7 +2044,12 @@ impl DaemonSessionService {
             Some(SizeDriver::Remote { device: d, generation: g }) if d == device && *g == generation
         );
         if held {
-            drivers.insert(session_id.to_string(), SizeDriver::Desktop);
+            drivers.insert(
+                session_id.to_string(),
+                SizeDriver::Released {
+                    device: device.to_string(),
+                },
+            );
         }
         held
     }
@@ -2077,7 +2112,7 @@ impl DaemonSessionService {
                 });
             }
         }
-        for state in self.agent_states.retained() {
+        for state in self.agent_states.continue_sources() {
             let same_id = state
                 .provider_session
                 .as_ref()
@@ -2298,9 +2333,29 @@ impl DaemonSessionService {
         self.agent_states.current(session_id)?.provider_session
     }
 
+    /// The conversation this session's agent was started with, when that is all this daemon knows
+    /// (`AgentStateHub::launch_argv_session`). It only picks what to show.
+    pub(crate) fn session_launch_provider_session(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::daemon::protocol::AgentProviderSession> {
+        self.agent_states.launch_argv_session(session_id)
+    }
+
+    /// The conversation to show for this session: the agent's own, else the one it was started
+    /// with.
+    pub(crate) fn session_shown_provider_session(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::daemon::protocol::AgentProviderSession> {
+        self.session_provider_session(session_id)
+            .or_else(|| self.session_launch_provider_session(session_id))
+    }
+
     /// Fill the labels an inventory listing reads live and never journals: the screen's OSC
     /// title where the record has none, the agent or program in the pane's foreground, and an
-    /// agent conversation's first prompt. Every source that cannot answer leaves its field empty,
+    /// agent conversation's first prompt, plus the conversation it was started with where the
+    /// record names none. Every source that cannot answer leaves its field empty,
     /// so a client falls back exactly as it does for an older host. One process listing serves the
     /// pass.
     pub(crate) fn label_inventory_sessions(
@@ -2310,6 +2365,9 @@ impl DaemonSessionService {
         let mut listing: Option<Option<crate::terminal::foreground::ProcessSnapshot>> = None;
         for session in sessions.iter_mut().filter(|session| session.running) {
             let id = session.target.session_id.clone();
+            if session.provider_session.is_none() {
+                session.launch_provider_session = self.session_launch_provider_session(&id);
+            }
             if session.title.is_none() {
                 session.title = self
                     .terminal_service
@@ -2342,6 +2400,21 @@ impl DaemonSessionService {
         }
     }
 
+    /// The conversation whose first prompt titles this row: the one the row names, else the one
+    /// shown for the session. The hub's copy of the row's own conversation may add its transcript.
+    fn thread_title_provider(
+        &self,
+        session: &crate::remote::machine_protocol::Session,
+    ) -> Option<crate::daemon::protocol::AgentProviderSession> {
+        let shown = self.session_shown_provider_session(&session.target.session_id);
+        match &session.provider_session {
+            Some(named) if shown.as_ref().is_none_or(|shown| shown.id != named.id) => {
+                Some(named.clone())
+            }
+            _ => shown,
+        }
+    }
+
     /// The first prompt of the conversation `agent` holds in this pane, read from the same store
     /// the reference-chat history route resolves. A conversation's first prompt never changes, so
     /// a found title is kept per provider session and the store is read once.
@@ -2352,7 +2425,7 @@ impl DaemonSessionService {
     ) -> Option<String> {
         static TITLES: std::sync::OnceLock<Mutex<HashMap<(String, String), String>>> =
             std::sync::OnceLock::new();
-        let provider = self.session_provider_session(&session.target.session_id)?;
+        let provider = self.thread_title_provider(session)?;
         let key = (agent.to_owned(), provider.id.clone());
         let titles = TITLES.get_or_init(Default::default);
         if let Some(title) = titles.lock().get(&key) {
@@ -2741,6 +2814,7 @@ impl DaemonSessionService {
                     .and_then(|live| live.remote_pid),
                 thread_title: None,
                 foreground: None,
+                launch_provider_session: None,
             });
         }
 
@@ -2772,6 +2846,7 @@ impl DaemonSessionService {
                 pid: details.pid,
                 thread_title: None,
                 foreground: None,
+                launch_provider_session: None,
             });
         }
 
@@ -2869,6 +2944,7 @@ impl DaemonSessionService {
                     pid: None,
                     thread_title: None,
                     foreground: None,
+                    launch_provider_session: None,
                 });
             }
         };
@@ -2893,6 +2969,7 @@ impl DaemonSessionService {
             pid: pty.pid().map(crate::ssh::bridge::RemotePid),
             thread_title: None,
             foreground: None,
+            launch_provider_session: None,
         })
     }
 
@@ -5343,7 +5420,7 @@ impl DaemonSessionService {
                             });
                         }
                     }
-                    for state in agent_states.retained() {
+                    for state in agent_states.continue_sources() {
                         let same_id = state
                             .provider_session
                             .as_ref()
@@ -5569,6 +5646,7 @@ impl DaemonSessionService {
                             pid: None,
                             thread_title: None,
                             foreground: None,
+                            launch_provider_session: None,
                         },
                         exit: None,
                         agent_stamps: None,
@@ -5623,12 +5701,17 @@ impl DaemonSessionService {
                 let handover_manager = handover_manager.clone();
                 let terminal_service = Arc::clone(&terminal_service);
                 let exited_pty = terminal_service.get_session(&session_id);
+                let (spawn_cols, spawn_rows) = exited_pty
+                    .as_ref()
+                    .map(|pty| pty.get_size())
+                    .unwrap_or((cols, rows));
                 desktop_geometries.lock().insert(
                     session_id.clone(),
-                    exited_pty
-                        .as_ref()
-                        .map(|pty| pty.get_size())
-                        .unwrap_or((cols, rows)),
+                    DesktopGeometry {
+                        cols: spawn_cols,
+                        rows: spawn_rows,
+                        remote_spawn: machine.is_some(),
+                    },
                 );
                 let lifecycle_workspaces = workspace_service.clone();
                 let durable_exit = durable.clone();

@@ -4,18 +4,28 @@ export type RemoteInput =
   | { command: "keypress"; key: string; repeat: number }
   | { command: "scroll"; u: number; v: number; deltaX: number; deltaY: number };
 
-/** The host accepts 20 commands a second; this leaves room for clicks and navigation. */
+/** The host accepts 20 commands a second; this leaves room for navigation. */
 const MIN_INTERVAL_MS = 60;
 
-function merge(last: RemoteInput | undefined, next: RemoteInput): RemoteInput | null {
-  if (last?.command === "insertText" && next.command === "insertText") return { ...last, text: last.text + next.text };
-  if (last?.command === "keypress" && next.command === "keypress" && last.key === next.key) {
+function merge(last: RemoteInput, next: RemoteInput): RemoteInput | null {
+  if (last.command === "insertText" && next.command === "insertText") return { ...last, text: last.text + next.text };
+  if (last.command === "keypress" && next.command === "keypress" && last.key === next.key) {
     return { ...last, repeat: last.repeat + next.repeat };
   }
-  if (last?.command === "scroll" && next.command === "scroll") {
+  if (last.command === "scroll" && next.command === "scroll") {
     return { ...next, deltaX: last.deltaX + next.deltaX, deltaY: last.deltaY + next.deltaY };
   }
   return null;
+}
+
+type QueueEntry =
+  | { input: RemoteInput }
+  | { task: () => Promise<unknown>; resolve: () => void; reject: (error: unknown) => void };
+
+export interface RemoteInputQueue {
+  push: (input: RemoteInput) => void;
+  /** Runs `task` after everything queued before it and before anything queued later. */
+  run: (task: () => Promise<unknown>) => Promise<void>;
 }
 
 /**
@@ -25,27 +35,39 @@ function merge(last: RemoteInput | undefined, next: RemoteInput): RemoteInput | 
 export function createRemoteInputQueue(
   send: (input: RemoteInput) => Promise<unknown>,
   onError: (error: unknown) => void,
-): (input: RemoteInput) => void {
-  let pending: RemoteInput[] = [];
+): RemoteInputQueue {
+  let pending: QueueEntry[] = [];
   let running = false;
   const drain = async () => {
     running = true;
+    let current: QueueEntry | undefined;
     try {
-      for (let next = pending.shift(); next; next = pending.shift()) {
-        await Promise.all([send(next), new Promise((resolve) => setTimeout(resolve, MIN_INTERVAL_MS))]);
+      for (current = pending.shift(); current; current = pending.shift()) {
+        const sent = "task" in current ? current.task().then(current.resolve) : send(current.input);
+        await Promise.all([sent, new Promise((resolve) => setTimeout(resolve, MIN_INTERVAL_MS))]);
       }
     } catch (error) {
-      // Typing on after a lost character would land in the wrong place.
+      // Typing on after a lost character or a failed click would land in the wrong place.
+      const dropped = pending;
       pending = [];
-      onError(error);
+      if (current && "task" in current) current.reject(error);
+      else onError(error);
+      for (const entry of dropped) if ("task" in entry) entry.reject(error);
     } finally {
       running = false;
     }
   };
-  return (input) => {
-    const merged = merge(pending[pending.length - 1], input);
-    if (merged) pending[pending.length - 1] = merged;
-    else pending.push(input);
+  const enqueue = (entry: QueueEntry) => {
+    pending.push(entry);
     if (!running) void drain();
+  };
+  return {
+    push: (input) => {
+      const last = pending[pending.length - 1];
+      const merged = last && "input" in last ? merge(last.input, input) : null;
+      if (merged) pending[pending.length - 1] = { input: merged };
+      else enqueue({ input });
+    },
+    run: (task) => new Promise((resolve, reject) => enqueue({ task, resolve, reject })),
   };
 }

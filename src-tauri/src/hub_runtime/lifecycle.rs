@@ -477,10 +477,7 @@ pub(super) async fn boot_hub(
         active_bot,
         BotRuntimeEntry {
             scope: bot_scope,
-            generation: Arc::clone(&running),
             http_router: None,
-            lease_handle: lease_handle(),
-            checkpoint: crate::supervisor_checkpoint::shared().local(),
         },
     );
     // The lease client sends the start with every grant, so the follower hears of this one.

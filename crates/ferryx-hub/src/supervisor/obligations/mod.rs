@@ -349,7 +349,7 @@ pub async fn open_owner_request(
 pub async fn open_and_arm(pool: &SqlitePool, request: &OwnerRequest<'_>) -> OpenRequest {
     let mut open = OpenRequest::hold(pool, request.adapter, request.source_message_id);
     match open_armed(pool, request).await {
-        Ok(resumed) => open.set_recorded(resumed),
+        Ok(()) => open.set_recorded(),
         Err(error) => {
             tracing::error!(%error, adapter = request.adapter, "owner answer obligation was not recorded");
         }
@@ -357,7 +357,7 @@ pub async fn open_and_arm(pool: &SqlitePool, request: &OwnerRequest<'_>) -> Open
     open
 }
 
-async fn open_armed(pool: &SqlitePool, request: &OwnerRequest<'_>) -> crate::error::Result<bool> {
+async fn open_armed(pool: &SqlitePool, request: &OwnerRequest<'_>) -> crate::error::Result<()> {
     let id = open_owner_request(pool, request).await?;
     let attempts: i64 =
         sqlx::query_scalar("SELECT attempts FROM owner_answer_obligations WHERE id = ?")
@@ -366,7 +366,7 @@ async fn open_armed(pool: &SqlitePool, request: &OwnerRequest<'_>) -> crate::err
             .await?;
     // The owner already heard about a request that runs again.
     if attempts > 0 {
-        return Ok(true);
+        return Ok(());
     }
     let pool = pool.clone();
     crate::running_bot::spawn(async move {
@@ -375,7 +375,7 @@ async fn open_armed(pool: &SqlitePool, request: &OwnerRequest<'_>) -> crate::err
             tracing::error!(obligation_id = id, %error, "owner answer obligation timer failed");
         }
     });
-    Ok(false)
+    Ok(())
 }
 
 pub async fn update_status(
@@ -709,8 +709,9 @@ fn chat_session(ob: &Obligation) -> Option<crate::chat::session::SessionKey> {
 }
 
 /// Posts every obligation's holding and progress lines where its request came from: a Slack
-/// thread, a Discord channel or thread, a Telegram chat (through the outbox, so a failed post is
-/// retried), or the app transcript for every panel surface.
+/// thread, a Discord channel or thread, a Telegram chat, or the app transcript for every panel
+/// surface. A chat line that is not posted at once is dropped, never retried: a later "still
+/// thinking" could follow the answer it stood in for. The next slot posts a current line.
 #[derive(Clone)]
 pub struct OwnerChatNotifier(pub SqlitePool);
 
@@ -722,9 +723,24 @@ impl ObligationNotifier for OwnerChatNotifier {
                 let Some(session) = chat_session(ob) else {
                     return Ok(false);
                 };
-                Ok(crate::chat::reply::queue_and_post(&self.0, &session, text)
-                    .await?
-                    .is_some())
+                let mut conn = self.0.acquire().await?;
+                let id = crate::chat::reply::enqueue(&mut conn, &session, text, true).await?;
+                drop(conn);
+                if crate::chat::reply::post_queued(&self.0, id, &session)
+                    .await
+                    .is_none()
+                {
+                    sqlx::query(
+                        "UPDATE chat_outbox SET cancelled_at = ?
+                          WHERE id = ? AND delivered_at IS NULL AND cancelled_at IS NULL
+                            AND send_uncertain_at IS NULL AND send_claim IS NULL",
+                    )
+                    .bind(Utc::now().to_rfc3339())
+                    .bind(id)
+                    .execute(&self.0)
+                    .await?;
+                }
+                Ok(true)
             }
             _ => {
                 AppTranscriptNotifier(self.0.clone())

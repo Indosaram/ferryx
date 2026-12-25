@@ -1,6 +1,5 @@
 // External mood store keyed by supervisorId, updated from live ChatEvents and decision counts.
-// Consumers subscribe via `useSyncExternalStore`, and polling fallbacks gate on `hasActiveWorkingBots()`
-// so idle supervisors do zero background polling.
+// Consumers subscribe via `useSyncExternalStore`.
 import { useSyncExternalStore } from "react";
 
 import type { ActivityState, ChatEvent } from "./supervisorChatTypes";
@@ -14,6 +13,9 @@ interface MoodRecord {
   activeToolCallIds: Set<string>;
   isStreaming: boolean;
   settledDone: boolean;
+  /** The turn last seen streaming; a failed turn's end names only its request. */
+  liveTurn: { readonly requestId: string; readonly turnId: string } | null;
+  settledTurnIds: Set<string>;
 }
 
 function emptyRecord(): MoodRecord {
@@ -24,7 +26,16 @@ function emptyRecord(): MoodRecord {
     activeToolCallIds: new Set(),
     isStreaming: false,
     settledDone: false,
+    liveTurn: null,
+    settledTurnIds: new Set(),
   };
+}
+
+function settleTurns(record: MoodRecord, ...turnIds: readonly (string | undefined)[]): void {
+  if (record.settledTurnIds.size >= 64) record.settledTurnIds.clear();
+  for (const turnId of turnIds) {
+    if (turnId) record.settledTurnIds.add(turnId);
+  }
 }
 
 function deriveMood(record: MoodRecord | undefined): SupervisorMood {
@@ -80,6 +91,12 @@ export function observeSupervisorChatEvent(supervisorId: string, event: ChatEven
   if (!supervisorId) return;
   const rec = getOrCreate(supervisorId);
 
+  // A frame of a turn that is over must not show the supervisor busy again.
+  if (event.kind === "turnDelta" || event.kind === "toolCallUpdated" || event.kind === "activityChanged") {
+    if (rec.settledTurnIds.has(event.turnId)) return;
+    if (event.kind !== "activityChanged") rec.liveTurn = { requestId: event.requestId, turnId: event.turnId };
+  }
+
   switch (event.kind) {
     case "turnDelta":
       rec.isStreaming = true;
@@ -109,6 +126,7 @@ export function observeSupervisorChatEvent(supervisorId: string, event: ChatEven
       }
       break;
     case "turnAssistant":
+      settleTurns(rec, event.turnId);
       rec.isStreaming = false;
       rec.activityState = "idle";
       rec.activeToolCallIds.clear();
@@ -116,6 +134,12 @@ export function observeSupervisorChatEvent(supervisorId: string, event: ChatEven
       break;
     case "turnError":
     case "turnCancelled":
+      settleTurns(
+        rec,
+        event.turnId,
+        event.kind === "turnCancelled" ? event.assistantTurnId : undefined,
+        event.requestId && rec.liveTurn?.requestId === event.requestId ? rec.liveTurn.turnId : undefined,
+      );
       rec.isStreaming = false;
       rec.activityState = "idle";
       rec.activeToolCallIds.clear();
@@ -147,14 +171,6 @@ export function setSupervisorDecisions(
   recomputeAndEmit(supervisorId);
 }
 
-/** Clear a settled `done` mood back to `idle` (e.g. after viewing the reply). */
-export function clearSupervisorDone(supervisorId: string): void {
-  const rec = records.get(supervisorId);
-  if (!rec || !rec.settledDone) return;
-  rec.settledDone = false;
-  recomputeAndEmit(supervisorId);
-}
-
 /** Reset stale live streaming/tool activity back to idle (e.g. after a reconnect snapshot confirms idle). */
 export function resetSupervisorStreaming(supervisorId: string): void {
   const rec = records.get(supervisorId);
@@ -183,20 +199,6 @@ export function useSupervisorMood(supervisorId: string): SupervisorMood {
     () => getSupervisorMood(supervisorId),
     () => "idle",
   );
-}
-
-/**
- * True when at least one tracked supervisor is actively working, thinking, or blocked on a decision.
- * Fallback pollers call this to ensure 0 idle polling when every supervisor is idle or settled.
- */
-export function hasActiveWorkingBots(): boolean {
-  for (const id of records.keys()) {
-    const mood = getSupervisorMood(id);
-    if (mood === "working" || mood === "thinking" || mood === "blocked") {
-      return true;
-    }
-  }
-  return false;
 }
 
 /** Reset all tracked moods (for unit tests). */

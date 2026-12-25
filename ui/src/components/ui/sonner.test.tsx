@@ -262,4 +262,25 @@ describe("sonner Toaster and useToastTheme", () => {
     });
     expect(clearAll).toHaveAttribute("data-native-browser-occlusion", "rect");
   });
+
+  it("marks the toaster while a toast that never times out is up", async () => {
+    const { container } = render(<Toaster />);
+    const wrapper = container.querySelector(".ferryx-toaster")!;
+
+    act(() => {
+      toast.info("Saved", { id: "short", duration: 60_000 });
+    });
+    await waitFor(() => expect(container.querySelector("[data-testid='toast-clear-all']")).not.toBeNull());
+    expect(wrapper).not.toHaveAttribute("data-persistent-toasts");
+
+    act(() => {
+      toast.loading("Downloading update", { id: "progress" });
+    });
+    await waitFor(() => expect(wrapper).toHaveAttribute("data-persistent-toasts", "true"));
+
+    act(() => {
+      toast.success("Update installed", { id: "progress", duration: 60_000 });
+    });
+    await waitFor(() => expect(wrapper).not.toHaveAttribute("data-persistent-toasts"));
+  });
 });

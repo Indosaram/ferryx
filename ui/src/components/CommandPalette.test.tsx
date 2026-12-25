@@ -477,6 +477,58 @@ describe("CommandPalette", () => {
     expect(screen.getByText("Split right with browser")).toBeInTheDocument();
   });
 
+  it("keeps the highlighted item selected when an attention item is inserted above it", () => {
+    const runs = { first: vi.fn(), second: vi.fn(), attention: vi.fn() };
+    const worktreeItems: PaletteItem[] = [
+      { id: "wt:first", kind: "worktree", section: "Worktrees", title: "first", icon: GitBranch, run: runs.first },
+      { id: "wt:second", kind: "worktree", section: "Worktrees", title: "second", icon: GitBranch, run: runs.second },
+    ];
+    const attentionItem: PaletteItem = {
+      id: "att:1",
+      kind: "attention",
+      section: "Needs Attention",
+      title: "agent done",
+      icon: TerminalSquare,
+      run: runs.attention,
+    };
+    const palette = (items: PaletteItem[]) => (
+      <CommandPalette
+        open
+        worktrees={[]}
+        tabs={[]}
+        items={items}
+        onSelectWorktree={vi.fn()}
+        onSelectTab={vi.fn()}
+        onClose={vi.fn()}
+      />
+    );
+    const { rerender } = render(palette(worktreeItems));
+    const input = screen.getByRole("combobox", { name: "Search commands" });
+
+    // The initial highlight stays on its row too, before any arrow key.
+    rerender(palette([attentionItem, ...worktreeItems]));
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(runs.first).toHaveBeenCalledOnce();
+
+    rerender(palette(worktreeItems));
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    rerender(palette([attentionItem, ...worktreeItems]));
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(runs.second).toHaveBeenCalledOnce();
+    expect(runs.attention).not.toHaveBeenCalled();
+
+    // A row that disappears leaves the selection at the same place in the list.
+    rerender(palette([attentionItem, worktreeItems[0]]));
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(runs.first).toHaveBeenCalledTimes(2);
+
+    // A new query starts at its first row.
+    rerender(palette([attentionItem, ...worktreeItems]));
+    fireEvent.change(input, { target: { value: "#" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(runs.attention).toHaveBeenCalledOnce();
+  });
+
   it("drills into item sub-actions via ArrowRight or Mod+., filters them, and pops back on Backspace/Escape", () => {
     const onDelete = vi.fn();
     const onRename = vi.fn();
@@ -639,6 +691,52 @@ describe("CommandPalette", () => {
       expect(browserFocus.focusBrowser).not.toHaveBeenCalled();
     } finally {
       hasFocusSpy.mockRestore();
+    }
+  });
+
+  it("returns focus to the opener after a command that moves none, and leaves it alone after one that does", () => {
+    const composer = document.createElement("textarea");
+    document.body.appendChild(composer);
+    const openPalette = (activeAction: "copy" | "open") => {
+      composer.focus();
+      const view = render(
+        <CommandPalette
+          open
+          worktrees={[]}
+          tabs={[]}
+          items={[{
+            id: "wt:1",
+            kind: "worktree",
+            section: "Worktrees",
+            title: "alpha",
+            icon: GitBranch,
+            subActions: [
+              { id: "copy", title: "Copy path", keepsFocus: true, run: vi.fn() },
+              { id: "open", title: "Open worktree", run: vi.fn() },
+            ],
+          }]}
+          onSelectWorktree={vi.fn()}
+          onSelectTab={vi.fn()}
+          onClose={vi.fn()}
+        />,
+      );
+      fireEvent.keyDown(screen.getByRole("combobox", { name: "Search commands" }), { key: "ArrowRight" });
+      fireEvent.click(document.querySelector(`[data-action-id="${activeAction}"]`)!);
+      view.unmount();
+    };
+    try {
+      openPalette("copy");
+      expect(composer).toHaveFocus();
+      openPalette("open");
+      expect(composer).not.toHaveFocus();
+
+      composer.focus();
+      saveAppearanceSettings({ theme: "dark" });
+      render(<AppearancePalette />);
+      fireEvent.click(document.querySelector('[data-command-id="appearance.cycleTheme"]')!);
+      expect(composer).toHaveFocus();
+    } finally {
+      composer.remove();
     }
   });
 

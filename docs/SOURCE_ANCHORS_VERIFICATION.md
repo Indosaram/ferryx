@@ -15,22 +15,22 @@ Line numbers refer to this worktree's checkout.
 | 3 | The gateway never binds the wildcard address `0.0.0.0` | `src-tauri/src/remote/server.rs:2248` (explicit rationale comment), `:2309` | VERIFIED (see caveat below) |
 | 4 | A custom relay address can be supplied via `FERRYX_RELAY_URL` | `src-tauri/src/daemon/server.rs:1956`, `:2008`; `src-tauri/src/ipc/remote.rs:310` | VERIFIED |
 | 5 | `View`-permission clients can observe output but their input is discarded | `src-tauri/src/remote/server.rs:1484`, `:1857` (`can_control`), guards at `:963`, `:1090`, `:1136` | VERIFIED |
-| 6 | Pairing codes expire after 60 seconds | `src-tauri/src/remote/auth.rs:196` (`PAIRING_EXPIRY = Duration::from_secs(60)`) | VERIFIED |
-| 7 | Pairing failure budget is 5 attempts | `src-tauri/src/remote/auth.rs:197` (`PAIRING_FAILURE_BUDGET: u8 = 5`) | VERIFIED |
-| 8 | Paired devices expire after 30 days idle | `src-tauri/src/remote/auth.rs:199` (`DEVICE_IDLE_EXPIRY_SECS = 30 * 24 * 60 * 60`) | VERIFIED |
+| 6 | An unused machine grant expires after 600 seconds | `src-tauri/src/remote/auth.rs:54` (`pairing_code_lifetime`) | VERIFIED |
+| 7 | Pairing stops after 5 failures from one source or 50 overall | `src-tauri/src/remote/auth.rs:62` (`PAIRING_FAILURE_BUDGET: u32 = 5`), `:65` (`PAIRING_GLOBAL_FAILURE_CEILING: u32 = 50`) | VERIFIED |
+| 8 | Paired devices expire after 30 days idle | `crates/ferryx-foundation/src/remote_paths.rs:259` (`DEVICE_IDLE_EXPIRY_SECS: u64 = 30 * 24 * 60 * 60`) | VERIFIED |
 | 9 | No third-party metrics/telemetry tooling in `src-tauri` or `ui` | Word-boundary search for posthog/mixpanel/amplitude/sentry/datadog/segment over `src-tauri/src` and `ui/src`: no product matches; `src-tauri/Cargo.toml` and `ui/package.json` declare no analytics or telemetry dependency | VERIFIED |
 | 10 | The CLI exposes `remote status` and `remote pair list` but no subcommand to enable network mode | `src-tauri/src/cli.rs:2771` (`Some("status")`), `:2772` (`Some("pair")`); no `"enable"` arm present | VERIFIED |
 | 11 | Lock files are created with mode `0600` and the `O_NOFOLLOW` flag to prevent symlink attacks | `src-tauri/src/daemon/server.rs:547` (`options.mode(0o600)`), `:548` (`custom_flags(libc::O_NOFOLLOW)`); re-asserted at `:556`. Manifest writes use the same pair at `src-tauri/src/daemon/manifest.rs:28` | VERIFIED |
 | 12 | The runtime directory resolves `FERRYX_RUNTIME_DIR` first, else `/tmp/rorca-<UID>` | `src-tauri/src/daemon/server.rs:128` (`std::env::var_os("FERRYX_RUNTIME_DIR")`), second resolver at `:142` | VERIFIED |
 | 13 | The daemon refuses a runtime directory whose mode is not `700` | `src-tauri/src/daemon/server.rs:479` (`if mode != 0o700`), operator-facing message at `:481`; the directory is created `0o700` at `:514` and re-checked at `:525` | VERIFIED |
-| 14 | Pairing PINs are randomly generated 6-digit codes | `src-tauri/src/remote/auth.rs:376` (`gen_range(100_000..=999_999)`), zero-padded at `:377` (`format!("{pin:06}")`) | VERIFIED |
+| 14 | A machine is added with a single-use grant that the account service or an SSH login issues for one client key | `src-tauri/src/remote/auth.rs:646` (`issue_pairing_capability`), reached from `:626` (`register_account_machine_capability`) and `:685` (`issue_ssh_login_grant`); consumed once at `:321` (`take_code`) | VERIFIED |
 | 15 | Direct LAN connections use plain HTTP/WS; TLS is not terminated on the local listener | `src-tauri/src/remote/server.rs:2209`, `:2225` | AUTHORING NODE (PENDING LEAD REVIEW) |
 | 16 | Software update polling checks GitHub releases periodically in desktop builds | `ui/src/App.tsx:261`, `src-tauri/tauri.conf.json:36`, `ui/src/lib/updater.ts:167` | AUTHORING NODE (PENDING LEAD REVIEW) |
 | 17 | Software update checks are skipped when updates are managed externally | `src-tauri/src/ipc/updater.rs:6` (`updater_managed_externally`) | AUTHORING NODE (PENDING LEAD REVIEW) |
 | 18 | Pair CLI command supports list, generate, and approve, not revocation | `src-tauri/src/cli.rs:152` (`PAIR_USAGE`), `:221`, `:240`, `:282` | AUTHORING NODE (PENDING LEAD REVIEW) |
 | 19 | Device revocation is executed through the user interface or API | `src-tauri/src/ipc/remote.rs:354` (`remote_revoke_device`) | AUTHORING NODE (PENDING LEAD REVIEW) |
 | 20 | Persistent session layout is saved to session_state.json on disk | `src-tauri/src/daemon/server.rs:321`, `:322` | AUTHORING NODE (PENDING LEAD REVIEW) |
-| 21 | UI preferences and tokens stay in browser/webview localStorage | `ui/src/App.tsx:2826`, `ui/src/lib/terminalSettings.ts:316`, `ui/src/lib/remoteClient.ts:17` | AUTHORING NODE (PENDING LEAD REVIEW) |
+| 21 | UI preferences and the mobile app's tokens stay in the app webview's localStorage | `ui/src/App.tsx:2826`, `ui/src/lib/terminalSettings.ts:316`, `ui/src/lib/remoteClient.ts:17` | AUTHORING NODE (PENDING LEAD REVIEW) |
 | 22 | Source builds activate native-terminal and require pinned Ghostty submodule | `src-tauri/Cargo.toml:49`, `src-tauri/native_terminal/build_ghostty.rs:6`, `:7` | AUTHORING NODE (PENDING LEAD REVIEW) |
 | 23 | Build without root workspace emits binaries to src-tauri/target/release | `src-tauri/Cargo.toml:175` | AUTHORING NODE (PENDING LEAD REVIEW) |
 | 24 | The readiness signal confirms the bound local listener and precedes gateway restoration | `src-tauri/src/daemon/server.rs:1493`, `:1498`, `src-tauri/src/cli.rs:536` | AUTHORING NODE (PENDING LEAD REVIEW) |
@@ -53,10 +53,10 @@ about the gateway listener and remains accurate. Occurrences in
 
 ## Correction to the authoring node's reported anchors
 
-The authoring node reported the pairing constants at `auth.rs:188-192`. Actual
-definitions are at `auth.rs:196`, `:197`, and `:199`, an 8-line offset. All **values**
-it documented (60 seconds, 5 attempts, 30 days) are correct; only the cited line
-numbers were off. Claims 6-8 above carry the corrected anchors.
+The authoring node reported a 60-second code lifetime, a budget of 5 attempts and a 30-day idle
+expiry. The pairing code has changed since: a machine grant lives 600 seconds, the 5 attempts are
+counted per connection source with a ceiling of 50 overall, and the idle expiry is still 30 days
+but is defined in `ferryx-foundation`. Claims 6-8 above carry the current values and anchors.
 
 ## Claims deliberately excluded
 

@@ -227,6 +227,8 @@ export type BrowserMcpRegistration = {
   supported: boolean;
   state: "enabled" | "disabled" | "user-modified";
   configPath?: string;
+  /** Config file that still holds an entry an older Ferryx wrote; unregistering removes it. */
+  legacyConfigPath?: string;
   errorCode?: string;
   errorMessage?: string;
 };

@@ -143,7 +143,7 @@ export function BrowserSyncGroup() {
 
       {!status.signedIn ? (
         <p data-testid="sync-signed-out" className="text-[13px] text-muted-foreground">
-          Sign in to your Ferryx account (Settings &gt; Remote) to sync this browser across your devices.
+          Sign in to your Ferryx account (Settings &gt; Account) to sync this browser across your devices.
         </p>
       ) : !status.enabled ? (
         <SettingRow title="Turn on sync" description="Name this device so you can tell it apart in the device list.">

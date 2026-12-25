@@ -130,6 +130,21 @@ describe("Maho browser shell parity wiring", () => {
     expect(store.getState().mru[0]).toBe("tab-9");
   });
 
+  it.each(["switcher-next", "switcher-prev"])("leaves the focused second split pane on one %s", async (action) => {
+    const store = seed(2);
+    store.touch("tab-1");
+    store.touch("tab-0");
+    store.openSplit(undefined, "tab-1");
+    store.focusSplitPane("tab-1");
+    render(<Shell store={store} />);
+    await act(async () => {});
+
+    shortcut(action);
+    fireEvent.keyUp(window, { key: "Control" });
+
+    expect(selectFocusedBrowserId(store.getState())).toBe("tab-0");
+  });
+
   it("refreshes cached thumbnails on deactivation and load finish", async () => {
     const store = seed(2);
     store.touch("tab-0");

@@ -236,6 +236,22 @@ describe("deriveSpacePalette", () => {
     expect(surfacesForSkyDark.size).toBe(7);
   });
 
+  it("moves the Space text with the app's contrast setting and keeps it readable", () => {
+    const space = SPACE_PRESET_COLORS[0];
+    const muted = (contrast: number | undefined, activeCustomThemeId: string | null) => {
+      const base = resolveMahoThemeBase({ ...DEFAULT_APPEARANCE_SETTINGS, theme: "dark", activeCustomThemeId, appearanceContrast: contrast }, "dark");
+      const palette = deriveSpacePalette(space, "dark", base);
+      return { ratio: contrastRatio(rgb(palette.mutedForeground), rgb(palette.surface)), palette };
+    };
+    for (const themeId of [null, "grove"]) {
+      expect(muted(180, themeId).ratio).toBeGreaterThan(muted(undefined, themeId).ratio);
+      const low = muted(50, themeId);
+      for (const surface of surfacesOf(low.palette)) {
+        expect(contrastRatio(rgb(low.palette.mutedForeground), rgb(surface))).toBeGreaterThanOrEqual(READABLE_TEXT);
+      }
+    }
+  });
+
   it("does not carry state between calls", () => {
     const before = [...SPACE_PRESET_COLORS];
     deriveSpacePalette("#123456", "dark");

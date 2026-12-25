@@ -3,12 +3,11 @@
 //! The functions without a server argument register `ferryx-vault` ([`VAULT_SERVER`]); the
 //! `*_server` variants take any [`McpServerSpec`] (the browser registers `ferryx-browser`).
 //!
-//! `ferryx-vault` is registered automatically once the vault broker is ready ([`auto_register`])
-//! for every installed agent the user has not opted out of; every other write follows an explicit
-//! user action ([`install`], [`uninstall`], [`uninstall_all`]). Existing config files are always
-//! backed up to `<file>.ferryx-backup-<ts>` before any write, sibling entries (such as `mahord`)
-//! are never modified, and any `ferryx-vault` entry edited by the user is neither overwritten
-//! (`NAME_TAKEN`) nor removed on uninstall.
+//! Every write follows an explicit user action: [`install`], [`uninstall`], [`uninstall_all`], or
+//! [`auto_register`], which registers `ferryx-vault` for every installed agent the user has not
+//! turned off. Existing config files are always backed up to `<file>.ferryx-backup-<ts>` before any
+//! write, sibling entries (such as `mahord`) are never modified, and any `ferryx-vault` entry
+//! edited by the user is neither overwritten (`NAME_TAKEN`) nor removed on uninstall.
 
 mod auto;
 mod cli_runner;
@@ -33,7 +32,10 @@ pub use types::{
 };
 
 use formats::{inspect_text, merge_text, remove_text, EntryStatus};
-use fs::{config_path_for, create_backup, read_existing_utf8, resolve_home, write_atomic};
+use fs::{
+    config_path_for, create_backup, legacy_config_path_for, read_existing_utf8, resolve_home,
+    write_atomic,
+};
 
 /// Registers `ferryx-vault` for `agent` using the resolved stable `ferryx-cli` path.
 pub fn install(
@@ -175,14 +177,41 @@ pub fn uninstall(
     uninstall_server(VAULT_SERVER, agent, home_override)
 }
 
-/// Removes `server` from `agent`'s config only when it has the exact Ferryx-owned shape.
+/// Removes `server` from `agent`'s config only when it has the exact Ferryx-owned shape, and from
+/// the config file an earlier Ferryx build registered it in. `removed` covers both files. Current
+/// agents do not read that old file, so failing to clean it is logged and never fails the call.
 pub fn uninstall_server(
     server: McpServerSpec,
     agent: McpAgent,
     home_override: Option<&Path>,
 ) -> Result<UninstallResult, McpRegisterError> {
     let home = resolve_home(home_override)?;
-    let config_path = config_path_for(agent, &home, home_override.is_some());
+    let isolated = home_override.is_some();
+    let current = uninstall_from(server, agent, config_path_for(agent, &home, isolated));
+    let Some(legacy_path) = legacy_config_path_for(agent, &home, isolated) else {
+        return current;
+    };
+    // Runs even when the current file failed, so one broken file never keeps the other registered.
+    let legacy = uninstall_from(server, agent, legacy_path);
+    let current = current?;
+    match legacy {
+        Ok(legacy) if legacy.removed && !current.removed => Ok(UninstallResult {
+            preserved_user_entry: current.preserved_user_entry,
+            ..legacy
+        }),
+        Ok(_) => Ok(current),
+        Err(error) => {
+            tracing::warn!(%error, "could not remove the MCP entry an older Ferryx registered");
+            Ok(current)
+        }
+    }
+}
+
+fn uninstall_from(
+    server: McpServerSpec,
+    agent: McpAgent,
+    config_path: PathBuf,
+) -> Result<UninstallResult, McpRegisterError> {
     let Some(raw) = read_existing_utf8(&config_path)? else {
         return Ok(UninstallResult {
             agent,
@@ -275,7 +304,7 @@ pub fn uninstall_all_server(
 
 /// Lists registration state (`enabled`, `disabled`, or `user-modified`) for every supported agent,
 /// then one explicit `supported: false` row for every agent Ferryx knows but cannot register.
-/// Each supported row also carries whether the user opted the agent out of automatic registration.
+/// Each supported row also carries whether the user turned the agent off for [`auto_register`].
 pub fn list_registrations(
     home_override: Option<&Path>,
 ) -> Result<Vec<AgentRegistrationStatus>, McpRegisterError> {
@@ -298,7 +327,12 @@ pub fn list_server_registrations(
     let mut out = Vec::with_capacity(McpAgent::ALL.len() + UNSUPPORTED_AGENTS.len());
     for agent in McpAgent::ALL {
         let config_path = config_path_for(agent, &home, isolated);
-        out.push(inspect_agent_status(server, agent, config_path));
+        let mut row = inspect_agent_status(server, agent, config_path);
+        if !row.enabled {
+            row.legacy_config_path = legacy_config_path_for(agent, &home, isolated)
+                .filter(|path| has_owned_entry(server, agent, path));
+        }
+        out.push(row);
     }
     out.extend(
         UNSUPPORTED_AGENTS
@@ -306,6 +340,15 @@ pub fn list_server_registrations(
             .map(|name| AgentRegistrationStatus::unsupported(name)),
     );
     Ok(out)
+}
+
+fn has_owned_entry(server: McpServerSpec, agent: McpAgent, path: &Path) -> bool {
+    read_existing_utf8(path).ok().flatten().is_some_and(|raw| {
+        matches!(
+            inspect_text(agent.format(), server, &raw),
+            Ok(EntryStatus::FerryxOwned { .. })
+        )
+    })
 }
 
 fn inspect_agent_status(
@@ -324,6 +367,7 @@ fn inspect_agent_status(
             error_code: None,
             error_message: None,
             auto_opted_out: false,
+            legacy_config_path: None,
         },
         Ok(Some(raw)) => match inspect_text(agent.format(), server, &raw) {
             Ok(EntryStatus::Absent) => status_ok(agent, config_path, RegistrationState::Disabled),
@@ -343,6 +387,7 @@ fn inspect_agent_status(
                 error_code: Some("CONFIG_UNPARSABLE".to_owned()),
                 error_message: Some(detail),
                 auto_opted_out: false,
+                legacy_config_path: None,
             },
         },
         Err(error) => AgentRegistrationStatus {
@@ -355,6 +400,7 @@ fn inspect_agent_status(
             error_code: Some(error.code().to_owned()),
             error_message: Some(error.to_string()),
             auto_opted_out: false,
+            legacy_config_path: None,
         },
     }
 }
@@ -374,5 +420,6 @@ fn status_ok(
         error_code: None,
         error_message: None,
         auto_opted_out: false,
+        legacy_config_path: None,
     }
 }

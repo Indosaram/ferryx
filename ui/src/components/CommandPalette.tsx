@@ -91,8 +91,8 @@ export type CommandPaletteProps = {
   items?: readonly PaletteItem[];
   /** Ordered MRU keys for Recent section and search tie-breaking. */
   mruKeys?: readonly string[];
-  /** Active target's MRU key, skipped in Recent so Enter bounces to the previous target. */
-  currentActiveKey?: string | null;
+  /** MRU keys of the targets on screen, skipped in Recent so Enter bounces to the previous target. */
+  activeKeys?: ReadonlySet<string>;
   /** Invoked whenever an item with an `mruKey` is activated. */
   onRecordMru?: (mruKey: string) => void;
   /** Live native browser tab id used to restore OS keyboard focus when cancelled over a page. */
@@ -107,6 +107,7 @@ export type CommandPaletteProps = {
 type PaletteMode = "default" | "themes" | "actions" | "prompt";
 
 type PaletteRow = {
+  id: string;
   enabled: boolean;
   primaryLabel?: string;
   secondaryLabel?: string;
@@ -160,7 +161,7 @@ export function CommandPalette({
   canOpenTabInSplit,
   items: providedItems,
   mruKeys,
-  currentActiveKey,
+  activeKeys,
   onRecordMru,
   activeBrowserId,
   browseSectionOrder,
@@ -174,7 +175,7 @@ export function CommandPalette({
   const [promptSpec, setPromptSpec] = useState<PalettePromptSpec | null>(null);
   const [promptValue, setPromptValue] = useState("");
   const [promptReturnMode, setPromptReturnMode] = useState<"default" | "actions">("default");
-  const [activeIndex, setActiveIndex] = useState(0);
+  const [selection, setSelection] = useState<{ index: number; id: string | null }>({ index: 0, id: null });
   const listId = useId();
   const inputRef = useRef<HTMLInputElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -293,6 +294,7 @@ export function CommandPalette({
         id: "cmd:appearance.cycleTheme",
         commandId: "appearance.cycleTheme",
         title: "Cycle theme",
+        keepsFocus: true,
         run: () => cycleAppearanceTheme(appearance.settings, appearance.updateSettings),
         icon: Palette,
         shortcut: shortcutLabel("appearance.cycleTheme", isMac, shortcutOverrides, shortcutPreset),
@@ -310,6 +312,7 @@ export function CommandPalette({
           id: `cmd:appearance.theme.${theme.id}`,
           commandId: `appearance.theme.${theme.id}`,
           title: `Theme: ${theme.name}`,
+          keepsFocus: true,
           run: () => {
             clearThemeDraftPreview();
             appearance.updateSettings({ activeCustomThemeId: theme.id, themeHalves: undefined });
@@ -334,6 +337,7 @@ export function CommandPalette({
           id: `cmd:${command.id}`,
           commandId: command.id,
           title: command.title,
+          keepsFocus: command.keepsFocus,
           run: command.execute,
           icon: Keyboard,
           enabled: command.enabled,
@@ -411,11 +415,11 @@ export function CommandPalette({
     return buildPaletteSections(allItems, {
       rawQuery: query,
       mruKeys: providedItems ? mruKeys : undefined,
-      currentActiveKey: providedItems ? currentActiveKey : undefined,
+      activeKeys: providedItems ? activeKeys : undefined,
       browseSectionOrder: defaultOrder,
       includeRecent: providedItems ? undefined : false,
     });
-  }, [allItems, browseSectionOrder, currentActiveKey, mruKeys, providedItems, query]);
+  }, [activeKeys, allItems, browseSectionOrder, mruKeys, providedItems, query]);
 
   const actionTarget = useMemo(
     () => (actionTargetId ? allItems.find((item) => item.id === actionTargetId) ?? null : null),
@@ -525,7 +529,7 @@ export function CommandPalette({
         return;
       }
       if (item.mruKey) onRecordMru?.(item.mruKey);
-      executedActionRef.current = true;
+      if (!item.keepsFocus) executedActionRef.current = true;
       item.run?.();
       if (!item.keepOpen) onClose();
     },
@@ -544,7 +548,7 @@ export function CommandPalette({
         return;
       }
       if (actionTarget?.mruKey && !action.destructive) onRecordMru?.(actionTarget.mruKey);
-      executedActionRef.current = true;
+      if (!action.keepsFocus) executedActionRef.current = true;
       action.run?.();
       if (!action.keepOpen) onClose();
     },
@@ -554,11 +558,11 @@ export function CommandPalette({
   const rows = useMemo<PaletteRow[]>(() => {
     if (mode === "themes") {
       return themePickerItems.map(({ item }) => ({
+        id: item.key,
         enabled: true,
         primaryLabel: "Apply",
         preview: item.onPreview,
         activate: () => {
-          executedActionRef.current = true;
           item.onSelect();
           onClose();
         },
@@ -566,6 +570,7 @@ export function CommandPalette({
     }
     if (mode === "actions") {
       return filteredSubActions.map(({ item: action }) => ({
+        id: action.id,
         enabled: action.enabled !== false,
         primaryLabel: "Run",
         activate: () => executeSubAction(action),
@@ -579,6 +584,7 @@ export function CommandPalette({
       for (const { item } of section.items) {
         const hasSubActions = Boolean(item.subActions && item.subActions.length > 0);
         flattened.push({
+          id: item.id,
           enabled: item.enabled !== false,
           primaryLabel: isRichMode ? primaryVerbForKind(item.kind) : "Open",
           secondaryLabel: item.secondaryAction?.enabled ? item.secondaryAction.label : undefined,
@@ -611,12 +617,24 @@ export function CommandPalette({
     themePickerItems,
   ]);
 
-  const active = rows.length === 0 ? -1 : Math.min(activeIndex, rows.length - 1);
+  // The selection follows its row: an attention item arriving above it must not leave Enter on a
+  // neighbour. The remembered index is used only when that row is gone.
+  const anchored = rows[selection.index]?.id === selection.id
+    ? selection.index
+    : rows.findIndex((row) => row.id === selection.id);
+  const active = anchored >= 0 ? anchored : Math.min(selection.index, rows.length - 1);
   const activeRow = active >= 0 ? rows[active] : undefined;
   const rowId = (index: number) => `${listId}-row-${index}`;
 
+  const activeRowId = activeRow?.id ?? null;
   useEffect(() => {
-    setActiveIndex(0);
+    if (activeRowId === null || (selection.index === active && selection.id === activeRowId)) return;
+    setSelection({ index: active, id: activeRowId });
+  }, [active, activeRowId, selection]);
+
+  // Runs after the effect above, so a new query or mode starts at the first row.
+  useEffect(() => {
+    setSelection({ index: 0, id: null });
   }, [actionQuery, mode, query]);
 
   useEffect(() => {
@@ -625,12 +643,14 @@ export function CommandPalette({
     if (row && typeof row.scrollIntoView === "function") row.scrollIntoView({ block: "nearest" });
   }, [active, listId]);
 
+  const selectRow = (index: number) => setSelection({ index, id: rows[index]?.id ?? null });
+
   const moveActive = (next: number, clamp = false) => {
     if (rows.length === 0) return;
     const index = clamp
       ? Math.max(0, Math.min(rows.length - 1, next))
       : ((next % rows.length) + rows.length) % rows.length;
-    setActiveIndex(index);
+    selectRow(index);
     rows[index]?.preview?.();
   };
 
@@ -647,7 +667,7 @@ export function CommandPalette({
     if (!promptSpec) return;
     const trimmed = promptValue.trim();
     if (!promptSpec.allowEmpty && trimmed.length === 0) return;
-    executedActionRef.current = true;
+    if (!promptSpec.keepsFocus) executedActionRef.current = true;
     promptSpec.onSubmit(trimmed);
     onClose();
   };
@@ -1034,7 +1054,7 @@ export function CommandPalette({
                     type="button"
                     data-active={index === active ? "true" : undefined}
                     onMouseEnter={() => {
-                      setActiveIndex(index);
+                      selectRow(index);
                       item.onPreview();
                     }}
                     onFocus={item.onPreview}
@@ -1074,7 +1094,7 @@ export function CommandPalette({
                       data-action-id={action.id}
                       data-active={index === active ? "true" : undefined}
                       aria-disabled={disabled ? "true" : undefined}
-                      onMouseEnter={() => setActiveIndex(index)}
+                      onMouseEnter={() => selectRow(index)}
                       onClick={() => rows[index]?.activate()}
                       className={rowClassName(index === active, tone)}
                     >
@@ -1122,7 +1142,7 @@ export function CommandPalette({
                           <div
                             key={`${section.id}:${item.id}`}
                             data-active={isActive ? "true" : undefined}
-                            onMouseEnter={() => setActiveIndex(index)}
+                            onMouseEnter={() => selectRow(index)}
                             className={`flex items-center gap-1 rounded-md pr-1 transition-colors ${isActive ? "bg-accent" : "hover:bg-accent"}`}
                           >
                             <button
@@ -1186,7 +1206,7 @@ export function CommandPalette({
                           data-command-id={item.commandId}
                           data-active={isActive ? "true" : undefined}
                           aria-disabled={disabled ? "true" : undefined}
-                          onMouseEnter={() => setActiveIndex(index)}
+                          onMouseEnter={() => selectRow(index)}
                           onClick={() => rows[index]?.activate()}
                           className={rowClassName(
                             isActive,

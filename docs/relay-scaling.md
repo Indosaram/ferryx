@@ -79,9 +79,9 @@ the file in the data directory does not.
 
 ## Upgrade the relay
 
-Upgrade control first, then the nodes. The first start of a relay that knows nodes upgrades the
-account database to schema version 11, and **there is no way back without a copy of the database**: an
-older binary refuses the upgraded one. So copy both first. With a warm standby, upgrade the standby
+Upgrade control first, then the nodes. The first start of a newer relay may upgrade the
+account database, and **there is no way back without a copy of the database**: a binary older than the
+one that last opened the database may refuse it and not start. So copy both first. With a warm standby, upgrade the standby
 before control ([relay-failover.md](relay-failover.md)).
 
 With the new binary at `./ferryx-relay`:
@@ -361,9 +361,9 @@ From the smallest step to the largest:
 
 ### Roll back the relay binary
 
-A binary from before schema version 11 does not start on the upgraded database:
-`ACCOUNT_STORE_SCHEMA_TOO_NEW: the account store has schema version 11, newer than the 10 this binary knows`.
-Going back needs the old binary **and** the database from before the upgrade. **Everything written since is lost**: new
+A binary older than the one that last opened the database may not start on it:
+`ACCOUNT_STORE_SCHEMA_TOO_NEW: the account store has schema version <N>, newer than the <M> this binary knows; run a newer relay`.
+So always put both back together. Going back needs the old binary **and** the database from before the upgrade. **Everything written since is lost**: new
 accounts, enrolled machines, sign-ins, billing changes and every node and route. So prefer the steps above, and
 use this one only when the new binary itself is broken.
 

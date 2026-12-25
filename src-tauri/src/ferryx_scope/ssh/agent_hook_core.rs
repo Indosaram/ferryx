@@ -408,6 +408,9 @@ pub fn prepare_report(
             report.insert("guardEvent".into(), guard_event);
         }
     }
+    if event == "StopFailure" {
+        report.insert("turnFailed".into(), Value::from(true));
+    }
     if let Some(model) = started_model(agent, event, &payload) {
         report.insert("model".into(), Value::from(model));
     }
@@ -1577,6 +1580,8 @@ mod shared_tests {
             assert_eq!(report["state"], state, "{name}");
             assert_eq!(report["agent"], agent, "{name}");
             assert_eq!(report["sessionId"], "pane-1", "{name}");
+            let failed = report.get("turnFailed") == Some(&Value::from(true));
+            assert_eq!(failed, event == "StopFailure", "{name}");
             // A pane with only the loopback TCP ingress sends the token; otherwise the line is the
             // same report.
             let (endpoint, line) = tcp.unwrap_or_else(|| panic!("{name} must report over TCP"));

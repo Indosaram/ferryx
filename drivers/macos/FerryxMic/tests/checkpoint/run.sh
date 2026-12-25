@@ -5,6 +5,10 @@
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 aspl=$(cd "$here/../../../third_party/libASPL" && pwd) || exit 2
+# macOS 14.4 and later refuse `kickstart -k` on coreaudiod; launchd starts a killed one again.
+restart_audio() {
+  sudo -n killall coreaudiod || sudo -n launchctl kickstart -k system/com.apple.audio.coreaudiod
+}
 work=$(mktemp -d); cd "$work" || exit 2
 echo "== host: $(hostname) $(sw_vers -productVersion) $(uname -m)"
 sudo -n true || { echo "CHECKPOINT: no passwordless sudo"; exit 2; }
@@ -33,7 +37,7 @@ clang++ -std=c++17 -arch arm64 probe.cpp -framework CoreFoundation -framework Co
 echo "== lipo: $(lipo -archs $b/Contents/MacOS/FerryxCheckpoint)"
 sudo -n rm -rf /Library/Audio/Plug-Ins/HAL/$b
 sudo -n cp -R $b /Library/Audio/Plug-Ins/HAL/ || exit 2
-sudo -n launchctl kickstart -k system/com.apple.audio.coreaudiod
+restart_audio
 rc=1
 for _ in $(seq 1 100); do
   out=$(./probe) && { rc=0; break; }
@@ -42,7 +46,7 @@ done
 echo "== probe: $out"
 echo "== system_profiler mentions checkpoint device: $(system_profiler SPAudioDataType 2>/dev/null | grep -c 'Ferryx Checkpoint')"
 sudo -n rm -rf /Library/Audio/Plug-Ins/HAL/$b
-sudo -n launchctl kickstart -k system/com.apple.audio.coreaudiod
+restart_audio
 for _ in $(seq 1 100); do
   ./probe >/dev/null 2>&1 || break
   /bin/sleep 0.1

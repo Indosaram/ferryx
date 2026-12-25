@@ -37,7 +37,7 @@ describe("SupervisorSidePanel", () => {
     expect(window.localStorage.getItem(SUPERVISOR_SIDE_PANEL_STORAGE_KEY)).toBe("false");
   });
 
-  it("renders a push drawer at >=1024px with Activity, Memory, and Harnesses & MCP tabs (including desktop MCP CRUD)", async () => {
+  it("renders a push drawer at >=1024px with Activity, Memory, and Harnesses tabs, listing saved MCP servers only to remove them", async () => {
     const fake = createFakeChatTransport({ kind: "desktop" });
     fake.state.harnesses = [
       {
@@ -51,6 +51,19 @@ describe("SupervisorSidePanel", () => {
         permissionMode: "supervised",
         enabled: true,
         available: true,
+        createdAt: "2026-12-25T00:00:00Z",
+        updatedAt: "2026-12-25T00:00:00Z",
+      },
+    ];
+    fake.state.mcpServers = [
+      {
+        id: "mcp-1",
+        name: "linear",
+        url: "https://mcp.linear.app",
+        authScheme: "no_auth",
+        byokEnvVar: null,
+        discoveryUrl: null,
+        enabled: true,
         createdAt: "2026-12-25T00:00:00Z",
         updatedAt: "2026-12-25T00:00:00Z",
       },
@@ -75,25 +88,19 @@ describe("SupervisorSidePanel", () => {
     fireEvent.click(within(panel).getByTestId("supervisor-side-panel-tab-memory"));
     expect(await within(panel).findByTestId("synced-memory-drawer")).toBeInTheDocument();
 
-    // Switch to Harnesses & MCP tab and add + delete an MCP server
+    // Supervisors do not use saved MCP servers yet: no way to add one, no "On" state, only removal.
     fireEvent.click(within(panel).getByTestId("supervisor-side-panel-tab-harnesses"));
     expect(await within(panel).findByTestId("phone-chat-harness")).toHaveTextContent("Claude Code");
-    expect(await within(panel).findByTestId("supervisor-mcp-empty")).toBeInTheDocument();
-
-    fireEvent.click(within(panel).getByTestId("supervisor-mcp-add-toggle"));
-    const form = within(panel).getByTestId("supervisor-mcp-form");
-    fireEvent.change(within(form).getByPlaceholderText("linear"), { target: { value: "linear" } });
-    fireEvent.change(within(form).getByPlaceholderText("https://mcp.example.com"), {
-      target: { value: "https://mcp.linear.app" },
-    });
-    fireEvent.click(within(form).getByTestId("supervisor-mcp-submit"));
 
     const serverRow = await within(panel).findByTestId("supervisor-mcp-server");
     expect(serverRow).toHaveTextContent("linear");
     expect(serverRow).toHaveTextContent("https://mcp.linear.app");
+    expect(within(serverRow).queryByText("On")).toBeNull();
+    expect(within(panel).queryByRole("button", { name: "Add" })).toBeNull();
 
     fireEvent.click(within(serverRow).getByTestId("supervisor-mcp-delete"));
-    await waitFor(() => expect(within(panel).queryByTestId("supervisor-mcp-server")).toBeNull());
+    await waitFor(() => expect(within(panel).queryByRole("region", { name: "External MCP servers" })).toBeNull());
+    expect(fake.state.mcpServers).toEqual([]);
   });
 
   it("renders a MobileSheet overlay below 1024px with inert isolation, Escape close, focus restore, and read-only phone MCP view", async () => {
@@ -151,9 +158,8 @@ describe("SupervisorSidePanel", () => {
     expect(within(sheet).getByRole("dialog")).toHaveAttribute("aria-modal", "true");
     // Background trigger is isolated with inert while sheet is open.
     expect(trigger).toHaveAttribute("inert");
-    // Phone MCP list is strictly read-only (no add/delete buttons, no inputs).
+    // Phone MCP list is strictly read-only (no delete button).
     expect(await within(sheet).findByTestId("supervisor-mcp-server")).toHaveTextContent("github");
-    expect(within(sheet).queryByTestId("supervisor-mcp-add-toggle")).toBeNull();
     expect(within(sheet).queryByTestId("supervisor-mcp-delete")).toBeNull();
 
     // Pressing Escape requests close.

@@ -147,6 +147,8 @@ export type PhoneBots = {
    * default bot, where the panel stays on the computer holding the supervisor.
    */
   readonly routed: boolean;
+  /** The bot the chat names, known before the list is read when one was chosen. */
+  readonly chatBotId: string;
   /** The computer serving the chosen bot; null when this phone cannot read it. */
   readonly servingId: string | null;
   /** Changes with the bot or its computer: everything drawn for one is keyed by it. */
@@ -327,6 +329,7 @@ export function usePhoneBots(input: {
     reload,
     here,
     routed,
+    chatBotId: bot?.id ?? botId ?? DEFAULT_BOT_ID,
     servingId,
     scope: routed ? `${botId}@${servingId ?? ""}` : "hosted",
     fetchFor: routed ? scopedFetchFor : fetchFor,

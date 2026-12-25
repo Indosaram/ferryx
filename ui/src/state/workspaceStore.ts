@@ -46,6 +46,7 @@ import {
   overlayAttentionOnWorktreeSummaries,
   subscribeAttentionSnapshot,
 } from "../lib/attentionStore";
+import { pairedSessionOwnersVersion, subscribePairedSessionOwners } from "../lib/pairedSessionOwners";
 import { worktreeActivityKey } from "../components/sidebar/sidebarModel";
 import type { AttentionGroup, FleetSession } from "../lib/supervisorPanel/contract";
 import { listFilePreviewIds, releaseFilePreview, retainFilePreview } from "../lib/filePreviewTabRegistry";
@@ -76,6 +77,7 @@ import type {
   AgentProviderSession,
   AgentBlockedKind,
   AgentOutcome,
+  AgentStateSource,
   ActiveAgent,
   BrowserState,
   BrowserTab,
@@ -1120,6 +1122,9 @@ export type WorkspaceAction =
       /// `agentType` is the daemon's settled identity for the pane; only such a report may replace
       /// an identity the pane already holds.
       authoritativeIdentity?: boolean;
+      /// `launchArgv`: `providerSession` is only what the agent was started with, so it may fill
+      /// an empty conversation but not replace a stored one.
+      stateSource?: AgentStateSource | null;
     }
   | { type: "RESET_AGENT_STATE"; sessionId: string }
   | { type: "MARK_SESSION_ACTIVITY_SEEN"; sessionId: string }
@@ -1300,7 +1305,8 @@ export function createWorkspaceActivitySource(
     const sessionStatus = getSessionStatusSnapshot();
     const parkedSnapshots = parkedEntries();
     const attentionSnapshot = getAttentionSnapshot();
-    const key = [state, sessionStatus, parkedSnapshots, inputs, attentionSnapshot];
+    const ownersVersion = pairedSessionOwnersVersion();
+    const key = [state, sessionStatus, parkedSnapshots, inputs, attentionSnapshot, ownersVersion];
     if (views && key.every((entry, index) => Object.is(entry, viewsKey[index]))) return views;
     viewsKey = key;
     const { registeredProjects, inactiveProjectWorktrees } = inputs;
@@ -1308,7 +1314,7 @@ export function createWorkspaceActivitySource(
     const mountedId = state.workspaceId ?? workspaceId;
     const attention = attentionMemo([sessionStatus, registeredProjects], () => attentionBySessionIdFor(sessionStatus, registeredProjects));
     const summaryDeps = [state.layout, state.worktreeLayouts, state.sessions, state.worktrees, state.activityBySessionId,
-      state.workspaceId, workspaceId, parkedSnapshots, attention, attentionSnapshot];
+      state.workspaceId, workspaceId, parkedSnapshots, attention, attentionSnapshot, ownersVersion];
     const mountedSummaries = mountedSummariesMemo(summaryDeps, () => ({
       ...selectWorktreeActivitySummariesAcrossWorkspaces(mountedId, attention),
       ...selectWorktreeActivitySummaries(state, attention),
@@ -1343,11 +1349,11 @@ export function createWorkspaceActivitySource(
       attentionBySessionId: attention,
       agents: agentsMemo([state.layout, state.worktreeLayouts, state.sessions, state.worktrees, state.activityBySessionId],
         () => selectAgents(state)),
-      tabActivity: tabActivityMemo([state.layout, state.sessions, state.activityBySessionId, attention, attentionSnapshot],
+      tabActivity: tabActivityMemo([state.layout, state.sessions, state.activityBySessionId, attention, attentionSnapshot, ownersVersion],
         () => selectTabActivitySummaries(state, attention)),
       worktreeActivity,
       worktreeActivityByKey,
-      paneActivityBySessionId: paneActivityMemo([state.sessions, state.activityBySessionId, attention, attentionSnapshot], () => {
+      paneActivityBySessionId: paneActivityMemo([state.sessions, state.activityBySessionId, attention, attentionSnapshot, ownersVersion], () => {
         const next = selectPaneActivityBySessionId(state, attention, previousPaneActivity);
         previousPaneActivity = next;
         return next;
@@ -1366,6 +1372,7 @@ export function createWorkspaceActivitySource(
         subscribeWorkspaceSnapshots(listener),
         subscribeSessionStatusStore(listener),
         subscribeAttentionSnapshot(listener),
+        subscribePairedSessionOwners(listener),
       ];
       return () => {
         listeners.delete(listener);
@@ -1710,6 +1717,7 @@ function useWorkspaceStoreCore({
           outcome: payload.outcome,
           kind: payload.kind,
           authoritativeIdentity: payload.authoritativeIdentity,
+          stateSource: payload.stateSource,
         }));
         return;
       }
@@ -1728,6 +1736,7 @@ function useWorkspaceStoreCore({
         outcome: payload.outcome,
         kind: payload.kind,
         authoritativeIdentity: payload.authoritativeIdentity,
+        stateSource: payload.stateSource,
       });
       if (
         !stateRef.current.sessions[resolved.sessionId]?.workspaceId.startsWith("daemon:")
@@ -5818,6 +5827,10 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       // that guard drops a non-snapshot `idle` report when nothing was working, which is exactly
       // the shape a reloaded pane arrives in (`omo` stored, `maho` reported, nothing running).
       const identityBefore = state.sessions[action.sessionId];
+      // The launch arguments still name the conversation the agent left with `/clear` or `/new`.
+      const reportedProviderSession = action.stateSource === "launchArgv" && identityBefore?.providerSession
+        ? null
+        : action.providerSession;
       let nextState = state;
       if (
         identityBefore
@@ -5859,7 +5872,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
             [action.sessionId]: {
               ...identityBefore,
               agentType: action.agentType as string,
-              ...(action.providerSession ? { providerSession: action.providerSession } : {}),
+              ...(reportedProviderSession ? { providerSession: reportedProviderSession } : {}),
             },
           },
         };
@@ -5874,7 +5887,26 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         mappedState = "waiting";
       } else if (action.state === "idle") {
         if (!action.isSnapshot && (!previous || (previous.state !== "working" && previous.state !== "waiting"))) {
-          return nextState;
+          // Nothing was running, so the activity is no news, but the conversation can be: an agent
+          // that starts at its prompt reports idle first.
+          const session = nextState.sessions[action.sessionId];
+          if (
+            !session
+            || !reportedProviderSession
+            || sameProviderSession(session.providerSession, reportedProviderSession)
+            || isAgentReplacement(session.agentType ?? null, action.agentType ?? null)
+          ) return nextState;
+          return {
+            ...nextState,
+            sessions: {
+              ...nextState.sessions,
+              [action.sessionId]: {
+                ...session,
+                agentType: session.agentType ?? action.agentType,
+                providerSession: reportedProviderSession,
+              },
+            },
+          };
         }
         mappedState = "done";
       } else {
@@ -5917,7 +5949,7 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       const session = nextState.sessions[action.sessionId];
       if (!session) return nextState;
 
-      const updatedProviderSession = action.providerSession ?? session.providerSession;
+      const updatedProviderSession = reportedProviderSession ?? session.providerSession;
       const isAuthoritative = Boolean(agentType && canCaptureAuthoritativeProviderSession(agentType));
       const hasProviderSession = Boolean(updatedProviderSession);
       const shouldAdoptAgentType = Boolean(session.agentType || !isAuthoritative || hasProviderSession);

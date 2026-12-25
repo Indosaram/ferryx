@@ -118,6 +118,82 @@ describe("BrowserPane global surface masking", () => {
     wrapper.remove();
   });
 
+  it("makes room for a toast that stays until dismissed instead of masking the page", async () => {
+    const { getByTestId } = render(<BrowserPane tab={tab} onNavigate={() => undefined} onReload={() => undefined} />);
+    await waitFor(() => expect(lastVisibleCall()).toBe(true));
+    const page = getByTestId("browser-viewport");
+    const gutterHeight = () => Number.parseInt(page.parentElement!.style.paddingBottom, 10);
+    vi.spyOn(page.parentElement!, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 1000, 800));
+    vi.spyOn(page, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, 0, 1000, 800 - gutterHeight()));
+
+    const toaster = document.createElement("div");
+    const toast = document.createElement("li");
+    toast.setAttribute("data-sonner-toast", "");
+    toast.getBoundingClientRect = () => new DOMRect(600, 690, 380, 50);
+    toaster.appendChild(toast);
+
+    // A toast that times out only masks the page for that time.
+    await act(async () => {
+      document.body.appendChild(toaster);
+    });
+    expect(gutterHeight()).toBe(0);
+    await waitFor(() => expect(lastVisibleCall()).toBe(false));
+    await act(async () => {
+      toaster.remove();
+    });
+
+    toaster.setAttribute("data-persistent-toasts", "true");
+    await act(async () => {
+      document.body.appendChild(toaster);
+    });
+    expect(gutterHeight()).toBeGreaterThanOrEqual(110);
+    await waitFor(() => {
+      expect(lastVisibleCall()).toBe(true);
+      expect(browserMocks.setBrowserBounds).toHaveBeenLastCalledWith("browser-1", {
+        x: 0, y: 0, width: 1000, height: 800 - gutterHeight(),
+      });
+    });
+
+    await act(async () => {
+      toaster.remove();
+    });
+    expect(gutterHeight()).toBe(0);
+  });
+
+  it.each([
+    // The lower half of a top/bottom split in a window at its 600 px minimum height.
+    { name: "above the toast", pane: new DOMRect(250, 340, 550, 260), page: { x: 250, y: 340, width: 550, height: 112 } },
+    { name: "beside the toast when too little is left above", pane: new DOMRect(0, 400, 1000, 200), page: { x: 0, y: 400, width: 352, height: 200 } },
+  ])("keeps the page of a short pane live $name", async ({ pane, page: expected }) => {
+    const { getByTestId } = render(<BrowserPane tab={tab} onNavigate={() => undefined} onReload={() => undefined} />);
+    await waitFor(() => expect(lastVisibleCall()).toBe(true));
+    const page = getByTestId("browser-viewport");
+    const paneElement = page.parentElement!;
+    vi.spyOn(paneElement, "getBoundingClientRect").mockReturnValue(pane);
+    vi.spyOn(page, "getBoundingClientRect").mockImplementation(() => new DOMRect(
+      pane.x,
+      pane.y,
+      pane.width - Number.parseInt(paneElement.style.paddingRight, 10),
+      pane.height - Number.parseInt(paneElement.style.paddingBottom, 10),
+    ));
+
+    const toaster = document.createElement("div");
+    toaster.setAttribute("data-persistent-toasts", "true");
+    const toast = document.createElement("li");
+    toast.setAttribute("data-sonner-toast", "");
+    toast.getBoundingClientRect = () => new DOMRect(360, 460, 416, 80);
+    toaster.appendChild(toast);
+    await act(async () => {
+      document.body.appendChild(toaster);
+    });
+
+    await waitFor(() => {
+      expect(lastVisibleCall()).toBe(true);
+      expect(browserMocks.setBrowserBounds).toHaveBeenLastCalledWith("browser-1", expected);
+    });
+    toaster.remove();
+  });
+
   it("keeps a role=search surface masking the child webview", async () => {
     render(<BrowserPane tab={tab} onNavigate={() => undefined} onReload={() => undefined} />);
     await waitFor(() => expect(lastVisibleCall()).toBe(true));

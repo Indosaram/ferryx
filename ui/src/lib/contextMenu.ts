@@ -1,5 +1,7 @@
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import { isTauri } from "@tauri-apps/api/core";
+import { isDesktopShell, isMobileCompanion } from "./clientRuntime";
+import { normalizeMenuEntries } from "./menuEntries";
 import {
   openNativePopupMenu,
   type NativeMenuCommand,
@@ -8,31 +10,6 @@ import {
 } from "./nativeMenu";
 
 export type { NativeMenuCommand, NativeMenuEntry, NativeMenuItemSpec, NativeMenuPoint } from "./nativeMenu";
-
-/**
- * Strips leading/trailing separators, collapses consecutive separators, and drops empty submenus
- * without mutating the input array. Defined here (not imported from `./nativeMenu`) so existing
- * unit tests that partially mock `../lib/nativeMenu` continue working unchanged.
- */
-export function normalizeMenuEntries(entries: readonly NativeMenuEntry[]): NativeMenuEntry[] {
-  const result: NativeMenuEntry[] = [];
-  for (const entry of entries) {
-    if (entry.kind === "separator") {
-      if (result.length === 0 || result[result.length - 1]?.kind === "separator") continue;
-      result.push(entry);
-    } else if (entry.kind === "submenu") {
-      const children = normalizeMenuEntries(entry.items);
-      if (children.length === 0) continue;
-      result.push({ ...entry, items: children });
-    } else {
-      result.push(entry);
-    }
-  }
-  while (result.length > 0 && result[result.length - 1]?.kind === "separator") {
-    result.pop();
-  }
-  return result;
-}
 
 export type ContextMenuOptions = {
   readonly signal?: AbortSignal;
@@ -88,7 +65,7 @@ export function dismissActiveDomContextMenu(): void {
 
 /**
  * Unified context menu entry point across desktop (OS native popup above native terminal/browser
- * child surfaces) and web/remote/test runtimes (viewport-clamped portaled DOM fallback via
+ * child surfaces) and web/remote/mobile/test runtimes (viewport-clamped portaled DOM fallback via
  * `ContextMenuHost`).
  */
 export async function openContextMenu(
@@ -107,7 +84,9 @@ export async function openContextMenu(
     options?.onDismiss?.();
     return () => undefined;
   }
-  if ((isTauri() || domListeners.size === 0) && !options?.preferDom) {
+  // The mobile app is a Tauri shell too, but it registers no native menu commands.
+  const useNativeMenu = isDesktopShell(isTauri()) || (domListeners.size === 0 && !isMobileCompanion());
+  if (useNativeMenu && !options?.preferDom) {
     return options?.onDismiss
       ? openNativePopupMenu(command, normalized, position, onAction, options.signal, options.onDismiss)
       : openNativePopupMenu(command, normalized, position, onAction, options?.signal);

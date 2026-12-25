@@ -268,6 +268,56 @@ describe("DesktopCommandPalette", () => {
     expect(onRenameTab).toHaveBeenCalledWith("tab-2", "Review PR");
   });
 
+  it("leaves the tab and the remote desktop on screen out of Recent, but only in the mode that shows them", () => {
+    remoteHostStore.upsertHost({
+      hostId: "host-omarchy",
+      name: "omarchy",
+      displayName: "Omarchy Box",
+      address: "https://relay.example",
+      transport: "relay",
+      authStatus: "paired",
+      grantScope: "machine",
+      online: true,
+    });
+    recordPaletteMru("tab:ws-ferryx:tab-2");
+    recordPaletteMru("rd:host-omarchy");
+    recordPaletteMru("tab:ws-ferryx:tab-1");
+    const split = makeWorkspaceState();
+    split.layout.layoutsByTabId!["tab-1"].contentsByLeafId = { "leaf-1": { kind: "remoteDesktop", hostId: "host-omarchy" } };
+    const palette = (activityMode: "worktrees" | "remoteDesktop", state = makeWorkspaceState()) => (
+      <DesktopCommandPalette
+        open
+        activityMode={activityMode}
+        projects={[activeProject]}
+        activeProject={activeProject}
+        state={state}
+        inactiveProjectWorktrees={{}}
+        activity={stubActivity}
+        inboxItems={[]}
+        remoteDesktopHostId="host-omarchy"
+        onSelectProject={vi.fn()}
+        onSelectWorktree={vi.fn()}
+        onSelectTab={vi.fn()}
+        onSelectActivityMode={vi.fn()}
+        onFocusInboxItem={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onClose={vi.fn()}
+      />
+    );
+    const recentIds = () =>
+      within(screen.getByRole("region", { name: "Recent" }))
+        .getAllByText(/^(main|claude-agent|Omarchy Box)$/)
+        .map((node) => node.textContent);
+
+    const { rerender } = render(palette("worktrees"));
+    expect(recentIds()).toEqual(["Omarchy Box", "claude-agent"]);
+    rerender(palette("remoteDesktop"));
+    expect(recentIds()).toEqual(["main", "claude-agent"]);
+    // A Remote Desktop pane focused in a worktree split is on screen too.
+    rerender(palette("worktrees", split));
+    expect(recentIds()).toEqual(["claude-agent"]);
+  });
+
   it("does not focus a hidden Maho browser webview when dismissed outside Browser mode", async () => {
     const browserTauri = await import("../lib/browserTauri");
     const focusBrowserSpy = vi.mocked(browserTauri.focusBrowser);
@@ -329,6 +379,8 @@ describe("DesktopCommandPalette", () => {
     const state = makeWorkspaceState();
     const onAddTerminalTab = vi.fn();
     const onRestartPane = vi.fn();
+    const onSelectWorktree = vi.fn();
+    const onSelectActivityMode = vi.fn();
 
     render(
       <DesktopCommandPalette
@@ -341,9 +393,9 @@ describe("DesktopCommandPalette", () => {
         activity={stubActivity}
         inboxItems={[]}
         onSelectProject={vi.fn()}
-        onSelectWorktree={vi.fn()}
+        onSelectWorktree={onSelectWorktree}
         onSelectTab={vi.fn()}
-        onSelectActivityMode={vi.fn()}
+        onSelectActivityMode={onSelectActivityMode}
         onFocusInboxItem={vi.fn()}
         onAddTerminalTab={onAddTerminalTab}
         onRestartPane={onRestartPane}
@@ -358,6 +410,9 @@ describe("DesktopCommandPalette", () => {
     fireEvent.keyDown(input, { key: ".", metaKey: isMac, ctrlKey: !isMac });
     fireEvent.click(within(dialog).getByRole("button", { name: /New terminal tab/i }));
     expect(onAddTerminalTab).toHaveBeenCalledWith(undefined, wtFeature);
+    expect(onSelectActivityMode).toHaveBeenCalledWith("worktrees");
+    // Selecting an empty worktree opens a tab in it, so doing both would leave two tabs.
+    expect(onSelectWorktree).not.toHaveBeenCalled();
 
     // Pop back out of Actions mode since the test keeps `open={true}` after `onClose`.
     fireEvent.click(within(dialog).getByRole("button", { name: "Back to commands" }));

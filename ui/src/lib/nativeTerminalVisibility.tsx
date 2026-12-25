@@ -56,6 +56,15 @@ const BROWSER_ONLY_RECT_OCCLUDER_SELECTOR = [
   POPPER_MENU_SELECTOR,
 ].join(", ");
 
+// Marks the toaster while it shows a toast that stays until dismissed. Masking the page for that
+// long would freeze it, so a browser pane gives the toast stack a strip of its own instead.
+const PERSISTENT_TOASTS_SELECTOR = '[data-persistent-toasts="true"]';
+/** Space between the page and the toast stack below it. */
+const TOAST_GUTTER_GAP_PX = 8;
+/** The least pane worth keeping above the stack, or else beside it. With neither, the toast masks the page. */
+const MIN_PANE_HEIGHT_ABOVE_TOASTS_PX = 96;
+const MIN_PANE_WIDTH_BESIDE_TOASTS_PX = 240;
+
 // Entering toasts mask from first overlap and re-measure on transition events (child transitions
 // only cause a harmless re-measure).
 const RECT_OCCLUDER_TRANSITION_EVENTS = [
@@ -191,6 +200,31 @@ function occluderFor(surface: Element): Occluder {
 function boxOf(element: Element): OcclusionRect {
   const { left, top, right, bottom } = element.getBoundingClientRect();
   return { left, top, right, bottom, element };
+}
+
+/** CSS padding that keeps `target`'s content off the toast stack while it holds a persistent toast. */
+function persistentToastPadding(occluders: readonly Occluder[], target: Element | null): string {
+  if (target === null) return "0px";
+  const box = target.getBoundingClientRect();
+  let top = box.bottom;
+  let left = box.right;
+  for (const occluder of occluders) {
+    if (occluder === "viewport" || occluder.element.closest(PERSISTENT_TOASTS_SELECTOR) === null) continue;
+    if (
+      occluder.left < box.right &&
+      occluder.right > box.left &&
+      occluder.top < box.bottom &&
+      occluder.bottom > box.top
+    ) {
+      top = Math.min(top, occluder.top - TOAST_GUTTER_GAP_PX);
+      left = Math.min(left, occluder.left - TOAST_GUTTER_GAP_PX);
+    }
+  }
+  if (top === box.bottom) return "0px";
+  if (top - box.top >= MIN_PANE_HEIGHT_ABOVE_TOASTS_PX) return `0px 0px ${Math.ceil(box.bottom - top)}px 0px`;
+  // A short pane keeps its page live to the left of the stack.
+  if (left - box.left >= MIN_PANE_WIDTH_BESIDE_TOASTS_PX) return `0px ${Math.ceil(box.right - left)}px 0px 0px`;
+  return "0px";
 }
 
 /** Whether any occluder covers part of `target`. An unmeasured target counts as covered. */
@@ -425,15 +459,12 @@ export function useNativeSurfaceOwnerOccluded(): boolean {
   return useContext(NativeTerminalVisibilityContext).occluded;
 }
 
-/**
- * Whether a native surface drawn above the app webview (a browser child webview) may stay on
- * screen at `target`'s box: its owner shows it and no occluding overlay overlaps that box.
- * Unlike the terminal, such a surface paints over DOM overlays on every platform, so it hides
- * under any overlap; an overlay elsewhere on screen leaves it visible.
- */
-export function useNativeSurfaceUnobstructed(target: RefObject<Element | null>): boolean {
-  const owner = useContext(NativeTerminalVisibilityContext);
-  const [covered, setCovered] = useState(() => occludesTarget(getOverlayState().occluders, null));
+/** `measure` of the current occluders against `target`, kept current as either moves. */
+function useOcclusionMeasure<T extends boolean | string>(
+  target: RefObject<Element | null>,
+  measure: (occluders: readonly Occluder[], target: Element | null) => T,
+): T {
+  const [measured, setMeasured] = useState<T>(() => measure(getOverlayState().occluders, null));
 
   useEffect(() => {
     if (typeof document === "undefined" || typeof MutationObserver === "undefined") {
@@ -445,7 +476,7 @@ export function useNativeSurfaceUnobstructed(target: RefObject<Element | null>):
 
     const recheck = () => {
       // Measured afresh: a window resize moves a fixed toast without any mutation on it.
-      setCovered(occludesTarget(getOverlayState().occluders, target.current));
+      setMeasured(measure(getOverlayState().occluders, target.current));
     };
 
     const scheduleRecheck = () => {
@@ -501,7 +532,7 @@ export function useNativeSurfaceUnobstructed(target: RefObject<Element | null>):
     };
 
     const unsubscribe = subscribeOverlayState((next) => {
-      setCovered(occludesTarget(next.occluders, target.current));
+      setMeasured(measure(next.occluders, target.current));
       const hasRectOccluder = next.occluders.some((occluder) => occluder !== "viewport");
       syncTargetMoveWatchers(hasRectOccluder);
       if (frame !== null) {
@@ -519,9 +550,29 @@ export function useNativeSurfaceUnobstructed(target: RefObject<Element | null>):
       targetMoveCleanup = null;
       unsubscribe();
     };
-  }, [target]);
+  }, [measure, target]);
 
+  return measured;
+}
+
+/**
+ * Whether a native surface drawn above the app webview (a browser child webview) may stay on
+ * screen at `target`'s box: its owner shows it and no occluding overlay overlaps that box.
+ * Unlike the terminal, such a surface paints over DOM overlays on every platform, so it hides
+ * under any overlap; an overlay elsewhere on screen leaves it visible.
+ */
+export function useNativeSurfaceUnobstructed(target: RefObject<Element | null>): boolean {
+  const owner = useContext(NativeTerminalVisibilityContext);
+  const covered = useOcclusionMeasure(target, occludesTarget);
   return owner.visible && !owner.occluded && !covered;
+}
+
+/**
+ * CSS padding a browser pane takes so a toast that stays until dismissed sits next to the page
+ * instead of masking it. `target` is the whole border-box pane, whose box the padding does not change.
+ */
+export function usePersistentToastPadding(target: RefObject<Element | null>): string {
+  return useOcclusionMeasure(target, persistentToastPadding);
 }
 
 /**

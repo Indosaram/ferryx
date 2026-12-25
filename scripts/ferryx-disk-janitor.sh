@@ -872,8 +872,11 @@ if [ -d "$CANONICAL/.git" ]; then
         -mmin "-$WORKTREE_MIN" -print -quit 2>/dev/null)" ]; then
       continue
     fi
-    if [ -n "$(git -C "$wt" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
-      log "keep (tracked changes): $wt"; continue
+    # --force below is what git asks for once a submodule is checked out, and it would also discard
+    # changed and untracked files, so neither the worktree nor its submodules may have any.
+    if ! wt_changes=$(git -C "$wt" status --porcelain --untracked-files=normal --ignore-submodules=none 2>/dev/null) ||
+      [ -n "$wt_changes" ]; then
+      log "keep (uncommitted or untracked files): $wt"; continue
     fi
     if [ -z "$(git -C "$wt" branch -r --contains HEAD 2>/dev/null)" ]; then
       log "keep (HEAD not on a remote branch): $wt"; continue
@@ -884,7 +887,7 @@ if [ -d "$CANONICAL/.git" ]; then
     fi
     if [ "$DRY_RUN" = 1 ]; then
       log "would remove [worktree]: $wt"
-    elif out=$(git -C "$CANONICAL" worktree remove "$wt" 2>&1); then
+    elif out=$(git -C "$CANONICAL" worktree remove --force "$wt" 2>&1); then
       log "removed [worktree]: $wt"
     else
       log "keep (worktree remove refused: ${out//$'\n'/ }): $wt"

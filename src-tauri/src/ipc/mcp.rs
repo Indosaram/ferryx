@@ -9,7 +9,7 @@ use crate::ipc::{run_blocking, IpcError};
 use crate::mcp::audit::McpAuditEntry;
 use crate::mcp::config::mcp_config_path_in_dir;
 use crate::mcp::protocol::McpToolCallResult;
-use crate::mcp::tools::{McpBackend, McpToolError, McpToolFuture};
+use crate::mcp::tools::{require_generation, McpBackend, McpToolError, McpToolFuture};
 use crate::mcp::{McpClientSnippetsDto, McpManager, McpRotateTokenDto, McpStatusDto};
 use crate::terminal::TerminalSignal;
 use crate::worktree::{WorkspaceRegistry, WorktreeIdentity};
@@ -31,6 +31,24 @@ pub fn resolve_gui_mcp_config_path<R: Runtime>(app: &AppHandle<R>) -> Option<Pat
         &app_dir,
         crate::daemon::server::is_dev_runtime(),
     ))
+}
+
+/// The id, title and body of the notice an MCP client asked for. The id is fresh every time, so
+/// repeated notifications are not taken for one.
+fn notification_notice(args: &Value) -> (String, String, String) {
+    let text = |field: &str, max_len: usize| {
+        let raw = args.get(field).and_then(Value::as_str).unwrap_or_default();
+        crate::notification::truncate_text(&crate::notification::sanitize_text(raw), max_len)
+    };
+    let mut title = text("title", crate::notification::MAX_TITLE_LEN);
+    if title.is_empty() {
+        title = "MCP Notification".to_string();
+    }
+    (
+        format!("mcp-{}", uuid::Uuid::new_v4()),
+        title,
+        text("body", crate::notification::MAX_BODY_LEN),
+    )
 }
 
 /// GUI-backed MCP tool executor.
@@ -511,7 +529,7 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                                 format!("bad postcondition: {e}"),
                             )
                         })?;
-                    let generation = args.get("generation").and_then(Value::as_u64).unwrap_or(0);
+                    let generation = require_generation(&args)?;
                     let outcome = crate::ipc::browser::browser_automation_act(
                         app,
                         &browser_manager,
@@ -546,20 +564,7 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
 
                 // --- Notifications ---
                 "ferryx_notification_send" => {
-                    let title = args
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("MCP Notification")
-                        .to_string();
-                    let body = args
-                        .get("body")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("")
-                        .to_string();
+                    let (id, title, body) = notification_notice(&args);
                     let session_id = args
                         .get("sessionId")
                         .and_then(Value::as_str)
@@ -580,25 +585,10 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                             backend_session_id: sid.to_string(),
                             workspace_hint: workspace_id.clone(),
                         });
-                    let sanitized_title = crate::notification::truncate_text(
-                        &crate::notification::sanitize_text(&title),
-                        crate::notification::MAX_TITLE_LEN,
-                    );
-                    let sanitized_body = crate::notification::truncate_text(
-                        &crate::notification::sanitize_text(&body),
-                        crate::notification::MAX_BODY_LEN,
-                    );
-                    let id = format!("mcp-{}", uuid::Uuid::new_v4());
                     let submitted = if let Some(actor) =
                         app.try_state::<crate::notification::DesktopNotificationActor>()
                     {
-                        actor.submit_system_notice(
-                            SystemNoticeKind::Mcp,
-                            id,
-                            sanitized_title,
-                            sanitized_body,
-                            target,
-                        );
+                        actor.submit_system_notice(SystemNoticeKind::Mcp, id, title, body, target);
                         true
                     } else {
                         false
@@ -675,4 +665,30 @@ pub async fn cmd_mcp_audit_list(
 pub async fn cmd_mcp_audit_clear(manager: State<'_, McpManager>) -> Result<(), IpcError> {
     manager.audit_clear();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notification::{MAX_BODY_LEN, MAX_TITLE_LEN};
+
+    #[test]
+    fn a_notification_keeps_the_clients_title_and_body_within_bounds() {
+        let args = json!({ "title": " Build\ndone ", "body": "42 tests passed" });
+        let (first_id, title, body) = notification_notice(&args);
+        assert_eq!(title, "Build done");
+        assert_eq!(body, "42 tests passed");
+        assert_ne!(notification_notice(&args).0, first_id);
+
+        let (_, title, body) = notification_notice(&json!({
+            "title": "t".repeat(MAX_TITLE_LEN + 1),
+            "body": "b".repeat(MAX_BODY_LEN + 1)
+        }));
+        assert_eq!(title.chars().count(), MAX_TITLE_LEN);
+        assert_eq!(body.chars().count(), MAX_BODY_LEN);
+
+        let (_, title, body) = notification_notice(&json!({ "title": " " }));
+        assert_eq!(title, "MCP Notification");
+        assert_eq!(body, "");
+    }
 }

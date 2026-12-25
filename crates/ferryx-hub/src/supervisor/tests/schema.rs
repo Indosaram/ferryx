@@ -3483,7 +3483,7 @@ async fn pre_telegram_hub() -> Fixture {
     filled_hub(PRE_TELEGRAM_SCHEMA_VERSION).await
 }
 
-/// A hub at `version` with one row in every table 0074 and 0947 rebuild, one inbox decision on
+/// A hub at `version` with one row in every table 0074 and 0948 rebuild, one inbox decision on
 /// the inbox item, and one admitted request bound to the channel binding.
 async fn filled_hub(version: i64) -> Fixture {
     let pool = bare_memory_pool().await;
@@ -3760,7 +3760,7 @@ async fn schema_objects(pool: &SqlitePool) -> Vec<(String, String)> {
 
 #[tokio::test]
 async fn open_channel_providers_keep_every_row_and_need_no_list_for_a_new_messenger() {
-    let fixture = filled_hub(946).await;
+    let fixture = filled_hub(947).await;
     let pool = &fixture.pool;
     let supervisor_id = fixture.identity.supervisor_id.clone();
     let mut ids_before = BTreeMap::new();
@@ -3854,7 +3854,7 @@ async fn the_completion_judge_streak_upgrades_empty_and_its_writes_wake_nothing(
     );
 }
 
-/// Full-replay SQLite Migration Invariant Guard: applies every hub migration (`0001..0944+`) and
+/// Full-replay SQLite Migration Invariant Guard: applies every hub migration (`0001..0945+`) and
 /// every memory-store migration (`0001..0002+`) in-memory and asserts that critical unique/partial
 /// indexes, FTS5 virtual tables, required columns, tables, and foreign-key integrity survive.
 #[tokio::test]

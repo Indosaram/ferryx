@@ -10,7 +10,8 @@
 # `address-change` replaces.
 #
 # Usage:
-#   netem.sh [--loss 0|2|5|10] [--bin-dir DIR] [--workload echo|echo+bulk|media|direct]
+#   netem.sh [--loss 0|2|5|10] [--bin-dir DIR]
+#            [--workload echo|echo+bulk|media|direct|direct-echo|direct-echo+bulk]
 #            [--fault none|close|blackhole SECS|address-change|relay-restart]
 #            [--runs N] [--secs N] [--out DIR]
 #   netem.sh exec -- COMMAND [ARGS...]   run COMMAND in the client namespace (loss 0)

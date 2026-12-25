@@ -42,8 +42,10 @@ export interface UseReferenceImageCacheArgs {
 
 /**
  * Resolves `ReferenceImageRef` items through an authenticated loader into bounded LRU `blob:`
- * URLs, triggering a render once a newly requested ref finishes loading. Revokes all URLs when
- * the target changes or the host unmounts.
+ * URLs, triggering a render once a newly requested ref finishes loading. An image the latest
+ * render asked for is never evicted, so the cache exceeds its bound while more images than that
+ * are on screen: evicting one would only make the next render fetch it again. Revokes all URLs
+ * when the target changes or the host unmounts.
  */
 export function useReferenceImageCache({
   enabled,
@@ -54,6 +56,8 @@ export function useReferenceImageCache({
   const cacheRef = useRef<Map<string, string>>(new Map());
   const inFlightRef = useRef<Set<string>>(new Set());
   const failedRef = useRef<Set<string>>(new Set());
+  /** The keys asked for since the render that first used `version`. */
+  const requestedRef = useRef<{ version: number; keys: Set<string> }>({ version: 0, keys: new Set() });
   const abortRef = useRef<AbortController | null>(null);
   const loadImageRef = useRef(loadImage);
   loadImageRef.current = loadImage;
@@ -78,12 +82,26 @@ export function useReferenceImageCache({
     return clearAll;
   }, [clearAll, enabled, targetKey]);
 
+  // A new version hands every mounted image a new resolver, so once that render has committed
+  // the requested keys are the images still on screen.
+  useEffect(() => {
+    for (const [key, url] of cacheRef.current) {
+      if (cacheRef.current.size <= MAX_CACHED_IMAGES) break;
+      if (requestedRef.current.keys.has(key)) continue;
+      cacheRef.current.delete(key);
+      safeRevokeObjectUrl(url);
+    }
+  }, [version]);
+
   return useCallback(
     (image: ReferenceImageRef): string | null => {
-      // Touch `version` so the callback identity refreshes when a newly resolved blob lands.
-      void version;
       if (!enabled || !targetKey || !image.ref) return null;
       const cacheKey = `${targetKey}\0${image.ref}`;
+      // `version` also refreshes the callback identity when a newly resolved blob lands.
+      if (version > requestedRef.current.version) {
+        requestedRef.current = { version, keys: new Set() };
+      }
+      requestedRef.current.keys.add(cacheKey);
       const existing = cacheRef.current.get(cacheKey);
       if (existing !== undefined) {
         // Refresh LRU order.
@@ -113,13 +131,6 @@ export function useReferenceImageCache({
             return;
           }
           cacheRef.current.set(cacheKey, objectUrl);
-          while (cacheRef.current.size > MAX_CACHED_IMAGES) {
-            const oldestKey = cacheRef.current.keys().next().value;
-            if (oldestKey === undefined) break;
-            const oldestUrl = cacheRef.current.get(oldestKey);
-            cacheRef.current.delete(oldestKey);
-            safeRevokeObjectUrl(oldestUrl);
-          }
           setVersion((current) => current + 1);
         })
         .catch(() => {

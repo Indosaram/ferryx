@@ -505,10 +505,16 @@ pub(super) fn cron_runs() -> &'static ferryx_hub::lifecycle::Runs {
     }
 }
 
+/// Held by a scheduler pass from its first claim until every claimed job has its run task, and by
+/// [`end_cron`] while it ends cron: a scheduler aborted in between would leave a claim that no
+/// task gives back.
+static CLAIMING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Ends cron with a hub that parks or switches its bot: the scheduler, the sockets and every run
 /// still going, each told to its caller and recorded as interrupted. The caller closes the
 /// database after it, where no later step of a run could be recorded.
 pub(super) async fn end_cron() {
+    let _claiming = CLAIMING.lock().await;
     CRON_TASKS.abort_all();
     cron_runs().end().await;
     if let Some((hub, _)) = slot_get(&SUPERVISOR_VIEW) {
@@ -657,6 +663,7 @@ pub(super) async fn run_pass_with_window(
     lanes: &CronLanes,
     busy_window: std::time::Duration,
 ) -> Option<Vec<tokio::task::JoinHandle<()>>> {
+    let _claiming = CLAIMING.lock().await;
     let forced_on = std::env::var("FERRYX_HUB").ok().as_deref() == Some("on");
     if !forced_on
         && ferryx_hub::control::stopped_by_owner(pool)
@@ -690,28 +697,8 @@ pub(super) async fn run_pass_with_window(
                 let deadline = claimed_at + busy_window;
                 let permit = tokio::select! {
                     biased;
-                    () = &mut ended => return,
-                    acquired = lane.acquire_owned() => match acquired {
-                        Ok(permit) => permit,
-                        Err(_) => {
-                            if let Err(error) = ferryx_hub::schedule::rollback_unstarted_claim(
-                                &pool,
-                                &job.id,
-                                &job.run_id,
-                                original_occurrence.into(),
-                            )
-                            .await
-                            {
-                                tracing::warn!(
-                                    %error,
-                                    job_id = %job.id,
-                                    run_id = %job.run_id,
-                                    "failed to roll back unstarted cron claim"
-                                );
-                            }
-                            return;
-                        }
-                    },
+                    () = &mut ended => None,
+                    acquired = lane.acquire_owned() => acquired.ok(),
                     () = tokio::time::sleep_until(deadline) => {
                         let reason = format!(
                             "cron lane remained busy past {}s retry window",
@@ -736,7 +723,26 @@ pub(super) async fn run_pass_with_window(
                         return;
                     }
                 };
-                let _permit = permit;
+                // The hub ended the run, or closed the lane, before the job started: its
+                // occurrence is kept for the next start.
+                let Some(_permit) = permit else {
+                    if let Err(error) = ferryx_hub::schedule::rollback_unstarted_claim(
+                        &pool,
+                        &job.id,
+                        &job.run_id,
+                        original_occurrence.into(),
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            %error,
+                            job_id = %job.id,
+                            run_id = %job.run_id,
+                            "failed to roll back unstarted cron claim"
+                        );
+                    }
+                    return;
+                };
                 let job_id = job.id.clone();
                 let exec = async move {
                     match ferryx_hub::schedule::execute_claimed_now(&pool, job).await {
@@ -841,6 +847,93 @@ mod busy_retry_tests {
         assert!(
             next_run_of(&path, "rb-lane").is_some(),
             "occurrence restored on rollback"
+        );
+    }
+
+    /// A hub that parks or switches its bot while a claimed job still waits for its lane keeps
+    /// the job's occurrence: nothing ran, so nothing failed.
+    #[tokio::test]
+    async fn a_hub_that_ends_rolls_back_a_claim_still_waiting_for_its_lane() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.sqlite");
+        let pool = ferryx_hub::storage::connect(&path).await.unwrap();
+        insert_due_job(&path, "wait-lane", "mach-a");
+        let due = next_run_of(&path, "wait-lane");
+
+        let lanes = CronLanes {
+            fast: Arc::new(tokio::sync::Semaphore::new(1)),
+            slow: Arc::new(tokio::sync::Semaphore::new(1)),
+        };
+        let _held = Arc::clone(&lanes.fast).acquire_owned().await.unwrap();
+        cron_runs().open();
+        let started = run_pass_with_window(
+            &pool,
+            &Pinning::of(Some("mach-a")),
+            &lanes,
+            BUSY_RETRY_WINDOW,
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.len(), 1);
+        assert_eq!(next_run_of(&path, "wait-lane"), None, "claimed");
+
+        cron_runs().end().await;
+        for task in started {
+            task.await.unwrap();
+        }
+        ferryx_hub::schedule::settle_ended_runs(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(run_status_of(&path, "wait-lane"), "rolled_back");
+        let at = |raw: Option<String>| {
+            claimed_occurrence_time(raw.as_deref(), std::time::SystemTime::UNIX_EPOCH)
+        };
+        assert_eq!(
+            at(next_run_of(&path, "wait-lane")),
+            at(due),
+            "the occurrence that never ran is still due"
+        );
+    }
+
+    /// A hub that ends in the middle of a pass lets it start its claims, so each is given back.
+    #[tokio::test]
+    async fn a_hub_that_ends_during_a_pass_rolls_back_its_claims() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hub.sqlite");
+        let pool = ferryx_hub::storage::connect(&path).await.unwrap();
+        insert_due_job(&path, "mid-pass", "mach-a");
+
+        let lanes = CronLanes {
+            fast: Arc::new(tokio::sync::Semaphore::new(1)),
+            slow: Arc::new(tokio::sync::Semaphore::new(1)),
+        };
+        let _held = Arc::clone(&lanes.fast).acquire_owned().await.unwrap();
+        cron_runs().open();
+        // The pass cannot claim while another connection writes.
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut pass = Box::pin(async move {
+            let pinning = Pinning::of(Some("mach-a"));
+            run_pass_with_window(&pool, &pinning, &lanes, BUSY_RETRY_WINDOW).await
+        });
+        let under_way = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(std::future::Future::poll(pass.as_mut(), cx).is_pending())
+        })
+        .await;
+        assert!(under_way);
+        CRON_TASKS.track(&ferryx_foundation::task::spawn(pass));
+
+        // `end_cron` is polled first, so the hub ends before the pass can claim.
+        let release = async {
+            writer.execute_batch("COMMIT").unwrap();
+        };
+        tokio::join!(end_cron(), release);
+
+        assert_eq!(run_status_of(&path, "mid-pass"), "rolled_back");
+        assert!(
+            next_run_of(&path, "mid-pass").is_some(),
+            "the occurrence that never ran is still due"
         );
     }
 

@@ -12,6 +12,7 @@ import {
   type AttentionSnapshot,
 } from "./attentionTypes";
 import { isDesktopShell } from "./clientRuntime";
+import { owningBackendSessionId } from "./pairedSessionOwners";
 import { getAttentionSnapshot as fetchAttentionSnapshot, isTauriRuntime, onAttentionSnapshotUpdated } from "./tauri";
 import type { LayoutState, TerminalSession, Worktree } from "./types";
 
@@ -144,19 +145,32 @@ function itemPriority(item: AttentionItem): number {
   }
 }
 
+/**
+ * Active session items by the id each session has on the machine that runs it. An alert read from a
+ * paired pane's output can carry the pane's proxy id; it lands under the same key as the owner's items.
+ */
 export function selectAttentionByBackendSessionId(
   snapshot: AttentionSnapshot,
 ): Map<string, AttentionItem> {
   const byBackendId = new Map<string, AttentionItem>();
   for (const item of snapshot.items) {
     if (item.key.type !== "session" || !isAttentionItemActive(item)) continue;
-    const bid = item.key.backendSessionId;
+    const bid = owningBackendSessionId("", item.key.backendSessionId);
     const existing = byBackendId.get(bid);
     if (!existing || itemPriority(item) > itemPriority(existing) || (itemPriority(item) === itemPriority(existing) && item.updatedAtMs > existing.updatedAtMs)) {
       byBackendId.set(bid, item);
     }
   }
   return byBackendId;
+}
+
+/** A paired pane holds a proxy id, while its item carries the session id its own machine uses. */
+function itemOfPane(
+  byBackendId: ReadonlyMap<string, AttentionItem>,
+  session: TerminalSession | undefined,
+): AttentionItem | undefined {
+  if (!session?.backendSessionId) return undefined;
+  return byBackendId.get(owningBackendSessionId(session.id, session.backendSessionId));
 }
 
 export function selectAttentionItemForSession(
@@ -225,7 +239,7 @@ export function overlayAttentionOnPaneActivity(
   const result: Record<string, TerminalActivity> = {};
   for (const [sessionId, session] of Object.entries(sessions)) {
     const local = localActivityBySessionId[sessionId];
-    const activeItem = session.backendSessionId ? byBackendId.get(session.backendSessionId) : undefined;
+    const activeItem = itemOfPane(byBackendId, session);
     if (!activeItem) {
       if (local) {
         // Local working state stays visible; any stale local done/waiting without an active
@@ -288,8 +302,7 @@ export function overlayAttentionOnTabSummaries(
     let failedCount = 0;
     let hasUnread = false;
     for (const sid of sids) {
-      const bid = sessions[sid]?.backendSessionId;
-      const item = bid ? byBackendId.get(bid) : undefined;
+      const item = itemOfPane(byBackendId, sessions[sid]);
       if (!item) continue;
       if (item.kind === "failed") {
         failedCount += 1;
@@ -364,7 +377,7 @@ export function overlayAttentionOnWorktreeSummaries(
 
   const itemsByWorktreePath = new Map<string, AttentionItem[]>();
   for (const session of Object.values(sessions)) {
-    const item = session.backendSessionId ? byBackendId.get(session.backendSessionId) : undefined;
+    const item = itemOfPane(byBackendId, session);
     if (!item) continue;
     const wtPath = session.worktreePath ?? session.cwd;
     if (!wtPath) continue;

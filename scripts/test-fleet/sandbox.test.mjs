@@ -147,6 +147,24 @@ test("a passing run exits 0 and leaves no box and no object of its own", async (
   expect(run.store.put).toHaveLength(2);
 });
 
+test("R2 errors while the result is awaited and read do not cost a healthy box", async () => {
+  const store = fakeR2(), cloud = fakeCloud();
+  const { exists, file } = store;
+  const left = { exists: TIMING.attempts - 1, file: TIMING.attempts - 1 };
+  store.exists = async key => {
+    if (left.exists-- > 0) throw new Error("503");
+    return exists(key);
+  };
+  store.file = key => ({
+    arrayBuffer: async () => {
+      if (left.file-- > 0) throw new Error("503");
+      return file(key).arrayBuffer();
+    },
+  });
+  expect(await fleet({ fake: cloud }, store).code).toBe(0);
+  expect(cloud.destroyed).toHaveLength(1);
+});
+
 test("leftovers older than a day go, only under the runner's own prefix", async () => {
   const day = 24 * 3600_000;
   const store = fakeR2({ "dbf-proof/old/fleet.tgz": 2 * day, "dbf-proof/new/fleet.tgz": day / 2, "sccache/old": 2 * day, "dbf-proof-other/old": 2 * day });

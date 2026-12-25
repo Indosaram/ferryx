@@ -4,7 +4,8 @@
 #
 # Exit codes:
 #   10  preflight: rustfmt failed (no check or test build runs)
-#   11  preflight: cargo check failed (no test/clippy/nextest build runs)
+#   11  preflight: cargo check failed (no test/clippy/nextest build runs), or the features
+#       src-tauri enables for a split crate are unknown (no split crate runs without them)
 #
 # Env controls:
 #   FERRYX_NO_PREFLIGHT=1             skip all preflight checks (--no-preflight)
@@ -54,6 +55,24 @@ fx_preflight_find_manifest() {
   return 1
 }
 
+# $2 as an absolute path in the shell's own spelling, relative to directory $1. Git Bash also gets
+# drive-letter paths, which do not start with a slash.
+fx_preflight_abs_path() {
+  case "$2" in
+    /*) printf '%s\n' "$2" ;;
+    [A-Za-z]:[\\/]*) cygpath -u "$2" ;;
+    *) printf '%s\n' "$1/$2" ;;
+  esac
+}
+
+# The checkout's root, spelled like the `pwd -P` paths it is compared with: Git for Windows prints
+# C:/..., while Git Bash's own paths are /c/....
+fx_preflight_repo_root() {
+  local top
+  top=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null) && [ -n "$top" ] || return 1
+  (cd "$top" 2>/dev/null && pwd -P)
+}
+
 fx_preflight_changed_rs() {
   local repo_root="$1" base="${2:-origin/main}" mb=""
   git -C "$repo_root" rev-parse --verify "$base" >/dev/null 2>&1 || return 1
@@ -90,6 +109,22 @@ $changed
 EOF
 }
 
+# Prints each manifest listed in $2 followed by the feature flags src-tauri's build enables for it, so
+# a crate compiled on its own keeps the tests behind them. Fails rather than leaving any flag out.
+fx_preflight_split_features() {
+  local repo_root="$1" rel features
+  while IFS= read -r rel; do
+    [ -n "$rel" ] || continue
+    features=$(cd "$repo_root" && PATH="$PATH:$HOME/.bun/bin" bun scripts/lib/crate-features.mjs "$rel" </dev/null) || {
+      echo "preflight: scripts/lib/crate-features.mjs could not tell which features src-tauri enables for $rel" >&2
+      return 1
+    }
+    printf '%s %s\n' "$rel" "$features"
+  done <<EOF
+$2
+EOF
+}
+
 # Any violation fails. main is kept rustfmt-clean, and guessing which violations are
 # "pre-existing" let real ones through (config changes, odd file names, internal errors).
 fx_preflight_check_one_fmt() {
@@ -112,7 +147,7 @@ fx_preflight_run_fmt() {
   local m_dir repo_root extra_m split_list="" rel abs seen_list=":$manifest:"
   fx_preflight_check_one_fmt "$real_cargo" "$manifest" "$toolchain" || return 10
   m_dir=$(cd "$(dirname "$manifest")" 2>/dev/null && pwd -P) || m_dir="$PWD"
-  repo_root=$(git -C "$m_dir" rev-parse --show-toplevel 2>/dev/null || true)
+  repo_root=$(fx_preflight_repo_root "$m_dir" || true)
   if [ -n "$repo_root" ]; then
     if command -v fx_split_crates_list >/dev/null 2>&1; then
       split_list=$(fx_split_crates_list "$repo_root") || return 10
@@ -288,8 +323,8 @@ fx_fresh_cargo() {
     case "$a" in
       *target-dir*=*) config_target=1 ;;
       --config) ;;
-      *) [ -f "$wd/$a" ] && fx_checkout_names_target_dir "$wd/$a" && config_target=1
-         [ "${a#/}" != "$a" ] && [ -f "$a" ] && fx_checkout_names_target_dir "$a" && config_target=1 ;;
+      *) a=$(fx_preflight_abs_path "$wd" "$a") || return 1
+         [ -f "$a" ] && fx_checkout_names_target_dir "$a" && config_target=1 ;;
     esac
   done
 
@@ -299,29 +334,29 @@ fx_fresh_cargo() {
   fi
   if [ -z "$manifest" ]; then
     manifest=$(fx_preflight_find_manifest "$wd") || { "$real" "$@"; return; }
-  elif [ "${manifest#/}" = "$manifest" ]; then
-    manifest="$wd/$manifest"
+  else
+    manifest=$(fx_preflight_abs_path "$wd" "$manifest") || return 1
   fi
   [ -f "$manifest" ] || { "$real" "$@"; return; }
 
   local root repo rel marker rc=0
   root=$(cd "$(dirname "$manifest")" && pwd -P) || return 1
   root=$(fx_checkout_workspace_root "$root")
-  repo=$(git -C "$root" rev-parse --show-toplevel 2>/dev/null) || repo=$(dirname "$root")
+  repo=$(fx_preflight_repo_root "$root") || repo=$(dirname "$root")
   rel=${root#"$repo"/}
   [ "$rel" != "$root" ] || rel="."
   # --target-dir, then --config, then the environment, then config files: cargo's own order.
   [ -n "$tdir" ] || [ "$config_target" -eq 1 ] || tdir=${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-}}
   if [ -z "$tdir" ] && { [ "$config_target" -eq 1 ] || fx_checkout_config_sets_target "$wd"; }; then
     tdir=$(cd "$wd" && "$real" metadata --no-deps --format-version 1 --manifest-path "$manifest" \
-      ${config_args[@]+"${config_args[@]}"} 2>/dev/null | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+      ${config_args[@]+"${config_args[@]}"} 2>/dev/null | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p' | sed 's/\\\\/\\/g')
     if [ -z "$tdir" ]; then
       echo "preflight: a cargo config sets target-dir and cargo metadata could not resolve it; pass --target-dir" >&2
       return 1
     fi
   fi
   tdir=${tdir:-$root/target}
-  [ "${tdir#/}" != "$tdir" ] || tdir="$wd/$tdir"
+  tdir=$(fx_preflight_abs_path "$wd" "$tdir") || return 1
   marker="$tdir/.fx-checkout.$(printf '%s' "$rel" | tr '/' '_')"
 
   # A cargo started by the build or its tests must not touch sources mid-build.
@@ -373,8 +408,8 @@ fx_preflight_cargo_wrapper() {
 
   local toolchain="" subcmd="" sub_subcmd="" workdir="$PWD"
   local manifest="" seen_sep=0 has_help=0 has_filter=0
-  local has_lib=0 has_tests=0 has_bins=0 has_all_targets=0 has_release=0
-  local has_explicit_target=0 has_named_target=0
+  local has_lib=0 has_tests=0 has_bins=0 has_all_targets=0 has_profile=0
+  local has_explicit_target=0 has_named_target=0 has_all_features=0
   local -a check_pkg_args=()
   local -a check_target_args=()
   local -a split_common_args=()
@@ -415,11 +450,7 @@ fx_preflight_cargo_wrapper() {
           i=$((i + 2)); continue ;;
         -C)
           if [ $((i + 1)) -lt "$n" ]; then
-            if [ "${args[$((i + 1))]#/}" = "${args[$((i + 1))]}" ]; then
-              workdir="$workdir/${args[$((i + 1))]}"
-            else
-              workdir="${args[$((i + 1))]}"
-            fi
+            workdir=$(fx_preflight_abs_path "$workdir" "${args[$((i + 1))]}") || exit 1
           fi
           i=$((i + 2)); continue ;;
         -q|--quiet|-v|--verbose|--offline|--locked|--frozen)
@@ -469,12 +500,19 @@ fx_preflight_cargo_wrapper() {
       --jobs=*)
         split_common_args+=("$tok")
         i=$((i + 1)) ;;
-      --profile)
-        check_pkg_args+=("$tok" "${args[$((i + 1))]:-}")
+      # nextest's own --profile (-P) is not a cargo profile; its --cargo-profile is.
+      --profile|--cargo-profile|-P)
+        if [ "$subcmd" != "nextest" ] || [ "$tok" = "--cargo-profile" ]; then
+          has_profile=1
+          check_pkg_args+=(--profile "${args[$((i + 1))]:-}")
+        fi
         split_test_args+=("$tok" "${args[$((i + 1))]:-}")
         i=$((i + 2)) ;;
-      --profile=*)
-        check_pkg_args+=("$tok")
+      --profile=*|--cargo-profile=*)
+        if [ "$subcmd" != "nextest" ] || [ "${tok%%=*}" = "--cargo-profile" ]; then
+          has_profile=1
+          check_pkg_args+=("--profile=${tok#*=}")
+        fi
         split_test_args+=("$tok")
         i=$((i + 1)) ;;
       --message-format|--artifact-dir|--exclude|--color|--config|-Z)
@@ -489,6 +527,7 @@ fx_preflight_cargo_wrapper() {
         split_common_args+=("$tok")
         i=$((i + 1)) ;;
       --all-features)
+        has_all_features=1
         check_pkg_args+=("$tok")
         split_common_args+=("$tok")
         i=$((i + 1)) ;;
@@ -503,7 +542,7 @@ fx_preflight_cargo_wrapper() {
         split_common_args+=("$tok")
         i=$((i + 1)) ;;
       --release)
-        has_release=1
+        has_profile=1
         check_pkg_args+=("$tok")
         split_test_args+=("$tok")
         i=$((i + 1)) ;;
@@ -564,8 +603,8 @@ fx_preflight_cargo_wrapper() {
 
   if [ -z "$manifest" ]; then
     manifest=$(fx_preflight_find_manifest "$workdir") || { fx_fresh_cargo "$real_cargo" "$@"; exit; }
-  elif [ "${manifest#/}" = "$manifest" ]; then
-    manifest="$workdir/$manifest"
+  else
+    manifest=$(fx_preflight_abs_path "$workdir" "$manifest") || exit 1
   fi
   [ -f "$manifest" ] || { fx_fresh_cargo "$real_cargo" "$@"; exit; }
   manifest="$(cd "$(dirname "$manifest")" 2>/dev/null && pwd -P)/$(basename "$manifest")"
@@ -583,11 +622,13 @@ fx_preflight_cargo_wrapper() {
     echo "preflight: rustfmt ok ($((t1_fmt - t0_fmt))s)" >&2
   fi
 
-  local repo_root="" split_list="" rel="" abs=""
-  repo_root=$(git -C "$(dirname "$manifest")" rev-parse --show-toplevel 2>/dev/null || true)
+  local repo_root="" split_list="" split_runs="" rel="" abs="" features=""
+  repo_root=$(fx_preflight_repo_root "$(dirname "$manifest")" || true)
   if [ -n "$repo_root" ] && command -v fx_split_crates_list >/dev/null 2>&1; then
     split_list=$(fx_split_crates_list "$repo_root") || exit 11
   fi
+  # The list with each crate's feature flags; read once src-tauri itself passed, when first needed.
+  [ "$has_all_features" -eq 0 ] || split_runs="$split_list"
 
   local check_mode="${FERRYX_PREFLIGHT_CHECK:-auto}"
   local run_check=1
@@ -609,9 +650,9 @@ fx_preflight_cargo_wrapper() {
     if [ "$has_explicit_target" -eq 0 ]; then
       final_check_args+=(--tests)
     else
-      if [ "$has_lib" -eq 1 ] && [ "$has_tests" -eq 0 ] && [ "$has_all_targets" -eq 0 ] && [ "$has_release" -eq 0 ]; then
+      if [ "$has_lib" -eq 1 ] && [ "$has_tests" -eq 0 ] && [ "$has_all_targets" -eq 0 ] && [ "$has_profile" -eq 0 ]; then
         final_check_args+=(--profile test)
-      elif [ "$has_bins" -eq 1 ] && [ "$has_tests" -eq 0 ] && [ "$has_all_targets" -eq 0 ] && [ "$has_release" -eq 0 ]; then
+      elif [ "$has_bins" -eq 1 ] && [ "$has_tests" -eq 0 ] && [ "$has_all_targets" -eq 0 ] && [ "$has_profile" -eq 0 ]; then
         final_check_args+=(--profile test)
       fi
       final_check_args+=(${check_target_args[@]+"${check_target_args[@]}"})
@@ -628,13 +669,15 @@ fx_preflight_cargo_wrapper() {
     echo "preflight: cargo check ok ($((t1_chk - t0_chk))s)" >&2
 
     if [ -n "$repo_root" ] && [ -n "$split_list" ] && [ "$manifest" = "$repo_root/src-tauri/Cargo.toml" ]; then
-      while IFS= read -r rel; do
+      [ -n "$split_runs" ] || split_runs=$(fx_preflight_split_features "$repo_root" "$split_list") || exit 11
+      while read -r rel features; do
         [ -n "$rel" ] || continue
         abs="$repo_root/$rel"
         [ "$abs" = "$manifest" ] && continue
         local -a split_args=()
         [ -n "$toolchain" ] && split_args+=("$toolchain")
-        split_args+=(check --manifest-path "$abs" --tests)
+        # shellcheck disable=SC2206 # the flags are separate words
+        split_args+=(check --manifest-path "$abs" $features --tests)
         [ ${#split_common_args[@]} -gt 0 ] && split_args+=(${split_common_args[@]+"${split_common_args[@]}"})
         chk_rc=0
         t0_chk=$(date +%s)
@@ -646,7 +689,7 @@ fx_preflight_cargo_wrapper() {
         fi
         echo "preflight: cargo check ok ($rel, $((t1_chk - t0_chk))s)" >&2
       done <<EOF
-$split_list
+$split_runs
 EOF
     fi
   fi
@@ -658,7 +701,8 @@ EOF
     if [ "$test_rc" -ne 0 ]; then
       exit "$test_rc"
     fi
-    while IFS= read -r rel; do
+    [ -n "$split_runs" ] || split_runs=$(fx_preflight_split_features "$repo_root" "$split_list") || exit 11
+    while read -r rel features; do
       [ -n "$rel" ] || continue
       abs="$repo_root/$rel"
       [ "$abs" = "$manifest" ] && continue
@@ -670,6 +714,8 @@ EOF
       else
         split_run_args+=(test --manifest-path "$abs")
       fi
+      # shellcheck disable=SC2206 # the flags are separate words
+      split_run_args+=($features)
       [ ${#split_common_args[@]} -gt 0 ] && split_run_args+=(${split_common_args[@]+"${split_common_args[@]}"})
       local sel
       for sel in ${split_test_args[@]+"${split_test_args[@]}"}; do
@@ -687,7 +733,7 @@ EOF
         exit "$split_rc"
       fi
     done <<EOF
-$split_list
+$split_runs
 EOF
     exit 0
   fi
@@ -722,8 +768,8 @@ fx_preflight_early_fmt() {
     else
       manifest=$(fx_preflight_find_manifest "$PWD" 2>/dev/null || true)
     fi
-  elif [ "${manifest#/}" = "$manifest" ]; then
-    manifest="$PWD/$manifest"
+  else
+    manifest=$(fx_preflight_abs_path "$PWD" "$manifest") || return 0
   fi
   [ -n "$manifest" ] && [ -f "$manifest" ] || return 0
   manifest="$(cd "$(dirname "$manifest")" 2>/dev/null && pwd -P)/$(basename "$manifest")"
@@ -746,8 +792,11 @@ fx_preflight_install_shim() {
   local -a fns=(
     fx_preflight_real_cargo
     fx_preflight_find_manifest
+    fx_preflight_abs_path
+    fx_preflight_repo_root
     fx_preflight_changed_rs
     fx_preflight_changed_manifests
+    fx_preflight_split_features
     fx_preflight_check_one_fmt
     fx_preflight_run_fmt
     fx_preflight_tree_sig

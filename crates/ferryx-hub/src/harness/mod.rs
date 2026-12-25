@@ -1021,6 +1021,41 @@ pub async fn execute_turn(
     }
 }
 
+/// Whether a turn from an untrusted trigger is certain to be held to read-only access.
+async fn untrusted_turn_held(profile: &HarnessProfile, permission: PermissionMode) -> Result<bool> {
+    let held = |harness: &str| unattended_preset(harness, Unattendee::Guest).is_ok();
+    if permission != PermissionMode::Supervised || profile.kind.one_shot().is_some() {
+        return Ok(false);
+    }
+    if !profile.kind.is_core() {
+        return Ok(held(profile.kind.as_str()));
+    }
+    let core = core_agent::installed().ok_or_else(core_stopped)?;
+    let settings = core.settings().await?;
+    Ok(std::iter::once(&settings.core)
+        .chain(settings.fallback.as_ref())
+        .all(|choice| held(&choice.harness)))
+}
+
+/// What goes between `text` and a new block of it, so the two read as paragraphs.
+fn paragraph_gap(text: &str) -> &'static str {
+    if text.is_empty() || text.ends_with("\n\n") {
+        ""
+    } else if text.ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    }
+}
+
+/// `prompt` after the turn's context (recalled memories, prior turns), if it has any.
+fn prompt_with_context(context: Option<&str>, prompt: &str) -> String {
+    match context.filter(|context| !context.trim().is_empty()) {
+        Some(context) => format!("{context}\n\n{prompt}"),
+        None => prompt.to_owned(),
+    }
+}
+
 /// Executes one supervisor/worker turn through the selected BYO harness profile with cooperative
 /// cancellation (`cancel`, `generation_cancel`) and incremental streaming progress (`on_event`).
 pub async fn execute_turn_with_control(
@@ -1056,6 +1091,9 @@ pub async fn execute_turn_with_control(
     if !req.images.is_empty() {
         let host = core_agent::installed().map(|core| core.host());
         host_turn::check_images(host, &profile.kind).await?;
+    }
+    if req.tainted && !untrusted_turn_held(&profile, effective_permission).await? {
+        return Err(HubError::PermissionUnenforced(profile.id));
     }
     let byok = profile.byok();
     let stamp = RuntimeStamp {
@@ -1376,6 +1414,43 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_untrusted_turn_runs_only_where_read_only_access_is_proven() {
+        let pool = crate::storage::memory().await.unwrap();
+        for (kind, permission, held) in [
+            ("claude_code", PermissionMode::Supervised, true),
+            ("claude_code", PermissionMode::Auto, false),
+            ("codex", PermissionMode::Supervised, false),
+            ("opencode", PermissionMode::Supervised, false),
+            ("cursor", PermissionMode::Supervised, false),
+            ("custom", PermissionMode::Supervised, false),
+        ] {
+            let profile = upsert_harness(
+                &pool,
+                HarnessUpsert {
+                    id: Some("target".into()),
+                    name: "Target".into(),
+                    kind: HarnessKind::parse(kind).unwrap(),
+                    command: "/bin/sh".into(),
+                    args: vec![],
+                    default_model: None,
+                    byok_provider: None,
+                    byok_env_var: None,
+                    permission_mode: PermissionMode::Supervised,
+                    enabled: true,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                untrusted_turn_held(&profile, permission).await.unwrap(),
+                held,
+                "{kind} {permission:?}"
+            );
+        }
+    }
 
     #[cfg(unix)]
     #[tokio::test]

@@ -501,7 +501,7 @@ async function onProvider(provider, run) {
     let seen = "", finished = "", errors = 0, next = Date.now() + t.probeMs;
     await until("the result in R2", Math.max(60_000, ttl * 1000 - (Date.now() - started) - 60_000), async () => {
       run.check();
-      if (await store.exists(resultKey)) return true;
+      if (await attempt(t.attempts, t.everyMs, () => store.exists(resultKey))) return true;
       if (Date.now() < next) return false;
       next = Date.now() + t.probeMs;
       try {
@@ -520,7 +520,7 @@ async function onProvider(provider, run) {
     }, t.pollMs);
     const dir = join(out, provider);
     mkdirSync(dir, { recursive: true });
-    await Bun.write(join(dir, "result.tgz"), await store.file(resultKey).arrayBuffer());
+    await Bun.write(join(dir, "result.tgz"), await attempt(t.attempts, t.everyMs, () => store.file(resultKey).arrayBuffer()));
     if (await Bun.spawn(["tar", "-xzf", "result.tgz"], { cwd: dir }).exited) throw new Error("the result archive did not unpack");
     Object.assign(report, JSON.parse(readFileSync(join(dir, "result.json"), "utf8")));
     const log = readFileSync(join(dir, "box.log"), "utf8");

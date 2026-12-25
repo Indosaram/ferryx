@@ -15,6 +15,7 @@ use sqlx::SqlitePool;
 
 use crate::dashboard_api as api;
 use crate::readiness::classify_disk_pressure;
+use crate::schedule::Delivery;
 use crate::storage::now_rfc3339;
 use crate::webhooks::{
     IncomingWebhookHeaders, WebhookError, WebhookKey, WebhookTargetKind, MAX_WEBHOOK_BODY_BYTES,
@@ -25,7 +26,11 @@ use crate::webhooks::{
 /// (with `DueDelivery.ack = None`).
 #[async_trait::async_trait]
 pub trait CronDeliverer: Send + Sync {
-    async fn deliver(&self, item: crate::schedule::DueDelivery) -> crate::Result<()>;
+    /// Posts `item` to its targets and returns the ones it missed.
+    async fn deliver(
+        &self,
+        item: crate::schedule::DueDelivery,
+    ) -> Vec<crate::schedule::MissedTarget>;
 }
 
 #[derive(Clone)]
@@ -341,7 +346,7 @@ struct DeliverCronRunBody {
     channels: Option<Vec<String>>,
 }
 
-fn cron_channel_matches(target: &crate::schedule::Delivery, channels: &[String]) -> bool {
+fn cron_channel_matches(target: &Delivery, channels: &[String]) -> bool {
     let full_with_thread = target
         .thread_id
         .as_deref()
@@ -361,10 +366,30 @@ fn cron_channel_matches(target: &crate::schedule::Delivery, channels: &[String])
 
 /// Protected loopback endpoint (`POST /api/cron/runs/{run_id}/deliver`) for explicit once-only
 /// cron output delivery backed by SQLite `cron_runs.delivered_at` CAS.
+///
+/// The claim is kept once a message may have arrived anywhere, and given back when the delivery
+/// certainly reached nobody, so the run can try again or its end delivers the output.
 async fn deliver_cron_run(
     State(state): State<HttpState>,
     UrlPath(run_id): UrlPath<String>,
     Json(body): Json<DeliverCronRunBody>,
+) -> Response {
+    // A task of its own: a caller that hangs up must not leave the claim undecided.
+    let delivery = deliver_cron_run_once(state, run_id.trim().to_owned(), body);
+    match crate::running_bot::spawn(crate::holder::carry_scope(delivery)).await {
+        Ok(response) => response,
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": error.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn deliver_cron_run_once(
+    state: HttpState,
+    run_id: String,
+    body: DeliverCronRunBody,
 ) -> Response {
     if body.message.trim().is_empty() {
         return (
@@ -377,10 +402,13 @@ async fn deliver_cron_run(
         )
             .into_response();
     }
+    // A delivery in flight may give the claim back; the claim below decides either way.
+    if let Err(error) = crate::schedule::run_delivery(&state.pool, &run_id).await {
+        tracing::warn!(%error, %run_id, "the run's earlier delivery was not read");
+    }
+    let claimed_at = chrono::Utc::now();
     let claimed =
-        match crate::schedule::claim_cron_run_delivery(&state.pool, &run_id, chrono::Utc::now())
-            .await
-        {
+        match crate::schedule::claim_cron_run_delivery(&state.pool, &run_id, claimed_at).await {
             Ok(outcome) => outcome,
             Err(error) => {
                 return (
@@ -390,6 +418,24 @@ async fn deliver_cron_run(
                     .into_response();
             }
         };
+    let release = || async {
+        let released =
+            crate::schedule::release_cron_run_delivery(&state.pool, &run_id, claimed_at).await;
+        if let Err(error) = released {
+            tracing::warn!(%error, %run_id, "an undelivered cron run stays marked delivered");
+        }
+    };
+    let keep = |error: Option<String>| {
+        let (pool, run_id) = (state.pool.clone(), run_id.clone());
+        async move {
+            let error = error.as_deref();
+            let kept =
+                crate::schedule::settle_cron_run_delivery(&pool, &run_id, claimed_at, error).await;
+            if let Err(error) = kept {
+                tracing::warn!(%error, %run_id, "a cron delivery outcome was not recorded");
+            }
+        }
+    };
     let (job_id, payload_json) = match claimed {
         crate::schedule::DeliveryClaimOutcome::Claimed {
             job_id,
@@ -441,6 +487,7 @@ async fn deliver_cron_run(
     let mut targets = match crate::schedule::targets_for_job(&state.pool, &job_id, &payload).await {
         Ok(targets) => targets,
         Err(error) => {
+            release().await;
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({"ok": false, "error": error.to_string()})),
@@ -451,29 +498,42 @@ async fn deliver_cron_run(
     if let Some(channels) = body.channels.as_ref().filter(|items| !items.is_empty()) {
         targets.retain(|target| cron_channel_matches(target, channels));
     }
+    if targets.is_empty() {
+        release().await;
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "delivered": false,
+                "code": "NO_MATCHING_TARGET",
+                "error": "the cron job has no delivery target that matches; nothing was sent",
+            })),
+        )
+            .into_response();
+    }
 
     let redacted = crate::outbound_redact::redact(&body.message);
-    let delivered = if let Some(deliverer) = &state.cron_deliverer {
-        deliverer
-            .deliver(crate::schedule::DueDelivery {
-                job_id: job_id.clone(),
-                text: redacted.clone(),
-                targets,
-                ack: None,
-            })
-            .await
-    } else {
-        let (error, _sent) = crate::schedule::post_targets(&targets, &redacted).await;
-        match error {
-            Some(err) => Err(crate::error::HubError::message(err)),
-            None => Ok(()),
+    let posting = async {
+        match &state.cron_deliverer {
+            Some(deliverer) => {
+                deliverer
+                    .deliver(crate::schedule::DueDelivery {
+                        job_id: job_id.clone(),
+                        text: redacted.clone(),
+                        targets: targets.clone(),
+                        ack: None,
+                    })
+                    .await
+            }
+            None => crate::schedule::post_targets(&targets, &redacted).await,
         }
     };
-
-    match delivered {
-        Ok(()) => {
+    let missed = tokio::time::timeout(crate::schedule::CRON_DELIVERY_LIMIT, posting).await;
+    let (code, error) = match missed {
+        Ok(missed) if missed.is_empty() => {
+            keep(None).await;
             let _ = crate::schedule::remember_delivery(&state.pool, &job_id, None).await;
-            (
+            return (
                 StatusCode::OK,
                 Json(json!({
                     "ok": true,
@@ -482,22 +542,48 @@ async fn deliver_cron_run(
                     "jobId": job_id,
                 })),
             )
-                .into_response()
+                .into_response();
         }
-        Err(error) => {
-            let msg = error.to_string();
-            let _ = crate::schedule::remember_delivery(&state.pool, &job_id, Some(&msg)).await;
-            (
-                StatusCode::BAD_GATEWAY,
-                Json(json!({
-                    "ok": false,
-                    "delivered": false,
-                    "error": msg,
-                })),
-            )
-                .into_response()
+        Ok(missed) => {
+            let failures: Vec<String> = missed
+                .iter()
+                .map(|miss| {
+                    let target = &miss.target;
+                    format!("{}:{}: {}", target.platform, target.chat_id, miss.error)
+                })
+                .collect();
+            let failures = failures.join("; ");
+            if missed.len() == targets.len() && missed.iter().all(|miss| miss.unsent) {
+                ("DELIVERY_FAILED", failures)
+            } else {
+                (
+                    "DELIVERY_INCOMPLETE",
+                    format!("not sent again, as a message may have arrived; failed: {failures}"),
+                )
+            }
         }
+        Err(_) => (
+            "DELIVERY_INCOMPLETE",
+            "not sent again, as a message may have arrived; the delivery timed out".to_owned(),
+        ),
+    };
+    // Recorded on the job first: a run that waits for the outcome writes there after it.
+    let _ = crate::schedule::remember_delivery(&state.pool, &job_id, Some(&error)).await;
+    if code == "DELIVERY_FAILED" {
+        release().await;
+    } else {
+        keep(Some(error.clone())).await;
     }
+    (
+        StatusCode::BAD_GATEWAY,
+        Json(json!({
+            "ok": false,
+            "delivered": false,
+            "code": code,
+            "error": error,
+        })),
+    )
+        .into_response()
 }
 
 /// External HMAC-SHA256 webhook ingress (`POST /webhooks/{hook_id}`).
@@ -506,6 +592,10 @@ async fn deliver_cron_run(
 /// body limit. Verifies provider-specific HMAC signatures, timestamp skew, and 7-day
 /// replay protection before dispatching to either a strictly tainted lane event or a
 /// cron job subject to the same paused/publishing gates as `trigger_cron`.
+///
+/// A refusal made before anything was dispatched records one of
+/// [`crate::webhooks::UNDISPATCHED_STATUSES`], so the sender may deliver the same id again.
+/// `dispatch_failed` is a turn that may have run; it stays closed.
 async fn ingest_webhook(
     State(state): State<WebhookIngressState>,
     UrlPath(hook_id): UrlPath<String>,
@@ -607,7 +697,7 @@ async fn ingest_webhook(
                         let _ = crate::webhooks::update_delivery_status(
                             &state.pool,
                             &verified.delivery_id,
-                            "dispatch_failed",
+                            "not_dispatched",
                         )
                         .await;
                         return (
@@ -659,7 +749,7 @@ async fn ingest_webhook(
                     let _ = crate::webhooks::update_delivery_status(
                         &state.pool,
                         &verified.delivery_id,
-                        "dispatch_failed",
+                        "not_dispatched",
                     )
                     .await;
                     (
@@ -683,7 +773,7 @@ async fn ingest_webhook(
                     let _ = crate::webhooks::update_delivery_status(
                         &state.pool,
                         &verified.delivery_id,
-                        "dispatch_failed",
+                        "not_dispatched",
                     )
                     .await;
                     return (
@@ -722,7 +812,7 @@ async fn ingest_webhook(
                     let _ = crate::webhooks::update_delivery_status(
                         &state.pool,
                         &verified.delivery_id,
-                        "dispatch_failed",
+                        "not_dispatched",
                     )
                     .await;
                     return (
@@ -775,7 +865,7 @@ async fn ingest_webhook(
                 let _ = crate::webhooks::update_delivery_status(
                     &state.pool,
                     &verified.delivery_id,
-                    "dispatch_failed",
+                    "not_dispatched",
                 )
                 .await;
                 return (
@@ -839,7 +929,7 @@ async fn ingest_webhook(
                     let _ = crate::webhooks::update_delivery_status(
                         &state.pool,
                         &verified.delivery_id,
-                        "dispatch_failed",
+                        "not_dispatched",
                     )
                     .await;
                     return (
@@ -875,7 +965,10 @@ async fn ingest_webhook(
             let hook_id = verified.webhook.id.clone();
             let delivery_id = verified.delivery_id.clone();
             let thread_id = verified.webhook.target_id.clone();
-            let request_id = format!("webhook:{hook_id}:{delivery_id}");
+            // A delivery accepted again after its turn was refused at the last lease check needs a
+            // new id: the old one is bound to that refused turn.
+            let received_at = &verified.received_at;
+            let request_id = format!("webhook:{hook_id}:{delivery_id}:{received_at}");
 
             crate::running_bot::spawn(crate::holder::carry_scope(async move {
                 let input = crate::supervisor_chat::SendTurnInput {
@@ -1814,9 +1907,12 @@ mod tests {
 
         #[async_trait::async_trait]
         impl CronDeliverer for RecordingDeliverer {
-            async fn deliver(&self, item: crate::schedule::DueDelivery) -> crate::Result<()> {
+            async fn deliver(
+                &self,
+                item: crate::schedule::DueDelivery,
+            ) -> Vec<crate::schedule::MissedTarget> {
                 self.items.lock().unwrap().push(item);
-                Ok(())
+                Vec::new()
             }
         }
 
@@ -1956,6 +2052,112 @@ mod tests {
         assert_eq!(finished.status(), StatusCode::CONFLICT);
     }
 
+    /// The claim is given back while nothing was posted for certain, and kept as soon as one
+    /// target may have the message.
+    #[tokio::test]
+    async fn a_cron_delivery_that_reached_nobody_can_be_sent_again() {
+        use crate::schedule::{run_delivery, MissedTarget};
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        /// Fails the Slack target as often as scripted; `true` means nothing was posted.
+        struct FailingSlack(std::sync::Mutex<Vec<bool>>);
+
+        #[async_trait::async_trait]
+        impl CronDeliverer for FailingSlack {
+            async fn deliver(&self, item: crate::schedule::DueDelivery) -> Vec<MissedTarget> {
+                let Some(unsent) = self.0.lock().unwrap().pop() else {
+                    return Vec::new();
+                };
+                let slack = item.targets.iter().filter(|to| to.platform == "slack");
+                slack
+                    .map(|target| MissedTarget {
+                        target: target.clone(),
+                        error: "refused".into(),
+                        unsent,
+                    })
+                    .collect()
+            }
+        }
+
+        let pool = crate::storage::memory().await.unwrap();
+        sqlx::query(
+            "INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at) \
+             VALUES('report-job', 'every 10m', '{\"deliver\":\"slack:C1, telegram:4242\"}', 1, '2099-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO cron_runs(id, job_id, status, started_at) \
+             VALUES('retried', 'report-job', 'running', '2026-12-25T00:00:00Z'), \
+                   ('unknown', 'report-job', 'running', '2026-12-25T00:00:00Z'), \
+                   ('partial', 'report-job', 'running', '2026-12-25T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        // Popped from the end: a sure failure, an unknown outcome, a sure failure, then success.
+        let app = router_with_cron_deliverer(
+            pool.clone(),
+            crate::sync::MemoryStore::from_hub_pool(pool.clone()),
+            std::env::temp_dir(),
+            Arc::new(FailingSlack(std::sync::Mutex::new(vec![true, false, true]))),
+        );
+        let deliver = |run: &'static str, channels: Value| {
+            let app = app.clone();
+            async move {
+                let body = json!({"message": "report", "channels": channels}).to_string();
+                let request = Request::builder()
+                    .method("POST")
+                    .uri(format!("http://127.0.0.1/api/cron/runs/{run}/deliver"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap();
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                    .await
+                    .unwrap();
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                (status, body["code"].as_str().unwrap_or("").to_owned())
+            }
+        };
+
+        let (status, code) = deliver("retried", json!(["discord"])).await;
+        assert_eq!(
+            (status, code.as_str()),
+            (StatusCode::BAD_REQUEST, "NO_MATCHING_TARGET")
+        );
+        assert_eq!(run_delivery(&pool, "retried").await.unwrap(), None);
+
+        let (status, code) = deliver("retried", json!(["slack"])).await;
+        assert_eq!(
+            (status, code.as_str()),
+            (StatusCode::BAD_GATEWAY, "DELIVERY_FAILED")
+        );
+        assert_eq!(run_delivery(&pool, "retried").await.unwrap(), None);
+
+        for (run, channels) in [("unknown", json!(["slack"])), ("partial", json!([]))] {
+            let (status, code) = deliver(run, channels.clone()).await;
+            assert_eq!(
+                (status, code.as_str()),
+                (StatusCode::BAD_GATEWAY, "DELIVERY_INCOMPLETE"),
+                "{run}"
+            );
+            let kept = run_delivery(&pool, run).await.unwrap();
+            assert!(kept.is_some_and(|sent| sent.error.is_some()), "{run}");
+            let (_, code) = deliver(run, channels).await;
+            assert_eq!(code, "ALREADY_DELIVERED", "{run}");
+        }
+
+        let (status, _) = deliver("retried", json!(["slack"])).await;
+        assert_eq!(status, StatusCode::OK);
+        let kept = run_delivery(&pool, "retried").await.unwrap();
+        assert!(kept.is_some_and(|sent| sent.error.is_none()));
+    }
+
     #[tokio::test]
     async fn webhook_ingress_supervisor_thread_enforces_standby_missing_and_returns_202() {
         use axum::body::Body;
@@ -2034,7 +2236,8 @@ mod tests {
         .unwrap();
         assert_eq!(status, "blocked_standby");
 
-        // Missing thread while holder -> 404 Not Found + target_not_found.
+        // The refused delivery sent again while holder is processed, not refused as a replay:
+        // missing thread -> 404 Not Found + target_not_found.
         let missing_resp = app
             .clone()
             .oneshot(
@@ -2043,7 +2246,7 @@ mod tests {
                     .uri(format!("/webhooks/{missing_hook}"))
                     .header("host", "hooks.example.com")
                     .header("x-hub-signature-256", &missing_sig)
-                    .header("x-github-delivery", "thr-missing-1")
+                    .header("x-github-delivery", "thr-standby-1")
                     .body(Body::from(payload.to_vec()))
                     .unwrap(),
             )
@@ -2051,7 +2254,7 @@ mod tests {
             .unwrap();
         assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
         let status: String = sqlx::query_scalar(
-            "SELECT status FROM webhook_deliveries WHERE delivery_id = 'thr-missing-1'",
+            "SELECT status FROM webhook_deliveries WHERE delivery_id = 'thr-standby-1'",
         )
         .fetch_one(&pool)
         .await
@@ -2115,5 +2318,85 @@ mod tests {
         assert_eq!(ok_body["targetKind"], json!("supervisor_thread"));
         assert_eq!(ok_body["targetId"], json!("thr-hook-ok"));
         assert_eq!(ok_body["status"], json!("accepted"));
+
+        // The lease is lost ever later in a delivery, until its turn is stored and then refused.
+        let late = crate::supervisor_chat::create_thread(
+            &pool,
+            crate::supervisor_chat::CreateThreadInput {
+                thread_id: Some("thr-hook-late".to_string()),
+                title: Some("Late Standby".to_string()),
+                harness_id: Some("hook-test-harness".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let (late_hook, late_secret) = create_hook(&late.thread_id).await;
+        let late_sig = crate::webhooks::sign_github_payload(&late_secret, payload);
+        let deliver = |id: String, checks_passed: usize| {
+            let request = Request::builder()
+                .method("POST")
+                .uri(format!("/webhooks/{late_hook}"))
+                .header("host", "hooks.example.com")
+                .header("x-hub-signature-256", &late_sig)
+                .header("x-github-delivery", id)
+                .body(Body::from(payload.to_vec()))
+                .unwrap();
+            let checks = std::sync::atomic::AtomicUsize::new(0);
+            let gate: crate::holder::HolderGate = Arc::new(move || {
+                checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < checks_passed
+            });
+            let response = crate::holder::scope(gate, app.clone().oneshot(request));
+            async move { response.await.unwrap().status() }
+        };
+        let turns = || async {
+            let stored: i64 = sqlx::query_scalar(
+                "SELECT COUNT(DISTINCT request_id) FROM supervisor_chat_turns
+                  WHERE thread_id = 'thr-hook-late'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            stored
+        };
+        let mut refused_late = None;
+        for passed in 0..8 {
+            let id = format!("late-{passed}");
+            if deliver(id.clone(), passed).await != StatusCode::ACCEPTED {
+                continue;
+            }
+            let refused = async {
+                loop {
+                    let status: String = sqlx::query_scalar(
+                        "SELECT status FROM webhook_deliveries WHERE delivery_id = ?",
+                    )
+                    .bind(&id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                    if status == "blocked_standby" {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(30), refused)
+                .await
+                .expect("the delivery ended as refused by a standby");
+            if turns().await == 1 {
+                refused_late = Some(id);
+                break;
+            }
+        }
+        let id = refused_late.expect("a turn was stored before its last lease check");
+        assert_eq!(deliver(id, usize::MAX).await, StatusCode::ACCEPTED);
+        let ran_again = async {
+            while turns().await < 2 {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), ran_again)
+            .await
+            .expect("the delivery sent again starts a turn of its own");
     }
 }

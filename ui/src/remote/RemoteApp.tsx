@@ -147,6 +147,7 @@ import {
 } from "../lib/paneChatPreferences";
 import type { AnnounceLevel } from "./chat/messages/announcer";
 import type { ChipItem, ChipSources } from "./chat/composer/chipTypes";
+import { revokeDrafts } from "./chat/composer/draftStorage";
 import type { HostSttOption } from "./chat/useMultiDictation";
 import { useReferenceImageCache, useStagedAttachmentPreviews } from "./chat/useReferenceImageCache";
 import {
@@ -1480,6 +1481,27 @@ export function chatProviderSessionId(rows: readonly unknown[], sessionId: strin
 }
 
 /**
+ * The provider session to keep after reading `rows`, given the `held` one. A host whose daemon was
+ * replaced may know only the conversation the agent was started with (`launchProviderSession`): that
+ * says nothing against the one this client learned, and with none held the host picks for itself.
+ */
+export function nextChatProviderSession(rows: readonly unknown[], sessionId: string, held: string | null): string | null {
+  const published = chatProviderSessionId(rows, sessionId);
+  if (published !== null || held === null) return published;
+  let onlyLaunch = false;
+  for (const raw of rows) {
+    const row = chatRecord(raw);
+    if (row === null) continue;
+    const target = chatRecord(row.target);
+    const rowSessionId = chatText(row.sessionId) ?? (target === null ? null : chatText(target.sessionId));
+    if (rowSessionId !== sessionId) continue;
+    if (chatRecord(row.providerSession) !== null) return null;
+    if (chatRecord(row.launchProviderSession) !== null) onlyLaunch = true;
+  }
+  return onlyLaunch ? held : null;
+}
+
+/**
  * The daemon incarnation a session row published for THIS session, on the same no-guessing rule:
  * two rows that disagree are ambiguous and yield nothing.
  */
@@ -1546,6 +1568,8 @@ const CHAT_STOP_REFUSED_WARNING =
   "Stop isn't available for this agent here, so nothing was sent. Open the terminal and press Ctrl-C to interrupt it.";
 const CHAT_STOP_FAILED_WARNING = "The stop request was not delivered.";
 const CHAT_HELD_WARNING = "Not sent: answer with one of the options above.";
+const CHAT_QUEUE_BUSY_WARNING =
+  "Not sent yet: another message is still on its way or not confirmed. This one stays queued.";
 const CHAT_AMBIGUOUS_ANSWER_WARNING = "That answer did not name exactly one option, so it was not sent.";
 const CHAT_NO_SESSION_WARNING = "This session is not attached yet, so nothing was sent.";
 const CHAT_SUBMIT_TOO_LONG_WARNING = "That message is longer than the composer allows, so it was not sent.";
@@ -2493,7 +2517,6 @@ export const RemoteHostConnection: React.FC<{
     if (activeTunnelConnection && accountHostBaseUrl) {
       const unregister = registerRelayE2E(accountHostBaseUrl, {
         fetchLike: (pathAndQuery, init) => activeTunnelConnection.transport.fetchLike(pathAndQuery, init),
-        fetchHeld: (pathAndQuery, init) => activeTunnelConnection.fetchHeld(pathAndQuery, init),
         openWebSocket: (pathAndQuery) => activeTunnelConnection.openWebSocket(pathAndQuery),
       });
       setRelayE2EBase(accountHostBaseUrl);
@@ -2613,6 +2636,7 @@ export const RemoteHostConnection: React.FC<{
       phonePublisher.invalidate();
       accountSelectionGenerationRef.current += 1;
       accountSessionTokenRef.current = current;
+      if (current === null) revokeDrafts(window.localStorage);
       disconnect();
       setAccountSessionToken(current);
     };
@@ -2632,6 +2656,7 @@ export const RemoteHostConnection: React.FC<{
     clearAccountPreferredSessions();
     clearAccountLastSelectedTarget();
     clearStoredAccountEntitlementSnapshot(relayUrl);
+    revokeDrafts(window.localStorage);
     setAccountSessionToken(null);
     storeAccountEmail(null);
     setAccountEmail(null);
@@ -3168,6 +3193,11 @@ export const RemoteHostConnection: React.FC<{
     };
   }, []);
 
+  // This computer refused the device for good: what was written for its supervisor goes with the access.
+  const revokeHostDrafts = useCallback(() => {
+    revokeDrafts(window.localStorage, remoteHostStore.getState().hosts[hostId]?.machineId ?? hostId);
+  }, [hostId]);
+
   const loadWorkspace = useCallback(async (): Promise<RemoteWorkspaceModel | null> => {
     if (!token) return null;
     try {
@@ -3363,6 +3393,7 @@ export const RemoteHostConnection: React.FC<{
       if (!response.ok) {
         if (response.status === 401 || response.status === 403) {
           setSignedOutNotice("This phone was signed out of your computer. Sign in to continue.");
+          revokeHostDrafts();
           disconnect();
         }
         return null;
@@ -3371,7 +3402,7 @@ export const RemoteHostConnection: React.FC<{
     } catch {
       return null;
     }
-  }, [activeTunnelConnection, disconnect, relayUrl, token, transportBaseUrl]);
+  }, [activeTunnelConnection, disconnect, relayUrl, revokeHostDrafts, token, transportBaseUrl]);
 
   const refreshWorkspace = useCallback(async (): Promise<RemoteWorkspaceModel | null> => {
     const refreshVersion = workspaceRefreshVersionRef.current;
@@ -3863,6 +3894,7 @@ export const RemoteHostConnection: React.FC<{
           // A revoked device or a relay too old to carry ciphertext: retrying cannot succeed, so
           // stop and say why instead of re-dialing forever.
           console.warn("Event socket connection refused", error);
+          if (error.code === "UNAUTHORIZED") revokeHostDrafts();
           setRelayE2EStop({ base: transportBaseUrl, code: error.code });
           return;
         }
@@ -3952,7 +3984,7 @@ export const RemoteHostConnection: React.FC<{
       window.removeEventListener("online", recover);
       document.removeEventListener("visibilitychange", recover);
     };
-  }, [activeTunnelConnection, clearPendingSelection, confirmSelection, refreshWorkspace, token, transport.url, transport.type, transportBaseUrl, relayUrl, rollbackTransport, handlePlanLimit, planLimitNotice, schemaBlocked]);
+  }, [activeTunnelConnection, clearPendingSelection, confirmSelection, refreshWorkspace, revokeHostDrafts, token, transport.url, transport.type, transportBaseUrl, relayUrl, rollbackTransport, handlePlanLimit, planLimitNotice, schemaBlocked]);
 
   clearPendingSelectionRef.current = clearPendingSelection;
 
@@ -4915,14 +4947,6 @@ export const RemoteHostConnection: React.FC<{
     fetchFor: phoneSupervisor.fetchFor,
     bus: supervisorBus,
   });
-  // Supervisor chat on the account's machines: the phone panel routes to the lease holder, or to a
-  // reachable standby that queues the send.
-  const phoneChat = useMemo<PhoneChatInputs | null>(
-    () => supervisorFeedEnabled
-      ? { machines: phoneBots.chatMachines, holderMachineId: phoneBots.chatHolderId, fetchFor: phoneBots.fetchFor, bus: supervisorBus, botId: phoneBots.bot?.id ?? null }
-      : null,
-    [supervisorFeedEnabled, phoneBots.chatMachines, phoneBots.chatHolderId, phoneBots.fetchFor, supervisorBus, phoneBots.bot?.id],
-  );
   const stripChat = usePhoneChatPresence();
   // The panel lives on the computer serving the chosen bot. With only the default bot it is the
   // one live machine whose snapshot names a supervisor. Several claimants or none pin nothing
@@ -4931,6 +4955,15 @@ export const RemoteHostConnection: React.FC<{
     ? phoneBots.servingId
     : (pinPanelHost(phoneSupervisor.unified) ?? (phoneHome ? null : phoneBots.listedHolderId));
   const panelFetch = panelHostId ? phoneBots.fetchFor(panelHostId) : null;
+  // Supervisor chat on the account's machines: the phone panel routes to the lease holder, or to a
+  // reachable standby that queues the send.
+  const servingKey = JSON.stringify([phoneBots.scope, panelHostId, panelFetch !== null]);
+  const phoneChat = useMemo<PhoneChatInputs | null>(
+    () => supervisorFeedEnabled
+      ? { machines: phoneBots.chatMachines, holderMachineId: phoneBots.chatHolderId, fetchFor: phoneBots.fetchFor, bus: supervisorBus, botId: phoneBots.bot?.id ?? null, serving: { botId: phoneBots.chatBotId, key: servingKey } }
+      : null,
+    [supervisorFeedEnabled, phoneBots.chatMachines, phoneBots.chatHolderId, phoneBots.fetchFor, supervisorBus, phoneBots.bot?.id, phoneBots.chatBotId, servingKey],
+  );
   // A panel sessionRef's host part is that machine's own reference host id (`referenceHostId`
   // from /api/v1/capabilities), never its account machineId; until it answers, no ref resolves.
   const [panelReferenceHost, setPanelReferenceHost] = useState<{ machineId: string; referenceHostId: string | null } | null>(null);
@@ -5843,7 +5876,7 @@ export const RemoteHostConnection: React.FC<{
             prev[effectiveSessionId] === epoch ? prev : { ...prev, [effectiveSessionId]: epoch },
           );
         }
-        setChatProviderSession(chatProviderSessionId(rows, effectiveSessionId));
+        setChatProviderSession((held) => nextChatProviderSession(rows, effectiveSessionId, held));
         setChatSessionRows(rows);
       })
       .catch(() => {
@@ -6646,6 +6679,7 @@ export const RemoteHostConnection: React.FC<{
               (warning) =>
                 warning !== CHAT_SEND_FAILED_WARNING &&
                 warning !== CHAT_OUTCOME_UNKNOWN_WARNING &&
+                warning !== CHAT_QUEUE_BUSY_WARNING &&
                 warning !== CHAT_VIEW_ONLY_WARNING,
             ),
           );
@@ -6695,7 +6729,7 @@ export const RemoteHostConnection: React.FC<{
               ? CHAT_VIEW_ONLY_WARNING
               : CHAT_SEND_FAILED_WARNING;
           setChatComposerNotice(refusal);
-          setChatWarnings((prev) => withChatWarning(prev, refusal));
+          setChatWarnings((prev) => withChatWarning(prev.filter((warning) => warning !== CHAT_QUEUE_BUSY_WARNING), refusal));
         }
         return false;
       }
@@ -6729,7 +6763,10 @@ export const RemoteHostConnection: React.FC<{
       } else if (!unknown) {
         endHeldSend();
       }
-      setChatWarnings((prev) => withChatWarning(prev, refusal));
+      // The send that held the queued rows is over, unless its outcome is still open.
+      setChatWarnings((prev) =>
+        withChatWarning(unknown ? prev : prev.filter((warning) => warning !== CHAT_QUEUE_BUSY_WARNING), refusal),
+      );
       return false;
     },
     [chatTargetIsCurrent, releaseStagedChatFiles],
@@ -7159,33 +7196,31 @@ export const RemoteHostConnection: React.FC<{
     const target = chatTargetRef.current;
     const trimmed = text.trim();
     if (!target || !trimmed) return;
-    const existing = referenceFollowUps.read(target).find((row) => row.id === id);
-    if (!existing) return;
-    if (!referenceFollowUps.cancel(target, id)) return;
-    referenceFollowUps.admit(
-      target,
-      trimmed,
-      existing.requireExplicitIdle ? { requireExplicitIdle: true } : undefined,
-    );
+    if (!referenceFollowUps.edit(target, id, trimmed)) return;
     setChatQueued([...referenceFollowUps.read(target)]);
   }, []);
 
   const sendChatQueuedNow = useCallback((id: string) => {
     const target = chatTargetRef.current;
     if (!target) return;
-    const current = referenceFollowUps.read(target);
-    const row = current.find((item) => item.id === id);
-    if (!row) return;
+    const row = referenceFollowUps.read(target).find((item) => item.id === id);
+    if (row?.phase !== "queued") return;
+    // Queued text was not written for the open question, so it never answers one.
+    if (chatPromptRef.current !== null) {
+      setChatWarnings((prev) => withChatWarning(prev, CHAT_HELD_WARNING));
+      return;
+    }
+    // The composer shows these states on its own button; the queue row has nothing to show them.
+    if (referenceDrafts.read(target).sending || referenceDrafts.isUnknownHeld(target)) {
+      setChatWarnings((prev) => withChatWarning(prev, CHAT_QUEUE_BUSY_WARNING));
+      return;
+    }
+    // Send first: a refused send keeps the row and its place. An accepted one holds the draft
+    // lock, so the drain cannot deliver the row before it is cancelled here.
+    if (!handleChatComposerSend(row.text)) return;
     referenceFollowUps.cancel(target, id);
     setChatQueued([...referenceFollowUps.read(target)]);
-    if (chatActivityRef.current === "working") {
-      if (!steerChatMessage(row.text)) {
-        void handleChatComposerSend(row.text);
-      }
-    } else {
-      void handleChatComposerSend(row.text);
-    }
-  }, [handleChatComposerSend, steerChatMessage]);
+  }, [handleChatComposerSend]);
 
   const [chatLaunchingAgent, setChatLaunchingAgent] = useState<HarnessId | null>(null);
   const [chatLaunchFailure, setChatLaunchFailure] = useState<{
@@ -10288,7 +10323,7 @@ export const RemoteHostConnection: React.FC<{
               : runningChatHarnessId;
         const sheetSelectedModelId =
           runningChatHarnessId === activeSheetHarness
-            ? preferredModelId ?? (chatPage?.composer?.models?.current ?? null)
+            ? (chatPage?.composer?.models?.current ?? null)
             : activeSheetHarness === preferredNewChatProvider
               ? preferredModelId
               : null;

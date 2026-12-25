@@ -5,10 +5,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::{mpsc, watch};
 
 use super::{
-    core_stopped, record_tool_call_event, wait_generation_cancel, CliExecutionOutcome,
-    HarnessStreamEvent, HarnessTurnRequest,
+    core_stopped, paragraph_gap, prompt_with_context, record_tool_call_event, wait_generation_cancel, CliExecutionOutcome,
+    unattended_preset, HarnessStreamEvent, HarnessTurnRequest, Unattendee,
 };
-use crate::error::Result;
+use crate::error::{HubError, Result};
 use crate::supervisor::app_work::{AppTurnGuard, OwnerChannel};
 use crate::supervisor::core_agent::{self, SupervisorCore, TurnRequest};
 use crate::supervisor::orchestration::RunEvent;
@@ -23,6 +23,8 @@ const EVENT_BUFFER: usize = 64;
 pub(super) struct Forward {
     pub(super) on_event: Arc<dyn Fn(HarnessStreamEvent) + Send + Sync>,
     pub(super) text: String,
+    /// A tool ran since the last text: the next text starts a new paragraph.
+    pub(super) block_ended: bool,
     pub(super) tools: Mutex<Vec<SupervisorToolCall>>,
 }
 
@@ -30,6 +32,12 @@ impl Forward {
     pub(super) fn take(&mut self, event: RunEvent) {
         let mapped = match event {
             RunEvent::Text(delta) => {
+                let gap = if std::mem::take(&mut self.block_ended) {
+                    paragraph_gap(&self.text)
+                } else {
+                    ""
+                };
+                let delta = format!("{gap}{delta}");
                 self.text.push_str(&delta);
                 HarnessStreamEvent::TextDelta(delta)
             }
@@ -59,6 +67,7 @@ impl Forward {
             | RunEvent::Usage { .. }
             | RunEvent::Ended(_) => return,
         };
+        self.block_ended |= matches!(mapped, HarnessStreamEvent::ToolStart { .. });
         record_tool_call_event(&self.tools, &mapped);
         (self.on_event)(mapped);
     }
@@ -96,14 +105,16 @@ pub(super) async fn execute(
         req.request_id.as_deref().unwrap_or(&req.turn_id),
         &req.prompt,
     );
-    let message = match req.system_context.as_deref() {
-        Some(context) if !context.trim().is_empty() => format!("{context}\n\n{}", req.prompt),
-        _ => req.prompt.clone(),
-    };
+    let message = prompt_with_context(req.system_context.as_deref(), &req.prompt);
     let (events, mut received) = mpsc::channel(EVENT_BUFFER);
     let mut request = TurnRequest::new(message);
     request.request_id = req.request_id.clone();
     request.model = model;
+    if req.tainted {
+        let harness = core.settings().await?.core.harness;
+        let preset = unattended_preset(&harness, Unattendee::Guest).map_err(HubError::message)?;
+        request.permission = Some(preset.to_owned());
+    }
     request.cwd = req.workspace_path.clone();
     request.effort = req.effort_override.clone();
     request.deadline = req.timeout;
@@ -115,6 +126,7 @@ pub(super) async fn execute(
     let mut forward = Forward {
         on_event,
         text: String::new(),
+        block_ended: false,
         tools: Mutex::default(),
     };
     let turn = core.turn(&scope, guard.token(), request);

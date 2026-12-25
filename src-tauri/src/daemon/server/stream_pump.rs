@@ -640,15 +640,21 @@ impl DaemonServer {
             .as_ref()
             .and_then(|subscription| subscription.snapshot.as_ref())
         {
+            let (provider_session, state_source) = crate::daemon::agent_state::wire_identity(
+                snapshot,
+                agent_state_rx
+                    .as_ref()
+                    .is_some_and(|subscription| subscription.snapshot_launch_argv),
+            );
             let msg = DaemonStreamMessage::AgentState {
                 session_id: Cow::Borrowed(&snapshot.session_id),
                 state: Cow::Borrowed(&snapshot.state),
                 agent: snapshot.agent.as_deref().map(Cow::Borrowed),
-                provider_session: snapshot.provider_session.clone(),
+                provider_session,
                 detail: snapshot.detail.as_deref().map(Cow::Borrowed),
                 is_snapshot: true,
                 origin: snapshot.origin,
-                state_source: snapshot.origin.wire_source(),
+                state_source,
                 outcome: snapshot.outcome,
                 kind: snapshot.kind,
                 last_action: agent_state_rx
@@ -751,15 +757,17 @@ impl DaemonServer {
                                             break;
                                         }
                                     }
+                                    let (provider_session, state_source) =
+                                        crate::daemon::agent_state::wire_identity(&report.state, report.launch_argv);
                                     let msg = DaemonStreamMessage::AgentState {
                                         session_id: Cow::Borrowed(&session_id),
                                         state: Cow::Borrowed(&report.state.state),
                                         agent: report.state.agent.as_deref().map(Cow::Borrowed),
-                                        provider_session: report.state.provider_session,
+                                        provider_session,
                                         detail: report.state.detail.as_deref().map(Cow::Borrowed),
                                         is_snapshot: report.is_snapshot,
                                         origin: report.state.origin,
-                                        state_source: report.state.origin.wire_source(),
+                                        state_source,
                                         outcome: report.state.outcome,
                                         kind: report.state.kind,
                                         last_action: report.last_action.as_deref().map(Cow::Borrowed),
@@ -788,15 +796,17 @@ impl DaemonServer {
                                                     break;
                                                 }
                                             }
+                                            let (provider_session, state_source) =
+                                                crate::daemon::agent_state::wire_identity(&current, subscription.snapshot_launch_argv);
                                             let msg = DaemonStreamMessage::AgentState {
                                                 session_id: Cow::Borrowed(&session_id),
                                                 state: Cow::Borrowed(&current.state),
                                                 agent: current.agent.as_deref().map(Cow::Borrowed),
-                                                provider_session: current.provider_session,
+                                                provider_session,
                                                 detail: current.detail.as_deref().map(Cow::Borrowed),
                                                 is_snapshot: true,
                                                 origin: current.origin,
-                                                state_source: current.origin.wire_source(),
+                                                state_source,
                                                 outcome: current.outcome,
                                                 kind: current.kind,
                                                 last_action: subscription.snapshot_last_action.as_deref().map(Cow::Borrowed),

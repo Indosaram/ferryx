@@ -29,8 +29,8 @@
 //!   `codexHistorySegments` and the `historyChain`/`liveChain` paging — is resolution, and it is
 //!   task 3's. This module reads the bytes it is handed and never guesses a session from a cwd.
 //! * **Image bytes are never read here.** A part carries `codex-<sha256 of the source value>` and
-//!   nothing else; `codexTranscriptImage` (which resolves the file on the owning host) belongs to
-//!   the file lane.
+//!   nothing else, and only a `data:` value the record itself holds gets one: upstream also names
+//!   local paths, but Ferryx never opens a path a transcript names, so it could not serve the ref.
 //! * **The live tail preview is not ported.** Upstream's `snapshot(tail)` parses an uncommitted
 //!   final line for the polling path (`codexLiveTurn`). A byte-level reader commits complete lines
 //!   only: a torn tail is skipped, exactly as `transcript-records.ts` skips one.
@@ -1046,18 +1046,6 @@ pub const REFERENCE_CODEX_IMAGE_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// `11184838.666…`, and a length is a whole number, so the comparison is `> 11_184_838`.
 pub const REFERENCE_CODEX_IMAGE_VALUE_LIMIT: usize = 11_184_838;
 
-/// The media types a Codex image ref may name (`codex-images.ts`: `TYPES`).
-pub const REFERENCE_CODEX_IMAGE_TYPES: [(&str, &str); 4] = [
-    (".png", "image/png"),
-    (".jpg", "image/jpeg"),
-    (".jpeg", "image/jpeg"),
-    (".gif", "image/gif"),
-];
-
-/// The WebP entry of `TYPES`, kept apart because the table above is indexed by extension in the
-/// order upstream writes it and `.webp` is the last one there.
-pub const REFERENCE_CODEX_IMAGE_WEBP: (&str, &str) = (".webp", "image/webp");
-
 /// The marker opening a memory-citation block (`codex.ts`: `opening`).
 pub const REFERENCE_CODEX_MEM_CITATION_OPEN: &str = "<oai-mem-citation>";
 
@@ -1449,15 +1437,14 @@ impl CodexParser {
                     *slot = Some(phase);
                 }
             }
-            if !images.is_empty()
-                && (source == "event"
-                    || !self.turns[turn]
-                        .parts
-                        .iter()
-                        .any(|part| matches!(part, ReferencePart::Image { .. })))
-            {
-                // Prefer the event's local paths over a response's inline copies of the same
-                // images.
+            let held = self.turns[turn]
+                .parts
+                .iter()
+                .filter(|part| matches!(part, ReferencePart::Image { .. }))
+                .count();
+            if images.len() > held {
+                // An event names a local image by path only, so the record that holds more of the
+                // images inline is the one to show.
                 let mut parts: Vec<ReferencePart> = images.into_iter().map(image_part).collect();
                 parts.extend(
                     self.turns[turn]
@@ -1745,7 +1732,12 @@ impl CodexParser {
                     let visible: Vec<CodexBlock> = blocks
                         .iter()
                         .copied()
-                        .filter(|block| codex_selected_skill(block.text.unwrap_or("")).is_none())
+                        .enumerate()
+                        .filter(|(at, block)| {
+                            !codex_image_label(&blocks, *at)
+                                && codex_selected_skill(block.text.unwrap_or("")).is_none()
+                        })
+                        .map(|(_, block)| block)
                         .collect();
                     let text = codex_block_text(&visible, true);
                     let images = codex_image_parts(entry);
@@ -2008,6 +2000,21 @@ fn codex_blocks(content: Option<&Value>) -> Vec<CodexBlock<'_>> {
     }
 }
 
+/// Is this block one of the tags Codex writes around an attached image for the model
+/// (`<image>` or `<image name=[Image #1]>` before it, `</image>` after it)? The matching event does
+/// not hold them, so they must not count as the user's text.
+fn codex_image_label(blocks: &[CodexBlock<'_>], at: usize) -> bool {
+    let is_image = |block: Option<&CodexBlock<'_>>| {
+        block.is_some_and(|block| matches!(block.kind, "input_image" | "local_image"))
+    };
+    let text = blocks[at].text.unwrap_or("").trim();
+    if text == "</image>" {
+        return at > 0 && is_image(blocks.get(at - 1));
+    }
+    let opens = text == "<image>" || (text.starts_with("<image name=") && text.ends_with('>'));
+    opens && is_image(blocks.get(at + 1))
+}
+
 /// Upstream `contentText` over an already-split block list.
 fn codex_block_text(blocks: &[CodexBlock<'_>], user: bool) -> String {
     blocks
@@ -2180,8 +2187,8 @@ pub(crate) fn codex_image_values(entry: &Map<String, Value>) -> Vec<String> {
         .collect()
 }
 
-/// One image ref, or `None` for a value that names no image this reader can address
-/// (`codex-images.ts`: `imagePart`).
+/// One image ref, or `None` for a value whose bytes the record does not hold, such as a local path
+/// or a remote URL (`codex-images.ts`: `imagePart`).
 fn codex_image_part(value: &str) -> Option<ReferenceImageRef> {
     if value.is_empty()
         || value.contains('\0')
@@ -2189,36 +2196,11 @@ fn codex_image_part(value: &str) -> Option<ReferenceImageRef> {
     {
         return None;
     }
-    let inline = codex_data_image_pattern().captures(value);
-    if inline.is_none() && codex_scheme_pattern().is_match(value) {
-        return None;
-    }
-    let media_type = match inline {
-        Some(found) => found.get(1)?.as_str().to_string(),
-        None => codex_image_type(value)?,
-    };
+    let inline = codex_data_image_pattern().captures(value)?;
     Some(ReferenceImageRef {
-        media_type,
+        media_type: inline.get(1)?.as_str().to_string(),
         r#ref: format!("codex-{:x}", Sha256::digest(value.as_bytes())),
     })
-}
-
-/// The media type a file name names, or `None` for an extension no chat shows
-/// (`codex-images.ts`: `TYPES[extname(value).toLowerCase()]`).
-fn codex_image_type(value: &str) -> Option<String> {
-    let name = value.rsplit('/').next().unwrap_or("");
-    let dot = name.rfind('.')?;
-    if dot == 0 {
-        return None;
-    }
-    let extension = name[dot..].to_ascii_lowercase();
-    if extension == REFERENCE_CODEX_IMAGE_WEBP.0 {
-        return Some(REFERENCE_CODEX_IMAGE_WEBP.1.to_string());
-    }
-    REFERENCE_CODEX_IMAGE_TYPES
-        .iter()
-        .find(|(suffix, _)| *suffix == extension)
-        .map(|(_, media_type)| media_type.to_string())
 }
 
 /// One part of a turn, from a ref the parser minted.
@@ -2700,11 +2682,6 @@ pub(crate) fn codex_data_image_pattern() -> &'static Regex {
         Regex::new(r"^data:(image/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/]*={0,2})$")
             .expect("static codex data-image pattern")
     })
-}
-
-fn codex_scheme_pattern() -> &'static Regex {
-    static PATTERN: OnceLock<Regex> = OnceLock::new();
-    PATTERN.get_or_init(|| Regex::new(r"^[a-z][a-z\d+.-]*:").expect("static codex scheme pattern"))
 }
 
 fn codex_image_ref_pattern() -> &'static Regex {
@@ -3482,31 +3459,21 @@ mod tests {
 
     #[test]
     fn an_image_the_user_attached_becomes_a_ref_without_the_bytes() {
-        // C2: a native image is addressed by a hash ref; a remote URL and an unknown extension
-        // are not images this reader can serve, and no path or blob reaches the turns.
+        // C2: an inline image is addressed by a hash ref; a local path and a remote URL are not
+        // images this reader can serve, and no path or blob reaches the turns.
         let turns = parse(CODEX_IMAGES);
         assert_eq!(turns.len(), 1);
-        assert_eq!(turns[0].parts.len(), 3, "two images then the prompt");
+        assert_eq!(turns[0].parts.len(), 2, "the inline image then the prompt");
         let ReferencePart::Image {
             media_type, r#ref, ..
         } = &turns[0].parts[0]
         else {
-            unreachable!("the first part is the local image")
+            unreachable!("the first part is the inline image")
         };
         assert_eq!(media_type, "image/png");
         assert!(is_codex_image_ref(r#ref), "the ref is a codex image ref");
-        let ReferencePart::Image {
-            media_type: inline,
-            r#ref: inline_ref,
-            ..
-        } = &turns[0].parts[1]
-        else {
-            unreachable!("the second part is the inline image")
-        };
-        assert_eq!(inline, "image/png");
-        assert_ne!(r#ref, inline_ref, "different sources keep different refs");
         assert_eq!(
-            turns[0].parts[2],
+            turns[0].parts[1],
             ReferencePart::Text {
                 text: "what is this?".into(),
                 phase: None,
@@ -3518,10 +3485,50 @@ mod tests {
         assert!(!rendered.contains("base64"));
         assert!(!rendered.contains("example.com"));
         assert!(!rendered.contains("notes.txt"));
-        assert!(codex_image_part("shot.webp").is_some());
-        assert!(codex_image_part("shot.tiff").is_none());
+        assert!(codex_image_part("shot.webp").is_none());
         assert!(codex_image_part("https://example.com/shot.png").is_none());
-        assert!(codex_image_part(".png").is_none());
+    }
+
+    #[test]
+    fn a_local_image_event_pairs_with_the_response_that_holds_its_bytes() {
+        let data = "data:image/png;base64,iVBORw0KGgo=";
+        let event = r#"{"timestamp":"2026-10-06T12:00:01.000Z","type":"event_msg","payload":{"type":"user_message","kind":"plain","message":"what is this?","local_images":["/Users/dev/shot.png"]}}"#;
+        let response = r#"{"timestamp":"2026-10-06T12:00:01.100Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<image name=[Image #1]>"},{"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgo="},{"type":"input_text","text":"</image>"},{"type":"input_text","text":"what is this?"}]}}"#;
+        let expected = vec![
+            ReferencePart::Image {
+                media_type: "image/png".into(),
+                r#ref: format!("codex-{:x}", Sha256::digest(data.as_bytes())),
+                id: None,
+            },
+            ReferencePart::Text {
+                text: "what is this?".into(),
+                phase: None,
+                id: None,
+            },
+        ];
+        for transcript in [
+            format!("{event}\n{response}\n"),
+            format!("{response}\n{event}\n"),
+        ] {
+            let turns = parse(&transcript);
+            assert_eq!(turns.len(), 1, "{turns:?}");
+            assert_eq!(turns[0].parts, expected);
+        }
+    }
+
+    #[test]
+    fn an_image_tag_the_user_typed_stays_in_the_text() {
+        let turns = parse(
+            r#"{"timestamp":"2026-10-06T12:00:01.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<image>"}]}}"#,
+        );
+        assert_eq!(
+            turns[0].parts,
+            vec![ReferencePart::Text {
+                text: "<image>".into(),
+                phase: None,
+                id: None
+            }]
+        );
     }
 
     #[test]

@@ -346,6 +346,9 @@ async fn observe_entry(
         };
         crate::agent_detect::default_engine().detect(&input, None)
     });
+    let screen_working = detection
+        .as_ref()
+        .is_some_and(|found| found.state == crate::agent_detect::AgentActivity::Working);
     let agent = crate::agent_detect::resolve_agent_identity(
         provider.as_ref().and_then(|report| report.agent.as_deref()),
         detection.as_ref().map(|found| found.manifest_id.as_str()),
@@ -574,7 +577,13 @@ async fn observe_entry(
     if failed {
         entry["health"] = serde_json::json!({ "type": "failed", "reason": "the agent exited in the middle of a turn" });
     } else if let Some(fault) = &turn_fault {
-        entry["health"] = serde_json::json!(fault);
+        entry["health"] = serde_json::json!(fault.health);
+        entry["faultId"] = serde_json::json!(fault.id);
+        // A reopened conversation still ends in the failure of an earlier run.
+        let ran_here = |at: &i64| state.agent_observers.ran_turn_at(session_id, *at);
+        if let Some(at) = fault.at_ms.filter(ran_here) {
+            entry["faultAtMs"] = serde_json::json!(at);
+        }
     }
     // The newest of the agent's own events this entry reflects. The supervisor acts only on a
     // session that has one.
@@ -584,6 +593,17 @@ async fn observe_entry(
         .filter(|_| status.source == AgentStateSource::Provider)
     {
         entry["eventSequence"] = serde_json::json!(seen.sequence);
+    }
+    // Sent whatever decided the state: a prompt read off the screen hides the agent's own state,
+    // not the fact that it reports one.
+    if let Some(reported_at) = state.agent_observers.last_report(session_id) {
+        entry["agentReportedAtMs"] = serde_json::json!(reported_at);
+    }
+    if let Some(output_at) = state.agent_observers.last_output(session_id) {
+        entry["outputAtMs"] = serde_json::json!(output_at);
+    }
+    if screen.is_some() {
+        entry["screenWorking"] = serde_json::json!(screen_working);
     }
     let has_agent_signal = agent.is_some()
         || provider_outcome.is_some()
@@ -619,7 +639,7 @@ async fn observe_entry(
     }
     // A rejected login, model or request: only the person can clear it.
     let rejected = matches!(
-        turn_fault,
+        turn_fault.map(|fault| fault.health),
         Some(ferryx_hub_proto::supervisor::panel_contract::HealthKind::Failed { .. })
     );
     let axes = attention_axes(
@@ -1015,7 +1035,7 @@ async fn last_assistant_line(
 /// Why the session's newest turn failed, from the agent's own transcript.
 async fn read_turn_fault(
     stream: reference_history::ReferenceHistoryStream,
-) -> Option<ferryx_hub_proto::supervisor::panel_contract::HealthKind> {
+) -> Option<crate::remote::reference_chat::turn_fault::TurnFault> {
     crate::ipc::run_blocking(move || {
         Ok(stream.file_path().and_then(|path| {
             crate::remote::reference_chat::turn_fault::read_turn_fault(stream.kind, path)
@@ -5660,6 +5680,11 @@ mod tests {
             state_source: "screen".into(),
             screen_readable: true,
             event_sequence: None,
+            fault_id: None,
+            fault_at_ms: None,
+            agent_reported_at_ms: None,
+            output_at_ms: None,
+            screen_working: None,
             state_since_ms: None,
             screen_changed_at_ms: None,
             pending_prompt: Some(PendingPrompt {

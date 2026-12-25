@@ -1269,12 +1269,14 @@ pub async fn run_native_job(
     .bind(&run_id)
     .execute(pool)
     .await?;
-    let already_delivered = if status == "succeeded" {
-        was_run_delivered(pool, &run_id).await.unwrap_or(false)
+    let explicit = if status == "succeeded" {
+        run_delivery(pool, &run_id).await.unwrap_or(None)
     } else {
-        false
+        None
     };
-    let last_delivery_error = if status == "succeeded" && deliver && !already_delivered {
+    let last_delivery_error = if let Some(explicit) = explicit {
+        explicit.error
+    } else if status == "succeeded" && deliver {
         match output.as_deref() {
             Some(text) if should_deliver(text) => {
                 deliver_run_output(pool, job_id, &payload, text).await
@@ -2036,7 +2038,8 @@ pub enum DeliveryClaimOutcome {
 /// Atomically claims the single explicit `deliver_output` delivery slot for a running cron run.
 ///
 /// Executes inside `BEGIN IMMEDIATE` so concurrent callers across processes can never deliver
-/// output more than once for the same run.
+/// output more than once for the same run. The caller then records the outcome with
+/// [`settle_cron_run_delivery`] or [`release_cron_run_delivery`].
 pub async fn claim_cron_run_delivery(
     pool: &SqlitePool,
     run_id: &str,
@@ -2049,10 +2052,11 @@ pub async fn claim_cron_run_delivery(
     let now_text = now.to_rfc3339();
     let mut tx = pool.begin_write().await?;
     let updated = sqlx::query(
-        "UPDATE cron_runs SET delivered_at = ? \
+        "UPDATE cron_runs SET delivered_at = ?, delivery_deadline = ?, delivery_error = NULL \
           WHERE id = ? AND status = 'running' AND delivered_at IS NULL",
     )
     .bind(&now_text)
+    .bind((now + DELIVERY_DECISION_LIMIT).to_rfc3339())
     .bind(run_id)
     .execute(&mut *tx)
     .await?
@@ -2090,15 +2094,82 @@ pub async fn claim_cron_run_delivery(
     })
 }
 
-/// Returns `true` when `run_id` has already delivered output explicitly via
-/// [`claim_cron_run_delivery`] (`cron_runs.delivered_at IS NOT NULL`).
-pub async fn was_run_delivered(pool: &SqlitePool, run_id: &str) -> Result<bool> {
-    let delivered: Option<Option<String>> =
-        sqlx::query_scalar("SELECT delivered_at FROM cron_runs WHERE id = ?")
-            .bind(run_id)
-            .fetch_optional(pool)
-            .await?;
-    Ok(delivered.flatten().is_some())
+/// Gives back the slot [`claim_cron_run_delivery`] took at `claimed_at`, for a delivery that
+/// certainly reached nobody: the run may deliver again, or its end delivers the output. The run
+/// may have ended meanwhile, so its status does not matter.
+pub async fn release_cron_run_delivery(
+    pool: &SqlitePool,
+    run_id: &str,
+    claimed_at: DateTime<Utc>,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE cron_runs SET delivered_at = NULL, delivery_deadline = NULL \
+          WHERE id = ? AND delivered_at = ?",
+    )
+    .bind(run_id)
+    .bind(claimed_at.to_rfc3339())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Keeps the slot taken at `claimed_at`. `error` says why the message did not certainly reach
+/// every target.
+pub async fn settle_cron_run_delivery(
+    pool: &SqlitePool,
+    run_id: &str,
+    claimed_at: DateTime<Utc>,
+    error: Option<&str>,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE cron_runs SET delivery_deadline = NULL, delivery_error = ? \
+          WHERE id = ? AND delivered_at = ?",
+    )
+    .bind(error)
+    .bind(run_id)
+    .bind(claimed_at.to_rfc3339())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Longest an explicit delivery may take; past it the outcome counts as unknown.
+pub const CRON_DELIVERY_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// How long after the claim a delivery whose daemon never recorded an outcome counts as in flight.
+const DELIVERY_DECISION_LIMIT: TimeDelta = TimeDelta::seconds(135);
+
+/// An explicit delivery of a run that keeps its once-only slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunDelivery {
+    /// Why the message did not certainly reach every target.
+    pub error: Option<String>,
+}
+
+/// The explicit delivery of `run_id`, if it made one. One still in flight is waited for, as it
+/// may turn out to have reached nobody; it may run in another process than this one, so its state
+/// is read from the database.
+pub async fn run_delivery(pool: &SqlitePool, run_id: &str) -> Result<Option<RunDelivery>> {
+    loop {
+        let row: Option<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT delivered_at, delivery_deadline, delivery_error FROM cron_runs WHERE id = ?",
+        )
+        .bind(run_id)
+        .fetch_optional(pool)
+        .await?;
+        let Some((Some(_), deadline, error)) = row else {
+            return Ok(None);
+        };
+        let Some(deadline) = deadline else {
+            return Ok(Some(RunDelivery { error }));
+        };
+        let in_flight = DateTime::parse_from_rfc3339(&deadline).is_ok_and(|end| Utc::now() < end);
+        if !in_flight {
+            let error = "the delivery ended without a recorded outcome".to_owned();
+            return Ok(Some(RunDelivery { error: Some(error) }));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
 }
 
 /// Rolls back a claimed cron occurrence that failed to dispatch before execution started.
@@ -3070,12 +3141,17 @@ async fn run_one_claimed(
         &payload,
     )
     .await?;
-    let already_delivered = if ok {
-        was_run_delivered(pool, &run_id).await?
+    let explicit = if ok {
+        run_delivery(pool, &run_id).await?
     } else {
-        false
+        None
     };
-    if ok && !already_delivered && deliver && should_deliver(&output) {
+    if let Some(RunDelivery { error: Some(error) }) = &explicit {
+        // Like a normal delivery that missed a target: reported, and not acknowledged.
+        remember_delivery(pool, &job_id, Some(error)).await?;
+        return Ok(None);
+    }
+    if ok && explicit.is_none() && deliver && should_deliver(&output) {
         let targets = targets_for_job(pool, &job_id, &payload).await?;
         if !targets.is_empty() {
             return Ok(Some(DueDelivery {
@@ -3671,11 +3747,11 @@ async fn deliver_run_output(
         } else {
             match crate::report_gate::submit(pool, &report).await {
                 Ok(crate::report_gate::Decision::Sent) => {
-                    let (error, sent) = post_targets(std::slice::from_ref(target), text).await;
-                    if let Some(error) = error {
-                        errors.push(error);
+                    let missed = post_targets(std::slice::from_ref(target), text).await;
+                    if missed.is_empty() {
+                        delivered.push(target);
                     }
-                    delivered.extend(sent);
+                    errors.extend(missed.into_iter().map(|miss| miss.error));
                 }
                 Ok(_) => {}
                 Err(error) => errors.push(error.to_string()),
@@ -3719,12 +3795,37 @@ async fn deliver_run_output(
     error
 }
 
-pub async fn post_targets<'a>(
-    targets: &'a [Delivery],
-    text: &str,
-) -> (Option<String>, Vec<&'a Delivery>) {
-    let mut errors = Vec::new();
-    let mut delivered = Vec::new();
+/// A target a posted text did not reach, or may not have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissedTarget {
+    pub target: Delivery,
+    pub error: String,
+    /// Nothing was posted there for certain, so posting again cannot duplicate it.
+    pub unsent: bool,
+}
+
+impl MissedTarget {
+    /// `None` when `posted` says the text reached `target`.
+    pub fn of(target: &Delivery, posted: Result<bool>) -> Option<Self> {
+        let (error, unsent) = match posted {
+            Ok(true) => return None,
+            Ok(false) => (
+                format!("unconfigured delivery transport: {}", target.platform),
+                true,
+            ),
+            Err(error) => (error.to_string(), error.certainly_unsent()),
+        };
+        Some(Self {
+            target: target.clone(),
+            error,
+            unsent,
+        })
+    }
+}
+
+/// Posts `text` to every target and returns the ones it missed.
+pub async fn post_targets(targets: &[Delivery], text: &str) -> Vec<MissedTarget> {
+    let mut missed = Vec::new();
     for target in targets {
         let posted = match adapter_for(&target.platform) {
             Some(adapter) => {
@@ -3732,22 +3833,11 @@ pub async fn post_targets<'a>(
                     .deliver(&target.chat_id, target.thread_id.as_deref(), text)
                     .await
             }
-            None => Err(HubError::message(format!(
-                "unconfigured delivery transport: {}",
-                target.platform
-            ))),
+            None => Ok(false),
         };
-        match posted {
-            Ok(true) => delivered.push(target),
-            Ok(false) => errors.push(format!(
-                "unconfigured delivery transport: {}",
-                target.platform
-            )),
-            Err(error) => errors.push(error.to_string()),
-        }
+        missed.extend(MissedTarget::of(target, posted));
     }
-    let error = (!errors.is_empty()).then(|| errors.join("; "));
-    (error, delivered)
+    missed
 }
 
 pub async fn remember_delivery(pool: &SqlitePool, job_id: &str, error: Option<&str>) -> Result<()> {
@@ -6642,6 +6732,88 @@ mod tests {
         assert_eq!((missed, machine.as_deref()), (3, Some("m-a")));
     }
 
+    /// A run that ends while its explicit delivery is still being posted waits for the outcome,
+    /// so a delivery that reached nobody leaves the output to the run's end.
+    #[tokio::test]
+    async fn a_run_end_waits_for_a_delivery_in_flight() {
+        let pool = crate::storage::memory().await.unwrap();
+        sqlx::query(
+            "INSERT INTO cron_runs(id, job_id, status, started_at) \
+             VALUES('in-flight', 'job', 'running', '2026-12-25T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let claimed_at = Utc::now();
+        let claim = claim_cron_run_delivery(&pool, "in-flight", claimed_at)
+            .await
+            .unwrap();
+        assert!(matches!(claim, DeliveryClaimOutcome::Claimed { .. }));
+
+        let (delivered, ()) = tokio::join!(run_delivery(&pool, "in-flight"), async {
+            release_cron_run_delivery(&pool, "in-flight", claimed_at)
+                .await
+                .unwrap();
+        });
+        assert_eq!(delivered.unwrap(), None);
+    }
+
+    /// The source item is acknowledged only when the explicit delivery reached every target; a
+    /// kept delivery that failed stays visible on the job after the run ended well.
+    #[tokio::test]
+    async fn an_incomplete_explicit_delivery_is_reported_and_not_acknowledged() {
+        struct Delivering(SqlitePool, Option<&'static str>);
+
+        #[async_trait::async_trait]
+        impl crate::lanes::kibitzer::ModelTurn for Delivering {
+            async fn complete(&self, _prompt: &str) -> Result<String> {
+                let run_id = crate::cron_exec::exported_run().expect("run id exported");
+                let at = Utc::now();
+                claim_cron_run_delivery(&self.0, &run_id, at).await?;
+                settle_cron_run_delivery(&self.0, &run_id, at, self.1).await?;
+                Ok("final summary".to_owned())
+            }
+        }
+
+        for error in [None, Some("one target timed out")] {
+            let pool = crate::storage::memory().await.unwrap();
+            let acked = std::env::temp_dir().join(format!("ack-{}", uuid::Uuid::new_v4()));
+            let now = Utc::now();
+            let payload = serde_json::json!({
+                "prompt": "check status",
+                "deliver": "slack:C123",
+                "ack_command": format!("touch '{}'", acked.display()),
+            });
+            sqlx::query(
+                "INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at) \
+                 VALUES('acked', 'every 10m', ?, 1, ?)",
+            )
+            .bind(payload.to_string())
+            .bind((now - TimeDelta::seconds(5)).to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+            let pinning = crate::cron_pin::Pinning::default();
+            let claimed = claim_due_as(&pool, now, std::process::id(), &pinning)
+                .await
+                .unwrap();
+            let model = Delivering(pool.clone(), error);
+            let due = run_one_claimed(&pool, claimed[0].clone(), &model, None)
+                .await
+                .unwrap();
+            assert!(due.is_none());
+            assert_eq!(acked.exists(), error.is_none(), "{error:?}");
+            let _ = std::fs::remove_file(&acked);
+            let shown: Option<String> = sqlx::query_scalar(
+                "SELECT json_extract(payload_json, '$.last_delivery_error') FROM scheduled_jobs",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(shown.as_deref(), error);
+        }
+    }
+
     #[tokio::test]
     async fn claim_cron_run_delivery_allows_once_and_suppresses_due_delivery() {
         struct DeliveringModel {
@@ -6652,7 +6824,11 @@ mod tests {
         impl crate::lanes::kibitzer::ModelTurn for DeliveringModel {
             async fn complete(&self, _prompt: &str) -> Result<String> {
                 let run_id = crate::cron_exec::exported_run().expect("run id exported");
-                let first = claim_cron_run_delivery(&self.pool, &run_id, Utc::now())
+                let claimed_at = Utc::now();
+                let first = claim_cron_run_delivery(&self.pool, &run_id, claimed_at)
+                    .await
+                    .unwrap();
+                settle_cron_run_delivery(&self.pool, &run_id, claimed_at, None)
                     .await
                     .unwrap();
                 assert!(matches!(first, DeliveryClaimOutcome::Claimed { .. }));
@@ -6691,7 +6867,7 @@ mod tests {
         .unwrap();
         assert_eq!(claimed.len(), 1);
         let run_id = claimed[0].run_id.clone();
-        assert!(!was_run_delivered(&pool, &run_id).await.unwrap());
+        assert_eq!(run_delivery(&pool, &run_id).await.unwrap(), None);
 
         let model = DeliveringModel { pool: pool.clone() };
         let due = run_one_claimed(&pool, claimed[0].clone(), &model, None)
@@ -6701,7 +6877,7 @@ mod tests {
             due.is_none(),
             "DueDelivery must be suppressed after explicit claim_cron_run_delivery"
         );
-        assert!(was_run_delivered(&pool, &run_id).await.unwrap());
+        assert!(run_delivery(&pool, &run_id).await.unwrap().is_some());
 
         // Missing or non-running undelivered run returns NotRunningOrMissing.
         assert_eq!(

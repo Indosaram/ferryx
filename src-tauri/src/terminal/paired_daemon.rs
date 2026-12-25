@@ -5,6 +5,8 @@ use crate::{
     paired_host::{
         client::{ClientError, MachineClient},
         inventory::CredentialLease,
+        path_select::AttachPath,
+        relay_mux::DialedVia,
         service::PairedHostService,
     },
     remote::{
@@ -78,7 +80,8 @@ fn invalid_response(session_id: &str, reason: &'static str, sample: &str) -> Cli
 pub struct Transport {
     pub(crate) socket: crate::paired_host::secure_http::PairedSocket,
     pub(crate) lease: CredentialLease,
-    /// Direct-route epoch this socket actually rides; `None` on the relay.
+    /// Direct-route epoch this socket was opened on; `None` on the relay. A resumable mux can
+    /// leave that route: [`Transport::current_direct_epoch`].
     pub(crate) direct_epoch: Option<u64>,
     /// Host-scoped pid the host reported for the attached session.
     pub(crate) remote_pid: Option<crate::ssh::bridge::RemotePid>,
@@ -95,6 +98,24 @@ impl Transport {
     fn mux_state(&self) -> Option<tokio::sync::watch::Receiver<ResumeState>> {
         match self.socket.get_ref() {
             MaybeTlsStream::Plain(PairedStream::Mux(stream)) => stream.resume_state(),
+            _ => None,
+        }
+    }
+    /// The route of the resumable mux stream this socket rides, if it rides one.
+    fn mux_route(&self) -> Option<tokio::sync::watch::Receiver<DialedVia>> {
+        match self.socket.get_ref() {
+            MaybeTlsStream::Plain(PairedStream::Mux(stream)) => stream.attached_via(),
+            _ => None,
+        }
+    }
+    /// Direct-route epoch this socket rides now; `None` on the relay.
+    fn current_direct_epoch(&self) -> Option<u64> {
+        let Some(route) = self.mux_route() else {
+            return self.direct_epoch;
+        };
+        let via = route.borrow();
+        match via.path {
+            AttachPath::Direct => via.direct_epoch.or(self.direct_epoch),
             _ => None,
         }
     }
@@ -157,6 +178,19 @@ pub struct Proxy {
     pending_acks: VecDeque<tokio::time::Instant>,
     /// The full history the host is sending after an over-budget replay, if one was offered.
     backfill: Option<Backfill>,
+    history_owed: HistoryOwed,
+    /// The current socket replays from the start, so its first frame replaces the pane.
+    restart_pending: bool,
+}
+
+/// Whether the host offered a history this pane still lacks. Outlives the socket of the offer: an
+/// attach that continues from the cursor is not offered it again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HistoryOwed {
+    No,
+    Offered,
+    /// Asked for and not here yet: every attach renews the offer and asks again.
+    Requested,
 }
 
 /// A host sent only the newest tail of an over-budget replay and holds the whole history back
@@ -173,6 +207,10 @@ struct Backfill {
 }
 
 impl Backfill {
+    fn request(generation: Epoch) -> Message {
+        let request = serde_json::json!({"type":"historyBackfill","generation":generation});
+        Message::Text(request.to_string().into())
+    }
     fn append(&mut self, to_live: bool, bytes: &[u8]) {
         if self.abandoned {
             return;
@@ -230,6 +268,8 @@ impl Proxy {
             exit_code: None,
             pending_acks: VecDeque::new(),
             backfill: None,
+            history_owed: HistoryOwed::No,
+            restart_pending: false,
         })
     }
     pub(crate) fn set_agent_sink(
@@ -259,6 +299,9 @@ impl Proxy {
     }
     pub(crate) fn mux_state(&self) -> Option<tokio::sync::watch::Receiver<ResumeState>> {
         self.transport.as_ref().and_then(Transport::mux_state)
+    }
+    pub(crate) fn mux_route(&self) -> Option<tokio::sync::watch::Receiver<DialedVia>> {
+        self.transport.as_ref().and_then(Transport::mux_route)
     }
     pub(crate) fn set_recovery(&mut self, service: PairedHostService) {
         self.recovery = Some(service);
@@ -415,7 +458,14 @@ impl Proxy {
             self.detach().await?;
         }
         self.recovery = Some(service.clone());
-        let mut transport = client.attach_terminal(service, &self.descriptor).await?;
+        // A held-back history is offered only to an attach from the start. The cursor belongs to
+        // the installed transport until this attach has succeeded.
+        let restart = self.history_owed == HistoryOwed::Requested;
+        let mut request = self.descriptor.clone();
+        if restart {
+            request.after_sequence = None;
+        }
+        let mut transport = client.attach_terminal(service, &request).await?;
         let Message::Text(text) = transport.receive().await? else {
             return Err(invalid_response(
                 &self.id,
@@ -454,6 +504,7 @@ impl Proxy {
             rows,
             host_answers_vt_queries,
             deferred_history,
+            reattach_resize,
             ..
         } = serde_json::from_str(&text)
             .map_err(|_| invalid_response(&self.id, "attach_invalid_json", &text))?;
@@ -469,12 +520,33 @@ impl Proxy {
             return Err(invalid_response(&self.id, "attach_invalid_geometry", &text));
         }
         if let Some((cols, rows)) = self.desired_geometry {
-            transport.send(Message::Text(serde_json::json!({"type":"resize","generation":generation,"cols":cols,"rows":rows}).to_string().into())).await?;
+            let mut resize = serde_json::json!({"type":"resize","generation":generation,"cols":cols,"rows":rows});
+            if reattach_resize {
+                resize["reattach"] = true.into();
+            }
+            transport
+                .send(Message::Text(resize.to_string().into()))
+                .await?;
+        }
+        if deferred_history && restart {
+            transport.send(Backfill::request(generation)).await?;
         }
         // A rebuild from an earlier socket cannot continue on this one.
         self.backfill = None;
         if deferred_history {
-            self.backfill = Some(Backfill::default());
+            self.backfill = Some(Backfill {
+                requested: restart,
+                ..Backfill::default()
+            });
+            if !restart {
+                self.history_owed = HistoryOwed::Offered;
+            }
+        } else if request.after_sequence.is_none() {
+            self.history_owed = HistoryOwed::No;
+        }
+        if restart {
+            self.descriptor.after_sequence = None;
+            self.restart_pending = true;
         }
         self.hub.record_initial_size(&self.id, cols, rows);
         self.hub
@@ -494,8 +566,23 @@ impl Proxy {
         Ok(())
     }
     /// Asks the host for the history it held back at attach. Does nothing when there is none or
-    /// it is already on its way.
+    /// it is already on its way. An offer whose socket is gone is renewed by attaching from the
+    /// start: now, keeping the current stream if that fails, or with the next reconnect.
     pub(crate) async fn load_history(&mut self) -> Result<()> {
+        if self.history_owed == HistoryOwed::No {
+            return Ok(());
+        }
+        self.history_owed = HistoryOwed::Requested;
+        if self.backfill.is_none() && self.controller.is_some() {
+            if let Some(service) = self.recovery.clone() {
+                tokio::time::timeout(
+                    UPGRADE_TIMEOUT,
+                    self.attach(&MachineClient::new(), &service, false),
+                )
+                .await
+                .map_err(|_| error("TIMEOUT"))??;
+            }
+        }
         let (Some(generation), Some(transport), Some(backfill)) = (
             self.controller,
             self.transport.as_mut(),
@@ -505,13 +592,7 @@ impl Proxy {
         ) else {
             return Ok(());
         };
-        transport
-            .send(Message::Text(
-                serde_json::json!({"type":"historyBackfill","generation":generation})
-                    .to_string()
-                    .into(),
-            ))
-            .await?;
+        transport.send(Backfill::request(generation)).await?;
         backfill.requested = true;
         Ok(())
     }
@@ -552,7 +633,7 @@ impl Proxy {
             && self
                 .transport
                 .as_ref()
-                .is_some_and(|t| t.direct_epoch.is_none())
+                .is_some_and(|t| t.current_direct_epoch().is_none())
     }
     /// Make-before-break move of a live relay stream onto direct route `epoch`.
     ///
@@ -594,19 +675,20 @@ impl Proxy {
         result.map(|()| {
             self.transport
                 .as_ref()
-                .is_some_and(|t| t.direct_epoch.is_some())
+                .is_some_and(|t| t.current_direct_epoch().is_some())
         })
     }
     #[cfg(feature = "local-split-qa")]
     pub(crate) fn qa_route_receipt(&self) -> std::result::Result<PairedRouteReceipt, &'static str> {
         let transport = self.transport.as_ref().ok_or("OWNER_UNAVAILABLE")?;
+        let direct_epoch = transport.current_direct_epoch();
         let loopback = match transport.socket.get_ref() {
             MaybeTlsStream::Plain(PairedStream::Net(socket)) => socket
                 .peer_addr()
                 .map_err(|_| "OWNER_UNAVAILABLE")?
                 .ip()
                 .is_loopback(),
-            MaybeTlsStream::Plain(PairedStream::Mux(_)) if transport.direct_epoch.is_some() => true,
+            MaybeTlsStream::Plain(PairedStream::Mux(_)) if direct_epoch.is_some() => true,
             MaybeTlsStream::Rustls(socket) => match &socket.get_ref().0 {
                 PairedStream::Net(socket) => socket
                     .peer_addr()
@@ -620,7 +702,7 @@ impl Proxy {
             _ => return Err("QA_LOOPBACK_REQUIRED"),
         };
         Ok(PairedRouteReceipt {
-            selected: if transport.direct_epoch.is_some() {
+            selected: if direct_epoch.is_some() {
                 "direct"
             } else {
                 "relay"
@@ -629,7 +711,7 @@ impl Proxy {
             websocket: true,
             target: self.descriptor.target.clone(),
             generation: self.controller,
-            direct_epoch: transport.direct_epoch,
+            direct_epoch,
             loopback,
             after_sequence: self.descriptor.after_sequence,
         })
@@ -681,7 +763,10 @@ impl Proxy {
             .send(message)
             .await;
         if let Err(failure) = &result {
-            let direct = self.transport.as_ref().and_then(|t| t.direct_epoch);
+            let direct = self
+                .transport
+                .as_ref()
+                .and_then(Transport::current_direct_epoch);
             let is_mux = self.transport.as_ref().is_some_and(Transport::is_mux);
             self.transport = None;
             self.controller = None;
@@ -851,10 +936,13 @@ impl Proxy {
     /// One bounded message at a time; consumers subscribe to the native hub.
     /// Lifecycle JSON is returned to the owner and never rendered as PTY bytes.
     pub async fn receive(&mut self) -> Result<Option<serde_json::Value>> {
-        let direct = self.transport.as_ref().and_then(|t| t.direct_epoch);
-        let is_mux = self.transport.as_ref().is_some_and(Transport::is_mux);
         let result = self.receive_inner().await;
         if let Err(failure) = &result {
+            let direct = self
+                .transport
+                .as_ref()
+                .and_then(Transport::current_direct_epoch);
+            let is_mux = self.transport.as_ref().is_some_and(Transport::is_mux);
             self.transport = None;
             self.controller = None;
             self.retire_direct_loss(direct, is_mux, failure);
@@ -882,6 +970,7 @@ impl Proxy {
                     };
                     backfill.append(false, frame.terminal_bytes);
                     if last {
+                        self.history_owed = HistoryOwed::No;
                         if let Some(backfill) = self.backfill.take().filter(|b| !b.abandoned) {
                             self.rebuild_from_backfill(backfill);
                         }
@@ -910,10 +999,20 @@ impl Proxy {
                 {
                     return Ok(None);
                 }
-                if gap.is_some() {
+                let restart = std::mem::take(&mut self.restart_pending);
+                if gap.is_some() || restart {
                     self.hub.publish_gap(&self.id);
                 }
-                self.hub.publish(&self.id, frame.terminal_bytes.to_vec());
+                let mut bytes = frame.terminal_bytes.to_vec();
+                // Only a frame with a gap carries the reset that keeps old output from repeating.
+                if restart && gap.is_none() {
+                    bytes.splice(0..0, HARD_RESET.iter().copied());
+                }
+                self.hub.publish(&self.id, bytes);
+                if restart {
+                    // The reset moved a scrolled-up reader; the pane puts it back on this marker.
+                    self.hub.publish(&self.id, HISTORY_REBUILT.to_vec());
+                }
                 if live {
                     if let Some(backfill) = self.backfill.as_mut() {
                         if !backfill.requested
@@ -924,6 +1023,7 @@ impl Proxy {
                                 > UNREQUESTED_LIVE_MAX_BYTES
                         {
                             self.backfill = None;
+                            self.history_owed = HistoryOwed::No;
                         } else {
                             backfill.append(true, frame.terminal_bytes);
                         }
@@ -1089,7 +1189,9 @@ impl Proxy {
                     }
                     if let Some(sink) = &self.agent_sink {
                         let origin = msg.origin();
-                        sink.accept(crate::daemon::agent_state::AgentState {
+                        let launch_argv = msg.state_source
+                            == Some(crate::daemon::protocol::AgentStateWireSource::LaunchArgv);
+                        let state = crate::daemon::agent_state::AgentState {
                             session_id: self.id.clone(),
                             state: msg.state,
                             agent: msg.agent,
@@ -1098,7 +1200,12 @@ impl Proxy {
                             origin,
                             outcome: msg.outcome,
                             kind: msg.kind,
-                        });
+                        };
+                        if launch_argv {
+                            sink.accept_launch_argv(state);
+                        } else {
+                            sink.accept(state);
+                        }
                     }
                 }
                 Ok(Some(value))
@@ -1140,6 +1247,62 @@ mod tests {
             },
             after_sequence: None,
         }
+    }
+
+    /// A resumable mux keeps its sockets when it moves from a lost direct route to the relay, so
+    /// the proxy must follow the mux and not the route the socket was opened on.
+    #[tokio::test]
+    async fn a_mux_socket_that_moved_to_the_relay_may_be_upgraded_again() {
+        use crate::remote::{
+            relay_mux::RelayMuxClient,
+            resume_pipe::{ResumeConfig, ResumePipe},
+        };
+        let root = tempfile::tempdir().unwrap();
+        let relay =
+            crate::paired_host::test_e2e_relay::MockE2eRelay::spawn("a", axum::Router::new()).await;
+        let service = PairedHostService::open_test_loopback(root.path().join("data"));
+        let host = relay.pair(&service).await;
+        let (_, lease) = service
+            .capture_operation(host.host_id.clone(), host.generation)
+            .await
+            .unwrap();
+        let (pipe, io) = ResumePipe::new(ResumeConfig::client());
+        let direct = DialedVia {
+            path: AttachPath::Direct,
+            home: None,
+            direct_epoch: Some(5),
+        };
+        let mux = RelayMuxClient::over_stream(pipe, io, direct);
+        let socket = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            MaybeTlsStream::Plain(PairedStream::Mux(mux.open_stream().unwrap())),
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            None,
+        )
+        .await;
+        let hub = Arc::new(TerminalOutputHub::new(1024));
+        let mut proxy = Proxy::new(descriptor(), hub).unwrap();
+        proxy.controller = Some(Epoch(7));
+        proxy.transport = Some(Transport {
+            socket,
+            lease,
+            direct_epoch: Some(5),
+            remote_pid: None,
+        });
+        assert!(!proxy.relay_attached());
+
+        let route = proxy.mux_route().unwrap();
+        mux.set_attached_via(AttachPath::Relay.into());
+        assert!(proxy.relay_attached());
+        assert!(route.has_changed().unwrap(), "the owner loop must wake");
+
+        mux.set_attached_via(DialedVia {
+            path: AttachPath::Direct,
+            home: None,
+            direct_epoch: Some(6),
+        });
+        assert!(!proxy.relay_attached());
+        drop(proxy);
+        relay.shutdown().await;
     }
 
     #[test]

@@ -25,7 +25,7 @@ import { Card } from "../ui/card";
 import { toast } from "../ui/sonner";
 import { SettingRow } from "./primitives";
 
-function StatusBadge({ item }: { item?: PermissionItemStatus }) {
+function StatusBadge({ item, unknownLabel = "Managed by OS" }: { item?: PermissionItemStatus; unknownLabel?: string }) {
   if (!item) {
     return (
       <Badge variant="outline" className="text-muted-foreground border-border">
@@ -43,7 +43,7 @@ function StatusBadge({ item }: { item?: PermissionItemStatus }) {
   if (item.status === "unknown") {
     return (
       <Badge variant="outline" className="text-muted-foreground border-border text-[12px]">
-        Managed by OS
+        {unknownLabel}
       </Badge>
     );
   }
@@ -183,6 +183,7 @@ export function PermissionsSection() {
   }, []);
 
   const allGranted = status?.allGranted ?? false;
+  const daemonUnavailable = status?.daemonTccSource === "daemon_unavailable";
   const daemonLabel = status?.daemonBundleName || "Ferryx Daemon";
 
   return (
@@ -218,6 +219,25 @@ export function PermissionsSection() {
             All system permissions granted. Ferryx has full access for terminal commands, subagents, and alerts.
           </AlertDescription>
         </Alert>
+      ) : daemonUnavailable ? (
+        <Alert className="border-status-warning-border bg-status-warning-container text-status-warning-on">
+          <AlertTriangle className="size-4 text-status-warning" />
+          <AlertDescription className="space-y-2 text-[13px]">
+            <p>
+              Could not check the permissions of <strong>{daemonLabel}</strong>, so Full Disk Access, Accessibility, and Screen Recording are unknown. If Ferryx was just updated, wait for the update to finish, then retry.
+            </p>
+            <Button
+              variant="outline"
+              size="sm"
+              data-testid="retry-daemon-permissions"
+              onClick={handleRefresh}
+              disabled={loading || refreshing}
+              className="text-[13px]"
+            >
+              Retry
+            </Button>
+          </AlertDescription>
+        </Alert>
       ) : status?.platform === "macos" ? (
         <Alert className="border-status-warning-border bg-status-warning-container text-status-warning-on">
           <AlertTriangle className="size-4 text-status-warning" />
@@ -234,13 +254,13 @@ export function PermissionsSection() {
             <div className="space-y-1">
               <div className="flex items-center gap-2">
                 <span className="font-medium text-[14px] leading-5 text-foreground">Full Disk Access</span>
-                <StatusBadge item={status?.fullDiskAccess} />
+                <StatusBadge item={status?.fullDiskAccess} unknownLabel="Not checked" />
               </div>
               <p className="text-[13px] text-muted-foreground leading-relaxed">
                 {status?.fullDiskAccess.description ||
                   (loading ? "Checking permission status…" : "Allows terminal tools and git worktrees to inspect project files without folder access prompts.")}
               </p>
-              {isMacHost && !status?.fullDiskAccess.granted && (
+              {isMacHost && !daemonUnavailable && !status?.fullDiskAccess.granted && (
                 <div className="pt-1 flex items-center gap-1.5 text-[13px] text-status-warning">
                   <Info className="size-3.5 shrink-0" />
                   <span>
@@ -272,7 +292,7 @@ export function PermissionsSection() {
             <div className="space-y-1">
               <div className="flex items-center gap-2">
                 <span className="font-medium text-[14px] leading-5 text-foreground">Accessibility</span>
-                <StatusBadge item={status?.accessibility} />
+                <StatusBadge item={status?.accessibility} unknownLabel="Not checked" />
               </div>
               <p className="text-[13px] text-muted-foreground leading-relaxed">
                 {status?.accessibility.description ||
@@ -312,13 +332,13 @@ export function PermissionsSection() {
             <div className="space-y-1">
               <div className="flex items-center gap-2">
                 <span className="font-medium text-[14px] leading-5 text-foreground">Screen Recording</span>
-                <StatusBadge item={status.screenRecording} />
+                <StatusBadge item={status.screenRecording} unknownLabel="Not checked" />
               </div>
               <p className="text-[13px] text-muted-foreground leading-relaxed">
                 {status.screenRecording.description ||
                   "Allows Ferryx Daemon to capture the display and system audio during Remote Desktop sessions."}
               </p>
-              {!status.screenRecording.granted && (
+              {!daemonUnavailable && !status.screenRecording.granted && (
                 <div className="pt-1 flex items-center gap-1.5 text-[13px] text-status-warning">
                   <Info className="size-3.5 shrink-0" />
                   <span>

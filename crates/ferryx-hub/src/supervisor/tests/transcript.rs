@@ -157,6 +157,23 @@ fn ctx<'a>(
     }
 }
 
+#[test]
+fn a_converse_body_with_a_misspelled_field_is_refused() {
+    let body = |question: &str| {
+        serde_json::from_value::<ConverseInput>(serde_json::json!({
+            "text": "yes",
+            "requestId": "r1",
+            question: "q1",
+        }))
+    };
+    assert_eq!(
+        body("questionId").unwrap().question_id.as_deref(),
+        Some("q1")
+    );
+    // Read as a plain message, it would leave the question unanswered.
+    assert!(body("questionID").is_err());
+}
+
 #[tokio::test]
 async fn append_then_read_pages_by_cursor_in_order() {
     let pool = crate::storage::memory().await.unwrap();

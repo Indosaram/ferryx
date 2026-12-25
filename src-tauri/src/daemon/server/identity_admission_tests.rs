@@ -355,6 +355,7 @@ async fn a_desktop_gui_mhc_pane_in_a_cataloged_workspace_keeps_its_launcher_on_i
                 report,
                 crate::daemon::protocol::AgentStateOrigin::Agent,
                 None,
+                false,
             )
             .await
             .expect("local desktop mhc report must resolve");
@@ -425,6 +426,7 @@ async fn a_desktop_gui_non_mhc_pane_still_strips_an_unproven_mhc_launcher_on_ing
             report,
             crate::daemon::protocol::AgentStateOrigin::Agent,
             None,
+            false,
         )
         .await
         .expect("local desktop report must resolve");
@@ -550,6 +552,7 @@ async fn machine_owned_mhc_ingress_child() {
             ),
             crate::daemon::protocol::AgentStateOrigin::Agent,
             None,
+            false,
         )
         .await
         .expect("the machine pane's report resolves");

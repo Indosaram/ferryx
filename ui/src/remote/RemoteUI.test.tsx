@@ -80,6 +80,7 @@ function captureOnFailure(label: string, ...mocks: unknown[]): void {
 
 import { resolveAgentLogo } from "../lib/agentIcon";
 import { MobileKeyDock } from "../components/MobileKeyDock";
+import { loadDraft, saveDraft, type ChatDraftTarget } from "./chat/composer/draftStorage";
 import { RemoteApp, RemoteHostConnection } from "./RemoteApp";
 import { normalizeRemoteWorkspaceState, RemoteWorkspaceMirror, type RemoteContextOption } from "./RemoteSessionList";
 import {
@@ -1743,6 +1744,9 @@ describe("Remote UI Components", () => {
   // Plan ordering constraint (.omo/plans/account-issued-remote-grants.md): browser account attach replaced the code surface with the account sign-in surface.
   it("returns to the account sign-in surface when the session token is revoked (401)", async () => {
     localStorage.setItem("ferryx_remote_token", "revoked-device-token");
+    const here: ChatDraftTarget = { hostId: "direct", supervisorId: "bot", threadId: "thr" };
+    const elsewhere: ChatDraftTarget = { ...here, hostId: "mach-other" };
+    for (const target of [here, elsewhere]) saveDraft(localStorage, target, { text: "private", attachments: [] });
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue({
       ok: false,
       status: 401,
@@ -1756,6 +1760,8 @@ describe("Remote UI Components", () => {
     expect(await screen.findByRole("heading", { name: /Sign in to Ferryx/i })).toBeInTheDocument();
     expect(screen.getByPlaceholderText("name@example.com")).toBeInTheDocument();
     expect(localStorage.getItem("ferryx_remote_token")).toBeNull();
+    expect(loadDraft(localStorage, here).text).toBe("");
+    expect(loadDraft(localStorage, elsewhere).text).toBe("private");
   });
 
   it("normalizeRemoteWorkspaceState parses activityState, agentType, and attention and drops invalid values defensively", () => {
