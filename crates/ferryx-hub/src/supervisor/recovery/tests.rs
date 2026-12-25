@@ -977,7 +977,11 @@ async fn an_old_fault_that_gains_its_id_later_is_not_news() {
             rig.step(30_000).await;
             rig.world.republish(r);
         }
-        assert!(rig.world.ops().is_empty(), "{report}: {:?}", rig.world.ops());
+        assert!(
+            rig.world.ops().is_empty(),
+            "{report}: {:?}",
+            rig.world.ops()
+        );
         assert!(rig.rows().is_empty(), "{report}: {:?}", rig.rows());
     }
 }

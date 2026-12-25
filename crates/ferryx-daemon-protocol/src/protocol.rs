@@ -1130,9 +1130,10 @@ impl AgentStateReport {
     }
 }
 
-/// One line on the agent-state socket: an [`AgentStateReport`] plus the hook's guard decision.
+/// One line on the agent-state socket: an [`AgentStateReport`] plus the hook's guard decision and
+/// whether the report is about a failed turn.
 ///
-/// `guardEvent` travels on the line rather than on the report because the report is also the
+/// These travel on the line rather than on the report because the report is also the
 /// `MachineSessionMetadata` payload, whose fields are pinned by the wire schema fingerprint.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1143,6 +1144,9 @@ pub struct AgentStateReportLine {
     /// shape this build cannot read is dropped rather than failing the whole report.
     #[serde(default, deserialize_with = "deserialize_lenient_option")]
     pub guard_event: Option<AgentGuardEvent>,
+    /// The agent says its turn just ended in an error. Absent from older hooks.
+    #[serde(default)]
+    pub turn_failed: bool,
 }
 
 /// What an agent guard rule does with a matching action.

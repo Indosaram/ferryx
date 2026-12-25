@@ -1520,7 +1520,10 @@ fn a_rows_fault_id_leaves_with_its_fault() {
     assert_eq!(row.fault_id.as_deref(), Some("f1"));
     assert_eq!(row.fault_at_ms, Some(900));
     apply_slim(&mut row, &slim(HOST, "s1", "working", None));
-    assert_eq!((row.health, row.fault_id, row.fault_at_ms), (None, None, None));
+    assert_eq!(
+        (row.health, row.fault_id, row.fault_at_ms),
+        (None, None, None)
+    );
 }
 
 #[test]

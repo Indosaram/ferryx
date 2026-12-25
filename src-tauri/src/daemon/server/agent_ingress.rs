@@ -892,6 +892,10 @@ impl DaemonServer {
                 .and_then(|observation| observation.last_action);
             states.publish_canonical_with_action(state, last_action);
             if let Some(line) = line {
+                if line.turn_failed {
+                    let observers = &self.remote_state.agent_observers;
+                    observers.turn_failed(&line.report.session_id);
+                }
                 let store_path =
                     crate::worktree::naming::data_dir_with_env(|key| std::env::var_os(key))
                         .map(|data_dir| crate::attribution::companion_state_path(&data_dir));

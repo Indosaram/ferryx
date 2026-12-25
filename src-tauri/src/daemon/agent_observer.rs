@@ -105,6 +105,19 @@ impl ReportTimes {
         }
     }
 
+    /// The agent says the turn it ran here just failed. Its own `Stop` hook can make it continue
+    /// after it reported idle, and a request that then fails reports no work first, so the turn
+    /// that looked settled ends now.
+    fn note_failed_turn(&self, session_id: &str) {
+        let mut panes = self.panes.lock();
+        let Some(pane) = panes.get_mut(session_id) else {
+            return;
+        };
+        if let Some((_, settled)) = &mut pane.turn {
+            *settled = Some(self.now());
+        }
+    }
+
     fn ran_turn_at(&self, session_id: &str, at: i64) -> bool {
         let panes = self.panes.lock();
         let turn = panes.get(session_id).and_then(|pane| pane.turn);
@@ -241,6 +254,11 @@ impl AgentObserverHub {
     /// has reported nothing.
     pub fn last_report(&self, session_id: &str) -> Option<i64> {
         self.reports.panes.lock().get(session_id)?.reported_at
+    }
+
+    /// Keeps that the turn the agent of `session_id` ran here failed just now.
+    pub fn turn_failed(&self, session_id: &str) {
+        self.reports.note_failed_turn(session_id);
     }
 
     /// Whether `at` falls in the newest turn the agent of `session_id` reported here.
@@ -869,6 +887,7 @@ mod tests {
             times.note(&report(session, state));
         };
         at(1_000, "idle");
+        times.note_failed_turn(session);
         assert!(!times.ran_turn_at(session, 900), "a start is no turn");
         assert!(!times.ran_turn_at(session, 1_000));
         at(2_000, "working");
@@ -880,6 +899,13 @@ mod tests {
         assert!(times.ran_turn_at(session, 4_900));
         assert!(!times.ran_turn_at(session, 1_900));
         assert!(!times.ran_turn_at(session, 5_500), "another run made it");
+        // Its own Stop hook made it continue, and the next request failed before any tool call.
+        now.store(7_000, Ordering::SeqCst);
+        times.note_failed_turn(session);
+        times.note(&report(session, "idle"));
+        assert!(times.ran_turn_at(session, 6_900));
+        at(8_000, "idle");
+        assert!(!times.ran_turn_at(session, 7_500));
         let mut released = report(session, "idle");
         released.origin = AgentStateOrigin::ProcessReleased;
         times.note(&released);

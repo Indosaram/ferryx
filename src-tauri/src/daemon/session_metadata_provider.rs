@@ -120,6 +120,7 @@ impl DaemonSessionService {
         let AgentStateReportLine {
             report,
             guard_event,
+            ..
         } = line;
         let observation = AgentReportObservation::from_report(&report);
         let session_id = report.session_id;

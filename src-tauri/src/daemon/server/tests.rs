@@ -2712,6 +2712,16 @@ fn launch_arguments_name_the_conversation_only_for_an_agent_this_daemon_saw_star
 }
 
 #[test]
+fn a_report_line_says_whether_the_turn_failed() {
+    let line = r#"{"type":"agentState","sessionId":"s","state":"idle","agent":"claude"}"#;
+    let (_, plain) = DaemonServer::parse_agent_state_line(line).unwrap();
+    assert!(!plain.turn_failed);
+    let failed = line.replace("\"idle\"", "\"idle\",\"turnFailed\":true");
+    let (_, failed) = DaemonServer::parse_agent_state_line(&failed).unwrap();
+    assert!(failed.turn_failed);
+}
+
+#[test]
 fn a_launch_argv_id_never_vetoes_a_switched_claude_or_omp_conversation() {
     use crate::ipc::agents::DiscoverySource;
     let stale = "96b3d95c-0000-4000-8000-000000000000";
