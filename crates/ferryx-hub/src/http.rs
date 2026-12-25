@@ -505,6 +505,10 @@ async fn deliver_cron_run(
 /// body limit. Verifies provider-specific HMAC signatures, timestamp skew, and 7-day
 /// replay protection before dispatching to either a strictly tainted lane event or a
 /// cron job subject to the same paused/publishing gates as `trigger_cron`.
+///
+/// A refusal made before anything was dispatched records one of
+/// [`crate::webhooks::UNDISPATCHED_STATUSES`], so the sender may deliver the same id again.
+/// `dispatch_failed` is a turn that may have run; it stays closed.
 async fn ingest_webhook(
     State(state): State<WebhookIngressState>,
     UrlPath(hook_id): UrlPath<String>,
@@ -606,7 +610,7 @@ async fn ingest_webhook(
                         let _ = crate::webhooks::update_delivery_status(
                             &state.pool,
                             &verified.delivery_id,
-                            "dispatch_failed",
+                            "not_dispatched",
                         )
                         .await;
                         return (
@@ -658,7 +662,7 @@ async fn ingest_webhook(
                     let _ = crate::webhooks::update_delivery_status(
                         &state.pool,
                         &verified.delivery_id,
-                        "dispatch_failed",
+                        "not_dispatched",
                     )
                     .await;
                     (
@@ -682,7 +686,7 @@ async fn ingest_webhook(
                     let _ = crate::webhooks::update_delivery_status(
                         &state.pool,
                         &verified.delivery_id,
-                        "dispatch_failed",
+                        "not_dispatched",
                     )
                     .await;
                     return (
@@ -721,7 +725,7 @@ async fn ingest_webhook(
                     let _ = crate::webhooks::update_delivery_status(
                         &state.pool,
                         &verified.delivery_id,
-                        "dispatch_failed",
+                        "not_dispatched",
                     )
                     .await;
                     return (
@@ -774,7 +778,7 @@ async fn ingest_webhook(
                 let _ = crate::webhooks::update_delivery_status(
                     &state.pool,
                     &verified.delivery_id,
-                    "dispatch_failed",
+                    "not_dispatched",
                 )
                 .await;
                 return (
@@ -838,7 +842,7 @@ async fn ingest_webhook(
                     let _ = crate::webhooks::update_delivery_status(
                         &state.pool,
                         &verified.delivery_id,
-                        "dispatch_failed",
+                        "not_dispatched",
                     )
                     .await;
                     return (
@@ -2033,7 +2037,8 @@ mod tests {
         .unwrap();
         assert_eq!(status, "blocked_standby");
 
-        // Missing thread while holder -> 404 Not Found + target_not_found.
+        // The refused delivery sent again while holder is processed, not refused as a replay:
+        // missing thread -> 404 Not Found + target_not_found.
         let missing_resp = app
             .clone()
             .oneshot(
@@ -2042,7 +2047,7 @@ mod tests {
                     .uri(format!("/webhooks/{missing_hook}"))
                     .header("host", "hooks.example.com")
                     .header("x-hub-signature-256", &missing_sig)
-                    .header("x-github-delivery", "thr-missing-1")
+                    .header("x-github-delivery", "thr-standby-1")
                     .body(Body::from(payload.to_vec()))
                     .unwrap(),
             )
@@ -2050,7 +2055,7 @@ mod tests {
             .unwrap();
         assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
         let status: String = sqlx::query_scalar(
-            "SELECT status FROM webhook_deliveries WHERE delivery_id = 'thr-missing-1'",
+            "SELECT status FROM webhook_deliveries WHERE delivery_id = 'thr-standby-1'",
         )
         .fetch_one(&pool)
         .await
