@@ -231,7 +231,12 @@ pub fn delivery_targets(payload: &Value) -> Vec<Delivery> {
             }
             continue;
         }
-        if part == "slack" || part == "origin" || part == "all" || part == "discord" {
+        if part == "slack"
+            || part == "origin"
+            || part == "all"
+            || part == "discord"
+            || part == "telegram"
+        {
             if let Some(origin) = payload.get("origin") {
                 let platform = origin
                     .get("platform")
@@ -248,7 +253,8 @@ pub fn delivery_targets(payload: &Value) -> Vec<Delivery> {
                     .get("thread_id")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
-                if matches!(platform.as_str(), "slack" | "discord") && !chat.is_empty() {
+                if matches!(platform.as_str(), "slack" | "discord" | "telegram") && !chat.is_empty()
+                {
                     push(
                         &mut out,
                         &mut seen,
@@ -282,6 +288,24 @@ pub fn delivery_targets(payload: &Value) -> Vec<Delivery> {
                     &mut seen,
                     Delivery {
                         platform: "discord".into(),
+                        chat_id: chat,
+                        thread_id: None,
+                    },
+                );
+            }
+            continue;
+        }
+        if let Some(chat) = part
+            .get(9..)
+            .filter(|_| part[..9].eq_ignore_ascii_case("telegram:"))
+        {
+            let chat = chat.trim().to_owned();
+            if !chat.is_empty() {
+                push(
+                    &mut out,
+                    &mut seen,
+                    Delivery {
+                        platform: "telegram".into(),
                         chat_id: chat,
                         thread_id: None,
                     },
@@ -1323,7 +1347,12 @@ pub async fn run_native_job(
     .bind(&run_id)
     .execute(pool)
     .await?;
-    let last_delivery_error = if status == "succeeded" && deliver {
+    let already_delivered = if status == "succeeded" {
+        was_run_delivered(pool, &run_id).await.unwrap_or(false)
+    } else {
+        false
+    };
+    let last_delivery_error = if status == "succeeded" && deliver && !already_delivered {
         match output.as_deref() {
             Some(text) if should_deliver(text) => {
                 deliver_run_output(pool, job_id, &payload, text).await
@@ -2057,6 +2086,221 @@ pub async fn claim_due_as(
         });
     }
     Ok(claimed)
+}
+
+/// Maximum window (in seconds) a claimed cron job waits/retries for a busy lane before
+/// settling as `skipped` and advancing to its next future occurrence.
+pub const BUSY_RETRY_WINDOW_SECS: i64 = 600;
+
+/// Payload keys recorded while a claimed run is waiting in the busy-retry window.
+pub const BUSY_RETRY_CLAIMED_AT_KEY: &str = "busy_retry_claimed_at";
+pub const BUSY_RETRY_ATTEMPTS_KEY: &str = "busy_retry_attempts";
+
+/// Outcome of an atomic once-only delivery claim on a running `cron_runs` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeliveryClaimOutcome {
+    Claimed {
+        job_id: String,
+        payload_json: String,
+    },
+    AlreadyDelivered,
+    NotRunningOrMissing,
+}
+
+/// Atomically claims the single explicit `deliver_output` delivery slot for a running cron run.
+///
+/// Executes inside `BEGIN IMMEDIATE` so concurrent callers across processes can never deliver
+/// output more than once for the same run.
+pub async fn claim_cron_run_delivery(
+    pool: &SqlitePool,
+    run_id: &str,
+    now: DateTime<Utc>,
+) -> Result<DeliveryClaimOutcome> {
+    let run_id = run_id.trim();
+    if run_id.is_empty() {
+        return Ok(DeliveryClaimOutcome::NotRunningOrMissing);
+    }
+    let now_text = now.to_rfc3339();
+    let mut tx = pool.begin_write().await?;
+    let updated = sqlx::query(
+        "UPDATE cron_runs SET delivered_at = ? \
+          WHERE id = ? AND status = 'running' AND delivered_at IS NULL",
+    )
+    .bind(&now_text)
+    .bind(run_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
+    if updated == 1 {
+        let row: Option<(String, Option<String>)> = sqlx::query_as(
+            "SELECT r.job_id, j.payload_json \
+               FROM cron_runs r \
+               LEFT JOIN scheduled_jobs j ON j.id = r.job_id \
+              WHERE r.id = ?",
+        )
+        .bind(run_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let Some((job_id, payload_json)) = row else {
+            return Ok(DeliveryClaimOutcome::NotRunningOrMissing);
+        };
+        return Ok(DeliveryClaimOutcome::Claimed {
+            job_id,
+            payload_json: payload_json.unwrap_or_else(|| "{}".to_owned()),
+        });
+    }
+
+    let existing: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT status, delivered_at FROM cron_runs WHERE id = ?")
+            .bind(run_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    tx.commit().await?;
+    Ok(match existing {
+        Some((_, Some(_))) => DeliveryClaimOutcome::AlreadyDelivered,
+        _ => DeliveryClaimOutcome::NotRunningOrMissing,
+    })
+}
+
+/// Returns `true` when `run_id` has already delivered output explicitly via
+/// [`claim_cron_run_delivery`] (`cron_runs.delivered_at IS NOT NULL`).
+pub async fn was_run_delivered(pool: &SqlitePool, run_id: &str) -> Result<bool> {
+    let delivered: Option<Option<String>> =
+        sqlx::query_scalar("SELECT delivered_at FROM cron_runs WHERE id = ?")
+            .bind(run_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(delivered.flatten().is_some())
+}
+
+/// Rolls back a claimed cron occurrence that failed to dispatch before execution started.
+///
+/// Inside a single `BEGIN IMMEDIATE` transaction, marks the still-`running` `cron_runs` row
+/// `'rolled_back'` (only while `status = 'running'` and `delivered_at IS NULL`) and restores
+/// `scheduled_jobs.next_run_at = original_occurrence` when `enabled = 1 AND next_run_at IS NULL`.
+pub async fn rollback_unstarted_claim(
+    pool: &SqlitePool,
+    job_id: &str,
+    run_id: &str,
+    original_occurrence: DateTime<Utc>,
+) -> Result<bool> {
+    let now_text = Utc::now().to_rfc3339();
+    let occ_text = original_occurrence.to_rfc3339();
+    let mut tx = pool.begin_write().await?;
+    let changed = sqlx::query(
+        "UPDATE cron_runs \
+            SET status = 'rolled_back', finished_at = ?, error = 'rolled back before execution started' \
+          WHERE id = ? AND job_id = ? AND status = 'running' AND delivered_at IS NULL",
+    )
+    .bind(&now_text)
+    .bind(run_id)
+    .bind(job_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if changed == 0 {
+        tx.commit().await?;
+        return Ok(false);
+    }
+    sqlx::query(
+        "UPDATE scheduled_jobs \
+            SET next_run_at = ?, updated_at = ? \
+          WHERE id = ? AND enabled = 1 AND next_run_at IS NULL",
+    )
+    .bind(&occ_text)
+    .bind(&now_text)
+    .bind(job_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    leave_in_flight(run_id);
+    poke_scheduler();
+    Ok(true)
+}
+
+/// Settles a claimed cron run that was skipped after waiting in the busy-retry window: marks
+/// `cron_runs.status = 'skipped'` and reschedules `scheduled_jobs.next_run_at` to the next
+/// future occurrence without incrementing `consecutive_failures`.
+pub async fn settle_busy_skipped_run(
+    pool: &SqlitePool,
+    job_id: &str,
+    run_id: &str,
+    reason: &str,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let now_text = now.to_rfc3339();
+    let mut tx = pool.begin_write().await?;
+    let changed = sqlx::query(
+        "UPDATE cron_runs \
+            SET status = 'skipped', finished_at = ?, error = ? \
+          WHERE id = ? AND job_id = ? AND status = 'running'",
+    )
+    .bind(&now_text)
+    .bind(reason)
+    .bind(run_id)
+    .bind(job_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if changed == 0 {
+        tx.commit().await?;
+        leave_in_flight(run_id);
+        return Ok(());
+    }
+    let job: Option<(String, String, i64)> = sqlx::query_as(
+        "SELECT expression, payload_json, enabled \
+           FROM scheduled_jobs \
+          WHERE id = ? AND next_run_at IS NULL",
+    )
+    .bind(job_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some((expression, payload_json, enabled)) = job {
+        let mut payload: Value = serde_json::from_str(&payload_json).unwrap_or(Value::Null);
+        let expression = job_expression(&expression, &payload);
+        let tz = payload_timezone(&payload).map(str::to_owned);
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "last_status".to_owned(),
+                Value::String("skipped".to_owned()),
+            );
+            obj.insert("last_run_at".to_owned(), Value::String(now_text.clone()));
+            obj.insert("last_error".to_owned(), Value::String(reason.to_owned()));
+            obj.remove(BUSY_RETRY_CLAIMED_AT_KEY);
+            obj.remove(BUSY_RETRY_ATTEMPTS_KEY);
+        }
+        let next = if enabled == 1 && !expression.starts_with("once:") {
+            next_run_tz(&expression, now, tz.as_deref())
+                .ok()
+                .filter(|next| *next > now)
+        } else {
+            None
+        };
+        let next_enabled = if enabled == 1 && (expression.starts_with("once:") || next.is_none()) {
+            0_i64
+        } else {
+            enabled
+        };
+        let updated_payload = serde_json::to_string(&payload).unwrap_or(payload_json);
+        sqlx::query(
+            "UPDATE scheduled_jobs \
+                SET next_run_at = ?, enabled = ?, payload_json = ?, updated_at = ? \
+              WHERE id = ? AND next_run_at IS NULL",
+        )
+        .bind(next.map(|t| t.to_rfc3339()))
+        .bind(next_enabled)
+        .bind(updated_payload)
+        .bind(&now_text)
+        .bind(job_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    leave_in_flight(run_id);
+    poke_scheduler();
+    Ok(())
 }
 
 /// Cron wall clock uses `schedule.timezone` when the payload has one, then `timezone` / `tz`.
@@ -2885,7 +3129,12 @@ async fn run_one_claimed(
         &payload,
     )
     .await?;
-    if ok && deliver && should_deliver(&output) {
+    let already_delivered = if ok {
+        was_run_delivered(pool, &run_id).await?
+    } else {
+        false
+    };
+    if ok && !already_delivered && deliver && should_deliver(&output) {
         let targets = targets_for_job(pool, &job_id, &payload).await?;
         if !targets.is_empty() {
             return Ok(Some(DueDelivery {
@@ -3504,7 +3753,7 @@ async fn deliver_run_output(
     error
 }
 
-async fn post_targets<'a>(
+pub async fn post_targets<'a>(
     targets: &'a [Delivery],
     text: &str,
 ) -> (Option<String>, Vec<&'a Delivery>) {
@@ -3514,6 +3763,7 @@ async fn post_targets<'a>(
         let posted = match target.platform.as_str() {
             "slack" => post_slack_target(&target.chat_id, target.thread_id.as_deref(), text).await,
             "discord" => post_discord_target(&target.chat_id, text).await,
+            "telegram" => post_telegram_target(&target.chat_id, text).await,
             other => Err(HubError::message(format!(
                 "unconfigured delivery transport: {other}"
             ))),
@@ -3551,6 +3801,18 @@ async fn post_discord_target(channel: &str, text: &str) -> Result<bool> {
     #[cfg(not(feature = "hub-discord"))]
     {
         let _ = (channel, text);
+        Ok(false)
+    }
+}
+
+async fn post_telegram_target(chat_id: &str, text: &str) -> Result<bool> {
+    #[cfg(feature = "hub-telegram")]
+    {
+        crate::chat::telegram::deliver(chat_id, text).await
+    }
+    #[cfg(not(feature = "hub-telegram"))]
+    {
+        let _ = (chat_id, text);
         Ok(false)
     }
 }
@@ -6392,5 +6654,232 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!((missed, machine.as_deref()), (3, Some("m-a")));
+    }
+
+    #[tokio::test]
+    async fn claim_cron_run_delivery_allows_once_and_suppresses_due_delivery() {
+        struct DeliveringModel {
+            pool: SqlitePool,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::lanes::kibitzer::ModelTurn for DeliveringModel {
+            async fn complete(&self, _prompt: &str) -> Result<String> {
+                let run_id = crate::cron_exec::exported_run().expect("run id exported");
+                let first = claim_cron_run_delivery(&self.pool, &run_id, Utc::now())
+                    .await
+                    .unwrap();
+                assert!(matches!(first, DeliveryClaimOutcome::Claimed { .. }));
+                let second = claim_cron_run_delivery(&self.pool, &run_id, Utc::now())
+                    .await
+                    .unwrap();
+                assert_eq!(second, DeliveryClaimOutcome::AlreadyDelivered);
+                Ok("final summary".to_owned())
+            }
+        }
+
+        let pool = crate::storage::memory().await.unwrap();
+        let now = Utc::now();
+        let payload = serde_json::json!({
+            "prompt": "check status",
+            "deliver": "slack:C123, telegram:4242"
+        })
+        .to_string();
+        sqlx::query(
+            "INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at) \
+             VALUES('deliver-once', 'every 10m', ?, 1, ?)",
+        )
+        .bind(&payload)
+        .bind((now - TimeDelta::seconds(5)).to_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let claimed = claim_due_as(
+            &pool,
+            now,
+            std::process::id(),
+            &crate::cron_pin::Pinning::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(claimed.len(), 1);
+        let run_id = claimed[0].run_id.clone();
+        assert!(!was_run_delivered(&pool, &run_id).await.unwrap());
+
+        let model = DeliveringModel { pool: pool.clone() };
+        let due = run_one_claimed(&pool, claimed[0].clone(), &model, None)
+            .await
+            .unwrap();
+        assert!(
+            due.is_none(),
+            "DueDelivery must be suppressed after explicit claim_cron_run_delivery"
+        );
+        assert!(was_run_delivered(&pool, &run_id).await.unwrap());
+
+        // Missing or non-running undelivered run returns NotRunningOrMissing.
+        assert_eq!(
+            claim_cron_run_delivery(&pool, "no-such-run", Utc::now())
+                .await
+                .unwrap(),
+            DeliveryClaimOutcome::NotRunningOrMissing
+        );
+        sqlx::query(
+            "INSERT INTO cron_runs(id, job_id, status, started_at, finished_at) \
+             VALUES('done-no-deliver', 'deliver-once', 'succeeded', ?, ?)",
+        )
+        .bind(now.to_rfc3339())
+        .bind(now.to_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            claim_cron_run_delivery(&pool, "done-no-deliver", Utc::now())
+                .await
+                .unwrap(),
+            DeliveryClaimOutcome::NotRunningOrMissing
+        );
+
+        // Telegram target parsing works in delivery_targets.
+        let targets = delivery_targets(&serde_json::json!({
+            "deliver": "telegram:4242, origin",
+            "origin": { "platform": "telegram", "chat_id": "9999" }
+        }));
+        assert_eq!(
+            targets,
+            vec![
+                Delivery {
+                    platform: "telegram".into(),
+                    chat_id: "4242".into(),
+                    thread_id: None
+                },
+                Delivery {
+                    platform: "telegram".into(),
+                    chat_id: "9999".into(),
+                    thread_id: None
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn rollback_unstarted_claim_restores_occurrence_and_guards_delivered_runs() {
+        let pool = crate::storage::memory().await.unwrap();
+        let occ = DateTime::parse_from_rfc3339("2026-12-25T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        sqlx::query(
+            "INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at) \
+             VALUES('rb-job', 'every 15m', '{\"command\":\"true\"}', 1, ?)",
+        )
+        .bind(occ.to_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let claimed = claim_due_as(
+            &pool,
+            occ + TimeDelta::seconds(1),
+            std::process::id(),
+            &crate::cron_pin::Pinning::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(claimed.len(), 1);
+        let run_id = claimed[0].run_id.clone();
+
+        assert!(rollback_unstarted_claim(&pool, "rb-job", &run_id, occ)
+            .await
+            .unwrap());
+        let restored: Option<String> =
+            sqlx::query_scalar("SELECT next_run_at FROM scheduled_jobs WHERE id = 'rb-job'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(restored.as_deref(), Some(occ.to_rfc3339().as_str()));
+        let run_status: String = sqlx::query_scalar("SELECT status FROM cron_runs WHERE id = ?")
+            .bind(&run_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(run_status, "rolled_back");
+
+        // Second rollback on already rolled-back run is a no-op (returns false).
+        assert!(!rollback_unstarted_claim(&pool, "rb-job", &run_id, occ)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn settle_busy_skipped_run_marks_skipped_and_reschedules_future_occurrence() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-12-25T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let payload = serde_json::json!({
+            "command": "true",
+            BUSY_RETRY_CLAIMED_AT_KEY: now.to_rfc3339(),
+            BUSY_RETRY_ATTEMPTS_KEY: 5
+        })
+        .to_string();
+        sqlx::query(
+            "INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at, consecutive_failures) \
+             VALUES('busy-job', 'every 10m', ?, 1, ?, 0)",
+        )
+        .bind(&payload)
+        .bind((now - TimeDelta::seconds(5)).to_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let claimed = claim_due_as(
+            &pool,
+            now,
+            std::process::id(),
+            &crate::cron_pin::Pinning::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(claimed.len(), 1);
+        let run_id = claimed[0].run_id.clone();
+
+        let settle_at = now + TimeDelta::seconds(BUSY_RETRY_WINDOW_SECS);
+        settle_busy_skipped_run(
+            &pool,
+            "busy-job",
+            &run_id,
+            "lane remained busy for 600s",
+            settle_at,
+        )
+        .await
+        .unwrap();
+
+        let (run_status, run_error): (String, Option<String>) =
+            sqlx::query_as("SELECT status, error FROM cron_runs WHERE id = ?")
+                .bind(&run_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(run_status, "skipped");
+        assert_eq!(run_error.as_deref(), Some("lane remained busy for 600s"));
+
+        let (next_run_at, failures, updated_payload): (Option<String>, i64, String) =
+            sqlx::query_as(
+                "SELECT next_run_at, consecutive_failures, payload_json \
+                   FROM scheduled_jobs WHERE id = 'busy-job'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(failures, 0, "busy skip must not increment failure counter");
+        let next = parse_instant(next_run_at.as_deref().unwrap()).unwrap();
+        assert!(
+            next > settle_at,
+            "rescheduled occurrence must be in the future"
+        );
+        let parsed: Value = serde_json::from_str(&updated_payload).unwrap();
+        assert_eq!(parsed["last_status"], serde_json::json!("skipped"));
+        assert!(parsed.get(BUSY_RETRY_CLAIMED_AT_KEY).is_none());
+        assert!(parsed.get(BUSY_RETRY_ATTEMPTS_KEY).is_none());
     }
 }

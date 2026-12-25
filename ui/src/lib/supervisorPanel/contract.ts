@@ -104,6 +104,8 @@ export interface FleetSession {
   hostResourceRef?: string;
   deliveryState?: string;
   draftHeld?: boolean;
+  /** Why the supervisor cannot answer or recover this session. Absent when it can. */
+  unsupervised?: 'hostUnreachable' | 'unknownAgent' | 'noAgentEvents';
 }
 
 export type ActionKind =
@@ -192,6 +194,8 @@ export interface PanelSnapshot {
   /** Live action entries (`live === true`). */
   handling: ActionEntry[];
   sessions: FleetSession[];
+  /** Labels of paired computers whose sessions the supervisor may not see. */
+  unsupervisedHosts?: string[];
   log: ActionEntry[];
   rules: StandingRule[];
   paused: boolean;

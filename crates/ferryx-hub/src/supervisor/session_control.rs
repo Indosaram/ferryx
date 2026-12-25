@@ -236,7 +236,6 @@ mod tests {
                 state_source: "provider".into(),
                 screen_readable: true,
                 event_sequence: None,
-                event_is_snapshot: false,
                 state_since_ms: None,
                 screen_changed_at_ms: None,
                 pending_prompt: Some(crate::supervisor::panel_contract::PendingPrompt {
@@ -276,6 +275,7 @@ mod tests {
                 host_resource_ref: None,
                 delivery_state: None,
                 draft_held: None,
+                unsupervised: None,
             }])
         }
     }

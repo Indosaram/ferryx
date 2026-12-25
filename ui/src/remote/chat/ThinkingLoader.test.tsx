@@ -71,4 +71,27 @@ describe("ActivityIndicator working clock", () => {
     expect(screen.queryByTestId("thinking-loader")).not.toBeInTheDocument();
     expect(screen.getByText("Waiting for you")).toBeInTheDocument();
   });
+
+  it("delays visual shimmer reveal by 700ms by default and allows delayMs={0} immediate reveal", () => {
+    render(<ActivityIndicator state="thinking" />);
+    const loader = screen.getByTestId("thinking-loader");
+    expect(loader).toHaveAttribute("data-shimmer-delayed", "true");
+    expect(loader).toHaveClass("shimmer-delay-pending");
+
+    act(() => {
+      vi.advanceTimersByTime(699);
+    });
+    expect(loader).toHaveAttribute("data-shimmer-delayed", "true");
+
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(loader).toHaveAttribute("data-shimmer-delayed", "false");
+    expect(loader).toHaveClass("shimmer-delay-visible");
+
+    const { container } = render(<ActivityIndicator state="thinking" delayMs={0} />);
+    const immediate = container.querySelector('[data-testid="thinking-loader"]');
+    expect(immediate).toHaveAttribute("data-shimmer-delayed", "false");
+    expect(immediate).not.toHaveClass("shimmer-delay-pending");
+  });
 });

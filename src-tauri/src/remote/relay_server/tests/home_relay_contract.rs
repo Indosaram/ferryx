@@ -115,7 +115,8 @@ pub(super) fn listed_home(list: &str) -> (Value, Value) {
     (list[0]["homeOrigin"].clone(), list[0]["routeEpoch"].clone())
 }
 
-/// The fixture is the output of `World::unrouted_answers` on the revision before this contract.
+/// The fixture is the output of `World::unrouted_answers` on the revision before this contract,
+/// plus the capabilities the relay has announced since.
 #[tokio::test]
 async fn unrouted_answers_are_byte_identical_to_the_base_revision() {
     let world = World::start().await;

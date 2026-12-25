@@ -6,15 +6,14 @@
 //!
 //! Every fault comes from typed agent events (the agent's own error/quota report, its typed
 //! event sequence for stalls and progress); screen text is never read. A session without typed
-//! provenance is observe-only: no incident, no stop, no resume text. A typed stream that skipped
-//! a sequence is unknown until a snapshot resyncs it, and nothing is done to it meanwhile.
+//! provenance is observe-only: no incident, no stop, no resume text. Every listing is the
+//! session's whole state, so a missed event leaves nothing behind to resync.
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use tokio::sync::Mutex;
 
 use super::RecoveryDeps;
-use crate::lanes::oversight::{AgentEvent, AgentState, EventSupervision, StateSource};
 use crate::supervisor::panel_contract::{
     default_rules, resume_text, ActionEntry, ActionKind, Escalation, EvidenceRef, FleetSession,
     HealthKind, PendingPrompt, RuleKind, SessionRef, StandingRule, TypedReading,
@@ -156,9 +155,6 @@ struct State {
     /// The newest typed event sequence of each session and when the hub first saw it: the
     /// quiet clock a stall is judged on.
     seen_seq: HashMap<SessionRef, (u64, i64)>,
-    /// Per-session typed stream supervision: a skipped sequence leaves it in a gap (unknown)
-    /// until a snapshot resyncs it.
-    streams: HashMap<SessionRef, EventSupervision>,
     /// Every session in the fleet this pass, readable or not.
     present: HashSet<SessionRef>,
     /// Since when a tracked session has been missing from the fleet (L2).

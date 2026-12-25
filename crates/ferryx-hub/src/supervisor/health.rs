@@ -19,8 +19,10 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
+use crate::lanes::oversight::Backend;
+
 use super::panel_contract::{
-    FleetSession, HealthClassifier, HealthKind, RuleKind, StandingRule, TypedReading,
+    FleetSession, HealthClassifier, HealthKind, RuleKind, StandingRule, TypedReading, Unsupervised,
 };
 
 /// How many trailing lines of a supervisor error text [`reset_at_from_text`] inspects.
@@ -32,6 +34,20 @@ const DAY_MS: i64 = 86_400_000;
 /// Whether `session` carries typed agent-event provenance a supervisor decision may act on.
 pub fn typed_provenance(session: &FleetSession) -> bool {
     session.event_sequence.is_some() && session.state_source == "provider"
+}
+
+/// Why the supervisor cannot act on `session`, or `None` when it can. Prompt answering and
+/// recovery refuse for these same reasons, so what the owner is shown is what happens.
+pub fn unsupervised(session: &FleetSession) -> Option<Unsupervised> {
+    if session.stale {
+        Some(Unsupervised::HostUnreachable)
+    } else if !Backend::of_pane(&session.agent, true).typed_events() {
+        Some(Unsupervised::UnknownAgent)
+    } else if !typed_provenance(session) {
+        Some(Unsupervised::NoAgentEvents)
+    } else {
+        None
+    }
 }
 
 /// Classifies typed sessions from their typed fault and typed event clock.
@@ -169,7 +185,6 @@ mod tests {
             state_source: source.into(),
             screen_readable: true,
             event_sequence: typed.then_some(7),
-            event_is_snapshot: typed,
             state_since_ms: None,
             screen_changed_at_ms: Some(NOW - 3_600_000),
             pending_prompt: None,
@@ -198,6 +213,7 @@ mod tests {
             host_resource_ref: None,
             delivery_state: None,
             draft_held: None,
+            unsupervised: None,
         }
     }
 
@@ -346,5 +362,21 @@ mod tests {
             reset_at_from_text("Usage limit reached, resets at 11pm", NOW),
             Some(1_699_920_000_000 + 23 * 3_600_000)
         );
+    }
+
+    #[test]
+    fn every_session_the_supervisor_cannot_act_on_has_a_reason() {
+        for agent in ["claude", "codex", "mhc", "omp"] {
+            let mut known = session("working", "provider", true);
+            known.agent = agent.to_owned();
+            assert_eq!(unsupervised(&known), None, "{agent}");
+            known.state_source = "screen".to_owned();
+            assert_eq!(unsupervised(&known), Some(Unsupervised::NoAgentEvents));
+            known.stale = true;
+            assert_eq!(unsupervised(&known), Some(Unsupervised::HostUnreachable));
+        }
+        let mut other = session("working", "provider", true);
+        other.agent = "aider".to_owned();
+        assert_eq!(unsupervised(&other), Some(Unsupervised::UnknownAgent));
     }
 }

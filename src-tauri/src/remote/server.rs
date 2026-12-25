@@ -591,6 +591,10 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             get(supervisor_chat_api::http_thread_events),
         )
         .route(
+            "/api/v1/supervisor/chat/threads/{id}/stream",
+            get(supervisor_chat_api::http_resume_stream),
+        )
+        .route(
             "/api/v1/supervisor/chat/threads/{id}/turns",
             post(supervisor_chat_api::http_send_turn).layer(axum::extract::DefaultBodyLimit::max(
                 ferryx_hub::supervisor_chat::SEND_TURN_BODY_MAX,
@@ -615,6 +619,10 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         .route(
             "/api/v1/supervisor/harnesses/discover",
             get(supervisor_chat_api::http_discover_harnesses),
+        )
+        .route(
+            "/api/v1/supervisor/mcp-servers",
+            get(supervisor_chat_api::http_list_mcp_servers),
         )
         .route(
             "/api/v1/supervisor/runtime-stamps",

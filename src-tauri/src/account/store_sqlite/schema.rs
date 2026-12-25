@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 11;
+pub const CURRENT_SCHEMA_VERSION: u32 = 12;
 
 /// Schema version written by the original table set, before the onboarding migration.
 const BASE_SCHEMA_VERSION: u32 = 1;
@@ -34,6 +34,8 @@ const SUPERVISOR_BOTS_SCHEMA_VERSION: u32 = 9;
 const TOKEN_CLAIM_REVISION_SCHEMA_VERSION: u32 = 10;
 /// Schema version written by the relay nodes and machine routes migration.
 const RELAY_ROUTES_SCHEMA_VERSION: u32 = 11;
+/// Schema version written by the multi-bot `supervisor_hosting` migration.
+const MULTI_BOT_HOSTING_SCHEMA_VERSION: u32 = 12;
 
 /// Dedicated lock file that serializes database initialization inside an account dir.
 pub const INIT_LOCK_FILENAME: &str = "account-store.init.lock";
@@ -323,6 +325,9 @@ pub fn init_schema(conn: &mut Connection, read_only: bool) -> Result<(), String>
     }
     if user_version < RELAY_ROUTES_SCHEMA_VERSION && !read_only {
         migrate_to_v11(conn)?;
+    }
+    if user_version < MULTI_BOT_HOSTING_SCHEMA_VERSION && !read_only {
+        migrate_to_v12(conn)?;
     }
 
     Ok(())
@@ -740,6 +745,57 @@ fn migrate_to_v11(conn: &mut Connection) -> Result<(), String> {
         })?;
     tx.commit()
         .map_err(|error| format!("Failed to commit v11 relay routes migration: {error}"))
+}
+
+/// Rebuilds `supervisor_hosting` with primary key `(user_id, machine_id, supervisor_id)` so one
+/// machine can host multiple supervisor bots simultaneously. Existing rows with a non-null
+/// `supervisor_id` survive unchanged.
+fn migrate_to_v12(conn: &mut Connection) -> Result<(), String> {
+    let tx = conn
+        .transaction()
+        .map_err(|error| format!("Failed to begin v12 migration transaction: {error}"))?;
+    if super::codec::table_exists(&tx, "supervisor_hosting")? {
+        tx.execute_batch(
+            r#"
+            CREATE TABLE supervisor_hosting_v12 (
+                user_id TEXT NOT NULL,
+                machine_id TEXT NOT NULL,
+                supervisor_id TEXT NOT NULL,
+                PRIMARY KEY (user_id, machine_id, supervisor_id)
+            );
+            INSERT OR IGNORE INTO supervisor_hosting_v12 (user_id, machine_id, supervisor_id)
+                SELECT user_id, machine_id, supervisor_id
+                FROM supervisor_hosting
+                WHERE supervisor_id IS NOT NULL;
+            DROP TABLE supervisor_hosting;
+            ALTER TABLE supervisor_hosting_v12 RENAME TO supervisor_hosting;
+            "#,
+        )
+        .map_err(|error| format!("Failed to apply v12 multi-bot hosting migration: {error}"))?;
+    } else {
+        tx.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS supervisor_hosting (
+                user_id TEXT NOT NULL,
+                machine_id TEXT NOT NULL,
+                supervisor_id TEXT NOT NULL,
+                PRIMARY KEY (user_id, machine_id, supervisor_id)
+            );
+            "#,
+        )
+        .map_err(|error| format!("Failed to create v12 supervisor_hosting table: {error}"))?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS supervisor_hosting_user_bot \
+         ON supervisor_hosting(user_id, supervisor_id);",
+    )
+    .map_err(|error| format!("Failed to index v12 supervisor_hosting: {error}"))?;
+    tx.pragma_update(None, "user_version", MULTI_BOT_HOSTING_SCHEMA_VERSION)
+        .map_err(|error| {
+            format!("Failed to set user_version to {MULTI_BOT_HOSTING_SCHEMA_VERSION}: {error}")
+        })?;
+    tx.commit()
+        .map_err(|error| format!("Failed to commit v12 multi-bot hosting migration: {error}"))
 }
 
 #[cfg(test)]
@@ -1411,6 +1467,60 @@ mod tests {
         assert!(
             error.starts_with(super::super::SCHEMA_TOO_NEW_ERROR_CODE),
             "{error}"
+        );
+    }
+
+    /// A v10 store with single-bot `supervisor_hosting` rows upgrades to v12 preserving every
+    /// existing row and then accepts multiple hosted bots on the same `(user_id, machine_id)`.
+    #[test]
+    fn v10_supervisor_hosting_upgrades_to_v12_preserving_rows_for_multi_bot() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(V8_LEASE_TABLES).unwrap();
+        migrate_to_v9(&mut conn).unwrap();
+        migrate_to_v10(&mut conn).unwrap();
+        let version: u32 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, TOKEN_CLAIM_REVISION_SCHEMA_VERSION);
+
+        conn.execute_batch(
+            "INSERT INTO supervisor_hosting (user_id, machine_id, supervisor_id) VALUES \
+                 ('u1', 'mach-a', 'default'), \
+                 ('u1', 'mach-b', 'work');",
+        )
+        .unwrap();
+
+        init_schema(&mut conn, false).expect("migrate v10 to v12");
+        let version: u32 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+
+        // One machine can now host a second bot alongside its migrated row.
+        conn.execute(
+            "INSERT INTO supervisor_hosting (user_id, machine_id, supervisor_id) \
+             VALUES ('u1', 'mach-a', 'work')",
+            [],
+        )
+        .expect("v12 primary key allows multiple bots per machine");
+
+        let rows: Vec<(String, String, String)> = conn
+            .prepare(
+                "SELECT user_id, machine_id, supervisor_id FROM supervisor_hosting \
+                 ORDER BY user_id, machine_id, supervisor_id",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                ("u1".into(), "mach-a".into(), "default".into()),
+                ("u1".into(), "mach-a".into(), "work".into()),
+                ("u1".into(), "mach-b".into(), "work".into()),
+            ]
         );
     }
 }

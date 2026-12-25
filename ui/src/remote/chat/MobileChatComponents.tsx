@@ -55,7 +55,7 @@ import { ChatCodeBlock } from "./messages/ChatCodeBlock";
 import { parseFileLinkHref } from "./messages/markdownLinks";
 import { chatDensityClasses, useChatDensity } from "./ChatDensityContext";
 import { formatDurationCompact, useLiveStopwatch } from "./useLiveStopwatch";
-import { ThinkingLoader, ThinkingRays } from "./ThinkingLoader";
+import { DEFAULT_THINKING_DELAY_MS, ThinkingLoader, ThinkingRays } from "./ThinkingLoader";
 import { MermaidCodeBlock } from "./messages/mermaidBlock";
 import { ZoomableImage } from "./messages/imageLightbox";
 import { MarkdownLink } from "./messages/markdownLinks";
@@ -85,12 +85,15 @@ export type ActivityState = "thinking" | "running_tool" | "waiting_for_input" | 
 export interface ActivityIndicatorProps {
   state: ActivityState;
   label?: string;
+  /** Look-delay in ms before visually revealing the shimmer (default 700; 0 shows immediately). */
+  delayMs?: number;
   className?: string;
 }
 
 export const ActivityIndicator: React.FC<ActivityIndicatorProps> = ({
   state,
   label,
+  delayMs = DEFAULT_THINKING_DELAY_MS,
   className,
 }) => {
   // One clock for the whole working stretch: thinking -> tool -> thinking keeps counting, and the
@@ -111,7 +114,7 @@ export const ActivityIndicator: React.FC<ActivityIndicatorProps> = ({
     <div className={cn("inline-flex items-center text-sm", config.textColor, className)}>
       <CrossfadeSlot swapKey={`${state}:${config.text}`}>
         {config.working ? (
-          <ThinkingLoader label={config.text} startedAt={startedAt} />
+          <ThinkingLoader label={config.text} startedAt={startedAt} delayMs={delayMs} />
         ) : (
           <span className="inline-flex items-center gap-2">
             <AlertCircle aria-hidden="true" className="size-3.5 shrink-0" />

@@ -69,28 +69,12 @@ fn typed_fault(session: &FleetSession) -> bool {
     )
 }
 
-/// The session's newest typed event sequence, or `None` when nothing typed can be trusted:
-/// no typed provenance (observe-only), or a typed stream in a sequence gap that no snapshot
-/// has resynced yet (state unknown, so no action).
-fn typed_sequence(st: &mut State, session: &FleetSession) -> Option<u64> {
-    if !crate::supervisor::health::typed_provenance(session) {
-        return None;
-    }
-    let seq = session.event_sequence?;
-    let state = match session.state.as_str() {
-        "working" => AgentState::Working,
-        "idle" => AgentState::Idle,
-        "blocked" => AgentState::AwaitingOwner,
-        _ => AgentState::Unknown,
-    };
-    let stream = st.streams.entry(session.session_ref.clone()).or_default();
-    stream.apply(AgentEvent::state(
-        seq,
-        state,
-        StateSource::TypedEvent,
-        session.event_is_snapshot,
-    ));
-    (!stream.in_gap()).then_some(seq)
+/// The session's newest typed event sequence, or `None` for an observe-only session: without
+/// typed provenance nothing about it is trusted, so nothing is done to it.
+fn typed_sequence(session: &FleetSession) -> Option<u64> {
+    session
+        .event_sequence
+        .filter(|_| crate::supervisor::health::typed_provenance(session))
 }
 
 impl State {
@@ -150,7 +134,7 @@ impl RecoveryScheduler {
             }
             // Observe-only: without typed provenance nothing about the session is trusted, so
             // it is never observed, never faulted and never sent anything.
-            let Some(seq) = typed_sequence(&mut st, &session) else {
+            let Some(seq) = typed_sequence(&session) else {
                 continue;
             };
             let r = session.session_ref.clone();
@@ -287,7 +271,6 @@ impl RecoveryScheduler {
             st.sent.remove(&r);
             st.base.remove(&r);
             st.seen_seq.remove(&r);
-            st.streams.remove(&r);
         }
     }
 

@@ -41,6 +41,8 @@ import { StatusGlyph } from "../../components/supervisorPanel/StatusGlyph";
 import { activeRuleCount, SupervisorRulesList } from "../../components/supervisorPanel/SupervisorRulesList";
 import { TranscriptSection } from "../../components/supervisorPanel/TranscriptSection";
 import { cn } from "../../lib/cn";
+import { DEFAULT_BOT_ID } from "../../lib/supervisorBots";
+import { setSupervisorDecisions } from "../../lib/supervisorMoodStore";
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import { buildAllSessionsList, type SessionFilter, type UnifiedSessionItem } from "../../lib/supervisorPanel/allSessions";
 import type { PrLane } from "../../lib/supervisorPanel/contract";
@@ -203,6 +205,12 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
   const applyTriage = triage.apply;
   const snapshot = useMemo(() => (rawSnapshot ? applyTriage(rawSnapshot) : null), [rawSnapshot, applyTriage]);
   const view = useMemo(() => (snapshot ? buildPanelView(snapshot, { nowMs: judgedNow }) : null), [snapshot, judgedNow]);
+  const phoneMoodId = props.chat
+    ? ("direct" in props.chat ? props.chat.direct.client.botId : props.chat.botId) ?? DEFAULT_BOT_ID
+    : DEFAULT_BOT_ID;
+  useEffect(() => {
+    setSupervisorDecisions(phoneMoodId, view?.decisions.length ?? 0, view?.handling.length ?? 0);
+  }, [phoneMoodId, view?.decisions.length, view?.handling.length]);
   const controls = useSupervisorControls(actions, view?.paused ?? false);
   const { feedback } = controls;
   const allSessions = useMemo(
@@ -613,6 +621,9 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
             <p className="text-sm text-chat-foreground-secondary">{SUPERVISOR_COPY.questionsShowHere}</p>
           </div>
         )}
+        {view.unsupervisedHosts ? (
+          <p className="px-1 text-sm text-chat-foreground-secondary">{view.unsupervisedHosts}</p>
+        ) : null}
 
         {runningSessions.length > 0 ? (
           <section aria-label={SUPERVISOR_COPY.runningNow} className="flex flex-col gap-1.5" data-testid="phone-running-preview">
@@ -901,6 +912,23 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
             onThreadChange={setActiveChatThreadId}
             feed={[...feed, ...notices]}
             decisionItems={decisionItems}
+            activityContent={
+              snapshot ? (
+                <>
+                  {prView ? <PrSection view={prView} actions={actions} touch /> : null}
+                  <section aria-label={SUPERVISOR_COPY.rules} className="flex flex-col gap-2">
+                    <div className="flex items-center justify-between px-0.5 text-xs font-medium uppercase tracking-wide text-muted-foreground">
+                      <span>{SUPERVISOR_COPY.rules}</span>
+                      <span className="tabular-nums">{rulesOnCount} on</span>
+                    </div>
+                    <SupervisorRulesList touch rules={snapshot.rules} onChangeRule={(instruction) => actions.converse(instruction, [])} />
+                  </section>
+                  {props.transcript && props.transcript.messages.length > 0 ? (
+                    <TranscriptSection touch messages={props.transcript.messages} onExport={props.transcript.exportFile} />
+                  ) : null}
+                </>
+              ) : undefined
+            }
             revoked={props.revoked}
             voicePort={props.noCall ? null : (props.voice?.port ?? null)}
             hideEmptyThreadHeader

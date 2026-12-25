@@ -498,3 +498,210 @@ async fn a_standby_machine_sees_paired_agent_state_changes_live() {
     );
     machines.close().await;
 }
+
+/// An approval as Claude Code draws it, over a pane that then waits for a key.
+const APPROVAL: &str = "\u{25cf} Running the tests
+  \u{23bf}  $ cargo test
+\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}
+ Bash command
+   COMMAND
+   Run it
+ Do you want to proceed?
+ \u{276f} 1. Yes
+   2. Yes, and don't ask again for this command
+   3. No
+ Esc to cancel \u{b7} Tab to amend";
+
+impl Machines {
+    /// A's pane shows an approval for `command` and its agent reports that it waits.
+    async fn ask_approval(&self, command: &str) {
+        let screen = self._root.path().join("workspace").join("prompt.screen");
+        let text = APPROVAL.replace("COMMAND", command);
+        crate::ipc::run_blocking(move || {
+            std::fs::write(&screen, text)
+                .map_err(|error| crate::ipc::IpcError::internal(error.to_string()))
+        })
+        .await
+        .unwrap();
+        let (_, mut output) = self.a.terminal_service().attach(&self.session).unwrap();
+        self.a
+            .terminal_service()
+            .write_input(
+                &self.session,
+                b"stty -echo; clear; cat prompt.screen - > /dev/tty\r",
+            )
+            .unwrap();
+        self.report("waiting", crate::agent_control::AgentControlState::Blocked);
+        // Each chunk the pane prints is a reason to read it again; the last one completes the menu.
+        tokio::time::timeout(ATTACH, async {
+            loop {
+                let read = crate::remote::server::agent_control_service::handle(
+                    self.a.remote_state(),
+                    crate::agent_control::AgentControlOp::Read {
+                        session_id: self.session.clone(),
+                    },
+                )
+                .await
+                .expect("A reads its own pane");
+                if read["session"]["pending"]["options"]
+                    .as_array()
+                    .is_some_and(|options| options.len() == 3)
+                {
+                    return;
+                }
+                match output.recv().await {
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(error) => panic!("A's pane closed: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("A's pane shows the approval");
+        self.report("waiting", crate::agent_control::AgentControlState::Blocked);
+    }
+}
+
+/// The supervisor's agent control over B's real route to its paired hosts.
+struct PairedControl {
+    b: Arc<DaemonServer>,
+}
+
+#[async_trait::async_trait]
+impl ferryx_hub::agent_control::AgentControl for PairedControl {
+    async fn execute(
+        &self,
+        host_id: Option<&str>,
+        op: ferryx_hub::agent_control::AgentOp,
+    ) -> ferryx_hub::error::Result<Value> {
+        let request = crate::hub_runtime::to_agent_control_op(&op)
+            .map_err(ferryx_hub::error::HubError::message)?;
+        match crate::remote::server::agent_control_service::forward_daemon(
+            self.b.remote_state(),
+            &self.b.paired_hosts,
+            host_id.expect("a paired session names its host").to_owned(),
+            request,
+            None,
+        )
+        .await
+        {
+            crate::daemon::protocol::DaemonResponse::AgentControlOk { result } => Ok(result),
+            other => Err(ferryx_hub::error::HubError::message(format!("{other:?}"))),
+        }
+    }
+}
+
+/// An engine that is always sure of the first option.
+struct SureJudge;
+
+#[async_trait::async_trait]
+impl ferryx_hub::supervisor::prompt_judge::PromptJudge for SureJudge {
+    async fn judge(
+        &self,
+        _: &str,
+    ) -> ferryx_hub::error::Result<ferryx_hub::supervisor::prompt_judge::JudgeVerdict> {
+        Ok(ferryx_hub::supervisor::prompt_judge::JudgeVerdict {
+            option_index: 0,
+            confidence: 1.0,
+            reason: "the owner always runs the tests".to_owned(),
+        })
+    }
+}
+
+/// What the supervisor did, as the owner's panel is told.
+#[derive(Debug)]
+enum Told {
+    Decision(String),
+    Action(ferryx_hub::supervisor::panel_contract::ActionEntry),
+}
+
+struct Teller(tokio::sync::mpsc::UnboundedSender<Told>);
+
+impl ferryx_hub::supervisor::autonomy::PanelPublisher for Teller {
+    fn decision(
+        &self,
+        _: &SessionRef,
+        decision: Option<&ferryx_hub::supervisor::panel_contract::Escalation>,
+    ) {
+        if let Some(decision) = decision {
+            let _ = self.0.send(Told::Decision(decision.reason.clone()));
+        }
+    }
+    fn action(&self, action: &ferryx_hub::supervisor::panel_contract::ActionEntry) {
+        let _ = self.0.send(Told::Action(action.clone()));
+    }
+    fn rules(&self, _: &[ferryx_hub::supervisor::panel_contract::StandingRule]) {}
+}
+
+/// B's supervisor over the paired session on A; answers what it tells the owner first.
+async fn supervise_from_b(
+    machines: &Machines,
+) -> (
+    tokio::task::JoinHandle<()>,
+    tokio::sync::mpsc::UnboundedReceiver<Told>,
+) {
+    let (tell, told) = tokio::sync::mpsc::unbounded_channel();
+    let control = ferryx_hub::supervisor::session_control::AgentSessionControl::new(Arc::new(
+        PairedControl {
+            b: Arc::clone(&machines.b),
+        },
+    ));
+    let autonomy = ferryx_hub::supervisor::autonomy::Autonomy::open_with(
+        ferryx_hub::storage::memory().await.unwrap(),
+        Arc::new(control),
+        Arc::new(Teller(tell)),
+        Some(Arc::new(SureJudge)),
+    )
+    .await
+    .unwrap();
+    let running = tokio::spawn(crate::hub_runtime::panel_autonomy::supervise_sessions(
+        Arc::clone(machines.b.remote_state()),
+        autonomy,
+    ));
+    (running, told)
+}
+
+async fn next_told(told: &mut tokio::sync::mpsc::UnboundedReceiver<Told>) -> Told {
+    tokio::time::timeout(RECOVER, told.recv())
+        .await
+        .expect("the supervisor acts on the paired prompt")
+        .expect("the supervisor runs")
+}
+
+/// The approval opens on A while B cannot reach it, so no event of it ever arrives. B answers it
+/// on A's pane once the link is back.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_supervisor_answers_a_paired_prompt_it_missed() {
+    let machines = Machines::new().await;
+    machines.a.start_paired_fleet();
+    machines.b.start_paired_fleet();
+    let (running, mut told) = supervise_from_b(&machines).await;
+    machines.link.take_down();
+    machines.ask_approval("cargo test").await;
+    machines.link.restore();
+    match next_told(&mut told).await {
+        Told::Action(action) => assert_eq!(
+            action.session_ref,
+            Some(SessionRef::new(&machines.host.host_id, &machines.session)),
+            "{action:?}"
+        ),
+        Told::Decision(reason) => panic!("the owner was asked instead: {reason}"),
+    }
+    running.abort();
+    machines.close().await;
+}
+
+/// However sure the engine is, an irreversible step on a paired computer is the owner's.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_irreversible_step_on_a_paired_computer_goes_to_the_owner() {
+    let machines = Machines::new().await;
+    machines.a.start_paired_fleet();
+    machines.b.start_paired_fleet();
+    let (running, mut told) = supervise_from_b(&machines).await;
+    machines.ask_approval("git push --force origin main").await;
+    let first = next_told(&mut told).await;
+    assert!(matches!(first, Told::Decision(_)), "{first:?}");
+    running.abort();
+    machines.close().await;
+}

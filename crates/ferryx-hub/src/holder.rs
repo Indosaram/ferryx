@@ -2,7 +2,9 @@
 //! (holder now, re-checked against both clocks); every chat send and every goal settle or
 //! complete write asks it immediately before the side effect and leaves the item queued or
 //! held when it says no. Nothing installed is the unleased hub: every call passes.
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+
+use crate::running_bot::BotSlot;
 
 /// Whether this daemon may act as the supervisor right now.
 pub type HolderGate = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -30,18 +32,18 @@ pub const SUPERVISOR_HOLDER_OUTDATED: &str = "SUPERVISOR_HOLDER_OUTDATED";
 /// A standby's pairing with the holder has no end-to-end key: the owner pairs it again.
 pub const SUPERVISOR_HOLDER_REPAIR_REQUIRED: &str = "SUPERVISOR_HOLDER_REPAIR_REQUIRED";
 
-static GATE: RwLock<Option<HolderGate>> = RwLock::new(None);
+static GATE: BotSlot<HolderGate> = BotSlot::new();
 
-/// Whether [`install`] ran in this process (a daemon installs `None` for an unleased hub).
-static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether [`install`] ran for this bot opening (a daemon installs `None` for an unleased hub).
+static INSTALLED: BotSlot<bool> = BotSlot::new();
 
 /// Set by a process that has an account machine id but is not the daemon (an operator
 /// command): with no gate installed it is not the holder.
-static ENROLLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ENROLLED: BotSlot<bool> = BotSlot::new();
 
 /// Set in a process that learned it runs beside a standby daemon (`ferryx-cli mcp`): every
 /// supervisor read or write it would serve from the hub database is refused with this.
-static STANDBY: RwLock<Option<crate::supervisor::request::RequestFailure>> = RwLock::new(None);
+static STANDBY: BotSlot<crate::supervisor::request::RequestFailure> = BotSlot::new();
 
 tokio::task_local! {
     static SCOPED: HolderGate;
@@ -50,14 +52,17 @@ tokio::task_local! {
 
 /// Installs (or with `None` removes) the daemon's holder predicate.
 pub fn install(gate: Option<HolderGate>) {
-    *GATE.write().unwrap_or_else(|e| e.into_inner()) = gate;
-    INSTALLED.store(true, std::sync::atomic::Ordering::SeqCst);
+    match gate {
+        Some(gate) => GATE.set(gate),
+        None => GATE.clear(),
+    }
+    INSTALLED.set(true);
 }
 
 /// Marks this process as enrolled in an account (it has an account machine id). Until a gate
 /// is installed, such a process is not the holder: only its daemon knows the lease.
 pub fn set_enrolled(enrolled: bool) {
-    ENROLLED.store(enrolled, std::sync::atomic::Ordering::SeqCst);
+    ENROLLED.set(enrolled);
 }
 
 /// The answer with no gate installed: an unleased hub (the daemon installed none, or nothing
@@ -68,7 +73,10 @@ fn ungated_holder(installed: bool, enrolled: bool) -> bool {
 
 /// Marks this process as serving beside a standby (or clears it with `None`).
 pub fn set_standby(refusal: Option<crate::supervisor::request::RequestFailure>) {
-    *STANDBY.write().unwrap_or_else(|e| e.into_inner()) = refusal;
+    match refusal {
+        Some(refusal) => STANDBY.set(refusal),
+        None => STANDBY.clear(),
+    }
 }
 
 /// The SUPERVISOR_STANDBY refusal this process answers supervisor state with, if any.
@@ -76,7 +84,7 @@ pub fn standby_refusal() -> Option<crate::supervisor::request::RequestFailure> {
     if let Ok(scoped) = SCOPED_STANDBY.try_with(Clone::clone) {
         return scoped;
     }
-    STANDBY.read().unwrap_or_else(|e| e.into_inner()).clone()
+    STANDBY.get()
 }
 
 /// Runs `future` with `refusal` as this task's standby state only (tests).
@@ -94,12 +102,11 @@ pub fn is_holder_now() -> bool {
     if let Ok(holder) = SCOPED.try_with(|gate| gate()) {
         return holder;
     }
-    let gate = GATE.read().unwrap_or_else(|e| e.into_inner()).clone();
-    match gate {
+    match GATE.get() {
         Some(gate) => gate(),
         None => ungated_holder(
-            INSTALLED.load(std::sync::atomic::Ordering::SeqCst),
-            ENROLLED.load(std::sync::atomic::Ordering::SeqCst),
+            INSTALLED.get().unwrap_or(false),
+            ENROLLED.get().unwrap_or(false),
         ),
     }
 }

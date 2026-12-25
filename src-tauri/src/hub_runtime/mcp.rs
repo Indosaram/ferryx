@@ -199,6 +199,146 @@ pub(super) fn mcp_role_refusal(
     ))
 }
 
+/// Forwards explicit cron `deliver_output` tool calls from `ferryx-cli mcp` to the running
+/// hub daemon's loopback `POST /api/cron/runs/{run_id}/deliver` endpoint.
+pub(super) struct DaemonCronDeliverRoute {
+    tracker_addr: String,
+    client: reqwest::Client,
+}
+
+impl DaemonCronDeliverRoute {
+    pub(super) fn new(tracker_addr: String) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .no_proxy()
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            tracker_addr,
+            client,
+        }
+    }
+}
+
+/// Normalizes a configured `tracker_addr` (e.g. `127.0.0.1:9119`, `0.0.0.0:9119`,
+/// `http://127.0.0.1:9220/`) into an `http://...` loopback base URL accepted by
+/// `dashboard_api::validate_host_and_origin`.
+pub(super) fn normalize_tracker_base_url(tracker_addr: &str) -> String {
+    let trimmed = tracker_addr.trim().trim_end_matches('/');
+    let with_scheme = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_owned()
+    } else if trimmed.is_empty() {
+        "http://127.0.0.1:9119".to_owned()
+    } else {
+        format!("http://{trimmed}")
+    };
+    if let Ok(mut parsed) = url::Url::parse(&with_scheme) {
+        match parsed.host_str() {
+            Some("0.0.0.0") => {
+                let _ = parsed.set_host(Some("127.0.0.1"));
+            }
+            Some("::") | Some("[::]") => {
+                let _ = parsed.set_host(Some("[::1]"));
+            }
+            _ => {}
+        }
+        return parsed.as_str().trim_end_matches('/').to_owned();
+    }
+    with_scheme
+}
+
+/// Calls the running hub daemon's loopback `POST /api/cron/runs/{run_id}/deliver` endpoint.
+pub(super) async fn deliver_cron_run_http_with_client(
+    client: &reqwest::Client,
+    tracker_addr: &str,
+    run_id: &str,
+    message: &str,
+    channels: Option<Vec<String>>,
+) -> Result<Value, String> {
+    let base = normalize_tracker_base_url(tracker_addr);
+    let mut endpoint = url::Url::parse(&base).map_err(|error| {
+        format!("INVALID_REQUEST: invalid tracker_addr `{tracker_addr}`: {error}")
+    })?;
+    {
+        let mut segments = endpoint.path_segments_mut().map_err(|()| {
+            format!("INVALID_REQUEST: tracker_addr `{tracker_addr}` cannot be a base URL")
+        })?;
+        segments.pop_if_empty();
+        segments.extend(["api", "cron", "runs", run_id, "deliver"]);
+    }
+    let mut payload = json!({ "message": message });
+    if let Some(channels) = channels.filter(|items| !items.is_empty()) {
+        payload["channels"] = json!(channels);
+    }
+    let response = client
+        .post(endpoint)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|error| {
+            format!("DAEMON_ROUTE_UNAVAILABLE: failed to reach hub daemon: {error}")
+        })?;
+    let status = response.status();
+    let body_text = response
+        .text()
+        .await
+        .map_err(|error| format!("DAEMON_ROUTE_UNAVAILABLE: unreadable hub response: {error}"))?;
+    let parsed: Option<Value> = serde_json::from_str(&body_text).ok();
+    if status.is_success() {
+        return Ok(
+            parsed.unwrap_or_else(|| json!({ "ok": true, "delivered": true, "runId": run_id }))
+        );
+    }
+    if let Some(value) = parsed {
+        let code = value["code"].as_str().unwrap_or("DELIVERY_FAILED");
+        let err = value["error"]
+            .as_str()
+            .or_else(|| value["message"].as_str())
+            .unwrap_or("cron delivery failed");
+        return Err(format!("{code}: {err}"));
+    }
+    Err(format!(
+        "DELIVERY_FAILED: hub returned HTTP {}: {}",
+        status.as_u16(),
+        body_text.trim()
+    ))
+}
+
+/// Calls the running hub daemon's loopback `POST /api/cron/runs/{run_id}/deliver` endpoint using
+/// a loopback-direct (`no_proxy`) client.
+pub(super) async fn deliver_cron_run_http(
+    tracker_addr: &str,
+    run_id: &str,
+    message: &str,
+    channels: Option<Vec<String>>,
+) -> Result<Value, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .no_proxy()
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    deliver_cron_run_http_with_client(&client, tracker_addr, run_id, message, channels).await
+}
+
+#[async_trait]
+impl ferryx_hub::mcp::CronDeliverRoute for DaemonCronDeliverRoute {
+    async fn deliver_output(
+        &self,
+        run_id: &str,
+        message: &str,
+        channels: Option<Vec<String>>,
+    ) -> Result<Value, String> {
+        deliver_cron_run_http_with_client(
+            &self.client,
+            &self.tracker_addr,
+            run_id,
+            message,
+            channels,
+        )
+        .await
+    }
+}
+
 /// Forwards every writing `supervisor.request` (submit, adopt, a message with work, goal
 /// control, memory) from `ferryx-cli mcp` to the daemon's `SupervisorRequestV1`, where the
 /// peer check sees this MCP process: run from inside a Ferryx pane it is refused `FORBIDDEN`,
@@ -349,6 +489,10 @@ pub fn run_mcp(args: &[String]) -> i32 {
                 return 1;
             }
         };
+        let tracker_addr = config
+            .tracker_addr
+            .clone()
+            .unwrap_or_else(|| "127.0.0.1:9119".into());
         let context = Arc::new(ferryx_hub::mcp::McpContext {
             control: bridge.clone(),
             launcher: bridge,
@@ -356,6 +500,7 @@ pub fn run_mcp(args: &[String]) -> i32 {
             meta_session_id: config.meta_session_id.unwrap_or_else(|| "meta".into()),
             tracker_token: config.tracker_owner_token.unwrap_or_default(),
             owner_route: Some(Arc::new(DaemonOwnerRoute)),
+            cron_deliver: Some(Arc::new(DaemonCronDeliverRoute::new(tracker_addr))),
             // This process runs no hub generation: its writes wake nothing here, and the
             // daemon's dispatcher and scheduler pick them up on their rescans.
             runtime: ferryx_hub::supervisor::SupervisorRuntime::new(),
@@ -407,4 +552,26 @@ pub(super) async fn open_mcp_pool(
     path: &std::path::Path,
 ) -> Result<ferryx_hub::goals::SqlitePool, HubError> {
     ferryx_hub::storage::connect(path).await
+}
+
+#[cfg(test)]
+mod cron_deliver_route_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_tracker_base_url_preserves_custom_port_and_maps_wildcard_hosts() {
+        assert_eq!(
+            normalize_tracker_base_url("127.0.0.1:9220"),
+            "http://127.0.0.1:9220"
+        );
+        assert_eq!(
+            normalize_tracker_base_url("0.0.0.0:9333/"),
+            "http://127.0.0.1:9333"
+        );
+        assert_eq!(
+            normalize_tracker_base_url("http://localhost:9444/"),
+            "http://localhost:9444"
+        );
+        assert_eq!(normalize_tracker_base_url(""), "http://127.0.0.1:9119");
+    }
 }

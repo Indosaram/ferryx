@@ -8,7 +8,7 @@
 //! ([`crate::security::destructive_frame`]) gets a card with Allow Once / Deny only and is asked
 //! again every time.
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -69,9 +69,10 @@ struct Pending {
     answer: oneshot::Sender<Choice>,
 }
 
-fn pending() -> &'static Mutex<HashMap<Uuid, Pending>> {
-    static PENDING: OnceLock<Mutex<HashMap<Uuid, Pending>>> = OnceLock::new();
-    PENDING.get_or_init(Default::default)
+static PENDING: BotSlot<Arc<Mutex<HashMap<Uuid, Pending>>>> = BotSlot::new();
+
+fn pending() -> Arc<Mutex<HashMap<Uuid, Pending>>> {
+    PENDING.with(|slot| Arc::clone(slot))
 }
 
 static SESSION_GRANTS: BotSlot<HashSet<(String, String)>> = BotSlot::new();
@@ -169,11 +170,12 @@ struct CardGuard {
     channel: String,
     ts: String,
     answered: bool,
+    pending: Arc<Mutex<HashMap<Uuid, Pending>>>,
 }
 
 impl Drop for CardGuard {
     fn drop(&mut self) {
-        pending()
+        self.pending
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .remove(&self.id);
@@ -243,7 +245,8 @@ impl Approver for SlackApprover {
         }
         let id = Uuid::new_v4();
         let (tx, rx) = oneshot::channel();
-        pending()
+        let pending_map = pending();
+        pending_map
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .insert(id, Pending { answer: tx });
@@ -274,7 +277,7 @@ impl Approver for SlackApprover {
                 .unwrap_or_default()
                 .to_owned(),
             Err(error) => {
-                pending()
+                pending_map
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner())
                     .remove(&id);
@@ -287,6 +290,7 @@ impl Approver for SlackApprover {
             channel: self.channel.clone(),
             ts,
             answered: false,
+            pending: pending_map,
         };
         let choice = match tokio::time::timeout(self.timeout, rx).await {
             Ok(Ok(choice)) => choice,
@@ -404,8 +408,9 @@ async fn click_allowed(payload: &Value, user: &str, allowed_users: &[String]) ->
 pub async fn handle_click(payload: &Value, allowed_users: &[String]) -> bool {
     let values = approval_values(payload);
     let ours: Vec<(Uuid, Choice)> = values.iter().filter_map(|v| parse_value(v)).collect();
+    let pending_map = pending();
     let known = {
-        let pending = pending()
+        let pending = pending_map
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         ours.iter().any(|(id, _)| pending.contains_key(id))
@@ -425,7 +430,7 @@ pub async fn handle_click(payload: &Value, allowed_users: &[String]) -> bool {
         return true;
     }
     for (id, choice) in ours {
-        let entry = pending()
+        let entry = pending_map
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .remove(&id);

@@ -180,8 +180,6 @@ struct World {
     mute: AtomicBool,
     /// While set, a send only redraws the screen (a spinner): no typed event reaches the hub.
     spinner: AtomicBool,
-    /// While set, listings are incremental (not snapshots), so a skipped sequence is a gap.
-    incremental: AtomicBool,
     ops: Mutex<Vec<String>>,
     error: Mutex<String>,
 }
@@ -223,10 +221,8 @@ impl World {
             || stream.seq == 0
         {
             session.event_sequence = None;
-            session.event_is_snapshot = false;
         } else {
             session.event_sequence = Some(stream.seq);
-            session.event_is_snapshot = !self.incremental.load(Ordering::SeqCst);
         }
         if session.health.is_none() || stream.fault.is_some() {
             session.health = stream.fault;
@@ -302,7 +298,6 @@ fn session(
         state_source: source.to_owned(),
         screen_readable: true,
         event_sequence: None,
-        event_is_snapshot: false,
         state_since_ms: Some(changed),
         screen_changed_at_ms: Some(changed),
         pending_prompt: None,
@@ -331,6 +326,7 @@ fn session(
         host_resource_ref: None,
         delivery_state: None,
         draft_held: None,
+        unsupervised: None,
     }
 }
 
@@ -831,13 +827,13 @@ async fn pause_stops_every_recovery_action() {
 #[tokio::test]
 async fn an_unknown_agent_is_refused_with_a_typed_error_and_nothing_is_sent() {
     assert_eq!(
-        resume_for("omo"),
+        resume_for("aider"),
         Err(Refusal::UnknownAgent {
-            agent: "omo".to_owned()
+            agent: "aider".to_owned()
         })
     );
     let rig = rig(
-        vec![session("mac-2", "s1", "omo", "working", "provider", T0)],
+        vec![session("mac-2", "s1", "aider", "working", "provider", T0)],
         BAD_GATEWAY,
     );
     rig.sched.tick().await;
@@ -1573,7 +1569,7 @@ async fn refuse_visibly(rig: &Rig) {
 #[tokio::test]
 async fn a_refused_row_and_card_are_cleared_when_the_session_moves_on() {
     let rig = rig(
-        vec![session("mac-2", "s1", "omo", "working", "provider", T0)],
+        vec![session("mac-2", "s1", "aider", "working", "provider", T0)],
         BAD_GATEWAY,
     );
     rig.sched.tick().await;
@@ -1605,7 +1601,7 @@ async fn a_refused_row_and_card_are_cleared_when_the_session_moves_on() {
 #[tokio::test]
 async fn a_refused_row_and_card_are_cleared_when_the_session_ends() {
     let rig = rig(
-        vec![session("mac-2", "s1", "omo", "working", "provider", T0)],
+        vec![session("mac-2", "s1", "aider", "working", "provider", T0)],
         BAD_GATEWAY,
     );
     rig.sched.tick().await;
@@ -1626,7 +1622,7 @@ async fn a_transient_refusal_opens_no_card_and_writes_no_row() {
     // GAP-S10: an unknown-agent fault that clears inside the confirmation window is no
     // action of the supervisor's, so the action log and the owner never see it.
     let rig = rig(
-        vec![session("mac-2", "s1", "omo", "working", "provider", T0)],
+        vec![session("mac-2", "s1", "aider", "working", "provider", T0)],
         BAD_GATEWAY,
     );
     rig.sched.tick().await;
@@ -1656,7 +1652,7 @@ async fn a_transient_refusal_opens_no_card_and_writes_no_row() {
 #[tokio::test]
 async fn a_card_withdrawn_before_its_row_writes_no_row() {
     let rig = rig(
-        vec![session("mac-2", "s1", "omo", "working", "provider", T0)],
+        vec![session("mac-2", "s1", "aider", "working", "provider", T0)],
         BAD_GATEWAY,
     );
     rig.sched.tick().await;
@@ -1812,33 +1808,59 @@ async fn an_observe_only_session_never_gets_a_stall_restart() {
     assert!(rig.rows().is_empty());
 }
 
+/// Every agent the supervisor recovers, on this computer and on a paired one.
+fn supported_sessions(state: &str) -> Vec<FleetSession> {
+    ["claude", "codex", "mhc", "omp"]
+        .into_iter()
+        .flat_map(|agent| {
+            ["this-mac", "paired-linux"]
+                .into_iter()
+                .map(move |host| session(host, agent, agent, state, "provider", T0))
+        })
+        .collect()
+}
+
 #[tokio::test]
-async fn a_sequence_gap_is_unknown_until_a_snapshot_and_nothing_is_done_meanwhile() {
-    let rig = rig(vec![provider_working(T0)], BAD_GATEWAY);
+async fn every_supported_agent_resumes_after_an_upstream_error_on_every_computer() {
+    let rig = rig(supported_sessions("idle"), BAD_GATEWAY);
+    rig.world.up.store(true, Ordering::SeqCst);
     rig.sched.tick().await;
-    // Incremental listings resume: two events are missed and the third is a fault.
-    rig.world.incremental.store(true, Ordering::SeqCst);
-    rig.world.push(&rig.refs[0], "missed one");
-    rig.world.push(&rig.refs[0], "missed two");
     rig.outbreak(BAD_GATEWAY);
     for _ in 0..20 {
         rig.step(30_000).await;
     }
-    assert!(
-        rig.world.ops().is_empty(),
-        "a gap is unknown, never acted on: {:?}",
-        rig.world.ops()
-    );
-    assert!(rig.rows().is_empty(), "{:?}", rig.rows());
-    // A snapshot resyncs the stream: the fault after the baseline is news again.
-    rig.world.incremental.store(false, Ordering::SeqCst);
-    for _ in 0..4 {
-        rig.step(30_000).await;
+    for r in &rig.refs {
+        assert_eq!(rig.world.sends_to(r), 1, "{r}: {:?}", rig.world.ops());
     }
-    assert_eq!(
-        rig.world.ops().len(),
-        1,
-        "resumed after the snapshot: {:?}",
-        rig.world.ops()
-    );
+    assert!(rig.opened().is_empty(), "{:?}", rig.opened());
+}
+
+#[tokio::test]
+async fn every_supported_agent_resumes_at_its_quota_reset_on_every_computer() {
+    const LIMIT: &str = "Usage limit reached. Try again in 3 minutes";
+    let rig = rig(supported_sessions("idle"), LIMIT);
+    rig.world.up.store(true, Ordering::SeqCst);
+    rig.sched.tick().await;
+    rig.outbreak(LIMIT);
+    rig.sched.tick().await;
+    rig.step(2 * MIN).await;
+    assert!(rig.world.ops().is_empty(), "still before the reset");
+    for _ in 0..6 {
+        rig.step(31_000).await;
+    }
+    for r in &rig.refs {
+        assert_eq!(rig.world.sends_to(r), 1, "{r}: {:?}", rig.world.ops());
+    }
+}
+
+#[tokio::test]
+async fn every_supported_agent_is_restarted_once_when_it_stalls_on_every_computer() {
+    let rig = rig(supported_sessions("working"), "thinking...");
+    rig.world.up.store(true, Ordering::SeqCst);
+    quiet_until_stalled(&rig).await;
+    for r in &rig.refs {
+        let stop = format!("stop {r}");
+        assert_eq!(rig.world.ops().iter().filter(|op| **op == stop).count(), 1);
+        assert_eq!(rig.world.sends_to(r), 1, "{r}: {:?}", rig.world.ops());
+    }
 }

@@ -8,7 +8,9 @@ import {
   type ChatOp,
   type ChatResult,
   type HarnessView,
+  type McpServerView,
   type OutboxEntry,
+  type ResumeStreamSnapshot,
   type SendTurnResult,
   type SupervisorChatTransport,
   type SupervisorThread,
@@ -24,11 +26,13 @@ export type FakeChatState = {
   threads: SupervisorThread[];
   turns: SupervisorTurn[];
   harnesses: HarnessView[];
+  mcpServers: McpServerView[];
   memories: SyncedMemory[];
   /** Sent with `queryMemories` when set. */
   memorySync?: MemorySync;
   outbox: OutboxEntry[];
   sent: Map<string, SendTurnResult>;
+  streamSnapshots: Map<string, ResumeStreamSnapshot>;
 };
 
 export type FakeChatTransport = SupervisorChatTransport & {
@@ -52,9 +56,11 @@ export function createFakeChatTransport(options: { readonly kind?: "desktop" | "
     threads: [],
     turns: [],
     harnesses: [],
+    mcpServers: [],
     memories: [],
     outbox: [],
     sent: new Map(),
+    streamSnapshots: new Map(),
   };
   const calls: ChatOp[] = [];
   const failures = new Map<string, ChatError>();
@@ -227,6 +233,48 @@ export function createFakeChatTransport(options: { readonly kind?: "desktop" | "
       }
       case "cancelTurn":
         return { ok: true, value: { cancelled: false, status: "not_running" } };
+      case "resumeStream": {
+        const snap = state.streamSnapshots.get(op.threadId);
+        if (snap) {
+          const afterSeq = op.afterSeq;
+          const frames = afterSeq !== undefined ? snap.frames.filter((f) => f.seq > afterSeq) : snap.frames;
+          return { ok: true, value: { ...snap, frames } };
+        }
+        return {
+          ok: true,
+          value: {
+            state: "idle",
+            streamId: null,
+            requestId: null,
+            turnId: null,
+            lastSeq: op.afterSeq ?? 0,
+            frames: [],
+            gap: false,
+          } satisfies ResumeStreamSnapshot,
+        };
+      }
+      case "listMcpServers":
+        return { ok: true, value: { servers: state.mcpServers } };
+      case "upsertMcpServer": {
+        const server: McpServerView = {
+          id: op.input.id ?? next("mcp"),
+          name: op.input.name,
+          url: op.input.url,
+          authScheme: op.input.authScheme,
+          byokEnvVar: op.input.byokEnvVar ?? null,
+          discoveryUrl: op.input.discoveryUrl ?? null,
+          enabled: op.input.enabled ?? true,
+          createdAt: AT,
+          updatedAt: AT,
+        };
+        state.mcpServers = [...state.mcpServers.filter((s) => s.id !== server.id), server];
+        return { ok: true, value: { server } };
+      }
+      case "deleteMcpServer": {
+        const before = state.mcpServers.length;
+        state.mcpServers = state.mcpServers.filter((s) => s.id !== op.id);
+        return { ok: true, value: { deleted: state.mcpServers.length < before, id: op.id } };
+      }
     }
   };
 
@@ -263,6 +311,8 @@ export function createFakeChatTransport(options: { readonly kind?: "desktop" | "
         status: error.status ?? null,
         holderMachineId: error.holderMachineId ?? null,
         holderLabel: error.holderLabel ?? null,
+        ...(error.userMessage ? { userMessage: error.userMessage } : {}),
+        ...(error.action ? { action: error.action } : {}),
       });
     },
     emit,

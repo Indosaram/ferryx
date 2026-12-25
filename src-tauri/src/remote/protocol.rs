@@ -109,6 +109,11 @@ pub const SUPERVISOR_LEASE_CAPABILITY: &str = "supervisorLeaseV1";
 /// [`DEFAULT_SUPERVISOR_ID`] only from a relay that advertises it.
 pub const SUPERVISOR_LEASE_V2_CAPABILITY: &str = "supervisorLeaseV2";
 
+/// Capability a relay advertises next to [`SUPERVISOR_LEASE_V2_CAPABILITY`] when it accepts
+/// multi-bot hosting reports (`hostingBots` on [`SupervisorBotList`]) for one machine hosting
+/// multiple supervisor bots simultaneously.
+pub const SUPERVISOR_LEASE_V3_CAPABILITY: &str = "supervisorLeaseV3";
+
 /// The bot every account has; a lease frame without `supervisorId` addresses it.
 pub use crate::account::supervisor_bots::DEFAULT_SUPERVISOR_ID;
 
@@ -339,6 +344,11 @@ pub struct SupervisorBotList {
     /// read; absent in a plain list. A relay that predates it ignores it and only lists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hosting: Option<String>,
+    /// Multi-bot hosting report (`supervisorLeaseV3`): the full set of bots the asking machine
+    /// hosts now (`[]` when it hosts none). When present, takes precedence over `hosting`;
+    /// omitted when absent so pre-v3 relays and peers see the exact v2 wire shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosting_bots: Option<Vec<String>>,
 }
 
 /// Registers a new bot; the relay derives its id from `name`.
@@ -1164,6 +1174,7 @@ mod tests {
                 SupervisorBotRequest::SupervisorBotList(SupervisorBotList {
                     request_id: "l".into(),
                     hosting: hosting.map(str::to_owned),
+                    hosting_bots: None,
                 }),
                 wire,
             );
@@ -1218,6 +1229,50 @@ mod tests {
                 "bots": [{"supervisorId": "default", "name": "default",
                     "holder": {"machineId": "mach-a", "fence": 1, "expiresInSecs": 100}}]}),
         );
+    }
+
+    #[test]
+    fn supervisor_lease_v3_hosting_bots_wire_roundtrips_and_stays_v2_compatible() {
+        use serde_json::json;
+
+        assert_eq!(SUPERVISOR_LEASE_V3_CAPABILITY, "supervisorLeaseV3");
+        assert_wire(
+            SupervisorBotRequest::SupervisorBotList(SupervisorBotList {
+                request_id: "l3".into(),
+                hosting: None,
+                hosting_bots: Some(vec!["default".into(), "work".into()]),
+            }),
+            json!({
+                "type": "SupervisorBotList",
+                "requestId": "l3",
+                "hostingBots": ["default", "work"]
+            }),
+        );
+        assert_wire(
+            SupervisorBotRequest::SupervisorBotList(SupervisorBotList {
+                request_id: "l3-empty".into(),
+                hosting: None,
+                hosting_bots: Some(Vec::new()),
+            }),
+            json!({
+                "type": "SupervisorBotList",
+                "requestId": "l3-empty",
+                "hostingBots": []
+            }),
+        );
+
+        // Pre-v3 payloads omit `hostingBots` and round-trip without adding the field.
+        let v2_wire = json!({"type": "SupervisorBotList", "requestId": "l2", "hosting": "work"});
+        let decoded: SupervisorBotRequest = serde_json::from_value(v2_wire.clone()).unwrap();
+        assert_eq!(
+            decoded,
+            SupervisorBotRequest::SupervisorBotList(SupervisorBotList {
+                request_id: "l2".into(),
+                hosting: Some("work".into()),
+                hosting_bots: None,
+            })
+        );
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), v2_wire);
     }
 
     #[test]

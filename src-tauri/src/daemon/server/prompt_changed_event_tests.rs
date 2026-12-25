@@ -116,7 +116,6 @@ async fn a_published_panel_session_reaches_the_desktop_event_stream() {
         state_source: "telemetry".into(),
         screen_readable: true,
         event_sequence: None,
-        event_is_snapshot: false,
         state_since_ms: None,
         screen_changed_at_ms: None,
         pending_prompt: None,
@@ -145,6 +144,7 @@ async fn a_published_panel_session_reaches_the_desktop_event_stream() {
         host_resource_ref: None,
         delivery_state: None,
         draft_held: None,
+        unsupervised: None,
     });
     let event = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {

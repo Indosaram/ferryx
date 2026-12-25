@@ -152,6 +152,9 @@ describe("retired supervisor surfaces", () => {
         const specifier = match[1];
         // Assets (css, json, svg) are not scanned; only module specifiers without an extension, or ts/tsx.
         if (specifier.includes("?") || /\.(css|json|svg|png|woff2?|md)$/.test(specifier)) continue;
+        // Neither is a module outside `src`, such as a lint rule under test.
+        const climbs = specifier.match(/\.\.\//g)?.length ?? 0;
+        if (climbs > file.split("/").length - 2) continue;
         const base = resolve(file, specifier.replace(/\.(tsx?)$/, ""));
         const found = SUFFIXES.some((suffix) => known.has(`${base}${suffix}`) || known.has(`${base}${suffix}`.replace(/^\.\//, "./")));
         if (!found) orphans.push(`${file} -> ${specifier}`);

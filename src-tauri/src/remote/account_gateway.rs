@@ -24,7 +24,7 @@ use crate::account::supervisor_lease::{self as lease, LeaseError};
 use crate::remote::protocol::{
     SupervisorBotAck, SupervisorBotOutcome, SupervisorBotRequest, SupervisorLeaseAck,
     SupervisorLeaseOutcome, SupervisorLeaseRequest, SUPERVISOR_LEASE_CAPABILITY,
-    SUPERVISOR_LEASE_V2_CAPABILITY,
+    SUPERVISOR_LEASE_V2_CAPABILITY, SUPERVISOR_LEASE_V3_CAPABILITY,
 };
 use crate::remote::relay_server::{ForwardKey, MACHINE_REVOKED_REASON};
 
@@ -1558,16 +1558,19 @@ fn answer_standby_lease(
 }
 
 /// The lease capabilities an account-enabled relay advertises for the store in `dir`:
-/// `supervisorLeaseV1` always, and `supervisorLeaseV2` only when the store has the bot
-/// registry. A read-only replica that predates schema v9 knows bot `default` only, and a client
-/// that believed it served bots would read every other bot as deleted.
+/// `supervisorLeaseV1` always, and `supervisorLeaseV2`/`supervisorLeaseV3` only when the store
+/// has the bot registry. A read-only replica that predates schema v9 knows bot `default` only,
+/// and a client that believed it served bots would read every other bot as deleted.
 pub(crate) fn supervisor_lease_capabilities(dir: &std::path::Path) -> Vec<String> {
     let mut capabilities = vec![SUPERVISOR_LEASE_CAPABILITY.to_string()];
     match lease::lease_read(dir, bots::registry_exists) {
-        Ok(true) => capabilities.push(SUPERVISOR_LEASE_V2_CAPABILITY.to_string()),
+        Ok(true) => {
+            capabilities.push(SUPERVISOR_LEASE_V2_CAPABILITY.to_string());
+            capabilities.push(SUPERVISOR_LEASE_V3_CAPABILITY.to_string());
+        }
         Ok(false) => {}
         Err(error) => {
-            tracing::warn!(%error, "supervisor bot registry check failed; not advertising v2")
+            tracing::warn!(%error, "supervisor bot registry check failed; not advertising v2/v3")
         }
     }
     capabilities
@@ -1696,9 +1699,13 @@ fn supervisor_bot_step(
     contacts.note_machine(&user_id, machine_id, now);
     Ok(match request {
         SupervisorBotRequest::SupervisorBotList(list) => {
-            if let Some(hosting) = list.hosting.as_deref().filter(|_| !read) {
-                let bot = Some(hosting).filter(|bot| !bot.is_empty());
-                bots::record_hosting(conn, &user_id, machine_id, bot)?;
+            if !read {
+                if let Some(hosting_bots) = list.hosting_bots.as_deref() {
+                    bots::record_hosting_bots(conn, &user_id, machine_id, hosting_bots)?;
+                } else if let Some(hosting) = list.hosting.as_deref() {
+                    let bot = Some(hosting).filter(|bot| !bot.is_empty());
+                    bots::record_hosting(conn, &user_id, machine_id, bot)?;
+                }
             }
             SupervisorBotAck {
                 bots: Some(bots::list(conn, &user_id, now)?),
@@ -1794,7 +1801,7 @@ fn answer_supervisor_bot(
     // A read-only relay still lists; the machine reports what it hosts again next session.
     let read = match request {
         SupervisorBotRequest::SupervisorBotList(list) => {
-            list.hosting.is_none() || account.is_read_only()
+            (list.hosting.is_none() && list.hosting_bots.is_none()) || account.is_read_only()
         }
         SupervisorBotRequest::SupervisorHolderLookup(_) => true,
         _ => false,
