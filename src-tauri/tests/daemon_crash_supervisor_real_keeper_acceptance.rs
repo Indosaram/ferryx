@@ -90,6 +90,8 @@
 
 #![cfg(unix)]
 
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};

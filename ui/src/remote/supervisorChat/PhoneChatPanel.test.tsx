@@ -126,11 +126,29 @@ describe("PhoneChatPanel", () => {
         chat={{ ...chatInputs([fakeMachine("mach-holder", "Studio", {})], "mach-holder"), botId: "work" }}
         variant="phone"
         decisionItems={decisionItems}
+        revoked
+        active={false}
       />,
     );
 
     const props = lastSurface();
     expect(props.client.botId).toBe("work");
     expect(props.decisionItems).toEqual(decisionItems);
+    expect(props.revoked).toBe(true);
+    expect(props.active).toBe(false);
+  });
+
+  it("uses desktop density and omits duplicate memory button in wide mode", () => {
+    render(
+      <PhoneChatPanel
+        chat={chatInputs([fakeMachine("mach-holder", "Studio", {})], "mach-holder")}
+        variant="wide"
+        fill
+      />,
+    );
+
+    expect(lastSurface().variant).toBe("desktop");
+    expect(screen.queryByTestId("phone-chat-open-memory")).toBeNull();
+    expect(screen.getByTestId("phone-chat-route")).toHaveTextContent("Running on Studio");
   });
 });

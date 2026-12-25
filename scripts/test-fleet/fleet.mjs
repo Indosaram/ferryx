@@ -21,8 +21,9 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
-import { manifest, NAME_PREFIX, PREFIX, PROVIDERS, r2, runFleet, stage } from "./sandbox.mjs";
+import { loadKeys, manifest, NAME_PREFIX, PREFIX, PROVIDERS, r2, runFleet, stage } from "./sandbox.mjs";
 import { merge } from "./shard.mjs";
+import { NOT_ON_LINUX, testedCrates } from "../crate-policy.mjs";
 
 const REPO = process.env.FERRYX_FARM_REPO ?? "Indosaram/ferryx";
 // Sandboxes run the bundle on Ubuntu 24.04, so it is built there and not on the floating label.
@@ -42,12 +43,12 @@ const LIMITS = { linux: { deadline: 3600, hedge: 1800 }, windows: { deadline: 54
 const GATE = {
   clippy: "cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets --all-features",
   check: "cargo check --locked --manifest-path src-tauri/Cargo.toml --features server",
+  // The unit tests inside the binaries; ferryx-relay needs the server feature.
+  bins: "cargo test --locked --manifest-path src-tauri/Cargo.toml --features server --bins --no-fail-fast",
   fmt: 'bad=0; for m in src-tauri/Cargo.toml crates/*/Cargo.toml; do cargo fmt --manifest-path "$m" --all -- --check || bad=1; done; [ $bad = 0 ]',
   ui: "bun run --cwd ui build && { bad=0; bun run --cwd ui typecheck:test || bad=1; bun run --cwd ui test || bad=1; [ $bad = 0 ]; }",
-  policy: "bun scripts/release-workflow-policy.mjs && bun scripts/native-terminal-thread-policy.mjs && bun test scripts/native-terminal-thread-policy.test.mjs && bun scripts/multi-window-policy.mjs && bun test scripts/multi-window-policy.test.mjs",
+  policy: "bun scripts/release-workflow-policy.mjs && bun scripts/native-terminal-thread-policy.mjs && bun test scripts/native-terminal-thread-policy.test.mjs && bun scripts/multi-window-policy.mjs && bun test scripts/multi-window-policy.test.mjs && bun scripts/crate-policy.mjs && bun test scripts/crate-policy.test.mjs",
 };
-// Crates the gate tests besides the ones split out of src-tauri.
-const CRATES = ["crates/ferryx-hub/Cargo.toml", "crates/ferryx-rd/Cargo.toml", "crates/ferryx-core/Cargo.toml"];
 const CRATE_ALSO = { "crates/ferryx-rd/Cargo.toml": "cargo test --manifest-path crates/ferryx-rd/ferryx-rd-app/Cargo.toml --features agent --lib dispatch_contract" };
 
 // ferryx-rd's virtual-mic tests need a PipeWire session, which a hosted runner does not run. A
@@ -61,15 +62,14 @@ function crateCommand(manifest) {
   return CRATE_ALSO[manifest] ? `${test} && ${CRATE_ALSO[manifest]}` : test;
 }
 
-// The lines of crates/split-crates.txt, read as scripts/lib/split-crates.sh reads them.
-export const splitCrates = text => text.split(/\r?\n/).map(l => l.replace(/#.*/, "").trim()).filter(Boolean);
 
 export function jobList({ os, shards, crates, gha, integration = 4 }) {
   const command = (id, cmd, group = id) => ({ id, group, kind: "cmd", cmd });
   const itests = Array.from({ length: integration }, (_, i) => command(`itest-${i}`, `bun scripts/test-fleet/shard.mjs integration --index ${i} --of ${integration}`, "integration"));
   const linux = os !== "linux" ? [] : [
     command("clippy", GATE.clippy), command("check", GATE.check),
-    ...[...new Set([...crates, ...CRATES])].map(m => command(m.split("/").at(-2), crateCommand(m), "crates")),
+    ...crates.filter(m => !NOT_ON_LINUX[m]).map(m => command(m.split("/").at(-2), crateCommand(m), "crates")),
+    command("bins", GATE.bins),
     command("fmt", GATE.fmt), command("ui", GATE.ui), command("policy", GATE.policy), ...itests,
   ];
   // Only a GitHub build can be run elsewhere: its binaries embed the runner's checkout path.
@@ -391,6 +391,7 @@ ${j.cmd}
 ) || r=$?; [ $r = 0 ] || rc=1; echo "FLEET_JOB ${j.id} exit=$r seconds=$((SECONDS - s)) machine=$(uname -n)"`), "exit $rc"].join("\n")
     : `bun scripts/test-fleet/shard.mjs build --out fleet-out
 rc=0; FLEET_MACHINE="$(uname -n)" bun scripts/test-fleet/shard.mjs run --from fleet-out --shards ${shards} --index ${index.join(",")} --out fleet-results || rc=$?
+for f in fleet-results/shard-*.log; do [ -e "$f" ] || continue; n="$(basename "$f" .log)"; j="fleet-results/$n.json"; grep -q '"failed":\\[\\]' "$j" 2>/dev/null && grep -q '"complete":true' "$j" && continue; echo "FLEET_LOG $n $(gzip -c "$f" | base64 | tr -d '\\r\\n')"; done
 for f in fleet-results/shard-*.json; do [ -e "$f" ] || continue; echo "FLEET_RESULT $(gzip -c "$f" | base64 | tr -d '\\r\\n')"; done
 exit $rc`;
   return `set -e
@@ -477,6 +478,7 @@ export async function onHost(batch, ctx, slug, xeno = false, signal) {
   const code = await p.exited, text = readFileSync(log, "utf8");
   ctx.procs?.delete(p);
   const reports = [...text.matchAll(/^FLEET_RESULT (\S+)/gm)].map(m => shardResult(unpack(m[1])));
+  for (const m of text.matchAll(/^FLEET_LOG (shard-\d+) (\S+)/gm)) writeFileSync(join(ctx.dir, `host-${slug}-${m[1]}.log`), gunzipSync(Buffer.from(m[2], "base64")));
   let from = 0;
   const commands = [...text.matchAll(/^FLEET_JOB (\S+) exit=(\d+) seconds=(\d+) machine=(\S+)/gm)].map(m => {
     // A job's output is what the log holds since the previous job's line.
@@ -491,15 +493,6 @@ export async function onHost(batch, ctx, slug, xeno = false, signal) {
   if (!got.length && (xeno ? code === 2 || code === 3 : code >= 3 && code <= 5)) throw new Error(why);
   if (!got.length && code) console.log(`fleet: ${why}`);
   return got;
-}
-
-function loadKeys() {
-  childEnv = { ...process.env };
-  for (const file of [".config/sccache/s3.env", ".config/compute-secrets.env"]) {
-    const path = join(homedir(), file);
-    if (!existsSync(path)) continue;
-    for (const m of readFileSync(path, "utf8").matchAll(/^\s*(?:export\s+)?([A-Za-z_]\w*)=(.*)$/gm)) process.env[m[1]] ??= m[2].trim().replace(/^(["'])(.*)\1$/, "$2");
-  }
 }
 
 // Deletes what the run left anywhere and names it: a box still there is a failed run.
@@ -553,6 +546,11 @@ function report(table, dir) {
   return v.problems.length ? 1 : 0;
 }
 
+const USAGE = `usage: fleet.mjs [--ref REV] [--os linux|darwin|windows] [--only job,...] [--gha 8] [--hosts 1]
+  [--sandboxes e2b,daytona,daytona-alt,freestyle|none] [--xeno 0] [--deadline SEC] [--hedge SEC] [--shards 24]
+  [--integration-jobs 4] [--batch 2] [--host-jobs 3] [--host-shards 8] [--ttl 1800] [--workflow-ref main]
+  fleet.mjs verdict RUN_DIR`;
+
 async function main() {
   const [mode, ...args] = process.argv.slice(2);
   if (mode === "verdict" && args.length === 1) process.exit(report(JSON.parse(readFileSync(join(args[0], "jobs.json"), "utf8")), args[0]));
@@ -567,6 +565,7 @@ async function main() {
     if (!res.ok) throw new Error(`R2 get ${args[0]} -> ${res.status}`);
     return Bun.write(args[1], res);
   }
+  if (mode === "--help" || mode === "-h") return console.log(USAGE);
   const o = { ref: "HEAD", os: "linux", only: "", gha: 8, hosts: -1, xeno: 0, sandboxes: "e2b,daytona,daytona-alt,freestyle", shards: 24, "integration-jobs": 4, batch: 2, "host-jobs": 3, "host-shards": 8, ttl: 1800, deadline: 0, hedge: 0, "workflow-ref": "main" };
   const a = process.argv.slice(2);
   for (let i = 0; i < a.length; i += 2) {
@@ -580,10 +579,14 @@ async function main() {
   const providers = o.os !== "linux" || !o.gha || o.sandboxes === "none" ? [] : o.sandboxes.split(",");
   const unknown = providers.filter(p => !PROVIDERS[p]);
   if (unknown.length || !RUNNER[o.os]) { console.error(`fleet: unknown ${unknown.join(",") || o.os}`); process.exit(2); }
+  childEnv = { ...process.env };
   loadKeys();
   const sha = await sh(["git", "rev-parse", "--verify", `${o.ref}^{commit}`]);
   if (!(await sh(["git", "branch", "-r", "--contains", sha]))) throw new Error(`${sha} is not pushed`);
-  const crates = splitCrates(await sh(["git", "show", `${sha}:crates/split-crates.txt`]));
+  const tree = (await sh(["git", "ls-tree", "-r", "--name-only", sha, "crates"])).split("\n");
+  const blobs = new Map();
+  for (const f of (await sh(["git", "grep", "-lE", "#\\[(tokio::)?test", sha, "--", "crates"], false)).split("\n")) blobs.set(f.slice(sha.length + 1), "#[test]");
+  const crates = testedCrates(tree, f => blobs.get(f) ?? "");
   const jobs = select(jobList({ os: o.os, shards: o.shards, crates, gha: o.gha > 0, integration: o["integration-jobs"] }), o.only);
   const tag = `fleet-${Date.now().toString(36)}`, dir = join(homedir(), ".cache/test-fleet", tag);
   mkdirSync(join(dir, "results"), { recursive: true });

@@ -40,6 +40,7 @@ export interface MobileOverflowSheetProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onOpenSearch?: () => void;
+  onOpenFindInThread?: () => void;
   onOpenSwitcher?: () => void;
   onOpenChat?: () => void;
   onOpenTerminal?: () => void;
@@ -72,6 +73,7 @@ export function MobileOverflowSheet({
   open,
   onOpenChange,
   onOpenSearch,
+  onOpenFindInThread,
   onOpenSwitcher,
   onOpenChat,
   onOpenTerminal,
@@ -118,6 +120,18 @@ export function MobileOverflowSheet({
             changeOpen(false);
           }}
           testId="overflow-action-search"
+        />
+      ) : null}
+
+      {onOpenFindInThread ? (
+        <MobileSheetItem
+          icon={Search}
+          label="Find in thread"
+          onSelect={() => {
+            onOpenFindInThread();
+            changeOpen(false);
+          }}
+          testId="overflow-action-find-in-thread"
         />
       ) : null}
 

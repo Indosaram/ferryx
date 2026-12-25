@@ -14,7 +14,7 @@ import {
   saveTerminalSettings,
   type TerminalRightClickAction,
 } from "../../lib/terminalSettings";
-import { getSystemPermissionsStatus } from "../../lib/tauri";
+import * as tauriApi from "../../lib/tauri";
 
 type ShellPreset = { value: string; label: string };
 
@@ -106,9 +106,23 @@ export function TerminalSection({
 
   useEffect(() => {
     let cancelled = false;
-    void getSystemPermissionsStatus()
-      .then((status) => {
-        if (!cancelled) setHostPlatform(status?.platform ?? null);
+    void Promise.resolve()
+      .then(() => {
+        try {
+          if (
+            typeof window !== "undefined" &&
+            "__TAURI_INTERNALS__" in window &&
+            typeof tauriApi.getHostPlatformFromBackend === "function"
+          ) {
+            return tauriApi.getHostPlatformFromBackend();
+          }
+        } catch {
+          // Partial mocks in tests may only expose getSystemPermissionsStatus.
+        }
+        return tauriApi.getSystemPermissionsStatus().then((status) => status?.platform ?? null);
+      })
+      .then((platform) => {
+        if (!cancelled) setHostPlatform(platform ?? null);
       })
       .catch(() => {
         if (!cancelled) setHostPlatform(null);
@@ -206,7 +220,7 @@ export function TerminalSection({
             variant="outline"
             size="sm"
             onClick={onUseImported}
-            className="no-drag h-7 shrink-0 gap-1.5 px-2 text-[12px] text-muted-foreground hover:bg-accent hover:text-foreground"
+            className="no-drag h-7 shrink-0 gap-1.5 px-2 text-[13px] text-muted-foreground hover:bg-accent hover:text-foreground"
           >
             <RotateCcw className="size-3" />
             Use imported
@@ -214,9 +228,9 @@ export function TerminalSection({
         }
       >
         <div className="px-4 py-3">
-          <div className="text-[12.5px] text-muted-foreground">{source}</div>
+          <div className="text-[13px] text-muted-foreground">{source}</div>
           {sourcePath ? (
-            <div className="mt-0.5 truncate font-mono text-[12px] text-muted-foreground/65">
+            <div className="mt-0.5 truncate font-mono text-[13px] text-muted-foreground/65">
               {sourcePath}
             </div>
           ) : null}
@@ -240,7 +254,7 @@ export function TerminalSection({
               saveFileLinkEditor(editor);
               setFileEditor(editor);
             }}
-            className="h-8 w-full rounded-md border border-input bg-background px-3 text-[12.5px] focus:outline-none focus:ring-1 focus:ring-ring"
+            className="h-8 w-full rounded-md border border-input bg-background px-3 text-[13px] focus:outline-none focus:ring-1 focus:ring-ring"
           >
             <option value="system">System default</option>
             <option value="vscode">Visual Studio Code</option>
@@ -263,7 +277,7 @@ export function TerminalSection({
                 commitFamily();
               }
             }}
-            className="h-8 text-[12.5px]"
+            className="h-8 text-[13px]"
           />
         </SettingField>
         <SettingField label="Font size" htmlFor="terminal-font-size">
@@ -278,7 +292,7 @@ export function TerminalSection({
             onKeyDown={(event) => {
               if (event.key === "Enter") commitFontSize();
             }}
-            className="h-8 text-[12.5px]"
+            className="h-8 text-[13px]"
           />
         </SettingField>
         <SettingField
@@ -298,18 +312,18 @@ export function TerminalSection({
             onKeyDown={(event) => {
               if (event.key === "Enter") commitScrollback();
             }}
-            className="h-8 text-[12.5px]"
+            className="h-8 text-[13px]"
           />
         </SettingField>
         <div className="flex items-center justify-between gap-4 border-b border-border/50 px-4 py-3 last:rounded-b-[9px] last:border-b-0">
           <div>
             <Label
               htmlFor="terminal-scrollback-compression"
-              className="text-[12.5px] font-medium text-foreground cursor-pointer"
+              className="text-[14px] font-medium leading-5 text-foreground cursor-pointer"
             >
               Compress idle scrollback
             </Label>
-            <div className="mt-0.5 text-[12px] text-muted-foreground">
+            <div className="mt-0.5 text-[13px] text-muted-foreground">
               Compresses older scrollback in memory while a terminal is idle. History stays fully searchable.
             </div>
           </div>
@@ -328,7 +342,7 @@ export function TerminalSection({
             id="terminal-default-shell"
             value={selectedShell}
             onChange={handleShellChange}
-            className="h-8 w-full rounded-md border border-input bg-transparent px-3 py-1 text-[12.5px] shadow-sm ring-offset-background placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+            className="h-8 w-full rounded-md border border-input bg-transparent px-3 py-1 text-[13px] shadow-sm ring-offset-background placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-ring"
           >
             <option value="" className="bg-popover text-popover-foreground">Platform default</option>
             {shellPresets.map((preset) => (
@@ -350,7 +364,7 @@ export function TerminalSection({
                 onKeyDown={(event) => {
                   if (event.key === "Enter") commitCustom();
                 }}
-                className="h-8 text-[12.5px]"
+                className="h-8 text-[13px]"
               />
             </div>
           ) : null}
@@ -369,7 +383,7 @@ export function TerminalSection({
               const current = loadTerminalSettings();
               saveTerminalSettings({ ...current, rightClickAction: next });
             }}
-            className="h-8 w-full rounded-md border border-input bg-transparent px-3 py-1 text-[12.5px] shadow-sm ring-offset-background placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+            className="h-8 w-full rounded-md border border-input bg-transparent px-3 py-1 text-[13px] shadow-sm ring-offset-background placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-ring"
           >
             <option value="context-menu" className="bg-popover text-popover-foreground">
               Show context menu
@@ -387,11 +401,11 @@ export function TerminalSection({
             <div>
               <Label
                 htmlFor="terminal-macos-option-as-alt"
-                className="text-[12.5px] font-medium text-foreground cursor-pointer"
+                className="text-[14px] font-medium leading-5 text-foreground cursor-pointer"
               >
                 macOS Option as Alt
               </Label>
-              <div className="mt-0.5 text-[12px] text-muted-foreground">
+              <div className="mt-0.5 text-[13px] text-muted-foreground">
                 Maps the Option key to terminal Meta/Alt behavior.
               </div>
             </div>

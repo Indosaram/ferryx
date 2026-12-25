@@ -1,3 +1,5 @@
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use ferryx_lib::{daemon::server::DaemonServer, remote::server::create_remote_router};
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{json, Value};

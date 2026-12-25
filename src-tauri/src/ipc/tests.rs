@@ -1303,12 +1303,21 @@ async fn remote_terminal_spawn_admits_only_agent_resume_as_explicit_startup() {
         startup: Some(startup),
     };
 
-    // A fresh agent launch or a paired-daemon target never runs through a direct SSH project.
+    // A paired-daemon target, setup command, or unmappable custom agent launch never runs
+    // through a direct SSH project.
     for refused in [
         TerminalStartup::AgentLaunch {
-            command: "claude".into(),
+            command: "/opt/custom/claude".into(),
             args: Vec::new(),
             account_id: None,
+        },
+        TerminalStartup::AgentLaunch {
+            command: "claude".into(),
+            args: vec!["--append-system-prompt".into(), "custom".into()],
+            account_id: None,
+        },
+        TerminalStartup::SetupCommand {
+            command: "npm ci".into(),
         },
         TerminalStartup::PairedDaemon {
             host_id: "host".into(),
@@ -1329,6 +1338,26 @@ async fn remote_terminal_spawn_admits_only_agent_resume_as_explicit_startup() {
             "{refused:?} must stay refused"
         );
     }
+
+    // A standard AgentLaunch maps cleanly and is gated by the daemon's agentLaunchV1 capability
+    // (returning UNSUPPORTED when the daemon is unavailable / lacks the capability).
+    let launch_err = cmd_terminal_spawn(
+        app.handle().clone(),
+        app.state::<Arc<DaemonClient>>(),
+        app.state::<WorkspaceRegistry>(),
+        request(TerminalStartup::AgentLaunch {
+            command: "claude".into(),
+            args: Vec::new(),
+            account_id: None,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        launch_err.code,
+        IpcErrorCode::Unsupported,
+        "an SSH agent launch must return UNSUPPORTED when local daemon lacks agentLaunchV1"
+    );
 
     // Resuming the pane's own agent conversation is admitted: it passes the startup gate and
     // fails only later, at the registry lookup, because this fixture registers no SSH project.

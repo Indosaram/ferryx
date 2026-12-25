@@ -10,6 +10,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, fireEvent, cleanup } from "@testing-library/react";
 import { MobileChatWorkspace, applyToolCallVisibility, chatStarterPrompts } from "./MobileChatWorkspace";
+import { ChatDensityProvider } from "./ChatDensityContext";
 import type { MobileChatMessageProps } from "./MobileChatMessage";
 
 window.HTMLElement.prototype.scrollIntoView = vi.fn();
@@ -869,6 +870,46 @@ describe("MobileChatWorkspace", () => {
     const failedOnly = [{ kind: "tool" as const, toolName: "shell", status: "error" as const }];
     expect(applyToolCallVisibility("hide-all", failedOnly)).toBe(failedOnly);
     expect(applyToolCallVisibility("hide-successful", failedOnly)).toBe(failedOnly);
+  });
+
+  it("renders desktop header branch/PR pills, opens external PR links, and mounts find bar inside workspace", () => {
+    const onOpenExternal = vi.fn();
+    const { rerender } = render(
+      <ChatDensityProvider value="desktop">
+        <MobileChatWorkspace
+          messages={[{ id: "u1", role: "user", content: "needle", timestamp: 1 }]}
+          onSendMessage={vi.fn()}
+          workspaceLabel="ferryx"
+          headerBranch="feat/chat-parity"
+          headerPr={{ number: 99, state: "open", url: "https://github.com/org/repo/pull/99" }}
+          onOpenExternal={onOpenExternal}
+          findOpenRequest={0}
+        />
+      </ChatDensityProvider>,
+    );
+    expect(screen.getByTestId("chat-header-branch")).toHaveTextContent("feat/chat-parity");
+    const pr = screen.getByTestId("chat-header-pr");
+    expect(pr).toHaveTextContent("#99");
+    fireEvent.click(pr);
+    expect(onOpenExternal).toHaveBeenCalledWith("https://github.com/org/repo/pull/99");
+    expect(screen.queryByTestId("thread-find-bar")).not.toBeInTheDocument();
+
+    rerender(
+      <ChatDensityProvider value="desktop">
+        <MobileChatWorkspace
+          messages={[{ id: "u1", role: "user", content: "needle", timestamp: 1 }]}
+          onSendMessage={vi.fn()}
+          workspaceLabel="ferryx"
+          headerBranch="feat/chat-parity"
+          headerPr={{ number: 99, state: "open", url: "https://github.com/org/repo/pull/99" }}
+          onOpenExternal={onOpenExternal}
+          findOpenRequest={1}
+        />
+      </ChatDensityProvider>,
+    );
+    const findBar = screen.getByTestId("thread-find-bar");
+    expect(screen.getByTestId("mobile-chat-workspace")).toContainElement(findBar);
+    expect(findBar).toHaveClass("absolute");
   });
 });
 

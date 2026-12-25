@@ -1,4 +1,6 @@
 #![cfg(unix)]
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 #[path = "support/machine_owner_socket.rs"]
 mod socket;
 #[path = "support/private_supervisor.rs"]

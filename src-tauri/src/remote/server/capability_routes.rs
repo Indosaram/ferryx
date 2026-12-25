@@ -164,18 +164,22 @@ pub(super) fn gateway_capability_names(
     capabilities
 }
 
-pub(super) fn reference_chat_read_capabilities() -> [&'static str; 2] {
+pub(super) fn reference_chat_read_capabilities() -> [&'static str; 4] {
     [
         reference_types::REFERENCE_HISTORY_DELTA_V1,
         reference_types::REFERENCE_PAYLOAD_V1,
+        reference_types::REFERENCE_IMAGE_V1_CAPABILITY,
+        reference_types::REFERENCE_WORKSPACE_FILES_V1_CAPABILITY,
     ]
 }
 
-pub(super) fn reference_chat_control_capabilities() -> [&'static str; 3] {
-    let [history, payload] = reference_chat_read_capabilities();
+pub(super) fn reference_chat_control_capabilities() -> [&'static str; 5] {
+    let [history, payload, image, workspace_files] = reference_chat_read_capabilities();
     [
         history,
         payload,
+        image,
+        workspace_files,
         reference_control::REFERENCE_COMPOSER_CONTROL_CAPABILITY,
     ]
 }

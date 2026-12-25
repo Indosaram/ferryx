@@ -1157,6 +1157,12 @@ pub const REFERENCE_HISTORY_DELTA_V1: &str = "referenceHistoryDeltaV1";
 /// Rev3 capability: the owning host serves a bounded payload for an opaque output or diff ref.
 pub const REFERENCE_PAYLOAD_V1: &str = "referencePayloadV1";
 
+/// Capability: the owning host resolves opaque transcript image refs into decoded bytes.
+pub const REFERENCE_IMAGE_V1_CAPABILITY: &str = "referenceImageV1";
+
+/// Capability: the owning host searches relative workspace files inside the pane's working directory.
+pub const REFERENCE_WORKSPACE_FILES_V1_CAPABILITY: &str = "referenceWorkspaceFilesV1";
+
 /// `cursor` and `after` together are not a query. Callers surface this as `INVALID_REQUEST`.
 pub const REFERENCE_HISTORY_CURSOR_AND_AFTER: &str = "INVALID_REQUEST";
 
@@ -1840,6 +1846,11 @@ mod tests {
         }
         assert_eq!(REFERENCE_HISTORY_DELTA_V1, "referenceHistoryDeltaV1");
         assert_eq!(REFERENCE_PAYLOAD_V1, "referencePayloadV1");
+        assert_eq!(REFERENCE_IMAGE_V1_CAPABILITY, "referenceImageV1");
+        assert_eq!(
+            REFERENCE_WORKSPACE_FILES_V1_CAPABILITY,
+            "referenceWorkspaceFilesV1"
+        );
         assert_eq!(
             ferryx_foundation::agent_session::TERMINAL_CONTINUE_CAPABILITY,
             "terminalContinueV1"

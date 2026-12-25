@@ -1120,6 +1120,174 @@ pub(crate) fn paired_resume_startup(
     }
 }
 
+/// Converts a desktop `TerminalStartup::AgentLaunch` (`command`, `args`, `account_id`) into a
+/// host-validated `machine_protocol::Startup::AgentLaunch` (`agent_type`, `model`, `effort`,
+/// `permission_mode`).
+///
+/// Returns `None` whenever the launch cannot be represented losslessly (custom executable path,
+/// unrecognized agent command, custom/unknown CLI flag, or explicit `account_id`), so callers
+/// refuse with `UNSUPPORTED` instead of silently dropping user arguments.
+pub(crate) fn terminal_agent_launch_to_machine_startup(
+    command: &str,
+    args: &[String],
+    account_id: Option<&str>,
+) -> Option<crate::remote::machine_protocol::Startup> {
+    if account_id.is_some_and(|id| !id.trim().is_empty()) {
+        return None;
+    }
+    let trimmed = command.trim();
+    if trimmed.is_empty() || trimmed.contains('/') || trimmed.contains('\\') {
+        return None;
+    }
+    let base = trimmed
+        .strip_suffix(".exe")
+        .or_else(|| trimmed.strip_suffix(".EXE"))
+        .unwrap_or(trimmed);
+    let spec = crate::agent_detect::registry::resolve(base)?;
+    let agent_type = spec.id;
+
+    let mut model: Option<String> = None;
+    let mut effort: Option<String> = None;
+    let mut permission_mode: Option<String> = None;
+    let mut index = 0usize;
+    while index < args.len() {
+        let flag = args[index].as_str();
+        match (agent_type, flag) {
+            (
+                "claude" | "codex" | "omo" | "maho" | "opencode" | "cline" | "antigravity"
+                | "cursor" | "copilot" | "kimi",
+                "--model",
+            ) => {
+                if model.is_some() || index + 1 >= args.len() {
+                    return None;
+                }
+                model = Some(args[index + 1].clone());
+                index += 2;
+            }
+            ("claude" | "antigravity", "--effort") => {
+                if effort.is_some() || index + 1 >= args.len() {
+                    return None;
+                }
+                effort = Some(args[index + 1].clone());
+                index += 2;
+            }
+            ("omo" | "maho" | "cline", "--thinking") => {
+                if effort.is_some() || index + 1 >= args.len() {
+                    return None;
+                }
+                effort = Some(args[index + 1].clone());
+                index += 2;
+            }
+            ("codex", "-c") => {
+                if effort.is_some() || index + 1 >= args.len() {
+                    return None;
+                }
+                let value = args[index + 1].strip_prefix("model_reasoning_effort=")?;
+                effort = Some(value.to_string());
+                index += 2;
+            }
+            ("claude", "--permission-mode") => {
+                if permission_mode.is_some() || index + 1 >= args.len() {
+                    return None;
+                }
+                let mapped = match args[index + 1].as_str() {
+                    "acceptEdits" => "auto-accept-edits",
+                    "auto" => "auto",
+                    _ => return None,
+                };
+                permission_mode = Some(mapped.to_string());
+                index += 2;
+            }
+            ("antigravity", "--mode") => {
+                if permission_mode.is_some() || index + 1 >= args.len() {
+                    return None;
+                }
+                let mapped = match args[index + 1].as_str() {
+                    "accept-edits" => "auto-accept-edits",
+                    "auto" => "auto",
+                    _ => return None,
+                };
+                permission_mode = Some(mapped.to_string());
+                index += 2;
+            }
+            ("claude" | "antigravity", "--dangerously-skip-permissions")
+            | ("codex", "--dangerously-bypass-approvals-and-sandbox")
+            | ("opencode", "--auto")
+            | ("cline" | "cursor" | "kimi", "--yolo") => {
+                if permission_mode.is_some() {
+                    return None;
+                }
+                permission_mode = Some("full-access".to_string());
+                index += 1;
+            }
+            ("codex", "-a") => {
+                if permission_mode.is_some() || index + 1 >= args.len() {
+                    return None;
+                }
+                if args[index + 1] != "on-request" {
+                    return None;
+                }
+                permission_mode = Some("supervised".to_string());
+                index += 2;
+            }
+            _ => return None,
+        }
+    }
+
+    // Prove the remote host's `resolve_agent_launch_plan` accepts this exact tuple before sending.
+    crate::terminal::launch_startup::resolve_agent_launch_plan(
+        agent_type,
+        model.as_deref(),
+        effort.as_deref(),
+        permission_mode.as_deref(),
+    )
+    .ok()?;
+
+    Some(crate::remote::machine_protocol::Startup::AgentLaunch {
+        agent_type: agent_type.to_string(),
+        model,
+        effort,
+        permission_mode,
+    })
+}
+
+pub(crate) fn paired_remote_startup(
+    startup: Option<&TerminalStartup>,
+) -> Result<crate::remote::machine_protocol::Startup, IpcError> {
+    match startup {
+        Some(TerminalStartup::AgentLaunch {
+            command,
+            args,
+            account_id,
+        }) => terminal_agent_launch_to_machine_startup(command, args, account_id.as_deref())
+            .ok_or_else(crate::ssh::projects::unsupported),
+        Some(TerminalStartup::SetupCommand { .. }) => Err(crate::ssh::projects::unsupported()),
+        other => Ok(paired_resume_startup(other)),
+    }
+}
+
+/// Maps remote capability/launch refusals on a `Startup::AgentLaunch` create back to structured
+/// `IpcErrorCode::Unsupported` so the desktop UI can fall back cleanly to typing in a plain shell.
+pub(crate) fn map_remote_agent_launch_error(err: IpcError, is_agent_launch: bool) -> IpcError {
+    if !is_agent_launch {
+        return err;
+    }
+    let unsupported = matches!(
+        &err.code,
+        IpcErrorCode::Custom(code)
+            if code == "PAIRED_HOST_CAPABILITY_UNAVAILABLE"
+                || code == crate::terminal::launch_startup::AGENT_LAUNCH_UNSUPPORTED
+    );
+    if unsupported {
+        let mut mapped = IpcError::new(IpcErrorCode::Unsupported, err.message);
+        if let Some(details) = err.details {
+            mapped = mapped.with_details(details);
+        }
+        return mapped;
+    }
+    err
+}
+
 pub(crate) fn resolve_paired_spawn_target(
     remote_workspace_id: &str,
     effective_repo_root: &std::path::Path,
@@ -4928,13 +5096,21 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
         if request.startup.is_some()
             && !matches!(
                 request.startup,
-                Some(TerminalStartup::AgentResume { .. } | TerminalStartup::AgentContinue { .. })
+                Some(
+                    TerminalStartup::AgentResume { .. }
+                        | TerminalStartup::AgentContinue { .. }
+                        | TerminalStartup::AgentLaunch { .. }
+                )
             )
         {
             return Err(crate::ssh::projects::unsupported());
         }
         if matches!(request.startup, Some(TerminalStartup::AgentContinue { .. })) {
             require_terminal_continue(daemon_client.supports_terminal_continue().await)?;
+        }
+        if matches!(request.startup, Some(TerminalStartup::AgentLaunch { .. })) {
+            paired_remote_startup(request.startup.as_ref())?;
+            require_agent_launch(daemon_client.supports_agent_launch().await)?;
         }
         let host_store_path = super::ssh::get_ssh_store_path(&app)?;
         let lookup = host_store_path.clone();
@@ -4962,17 +5138,15 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
             )
             .await?
     } else if is_paired_workspace {
-        // A paired host spawns only a shell or an agent resume; never drop an agent launch silently.
+        // A paired host spawns a shell, an agent resume/continue, or a mapped agent launch;
+        // never drop an unmappable launch or setup command silently.
         if matches!(
             request.startup,
-            Some(
-                TerminalStartup::RemoteSsh { .. }
-                    | TerminalStartup::AgentLaunch { .. }
-                    | TerminalStartup::SetupCommand { .. }
-            )
+            Some(TerminalStartup::RemoteSsh { .. } | TerminalStartup::SetupCommand { .. })
         ) {
             return Err(crate::ssh::projects::unsupported());
         }
+        let paired_startup = paired_remote_startup(request.startup.as_ref())?;
 
         let data_dir = app
             .path()
@@ -5182,9 +5356,10 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
                                 Some(
                                     TerminalStartup::AgentResume { .. }
                                         | TerminalStartup::AgentContinue { .. }
+                                        | TerminalStartup::AgentLaunch { .. }
                                 )
                             ) {
-                                return Err(IpcError::internal("Remote resume workspace registration returned an unexpected response"));
+                                return Err(IpcError::internal("Remote agent workspace registration returned an unexpected response"));
                             }
                             tracing::warn!(
                                 path = %cwd_path.display(),
@@ -5199,6 +5374,7 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
                                 Some(
                                     TerminalStartup::AgentResume { .. }
                                         | TerminalStartup::AgentContinue { .. }
+                                        | TerminalStartup::AgentLaunch { .. }
                                 )
                             ) {
                                 return Err(map_client_error(
@@ -5253,6 +5429,10 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
             cwd_relative.clone()
         };
 
+        let is_agent_launch = matches!(
+            paired_startup,
+            crate::remote::machine_protocol::Startup::AgentLaunch { .. }
+        );
         let mut create_request = crate::remote::machine_protocol::CreateSessionRequest {
             request_id: client_request_id.clone(),
             workspace_id: target_workspace_id.clone(),
@@ -5262,7 +5442,7 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
             rows,
             inherit_from_session_id: resolved_inherit.clone(),
             cwd_relative: initial_cwd_relative,
-            startup: paired_resume_startup(request.startup.as_ref()),
+            startup: paired_startup,
             shell: None,
         };
 
@@ -5445,7 +5625,12 @@ pub async fn cmd_terminal_spawn<R: Runtime>(
                     }
                 }
             }
-            Err(e) => return Err(map_client_error(&e, Some(&host_id), Some(host.generation))),
+            Err(e) => {
+                return Err(map_remote_agent_launch_error(
+                    map_client_error(&e, Some(&host_id), Some(host.generation)),
+                    is_agent_launch,
+                ));
+            }
         };
 
         let descriptor = crate::terminal::paired_daemon::Descriptor {
@@ -6618,6 +6803,128 @@ mod tests {
         assert!(require_agent_launch(true).is_ok());
         let refusal = require_agent_launch(false).expect_err("older daemon must be refused");
         assert_eq!(refusal.code, IpcErrorCode::Unsupported);
+    }
+
+    #[test]
+    fn paired_remote_startup_maps_confirmed_agent_launches_and_refuses_unmappable_ones() {
+        use crate::remote::machine_protocol::Startup;
+
+        let claude = paired_remote_startup(Some(&TerminalStartup::AgentLaunch {
+            command: "claude".into(),
+            args: vec![
+                "--model".into(),
+                "sonnet".into(),
+                "--effort".into(),
+                "high".into(),
+                "--permission-mode".into(),
+                "acceptEdits".into(),
+            ],
+            account_id: None,
+        }))
+        .expect("claude launch maps");
+        assert_eq!(
+            claude,
+            Startup::AgentLaunch {
+                agent_type: "claude".into(),
+                model: Some("sonnet".into()),
+                effort: Some("high".into()),
+                permission_mode: Some("auto-accept-edits".into()),
+            }
+        );
+
+        let codex = paired_remote_startup(Some(&TerminalStartup::AgentLaunch {
+            command: "codex.exe".into(),
+            args: vec![
+                "--model".into(),
+                "gpt-5".into(),
+                "-c".into(),
+                "model_reasoning_effort=xhigh".into(),
+                "-a".into(),
+                "on-request".into(),
+            ],
+            account_id: None,
+        }))
+        .expect("codex launch maps");
+        assert_eq!(
+            codex,
+            Startup::AgentLaunch {
+                agent_type: "codex".into(),
+                model: Some("gpt-5".into()),
+                effort: Some("xhigh".into()),
+                permission_mode: Some("supervised".into()),
+            }
+        );
+
+        let maho = paired_remote_startup(Some(&TerminalStartup::AgentLaunch {
+            command: "mhc".into(),
+            args: vec!["--thinking".into(), "medium".into()],
+            account_id: None,
+        }))
+        .expect("mhc resolves to maho");
+        assert_eq!(
+            maho,
+            Startup::AgentLaunch {
+                agent_type: "maho".into(),
+                model: None,
+                effort: Some("medium".into()),
+                permission_mode: None,
+            }
+        );
+
+        for unmappable in [
+            TerminalStartup::AgentLaunch {
+                command: "/opt/custom/claude".into(),
+                args: Vec::new(),
+                account_id: None,
+            },
+            TerminalStartup::AgentLaunch {
+                command: "claude".into(),
+                args: vec!["--append-system-prompt".into(), "custom".into()],
+                account_id: None,
+            },
+            TerminalStartup::AgentLaunch {
+                command: "claude".into(),
+                args: Vec::new(),
+                account_id: Some("acct-1".into()),
+            },
+            TerminalStartup::SetupCommand {
+                command: "npm install".into(),
+            },
+        ] {
+            let err = paired_remote_startup(Some(&unmappable)).expect_err("must refuse");
+            assert_eq!(err.code, IpcErrorCode::Unsupported, "{unmappable:?}");
+        }
+    }
+
+    #[test]
+    fn remote_agent_launch_capability_refusal_maps_to_unsupported() {
+        let missing_cap = IpcError::new(
+            IpcErrorCode::Custom("PAIRED_HOST_CAPABILITY_UNAVAILABLE".into()),
+            "missing sessionAgentLaunchV1",
+        );
+        assert_eq!(
+            map_remote_agent_launch_error(missing_cap.clone(), true).code,
+            IpcErrorCode::Unsupported
+        );
+        assert_eq!(
+            map_remote_agent_launch_error(missing_cap, false).code,
+            IpcErrorCode::Custom("PAIRED_HOST_CAPABILITY_UNAVAILABLE".into())
+        );
+
+        let launch_unsupported = IpcError::new(
+            IpcErrorCode::Custom(crate::terminal::launch_startup::AGENT_LAUNCH_UNSUPPORTED.into()),
+            "unsupported flag",
+        );
+        assert_eq!(
+            map_remote_agent_launch_error(launch_unsupported, true).code,
+            IpcErrorCode::Unsupported
+        );
+
+        let other = IpcError::new(IpcErrorCode::HostUnavailable, "offline");
+        assert_eq!(
+            map_remote_agent_launch_error(other, true).code,
+            IpcErrorCode::HostUnavailable
+        );
     }
 
     #[test]

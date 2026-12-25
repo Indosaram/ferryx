@@ -17,12 +17,24 @@
  * signatures so the outer app keeps exactly the entitlements it was built with.
  */
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 export const HELPER_BUNDLE_NAME = "Ferryx Daemon.app";
 export const HELPER_BUNDLE_ID = "com.ferryx.app.daemon";
 export const HELPER_EXECUTABLE = "ferryx";
+
+export const REQUIRED_APP_ENTITLEMENT_KEYS = Object.freeze([
+  "com.apple.security.device.camera",
+  "com.apple.security.device.audio-input",
+  "com.apple.security.personal-information.calendars",
+]);
+
+export const REQUIRED_DAEMON_ENTITLEMENT_KEYS = Object.freeze([
+  "com.apple.security.personal-information.calendars",
+  "com.apple.security.device.audio-input",
+  "com.apple.security.automation.apple-events",
+]);
 
 /**
  * Runs a command and returns captured stdio; throws on a nonzero exit unless
@@ -64,7 +76,7 @@ export function codesignArgs(identity, entitlementsPath = null) {
  * is an error, never silently treated as "no entitlements".
  */
 export function readEntitlementsXml(target, exec = helperExec) {
-  const res = exec("codesign", ["-d", "--entitlements", ":-", target], { allowFailure: true });
+  const res = exec("codesign", ["-d", "--entitlements", "-", "--xml", target], { allowFailure: true });
   if (res.status !== 0) {
     if (`${res.stdout}\n${res.stderr}`.includes("not signed at all")) return "";
     throw new Error(`codesign could not read the entitlements of ${target}: ${(res.stderr || res.stdout).trim()}`);
@@ -72,10 +84,51 @@ export function readEntitlementsXml(target, exec = helperExec) {
   return res.stdout.trim();
 }
 
-/** Whitespace-insensitive equality of two entitlements dumps. */
+/**
+ * Verifies every required entitlement key is embedded in `target`'s code signature.
+ * Fails closed so a release cannot ship Hardened Runtime with dropped entitlements.
+ */
+export function assertEmbeddedEntitlements(target, requiredKeys, exec = helperExec) {
+  if (!requiredKeys || requiredKeys.length === 0) return "";
+  const xml = readEntitlementsXml(target, exec);
+  const missing = requiredKeys.filter((key) => !xml.includes(`<key>${key}</key>`));
+  if (missing.length > 0) {
+    throw new Error(
+      `Missing required Hardened Runtime entitlements on ${target}: ${missing.join(", ")}`,
+    );
+  }
+  return xml;
+}
+
+/**
+ * Canonical semantic equality of two entitlements dumps.
+ * Apple `codesign -d --entitlements - --xml` upgrades the DTD URL (`http://` -> `https://`)
+ * and alphabetically sorts `<dict>` keys, so compare sorted key/value entries when both inputs
+ * are XML plists and fall back to whitespace-insensitive string equality otherwise.
+ */
 export function sameEntitlements(a, b) {
   const squash = (xml) => xml.replace(/\s+/g, "");
-  return squash(a) === squash(b);
+  if (squash(a) === squash(b)) return true;
+  const parseDictEntries = (xml) => {
+    const dictMatch = xml.match(/<dict>([\s\S]*?)<\/dict>/);
+    if (!dictMatch) return null;
+    const body = dictMatch[1].trim();
+    if (!body) return [];
+    const entries = [];
+    const re = /<key>([^<]+)<\/key>\s*(<true\s*\/>|<false\s*\/>|<string>[\s\S]*?<\/string>|<array>[\s\S]*?<\/array>|<integer>[\s\S]*?<\/integer>)/g;
+    let match;
+    let consumed = "";
+    while ((match = re.exec(body)) !== null) {
+      consumed += match[0];
+      entries.push(`${match[1]}=${squash(match[2])}`);
+    }
+    if (squash(consumed) !== squash(body)) return null;
+    return entries.sort();
+  };
+  const left = parseDictEntries(a);
+  const right = parseDictEntries(b);
+  if (!left || !right) return false;
+  return left.length === right.length && left.every((entry, idx) => entry === right[idx]);
 }
 
 function xmlEscape(value) {
@@ -106,6 +159,28 @@ export function renderHelperInfoPlist({ version }) {
   <string>${v}</string>
   <key>LSUIElement</key>
   <true/>
+  <key>NSCalendarsFullAccessUsageDescription</key>
+  <string>Ferryx Daemon reads your calendars for supervisor briefings and schedule questions, and adds an event only after you approve it.</string>
+  <key>NSCalendarsUsageDescription</key>
+  <string>Ferryx Daemon reads your calendars for supervisor briefings and schedule questions, and adds an event only after you approve it.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Terminal tools and remote audio sessions running inside Ferryx Daemon may use the microphone when you initiate them.</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>Ferryx Daemon captures system audio during Remote Desktop sessions that you authorize.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Ferryx Daemon discovers paired computers and serves local Remote Desktop and terminal connections on your network.</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_maho-rd._tcp</string>
+  </array>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>Commands and coding agents running in Ferryx terminal sessions may automate other apps using AppleScript when you run them.</string>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>Ferryx Daemon accesses project folders on your Desktop when you open terminals or worktrees there.</string>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>Ferryx Daemon accesses project folders in your Documents folder when you open terminals or worktrees there.</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>Ferryx Daemon accesses project folders in your Downloads folder when you open terminals or worktrees there.</string>
 </dict>
 </plist>
 `;
@@ -160,7 +235,14 @@ export function assembleDaemonBundleFromBinary({
  * null when the outer app carries no entitlements. Pass it to
  * finalizeMacosBundle({ entitlements }) so the outer app keeps them.
  */
-export function assembleDaemonHelper({ appPath, identity, entitlements, exec = helperExec }) {
+export function assembleDaemonHelper({
+  appPath,
+  identity,
+  entitlements,
+  sourceEntitlements = null,
+  daemonEntitlements = null,
+  exec = helperExec,
+}) {
   if (!identity) throw new Error("assembleDaemonHelper requires a codesign identity (\"-\" for ad-hoc)");
   if (!entitlements) throw new Error("assembleDaemonHelper requires the path to record the outer entitlements");
   const appExecutable = join(appPath, "Contents", "MacOS", HELPER_EXECUTABLE);
@@ -169,10 +251,21 @@ export function assembleDaemonHelper({ appPath, identity, entitlements, exec = h
   if (!existsSync(appInfoPlist)) throw new Error(`Info.plist not found at ${appInfoPlist}`);
 
   // 1. Record the outer app's entitlements before anything inside it changes.
-  const outerEntitlements = readEntitlementsXml(appPath, exec);
+  // When an explicit sourceEntitlements manifest (src-tauri/Entitlements.plist) is given, read it
+  // directly so unsigned/stripped prebuilt bundles never lose Hardened Runtime entitlements.
+  if (sourceEntitlements && !existsSync(sourceEntitlements)) {
+    throw new Error(`outer entitlements file not found at ${sourceEntitlements}`);
+  }
+  if (daemonEntitlements && !existsSync(daemonEntitlements)) {
+    throw new Error(`daemon entitlements file not found at ${daemonEntitlements}`);
+  }
+  const outerEntitlements = sourceEntitlements
+    ? readFileSync(sourceEntitlements, "utf8").trim()
+    : readEntitlementsXml(appPath, exec);
   mkdirSync(dirname(entitlements), { recursive: true });
   writeFileSync(entitlements, outerEntitlements === "" ? "" : `${outerEntitlements}\n`);
   const entitlementsPath = outerEntitlements === "" ? null : entitlements;
+  const helperEntitlementsPath = daemonEntitlements ?? entitlementsPath;
 
   const version = exec("plutil", ["-extract", "CFBundleShortVersionString", "raw", "-o", "-", appInfoPlist])
     .stdout.trim();
@@ -184,9 +277,9 @@ export function assembleDaemonHelper({ appPath, identity, entitlements, exec = h
     bundlePath: helperBundlePath(appPath),
     version,
     identity,
-    entitlementsPath,
+    entitlementsPath: helperEntitlementsPath,
     exec,
   });
 
-  return { helperPath, version, entitlementsPath };
+  return { helperPath, version, entitlementsPath, daemonEntitlementsPath: helperEntitlementsPath };
 }

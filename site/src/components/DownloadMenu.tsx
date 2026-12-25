@@ -8,10 +8,12 @@ import { getLocale, type LandingLocale } from '@/lib/locale';
 export interface DownloadMenuProps {
   variant?: 'hero' | 'navbar' | 'compact';
   className?: string;
+  /** Which side of the trigger the panel opens on. */
+  placement?: 'bottom' | 'top';
   locale?: LandingLocale;
 }
 
-export function DownloadMenu({ variant = 'hero', className, locale = getLocale('en', '/') }: DownloadMenuProps) {
+export function DownloadMenu({ variant = 'hero', className, placement = 'bottom', locale = getLocale('en', '/') }: DownloadMenuProps) {
   const [detectedPlatform, setDetectedPlatform] = useState<PlatformId>('macos');
   const [isOpen, setIsOpen] = useState(false);
   // Open but playing its exit: still mounted, already reported as collapsed.
@@ -46,7 +48,7 @@ export function DownloadMenu({ variant = 'hero', className, locale = getLocale('
     if (!isOpen) return;
     const fit = () => {
       const trigger = menuRef.current?.getBoundingClientRect();
-      if (trigger) setMaxPanelHeight(Math.max(240, window.innerHeight - trigger.bottom - 24));
+      if (trigger) setMaxPanelHeight(Math.max(240, (placement === 'top' ? trigger.top : window.innerHeight - trigger.bottom) - 24));
     };
     fit();
     window.addEventListener('resize', fit);
@@ -55,7 +57,7 @@ export function DownloadMenu({ variant = 'hero', className, locale = getLocale('
       window.removeEventListener('resize', fit);
       window.removeEventListener('scroll', fit);
     };
-  }, [isOpen]);
+  }, [isOpen, placement]);
 
   useEffect(() => {
     function handleClickOutside(event: MouseEvent) {
@@ -85,15 +87,15 @@ export function DownloadMenu({ variant = 'hero', className, locale = getLocale('
   return (
     <div ref={menuRef} className={cn('relative inline-flex items-center', className)}>
       {variant === 'hero' ? (
-        <div className="inline-flex items-stretch rounded-full bg-ink text-page hover:bg-ink-hover transition-colors shadow-sm">
+        <div className="inline-flex items-stretch rounded-full bg-action text-bay-paper hover:bg-action-hover transition-colors">
           <a
             href={primaryAsset.url}
             data-ferryx-location="hero_primary"
-            className="inline-flex items-center gap-2.5 px-5 h-11 text-[15px] font-medium text-page rounded-l-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30"
+            className="inline-flex items-center gap-2.5 px-6 h-12 text-[15px] font-medium text-bay-paper rounded-l-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-bay-paper"
           >
             <PlatformIcon platform={detectedPlatform} className="h-5 w-5" />
             <span>{locale.code === 'en' ? `Download for ${currentPlatformConfig.name}` : `下载 ${currentPlatformConfig.name} 版`}</span>
-            <span className="hidden sm:inline-block text-xs font-mono font-normal bg-page/15 text-page/90 px-1.5 py-0.5 rounded">
+            <span className="hidden sm:inline-block text-xs font-mono font-normal">
               {primaryAsset.fileType}
             </span>
           </a>
@@ -102,17 +104,17 @@ export function DownloadMenu({ variant = 'hero', className, locale = getLocale('
             onClick={toggleMenu}
             aria-label={locale.download.select}
             aria-expanded={expanded}
-            className="inline-flex items-center px-3.5 border-l border-page/15 text-page/80 hover:text-page rounded-r-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30"
+            className="inline-flex items-center px-3.5 border-l border-bay-paper/25 text-bay-paper rounded-r-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-bay-paper"
           >
             <ChevronDown className={cn('h-4 w-4 transition-transform motion-reduce:transition-none', expanded && 'rotate-180')} />
           </button>
         </div>
       ) : variant === 'navbar' ? (
-        <div className="inline-flex items-center rounded-full bg-ink text-page hover:bg-ink-hover transition-colors shadow-sm">
+        <div className="inline-flex items-center rounded-full bg-action text-bay-paper hover:bg-action-hover transition-colors">
           <a
             href={primaryAsset.url}
             data-ferryx-location="navbar_primary"
-            className="inline-flex h-11 items-center gap-1.5 px-3 text-xs font-medium text-page rounded-l-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30"
+            className="inline-flex h-11 items-center gap-1.5 px-3 text-xs font-medium text-bay-paper rounded-l-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-bay-paper"
           >
             <Download className="h-3.5 w-3.5" />
             <span>{locale.code === 'en' ? 'Download' : '下载'}</span>
@@ -122,7 +124,7 @@ export function DownloadMenu({ variant = 'hero', className, locale = getLocale('
             onClick={toggleMenu}
             aria-label={locale.download.platform}
             aria-expanded={expanded}
-            className="inline-flex h-11 min-w-[40px] items-center justify-center px-2.5 border-l border-page/15 text-page/80 hover:text-page rounded-r-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30"
+            className="inline-flex h-11 min-w-[40px] items-center justify-center px-2.5 border-l border-bay-paper/25 text-bay-paper rounded-r-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-bay-paper"
           >
             <ChevronDown className={cn('h-3.5 w-3.5 transition-transform motion-reduce:transition-none', expanded && 'rotate-180')} />
           </button>
@@ -132,7 +134,7 @@ export function DownloadMenu({ variant = 'hero', className, locale = getLocale('
           type="button"
           onClick={toggleMenu}
           aria-expanded={expanded}
-          className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-ink bg-surface border border-line rounded-lg hover:border-line-strong hover:bg-page-raised transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30"
+          className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-ink bg-surface border border-line rounded-lg hover:border-line-strong hover:bg-page-raised transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-bay-paper"
         >
           <Download className="h-4 w-4" />
           <span>{locale.download.all}</span>
@@ -153,12 +155,15 @@ export function DownloadMenu({ variant = 'hero', className, locale = getLocale('
             // The panel is a fixed 20/24rem by design, but at 320px that is the whole viewport:
             // right-anchored in the navbar it used to start at x=-29. Capping the width against
             // the viewport keeps a gutter on both sides at any width without moving the anchor.
-            'absolute top-full z-50 mt-2 w-80 sm:w-96 max-w-[calc(100vw-2rem)] rounded-2xl border border-line bg-surface p-3 shadow-menu text-left flex flex-col motion-reduce:animate-none',
+            'absolute z-50 w-80 sm:w-96 max-w-[calc(100vw-2rem)] rounded-2xl border border-line bg-surface p-3 shadow-menu text-left flex flex-col motion-reduce:animate-none',
+            placement === 'top' ? 'bottom-full mb-2' : 'top-full mt-2',
             isClosing ? 'pointer-events-none animate-menu-out' : 'animate-menu-in',
             // transform-origin sits on the edge the panel hangs from, so it grows out of its trigger.
             variant === 'navbar'
               ? 'right-0 origin-top-right'
-              : 'left-1/2 -translate-x-1/2 origin-top sm:left-0 sm:translate-x-0 sm:origin-top-left'
+              : placement === 'top'
+                ? 'left-0 origin-bottom-left sm:left-auto sm:right-0 sm:origin-bottom-right'
+                : 'left-0 origin-top-left'
           )}
           style={maxPanelHeight ? { maxHeight: `${maxPanelHeight}px` } : undefined}
         >

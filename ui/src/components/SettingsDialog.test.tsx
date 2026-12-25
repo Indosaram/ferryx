@@ -215,6 +215,7 @@ describe("SettingsDialog", () => {
     expect(screen.getByRole("dialog", { name: "Settings" })).toHaveAttribute("aria-modal", "false");
     expect(screen.getByTestId("settings-nav")).toHaveClass("w-[280px]");
     expect(screen.getByRole("button", { name: "Back to app" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Account" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "General" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Appearance" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Terminal" })).toBeInTheDocument();
@@ -222,6 +223,20 @@ describe("SettingsDialog", () => {
     expect(screen.getByRole("button", { name: "Vault" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Browser" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Notifications" })).toBeInTheDocument();
+    // Account group leads the left navigation above Workspace.
+    const navHeadings = within(screen.getByTestId("settings-nav"))
+      .getAllByRole("heading")
+      .map((heading) => heading.textContent);
+    expect(navHeadings[0]).toBe("Account");
+  });
+
+  it("navigates to the Account section at the top of the sidebar and shows sign-in controls", () => {
+    render(<SettingsDialog open onClose={vi.fn()} />);
+
+    fireEvent.click(screen.getByRole("button", { name: "Account" }));
+
+    expect(screen.getByRole("region", { name: "Account" })).toBeInTheDocument();
+    expect(screen.getByLabelText(/Email Address/i)).toBeInTheDocument();
   });
 
   it("keeps settings labels out of a select-all like native app chrome", () => {
@@ -398,7 +413,8 @@ describe("SettingsDialog", () => {
     expect(screen.getByLabelText(/Enable Notifications/i)).toBeInTheDocument();
     expect(screen.getByRole("slider")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Send Test Notification/i })).toBeInTheDocument();
-    expect(screen.getByText(/authorized/i)).toBeInTheDocument();
+    expect(screen.getByTestId("notification-permission-status")).toHaveAttribute("data-permission-state", "authorized");
+    expect(screen.getByText("Granted")).toBeInTheDocument();
   });
 
   it("toggles Enable Notifications and updates state and localStorage", async () => {
@@ -536,16 +552,16 @@ describe("SettingsDialog", () => {
     expect(localStorage.getItem("ferryx.settings.browser")).toBeNull();
   });
 
-  it("navigates to Remote Access section, renders paired devices, and revokes device on confirmation", async () => {
+  it("navigates to Remote > This machine tab, renders paired devices, and revokes device on confirmation", async () => {
     render(<SettingsDialog open onClose={vi.fn()} />);
     fireEvent.click(screen.getByRole("button", { name: "Remote" }));
-    // "Access to This Machine" is open by default under the This machine section.
-    expect(screen.getByText("Access to This Machine", { selector: "summary" }).closest("details")).toHaveAttribute("open");
+    fireEvent.click(screen.getByRole("tab", { name: "This machine" }));
 
     await waitFor(() => expect(native.listRemoteDevices).toHaveBeenCalled());
 
     expect(screen.getByText("iPhone 15 Pro")).toBeInTheDocument();
     expect(screen.getByText("Pixel 8")).toBeInTheDocument();
+    expect(screen.queryByTestId("rd-host-trusted-devices")).toBeNull();
 
     const revokeBtn = screen.getByRole("button", { name: "Revoke device iPhone 15 Pro" });
     fireEvent.click(revokeBtn);
@@ -651,7 +667,7 @@ describe("SettingsDialog", () => {
   it("states that authorized devices reconnect while Remote remains enabled", () => {
     render(<SettingsDialog open onClose={vi.fn()} />);
     fireEvent.click(screen.getByRole("button", { name: "Remote" }));
-    expect(screen.getByText("Access to This Machine", { selector: "summary" }).closest("details")).toHaveAttribute("open");
+    fireEvent.click(screen.getByRole("tab", { name: "This machine" }));
 
     const remote = screen.getByRole("region", { name: "Remote Access" });
     expect(remote).toHaveTextContent(/authorized devices reconnect automatically while this stays on/i);

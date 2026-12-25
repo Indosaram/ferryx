@@ -2,6 +2,8 @@
 //! (scripts/install.sh) runs the downloaded binary to prove it executes, and wrappers check the
 //! version. Both must exit 0, and the help text must list `up`, the command the installer runs.
 
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use std::process::Command;
 
 fn run(arg: &str) -> std::process::Output {

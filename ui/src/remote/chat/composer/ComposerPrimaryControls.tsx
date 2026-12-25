@@ -1,12 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowUp, BookA, ChevronDown, CornerDownRight, ListPlus, Loader2, Mic, Square, Users } from "lucide-react";
+import { ArrowUp, CornerDownRight, ListPlus, Loader2, Mic, Square } from "lucide-react";
 import { cn } from "../../../lib/cn";
 import { chatDensityClasses, type ChatDensity } from "../ChatDensityContext";
-import { DESKTOP_CHAT_SEND_CHOICES, type DesktopChatSendChoice } from "../../../lib/desktopChat";
 import { VoiceConversationButton, type VoiceConversationProps } from "../../../components/supervisor/VoiceConversationButton";
 import { conversationAvailability } from "../../../lib/voiceConversation";
-import { coarsePointer, SEND_LONG_PRESS_MS, STOP_ARM_MS } from "./composerText";
-import type { ComposerMultiTargetVoice } from "./composerTypes";
+import { coarsePointer, STOP_ARM_MS } from "./composerText";
 
 /** The round icon button classes of the composer toolbar, sized for the chat density. */
 export function composerToolButtonClass(density: ChatDensity): string {
@@ -99,18 +97,10 @@ export interface ComposerPrimaryControlsProps {
   readonly handleQueue: () => void;
   readonly handleSteer: () => void;
   readonly onInterrupt?: () => void;
-  /** Present, Send gains the scheduled-send menu (also opened by a long press). */
-  readonly scheduledSend: boolean;
-  readonly scheduledSendMinutes: number;
-  readonly onScheduledChoice: (choice: DesktopChatSendChoice) => void;
   readonly dictationAvailable: boolean;
   readonly dictating: boolean;
   readonly dictationSuspended: boolean;
   readonly toggleDictation: () => void;
-  readonly showDictionaryHints: boolean;
-  readonly onOpenHints: () => void;
-  readonly multiTargetVoice?: ComposerMultiTargetVoice;
-  readonly onOpenVoiceSheet: () => void;
   readonly voiceConversation?: VoiceConversationProps;
   readonly sendTestId?: string;
   readonly submitting?: boolean;
@@ -138,76 +128,19 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
   handleQueue,
   handleSteer,
   onInterrupt,
-  scheduledSend,
-  scheduledSendMinutes,
-  onScheduledChoice,
   dictationAvailable,
   dictating,
   dictationSuspended,
   toggleDictation,
-  showDictionaryHints,
-  onOpenHints,
-  multiTargetVoice,
-  onOpenVoiceSheet,
   voiceConversation,
   sendTestId = "send-button",
   submitting = false,
   textEmpty = false,
   emptyPrimaryAction,
 }) => {
-  const [sendMenuOpen, setSendMenuOpen] = useState(false);
-  const sendMenuContainerRef = useRef<HTMLDivElement | null>(null);
-  const sendMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const sendMenuPopupRef = useRef<HTMLDivElement | null>(null);
-  const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const longPressFiredRef = useRef(false);
-  const cancelLongPress = useCallback(() => {
-    if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
-    longPressTimerRef.current = null;
-  }, []);
-  useEffect(() => cancelLongPress, [cancelLongPress]);
-  const beginLongPress = useCallback((event: React.PointerEvent<HTMLButtonElement>) => {
-    if (event.pointerType === "mouse") return;
-    longPressFiredRef.current = false;
-    cancelLongPress();
-    longPressTimerRef.current = setTimeout(() => {
-      longPressTimerRef.current = null;
-      longPressFiredRef.current = true;
-      setSendMenuOpen(true);
-    }, SEND_LONG_PRESS_MS);
-  }, [cancelLongPress]);
-  useEffect(() => {
-    if (!sendMenuOpen) return;
-    sendMenuPopupRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')?.focus();
-    const onPointerDown = (event: PointerEvent) => {
-      if (sendMenuContainerRef.current && !sendMenuContainerRef.current.contains(event.target as Node)) {
-        setSendMenuOpen(false);
-      }
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        setSendMenuOpen(false);
-        sendMenuTriggerRef.current?.focus();
-      }
-    };
-    document.addEventListener("pointerdown", onPointerDown, true);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown, true);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [sendMenuOpen]);
-  const handleScheduledSend = (choice: DesktopChatSendChoice) => {
-    setSendMenuOpen(false);
-    onScheduledChoice(choice);
-  };
-
   const dc = chatDensityClasses(density);
   const toolButton = composerToolButtonClass(density);
   const roundAction = roundActionClass(density);
-  // Without a scheduled-send menu, Send sits directly in the justify-between row, at the edge
-  // opposite Stop.
   const sendButton = submitting ? (
     <button
       type="button"
@@ -234,33 +167,7 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
       aria-label="Send message"
       title="Send message"
       disabled={!canSubmit}
-      onClick={() => {
-        if (longPressFiredRef.current) {
-          longPressFiredRef.current = false;
-          return;
-        }
-        handleSend();
-      }}
-      {...(scheduledSend
-        ? {
-            onPointerDown: beginLongPress,
-            onPointerUp: cancelLongPress,
-            onPointerLeave: cancelLongPress,
-            onPointerCancel: cancelLongPress,
-            onContextMenu: (event: React.MouseEvent) => {
-              event.preventDefault();
-              event.stopPropagation();
-              cancelLongPress();
-              const pointerType = (event.nativeEvent as { pointerType?: string }).pointerType;
-              if (pointerType === "touch") {
-                longPressFiredRef.current = true;
-                if (canSubmit) setSendMenuOpen(true);
-                return;
-              }
-              if (canSubmit) setSendMenuOpen((open) => !open);
-            },
-          }
-        : {})}
+      onClick={handleSend}
       className={cn(
         roundAction,
         !canSubmit
@@ -290,31 +197,6 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
                   <Mic aria-hidden="true" className={dc.composerIcon} />
                 </button>
               )}
-              {showDictionaryHints && dictationAvailable ? (
-                <button
-                  type="button"
-                  data-testid="dictionary-hints-button"
-                  aria-label="Dictionary hints"
-                  title="Dictionary hints"
-                  onClick={onOpenHints}
-                  className={toolButton}
-                >
-                  <BookA aria-hidden="true" className={dc.composerIcon} />
-                </button>
-              ) : null}
-              {multiTargetVoice && multiTargetVoice.sessions.length > 0 ? (
-                <button
-                  type="button"
-                  data-testid="multi-target-voice-button"
-                  aria-label="Dictate to several sessions"
-                  title="Dictate to several sessions"
-                  disabled={disabled || dictationSuspended}
-                  onClick={onOpenVoiceSheet}
-                  className={toolButton}
-                >
-                  <Users aria-hidden="true" className={dc.composerIcon} />
-                </button>
-              ) : null}
               {/* One mic: with dictation on offer, a talk button that cannot run (voice not set up on
                   the hub, or its status still unknown) would only sit beside it as a second, dead one. */}
               {voiceConversation &&
@@ -349,74 +231,7 @@ export const ComposerPrimaryControls: React.FC<ComposerPrimaryControlsProps> = (
                 </button>
               )}
               {stopInPrimarySlot ? stopButton : null}
-              {showsSend && !scheduledSend ? sendButton : null}
-              {showsSend && scheduledSend ? (
-                <div ref={sendMenuContainerRef} className="relative flex shrink-0 items-center gap-0.5">
-                  <button
-                    ref={sendMenuTriggerRef}
-                    type="button"
-                    data-testid="send-mode-menu"
-                    aria-label="Send options"
-                    aria-haspopup="menu"
-                    aria-expanded={sendMenuOpen}
-                    title="Send options"
-                    disabled={!canSubmit}
-                    onClick={() => setSendMenuOpen((open) => !open)}
-                    className={toolButton}
-                  >
-                    <ChevronDown aria-hidden="true" className="size-4" />
-                  </button>
-                  {sendMenuOpen && canSubmit ? (
-                    <div
-                      ref={sendMenuPopupRef}
-                      role="menu"
-                      aria-label="Send options"
-                      data-testid="send-mode-options"
-                      onKeyDown={(event) => {
-                        if (event.key === "Escape") {
-                          event.preventDefault();
-                          event.stopPropagation();
-                          setSendMenuOpen(false);
-                          sendMenuTriggerRef.current?.focus();
-                          return;
-                        }
-                        const items = Array.from(
-                          event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'),
-                        );
-                        if (items.length === 0) return;
-                        const current = items.indexOf(document.activeElement as HTMLButtonElement);
-                        let next = -1;
-                        if (event.key === "ArrowDown") next = current < 0 ? 0 : (current + 1) % items.length;
-                        else if (event.key === "ArrowUp") next = current < 0 ? items.length - 1 : (current - 1 + items.length) % items.length;
-                        else if (event.key === "Home") next = 0;
-                        else if (event.key === "End") next = items.length - 1;
-                        if (next >= 0) {
-                          event.preventDefault();
-                          items[next]?.focus();
-                        }
-                      }}
-                      className="absolute bottom-full right-0 z-20 mb-2 flex min-w-44 flex-col rounded-xl border border-chat-border bg-chat-surface-raised p-1 shadow-lg"
-                    >
-                      {DESKTOP_CHAT_SEND_CHOICES.map((choice) => (
-                        <button
-                          key={choice.id}
-                          type="button"
-                          role="menuitem"
-                          data-testid={`send-mode-${choice.id}`}
-                          onClick={() => handleScheduledSend(choice.id)}
-                          className={cn(
-                            "flex items-center rounded-lg px-3 text-left text-chat-foreground hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                            dc.suggestionRow,
-                          )}
-                        >
-                          {choice.id === "inMinutes" ? `In ${scheduledSendMinutes} min` : choice.label}
-                        </button>
-                      ))}
-                    </div>
-                  ) : null}
-                  {sendButton}
-                </div>
-              ) : null}
+              {showsSend ? sendButton : null}
               {primaryFollowUp === "queue" && (
                 <button
                   type="button"

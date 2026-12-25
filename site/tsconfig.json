@@ -5,7 +5,7 @@
   "compilerOptions": {
     "target": "ES2020",
     "useDefineForClassFields": true,
-    "lib": ["ES2020", "DOM", "DOM.Iterable"],
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "module": "ESNext",
     "skipLibCheck": true,
     "moduleResolution": "bundler",
@@ -21,15 +21,20 @@
     "baseUrl": ".",
     // Mirrors vite.resolve.alias in astro.config.mjs; keep both lists in sync.
     "paths": {
-      "@/*": ["./src/*"],
+      "@/*": ["./src/*", "../ui/src/*"],
+      // ui/ has its own node_modules; one copy of the React types serves both trees.
+      "react": ["./node_modules/@types/react"],
+      "react/*": ["./node_modules/@types/react/*"],
+      "csstype": ["./node_modules/csstype"],
       "@ui/*": ["../ui/src/*"],
       "@tauri-apps/api/core": ["./src/mock/core.ts"],
+      "@tauri-apps/api/app": ["./src/mock/app.ts"],
       "@tauri-apps/api/event": ["./src/mock/events.ts"],
       "@tauri-apps/plugin-dialog": ["./src/mock/dialog.ts"]
     },
     "types": ["astro/client"]
   },
-  "include": ["src"],
+  "include": ["src", "../ui/src/vite-env.d.ts"],
   // Tests are type-checked by tsconfig.test.json, which supplies the bun runtime types.
   "exclude": ["src/**/*.test.ts", "src/**/*.test.tsx"]
 }

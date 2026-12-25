@@ -8,9 +8,10 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { rustSourceRoots } from "./lib/rust-source-roots.mjs";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const DEFAULT_ROOT = join(REPO_ROOT, "src-tauri/src");
+const DEFAULT_ROOTS = rustSourceRoots(REPO_ROOT);
 const ALLOWED_FILES = new Set(["window_registry.rs"]);
 const LOOKUP = /\.get_(?:webview_)?window\(\s*"main"\s*\)|label\s*==\s*"main"/;
 
@@ -36,11 +37,14 @@ function productionLines(source) {
   return testStart === -1 ? lines : lines.slice(0, testStart);
 }
 
-export function scanMultiWindowPolicy(root = DEFAULT_ROOT) {
+export function scanMultiWindowPolicy(root = DEFAULT_ROOTS) {
   const violations = [];
-  for (const file of rustFiles(root)) {
-    const rel = relative(root, file).split("\\").join("/");
-    if (ALLOWED_FILES.has(rel) || isTestPath(rel)) continue;
+  const files = [root].flat().flatMap((dir) => rustFiles(dir).map((file) => ({ dir, file })));
+  for (const { dir, file } of files) {
+    const local = relative(dir, file).split("\\").join("/");
+    if (ALLOWED_FILES.has(local) || isTestPath(local)) continue;
+    // Several roots share relative names, so a default scan reports repository paths.
+    const rel = Array.isArray(root) ? relative(REPO_ROOT, file).split("\\").join("/") : local;
     productionLines(readFileSync(file, "utf8")).forEach((line, index) => {
       if (line.trim().startsWith("//")) return;
       if (LOOKUP.test(line)) violations.push(`${rel}:${index + 1}: ${line.trim()}`);
@@ -52,7 +56,7 @@ export function scanMultiWindowPolicy(root = DEFAULT_ROOT) {
 }
 
 if (import.meta.main) {
-  const violations = scanMultiWindowPolicy(process.argv[2] ? resolve(process.argv[2]) : DEFAULT_ROOT);
+  const violations = scanMultiWindowPolicy(process.argv[2] ? resolve(process.argv[2]) : DEFAULT_ROOTS);
   if (violations.length > 0) {
     console.error("multi-window policy: window looked up by the \"main\" label outside window_registry.rs:");
     for (const v of violations) console.error(`  ${v}`);

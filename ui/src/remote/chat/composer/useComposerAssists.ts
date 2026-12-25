@@ -134,23 +134,73 @@ export function useComposerChips(draft: ComposerDraft, chipSources: ChipSources 
       setChipMenu(null);
       return;
     }
+    const MAX_CHIP_ITEMS = 25;
     const { trigger, query } = chipTrigger;
     let cancelled = false;
     const needle = query.toLowerCase();
-    const apply = (items: readonly ChipItem[]) => {
-      if (cancelled) return;
-      const filtered = items.filter((item) => item.label.toLowerCase().includes(needle));
-      setChipMenu({ trigger, query, items: filtered, index: 0 });
+    const filterItems = (items: readonly ChipItem[]) =>
+      items.filter(
+        (item) =>
+          item.label.toLowerCase().includes(needle) ||
+          (item.detail?.toLowerCase().includes(needle) ?? false),
+      );
+    const mergeUnique = (lists: readonly (readonly ChipItem[])[]) => {
+      const seen = new Set<string>();
+      const out: ChipItem[] = [];
+      for (const list of lists) {
+        for (const item of list) {
+          const key = `${item.kind}\0${item.id}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          out.push(item);
+          if (out.length >= MAX_CHIP_ITEMS) return out;
+        }
+      }
+      return out;
     };
-    const source =
-      trigger === "@" ? chipSources.threads : trigger === "#" ? chipSources.pullRequests : null;
+
+    if (trigger === "@") {
+      const staticModels = filterItems(staticChipCandidates("@", chipSources));
+      const filesQuery = chipSources.files;
+      const threadsQuery = chipSources.threads;
+      setChipMenu({ trigger, query, items: mergeUnique([staticModels]), index: 0 });
+      if (!filesQuery && !threadsQuery) {
+        return () => {
+          cancelled = true;
+        };
+      }
+      void Promise.all([
+        filesQuery ? filesQuery(query).catch(() => [] as readonly ChipItem[]) : Promise.resolve([] as readonly ChipItem[]),
+        threadsQuery ? threadsQuery(query).catch(() => [] as readonly ChipItem[]) : Promise.resolve([] as readonly ChipItem[]),
+      ]).then(([files, threads]) => {
+        if (cancelled) return;
+        const merged = mergeUnique([filterItems(files), filterItems(threads), staticModels]);
+        setChipMenu({ trigger, query, items: merged, index: 0 });
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const source = trigger === "#" ? chipSources.pullRequests : null;
     if (source) {
       setChipMenu({ trigger, query, items: [], index: 0 });
-      source(query)
-        .then(apply)
-        .catch(() => apply([]));
+      void source(query)
+        .then((items) => {
+          if (cancelled) return;
+          setChipMenu({ trigger, query, items: mergeUnique([filterItems(items)]), index: 0 });
+        })
+        .catch(() => {
+          if (cancelled) return;
+          setChipMenu({ trigger, query, items: [], index: 0 });
+        });
     } else {
-      apply(staticChipCandidates(trigger, chipSources));
+      setChipMenu({
+        trigger,
+        query,
+        items: mergeUnique([filterItems(staticChipCandidates(trigger, chipSources))]),
+        index: 0,
+      });
     }
     return () => {
       cancelled = true;
@@ -323,12 +373,13 @@ export function useComposerAttach(
 
   const handleDrop = useCallback(
     (event: React.DragEvent<HTMLTextAreaElement>) => {
-      const images = Array.from(event.dataTransfer?.files ?? []).filter(isImageFile);
-      if (images.length === 0) return;
+      if (disabled) return;
+      const files = Array.from(event.dataTransfer?.files ?? []);
+      if (files.length === 0) return;
       event.preventDefault();
-      attachFilesAt(images);
+      attachFilesAt(files);
     },
-    [attachFilesAt],
+    [attachFilesAt, disabled],
   );
 
   const handleFileChange = useCallback(

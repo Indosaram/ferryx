@@ -240,7 +240,7 @@ export function BrowserSection() {
           key={action}
           role="alert"
           data-testid="browser-settings-error"
-          className="mb-4 flex items-center justify-between gap-2 rounded border border-destructive/30 bg-destructive/10 px-2 py-1 text-[12px] text-destructive"
+          className="mb-4 flex items-center justify-between gap-2 rounded border border-destructive/30 bg-destructive/10 px-2 py-1 text-[13px] text-destructive"
         >
           <span className="min-w-0 flex-1">{message}</span>
           <button
@@ -300,14 +300,14 @@ export function BrowserSection() {
                   aria-label="Default Home Page"
                   aria-invalid={homeError ? true : undefined}
                   aria-describedby={homeError ? "browser-home-error" : undefined}
-                  className="h-8 min-w-0 flex-1 text-[12px]"
+                  className="h-8 min-w-0 flex-1 text-[13px]"
                 />
                 <Button
                   type="button"
                   variant="outline"
                   size="sm"
                   onClick={saveHomePage}
-                  className="h-8 px-3 text-[12px]"
+                  className="h-8 px-3 text-[13px]"
                 >
                   Save
                 </Button>
@@ -571,14 +571,14 @@ export function BrowserSection() {
                 }}
                 aria-label="New browser profile name"
                 placeholder="Profile name"
-                className="h-8 w-36 text-[12px]"
+                className="h-8 w-36 text-[13px]"
               />
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
                 onClick={addProfile}
-                className="h-8 gap-1 px-2 text-[12px]"
+                className="h-8 gap-1 px-2 text-[13px]"
               >
                 <Plus className="size-3" /> Add Profile
               </Button>
@@ -613,16 +613,16 @@ export function BrowserSection() {
                   onKeyDown={(event) => {
                     if (event.key === "Enter") event.currentTarget.blur();
                   }}
-                  className="h-7 w-full max-w-56 rounded border border-transparent bg-transparent px-1 text-[12px] font-medium outline-none hover:border-border focus:border-ring disabled:opacity-80"
+                  className="h-7 w-full max-w-56 rounded border border-transparent bg-transparent px-1 text-[13px] font-medium outline-none hover:border-border focus:border-ring disabled:opacity-80"
                 />
-                <div className="truncate px-1 font-mono text-[12px] text-muted-foreground" title={profile.id}>{profile.id}</div>
-                {importStatus[profile.id] ? <div className="mt-0.5 px-1 text-[12px] text-muted-foreground">{importStatus[profile.id]}</div> : null}
+                <div className="truncate px-1 font-mono text-[13px] text-muted-foreground" title={profile.id}>{profile.id}</div>
+                {importStatus[profile.id] ? <div className="mt-0.5 px-1 text-[13px] text-muted-foreground">{importStatus[profile.id]}</div> : null}
                 {!installedImportSupported ? (
-                  <div className="mt-0.5 px-1 text-[12px] text-muted-foreground" data-testid="browser-profile-import-hint">
+                  <div className="mt-0.5 px-1 text-[13px] text-muted-foreground" data-testid="browser-profile-import-hint">
                     To bring cookies from Chrome or Edge, use Import browser data… under Import below.
                   </div>
                 ) : isMac ? (
-                  <div className="mt-0.5 px-1 text-[12px] text-muted-foreground">macOS will ask for Keychain access</div>
+                  <div className="mt-0.5 px-1 text-[13px] text-muted-foreground">macOS will ask for Keychain access</div>
                 ) : null}
               </div>
               <div className="flex flex-wrap items-center justify-end gap-1.5">
@@ -711,13 +711,13 @@ export function BrowserSection() {
       <SettingsGroup title="Active Browser Tabs">
         <div className="divide-y divide-border">
           {activeBrowsers.length === 0 ? (
-            <div className="py-4 text-center text-[12.5px] text-muted-foreground">No active browser tabs open.</div>
+            <div className="py-4 text-center text-[13px] text-muted-foreground">No active browser tabs open.</div>
           ) : (
             activeBrowsers.map((browser) => (
               <div key={browser.browserId} className="flex items-center gap-3 py-2.5">
                 <div className="min-w-0 flex-1">
-                  <div className="truncate text-[13px] font-medium">{browser.title || browser.url || browser.browserId}</div>
-                  <div className="truncate font-mono text-[12px] text-muted-foreground">{browser.url} · profile:{browser.profileId}</div>
+                  <div className="truncate text-[14px] font-medium">{browser.title || browser.url || browser.browserId}</div>
+                  <div className="truncate font-mono text-[13px] text-muted-foreground">{browser.url} · profile:{browser.profileId}</div>
                   {focusErrors[browser.browserId] ? (
                     <AlertText className="mt-0.5 flex items-center gap-1.5 truncate">
                       <span className="min-w-0 flex-1 truncate">{focusErrors[browser.browserId]}</span>
@@ -811,7 +811,7 @@ function ImportBrowserDataGroup({
             setOpening((count) => count + 1);
             setOpen(true);
           }}
-          className="h-8 px-2 text-[12px]"
+          className="h-8 px-2 text-[13px]"
         >
           Import browser data…
         </Button>

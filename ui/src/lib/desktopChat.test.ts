@@ -90,4 +90,87 @@ describe("desktopChat", () => {
     expect(messages[1].id).toMatch(/^turn-/);
     expect(messages[1].content).toBe("");
   });
+
+  it("dispatches extended control/payload/image/workspaceFiles handlers and falls back to UNSUPPORTED when omitted", async () => {
+    const page = { source: "scrollback" as const, availability: "scrollback" as const, turns: [], hasMore: false, generation: "g" };
+    const minimal = desktopChatTransportFrom({
+      history: async () => ({ ok: true, data: page }),
+      prompt: async () => ({ ok: true, data: { prompt: null, screenRevision: null } }),
+      submit: async () => ({ ok: true, data: null }),
+      stop: async () => ({ ok: true, data: null }),
+      answer: async () => ({ ok: true, data: null }),
+      resolvePrompt: async () => ({ ok: true, data: null }),
+    });
+    const signal = new AbortController().signal;
+    expect(
+      await minimal(
+        { kind: "control", requestId: "c1", target, registryId: "claude", params: { controlId: "model", valueId: "opus", apply: "command" } },
+        signal,
+      ),
+    ).toMatchObject({ ok: false, code: "UNSUPPORTED" });
+    expect(
+      await minimal({ kind: "workspaceFiles", requestId: "f1", target, registryId: "claude", params: { q: "App", limit: 20 } }, signal),
+    ).toMatchObject({ ok: false, code: "UNSUPPORTED" });
+
+    const control = vi.fn(async () => ({ ok: true as const, data: { status: "applied" } }));
+    const payload = vi.fn(async () => ({
+      ok: true as const,
+      data: {
+        status: "loaded" as const,
+        kind: "output" as const,
+        body: "full",
+        byteLength: 4,
+        digest: "0".repeat(64),
+        cap: 1024,
+        truncated: false as const,
+      },
+    }));
+    const image = vi.fn(async () => ({
+      ok: true as const,
+      data: { mediaType: "image/png", contentBase64: "AAAA", byteLength: 3 },
+    }));
+    const workspaceFiles = vi.fn(async () => ({ ok: true as const, data: { files: ["src/App.tsx"] } }));
+    const extended = desktopChatTransportFrom({
+      history: async () => ({ ok: true, data: page }),
+      prompt: async () => ({ ok: true, data: { prompt: null, screenRevision: null } }),
+      submit: async () => ({ ok: true, data: null }),
+      stop: async () => ({ ok: true, data: null }),
+      answer: async () => ({ ok: true, data: null }),
+      resolvePrompt: async () => ({ ok: true, data: null }),
+      control,
+      payload,
+      image,
+      workspaceFiles,
+    });
+    expect(
+      await extended(
+        { kind: "control", requestId: "c2", target, registryId: "claude", params: { controlId: "model", valueId: "opus", apply: "command" } },
+        signal,
+      ),
+    ).toEqual({ ok: true, data: { status: "applied" } });
+    expect(
+      await extended({ kind: "payload", requestId: "p2", target, registryId: "claude", params: { ref: "pay-1" } }, signal),
+    ).toMatchObject({ ok: true, data: { status: "loaded", body: "full" } });
+    expect(
+      await extended({ kind: "image", requestId: "i2", target, registryId: "claude", params: { ref: "img-1" } }, signal),
+    ).toEqual({ ok: true, data: { mediaType: "image/png", contentBase64: "AAAA", byteLength: 3 } });
+    expect(
+      await extended({ kind: "workspaceFiles", requestId: "w2", target, registryId: "claude", params: { q: "App", limit: 20 } }, signal),
+    ).toEqual({ ok: true, data: { files: ["src/App.tsx"] } });
+  });
+
+  it("collapses repeated provider failure turns into one agent-failure notice", () => {
+    const messages = desktopChatMessagesFromTurns([
+      { role: "assistant", id: "e1", parts: [{ kind: "text", text: "Error: 529 overloaded" }] },
+      { role: "assistant", id: "e2", parts: [{ kind: "text", text: "Error: 529 overloaded" }] },
+    ]);
+    expect(messages).toHaveLength(1);
+    expect(messages[0].referenceParts).toEqual([
+      expect.objectContaining({
+        kind: "notice",
+        source: "agent-failure",
+        attempts: 2,
+      }),
+    ]);
+  });
 });

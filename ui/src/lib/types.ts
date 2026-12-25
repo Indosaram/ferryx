@@ -1240,8 +1240,11 @@ export interface SystemPermissionsStatus {
   platform: string;
   fullDiskAccess: PermissionItemStatus;
   accessibility: PermissionItemStatus;
+  screenRecording?: PermissionItemStatus;
   notifications: PermissionItemStatus;
   allGranted: boolean;
+  daemonTccSource?: "daemon" | "gui_fallback" | "not_applicable" | string;
+  daemonBundleName?: string | null;
 }
 
 export interface OpenPermissionsSettingsResult {

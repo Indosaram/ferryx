@@ -117,8 +117,11 @@ impl<R: Runtime> TauriNotificationBackend<R> {
         // 41846200603, daily G6).
         #[cfg(any(target_os = "windows", target_os = "linux"))]
         {
-            if shows_through_notify_rust(NotificationPlatform::current(), content.target.is_some())
-            {
+            let use_notify_rust = shows_through_notify_rust(
+                NotificationPlatform::current(),
+                content.target.is_some(),
+            ) || crate::ipc::updater::current_package_family_name().is_some();
+            if use_notify_rust {
                 let app_id = self.app.config().identifier.clone();
                 return crate::notification::notify_rust_adapter::submit_with_click_routing(
                     content,

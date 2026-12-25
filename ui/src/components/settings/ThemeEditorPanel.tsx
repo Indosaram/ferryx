@@ -295,10 +295,10 @@ export function ThemeEditorPanel({
             }}
           />
           <div>
-            <h3 className="text-[13px] font-semibold text-foreground">
+            <h3 className="text-[15px] font-semibold leading-5 tracking-[-0.01em] text-foreground">
               {isEditingExisting ? `Edit theme: ${initialTheme?.name}` : "Create custom theme"}
             </h3>
-            <p className="text-[12px] text-muted-foreground">
+            <p className="text-[13px] text-muted-foreground">
               Live preview active · ID: <code className="font-mono">{resolvedId}</code>
             </p>
           </div>
@@ -309,16 +309,16 @@ export function ThemeEditorPanel({
             variant={inspecting ? "default" : "outline"}
             size="sm"
             onClick={() => setInspecting((prev) => !prev)}
-            className="h-7 gap-1.5 px-2.5 text-[12px]"
+            className="h-7 gap-1.5 px-2.5 text-[13px]"
           >
             <Crosshair className="size-3.5" aria-hidden="true" />
             {inspecting ? "Click any element (Esc)" : "Pick from app"}
           </Button>
-          <Button type="button" variant="ghost" size="sm" onClick={handleCancel} className="h-7 gap-1 px-2 text-[12px]">
+          <Button type="button" variant="ghost" size="sm" onClick={handleCancel} className="h-7 gap-1 px-2 text-[13px]">
             <X className="size-3.5" aria-hidden="true" />
             Cancel
           </Button>
-          <Button type="button" size="sm" onClick={handleSave} className="h-7 gap-1 px-2.5 text-[12px]">
+          <Button type="button" size="sm" onClick={handleSave} className="h-7 gap-1 px-2.5 text-[13px]">
             <Check className="size-3.5" aria-hidden="true" />
             Save theme
           </Button>
@@ -327,7 +327,7 @@ export function ThemeEditorPanel({
 
       <div className="grid gap-3 sm:grid-cols-2">
         <div className="space-y-1">
-          <label htmlFor="theme-editor-name" className="block text-[12px] font-medium text-muted-foreground">
+          <label htmlFor="theme-editor-name" className="block text-[13px] font-medium text-muted-foreground">
             Theme name
           </label>
           <Input
@@ -336,18 +336,18 @@ export function ThemeEditorPanel({
             value={name}
             maxLength={THEME_NAME_MAX_LENGTH}
             onChange={(event) => setName(event.target.value)}
-            className="h-8 text-[12.5px]"
+            className="h-8 text-[13px]"
           />
         </div>
         <div className="space-y-1">
-          <span className="block text-[12px] font-medium text-muted-foreground">Appearance variants</span>
+          <span className="block text-[13px] font-medium text-muted-foreground">Appearance variants</span>
           <div className="flex flex-wrap items-center gap-1.5">
             <Button
               type="button"
               size="sm"
               variant={editingMode === base ? "default" : "outline"}
               onClick={() => setEditingMode(base)}
-              className="h-8 gap-1 px-2.5 text-[12px]"
+              className="h-8 gap-1 px-2.5 text-[13px]"
             >
               {base === "light" ? <Sun className="size-3" aria-hidden="true" /> : <Moon className="size-3" aria-hidden="true" />}
               {base === "light" ? "Light" : "Dark"} (Base)
@@ -359,7 +359,7 @@ export function ThemeEditorPanel({
                   size="sm"
                   variant={editingMode === otherMode ? "default" : "outline"}
                   onClick={() => setEditingMode(otherMode)}
-                  className="h-8 gap-1 px-2.5 text-[12px]"
+                  className="h-8 gap-1 px-2.5 text-[13px]"
                 >
                   {otherMode === "light" ? <Sun className="size-3" aria-hidden="true" /> : <Moon className="size-3" aria-hidden="true" />}
                   {otherMode === "light" ? "Light" : "Dark"}
@@ -373,7 +373,7 @@ export function ThemeEditorPanel({
                     setOppositeColors(null);
                     setEditingMode(base);
                   }}
-                  className="h-8 px-2 text-[12px] text-muted-foreground hover:text-destructive"
+                  className="h-8 px-2 text-[13px] text-muted-foreground hover:text-destructive"
                 >
                   <Trash2 className="size-3.5" aria-hidden="true" />
                 </Button>
@@ -400,7 +400,7 @@ export function ThemeEditorPanel({
                       ),
                     );
                   }}
-                  className="h-8 px-2 text-[12px]"
+                  className="h-8 px-2 text-[13px]"
                 >
                   Switch base to {otherMode}
                 </Button>
@@ -422,7 +422,7 @@ export function ThemeEditorPanel({
                     );
                     setEditingMode(otherMode);
                   }}
-                  className="h-8 gap-1 px-2 text-[12px]"
+                  className="h-8 gap-1 px-2 text-[13px]"
                 >
                   <Plus className="size-3" aria-hidden="true" />
                   Add {otherMode} variant
@@ -441,7 +441,7 @@ export function ThemeEditorPanel({
           variant={tab === "quick" ? "secondary" : "ghost"}
           size="sm"
           onClick={() => setTab("quick")}
-          className="h-7 gap-1.5 px-2.5 text-[12px]"
+          className="h-7 gap-1.5 px-2.5 text-[13px]"
         >
           <Sparkles className="size-3" aria-hidden="true" />
           Palette (OKLCH)
@@ -453,7 +453,7 @@ export function ThemeEditorPanel({
           variant={tab === "advanced" ? "secondary" : "ghost"}
           size="sm"
           onClick={() => setTab("advanced")}
-          className="h-7 gap-1.5 px-2.5 text-[12px]"
+          className="h-7 gap-1.5 px-2.5 text-[13px]"
         >
           <Sliders className="size-3" aria-hidden="true" />
           Advanced tokens
@@ -465,7 +465,7 @@ export function ThemeEditorPanel({
           variant={tab === "css" ? "secondary" : "ghost"}
           size="sm"
           onClick={() => setTab("css")}
-          className="h-7 gap-1.5 px-2.5 text-[12px]"
+          className="h-7 gap-1.5 px-2.5 text-[13px]"
         >
           <Code2 className="size-3" aria-hidden="true" />
           Custom CSS{css.trim() ? " •" : ""}
@@ -474,7 +474,7 @@ export function ThemeEditorPanel({
 
       {tab === "quick" ? (
         <div className="space-y-3">
-          <p className="text-[12px] text-muted-foreground">
+          <p className="text-[13px] text-muted-foreground">
             Pick Canvas and Accent colors. Ferryx derives all 61 surface, border, text, sidebar, chat, and terminal roles in OKLCH with WCAG contrast guarantees.
           </p>
           <div className="grid gap-2 sm:grid-cols-2">
@@ -511,7 +511,7 @@ export function ThemeEditorPanel({
                   className="mb-1 h-5 w-full rounded border border-border"
                   style={{ backgroundColor: themeColorToHex(color) ?? color }}
                 />
-                <span className="block truncate text-[12px] text-muted-foreground">{swatchLabel}</span>
+                <span className="block truncate text-[13px] text-muted-foreground">{swatchLabel}</span>
               </div>
             ))}
           </div>

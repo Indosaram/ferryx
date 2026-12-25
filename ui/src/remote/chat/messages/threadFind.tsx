@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronUp, X } from "lucide-react";
 import { cn } from "../../../lib/cn";
+import { chatDensityClasses, useChatDensity } from "../ChatDensityContext";
 import { isImeConfirmingKey } from "../imeKeys";
 
 /**
@@ -15,6 +16,7 @@ export interface ThreadFindState {
   readonly findActive: boolean;
   /** Which registered match is current: a message id plus its ordinal in that message. */
   readonly active: { readonly messageId: string; readonly ordinal: number } | null;
+  readonly activeIndex: number;
   readonly totalMatches: number;
   openFind: (initialQuery?: string) => void;
   closeFind: () => void;
@@ -54,11 +56,107 @@ function flattenMatches(
   return order;
 }
 
-export function ThreadFindProvider({ children }: { children: React.ReactNode }) {
+export function ThreadFindBar({ className }: { readonly className?: string } = {}) {
+  const find = useThreadFind();
+  const dc = chatDensityClasses(useChatDensity());
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const open = find?.findActive === true;
+
+  useEffect(() => {
+    if (open) inputRef.current?.focus();
+  }, [open]);
+
+  if (!find || !open) return null;
+
+  const { query, totalMatches, activeIndex, setQuery, nextMatch, prevMatch, closeFind } = find;
+
+  return (
+    <div
+      data-testid="thread-find-bar"
+      data-native-terminal-yield="off"
+      role="search"
+      className={cn(
+        "absolute inset-x-3 top-2 z-30 flex items-center gap-1 rounded-lg border border-chat-border bg-chat-surface px-2 py-1 shadow-lg",
+        className,
+      )}
+    >
+      <input
+        ref={inputRef}
+        data-testid="thread-find-input"
+        value={query}
+        placeholder="Find in thread"
+        aria-label="Find in thread"
+        onChange={(event) => setQuery(event.target.value)}
+        onKeyDown={(event) => {
+          if (isImeConfirmingKey(event, false)) return;
+          if (event.key === "Enter") {
+            event.preventDefault();
+            if (event.shiftKey) prevMatch();
+            else nextMatch();
+          }
+        }}
+        className={cn(
+          "min-w-0 flex-1 rounded border border-chat-border bg-chat-screen px-2 text-chat-foreground placeholder:text-chat-foreground-tertiary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+          dc.findInput,
+        )}
+      />
+      <span
+        data-testid="thread-find-count"
+        className="shrink-0 font-mono text-xs text-chat-foreground-secondary"
+      >
+        {query ? `${totalMatches === 0 ? 0 : Math.min(activeIndex, totalMatches - 1) + 1}/${totalMatches}` : ""}
+      </span>
+      <button
+        type="button"
+        data-testid="thread-find-prev"
+        aria-label="Previous match"
+        onClick={prevMatch}
+        className={cn(
+          "flex items-center justify-center rounded text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+          dc.iconButton,
+        )}
+      >
+        <ChevronUp aria-hidden="true" className="size-4" />
+      </button>
+      <button
+        type="button"
+        data-testid="thread-find-next"
+        aria-label="Next match"
+        onClick={nextMatch}
+        className={cn(
+          "flex items-center justify-center rounded text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+          dc.iconButton,
+        )}
+      >
+        <ChevronDown aria-hidden="true" className="size-4" />
+      </button>
+      <button
+        type="button"
+        data-testid="thread-find-close"
+        aria-label="Close find"
+        onClick={closeFind}
+        className={cn(
+          "flex items-center justify-center rounded text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+          dc.iconButton,
+        )}
+      >
+        <X aria-hidden="true" className="size-4" />
+      </button>
+    </div>
+  );
+}
+
+export function ThreadFindProvider({
+  children,
+  renderBar = true,
+}: {
+  children: React.ReactNode;
+  /** Set false when the caller mounts `<ThreadFindBar />` inside its own positioned pane container. */
+  renderBar?: boolean;
+}) {
   const [open, setOpen] = useState(false);
   const [query, setQueryState] = useState("");
   const [counts, setCounts] = useState<ReadonlyMap<string, number>>(() => new Map());
-  const inputRef = useRef<HTMLInputElement | null>(null);
 
   const matches = useMemo(() => (open && query ? flattenMatches(counts) : []), [open, query, counts]);
 
@@ -101,16 +199,12 @@ export function ThreadFindProvider({ children }: { children: React.ReactNode }) 
     return () => window.removeEventListener("keydown", onKey);
   }, [open]);
 
-  const focusInput = useCallback(() => inputRef.current?.focus(), []);
-  useEffect(() => {
-    if (open) focusInput();
-  }, [open, focusInput]);
-
   const state: ThreadFindState = useMemo(
     () => ({
       query: open ? query : "",
       findActive: open,
       active: total > 0 ? matches[Math.min(activeIndex, total - 1)]! : null,
+      activeIndex,
       totalMatches: total,
       openFind,
       closeFind,
@@ -125,64 +219,7 @@ export function ThreadFindProvider({ children }: { children: React.ReactNode }) 
   return (
     <ThreadFindContext.Provider value={state}>
       {children}
-      {open && (
-        <div
-          data-testid="thread-find-bar"
-          role="search"
-          className="fixed inset-x-3 top-0 z-50 flex items-center gap-1 rounded-b-lg border border-chat-border bg-chat-surface px-2 py-1 shadow-lg"
-        >
-          <input
-            ref={inputRef}
-            data-testid="thread-find-input"
-            value={query}
-            placeholder="Find in thread"
-            aria-label="Find in thread"
-            onChange={(event) => setQuery(event.target.value)}
-            onKeyDown={(event) => {
-              if (isImeConfirmingKey(event, false)) return;
-              if (event.key === "Enter") {
-                event.preventDefault();
-                if (event.shiftKey) state.prevMatch();
-                else state.nextMatch();
-              }
-            }}
-            className="min-h-9 min-w-0 flex-1 rounded border border-chat-border bg-chat-screen px-2 text-sm text-chat-foreground placeholder:text-chat-foreground-tertiary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-          />
-          <span
-            data-testid="thread-find-count"
-            className="shrink-0 font-mono text-xs text-chat-foreground-secondary"
-          >
-            {query ? `${total === 0 ? 0 : Math.min(activeIndex, total - 1) + 1}/${total}` : ""}
-          </span>
-          <button
-            type="button"
-            data-testid="thread-find-prev"
-            aria-label="Previous match"
-            onClick={state.prevMatch}
-            className="flex size-9 items-center justify-center rounded text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-          >
-            <ChevronUp aria-hidden="true" className="size-4" />
-          </button>
-          <button
-            type="button"
-            data-testid="thread-find-next"
-            aria-label="Next match"
-            onClick={state.nextMatch}
-            className="flex size-9 items-center justify-center rounded text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-          >
-            <ChevronDown aria-hidden="true" className="size-4" />
-          </button>
-          <button
-            type="button"
-            data-testid="thread-find-close"
-            aria-label="Close find"
-            onClick={closeFind}
-            className="flex size-9 items-center justify-center rounded text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-          >
-            <X aria-hidden="true" className="size-4" />
-          </button>
-        </div>
-      )}
+      {renderBar ? <ThreadFindBar /> : null}
     </ThreadFindContext.Provider>
   );
 }

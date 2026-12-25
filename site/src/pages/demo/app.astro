@@ -1,0 +1,20 @@
+---
+import DemoApp from '../../demo/DemoApp';
+import '../../demo/app.css';
+import '@ui/settings-runtime.css';
+
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+---
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <link rel="apple-touch-icon" sizes="180x180" href={`${base}/apple-touch-icon.png`} />
+    <link rel="manifest" href={`${base}/site.webmanifest`} />
+    <link rel="sitemap" href={`${base}/sitemap-index.xml`} />
+    <title>Ferryx workspace demo</title>
+  </head>
+  <body style="background:#0a0a0a"><DemoApp client:only="react" /></body>
+</html>

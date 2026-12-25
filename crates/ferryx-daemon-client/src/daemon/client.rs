@@ -653,6 +653,7 @@ pub fn request_is_retry_safe(req: &DaemonRequest) -> bool {
             | DaemonRequest::SpawnOperationStatus { .. }
             | DaemonRequest::ResourceUsage
             | DaemonRequest::ResourceProcesses { .. }
+            | DaemonRequest::PermissionsStatus
             | DaemonRequest::TurnSources { .. }
             | DaemonRequest::AgentPromptGet { .. }
             | DaemonRequest::DescribeSession { .. }
@@ -826,6 +827,8 @@ pub fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::ResourceUsage => "resourceUsage",
         DaemonRequest::ResourceProcesses { .. } => "resourceProcesses",
         DaemonRequest::KillProcess { .. } => "killProcess",
+        DaemonRequest::PermissionsStatus => "permissionsStatus",
+        DaemonRequest::RequestPermission { .. } => "requestPermission",
         DaemonRequest::TurnSources { .. } => "turnSources",
         DaemonRequest::AgentPromptGet { .. } => "agentPromptGet",
         DaemonRequest::AgentPromptAnswer { .. } => "agentPromptAnswer",
@@ -6300,6 +6303,86 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
     ) -> Result<crate::daemon::resource_usage::HostResourceSnapshot, IpcError> {
         match self.send_request(DaemonRequest::ResourceUsage).await? {
             DaemonResponse::ResourceUsageOk { snapshot } => Ok(snapshot),
+            DaemonResponse::Error { message, .. } => {
+                Err(IpcError::new(IpcErrorCode::InternalError, message))
+            }
+            _ => Err(IpcError::internal("Unexpected daemon response")),
+        }
+    }
+
+    pub async fn permissions_status(
+        &self,
+    ) -> Result<Option<crate::daemon::protocol::DaemonPermissionsSnapshot>, IpcError> {
+        let mut slot = self.connection.lock().await;
+        let cached = slot.take();
+        let from_cache = cached.is_some();
+        let mut conn = match cached {
+            Some(conn) => conn,
+            None => self.connect_and_handshake().await?,
+        };
+        if !conn.has_capability(crate::daemon::protocol::DAEMON_PERMISSIONS_CAPABILITY) {
+            *slot = Some(conn);
+            return Ok(None);
+        }
+        let request = DaemonRequest::PermissionsStatus;
+        let response = match conn.request(&request).await {
+            Ok(response) => response,
+            Err(_) if from_cache => {
+                drop(conn);
+                conn = self.connect_and_handshake().await?;
+                if !conn.has_capability(crate::daemon::protocol::DAEMON_PERMISSIONS_CAPABILITY) {
+                    *slot = Some(conn);
+                    return Ok(None);
+                }
+                conn.request(&request)
+                    .await
+                    .map_err(|error| error.into_ipc_error(&request, false))?
+            }
+            Err(error) => return Err(error.into_ipc_error(&request, false)),
+        };
+        *slot = Some(conn);
+        match response {
+            DaemonResponse::PermissionsStatusOk { snapshot } => Ok(Some(snapshot)),
+            DaemonResponse::Error { message, .. } => {
+                Err(IpcError::new(IpcErrorCode::InternalError, message))
+            }
+            _ => Err(IpcError::internal("Unexpected daemon response")),
+        }
+    }
+
+    pub async fn request_permission(&self, target: &str) -> Result<Option<bool>, IpcError> {
+        let mut slot = self.connection.lock().await;
+        let cached = slot.take();
+        let from_cache = cached.is_some();
+        let mut conn = match cached {
+            Some(conn) => conn,
+            None => self.connect_and_handshake().await?,
+        };
+        if !conn.has_capability(crate::daemon::protocol::DAEMON_PERMISSIONS_CAPABILITY) {
+            *slot = Some(conn);
+            return Ok(None);
+        }
+        let request = DaemonRequest::RequestPermission {
+            target: target.to_string(),
+        };
+        let response = match conn.request(&request).await {
+            Ok(response) => response,
+            Err(_) if from_cache => {
+                drop(conn);
+                conn = self.connect_and_handshake().await?;
+                if !conn.has_capability(crate::daemon::protocol::DAEMON_PERMISSIONS_CAPABILITY) {
+                    *slot = Some(conn);
+                    return Ok(None);
+                }
+                conn.request(&request)
+                    .await
+                    .map_err(|error| error.into_ipc_error(&request, false))?
+            }
+            Err(error) => return Err(error.into_ipc_error(&request, false)),
+        };
+        *slot = Some(conn);
+        match response {
+            DaemonResponse::RequestPermissionOk { granted } => Ok(Some(granted)),
             DaemonResponse::Error { message, .. } => {
                 Err(IpcError::new(IpcErrorCode::InternalError, message))
             }

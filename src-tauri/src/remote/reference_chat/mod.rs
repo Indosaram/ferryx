@@ -20,7 +20,7 @@ pub use ferryx_remote_chat::{
     history_opencode, history_parse, history_pi, human_draft, model_discovery, prompt_aider,
     prompt_claude, prompt_cline, prompt_codex, prompt_copilot, prompt_crush, prompt_cursor,
     prompt_gjc, prompt_grok, prompt_kimi, prompt_omo, prompt_omp, prompt_opencode, prompt_pi,
-    types,
+    resolve_reference_transcript_image, transcript_image, types, DecodedReferenceImage,
 };
 
 pub use types::*;

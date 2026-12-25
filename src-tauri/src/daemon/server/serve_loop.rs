@@ -1089,7 +1089,8 @@ impl DaemonServer {
                 }
                 #[cfg(not(unix))]
                 let _ = &terminal_service;
-                ferryx_foundation::task::spawn(crate::vault::mcp_register::auto_register_on_ready());
+                // Vault MCP server registration is explicitly user-triggered from Settings
+                // (`mcp.install_detected` / `mcp.set`), never mutated silently on cold boot.
             }));
             // Install the GUI-forwarding browser fill handler before the broker publishes
             // readiness/capabilities. The handler is a metadata-only local-socket proxy; if the GUI

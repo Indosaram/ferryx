@@ -619,7 +619,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
               )}
             </div>
           ) : isStreaming ? (
-            <div data-testid="assistant-message-body" className="w-full text-chat-foreground leading-[1.6] text-base">
+            <div data-testid="assistant-message-body" className={cn("w-full text-chat-foreground", dc.prose)}>
               <span
                 data-testid="streaming-cursor"
                 aria-hidden="true"

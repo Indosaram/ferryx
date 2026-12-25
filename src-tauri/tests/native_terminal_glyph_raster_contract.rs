@@ -3,6 +3,8 @@
 
 #![cfg(feature = "native-terminal")]
 
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use ferryx_lib::native_terminal::renderer::font_manager::FontManager;
 
 fn coverage(text: &str) -> (usize, usize) {

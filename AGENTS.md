@@ -28,18 +28,18 @@ ferryx/
 ## WHERE TO LOOK
 | Task | Location | Notes |
 |------|----------|-------|
-| Headless PTY Daemon & Sockets | `src-tauri/src/daemon/` | UDS v6 server at `/tmp/ferryx-{uid}/daemon.sock`, flock sync |
+| Headless PTY Daemon & Sockets | `src-tauri/src/daemon/` | UDS v6 server at `/tmp/ferryx-{uid}/daemon.sock`, flock sync; control and manifest types in `crates/ferryx-daemon-protocol`, requests, responses and `DaemonClient` core in `crates/ferryx-daemon-client` |
 | Binary IPC & Command Layer | `src-tauri/src/ipc/` | Typed Tauri commands, 20-byte stream headers, `run_blocking` |
 | Remote Gateway & Auth | `src-tauri/src/remote/` | Axum server, account and SSH machine grants, active desktop session lock |
-| Cloud Host Sandboxes | `src-tauri/src/cloud_host/` | 6 provider adapters, pinned omo bootstrap, catalog/reaper, relay slots, `ferryx-cli cloud` |
-| Terminal Output Hub & PTY | `src-tauri/src/terminal/` | `portable-pty`, per-session heap `RawLog` recovery ring (512 KiB, `ReplayGap`), `RetainedHistory`, one `ScreenMirror` |
+| Cloud Host Sandboxes | `src-tauri/src/cloud_host/` | Provider adapters are in `crates/ferryx-cloud-host/src/provider/`; CLI, enrollment and proxy stay here (`ferryx-cli cloud`) |
+| Terminal Output Hub & PTY | `crates/ferryx-terminal/`, `src-tauri/src/terminal/` | `portable-pty`, per-session heap `RawLog` recovery ring (512 KiB, `ReplayGap`), `RetainedHistory`, one `ScreenMirror` |
 | PTY Keeper (retired) | `crates/ferryx-ptykeeper/`, `src-tauri/src/daemon/keeper_*.rs` | No longer shipped or installed. Kept only for `daemon::keeper_adopt`, which moves the PTYs a still-running keeper owns into the daemon over SCM_RIGHTS at startup, and for the `RawLog` record format |
 | SSH Remote Scope | `src-tauri/src/ferryx_scope/ssh/` | Agent hook/guard and git hook/shim staging for SSH targets, plus the drain client for helpers older builds left running; no remote helper is installed |
 | Hub Runtime | `src-tauri/src/hub_runtime.rs` | Supervisor hub; a stopped hub stays parked until `hub start` or a supervisor surface opens it |
 | CPU/Memory Perf Gate | `scripts/perf/perf-gate.mjs` | idle/busy/gui scenarios, `--compare` against baselines; see `docs/perf/README.md` |
-| Native Terminal Engine | `src-tauri/src/native_terminal/` | `libghostty-vt` FFI, WGPU child view rendering across OS targets |
+| Native Terminal Engine | `crates/ferryx-native-vt/`, `crates/ferryx-native-terminal/`, `src-tauri/src/native_terminal/` | libghostty-vt engine; WGPU renderer core; platform views and surface host |
 | Worktree Git Management | `src-tauri/src/worktree/` | `<prefix>/<ws-id>/<slug>` branch allocation (`naming.rs`), root jail safety |
-| Split Crates | `crates/ferryx-{foundation,remote-chat,browser,vault,cloud-host}` | Extracted from `src-tauri`, which re-exports them at the old module paths; listed in `crates/split-crates.txt` |
+| Split Crates | `crates/` | `crates/split-crates.txt` lists the crates split out of `src-tauri`; paired-host core is `ferryx-paired-host`, browser core `ferryx-browser` |
 | Native OS Notifications | `src-tauri/src/notification/` | Rodio audio cues, macOS Cocoa Dock badges, preflight checks |
 | UI Component Hierarchy | `ui/src/components/` | Multi-pane split views, DnD tab transplants, native surface canvas bridge |
 | UI IPC & Output Scheduling | `ui/src/lib/` | Native terminal lifecycle, PTY event bus and transport, IPC error mapping |
@@ -52,7 +52,7 @@ ferryx/
 | `terminalEvents` | Module | `ui/src/lib/terminalEvents.ts` | High | Multiplexes terminal events and output backlog |
 | `nativeTerminalLifecycle` | Module | `ui/src/lib/nativeTerminalLifecycle.ts` | High | Manages native terminal surface attachment and visibility |
 | `useWorkspaceStore` | Hook | `ui/src/state/workspaceStore.ts` | High | React reducer for binary pane split trees and session IDs |
-| `TerminalOutputHub` | Struct | `src-tauri/src/terminal/output_hub.rs` | High | Sequences each PTY chunk into the session's `RawLog` ring, `RetainedHistory` and `ScreenMirror`; fans it out as `Bytes` |
+| `TerminalOutputHub` | Struct | `crates/ferryx-terminal/src/output_hub.rs` | High | Sequences each PTY chunk into the session's `RawLog` ring, `RetainedHistory` and `ScreenMirror`; fans it out as `Bytes` |
 | `run_blocking` | Function | `src-tauri/src/ipc/` | High | Spawns synchronous disk/git operations onto dedicated blocking threads |
 
 ## CONVENTIONS
@@ -103,7 +103,7 @@ output path. `docs/perf/README.md` has the details and the measurements.
   (`ACQUIRE_PTY`) and appends every read to the keeper's shared-memory `RawLog` before using it,
   so output does not cross the keeper socket and a daemon crash loses at most one read, which is
   reported as a gap. Without it the daemon pages the log with `REPLAY`.
-- **No `ps` forks**: foreground detection lists processes in process (`terminal/foreground/`).
+- **No `ps` forks**: foreground detection lists processes in process (`crates/ferryx-terminal/src/foreground/`).
 - **Hub lazy start**: a hub the owner stopped is parked; only `control.sock` runs until
   `hub start` or a supervisor surface needs it.
 - **Remote desktop lazy start**: daemon boot never starts the in-process remote desktop host
@@ -166,14 +166,14 @@ One command runs the whole gate for a pushed revision on GitHub-hosted runners, 
 
 ```bash
 bun scripts/test-fleet/fleet.mjs --ref <pushed-rev>          # whole Linux gate
-bun scripts/test-fleet/fleet.mjs --ref <rev> --only lib      # one job or group: clippy, check, <crate dir>, crates, fmt, ui, policy, lib
+bun scripts/test-fleet/fleet.mjs --ref <rev> --only lib      # one job or group: clippy, check, <crate dir>, crates, bins, fmt, ui, policy, integration, lib
 bun scripts/test-fleet/fleet.mjs --ref <rev> --os windows --hosts 1   # library suite only; also --os darwin
 bun scripts/test-fleet/fleet.mjs verdict <run-dir>           # print the verdict of a finished run again
 ```
 
-Needs: `bun`, a signed-in `gh`, the revision on a remote branch, the R2 keys (`SCCACHE_ENDPOINT`, `SCCACHE_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`; from the environment or `~/.config/sccache/s3.env`), the sandbox keys (`E2B_API_KEY`, `DAYTONA_API_KEY`, `DAYTONA_ALT_API_KEY`, `FREESTYLE_API_KEY`; from the environment or `~/.config/compute-secrets.env`) and, for host jobs, the roster `~/.config/ferryx/build-hosts`. Other options (defaults): `--gha 8`, `--hosts 1` (0 outside Linux), `--sandboxes e2b,daytona,daytona-alt,freestyle` or `none`, `--xeno 0`, `--shards 24`, `--batch 2`, `--host-jobs 3`, `--host-shards 8`, `--ttl 1800`, `--workflow-ref main` (the branch whose `farm-test.yml` is dispatched).
+Needs: `bun`, a signed-in `gh`, the revision on a remote branch, the R2 keys (`SCCACHE_ENDPOINT`, `SCCACHE_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`; from the environment or `~/.config/sccache/s3.env`; endpoint and bucket default to the shared R2 cache), the sandbox keys (`E2B_API_KEY`, `DAYTONA_API_KEY`, `DAYTONA_ALT_API_KEY`, `FREESTYLE_API_KEY`; from the environment or `~/.config/compute-secrets.env`) and, for host jobs, the roster `~/.config/ferryx/build-hosts`. Other options (defaults): `--gha 8`, `--hosts 1` (0 outside Linux), `--sandboxes e2b,daytona,daytona-alt,freestyle` or `none`, `--xeno 0`, `--shards 24`, `--batch 2`, `--host-jobs 3`, `--host-shards 8`, `--ttl 1800`, `--workflow-ref main` (the branch whose `farm-test.yml` is dispatched).
 
-The Linux jobs are `cargo clippy` and `cargo check --features server` of `src-tauri`, `cargo test` of each crate in `crates/split-crates.txt` and of `ferryx-hub`, `ferryx-rd` and `ferryx-core`, rustfmt, the UI build and tests, the policy checks, the `src-tauri --lib` suite in shards, and `src-tauri`'s integration test targets (from cargo metadata) in `--integration-jobs` slices, each compiled where it runs; ignored tests, targets whose required features are off and the renderer (real GPU) and omo CLI tests are listed by name as skipped. Every split crate is tested with the features `src-tauri` enables for it (`scripts/lib/crate-features.mjs`, which the CI loops over split crates use too).
+The Linux jobs are `cargo clippy` and `cargo check --features server` of `src-tauri`, `cargo test` of every `crates/<name>` that holds a Rust test (read from the revision; an exception needs a reason in `NOT_ON_LINUX` of `scripts/crate-policy.mjs`), the `src-tauri` binary unit tests (`bins`), rustfmt, the UI build and tests, the policy checks, the `src-tauri --lib` suite in shards, and `src-tauri`'s integration test targets (from cargo metadata) in `--integration-jobs` slices, each compiled where it runs; ignored tests, targets whose required features are off and the renderer (real GPU) and omo CLI tests are listed by name as skipped. Every crate is tested with the features `src-tauri` enables for it (`scripts/lib/crate-features.mjs`, which the CI loops over split crates use too).
 
 ### What each machine class does
 
@@ -201,13 +201,13 @@ Seconds are test / whole job in the box / client create-to-delete, for shard 0 o
 | `blaxel` | 4 GB account memory, disk carved from it | not run | - | excluded: the chroot's dependency install fails |
 | Codespaces | - | not run | - | excluded from shards: `gh` lacks the `codespace` scope (`gh auth refresh -h github.com -s codespace`) |
 
-`bun scripts/test-fleet/sandbox.mjs list` shows every box each provider reports.
+`bun scripts/test-fleet/sandbox.mjs list` shows every box each provider reports; `delete` removes only boxes named with the fleet's `dbf4-` prefix, including those of runs still in progress. Both read the fleet's key files. Besides the four keys above, `blaxel` needs `BL_API_KEY` and `BL_WORKSPACE`, `computesdk` a `compute login`, and `instabox` its CLI signed in.
 
 ### Verdict
 
 A machine that still answers is bounded too: after `--deadline` seconds (3600, Windows 5400, macOS 7200, half that per shard; queueing does not count) on a job it counts as lost, and a bundle build past `--hedge` seconds (1800, Windows 3000, macOS 6000) is started on a second runner, the first success winning and the other cancelled. A job that failed once and passed elsewhere is listed as `UNSTABLE` above the verdict.
 
-The last line is `PASS` (exit 0) or `FAIL` (exit 1). PASS means every job finished and succeeded, every listed library test ran exactly once and none failed, all shards tested the requested commit and the same test list, and no sandbox box or R2 object of the run is left. A machine is lost when its run ends without a result or gives no heartbeat (GitHub status answers for runners, ssh keepalives for hosts, the box probe for sandboxes), and a job that a machine lost or failed runs once more elsewhere: only a second lost or failed run makes it count, and the verdict lists every such move, including a test that failed once and then passed, while late results of a lost machine are discarded. Within one run of a shard a failed test is not retried; when a test process runs longer than ten minutes or dies, the test it was in is recorded as failed (`STUCK` or `CRASHED` in the log) and the rest of its shard runs. A machine class that cannot be used is listed as `unavailable` and its jobs go to the others. Results and logs are in `~/.cache/test-fleet/<run>`.
+The last line is `PASS` (exit 0) or `FAIL` (exit 1). PASS means every job finished and succeeded, every listed library test ran exactly once and none failed, all shards tested the requested commit and the same test list, and no sandbox box or R2 object of the run is left. A machine is lost when its run ends without a result or gives no heartbeat (GitHub status answers for runners, ssh keepalives for hosts, the box probe for sandboxes), and a job that a machine lost or failed runs once more elsewhere: only a second lost or failed run makes it count, and the verdict lists every such move, including a test that failed once and then passed, while late results of a lost machine are discarded. Within one run of a shard a failed test is not retried; when a test process runs longer than ten minutes or dies, the test it was in is recorded as failed (`STUCK` or `CRASHED` in the log) and the rest of its shard runs. A machine class that cannot be used is listed as `unavailable` and its jobs go to the others. Results and logs are in `~/.cache/test-fleet/<run>`; a host's failed or unfinished shard log is `host-<slug>-shard-<i>.log`. To rerun one library test: `scripts/farm-test.sh --runner ubuntu-24.04 --ref <pushed-rev> -- 'cargo test --manifest-path src-tauri/Cargo.toml --lib -- --exact <name> --test-threads=1'`.
 
 ### One command on one machine
 
@@ -222,26 +222,27 @@ The last line is `PASS` (exit 0) or `FAIL` (exit 1). PASS means every job finish
 
   Do not give it the unfiltered `src-tauri --lib` suite as one command (that lost an `ubuntu-latest` runner, run 50898760530); use the fleet.
 - Both run rustfmt first (exit 10), then `cargo check` with tests (exit 11), before an expensive cargo test. `FERRYX_PREFLIGHT_CHECK=auto|always|never` controls the check; `--no-preflight` or `FERRYX_NO_PREFLIGHT=1` skips both.
-- Batch gate: merge several finished branches and gate once by repeating `--ref <branch>` (`--base`, default `origin/main`). The merge happens in a throwaway worktree and `ci/*` ref. Exit 12: merge conflict. Exit 13: worktree setup failed and the command did not run. `--attribute` reruns each ref alone after a failure.
+- Batch gate: merge several finished branches and gate once by repeating `--ref <branch>` (`--base`, default `origin/main`). The merge happens in a throwaway worktree and `ci/*` ref. Exit 12: merge conflict. Exit 13 (`build-remote.sh`): worktree setup failed and the command did not run. `--attribute` reruns each ref alone after a failure.
 - Host `sccache` setup: `scripts/sccache/{install-host.sh,sccache-wrap,s3.toml}` (expects `~/.config/sccache/s3.env` with the R2 bucket token, never committed).
 
 ### Adding a machine
 
-- **Build host**: prepare a Linux box with `ssh <host> 'bash -s' < scripts/provision-linux-build-host.sh`, add `<name> <transport> <target>` (optionally `slots=<n>`, `priority=<n>`, a free-disk then free-RAM floor in GB) to `~/.config/ferryx/build-hosts`, and add its row to the worktree table under CONVENTIONS. Fleet jobs need a canonical clone at `$FERRYX_CANONICAL_ROOT`, `~/code/ferryx`, `~/code/project/ferryx` or `~/ferryx`. Try it with `FERRYX_BUILD_ONLY_HOST=<name> bun scripts/test-fleet/fleet.mjs --ref <rev> --gha 0 --only policy`.
+- **Build host**: prepare a Linux box with `ssh <host> 'bash -s' < scripts/provision-linux-build-host.sh`, add `<name> <transport> <target>` (optionally `slots=<n>`, `priority=<n>`, a free-disk then free-RAM floor in GB) to `~/.config/ferryx/build-hosts`, and add its row to the worktree table under CONVENTIONS. Fleet jobs need a canonical clone at `$FERRYX_CANONICAL_ROOT`, `~/code/ferryx`, `~/code/project/ferryx` or `~/ferryx`. Try it with `FERRYX_BUILD_ONLY_HOST=<name> bun scripts/test-fleet/fleet.mjs --ref <rev> --gha 0 --only ferryx-core`.
 - **Sandbox provider**: add an adapter to `PROVIDERS` in `scripts/test-fleet/sandbox.mjs`. Build a bundle on Ubuntu 24.04 (`bun scripts/test-fleet/shard.mjs build --out fleet-out --bundle fleet.tgz`), run `bun scripts/test-fleet/sandbox.mjs run --bundle fleet.tgz --rev <sha> --index 0 --providers <name>`, compare the result with a GitHub run of the same shard, and kill a run midway to prove the box disappears. Only a provider with its own hard TTL, a free quota and room for the 2.85 GB unpacked bundle joins the defaults (`sandboxes` in `fleet.mjs`, `RUN_DEFAULT` in `sandbox.mjs`). Record its measured role or exclusion in the table above.
 - **GitHub runner label**: `RUNNER` in `scripts/test-fleet/fleet.mjs` and the `runner` options in `.github/workflows/farm-test.yml`.
 
 ### Adding a crate
 
 - A crate split out of `src-tauri` has its own `[workspace]` and a committed lockfile (`.gitignore` ignores `Cargo.lock`, so `git add -f` it) and forwards the existing feature flags. Never move the crates under one workspace root: with equal metadata hashes in a shared target, cargo can run another worktree's build.
-- Add its manifest to `crates/split-crates.txt`. The fleet (one `cargo test` job per crate), `scripts/ci-native-tests.sh`, `.github/workflows/build-test.yml`, `codemagic.yaml` and the preflight all read that list. Another crate that the fleet should test goes into `CRATES` in `scripts/test-fleet/fleet.mjs`.
-- A split keeps `cargo check` of `src-tauri` about as slow as before (any real edit re-checks `ferryx_lib`), so after an edit in a split crate, run that crate's own tests first: `cargo test --locked --manifest-path crates/<crate>/Cargo.toml` (measured on nirvana-build after a one-function edit: 1.5-4 s to rebuild, against about 103 s for the `src-tauri --lib` test build). `src-tauri --lib` does not contain them, so a full gate runs both.
+- Add its manifest to `crates/split-crates.txt`. The fleet (one `cargo test` job per crate), `scripts/ci-native-tests.sh`, `.github/workflows/build-test.yml`, `codemagic.yaml` and the preflight all read that list. The fleet does not need the list: any `crates/<name>` with a test gets a job, and the policy job fails if one has none.
+- Forbidden dependencies, checked by `scripts/crate-policy.mjs` over normal and build dependencies in manifests and their path dependencies: `ferryx-terminal` and `ferryx-native-terminal` on each other; `ferryx-native-vt` on wgpu, winit, raw-window-handle, tauri or the renderer; `ferryx-browser` on tauri; `ferryx-ptykeeper` on the app or tauri.
+- A split keeps `cargo check` of `src-tauri` about as slow as before (any real edit re-checks `ferryx_lib`), so after an edit in a split crate, run that crate's own tests first: `cargo test --manifest-path crates/<crate>/Cargo.toml $(bun scripts/lib/crate-features.mjs crates/<crate>/Cargo.toml)` on a build host (measured on nirvana-build after a one-function edit: 1.5-4 s to rebuild, against about 103 s for the `src-tauri --lib` test build). `src-tauri --lib` does not contain them, so a full gate runs both.
 
 ### Linux build facts
 
 Linux build facts that cost a full experiment to learn — apply them when a remote build fails:
 
-- **Disk is the real limit.** `crate-type = ["staticlib", "cdylib", "rlib"]` builds `libferryx_lib.a` at several GB and fills a 119 GB disk. Set `CARGO_PROFILE_DEV_DEBUG=0` and, on small disks, reduce `crate-type` to `["rlib"]`.
+- **Disk is the real limit.** `src-tauri` builds `ferryx_lib` as `rlib` only; set `CARGO_PROFILE_DEV_DEBUG=0` on small disks.
 - **System deps beyond the CI list:** `libpipewire-0.3-dev libspa-0.2-dev` (libspa-sys), `libclang-dev clang` (bindgen), and the ffmpeg dev packages. On Debian multiarch, ffmpeg headers live under `/usr/include/x86_64-linux-gnu/`; symlink `libav*`/`libsw*` into `/usr/include/` if bindgen reports them missing.
 - **Zig 0.17.0 is required** (`REQUIRED_ZIG_VERSION`). Match it exactly; a partial version prefix also fails.
 - **Never delete `.git`.** `build_ghostty.rs` verifies the ghostty submodule SHA with `git rev-parse HEAD`, so a `.git`-less checkout fails with `Failed to resolve git HEAD in submodule`.
@@ -275,6 +276,6 @@ Linux build facts that cost a full experiment to learn — apply them when a rem
   legacy helper mux codec in `ssh/mux_client.rs`, and keeper adoption (`daemon/keeper_adopt.rs`
   with the other `daemon/keeper_*` modules, the keeper rollback refusal in `daemon/rollback.rs`,
   `crates/ferryx-ptykeeper` and the keeper rollback floor in `scripts/lib/release-keeper.mjs`).
-  Remove all of them in the release after, except `ferryx_ptykeeper::rawlog`: `terminal/output_hub.rs`
+  Remove all of them in the release after, except `ferryx_ptykeeper::rawlog`: `crates/ferryx-terminal/src/output_hub.rs`
   uses it as the ring record format, so move it into `src-tauri` before the crate goes.
 - PTY ring buffer overflow emits `ReplayGap` to signal terminal re-sync requirements.

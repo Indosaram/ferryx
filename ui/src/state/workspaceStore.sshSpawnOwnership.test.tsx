@@ -698,4 +698,127 @@ describe("SSH spawn completion ownership", () => {
       clearHmrWorkspaceState(pairedWorkspaceId);
     }
   });
+
+  it("falls back to plain shell + terminal view when a remote chat split returns UNSUPPORTED for AgentLaunch", async () => {
+    const sshWorkspaceId = "ssh:legacy-host:proj";
+    clearWorkspaceSnapshot(sshWorkspaceId);
+    clearHmrWorkspaceState(sshWorkspaceId);
+    const writeTerminal = vi.fn(async () => undefined);
+    const spawnTerminalDetailed = vi
+      .fn<NonNullable<WorkspaceServices["spawnTerminalDetailed"]>>()
+      .mockRejectedValueOnce({ code: "UNSUPPORTED", message: "sessionAgentLaunchV1 not supported" })
+      .mockResolvedValueOnce({ sessionId: "backend-ssh-fallback", session: { cwd: sshWorktree.path } });
+    const services: WorkspaceServices = {
+      ensureTerminalEvents: vi.fn(async () => undefined),
+      spawnTerminal: vi.fn(async () => "unexpected"),
+      spawnTerminalDetailed,
+      writeTerminal,
+      getTerminalCwd: vi.fn(async () => sshWorktree.path),
+      closeTerminal: vi.fn(async () => undefined),
+      waitForTerminalExit: vi.fn(async () => undefined),
+    };
+    const tab: TerminalTab = { id: "tab-s", label: "S", sessionId: "session-s" };
+    setWorkspaceSnapshot(sshWorkspaceId, {
+      workspaceId: sshWorkspaceId,
+      worktrees: [sshWorktree],
+      activeWorktreePath: sshWorktree.path,
+      sessions: {
+        "session-s": {
+          id: "session-s", cwd: sshWorktree.path, worktreePath: sshWorktree.path,
+          workspaceId: sshWorkspaceId, worktree: null, backendSessionId: "backend-s", lifecycle: "running",
+        },
+      },
+      layout: {
+        tabs: [tab], activeTabId: tab.id,
+        layoutsByTabId: {
+          [tab.id]: { root: { type: "leaf", leafId: "leaf-s" }, activeLeafId: "leaf-s", expandedLeafId: null, sessionIdsByLeafId: { "leaf-s": "session-s" } },
+        },
+      },
+      unreadTabIds: {}, unreadWorktreePaths: {}, activityBySessionId: {},
+    });
+    const hook = renderHook(() =>
+      useWorkspaceStore({ workspaceId: sshWorkspaceId, initialWorktrees: [sshWorktree], services }),
+    );
+    try {
+      let newLeafId: string | null = null;
+      await act(async () => {
+        newLeafId = await hook.result.current.splitPane("tab-s", "leaf-s", "horizontal", {
+          view: "chat",
+          startup: { kind: "agentLaunch", command: "claude", args: ["--continue"] },
+        });
+      });
+      expect(newLeafId).toBeTruthy();
+      expect(spawnTerminalDetailed).toHaveBeenCalledTimes(2);
+      expect(spawnTerminalDetailed.mock.calls[1]?.[0]).not.toHaveProperty("startup");
+      expect(writeTerminal).toHaveBeenCalledWith({
+        sessionId: "backend-ssh-fallback",
+        data: "claude --continue\r",
+      });
+      const root = hook.result.current.state.layout.layoutsByTabId["tab-s"]?.root;
+      expect(root?.type).toBe("split");
+      if (root?.type === "split") {
+        expect(root.second.type === "leaf" ? root.second.view : undefined).toBe("terminal");
+      }
+    } finally {
+      hook.unmount();
+      clearWorkspaceSnapshot(sshWorkspaceId);
+      clearHmrWorkspaceState(sshWorkspaceId);
+    }
+  });
+
+  it("closes the failed chat split leaf when an account AgentLaunch returns UNSUPPORTED", async () => {
+    const sshWorkspaceId = "ssh:legacy-host:acct";
+    clearWorkspaceSnapshot(sshWorkspaceId);
+    clearHmrWorkspaceState(sshWorkspaceId);
+    const spawnTerminalDetailed = vi
+      .fn<NonNullable<WorkspaceServices["spawnTerminalDetailed"]>>()
+      .mockRejectedValueOnce({ code: "UNSUPPORTED", message: "account launch unsupported" });
+    const services: WorkspaceServices = {
+      ensureTerminalEvents: vi.fn(async () => undefined),
+      spawnTerminal: vi.fn(async () => "unexpected"),
+      spawnTerminalDetailed,
+      getTerminalCwd: vi.fn(async () => sshWorktree.path),
+      closeTerminal: vi.fn(async () => undefined),
+      waitForTerminalExit: vi.fn(async () => undefined),
+    };
+    const tab: TerminalTab = { id: "tab-a", label: "A", sessionId: "session-a" };
+    setWorkspaceSnapshot(sshWorkspaceId, {
+      workspaceId: sshWorkspaceId,
+      worktrees: [sshWorktree],
+      activeWorktreePath: sshWorktree.path,
+      sessions: {
+        "session-a": {
+          id: "session-a", cwd: sshWorktree.path, worktreePath: sshWorktree.path,
+          workspaceId: sshWorkspaceId, worktree: null, backendSessionId: "backend-a", lifecycle: "running",
+        },
+      },
+      layout: {
+        tabs: [tab], activeTabId: tab.id,
+        layoutsByTabId: {
+          [tab.id]: { root: { type: "leaf", leafId: "leaf-a" }, activeLeafId: "leaf-a", expandedLeafId: null, sessionIdsByLeafId: { "leaf-a": "session-a" } },
+        },
+      },
+      unreadTabIds: {}, unreadWorktreePaths: {}, activityBySessionId: {},
+    });
+    const hook = renderHook(() =>
+      useWorkspaceStore({ workspaceId: sshWorkspaceId, initialWorktrees: [sshWorktree], services }),
+    );
+    try {
+      await act(async () => {
+        await expect(
+          hook.result.current.splitPane("tab-a", "leaf-a", "horizontal", {
+            view: "chat",
+            startup: { kind: "agentLaunch", command: "claude", args: [], accountId: "acct-1" },
+          }),
+        ).rejects.toMatchObject({ code: "UNSUPPORTED" });
+      });
+      const tabLayout = hook.result.current.state.layout.layoutsByTabId["tab-a"];
+      expect(tabLayout?.root).toEqual({ type: "leaf", leafId: "leaf-a" });
+      expect(Object.keys(hook.result.current.state.sessions)).toEqual(["session-a"]);
+    } finally {
+      hook.unmount();
+      clearWorkspaceSnapshot(sshWorkspaceId);
+      clearHmrWorkspaceState(sshWorkspaceId);
+    }
+  });
 });

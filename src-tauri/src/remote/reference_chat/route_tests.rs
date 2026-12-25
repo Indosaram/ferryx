@@ -19,12 +19,15 @@ use super::files as reference_files;
 use super::types::REFERENCE_CHAT_ROUTE_PREFIX;
 
 /// The frozen route table, as the plan and the contract name it.
-const REFERENCE_CHAT_ROUTES: [(&str, &str); 13] = [
+const REFERENCE_CHAT_ROUTES: [(&str, &str); 16] = [
     ("GET", "history"),
     ("GET", "payload"),
+    ("GET", "image"),
+    ("GET", "workspace-files"),
     ("GET", "screen"),
-    ("GET", "prompt"),
     ("POST", "acknowledge-outcome"),
+    ("GET", "prompt"),
+    ("POST", "prompt/resolve"),
     ("POST", "submit"),
     ("POST", "stop"),
     ("POST", "answer"),
@@ -456,6 +459,23 @@ impl ReferenceRouteFixture {
         self.mutation_naming_owner(request_id, &self.state.reference_owner_id, params)
     }
 
+    /// A submit envelope naming an agent without a prompt detector (`droid`), for route tests
+    /// that drive the real PTY through a shell fixture.
+    fn submit_mutation(&self, request_id: &str, params: serde_json::Value) -> String {
+        serde_json::json!({
+            "requestId": request_id,
+            "target": {
+                "hostId": reference_files::reference_host_id(),
+                "ownerId": self.state.reference_owner_id,
+                "epoch": self.daemon_epoch.as_str(),
+                "backendSessionId": self.session_id.as_str(),
+            },
+            "registryId": "droid",
+            "params": params,
+        })
+        .to_string()
+    }
+
     /// The same envelope with the owner named by the caller, so a foreign owner can be sent.
     fn mutation_naming_owner(
         &self,
@@ -708,7 +728,7 @@ impl ReferenceRouteFixture {
                 "POST",
                 path,
                 Some(&self.control),
-                Some(&self.mutation(
+                Some(&self.submit_mutation(
                     &request_id,
                     serde_json::json!({ "text": command, "origin": "chat" }),
                 )),
@@ -845,7 +865,7 @@ async fn a_reference_chat_submit_through_the_relay_reaches_the_real_pane() {
         let mut watch = attachment.receiver;
         let request_id = uuid::Uuid::new_v4().to_string();
         let command = format!("printf '{marker}\\n'");
-        let body = fixture.mutation(
+        let body = fixture.submit_mutation(
             &request_id,
             serde_json::json!({ "text": command, "origin": "chat" }),
         );
@@ -1636,7 +1656,7 @@ async fn an_ordered_submit_is_deduplicated_and_never_resizes_the_pane() {
             "POST",
             &fixture.route("submit"),
             Some(&fixture.control),
-            Some(&fixture.mutation(&request_id, payload.clone())),
+            Some(&fixture.submit_mutation(&request_id, payload.clone())),
         )
         .await;
     assert_eq!(status, 200, "{body}");
@@ -1655,7 +1675,7 @@ async fn an_ordered_submit_is_deduplicated_and_never_resizes_the_pane() {
             "POST",
             &fixture.route("submit"),
             Some(&fixture.control),
-            Some(&fixture.mutation(&request_id, payload)),
+            Some(&fixture.submit_mutation(&request_id, payload)),
         )
         .await;
     assert_eq!(status, 200, "{body}");
@@ -1672,7 +1692,7 @@ async fn an_ordered_submit_is_deduplicated_and_never_resizes_the_pane() {
             "POST",
             &fixture.route("submit"),
             Some(&fixture.control),
-            Some(&fixture.mutation(
+            Some(&fixture.submit_mutation(
                 &request_id,
                 serde_json::json!({ "text": "echo something else\n", "origin": "chat" }),
             )),
@@ -4267,7 +4287,7 @@ async fn files_a_submitted_turn_referenced_free_the_per_turn_bounds() {
             "POST",
             &fixture.route("submit"),
             Some(&fixture.control),
-            Some(&fixture.mutation(
+            Some(&fixture.submit_mutation(
                 &uuid::Uuid::new_v4().to_string(),
                 serde_json::json!({ "text": format!("echo {mentions}"), "origin": "chat" }),
             )),
@@ -6372,4 +6392,343 @@ async fn a_phone_first_answer_on_a_claude_pane_needs_the_provider_wait_not_the_p
         "the journal keeps the receipt of the delivery the provider's wait admitted"
     );
     server.stop().await;
+}
+
+#[tokio::test]
+async fn reference_chat_image_route_decodes_claude_image_and_caps_at_10mib() {
+    use base64::Engine as _;
+
+    let fixture = fixture().await;
+    let home = fixture._root.path().join("image-home");
+    let provider_session_id = "4f0a1c2e-9d3b-4a7c-8e11-2b6f7c0d9a10";
+    let store_path = home
+        .join(".claude/projects/-project")
+        .join(format!("{provider_session_id}.jsonl"));
+    std::fs::create_dir_all(store_path.parent().unwrap()).expect("claude store dir");
+
+    let small_png = b"\x89PNG\r\n\x1a\n";
+    let small_b64 = base64::engine::general_purpose::STANDARD.encode(small_png);
+    let oversized_bytes =
+        vec![0x42u8; crate::scoped_contracts::ATTACHMENT_MAX_FILE_BYTES as usize + 16];
+    let oversized_b64 = base64::engine::general_purpose::STANDARD.encode(&oversized_bytes);
+    let jsonl = format!(
+        concat!(
+            r#"{{"type":"user","uuid":"u-small","message":{{"role":"user","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{small}"}}}}]}}}}"#,
+            "\n",
+            r#"{{"type":"user","uuid":"u-huge","message":{{"role":"user","content":[{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{huge}"}}}}]}}}}"#,
+            "\n"
+        ),
+        small = small_b64,
+        huge = oversized_b64
+    );
+    std::fs::write(&store_path, jsonl).expect("write claude fixture");
+    *fixture.state.agent_history_home.write() = Some(home);
+
+    let ok_query = fixture.read_query(
+        "claude",
+        &fixture.daemon_epoch,
+        &reference_files::reference_host_id(),
+        &[
+            ("providerSessionId", provider_session_id.to_string()),
+            ("ref", "u-small:0".to_string()),
+        ],
+    );
+    let (status, body) = fixture
+        .server
+        .request(
+            "GET",
+            &format!("{}?{ok_query}", fixture.route("image")),
+            Some(&fixture.control),
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let decoded: serde_json::Value = serde_json::from_str(&body).expect("image json");
+    assert_eq!(decoded["mediaType"], "image/png");
+    assert_eq!(decoded["contentBase64"], small_b64);
+    assert_eq!(decoded["byteLength"], small_png.len());
+
+    let huge_query = fixture.read_query(
+        "claude",
+        &fixture.daemon_epoch,
+        &reference_files::reference_host_id(),
+        &[
+            ("providerSessionId", provider_session_id.to_string()),
+            ("ref", "u-huge:0".to_string()),
+        ],
+    );
+    let (status, body) = fixture
+        .server
+        .request(
+            "GET",
+            &format!("{}?{huge_query}", fixture.route("image")),
+            Some(&fixture.control),
+            None,
+        )
+        .await;
+    assert_eq!(status, 413, "{body}");
+    assert!(body.contains("PAYLOAD_TOO_LARGE"), "{body}");
+
+    let missing_query = fixture.read_query(
+        "claude",
+        &fixture.daemon_epoch,
+        &reference_files::reference_host_id(),
+        &[
+            ("providerSessionId", provider_session_id.to_string()),
+            ("ref", "u-small:9".to_string()),
+        ],
+    );
+    let (status, body) = fixture
+        .server
+        .request(
+            "GET",
+            &format!("{}?{missing_query}", fixture.route("image")),
+            Some(&fixture.control),
+            None,
+        )
+        .await;
+    assert_eq!(status, 404, "{body}");
+    assert!(body.contains("NOT_FOUND"), "{body}");
+
+    fixture.server.stop().await;
+}
+
+#[tokio::test]
+async fn reference_chat_workspace_files_route_searches_and_bounds_results() {
+    let fixture = fixture().await;
+    let worktree = fixture.worktree().await;
+    std::fs::create_dir_all(worktree.join("src")).expect("src");
+    std::fs::create_dir_all(worktree.join("domain")).expect("domain");
+    std::fs::create_dir_all(worktree.join("node_modules/pkg")).expect("node_modules");
+    std::fs::create_dir_all(worktree.join(".ferryx-worktrees/w1")).expect("worktrees");
+    std::fs::create_dir_all(worktree.join("target/debug")).expect("target");
+    std::fs::write(worktree.join("src/main.rs"), b"fn main() {}").expect("main.rs");
+    std::fs::write(worktree.join("src/lib.rs"), b"").expect("lib.rs");
+    std::fs::write(worktree.join("domain/main_test.rs"), b"").expect("main_test.rs");
+    std::fs::write(worktree.join("domain/foo_main.rs"), b"").expect("foo_main.rs");
+    std::fs::write(worktree.join("node_modules/pkg/main.js"), b"").expect("ignored nm");
+    std::fs::write(worktree.join(".ferryx-worktrees/w1/main.rs"), b"").expect("ignored wt");
+    std::fs::write(worktree.join("target/debug/main.bin"), b"").expect("ignored target");
+
+    let query = format!(
+        "hostId={}&ownerId={}&epoch={}&backendSessionId={}&q=MAIN&limit=2",
+        reference_files::reference_host_id(),
+        fixture.state.reference_owner_id,
+        fixture.daemon_epoch,
+        fixture.session_id,
+    );
+    let (status, body) = fixture
+        .server
+        .request(
+            "GET",
+            &format!("{}?{query}", fixture.route("workspace-files")),
+            Some(&fixture.control),
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let parsed: serde_json::Value = serde_json::from_str(&body).expect("files json");
+    assert_eq!(
+        parsed["files"],
+        serde_json::json!(["src/main.rs", "domain/main_test.rs"])
+    );
+
+    // Limit is capped at 40 even when a larger value is requested.
+    for index in 0..50 {
+        std::fs::write(worktree.join(format!("src/item_{index:02}.rs")), b"").expect("item");
+    }
+    let capped = crate::remote::server::search_workspace_files(&worktree, "", 200);
+    assert_eq!(capped.len(), 40);
+    assert!(capped.iter().all(|path| !path.contains("node_modules")));
+    assert!(capped
+        .iter()
+        .all(|path| !path.contains(".ferryx-worktrees")));
+    assert!(capped.iter().all(|path| !path.contains("target/")));
+
+    fixture.server.stop().await;
+}
+
+#[tokio::test]
+async fn reference_chat_prompt_resolve_route_dismisses_ambiguous_prompt() {
+    let fixture = fixture().await;
+    let journal = &fixture
+        .state
+        .machine_services
+        .as_ref()
+        .expect("machine services")
+        .workspaces
+        .journal;
+    let prompt_id = "ambiguous-prompt-1";
+    let screen_revision = "rev-42";
+    crate::agent_control::pending_input::open_observed(
+        journal,
+        crate::agent_control::pending_input::NewPendingInput {
+            prompt_id: prompt_id.into(),
+            session_id: fixture.session_id.clone(),
+            screen_revision: screen_revision.into(),
+            question: "Proceed?".into(),
+            options: vec![crate::agent_control::pending_input::PendingInputOption {
+                key: "1".into(),
+                label: "Yes".into(),
+            }],
+            kind: "approval".into(),
+            needs_confirmation: false,
+        },
+        1_000,
+    )
+    .expect("open observed prompt");
+    crate::agent_control::pending_input::claim(
+        journal,
+        prompt_id,
+        &fixture.session_id,
+        "req-claim-1",
+        &serde_json::json!({ "optionIndex": 0 }),
+        1_001,
+    )
+    .expect("claim prompt into crash window");
+
+    let (status, body) = fixture
+        .server
+        .request(
+            "POST",
+            &fixture.route("prompt/resolve"),
+            Some(&fixture.control),
+            Some(&fixture.mutation(
+                &uuid::Uuid::new_v4().to_string(),
+                serde_json::json!({
+                    "promptId": prompt_id,
+                    "screenRevision": screen_revision,
+                }),
+            )),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let parsed: serde_json::Value = serde_json::from_str(&body).expect("resolve json");
+    assert_eq!(parsed, serde_json::json!({ "ok": true }));
+
+    // Repeating the dismiss against the same screenRevision is idempotent (200 ok).
+    let (status, body) = fixture
+        .server
+        .request(
+            "POST",
+            &fixture.route("prompt/resolve"),
+            Some(&fixture.control),
+            Some(&fixture.mutation(
+                &uuid::Uuid::new_v4().to_string(),
+                serde_json::json!({
+                    "promptId": prompt_id,
+                    "screenRevision": screen_revision,
+                }),
+            )),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+
+    // A resolve with a mismatched screenRevision returns 409 REQUEST_CONFLICT.
+    let (status, body) = fixture
+        .server
+        .request(
+            "POST",
+            &fixture.route("prompt/resolve"),
+            Some(&fixture.control),
+            Some(&fixture.mutation(
+                &uuid::Uuid::new_v4().to_string(),
+                serde_json::json!({
+                    "promptId": prompt_id,
+                    "screenRevision": "rev-stale",
+                }),
+            )),
+        )
+        .await;
+    assert_eq!(status, 409, "{body}");
+    assert!(body.contains("REQUEST_CONFLICT"), "{body}");
+
+    fixture.server.stop().await;
+}
+
+#[tokio::test]
+async fn plain_shell_submit_guard_refuses_shell_and_allows_detected_agent() {
+    let fixture = fixture().await;
+
+    // Plain shell with no registryId and no detected agent is refused.
+    let (status, body) = fixture
+        .server
+        .request(
+            "POST",
+            &fixture.route("submit"),
+            Some(&fixture.control),
+            Some(&fixture.mutation(
+                &uuid::Uuid::new_v4().to_string(),
+                serde_json::json!({ "text": "hello", "origin": "chat" }),
+            )),
+        )
+        .await;
+    assert_eq!(status, 422, "{body}");
+    assert!(body.contains("UNSUPPORTED"), "{body}");
+
+    // Once the daemon detects an agent on the session, submit without explicit registryId succeeds.
+    fixture
+        .state
+        .machine_services
+        .as_ref()
+        .expect("machine services")
+        .sessions
+        .publish_agent_state_for_test(crate::daemon::agent_state::AgentState {
+            session_id: fixture.session_id.clone(),
+            state: "idle".into(),
+            agent: Some("droid".into()),
+            provider_session: None,
+            detail: None,
+            origin: crate::daemon::protocol::AgentStateOrigin::Agent,
+            outcome: None,
+            kind: None,
+        });
+    let (status, body) = fixture
+        .server
+        .request(
+            "POST",
+            &fixture.route("submit"),
+            Some(&fixture.control),
+            Some(&fixture.mutation(
+                &uuid::Uuid::new_v4().to_string(),
+                serde_json::json!({ "text": "hello", "origin": "chat" }),
+            )),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"stage\":\"accepted\""), "{body}");
+
+    // Once the agent leaves the pane back to a plain shell, submit is refused again.
+    fixture
+        .state
+        .machine_services
+        .as_ref()
+        .expect("machine services")
+        .sessions
+        .publish_agent_state_for_test(crate::daemon::agent_state::AgentState {
+            session_id: fixture.session_id.clone(),
+            state: "idle".into(),
+            agent: None,
+            provider_session: None,
+            detail: None,
+            origin: crate::daemon::protocol::AgentStateOrigin::ProcessReleased,
+            outcome: None,
+            kind: None,
+        });
+    let (status, body) = fixture
+        .server
+        .request(
+            "POST",
+            &fixture.route("submit"),
+            Some(&fixture.control),
+            Some(&fixture.submit_mutation(
+                &uuid::Uuid::new_v4().to_string(),
+                serde_json::json!({ "text": "hello", "origin": "chat" }),
+            )),
+        )
+        .await;
+    assert_eq!(status, 422, "{body}");
+    assert!(body.contains("UNSUPPORTED"), "{body}");
+
+    fixture.server.stop().await;
 }

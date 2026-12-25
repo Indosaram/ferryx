@@ -1,4 +1,6 @@
 //! Opt-in integration against a provisioned Windows OpenSSH endpoint.
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use ferryx_lib::ipc::ssh::ssh_test_connection_summary;
 use ferryx_lib::ssh::{direct, operations, runtime};
 use ferryx_lib::ssh::{SshAuthMethod, SshHost, SshHostSource};

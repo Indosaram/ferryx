@@ -760,7 +760,7 @@ pub fn forget(browser: &Browser) {
             .and_then(|state| state.tab)
     });
     if let Some(tab) = tab {
-        cancel_pending_context_menus(&tab);
+        cancel_pending_context_menus(&tab, false);
     }
 }
 

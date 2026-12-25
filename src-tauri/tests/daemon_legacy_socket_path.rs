@@ -3,6 +3,8 @@
 //! connects. `FERRYX_LEGACY_RUNTIME_DIR` points the legacy dir into this fixture.
 #![cfg(unix)]
 
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use ferryx_lib::daemon::protocol::{DaemonRequest, DaemonResponse, DAEMON_PROTOCOL_VERSION};
 use std::error::Error;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};

@@ -6,6 +6,7 @@ export type GettingStartedChecklistProps = {
   permissionsSummary: { granted: number; total: number } | null;
   onAddProject: () => void;
   onOpenWelcome: () => void;
+  onOpenPermissions?: () => void;
 };
 
 const CHOICE_CLASS =
@@ -15,11 +16,13 @@ export function GettingStartedChecklist({
   permissionsSummary,
   onAddProject,
   onOpenWelcome,
+  onOpenPermissions,
 }: GettingStartedChecklistProps): JSX.Element {
-  const permissionsLine =
-    permissionsSummary !== null && permissionsSummary.total > 0
-      ? `${permissionsSummary.granted} of ${permissionsSummary.total} permissions granted`
-      : "Permissions, agents, and CLI";
+  const hasPermissionSummary =
+    permissionsSummary !== null && permissionsSummary.total > 0;
+  const permissionsLine = hasPermissionSummary
+    ? `${permissionsSummary.granted} of ${permissionsSummary.total} permissions granted`
+    : "Agents, CLI, and workspace tour";
 
   return (
     <div
@@ -62,14 +65,27 @@ export function GettingStartedChecklist({
 
         <div
           data-testid="checklist-review-setup"
-          className="mt-4 flex items-center justify-between gap-3 border-t border-border pt-4"
+          className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-4"
         >
           <span className="text-[12px] text-muted-foreground">
             {permissionsLine}
           </span>
-          <Button type="button" variant="ghost" size="sm" onClick={onOpenWelcome}>
-            Open Welcome Setup
-          </Button>
+          <div className="flex items-center gap-1">
+            {hasPermissionSummary && onOpenPermissions ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                data-testid="checklist-open-permissions"
+                onClick={onOpenPermissions}
+              >
+                Review Permissions
+              </Button>
+            ) : null}
+            <Button type="button" variant="ghost" size="sm" onClick={onOpenWelcome}>
+              Open Welcome Setup
+            </Button>
+          </div>
         </div>
       </div>
     </div>

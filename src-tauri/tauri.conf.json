@@ -96,14 +96,17 @@
           "libgtk-3-0",
           "libappindicator3-1 | libayatana-appindicator3-1",
           "libasound2 | libasound2t64",
-          "libxtst6"
+          "libxtst6",
+          "libpipewire-0.3-0",
+          "polkitd | policykit-1"
         ],
         "section": "devel",
         "priority": "optional",
         "files": {
           "/usr/share/polkit-1/actions/com.ferryx.app.vault-reveal.policy": "packaging/linux/com.ferryx.app.vault-reveal.policy",
           "/usr/share/polkit-1/rules.d/50-ferryx-sleep-inhibit.rules": "packaging/linux/50-ferryx-sleep-inhibit.rules",
-          "/var/lib/polkit-1/localauthority/10-vendor.d/50-ferryx-sleep-inhibit.pkla": "packaging/linux/50-ferryx-sleep-inhibit.pkla"
+          "/var/lib/polkit-1/localauthority/10-vendor.d/50-ferryx-sleep-inhibit.pkla": "packaging/linux/50-ferryx-sleep-inhibit.pkla",
+          "/etc/udev/rules.d/70-ferryx-uinput.rules": "packaging/linux/70-ferryx-uinput.rules"
         },
         "postInstallScript": "packaging/linux/postinst.sh"
       },
@@ -111,7 +114,8 @@
         "files": {
           "/usr/share/polkit-1/actions/com.ferryx.app.vault-reveal.policy": "packaging/linux/com.ferryx.app.vault-reveal.policy",
           "/usr/share/polkit-1/rules.d/50-ferryx-sleep-inhibit.rules": "packaging/linux/50-ferryx-sleep-inhibit.rules",
-          "/var/lib/polkit-1/localauthority/10-vendor.d/50-ferryx-sleep-inhibit.pkla": "packaging/linux/50-ferryx-sleep-inhibit.pkla"
+          "/var/lib/polkit-1/localauthority/10-vendor.d/50-ferryx-sleep-inhibit.pkla": "packaging/linux/50-ferryx-sleep-inhibit.pkla",
+          "/etc/udev/rules.d/70-ferryx-uinput.rules": "packaging/linux/70-ferryx-uinput.rules"
         },
         "postInstallScript": "packaging/linux/postinst.sh"
       },
@@ -121,7 +125,8 @@
     },
     "macOS": {
       "minimumSystemVersion": "10.15",
-      "hardenedRuntime": true
+      "hardenedRuntime": true,
+      "entitlements": "./Entitlements.plist"
     }
   }
 }

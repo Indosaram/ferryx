@@ -1,4 +1,6 @@
 #![cfg(unix)]
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use ferryx_lib::terminal::PtyManager;
 use std::{
     io::{Read, Write},

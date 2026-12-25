@@ -2,6 +2,7 @@ import "@testing-library/jest-dom/vitest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useRef } from "react";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { ChatDensityProvider } from "../ChatDensityContext";
 import { AssistantSelectionToolbar, type CiteSelection } from "./AssistantSelectionToolbar";
 
 afterEach(cleanup);
@@ -54,5 +55,31 @@ describe("AssistantSelectionToolbar", () => {
     render(<Body />);
     selectBody();
     expect(screen.queryByTestId("cite-selection-button")).not.toBeInTheDocument();
+  });
+
+  it("prevents pointer/mouse selection clearing and matches density target height", () => {
+    render(
+      <ChatDensityProvider value="mobile">
+        <Body onCiteSelection={vi.fn()} />
+      </ChatDensityProvider>,
+    );
+    selectBody();
+    const mobileBtn = screen.getByTestId("cite-selection-button");
+    expect(mobileBtn).toHaveClass("min-h-11");
+    const pointerDown = new MouseEvent("pointerdown", { bubbles: true, cancelable: true });
+    const mouseDown = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+    fireEvent(mobileBtn, pointerDown);
+    fireEvent(mobileBtn, mouseDown);
+    expect(pointerDown.defaultPrevented).toBe(true);
+    expect(mouseDown.defaultPrevented).toBe(true);
+    cleanup();
+
+    render(
+      <ChatDensityProvider value="desktop">
+        <Body onCiteSelection={vi.fn()} />
+      </ChatDensityProvider>,
+    );
+    selectBody();
+    expect(screen.getByTestId("cite-selection-button")).toHaveClass("min-h-8");
   });
 });

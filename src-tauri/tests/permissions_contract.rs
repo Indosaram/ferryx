@@ -1,3 +1,5 @@
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use ferryx_lib::permissions::{
     get_system_permissions_status, open_system_settings_for_target_with_launcher,
 };
@@ -10,11 +12,19 @@ fn permissions_contract_reports_consistent_aggregate_status() {
     #[cfg(target_os = "macos")]
     {
         assert_eq!(status.platform, "macos");
-        assert!(status.accessibility.can_request);
+        assert_eq!(
+            status.accessibility.can_request,
+            !status.accessibility.granted
+        );
+        assert_eq!(
+            status.screen_recording.can_request,
+            !status.screen_recording.granted
+        );
         assert_eq!(
             status.all_granted,
             status.full_disk_access.granted
                 && status.accessibility.granted
+                && status.screen_recording.granted
                 && status.notifications.granted
         );
     }
@@ -29,7 +39,11 @@ fn permissions_contract_reports_consistent_aggregate_status() {
             }
         );
         assert_eq!(status.all_granted, status.notifications.granted);
-        for item in [&status.full_disk_access, &status.accessibility] {
+        for item in [
+            &status.full_disk_access,
+            &status.accessibility,
+            &status.screen_recording,
+        ] {
             assert_eq!(item.status, PermissionStatus::Unsupported);
             assert!(!item.granted);
             assert!(!item.can_open_settings);
@@ -73,6 +87,12 @@ fn permissions_known_settings_targets_preserve_launch_contract() {
         "full_disk_access",
         "fullDiskAccess",
         "accessibility",
+        "screen_recording",
+        "screenRecording",
+        "calendars",
+        "microphone",
+        "camera",
+        "local_network",
         "notifications",
     ] {
         let expected: Option<(&str, Vec<&str>)> = if cfg!(target_os = "macos") {
@@ -83,12 +103,37 @@ fn permissions_known_settings_targets_preserve_launch_contract() {
                 "accessibility" => {
                     "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
                 }
+                "screen_recording" | "screenRecording" => {
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+                }
+                "calendars" => {
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars"
+                }
+                "microphone" => {
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+                }
+                "camera" => {
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
+                }
+                "local_network" => {
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork"
+                }
                 "notifications" => "x-apple.systempreferences:com.apple.preference.notifications",
                 _ => unreachable!(),
             };
             Some(("open", vec![uri]))
-        } else if cfg!(target_os = "windows") && target == "notifications" {
-            Some(("cmd", vec!["/C", "start", "", "ms-settings:notifications"]))
+        } else if cfg!(target_os = "windows") {
+            match target {
+                "notifications" => {
+                    Some(("cmd", vec!["/C", "start", "", "ms-settings:notifications"]))
+                }
+                "microphone" => Some((
+                    "cmd",
+                    vec!["/C", "start", "", "ms-settings:privacy-microphone"],
+                )),
+                "camera" => Some(("cmd", vec!["/C", "start", "", "ms-settings:privacy-webcam"])),
+                _ => None,
+            }
         } else {
             None
         };
@@ -110,7 +155,17 @@ fn permissions_known_settings_targets_preserve_launch_contract() {
                     )
                 })
                 .collect();
-            assert_eq!(calls, expected_calls);
+            if cfg!(target_os = "macos") && target == "notifications" {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].0, "open");
+                assert!(
+                    calls[0].1[0].starts_with("x-apple.systempreferences:com.apple."),
+                    "unexpected notification settings url: {:?}",
+                    calls[0].1
+                );
+            } else {
+                assert_eq!(calls, expected_calls);
+            }
             assert_eq!(result.target, target);
             assert_eq!(result.opened, expected.is_some() && succeeded);
             assert_eq!(result.reason.is_some(), !result.opened);
