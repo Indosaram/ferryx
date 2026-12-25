@@ -26,7 +26,7 @@ import { ContinueInNewPaneButtons } from "./ContinueInNewPaneButtons";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { clearPaneFlash, usePaneFlashToken } from "../lib/paneFlash";
 
-import type { ActivitySummary, TerminalActivity } from "../lib/activity";
+import type { ActivitySummary, TerminalActivity, TerminalActivityState } from "../lib/activity";
 import type { BrowserReloadOptions } from "../lib/browserTauri";
 import type {
   BrowserTab,
@@ -210,6 +210,8 @@ export type RenderChatPaneArgs = {
   leafId: string;
   session: TerminalSession;
   agentType?: string | null;
+  /** What the agent was last seen doing; null when nothing was observed. */
+  activityState?: TerminalActivityState | null;
   active: boolean;
   visible: boolean;
   onShowTerminal: () => void;
@@ -2612,6 +2614,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
                         leafId,
                         session,
                         agentType: session.agentType ?? activity?.agentType,
+                        activityState: activity?.state ?? null,
                         active: isActive,
                         visible: tabVisible,
                         onShowTerminal: () => onSetPaneView?.(tab.id, leafId, "terminal"),
