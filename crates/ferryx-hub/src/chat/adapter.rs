@@ -397,6 +397,11 @@ pub trait ChannelAdapter: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// The session the hub's own lines about a request from this conversation are queued under.
+    fn notice_session(&self, channel: &str, thread: Option<String>) -> SessionKey {
+        self.bound_session(channel, thread, "owner")
+    }
+
     /// Whether owner text arriving here may teach memory.
     fn owner_words_teach(&self) -> bool {
         true

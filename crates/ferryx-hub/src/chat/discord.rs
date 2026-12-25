@@ -1117,6 +1117,11 @@ impl ChannelAdapter for DiscordAdapter {
         SessionKey::new(PLATFORM, Some(channel), channel, thread, "")
     }
 
+    /// A Discord thread is a channel of its own.
+    fn notice_session(&self, channel: &str, _: Option<String>) -> SessionKey {
+        SessionKey::new(PLATFORM, None::<String>, channel, None::<String>, "")
+    }
+
     fn available(&self) -> bool {
         cfg!(feature = "hub-discord")
     }
