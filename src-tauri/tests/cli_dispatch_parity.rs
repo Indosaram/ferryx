@@ -3,6 +3,8 @@
 //! on a wrong answer.
 #![cfg(feature = "desktop")]
 
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;

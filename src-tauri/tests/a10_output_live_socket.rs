@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 #[path = "support/a10_observed_listener.rs"]
 mod observed;
 #[path = "support/private_supervisor.rs"]

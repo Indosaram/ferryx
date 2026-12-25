@@ -1,3 +1,5 @@
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use std::borrow::Cow;
 
 use ferryx_lib::daemon::{DaemonAttachment, DaemonStreamMessage};

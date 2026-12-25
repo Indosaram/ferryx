@@ -1,4 +1,6 @@
 #![cfg(unix)]
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 #[path = "support/machine_retirement.rs"]
 mod machine_retirement;
 use ferryx_lib::daemon::protocol::{

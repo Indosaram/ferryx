@@ -459,6 +459,10 @@ fn a03_private_gateway_surface() -> anyhow::Result<()> {
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
                 .env("A03_PRIVATE_ROOT", &private_root)
+                .env(
+                    crate::test_support::hermetic_home::ISOLATED_HOME_ENV,
+                    private_root.join("home"),
+                )
                 .env("FERRYX_SESSION_DIR", private_root.join("sessions"))
                 .env(
                     "FERRYX_AGENT_STATE_SOCKET",

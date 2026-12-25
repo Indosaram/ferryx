@@ -3,6 +3,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+/// Every lib test runs under a throwaway home; see the module.
+#[path = "../tests/support/hermetic_home.rs"]
+pub(crate) mod hermetic_home;
+
 pub(crate) fn ferryx_cli_binary() -> &'static Path {
     static CLI: OnceLock<PathBuf> = OnceLock::new();
     CLI.get_or_init(|| {
@@ -214,6 +218,18 @@ mod tests {
     fn assert_layout(exe: &str, profile: &str) {
         let cli = Path::new(profile).join(format!("ferryx-cli{}", std::env::consts::EXE_SUFFIX));
         assert_eq!(cli_next_to_test(Path::new(exe)), Some(cli));
+    }
+
+    /// Without the pre-`main` hook the suite reads the machine's own `~/.ferryx`.
+    #[test]
+    fn lib_tests_never_resolve_the_real_ferryx_data() {
+        let dir = ferryx_foundation::remote_paths::resolve_canonical_remote_dir(|key| {
+            (key != "FERRYX_DATA_DIR")
+                .then(|| std::env::var_os(key))
+                .flatten()
+        })
+        .unwrap();
+        assert!(dir.starts_with(std::env::temp_dir()), "{}", dir.display());
     }
 
     #[test]

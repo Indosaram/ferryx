@@ -74,6 +74,10 @@ async fn with_process<T>(
             "--nocapture",
         ])
         .env("A13_PROCESS_ROOT", root)
+        .env(
+            crate::test_support::hermetic_home::ISOLATED_HOME_ENV,
+            root.join("home"),
+        )
         .env("HOME", root.join("home"))
         .env("FERRYX_DATA_DIR", root.join("data"))
         .env("FERRYX_RUNTIME_DIR", root.join("runtime"))

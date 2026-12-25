@@ -7,6 +7,8 @@
 //! the terminal at `scale * offset` on any HiDPI output, so the Wayland path needs its own
 //! conversion and its own test.
 
+#[path = "support/hermetic_home.rs"]
+mod hermetic_home;
 use ferryx_lib::native_terminal::child_surface::{ChildSurfaceGeometry, WaylandSubsurfaceGeometry};
 use ferryx_lib::native_terminal::composition::{
     CellMetrics, LogicalBounds, SurfacePresentationGeometry,
