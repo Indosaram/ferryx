@@ -7157,33 +7157,26 @@ export const RemoteHostConnection: React.FC<{
     const target = chatTargetRef.current;
     const trimmed = text.trim();
     if (!target || !trimmed) return;
-    const existing = referenceFollowUps.read(target).find((row) => row.id === id);
-    if (!existing) return;
-    if (!referenceFollowUps.cancel(target, id)) return;
-    referenceFollowUps.admit(
-      target,
-      trimmed,
-      existing.requireExplicitIdle ? { requireExplicitIdle: true } : undefined,
-    );
+    if (!referenceFollowUps.edit(target, id, trimmed)) return;
     setChatQueued([...referenceFollowUps.read(target)]);
   }, []);
 
   const sendChatQueuedNow = useCallback((id: string) => {
     const target = chatTargetRef.current;
     if (!target) return;
-    const current = referenceFollowUps.read(target);
-    const row = current.find((item) => item.id === id);
-    if (!row) return;
+    const row = referenceFollowUps.read(target).find((item) => item.id === id);
+    if (row?.phase !== "queued") return;
+    // Queued text was not written for the open question, so it never answers one.
+    if (chatPromptRef.current !== null) {
+      setChatWarnings((prev) => withChatWarning(prev, CHAT_HELD_WARNING));
+      return;
+    }
+    // Send first: a refused send keeps the row and its place. An accepted one holds the draft
+    // lock, so the drain cannot deliver the row before it is cancelled here.
+    if (!handleChatComposerSend(row.text)) return;
     referenceFollowUps.cancel(target, id);
     setChatQueued([...referenceFollowUps.read(target)]);
-    if (chatActivityRef.current === "working") {
-      if (!steerChatMessage(row.text)) {
-        void handleChatComposerSend(row.text);
-      }
-    } else {
-      void handleChatComposerSend(row.text);
-    }
-  }, [handleChatComposerSend, steerChatMessage]);
+  }, [handleChatComposerSend]);
 
   const [chatLaunchingAgent, setChatLaunchingAgent] = useState<HarnessId | null>(null);
   const [chatLaunchFailure, setChatLaunchFailure] = useState<{
@@ -10278,7 +10271,7 @@ export const RemoteHostConnection: React.FC<{
               : runningChatHarnessId;
         const sheetSelectedModelId =
           runningChatHarnessId === activeSheetHarness
-            ? preferredModelId ?? (chatPage?.composer?.models?.current ?? null)
+            ? (chatPage?.composer?.models?.current ?? null)
             : activeSheetHarness === preferredNewChatProvider
               ? preferredModelId
               : null;
