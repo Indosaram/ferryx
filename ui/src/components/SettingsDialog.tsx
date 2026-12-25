@@ -16,6 +16,7 @@ import {
   Settings2,
   Shield,
   TerminalSquare,
+  User,
 } from "lucide-react";
 
 import { isMacShortcutPlatform } from "../lib/shortcuts";
@@ -26,7 +27,8 @@ import { listWorkspaceSnapshots, subscribeWorkspaceSnapshots } from "../state/wo
 import { useBrowserStore } from "../state/browserStore";
 import { useShortcutOverrides, useShortcutPreset } from "../lib/shortcutOverrides";
 import { DEFAULT_TERMINAL_SETTINGS, useTerminalSettings } from "../lib/terminalSettings";
-import { getConfiguredAccountOrigin, getStoredAccountSessionToken } from "../remote/accountSession";
+import { ACCOUNT_SESSION_CHANGED_EVENT, getConfiguredAccountOrigin, getStoredAccountSessionToken } from "../remote/accountSession";
+import { AccountSection, formatOriginHost } from "./settings/AccountSection";
 import { AgentAccountsSection } from "./settings/AgentAccountsSection";
 import { AgentsSection } from "./settings/AgentsSection";
 import { SessionSummarySettings } from "./settings/SessionSummarySettings";
@@ -44,6 +46,7 @@ import type { MachineProjectTarget, RemoteContext } from "../lib/machineNavigati
 import { ShortcutsSection } from "./settings/ShortcutsSection";
 import { TerminalSection } from "./settings/TerminalSection";
 import { VaultSection } from "./settings/VaultSection";
+import { Button } from "./ui/button";
 import { SETTINGS_NAV_GROUPS } from "./settings/sections";
 import type { SectionId } from "./settings/types";
 
@@ -72,6 +75,7 @@ export function SettingsDialog({
 type SettingsDialogBodyProps = Omit<SettingsDialogProps, "open">;
 
 const VALID_SECTIONS: readonly SectionId[] = [
+  "account",
   "general",
   "appearance",
   "terminal",
@@ -128,6 +132,19 @@ function SettingsDialogBody({ onClose, initialSection, hasActiveWorkspaceBrowser
   const [planAuth, setPlanAuth] = useState<PlanAuth>(() => resolvePlanAuth(accountOrigin));
   const [planUnavailable, setPlanUnavailable] = useState(false);
   const planAvailable = planAuth.token !== null && !planUnavailable;
+  useEffect(() => {
+    const syncAuth = () => {
+      const next = resolvePlanAuth(accountOrigin);
+      setPlanAuth((prev) => (prev.origin === next.origin && prev.token === next.token ? prev : next));
+      setPlanUnavailable(false);
+    };
+    window.addEventListener(ACCOUNT_SESSION_CHANGED_EVENT, syncAuth);
+    window.addEventListener("storage", syncAuth);
+    return () => {
+      window.removeEventListener(ACCOUNT_SESSION_CHANGED_EVENT, syncAuth);
+      window.removeEventListener("storage", syncAuth);
+    };
+  }, [accountOrigin]);
   const [section, setSection] = useState<SectionId>(() =>
     resolveInitialSection(initialSection),
   );
@@ -317,7 +334,12 @@ function SettingsDialogBody({ onClose, initialSection, hasActiveWorkspaceBrowser
                     icon={<item.icon />}
                     iconClass={item.iconClass}
                     label={item.label}
-                    sub={item.sub}
+                    sub={
+                      item.id === "account" && planAuth.token !== null
+                        ? formatOriginHost(planAuth.origin)
+                        : item.sub
+                    }
+                    statusDot={item.id === "account" && planAuth.token !== null}
                     onClick={() => setSection(item.id)}
                   />
                 ))}
@@ -337,6 +359,14 @@ function SettingsDialogBody({ onClose, initialSection, hasActiveWorkspaceBrowser
         {/* Labels and descriptions are app chrome: Ctrl/Cmd+A must not select them. Inputs stay
             editable, and values worth copying (paths, commands) opt in with `selectable`. */}
         <div data-testid="settings-content" className="mx-auto w-full max-w-[780px] px-8 pb-24 pt-9">
+          {section === "account" ? (
+            <AccountSection
+              accountOrigin={accountOrigin}
+              onAccountSessionChange={handleAccountSessionChange}
+              onOpenPlan={planAvailable ? () => setSection("plan") : undefined}
+              onOpenRemote={() => setSection("remote")}
+            />
+          ) : null}
           {section === "general" ? <GeneralSection /> : null}
           {section === "appearance" ? <AppearanceSection /> : null}
           {section === "chat" ? <ChatSection /> : null}
@@ -400,6 +430,7 @@ function SettingsDialogBody({ onClose, initialSection, hasActiveWorkspaceBrowser
               onOpenProject={onOpenMachineProject}
               onOpenSshProject={onOpenSshProject}
               onOpenRemoteDesktop={onOpenRemoteDesktop}
+              onOpenAccount={() => setSection("account")}
               accountOrigin={accountOrigin}
               onAccountSessionChange={handleAccountSessionChange}
             />
@@ -412,8 +443,13 @@ function SettingsDialogBody({ onClose, initialSection, hasActiveWorkspaceBrowser
                 onUnavailable={hidePlanSection}
               />
             ) : (
-              <div className="rounded-lg border border-border bg-card p-4 text-sm text-muted-foreground">
-                Sign in to a Ferryx account in <span className="font-medium text-foreground">Remote</span> settings to view your plan and usage.
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-border bg-panel p-4 text-[13px] text-muted-foreground">
+                <span>
+                  Sign in to a Ferryx account in <span className="font-medium text-foreground">Account</span> settings to view your plan and usage.
+                </span>
+                <Button type="button" size="sm" variant="outline" onClick={() => setSection("account")}>
+                  Go to Account
+                </Button>
               </div>
             )
           ) : null}
@@ -439,6 +475,7 @@ interface NavGroup {
 }
 
 const SECTION_ICONS: Record<Exclude<SectionId, "ssh">, ComponentType<{ className?: string }>> = {
+  account: User,
   general: Settings2,
   appearance: Palette,
   terminal: TerminalSquare,
@@ -478,6 +515,7 @@ function NavButton({
   iconClass,
   label,
   sub,
+  statusDot,
   onClick,
 }: {
   active: boolean;
@@ -486,6 +524,7 @@ function NavButton({
   iconClass?: string;
   label: string;
   sub: string;
+  statusDot?: boolean;
   onClick: () => void;
 }) {
   return (
@@ -508,14 +547,15 @@ function NavButton({
         {icon}
       </span>
       <span className="min-w-0">
-        <span className={`block truncate text-[14px] leading-[18px] ${
+        <span className={`flex items-center gap-1.5 truncate text-[14px] leading-[18px] ${
           active
             ? "font-medium text-foreground"
             : disabled
               ? "text-muted-foreground/60"
               : "text-foreground"
         }`}>
-          {label}
+          <span className="truncate">{label}</span>
+          {statusDot ? <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-status-success" /> : null}
         </span>
         <span className={`block truncate text-[12px] leading-[16px] ${disabled ? "text-muted-foreground/60" : "text-muted-foreground"}`}>
           {sub}
@@ -524,6 +564,8 @@ function NavButton({
     </button>
   );
 }
+
+export { AccountSection } from "./settings/AccountSection";
 
 export { GeneralSection, GeneralSection as GeneralSettings, SoftwareUpdateCard, CliLauncherCard } from "./settings/GeneralSection";
 export { AppearanceSection, AppearanceSection as AppearanceSettings } from "./settings/AppearanceSection";

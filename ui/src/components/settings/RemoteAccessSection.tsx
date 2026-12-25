@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { AlertTriangle, Radio, Trash2 } from "lucide-react";
+import { useEffect, useState, type ReactNode } from "react";
+import { AlertTriangle, ChevronDown, ChevronRight, Radio, Trash2 } from "lucide-react";
 
 import {
   getAgentControlSettings,
@@ -10,7 +10,7 @@ import {
   type RemoteGatewayStatus,
 } from "../../lib/tauri";
 
-import { AlertText, MicroButton, SettingRow, SettingsHeading } from "./primitives";
+import { AlertText, MicroButton, SettingField, SettingRow, SettingsGroup, SettingsHeading } from "./primitives";
 import {
   applyRelayUrl, refreshStatus, revokeDevice, setAutoTrustDisabled,
   setDevicePermission, switchToLocalNetwork, toggleRemoteAccess,
@@ -21,14 +21,13 @@ import { PhoneRelayNotice, phoneRelay } from "../PhoneRelayNotice";
 import { Alert, AlertDescription } from "../ui/alert";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
-import { Card } from "../ui/card";
 import { Input } from "../ui/input";
 import { Switch } from "../ui/switch";
 import { SegmentedControl } from "../ui/SegmentedControl";
 
 const DEFAULT_RELAY_PLACEHOLDER = DEFAULT_RELAY_ORIGIN;
 
-const ACCESS_DESCRIPTION = "Controls incoming device access only. Outbound machines and workspace sessions are unaffected. Device access is not a machine-project grant.";
+const ACCESS_DESCRIPTION = "Let your phone or other signed-in devices reach terminals on this computer.";
 
 const AGENT_CONTROL_WARNING = "Lets paired devices with a Control grant type into your terminals";
 
@@ -43,6 +42,11 @@ const ROLE_OPTIONS = [
   { value: "control", label: "Can type" },
 ] as const;
 
+const ROUTE_OPTIONS = [
+  { value: "relay", label: "Relay" },
+  { value: "localNetwork", label: "Local network" },
+] as const;
+
 const REACH_LABELS = {
   loopback: "this computer only",
   lan: "devices on your local network",
@@ -55,45 +59,56 @@ function exposureLabel(status: RemoteGatewayStatus): string {
   return `insecure transport (${(status.insecureModes ?? []).join(", ")})`;
 }
 
-/** Plain-language facts about who can reach this machine right now. Always visible. */
+/** Plain-language facts about who can reach this machine right now. Shown once under Advanced. */
 function AccessFactsCard({ status, statusError }: {
   status: RemoteGatewayStatus | null;
   statusError: boolean;
 }) {
   const scope = status?.enabled ? status.bindScope ?? "loopback" : null;
   return (
-    <section aria-label="Access" className="mb-6 space-y-3">
-      <h3 className="text-[15px] font-semibold leading-5 tracking-[-0.01em]">Access</h3>
-      <Card className="rounded-lg border border-border bg-card p-3 shadow-none">
-        {statusError || !status ? (
-          <p className="text-[13px] text-muted-foreground">Access facts unavailable.</p>
-        ) : (
-          <ul className="space-y-1 text-[13px] text-foreground">
-            <li data-testid="access-fact-reach" data-scope={scope ?? "off"}>
-              Reachable from: {scope ? REACH_LABELS[scope] : "nobody, remote access is off"}
-            </li>
-            <li data-testid="access-fact-listen">
-              Listens on: {status.enabled && status.boundAddress ? status.boundAddress : "not listening"}
-            </li>
-            <li data-testid="access-fact-exposure" data-exposed={String(Boolean(status.publicExposure))}>
-              Public exposure: {exposureLabel(status)}
-            </li>
-            <li data-testid="access-fact-token" data-configured={String(Boolean(status.tokenConfigured))}>
-              Machine token: {status.tokenConfigured ? "set on this computer" : "not set"}
-            </li>
-          </ul>
-        )}
-      </Card>
-    </section>
+    <SettingsGroup
+      title="Access"
+      description="Current reachability and listener state reported by the local daemon."
+    >
+      {statusError || !status ? (
+        <p className="px-4 py-3 text-[12.5px] text-muted-foreground">Access facts unavailable.</p>
+      ) : (
+        <dl className="grid grid-cols-1 gap-x-6 gap-y-3 px-4 py-3.5 sm:grid-cols-2">
+          <div data-testid="access-fact-reach" data-scope={scope ?? "off"}>
+            <dt className="text-[12px] font-medium text-muted-foreground">Reachable from</dt>
+            <dd className="mt-0.5 text-[12.5px] text-foreground">
+              {scope ? REACH_LABELS[scope] : "nobody, remote access is off"}
+            </dd>
+          </div>
+          <div data-testid="access-fact-listen">
+            <dt className="text-[12px] font-medium text-muted-foreground">Listens on</dt>
+            <dd className="mt-0.5 font-mono text-[12.5px] text-foreground">
+              {status.enabled && status.boundAddress ? status.boundAddress : "not listening"}
+            </dd>
+          </div>
+          <div data-testid="access-fact-exposure" data-exposed={String(Boolean(status.publicExposure))}>
+            <dt className="text-[12px] font-medium text-muted-foreground">Public exposure</dt>
+            <dd className="mt-0.5 text-[12.5px] text-foreground">{exposureLabel(status)}</dd>
+          </div>
+          <div data-testid="access-fact-token" data-configured={String(Boolean(status.tokenConfigured))}>
+            <dt className="text-[12px] font-medium text-muted-foreground">Machine token</dt>
+            <dd className="mt-0.5 text-[12.5px] text-foreground">
+              {status.tokenConfigured ? "set on this computer" : "not set"}
+            </dd>
+          </div>
+        </dl>
+      )}
+    </SettingsGroup>
   );
 }
 
-/** The agent-control switch, per-device exclusions and the newest audit lines. Hidden outside the desktop shell. */
+/** The agent-control switch, per-device exclusions and a collapsible audit log. */
 function AgentControlCard({ devices }: { devices: DeviceInfo[] }) {
   const [settings, setSettings] = useState<AgentControlSettings | null>(null);
   const [loadError, setLoadError] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [auditOpen, setAuditOpen] = useState(false);
 
   useEffect(() => {
     let live = true;
@@ -115,7 +130,7 @@ function AgentControlCard({ devices }: { devices: DeviceInfo[] }) {
     }
   };
 
-  if (loadError) return <AlertText className="mt-8">Agent control setting unavailable. Reopen this section to retry.</AlertText>;
+  if (loadError) return <AlertText className="mt-6">Agent control setting unavailable. Reopen this section to retry.</AlertText>;
   if (!settings) return null;
 
   const excluded = new Set(settings.excludedDeviceIds);
@@ -125,11 +140,11 @@ function AgentControlCard({ devices }: { devices: DeviceInfo[] }) {
     if (next.has(deviceId)) next.delete(deviceId); else next.add(deviceId);
     void save(settings.enabled, [...next].sort());
   };
+  const auditCount = Math.min(settings.audit.length, 50);
 
   return (
-    <section aria-label="Agent control" className="mt-8 space-y-3">
-      <h3 className="text-[15px] font-semibold leading-5 tracking-[-0.01em]">Agent control</h3>
-      <Card className="rounded-lg border border-border bg-card px-3 shadow-none">
+    <section aria-label="Agent control">
+      <SettingsGroup title="Agent control">
         <SettingRow label="Allow agent control" description={AGENT_CONTROL_WARNING}>
           <Switch
             id="agent-control-enable"
@@ -139,52 +154,67 @@ function AgentControlCard({ devices }: { devices: DeviceInfo[] }) {
             onCheckedChange={(checked) => void save(checked, settings.excludedDeviceIds)}
           />
         </SettingRow>
-        {saveError ? <AlertText className="py-2">{saveError}</AlertText> : null}
-        <div className="space-y-1 border-b border-border/40 py-3">
-          <div className="text-[14px] font-medium text-foreground">Excluded devices</div>
-          {controlDevices.length === 0 ? (
-            <p className="text-[13px] text-muted-foreground">No paired devices with a Control grant.</p>
-          ) : (
-            <ul aria-label="Agent control devices" className="space-y-1">
-              {controlDevices.map((dev) => {
-                const isExcluded = excluded.has(dev.id);
-                const name = dev.name || dev.id;
-                return (
-                  <li key={dev.id} className="flex items-center justify-between gap-4 text-[13px]">
-                    <span>{name}{isExcluded ? " (excluded)" : ""}</span>
-                    <MicroButton
-                      type="button"
-                      variant="outline"
-                      aria-pressed={isExcluded}
-                      aria-label={`${isExcluded ? "Allow" : "Exclude"} agent control for ${name}`}
-                      disabled={saving}
-                      onClick={() => toggleExcluded(dev.id)}
-                    >
-                      {isExcluded ? "Allow" : "Exclude"}
-                    </MicroButton>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
+        {saveError ? <AlertText className="px-4 py-2">{saveError}</AlertText> : null}
+        {settings.enabled || controlDevices.length > 0 ? (
+          <div className="space-y-1.5 border-b border-border/50 px-4 py-3">
+            <div className="text-[12.5px] font-medium text-foreground">Excluded devices</div>
+            {controlDevices.length === 0 ? (
+              <p className="text-[12px] text-muted-foreground">No paired devices with a Control grant.</p>
+            ) : (
+              <ul aria-label="Agent control devices" className="space-y-1.5">
+                {controlDevices.map((dev) => {
+                  const isExcluded = excluded.has(dev.id);
+                  const name = dev.name || dev.id;
+                  return (
+                    <li key={dev.id} className="flex items-center justify-between gap-4 text-[12.5px]">
+                      <span className="truncate">{name}{isExcluded ? " (excluded)" : ""}</span>
+                      <MicroButton
+                        type="button"
+                        variant="outline"
+                        aria-pressed={isExcluded}
+                        aria-label={`${isExcluded ? "Allow" : "Exclude"} agent control for ${name}`}
+                        disabled={saving}
+                        onClick={() => toggleExcluded(dev.id)}
+                      >
+                        {isExcluded ? "Allow" : "Exclude"}
+                      </MicroButton>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        ) : null}
+        <div className="bg-card/30 px-4 py-2.5">
+          <button
+            type="button"
+            aria-expanded={auditOpen}
+            aria-controls="agent-control-audit-list"
+            className="flex w-full items-center gap-1.5 text-left text-[12px] font-medium text-muted-foreground hover:text-foreground"
+            onClick={() => setAuditOpen((open) => !open)}
+          >
+            {auditOpen ? <ChevronDown className="size-3.5" aria-hidden="true" /> : <ChevronRight className="size-3.5" aria-hidden="true" />}
+            <span>Recent activity{auditCount > 0 ? ` (${auditCount})` : ""}</span>
+          </button>
+          {auditOpen ? (
+            <div id="agent-control-audit-list" className="mt-2">
+              {settings.audit.length === 0 ? (
+                <p className="text-[12px] text-muted-foreground">No agent control activity yet.</p>
+              ) : (
+                <ol aria-label="Agent control audit" className="max-h-64 space-y-1 overflow-y-auto">
+                  {settings.audit.slice(0, 50).map((record, index) => (
+                    <li key={`${record.atMs}-${index}`} className="font-mono text-[12px] text-muted-foreground">
+                      {new Date(record.atMs).toLocaleString()} {record.deviceId} {record.op}
+                      {record.sessionId ? ` ${record.sessionId}` : ""} {record.code}
+                      {record.text ? ` "${record.text}"` : ""}
+                    </li>
+                  ))}
+                </ol>
+              )}
+            </div>
+          ) : null}
         </div>
-        <div className="space-y-1 py-3">
-          <div className="text-[14px] font-medium text-foreground">Recent activity</div>
-          {settings.audit.length === 0 ? (
-            <p className="text-[13px] text-muted-foreground">No agent control activity yet.</p>
-          ) : (
-            <ol aria-label="Agent control audit" className="max-h-64 space-y-1 overflow-y-auto">
-              {settings.audit.slice(0, 50).map((record, index) => (
-                <li key={`${record.atMs}-${index}`} className="font-mono text-[13px] text-muted-foreground">
-                  {new Date(record.atMs).toLocaleString()} {record.deviceId} {record.op}
-                  {record.sessionId ? ` ${record.sessionId}` : ""} {record.code}
-                  {record.text ? ` "${record.text}"` : ""}
-                </li>
-              ))}
-            </ol>
-          )}
-        </div>
-      </Card>
+      </SettingsGroup>
     </section>
   );
 }
@@ -209,14 +239,42 @@ function GatewayReadiness({ status }: { readonly status: RemoteGatewayStatus }) 
       return unreachable;
     }
   }
-  return <Badge variant="secondary" role="status" className={`mb-4 text-[12px] ${ready ? "text-status-success" : "text-status-warning"}`}>{label}</Badge>;
+  return (
+    <Badge
+      variant="outline"
+      role="status"
+      className={`gap-1.5 rounded-full px-2 py-0.5 text-[12px] font-medium ${
+        ready
+          ? "border-status-success-border/40 bg-status-success-container text-status-success"
+          : "border-status-warning-border/40 bg-status-warning-container text-status-warning"
+      }`}
+    >
+      <span aria-hidden="true" className={`size-1.5 rounded-full ${ready ? "bg-status-success" : "bg-status-warning"}`} />
+      {label}
+    </Badge>
+  );
 }
 
-/** hideTitle: the embedding container already shows the "Access to This Machine" title. */
-export function RemoteAccessSection({ detailsOnly = false, hideTitle = false }: {
+export interface RemoteAccessSectionProps {
+  /** Legacy diagnostics-only mode; renders AccessFactsCard and gateway warnings only. */
   detailsOnly?: boolean;
+  /** Which slice of incoming access settings to render. */
+  view?: "this-machine" | "advanced";
+  /** Omit the page-level SettingsHeading when embedded inside Remote > This machine. */
   hideTitle?: boolean;
-} = {}) {
+  /** Navigates to the Advanced tab when the user clicks "Change in Advanced". */
+  onOpenAdvanced?: () => void;
+  /** Optional slot rendered between Terminal access and Authorized Devices (e.g. Remote Desktop host). */
+  desktopHostSlot?: ReactNode;
+}
+
+export function RemoteAccessSection({
+  detailsOnly = false,
+  view = "this-machine",
+  hideTitle = false,
+  onOpenAdvanced,
+  desktopHostSlot,
+}: RemoteAccessSectionProps = {}) {
   const { status, devices, loading, appliedRelayUrl, statusError, devicesError, autoTrust, autoTrustBusy } = useRemoteAccessState();
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [roleBusyId, setRoleBusyId] = useState<string | null>(null);
@@ -265,6 +323,14 @@ export function RemoteAccessSection({ detailsOnly = false, hideTitle = false }: 
     }
   };
 
+  const handleRouteChange = (route: "relay" | "localNetwork") => {
+    if (route === "relay") {
+      void handleApplyRelay(phoneRelay(appliedRelayUrl).url);
+    } else {
+      void handleSwitchToLocal();
+    }
+  };
+
   const handleRoleChange = async (dev: DeviceInfo, permission: DevicePermission) => {
     if (dev.permission === permission) return;
     setActionError(null);
@@ -291,42 +357,149 @@ export function RemoteAccessSection({ detailsOnly = false, hideTitle = false }: 
     }
   };
 
-  if (detailsOnly) return <section aria-label="Gateway diagnostics" className="space-y-2 text-sm">
-    {statusError ? <p role="alert">Gateway status unavailable. <Button variant="outline" size="sm" onClick={() => void refreshStatus()}>Retry</Button></p> : null}
-    <AccessFactsCard status={status} statusError={statusError} />
-    {status?.gateStatus && typeof status.gateStatus === "object" && "insecureLanGated" in status.gateStatus ? (
-      <p data-testid="gateway-gate-warning" role="note">
-        Direct LAN access is gated: {status.gateStatus.insecureLanGated.reason}. Only loopback and trusted-overlay connections are accepted.
-      </p>
-    ) : null}
-    {status && (status.relayUrl ? status.relayUrl !== DEFAULT_RELAY_ORIGIN : status.mode !== "off") ? <p data-testid="legacy-gateway">Legacy configuration. The existing connection is preserved; no automatic migration is performed.</p> : null}
-  </section>;
+  const diagnosticsBlock = (
+    <section aria-label="Gateway diagnostics" className="space-y-3">
+      {statusError ? (
+        <p role="alert" className="text-[12.5px] text-destructive">
+          Gateway status unavailable.{" "}
+          <Button variant="outline" size="sm" onClick={() => void refreshStatus()}>Retry</Button>
+        </p>
+      ) : null}
+      <AccessFactsCard status={status} statusError={statusError} />
+      {status?.gateStatus && typeof status.gateStatus === "object" && "insecureLanGated" in status.gateStatus ? (
+        <p data-testid="gateway-gate-warning" role="note" className="px-1 text-[12px] text-muted-foreground">
+          Direct LAN access is gated: {status.gateStatus.insecureLanGated.reason}. Only loopback and trusted-overlay connections are accepted.
+        </p>
+      ) : null}
+      {status && (status.relayUrl ? status.relayUrl !== DEFAULT_RELAY_ORIGIN : status.mode !== "off") ? (
+        <p data-testid="legacy-gateway" className="px-1 text-[12px] text-muted-foreground">
+          Legacy configuration. The existing connection is preserved; no automatic migration is performed.
+        </p>
+      ) : null}
+    </section>
+  );
+
+  if (detailsOnly) return diagnosticsBlock;
+
+  if (view === "advanced") {
+    return (
+      <section aria-label="Relay and trust settings" className="space-y-7">
+        {actionError ? (
+          <Alert
+            variant="destructive"
+            className="flex items-start gap-2 rounded-md border border-destructive/20 bg-destructive/10 p-2.5 text-[12px] text-destructive [&>svg]:static [&>svg~*]:pl-0"
+          >
+            <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+            <AlertDescription className="text-[12px] leading-normal">{actionError}</AlertDescription>
+          </Alert>
+        ) : null}
+
+        <SettingsGroup
+          title="Relay & trust"
+          description="Only change these if you run your own relay or restrict automatic direct peer trust."
+        >
+          <SettingField
+            label="Relay / Signaling Server URL"
+            htmlFor="remote-relay-url"
+            description="Use an HTTPS URL for your own relay. Account server settings live under Account."
+          >
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <Input
+                id="remote-relay-url"
+                type="url"
+                aria-label="Relay / Signaling Server URL"
+                placeholder={DEFAULT_RELAY_PLACEHOLDER}
+                value={relayUrl}
+                onChange={(e) => { setRelayUrlDirty(true); setRelayUrl(e.target.value); }}
+                className="h-8 w-full max-w-80 font-mono text-[12.5px]"
+              />
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={loading || statusError || !status || !relayUrl.trim() || (status.mode === "relay" && relayUrl.trim() === appliedRelayUrl)}
+                onClick={() => void handleApplyRelay(relayUrl)}
+              >
+                Apply relay URL
+              </Button>
+              {status?.mode === "relay" ? (
+                <Button type="button" variant="outline" size="sm" disabled={loading || statusError} onClick={() => void handleSwitchToLocal()}>
+                  Use local network
+                </Button>
+              ) : null}
+            </div>
+          </SettingField>
+
+          {autoTrust ? (
+            <SettingRow
+              label="Automatic direct trust"
+              description={
+                <>
+                  <span data-testid="auto-trust-state">
+                    {autoTrust.enabled
+                      ? "On: machines attested by your account are trusted for direct connections automatically."
+                      : autoTrust.disabledByEnv
+                        ? "Off: disabled by FERRYX_DIRECT_AUTO_TRUST on this machine."
+                        : "Off: only manually trusted machines may connect directly."}
+                  </span>
+                  <span className="mt-1 block break-all font-mono" data-testid="pinned-account-key">
+                    Pinned account key: {autoTrust.pinnedAccountKey ?? "None"}
+                  </span>
+                </>
+              }
+            >
+              <Switch
+                id="remote-auto-trust"
+                aria-label="Automatic direct trust"
+                checked={!autoTrust.disabledByEnv && !autoTrust.disabledBySetting}
+                disabled={autoTrust.disabledByEnv || autoTrustBusy}
+                onCheckedChange={(checked) => void handleAutoTrustToggle(checked)}
+              />
+            </SettingRow>
+          ) : null}
+        </SettingsGroup>
+
+        {diagnosticsBlock}
+      </section>
+    );
+  }
+
+  const customRelayActive = Boolean(
+    status?.enabled && status.mode === "relay" && appliedRelayUrl && appliedRelayUrl !== DEFAULT_RELAY_ORIGIN,
+  );
+  const currentRoute: "relay" | "localNetwork" = status?.mode === "relay" ? "relay" : "localNetwork";
 
   return (
     <section aria-labelledby="settings-remote-heading" aria-label="Access to This Machine">
-      {hideTitle ? (
-        <p className="mb-4 mt-2 text-[13px] text-muted-foreground">{ACCESS_DESCRIPTION}</p>
-      ) : (
+      {!hideTitle ? (
         <SettingsHeading icon={<Radio />} title="Access to This Machine" description={ACCESS_DESCRIPTION} />
-      )}
+      ) : null}
       <h2 id="settings-remote-heading" className="sr-only">
         Remote Access
       </h2>
-      {statusError ? <p role="alert">Gateway status unavailable. <Button variant="outline" size="sm" onClick={() => void refreshStatus()}>Retry</Button></p> : null}
+
+      {statusError ? (
+        <p role="alert" className="mb-4 text-[12.5px] text-destructive">
+          Gateway status unavailable.{" "}
+          <Button variant="outline" size="sm" onClick={() => void refreshStatus()}>Retry</Button>
+        </p>
+      ) : null}
+
       {actionError ? (
         <Alert
           variant="destructive"
-          className="mb-4 flex items-start gap-2 rounded-md border border-destructive/20 bg-destructive/10 p-2.5 text-[13px] text-destructive [&>svg]:static [&>svg~*]:pl-0"
+          className="mb-4 flex items-start gap-2 rounded-md border border-destructive/20 bg-destructive/10 p-2.5 text-[12px] text-destructive [&>svg]:static [&>svg~*]:pl-0"
         >
           <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
-          <AlertDescription className="text-[13px] leading-normal">{actionError}</AlertDescription>
+          <AlertDescription className="text-[12px] leading-normal">{actionError}</AlertDescription>
         </Alert>
       ) : null}
-      {status?.enabled ? (
-        <GatewayReadiness status={status} />
-      ) : null}
-      <AccessFactsCard status={status} statusError={statusError} />
-      <div className="border-y border-border">
+
+      <SettingsGroup
+        title="Terminal & mobile access"
+        description={ACCESS_DESCRIPTION}
+        action={status?.enabled ? <GatewayReadiness status={status} /> : null}
+      >
         <SettingRow
           label="Allow remote access"
           description="Serve live terminal sessions to paired devices. Authorized devices reconnect automatically while this stays on."
@@ -340,149 +513,131 @@ export function RemoteAccessSection({ detailsOnly = false, hideTitle = false }: 
           />
         </SettingRow>
 
-        <div className="flex flex-col gap-2 border-b border-border/40 py-3 last:border-0 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
-          <div className="max-w-[480px] space-y-0.5">
-            <div className="text-[14px] font-medium text-foreground">Relay / Signaling Server URL</div>
-            <p className="text-[13px] text-muted-foreground">
-              Use an HTTPS URL for your own relay. Apply it to this machine; sign in to the same account origin separately to find its machines.
-            </p>
-          </div>
-          <div className="flex min-w-0 flex-wrap items-center gap-2 sm:shrink-0">
-            <Input
-              type="url"
-              aria-label="Relay / Signaling Server URL"
-              placeholder={DEFAULT_RELAY_PLACEHOLDER}
-              value={relayUrl}
-              onChange={(e) => { setRelayUrlDirty(true); setRelayUrl(e.target.value); }}
-              className="h-8 w-full max-w-64 rounded-md px-2 text-[13px] sm:w-64"
-            />
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={loading || statusError || !status || !relayUrl.trim() || (status.mode === "relay" && relayUrl.trim() === appliedRelayUrl)}
-              onClick={() => void handleApplyRelay(relayUrl)}
-            >
-              Apply relay URL
-            </Button>
-            {status?.mode === "relay" ? (
-              <Button type="button" variant="outline" size="sm" disabled={loading || statusError} onClick={() => void handleSwitchToLocal()}>
-                Use local network
-              </Button>
-            ) : null}
-          </div>
-        </div>
-
-        {autoTrust ? (
+        {status?.enabled ? (
           <SettingRow
-            label="Automatic direct trust"
+            label="Connection route"
             description={
-              <>
-                <span data-testid="auto-trust-state">
-                  {autoTrust.enabled
-                    ? "On: machines attested by your account are trusted for direct connections automatically."
-                    : autoTrust.disabledByEnv
-                      ? "Off: disabled by FERRYX_DIRECT_AUTO_TRUST on this machine."
-                      : "Off: only manually trusted machines may connect directly."}
-                </span>
-                <span className="mt-1 block break-all font-mono" data-testid="pinned-account-key">
-                  Pinned account key: {autoTrust.pinnedAccountKey ?? "None"}
-                </span>
-              </>
+              currentRoute === "relay"
+                ? "Reachable from anywhere through the encrypted relay."
+                : "Only devices on your local network or Tailscale can connect."
             }
           >
-            <Switch
-              id="remote-auto-trust"
-              aria-label="Automatic direct trust"
-              checked={!autoTrust.disabledByEnv && !autoTrust.disabledBySetting}
-              disabled={autoTrust.disabledByEnv || autoTrustBusy}
-              onCheckedChange={(checked) => void handleAutoTrustToggle(checked)}
+            <SegmentedControl<"relay" | "localNetwork">
+              label="Connection route"
+              value={currentRoute}
+              options={ROUTE_OPTIONS}
+              disabled={loading || statusError}
+              onChange={handleRouteChange}
+              className="w-52"
             />
           </SettingRow>
         ) : null}
-      </div>
 
-      <div className="mt-8 space-y-3">
-        <h3 className="text-[15px] font-semibold leading-5 tracking-[-0.01em]">Authorized Devices</h3>
-        {status?.enabled && status.mode !== "relay" ? (
-          <PhoneRelayNotice
-            relayUrl={appliedRelayUrl}
-            disabled={loading || statusError}
-            onSwitch={() => void handleApplyRelay(phoneRelay(appliedRelayUrl).url)}
-          />
-        ) : status ? (
-          <p data-testid="phone-sign-in-hint" className="text-[13px] text-muted-foreground">
-            To add a phone, {status.enabled ? "" : "turn on remote access, then "}open the Ferryx app on it and sign in with the same email as on this computer.
-          </p>
+        {customRelayActive ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/50 bg-card/30 px-4 py-2.5 text-[12px] text-muted-foreground">
+            <span>
+              Using custom relay <span className="font-mono text-foreground">{appliedRelayUrl}</span>
+            </span>
+            {onOpenAdvanced ? (
+              <MicroButton type="button" variant="ghost" onClick={onOpenAdvanced}>
+                Change in Advanced
+              </MicroButton>
+            ) : null}
+          </div>
         ) : null}
-        {devicesError ? <p role="alert">Authorized devices unavailable. <Button variant="outline" size="sm" onClick={() => void refreshStatus()}>Retry</Button></p> : null}
-        <Card className="divide-y divide-border rounded-lg border border-border bg-card shadow-none">
-          {devices.length === 0 ? (
-            <div className="p-4 text-center text-[13px] text-muted-foreground">No paired devices.</div>
-          ) : (
-            devices.map((dev) => (
-              <div key={dev.id} className="flex items-center justify-between gap-4 p-3">
-                <div className="min-w-0 space-y-0.5">
-                  <div className="flex items-center gap-2">
-                    <span className="text-[14px] font-medium text-foreground">{dev.name || dev.id}</span>
-                    <Badge
-                      variant="secondary"
-                      data-testid="device-access-scope"
-                      data-scope={dev.accessScope ?? "mirror"}
-                      className="rounded bg-muted px-1.5 py-0.5 text-[13px] text-muted-foreground shadow-none"
-                    >
-                      {dev.accessScope === "machine" ? "Paired machine" : "Mirror"}
-                    </Badge>
+      </SettingsGroup>
+
+      {desktopHostSlot ? <div className="mb-7">{desktopHostSlot}</div> : null}
+
+      <SettingsGroup title="Authorized Devices" bare>
+        <div className="space-y-3">
+          {status?.enabled && status.mode !== "relay" ? (
+            <PhoneRelayNotice
+              relayUrl={appliedRelayUrl}
+              disabled={loading || statusError}
+              onSwitch={() => void handleApplyRelay(phoneRelay(appliedRelayUrl).url)}
+            />
+          ) : status ? (
+            <p data-testid="phone-sign-in-hint" className="px-1 text-[12px] text-muted-foreground">
+              To add a phone, {status.enabled ? "" : "turn on remote access, then "}open the Ferryx app on it and sign in with the same email as on this computer.
+            </p>
+          ) : null}
+          {devicesError ? (
+            <p role="alert" className="text-[12.5px] text-destructive">
+              Authorized devices unavailable.{" "}
+              <Button variant="outline" size="sm" onClick={() => void refreshStatus()}>Retry</Button>
+            </p>
+          ) : null}
+          <div className="divide-y divide-border/50 rounded-[10px] border border-border bg-panel">
+            {devices.length === 0 ? (
+              <div className="p-4 text-center text-[12.5px] text-muted-foreground">No paired devices.</div>
+            ) : (
+              devices.map((dev) => (
+                <div key={dev.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[13px] font-medium text-foreground">{dev.name || dev.id}</span>
+                      <Badge
+                        variant="secondary"
+                        data-testid="device-access-scope"
+                        data-scope={dev.accessScope ?? "mirror"}
+                        className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground shadow-none"
+                      >
+                        {dev.accessScope === "machine" ? "Paired machine" : "Mirror"}
+                      </Badge>
+                    </div>
+                    <div className="text-[12px] text-muted-foreground">
+                      {dev.lastSeenAt ? `Last active ${new Date(dev.lastSeenAt).toLocaleString()}` : `Device ID: ${dev.id}`}
+                    </div>
                   </div>
-                  <div className="text-[13px] text-muted-foreground">
-                    {dev.lastSeenAt ? `Last active ${new Date(dev.lastSeenAt).toLocaleString()}` : `Device ID: ${dev.id}`}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <SegmentedControl<DevicePermission>
+                      label={`Role for ${dev.name || dev.id}`}
+                      value={dev.permission}
+                      options={ROLE_OPTIONS.map((option) => ({ ...option, ariaLabel: `${option.label} for ${dev.name || dev.id}` }))}
+                      onChange={(permission) => void handleRoleChange(dev, permission)}
+                      disabled={roleBusyId === dev.id || dev.accessScope === "machine"}
+                      className="w-44"
+                    />
+                    {confirmRevokeId === dev.id ? (
+                      <div className="flex items-center gap-1.5">
+                        <MicroButton
+                          type="button"
+                          variant="destructive"
+                          aria-label={`Confirm revoke ${dev.name || dev.id}`}
+                          onClick={() => void handleRevoke(dev.id)}
+                          className="font-medium"
+                        >
+                          Confirm Revoke
+                        </MicroButton>
+                        <MicroButton
+                          type="button"
+                          variant="outline"
+                          onClick={() => setConfirmRevokeId(null)}
+                          className="text-muted-foreground hover:bg-accent"
+                        >
+                          Cancel
+                        </MicroButton>
+                      </div>
+                    ) : (
+                      <MicroButton
+                        type="button"
+                        variant="ghost"
+                        aria-label={`Revoke device ${dev.name || dev.id}`}
+                        onClick={() => setConfirmRevokeId(dev.id)}
+                        className="gap-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                      >
+                        <Trash2 className="size-3" />
+                        Revoke
+                      </MicroButton>
+                    )}
                   </div>
-                  <SegmentedControl<DevicePermission>
-                    label={`Role for ${dev.name || dev.id}`}
-                    value={dev.permission}
-                    options={ROLE_OPTIONS.map((option) => ({ ...option, ariaLabel: `${option.label} for ${dev.name || dev.id}` }))}
-                    onChange={(permission) => void handleRoleChange(dev, permission)}
-                    disabled={roleBusyId === dev.id || dev.accessScope === "machine"}
-                    className="mt-1 max-w-56"
-                  />
                 </div>
-                {confirmRevokeId === dev.id ? (
-                  <div className="flex items-center gap-1.5">
-                    <MicroButton
-                      type="button"
-                      variant="destructive"
-                      aria-label={`Confirm revoke ${dev.name || dev.id}`}
-                      onClick={() => void handleRevoke(dev.id)}
-                      className="font-medium"
-                    >
-                      Confirm Revoke
-                    </MicroButton>
-                    <MicroButton
-                      type="button"
-                      variant="outline"
-                      onClick={() => setConfirmRevokeId(null)}
-                      className="text-muted-foreground hover:bg-accent"
-                    >
-                      Cancel
-                    </MicroButton>
-                  </div>
-                ) : (
-                  <MicroButton
-                    type="button"
-                    variant="outline"
-                    aria-label={`Revoke device ${dev.name || dev.id}`}
-                    onClick={() => setConfirmRevokeId(dev.id)}
-                    className="gap-1 text-muted-foreground hover:bg-accent hover:text-destructive"
-                  >
-                    <Trash2 className="size-3" />
-                    Revoke
-                  </MicroButton>
-                )}
-              </div>
-            ))
-          )}
-        </Card>
-      </div>
+              ))
+            )}
+          </div>
+        </div>
+      </SettingsGroup>
 
       <AgentControlCard devices={devices} />
     </section>

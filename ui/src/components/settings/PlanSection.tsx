@@ -132,7 +132,7 @@ function errorText(error: BillingApiError): string {
     return "This account server has no billing configured. Contact the operator.";
   }
   if (error.code === "UNAUTHORIZED" || error.status === 401) {
-    return "Your account session expired. Sign in again in Remote settings, then retry.";
+    return "Your account session expired. Sign in again in Account settings, then retry.";
   }
   return error.message;
 }
