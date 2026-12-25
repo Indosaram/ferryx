@@ -947,20 +947,19 @@ pub(super) async fn spawn_generation(
                 home_dir(),
             )),
         ));
-        // The owner's agent memory (~/.omo/memory) is read on every Ready and hourly while
-        // Ready, as this generation's task.
-        let (engine, pool) = (runtime.clone(), launch.hub.pool.clone());
-        let pass_bot = bot.clone();
-        tasks.push(ferryx_foundation::task::spawn(
-            ferryx_hub::running_bot::carry(async move {
-                omo_memory::on_ready_and_hourly(engine.subscribe_health(), move || {
-                let (engine, pool, bot) = (engine.clone(), pool.clone(), pass_bot.clone());
-                async move { omo_memory::pass_if_wanted(&engine, &pool, home_dir(), &bot).await }
+    }
+    // Owner memory is kept up as this generation's task, whatever core runs: the retired
+    // engine's memory is imported once, the agent-memory mirror and the digest run hourly.
+    let (pool, pass_bot) = (launch.hub.pool.clone(), bot.clone());
+    tasks.push(ferryx_foundation::task::spawn(
+        ferryx_hub::running_bot::carry(async move {
+            omo_memory::hourly(move || {
+                let (pool, bot) = (pool.clone(), pass_bot.clone());
+                async move { omo_memory::pass_if_wanted(&pool, home_dir(), &bot).await }
             })
             .await;
-            }),
-        ));
-    }
+        }),
+    ));
     // The cron scheduler and sockets run outside the generation, on every lease role
     // (`cron::start_cron`).
     #[cfg(feature = "hub-slack")]

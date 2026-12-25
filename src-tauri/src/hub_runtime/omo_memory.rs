@@ -12,14 +12,12 @@
 //! - notes and reference files (`notes/**`, `reference/**`) are never sent to the engine: they
 //!   are indexed for retrieval ([`ferryx_hub::supervisor::reference_docs`]).
 //!
-//! A pass runs on every engine transition to Ready and hourly while the generation runs, only
-//! when an owner exists. The mirror runs when the owner turned memory import on; the same pass
+//! A pass runs at start and hourly while the generation runs, only when an owner exists. The mirror runs when the owner turned memory import on; the same pass
 //! then lets the owner-memory digest learn the queued owner messages when one is due
 //! ([`owner_memory::digest_if_due`]: nothing queued or not due makes no engine call).
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ferryx_hub::meta::mhc_supervisor::{HealthState, SupervisorHealth};
 use ferryx_hub::supervisor::memory_import::{self, ImportReport};
 use ferryx_hub::supervisor::owner_memory::{self, MemoryKind, MirrorFile, MirrorReport};
 use ferryx_hub::supervisor::reference_docs::{self, IndexReport, ReferenceDoc};
@@ -36,7 +34,7 @@ const INDEX_BODY_BYTES: usize = 2 * 1024;
 /// Directory names never entered.
 const SKIPPED_DIRS: [&str; 3] = [".git", "transient-runs", "runtime"];
 
-/// Time between passes while the engine stays Ready.
+/// Time between passes.
 const PASS_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// Paragraphs mirrored of one core file, and characters kept of one paragraph.
@@ -48,6 +46,8 @@ const MAX_PARAGRAPH_CHARS: usize = 2000;
 struct Scan {
     files: Vec<MirrorFile>,
     docs: Vec<ReferenceDoc>,
+    /// Paragraphs of the reference files, for the one-time engine import.
+    notes: Vec<MirrorFile>,
     /// Core files read, before identical contents were merged.
     core_files: usize,
 }
@@ -315,6 +315,14 @@ fn scan_for(home: &Path, scope: &OmoMemoryScope) -> Scan {
                         "{shown}\n{description}\n{}",
                         head(body, INDEX_BODY_BYTES)
                     ));
+                    let paragraphs = core_paragraphs(body);
+                    if !paragraphs.is_empty() {
+                        scan.notes.push(MirrorFile {
+                            path: shown.clone(),
+                            kind: MemoryKind::Fact,
+                            paragraphs,
+                        });
+                    }
                     scan.docs.push(ReferenceDoc {
                         path: shown,
                         agent: agent_name.clone(),
@@ -417,10 +425,9 @@ async fn resolve_scope(
     }
 }
 
-/// Runs a pass when an owner exists: the agent-memory mirror when memory import is on, then the
-/// owner-memory digest when one is due.
+/// Runs a pass when an owner exists: the one-time import of the retired engine's memory, the
+/// agent-memory mirror when memory import is on, then the owner-memory digest when one is due.
 pub(crate) async fn pass_if_wanted(
-    engine: &ferryx_hub::meta::mhc_supervisor::MhcSupervisor,
     pool: &ferryx_hub::goals::SqlitePool,
     home: PathBuf,
     launched: &ferryx_hub::supervisor_home::SupervisorId,
@@ -441,6 +448,11 @@ pub(crate) async fn pass_if_wanted(
     if status.owner.is_none() {
         return;
     }
+    match import_engine_memory(pool, home.clone(), scope.bot.clone()).await {
+        Ok(Some(rows)) => tracing::info!(rows, "the retired engine's memory was imported"),
+        Ok(None) => {}
+        Err(error) => tracing::warn!(code = error.code(), "engine memory import failed"),
+    }
     if status.memory_import.enabled {
         match seed_omo_memory_for(pool, home, scope).await {
             Ok(report) => tracing::debug!(
@@ -452,7 +464,12 @@ pub(crate) async fn pass_if_wanted(
             Err(error) => tracing::warn!(code = error.code(), "agent memory pass failed"),
         }
     }
-    match owner_memory::digest_now(pool, engine).await {
+    // Without a core the queued messages wait; an attempt would only spend the day's turns.
+    if ferryx_hub::supervisor::core_agent::installed().is_none() {
+        return;
+    }
+    let memory = ferryx_hub::supervisor::memory::HubMemory::new(pool.clone());
+    match owner_memory::digest_now(pool, &memory).await {
         Ok(report) if report.ran => tracing::info!(
             items = report.items,
             stored = report.stored,
@@ -464,38 +481,35 @@ pub(crate) async fn pass_if_wanted(
     }
 }
 
-/// Runs `pass` on every transition of `health` to Ready and every [`PASS_INTERVAL`] while it
-/// stays Ready. Returns when the channel closes (the generation ended).
-pub(crate) async fn on_ready_and_hourly<F, Fut>(
-    mut health: tokio::sync::watch::Receiver<SupervisorHealth>,
-    mut pass: F,
-) where
+/// Takes over what the retired engine kept in its own memory identity, once. Its files are only
+/// read.
+async fn import_engine_memory(
+    pool: &ferryx_hub::goals::SqlitePool,
+    home: PathBuf,
+    bot: SupervisorId,
+) -> Result<Option<usize>, SupervisorError> {
+    let scope = OmoMemoryScope::for_bot(bot, false);
+    let scan = ferryx_foundation::blocking::run_blocking(move || Ok(scan_for(&home, &scope)))
+        .await
+        .map_err(|error| {
+            SupervisorError::Invalid(format!("reading the engine memory failed: {error}"))
+        })?;
+    let mut files = scan.files;
+    files.extend(scan.notes);
+    owner_memory::import_engine_memory(pool, &files).await
+}
+
+/// Runs `pass` now and every [`PASS_INTERVAL`] after it, until the generation ends the task.
+pub(crate) async fn hourly<F, Fut>(mut pass: F)
+where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    let mut was_ready = false;
-    let mut hourly = tokio::time::interval(PASS_INTERVAL);
-    hourly.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    hourly.tick().await;
+    let mut due = tokio::time::interval(PASS_INTERVAL);
+    due.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        let ready = health.borrow_and_update().state == HealthState::Ready;
-        if ready && !was_ready {
-            pass().await;
-            hourly.reset();
-        }
-        was_ready = ready;
-        tokio::select! {
-            changed = health.changed() => {
-                if changed.is_err() {
-                    return;
-                }
-            }
-            _ = hourly.tick() => {
-                if was_ready {
-                    pass().await;
-                }
-            }
-        }
+        due.tick().await;
+        pass().await;
     }
 }
 
@@ -767,68 +781,39 @@ mod tests {
         );
     }
 
-    fn health(state: HealthState) -> SupervisorHealth {
-        SupervisorHealth {
-            state,
-            generation: 1,
-            pid: None,
-            capabilities: Vec::new(),
-            server_version: None,
-            fault: None,
-            detail: None,
-            queued_decisions: 0,
-        }
-    }
-
-    /// A pass runs on every transition to Ready and once per interval while Ready, never while
-    /// not Ready, and the loop ends with its channel.
-    #[tokio::test(start_paused = true)]
-    async fn passes_run_on_every_ready_and_hourly_while_ready() {
-        let (sender, receiver) = tokio::sync::watch::channel(health(HealthState::Stopped));
-        let (pass_tx, mut pass_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-        let task = tokio::spawn(on_ready_and_hourly(receiver, move || {
-            let pass_tx = pass_tx.clone();
-            async move {
-                let _ = pass_tx.send(());
-            }
-        }));
-        let next = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<()>| rx.try_recv().is_ok();
-        tokio::task::yield_now().await;
-        assert!(!next(&mut pass_rx), "no pass before Ready");
-
-        let bound = PASS_INTERVAL * 2;
-        sender.send(health(HealthState::Ready)).unwrap();
-        tokio::time::timeout(bound, pass_rx.recv())
-            .await
-            .expect("a pass on Ready")
-            .unwrap();
-        let started = tokio::time::Instant::now();
-        tokio::time::timeout(bound, pass_rx.recv())
-            .await
-            .expect("an hourly pass")
-            .unwrap();
-        assert_eq!(
-            started.elapsed(),
-            PASS_INTERVAL,
-            "the next pass waits one interval"
+    #[tokio::test]
+    async fn the_engine_memory_is_imported_once_and_its_files_stay() {
+        let home = tempfile::tempdir().unwrap();
+        let agents = home.path().join(".omo").join("memory").join("agents");
+        let bot = SupervisorId::default();
+        let repo = ferryx_hub::checkpoint::memory_agent_dir(
+            &agents,
+            &ferryx_hub::supervisor::memory_name_for(&bot),
+        )
+        .join("repo");
+        let human = "---\ndescription: Owner\n---\n# Owner\n\nKim reviews the mobile builds.\n";
+        write(&repo.join("system/human.md"), human);
+        write(
+            &repo.join("notes/build-host.md"),
+            "---\ndescription: Builds\n---\nmaho-mac only\n",
         );
+        let pool = store().await;
 
-        sender.send(health(HealthState::Exited)).unwrap();
-        tokio::task::yield_now().await;
-        tokio::time::advance(PASS_INTERVAL * 3).await;
-        tokio::task::yield_now().await;
-        assert!(!next(&mut pass_rx), "no pass while not Ready");
+        let first = import_engine_memory(&pool, home.path().to_path_buf(), bot.clone())
+            .await
+            .unwrap();
+        let again = import_engine_memory(&pool, home.path().to_path_buf(), bot)
+            .await
+            .unwrap();
+        // A later mirror pass with no files never removes what was imported.
+        owner_memory::mirror_agent_memory(&pool, &[]).await.unwrap();
 
-        sender.send(health(HealthState::Ready)).unwrap();
-        tokio::time::timeout(bound, pass_rx.recv())
-            .await
-            .expect("a pass on the next Ready")
-            .unwrap();
-        drop(sender);
-        tokio::time::timeout(Duration::from_secs(10), task)
-            .await
-            .expect("loop ends with its channel")
-            .unwrap();
+        assert_eq!((first, again), (Some(2), None));
+        assert_eq!(rows(&pool).await.len(), 2);
+        assert_eq!(
+            std::fs::read_to_string(repo.join("system/human.md")).unwrap(),
+            human
+        );
     }
 
     #[tokio::test]
