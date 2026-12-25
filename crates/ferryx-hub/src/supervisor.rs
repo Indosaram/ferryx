@@ -963,6 +963,7 @@ pub mod measurements;
 pub mod memory;
 pub mod memory_import;
 pub mod orchestration;
+pub mod orchestration_view;
 pub mod obligations;
 pub mod owner_memory;
 pub mod ownership;
