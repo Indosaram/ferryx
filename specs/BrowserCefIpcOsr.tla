@@ -16,9 +16,9 @@ VARIABLES
     inTabs,
     surfaceGen,
     frameSeq,
-    lastPresentedOk
+    presentedGen \* generation of the last accepted frame
 
-vars == <<inOpening, queuedNav, inTabs, surfaceGen, frameSeq, lastPresentedOk>>
+vars == <<inOpening, queuedNav, inTabs, surfaceGen, frameSeq, presentedGen>>
 
 Init ==
     /\ inOpening = FALSE
@@ -26,49 +26,47 @@ Init ==
     /\ inTabs = FALSE
     /\ surfaceGen = 0
     /\ frameSeq = 0
-    /\ lastPresentedOk = FALSE
+    /\ presentedGen = 0
 
 BeginOpening ==
     /\ ~inOpening
     /\ ~inTabs
     /\ inOpening' = TRUE
     /\ queuedNav' = FALSE
-    /\ UNCHANGED <<inTabs, surfaceGen, frameSeq, lastPresentedOk>>
+    /\ UNCHANGED <<inTabs, surfaceGen, frameSeq, presentedGen>>
 
 QueueNav ==
     /\ inOpening
     /\ queuedNav' = TRUE
-    /\ UNCHANGED <<inOpening, inTabs, surfaceGen, frameSeq, lastPresentedOk>>
+    /\ UNCHANGED <<inOpening, inTabs, surfaceGen, frameSeq, presentedGen>>
 
 FinishOpening ==
     /\ inOpening
     /\ inTabs' = TRUE
     /\ inOpening' = FALSE
     /\ queuedNav' = FALSE
-    /\ UNCHANGED <<surfaceGen, frameSeq, lastPresentedOk>>
+    /\ UNCHANGED <<surfaceGen, frameSeq, presentedGen>>
 
 AbandonOpening ==
     /\ inOpening
     /\ inOpening' = FALSE
     /\ queuedNav' = FALSE
-    /\ UNCHANGED <<inTabs, surfaceGen, frameSeq, lastPresentedOk>>
+    /\ UNCHANGED <<inTabs, surfaceGen, frameSeq, presentedGen>>
 
 SetOsrBuffer(g) ==
     /\ g \in 1..MaxGen
     /\ g > surfaceGen
     /\ surfaceGen' = g
-    /\ lastPresentedOk' = FALSE
-    /\ UNCHANGED <<inOpening, queuedNav, inTabs, frameSeq>>
+    /\ UNCHANGED <<inOpening, queuedNav, inTabs, frameSeq, presentedGen>>
 
 PresentOsrFrame(g) ==
     /\ g \in 1..MaxGen
     /\ frameSeq < 4
     /\ IF surfaceGen # 0 /\ g = surfaceGen THEN
            /\ frameSeq' = frameSeq + 1
-           /\ lastPresentedOk' = TRUE
+           /\ presentedGen' = g
        ELSE
-           /\ lastPresentedOk' = FALSE
-           /\ UNCHANGED frameSeq
+           UNCHANGED <<frameSeq, presentedGen>>
     /\ UNCHANGED <<inOpening, queuedNav, inTabs, surfaceGen>>
 
 Stutter == UNCHANGED vars
@@ -88,4 +86,6 @@ Spec == Init /\ [][Next]_vars
 OpeningAndTabsDisjoint == ~(inOpening /\ inTabs)
 QueuedNavOnlyWhenOpening == queuedNav => inOpening
 OsrSequenceMonotonic == [][frameSeq' >= frameSeq]_vars
+\* Judged per frame: a new buffer leaves the last frame's generation behind until its own first frame.
+FramesOnlyFromCurrentBuffer == [][frameSeq' # frameSeq => presentedGen' = surfaceGen]_vars
 ====

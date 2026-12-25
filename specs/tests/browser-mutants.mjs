@@ -29,3 +29,24 @@ checkMutants("BrowserTabManager", {
     "DropsAddress(url) == FALSE",
   ],
 });
+
+checkMutants("BrowserCefIpcOsr", {
+  other_generation_frame_accepted: [
+    "FramesOnlyFromCurrentBuffer",
+    "IF surfaceGen # 0 /\\ g = surfaceGen THEN",
+    "IF surfaceGen # 0 THEN",
+  ],
+  new_buffer_restarts_sequence: [
+    "OsrSequenceMonotonic",
+    "UNCHANGED <<inOpening, queuedNav, inTabs, frameSeq, presentedGen>>",
+    "frameSeq' = 0\n    /\\ UNCHANGED <<inOpening, queuedNav, inTabs, presentedGen>>",
+  ],
+});
+
+checkMutants("BrowserAgentPipe", {
+  replaced_presence_left_open: [
+    "AtMostOnePresence",
+    "(presences \\ {presenceCtrl}) \\cup {c}",
+    "presences \\cup {c}",
+  ],
+});
