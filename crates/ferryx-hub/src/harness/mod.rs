@@ -2456,7 +2456,7 @@ mod tests {
         assert_eq!(batch, ["run", "--model=m1", "--ask="]);
         assert!(on_stdin, "a batch shim reads the prompt from stdin");
         let (literal, _) = render_args(&args, "{model} {workspace}", Some("m1"), None, None, false);
-        assert_eq!(literal[1], "{model} {workspace}", "the prompt is not a template");
+        assert_eq!(literal[1], "{model} {workspace}");
         let (none, on_stdin) = render_args(&["-p".to_owned()], "x", None, None, None, false);
         assert_eq!(none, ["-p"]);
         assert!(on_stdin);
@@ -2907,12 +2907,7 @@ mod tests {
                 "hi",
                 "env= arg=ctx\n\nhi in=",
             ),
-            (
-                HarnessKind::OpenCode,
-                "-",
-                "hi",
-                "env= arg=- in=ctx\n\nhi",
-            ),
+            (HarnessKind::OpenCode, "-", "hi", "env= arg=- in=ctx\n\nhi"),
             (HarnessKind::Custom, "-", "hi", "env=ctx arg=- in=hi"),
             // A CLI command runs only as the whole prompt; a path is ordinary text.
             (
