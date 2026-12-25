@@ -153,6 +153,26 @@ describe("McpSection", () => {
     expect(alert.textContent).toContain("Could not copy to clipboard.");
   });
 
+  it("masks the token in every snippet until shown, and copies the full snippet", async () => {
+    const header = '"Authorization": "Bearer full-secret-token"';
+    mocks.getMcpStatus.mockResolvedValue(RUNNING_STATUS);
+    mocks.getMcpClientSnippets.mockResolvedValue({ ...SNIPPETS, claudeCode: header, codex: header, cursor: header });
+    render(<McpSection />);
+
+    const showToken = await screen.findByRole("button", { name: "Show token" });
+    for (const name of ["Codex", "Cursor", "Claude Code"]) {
+      fireEvent.click(screen.getByRole("tab", { name }));
+      expect(screen.getByTestId("mcp-snippet-code").textContent).not.toContain("full-secret-token");
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Copy snippet" }));
+    expect(mocks.copyTextToClipboard).toHaveBeenCalledWith(header);
+
+    fireEvent.click(showToken);
+    expect(screen.getByTestId("mcp-snippet-code").textContent).toBe(header);
+    fireEvent.click(screen.getByRole("button", { name: "Hide token" }));
+    expect(screen.getByTestId("mcp-snippet-code").textContent).not.toContain("full-secret-token");
+  });
+
   it("renders redacted audit log entries and clears them", async () => {
     render(<McpSection />);
 
