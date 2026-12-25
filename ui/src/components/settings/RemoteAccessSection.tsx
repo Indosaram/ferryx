@@ -71,28 +71,28 @@ function AccessFactsCard({ status, statusError }: {
       description="Current reachability and listener state reported by the local daemon."
     >
       {statusError || !status ? (
-        <p className="px-4 py-3 text-[12.5px] text-muted-foreground">Access facts unavailable.</p>
+        <p className="px-4 py-3 text-[13px] text-muted-foreground">Access facts unavailable.</p>
       ) : (
         <dl className="grid grid-cols-1 gap-x-6 gap-y-3 px-4 py-3.5 sm:grid-cols-2">
           <div data-testid="access-fact-reach" data-scope={scope ?? "off"}>
             <dt className="text-[12px] font-medium text-muted-foreground">Reachable from</dt>
-            <dd className="mt-0.5 text-[12.5px] text-foreground">
+            <dd className="mt-0.5 text-[13px] text-foreground">
               {scope ? REACH_LABELS[scope] : "nobody, remote access is off"}
             </dd>
           </div>
           <div data-testid="access-fact-listen">
             <dt className="text-[12px] font-medium text-muted-foreground">Listens on</dt>
-            <dd className="mt-0.5 font-mono text-[12.5px] text-foreground">
+            <dd className="mt-0.5 font-mono text-[13px] text-foreground">
               {status.enabled && status.boundAddress ? status.boundAddress : "not listening"}
             </dd>
           </div>
           <div data-testid="access-fact-exposure" data-exposed={String(Boolean(status.publicExposure))}>
             <dt className="text-[12px] font-medium text-muted-foreground">Public exposure</dt>
-            <dd className="mt-0.5 text-[12.5px] text-foreground">{exposureLabel(status)}</dd>
+            <dd className="mt-0.5 text-[13px] text-foreground">{exposureLabel(status)}</dd>
           </div>
           <div data-testid="access-fact-token" data-configured={String(Boolean(status.tokenConfigured))}>
             <dt className="text-[12px] font-medium text-muted-foreground">Machine token</dt>
-            <dd className="mt-0.5 text-[12.5px] text-foreground">
+            <dd className="mt-0.5 text-[13px] text-foreground">
               {status.tokenConfigured ? "set on this computer" : "not set"}
             </dd>
           </div>
@@ -157,7 +157,7 @@ function AgentControlCard({ devices }: { devices: DeviceInfo[] }) {
         {saveError ? <AlertText className="px-4 py-2">{saveError}</AlertText> : null}
         {settings.enabled || controlDevices.length > 0 ? (
           <div className="space-y-1.5 border-b border-border/50 px-4 py-3">
-            <div className="text-[12.5px] font-medium text-foreground">Excluded devices</div>
+            <div className="text-[13px] font-medium text-foreground">Excluded devices</div>
             {controlDevices.length === 0 ? (
               <p className="text-[12px] text-muted-foreground">No paired devices with a Control grant.</p>
             ) : (
@@ -166,7 +166,7 @@ function AgentControlCard({ devices }: { devices: DeviceInfo[] }) {
                   const isExcluded = excluded.has(dev.id);
                   const name = dev.name || dev.id;
                   return (
-                    <li key={dev.id} className="flex items-center justify-between gap-4 text-[12.5px]">
+                    <li key={dev.id} className="flex items-center justify-between gap-4 text-[13px]">
                       <span className="truncate">{name}{isExcluded ? " (excluded)" : ""}</span>
                       <MicroButton
                         type="button"
@@ -360,7 +360,7 @@ export function RemoteAccessSection({
   const diagnosticsBlock = (
     <section aria-label="Gateway diagnostics" className="space-y-3">
       {statusError ? (
-        <p role="alert" className="text-[12.5px] text-destructive">
+        <p role="alert" className="text-[13px] text-destructive">
           Gateway status unavailable.{" "}
           <Button variant="outline" size="sm" onClick={() => void refreshStatus()}>Retry</Button>
         </p>
@@ -411,7 +411,7 @@ export function RemoteAccessSection({
                 placeholder={DEFAULT_RELAY_PLACEHOLDER}
                 value={relayUrl}
                 onChange={(e) => { setRelayUrlDirty(true); setRelayUrl(e.target.value); }}
-                className="h-8 w-full max-w-80 font-mono text-[12.5px]"
+                className="h-8 w-full max-w-80 font-mono text-[13px]"
               />
               <Button
                 type="button"
@@ -479,7 +479,7 @@ export function RemoteAccessSection({
       </h2>
 
       {statusError ? (
-        <p role="alert" className="mb-4 text-[12.5px] text-destructive">
+        <p role="alert" className="mb-4 text-[13px] text-destructive">
           Gateway status unavailable.{" "}
           <Button variant="outline" size="sm" onClick={() => void refreshStatus()}>Retry</Button>
         </p>
@@ -563,14 +563,14 @@ export function RemoteAccessSection({
             </p>
           ) : null}
           {devicesError ? (
-            <p role="alert" className="text-[12.5px] text-destructive">
+            <p role="alert" className="text-[13px] text-destructive">
               Authorized devices unavailable.{" "}
               <Button variant="outline" size="sm" onClick={() => void refreshStatus()}>Retry</Button>
             </p>
           ) : null}
           <div className="divide-y divide-border/50 rounded-[10px] border border-border bg-panel">
             {devices.length === 0 ? (
-              <div className="p-4 text-center text-[12.5px] text-muted-foreground">No paired devices.</div>
+              <div className="p-4 text-center text-[13px] text-muted-foreground">No paired devices.</div>
             ) : (
               devices.map((dev) => (
                 <div key={dev.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
@@ -581,7 +581,7 @@ export function RemoteAccessSection({
                         variant="secondary"
                         data-testid="device-access-scope"
                         data-scope={dev.accessScope ?? "mirror"}
-                        className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground shadow-none"
+                        className="rounded bg-muted px-1.5 py-0.5 text-[12px] text-muted-foreground shadow-none"
                       >
                         {dev.accessScope === "machine" ? "Paired machine" : "Mirror"}
                       </Badge>

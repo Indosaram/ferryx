@@ -940,7 +940,7 @@ export function RemoteSection({
           <div className="space-y-7">
             {accountToken && pendingRequests.length > 0 ? (
               <section aria-label="Machines waiting for approval" className="space-y-2">
-                <h2 className="px-1 text-[12.5px] font-semibold text-foreground">Waiting for approval</h2>
+                <h2 className="px-1 text-[13px] font-semibold text-foreground">Waiting for approval</h2>
                 {pendingRequests.map((request) => (
                   <MachineApprovalCard
                     key={request.requestId}
