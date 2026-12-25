@@ -28,6 +28,10 @@ use crate::error::{HubError, Result};
 /// The `hub_meta` key of the owner's binary per harness id.
 pub const HARNESS_BINS_KEY: &str = "supervisor_harness_bins";
 
+/// A configured binary of this value is the agent runtime that ships with the hub, wherever this
+/// install put it.
+const BUNDLED_BIN: &str = "@bundled";
+
 /// The bun script every call goes through: `connect` with the configured binaries, one call.
 const LAUNCHER: &str = r#"const [scripts] = process.argv.slice(2);
 const { connect } = await import(`${scripts}/sdk.ts`);
@@ -70,10 +74,20 @@ pub struct FapHostConfig {
 impl FapHostConfig {
     /// The running install's configuration.
     pub async fn bundled(pool: &SqlitePool, hub_data_dir: &Path) -> Result<Self> {
-        let bins = load_bins(pool).await?;
-        // Both check files or start a login shell.
-        let (assets, search_path) = crate::running_bot::spawn_blocking(|| {
-            (fap_assets(), crate::child_env::init().clone())
+        let mut bins = load_bins(pool).await?;
+        // These check files or start a login shell.
+        let (assets, search_path, bins) = crate::running_bot::spawn_blocking(move || {
+            let bundled = crate::meta::supervisor::local_mhc_bin();
+            // Without a bundled runtime the entry is dropped and the driver locates one.
+            bins.retain(|_, bin| match (bin.as_str(), &bundled) {
+                (BUNDLED_BIN, Some(path)) => {
+                    bin.clone_from(path);
+                    true
+                }
+                (BUNDLED_BIN, None) => false,
+                _ => true,
+            });
+            (fap_assets(), crate::child_env::init().clone(), bins)
         })
         .await
         .map_err(|error| failure("HARNESS_HOST_FAILED", error.to_string()))?;
@@ -115,6 +129,11 @@ pub trait CoreHost: AgentHost {
         request: RunRequest,
         servers: &[McpServer],
     ) -> Result<mpsc::Receiver<RunEvent>>;
+
+    /// [`AgentHost::harnesses`] without the model lists, which cost a process per harness.
+    async fn listing(&self) -> Result<Vec<HarnessInfo>> {
+        self.harnesses().await
+    }
 }
 
 pub struct FapHost {
@@ -295,7 +314,7 @@ impl FapHost {
             return Err(failure("HARNESS_HOST_FAILED", "the event stream has no pipes"));
         };
         let (events, receiver) = mpsc::channel(64);
-        tokio::spawn(async move {
+        crate::running_bot::spawn(async move {
             // `child` is killed when this task ends; the turn itself goes on in its runner.
             let _child = child;
             if events.send(RunEvent::Started { thread }).await.is_err() {
@@ -342,16 +361,7 @@ impl FapHost {
 #[async_trait]
 impl AgentHost for FapHost {
     async fn harnesses(&self) -> Result<Vec<HarnessInfo>> {
-        if let Err(error) = self.assets() {
-            // Nothing can be listed without the host, so its absence is the one row.
-            return Ok(vec![HarnessInfo {
-                id: "fap".into(),
-                label: "FAP harnesses".into(),
-                unavailable_reason: Some(error.to_string()),
-                ..HarnessInfo::default()
-            }]);
-        }
-        let mut listed = parse_harnesses(&self.call("harnesses", json!({}), &[]).await?);
+        let mut listed = self.listing().await?;
         for info in listed.iter_mut().filter(|info| info.available) {
             info.models = self.models(&info.id).await;
         }
@@ -409,6 +419,21 @@ impl CoreHost for FapHost {
     ) -> Result<mpsc::Receiver<RunEvent>> {
         let (thread, turn) = self.start(&request, servers).await?;
         self.follow(thread, turn)
+    }
+
+    async fn listing(&self) -> Result<Vec<HarnessInfo>> {
+        if let Err(error) = self.assets() {
+            // Nothing can be listed without the host, so its absence is the one row.
+            return Ok(vec![HarnessInfo {
+                id: "fap".into(),
+                label: "FAP harnesses".into(),
+                unavailable_reason: Some(error.to_string()),
+                ..HarnessInfo::default()
+            }]);
+        }
+        Ok(parse_harnesses(
+            &self.call("harnesses", json!({}), &[]).await?,
+        ))
     }
 }
 

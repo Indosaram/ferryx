@@ -4,8 +4,9 @@
 //! conversation scope while the harness can resume; otherwise every turn starts a thread that is
 //! handed the hub's task records and the recent exchange, which the hub keeps. A core that cannot
 //! run is reported with its reason; only the owner's configured fallback takes its place.
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -14,13 +15,14 @@ use serde_json::Value;
 use sqlx::SqlitePool;
 use tokio::sync::mpsc;
 
-use super::fap_host::{CoreHost, McpServer};
-use super::orchestration::{RunEnd, RunEvent, RunRequest};
+use super::fap_host::{load_bins, save_bins, CoreHost, FapHost, FapHostConfig, McpServer};
+use super::orchestration::{AgentHost, RunEnd, RunEvent, RunRequest};
 use super::panel_contract::WorkSource;
 use super::work_list::SqliteWorkList;
 use super::SupervisorRuntime;
 use crate::error::{HubError, Result};
 use crate::meta::mhc_profile::ConversationScope;
+use crate::running_bot::BotSlot;
 
 /// The `hub_meta` key of [`CoreSettings`].
 pub const CORE_SETTINGS_KEY: &str = "supervisor_core";
@@ -281,7 +283,7 @@ impl AgentCore {
         }
         let info = self
             .host
-            .harnesses()
+            .listing()
             .await
             .map_err(Failure::before)?
             .into_iter()
@@ -504,7 +506,7 @@ impl SupervisorCore for AgentCore {
         };
         let info = self
             .host
-            .harnesses()
+            .listing()
             .await?
             .into_iter()
             .find(|info| info.id == settings.core.harness);
@@ -521,24 +523,80 @@ impl SupervisorCore for AgentCore {
     }
 }
 
-fn slot() -> &'static RwLock<Option<Arc<AgentCore>>> {
-    static CORE: RwLock<Option<Arc<AgentCore>>> = RwLock::new(None);
-    &CORE
-}
+static CORE: BotSlot<Arc<AgentCore>> = BotSlot::new();
 
-/// Makes `core` the process's supervisor conversation; `None` removes it (a generation ending,
-/// or no core configured).
-pub fn install(core: Option<Arc<AgentCore>>) {
-    *slot().write().unwrap_or_else(PoisonError::into_inner) = core;
+/// Makes `core` this bot's supervisor conversation.
+pub fn install(core: Arc<AgentCore>) {
+    CORE.set(core);
 }
 
 pub fn installed() -> Option<Arc<AgentCore>> {
-    slot().read().unwrap_or_else(PoisonError::into_inner).clone()
+    CORE.get()
+}
+
+/// What an installation without a core setting is given.
+const DEFAULT_CORE: &str = include_str!("default_core.json");
+
+#[derive(Deserialize)]
+struct DefaultCore {
+    settings: CoreSettings,
+    bins: BTreeMap<String, String>,
+}
+
+/// Writes the shipped core setting where the owner has none; a binary he registered stays.
+async fn write_default(pool: &SqlitePool) -> Result<()> {
+    if load_settings(pool).await?.is_some() {
+        return Ok(());
+    }
+    let default: DefaultCore = serde_json::from_str(DEFAULT_CORE)
+        .map_err(|error| HubError::message(format!("the shipped core setting: {error}")))?;
+    let mut bins = load_bins(pool).await?;
+    for (harness, bin) in default.bins {
+        bins.entry(harness).or_insert(bin);
+    }
+    save_bins(pool, &bins).await?;
+    // Last, so an interrupted write is done again at the next start.
+    save_settings(pool, &default.settings).await
+}
+
+/// Starts one hub generation's harness host and core conversation in `data_dir`, and returns the
+/// host for everything else that runs agents.
+pub async fn start(
+    pool: &SqlitePool,
+    data_dir: &Path,
+    runtime: Arc<SupervisorRuntime>,
+    tools: CoreTools,
+) -> Result<Arc<dyn AgentHost>> {
+    write_default(pool).await?;
+    tokio::fs::create_dir_all(data_dir).await?;
+    let host = Arc::new(FapHost::new(FapHostConfig::bundled(pool, data_dir).await?));
+    let cwd = data_dir.to_string_lossy().into_owned();
+    install(Arc::new(AgentCore::new(
+        pool.clone(),
+        host.clone(),
+        runtime,
+        cwd,
+        tools,
+    )));
+    Ok(host)
+}
+
+/// Removes the core of the generation whose runtime is `runtime_id` and stops its running turns.
+/// A newer generation's core stays.
+pub async fn stop(runtime_id: u64) {
+    let Some(core) = installed().filter(|core| core.runtime.id() == runtime_id) else {
+        return;
+    };
+    CORE.clear();
+    let threads: Vec<String> = core.live().values().cloned().collect();
+    for thread in threads {
+        core.interrupt(&thread).await;
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::orchestration::{AgentHost, HarnessInfo};
+    use super::super::orchestration::HarnessInfo;
     use super::*;
 
     /// Harness `down` is unavailable; every other id answers with its prompt.

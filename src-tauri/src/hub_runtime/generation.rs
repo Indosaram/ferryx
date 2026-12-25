@@ -188,6 +188,7 @@ impl Generation {
             slot_set(&SUPERVISOR_RUNTIME, None);
         }
         ferryx_hub::supervisor::SupervisorRuntime::clear_current(self.supervisor.id());
+        ferryx_hub::supervisor::core_agent::stop(self.supervisor.id()).await;
         if let Some(mhc) = self.mhc_supervisor {
             if tokio::time::timeout(std::time::Duration::from_secs(2), mhc.stop_engine())
                 .await
@@ -251,6 +252,7 @@ pub(super) fn spawn_supervisor_wakes(
     launch: &HubLaunch,
     supervisor: &Arc<ferryx_hub::supervisor::SupervisorRuntime>,
     judge_pool: ferryx_hub::goals::SqlitePool,
+    agent_host: Option<Arc<dyn ferryx_hub::supervisor::orchestration::AgentHost>>,
 ) -> tokio::task::JoinHandle<()> {
     let pool = launch.hub.pool.clone();
     // Settled runs are verified from their durable receipts: the deterministic state moves,
@@ -261,13 +263,16 @@ pub(super) fn spawn_supervisor_wakes(
         ferryx_hub::judge::Judge::from_config(ferryx_hub::judge::typesafe_from_env())
             .with_pool(judge_pool),
     );
-    let driver = ferryx_hub::supervisor::completion::CompletionDriver::new(
+    let mut driver = ferryx_hub::supervisor::completion::CompletionDriver::new(
         pool.clone(),
         Arc::clone(supervisor),
         judge,
         launch.bridge.clone(),
         ferryx_hub::agent_control::LOCAL_HOST_ID,
     );
+    if let Some(host) = agent_host {
+        driver = driver.with_agent_host(host);
+    }
     let handler = std::sync::Arc::new(ferryx_hub::supervisor::completion::CompletionHandler::new(
         pool.clone(),
         driver,
@@ -637,10 +642,31 @@ pub(super) async fn spawn_generation(
             .remote_state()
             .spawn_goal_report_push(&supervisor),
     );
+    // The harness host and the core conversation on it; a hub that cannot start them still runs,
+    // and the core watchdog tells the owner.
+    let data_dir = ferryx_hub::supervisor_home::supervisor_home_in(&home_dir(), &bot);
+    let agent_host = match ferryx_hub::supervisor::core_agent::start(
+        &launch.hub.pool,
+        &data_dir,
+        Arc::clone(&supervisor),
+        ferryx_hub::supervisor::core_agent::CoreTools::default(),
+    )
+    .await
+    {
+        Ok(host) => {
+            super::install_orchestration_host(Arc::clone(&host));
+            Some(host)
+        }
+        Err(error) => {
+            tracing::error!(%error, "the supervisor core did not start");
+            None
+        }
+    };
     tasks.push(spawn_supervisor_wakes(
         launch,
         &supervisor,
         launch.hub.pool.clone(),
+        agent_host,
     ));
     tasks.push(spawn_claim_due_driver(launch, &supervisor));
     if let Some(autonomy) = panel_autonomy::installed_for(&launch.hub) {

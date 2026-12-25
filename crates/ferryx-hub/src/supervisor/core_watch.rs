@@ -7,13 +7,15 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 
+use super::core_agent::SupervisorCore;
 use crate::error::Result;
 
 const KEY: &str = "core_watch";
 /// The core must stay down this long before the owner hears of it, so a start or a quick
 /// restart says nothing.
 const DOWN_GRACE_SECS: i64 = 60;
-const INTERVAL: Duration = Duration::from_secs(15);
+/// A look asks the harness host, which probes every harness in a new process.
+const INTERVAL: Duration = Duration::from_secs(60);
 
 async fn state(pool: &SqlitePool) -> Result<Option<String>> {
     Ok(sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
@@ -89,13 +91,26 @@ pub async fn tick(
     Ok(true)
 }
 
+async fn core_up() -> bool {
+    let Some(core) = super::core_agent::installed() else {
+        return false;
+    };
+    match core.status().await {
+        Ok(status) => status.available,
+        Err(error) => {
+            tracing::warn!(%error, "the core's state was not read");
+            false
+        }
+    }
+}
+
 /// Watches the core for as long as the hub generation lives.
 pub async fn serve(pool: SqlitePool, owner_session: String) {
     let mut interval = tokio::time::interval(INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         interval.tick().await;
-        let core_up = crate::chat::owner_turn::engine().is_some();
+        let core_up = core_up().await;
         let now = Utc::now();
         if let Err(error) = tick(&pool, &owner_session, core_up, now).await {
             tracing::warn!(%error, "the core watchdog pass failed");
