@@ -30,7 +30,7 @@ const messages = {
       previewDescription: 'This is the app\u2019s own interface. Ask Claude Code for a change. On a larger screen, the left bar also opens the browser, remote desktop and mail. Answers and data are made up.',
     },
     nav: { release: 'Latest release', features: 'Features', docs: 'Docs', architecture: 'Architecture', language: '中文', theme: 'Switch theme', discord: 'Join the Ferryx Discord', github: 'Ferryx on GitHub' },
-    hero: { title: 'A native terminal', titleEnd: 'for coding agents.', github: 'View on GitHub', license: 'macOS, Windows, and Linux · source-available under the', facts: 'product facts' },
+    hero: { title: 'One window', titleEnd: 'for your coding agents.', github: 'View on GitHub', license: 'macOS, Windows, and Linux · source-available under the', facts: 'product facts' },
     film: { label: 'Ferryx product film: one task from chat to browser, remote desktop, email and Slack', pause: 'Pause film', play: 'Play film' },
     features: {
       persistence: {
@@ -42,7 +42,7 @@ const messages = {
         link: 'Session survival, measured per release',
       },
       workbench: {
-        title: 'One window for\nthe whole job.',
+        title: 'Browser, remote desktop\nand email included.',
         description: 'Ask in chat, see the result in the browser, try it on another computer and answer the email about it. You never leave Ferryx.',
         panes: { chat: 'Claude Code', terminal: 'Terminal', browser: 'Browser', desktop: 'Remote desktop', mail: 'Email' },
         points: [
@@ -80,7 +80,7 @@ const messages = {
       previewDescription: '这是应用本身的界面（英文）。向 Claude Code 提出修改试试。在较大的屏幕上，还可以从左侧栏打开浏览器、远程桌面和邮件。此处的回答和数据均为虚构。',
     },
     nav: { release: '最新版本', features: '功能', docs: '文档（英文）', architecture: '架构', language: 'English', theme: '切换主题', discord: '加入 Ferryx Discord', github: '在 GitHub 上查看 Ferryx' },
-    hero: { title: '为编码智能体打造的', titleEnd: '原生终端。', github: '在 GitHub 上查看', license: 'macOS、Windows 和 Linux · 源代码可用，采用', facts: '产品事实（英文）' },
+    hero: { title: '所有编码智能体，', titleEnd: '都在一个窗口里。', github: '在 GitHub 上查看', license: 'macOS、Windows 和 Linux · 源代码可用，采用', facts: '产品事实（英文）' },
     film: { label: 'Ferryx 产品影片：一项任务，从聊天到浏览器、远程桌面、邮件和 Slack', pause: '暂停影片', play: '播放影片' },
     features: {
       persistence: {
@@ -92,7 +92,7 @@ const messages = {
         link: '每个版本的会话存活实测（英文）',
       },
       workbench: {
-        title: '一个窗口，\n做完整件事。',
+        title: '浏览器、远程桌面\n和邮件，都已内置。',
         description: '在聊天中提出需求，在浏览器中查看结果，在另一台电脑上试用，再回复相关邮件，全程无需离开 Ferryx。',
         panes: { chat: 'Claude Code', terminal: '终端', browser: '浏览器', desktop: '远程桌面', mail: '邮件' },
         points: [
