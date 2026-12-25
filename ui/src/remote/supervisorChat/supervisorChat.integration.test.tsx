@@ -341,7 +341,9 @@ describe("supervisor chat on the phone surfaces (real surface, fake device route
       const base = { ...inputs([holder], holder.machineId), botId: "work" };
       const panel = (serving: string, ready: boolean) => {
         const props = {
-          state: ready ? ({ kind: "ready", snapshot: { ...panelSnapshotFixture, decisions: [], handling: [] } } as const) : ({ kind: "loading" } as const),
+          state: ready
+            ? { kind: "ready" as const, snapshot: { ...panelSnapshotFixture, decisions: [], handling: [] } }
+            : { kind: "loading" as const },
           now: NOW,
           actions: actionsMock(),
           chat: { ...base, serving: { botId: "work", key: serving } },
