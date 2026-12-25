@@ -55,6 +55,12 @@ name = "native_terminal_macos_background"
 harness = false
 required-features = ["desktop"]
 
+# Also its own `main`: under the default harness it lists no test and never runs.
+[[test]]
+name = "wry_delegate_classes_macos"
+harness = false
+required-features = ["desktop"]
+
 [[test]]
 name = "relay_two_node"
 required-features = ["server"]
