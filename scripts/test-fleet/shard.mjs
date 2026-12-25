@@ -199,6 +199,8 @@ async function runNames(bin, tests, env) {
     for (;;) {
       const p = Bun.spawn([bin, "--exact", "--test-threads=1", ...names], { cwd: "src-tauri", env, stdout: "pipe", stderr: "pipe", timeout: CHUNK_TIMEOUT_MS, killSignal: "SIGKILL" });
       const [so, se] = await Promise.all([readUntilExit(p.stdout, p.exited), readUntilExit(p.stderr, p.exited)]);
+      // The pipes can close before the process is reaped, and only then is its status known.
+      await p.exited;
       r.log += so + se;
       const c = parseRun(so, names.length);
       const culprit = c.complete ? undefined : lastStarted(so, names);
