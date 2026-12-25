@@ -17,16 +17,46 @@ use regex::Regex;
 pub(super) const WIDE_SCRIPT_CLASS: &str =
     r"\p{Hangul}\p{Han}\p{Hiragana}\p{Katakana}\x{3000}-\x{303F}\x{FF00}-\x{FFEF}";
 
+/// Regex class body for CJK and fullwidth punctuation, which always ends a URL.
+const WIDE_PUNCTUATION_CLASS: &str = concat!(
+    r"\x{3001}-\x{3003}\x{3008}-\x{3011}\x{3014}-\x{301F}",
+    r"\x{FF01}-\x{FF0F}\x{FF1A}-\x{FF20}\x{FF3B}-\x{FF40}\x{FF5B}-\x{FF65}",
+);
+
 /// Schemes that are detected in terminal output. Mirrors the UI link router plus
-/// the common non-http schemes Ghostty highlights. A URL ends at the first wide-script
-/// character, so a particle attached to it (`https://host/docs에서`) is not part of it.
+/// the common non-http schemes Ghostty highlights.
 static URL_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    let tail = format!(r#"[^\s<>"'`|{WIDE_SCRIPT_CLASS}]+"#);
+    let tail = format!(r#"[^\s<>"'`|{WIDE_PUNCTUATION_CLASS}]+"#);
     Regex::new(&format!(
         r"(?i)(?:https?|ftp|file|ssh|git|gemini|gopher|ipfs|ipns)://{tail}|mailto:{tail}"
     ))
     .expect("terminal URL pattern is a valid regex")
 });
+
+static WIDE_SCRIPT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!("[{WIDE_SCRIPT_CLASS}]")).expect("wide-script pattern is a valid regex")
+});
+
+/// ASCII characters after which wide-script text is still part of the URL.
+const WIDE_SCRIPT_LEADS: &str = "/=?&#%-_+~@:.";
+
+/// Ends the URL before wide-script text attached to an ASCII word or closing mark, such as the
+/// particle in `https://host/docs에서`. Text after a URL delimiter (`/wiki/한국`) or after other
+/// non-ASCII text stays, also inside a bracket opened there (`/수도_(도시)`).
+fn trim_attached_text(candidate: &str) -> &str {
+    for wide in WIDE_SCRIPT.find_iter(candidate) {
+        let before = &candidate[..wide.start()];
+        let lead = before.strip_suffix(['(', '[']).unwrap_or(before);
+        let in_url = lead
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_ascii() || WIDE_SCRIPT_LEADS.contains(c));
+        if !in_url {
+            return lead;
+        }
+    }
+    candidate
+}
 
 /// Trailing characters that are almost always sentence punctuation rather than
 /// part of the URL.
@@ -61,7 +91,7 @@ fn trim_trailing(candidate: &str) -> &str {
 /// or `None` when the clicked character is not inside a URL.
 pub fn url_span_at(text: &str, char_index: usize) -> Option<(usize, usize)> {
     for candidate in URL_PATTERN.find_iter(text) {
-        let matched = trim_trailing(candidate.as_str());
+        let matched = trim_trailing(trim_attached_text(candidate.as_str()));
         if matched.is_empty() {
             continue;
         }
@@ -129,6 +159,33 @@ mod tests {
         );
         let particle = line.chars().position(|c| c == '에').expect("particle");
         assert_eq!(span_text(line, particle), None);
+    }
+
+    #[test]
+    fn url_span_keeps_wide_script_that_belongs_to_the_url() {
+        for url in [
+            "https://ko.wikipedia.org/wiki/한국",
+            "https://ko.wikipedia.org/wiki/분류:대한민국",
+            "https://ko.wikipedia.org/wiki/수도_(도시)",
+            "https://ja.wikipedia.org/wiki/サーバー",
+            "https://ferryx.dev/search?q=서울+날씨&lang=ko",
+            "https://www.한국.kr/소개",
+        ] {
+            let line = format!("{url} 확인");
+            assert_eq!(span_text(&line, 10).as_deref(), Some(url));
+        }
+    }
+
+    #[test]
+    fn url_span_ends_before_attached_wide_script_and_punctuation() {
+        for (line, url) in [
+            ("http://localhost:3000입니다", "http://localhost:3000"),
+            ("https://ferryx.dev/docs(참고)", "https://ferryx.dev/docs"),
+            ("https://ferryx.dev/docs/，然后", "https://ferryx.dev/docs/"),
+            ("(https://ferryx.dev/한국)는", "https://ferryx.dev/한국"),
+        ] {
+            assert_eq!(span_text(line, 10).as_deref(), Some(url));
+        }
     }
 
     #[test]

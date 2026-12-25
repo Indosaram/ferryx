@@ -299,6 +299,32 @@ describe("resolveTokenAtCol", () => {
     });
   });
 
+  it.each([
+    "https://ko.wikipedia.org/wiki/한국",
+    "https://ko.wikipedia.org/wiki/분류:대한민국",
+    "https://ko.wikipedia.org/wiki/수도_(도시)",
+    "https://ja.wikipedia.org/wiki/サーバー",
+    "https://ferryx.dev/search?q=서울+날씨&lang=ko",
+    "https://www.한국.kr/소개",
+  ])("keeps wide script that belongs to the URL %s", (url) => {
+    expect(resolveTokenAtCol(`${url} 확인`, 10)).toEqual({ type: "url", target: url });
+  });
+
+  it.each([
+    ["https://ferryx.dev/docs에서 확인", "https://ferryx.dev/docs"],
+    ["http://localhost:3000입니다", "http://localhost:3000"],
+    ["https://ferryx.dev/docs(참고)", "https://ferryx.dev/docs"],
+    ["https://ferryx.dev/docs/，然后", "https://ferryx.dev/docs/"],
+    ["(https://ferryx.dev/한국)는", "https://ferryx.dev/한국"],
+  ])("ends the URL before wide-script text attached in %s", (line, url) => {
+    expect(resolveTokenAtCol(line, 10)).toEqual({ type: "url", target: url });
+  });
+
+  it("does not turn a particle attached to a URL into a link", () => {
+    const line = "https://ferryx.dev/docs에서 확인";
+    expect(resolveTokenAtCol(line, line.indexOf("에"))).toBeNull();
+  });
+
   it("does not false-positive on IP addresses, versions, or decimal numbers", () => {
     expect(resolveTokenAtCol("Listening on 127.0.0.1:3000 ready", 16)).toBeNull();
     expect(resolveTokenAtCol("version v1.2.3 released", 10)).toBeNull();

@@ -265,6 +265,19 @@ function parseFilePathCandidate(raw: string): TerminalToken | null {
   };
 }
 
+// Where a URL ends next to Hangul, Han and kana mirrors crates/ferryx-native-vt/src/url.rs, so
+// Cmd+click opens what a double click selects.
+const WIDE_SCRIPT =
+  String.raw`[\p{Script=Hangul}\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\u3000-\u303F\uFF00-\uFFEF]`;
+// Characters after which wide-script text is still part of the URL ("/wiki/한국").
+const WIDE_SCRIPT_LEAD = String.raw`[\P{ASCII}\/=?&#%_+~@:.\-]`;
+// Wide-script text attached to an ASCII word or closing mark: "에서" in "https://host/docs에서",
+// "(참고" in "https://host/docs(참고)", but not "도시" in "/수도_(도시)".
+const ATTACHED_TEXT = new RegExp(
+  String.raw`(?<!${WIDE_SCRIPT_LEAD}|${WIDE_SCRIPT_LEAD}[(\[])[(\[]?${WIDE_SCRIPT}`,
+  "u",
+);
+
 /**
  * Resolves a URL or file path token from a terminal line given the visual grid column index.
  * Matches:
@@ -281,10 +294,13 @@ export function resolveTokenAtCol(line: string, col: number): TerminalToken | nu
   const targetCharIndex = gridColToCharIndex(line, col);
 
   // 1. Check URLs first (with balanced paren handling)
-  const URL_PATTERN = /\bhttps?:\/\/[^\s<>'"]+/gi;
+  // CJK and fullwidth punctuation always ends a URL.
+  const URL_PATTERN =
+    /\bhttps?:\/\/[^\s<>'"\u3001-\u3003\u3008-\u3011\u3014-\u301F\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65]+/gi;
   let urlMatch: RegExpExecArray | null;
   while ((urlMatch = URL_PATTERN.exec(line)) !== null) {
-    let url = urlMatch[0];
+    const attachedIndex = urlMatch[0].search(ATTACHED_TEXT);
+    let url = attachedIndex < 0 ? urlMatch[0] : urlMatch[0].slice(0, attachedIndex);
     while (
       /[.,;:!?]$/.test(url) ||
       (url.endsWith(")") &&
@@ -296,6 +312,10 @@ export function resolveTokenAtCol(line: string, col: number): TerminalToken | nu
     const end = start + url.length;
     if (targetCharIndex >= start && targetCharIndex < end) {
       return { type: "url", target: url };
+    }
+    // Text attached to the URL is prose, not a "//host/docs..." file path.
+    if (attachedIndex >= 0 && targetCharIndex >= end && targetCharIndex < start + urlMatch[0].length) {
+      return null;
     }
   }
 
