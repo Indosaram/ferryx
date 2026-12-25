@@ -178,9 +178,10 @@ impl HolderLink {
         self.pairing() == Pairing::Paired
     }
 
-    /// True while the holder refuses the grant this machine has on it and no new one was redeemed.
+    /// True while the holder refuses the grant this machine has on it and no newer pairing, from
+    /// this link or made elsewhere, replaced it.
     pub(crate) fn grant_refused(&self) -> bool {
-        self.refused_host().is_some()
+        self.refused_host().is_some() && !self.holder_paired()
     }
 
     /// Why this machine is not paired to the holder, when the fix is the owner's: no account
@@ -1182,6 +1183,43 @@ pub(crate) mod tests {
         assert_eq!(standby.code, ferryx_hub::holder::SUPERVISOR_STANDBY);
         assert_eq!(hosts.redeemed.lock().len(), 1);
         assert!(hosts.sent.lock().is_empty());
+    }
+
+    /// A pairing made elsewhere (the owner's own re-pair) ends the refusal: a later transport
+    /// failure is an unreachable holder, not a refused grant.
+    #[tokio::test]
+    async fn a_holder_paired_again_elsewhere_is_no_longer_reported_as_refusing() {
+        let link = HolderLink::new();
+        let hosts = FakeHosts {
+            forbid_sends: std::sync::atomic::AtomicUsize::new(1),
+            ..FakeHosts::default()
+        };
+        hosts.hosts.lock().push(host("mach-b", AuthStatus::Paired));
+        let account = FakeAccount {
+            session: false,
+            grants: parking_lot::Mutex::new(Vec::new()),
+        };
+        let request = || Operation::SupervisorRequest {
+            envelope: Value::Null,
+        };
+        let refused = link
+            .forward(&holder(), &hosts, &account, request())
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "FORBIDDEN");
+        assert!(link.grant_refused());
+
+        hosts.hosts.lock()[0].generation = Epoch(2);
+        hosts
+            .replies
+            .lock()
+            .push_back(Err(ClientError::local("TIMEOUT")));
+        let unreachable = link
+            .forward(&holder(), &hosts, &account, request())
+            .await
+            .unwrap_err();
+        assert_eq!(unreachable.code, "SUPERVISOR_UNAVAILABLE");
+        assert!(!link.grant_refused());
     }
 
     /// A write the holder accepted keeps its answer when this machine's bot is switched away
