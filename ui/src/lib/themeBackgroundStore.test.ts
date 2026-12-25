@@ -113,6 +113,17 @@ describe("theme background store with IndexedDB", () => {
     expect(store.hasStoredThemeBackground("dawn")).toBe(true);
   });
 
+  it("reports a failed delete only for a theme that may have an image on disk", async () => {
+    const store = await openWindow();
+    await store.saveThemeBackground("dusk", image("one"));
+    const listed = nextChange(store);
+    await store.loadStoredThemeBackgroundIds();
+    await listed;
+    idb.failures.open = true;
+    expect(await store.deleteThemeBackground("plain")).toEqual({ ok: true });
+    expect(await store.deleteThemeBackground("dusk")).toMatchObject({ ok: false });
+  });
+
   it.each(["open", "write"] as const)("reports a failed %s but keeps the image for this run", async (step) => {
     const store = await openWindow();
     const onChange = vi.fn();

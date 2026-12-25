@@ -212,7 +212,7 @@ export async function saveThemeBackground(
   const committed = await writeStore(themeId, true, (store) => store.put(record));
   notifyListeners();
   if (!committed) {
-    return { ok: false, message: "The background image could not be saved, so it will be missing after a restart." };
+    return { ok: false, message: "The background image could not be saved, so this change will be lost after a restart." };
   }
   return { ok: true, record };
 }
@@ -312,7 +312,9 @@ export async function deleteThemeBackground(themeId: string): Promise<{ ok: true
   revokeCachedUrl(themeId);
   const committed = await writeStore(themeId, false, (store) => store.delete(themeId));
   notifyListeners();
-  return committed ? { ok: true } : { ok: false, message: "The theme's background image could not be deleted from storage." };
+  // A theme known to have nothing on disk loses nothing when the disk cannot be reached.
+  if (committed || (storedIds && !storedIds.has(themeId))) return { ok: true };
+  return { ok: false, message: "Stored background images could not be updated, so one saved for this theme may remain." };
 }
 
 export function _resetThemeBackgroundStoreForTest(): void {
