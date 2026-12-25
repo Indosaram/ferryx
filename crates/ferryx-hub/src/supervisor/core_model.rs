@@ -60,6 +60,20 @@ impl ModelTurn for CoreModel {
     }
 }
 
+/// The core as it is at the time of each call, for a holder built before the core starts.
+pub struct InstalledModel;
+
+#[async_trait]
+impl ModelTurn for InstalledModel {
+    async fn complete(&self, prompt: &str) -> Result<String> {
+        let model = configured_model().ok_or_else(|| HubError::Agent {
+            code: core_agent::CORE_STOPPED,
+            message: "the supervisor core is not running".to_owned(),
+        })?;
+        model.complete(prompt).await
+    }
+}
+
 /// The judge's model in the process that runs the supervisor core; `None` in any other.
 pub fn configured_model() -> Option<Arc<dyn ModelTurn>> {
     core_agent::installed()

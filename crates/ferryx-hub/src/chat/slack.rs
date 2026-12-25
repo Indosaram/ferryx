@@ -542,7 +542,7 @@ pub(crate) async fn apply_frame_routed(
         }
     }
     if let (SlackFrame::Command(invocation), Some(pool)) = (&frame, pool) {
-        let model = crate::meta::backend::RpcModel::new(crate::meta::supervisor::mhc_bin());
+        let model = crate::supervisor::core_model::InstalledModel;
         let model_ref = Some(&model as &dyn crate::lanes::kibitzer::ModelTurn);
         let env = super::slash::SlashEnv {
             pool,

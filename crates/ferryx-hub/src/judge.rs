@@ -475,15 +475,13 @@ pub async fn purpose_breaker_states(pool: &SqlitePool) -> Result<Vec<PurposeBrea
     Ok(states)
 }
 
-/// The hub's mhc RPC backend. Tests get none, so a failed jev call there
-/// answers conservatively without reaching for a daemon.
+/// The supervisor core. Tests get none, so a failed jev call there
+/// answers conservatively without reaching for a harness.
 fn default_fallback() -> Option<Arc<dyn crate::lanes::kibitzer::ModelTurn>> {
     if cfg!(test) {
         return None;
     }
-    Some(Arc::new(crate::meta::backend::RpcModel::new(
-        crate::meta::supervisor::mhc_bin(),
-    )))
+    Some(Arc::new(crate::supervisor::core_model::InstalledModel))
 }
 
 /// Today in the owner's time zone: daily caps and the breaker log reset at the owner's midnight.
