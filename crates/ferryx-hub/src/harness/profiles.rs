@@ -31,9 +31,45 @@ struct Kind {
     #[serde(default)]
     core: bool,
     byok: Option<Byok>,
+    /// Set for a kind no registered harness runs: each turn runs its command once.
+    one_shot: Option<OneShot>,
     /// Presets that differ from the table's.
     #[serde(default)]
     presets: HashMap<String, String>,
+}
+
+/// The command line of a one-shot kind; a profile's own command and arguments come first.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+pub struct OneShot {
+    pub command: String,
+    pub args: Vec<String>,
+    pub model_flag: Option<String>,
+    /// Flags per stored permission mode.
+    pub permission_flags: HashMap<String, Vec<String>>,
+}
+
+impl OneShot {
+    /// `args` (the table's when empty) with the model and permission flags they do not set.
+    pub fn args(&self, args: &[String], model: Option<&str>, mode: PermissionMode) -> Vec<String> {
+        let mut out = if args.is_empty() {
+            self.args.clone()
+        } else {
+            args.to_vec()
+        };
+        let sets = |out: &[String], flag: &str| out.iter().any(|arg| arg.split('=').next() == Some(flag));
+        if let (Some(flag), Some(model)) = (&self.model_flag, model) {
+            if !sets(&out, flag) && !out.iter().any(|arg| arg.contains("{model}")) {
+                out.extend([flag.clone(), model.to_owned()]);
+            }
+        }
+        for flag in self.permission_flags.get(mode.as_str()).into_iter().flatten() {
+            if !sets(&out, flag) {
+                out.push(flag.clone());
+            }
+        }
+        out
+    }
 }
 
 /// The provider key a harness can be handed.
@@ -104,6 +140,11 @@ impl HarnessKind {
     /// Whether a turn of this kind runs on the configured supervisor core.
     pub fn is_core(&self) -> bool {
         matches!(self, Self::Registered(id) if entry(id).is_some_and(|kind| kind.core))
+    }
+
+    /// The command line of a kind run once per turn; `None` for a kind the host or core runs.
+    pub fn one_shot(&self) -> Option<&'static OneShot> {
+        entry(self.as_str()).and_then(|kind| kind.one_shot.as_ref())
     }
 
     /// The preset a registered harness is asked for in `mode`.

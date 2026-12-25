@@ -193,7 +193,7 @@ pub async fn views(profiles: Vec<HarnessProfile>) -> Result<Vec<HarnessView>> {
     let mut views = Vec::with_capacity(profiles.len());
     for profile in profiles {
         let (available, models) = match (&profile.kind, &core) {
-            (HarnessKind::Custom, _) => {
+            (kind, _) if kind.one_shot().is_some() => {
                 let command = profile.command.clone();
                 // A PATH lookup: filesystem work, off the async workers.
                 let found = crate::running_bot::spawn_blocking(move || command_exists(&command))
@@ -659,11 +659,11 @@ pub async fn upsert_harness(pool: &SqlitePool, input: HarnessUpsert) -> Result<H
         return Err(HubError::message("harness name must not be empty"));
     }
     let command = match (&input.kind, input.command.trim()) {
-        (HarnessKind::Custom, "") => {
+        (kind, "") if kind.one_shot().is_some_and(|line| line.command.is_empty()) => {
             return Err(HubError::message("harness command must not be empty"));
         }
         // A registered harness is run by its id; the column is kept for the API.
-        (kind, "") => kind.as_str(),
+        (kind, "") => kind.one_shot().map_or(kind.as_str(), |line| line.command.as_str()),
         (_, command) => command,
     };
     let byok_env_var = match input.byok_env_var.as_deref().map(str::trim) {
@@ -1073,8 +1073,8 @@ pub async fn execute_turn_with_control(
         harness_id: profile.id.clone(),
         harness_kind: profile.kind.clone(),
         cli_binary: match &profile.kind {
-            HarnessKind::Custom => profile.command.clone(),
-            HarnessKind::Registered(id) => id.clone(),
+            kind if kind.one_shot().is_some() => profile.command.clone(),
+            kind => kind.as_str().to_owned(),
         },
         cli_version: None,
         model: effective_model.clone(),
@@ -1118,7 +1118,7 @@ pub async fn execute_turn_with_control(
 
     let paths = images.as_ref().map_or(&[][..], |dir| &dir.paths);
     let run: Result<CliExecutionOutcome> = match &profile.kind {
-        HarnessKind::Custom => {
+        kind if kind.one_shot().is_some() => {
             custom::execute(
                 &profile,
                 &req,

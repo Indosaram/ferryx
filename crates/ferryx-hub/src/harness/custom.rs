@@ -106,8 +106,12 @@ pub(super) async fn execute(
     .map_err(|error| HubError::message(format!("resolve harness program: {error}")))?;
     let effort = req.effort_override.as_deref();
     let prompt = req.prompt.clone();
+    let args = profile
+        .kind
+        .one_shot()
+        .map_or_else(|| profile.args.clone(), |line| line.args(&profile.args, model, permission));
     let (resolved_args, prompt_on_stdin) = render_args(
-        &profile.args,
+        &args,
         &prompt,
         model,
         effort,
