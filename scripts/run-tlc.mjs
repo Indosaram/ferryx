@@ -24,13 +24,17 @@ export const TLA_ARTIFACTS = {
   tla2tools: {
     fileName: "tla2tools.jar",
     version: "v1.8.0",
-    url: "https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar",
-    sha256: "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7",
+    // Upstream rebuilds this file under the same tag, so our copy of the pinned bytes comes first.
+    urls: [
+      "https://github.com/Indosaram/ferryx/releases/download/tla2tools-1.8.0-20261224/tla2tools.jar",
+      "https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar",
+    ],
+    sha256: "9b36e67cd0e1200c7c9cb7cb33ee3b23ace9df55d15e90a9a939f04a5a771ea1",
   },
   communityModules: {
     fileName: "CommunityModules-deps.jar",
     version: "202612160103",
-    url: "https://github.com/tlaplus/CommunityModules/releases/download/202612160103/CommunityModules-deps.jar",
+    urls: ["https://github.com/tlaplus/CommunityModules/releases/download/202612160103/CommunityModules-deps.jar"],
     sha256: "60d010f11a2711cd9848d52add7cee0493e235e6b67f00b078c594626cf48eb8",
   },
 };
@@ -102,20 +106,25 @@ export async function ensureArtifact(
     rmSync(targetPath, { force: true });
   }
 
-  const tempPath = await downloadToTempFile(artifact.url, cacheDir, artifact.fileName, fetchImpl);
-  try {
-    const downloadedSha = computeSha256(tempPath);
-    if (downloadedSha !== artifact.sha256) {
-      throw new Error(
-        `SHA-256 mismatch for downloaded ${artifact.fileName}: expected ${artifact.sha256}, got ${downloadedSha}`,
-      );
+  const failures = [];
+  for (const url of artifact.urls) {
+    let tempPath;
+    try {
+      tempPath = await downloadToTempFile(url, cacheDir, artifact.fileName, fetchImpl);
+      const downloadedSha = computeSha256(tempPath);
+      if (downloadedSha !== artifact.sha256) {
+        throw new Error(
+          `SHA-256 mismatch for ${artifact.fileName} from ${url}: expected ${artifact.sha256}, got ${downloadedSha}`,
+        );
+      }
+      renameSync(tempPath, targetPath);
+      return { path: targetPath, sha256: downloadedSha, status: "downloaded", artifact };
+    } catch (error) {
+      if (tempPath) rmSync(tempPath, { force: true });
+      failures.push(error.message);
     }
-    renameSync(tempPath, targetPath);
-    return { path: targetPath, sha256: downloadedSha, status: "downloaded", artifact };
-  } catch (error) {
-    rmSync(tempPath, { force: true });
-    throw error;
   }
+  throw new Error(failures.join("; "));
 }
 
 export async function ensureTlcJars(options = {}) {

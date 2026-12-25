@@ -29,8 +29,10 @@ JARs are downloaded on demand into `.cache/tlaplus/` (gitignored via `.cache/` i
 
 | Artifact | Release | Source | SHA-256 |
 | --- | --- | --- | --- |
-| `tla2tools.jar` | `v1.8.0` | `tlaplus/tlaplus` GitHub Releases | `b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7` |
+| `tla2tools.jar` | `v1.8.0` | `Indosaram/ferryx` prerelease `tla2tools-1.8.0-20261224`, else `tlaplus/tlaplus` GitHub Releases | `9b36e67cd0e1200c7c9cb7cb33ee3b23ace9df55d15e90a9a939f04a5a771ea1` |
 | `CommunityModules-deps.jar` | `202612160103` | `tlaplus/CommunityModules` GitHub Releases | `60d010f11a2711cd9848d52add7cee0493e235e6b67f00b078c594626cf48eb8` |
+
+Upstream rebuilds `tla2tools.jar` under the same `v1.8.0` tag. To move the pin, upload the reviewed file to a new `tla2tools-*` prerelease of this repository, then change its address and hash here and in `scripts/run-tlc.mjs`.
 
 `CommunityModules-deps.jar` provides `Json`, `IOUtils`, and `ndJsonDeserialize` (plus transitive dependencies) for loading runtime NDJSON traces directly inside TLC trace-validation specs.
 

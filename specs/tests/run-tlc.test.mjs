@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -139,6 +139,29 @@ test("corrupted cached jar is rejected when refetch is disabled and re-fetched w
   });
   expect(recovered.status).toBe("downloaded");
   expect(recovered.sha256).toBe(TLA_ARTIFACTS.tla2tools.sha256);
+});
+
+test("a source without the pinned bytes is passed over, and only those bytes are accepted", async () => {
+  const cacheDir = join(fixtureRoot, "sources-cache");
+  const pinned = "pinned-jar-bytes";
+  const artifact = {
+    fileName: "tool.jar",
+    urls: ["https://example.test/missing", "https://example.test/rebuilt", "https://example.test/pinned"],
+    sha256: new Bun.CryptoHasher("sha256").update(pinned).digest("hex"),
+  };
+  const fetchImpl = async (url) => {
+    if (url.endsWith("/missing")) return new Response("", { status: 404 });
+    return new Response(url.endsWith("/pinned") ? pinned : "rebuilt-jar-bytes");
+  };
+
+  await expect(
+    ensureArtifact({ ...artifact, urls: artifact.urls.slice(0, 2) }, { cacheDir, fetchImpl }),
+  ).rejects.toThrow("SHA-256 mismatch");
+  expect(readdirSync(cacheDir)).toEqual([]);
+
+  const fetched = await ensureArtifact(artifact, { cacheDir, fetchImpl });
+  expect(fetched.status).toBe("downloaded");
+  expect(readFileSync(fetched.path, "utf8")).toBe(pinned);
 });
 
 test("malformed inputs fail non-zero without misleading success output", async () => {
