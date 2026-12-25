@@ -25,6 +25,8 @@ pub enum CiState {
     Pending,
     Passed,
     Failed,
+    /// The token may read the pull request but not its checks.
+    Unreadable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,36 +138,49 @@ pub fn ci_of(rollup: &serde_json::Value) -> CiState {
     }
 }
 
+/// Reads one pull request through `gh` (the program and any leading arguments). `gh` fails the
+/// whole read when the token may not see the checks, so that refusal is read once more without
+/// them.
+async fn read_pull_request(gh: &[&str], repo: &str, number: u64) -> Result<PrSnapshot, String> {
+    let number = number.to_string();
+    let view = |fields: &str| -> Vec<String> {
+        gh.iter()
+            .copied()
+            .chain(["pr", "view", &number, "--repo", repo, "--json", fields])
+            .map(str::to_owned)
+            .collect()
+    };
+    let mut output = run(&view("state,title,statusCheckRollup"), None).await?;
+    let checks_refused = !output.status.success()
+        && String::from_utf8_lossy(&output.stderr)
+            .to_ascii_lowercase()
+            .contains("resource not accessible");
+    if checks_refused {
+        output = run(&view("state,title"), None).await?;
+    }
+    if !output.status.success() {
+        return Err(format!(
+            "gh pr view failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("gh pr view printed no JSON: {error}"))?;
+    Ok(PrSnapshot {
+        state: value["state"].as_str().unwrap_or("").to_owned(),
+        ci: if checks_refused {
+            CiState::Unreadable
+        } else {
+            ci_of(&value["statusCheckRollup"])
+        },
+        title: value["title"].as_str().unwrap_or("").to_owned(),
+    })
+}
+
 #[async_trait]
 impl Probe for SystemProbe {
     async fn pull_request(&self, repo: &str, number: u64) -> Result<PrSnapshot, String> {
-        let argv: Vec<String> = [
-            "gh",
-            "pr",
-            "view",
-            &number.to_string(),
-            "--repo",
-            repo,
-            "--json",
-            "state,title,statusCheckRollup",
-        ]
-        .iter()
-        .map(|word| (*word).to_owned())
-        .collect();
-        let output = run(&argv, None).await?;
-        if !output.status.success() {
-            return Err(format!(
-                "gh pr view failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-        }
-        let value: serde_json::Value = serde_json::from_slice(&output.stdout)
-            .map_err(|error| format!("gh pr view printed no JSON: {error}"))?;
-        Ok(PrSnapshot {
-            state: value["state"].as_str().unwrap_or("").to_owned(),
-            ci: ci_of(&value["statusCheckRollup"]),
-            title: value["title"].as_str().unwrap_or("").to_owned(),
-        })
+        read_pull_request(&["gh"], repo, number).await
     }
 
     async fn url(&self, url: &str) -> Result<(u16, String), String> {
@@ -288,6 +303,13 @@ pub async fn evaluate(
             until,
         } => match probe.pull_request(repo, *number).await {
             Err(error) => Verdict::Error(error),
+            // A watch on the checks could only wait forever.
+            Ok(pr)
+                if pr.ci == CiState::Unreadable
+                    && !matches!(until, PrUntil::Merged | PrUntil::Closed) =>
+            {
+                Verdict::Error("the GitHub token cannot read the pull request's checks".into())
+            }
             Ok(pr) => {
                 let merged = pr.state.eq_ignore_ascii_case("MERGED");
                 let closed = merged || pr.state.eq_ignore_ascii_case("CLOSED");
@@ -614,6 +636,41 @@ pub(crate) mod tests {
             look(&finished, None, &probe).await,
             Verdict::Error("gh: not logged in".into())
         );
+    }
+
+    /// A token without the checks permission still sees the merge; a watch on the checks
+    /// themselves reports that it cannot read them.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_token_that_cannot_read_checks_still_sees_the_merge() {
+        let gh = r#"case "$*" in *statusCheckRollup*)
+            echo 'GraphQL: Resource not accessible by personal access token' >&2; exit 1;;
+        esac
+        echo '{"state":"MERGED","title":"Fix it"}'"#;
+        let seen = read_pull_request(&["sh", "-c", gh, "gh"], "a/b", 7).await;
+        assert_eq!(
+            seen,
+            Ok(PrSnapshot {
+                state: "MERGED".into(),
+                ci: CiState::Unreadable,
+                title: "Fix it".into(),
+            })
+        );
+        let probe = FakeProbe::default();
+        *probe.pr.lock().unwrap() = Some(seen);
+        let watch = |until| WatchCondition::Pr {
+            repo: "a/b".into(),
+            number: 7,
+            until,
+        };
+        assert!(matches!(
+            look(&watch(PrUntil::Merged), None, &probe).await,
+            Verdict::Fire { .. }
+        ));
+        assert!(matches!(
+            look(&watch(PrUntil::CiFinished), None, &probe).await,
+            Verdict::Error(_)
+        ));
     }
 
     #[tokio::test]
