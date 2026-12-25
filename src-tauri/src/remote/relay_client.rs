@@ -1915,7 +1915,8 @@ async fn wait_until_local_ip_stale(
     let mut settled_epoch = spawn_epoch;
     if active_ip.has_changed().unwrap_or(false) {
         let (epoch, current_ip) = *active_ip.borrow_and_update();
-        if epoch.wrapping_sub(spawn_epoch) >= 2 || (epoch != spawn_epoch && address_gone(current_ip))
+        if epoch.wrapping_sub(spawn_epoch) >= 2
+            || (epoch != spawn_epoch && address_gone(current_ip))
         {
             return current_ip.unwrap_or(session_ip);
         }
