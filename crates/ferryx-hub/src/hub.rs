@@ -340,9 +340,6 @@ impl Hub {
         // (its rows stored where the blocks go); another platform posts the notice as text and
         // its options are still answerable from the pane.
         let blocks = match notice.approval.as_ref() {
-            Some(card) if session.platform.eq_ignore_ascii_case("slack") => {
-                crate::chat::slack::approval_blocks(&text, card)
-            }
             Some(card)
                 if session
                     .platform
@@ -354,7 +351,9 @@ impl Hub {
                 }
                 keyboard.map(serde_json::Value::Array)
             }
-            _ => None,
+            Some(card) => crate::chat::adapter::adapter_for(&session.platform)
+                .and_then(|adapter| adapter.buttons(&text, card)),
+            None => None,
         };
         let (_, id) = match blocks.as_ref().and_then(serde_json::Value::as_array) {
             Some(blocks) => {

@@ -2,13 +2,133 @@
 //! Tokens come from `SLACK_APP_TOKEN` / `SLACK_BOT_TOKEN` or the matching `*_FILE` vars.
 use serde_json::{json, Value};
 
+use super::adapter::{Abilities, ChannelAdapter, LengthUnit};
 use super::approval::slack_approval_op;
 use super::router::Inbound;
 use crate::agent_control::{AgentControl, AgentOp};
 use crate::config::secret_from_env;
+use super::reply::PostedMessage;
+use super::session::SessionKey;
 use crate::error::{HubError, Result};
+use crate::sessions::watch::ApprovalCard;
+use crate::supervisor::ChannelProvider;
 
 pub const PLATFORM: &str = "slack";
+
+/// Slack as a [`ChannelAdapter`].
+pub struct SlackAdapter;
+
+#[async_trait::async_trait]
+impl ChannelAdapter for SlackAdapter {
+    fn provider(&self) -> ChannelProvider {
+        ChannelProvider::Slack
+    }
+
+    fn available(&self) -> bool {
+        cfg!(feature = "hub-slack")
+    }
+
+    fn abilities(&self) -> Abilities {
+        Abilities {
+            threads: true,
+            buttons: true,
+            edit: true,
+            files: true,
+            typing: true,
+            max_text: 3900,
+            unit: LengthUnit::Bytes,
+        }
+    }
+
+    fn split(&self, text: &str, card: bool) -> Vec<String> {
+        if card {
+            vec![text.to_owned()]
+        } else {
+            outbox_chunks(text)
+        }
+    }
+
+    fn posts_in_parts(&self) -> bool {
+        false
+    }
+
+    async fn send(&self, session: &SessionKey, text: &str) -> Result<Option<PostedMessage>> {
+        publish_posted(session, text).await
+    }
+
+    async fn send_part(&self, session: &SessionKey, part: &str, buttons: Option<Value>) -> SlackSend {
+        post_chunk(session, part, buttons).await
+    }
+
+    async fn reply(&self, channel: &str, message_id: &str, text: &str) -> Result<()> {
+        deliver_omo(channel, Some(message_id), text).await.map(drop)
+    }
+
+    fn buttons(&self, text: &str, card: &ApprovalCard) -> Option<Value> {
+        approval_blocks(text, card)
+    }
+
+    /// The stored row is the text alone, so a later flush never replays a stale card.
+    async fn send_card(
+        &self,
+        pool: &sqlx::SqlitePool,
+        id: i64,
+        session: &SessionKey,
+        text: &str,
+        card: &ApprovalCard,
+    ) -> Result<()> {
+        if crate::holder::is_holder_now() && publish_card(session, text, card).await? {
+            super::reply::mark_delivered(pool, id).await?;
+        }
+        Ok(())
+    }
+
+    /// The voice reply and table images, and, for what the hub posted on its own (notices,
+    /// alerts, reports), a mirror into the conversation as context. The supervisor's own turn
+    /// replies are already there.
+    async fn delivered(
+        &self,
+        pool: &sqlx::SqlitePool,
+        id: i64,
+        session: &SessionKey,
+        posted: &PostedMessage,
+        plain: bool,
+    ) {
+        let mirrored: Result<()> = async {
+            let text: String = sqlx::query_scalar("SELECT text FROM chat_outbox WHERE id = ?")
+                .bind(id)
+                .fetch_one(pool)
+                .await?;
+            finish_outbox_post(session, &text, plain).await;
+            let turn_reply: bool = sqlx::query_scalar(
+                "SELECT direct OR EXISTS(SELECT 1 FROM report_delivery_parts p
+                    WHERE p.outbox_id = chat_outbox.id
+                      AND json_extract(p.report_json, '$.source') IN ('slack_turn', 'kibitzer'))
+                   FROM chat_outbox WHERE id = ?",
+            )
+            .bind(id)
+            .fetch_one(pool)
+            .await?;
+            if !turn_reply {
+                crate::mirror::mirror_hub_delivery(
+                    pool,
+                    &session.platform,
+                    &posted.channel,
+                    session.thread_id.as_deref(),
+                    (!session.user_id.is_empty()).then_some(session.user_id.as_str()),
+                    &text,
+                    "hub:outbox",
+                )
+                .await?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = mirrored {
+            tracing::warn!(%error, outbox_id = id, channel = %posted.channel, "hub outbox delivery was not mirrored to session");
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SlackFrame {

@@ -265,8 +265,11 @@ pub async fn chat_reply_card(
     }
     let posted = if !crate::holder::is_holder_now() {
         false
-    } else if session.platform.eq_ignore_ascii_case("slack") {
-        super::slack::publish_card(session, text, card).await?
+    } else if let Some(adapter) =
+        super::adapter::adapter_for(&session.platform).filter(|_| !has_test_transport())
+    {
+        adapter.send_card(pool, id, session, text, card).await?;
+        return Ok(id);
     } else {
         publish(session, text).await?
     };
@@ -288,8 +291,10 @@ pub struct PostedMessage {
 /// reports, so an owner alert can remember which message carried it and a reply to that message
 /// can be routed back to the pane.
 async fn publish_posted(session: &SessionKey, text: &str) -> Result<Option<PostedMessage>> {
-    if session.platform.eq_ignore_ascii_case("slack") && !has_test_transport() {
-        return super::slack::publish_posted(session, text).await;
+    if let Some(adapter) =
+        super::adapter::adapter_for(&session.platform).filter(|_| !has_test_transport())
+    {
+        return adapter.send(session, text).await;
     }
     if session.platform.eq_ignore_ascii_case("discord") && !has_test_transport() {
         return super::discord::publish_posted(session, text).await;
@@ -321,8 +326,8 @@ async fn publish(session: &SessionKey, text: &str) -> Result<bool> {
         transport.send(session, text).await?;
         return Ok(true);
     }
-    if session.platform.eq_ignore_ascii_case("slack") {
-        return super::slack::publish(session, text).await;
+    if let Some(adapter) = super::adapter::adapter_for(&session.platform) {
+        return Ok(adapter.send(session, text).await?.is_some());
     }
     if session.platform.eq_ignore_ascii_case("discord") {
         return super::discord::publish(session, text).await;
@@ -499,7 +504,7 @@ async fn post_claimed(
     session: &SessionKey,
     claim: &str,
 ) -> Result<Option<PostedMessage>> {
-    let chunked = session.platform.eq_ignore_ascii_case("slack")
+    let chunked = super::adapter::adapter_for(&session.platform).is_some()
         || session
             .platform
             .eq_ignore_ascii_case(super::telegram::PLATFORM);
@@ -540,6 +545,7 @@ async fn post_slack_chunks(
     let telegram = session
         .platform
         .eq_ignore_ascii_case(super::telegram::PLATFORM);
+    let adapter = super::adapter::adapter_for(&session.platform);
     let (_, stored, done, blocks, channel, ts): ChunkRow = sqlx::query_as(
         "SELECT text, send_chunks_json, send_chunks_done, blocks_json, posted_channel, posted_ts
            FROM chat_outbox WHERE id = ?",
@@ -557,12 +563,9 @@ async fn post_slack_chunks(
             };
             // The chunks are stored and replayed as is, so they are cut from the masked text.
             let text = crate::outbound_redact::redact(&text);
-            let mut chunks = if telegram {
-                super::telegram::split_message(&text)
-            } else if blocks.is_some() {
-                vec![text.clone()]
-            } else {
-                super::slack::outbox_chunks(&text)
+            let mut chunks = match adapter {
+                Some(adapter) => adapter.split(&text, blocks.is_some()),
+                None => super::telegram::split_message(&text),
             };
             if chunks.is_empty() {
                 chunks.push(text);
@@ -617,15 +620,15 @@ async fn post_slack_chunks(
                 "outbox send claim was lost before posting",
             ));
         }
-        let sent = if telegram {
+        let sent = if let Some(adapter) = adapter {
+            let card = if index == 0 { blocks.clone() } else { None };
+            adapter.send_part(session, chunk, card).await
+        } else {
             let keyboard = blocks
                 .as_ref()
                 .and_then(serde_json::Value::as_array)
                 .filter(|rows| !rows.is_empty() && index + 1 == chunks.len());
             super::telegram::post_part(session, chunk, keyboard.map(Vec::as_slice)).await
-        } else {
-            let card = if index == 0 { blocks.clone() } else { None };
-            super::slack::post_chunk(session, chunk, card).await
         };
         match sent {
             SlackSend::Posted(receipt) => {
@@ -671,44 +674,10 @@ async fn post_slack_chunks(
         uncertain_chunk(pool, id, "completion fence lost").await?;
         return Err(crate::HubError::message("outbox completion fence lost"));
     }
-    if recorded == 1 && !telegram {
-        let text: String = sqlx::query_scalar("SELECT text FROM chat_outbox WHERE id = ?")
-            .bind(id)
-            .fetch_one(pool)
-            .await?;
-        super::slack::finish_outbox_post(session, &text, blocks.is_none()).await;
-        // The supervisor's own turn replies are already in its conversation; only what the hub
-        // posted on its own (notices, alerts, reports) is mirrored back as context. The row is
-        // already posted, so a failure here only skips the mirror.
-        let turn_reply: Result<bool> = sqlx::query_scalar(
-            "SELECT direct OR EXISTS(SELECT 1 FROM report_delivery_parts p
-                WHERE p.outbox_id = chat_outbox.id
-                  AND json_extract(p.report_json, '$.source') IN ('slack_turn', 'kibitzer'))
-               FROM chat_outbox WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_one(pool)
-        .await
-        .map_err(Into::into);
-        let mirrored = match turn_reply {
-            Ok(true) => Ok(false),
-            Ok(false) => {
-                crate::mirror::mirror_hub_delivery(
-                    pool,
-                    &session.platform,
-                    &posted.channel,
-                    session.thread_id.as_deref(),
-                    (!session.user_id.is_empty()).then_some(session.user_id.as_str()),
-                    &text,
-                    "hub:outbox",
-                )
-                .await
-            }
-            Err(error) => Err(error),
-        };
-        if let Err(error) = mirrored {
-            tracing::warn!(%error, outbox_id = id, channel = %posted.channel, "hub outbox delivery was not mirrored to session");
-        }
+    if let Some(adapter) = adapter {
+        adapter
+            .delivered(pool, id, session, &posted, blocks.is_none())
+            .await;
     }
     Ok(Some(posted))
 }

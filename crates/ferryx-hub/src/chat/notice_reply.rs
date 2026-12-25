@@ -133,8 +133,12 @@ async fn post_reply(platform: &str, channel: &str, message_id: &str, text: &str)
         }
         return;
     }
-    if let Err(error) = super::slack::deliver_omo(channel, Some(message_id), text).await {
-        tracing::warn!(%error, "slack notice reply was not posted");
+    let Some(adapter) = super::adapter::adapter_for(platform) else {
+        tracing::warn!(platform, "no messenger can post a notice reply here");
+        return;
+    };
+    if let Err(error) = adapter.reply(channel, message_id, text).await {
+        tracing::warn!(%error, platform, "notice reply was not posted");
     }
 }
 
