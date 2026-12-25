@@ -6,13 +6,19 @@
 // effort, and images for models that read them.
 // Desktop draws the threads as a fixed left column beside the chat; the phone shows the list, then
 // one thread. The desktop workspace and the phone panel both render it.
-import { Brain, Gauge, Infinity as InfinityIcon, Plus, Shield, ShieldAlert, X } from "lucide-react";
+import { Brain, ChevronDown, Gauge, Infinity as InfinityIcon, Plus, Shield, ShieldAlert, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 
 import { cn } from "../../lib/cn";
 import { DEFAULT_BOT_ID } from "../../lib/supervisorBots";
+import { usePaneChatPreferences } from "../../lib/usePaneChatPreferences";
+import { useVoiceConversation } from "../../lib/useVoiceConversation";
+import type { VoiceCallPort } from "../../lib/voiceCall";
 import { type DecisionShelfItem } from "../../remote/chat/DockedDecisionShelf";
-import { ActivityIndicator, ChatProseMarkdown } from "../../remote/chat/MobileChatComponents";
+import { type ChatAttachment } from "../../remote/chat/MobileChatComponents";
+import { MobileSheet } from "../../remote/chat/MobileSheet";
+import { imageActionHandlers } from "../../remote/chat/messages/imageActions";
 import { dropUnconfirmed, keepUnconfirmed, loadDraft, loadUnconfirmed, revokeDrafts, saveDraft, type UnconfirmedSend } from "../../remote/chat/composer/draftStorage";
 import { useStreamingTurn } from "../../remote/chat/useStreamingTurn";
 import { encodeTurnAttachment, newRequestId, type SupervisorChatClient } from "../../lib/supervisorChat";
@@ -36,10 +42,11 @@ import {
 } from "../../lib/supervisorChatTypes";
 import { readModelFavorites, readSupervisorHarnessId, resolveSupervisorHarness, writeModelFavorites } from "../../lib/supervisorHarnessSetting";
 import { elapsedLabel } from "../../lib/supervisorPanel/timeFormat";
-import { ChatDensityProvider } from "../../remote/chat/ChatDensityContext";
+import { chatDensityClasses, ChatDensityProvider } from "../../remote/chat/ChatDensityContext";
 import { isImageFile } from "../../remote/chat/composer/composerLimits";
 import type { MobileChatMessageProps } from "../../remote/chat/MobileChatMessage";
 import { MobileChatWorkspace } from "../../remote/chat/MobileChatWorkspace";
+import { VoiceConversationButton } from "../supervisor/VoiceConversationButton";
 import { StatusGlyph } from "../supervisorPanel/StatusGlyph";
 import { SupervisorMark } from "../supervisorPanel/StatusLine";
 import { Button } from "../ui/button";
@@ -74,6 +81,8 @@ export type SupervisorChatSurfaceProps = {
   readonly sidebarInsetPx?: number;
   /** The Live (voice conversation) control, drawn as the composer's primary button while the draft is empty. */
   readonly composerActions?: ReactNode;
+  /** Voice port for the Live conversation button, routed directly through `client.sendTurn` on the active thread. */
+  readonly voicePort?: VoiceCallPort | null;
   /** Pending decisions (approvals, questions, goal contracts) pinned directly above the composer. */
   readonly decisionItems?: readonly DecisionShelfItem[];
   /** Outbox queue cap shown in the CHAT_OUTBOX_FULL banner (default 200). */
@@ -84,6 +93,16 @@ export type SupervisorChatSurfaceProps = {
   readonly offline?: boolean;
   /** True when device access is revoked; immediately wipes all persisted drafts. */
   readonly revoked?: boolean;
+  /** Whether this chat surface is visible/active for window-level Find hotkey scoping (defaults to true). */
+  readonly active?: boolean;
+  /** Desktop compact/embedded layout (e.g. narrow sidebar): omits the 264px thread sidebar for a header thread picker. */
+  readonly compact?: boolean;
+  /** Mobile: omit the empty "New chat" header when a parent host already renders its own header. */
+  readonly hideEmptyThreadHeader?: boolean;
+  /** Route markdown file links in the transcript. */
+  readonly onOpenFile?: (path: string, line?: number) => void;
+  /** Route external markdown links in the transcript. */
+  readonly onOpenExternal?: (url: string) => void;
   /** The clock thread ages and turn times are read against; defaults to now. */
   readonly nowMs?: number;
   readonly className?: string;
@@ -120,6 +139,32 @@ type DeferredQueuedRow = {
   /** Outbox reads numbered above this started after the daemon queued the send. */
   readonly outboxTicket: number;
 };
+
+type SentTurnImageRecord = {
+  readonly threadId: string;
+  readonly requestId: string;
+  readonly prompt: string;
+  readonly attachments: readonly ChatAttachment[];
+};
+
+function safeCreateObjectUrl(file: File): string | null {
+  if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return null;
+  try {
+    return URL.createObjectURL(file);
+  } catch {
+    return null;
+  }
+}
+
+function safeRevokeObjectUrl(url: string | null | undefined): void {
+  if (!url) return;
+  if (typeof URL === "undefined" || typeof URL.revokeObjectURL !== "function") return;
+  try {
+    URL.revokeObjectURL(url);
+  } catch {
+    // ignore in non-browser environments
+  }
+}
 
 /** Refusals decided before a turn could start. Any other error leaves open whether the send ran. */
 const REFUSED_BEFORE_THE_TURN: ReadonlySet<string> = new Set([
@@ -163,12 +208,12 @@ function parsedMs(iso: string): number {
   return Number.isFinite(ms) ? ms : 0;
 }
 
-function renderQueuedBubble(requestId: string, prompt: string, mobile: boolean, queueLabel: string | null) {
+function renderQueuedBubble(requestId: string, prompt: string, mobile: boolean, queueLabel: string | null, userRowClass: string) {
   return (
     <div
       data-testid="chat-queued-turn"
       data-request-id={requestId}
-      className="ml-auto flex max-w-[88%] flex-col items-end gap-1"
+      className={cn("ml-auto flex flex-col items-end gap-1", userRowClass)}
     >
       <p
         className={cn(
@@ -226,15 +271,24 @@ export function SupervisorChatSurface({
   banner,
   sidebarInsetPx = 0,
   composerActions,
+  voicePort = null,
   decisionItems,
   outboxCap = DEFAULT_OUTBOX_CAP,
   hostId = "local",
   offline = false,
   revoked = false,
+  active = true,
+  compact = false,
+  hideEmptyThreadHeader = false,
+  onOpenFile,
+  onOpenExternal,
   nowMs,
   className,
 }: SupervisorChatSurfaceProps) {
   const mobile = variant === "mobile";
+  const dc = chatDensityClasses(variant);
+  const chatPreferences = usePaneChatPreferences();
+  const imageActions = useMemo(() => imageActionHandlers(), []);
   const initialSelected = threadId ?? null;
   const [selectedId, setSelectedId] = useState<string | null>(initialSelected);
   const selectedRef = useRef<string | null>(initialSelected);
@@ -278,19 +332,65 @@ export function SupervisorChatSurface({
   const [deferredQueued, setDeferredQueued] = useState<DeferredQueuedRow | null>(null);
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [composerMenu, setComposerMenu] = useState<"access" | "model" | null>(null);
+  const [sheetHost, setSheetHost] = useState<Element | null>(null);
+  const [popoverStyle, setPopoverStyle] = useState<{ readonly bottom: number; readonly left?: number; readonly right?: number } | null>(null);
+  const [threadPickerOpen, setThreadPickerOpen] = useState(false);
   const [attachNote, setAttachNote] = useState<string | null>(null);
   const [favorites, setFavorites] = useState<readonly string[]>(readModelFavorites);
+  const [sentTurnImages, setSentTurnImages] = useState<readonly SentTurnImageRecord[]>([]);
+  const sentTurnImagesRef = useRef(sentTurnImages);
+  sentTurnImagesRef.current = sentTurnImages;
   const mainPanelRef = useRef<HTMLDivElement>(null);
+  const accessTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const modelTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const effortTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const threadPickerRef = useRef<HTMLDivElement | null>(null);
   const detailTicket = useRef(0);
   const threadsTicket = useRef(0);
   const outboxTicket = useRef(0);
   const sendingRef = useRef(false);
 
   useEffect(() => {
-    if (composerMenu === null) return;
+    if (mobile || composerMenu === null) {
+      setPopoverStyle(null);
+      return;
+    }
+    const updatePosition = () => {
+      const container = mainPanelRef.current;
+      const trigger = composerMenu === "access" ? accessTriggerRef.current : modelTriggerRef.current;
+      if (!container || !trigger) return;
+      const containerRect = container.getBoundingClientRect();
+      const triggerRect = trigger.getBoundingClientRect();
+      if (containerRect.width === 0 && containerRect.height === 0) {
+        setPopoverStyle(composerMenu === "access" ? { bottom: 64, left: 16 } : { bottom: 64, right: 16 });
+        return;
+      }
+      const bottom = Math.max(12, Math.round(containerRect.bottom - triggerRect.top + 8));
+      if (composerMenu === "access") {
+        setPopoverStyle({ bottom, left: Math.max(8, Math.round(triggerRect.left - containerRect.left)) });
+      } else {
+        setPopoverStyle({ bottom, right: Math.max(8, Math.round(containerRect.right - triggerRect.right)) });
+      }
+    };
+    updatePosition();
+    window.addEventListener("resize", updatePosition);
+    return () => window.removeEventListener("resize", updatePosition);
+  }, [composerMenu, mobile]);
+
+  useEffect(() => {
+    if (composerMenu === null || mobile) return;
     const onPointer = (event: PointerEvent) => {
-      const host = mainPanelRef.current?.querySelector("[data-slot='composer-host']");
-      if (!host?.contains(event.target as Node)) setComposerMenu(null);
+      const target = event.target as Node;
+      if (
+        popoverRef.current?.contains(target) ||
+        accessTriggerRef.current?.contains(target) ||
+        modelTriggerRef.current?.contains(target) ||
+        effortTriggerRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setComposerMenu(null);
     };
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") setComposerMenu(null);
@@ -301,7 +401,25 @@ export function SupervisorChatSurface({
       document.removeEventListener("pointerdown", onPointer);
       document.removeEventListener("keydown", onKey);
     };
-  }, [composerMenu]);
+  }, [composerMenu, mobile]);
+
+  useEffect(() => {
+    if (!threadPickerOpen) return;
+    const onPointer = (event: PointerEvent) => {
+      if (threadPickerRef.current && !threadPickerRef.current.contains(event.target as Node)) {
+        setThreadPickerOpen(false);
+      }
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setThreadPickerOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointer);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onPointer);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [threadPickerOpen]);
 
   const applySelection = useCallback((id: string | null) => {
     selectedRef.current = id;
@@ -311,6 +429,7 @@ export function SupervisorChatSurface({
   const selectThread = useCallback(
     (id: string | null) => {
       applySelection(id);
+      setThreadPickerOpen(false);
       setSendError(null);
       setSendErrorCode(null);
       setStopError(null);
@@ -527,6 +646,7 @@ export function SupervisorChatSurface({
     client,
     supervisorId: supervisorKey,
     threadId: selectedId,
+    connected: !offline,
     onReconcile: () => {
       const current = selectedRef.current;
       if (current) void reloadDetail(current);
@@ -572,13 +692,42 @@ export function SupervisorChatSurface({
   const stagedRef = useRef(images);
   useEffect(() => {
     const kept = new Set(images.map((image) => image.url));
-    for (const old of stagedRef.current) if (old.url && !kept.has(old.url)) URL.revokeObjectURL(old.url);
+    for (const old of stagedRef.current) if (old.url && !kept.has(old.url)) safeRevokeObjectUrl(old.url);
     stagedRef.current = images;
   }, [images]);
-  useEffect(() => () => stagedRef.current.forEach((image) => { if (image.url) URL.revokeObjectURL(image.url); }), []);
+  useEffect(() => () => stagedRef.current.forEach((image) => safeRevokeObjectUrl(image.url)), []);
+
+  // Sent-turn preview URLs live while viewing the thread they were sent in, and are revoked on thread switch or unmount.
+  useEffect(() => {
+    setSentTurnImages((current) => {
+      const stale = current.filter((record) => record.threadId !== selectedId);
+      if (stale.length === 0) return current;
+      for (const record of stale) {
+        for (const att of record.attachments) safeRevokeObjectUrl(att.url);
+      }
+      return current.filter((record) => record.threadId === selectedId);
+    });
+  }, [selectedId]);
+  useEffect(
+    () => () => {
+      for (const record of sentTurnImagesRef.current) {
+        for (const att of record.attachments) safeRevokeObjectUrl(att.url);
+      }
+    },
+    [],
+  );
+
+  const dropSentTurnImages = useCallback((requestId: string) => {
+    setSentTurnImages((current) => {
+      const match = current.find((record) => record.requestId === requestId);
+      if (!match) return current;
+      for (const att of match.attachments) safeRevokeObjectUrl(att.url);
+      return current.filter((record) => record.requestId !== requestId);
+    });
+  }, []);
 
   const createThread = async (title?: string): Promise<string | null> => {
-    if (creating || readOnly || holderUnavailableReason) return null;
+    if (creating || effectiveReadOnly || holderUnavailableReason) return null;
     setCreating(true);
     setCreateError(null);
     const harnessId = resolveSupervisorHarness(harnesses, readSupervisorHarnessId())?.id;
@@ -612,10 +761,15 @@ export function SupervisorChatSurface({
    * `retry`: this id already went out and may have run. No answer to a retry can unsay that, and the
    * composer's text is not part of it.
    */
-  const runSend = async (send: PendingSend, retry = false) => {
-    if (sendingRef.current || readOnly) return;
+  const runSend = async (
+    send: PendingSend,
+    options: { readonly retry?: boolean; readonly clearDraft?: boolean } = {},
+  ): Promise<string> => {
+    const retry = options.retry ?? false;
+    const shouldClearDraft = options.clearDraft ?? !retry;
+    if (sendingRef.current || effectiveReadOnly) return "";
     sendingRef.current = true;
-    if (!retry) clearStoredDraft(send.threadId);
+    if (shouldClearDraft) clearStoredDraft(send.threadId);
     if (!revoked && typeof window !== "undefined") {
       const earlier =
         ownSends.current.get(send.requestId)?.send ??
@@ -655,14 +809,15 @@ export function SupervisorChatSurface({
     if (!stillRunning) setRunningTurn(null);
     // The composer lets go of what was sent, but not of anything typed meanwhile.
     const releaseComposer = () => {
-      if (!retry) setDraft((current) => (current.trim() === send.prompt ? "" : current));
+      if (shouldClearDraft) setDraft((current) => (current.trim() === send.prompt ? "" : current));
       if (send.imageIds.length > 0) setImages((current) => current.filter((image) => !send.imageIds.includes(image.id)));
     };
     if (!result.ok) {
       if (!retry && REFUSED_BEFORE_THE_TURN.has(result.error.code)) {
         // It did not run: the text is the composer's again, and nothing is left to retry.
         forget(send.threadId, [send.requestId]);
-        restoreDraft(send.threadId, send.prompt);
+        dropSentTurnImages(send.requestId);
+        if (shouldClearDraft) restoreDraft(send.threadId, send.prompt);
       } else {
         // It may have run: it stays in the thread as unconfirmed, with its images, until the thread
         // shows it. Left in the composer, Send would run it a second time under a new id.
@@ -671,7 +826,7 @@ export function SupervisorChatSurface({
       }
       setSendError(sendErrorCopy(result.error));
       setSendErrorCode(result.error.code);
-      return;
+      return "";
     }
     const answer = result.value;
     forget(send.threadId, [send.requestId]);
@@ -697,6 +852,18 @@ export function SupervisorChatSurface({
     if (selectedRef.current === send.threadId) void reloadDetail(send.threadId);
     void reloadThreads();
     void reloadOutbox();
+    return settled ? (answer.assistantTurn?.content ?? "") : "";
+  };
+
+  const recordSentImages = (targetThreadId: string, requestId: string, prompt: string, staged: readonly StagedImage[]) => {
+    if (staged.length === 0) return;
+    const previews: ChatAttachment[] = staged.map((image) => ({
+      id: `${requestId}:${image.id}`,
+      name: image.file.name,
+      type: image.file.type || "image/png",
+      url: safeCreateObjectUrl(image.file) ?? undefined,
+    }));
+    setSentTurnImages((current) => [...current, { threadId: targetThreadId, requestId, prompt, attachments: previews }]);
   };
 
   const submit = async () => {
@@ -722,6 +889,7 @@ export function SupervisorChatSurface({
       restoreDraft(sentFrom, prompt);
       return;
     }
+    const requestId = newRequestId();
     if (!selectedId) {
       // Sending with no thread open starts one named after the message.
       const modelOverride = nextModelOverride(NEW_THREAD_KEY);
@@ -733,11 +901,13 @@ export function SupervisorChatSurface({
       setAccessByThread(({ [NEW_THREAD_KEY]: _carried, ...rest }) => rest);
       setModelByThread(({ [NEW_THREAD_KEY]: carried, ...rest }) => (carried ? { ...rest, [created]: carried } : rest));
       setEffortByThread(({ [NEW_THREAD_KEY]: carried, ...rest }) => (carried ? { ...rest, [created]: carried } : rest));
-      void runSend({ requestId: newRequestId(), prompt, threadId: created, modelOverride, effortOverride, permissionOverride: null, attachments, imageIds });
+      recordSentImages(created, requestId, prompt, staged);
+      void runSend({ requestId, prompt, threadId: created, modelOverride, effortOverride, permissionOverride: null, attachments, imageIds });
       return;
     }
+    recordSentImages(selectedId, requestId, prompt, staged);
     void runSend({
-      requestId: newRequestId(),
+      requestId,
       prompt,
       threadId: selectedId,
       modelOverride: nextModelOverride(selectedId),
@@ -747,6 +917,52 @@ export function SupervisorChatSurface({
       imageIds,
     });
   };
+
+  const sendVoiceTurn = async (text: string): Promise<string> => {
+    if (sendingRef.current || effectiveReadOnly) return "";
+    const prompt = text.trim();
+    if (!prompt) return "";
+    const currentThreadId = selectedRef.current;
+    const effortOverride = resolveEffort(composerModel, effortByThread[currentThreadId ?? NEW_THREAD_KEY] ?? null);
+    const requestId = newRequestId();
+    if (!currentThreadId) {
+      const modelOverride = nextModelOverride(NEW_THREAD_KEY);
+      const created = await createThread(threadTitleFrom(prompt));
+      if (!created) return "";
+      setAccessByThread(({ [NEW_THREAD_KEY]: _carried, ...rest }) => rest);
+      setModelByThread(({ [NEW_THREAD_KEY]: carried, ...rest }) => (carried ? { ...rest, [created]: carried } : rest));
+      setEffortByThread(({ [NEW_THREAD_KEY]: carried, ...rest }) => (carried ? { ...rest, [created]: carried } : rest));
+      return runSend(
+        { requestId, prompt, threadId: created, modelOverride, effortOverride, permissionOverride: null, attachments: [], imageIds: [] },
+        { clearDraft: false },
+      );
+    }
+    return runSend(
+      {
+        requestId,
+        prompt,
+        threadId: currentThreadId,
+        modelOverride: nextModelOverride(currentThreadId),
+        effortOverride,
+        permissionOverride,
+        attachments: [],
+        imageIds: [],
+      },
+      { clearDraft: false },
+    );
+  };
+
+  const surfaceVoice = useVoiceConversation({
+    port: effectiveReadOnly ? null : voicePort,
+    send: sendVoiceTurn,
+  });
+
+  const cycleAccessMode = useCallback(() => {
+    if (effectiveReadOnly) return;
+    const idx = OFFERED_ACCESS_MODES.indexOf(accessMode);
+    const next = OFFERED_ACCESS_MODES[(idx + 1) % OFFERED_ACCESS_MODES.length] ?? "supervised";
+    setAccessByThread((current) => ({ ...current, [threadKey]: next }));
+  }, [accessMode, effectiveReadOnly, threadKey]);
 
   const stageFiles = useCallback(
     (files: readonly File[]) => {
@@ -779,7 +995,7 @@ export function SupervisorChatSurface({
         ...staged.map((file, index) => ({
           id: `${Date.now()}-${index}-${file.name}`,
           file,
-          url: URL.createObjectURL(file),
+          url: safeCreateObjectUrl(file) ?? "",
         })),
       ]);
     },
@@ -867,7 +1083,7 @@ export function SupervisorChatSurface({
 
   const retry = (send: UnconfirmedSend, threadId: string) => {
     const images = ownSends.current.get(send.requestId)?.images ?? { attachments: [], imageIds: [] };
-    void runSend({ ...send, ...images, threadId }, true);
+    void runSend({ ...send, ...images, threadId }, { retry: true });
   };
 
   const localQueued =
@@ -1068,18 +1284,44 @@ export function SupervisorChatSurface({
   const AccessIcon = accessMode === "full_access" ? ShieldAlert : Shield;
   const controlClass = mobile ? "h-11 min-w-11" : "h-7 min-w-7";
 
+  const sentPrompts = useMemo(
+    () => turns.filter((turn) => turn.role === "user" && turn.content.trim().length > 0).map((turn) => turn.content),
+    [turns],
+  );
+
   const workspaceMessages = useMemo<MobileChatMessageProps[]>(() => {
     const items: MobileChatMessageProps[] = [];
+    const matchedSentIds = new Set<string>();
     for (const row of timeline) {
       if (row.turn) {
         const turn = row.turn;
         const at = parsedMs(turn.createdAt);
         if (turn.role === "user") {
+          const localMatch =
+            (turn.requestId
+              ? sentTurnImages.find((rec) => rec.threadId === selectedId && rec.requestId === turn.requestId)
+              : undefined) ??
+            sentTurnImages.find(
+              (rec) => rec.threadId === selectedId && !matchedSentIds.has(rec.requestId) && rec.prompt === turn.content,
+            );
+          if (localMatch) matchedSentIds.add(localMatch.requestId);
+          const turnAttachments: ChatAttachment[] | undefined =
+            turn.attachments && turn.attachments.length > 0
+              ? turn.attachments.map((att, index) => ({
+                  id: `${turn.turnId}:att:${index}`,
+                  name: att.name,
+                  type: att.mediaType,
+                  url: att.url ?? localMatch?.attachments[index]?.url,
+                }))
+              : localMatch && localMatch.attachments.length > 0
+                ? [...localMatch.attachments]
+                : undefined;
           items.push({
             id: turn.turnId,
             role: "user",
             content: turn.content,
             timestamp: at > 0 ? at : undefined,
+            attachments: turnAttachments,
             turnTestId: "chat-turn",
             turnStatus: turn.status,
           });
@@ -1141,7 +1383,7 @@ export function SupervisorChatSurface({
         id: `queued:local:${localQueued.requestId}`,
         role: "user",
         content: localQueued.prompt,
-        customContent: renderQueuedBubble(localQueued.requestId, localQueued.prompt, mobile, queueLabel),
+        customContent: renderQueuedBubble(localQueued.requestId, localQueued.prompt, mobile, queueLabel, dc.userRow),
       });
     }
     for (const entry of queuedEntries) {
@@ -1149,11 +1391,32 @@ export function SupervisorChatSurface({
         id: `queued:${entry.requestId}`,
         role: "user",
         content: entry.prompt,
-        customContent: renderQueuedBubble(entry.requestId, entry.prompt, mobile, queueLabel),
+        customContent: renderQueuedBubble(entry.requestId, entry.prompt, mobile, queueLabel, dc.userRow),
       });
     }
     return items;
-  }, [localQueued, mobile, queuedEntries, queueLabel, textSm, timeline]);
+  }, [dc.userRow, localQueued, mobile, queuedEntries, queueLabel, selectedId, sentTurnImages, textSm, timeline]);
+
+  const streamingMessage: MobileChatMessageProps | null =
+    stream.isStreaming || stream.streamingText
+      ? {
+          id: "streaming-turn",
+          role: "assistant",
+          content: stream.streamingText,
+          isStreaming: true,
+          activityState: stream.activityState,
+          activityLabel: stream.activityLabel,
+          turnTestId: "chat-streaming-turn",
+          turnStatus: "running",
+          headerSlot: (
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-chat-foreground-secondary">
+              <SupervisorMark className="size-5 rounded-md" />
+              <span className="font-semibold text-chat-foreground">Supervisor</span>
+            </div>
+          ),
+        }
+      : null;
+
   const messages: MobileChatMessageProps[] = [
     ...workspaceMessages,
     ...openSends.map((send) => ({
@@ -1161,7 +1424,7 @@ export function SupervisorChatSurface({
       role: "user" as const,
       content: send.prompt,
       customContent: (
-        <div data-testid="chat-unconfirmed-turn" data-request-id={send.requestId} className="ml-auto flex max-w-[88%] flex-col items-end gap-1">
+        <div data-testid="chat-unconfirmed-turn" data-request-id={send.requestId} className={cn("ml-auto flex flex-col items-end gap-1", dc.userRow)}>
           <p className={cn("max-w-full whitespace-pre-wrap break-words rounded-2xl bg-chat-user-bubble/60 px-3.5 leading-[1.6] text-chat-foreground", mobile ? "py-2.5 text-base" : "py-2 text-sm")}>
             {send.prompt}
           </p>
@@ -1183,10 +1446,18 @@ export function SupervisorChatSurface({
         </div>
       ),
     })),
+    ...(streamingMessage ? [streamingMessage] : []),
   ];
 
   const streamHeader: ReactNode =
-    selectedId !== null && detail && detail.turns.length === 0 && queuedEntries.length === 0 && failedEntries.length === 0 && localQueued === null && openSends.length === 0 ? (
+    selectedId !== null &&
+    detail &&
+    detail.turns.length === 0 &&
+    queuedEntries.length === 0 &&
+    failedEntries.length === 0 &&
+    localQueued === null &&
+    openSends.length === 0 &&
+    streamingMessage === null ? (
       <p data-testid="chat-turns-empty" className={cn("py-6 text-center text-chat-foreground-tertiary", textSm)}>
         No messages in this chat yet.
       </p>
@@ -1244,39 +1515,10 @@ export function SupervisorChatSurface({
     ) : null;
 
   const streamFooter =
-    stream.isStreaming ||
-    stream.streamingText ||
     failedEntries.length > 0 ||
     (outboxError && !threadsError && !holderUnavailable) ||
     (selectedId !== null && detail && detail.children.length > 0) ? (
       <div className="flex flex-col gap-4">
-        {stream.isStreaming || stream.streamingText ? (
-          <div
-            key="streaming-turn"
-            data-testid="chat-streaming-turn"
-            className={cn("flex min-w-0", mobile ? "flex-col gap-1" : "gap-3")}
-          >
-            {mobile ? null : <SupervisorMark className="mt-0.5 size-6 rounded-lg" />}
-            <div className="flex min-w-0 flex-1 flex-col gap-1">
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-chat-foreground-secondary">
-                {mobile ? <SupervisorMark className="size-5 rounded-md" /> : null}
-                <span className="font-semibold text-chat-foreground">Supervisor</span>
-                <ActivityIndicator state={stream.activityState} label={stream.activityLabel} />
-              </div>
-              {stream.streamingText ? (
-                <div
-                  data-testid="chat-streaming-markdown"
-                  className={cn(
-                    "min-w-0 break-words text-chat-foreground",
-                    mobile ? "text-phone-body" : "text-[13.5px] leading-relaxed",
-                  )}
-                >
-                  <ChatProseMarkdown text={stream.streamingText} assistant />
-                </div>
-              ) : null}
-            </div>
-          </div>
-        ) : null}
         {failedEntries.length > 0 || (outboxError && !threadsError && !holderUnavailable) ? (
           <div data-testid="chat-outbox" className="flex flex-col gap-1.5">
             {failedEntries.map((entry) => (
@@ -1284,7 +1526,7 @@ export function SupervisorChatSurface({
                 key={entry.requestId}
                 data-testid="chat-outbox-failed"
                 data-request-id={entry.requestId}
-                className="ml-auto flex max-w-[88%] flex-col items-end gap-1"
+                className={cn("ml-auto flex flex-col items-end gap-1", dc.userRow)}
               >
                 <p
                   className={cn(
@@ -1360,7 +1602,7 @@ export function SupervisorChatSurface({
 
   const composerToolbar =
     outboxFullBanner || sendError || stopError || (harnessError && !threadsError && !holderUnavailable) ? (
-      <div className={cn("mx-auto flex w-full max-w-[780px] flex-col gap-1.5 pb-1.5", mobile ? "px-4" : "px-5")}>
+      <div className={cn("mx-auto flex w-full flex-col gap-1.5 pb-1.5", dc.columnWidth, mobile && "px-4")}>
         {outboxFullBanner}
         {stopError ? (
           <p role="alert" data-testid="chat-stop-error" className={cn("px-1 text-chat-danger", textSm)}>
@@ -1418,15 +1660,19 @@ export function SupervisorChatSurface({
 
   const composerLeftControls = (
     <button
+      ref={accessTriggerRef}
       type="button"
       data-testid="chat-access-mode"
       data-mode={accessMode}
       aria-label={`Access: ${access.label}`}
       title={mobile ? access.label : access.description}
-      aria-haspopup="menu"
+      aria-haspopup={mobile ? "dialog" : "menu"}
       aria-expanded={composerMenu === "access"}
-      disabled={readOnly}
-      onClick={() => setComposerMenu((open) => (open === "access" ? null : "access"))}
+      disabled={effectiveReadOnly}
+      onClick={(event) => {
+        if (mobile) setSheetHost(event.currentTarget.closest(".remote-app-root"));
+        setComposerMenu((open) => (open === "access" ? null : "access"));
+      }}
       className={cn(
         "flex shrink-0 items-center justify-center gap-1.5 rounded-lg text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40",
         controlClass,
@@ -1443,14 +1689,18 @@ export function SupervisorChatSurface({
     threadHarness && models.length > 0 ? (
       <div className="flex min-w-0 shrink items-center">
         <button
+          ref={modelTriggerRef}
           type="button"
           data-testid="chat-model-chip"
           aria-label={`Model for the next reply: ${composerModel?.name ?? modelId ?? "default"}`}
           title={composerModel?.name ?? modelId ?? undefined}
           aria-haspopup="dialog"
           aria-expanded={composerMenu === "model"}
-          disabled={readOnly}
-          onClick={() => setComposerMenu((open) => (open === "model" ? null : "model"))}
+          disabled={effectiveReadOnly}
+          onClick={(event) => {
+            if (mobile) setSheetHost(event.currentTarget.closest(".remote-app-root"));
+            setComposerMenu((open) => (open === "model" ? null : "model"));
+          }}
           className={cn(
             "flex min-w-0 shrink items-center gap-[5px] rounded-lg text-chat-foreground transition-colors hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40",
             controlClass,
@@ -1467,13 +1717,17 @@ export function SupervisorChatSurface({
         </button>
         {shownEffort ? (
           <button
+            ref={effortTriggerRef}
             type="button"
             data-testid="chat-effort"
             aria-label={`Effort: ${effortLabel(shownEffort)}`}
             title={`Effort: ${effortLabel(shownEffort)}`}
             aria-haspopup="dialog"
-            disabled={readOnly}
-            onClick={() => setComposerMenu((open) => (open === "model" ? null : "model"))}
+            disabled={effectiveReadOnly}
+            onClick={(event) => {
+              if (mobile) setSheetHost(event.currentTarget.closest(".remote-app-root"));
+              setComposerMenu((open) => (open === "model" ? null : "model"));
+            }}
             className={cn(
               "flex shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg text-xs text-chat-foreground-secondary transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40",
               controlClass,
@@ -1486,65 +1740,99 @@ export function SupervisorChatSurface({
       </div>
     ) : undefined;
 
-  const composerCardOverlay =
-    composerMenu === "access" ? (
-      <div
-        role="menu"
-        aria-label="Access mode"
-        data-testid="chat-access-menu"
-        className="absolute bottom-full left-1 z-30 mb-2 flex w-64 flex-col gap-0.5 rounded-xl border border-chat-border bg-chat-surface p-1 shadow-[0_12px_32px_rgba(0,0,0,0.35)]"
-      >
-        {OFFERED_ACCESS_MODES.map((mode) => {
-          const Icon = mode === "full_access" ? ShieldAlert : Shield;
-          const checked = mode === accessMode;
-          return (
-            <button
-              key={mode}
-              type="button"
-              role="menuitemradio"
-              aria-checked={checked}
-              data-testid={`chat-access-option-${mode}`}
-              onClick={() => {
-                setAccessByThread((current) => ({ ...current, [threadKey]: mode }));
-                setComposerMenu(null);
-              }}
-              className={cn(
-                "flex items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                checked && "bg-chat-surface-raised",
-                mobile && "min-h-11",
-              )}
-            >
-              <Icon aria-hidden className="mt-0.5 size-4 shrink-0 text-chat-foreground-secondary" />
-              <span className="flex min-w-0 flex-col">
-                <span className="text-[13px] font-medium text-chat-foreground">{ACCESS_MODES[mode].label}</span>
-                <span className="text-xs text-chat-foreground-secondary">{ACCESS_MODES[mode].description}</span>
+  const accessMenuOptions = (
+    <div
+      role="menu"
+      aria-label="Access mode"
+      data-testid="chat-access-menu"
+      className={cn(
+        "flex flex-col gap-0.5",
+        mobile
+          ? "w-full p-1"
+          : "w-64 rounded-xl border border-chat-border bg-chat-surface p-1 shadow-[0_12px_32px_rgba(0,0,0,0.35)]",
+      )}
+    >
+      {OFFERED_ACCESS_MODES.map((mode) => {
+        const Icon = mode === "full_access" ? ShieldAlert : Shield;
+        const checked = mode === accessMode;
+        return (
+          <button
+            key={mode}
+            type="button"
+            role="menuitemradio"
+            aria-checked={checked}
+            data-testid={`chat-access-option-${mode}`}
+            onClick={() => {
+              setAccessByThread((current) => ({ ...current, [threadKey]: mode }));
+              setComposerMenu(null);
+            }}
+            className={cn(
+              "flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+              checked && "bg-chat-surface-raised",
+              mobile && "min-h-11 items-center",
+            )}
+          >
+            <Icon aria-hidden className={cn("size-4 shrink-0 text-chat-foreground-secondary", !mobile && "mt-0.5")} />
+            <span className="flex min-w-0 flex-col">
+              <span className={cn("font-medium text-chat-foreground", mobile ? "text-[15px]" : "text-[13px]")}>
+                {ACCESS_MODES[mode].label}
               </span>
-            </button>
-          );
-        })}
-      </div>
-    ) : composerMenu === "model" && threadHarness ? (
-      <div className="absolute bottom-full right-0 z-30 mb-2">
-        <SupervisorModelPicker
-          harness={threadHarness}
-          models={models}
-          selectedModelId={modelId}
-          onSelectModel={(id) => {
-            setModelByThread(({ [threadKey]: _previous, ...rest }) => (id === threadModel ? rest : { ...rest, [threadKey]: id }));
-            if (!(models.find((candidate) => candidate.id === id)?.efforts?.length)) setComposerMenu(null);
-          }}
-          effort={shownEffort}
-          onEffortChange={(effort) => setEffortByThread((current) => ({ ...current, [threadKey]: effort }))}
-          favorites={favorites}
-          onToggleFavorite={toggleFavorite}
-          mobile={mobile}
-        />
-      </div>
-    ) : undefined;
+              <span className="text-xs text-chat-foreground-secondary">{ACCESS_MODES[mode].description}</span>
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+
+  const modelPickerElement = threadHarness ? (
+    <SupervisorModelPicker
+      harness={threadHarness}
+      models={models}
+      selectedModelId={modelId}
+      onSelectModel={(id) => {
+        setModelByThread(({ [threadKey]: _previous, ...rest }) => (id === threadModel ? rest : { ...rest, [threadKey]: id }));
+        if (!(models.find((candidate) => candidate.id === id)?.efforts?.length)) setComposerMenu(null);
+      }}
+      effort={shownEffort}
+      onEffortChange={(effort) => setEffortByThread((current) => ({ ...current, [threadKey]: effort }))}
+      favorites={favorites}
+      onToggleFavorite={toggleFavorite}
+      mobile={mobile}
+    />
+  ) : null;
+
+  const mobileComposerSheets = mobile ? (
+    <>
+      <MobileSheet
+        open={composerMenu === "access"}
+        onOpenChange={(open) => {
+          if (!open) setComposerMenu(null);
+        }}
+        title="Access mode"
+        ariaLabel="Access mode"
+        testId="chat-access-sheet"
+      >
+        {composerMenu === "access" ? accessMenuOptions : null}
+      </MobileSheet>
+      <MobileSheet
+        open={composerMenu === "model" && Boolean(threadHarness)}
+        onOpenChange={(open) => {
+          if (!open) setComposerMenu(null);
+        }}
+        title="Model"
+        ariaLabel="Choose a model for the next reply"
+        testId="chat-model-sheet"
+        bodyPadding={false}
+      >
+        {composerMenu === "model" ? modelPickerElement : null}
+      </MobileSheet>
+    </>
+  ) : null;
 
   const workspaceBanner =
     banner || detailError ? (
-      <div className={cn("mx-auto flex w-full max-w-[780px] flex-col gap-2", mobile ? "px-4 pt-2" : "px-5 pt-3")}>
+      <div className={cn("mx-auto flex w-full flex-col gap-2", dc.columnWidth, mobile ? "px-4 pt-2" : "px-5 pt-3")}>
         {banner}
         {detailError ? (
           <p role="alert" data-testid="chat-detail-error" className={cn("text-chat-danger", textSm)}>
@@ -1574,11 +1862,88 @@ export function SupervisorChatSurface({
     </>
   );
 
+  const compactThreadBar =
+    !mobile && compact ? (
+      <div
+        data-testid="chat-compact-bar"
+        className="flex shrink-0 flex-col gap-1.5 border-b border-chat-border bg-chat-screen px-2.5 py-1.5"
+      >
+        {sidebarHeader}
+        <div className="flex items-center gap-1.5">
+          <div ref={threadPickerRef} className="relative min-w-0 flex-1">
+            <button
+              type="button"
+              data-testid="chat-thread-picker"
+              aria-label={`Thread: ${title || "New chat"}`}
+              aria-haspopup="menu"
+              aria-expanded={threadPickerOpen}
+              onClick={() => setThreadPickerOpen((open) => !open)}
+              className="flex h-7 w-full min-w-0 items-center justify-between gap-1.5 rounded-md border border-chat-border bg-chat-surface px-2 text-left text-xs font-medium text-chat-foreground transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              <span className="min-w-0 flex-1 truncate">{title || "New chat"}</span>
+              <ChevronDown aria-hidden className="size-3.5 shrink-0 text-chat-foreground-tertiary" />
+            </button>
+            {threadPickerOpen ? (
+              <div
+                data-testid="chat-thread-picker-menu"
+                data-slot="popover-popup"
+                data-native-terminal-yield="off"
+                className="absolute left-0 right-0 top-full z-40 mt-1 max-h-64 overflow-y-auto rounded-lg border border-chat-border bg-chat-surface p-1.5 shadow-lg scrollbar-sleek"
+              >
+                {threadRows}
+              </div>
+            ) : null}
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            data-testid="chat-new-thread"
+            aria-label="New chat"
+            title="New chat"
+            disabled={newThreadDisabled}
+            onClick={() => void createThread()}
+            className="h-7 shrink-0 gap-1 border-chat-border bg-transparent px-2 text-xs text-chat-foreground hover:bg-chat-row-hover"
+          >
+            <Plus aria-hidden className="size-3.5" />
+            <span>{creating ? "Starting…" : "New"}</span>
+          </Button>
+        </div>
+        {holderUnavailableReason || readOnly || createError || threadsError ? (
+          <div className="flex flex-col gap-1">{threadNotices}</div>
+        ) : null}
+      </div>
+    ) : null;
+
+  const emptyPrimaryVoiceAction = !effectiveReadOnly
+    ? (composerActions ?? (surfaceVoice ? <VoiceConversationButton {...surfaceVoice} /> : undefined))
+    : undefined;
+
   const main = (
-    <div ref={mainPanelRef} data-testid="chat-main-panel" className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen">
+    <div
+      ref={mainPanelRef}
+      data-testid="chat-main-panel"
+      onKeyDownCapture={(event) => {
+        if (effectiveReadOnly || event.altKey || event.nativeEvent.isComposing) return;
+        if ((event.metaKey || event.ctrlKey) && event.shiftKey && (event.key === "A" || event.key === "a")) {
+          event.preventDefault();
+          cycleAccessMode();
+        }
+      }}
+      className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen"
+    >
+      {compactThreadBar}
       {mobile ? null : memoryDrawer}
       <MobileChatWorkspace
+        active={active}
         messages={messages}
+        sentPrompts={sentPrompts}
+        toolCallVisibility={chatPreferences.toolCallVisibility}
+        announceLevel={chatPreferences.announceLevel}
+        onSaveImage={imageActions.onSaveImage}
+        onCopyImage={imageActions.onCopyImage}
+        onOpenFile={onOpenFile}
+        onOpenExternal={onOpenExternal}
         onSendMessage={() => {
           void submit();
           return false;
@@ -1590,7 +1955,7 @@ export function SupervisorChatSurface({
         activityLabel={stream.activityLabel}
         onStopExecution={() => void stopTurn()}
         decisionCards={decisionItems}
-        showHeader={true}
+        showHeader={!(mobile && selectedId === null && hideEmptyThreadHeader)}
         headerTitle={title}
         onBack={mobile && selectedId ? () => selectThread(null) : undefined}
         backTestId="chat-back-to-threads"
@@ -1617,10 +1982,9 @@ export function SupervisorChatSurface({
         harnessTrigger={composerModelTrigger}
         composerCardHeader={composerCardHeader}
         composerCardNotice={composerCardNotice}
-        composerCardOverlay={composerCardOverlay}
         composerSubmitDisabled={(selectedId === null && newThreadDisabled) || (hasImages && !imagesAccepted)}
         composerSubmitting={sending}
-        composerEmptyPrimaryAction={!effectiveReadOnly ? composerActions : undefined}
+        composerEmptyPrimaryAction={emptyPrimaryVoiceAction}
         composerInputTestId="chat-composer-input"
         composerSendTestId="chat-send"
         composerStopTestId="chat-stop"
@@ -1630,6 +1994,28 @@ export function SupervisorChatSurface({
         dictationSuspended={effectiveReadOnly}
         className="flex-1"
       />
+      {!mobile && composerMenu === "access" ? (
+        <div
+          ref={popoverRef}
+          data-slot="popover-popup"
+          data-native-terminal-yield="off"
+          style={popoverStyle ?? { bottom: 64, left: 16 }}
+          className="absolute z-40"
+        >
+          {accessMenuOptions}
+        </div>
+      ) : null}
+      {!mobile && composerMenu === "model" && modelPickerElement ? (
+        <div
+          ref={popoverRef}
+          data-slot="popover-popup"
+          data-native-terminal-yield="off"
+          style={popoverStyle ?? { bottom: 64, right: 16 }}
+          className="absolute z-40"
+        >
+          {modelPickerElement}
+        </div>
+      ) : null}
     </div>
   );
 
@@ -1639,23 +2025,26 @@ export function SupervisorChatSurface({
         <section
           data-testid="supervisor-chat-surface"
           data-variant={variant}
+          data-compact={compact ? "true" : undefined}
           aria-label="Supervisor chat"
           className={cn("flex h-full min-h-0 min-w-0 flex-1 text-[13px] text-chat-foreground", className)}
         >
-          <aside
-            data-testid="chat-thread-sidebar"
-            aria-label="Chats"
-            className="flex w-[264px] shrink-0 flex-col border-r border-chat-border bg-worktree-sidebar"
-          >
-            <div data-tauri-drag-region="true" className="shrink-0 pr-3 pt-2.5" style={{ paddingLeft: sidebarInsetPx + 12 + "px" }}>
-              {sidebarHeader}
-            </div>
-            <div className="flex shrink-0 flex-col gap-2 px-3 pb-2 pt-3">
-              {newThreadButton}
-              {threadNotices}
-            </div>
-            <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3 scrollbar-sleek">{threadRows}</div>
-          </aside>
+          {compact ? null : (
+            <aside
+              data-testid="chat-thread-sidebar"
+              aria-label="Chats"
+              className="flex w-[264px] shrink-0 flex-col border-r border-chat-border bg-worktree-sidebar"
+            >
+              <div data-tauri-drag-region="true" className="shrink-0 pr-3 pt-2.5" style={{ paddingLeft: sidebarInsetPx + 12 + "px" }}>
+                {sidebarHeader}
+              </div>
+              <div className="flex shrink-0 flex-col gap-2 px-3 pb-2 pt-3">
+                {newThreadButton}
+                {threadNotices}
+              </div>
+              <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3 scrollbar-sleek">{threadRows}</div>
+            </aside>
+          )}
           {main}
         </section>
       </ChatDensityProvider>
@@ -1684,8 +2073,9 @@ export function SupervisorChatSurface({
           </div>
         ) : null}
         {showMain ? main : null}
-        {/* The phone's sheet opens from the thread list as well as from a thread. */}
+        {/* The phone's sheets open outside the scrolling footer so they are never clipped. */}
         {memoryDrawer}
+        {sheetHost ? createPortal(mobileComposerSheets, sheetHost) : mobileComposerSheets}
       </section>
     </ChatDensityProvider>
   );

@@ -536,7 +536,7 @@ pub fn composer_from_models(
                 label: "Mode".to_string(),
                 values: vec!["default".into(), "plan".into()],
                 current: None,
-                apply: ReferenceComposerOptionApply::Command,
+                apply: ReferenceComposerOptionApply::StartOnly,
             });
         }
         "antigravity" => {
@@ -547,19 +547,21 @@ pub fn composer_from_models(
                 current: None,
                 apply: ReferenceComposerOptionApply::StartOnly,
             });
-            options.push(ReferenceComposerOption {
-                id: CONTROL_EFFORT_ID.to_string(),
-                label: "Effort".to_string(),
-                values: vec![
-                    "low".into(),
-                    "medium".into(),
-                    "high".into(),
-                    "xhigh".into(),
-                    "max".into(),
-                ],
-                current: None,
-                apply: ReferenceComposerOptionApply::StartOnly,
-            });
+            if !options.iter().any(|o| o.id == CONTROL_EFFORT_ID) {
+                options.push(ReferenceComposerOption {
+                    id: CONTROL_EFFORT_ID.to_string(),
+                    label: "Effort".to_string(),
+                    values: vec![
+                        "low".into(),
+                        "medium".into(),
+                        "high".into(),
+                        "xhigh".into(),
+                        "max".into(),
+                    ],
+                    current: None,
+                    apply: ReferenceComposerOptionApply::StartOnly,
+                });
+            }
         }
         "cline" => {
             options.push(ReferenceComposerOption {
@@ -567,23 +569,25 @@ pub fn composer_from_models(
                 label: "Mode".to_string(),
                 values: vec!["act".into(), "plan".into()],
                 current: None,
-                apply: ReferenceComposerOptionApply::Command,
-            });
-            options.push(ReferenceComposerOption {
-                id: CONTROL_EFFORT_ID.to_string(),
-                label: "Thinking".to_string(),
-                values: vec![
-                    "none".into(),
-                    "low".into(),
-                    "medium".into(),
-                    "high".into(),
-                    "xhigh".into(),
-                ],
-                current: None,
                 apply: ReferenceComposerOptionApply::StartOnly,
             });
+            if !options.iter().any(|o| o.id == CONTROL_EFFORT_ID) {
+                options.push(ReferenceComposerOption {
+                    id: CONTROL_EFFORT_ID.to_string(),
+                    label: "Thinking".to_string(),
+                    values: vec![
+                        "none".into(),
+                        "low".into(),
+                        "medium".into(),
+                        "high".into(),
+                        "xhigh".into(),
+                    ],
+                    current: None,
+                    apply: ReferenceComposerOptionApply::StartOnly,
+                });
+            }
         }
-        "kimi" => {
+        "kimi" if !options.iter().any(|o| o.id == CONTROL_EFFORT_ID) => {
             options.push(ReferenceComposerOption {
                 id: CONTROL_EFFORT_ID.to_string(),
                 label: "Thinking".to_string(),
@@ -2915,5 +2919,52 @@ mod tests {
         let command = provider_command_in("fake-provider", None);
         assert_eq!(command.as_std().get_program(), "fake-provider");
         assert!(command.as_std().get_envs().all(|(key, _)| key != "PATH"));
+    }
+
+    #[test]
+    fn every_advertised_command_option_maps_in_mapped_command() {
+        let models = DiscoveredModels {
+            current: Some("m-1".into()),
+            models: vec![model_discovery::DiscoveredModel {
+                id: "m-1".into(),
+                label: "M1".into(),
+                efforts: vec!["low".into(), "high".into()],
+            }],
+            slash_commands: Vec::new(),
+        };
+        for provider in [
+            "claude",
+            "codex",
+            "grok",
+            "maho",
+            "omo",
+            "antigravity",
+            "opencode",
+            "cline",
+            "cursor",
+            "copilot",
+            "kimi",
+        ] {
+            let composer = composer_from_models(provider, &models);
+            for option in &composer.options {
+                if option.apply == ReferenceComposerOptionApply::Command {
+                    for value in &option.values {
+                        let mapped = mapped_command(&composer, &option.id, value);
+                        assert!(
+                            mapped.as_ref().and_then(|cmd| cmd.line.as_ref()).is_some(),
+                            "provider {provider} advertises Command option {}={value}, so mapped_command must produce a command line",
+                            option.id
+                        );
+                    }
+                }
+                if option.id == "mode" {
+                    assert_eq!(
+                        option.apply,
+                        ReferenceComposerOptionApply::StartOnly,
+                        "provider {provider} mode option has no runtime slash command and must stay StartOnly"
+                    );
+                }
+            }
+        }
     }
 }

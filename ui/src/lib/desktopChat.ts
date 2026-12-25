@@ -4,12 +4,17 @@
  */
 import { formatReferenceDuration } from "../remote/chat/MobileChatComponents";
 import type { MobileChatMessageProps } from "../remote/chat/MobileChatMessage";
+import { collapseAgentFailures, collapseAgentFailureTurns } from "../remote/chat/agentFailure";
+import type { ReferencePayloadResult } from "../remote/chat/referencePayload";
 import {
   REFERENCE_OUTCOME_UNKNOWN_CODE,
   referenceNativeKindFromRegistryId,
   referenceNativeKindIsNative,
+  type ReferenceComposerModelApply,
+  type ReferenceComposerOptionApply,
   type ReferenceHistoryCursor,
   type ReferenceHistoryPage,
+  type ReferenceImageResponse,
   type ReferencePrompt,
   type ReferencePromptAnswerPayload,
   type ReferenceStopCapability,
@@ -17,6 +22,7 @@ import {
   type ReferenceSubmitPayload,
   type ReferenceTargetRef,
   type ReferenceTurn,
+  type ReferenceWorkspaceFilesResponse,
 } from "../remote/chat/referenceTypes";
 import type { CanonicalDeliveryState, SendMode } from "./scopedContracts";
 import { deliveryStateOfRefusal } from "./supervisorPanel/model";
@@ -26,6 +32,12 @@ export interface DesktopChatPromptRead {
   readonly prompt: ReferencePrompt | null;
   readonly screenRevision: string | null;
   readonly answerStatus?: "outcomeUnknown" | null;
+}
+
+export interface DesktopChatControlParams {
+  readonly controlId: string;
+  readonly valueId: string;
+  readonly apply: ReferenceComposerModelApply | ReferenceComposerOptionApply;
 }
 
 export interface DesktopChatRequests {
@@ -38,9 +50,15 @@ export interface DesktopChatRequests {
   readonly stop: { readonly params: ReferenceStopPayload; readonly data: unknown };
   readonly answer: { readonly params: ReferencePromptAnswerPayload; readonly data: unknown };
   readonly resolvePrompt: { readonly params: { readonly promptId: string; readonly screenRevision: string }; readonly data: unknown };
+  readonly control: { readonly params: DesktopChatControlParams; readonly data: unknown };
+  readonly payload: { readonly params: { readonly ref: string }; readonly data: ReferencePayloadResult };
+  readonly image: { readonly params: { readonly ref: string }; readonly data: ReferenceImageResponse };
+  readonly workspaceFiles: { readonly params: { readonly q: string; readonly limit: number }; readonly data: ReferenceWorkspaceFilesResponse };
 }
 
 export type DesktopChatRequestKind = keyof DesktopChatRequests;
+export type DesktopChatCoreRequestKind = "history" | "prompt" | "submit" | "stop" | "answer" | "resolvePrompt";
+export type DesktopChatExtendedRequestKind = Exclude<DesktopChatRequestKind, DesktopChatCoreRequestKind>;
 
 export interface DesktopChatRequest<K extends DesktopChatRequestKind = DesktopChatRequestKind> {
   readonly kind: K;
@@ -77,11 +95,23 @@ export interface DesktopChatTransport {
   (request: DesktopChatRequest<"stop">, signal: AbortSignal): DesktopChatResponse<"stop">;
   (request: DesktopChatRequest<"answer">, signal: AbortSignal): DesktopChatResponse<"answer">;
   (request: DesktopChatRequest<"resolvePrompt">, signal: AbortSignal): DesktopChatResponse<"resolvePrompt">;
+  (request: DesktopChatRequest<"control">, signal: AbortSignal): DesktopChatResponse<"control">;
+  (request: DesktopChatRequest<"payload">, signal: AbortSignal): DesktopChatResponse<"payload">;
+  (request: DesktopChatRequest<"image">, signal: AbortSignal): DesktopChatResponse<"image">;
+  (request: DesktopChatRequest<"workspaceFiles">, signal: AbortSignal): DesktopChatResponse<"workspaceFiles">;
 }
 
 export type DesktopChatHandlers = {
-  readonly [K in DesktopChatRequestKind]: (request: DesktopChatRequest<K>, signal: AbortSignal) => DesktopChatResponse<K>;
+  readonly [K in DesktopChatCoreRequestKind]: (request: DesktopChatRequest<K>, signal: AbortSignal) => DesktopChatResponse<K>;
+} & {
+  readonly [K in DesktopChatExtendedRequestKind]?: (request: DesktopChatRequest<K>, signal: AbortSignal) => DesktopChatResponse<K>;
 };
+
+const unsupportedTransportResult = (kind: DesktopChatRequestKind): DesktopChatResult<never> => ({
+  ok: false,
+  code: "UNSUPPORTED",
+  message: `Chat request '${kind}' is not supported by this transport.`,
+});
 
 export function desktopChatTransportFrom(handlers: DesktopChatHandlers): DesktopChatTransport {
   function dispatch(request: DesktopChatRequest<"history">, signal: AbortSignal): DesktopChatResponse<"history">;
@@ -90,6 +120,10 @@ export function desktopChatTransportFrom(handlers: DesktopChatHandlers): Desktop
   function dispatch(request: DesktopChatRequest<"stop">, signal: AbortSignal): DesktopChatResponse<"stop">;
   function dispatch(request: DesktopChatRequest<"answer">, signal: AbortSignal): DesktopChatResponse<"answer">;
   function dispatch(request: DesktopChatRequest<"resolvePrompt">, signal: AbortSignal): DesktopChatResponse<"resolvePrompt">;
+  function dispatch(request: DesktopChatRequest<"control">, signal: AbortSignal): DesktopChatResponse<"control">;
+  function dispatch(request: DesktopChatRequest<"payload">, signal: AbortSignal): DesktopChatResponse<"payload">;
+  function dispatch(request: DesktopChatRequest<"image">, signal: AbortSignal): DesktopChatResponse<"image">;
+  function dispatch(request: DesktopChatRequest<"workspaceFiles">, signal: AbortSignal): DesktopChatResponse<"workspaceFiles">;
   function dispatch(request: DesktopChatAnyRequest, signal: AbortSignal): Promise<DesktopChatResult<unknown>> {
     switch (request.kind) {
       case "history":
@@ -104,6 +138,14 @@ export function desktopChatTransportFrom(handlers: DesktopChatHandlers): Desktop
         return handlers.answer(request, signal);
       case "resolvePrompt":
         return handlers.resolvePrompt(request, signal);
+      case "control":
+        return handlers.control ? handlers.control(request, signal) : Promise.resolve(unsupportedTransportResult(request.kind));
+      case "payload":
+        return handlers.payload ? handlers.payload(request, signal) : Promise.resolve(unsupportedTransportResult(request.kind));
+      case "image":
+        return handlers.image ? handlers.image(request, signal) : Promise.resolve(unsupportedTransportResult(request.kind));
+      case "workspaceFiles":
+        return handlers.workspaceFiles ? handlers.workspaceFiles(request, signal) : Promise.resolve(unsupportedTransportResult(request.kind));
     }
   }
   return dispatch;
@@ -184,17 +226,21 @@ function turnText(turn: ReferenceTurn): string {
 }
 
 export function desktopChatMessagesFromTurns(turns: readonly ReferenceTurn[]): MobileChatMessageProps[] {
-  return turns.map((turn) => ({
-    id: typeof turn.id === "string" && turn.id.length > 0 ? turn.id : turnFallbackId(turn),
-    role: turn.role,
-    content: turnText(turn),
-    timestamp: turn.startedAt ?? undefined,
-    referenceParts: turn.parts,
-    referenceSource: turn.source ?? null,
-    referenceAbandoned: turn.abandoned ?? null,
-    referenceMeta: turn.meta ?? null,
-    durationLabel: turn.role === "assistant" ? turnDuration(turn.startedAt, turn.endedAt) : undefined,
-  }));
+  const mapped = turns.map((turn) => {
+    const parts = turn.role === "assistant" ? collapseAgentFailures(turn.parts) : turn.parts;
+    return {
+      id: typeof turn.id === "string" && turn.id.length > 0 ? turn.id : turnFallbackId(turn),
+      role: turn.role,
+      content: turnText(parts === turn.parts ? turn : { ...turn, parts }),
+      timestamp: turn.startedAt ?? undefined,
+      referenceParts: parts,
+      referenceSource: turn.source ?? null,
+      referenceAbandoned: turn.abandoned ?? null,
+      referenceMeta: turn.meta ?? null,
+      durationLabel: turn.role === "assistant" ? turnDuration(turn.startedAt, turn.endedAt) : undefined,
+    };
+  });
+  return collapseAgentFailureTurns(mapped);
 }
 
 export function desktopChatUniqueIds(messages: readonly MobileChatMessageProps[]): MobileChatMessageProps[] {

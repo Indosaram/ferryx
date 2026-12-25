@@ -56,6 +56,8 @@ import {
   type ActivityMode,
 } from "./lib/sidebarPersistence";
 import { deduplicateSidebarProjects } from "./components/sidebar/sidebarDedup";
+import { projectDisplayLabel } from "./components/sidebar/sidebarLabels";
+import { openExternal } from "./lib/externalLinks";
 import { liveSshWorkspaceKey, useSshProjectPromotion } from "./state/sshProjectPromotion";
 import { Button } from "./components/ui/button";
 import { copyTextToClipboard } from "./lib/clipboard";
@@ -198,7 +200,7 @@ import {
   splitAgentArgs,
   type AgentSettings,
 } from "./lib/agentsSettings";
-import { chatSupportedAgents, loadLastChatAgentId, pickChatAgent, saveLastChatAgentId } from "./lib/paneChatPreferences";
+import { chatSupportedAgents, isChatSupportedAgent, loadLastChatAgentId, pickChatAgent, saveLastChatAgentId } from "./lib/paneChatPreferences";
 import {
   ACTIVE_PROJECT_STORAGE_KEY,
   getMigratedItem,
@@ -340,7 +342,7 @@ import {
 } from "./lib/types";
 import { registerWindowCloseGuard, startUpdatePolling } from "./lib/updater";
 import { maybeShowWindowsStoreMigrationNotice } from "./lib/windowsStoreMigration";
-import { collectLeafIds, type PaneDirection, type PaneView } from "./state/paneTree";
+import { collectLeafIds, findLeaf, type PaneDirection, type PaneView } from "./state/paneTree";
 import { usePendingWorktree } from "./state/pendingWorktree";
 import { openCreatedWorktree, type WorktreeSetupIo } from "./lib/worktreeSetup";
 import { findDirectionalLeafId, type PaneFocusDirection } from "./state/paneGeometry";
@@ -5151,6 +5153,8 @@ function WorkspaceApp({
     const live = stateRef.current;
     const sessionId = live.layout.layoutsByTabId?.[tabId]?.sessionIdsByLeafId?.[leafId];
     const session = sessionId ? live.sessions[sessionId] : undefined;
+    const paneActivity = sessionId ? live.activityBySessionId?.[sessionId] : undefined;
+    if (!isChatSupportedAgent(session?.agentType ?? paneActivity?.agentType)) return false;
     return isChatCapablePane(activeProjectRef.current, session?.backendSessionId);
   }, []);
 
@@ -6363,7 +6367,7 @@ function WorkspaceApp({
         return;
       }
       const pending = splitPane(tabId, leafId, direction, options);
-      if (options?.startup?.kind === "agentContinue") return pending;
+      if (options?.startup?.kind === "agentContinue" || options?.view === "chat") return pending;
       void pending.catch(reportRuntimeError);
     },
     [refuseTerminalOpen, reportRuntimeError, splitPane],
@@ -6647,13 +6651,21 @@ function WorkspaceApp({
       const leafId = tabLayout.activeLeafId ?? collectLeafIds(tabLayout.root)[0];
       if (!leafId) return;
       saveLastChatAgentId(agent.name);
-      handleSplitPane(tabId, leafId, direction, {
+      const pending = handleSplitPane(tabId, leafId, direction, {
         startup: { kind: "agentLaunch", command, args: splitAgentArgs(agent.args) },
         view: "chat",
         agentType: agent.name,
       });
+      if (!pending) return;
+      void pending.catch((error: unknown) => {
+        if (toIpcError(error).code === "UNSUPPORTED") {
+          toast.warning("This remote host does not support launching a chat split pane.");
+          return;
+        }
+        reportRuntimeError(error);
+      });
     },
-    [handleSplitPane],
+    [handleSplitPane, reportRuntimeError],
   );
 
   const handleSetPaneView = useCallback(
@@ -6663,6 +6675,60 @@ function WorkspaceApp({
       setPaneView(tabId, leafId, view);
     },
     [paneChatAvailable, setPaneView],
+  );
+
+  const handleToggleActivePaneChatView = useCallback(() => {
+    if (activeRemoteHostRef.current) return;
+    const live = stateRef.current;
+    const focusedGroup = live.layout.focusedGroupId
+      ? live.layout.tabGroups?.[live.layout.focusedGroupId]
+      : undefined;
+    const tabId = focusedGroup?.activeTabId ?? live.layout.activeTabId ?? live.layout.tabs[0]?.id;
+    if (!tabId) return;
+    const tabLayout = live.layout.layoutsByTabId?.[tabId];
+    if (!tabLayout) return;
+    const leafId = tabLayout.activeLeafId ?? collectLeafIds(tabLayout.root)[0];
+    if (!leafId) return;
+    const currentView = findLeaf(tabLayout.root, leafId)?.view ?? "terminal";
+    if (currentView === "chat") {
+      handleSetPaneView(tabId, leafId, "terminal");
+      return;
+    }
+    if (!paneChatAvailable(tabId, leafId)) return;
+    handleSetPaneView(tabId, leafId, "chat");
+  }, [handleSetPaneView, paneChatAvailable]);
+
+  const handleOpenChatFile = useCallback(
+    (session: TerminalSession, leafId: string, path: string, line?: number) => {
+      const backendSessionId = session.backendSessionId ?? "";
+      const source = {
+        leafId,
+        sessionId: session.id,
+        backendSessionId,
+        workspaceId: session.workspaceId || activeProjectRef.current.workspaceId || null,
+      };
+      const request = {
+        path,
+        backendSessionId,
+        line: line ?? null,
+        col: null,
+      };
+      openFilePreviewTab(source, previewRequestForSource(source, request));
+    },
+    [openFilePreviewTab],
+  );
+
+  const handleOpenChatExternal = useCallback(
+    (url: string) => {
+      if (isNativeRuntime) {
+        void openExternalUrl(url).catch(() => {
+          void openExternal(url);
+        });
+        return;
+      }
+      void openExternal(url);
+    },
+    [isNativeRuntime],
   );
 
   useEffect(() => {
@@ -7629,6 +7695,7 @@ function WorkspaceApp({
         "terminal.search": browserShortcutsActive ? undefined : handleOpenTerminalSearch,
         "terminal.copyMode": browserShortcutsActive ? undefined : handleToggleTerminalCopyMode,
         "terminal.restart": browserShortcutsActive ? undefined : restartFocusedPane,
+        "pane.toggleChatView": browserShortcutsActive ? undefined : handleToggleActivePaneChatView,
         "sidebar.left.toggle": toggleSidebar,
         "project.add": handleOpenAddProject,
         "commandPalette.open": handleOpenCommandPalette,
@@ -7668,6 +7735,7 @@ function WorkspaceApp({
       handleToggleTerminalCopyMode,
       handleRestartPane,
       restartFocusedPane,
+      handleToggleActivePaneChatView,
       handleSelectTerminalTabByIndex,
       handleSelectWorktreeByIndex,
       handleSplitActive,
@@ -7890,6 +7958,23 @@ function WorkspaceApp({
   // avoid. Browser and Remote Desktop only hide it and draw their own canvas beside it.
   const worktreeDrawerMode = activityMode === "worktrees" ? activityMode : null;
   const workspaceContextChip = activeWorktree ? <WorkspaceContextChip project={activeProject} worktree={activeWorktree} /> : null;
+  const chatWorkspaceLabel = useMemo(
+    () => projectDisplayLabel(activeProject, activeProjectHostLabel ?? null, true),
+    [activeProject, activeProjectHostLabel],
+  );
+  const chatBranchName = activeWorktree?.branch?.replace(/^refs\/heads\//, "") ?? null;
+  const chatPrBadge = useMemo(() => {
+    if (!activeWorktree || !laneLifecycles) return null;
+    const { worktreeKey } = worktreeLifecycleIdentity(activeWorktree, activeProject.workspaceId, laneOwnerLookup(laneOwners));
+    const pr = laneLifecycles[worktreeKey]?.pullRequest ?? null;
+    if (!pr) return null;
+    return {
+      number: pr.prNumber,
+      label: `#${pr.prNumber}`,
+      url: pr.url,
+      state: pr.state,
+    };
+  }, [activeProject.workspaceId, activeWorktree, laneLifecycles, laneOwners]);
   const workspaceSurfaceVisible = worktreeDrawerMode !== null;
   // Browser mode's whole surface lives in one hook: the Maho drawer, the canvas, the Command Bar
   // and the Ctrl+Tab switcher. Splitting it this way keeps the always-mounted worktree surface
@@ -8370,6 +8455,11 @@ function WorkspaceApp({
             chatViewAvailable={chatLaunchAvailable}
             chatRemoteProject={isRemoteProject(activeProject)}
             remoteHostLabel={activeProjectHostLabel}
+            chatWorkspaceLabel={chatWorkspaceLabel}
+            chatBranchName={chatBranchName}
+            chatPrBadge={chatPrBadge}
+            onOpenChatFile={handleOpenChatFile}
+            onOpenChatExternal={handleOpenChatExternal}
             renderChatPane={renderLocalChatPane}
             defaultAgentId={agentSettings.defaultAgentId}
             onNavigateBrowserTab={handleNavigateBrowserTab}

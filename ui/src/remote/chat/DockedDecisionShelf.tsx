@@ -142,9 +142,11 @@ const FOCUSABLE_OPTION =
   '[role="radio"]:not([disabled]), [role="option"]:not([disabled]), [role="checkbox"]:not([disabled]), button:not([disabled])';
 
 const ACTION_BUTTON_BASE =
-  "inline-flex min-h-10 items-center justify-center gap-1.5 rounded-lg px-3 text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50";
+  "inline-flex items-center justify-center gap-1.5 rounded-lg font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50";
 
 function ApprovalDecisionBody({ data }: { data: ApprovalDecisionData }) {
+  const dc = chatDensityClasses(useChatDensity());
+  const actionClass = cn(ACTION_BUTTON_BASE, dc.decisionAction);
   return (
     <div data-testid="decision-approval-card" className="flex flex-col gap-2.5 p-3.5">
       {data.description ? (
@@ -156,7 +158,7 @@ function ApprovalDecisionBody({ data }: { data: ApprovalDecisionData }) {
           data-testid="decision-approval-accept"
           disabled={data.disabled}
           onClick={() => data.onAction("accept")}
-          className={cn(ACTION_BUTTON_BASE, "bg-chat-primary text-chat-primary-foreground hover:bg-chat-primary/90")}
+          className={cn(actionClass, "bg-chat-primary text-chat-primary-foreground hover:bg-chat-primary/90")}
         >
           <span className="font-mono text-xs opacity-80">1</span>
           Accept
@@ -166,7 +168,7 @@ function ApprovalDecisionBody({ data }: { data: ApprovalDecisionData }) {
           data-testid="decision-approval-decline"
           disabled={data.disabled}
           onClick={() => data.onAction("decline")}
-          className={cn(ACTION_BUTTON_BASE, "border border-chat-border bg-chat-surface text-chat-danger hover:bg-chat-surface-hover")}
+          className={cn(actionClass, "border border-chat-border bg-chat-surface text-chat-danger hover:bg-chat-surface-hover")}
         >
           <span className="font-mono text-xs opacity-80">2</span>
           Decline
@@ -176,7 +178,7 @@ function ApprovalDecisionBody({ data }: { data: ApprovalDecisionData }) {
           data-testid="decision-approval-cancel"
           disabled={data.disabled}
           onClick={() => data.onAction("cancel")}
-          className={cn(ACTION_BUTTON_BASE, "border border-chat-border bg-transparent text-chat-foreground-secondary hover:bg-chat-surface-hover hover:text-chat-foreground")}
+          className={cn(actionClass, "border border-chat-border bg-transparent text-chat-foreground-secondary hover:bg-chat-surface-hover hover:text-chat-foreground")}
         >
           <span className="font-mono text-xs opacity-80">3</span>
           Cancel
@@ -187,6 +189,8 @@ function ApprovalDecisionBody({ data }: { data: ApprovalDecisionData }) {
 }
 
 function QuestionDecisionBody({ data }: { data: QuestionDecisionData }) {
+  const dc = chatDensityClasses(useChatDensity());
+  const actionClass = cn(ACTION_BUTTON_BASE, dc.decisionAction);
   const [answer, setAnswer] = useState("");
   const showInput = Boolean(data.allowText || data.secret || !data.options || data.options.length === 0);
 
@@ -211,7 +215,7 @@ function QuestionDecisionBody({ data }: { data: QuestionDecisionData }) {
               disabled={data.disabled}
               onClick={() => data.onSelectOption?.(option.id)}
               className={cn(
-                ACTION_BUTTON_BASE,
+                actionClass,
                 "border border-chat-border bg-chat-surface text-chat-foreground hover:bg-chat-surface-hover",
               )}
             >
@@ -231,13 +235,16 @@ function QuestionDecisionBody({ data }: { data: QuestionDecisionData }) {
             autoComplete={data.secret ? "off" : undefined}
             placeholder={data.placeholder ?? (data.secret ? "Enter secret value" : "Type your answer")}
             onChange={(event) => setAnswer(event.target.value)}
-            className="min-h-10 min-w-0 flex-1 rounded-lg border border-chat-composer-border bg-chat-surface px-3 text-base text-chat-foreground placeholder:text-chat-foreground-tertiary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className={cn(
+              "min-w-0 flex-1 rounded-lg border border-chat-composer-border bg-chat-surface px-3 text-chat-foreground placeholder:text-chat-foreground-tertiary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+              dc.optionInput,
+            )}
           />
           <button
             type="submit"
             data-testid="decision-question-submit"
             disabled={data.disabled || answer.trim().length === 0}
-            className={cn(ACTION_BUTTON_BASE, "bg-chat-primary text-chat-primary-foreground hover:bg-chat-primary/90")}
+            className={cn(actionClass, "bg-chat-primary text-chat-primary-foreground hover:bg-chat-primary/90")}
           >
             Submit
           </button>
@@ -248,6 +255,8 @@ function QuestionDecisionBody({ data }: { data: QuestionDecisionData }) {
 }
 
 function GoalContractDecisionBody({ data }: { data: GoalContractDecisionData }) {
+  const dc = chatDensityClasses(useChatDensity());
+  const actionClass = cn(ACTION_BUTTON_BASE, dc.decisionAction);
   const revision = Boolean(data.isRevision);
   return (
     <div data-testid="decision-goal-contract-card" className="flex flex-col gap-2.5 p-3.5">
@@ -272,7 +281,7 @@ function GoalContractDecisionBody({ data }: { data: GoalContractDecisionData }) 
               data-testid="decision-goal-accept-revision"
               disabled={data.disabled}
               onClick={() => data.onAction("accept-revision")}
-              className={cn(ACTION_BUTTON_BASE, "bg-chat-primary text-chat-primary-foreground hover:bg-chat-primary/90")}
+              className={cn(actionClass, "bg-chat-primary text-chat-primary-foreground hover:bg-chat-primary/90")}
             >
               <span className="font-mono text-xs opacity-80">1</span>
               Accept revision
@@ -282,7 +291,7 @@ function GoalContractDecisionBody({ data }: { data: GoalContractDecisionData }) 
               data-testid="decision-goal-reject-revision"
               disabled={data.disabled}
               onClick={() => data.onAction("reject-revision")}
-              className={cn(ACTION_BUTTON_BASE, "border border-chat-border bg-chat-surface text-chat-danger hover:bg-chat-surface-hover")}
+              className={cn(actionClass, "border border-chat-border bg-chat-surface text-chat-danger hover:bg-chat-surface-hover")}
             >
               <span className="font-mono text-xs opacity-80">2</span>
               Reject revision
@@ -295,7 +304,7 @@ function GoalContractDecisionBody({ data }: { data: GoalContractDecisionData }) 
               data-testid="decision-goal-approve"
               disabled={data.disabled}
               onClick={() => data.onAction("approve")}
-              className={cn(ACTION_BUTTON_BASE, "bg-chat-primary text-chat-primary-foreground hover:bg-chat-primary/90")}
+              className={cn(actionClass, "bg-chat-primary text-chat-primary-foreground hover:bg-chat-primary/90")}
             >
               <span className="font-mono text-xs opacity-80">1</span>
               Approve contract
@@ -305,7 +314,7 @@ function GoalContractDecisionBody({ data }: { data: GoalContractDecisionData }) 
               data-testid="decision-goal-reject-revision"
               disabled={data.disabled}
               onClick={() => data.onAction("reject-revision")}
-              className={cn(ACTION_BUTTON_BASE, "border border-chat-border bg-chat-surface text-chat-danger hover:bg-chat-surface-hover")}
+              className={cn(actionClass, "border border-chat-border bg-chat-surface text-chat-danger hover:bg-chat-surface-hover")}
             >
               <span className="font-mono text-xs opacity-80">2</span>
               Reject revision

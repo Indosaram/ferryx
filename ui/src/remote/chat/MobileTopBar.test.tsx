@@ -346,4 +346,30 @@ describe("MobileTopBar", () => {
     expect(screen.queryByTestId("remote-context-label")).not.toBeInTheDocument();
     expect(screen.getByTestId("remote-connection-badge-label")).toHaveTextContent("macbook");
   });
+
+  it("shows 1-tap Back to chat in terminal mode even when onBack (phoneHome) is wired", () => {
+    const onBack = vi.fn();
+    const onViewModeChange = vi.fn();
+    const { rerender } = renderTopBar({
+      viewMode: "terminal",
+      onBack,
+      onViewModeChange,
+    });
+
+    const backHome = screen.getByTestId("mobile-session-back");
+    const backToChat = screen.getByTestId("remote-view-mode-chat");
+    expect(backToChat).toHaveAccessibleName("Back to chat");
+    expect(backToChat).toHaveClass("size-11");
+
+    fireEvent.click(backToChat);
+    expect(onViewModeChange).toHaveBeenCalledTimes(1);
+    expect(onViewModeChange).toHaveBeenCalledWith("chat");
+    expect(onBack).not.toHaveBeenCalled();
+
+    fireEvent.click(backHome);
+    expect(onBack).toHaveBeenCalledTimes(1);
+
+    rerender(<MobileTopBar {...baseProps} viewMode="chat" onBack={onBack} onViewModeChange={onViewModeChange} />);
+    expect(screen.queryByTestId("remote-view-mode-chat")).not.toBeInTheDocument();
+  });
 });

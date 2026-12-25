@@ -670,6 +670,8 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             "terminalShellPreferenceV1",
             "referenceHistoryDeltaV1",
             "referencePayloadV1",
+            "referenceImageV1",
+            "referenceWorkspaceFilesV1",
             "referenceComposerControlV1",
             "dagStreamingV1",
             "execV1",

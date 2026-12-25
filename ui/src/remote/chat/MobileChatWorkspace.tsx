@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ChevronLeft, Terminal as TerminalIcon } from "lucide-react";
+import { ArrowDown, ChevronLeft, GitBranch, GitPullRequest, Terminal as TerminalIcon } from "lucide-react";
 import { cn } from "../../lib/cn";
+import { handleExternalLinkClick, safeExternalUrl } from "../../lib/externalLinks";
 import {
   ActivityIndicator,
   ActivityState,
@@ -26,19 +27,16 @@ import type {
   ReferenceFileReceipt,
 } from "./referenceTypes";
 import type {
-  AdditionalDirsControl,
-  AgentControl,
   ChipSources,
   CitationInsert,
   ExecutionModeControl,
-  FastModeControl,
   PermissionControl,
   PermissionMode,
-  QueueModeControl,
   ThinkingControl,
 } from "./composer/chipTypes";
 import { citeIntoComposer, composerSeams, messageSeams } from "./workspace/seams";
 import {
+  ThreadFindBar,
   ThreadFindProvider,
   useThreadFind,
   useThreadFindHotkey,
@@ -53,6 +51,7 @@ import {
   type ThreadVisitState,
 } from "./workspace/timelineWatermark";
 import type { AttachmentRef } from "../../lib/supervisorChatTypes";
+import type { HostSttOption } from "./useMultiDictation";
 import { deriveTimelineMinimapItems, resolveTimelineMinimapCurrentIndex } from "./workspace/timelineMinimapItems";
 import {
   animatePageScroll,
@@ -179,9 +178,22 @@ export interface MobileChatWorkspaceProps {
 
   readonly headerTitle?: string;
   readonly headerSubtitle?: string;
+  readonly headerBranch?: string | null;
+  readonly headerPr?: {
+    readonly number: number;
+    readonly label?: string;
+    readonly url?: string | null;
+    readonly state?: string;
+  } | null;
   readonly showHeader?: boolean;
   readonly onBack?: () => void;
   readonly headerActions?: React.ReactNode;
+  /** Optional host-side speech-to-text backend for composer dictation fallback. */
+  readonly hostStt?: HostSttOption | null;
+  /** True when a mobile soft keyboard is open so the composer drops redundant bottom safe-area padding. */
+  readonly keyboardOpen?: boolean;
+  /** Incrementing signal to open the in-thread Find bar from a touch/toolbar trigger. */
+  readonly findOpenRequest?: number;
 
   // --- Frozen chat-parity seams (plan chat-t3-parity-20261125, shared interfaces) ---
   /**
@@ -205,11 +217,7 @@ export interface MobileChatWorkspaceProps {
   readonly chipSources?: ChipSources;
   readonly permissionControl?: PermissionControl;
   readonly executionModeControl?: ExecutionModeControl;
-  readonly agentControl?: AgentControl;
   readonly thinkingControl?: ThinkingControl;
-  readonly fastModeControl?: FastModeControl;
-  readonly additionalDirsControl?: AdditionalDirsControl;
-  readonly queueModeControl?: QueueModeControl;
   readonly sentPrompts?: readonly string[];
   readonly onEditQueued?: (id: string, text: string) => void;
   readonly onRemoveQueued?: (id: string) => void;
@@ -266,18 +274,13 @@ export interface MobileChatWorkspaceProps {
   readonly composerFileInputTestId?: string;
   readonly composerStopping?: boolean;
   readonly composerOffline?: boolean;
-  readonly stageAttachment?: (file: File, signal: AbortSignal) => Promise<AttachmentRef>;
 }
 export type {
-  AdditionalDirsControl,
-  AgentControl,
   ChipSources,
   CitationInsert,
   ExecutionModeControl,
-  FastModeControl,
   PermissionControl,
   PermissionMode,
-  QueueModeControl,
   ThinkingControl,
 };
 
@@ -472,20 +475,35 @@ function aggregateReferenceAbandoned(
 /**
  * Find in thread (t3code, docs/user/activity-log.md). One provider per thread: Cmd/Ctrl+F opens
  * the bar, Escape closes it, and while it is open the zen-hidden in-between turns show again.
- * The hotkey has to run inside the provider to see its state, so it lives in this child; the
- * workspace's own markup is the provider's child unchanged.
+ * The hotkey and touch-trigger bridge have to run inside the provider to see its state, so they
+ * live in this child; the bar itself mounts inside the workspace's `relative` root container so
+ * it stays scoped to this pane.
  */
-const ThreadFindHotkey: React.FC<{ isActive: () => boolean }> = ({ isActive }) => {
-  useThreadFindHotkey(useThreadFind(), isActive);
+const ThreadFindBridge: React.FC<{
+  isActive: () => boolean;
+  findOpenRequest?: number;
+}> = ({ isActive, findOpenRequest }) => {
+  const find = useThreadFind();
+  useThreadFindHotkey(find, isActive);
+  const lastRequestRef = useRef(0);
+  useEffect(() => {
+    if (findOpenRequest === undefined || findOpenRequest <= lastRequestRef.current) return;
+    lastRequestRef.current = findOpenRequest;
+    find?.openFind();
+  }, [find, findOpenRequest]);
   return null;
 };
 
-export const MobileChatWorkspace: React.FC<MobileChatWorkspaceProps> = ({ active = true, ...props }) => {
+export const MobileChatWorkspace: React.FC<MobileChatWorkspaceProps> = ({
+  active = true,
+  findOpenRequest,
+  ...props
+}) => {
   // Which mounted pane answers Find: a background tab and the unfocused leaf of a split must not.
   const paneClaim = usePaneActivityClaim(active);
   return (
-    <ThreadFindProvider>
-      <ThreadFindHotkey isActive={paneClaim.isActive} />
+    <ThreadFindProvider renderBar={false}>
+      <ThreadFindBridge isActive={paneClaim.isActive} findOpenRequest={findOpenRequest} />
       <MobileChatWorkspaceBody {...props} paneClaim={paneClaim} />
     </ThreadFindProvider>
   );
@@ -555,17 +573,17 @@ const MobileChatWorkspaceBody: React.FC<
   dictationSuspended = false,
   headerTitle,
   headerSubtitle,
+  headerBranch = null,
+  headerPr = null,
   onBack,
   headerActions,
+  hostStt = null,
+  keyboardOpen = false,
   toolCallVisibility = "all",
   chipSources,
   permissionControl,
   executionModeControl,
-  agentControl,
   thinkingControl,
-  fastModeControl,
-  additionalDirsControl,
-  queueModeControl,
   sentPrompts,
   onEditQueued,
   onRemoveQueued,
@@ -606,7 +624,6 @@ const MobileChatWorkspaceBody: React.FC<
   composerFileInputTestId,
   composerStopping,
   composerOffline,
-  stageAttachment,
   paneClaim,
 }) => {
   const density = useChatDensity();
@@ -827,11 +844,7 @@ const MobileChatWorkspaceBody: React.FC<
     chipSources,
     permissionControl,
     executionModeControl,
-    agentControl,
     thinkingControl,
-    fastModeControl,
-    additionalDirsControl,
-    queueModeControl,
     sentPrompts,
     onInterrupt,
     onEditQueued,
@@ -897,6 +910,7 @@ const MobileChatWorkspaceBody: React.FC<
         className
       )}
     >
+      <ThreadFindBar />
       {showHeader && (
       <header
         data-testid="mobile-chat-header"
@@ -969,6 +983,76 @@ const MobileChatWorkspaceBody: React.FC<
           {activityState !== "idle" && (
             <ActivityIndicator state={activityState} label={activityLabel} />
           )}
+
+          {desktop && headerBranch ? (
+            <span
+              data-testid="chat-header-branch"
+              title={headerBranch}
+              className="inline-flex h-6 max-w-[10rem] shrink-0 items-center gap-1 rounded-md border border-chat-border bg-chat-surface px-1.5 font-mono text-[11px] text-chat-foreground-secondary"
+            >
+              <GitBranch aria-hidden="true" className="size-3 shrink-0" />
+              <span className="truncate">{headerBranch}</span>
+            </span>
+          ) : null}
+
+          {desktop && headerPr ? (() => {
+            const prText = headerPr.label?.trim() || `#${headerPr.number}`;
+            const safeUrl = headerPr.url ? safeExternalUrl(headerPr.url) : null;
+            const prTone =
+              headerPr.state === "merged"
+                ? "text-chat-primary"
+                : headerPr.state === "closed"
+                  ? "text-chat-foreground-tertiary"
+                  : "text-status-success";
+            const prClass = cn(
+              "inline-flex h-6 max-w-[9rem] shrink-0 items-center gap-1 rounded-md border border-chat-border bg-chat-surface px-1.5 font-mono text-[11px] transition-colors",
+              prTone,
+              safeUrl && "hover:bg-chat-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+            );
+            if (safeUrl && onOpenExternal) {
+              return (
+                <button
+                  type="button"
+                  data-testid="chat-header-pr"
+                  data-pr-state={headerPr.state}
+                  title={prText}
+                  onClick={() => onOpenExternal(safeUrl)}
+                  className={prClass}
+                >
+                  <GitPullRequest aria-hidden="true" className="size-3 shrink-0" />
+                  <span className="truncate">{prText}</span>
+                </button>
+              );
+            }
+            if (safeUrl) {
+              return (
+                <a
+                  data-testid="chat-header-pr"
+                  data-pr-state={headerPr.state}
+                  href={safeUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={handleExternalLinkClick}
+                  title={prText}
+                  className={prClass}
+                >
+                  <GitPullRequest aria-hidden="true" className="size-3 shrink-0" />
+                  <span className="truncate">{prText}</span>
+                </a>
+              );
+            }
+            return (
+              <span
+                data-testid="chat-header-pr"
+                data-pr-state={headerPr.state}
+                title={prText}
+                className={prClass}
+              >
+                <GitPullRequest aria-hidden="true" className="size-3 shrink-0" />
+                <span className="truncate">{prText}</span>
+              </span>
+            );
+          })() : null}
 
           {tokenUsage !== null ? (
             <span
@@ -1161,6 +1245,8 @@ const MobileChatWorkspaceBody: React.FC<
                     msg.activityState ??
                     (index === lastAssistantIndex ? liveTurnState : undefined)
                   }
+                  activityLabel={msg.activityLabel}
+                  isStreaming={msg.isStreaming}
                   durationLabel={msg.durationLabel}
                   durationStartedAt={msg.durationStartedAt}
                   pending={msg.pending ?? msg.id.startsWith("pending-")}
@@ -1271,6 +1357,8 @@ const MobileChatWorkspaceBody: React.FC<
             controlNotice={controlNotice}
             dictationFence={dictationFence}
             dictationSuspended={dictationSuspended}
+            hostStt={hostStt}
+            keyboardOpen={keyboardOpen}
             leftControls={composerLeftControls}
             cardHeader={composerCardHeader}
             cardNotice={composerCardNotice}
@@ -1288,7 +1376,6 @@ const MobileChatWorkspaceBody: React.FC<
             fileInputTestId={composerFileInputTestId}
             stopping={composerStopping}
             offline={composerOffline}
-            stageAttachment={stageAttachment}
             {...composerParity}
           />
           </div>

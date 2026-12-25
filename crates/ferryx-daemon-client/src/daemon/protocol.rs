@@ -6116,4 +6116,41 @@ mod tests {
                 if snapshot.bundle_id.as_deref() == Some("com.ferryx.app.daemon")
         ));
     }
+
+    #[test]
+    fn desktop_reference_chat_kind_v2_serde_and_read_classification() {
+        let cases = [
+            (DesktopReferenceChatKind::History, "history", true),
+            (DesktopReferenceChatKind::Prompt, "prompt", true),
+            (DesktopReferenceChatKind::Submit, "submit", false),
+            (DesktopReferenceChatKind::Stop, "stop", false),
+            (DesktopReferenceChatKind::Answer, "answer", false),
+            (DesktopReferenceChatKind::Control, "control", false),
+            (
+                DesktopReferenceChatKind::ResolvePrompt,
+                "resolvePrompt",
+                false,
+            ),
+            (DesktopReferenceChatKind::Payload, "payload", true),
+            (DesktopReferenceChatKind::Image, "image", true),
+            (
+                DesktopReferenceChatKind::WorkspaceFiles,
+                "workspaceFiles",
+                true,
+            ),
+        ];
+        for (kind, wire, expected_read) in cases {
+            assert_eq!(serde_json::to_value(kind).unwrap(), serde_json::json!(wire));
+            assert_eq!(
+                serde_json::from_value::<DesktopReferenceChatKind>(serde_json::json!(wire))
+                    .unwrap(),
+                kind
+            );
+            assert_eq!(kind.is_read(), expected_read, "{kind:?}");
+        }
+        assert_eq!(
+            DESKTOP_REFERENCE_CHAT_V2_CAPABILITY,
+            "desktopReferenceChatV2"
+        );
+    }
 }

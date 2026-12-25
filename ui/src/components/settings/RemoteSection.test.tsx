@@ -236,19 +236,23 @@ describe("RemoteSection UX Unification & Review Blockers", () => {
     await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: `Details for ${tailnet.label}` })));
   });
 
-  it("orders the sections My machines, Discovered, This machine, Advanced", async () => {
+  it("organizes Remote into Machines, This machine, Cloud, and Advanced tabs and hides empty Discovered", async () => {
     const { store, inventory } = createTestInventory();
     await inventory.refresh();
     await act(async () => { render(<RemoteSection store={store} inventory={inventory} />); });
-    const order = [
-      screen.getByRole("heading", { name: "My machines" }),
-      screen.getByRole("heading", { name: "Discovered" }),
-      screen.getByRole("heading", { name: "This machine" }),
-      screen.getByText("Advanced", { selector: "summary" }),
-    ];
-    for (let i = 1; i < order.length; i += 1) {
-      expect(order[i - 1].compareDocumentPosition(order[i]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    }
+
+    const tabs = within(screen.getByRole("tablist", { name: "Remote sections" }))
+      .getAllByRole("tab")
+      .map((tab) => tab.textContent);
+    expect(tabs).toEqual(["Machines", "This machine", "Cloud", "Advanced"]);
+    expect(screen.getByRole("heading", { name: "My machines" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Discovered" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("tab", { name: "This machine" }));
+    expect(screen.getByTestId("remote-access-section")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Advanced" }));
+    expect(screen.getByText("Connection diagnostics")).toBeInTheDocument();
   });
 
   it("lists an unprovisioned Tailscale host under Discovered and not in Remote machines", async () => {
@@ -532,17 +536,18 @@ describe("RemoteSection UX Unification & Review Blockers", () => {
     expect(screen.getByRole("button", { name: "Forget Linux Build Box" })).toBeInTheDocument();
   });
 
-  it("shows the sign-in form with email input when signed out and asserts Generate QR is absent", async () => {
+  it("shows a compact signed-out notice pointing to Account when signed out and asserts Generate QR is absent", async () => {
     const { store, inventory } = createTestInventory();
     await inventory.refresh();
+    const onOpenAccount = vi.fn();
 
     await act(async () => {
-      render(<RemoteSection store={store} inventory={inventory} />);
+      render(<RemoteSection store={store} inventory={inventory} onOpenAccount={onOpenAccount} />);
     });
 
-    const emailInput = screen.getByLabelText(/Email Address/i);
-    expect(emailInput).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Send Magic Link/i })).toBeInTheDocument();
+    expect(screen.getByTestId("remote-signed-out-notice")).toHaveTextContent(/Account/);
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(onOpenAccount).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole("button", { name: /generate qr|regenerate/i })).toBeNull();
   });
 
@@ -699,8 +704,8 @@ describe("RemoteSection UX Unification & Review Blockers", () => {
         />
       );
 
-      // The account bar shows the signed-in account and a way out, never a code to hand over.
-      expect(await screen.findByLabelText("Sign Out")).toBeInTheDocument();
+      // Signed-in machines pair themselves; no enrollment code affordance exists on Remote.
+      expect(screen.queryByTestId("remote-signed-out-notice")).toBeNull();
       expect(screen.queryByRole("button", { name: /Issue Enrollment Code/i })).toBeNull();
       expect(screen.queryByText(/ferryx-cli account enroll/)).toBeNull();
       expect(screen.queryByTestId("issued-enrollment-card")).toBeNull();
@@ -1077,33 +1082,24 @@ describe("RemoteSection UX Unification & Review Blockers", () => {
     }
   });
 
-  it("switches account authority without sending the previous session token to the new server", async () => {
+  it("opens directly on the Advanced tab when initialContext targets details", async () => {
     const { store, inventory } = createTestInventory();
     await inventory.refresh();
-    const calls: Array<{ url: string; authorization: string | undefined }> = [];
-    vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
-      calls.push({ url, authorization: new Headers(init?.headers).get("Authorization") ?? undefined });
-      return { ok: true, status: 200, json: async () => [] };
-    }));
-    try {
-      const view = render(<RemoteSection store={store} inventory={inventory} accountSessionToken="old-account-token" />);
-      // The account server card lives in the collapsed Advanced section.
-      fireEvent.click(screen.getByText("Advanced", { selector: "summary" }));
-      const field = await screen.findByRole("textbox", { name: "Account server URL" });
-      fireEvent.change(field, { target: { value: "https://account.selfhost.example" } });
-      fireEvent.click(screen.getByRole("button", { name: "Use account server" }));
 
-      expect(screen.getByRole("textbox", { name: "Account server URL" })).toHaveValue("https://account.selfhost.example");
-      expect(calls.filter(({ url }) => url.startsWith("https://account.selfhost.example"))).toEqual([]);
-      expect(screen.queryByText("Account Active")).toBeNull();
-      view.unmount();
-      render(<RemoteSection store={store} inventory={inventory} />);
-      fireEvent.click(screen.getByText("Advanced", { selector: "summary" }));
-      expect(screen.getByRole("textbox", { name: "Account server URL" })).toHaveValue("https://account.selfhost.example");
-      expect(screen.queryByText("Account Active")).toBeNull();
-    } finally {
-      vi.unstubAllGlobals();
-    }
+    await act(async () => {
+      render(
+        <RemoteSection
+          store={store}
+          inventory={inventory}
+          initialContext={{ page: "details", filter: "all" }}
+        />,
+      );
+    });
+
+    expect(screen.getByRole("tab", { name: "Advanced" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByText("Connection diagnostics")).toBeInTheDocument();
+    // Account server configuration lives under Account, not Remote > Advanced.
+    expect(screen.queryByRole("textbox", { name: "Account server URL" })).toBeNull();
   });
 
   it("treats account machines with absent grantScope as ungranted and disables Add Project", async () => {

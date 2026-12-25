@@ -108,6 +108,11 @@ pub const AGENT_PROMPT_RESOLVE_AMBIGUOUS_CAPABILITY: &str = "agentPromptResolveA
 /// `Malformed request`, so the GUI negotiates this name first and never sends one to it.
 pub const PANE_CHAT_FORWARD_CAPABILITY: &str = "paneChatForwardV1";
 
+/// Advertised in `GetCapabilities` by a daemon that serves desktop reference-chat v2 kinds
+/// (`control`, `resolvePrompt`, `payload`, `image`, `workspaceFiles`) and daemon-owned local
+/// `ReferenceChatFile` staging/removal.
+pub const DESKTOP_REFERENCE_CHAT_V2_CAPABILITY: &str = "desktopReferenceChatV2";
+
 /// Advertised in `GetCapabilities` by a daemon that spawns `TerminalStartup::AgentLaunch`.
 pub const AGENT_LAUNCH_CAPABILITY: &str = "agentLaunchV1";
 
@@ -817,7 +822,7 @@ pub struct TunnelForgetHostResponse {
     pub removed: u32,
 }
 
-/// The allowlist: files, control, screen and payload kinds do not deserialize.
+/// The allowlist of desktop chat-lens operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DesktopReferenceChatKind {
@@ -826,11 +831,19 @@ pub enum DesktopReferenceChatKind {
     Submit,
     Stop,
     Answer,
+    Control,
+    ResolvePrompt,
+    Payload,
+    Image,
+    WorkspaceFiles,
 }
 
 impl DesktopReferenceChatKind {
     pub fn is_read(self) -> bool {
-        matches!(self, Self::History | Self::Prompt)
+        matches!(
+            self,
+            Self::History | Self::Prompt | Self::Payload | Self::Image | Self::WorkspaceFiles
+        )
     }
 }
 

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Laptop, Mic, ScreenShare, ShieldCheck, Users } from "lucide-react";
+import { Laptop, Mic, ShieldCheck, Users } from "lucide-react";
 import {
   listRemoteDevices,
   revokeRemoteDevice,
@@ -98,18 +98,20 @@ export function micDriverSteps(mic: RdHostMicState): { primary: MicDriverStep | 
 export type RemoteDesktopHostSectionProps = {
   /** When embedded inside an existing panel card (e.g. Computers library), omit the redundant outer frame and heading. */
   embedded?: boolean;
+  /** Omit the Trusted devices list when the surrounding surface already renders the unified Authorized Devices list. */
+  hideTrustedDevices?: boolean;
 };
 
 /**
  * Settings > Remote: hosting this machine's desktop for paired devices. Hidden in builds without
  * the remote-desktop feature.
  */
-export function RemoteDesktopHostSection({ embedded = false }: RemoteDesktopHostSectionProps = {}) {
+export function RemoteDesktopHostSection({ embedded = false, hideTrustedDevices = false }: RemoteDesktopHostSectionProps = {}) {
   const supported = useRemoteDesktopSupported();
-  return supported ? <RemoteDesktopHostSettings embedded={embedded} /> : null;
+  return supported ? <RemoteDesktopHostSettings embedded={embedded} hideTrustedDevices={hideTrustedDevices} /> : null;
 }
 
-export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHostSectionProps = {}) {
+export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices = false }: RemoteDesktopHostSectionProps = {}) {
   const [state, setState] = useState<RdHostState | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -127,13 +129,15 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
         if (mountedRef.current) setError(rdErrorMessage(toIpcError(err)));
       },
     );
-    listRemoteDevices().then(
-      (list) => {
-        if (mountedRef.current) setDevices(Array.isArray(list) ? list : []);
-      },
-      () => undefined,
-    );
-  }, []);
+    if (!hideTrustedDevices) {
+      listRemoteDevices().then(
+        (list) => {
+          if (mountedRef.current) setDevices(Array.isArray(list) ? list : []);
+        },
+        () => undefined,
+      );
+    }
+  }, [hideTrustedDevices]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -209,75 +213,56 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
 
   const hostError = error ?? state?.error ?? null;
   const isRunning = Boolean(state?.running);
+  const showDependentControls = Boolean(state?.enabled || state?.allowMicrophone);
+  const visibleToggles = showDependentControls ? TOGGLES : TOGGLES.filter((item) => item.key === "enabled");
 
-  return (
-    <section
-      aria-labelledby={embedded ? undefined : "remote-desktop-host"}
-      aria-label={embedded ? "Remote desktop host" : undefined}
+  const statusPill = state ? (
+    <span
+      className={cn(
+        "inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[12px] font-medium",
+        isRunning
+          ? "border-status-success-border/40 bg-status-success-container text-status-success-on"
+          : "border-status-idle-border/40 bg-status-idle-container text-status-idle-on",
+      )}
+    >
+      <span
+        aria-hidden="true"
+        className={cn("size-1.5 rounded-full", isRunning ? "bg-status-success" : "bg-status-idle")}
+      />
+      {isRunning ? "Active" : "Off"}
+    </span>
+  ) : null;
+
+  const cardBody = (
+    <div
       className={cn(
         embedded
           ? "divide-y divide-border/50"
-          : "overflow-hidden rounded-xl border border-border bg-panel shadow-elevation-1 divide-y divide-border/50",
+          : "overflow-hidden rounded-[10px] border border-border bg-panel divide-y divide-border/50",
       )}
-      data-testid="remote-desktop-host-section"
     >
-      <div
-        className={cn(
-          "flex items-center justify-between gap-3",
-          embedded ? "pb-3.5" : "bg-muted/25 px-4 py-3.5",
-        )}
-      >
-        <div className={cn("min-w-0", !embedded && "flex items-center gap-2.5")}>
-          {!embedded ? (
-            <span
-              aria-hidden="true"
-              className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-border/70 bg-background/70 text-muted-foreground"
-            >
-              <ScreenShare className="size-4" />
-            </span>
-          ) : null}
-          <div className="min-w-0">
-            {!embedded ? (
-              <h2 id="remote-desktop-host" className="text-[15px] font-semibold leading-5 tracking-[-0.01em] text-foreground">
-                Remote desktop host
-              </h2>
-            ) : null}
-            <p className={cn("text-[13px] text-muted-foreground", !embedded && "mt-0.5")}>
-              {state ? (isRunning ? "Hosting is running." : "Hosting is stopped.") : "Loading…"}
-            </p>
-          </div>
+      {embedded ? (
+        <div className="flex items-center justify-between gap-3 pb-3.5">
+          <p className="text-[12.5px] text-muted-foreground">
+            {state ? (isRunning ? "Hosting is running." : "Hosting is stopped.") : "Loading…"}
+          </p>
+          {statusPill}
         </div>
-        {state ? (
-          <span
-            className={cn(
-              "inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[12px] font-medium",
-              isRunning
-                ? "border-status-success-border/40 bg-status-success-container text-status-success-on"
-                : "border-status-idle-border/40 bg-status-idle-container text-status-idle-on",
-            )}
-          >
-            <span
-              aria-hidden="true"
-              className={cn("size-1.5 rounded-full", isRunning ? "bg-status-success" : "bg-status-idle")}
-            />
-            {isRunning ? "Active" : "Off"}
-          </span>
-        ) : null}
-      </div>
+      ) : null}
 
       {hostError ? (
         <div className={cn(embedded ? "py-3" : "px-4 py-3")}>
           <p
             role="alert"
-            className="break-words rounded-lg border border-destructive/25 bg-destructive/10 px-3 py-2 text-[13px] leading-snug text-destructive"
+            className="break-words rounded-lg border border-destructive/25 bg-destructive/10 px-3 py-2 text-[12.5px] leading-snug text-destructive"
           >
             {hostError}
           </p>
         </div>
       ) : null}
 
-      <div className={cn("divide-y divide-border/40", !embedded && "px-4")}>
-        {TOGGLES.map(({ key, label, description }) => {
+      <div className={cn("divide-y divide-border/50", !embedded && "px-4")}>
+        {visibleToggles.map(({ key, label, description }) => {
           const id = `remote-desktop-host-${key}`;
           const dependent = key !== "enabled";
           // The grant needs a background service that knows it; an older one would drop it. A host
@@ -292,14 +277,14 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
                 <label
                   htmlFor={id}
                   className={cn(
-                    "block text-[14px] font-medium leading-5 text-foreground",
+                    "block text-[13px] font-medium leading-[18px] text-foreground",
                     !disabled && "cursor-pointer",
                   )}
                 >
                   {label}
                 </label>
                 {key === "allowMicrophone" && buildHasNoMic(state?.mic) ? null : (
-                  <p className="mt-0.5 text-pretty text-[13px] leading-snug text-muted-foreground">{description}</p>
+                  <p className="mt-0.5 text-pretty text-[12px] leading-snug text-muted-foreground">{description}</p>
                 )}
               </div>
               <Switch
@@ -314,7 +299,7 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
         })}
       </div>
 
-      {state?.mic ? (
+      {showDependentControls && state?.mic ? (
         <RemoteDesktopHostMicrophone
           mic={state.mic}
           granted={state.allowMicrophone ?? false}
@@ -330,7 +315,7 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
       {state && state.pending.length > 0 ? (
         <div className={cn("space-y-2.5 py-3.5", !embedded && "px-4")} data-testid="rd-host-pending-requests">
           <div className="flex items-center justify-between gap-2">
-            <h3 className="flex items-center gap-1.5 text-[14px] font-semibold text-status-warning">
+            <h3 className="flex items-center gap-1.5 text-[12.5px] font-semibold text-status-warning">
               <ShieldCheck aria-hidden="true" className="size-3.5 shrink-0" />
               <span>Pending guest requests</span>
             </h3>
@@ -342,13 +327,13 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
             {state.pending.map((req) => (
               <li
                 key={req.requestId}
-                className="flex items-center justify-between gap-2.5 rounded-lg border border-status-warning-border/30 bg-status-warning-container/40 px-3 py-2 text-[13px] text-foreground"
+                className="flex items-center justify-between gap-2.5 rounded-lg border border-status-warning-border/30 bg-status-warning-container/40 px-3 py-2 text-[12.5px] text-foreground"
               >
                 <div className="min-w-0 flex-1">
                   <span className="block truncate font-medium text-foreground">
                     {req.clientName || "Guest device"}
                   </span>
-                  <span className="block text-[13px] text-muted-foreground">
+                  <span className="block text-[12px] text-muted-foreground">
                     Requesting screen access
                   </span>
                 </div>
@@ -356,7 +341,7 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
                   <MicroButton
                     type="button"
                     variant="default"
-                    className="h-9 px-3 text-[13px] md:h-7 md:px-2.5"
+                    className="h-9 px-3 text-[12.5px] md:h-7 md:px-2.5"
                     disabled={busy}
                     onClick={() => handleRespondPending(req.requestId, true)}
                   >
@@ -365,7 +350,7 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
                   <MicroButton
                     type="button"
                     variant="outline"
-                    className="h-9 border-border/80 bg-panel px-3 text-[13px] text-foreground/85 shadow-none transition-colors hover:border-destructive/30 hover:bg-destructive/10 hover:text-destructive md:h-7 md:px-2.5"
+                    className="h-9 border-border/80 bg-panel px-3 text-[12.5px] text-foreground/85 shadow-none transition-colors hover:border-destructive/30 hover:bg-destructive/10 hover:text-destructive md:h-7 md:px-2.5"
                     disabled={busy}
                     onClick={() => handleRespondPending(req.requestId, false)}
                   >
@@ -378,77 +363,100 @@ export function RemoteDesktopHostSettings({ embedded = false }: RemoteDesktopHos
         </div>
       ) : null}
 
-      <div className={cn("space-y-2.5 py-3.5", !embedded && "px-4")}>
-        <div className="flex items-center justify-between gap-2">
-          <h3 className="flex items-center gap-1.5 text-[14px] font-semibold text-foreground">
-            <Users aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-            <span>Active sessions</span>
-          </h3>
-          {state && state.sessions.length > 0 ? (
+      {state && state.sessions.length > 0 ? (
+        <div className={cn("space-y-2.5 py-3.5", !embedded && "px-4")}>
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="flex items-center gap-1.5 text-[12.5px] font-semibold text-foreground">
+              <Users aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+              <span>Active sessions</span>
+            </h3>
             <span className="inline-flex min-w-[20px] items-center justify-center rounded-full border border-status-success-border/35 bg-status-success-container px-1.5 py-0.5 tabular-nums text-[12px] font-medium leading-none text-status-success-on">
               {state.sessions.length}
             </span>
-          ) : null}
-        </div>
-        {state && state.sessions.length > 0 ? (
+          </div>
           <ul aria-label="Active remote desktop sessions" className="space-y-1.5">
             {state.sessions.map((session) => (
               <li
                 key={session.sessionId}
-                className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-background/60 px-3 py-2 text-[13px] text-foreground"
+                className="flex items-center justify-between gap-2 rounded-lg border border-border/60 bg-background/60 px-3 py-2 text-[12.5px] text-foreground"
               >
                 <span className="flex min-w-0 items-center gap-2">
                   <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-status-success" />
                   <span className="truncate font-medium">{session.clientName || "Unknown device"}</span>
                 </span>
-                <span className="shrink-0 text-[13px] font-medium text-status-success">
+                <span className="shrink-0 text-[12px] font-medium text-status-success">
                   Viewing
                 </span>
               </li>
             ))}
           </ul>
-        ) : (
-          <p className="text-[13px] text-muted-foreground">No one is viewing this machine.</p>
-        )}
-      </div>
-
-      <div className={cn("space-y-2.5", embedded ? "pt-3.5" : "px-4 py-3.5")} data-testid="rd-host-trusted-devices">
-        <div className="flex items-center justify-between gap-2">
-          <h3 className="flex items-center gap-1.5 text-[14px] font-semibold text-foreground">
-            <Laptop aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-            <span>Trusted devices</span>
-          </h3>
-          {devices.length > 0 ? (
-            <span className="inline-flex min-w-[20px] items-center justify-center rounded-full border border-border/70 bg-background/70 px-1.5 py-0.5 tabular-nums text-[12px] font-medium leading-none text-muted-foreground">
-              {devices.length}
-            </span>
-          ) : null}
         </div>
-        {devices.length > 0 ? (
-          <ul aria-label="Trusted remote desktop devices" className="space-y-1.5">
-            {devices.map((device) => (
-              <li
-                key={device.id}
-                className="flex items-center justify-between gap-2.5 rounded-lg border border-border/60 bg-background/60 px-3 py-2 text-[13px] text-foreground transition-colors hover:border-border/80 hover:bg-background/80"
-              >
-                <span className="truncate font-medium">{device.name}</span>
-                <MicroButton
-                  type="button"
-                  variant="outline"
-                  className="h-9 shrink-0 border-border/70 bg-panel px-2.5 text-[13px] text-foreground/85 shadow-none transition-colors hover:border-destructive/30 hover:bg-destructive/10 hover:text-destructive md:h-7"
-                  disabled={busy}
-                  aria-label={`Revoke ${device.name}`}
-                  onClick={() => handleRevokeDevice(device.id)}
+      ) : null}
+
+      {!hideTrustedDevices ? (
+        <div className={cn("space-y-2.5", embedded ? "pt-3.5" : "px-4 py-3.5")} data-testid="rd-host-trusted-devices">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="flex items-center gap-1.5 text-[12.5px] font-semibold text-foreground">
+              <Laptop aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+              <span>Trusted devices</span>
+            </h3>
+            {devices.length > 0 ? (
+              <span className="inline-flex min-w-[20px] items-center justify-center rounded-full border border-border/70 bg-background/70 px-1.5 py-0.5 tabular-nums text-[12px] font-medium leading-none text-muted-foreground">
+                {devices.length}
+              </span>
+            ) : null}
+          </div>
+          {devices.length > 0 ? (
+            <ul aria-label="Trusted remote desktop devices" className="space-y-1.5">
+              {devices.map((device) => (
+                <li
+                  key={device.id}
+                  className="flex items-center justify-between gap-2.5 rounded-lg border border-border/60 bg-background/60 px-3 py-2 text-[12.5px] text-foreground transition-colors hover:border-border/80 hover:bg-background/80"
                 >
-                  Revoke
-                </MicroButton>
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <p className="text-[13px] text-muted-foreground">No trusted devices yet.</p>
-        )}
+                  <span className="truncate font-medium">{device.name}</span>
+                  <MicroButton
+                    type="button"
+                    variant="outline"
+                    className="h-9 shrink-0 border-border/70 bg-panel px-2.5 text-[12.5px] text-foreground/85 shadow-none transition-colors hover:border-destructive/30 hover:bg-destructive/10 hover:text-destructive md:h-7"
+                    disabled={busy}
+                    aria-label={`Revoke ${device.name}`}
+                    onClick={() => handleRevokeDevice(device.id)}
+                  >
+                    Revoke
+                  </MicroButton>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="text-[12.5px] text-muted-foreground">No trusted devices yet.</p>
+          )}
+        </div>
+      ) : null}
+    </div>
+  );
+
+  if (embedded) {
+    return (
+      <section aria-label="Remote desktop host" data-testid="remote-desktop-host-section">
+        {cardBody}
+      </section>
+    );
+  }
+
+  return (
+    <section aria-labelledby="remote-desktop-host" data-testid="remote-desktop-host-section" className="space-y-2">
+      <div className="flex items-end justify-between gap-3 px-1">
+        <div className="min-w-0">
+          <h2 id="remote-desktop-host" className="text-[12.5px] font-semibold text-foreground">
+            Remote desktop host
+          </h2>
+          <p className="mt-0.5 text-[12px] text-muted-foreground">
+            {state ? (isRunning ? "Hosting is running." : "Hosting is stopped.") : "Loading…"}
+          </p>
+        </div>
+        {statusPill}
       </div>
+      {cardBody}
     </section>
   );
 }

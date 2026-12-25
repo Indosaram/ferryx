@@ -6,16 +6,12 @@
  * absent from the object, which lets the child's own default win.
  */
 import type {
-  AdditionalDirsControl,
-  AgentControl,
   ChipItem,
   ChipSources,
   CitationInsert,
   ExecutionModeControl,
-  FastModeControl,
   PermissionControl,
   PermissionMode,
-  QueueModeControl,
   ThinkingControl,
 } from "../composer/chipTypes";
 import type {
@@ -37,13 +33,8 @@ export interface ComposerSeams {
   readonly permissionControl?: PermissionControl;
   /** Which mode a new turn starts in (`composerCapabilities.options`); absent hides the control. */
   readonly executionModeControl?: ExecutionModeControl;
-  /** Which agent handles the next turn; absent hides the control. */
-  readonly agentControl?: AgentControl;
   /** Reasoning effort for the selected model (`models.choices[].efforts`); absent hides it. */
   readonly thinkingControl?: ThinkingControl;
-  readonly fastModeControl?: FastModeControl;
-  readonly additionalDirsControl?: AdditionalDirsControl;
-  readonly queueModeControl?: QueueModeControl;
   /** Prompts this lane sent, newest last; the composer recalls them (t3code composerPromptHistory). */
   readonly sentPrompts?: readonly string[];
   /** Stop the running turn from the composer when the draft is empty. */
@@ -151,6 +142,8 @@ export interface DerivedComposerInputs {
    * user's choice (the rule `referenceTypes.ts:302` states for every advertised capability).
    */
   readonly onControlChange?: (controlId: string, valueId: string, apply: ReferenceComposerOption["apply"]) => void;
+  /** `@` workspace file lookup supplied by the owning host. */
+  readonly files?: (query: string) => Promise<readonly ChipItem[]>;
   /** `@` thread candidates the owner already knows (workspace threads / sessions). */
   readonly threads?: readonly ChipItem[];
   /** `#` pull-request candidates the owner already knows. */
@@ -161,7 +154,19 @@ export function composerControlsFromCapabilities(
   capabilities: ReferenceComposerCapabilities | null,
   inputs: DerivedComposerInputs = {},
 ): DerivedComposerControls {
-  if (capabilities === null) return { capabilities: null };
+  const threads = inputs.threads ?? [];
+  const pullRequests = inputs.pullRequests ?? [];
+  if (capabilities === null) {
+    const baseSources: ChipSources = {
+      ...(inputs.files ? { files: inputs.files } : {}),
+      ...(threads.length > 0 ? { threads: async () => threads } : {}),
+      ...(pullRequests.length > 0 ? { pullRequests: async () => pullRequests } : {}),
+    };
+    return {
+      ...(Object.keys(baseSources).length > 0 ? { chipSources: baseSources } : {}),
+      capabilities: null,
+    };
+  }
   const apply = inputs.onControlChange;
   const options = capabilities.options.filter((option) => option.apply !== "start-only");
   // A control nobody can deliver is not offered: the selects below are drawn only when an apply
@@ -176,9 +181,8 @@ export function composerControlsFromCapabilities(
   );
   const models = modelChips(capabilities);
   const skills = skillChips(capabilities);
-  const threads = inputs.threads ?? [];
-  const pullRequests = inputs.pullRequests ?? [];
   const chipSources: ChipSources = {
+    ...(inputs.files ? { files: inputs.files } : {}),
     ...(models.length > 0 ? { models } : {}),
     ...(skills.length > 0 ? { skills } : {}),
     ...(threads.length > 0 ? { threads: async () => threads } : {}),

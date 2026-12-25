@@ -6,8 +6,9 @@ use std::sync::Arc;
 use tauri::State;
 
 use crate::daemon::protocol::{
-    DaemonRequest, DaemonResponse, DesktopReferenceChatIdentity, DesktopReferenceChatReply,
-    DesktopReferenceChatRequest, ReferenceChatFileOp,
+    DaemonRequest, DaemonResponse, DesktopReferenceChatIdentity, DesktopReferenceChatKind,
+    DesktopReferenceChatReply, DesktopReferenceChatRequest, ReferenceChatFileOp,
+    DESKTOP_REFERENCE_CHAT_V2_CAPABILITY,
 };
 use crate::daemon::DaemonClient;
 use crate::ipc::{IpcError, IpcErrorCode};
@@ -60,18 +61,43 @@ pub async fn cmd_desktop_reference_chat_identity(
     )
 }
 
+fn desktop_reference_chat_requires_v2(kind: DesktopReferenceChatKind) -> bool {
+    matches!(
+        kind,
+        DesktopReferenceChatKind::Control
+            | DesktopReferenceChatKind::ResolvePrompt
+            | DesktopReferenceChatKind::Payload
+            | DesktopReferenceChatKind::Image
+            | DesktopReferenceChatKind::WorkspaceFiles
+    )
+}
+
 #[tauri::command]
 pub async fn cmd_desktop_reference_chat(
     daemon: State<'_, Arc<DaemonClient>>,
     request: DesktopReferenceChatRequest,
 ) -> Result<DesktopReferenceChatReply, IpcError> {
     let is_read = request.kind.is_read();
-    let request = DaemonRequest::ReferenceChat { request };
-    reply_from(if is_read {
-        daemon.send_request(request).await?
+    let needs_v2 = desktop_reference_chat_requires_v2(request.kind);
+    let paired = crate::terminal::paired_runtime::Runtime::owns(
+        request.target.target.backend_session_id.as_str(),
+    );
+    if needs_v2
+        && !daemon
+            .supports_capability_or_false(DESKTOP_REFERENCE_CHAT_V2_CAPABILITY)
+            .await
+    {
+        return Err(crate::daemon::client::local_daemon_too_old_for_chat());
+    }
+    let daemon_request = DaemonRequest::ReferenceChat { request };
+    let response = if paired {
+        daemon.send_pane_chat_forward(daemon_request).await?
+    } else if is_read {
+        daemon.send_request(daemon_request).await?
     } else {
-        daemon.send_request_one_shot(request).await?
-    })
+        daemon.send_request_one_shot(daemon_request).await?
+    };
+    reply_from(response)
 }
 
 /// A refusal in the file routes' own `{ error: { code, message, retryable, details } }` shape.
@@ -136,25 +162,34 @@ fn daemon_transport_refusal(error: IpcError) -> DesktopChatFileReply {
     }
 }
 
-/// Asks the daemon to forward one file operation for a pane it proxies for a paired host.
+/// Routes one chat file operation through the daemon.
 ///
-/// Only a `daemon-session:` pane asks, so a local pane never depends on a daemon that knows this
-/// request. `None` means the daemon holds no proxy for the pane and the local path answers it.
-/// Any other answer, a refusal included, is final: a proxy pane never falls back to staging on
-/// this computer.
+/// A `daemon-session:` proxy pane always goes through `send_pane_chat_forward` (`paneChatForwardV1`)
+/// so its bytes are staged on the paired host that owns the session and never fall back locally.
+/// A local pane goes through `DaemonRequest::ReferenceChatFile` whenever the daemon advertises
+/// `desktopReferenceChatV2`, populating/removing the daemon's own `reference_chat_runtime().staged`
+/// map so subsequent submits find the staged mention; an older daemon without that capability
+/// returns `None` to fall back gracefully to local disk handling.
 async fn forwarded_file(
     daemon: &Arc<DaemonClient>,
     session_id: &str,
     op: ReferenceChatFileOp,
 ) -> Option<DesktopChatFileReply> {
-    if !crate::terminal::paired_runtime::Runtime::owns(session_id) {
-        return None;
-    }
     let request = DaemonRequest::ReferenceChatFile {
         session_id: session_id.to_string(),
         op,
     };
-    forwarded_reply(daemon.send_pane_chat_forward(request).await)
+    if crate::terminal::paired_runtime::Runtime::owns(session_id) {
+        return forwarded_reply(daemon.send_pane_chat_forward(request).await);
+    }
+    if daemon
+        .supports_capability_or_false(DESKTOP_REFERENCE_CHAT_V2_CAPABILITY)
+        .await
+    {
+        forwarded_reply(daemon.send_request_one_shot(request).await)
+    } else {
+        None
+    }
 }
 
 fn forwarded_reply(response: Result<DaemonResponse, IpcError>) -> Option<DesktopChatFileReply> {
@@ -800,5 +835,27 @@ mod tests {
         .expect("an outage is final");
         assert_eq!(down.status, 503);
         assert_eq!(wire_code(&down), "HOST_UNAVAILABLE");
+    }
+
+    #[test]
+    fn desktop_reference_chat_v2_kinds_require_the_v2_capability() {
+        for v1 in [
+            DesktopReferenceChatKind::History,
+            DesktopReferenceChatKind::Prompt,
+            DesktopReferenceChatKind::Submit,
+            DesktopReferenceChatKind::Stop,
+            DesktopReferenceChatKind::Answer,
+        ] {
+            assert!(!desktop_reference_chat_requires_v2(v1), "{v1:?}");
+        }
+        for v2 in [
+            DesktopReferenceChatKind::Control,
+            DesktopReferenceChatKind::ResolvePrompt,
+            DesktopReferenceChatKind::Payload,
+            DesktopReferenceChatKind::Image,
+            DesktopReferenceChatKind::WorkspaceFiles,
+        ] {
+            assert!(desktop_reference_chat_requires_v2(v2), "{v2:?}");
+        }
     }
 }

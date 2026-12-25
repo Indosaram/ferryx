@@ -4,33 +4,15 @@ import { getLocale, type LocaleCode } from '../lib/locale';
 import { Navbar } from '../components/Navbar';
 import { Hero } from '../components/Hero';
 import { Features } from '../components/Features';
-import { Benchmarks } from '../components/Benchmarks';
 import { Footer } from '../components/Footer';
-import LiveFerryxDemo from '../components/LazyLiveDemo';
 import SiteAnalytics from '../components/SiteAnalytics.astro';
 import AgentSupport from '../components/landing/AgentSupport.astro';
-import reliability from 'virtual:ferryx-reliability';
 import { THEME_STORAGE_KEY } from '../lib/theme';
 
 const baseUrl = import.meta.env.BASE_URL.endsWith('/') ? import.meta.env.BASE_URL : `${import.meta.env.BASE_URL}/`;
 
 const { language = 'en' } = Astro.props as { language?: LocaleCode };
 const locale = getLocale(language, baseUrl);
-// The landing page quotes only the PTY result, and only when the daemon that produced it was a
-// release build; throughput.json's cold-start numbers come from a debug GUI build and stay on
-// the reliability page, where every result carries its own build label.
-const throughputEntry = reliability.throughput;
-const ptyThroughput = throughputEntry && throughputEntry.data.executables.daemon.buildProfile === 'release'
-  ? {
-      version: throughputEntry.version as string,
-      date: throughputEntry.date as string,
-      medianMiBps: throughputEntry.data.pty.medianMiBps as number,
-      p5MiBps: throughputEntry.data.pty.p5MiBps as number,
-      p95MiBps: throughputEntry.data.pty.p95MiBps as number,
-      runs: throughputEntry.data.pty.runs as number,
-      payloadBytes: throughputEntry.data.pty.payloadBytes as number,
-    }
-  : null;
 const title = language === 'en' ? 'Ferryx — A Native Terminal for Coding Agents on macOS, Windows and Linux' : 'Ferryx — 支持 macOS、Windows 和 Linux 的编码智能体原生终端';
 // Concrete over evocative: the words a crawler and an answer engine need are the ones a
 // person would search for — the agents, the isolation mechanism, and the platforms.
@@ -69,7 +51,7 @@ const structuredData = {
         'Managed Git worktree per agent, created and removed by the app and jailed to the repository root',
         'Headless Rust PTY daemon keeps sessions alive when the window closes, and replays missed output on reconnect',
         'libghostty-vt terminal parsing with WGPU native-surface rendering, on Tauri v2 instead of Electron',
-        'Embedded native WebView browser tabs beside the terminal panes',
+        'Embedded browser, remote desktop and email (Gmail, Outlook, IMAP) as split panes beside the terminal',
         'Authenticated mobile app with account sign-in',
       ],
       offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD', availability: 'https://schema.org/InStock' },
@@ -133,8 +115,7 @@ const structuredData = {
     <meta name="twitter:image:alt" content={socialImageAlt} />
     <script type="application/ld+json" set:html={JSON.stringify(structuredData)} />
 
-    <meta name="theme-color" content="#f6f4f1" media="(prefers-color-scheme: light)" />
-    <meta name="theme-color" content="#0b0b0d" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#22182e" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -153,32 +134,21 @@ const structuredData = {
     <div class="min-h-screen bg-page text-ink flex flex-col selection:bg-ink selection:text-page">
       <Navbar client:load basePath={baseUrl} locale={locale} />
       <main class="flex-1">
-        <Hero client:load basePath={baseUrl} locale={locale} />
-        <section id="preview" aria-labelledby="preview-heading" class="relative z-0 overflow-hidden pb-8 sm:pb-12">
-          <a href="#features" class="sr-only focus-visible:not-sr-only focus-visible:absolute focus-visible:left-4 focus-visible:top-4 focus-visible:z-30 focus-visible:rounded-full focus-visible:border focus-visible:border-line focus-visible:bg-surface focus-visible:px-3 focus-visible:py-1 focus-visible:text-[13px] focus-visible:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ink/30">{locale.labels.skipPreview}</a>
-          <div class="relative mx-auto max-w-5xl px-4 sm:px-6 pt-16 sm:pt-20 pb-10 sm:pb-12 text-center">
-            <h2 id="preview-heading" class="text-[clamp(1.75rem,3.2vw,2.5rem)] font-medium tracking-[-0.03em] leading-[1.1] text-ink">{locale.copy.previewTitle}</h2>
-            <p class="mx-auto mt-4 max-w-2xl text-[15px] leading-relaxed text-ink-soft">{locale.copy.previewDescription}</p>
-          </div>
-          <div class="relative">
-            <!-- The clip matters: scale-105 exists to hide the blur's soft edges, and without it
-                 the image overflows the wash below and leaves an unwashed bright band on top. -->
-            <div class="absolute inset-x-0 top-0 h-[860px] overflow-hidden">
-              <picture>
-                <source srcset={baseUrl + 'demo-bg.avif'} type="image/avif" />
-                <source srcset={baseUrl + 'demo-bg.webp'} type="image/webp" />
-                <img src={baseUrl + 'demo-bg.jpg'} alt="" loading="eager" decoding="async" width="1024" height="683" class="h-full w-full object-cover object-center scale-105 blur-[1px]" />
-              </picture>
-            </div>
-            <div class="absolute inset-x-0 top-0 h-[860px] bg-demo-wash" />
-            <div class="relative mx-auto max-w-6xl px-4 sm:px-6 pt-16 sm:pt-20">
-              <LiveFerryxDemo client:load locale={locale} />
-            </div>
-          </div>
+        <section class="hero-sky band-ink text-ink">
+          <Hero client:load basePath={baseUrl} locale={locale} />
         </section>
         <Features client:visible locale={locale} basePath={baseUrl} />
+        <section id="preview" aria-labelledby="preview-heading" class="relative z-0 bg-page-raised py-24 sm:py-36">
+          <a href="#agents" class="sr-only focus-visible:not-sr-only focus-visible:absolute focus-visible:left-4 focus-visible:top-4 focus-visible:z-30 focus-visible:rounded-full focus-visible:bg-surface focus-visible:px-4 focus-visible:py-2 focus-visible:text-[14px] focus-visible:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-bay-focus">{locale.labels.skipPreview}</a>
+          <div class="mx-auto max-w-[100rem] px-3 sm:px-6">
+            <div class="grid gap-x-16 gap-y-5 lg:grid-cols-12 lg:items-end">
+              <h2 id="preview-heading" class="section-title text-ink lg:col-span-7">{locale.copy.previewTitle}</h2>
+              <p class="text-[17px] leading-relaxed text-ink-soft lg:col-span-5">{locale.copy.previewDescription}</p>
+            </div>
+            <div class="mt-10"><iframe src={`${baseUrl}demo/app/`} title={locale.copy.previewTitle} loading="lazy" class="block h-[min(88svh,60rem)] min-h-[38rem] w-full rounded-xl border border-line-strong bg-[#0a0a0a] shadow-window" /></div>
+          </div>
+        </section>
         <AgentSupport locale={locale} />
-        <Benchmarks client:visible locale={locale} throughput={ptyThroughput} />
       </main>
       <Footer client:visible basePath={baseUrl} locale={locale} />
     </div>

@@ -77,3 +77,46 @@ it("retries identity loading after a failure and lets the user view the terminal
   expect(await screen.findByText("claude")).toBeInTheDocument();
   expect(screen.queryByTestId("local-chat-structured-toggle")).toBeNull();
 });
+
+it("forwards workspace/branch/PR metadata and falls back to ferryx:open-file-preview for file links", async () => {
+  const events: Array<{ source: { leafId: string; sessionId: string; backendSessionId: string; workspaceId: string | null }; request: { path: string; backendSessionId: string; line: number | null; col: number | null } }> = [];
+  const listener = (event: Event) => {
+    events.push((event as CustomEvent<(typeof events)[number]>).detail);
+  };
+  window.addEventListener("ferryx:open-file-preview", listener);
+  try {
+    render(
+      <LocalChatPane
+        tabId="tab"
+        leafId="leaf"
+        active
+        visible
+        agentType="claude"
+        workspaceLabel="ferryx"
+        branchName="main"
+        prBadge={{ number: 7, state: "open" }}
+        onShowTerminal={vi.fn()}
+        session={paneSession}
+      />,
+    );
+    await screen.findByText("claude");
+    expect(api.pane).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        workspaceLabel: "ferryx",
+        branchName: "main",
+        prBadge: { number: 7, state: "open" },
+      }),
+    );
+    const props = api.pane.mock.lastCall?.[0] as { onOpenFile?: (path: string, line?: number) => void };
+    expect(props.onOpenFile).toBeTypeOf("function");
+    props.onOpenFile!("src/App.tsx", 42);
+    expect(events).toEqual([
+      {
+        source: { leafId: "leaf", sessionId: "session", backendSessionId: "backend", workspaceId: "local" },
+        request: { path: "src/App.tsx", backendSessionId: "backend", line: 42, col: null },
+      },
+    ]);
+  } finally {
+    window.removeEventListener("ferryx:open-file-preview", listener);
+  }
+});

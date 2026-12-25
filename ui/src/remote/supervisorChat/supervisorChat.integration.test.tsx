@@ -9,6 +9,7 @@ import { createFakeChatTransport, type FakeChatTransport } from "../../lib/super
 import type { ChatOp, MemoryScope, SupervisorThread, SupervisorTurn } from "../../lib/supervisorChatTypes";
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
+import type { VoiceCallPort } from "../../lib/voiceCall";
 import { NATIVE_OPEN_URL_EVENT, useDecisionDeepLink } from "../decisionDeepLink";
 import { SupervisorSessionStrip } from "../home/SupervisorSessionStrip";
 import type { SupervisorFetch, SupervisorHttpResponse } from "../remoteSupervisor";
@@ -204,6 +205,11 @@ describe("supervisor chat on the phone surfaces (real surface, fake device route
     const panel = screen.getByTestId("phone-chat-panel");
     expect(panel).toHaveAttribute("data-variant", "phone");
     expect(within(panel).getByTestId("supervisor-chat-surface")).toBeInTheDocument();
+    // Active thread hides PhoneHomeHeader so there is only one top bar; pending decisions live in DockedDecisionShelf.
+    expect(screen.queryByTestId("phone-home-header")).toBeNull();
+    const shelf = screen.getByTestId("decision-shelf");
+    expect((await feed()).contains(shelf)).toBe(false);
+    expect(within(shelf).getByTestId("decision-shelf-pager")).toHaveTextContent("1 of 2");
     // The phone screen is only the chat: a reachable holder needs no route chip.
     expect(within(panel).queryByTestId("phone-chat-route")).toBeNull();
     await waitFor(async () => expect(within(await feed()).getAllByTestId("chat-turn")).toHaveLength(2));
@@ -218,6 +224,10 @@ describe("supervisor chat on the phone surfaces (real surface, fake device route
     expect(standby.fake.calls.filter((op) => op.op === "sendTurn")).toHaveLength(0);
     expect(screen.queryByTestId("chat-queued-turn")).toBeNull();
     expect(screen.getByTestId("supervisor-strip-chat")).not.toHaveTextContent("queued");
+
+    // Navigating back to the thread list restores PhoneHomeHeader cleanly.
+    fireEvent.click(screen.getByTestId("chat-back-to-threads"));
+    expect(await screen.findByTestId("phone-home-header")).toBeInTheDocument();
   });
 
   it("delivers lease news and an unreachable holder as supervisor messages in the chat, with nothing above it", async () => {
@@ -264,6 +274,12 @@ describe("supervisor chat on the phone surfaces (real surface, fake device route
       </>,
     );
     expect(screen.getByTestId("phone-chat-panel")).toHaveAttribute("data-variant", "wide");
+    expect(screen.getByTestId("mobile-chat-workspace")).toHaveAttribute("data-chat-density", "desktop");
+    expect(screen.queryByTestId("supervisor-panel-surface")).toBeNull();
+    expect(screen.queryByTestId("phone-chat-open-memory")).toBeNull();
+    expect(screen.getAllByTestId("chat-memory-button")).toHaveLength(1);
+    const wideShelf = screen.getByTestId("decision-shelf");
+    expect((await feed()).contains(wideShelf)).toBe(false);
     await waitFor(async () => expect(within(await feed()).getAllByTestId("chat-turn")).toHaveLength(2));
 
     holder.up = false;
@@ -309,5 +325,68 @@ describe("supervisor chat on the phone surfaces (real surface, fake device route
     await waitFor(() => expect(within(screen.getByTestId("chat-main-panel")).getByRole("heading", { level: 2 })).toHaveTextContent("Release notes"));
     await waitFor(() => expect(holder.fake.calls.some((op) => op.op === "threadDetail" && op.threadId === "thr-123")).toBe(true));
     await waitFor(async () => expect(within(await feed()).getAllByTestId("chat-turn")).toHaveLength(2));
+  });
+
+  it("routes phone Live voice directly through SupervisorChatClient.sendTurn into the open thread", async () => {
+    const holder = machine("mach-studio", "Mac Studio");
+    seedThread(holder.fake, "thr-123", "Release notes");
+    const actions = actionsMock();
+    const voicePort: VoiceCallPort = {
+      status: vi.fn(async () => ({
+        available: true,
+        reason: null,
+        sttModel: "whisper-1",
+        ttsModel: "tts-1",
+        sttSource: "key" as const,
+        speakAvailable: false,
+        speakReason: null,
+        ttsVoice: "alloy",
+        sampleRate: 24_000,
+        channels: 1,
+        maxUtteranceMs: 30_000,
+        minSpeechMs: 400,
+        silenceMs: 700,
+      })),
+      record: vi.fn(async () => "UklGRg=="),
+      stopRecording: vi.fn(),
+      transcribe: vi.fn(async () => "ship the beta"),
+      speak: vi.fn(async () => ({ audioBase64: "", mimeType: "audio/wav", characters: 0, durationMs: 0 })),
+      play: vi.fn(async () => undefined),
+      stopPlayback: vi.fn(),
+    };
+
+    render(
+      <PhoneSupervisorHome
+        state={{ kind: "ready", snapshot: panelSnapshotFixture }}
+        now={NOW}
+        actions={actions}
+        onRefresh={vi.fn()}
+        chat={inputs([holder], holder.machineId)}
+        chatThreadId="thr-123"
+        voice={{
+          port: voicePort,
+          view: { identity: { supervisorId: "s", ownerPrincipal: "o" }, projects: [], goals: [], health: null, error: null },
+          client: {
+            request: vi.fn(async () => ({ kind: "ok" as const, value: {} })),
+            conversation: vi.fn(async () => ({ kind: "ok" as const, value: {} })),
+            memory: vi.fn(async () => ({ kind: "ok" as const, value: {} })),
+            remember: vi.fn(async () => ({ kind: "ok" as const, value: {} })),
+            refresh: vi.fn(),
+          },
+          projectId: null,
+        }}
+      />,
+    );
+
+    await waitFor(async () => expect(within(await feed()).getAllByTestId("chat-turn")).toHaveLength(2));
+    const voiceBtn = await screen.findByTestId("voice-conversation-button");
+    await act(async () => {
+      fireEvent.click(voiceBtn);
+    });
+
+    await waitFor(async () => expect(within(await feed()).getAllByTestId("chat-turn")).toHaveLength(4));
+    expect(within(await feed()).getAllByTestId("chat-turn")[3]).toHaveTextContent("echo: ship the beta");
+    expect(holder.fake.calls.filter((op) => op.op === "sendTurn")).toHaveLength(1);
+    expect(actions.converse).not.toHaveBeenCalled();
   });
 });

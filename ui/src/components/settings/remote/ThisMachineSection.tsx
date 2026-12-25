@@ -1,19 +1,23 @@
 import { RemoteAccessSection } from "../RemoteAccessSection";
 import { RemoteDesktopHostSection } from "./RemoteDesktopHostSection";
 
-/** Open by default: the summary text "Access to This Machine" is pinned by SettingsDialog tests. */
-export function ThisMachineSection() {
+export interface ThisMachineSectionProps {
+  onOpenAdvanced?: () => void;
+}
+
+/** Inbound sharing controls for this computer: terminals, remote desktop, and authorized devices. */
+export function ThisMachineSection({ onOpenAdvanced }: ThisMachineSectionProps = {}) {
   return (
-    <section aria-labelledby="remote-this-machine" className="space-y-3">
-      <header className="border-b border-border pb-2">
-        <h2 id="remote-this-machine" className="text-[15px] font-semibold leading-5 tracking-[-0.01em] text-foreground">This machine</h2>
-        <p className="text-[13px] text-muted-foreground">Let other devices reach terminals on this machine.</p>
-      </header>
-      <details open className="rounded-lg border border-border p-4">
-        <summary className="cursor-pointer text-[14px] font-medium">Access to This Machine</summary>
-        <RemoteAccessSection hideTitle />
-      </details>
-      <RemoteDesktopHostSection />
+    <section aria-labelledby="remote-this-machine" className="space-y-7">
+      <h2 id="remote-this-machine" className="sr-only">
+        This machine
+      </h2>
+      <RemoteAccessSection
+        hideTitle
+        view="this-machine"
+        onOpenAdvanced={onOpenAdvanced}
+        desktopHostSlot={<RemoteDesktopHostSection hideTrustedDevices />}
+      />
     </section>
   );
 }

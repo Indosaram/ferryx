@@ -1,11 +1,14 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { createSupervisorChatClient } from "../../lib/supervisorChat";
+import { createFakeChatTransport } from "../../lib/supervisorChatFake";
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import type { PanelEvent, PanelSnapshot, PrLane } from "../../lib/supervisorPanel/contract";
 import { emptyPanelSnapshot } from "../../lib/supervisorPanel/emptySnapshot";
 import { panelSnapshotFixture } from "../../lib/supervisorPanel/fixtures";
 import * as tauri from "../../lib/tauri";
+import type { VoiceCallPort } from "../../lib/voiceCall";
 import { SupervisorPanelHost, type SupervisorPanelHostProps } from "./SupervisorPanelHost";
 
 afterEach(cleanup);
@@ -286,5 +289,63 @@ describe("SupervisorPanelHost", () => {
     view.rerender(panel(true));
     await waitFor(() => expect(loadWorktrees).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(loadTranscript).toHaveBeenCalledTimes(1));
+  });
+
+  it("renders compact desktop SupervisorChatSurface in sidebar mode when chatClient is available, with docked decisions and chat-wired voice", async () => {
+    const fake = createFakeChatTransport();
+    await fake.run({ op: "createThread", input: { threadId: "thr-side", title: "Sidebar chat" } });
+    fake.calls.splice(0);
+    const voicePort: VoiceCallPort = {
+      status: vi.fn(async () => ({
+        available: true,
+        reason: null,
+        sttModel: "whisper-1",
+        ttsModel: "tts-1",
+        sttSource: "key" as const,
+        speakAvailable: false,
+        speakReason: null,
+        ttsVoice: "alloy",
+        sampleRate: 24_000,
+        channels: 1,
+        maxUtteranceMs: 30_000,
+        minSpeechMs: 400,
+        silenceMs: 700,
+      })),
+      record: vi.fn(async () => "UklGRg=="),
+      stopRecording: vi.fn(),
+      transcribe: vi.fn(async () => "sidebar voice check"),
+      speak: vi.fn(async () => ({ audioBase64: "", mimeType: "audio/wav", characters: 0, durationMs: 0 })),
+      play: vi.fn(async () => undefined),
+      stopPlayback: vi.fn(),
+    };
+
+    const { actions } = renderHost(panelSnapshotFixture, {}, {
+      layout: "sidebar",
+      chatClient: createSupervisorChatClient(fake),
+      voicePort,
+    });
+
+    const surface = await screen.findByTestId("supervisor-chat-surface");
+    expect(surface).toHaveAttribute("data-variant", "desktop");
+    expect(surface).toHaveAttribute("data-compact", "true");
+    // Compact sidebar omits the 264px thread sidebar and legacy PanelSurface composer.
+    expect(screen.queryByTestId("chat-thread-sidebar")).toBeNull();
+    expect(screen.queryByTestId("supervisor-panel-surface")).toBeNull();
+    expect(screen.queryByRole("textbox", { name: "Tell the supervisor anything" })).toBeNull();
+    expect(screen.getByTestId("chat-thread-picker")).toBeInTheDocument();
+
+    // Pending decisions dock in DockedDecisionShelf outside the scrolling feed.
+    const shelf = screen.getByTestId("decision-shelf");
+    expect(screen.getByTestId("chat-feed").contains(shelf)).toBe(false);
+    expect(within(shelf).getByTestId("decision-shelf-pager")).toHaveTextContent("1 of 2");
+
+    // Live voice sends via SupervisorChatClient.sendTurn instead of actions.converse.
+    const voiceBtn = await screen.findByTestId("voice-conversation-button");
+    await act(async () => {
+      fireEvent.click(voiceBtn);
+    });
+    expect(await screen.findByText("echo: sidebar voice check")).toBeInTheDocument();
+    expect(fake.calls.filter((op) => op.op === "sendTurn")).toHaveLength(1);
+    expect(actions.converse).not.toHaveBeenCalled();
   });
 });

@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { useEffect } from "react";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { MobileChatMessage } from "../MobileChatMessage";
+import { ChatDensityProvider } from "../ChatDensityContext";
 import {
   ThreadFindProvider,
   countMatches,
@@ -83,5 +84,31 @@ describe("threadFind", () => {
     expect(screen.getByTestId("thread-find-count")).toHaveTextContent("1/2");
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByTestId("thread-find-bar")).not.toBeInTheDocument();
+  });
+
+  it("anchors find bar with absolute positioning and density-aware input/button sizing", () => {
+    render(
+      <ChatDensityProvider value="mobile">
+        <FindProbe />
+      </ChatDensityProvider>,
+    );
+    fireEvent.keyDown(window, { key: "f", metaKey: true });
+    const mobileBar = screen.getByTestId("thread-find-bar");
+    expect(mobileBar).toHaveClass("absolute");
+    expect(mobileBar).not.toHaveClass("fixed");
+    expect(mobileBar).toHaveAttribute("data-native-terminal-yield", "off");
+    expect(screen.getByTestId("thread-find-input")).toHaveClass("min-h-11", "text-base");
+    expect(screen.getByTestId("thread-find-close")).toHaveClass("size-11");
+    cleanup();
+
+    render(
+      <ChatDensityProvider value="desktop">
+        <FindProbe />
+      </ChatDensityProvider>,
+    );
+    fireEvent.keyDown(window, { key: "f", metaKey: true });
+    expect(screen.getByTestId("thread-find-bar")).toHaveClass("absolute");
+    expect(screen.getByTestId("thread-find-input")).toHaveClass("min-h-7", "text-sm");
+    expect(screen.getByTestId("thread-find-close")).toHaveClass("size-7");
   });
 });
