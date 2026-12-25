@@ -444,11 +444,20 @@ export type OrchestrationParent = OrchestrationGoal & { parts: OrchestrationPart
 
 export type RuleDecision = "allow" | "ask" | "deny";
 
+export type CoreState = "none" | "running" | "fallback" | "stopped";
+
 export type OrchestrationView = {
   parents: OrchestrationParent[];
   harnesses: OrchestrationHarness[];
   harnessError: string | null;
-  core: { core: string | null; fallback: string | null };
+  core: {
+    core: string | null;
+    coreModel: string | null;
+    fallback: string | null;
+    fallbackModel: string | null;
+    state: CoreState;
+    reason: string | null;
+  };
   limits: { harnessId: string; accountId: string; maxRunning: number }[];
   projects: UnifiedProject[];
   ruleActions: string[];
@@ -460,7 +469,7 @@ export type OrchestrationView = {
 /** The `orchestration` request operations (hub `OwnerChange` plus view, stop and resume). */
 export type OrchestrationOp =
   | { op: "view" | "stop" | "resume" }
-  | { op: "setCore"; core: string | null; fallback: string | null }
+  | { op: "setCore"; core: string | null; coreModel: string | null; fallback: string | null; fallbackModel: string | null }
   | { op: "setLimit"; harnessId: string; accountId: string; maxRunning: number | null }
   | { op: "setRule"; projectId: string; action: string; decision: RuleDecision | null }
   | { op: "setUsageLimit"; scope: "goal" | "day"; maxTokens: number | null };
@@ -525,7 +534,14 @@ export function parseOrchestration(value: Record<string, unknown>): Orchestratio
       models: strings(harness.models),
     })),
     harnessError: text(raw.harnessError),
-    core: { core: text(core?.core), fallback: text(core?.fallback) },
+    core: {
+      core: text(core?.core),
+      coreModel: text(core?.coreModel),
+      fallback: text(core?.fallback),
+      fallbackModel: text(core?.fallbackModel),
+      state: core?.state === "running" || core?.state === "fallback" || core?.state === "stopped" ? core.state : "none",
+      reason: text(core?.reason),
+    },
     limits: records(raw.limits).map((limit) => ({
       harnessId: text(limit.harnessId) ?? "",
       accountId: text(limit.accountId) ?? "",

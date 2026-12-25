@@ -30,6 +30,10 @@ export const ORCHESTRATION_COPY = {
   fallback: "Fallback core",
   notChosen: "Not chosen",
   noFallback: "None",
+  coreModel: "Core model",
+  fallbackModel: "Fallback model",
+  modelDefault: "Harness default",
+  noCore: "No core harness is configured.",
   limits: "Run limits",
   rules: "Autonomy rules",
   usage: "Usage limits",
@@ -143,6 +147,7 @@ export function OrchestrationPanel({
         error ? null : <p role="status" className="text-muted-foreground">{ORCHESTRATION_COPY.loading}</p>
       ) : (
         <>
+          <CoreLine core={view.core} label={label} />
           {view.parents.length === 0 ? (
             <p className="text-muted-foreground">{ORCHESTRATION_COPY.empty}</p>
           ) : (
@@ -165,7 +170,7 @@ export function OrchestrationPanel({
             </ul>
           )}
           <Disclosure title={ORCHESTRATION_COPY.harnesses} touch={touch}>
-            <Harnesses view={view} save={save} pending={pending} control={control} />
+            <Harnesses view={view} save={save} pending={pending} control={control} button={button} />
           </Disclosure>
           <Disclosure title={ORCHESTRATION_COPY.limits} touch={touch}>
             <Limits view={view} save={save} pending={pending} control={control} button={button} label={label} />
@@ -195,6 +200,23 @@ export function OrchestrationPanel({
         </>
       )}
     </section>
+  );
+}
+
+function CoreLine({ core, label }: { core: OrchestrationView["core"]; label: (id: string) => string }) {
+  const name = core.core ? label(core.core) : "";
+  const why = core.reason ?? "no reason reported";
+  const line = {
+    none: ORCHESTRATION_COPY.noCore,
+    running: `Core ${name} is running.`,
+    fallback: `Core ${name} is stopped (${why}); the fallback ${core.fallback ? label(core.fallback) : ""} is in use.`,
+    stopped: `Core ${name} is stopped: ${why}`,
+  }[core.state];
+  const warning = core.state === "fallback" || core.state === "stopped";
+  return (
+    <p role="status" data-testid="orchestration-core" data-state={core.state} className={cn("break-words", warning ? "text-status-warning" : "text-muted-foreground")}>
+      {line}
+    </p>
   );
 }
 
@@ -246,8 +268,23 @@ function abilities(harness: OrchestrationHarness): string {
   return `${named.length > 0 ? `Supports ${named.join(", ")}` : "Reports no extra abilities"}${models}`;
 }
 
-function Harnesses({ view, save, pending, control }: SettingsProps) {
-  const { core, fallback } = view.core;
+function Harnesses({ view, save, pending, control, button }: SettingsProps & { button: string }) {
+  const { core, coreModel, fallback, fallbackModel } = view.core;
+  const setCore = (next: Partial<Extract<OrchestrationOp, { op: "setCore" }>>) =>
+    save({ op: "setCore", core, coreModel, fallback, fallbackModel, ...next });
+  const model = (name: string, harnessId: string | null, value: string | null, onPick: (next: string | null) => void) =>
+    harnessId ? (
+      <ModelSetting
+        key={`${name}\n${harnessId}`}
+        label={name}
+        models={view.harnesses.find((harness) => harness.id === harnessId)?.models ?? []}
+        value={value}
+        disabled={pending}
+        control={control}
+        button={button}
+        onSave={onPick}
+      />
+    ) : null;
   const select = (name: string, value: string | null, none: string, required: boolean, onPick: (next: string | null) => void) => (
     <label className="flex flex-wrap items-center justify-between gap-2 text-foreground">
       <span>{name}</span>
@@ -269,11 +306,13 @@ function Harnesses({ view, save, pending, control }: SettingsProps) {
       {view.harnessError ? <p role="alert" className="text-status-warning">{view.harnessError}</p> : null}
       {view.harnesses.length === 0 && !view.harnessError ? <p className="text-muted-foreground">{ORCHESTRATION_COPY.noHarnesses}</p> : null}
       {select(ORCHESTRATION_COPY.core, core, ORCHESTRATION_COPY.notChosen, true, (next) =>
-        save({ op: "setCore", core: next, fallback: next === fallback ? null : fallback }),
+        setCore({ core: next, coreModel: null, ...(next === fallback ? { fallback: null, fallbackModel: null } : {}) }),
       )}
+      {model(ORCHESTRATION_COPY.coreModel, core, coreModel, (next) => setCore({ coreModel: next }))}
       {select(ORCHESTRATION_COPY.fallback, fallback, ORCHESTRATION_COPY.noFallback, false, (next) =>
-        save({ op: "setCore", core, fallback: next }),
+        setCore({ fallback: next, fallbackModel: null }),
       )}
+      {model(ORCHESTRATION_COPY.fallbackModel, fallback, fallbackModel, (next) => setCore({ fallbackModel: next }))}
       <ul className="flex flex-col gap-1.5">
         {view.harnesses.map((harness) => (
           <li key={harness.id} data-testid="orchestration-harness">
@@ -286,6 +325,61 @@ function Harnesses({ view, save, pending, control }: SettingsProps) {
         ))}
       </ul>
     </>
+  );
+}
+
+/** The harness's reported models; a harness that reports none takes a typed id. */
+function ModelSetting({
+  label,
+  models,
+  value,
+  disabled,
+  control,
+  button,
+  onSave,
+}: {
+  label: string;
+  models: string[];
+  value: string | null;
+  disabled: boolean;
+  control: string;
+  button: string;
+  onSave: (value: string | null) => void;
+}) {
+  const [draft, setDraft] = useState(value ?? "");
+  useEffect(() => setDraft(value ?? ""), [value]);
+  if (models.length > 0) {
+    return (
+      <label className="flex flex-wrap items-center justify-between gap-2 text-foreground">
+        <span>{label}</span>
+        <select className={cn(control, "max-w-full")} disabled={disabled} value={value ?? ""} onChange={(event) => onSave(event.target.value || null)}>
+          <option value="">{ORCHESTRATION_COPY.modelDefault}</option>
+          {(value && !models.includes(value) ? [...models, value] : models).map((model) => (
+            <option key={model} value={model}>
+              {model}
+            </option>
+          ))}
+        </select>
+      </label>
+    );
+  }
+  const next = draft.trim() || null;
+  return (
+    <form
+      className="flex flex-wrap items-center gap-2 text-foreground"
+      onSubmit={(event) => {
+        event.preventDefault();
+        onSave(next);
+      }}
+    >
+      <label className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-2">
+        <span>{label}</span>
+        <input className={cn(control, "min-w-0 max-w-full")} placeholder={ORCHESTRATION_COPY.modelDefault} value={draft} onChange={(event) => setDraft(event.target.value)} />
+      </label>
+      <button type="submit" aria-label={`Save ${label}`} disabled={disabled || next === value} className={button}>
+        Save
+      </button>
+    </form>
   );
 }
 
