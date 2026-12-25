@@ -412,10 +412,12 @@ export function DesktopCommandPalette({
     if (activityMode === "worktrees") {
       if (state.activeWorktreePath) keys.add(`wt:${activeProject.workspaceId}:${state.activeWorktreePath}`);
       if (activeTab) keys.add(`tab:${activeProject.workspaceId}:${activeTab.id}`);
+      const pane = activeLeafId ? activeLayout?.contentsByLeafId?.[activeLeafId] : undefined;
+      if (pane?.kind === "remoteDesktop") keys.add(`rd:${pane.hostId}`);
     }
     if (activityMode === "remoteDesktop" && remoteDesktopHostId) keys.add(`rd:${remoteDesktopHostId}`);
     return keys;
-  }, [activeProject.workspaceId, activeTab, activityMode, remoteDesktopHostId, restorableBrowserId, state.activeWorktreePath]);
+  }, [activeLayout, activeLeafId, activeProject.workspaceId, activeTab, activityMode, remoteDesktopHostId, restorableBrowserId, state.activeWorktreePath]);
 
   const items = useMemo<PaletteItem[]>(() => {
     const list: PaletteItem[] = [];

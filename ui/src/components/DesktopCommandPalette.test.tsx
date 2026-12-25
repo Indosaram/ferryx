@@ -284,7 +284,9 @@ describe("DesktopCommandPalette", () => {
     recordPaletteMru("tab:ws-ferryx:tab-2");
     recordPaletteMru("rd:host-omarchy");
     recordPaletteMru("tab:ws-ferryx:tab-1");
-    const palette = (activityMode: "worktrees" | "remoteDesktop") => (
+    const split = makeWorkspaceState();
+    split.layout.layoutsByTabId!["tab-1"].contentsByLeafId = { "leaf-1": { kind: "remoteDesktop", hostId: "host-omarchy" } };
+    const palette = (activityMode: "worktrees" | "remoteDesktop", state = makeWorkspaceState()) => (
       <DesktopCommandPalette
         open
         activityMode={activityMode}
@@ -313,6 +315,9 @@ describe("DesktopCommandPalette", () => {
     expect(recentIds()).toEqual(["Omarchy Box", "claude-agent"]);
     rerender(palette("remoteDesktop"));
     expect(recentIds()).toEqual(["main", "claude-agent"]);
+    // A Remote Desktop pane focused in a worktree split is on screen too.
+    rerender(palette("worktrees", split));
+    expect(recentIds()).toEqual(["claude-agent"]);
   });
 
   it("does not focus a hidden Maho browser webview when dismissed outside Browser mode", async () => {
