@@ -174,9 +174,9 @@ it("opens the latest thread when the owner returns to a bot this computer stands
   transport.state.threads = [...transport.state.threads].sort((a, b) => a.threadId.localeCompare(b.threadId));
   const chat = createSupervisorChatClient(transport);
   const { sourcesFor } = sources(() => Promise.resolve(quiet));
-  const standby = (holderMachineId: string) => (botId: string) => {
-    const store = createSupervisorStore(botId);
-    const hub = {
+  const hubOf = (holderMachineId: string) => ({
+    ...EMPTY_SNAPSHOT,
+    hub: {
       available: true,
       running: false,
       role: "standby" as const,
@@ -185,9 +185,14 @@ it("opens the latest thread when the owner returns to a bot this computer stands
       holderPaired: true,
       holderPairing: "paired" as const,
       holderView: { reachedAtMs: 1, error: null },
-    };
+    },
+  });
+  let shownStore = createSupervisorStore("work");
+  const standby = (holderMachineId: string) => (botId: string) => {
+    const store = createSupervisorStore(botId);
+    shownStore = store;
     const load = async () => {
-      if (store.getSnapshot() === EMPTY_SNAPSHOT) store.publish({ ...EMPTY_SNAPSHOT, hub });
+      if (store.getSnapshot() === EMPTY_SNAPSHOT) store.publish(hubOf(holderMachineId));
       return quiet;
     };
     return { ...sourcesFor(botId), store, load, chatClient: { ...chat, botId } } as DesktopBotSources;
@@ -216,5 +221,11 @@ it("opens the latest thread when the owner returns to a bot this computer stands
 
   view.rerender(<div />);
   view.rerender(host("nas"));
+  await waitFor(() => expect(picker()).toHaveTextContent("thr-older"));
+
+  // The hub names the next holder while the bot list still says the previous one.
+  const surface = picker();
+  act(() => shownStore.publish(hubOf("tower")));
+  await waitFor(() => expect(picker()).not.toBe(surface));
   await waitFor(() => expect(picker()).toHaveTextContent("thr-older"));
 });

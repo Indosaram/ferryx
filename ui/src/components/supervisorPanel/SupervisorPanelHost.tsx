@@ -560,8 +560,9 @@ export function SupervisorPanelHost({
   const sidebarLanes = useLanePause(actions, sidebarControls.feedback);
   const sidebarSecretRequestFor = useDesktopSecretRequest(shownSnapshot, triagePort);
   const chatHostId = holderMachineId ?? bot?.heldBy ?? chat.client.computer ?? 'local';
-  // The hub's own word on the holder lands after the first draw, so a named bot goes by the bot list.
-  const serving = (bot ? (bot.holderId ?? bot.heldBy) : holderMachineId) ?? null;
+  // The hub's own word on the holder lands after the first draw, so a named bot goes by the bot list
+  // until then. A bot held elsewhere has no hub here.
+  const serving = (bot?.heldBy ? (bot.holderId ?? bot.heldBy) : (holderMachineId ?? bot?.holderId)) ?? null;
   useServing(sidebarMoodId, chatView('desktop', layout !== 'workspace'), serving);
 
   if (layout === 'workspace') {
