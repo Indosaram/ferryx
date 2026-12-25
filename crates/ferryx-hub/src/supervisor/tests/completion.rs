@@ -3471,12 +3471,18 @@ async fn turn_limit_hurts_latest_settled_turn_without_double_counting_rollup() {
     assert_settling_turn_outcome(false).await;
 }
 
-/// A worker that commits after its grading converged has unsent work when the window closes:
+/// A worker that may push and commits after its grading converged has unsent work when the window closes:
 /// the unpushed commit refuses the close and the goal goes back to its worker.
 #[tokio::test]
 async fn an_unpushed_commit_after_the_claim_blocks_the_close() {
     let pool = owner_pool().await;
     let (goal, lane) = admit(&pool, "m-1", None).await;
+    sqlx::query("UPDATE supervisor_goals SET operation_grant = ? WHERE goal_id = ?")
+        .bind(r#"["edit","test","commit","push"]"#)
+        .bind(&goal)
+        .execute(&pool)
+        .await
+        .unwrap();
     let control = idle_control();
     dispatcher(&pool, control.clone(), PANE).drain().await;
     let repo = use_clean_repo(&pool, &lane, "READY").await;
