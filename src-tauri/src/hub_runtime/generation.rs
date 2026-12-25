@@ -588,9 +588,12 @@ pub(super) async fn spawn_generation(
         launch.hub.pool.clone(),
     ));
     tasks.push(spawn_claim_due_driver(launch, &supervisor));
-    tasks.push(tokio::spawn(panel_autonomy::supervise_sessions(Arc::clone(
-        launch.server.remote_state(),
-    ))));
+    if let Some(autonomy) = panel_autonomy::installed_for(&launch.hub) {
+        tasks.push(tokio::spawn(panel_autonomy::supervise_sessions(
+            Arc::clone(launch.server.remote_state()),
+            autonomy,
+        )));
+    }
     tasks.push(spawn_supervisor_recovery(launch));
     tasks.push(spawn_lane_oversight(launch, &supervisor));
     tasks.push(spawn_supervisor_obligation_recovery(launch));
