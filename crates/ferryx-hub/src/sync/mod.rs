@@ -55,7 +55,7 @@ pub use exchange::{
 /// Most bytes one memory's text (content, project binding and thread id together) may hold.
 /// Even fully JSON-escaped (6 bytes a byte) such a row stays well under
 /// [`EXCHANGE_PAGE_BYTES`], so every memory a machine can write fits one exchange page.
-pub const MEMORY_CONTENT_MAX_BYTES: usize = 64 * 1024;
+pub use ferryx_hub_proto::sync::MEMORY_CONTENT_MAX_BYTES;
 /// Wire code of a memory write over [`MEMORY_CONTENT_MAX_BYTES`].
 pub const MEMORY_TOO_LARGE: &str = "MEMORY_TOO_LARGE";
 

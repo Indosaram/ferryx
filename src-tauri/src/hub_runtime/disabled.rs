@@ -16,9 +16,6 @@ use crate::daemon::server::DaemonServer;
 use crate::paired_host::service::PairedHostService;
 use crate::remote::state::RemoteGatewayState;
 
-#[cfg(test)]
-pub(crate) use ferryx_daemon_client::hub_runtime::holder_link;
-
 /// Wire code returned when a caller invokes a supervisor hub feature on a thin build.
 pub const HUB_FEATURE_NOT_COMPILED: &str = "HUB_FEATURE_NOT_COMPILED";
 
@@ -48,10 +45,6 @@ pub fn run_mcp(_args: &[String]) -> i32 {
 }
 
 pub fn supervisor_available() -> bool {
-    false
-}
-
-pub(crate) fn on_standby() -> bool {
     false
 }
 

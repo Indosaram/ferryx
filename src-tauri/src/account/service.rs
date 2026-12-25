@@ -6201,6 +6201,7 @@ mod tests {
     /// The grant vouches for its requester only when an enrolled machine of the same owner
     /// signed the requester nonce: a valid proof yields the machine id, no proof yields none
     /// (a phone or the web app), and a forged or foreign proof is refused outright.
+    #[cfg(feature = "hub")]
     #[test]
     fn a_grant_vouches_for_the_requester_machine_only_with_its_enrolled_key_signature() {
         let tmp = tempfile::tempdir().unwrap();

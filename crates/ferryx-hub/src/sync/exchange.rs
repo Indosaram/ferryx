@@ -22,10 +22,9 @@ pub const EXCHANGE_PAGE_ROWS: usize = 500;
 /// Most serialized bytes one page carries. A row larger than this is never exchanged: pushes and
 /// pulls pass over it (the cursor still moves), so it cannot hold the stream up.
 /// [`super::put_memory`] refuses text that could produce such a row.
-pub const EXCHANGE_PAGE_BYTES: usize = 1024 * 1024;
 /// Body limit of the peer exchange route: one full page plus the envelope around it, well under
 /// the relay's 8 MiB request cap even after end-to-end encoding.
-pub use ferryx_hub_proto::sync::EXCHANGE_BODY_MAX;
+pub use ferryx_hub_proto::sync::{EXCHANGE_BODY_MAX, EXCHANGE_PAGE_BYTES};
 
 fn serialized_len(memory: &SyncedMemory) -> Result<usize> {
     serde_json::to_vec(memory)

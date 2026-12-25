@@ -36,6 +36,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
+#[cfg(test)]
+use super::{SendTurnInput, ThreadListQuery};
 use crate::error::HubError;
 use crate::harness::{self, PermissionMode};
 use crate::storage::WriteTx;

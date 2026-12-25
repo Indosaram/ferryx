@@ -6924,7 +6924,7 @@ mod local_split_transport_tests {
 }
 
 /// A chat send stays open for the whole reply; the desktop's other requests must not wait for it.
-#[cfg(all(test, unix))]
+#[cfg(all(test, unix, feature = "desktop"))]
 mod turn_connection_tests {
     use super::*;
     use std::sync::Arc;
@@ -7008,7 +7008,7 @@ mod turn_connection_tests {
     }
 
     async fn others_are_answered_during_a_send(elsewhere: bool) {
-        use ferryx_hub_proto::supervisor_chat::ops::ChatOp;
+        use ferryx_hub_proto::supervisor_chat::ChatOp;
         let root = tempfile::tempdir().unwrap();
         let socket = root.path().join("turn.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();

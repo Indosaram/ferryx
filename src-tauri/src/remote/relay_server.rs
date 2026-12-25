@@ -13794,6 +13794,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(feature = "hub")]
     #[async_trait::async_trait]
     impl crate::daemon::supervisor_lease_client::LeaseTransport for RelayMachine {
         fn subscribe_capability(&self) -> tokio::sync::watch::Receiver<Option<bool>> {

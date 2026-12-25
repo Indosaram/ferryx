@@ -194,6 +194,7 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         .allow_headers(Any)
         .expose_headers([axum::http::HeaderName::from_static(ROTATED_TOKEN_HEADER)]);
 
+    #[cfg_attr(not(any(feature = "hub", feature = "mail")), allow(unused_mut))]
     let mut router = Router::new()
         .route(
             super::api_catalog::LLMS_TXT_PATH,

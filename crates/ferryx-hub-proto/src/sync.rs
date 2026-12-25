@@ -6,6 +6,10 @@ use crate::ProtoError;
 
 /// Largest memory exchange body accepted by a paired machine or daemon proxy.
 pub const EXCHANGE_BODY_MAX: usize = 2 * 1024 * 1024;
+/// Byte budget for one page of synced memory rows.
+pub const EXCHANGE_PAGE_BYTES: usize = 1024 * 1024;
+/// Most bytes one memory's text (content, project binding and thread id together) may hold.
+pub const MEMORY_CONTENT_MAX_BYTES: usize = 64 * 1024;
 
 /// Scope of one synced memory entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
