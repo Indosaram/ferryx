@@ -15,9 +15,9 @@ Line numbers refer to this worktree's checkout.
 | 3 | The gateway never binds the wildcard address `0.0.0.0` | `src-tauri/src/remote/server.rs:2248` (explicit rationale comment), `:2309` | VERIFIED (see caveat below) |
 | 4 | A custom relay address can be supplied via `FERRYX_RELAY_URL` | `src-tauri/src/daemon/server.rs:1956`, `:2008`; `src-tauri/src/ipc/remote.rs:310` | VERIFIED |
 | 5 | `View`-permission clients can observe output but their input is discarded | `src-tauri/src/remote/server.rs:1484`, `:1857` (`can_control`), guards at `:963`, `:1090`, `:1136` | VERIFIED |
-| 6 | Pairing codes expire after 60 seconds | `src-tauri/src/remote/auth.rs:196` (`PAIRING_EXPIRY = Duration::from_secs(60)`) | VERIFIED |
-| 7 | Pairing failure budget is 5 attempts | `src-tauri/src/remote/auth.rs:197` (`PAIRING_FAILURE_BUDGET: u8 = 5`) | VERIFIED |
-| 8 | Paired devices expire after 30 days idle | `src-tauri/src/remote/auth.rs:199` (`DEVICE_IDLE_EXPIRY_SECS = 30 * 24 * 60 * 60`) | VERIFIED |
+| 6 | An unused machine grant expires after 600 seconds | `src-tauri/src/remote/auth.rs:54` (`pairing_code_lifetime`) | VERIFIED |
+| 7 | Pairing stops after 5 failures from one source or 50 overall | `src-tauri/src/remote/auth.rs:62` (`PAIRING_FAILURE_BUDGET: u32 = 5`), `:65` (`PAIRING_GLOBAL_FAILURE_CEILING: u32 = 50`) | VERIFIED |
+| 8 | Paired devices expire after 30 days idle | `crates/ferryx-foundation/src/remote_paths.rs:259` (`DEVICE_IDLE_EXPIRY_SECS: u64 = 30 * 24 * 60 * 60`) | VERIFIED |
 | 9 | No third-party metrics/telemetry tooling in `src-tauri` or `ui` | Word-boundary search for posthog/mixpanel/amplitude/sentry/datadog/segment over `src-tauri/src` and `ui/src`: no product matches; `src-tauri/Cargo.toml` and `ui/package.json` declare no analytics or telemetry dependency | VERIFIED |
 | 10 | The CLI exposes `remote status` and `remote pair list` but no subcommand to enable network mode | `src-tauri/src/cli.rs:2771` (`Some("status")`), `:2772` (`Some("pair")`); no `"enable"` arm present | VERIFIED |
 | 11 | Lock files are created with mode `0600` and the `O_NOFOLLOW` flag to prevent symlink attacks | `src-tauri/src/daemon/server.rs:547` (`options.mode(0o600)`), `:548` (`custom_flags(libc::O_NOFOLLOW)`); re-asserted at `:556`. Manifest writes use the same pair at `src-tauri/src/daemon/manifest.rs:28` | VERIFIED |
@@ -53,10 +53,10 @@ about the gateway listener and remains accurate. Occurrences in
 
 ## Correction to the authoring node's reported anchors
 
-The authoring node reported the pairing constants at `auth.rs:188-192`. Actual
-definitions are at `auth.rs:196`, `:197`, and `:199`, an 8-line offset. All **values**
-it documented (60 seconds, 5 attempts, 30 days) are correct; only the cited line
-numbers were off. Claims 6-8 above carry the corrected anchors.
+The authoring node reported a 60-second code lifetime, a budget of 5 attempts and a 30-day idle
+expiry. The pairing code has changed since: a machine grant lives 600 seconds, the 5 attempts are
+counted per connection source with a ceiling of 50 overall, and the idle expiry is still 30 days
+but is defined in `ferryx-foundation`. Claims 6-8 above carry the current values and anchors.
 
 ## Claims deliberately excluded
 
