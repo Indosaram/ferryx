@@ -17,14 +17,31 @@ TARGETS = '''backend_hardening daemon_handover_contract daemon_handover_transfer
  native_terminal_composition_contract native_terminal_engine_contract native_terminal_input_boundary_contract
  native_terminal_surface_host_contract native_terminal_wayland_subsurface_contract platform_build_contract rorca_native_contract
  session_persistence_integration updater_config_contract updater_endpoint_contract worktree_safety'''.split()
+# scripts/lib/crate-features.mjs reads each split crate's features from `cargo metadata`. One crate
+# with a tests/ directory, so that both suites run it, gets non-default ones.
+FEATURE_CRATE = next(manifest for manifest in SPLIT_CRATES
+                     if (ROOT / manifest).parent.joinpath('tests').is_dir())
+METADATA = {
+    'packages': [{'id': manifest, 'manifest_path': str(ROOT / manifest)} for manifest in SPLIT_CRATES],
+    'resolve': {'nodes': [{'id': manifest,
+                           'features': ['default'] + (['b', 'a'] if manifest == FEATURE_CRATE else [])}
+                          for manifest in SPLIT_CRATES]},
+}
+# Answers `cargo metadata`, and prints the arguments of every other call as one JSON array.
+FAKE_CARGO = f'''#!/usr/bin/env python3
+import json, sys
+print({json.dumps(METADATA)!r} if sys.argv[1] == 'metadata' else json.dumps(sys.argv[1:]))
+'''
+FAKE_RUSTC = '#!/bin/sh\necho "host: aarch64-apple-darwin"\n'
 
 
 class NativeSuiteTests(unittest.TestCase):
     def invoke(self, mode, suite):
         with tempfile.TemporaryDirectory() as directory:
-            cargo = Path(directory) / 'cargo'
-            cargo.write_text('#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n')
-            cargo.chmod(0o755)
+            for name, source in (('cargo', FAKE_CARGO), ('rustc', FAKE_RUSTC)):
+                tool = Path(directory) / name
+                tool.write_text(source)
+                tool.chmod(0o755)
             env = dict(os.environ, PATH=directory + os.pathsep + os.environ['PATH'], TEST_SUITE=suite)
             return subprocess.run(['bash', str(SCRIPT), mode], cwd=ROOT, env=env,
                                   capture_output=True, text=True)
@@ -42,7 +59,8 @@ class NativeSuiteTests(unittest.TestCase):
                              '--skip', 'terminal::tests::test_spawn_startup_command_omo']
                 runs = [expected]
                 for manifest in SPLIT_CRATES:
-                    crate = ['test', '--manifest-path', manifest, '--target',
+                    features = ['--features', 'a,b'] if manifest == FEATURE_CRATE else []
+                    crate = ['test', '--manifest-path', manifest, *features, '--target',
                              'aarch64-apple-darwin', '--no-fail-fast']
                     if suite == 'full':
                         runs.append(crate)
