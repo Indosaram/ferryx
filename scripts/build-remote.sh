@@ -42,7 +42,8 @@ with the cache location and this run's requests/hits.
 exit: remote status; 2 usage, 3 no idle host, 4 no roster, 5 claim not ours,
       6 sccache could not be set up on the host (nothing was run),
       10 preflight rustfmt failed, 11 preflight cargo check failed,
-      12 batch merge conflict, 13 batch worktree setup failed, 1 untrusted status
+      12 batch merge conflict, 13 batch command never started (worktree setup or
+      the host failed), 75 the host's build lock stayed taken, 1 untrusted status
 MSG
   exit 2
 }
@@ -94,8 +95,12 @@ fi
 declare -a cmd_argv=("$@")
 
 batch_mode=0
+# The status of a run whose command never started: 1, and in batch mode 13, so that attribution does
+# not blame the ref for it.
+not_started=1
 if [ "${#batch_refs[@]}" -gt 0 ]; then
   batch_mode=1
+  not_started=13
   . "$HERE/lib/batch-gate.sh" || { echo "build-remote: batch library missing: $HERE/lib/batch-gate.sh" >&2; exit 2; }
   batch_repo=$(fx_batch_find_repo) || { echo "build-remote: batch mode must run inside a git repository" >&2; exit 2; }
   trap 'fx_batch_cleanup' EXIT
@@ -109,6 +114,7 @@ if [ "${#batch_refs[@]}" -gt 0 ]; then
     fx_batch_prepare_single "$batch_repo" auto "${batch_refs[0]}" || prep_rc=$?
   fi
   if [ "$prep_rc" -ne 0 ]; then
+    [ "$prep_rc" -ne 1 ] || prep_rc=$not_started
     fx_batch_cleanup
     exit "$prep_rc"
   fi
@@ -276,7 +282,7 @@ if [ "$batch_mode" -eq 1 ] && [ "${FERRYX_BATCH_REMOTE_CHECKOUT:-1}" != "0" ]; t
         echo "batch-gate: batch mode requires a pushed revision on $host" >&2
         release_claim
         fx_batch_cleanup
-        exit 1
+        exit "$not_started"
       fi
       batch_remote_enter=$(printf '%s\n' \
         "_fx_b_repo=\"\"" \
@@ -285,15 +291,15 @@ if [ "$batch_mode" -eq 1 ] && [ "${FERRYX_BATCH_REMOTE_CHECKOUT:-1}" != "0" ]; t
         "_fx_b_sha=$(fx_shquote "$FX_BATCH_MERGED_SHA")" \
         "if [ -z \"\$_fx_b_repo\" ] || ! git -C \"\$_fx_b_repo\" remote get-url origin >/dev/null 2>&1; then" \
         "  echo \"batch-gate: no canonical clone with origin found on \$(hostname)\" >&2" \
-        "  exit 1" \
+        "  exit 13" \
         "fi" \
         "_fx_b_wt=\"\$(dirname \"\$_fx_b_repo\")/ferryx-wt/batch-\${FERRYX_BUILD_SLOT:-1}-\$\$\"" \
-        "git -C \"\$_fx_b_repo\" fetch --quiet origin $(fx_shquote "refs/heads/$FX_BATCH_CI_REF") || { echo \"batch-gate: failed to fetch $FX_BATCH_CI_REF on \$(hostname)\" >&2; exit 1; }" \
-        "git -C \"\$_fx_b_repo\" cat-file -e \"\${_fx_b_sha}^{commit}\" 2>/dev/null || { echo \"batch-gate: merged commit \$_fx_b_sha not found on \$(hostname)\" >&2; exit 1; }" \
-        "git -C \"\$_fx_b_repo\" worktree add --quiet --detach \"\$_fx_b_wt\" \"\$_fx_b_sha\" || { echo \"batch-gate: failed to create worktree at \$_fx_b_sha on \$(hostname)\" >&2; exit 1; }" \
-        "cd \"\$_fx_b_wt\" || exit 1" \
+        "git -C \"\$_fx_b_repo\" fetch --quiet origin $(fx_shquote "refs/heads/$FX_BATCH_CI_REF") || { echo \"batch-gate: failed to fetch $FX_BATCH_CI_REF on \$(hostname)\" >&2; exit 13; }" \
+        "git -C \"\$_fx_b_repo\" cat-file -e \"\${_fx_b_sha}^{commit}\" 2>/dev/null || { echo \"batch-gate: merged commit \$_fx_b_sha not found on \$(hostname)\" >&2; exit 13; }" \
+        "git -C \"\$_fx_b_repo\" worktree add --quiet --detach \"\$_fx_b_wt\" \"\$_fx_b_sha\" || { echo \"batch-gate: failed to create worktree at \$_fx_b_sha on \$(hostname)\" >&2; exit 13; }" \
+        "cd \"\$_fx_b_wt\" || exit 13" \
         "_fx_b_head=\$(git rev-parse HEAD 2>/dev/null || true)" \
-        "[ \"\$_fx_b_head\" = \"\$_fx_b_sha\" ] || { echo \"batch-gate: expected HEAD \$_fx_b_sha, got \${_fx_b_head:-none}\" >&2; exit 1; }" \
+        "[ \"\$_fx_b_head\" = \"\$_fx_b_sha\" ] || { echo \"batch-gate: expected HEAD \$_fx_b_sha, got \${_fx_b_head:-none}\" >&2; exit 13; }" \
         "echo \"batch-gate: remote testing \$_fx_b_head in \$_fx_b_wt\" >&2")
       # Runs after the cleanup trap is set, so a failed setup still removes the worktree.
       batch_remote_setup="$(cat "$HERE/lib/batch-setup.sh")
@@ -485,7 +491,7 @@ report_status() {
       # Nothing reached the host, so there is no run to wait for and the claim is
       # released like any other ending.
       echo "build-remote: the remote command never started on $host" >&2
-      status=1
+      status=$not_started
       return 0
       ;;
     *) status=$1; return 0 ;;
@@ -500,7 +506,7 @@ report_status() {
 
 status=0
 if [ "$transport" = codespace ] && ! codespace_ready; then
-  status=1
+  status=$not_started
 elif ! sccache_ensure; then
   status=6
 else
@@ -883,11 +889,11 @@ PY
     stage=$(mktemp -d) || exit 1
     if [ -z "$rev" ] || [ -z "$(git -C "$repo_dir" branch -r --contains "$rev" 2>/dev/null | head -1)" ]; then
       echo "build-remote: ${rev:-${FERRYX_BUILD_REV:-HEAD}} is on no pushed branch; a cloud box clones $repo_url, so push it or set FERRYX_BUILD_REV to a pushed revision" >&2
-      status=1
+      status=$not_started
     elif ! acq=$("$fx_cli" cloud acquire --provider "$target" --ttl "${FERRYX_BUILD_CLOUD_TTL:-1h}" --owner-pid "$owner" --json 2>"$stage/acquire.err"); then
       echo "build-remote: cloud acquire on $target failed:" >&2
       grep -v -e '^reconcile:' -e '^This API operation' "$stage/acquire.err" | tail -5 >&2
-      status=1
+      status=$not_started
     else
       cloud_box=$(printf '%s' "$acq" | sed -n 's/.*"machine":"\([^"]*\)".*/\1/p')
       cloud_lease=$(printf '%s' "$acq" | sed -n 's/.*"leaseId":"\([^"]*\)".*/\1/p')
@@ -929,7 +935,7 @@ JOB
       if [ "$cloud_ok" = 0 ]; then
         echo "build-remote: could not start the job on $cloud_box:" >&2
         grep -v -e '^reconcile:' -e '^This API operation' -e 'plaintext file' "$stage/exec.err" | tail -5 >&2
-        status=1
+        status=$not_started
       else
         # Each poll drains the log from the byte offset already shown, in base64 so the
         # count is exact whatever the bytes are, then reads the exit file. A box that stops

@@ -319,7 +319,7 @@ test("batch gate failure reports tested revision without guessing culprit, and -
 
 test("attribution calls a ref failing only when its command ran", () => {
   const line = (...args) => Bun.spawnSync(["bash", "-c", `. '${join(SCRIPTS, "lib", "batch-gate.sh")}'; fx_batch_attribution feat/a abc "$@"`, "-", ...args]).stdout.toString().trim().split("  ")[0];
-  expect(["0", "1", "10", "101", "124", "3", "13", "12"].map(rc => line(rc))).toEqual(["PASS", "FAIL", "FAIL", "FAIL", "FAIL", "NOT RUN", "NOT RUN", "CONFLICT"]);
+  expect(["0", "1", "10", "101", "124", "2", "3", "13", "75", "12"].map(rc => line(rc))).toEqual(["PASS", "FAIL", "FAIL", "FAIL", "FAIL", "FAIL", "NOT RUN", "NOT RUN", "NOT RUN", "CONFLICT"]);
   expect([line("1", "not-run"), line("12", "not-run"), line("1", "")]).toEqual(["NOT RUN", "CONFLICT", "FAIL"]);
 });
 
@@ -493,6 +493,10 @@ esac
   expect([rCodespace.code, rCodespace.err]).toEqual([0, expect.any(String)]);
   expect(readFileSync(`${sshLog}.provision`, "utf8")).toContain(`'${git(f.repo, ["rev-parse", "feat/a"])}'`);
 
+  // A codespace that cannot be created never starts the command.
+  writeFileSync(join(sBin, "gh"), "#!/bin/sh\nexit 1\n");
+  expect((await runBR(["--no-preflight", "--ref", "feat/a", "cs-slug", "--", "true"])).code).toBe(13);
+
   // 4) A rerun that finds no idle host says nothing about its ref.
   writeFileSync(roster, "stubhost ssh-unix stub-target\n");
   rmSync(sshLog);
@@ -570,7 +574,7 @@ HOME="${remoteHome}" bash -l -s
 
   // 1) Missing remote clone must fail loudly instead of silently running in $HOME.
   const rMissing = await runBR(["--no-preflight", "--ref", "feat/a", "--ref", "feat/b", "no-clone", "--", "pwd"]);
-  expect(rMissing.code).toBe(1);
+  expect(rMissing.code).toBe(13);
   expect(rMissing.out + rMissing.err).toContain("no canonical clone with origin found");
 
   // 2) With remote canonical clone present, worktree checks out exact merged SHA and cleans up.
