@@ -258,6 +258,13 @@ impl Split {
         .execute(&self.pool)
         .await
         .unwrap();
+        let response = "Result: done\nChanges: committed\nChecks run: all\nChecks not run: none\nHandoff: none";
+        sqlx::query("INSERT OR REPLACE INTO hub_meta(key, value) VALUES('run_response:' || ?, ?)")
+            .bind(&self.parent)
+            .bind(response)
+            .execute(&self.pool)
+            .await
+            .unwrap();
         sqlx::query(
             "UPDATE supervisor_dispatches SET state = 'settled', run_id = ?,
                     provider_session_id = 'thread', claimed_at = updated_at
