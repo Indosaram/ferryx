@@ -392,14 +392,6 @@ pub enum PromptActionError {
     InvalidChoice { choice: String },
 }
 
-/// One session's triage of an attention episode: settled (done), snoozed, or open.
-///
-/// Kept apart from [`ReadMark`] on purpose. The read mark travels inside [`SessionStamps`] into
-/// the step-55 machine journal, whose readers refuse unknown fields; a populated triage field
-/// must never reach that file. Triage is persisted in the companion store
-/// (`remote::companion_state::SessionTriageMark`) and restored with [`AgentEventBus::seed_triage`].
-/// A mark belongs to one episode: when the session opens a new episode the mark is no longer
-/// effective, so a settled or snoozed session wakes up.
 /// One consistent reading of a session's attention facts; see [`AgentEventBus::attention_record`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttentionRecord {
@@ -410,6 +402,14 @@ pub struct AttentionRecord {
     pub observed_at_ms: i64,
 }
 
+/// One session's triage of an attention episode: settled (done), snoozed, or open.
+///
+/// Kept apart from [`ReadMark`] on purpose. The read mark travels inside [`SessionStamps`] into
+/// the step-55 machine journal, whose readers refuse unknown fields; a populated triage field
+/// must never reach that file. Triage is persisted in the companion store
+/// (`remote::companion_state::SessionTriageMark`) and restored with [`AgentEventBus::seed_triage`].
+/// A mark belongs to one episode: when the session opens a new episode the mark is no longer
+/// effective, so a settled or snoozed session wakes up.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionTriage {
