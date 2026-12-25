@@ -258,7 +258,7 @@ export function socketPathProblems(config) {
     .map(([key, host, bytes]) => `${key}.worktree ${host.worktree} makes the daemon socket path ${bytes} bytes, over the ${host.platform} limit ${SUN_PATH_MAX[host.platform]}; use a shorter worktree path`);
 }
 
-/** The port the relay process itself listens on. */
+/** The port behind the public origin: web-front.mjs listens on it here, the relay itself in remote-pane-chat.mjs. */
 export const relayListenPort = (config) => {
   const front = config.sessionHost.relayFront;
   return front.kind === 'tailscale-serve' ? front.backendPort : Number(new URL(config.relayOrigin).port || 443);

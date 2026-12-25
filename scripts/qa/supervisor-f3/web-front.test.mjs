@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { serveFront } from './web-front.mjs';
 
 let uiDist; let relay; let front;
+const pinged = Promise.withResolvers();
 beforeAll(() => {
   uiDist = mkdtempSync(join(tmpdir(), 'web-front-'));
   writeFileSync(join(uiDist, 'index.html'), 'the client');
@@ -18,7 +19,7 @@ beforeAll(() => {
       const url = new URL(request.url);
       return Response.json({ path: url.pathname + url.search, auth: request.headers.get('authorization'), body: await request.text() }, { status: 404 });
     },
-    websocket: { open(socket) { socket.send('hello'); }, message(socket, message) { socket.send(message); } },
+    websocket: { open(socket) { socket.send('hello'); }, message(socket, message) { socket.send(message); }, ping(_socket, data) { pinged.resolve(String(data)); } },
   });
   front = serveFront({ port: 0, relayPort: relay.port, uiDist, tls: null });
 });
@@ -45,6 +46,13 @@ test('sockets reach the relay with their credentials, first message and bytes in
   });
   socket.close();
   expect(messages).toEqual(['hello', [0, 255]]);
+});
+
+test('a ping reaches the relay', async () => {
+  const socket = new WebSocket(`ws://127.0.0.1:${front.port}/socket`, { headers: { authorization: 'Bearer t' } });
+  socket.onopen = () => socket.ping('alive');
+  expect(await pinged.promise).toBe('alive');
+  socket.close();
 });
 
 test('a socket the relay refuses does not open', async () => {

@@ -52,6 +52,8 @@ export function serveFront({ port, relayPort, uiDist, tls }) {
         if (client.data.upstream.readyState !== WebSocket.OPEN) client.close(1011);
       },
       message(client, message) { client.data.upstream.send(message); },
+      // The relay drops a control channel it hears nothing from, and an idle daemon only pings.
+      ping(client, data) { client.data.upstream.ping(data); },
       close(client) { client.data.upstream.close(); },
     },
   });

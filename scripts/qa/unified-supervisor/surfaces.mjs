@@ -13,6 +13,7 @@
 // read-only. No client window is rendered (see notCovered).
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { confirmLink } from '../fixtures/machine-pairing.mjs';
 import { HarnessError, isInside, POSIX } from './harness.mjs';
 import { awaitEngine, prepareEngineEnv, startProviderStub } from './mhc.mjs';
 // Live bindings of a module that imports this one: read inside functions only, never at load.
@@ -145,14 +146,7 @@ async function runSurfacesWith(ctx, stub) {
   const completeProjectId = completeSetup.json.projectId;
   const loginCursor = ctx.journal.cursor();
   const { url: approveUrl } = await nextMail('device-login', async () => ctx.spawn('account-login', config.ferryxCli, ['account', 'login', '--email', email, '--origin', origin], { env, cwd: data, graceMs: 3_000 }));
-  // Opening the emailed link only renders the confirmation page; approval is its form's POST.
-  const approveTarget = new URL(approveUrl);
-  const approved = await fetch(approveTarget.origin + approveTarget.pathname, {
-    method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'text/html' },
-    body: approveTarget.searchParams.toString(),
-    signal: ctx.signal,
-  });
+  const approved = await confirmLink(approveUrl, ctx.signal);
   const loginExit = await ctx.waitFor('account login exit', (e) => e.source === 'account-login' && e.kind === 'exit', { after: loginCursor, deadlineMs: 120_000 });
   ctx.assert('machine-enrolled-in-account', approved.status === 200 && loginExit.code === 0, { approveStatus: approved.status, exit: loginExit.code });
 
