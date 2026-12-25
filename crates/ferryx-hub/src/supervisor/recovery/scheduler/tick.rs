@@ -11,7 +11,8 @@ pub(super) struct Obs {
     /// The session's newest typed event sequence this pass.
     pub seq: u64,
     pub kind: HealthKind,
-    /// A typed event arrived since the baseline: evidence a resume produced something (H3).
+    /// A typed event arrived since the baseline and the fault handled there no longer stands:
+    /// evidence a resume produced something (H3).
     pub progress: bool,
     /// When the hub first saw the session's newest [`Activity`].
     pub last_activity_ms: i64,
@@ -94,6 +95,26 @@ impl State {
                 .absent_since
                 .get(r)
                 .is_none_or(|since| now - *since >= grace_ms)
+    }
+
+    /// Takes everything `r` reported up to `seq` as read: none of it is news again.
+    pub(super) fn consume(&mut self, r: &SessionRef, seq: u64) {
+        self.base.insert(r.clone(), seq);
+        self.handle_fault(r);
+    }
+
+    fn handle_fault(&mut self, r: &SessionRef) {
+        if let Some(fault) = self.seen_fault.get(r) {
+            self.handled_fault.insert(r.clone(), fault.clone());
+        }
+    }
+
+    /// The owner told the supervisor to leave the sessions of `inc` alone, faults included.
+    pub(super) fn dismiss(&mut self, inc: &Incident) {
+        for r in &inc.ever {
+            self.handle_fault(r);
+            self.dismissed.insert(r.clone());
+        }
     }
 
     /// Closes `inc`'s fault generation, so the next incident of the scope has a new key.
@@ -182,10 +203,22 @@ impl RecoveryScheduler {
                 st.base.insert(r.clone(), 0);
             }
             st.known.insert(r.clone());
+            let fault = session.fault_id.as_ref().filter(|_| typed_fault(&session));
+            if let Some(id) = fault {
+                st.seen_fault.insert(r.clone(), id.clone());
+            }
             let (fresh_fault, progress) = match base {
-                Some(base) => (seq > base && typed_fault(&session), seq > base),
+                Some(base) => {
+                    let handled = fault.is_some() && fault == st.handled_fault.get(&r);
+                    // An older peer names no fault: only its sequence says the report is new.
+                    let fresh = match fault {
+                        Some(_) => !handled,
+                        None => seq > base && typed_fault(&session),
+                    };
+                    (fresh, seq > base && !handled)
+                }
                 None => {
-                    st.base.insert(r.clone(), seq);
+                    st.consume(&r, seq);
                     (false, false)
                 }
             };
@@ -210,9 +243,7 @@ impl RecoveryScheduler {
         // healthy (or they are gone) the owner's choice ends.
         for r in st.dismissed.clone() {
             match obs.get(&r) {
-                Some(o) if faulted(&o.kind) => {
-                    st.base.insert(r, o.seq);
-                }
+                Some(o) if faulted(&o.kind) => st.consume(&r, o.seq),
                 Some(_) => {
                     st.dismissed.remove(&r);
                 }
@@ -242,7 +273,7 @@ impl RecoveryScheduler {
             for r in inc.ever.iter().chain([&inc.primary]) {
                 if let Some(o) = obs.get(r) {
                     if !faulted(&o.kind) {
-                        st.base.insert(r.clone(), o.seq);
+                        st.consume(r, o.seq);
                     }
                 }
             }
@@ -276,6 +307,8 @@ impl RecoveryScheduler {
         for r in gone {
             st.sent.remove(&r);
             st.base.remove(&r);
+            st.seen_fault.remove(&r);
+            st.handled_fault.remove(&r);
             st.activity.remove(&r);
         }
     }
@@ -435,7 +468,7 @@ impl RecoveryScheduler {
         }
         *stopped = false;
         st.sent.insert(r.clone(), now);
-        st.base.insert(r.clone(), o.seq);
+        st.consume(r, o.seq);
         true
     }
 
@@ -551,7 +584,7 @@ impl RecoveryScheduler {
             let generation = st.gens.get(&scope).copied().unwrap_or(0);
             let key = format!("{CARD_PREFIX}{scope}:g{generation}");
             let inc = new_incident(key, scope, Fault::Stall, o, now, now);
-            st.base.insert(r.clone(), o.seq);
+            st.consume(r, o.seq);
             st.refused.insert(r.clone(), inc);
         }
     }

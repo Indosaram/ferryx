@@ -358,6 +358,7 @@ fn fleet_session(
         health: value
             .get("health")
             .and_then(|health| serde_json::from_value::<HealthKind>(health.clone()).ok()),
+        fault_id: text("faultId").map(str::to_owned),
         attention: value
             .get("attention")
             .and_then(|attention| serde_json::from_value::<Attention>(attention.clone()).ok()),

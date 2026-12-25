@@ -74,7 +74,7 @@ impl RecoveryScheduler {
                 let summary = format!("Stopped {} at the owner's request", sessions(n));
                 self.row(&mut inc, ActionKind::Stopped, summary, false, now)
                     .await;
-                st.dismissed.extend(inc.ever.iter().cloned());
+                st.dismiss(&inc);
                 self.finish(&mut inc);
                 self.settle(&mut st, inc, refused);
             }
@@ -82,7 +82,7 @@ impl RecoveryScheduler {
                 let summary = format!("Left {} alone at the owner's request", inc.title);
                 self.row(&mut inc, ActionKind::Finished, summary, false, now)
                     .await;
-                st.dismissed.extend(inc.ever.iter().cloned());
+                st.dismiss(&inc);
                 self.finish(&mut inc);
                 self.settle(&mut st, inc, refused);
             }

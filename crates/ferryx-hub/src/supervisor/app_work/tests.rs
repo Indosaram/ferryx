@@ -118,6 +118,7 @@ fn fleet_session() -> FleetSession {
         state_source: "provider".into(),
         screen_readable: true,
         event_sequence: None,
+        fault_id: None,
         agent_reported_at_ms: None,
         state_since_ms: None,
         screen_changed_at_ms: None,

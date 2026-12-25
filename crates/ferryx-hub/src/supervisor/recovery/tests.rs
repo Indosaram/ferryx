@@ -138,6 +138,7 @@ struct Stream {
     seq: u64,
     reported_at_ms: Option<i64>,
     fault: Option<HealthKind>,
+    fault_id: Option<String>,
 }
 
 /// The typed fault a scripted report stands for. The fixtures name faults the way an agent's
@@ -200,6 +201,7 @@ impl World {
         let stream = streams.entry(session.clone()).or_default();
         stream.seq += 1;
         stream.reported_at_ms = Some(now);
+        stream.fault_id = fault.is_some().then(|| format!("turn-{}", stream.seq));
         stream.fault = fault;
     }
     /// The daemon publishes `session` again though its agent reported nothing: a lease renewal,
@@ -236,6 +238,7 @@ impl World {
         session.agent_reported_at_ms = stream.reported_at_ms;
         if session.health.is_none() || stream.fault.is_some() {
             session.health = stream.fault;
+            session.fault_id = stream.fault_id;
         }
         session
     }
@@ -308,6 +311,7 @@ fn session(
         state_source: source.to_owned(),
         screen_readable: true,
         event_sequence: None,
+        fault_id: None,
         agent_reported_at_ms: None,
         state_since_ms: Some(changed),
         screen_changed_at_ms: Some(changed),
@@ -894,6 +898,49 @@ async fn a_session_that_lost_its_baseline_does_not_replay_its_old_fault() {
     }
     assert!(rig.world.ops().is_empty());
     assert!(rig.rows().is_empty());
+}
+
+#[tokio::test]
+async fn a_repaint_or_read_mark_never_makes_an_old_fault_news() {
+    let rig = rig(
+        vec![session("mac-2", "s1", "claude", "idle", "provider", T0)],
+        BAD_GATEWAY,
+    );
+    rig.sched.tick().await;
+    for _ in 0..10 {
+        rig.world.republish(&rig.refs[0]);
+        rig.step(30_000).await;
+    }
+    assert!(rig.world.ops().is_empty(), "{:?}", rig.world.ops());
+    assert!(rig.rows().is_empty(), "{:?}", rig.rows());
+    // The same error from a later turn is a new fault.
+    rig.outbreak(BAD_GATEWAY);
+    rig.step(30_000).await;
+    assert_eq!(rig.rows().len(), 1, "{:?}", rig.rows());
+}
+
+#[tokio::test]
+async fn a_resume_that_only_repaints_is_silence_not_recovery() {
+    for fault in [BAD_GATEWAY, "Usage limit reached. Try again in 1 minutes"] {
+        let rig = rig(
+            vec![session("mac-2", "s1", "claude", "idle", "provider", T0)],
+            fault,
+        );
+        rig.world.mute.store(true, Ordering::SeqCst);
+        rig.sched.tick().await;
+        rig.outbreak(fault);
+        rig.sched.tick().await;
+        rig.step(61_000).await;
+        assert_eq!(rig.world.ops().len(), 1, "{fault}: resumed once");
+        for _ in 0..3 {
+            rig.world.republish(&rig.refs[0]);
+            rig.step(31_000).await;
+        }
+        let rows = rig.rows();
+        assert_eq!(rows.len(), 1, "{fault}: {rows:?}");
+        assert!(rows[0].live, "{fault}: {rows:?}");
+        assert_eq!(rows[0].kind, ActionKind::Retried, "{fault}: {rows:?}");
+    }
 }
 
 #[tokio::test]
@@ -1573,7 +1620,11 @@ async fn the_stop_answer_interrupts_each_session_once_and_leaves_them_alone() {
     for s in rig.fleet.0.lock().unwrap().iter_mut() {
         s.state = "idle".into();
     }
+    // Opening or resizing a stopped pane publishes it again, its last error unchanged.
     for _ in 0..10 {
+        for r in &rig.refs {
+            rig.world.republish(r);
+        }
         rig.step(30_000).await;
     }
     assert_eq!(

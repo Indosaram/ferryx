@@ -175,6 +175,10 @@ pub struct FleetSession {
     /// today: the agent process left the pane in the middle of a turn. Absent from older peers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<HealthKind>,
+    /// Which failed turn a `quota` or `upstreamError` in `health` names. The same failure read
+    /// again keeps its id and a later one has another. Absent without one and from older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault_id: Option<String>,
     /// The session's attention axes and the group [`attention_group`] judged from them. Absent
     /// from older peers, which clients map from `state` themselves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -723,6 +727,7 @@ mod tests {
             state_source: "provider".into(),
             screen_readable: true,
             event_sequence: None,
+            fault_id: None,
             agent_reported_at_ms: None,
             state_since_ms: Some(1_000),
             screen_changed_at_ms: None,

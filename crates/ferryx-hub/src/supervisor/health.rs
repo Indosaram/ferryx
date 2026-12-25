@@ -191,6 +191,7 @@ mod tests {
             state_source: source.into(),
             screen_readable: true,
             event_sequence: typed.then_some(7),
+            fault_id: None,
             agent_reported_at_ms: None,
             state_since_ms: None,
             screen_changed_at_ms: Some(NOW - 3_600_000),

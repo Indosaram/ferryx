@@ -17,6 +17,7 @@ use std::path::Path;
 
 use ferryx_hub::supervisor::panel_contract::HealthKind;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::history::read_reference_history_tail_file;
 use super::types::ReferenceNativeHistoryKind;
@@ -32,6 +33,15 @@ const OMP_USAGE_LIMIT: i64 = 0x0008_0000;
 const OMP_TRANSIENT: i64 = 0x0002_0000;
 const OMP_TIMEOUT: i64 = 0x0004_0000;
 
+/// A failed turn and the identity of the failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnFault {
+    pub health: HealthKind,
+    /// A hash of the record that names the failure. Transcripts are only appended to and every
+    /// agent stamps its rows, so a failure keeps its id on each read and no other one has it.
+    pub id: String,
+}
+
 /// What one transcript row says about the turn it belongs to.
 enum Row {
     /// The turn is running again or ended well: any earlier failure is over.
@@ -44,12 +54,12 @@ enum Row {
 /// The fault the newest turn in `path` ended with, or `None` when it did not fail, the agent has
 /// no failure record this reads, or the store cannot be read. Synchronous: callers run it through
 /// [`crate::ipc::run_blocking`].
-pub fn read_turn_fault(kind: ReferenceNativeHistoryKind, path: &Path) -> Option<HealthKind> {
+pub fn read_turn_fault(kind: ReferenceNativeHistoryKind, path: &Path) -> Option<TurnFault> {
     let bytes = read_reference_history_tail_file(path, TAIL_BYTES).ok()?;
     turn_fault(kind, &bytes)
 }
 
-fn turn_fault(kind: ReferenceNativeHistoryKind, bytes: &[u8]) -> Option<HealthKind> {
+fn turn_fault(kind: ReferenceNativeHistoryKind, bytes: &[u8]) -> Option<TurnFault> {
     let read: fn(&Value) -> Row = match kind {
         ReferenceNativeHistoryKind::Claude => claude_row,
         ReferenceNativeHistoryKind::Codex => codex_row,
@@ -61,10 +71,13 @@ fn turn_fault(kind: ReferenceNativeHistoryKind, bytes: &[u8]) -> Option<HealthKi
     // Newest first. The first line may be cut by the tail window; it does not parse and is passed.
     bytes
         .rsplit(|byte| *byte == b'\n')
-        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-        .find_map(|row| match read(&row) {
+        .filter_map(|line| Some((line, serde_json::from_slice::<Value>(line).ok()?)))
+        .find_map(|(line, row)| match read(&row) {
             Row::Clear => Some(None),
-            Row::Fault(fault) => Some(Some(fault)),
+            Row::Fault(health) => Some(Some(TurnFault {
+                health,
+                id: format!("{:x}", Sha256::digest(line)),
+            })),
             Row::Silent => None,
         })
         .flatten()
@@ -191,7 +204,7 @@ mod tests {
 
     fn read(kind: ReferenceNativeHistoryKind, rows: &[Value]) -> Option<HealthKind> {
         let lines: Vec<String> = rows.iter().map(Value::to_string).collect();
-        turn_fault(kind, lines.join("\n").as_bytes())
+        turn_fault(kind, lines.join("\n").as_bytes()).map(|fault| fault.health)
     }
 
     fn pi(error: &str) -> Value {
@@ -337,10 +350,29 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_keeps_its_id_until_the_next_one() {
+        let id = |rows: &[Value]| {
+            let lines: Vec<String> = rows.iter().map(Value::to_string).collect();
+            turn_fault(ReferenceNativeHistoryKind::Omo, lines.join("\n").as_bytes())
+                .map(|fault| fault.id)
+        };
+        let mut first = pi("503: down");
+        first["timestamp"] = json!("2026-12-25T10:00:00Z");
+        let mut second = pi("503: down");
+        second["timestamp"] = json!("2026-12-25T10:05:00Z");
+        let silent = json!({"type": "custom"});
+        let known = id(std::slice::from_ref(&first));
+        assert!(known.is_some());
+        assert_eq!(id(&[first.clone(), silent]), known);
+        assert_ne!(id(&[first, second]), known);
+    }
+
+    #[test]
     fn a_window_that_opens_inside_a_row_still_reads_the_last_one() {
         let bytes = format!("half\":1}}\n{}\n", pi("502: bad gateway"));
+        let fault = turn_fault(ReferenceNativeHistoryKind::Omo, bytes.as_bytes());
         assert_eq!(
-            turn_fault(ReferenceNativeHistoryKind::Omo, bytes.as_bytes()),
+            fault.map(|fault| fault.health),
             Some(HealthKind::UpstreamError { status: Some(502) })
         );
     }

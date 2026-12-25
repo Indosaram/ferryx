@@ -162,6 +162,11 @@ struct State {
     /// handled fault): only a typed fault reported after it is news, and only events after it
     /// are progress.
     base: HashMap<SessionRef, u64>,
+    /// The id of the newest typed fault each session reported.
+    seen_fault: HashMap<SessionRef, String>,
+    /// The fault consumed at that baseline or by the owner's choice. A transcript keeps naming
+    /// its last failure while other events move the sequence, so a fault with this id is old.
+    handled_fault: HashMap<SessionRef, String>,
     /// The newest activity of each session and when the hub first saw it: the quiet clock a
     /// stall is judged on.
     activity: HashMap<SessionRef, (Activity, i64)>,

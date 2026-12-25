@@ -260,6 +260,7 @@ fn session(prompt: Option<PendingPrompt>) -> FleetSession {
         state_source: "provider".to_owned(),
         screen_readable: true,
         event_sequence: Some(1),
+        fault_id: None,
         agent_reported_at_ms: None,
         state_since_ms: None,
         screen_changed_at_ms: None,

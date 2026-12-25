@@ -302,6 +302,7 @@ fn diff_remote_fleet_sessions_publishes_only_new_or_changed_paired_sessions() {
         state_source: "provider".into(),
         screen_readable: true,
         event_sequence: None,
+        fault_id: None,
         agent_reported_at_ms: None,
         state_since_ms: Some(1),
         screen_changed_at_ms: Some(1),

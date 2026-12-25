@@ -301,7 +301,7 @@ impl RecoveryScheduler {
                     );
                 }
             }
-        } else if !matches!(o.kind, HealthKind::Quota { .. }) {
+        } else if !matches!(o.session.health, Some(HealthKind::Quota { .. })) {
             let summary = format!("{title} recovered from its usage limit on its own");
             self.row(inc, ActionKind::Finished, summary, false, now)
                 .await;

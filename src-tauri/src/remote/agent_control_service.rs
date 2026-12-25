@@ -543,7 +543,8 @@ async fn observe_entry(
     if failed {
         entry["health"] = serde_json::json!({ "type": "failed", "reason": "the agent exited in the middle of a turn" });
     } else if let Some(fault) = &turn_fault {
-        entry["health"] = serde_json::json!(fault);
+        entry["health"] = serde_json::json!(fault.health);
+        entry["faultId"] = serde_json::json!(fault.id);
     }
     // The newest of the agent's own events this entry reflects. The supervisor acts only on a
     // session that has one.
@@ -592,7 +593,7 @@ async fn observe_entry(
     }
     // A rejected login, model or request: only the person can clear it.
     let rejected = matches!(
-        turn_fault,
+        turn_fault.map(|fault| fault.health),
         Some(ferryx_hub::supervisor::panel_contract::HealthKind::Failed { .. })
     );
     let axes = attention_axes(
@@ -985,7 +986,7 @@ async fn last_assistant_line(
 /// Why the session's newest turn failed, from the agent's own transcript.
 async fn read_turn_fault(
     stream: reference_history::ReferenceHistoryStream,
-) -> Option<ferryx_hub::supervisor::panel_contract::HealthKind> {
+) -> Option<crate::remote::reference_chat::turn_fault::TurnFault> {
     crate::ipc::run_blocking(move || {
         Ok(stream.file_path().and_then(|path| {
             crate::remote::reference_chat::turn_fault::read_turn_fault(stream.kind, path)
@@ -5550,6 +5551,7 @@ mod tests {
             state_source: "screen".into(),
             screen_readable: true,
             event_sequence: None,
+            fault_id: None,
             agent_reported_at_ms: None,
             state_since_ms: None,
             screen_changed_at_ms: None,
