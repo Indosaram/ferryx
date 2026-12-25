@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { SupervisorChatSurfaceProps } from "../../components/supervisorChat/SupervisorChatSurface";
 import type { SyncedMemoryDrawerProps } from "../../components/supervisorChat/SyncedMemoryDrawer";
-import { createApprovalShelfItem } from "../chat/DockedDecisionShelf";
+import type { DecisionShelfItem } from "../chat/DockedDecisionShelf";
 import { PhoneChatPanel } from "./PhoneChatPanel";
 import { chatInputs, fakeMachine, json, THREAD } from "./phoneChatTestUtils";
 
@@ -118,8 +118,9 @@ describe("PhoneChatPanel", () => {
   });
 
   it("hands SupervisorChatSurface the shown bot's client and the decision shelf items", () => {
-    const onAction = vi.fn();
-    const decisionItems = [createApprovalShelfItem("ap-1", "Allow command?", { onAction })];
+    const decisionItems: DecisionShelfItem[] = [
+      { id: "ap-1", label: "Allow command?", kind: "approval", content: <button type="button">Approve</button> },
+    ];
 
     render(
       <PhoneChatPanel

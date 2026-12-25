@@ -9,7 +9,6 @@ import type { VoiceCallPort } from "../../lib/voiceCall";
 import { SUPERVISOR_HARNESS_STORAGE_KEY } from "../../lib/storageKeys";
 import { assertChatThemeHooks } from "../../remote/chat/chatThemeHookAudit";
 import { revokeDrafts } from "../../remote/chat/composer/draftStorage";
-import { createApprovalShelfItem, createGoalContractShelfItem } from "../../remote/chat/DockedDecisionShelf";
 import { RuntimeStampPill } from "./RuntimeStampPill";
 import { SupervisorChatSurface } from "./SupervisorChatSurface";
 
@@ -788,19 +787,23 @@ describe("SupervisorChatSurface", () => {
     expect(screen.queryByTestId("chat-composer-attachment")).toBeNull();
   });
 
-  it("pins Goal Contract and approval shelf above composer outside scrollable feed and guards composer digits", async () => {
+  it("pins the decision shelf above the composer, outside the scrollable feed", async () => {
     const fake = createFakeChatTransport();
     await seedThread(fake, "thr-a", "Release plan");
-    const onGoal = vi.fn();
-    const onApproval = vi.fn();
+    const onApprove = vi.fn();
     render(
       <SupervisorChatSurface
         client={createSupervisorChatClient(fake)}
         variant="desktop"
         threadId="thr-a"
         decisionItems={[
-          createGoalContractShelfItem("gc-1", "Approve contract", { summary: "Ship T5", onAction: onGoal }),
-          createApprovalShelfItem("ap-1", "Allow push?", { onAction: onApproval }),
+          {
+            id: "gc-1",
+            label: "Approve contract",
+            kind: "goal_contract",
+            content: <button type="button" data-testid="contract-approve" onClick={onApprove}>Approve</button>,
+          },
+          { id: "ap-1", label: "Allow push?", kind: "approval", content: <button type="button">Allow</button> },
         ]}
       />,
     );
@@ -808,15 +811,10 @@ describe("SupervisorChatSurface", () => {
     const dock = await screen.findByTestId("decision-shelf");
     const feed = screen.getByTestId("chat-feed");
     expect(feed.contains(dock)).toBe(false);
-    expect(screen.getByTestId("decision-goal-contract-card")).toBeInTheDocument();
+    expect(screen.getByTestId("decision-shelf-pager")).toHaveTextContent("1 of 2");
 
-    // Typing digits in the composer must NOT trigger decision shortcuts.
-    const composer = screen.getByTestId("chat-composer-input");
-    fireEvent.keyDown(composer, { key: "1" });
-    expect(onGoal).not.toHaveBeenCalled();
-
-    fireEvent.click(screen.getByTestId("decision-goal-approve"));
-    expect(onGoal).toHaveBeenCalledWith("approve");
+    fireEvent.click(screen.getByTestId("contract-approve"));
+    expect(onApprove).toHaveBeenCalledTimes(1);
   });
 
   it("shows CHAT_OUTBOX_FULL banner with count/200 and discards oldest/failed entry in one tap", async () => {

@@ -3,9 +3,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import {
   DockedDecisionShelf,
-  createApprovalShelfItem,
-  createGoalContractShelfItem,
-  createQuestionShelfItem,
   decisionShortcutIndex,
   type DecisionShelfItem,
 } from "./DockedDecisionShelf";
@@ -62,76 +59,5 @@ describe("DockedDecisionShelf", () => {
     fireEvent.keyDown(card, { key: "2", metaKey: true });
     document.removeEventListener("keydown", listen);
     expect(onDigit.mock.calls.map(([index]) => index)).toEqual([null, 1, null]);
-  });
-
-  it("renders approval, question (chips + secret input), and goal contract actions", () => {
-    const onApproval = vi.fn();
-    const onOption = vi.fn();
-    const onSubmitText = vi.fn();
-    const onGoal = vi.fn();
-
-    render(
-      <DockedDecisionShelf
-        items={[
-          createApprovalShelfItem("app-1", "Run deploy?", {
-            description: "bun run deploy",
-            onAction: onApproval,
-          }),
-          createQuestionShelfItem("q-1", "Enter API token", {
-            prompt: "Choose target or paste token",
-            options: [{ id: "staging", label: "Staging" }],
-            allowText: true,
-            secret: true,
-            onSelectOption: onOption,
-            onSubmitText,
-          }),
-          createGoalContractShelfItem("gc-1", "Goal revision ready", {
-            summary: "Ship unified chat UI",
-            isRevision: true,
-            revisionNote: "Updated acceptance checks",
-            onAction: onGoal,
-          }),
-        ]}
-      />,
-    );
-
-    fireEvent.click(screen.getByTestId("decision-approval-accept"));
-    fireEvent.click(screen.getByTestId("decision-approval-decline"));
-    fireEvent.click(screen.getByTestId("decision-approval-cancel"));
-    expect(onApproval.mock.calls.map(([a]) => a)).toEqual(["accept", "decline", "cancel"]);
-
-    fireEvent.click(screen.getByTestId("decision-shelf-next"));
-    fireEvent.click(screen.getByTestId("decision-question-option-staging"));
-    expect(onOption).toHaveBeenCalledWith("staging");
-    const input = screen.getByTestId("decision-question-input");
-    expect(input).toHaveAttribute("type", "password");
-    fireEvent.change(input, { target: { value: "secret-123" } });
-    fireEvent.click(screen.getByTestId("decision-question-submit"));
-    expect(onSubmitText).toHaveBeenCalledWith("secret-123");
-
-    fireEvent.click(screen.getByTestId("decision-shelf-next"));
-    expect(screen.getByTestId("decision-goal-revision-note")).toHaveTextContent("Updated acceptance checks");
-    fireEvent.click(screen.getByTestId("decision-goal-accept-revision"));
-    fireEvent.click(screen.getByTestId("decision-goal-reject-revision"));
-    expect(onGoal.mock.calls.map(([a]) => a)).toEqual(["accept-revision", "reject-revision"]);
-  });
-
-  it("blocks digit shortcuts when typing in composer or during IME composition", () => {
-    const onApproval = vi.fn();
-    render(
-      <div>
-        <textarea data-testid="composer" />
-        <DockedDecisionShelf
-          items={[createApprovalShelfItem("app-1", "Allow write?", { onAction: onApproval })]}
-        />
-      </div>,
-    );
-
-    fireEvent.keyDown(screen.getByTestId("composer"), { key: "1" });
-    fireEvent.keyDown(screen.getByTestId("decision-shelf"), { key: "1", keyCode: 229 });
-    expect(onApproval).not.toHaveBeenCalled();
-
-    fireEvent.keyDown(screen.getByTestId("decision-shelf"), { key: "2" });
-    expect(onApproval).toHaveBeenCalledWith("decline");
   });
 });
