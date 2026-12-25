@@ -906,11 +906,7 @@ impl ChannelAdapter for DiscordAdapter {
 
     fn abilities(&self) -> Abilities {
         Abilities {
-            threads: true,
             buttons: false,
-            edit: true,
-            files: true,
-            typing: true,
             max_text: 2000,
             unit: LengthUnit::Chars,
         }

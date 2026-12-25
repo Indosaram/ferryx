@@ -16,12 +16,8 @@ use crate::supervisor::ChannelProvider;
 /// What a messenger can do; the shared code uses only these to decide how to deliver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Abilities {
-    pub threads: bool,
     /// Approval options can be posted as buttons; without them they are numbered.
     pub buttons: bool,
-    pub edit: bool,
-    pub files: bool,
-    pub typing: bool,
     /// The longest one message may be, counted in [`Abilities::unit`].
     pub max_text: usize,
     pub unit: LengthUnit,
@@ -162,7 +158,7 @@ pub trait ChannelAdapter: Send + Sync {
             .bind(id)
             .execute(pool)
             .await?;
-        super::reply::deliver_in_parts(pool, id, session, &text).await;
+        super::reply::post_queued(pool, id, session).await;
         Ok(())
     }
 

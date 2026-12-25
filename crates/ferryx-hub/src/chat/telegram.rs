@@ -1304,11 +1304,7 @@ impl ChannelAdapter for TelegramAdapter {
 
     fn abilities(&self) -> Abilities {
         Abilities {
-            threads: false,
             buttons: true,
-            edit: true,
-            files: false,
-            typing: true,
             max_text: MESSAGE_LIMIT,
             unit: LengthUnit::Utf16,
         }
@@ -1427,7 +1423,7 @@ impl ChannelAdapter for TelegramAdapter {
             let mut conn = pool.acquire().await?;
             self.remember_buttons(&mut conn, card).await?;
         }
-        super::reply::deliver_in_parts(pool, id, session, text).await;
+        super::reply::post_queued(pool, id, session).await;
         Ok(())
     }
 }

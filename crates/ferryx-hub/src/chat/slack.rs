@@ -30,11 +30,7 @@ impl ChannelAdapter for SlackAdapter {
 
     fn abilities(&self) -> Abilities {
         Abilities {
-            threads: true,
             buttons: true,
-            edit: true,
-            files: true,
-            typing: true,
             max_text: 3900,
             unit: LengthUnit::Bytes,
         }

@@ -37,7 +37,7 @@ pub async fn chat_reply(
         && super::adapter::adapter_for(&session.platform)
             .is_some_and(|adapter| adapter.posts_in_parts())
     {
-        deliver_in_parts(pool, id, session, text).await;
+        post_queued(pool, id, session).await;
         return Ok(id);
     }
     if publish(session, text).await? {
@@ -219,15 +219,6 @@ async fn note_failed_post(
     .execute(pool)
     .await?;
     Ok(())
-}
-
-/// Posts a stored row through the claimed, part-by-part path, so a part that fails is resumed
-/// by the outbox retry instead of the whole text being sent again. A failure leaves the row
-/// queued.
-pub(super) async fn deliver_in_parts(pool: &SqlitePool, id: i64, session: &SessionKey, text: &str) {
-    if let Err(error) = deliver_stored_posted(pool, id, &session.storage_key(), text).await {
-        tracing::warn!(%error, outbox_id = id, "message was not posted; the outbox retry sends it");
-    }
 }
 
 /// An owner notice. On Slack a detected prompt is posted as answer buttons under the text;
