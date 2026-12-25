@@ -2077,8 +2077,12 @@ pub async fn open_secure_websocket_with_path(
                             Ok(Err(error)) => websocket_upgrade_error(error),
                             Ok(Ok(_)) => unreachable!(),
                         };
-                        let evicted =
-                            relay_mux::evict_dead_slot(lane, target.host_id, target.generation, slot_id);
+                        let evicted = relay_mux::evict_dead_slot(
+                            lane,
+                            target.host_id,
+                            target.generation,
+                            slot_id,
+                        );
                         mark_direct_disconnected_if_evicted(target.host_id, path, evicted);
                         // Retry on a fresh mux channel once when the reused mux died or closed; if
                         // the reused mux timed out while still answering Ping, skip reusing the
