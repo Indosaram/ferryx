@@ -34,7 +34,7 @@ pub(crate) struct Installed {
     hub: Arc<ferryx_hub::Hub>,
     autonomy: Arc<Autonomy>,
     recovery: Arc<RecoveryScheduler>,
-    session_tools: Arc<ferryx_hub::meta::mhc_supervisor::SessionTools>,
+    session_tools: Arc<ferryx_hub::supervisor::session_tools::SessionTools>,
 }
 
 fn current() -> Option<Installed> {
@@ -51,7 +51,7 @@ pub(super) fn uninstall() {
 }
 
 /// The session tools to hand the engine's work handler (`SlackWorkTools::with_sessions`).
-pub fn session_tools() -> Option<Arc<ferryx_hub::meta::mhc_supervisor::SessionTools>> {
+pub fn session_tools() -> Option<Arc<ferryx_hub::supervisor::session_tools::SessionTools>> {
     current().map(|installed| installed.session_tools)
 }
 
@@ -272,7 +272,7 @@ pub(super) fn rule_store() -> Option<Arc<dyn ferryx_hub::supervisor::panel_contr
 pub fn build_recovery(
     autonomy: &Arc<Autonomy>,
     control: Arc<dyn SessionControl>,
-    fleet: Arc<dyn ferryx_hub::meta::mhc_supervisor::FleetSource>,
+    fleet: Arc<dyn ferryx_hub::supervisor::session_tools::FleetSource>,
     clock: Arc<dyn Clock>,
 ) -> Arc<RecoveryScheduler> {
     let pause: Arc<dyn PauseGate> = autonomy.gate();
@@ -405,7 +405,7 @@ pub(super) struct FullFleet {
 }
 
 #[async_trait]
-impl ferryx_hub::meta::mhc_supervisor::FleetSource for FullFleet {
+impl ferryx_hub::supervisor::session_tools::FleetSource for FullFleet {
     async fn list(&self) -> ferryx_hub::error::Result<Vec<FleetSession>> {
         Ok(fleet_sessions(&self.state).await)
     }
@@ -450,13 +450,10 @@ pub(super) async fn install(launch: &HubLaunch) {
             sources: Arc::new(panel_sources),
         }),
     };
-    // The engine judges a prompt the rules, the contract and the owner's past answers could not
-    // settle (todo 7). Without an installed engine the gate escalates as before.
-    let judge: Option<Arc<dyn ferryx_hub::supervisor::prompt_judge::PromptJudge>> =
-        ferryx_hub::meta::mhc_supervisor::installed().map(|engine| {
-            Arc::new(ferryx_hub::supervisor::prompt_judge::EnginePromptJudge::new(engine))
-                as Arc<dyn ferryx_hub::supervisor::prompt_judge::PromptJudge>
-        });
+    // The core judges a prompt the rules, the contract and the owner's past answers could not
+    // settle (todo 7). Without an installed core the gate escalates.
+    let judge = ferryx_hub::supervisor::core_agent::installed()
+        .map(|core| core as Arc<dyn ferryx_hub::supervisor::prompt_judge::PromptJudge>);
     let autonomy = match Autonomy::open_with(
         pool.clone(),
         session_control.clone(),
@@ -481,7 +478,7 @@ pub(super) async fn install(launch: &HubLaunch) {
         Arc::new(SystemClock),
     );
     let tools = Arc::new(
-        ferryx_hub::meta::mhc_supervisor::SessionTools::new(
+        ferryx_hub::supervisor::session_tools::SessionTools::new(
             Arc::new(AgentSessionControl::new(control)),
             Arc::new(FullFleet { state }),
         )
@@ -1025,7 +1022,7 @@ pub(crate) mod tests {
                     }),
                     Arc::new(FakeClock::new(START_MS)),
                 ),
-                session_tools: Arc::new(ferryx_hub::meta::mhc_supervisor::SessionTools::new(
+                session_tools: Arc::new(ferryx_hub::supervisor::session_tools::SessionTools::new(
                     Arc::new(NoControl),
                     Arc::new(FixedFleet {
                         sessions: Vec::new(),
@@ -1144,7 +1141,7 @@ pub(crate) mod tests {
             ferryx_hub::HubConfig::default(),
             ferryx_hub::sessions::watch::NotifyPolicy::default(),
         );
-        let session_tools = Arc::new(ferryx_hub::meta::mhc_supervisor::SessionTools::new(
+        let session_tools = Arc::new(ferryx_hub::supervisor::session_tools::SessionTools::new(
             Arc::new(NoControl),
             Arc::new(FixedFleet {
                 sessions: Vec::new(),
@@ -1239,7 +1236,7 @@ pub(crate) mod tests {
                 }),
                 Arc::new(FakeClock::new(START_MS)),
             ),
-            session_tools: Arc::new(ferryx_hub::meta::mhc_supervisor::SessionTools::new(
+            session_tools: Arc::new(ferryx_hub::supervisor::session_tools::SessionTools::new(
                 Arc::new(NoControl),
                 Arc::new(FixedFleet {
                     sessions: vec![agent_pane(cwd)],
@@ -1400,7 +1397,7 @@ pub(crate) mod tests {
     }
 
     #[async_trait]
-    impl ferryx_hub::meta::mhc_supervisor::FleetSource for FixedFleet {
+    impl ferryx_hub::supervisor::session_tools::FleetSource for FixedFleet {
         async fn list(&self) -> ferryx_hub::error::Result<Vec<FleetSession>> {
             Ok(self.sessions.clone())
         }
@@ -1422,7 +1419,7 @@ pub(crate) mod tests {
     }
 
     #[async_trait]
-    impl ferryx_hub::meta::mhc_supervisor::FleetSource for TypedFleet {
+    impl ferryx_hub::supervisor::session_tools::FleetSource for TypedFleet {
         async fn list(&self) -> ferryx_hub::error::Result<Vec<FleetSession>> {
             Ok(self.sessions.lock().unwrap().clone())
         }

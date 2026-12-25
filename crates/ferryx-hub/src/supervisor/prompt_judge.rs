@@ -1,8 +1,8 @@
-//! The engine's judgment of a pane prompt (plan task 7, GAP-S7).
+//! The core's judgment of a pane prompt (plan task 7, GAP-S7).
 //!
 //! The decision gate answers what a standing rule, the goal contract or the owner's own past
 //! answers support. Everything else used to go straight to the owner. With a judge installed
-//! the gate first asks the mhc supervisor engine one question: given what this owner has
+//! the gate first asks the supervisor core one question: given what this owner has
 //! taught the hub (owner memory, the project's memory, the reference hits for the prompt, the
 //! bound goal, the prompt itself and the screen around it), which option would the owner
 //! pick? The engine answers with one strict JSON object,
@@ -19,7 +19,6 @@ use sqlx::SqlitePool;
 use super::core_agent::{AgentCore, SupervisorCore};
 use super::panel_contract::{FleetSession, PendingPrompt};
 use crate::error::{HubError, Result};
-use crate::meta::mhc_supervisor::MhcSupervisor;
 
 /// Confidence at or above which the engine's choice is answered without the owner.
 pub const MIN_CONFIDENCE: f64 = 0.8;
@@ -83,30 +82,7 @@ pub fn parse_verdict(text: &str) -> Result<JudgeVerdict> {
     })
 }
 
-/// The installed mhc supervisor engine as a [`PromptJudge`]: one retained decision turn per
-/// prompt, recorded in `supervisor_model_calls` like every other engine call.
-pub struct EnginePromptJudge {
-    supervisor: MhcSupervisor,
-}
-
-impl EnginePromptJudge {
-    pub fn new(supervisor: MhcSupervisor) -> Self {
-        Self { supervisor }
-    }
-}
-
-#[async_trait]
-impl PromptJudge for EnginePromptJudge {
-    async fn judge(&self, prompt: &str) -> Result<JudgeVerdict> {
-        let answer =
-            self.supervisor.decide(prompt).await.map_err(|fault| {
-                HubError::message(format!("the judge could not decide: {fault}"))
-            })?;
-        parse_verdict(&answer)
-    }
-}
-
-/// A configured core as a [`PromptJudge`]: one fresh thread per prompt.
+/// The configured core as a [`PromptJudge`]: one fresh thread per prompt.
 #[async_trait]
 impl PromptJudge for AgentCore {
     async fn judge(&self, prompt: &str) -> Result<JudgeVerdict> {

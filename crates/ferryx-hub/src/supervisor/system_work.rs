@@ -35,9 +35,9 @@ use super::app_work::{AppTurnGuard, AppWorkTools, OwnerChannel};
 use super::{ChannelProvider, SupervisorRuntime};
 use crate::chat::session::SessionKey;
 use crate::meta::mhc_profile::ConversationScope;
-use crate::meta::mhc_supervisor::{
-    MhcSupervisor, SessionTools, WorkToolHandler, WorkToolRejection, WorkToolRequest,
-};
+use crate::meta::mhc_supervisor::MhcSupervisor;
+use crate::supervisor::session_tools::SessionTools;
+use crate::supervisor::work_call::{WorkToolHandler, WorkToolRejection, WorkToolRequest};
 use crate::report_gate::{self, Decision, Report, Salience};
 
 /// The conversation channel of the hub's own events.
@@ -451,7 +451,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::meta::mhc_supervisor::tests::{all_capabilities, Harness};
-    use crate::meta::mhc_supervisor::{WorkToolCall, WorkerPreference};
+    use crate::supervisor::work_call::{WorkToolCall, WorkerPreference};
     use crate::supervisor::admission::OperationClass;
     use crate::supervisor::{bind_project_host, create_project, ensure_identity};
 
@@ -908,7 +908,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn router_keeps_system_scope_refusals_with_the_system_handler() {
-        use crate::meta::mhc_supervisor::{WorkScopeKind, WorkToolRouter};
+        use crate::supervisor::work_router::{WorkScopeKind, WorkToolRouter};
 
         let pool = owner_pool().await;
         let other_handler = Arc::new(OtherScope::default());

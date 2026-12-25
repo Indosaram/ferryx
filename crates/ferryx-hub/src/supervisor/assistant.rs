@@ -56,9 +56,9 @@ use super::{settings, ChannelProvider, SupervisorError, SupervisorRuntime};
 use crate::chat::reply::is_explicit_silence;
 use crate::lanes::kibitzer::NudgeClock;
 use crate::meta::mhc_profile::ConversationScope;
-use crate::meta::mhc_supervisor::{
-    FleetSource, MhcSupervisor, SessionTools, WorkToolHandler, WorkToolRejection, WorkToolRequest,
-};
+use crate::meta::mhc_supervisor::MhcSupervisor;
+use crate::supervisor::session_tools::{FleetSource, SessionTools};
+use crate::supervisor::work_call::{WorkToolHandler, WorkToolRejection, WorkToolRequest};
 use crate::report_gate::state_hash;
 use crate::secretary::deliver::{self as secretary_deliver, Delivery};
 use crate::secretary::store as secretary_store;
@@ -2114,7 +2114,7 @@ mod loop_tests {
     use crate::error::HubError;
     use crate::locale::OwnerLocale;
     use crate::meta::mhc_supervisor::tests::{all_capabilities, Harness};
-    use crate::meta::mhc_supervisor::WorkToolCall;
+    use crate::supervisor::work_call::WorkToolCall;
     use crate::supervisor::app_work::SUPERVISOR_TOOL_NOT_ALLOWED;
     use crate::supervisor::panel_contract::{FleetSession, SessionRef};
     use crate::supervisor::system_work::tests::owner_pool;
