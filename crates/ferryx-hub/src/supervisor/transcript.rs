@@ -192,7 +192,7 @@ impl AppConversation for CoreAppTurn {
             .await
             .map_err(failed)?;
         let Some(owner) = owner_turn::owner_principal(&self.pool).await else {
-            return Ok(reply.text);
+            return Ok(reply.shown());
         };
         owner_turn::record_question(
             &self.pool,

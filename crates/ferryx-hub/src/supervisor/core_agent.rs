@@ -192,9 +192,27 @@ impl TurnRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnReply {
     pub text: String,
+    /// What the hub adds about the turn: that another core answered. Never the reply's own words.
+    #[serde(default)]
+    pub note: Option<String>,
     /// The harness's question when the turn ended on one; `text` is its readable form. The
     /// owner's next turn continues the same thread with the answer.
     pub question: Option<Value>,
+}
+
+impl TurnReply {
+    /// What the owner reads: the text, then the note. A reply that says nothing stays silent.
+    pub fn shown(&self) -> String {
+        match &self.note {
+            Some(note)
+                if !self.text.trim().is_empty()
+                    && !crate::chat::reply::is_explicit_silence(&self.text) =>
+            {
+                format!("{}\n\n{note}", self.text)
+            }
+            _ => self.text.clone(),
+        }
+    }
 }
 
 /// What callers need from a supervisor conversation, whatever harness it runs on.
@@ -862,9 +880,9 @@ impl SupervisorCore for AgentCore {
                 message: format!("the supervisor core cannot run: {}", reasons.join("; ")),
             });
         };
-        let text = match failures.first() {
-            Some(first) => format!(
-                "Core {} did not answer; {}{} answered.\n\n{}",
+        let note = failures.first().map(|first| {
+            format!(
+                "Core {} did not answer; {}{} answered.",
                 described(first),
                 choice.harness,
                 choice
@@ -872,12 +890,11 @@ impl SupervisorCore for AgentCore {
                     .as_deref()
                     .map(|model| format!(" ({model})"))
                     .unwrap_or_default(),
-                reply.text
-            ),
-            None => reply.text,
-        };
+            )
+        });
         let reply = TurnReply {
-            text,
+            text: reply.text,
+            note,
             question: reply.question,
         };
         state
@@ -1466,6 +1483,15 @@ mod tests {
             fallback: Some(choice("up")),
         })
         .await;
-        covered.turn(&scope(), 1, TurnRequest::new("hi")).await.expect("fallback answers");
+        let answered = covered
+            .turn(&scope(), 1, TurnRequest::new("hi"))
+            .await
+            .expect("fallback answers");
+        assert!(answered.note.is_some());
+        let silent = TurnReply {
+            text: "[SILENT]".to_owned(),
+            ..answered
+        };
+        assert_eq!(silent.shown(), silent.text);
     }
 }

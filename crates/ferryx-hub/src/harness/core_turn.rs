@@ -150,7 +150,7 @@ pub(super) async fn execute(
     let tool_calls = forward.tool_calls();
     match reply {
         Some(Ok(reply)) if !cancelled => Ok(CliExecutionOutcome::Completed {
-            reply: reply.text,
+            reply: reply.shown(),
             exit_code: 0,
             tool_calls,
         }),

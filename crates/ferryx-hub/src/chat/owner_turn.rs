@@ -62,6 +62,7 @@ pub trait Conversation: Send + Sync {
             .await
             .map(|text| TurnReply {
                 text,
+                note: None,
                 question: None,
             })
     }
@@ -121,7 +122,7 @@ impl Conversation for AgentCore {
     ) -> std::result::Result<String, String> {
         self.converse_request(scope, turn, TurnRequest::new(message))
             .await
-            .map(|reply| reply.text)
+            .map(|reply| reply.shown())
     }
 
     async fn converse_request(
@@ -155,7 +156,7 @@ pub(crate) async fn record_question(
     reply: TurnReply,
 ) -> std::result::Result<String, String> {
     let Some(prompt) = &reply.question else {
-        return Ok(reply.text);
+        return Ok(reply.shown());
     };
     let stored = |error: &dyn std::fmt::Display| format!("SUPERVISOR_STORE: {error}");
     let identity = crate::supervisor::identity_of(pool, owner)
@@ -206,6 +207,9 @@ pub(crate) async fn record_question(
     let mut out = format!("Question {question_id}: {asked}");
     for (index, option) in options.iter().enumerate() {
         out.push_str(&format!("\n{}. {}", index + 1, option.name));
+    }
+    if let Some(note) = &reply.note {
+        out.push_str(&format!("\n\n{note}"));
     }
     Ok(out)
 }
@@ -1074,6 +1078,7 @@ mod tests {
         crate::supervisor::provision_identity(&pool, owner).await.unwrap();
         let reply = TurnReply {
             text: "Which?".into(),
+            note: None,
             question: Some(serde_json::json!({"question": "Which?", "options": ["a", "b"]})),
         };
         let app = ChannelProvider::Desktop;
