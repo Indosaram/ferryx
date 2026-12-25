@@ -519,7 +519,7 @@ pub(crate) async fn bind(pool: &SqlitePool, address: &ChannelAddress) -> Option<
     None
 }
 
-/// The open question of `channel` the owner's message answers: the one whose message the owner
+/// The open question of the owner that his message in `channel` answers: the one whose message the owner
 /// replied to, the one whose id the text names, or, for a bare option number, the one the
 /// channel's last reply asked.
 pub(crate) async fn answered_question(
@@ -530,14 +530,18 @@ pub(crate) async fn answered_question(
     text: &str,
     reply_to: Option<&str>,
 ) -> Option<QuestionAnswer> {
+    // Questions belong to the owner: any channel of his may name one. A posted message id only
+    // means something in the channel it was posted in.
     let open: Vec<(String, Option<String>)> = sqlx::query_as(
-        "SELECT question_id, question_message_ts FROM supervisor_questions
-         WHERE owner_principal = ? AND adapter = ? AND channel_id = ? AND status = 'open'
+        "SELECT question_id,
+                CASE WHEN adapter = ? AND channel_id = ? THEN question_message_ts END
+         FROM supervisor_questions
+         WHERE owner_principal = ? AND status = 'open'
          ORDER BY created_at DESC",
     )
-    .bind(owner)
     .bind(channel.adapter.as_str())
     .bind(channel.question_channel_id())
+    .bind(owner)
     .fetch_all(pool)
     .await
     .map_err(|error| tracing::warn!(%error, "open questions of an owner chat were not read"))
