@@ -228,6 +228,9 @@ async function integration({ index, of }) {
   const exe = await cargo("test", "--manifest-path", "src-tauri/Cargo.toml", "--no-run", ...jobs, ...runnable.flatMap(t => ["--test", t.name]));
   const env = { ...cargoStack(), ...process.env, CARGO_MANIFEST_DIR: resolve("src-tauri") };
   for (const m of exe.built.filter(m => m.target.kind.includes("bin") && !m.profile.test)) env[`CARGO_BIN_EXE_${m.target.name}`] = m.executable;
+  // ps hides the environment of protected system programs, so the macOS provider fixture needs a
+  // user-installed shell (docs/evidence/paired-daemon/A12-session-metadata.md).
+  if (process.platform === "darwin") env.A12_PROVIDER_FIXTURE_SHELL ??= "/opt/homebrew/bin/bash";
   if (process.platform !== "win32") env.FERRYX_PTY_KEEPER_BIN = (await cargo("build", "--manifest-path", "crates/ferryx-ptykeeper/Cargo.toml"))("ferryx-ptykeeper", "bin");
   const r = { kind: "integration", index, shards: of, commit: await head(), listSha: listHash(all.map(t => t.name)), total: all.length, machine: process.env.FLEET_MACHINE ?? process.platform, tests: mine.map(t => t.name), listed: 0, passed: 0, ignored: 0, failed: [], skipped: [], complete: true };
   const started = Date.now();
