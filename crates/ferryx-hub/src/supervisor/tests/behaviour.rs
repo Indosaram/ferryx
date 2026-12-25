@@ -709,13 +709,11 @@ mod slack {
     use crate::chat::slack_web::mock::{serve_scripted, Calls};
     use crate::supervisor::scope::ConversationScope;
     use crate::supervisor::work_call::{WorkToolCall, WorkToolHandler, WorkToolRequest, WorkerPreference};
-    use crate::meta::omo_client::OmoClientConfig;
     use crate::supervisor::admission::SUPERVISOR_GOAL_LIVE;
     use crate::supervisor::{bind_project_host, create_project, ensure_identity};
 
     pub(super) fn config() -> SlackTurnConfig {
         SlackTurnConfig {
-            omo: OmoClientConfig::new("ws://127.0.0.1:9"),
             allowed_users: vec!["UOWNER".into()],
             free_channels: Vec::new(),
             allowed_channels: Vec::new(),
@@ -1032,9 +1030,9 @@ mod slack {
             status_ts: Some(ts.into()),
             text: "deploy it".into(),
         };
-        let never_acknowledged = || -> crate::Result<crate::meta::omo_client::TurnOutcome> {
+        let never_acknowledged = || -> crate::Result<crate::chat::turn_outcome::TurnOutcome> {
             Err(crate::HubError::message(
-                crate::meta::omo_client::TURN_START_ACK_TIMEOUT,
+                crate::chat::turn_outcome::TURN_START_ACK_TIMEOUT,
             ))
         };
         assert!(matches!(

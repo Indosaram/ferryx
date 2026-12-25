@@ -98,8 +98,10 @@ async fn serves_only_itself(
     assert_eq!(config.allowed_users, [bot.owner]);
     assert_eq!(config.free_channels, [bot.channel]);
     assert_eq!(config.allow_all_users, bot.id.is_default());
-    let turns_run_in = config.omo.workspace.as_ref().unwrap().cwd.clone();
-    assert_eq!(Path::new(&turns_run_in), bot.workspace);
+    assert_eq!(
+        ferryx_hub::hub_env::workspace_root(),
+        Some(bot.workspace.clone())
+    );
 
     let pool = ferryx_hub::storage::memory().await.unwrap();
     let strange = message(other.owner, api, ts);

@@ -143,9 +143,9 @@ impl FakeCoreHost {
             .expect("lock")
             .as_ref()
             .is_some_and(|marker| message.contains(marker.as_str()));
+        let declined = message.contains("DECLINE_ME");
         self.messages.lock().expect("lock").push(message);
         self.asked.notify_one();
-        let declined = message.contains("DECLINE_ME");
         let (events, receiver) = mpsc::channel(4);
         if held {
             self.held.lock().expect("lock").push(events);

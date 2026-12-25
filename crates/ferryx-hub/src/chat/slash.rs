@@ -306,7 +306,6 @@ async fn steer(
         let running = super::turns::thread(&target).filter(|(_, owners)| owner || !owners);
         if let (Some((thread, _)), Some(core)) = (running, crate::supervisor::core_agent::installed())
         {
-            use crate::supervisor::orchestration::AgentHost;
             match core.host().steer(&thread, &prompt).await {
                 Ok(()) => {
                     return Ok(SlashReply::private(format!(

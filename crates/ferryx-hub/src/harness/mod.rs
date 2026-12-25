@@ -11,7 +11,7 @@ mod discovery;
 mod host_turn;
 mod profiles;
 
-pub use profiles::HarnessKind;
+pub use profiles::{tool_args, unattended_preset, HarnessKind, Unattendee};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

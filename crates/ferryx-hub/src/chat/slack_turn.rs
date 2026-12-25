@@ -18,7 +18,7 @@ use crate::supervisor::ChannelProvider;
 use super::session::{SessionKey, SessionState};
 use crate::error::Result;
 use super::turn_outcome::{self, TurnRequest};
-use crate::harness::profiles::Unattendee;
+use crate::harness::Unattendee;
 use crate::supervisor::core_agent::{self, AgentCore};
 use crate::supervisor::obligations::OwnerLanguage;
 use crate::supervisor::restricted::{self, RestrictedTurn};
@@ -4486,15 +4486,19 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(open, 0, "no supervisor turn may take it");
+        let (base, _calls) = super::super::slack_web::mock::serve_scripted("UBOT", Vec::new()).await;
         let config = Arc::new(config());
         let due = now + chrono::Duration::minutes(RESUME_LADDER_MINUTES[0]);
         let early = release_guest_resumes(&config, &pool, now).await.unwrap();
         assert!(early.is_empty());
-        let first = release_guest_resumes(&config, &pool, due).await.unwrap();
-        assert_eq!(first.len(), 1);
-        for task in first {
-            task.await.unwrap();
-        }
+        super::super::slack::with_test_api(base, "xoxb-test".into(), async {
+            let first = release_guest_resumes(&config, &pool, due).await.unwrap();
+            assert_eq!(first.len(), 1);
+            for task in first {
+                task.await.unwrap();
+            }
+        })
+        .await;
         let again = release_guest_resumes(&config, &pool, due).await.unwrap();
         assert!(again.is_empty());
     }

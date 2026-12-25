@@ -15,7 +15,7 @@ use crate::chat::turn_outcome::{
     TURN_TIMED_OUT as TURN_TIMED_OUT_TEXT,
 };
 use crate::error::{HubError, Result};
-use crate::harness::profiles::{tool_args, unattended_preset, Unattendee};
+use crate::harness::{tool_args, unattended_preset, Unattendee};
 
 /// Leads the error of a job that cannot run with the rights it is allowed.
 pub const JOB_REFUSED: &str = "job refused: ";
