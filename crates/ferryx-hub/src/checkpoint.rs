@@ -1068,7 +1068,7 @@ mod tests {
         let profile_dir = dir.path().join("mhc-supervisor").join(".omo");
         std::fs::create_dir_all(&profile_dir).unwrap();
         let profile = profile_dir.join("omo.jsonc");
-        std::fs::write(&profile, crate::meta::mhc_profile::memory_identity_config()).unwrap();
+        std::fs::write(&profile, crate::supervisor::legacy_profile::memory_identity_config()).unwrap();
         std::fs::write(
             dir.path().join("mhc-supervisor-sessions.json"),
             r#"{"session":"provider-local"}"#,

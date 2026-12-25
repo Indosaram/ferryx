@@ -9,7 +9,7 @@ use serde_json::json;
 use super::owner_turn::Conversation;
 use crate::chat::owner_reply::{claims_acceptance, render_reply, stalled_goal, NO_GOAL_NOTICE};
 use crate::chat::telegram::ChatWorkTools;
-use crate::meta::mhc_supervisor::{WorkToolCall, WorkToolHandler, WorkToolRequest};
+use crate::supervisor::work_call::{WorkToolCall, WorkToolHandler, WorkToolRequest};
 use crate::supervisor::admission::{ActorContext, OwnerChoices, SubmitOutcome};
 use crate::supervisor::app_work::{
     AppTurnGuard, OwnerChannel, QuestionAnswer, RetryStatus, StalledGoal, TurnOrigin, TurnRecord,
@@ -21,7 +21,7 @@ use crate::chat::slack::with_test_api;
 use crate::chat::slack_turn::{admit, handle, AllowBots};
 use crate::chat::slack_web::mock::{serve_scripted, Calls};
 use crate::lanes::state::{insert_lane, transition as transition_lane, LaneStatus};
-use crate::meta::mhc_supervisor::WorkerPreference;
+use crate::supervisor::work_call::WorkerPreference;
 use crate::meta::omo_client::OmoClientConfig;
 use crate::supervisor::{
     bind_channel, bind_project_host, create_project, ensure_identity, ChannelAddress,

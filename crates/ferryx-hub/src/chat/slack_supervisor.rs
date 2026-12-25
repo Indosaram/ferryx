@@ -29,7 +29,7 @@ use sqlx::SqlitePool;
 use super::owner_turn::Conversation;
 use super::slack_turn::{Admitted, SlackTurnConfig};
 use super::{discord_supervisor, fence, owner_turn, router, slack_turn, transcript, turns};
-use crate::meta::mhc_profile::ConversationScope;
+use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::ChannelProvider;
 
 mod ingress;

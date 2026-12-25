@@ -1428,7 +1428,7 @@ mod tests {
         } else {
             let repo = memory_agent_dir(&memory_root, SUPERVISOR_MEMORY_AGENT).join("repo");
             let head = memory_source(&repo);
-            (head, crate::meta::mhc_profile::memory_identity_config())
+            (head, crate::supervisor::legacy_profile::memory_identity_config())
         };
         let profile_path = source.join(".omo").join("omo.jsonc");
         fs::create_dir_all(profile_path.parent().unwrap()).unwrap();

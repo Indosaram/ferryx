@@ -627,7 +627,7 @@ async fn admit_goal(pool: &SqlitePool, source_message_id: &str, run_state: &str)
         "Fix the release build",
         &[r#"the release build passes | check: command ["cargo","build","--release"]"#.to_owned()],
         &[],
-        crate::meta::mhc_supervisor::WorkerPreference::Any,
+        crate::supervisor::work_call::WorkerPreference::Any,
         &actor,
     )
     .unwrap();

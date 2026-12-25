@@ -30,7 +30,7 @@ use super::owner_turn::{
 };
 use super::router::{Inbound, ProfileRouter};
 use super::session::SessionKey;
-use crate::meta::mhc_profile::ConversationScope;
+use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::app_work::OwnerChannel;
 use crate::supervisor::obligations::{OpenRequest, OwnerLanguage, Resume, TurnEnd};
 use crate::supervisor::{ChannelAddress, ChannelProvider};

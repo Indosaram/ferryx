@@ -34,7 +34,7 @@ use super::admission::{self, AdmissionError, SubmitOutcome, SubmitWork};
 use super::app_work::{AppTurnGuard, AppWorkTools, OwnerChannel};
 use super::{ChannelProvider, SupervisorRuntime};
 use crate::chat::session::SessionKey;
-use crate::meta::mhc_profile::ConversationScope;
+use crate::supervisor::scope::ConversationScope;
 use crate::chat::owner_turn::Conversation;
 use crate::supervisor::session_tools::SessionTools;
 use crate::supervisor::work_call::{WorkToolHandler, WorkToolRejection, WorkToolRequest};

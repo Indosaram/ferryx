@@ -2046,12 +2046,12 @@ mod tests {
     struct PersistingMemory;
 
     #[async_trait::async_trait]
-    impl ferryx_hub::meta::mhc_supervisor::OwnerMemory for PersistingMemory {
+    impl ferryx_hub::supervisor::memory::OwnerMemory for PersistingMemory {
         async fn memory_request(
             &self,
             _name: &str,
             data: Value,
-        ) -> Result<Value, ferryx_hub::meta::mhc_supervisor::MemoryRequestError> {
+        ) -> Result<Value, ferryx_hub::supervisor::memory::MemoryRequestError> {
             let receipt = format!("rcpt-{}", data["sourceId"].as_str().unwrap_or_default());
             Ok(
                 json!({"changed": true, "receipt": {"receiptId": receipt, "state": "persisted", "applied": []}}),
@@ -2063,10 +2063,10 @@ mod tests {
             _source_message_id: &str,
             _text: &str,
         ) -> Result<
-            ferryx_hub::meta::mhc_supervisor::IngestOutcome,
+            ferryx_hub::supervisor::memory::IngestOutcome,
             ferryx_hub::meta::mhc_fault::SupervisorFault,
         > {
-            Ok(ferryx_hub::meta::mhc_supervisor::IngestOutcome::Duplicate)
+            Ok(ferryx_hub::supervisor::memory::IngestOutcome::Duplicate)
         }
     }
 
@@ -2122,7 +2122,7 @@ mod tests {
             channel_binding_id: None,
             control: None,
             memory: Some(std::sync::Arc::new(PersistingMemory)
-                as std::sync::Arc<dyn ferryx_hub::meta::mhc_supervisor::OwnerMemory>),
+                as std::sync::Arc<dyn ferryx_hub::supervisor::memory::OwnerMemory>),
             runtime: ferryx_hub::supervisor::SupervisorRuntime::new(),
         };
         handle(

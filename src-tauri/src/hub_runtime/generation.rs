@@ -854,7 +854,7 @@ pub(super) async fn spawn_generation(
     // system scope (`SystemWorkTools`), and the owner's Telegram, Discord and Slack chats
     // (`ChatWorkTools`, which acts only for the authenticated turn in flight). A scope with
     // no handler is refused.
-    use ferryx_hub::meta::mhc_supervisor::{WorkScopeKind, WorkToolRouter};
+    use ferryx_hub::supervisor::work_router::{WorkScopeKind, WorkToolRouter};
     let sessions = panel_autonomy::session_tools();
     let mut work_tools = ferryx_hub::supervisor::app_work::AppWorkTools::new(
         launch.hub.pool.clone(),
@@ -910,7 +910,7 @@ pub(super) async fn spawn_generation(
     }
     // Every conversation engine calls the same router: a core turn's tools and, when it is
     // configured, the mhc engine.
-    let router: std::sync::Arc<dyn ferryx_hub::meta::mhc_supervisor::WorkToolHandler> =
+    let router: std::sync::Arc<dyn ferryx_hub::supervisor::work_call::WorkToolHandler> =
         std::sync::Arc::new(router);
     ferryx_hub::supervisor::core_tools::install(std::sync::Arc::clone(&router));
     if let Some(runtime) = &mhc_supervisor {
@@ -1212,7 +1212,7 @@ pub(super) async fn spawn_generation(
     // takes effect without a restart. Without a core there is no assistant.
     if let Some(engine) = core_conversation() {
         let pool = launch.hub.pool.clone();
-        let fleet: Arc<dyn ferryx_hub::meta::mhc_supervisor::FleetSource> =
+        let fleet: Arc<dyn ferryx_hub::supervisor::session_tools::FleetSource> =
             Arc::new(panel_autonomy::FullFleet {
                 state: Arc::clone(launch.server.remote_state()),
             });

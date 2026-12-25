@@ -379,7 +379,7 @@ async fn admit_goal(
         title,
         requirements,
         &[],
-        crate::meta::mhc_supervisor::WorkerPreference::Any,
+        crate::supervisor::work_call::WorkerPreference::Any,
         &actor,
     ) {
         Err(rejection) => Some(format!("{}: {}", rejection.code, rejection.message)),

@@ -11,10 +11,8 @@ use sha2::{Digest, Sha256};
 
 use super::fap_host::McpServer;
 use super::request::RequestFailure;
-use crate::meta::mhc_profile::ConversationScope;
-use crate::meta::mhc_supervisor::{
-    parse_work_call, WorkToolHandler, WorkToolRejection, WorkToolRequest,
-};
+use crate::supervisor::scope::ConversationScope;
+use crate::supervisor::work_call::{parse_work_call, WorkToolHandler, WorkToolRejection, WorkToolRequest};
 
 /// The environment variable a thread's credential travels in.
 pub const CREDENTIAL_ENV: &str = "FERRYX_CORE_CREDENTIAL";
@@ -96,7 +94,7 @@ pub static TOOLS: &[CoreTool] = &[
                  "checks": {"type": "array"}, "after": texts(), "writeScope": texts(),
                  "harness": text()},
              "required": ["key", "title", "requirements"], "additionalProperties": false}})},
-        crate::meta::mhc_profile::PLAN_INSTRUCTIONS),
+        crate::supervisor::instructions::PLAN_INSTRUCTIONS),
     tool!("supervisor_status", "status", false, [], {"goalId": text()},
         "Read the hub's task records, all of them or one goal."),
     tool!("supervisor_correct", "correct", true, ["goalId", "text"],
@@ -413,7 +411,8 @@ mod tests {
 
     use super::*;
     use crate::mcp::{dispatch_core, OwnerRoute};
-    use crate::meta::mhc_supervisor::{WorkScopeKind, WorkToolCall, WorkToolRouter};
+    use crate::supervisor::work_router::{WorkScopeKind, WorkToolRouter};
+    use crate::supervisor::work_call::WorkToolCall;
 
     #[derive(Default)]
     struct Recording(Mutex<Vec<WorkToolRequest>>);

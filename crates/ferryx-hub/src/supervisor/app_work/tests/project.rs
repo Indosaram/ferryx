@@ -712,7 +712,7 @@ async fn a_mention_leaves_the_pending_question_open() {
 
 #[tokio::test]
 async fn router_keeps_app_calls_with_the_app_handler() {
-    use crate::meta::mhc_supervisor::{WorkScopeKind, WorkToolRouter};
+    use crate::supervisor::work_router::{WorkScopeKind, WorkToolRouter};
 
     let pool = owner_pool().await;
     let other = Arc::new(OtherScope::default());

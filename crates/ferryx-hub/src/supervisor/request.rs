@@ -43,7 +43,7 @@ use super::{
 use crate::agent_control::{AgentControl, AgentOp, LOCAL_HOST_ID};
 use crate::goals::contract::{self, RequirementSpec};
 use crate::goals::types::GoalMode;
-use crate::meta::mhc_supervisor::OwnerMemory;
+use crate::supervisor::memory::OwnerMemory;
 use crate::storage::WriteTx;
 
 pub use super::memory::MEMORY_UNAVAILABLE;

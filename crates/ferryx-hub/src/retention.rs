@@ -212,7 +212,7 @@ fn sweep_files(hub_dir: &Path, now: std::time::SystemTime) -> std::io::Result<us
         }
     }
     let profile = hub_dir
-        .join(crate::meta::mhc_profile::PROFILE_DIRNAME)
+        .join(crate::supervisor::legacy_profile::PROFILE_DIRNAME)
         .join(".omo");
     let mut backups: Vec<PathBuf> = match std::fs::read_dir(&profile) {
         Ok(entries) => entries

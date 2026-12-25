@@ -55,7 +55,7 @@ use super::system_work::system_scope;
 use super::{settings, ChannelProvider, SupervisorError, SupervisorRuntime};
 use crate::chat::reply::is_explicit_silence;
 use crate::lanes::kibitzer::NudgeClock;
-use crate::meta::mhc_profile::ConversationScope;
+use crate::supervisor::scope::ConversationScope;
 use crate::chat::owner_turn::Conversation;
 use crate::supervisor::session_tools::{FleetSource, SessionTools};
 use crate::supervisor::work_call::{WorkToolHandler, WorkToolRejection, WorkToolRequest};

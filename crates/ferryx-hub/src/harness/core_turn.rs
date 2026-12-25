@@ -9,7 +9,7 @@ use super::{
     HarnessTurnRequest,
 };
 use crate::error::{HubError, Result};
-use crate::meta::mhc_profile::ConversationScope;
+use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::app_work::{AppTurnGuard, OwnerChannel};
 use crate::supervisor::core_agent::{self, SupervisorCore, TurnRequest, CORE_STOPPED};
 use crate::supervisor::orchestration::RunEvent;

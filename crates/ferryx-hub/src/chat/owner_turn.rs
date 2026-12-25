@@ -17,7 +17,7 @@ use sqlx::SqlitePool;
 
 use super::owner_reply::finish_reply;
 use super::session::SessionKey;
-use crate::meta::mhc_profile::ConversationScope;
+use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::app_work::{AppTurnGuard, OwnerChannel, QuestionAnswer};
 use crate::supervisor::core_agent::{AgentCore, SupervisorCore, TurnReply, TurnRequest};
 use crate::supervisor::obligations::{self, OpenRequest, Resume, TurnEnd};

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::meta::mhc_fault::redact;
-use crate::meta::mhc_profile::ConversationScope;
+use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::memory::MemoryCall;
 use crate::supervisor::panel_contract::SessionRef;
 

@@ -38,7 +38,7 @@ use super::panel_contract::{
 use super::request::{RequestContext, RequestFailure};
 use super::ChannelProvider;
 use crate::meta::mhc_fault::SupervisorFault;
-use crate::meta::mhc_profile::ConversationScope;
+use crate::supervisor::scope::ConversationScope;
 use super::app_work::AppTurnGuard;
 use super::core_agent::{AgentCore, TurnRequest, TURN_TIMED_OUT};
 use crate::chat::owner_turn::{self, Conversation};

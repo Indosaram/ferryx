@@ -1883,12 +1883,12 @@ pub async fn apply_work_directive(
     pool: &SqlitePool,
     owner_words: &str,
     effect: Option<DirectiveEffect>,
-) -> std::result::Result<serde_json::Value, crate::meta::mhc_supervisor::WorkToolRejection> {
+) -> std::result::Result<serde_json::Value, crate::supervisor::work_call::WorkToolRejection> {
     apply_directive(pool, owner_words, effect)
         .await
         .map(|outcome| outcome.to_json())
         .map_err(|error| {
-            crate::meta::mhc_supervisor::WorkToolRejection::new(
+            crate::supervisor::work_call::WorkToolRejection::new(
                 "DIRECTIVE_NOT_APPLIED",
                 &error.to_string(),
             )

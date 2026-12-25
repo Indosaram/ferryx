@@ -13,8 +13,8 @@ use tokio::sync::Notify;
 
 use crate::error::Result as HubResult;
 use crate::meta::mhc_fault::SupervisorFault;
-use crate::meta::mhc_profile::ConversationScope;
-use crate::meta::mhc_supervisor::{IngestOutcome, MemoryRequestError, OwnerMemory};
+use crate::supervisor::scope::ConversationScope;
+use crate::supervisor::memory::{IngestOutcome, MemoryRequestError, OwnerMemory};
 use crate::supervisor::panel_contract::{
     EvidenceRef, RuleKind, RuleScope, RuleStore, StandingRule,
 };

@@ -62,10 +62,9 @@ use super::slack::SlackSend;
 use crate::agent_control::AgentControl;
 use crate::error::{HubError, Result};
 use crate::sessions::watch::ApprovalCard;
-use crate::meta::mhc_profile::ConversationScope;
-use crate::meta::mhc_supervisor::{
-    SessionTools, WorkToolCall, WorkToolHandler, WorkToolRejection, WorkToolRequest,
-};
+use crate::supervisor::scope::ConversationScope;
+use crate::supervisor::session_tools::SessionTools;
+use crate::supervisor::work_call::{WorkToolCall, WorkToolHandler, WorkToolRejection, WorkToolRequest};
 use crate::supervisor::app_work::{AppWorkTools, OwnerChannel};
 use crate::supervisor::obligations::{OpenRequest, Resume};
 use crate::supervisor::ChannelProvider;
@@ -2812,7 +2811,7 @@ pub(crate) mod stub_tests {
                             "result.txt contains READY | check: command [\"cargo\",\"test\"]"
                                 .into(),
                         ],
-                        worker: crate::meta::mhc_supervisor::WorkerPreference::Any,
+                        worker: crate::supervisor::work_call::WorkerPreference::Any,
                         project: Some("ferryx".into()),
                         cwd: None,
                         checks: Vec::new(),
@@ -2880,7 +2879,7 @@ pub(crate) mod stub_tests {
             turn: u64,
             message: &str,
         ) -> std::result::Result<String, String> {
-            use crate::meta::mhc_supervisor::WorkerPreference;
+            use crate::supervisor::work_call::WorkerPreference;
             use crate::supervisor::panel_contract::SessionRef;
             self.seen.lock().unwrap().push(message.to_owned());
             let pane = || SessionRef::new("host-a", "pty-1");

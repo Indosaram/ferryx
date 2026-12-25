@@ -12,12 +12,12 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use crate::error::Result;
+use crate::supervisor::instructions::PLAN_INSTRUCTIONS;
+use crate::supervisor::legacy_profile::{memory_identity_config_for, PROFILE_DIRNAME};
+use crate::supervisor::scope::ConversationScope;
 
-/// Directory under the hub data directory the engine runs in.
-pub const PROFILE_DIRNAME: &str = "mhc-supervisor";
 /// Instructions the engine reads from its own working directory into every session's system
 /// prompt (mhc `maho-core/src/context_files.rs`, the `AGENTS.md` context file). The engine's
 /// supervisor work tools are built in, but nothing in the engine says what the *hub* expects of
@@ -254,22 +254,6 @@ pub fn engine_corrects(advertised: &[String]) -> bool {
 }
 /// Engine capability saying it has a tool that sends the work action `submit_plan`.
 pub const WORK_PLAN_CAPABILITY: &str = "supervisor_work_plan";
-/// The rule [`profile_instructions`] adds for an engine with [`WORK_PLAN_CAPABILITY`].
-pub const PLAN_INSTRUCTIONS: &str = "\
-### Splitting a command
-
-Split one command with `supervisor_submit_plan` only when it holds two or more pieces that separate
-workers can finish on their own, such as fixes in unrelated files or research plus an unrelated
-change. Do not split a single change, steps that each need the previous one's edits in the same
-files, or a question. Unrelated commands in one message are separate submits, not a plan.
-
-`title`, `requirements` and `checks` describe the whole command: its own worker starts after every
-part ended and checks the combined result. Each part has a unique `key`, a `title` and
-`requirements` with a runnable check; `after` names the parts that must finish first; `writeScope`
-lists the repository paths it changes, so overlapping parts never run together. Parts have no
-parts of their own. A refused plan stored nothing: fix what the refusal names and send it again.
-
-";
 /// The contract for an engine advertising `advertised`: [`PROFILE_INSTRUCTIONS`], plus
 /// [`FOLLOW_UP_INSTRUCTIONS`] when the engine can send `correct` and [`PLAN_INSTRUCTIONS`] when
 /// it can send `submit_plan`.
@@ -584,31 +568,6 @@ impl MhcProfileConfig {
                 self.effect_tools.push(name.to_owned());
             }
         }
-    }
-}
-
-/// A conversation scope: the project and channel binding the hub resolved for the session.
-/// It is derived by the hub, never from model or transcript text.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ConversationScope {
-    pub project_id: Option<String>,
-    /// Provider, workspace, account and channel/thread of the binding, as one stable key.
-    pub channel_key: String,
-}
-
-impl ConversationScope {
-    /// Stable opaque key of the scope; the raw channel identifiers never reach the engine.
-    pub fn key(&self) -> String {
-        let mut digest = Sha256::new();
-        digest.update(self.project_id.as_deref().unwrap_or("").as_bytes());
-        digest.update([0u8]);
-        digest.update(self.channel_key.as_bytes());
-        let hash = digest.finalize();
-        hash.iter()
-            .take(16)
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
     }
 }
 
@@ -1173,21 +1132,6 @@ pub fn profile_lock_held(state_dir: &Path) -> bool {
         return false;
     };
     matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
-}
-
-/// `{"memory":{"agent":"ferryx-supervisor"}}`: the omo memory component resolves the native
-/// identity from this explicit value, so it is the same from any parent directory.
-pub fn memory_identity_config() -> String {
-    memory_identity_config_for(&crate::supervisor_home::SupervisorId::default())
-}
-
-/// [`memory_identity_config`] for `bot`: `ferryx-supervisor` for `default`,
-/// `ferryx-supervisor-<id>` otherwise (D8).
-pub fn memory_identity_config_for(bot: &crate::supervisor_home::SupervisorId) -> String {
-    format!(
-        "{}\n",
-        json!({"memory": {"agent": crate::supervisor::memory_name_for(bot)}})
-    )
 }
 
 /// Engine session `context` limits: key shape, count and sizes.

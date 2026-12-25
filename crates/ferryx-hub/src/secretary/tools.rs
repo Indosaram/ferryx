@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::meta::mhc_supervisor::WorkToolRejection;
+use crate::supervisor::work_call::WorkToolRejection;
 
 /// Rejection code of a malformed or invalid secretary request.
 pub const INVALID: &str = "SECRETARY_INVALID";

@@ -35,9 +35,9 @@
 //!   reports [`SupervisorFault::NotRunning`] instead of using another model.
 mod compaction;
 
-pub use crate::supervisor::session_tools::{AnswerGate, FleetSource, RefuseUnlearned, SessionTools};
-pub use crate::supervisor::work_call::*;
-pub use crate::supervisor::work_router::{WorkScopeKind, WorkToolRouter};
+use crate::supervisor::session_tools::{AnswerGate, FleetSource, RefuseUnlearned, SessionTools};
+use crate::supervisor::work_call::*;
+use crate::supervisor::work_router::{WorkScopeKind, WorkToolRouter};
 
 mod health;
 mod install;
@@ -74,7 +74,7 @@ use tokio::sync::{mpsc, oneshot, watch, OwnedMutexGuard, OwnedSemaphorePermit, S
 
 use super::mhc_fault::{redact, SupervisorFault, TurnContext, TurnFault};
 use super::mhc_profile::{
-    profile_lock_held, ConversationScope, MhcProfile, MhcProfileConfig, PersistedSession,
+    profile_lock_held, MhcProfile, MhcProfileConfig, PersistedSession,
     ProfileLock, RoleSpec, SessionRole, SessionStore, CLIENT_CAPABILITIES, DECISION_SLOTS,
 };
 use super::mhc_stdio::{
@@ -83,6 +83,10 @@ use super::mhc_stdio::{
 use super::supervisor;
 use crate::error::HubError;
 use crate::lanes::kibitzer::ModelTurn;
+use crate::supervisor::memory::{
+    IngestOutcome, MemoryRequestError, OwnerMemory, OWNER_MEMORY_REQUESTS,
+};
+use crate::supervisor::scope::ConversationScope;
 #[cfg(test)]
 use crate::supervisor::panel_contract::{FleetSession, PendingPrompt, SessionControl, SessionRef};
 

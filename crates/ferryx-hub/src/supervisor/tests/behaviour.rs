@@ -707,10 +707,8 @@ mod slack {
     use crate::chat::telegram::ChatWorkTools;
     use crate::chat::slack_turn::{admit, handle, known_thread, AllowBots, SlackTurnConfig};
     use crate::chat::slack_web::mock::{serve_scripted, Calls};
-    use crate::meta::mhc_profile::ConversationScope;
-    use crate::meta::mhc_supervisor::{
-        WorkToolCall, WorkToolHandler, WorkToolRequest, WorkerPreference,
-    };
+    use crate::supervisor::scope::ConversationScope;
+    use crate::supervisor::work_call::{WorkToolCall, WorkToolHandler, WorkToolRequest, WorkerPreference};
     use crate::meta::omo_client::OmoClientConfig;
     use crate::supervisor::admission::SUPERVISOR_GOAL_LIVE;
     use crate::supervisor::{bind_project_host, create_project, ensure_identity};

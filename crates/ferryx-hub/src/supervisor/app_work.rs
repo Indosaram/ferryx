@@ -40,11 +40,10 @@ use super::{
 use crate::goals::contract::RequirementSpec;
 use crate::lanes::signals::DoneSignal;
 use crate::meta::mhc_fault::SupervisorFault;
-use crate::meta::mhc_profile::ConversationScope;
-use crate::meta::mhc_supervisor::{
-    MhcSupervisor, SessionTools, WorkToolCall, WorkToolHandler, WorkToolRejection, WorkToolRequest,
-    WorkerPreference,
-};
+use crate::supervisor::scope::ConversationScope;
+use crate::supervisor::session_tools::SessionTools;
+use crate::supervisor::work_call::{WorkToolCall, WorkToolHandler, WorkToolRejection, WorkToolRequest, WorkerPreference};
+use crate::meta::mhc_supervisor::MhcSupervisor;
 
 mod owner_commands;
 mod project;

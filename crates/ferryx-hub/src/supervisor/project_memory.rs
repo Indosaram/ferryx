@@ -562,12 +562,12 @@ mod project_items_tests {
     struct PersistingMemory;
 
     #[async_trait::async_trait]
-    impl crate::meta::mhc_supervisor::OwnerMemory for PersistingMemory {
+    impl crate::supervisor::memory::OwnerMemory for PersistingMemory {
         async fn memory_request(
             &self,
             name: &str,
             data: serde_json::Value,
-        ) -> Result<serde_json::Value, crate::meta::mhc_supervisor::MemoryRequestError> {
+        ) -> Result<serde_json::Value, crate::supervisor::memory::MemoryRequestError> {
             let receipt = format!("rcpt-{}", data["sourceId"].as_str().unwrap_or_default());
             let mut answer = serde_json::json!({"changed": true,
                 "receipt": {"receiptId": receipt, "state": "persisted", "applied": []}});
@@ -582,10 +582,10 @@ mod project_items_tests {
             _source_message_id: &str,
             _text: &str,
         ) -> Result<
-            crate::meta::mhc_supervisor::IngestOutcome,
+            crate::supervisor::memory::IngestOutcome,
             crate::meta::mhc_fault::SupervisorFault,
         > {
-            Ok(crate::meta::mhc_supervisor::IngestOutcome::Duplicate)
+            Ok(crate::supervisor::memory::IngestOutcome::Duplicate)
         }
     }
 
@@ -599,7 +599,7 @@ mod project_items_tests {
             channel_binding_id: None,
             control: None,
             memory: Some(std::sync::Arc::new(PersistingMemory)
-                as std::sync::Arc<dyn crate::meta::mhc_supervisor::OwnerMemory>),
+                as std::sync::Arc<dyn crate::supervisor::memory::OwnerMemory>),
             runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
         };
         let taught = handle(

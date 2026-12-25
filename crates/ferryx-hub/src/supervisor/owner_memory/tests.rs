@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use super::*;
 use crate::meta::mhc_fault::SupervisorFault;
-use crate::meta::mhc_supervisor::MemoryRequestError;
+use crate::supervisor::memory::MemoryRequestError;
 use crate::supervisor::memory::{queue_owner_text, queued_owner_text};
 use crate::supervisor::ChannelProvider;
 

@@ -500,9 +500,7 @@ mod tests {
         text: &str,
         question_id: Option<&str>,
     ) -> serde_json::Value {
-        use crate::meta::mhc_supervisor::{
-            WorkToolCall, WorkToolHandler, WorkToolRequest, WorkerPreference,
-        };
+        use crate::supervisor::work_call::{WorkToolCall, WorkToolHandler, WorkToolRequest, WorkerPreference};
         use crate::supervisor::app_work::{app_scope, AppTurnGuard, AppWorkTools};
         let turn = match question_id {
             Some(question_id) => AppTurnGuard::begin_for_question(

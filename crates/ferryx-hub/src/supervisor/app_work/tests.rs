@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
 use crate::error::Result as HubResult;
-use crate::meta::mhc_supervisor::FleetSource;
+use crate::supervisor::session_tools::FleetSource;
 use crate::supervisor::panel_contract::{FleetSession, PendingPrompt, SessionControl, SessionRef};
 use crate::supervisor::{bind_project_host, create_project, ensure_identity};
 
@@ -13,7 +13,7 @@ const WORK: &str = "Create result.txt containing READY. Run the verifier.";
 struct AllowFirstOption;
 
 #[async_trait]
-impl crate::meta::mhc_supervisor::AnswerGate for AllowFirstOption {
+impl crate::supervisor::session_tools::AnswerGate for AllowFirstOption {
     async fn allow(
         &self,
         _session: &crate::supervisor::panel_contract::FleetSession,

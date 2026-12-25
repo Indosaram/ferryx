@@ -207,7 +207,7 @@ mod tests {
     struct AllowFirstOption;
 
     #[async_trait]
-    impl crate::meta::mhc_supervisor::AnswerGate for AllowFirstOption {
+    impl crate::supervisor::session_tools::AnswerGate for AllowFirstOption {
         async fn allow(
             &self,
             _session: &crate::supervisor::panel_contract::FleetSession,
@@ -223,7 +223,7 @@ mod tests {
     struct OneFleet;
 
     #[async_trait]
-    impl crate::meta::mhc_supervisor::FleetSource for OneFleet {
+    impl crate::supervisor::session_tools::FleetSource for OneFleet {
         async fn list(&self) -> Result<Vec<crate::supervisor::panel_contract::FleetSession>> {
             Ok(vec![crate::supervisor::panel_contract::FleetSession {
                 session_ref: session(),
@@ -283,13 +283,13 @@ mod tests {
     #[tokio::test]
     async fn the_answer_tool_refuses_a_missing_revision_through_the_real_control() {
         let recording = Arc::new(RecordingControl::default());
-        let tools = crate::meta::mhc_supervisor::SessionTools::new(
+        let tools = crate::supervisor::session_tools::SessionTools::new(
             Arc::new(AgentSessionControl::new(recording.clone())),
             Arc::new(OneFleet),
         )
         .with_gate(Arc::new(AllowFirstOption));
         let call =
-            |revision: Option<&str>| crate::meta::mhc_supervisor::WorkToolCall::AnswerPrompt {
+            |revision: Option<&str>| crate::supervisor::work_call::WorkToolCall::AnswerPrompt {
                 session_ref: session(),
                 prompt_id: "p1".into(),
                 screen_revision: revision.map(str::to_owned),

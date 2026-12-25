@@ -845,7 +845,7 @@ struct GatedConversation {
 impl super::owner_turn::Conversation for GatedConversation {
     async fn converse(
         &self,
-        _scope: &crate::meta::mhc_profile::ConversationScope,
+        _scope: &crate::supervisor::scope::ConversationScope,
         _turn: u64,
         _message: &str,
     ) -> Result<String, String> {
