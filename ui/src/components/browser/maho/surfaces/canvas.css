@@ -560,31 +560,6 @@
   overflow-wrap: anywhere;
 }
 
-.maho-canvas__session-error-code {
-  display: inline-flex;
-  align-items: center;
-  max-width: 100%;
-  min-height: 22px;
-  margin-top: 2px;
-  padding: 2px 9px;
-  border-radius: 6px;
-  border: 1px solid color-mix(in srgb, var(--maho-space-outline, var(--border)) 22%, transparent);
-  background: color-mix(in srgb, var(--maho-space-surface-hover) 72%, transparent);
-  color: var(--maho-space-muted-foreground);
-  font-family: inherit;
-  font-size: 12px;
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
-  letter-spacing: 0.03em;
-  line-height: 1.2;
-  overflow-wrap: anywhere;
-}
-
-.maho-canvas[data-maho-scheme="light"] .maho-canvas__session-error-code {
-  border-color: color-mix(in srgb, var(--maho-space-outline, var(--border)) 26%, transparent);
-  background: color-mix(in srgb, var(--maho-space-surface) 88%, var(--card));
-}
-
 .maho-canvas__session-error .maho-search-pill.maho-canvas__session-error-action {
   display: inline-flex;
   align-items: center;

@@ -477,7 +477,6 @@ export function BrowserModeCanvas({
             const isFocused = pane.tab.browserId === focusedBrowserId;
             const hydrationError = pane.tab.hydrationError;
             const errorDetail = hydrationError ? browserErrorText(hydrationError) : null;
-            const isRawErrorCode = errorDetail !== null && /^[A-Z][A-Z0-9_]+$/.test(errorDetail);
             const paneElement = (
               <div
                 // Keyed by the browser it draws, never by the pane slot: swapping the panes then
@@ -562,14 +561,7 @@ export function BrowserModeCanvas({
                         </div>
                         <div className="maho-canvas__session-error-copy">
                           <h2 className="maho-canvas__session-error-title">Tab session unavailable</h2>
-                          <p className="maho-canvas__session-error-description">
-                            {isRawErrorCode
-                              ? "This tab's page process stopped unexpectedly. Reopen it to restore the session."
-                              : errorDetail}
-                          </p>
-                          {isRawErrorCode ? (
-                            <code className="maho-canvas__session-error-code">{errorDetail}</code>
-                          ) : null}
+                          <p className="maho-canvas__session-error-description">{errorDetail}</p>
                         </div>
                         <button
                           type="button"
