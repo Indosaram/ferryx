@@ -5,8 +5,10 @@
 //! - claude: an `assistant` row with `isApiErrorMessage`, classified by `error` and
 //!   `apiErrorStatus`; a usage limit's reset is `quotaLimits.resetsAt` (epoch seconds).
 //! - codex: an `event_msg` `task_complete` whose `error.codex_error_info` names the fault.
-//! - mhc, omo, pi and omp: a `message` row whose assistant `stopReason` is `error`, classified by
-//!   the HTTP status `errorMessage` opens with.
+//! - mhc, omo and pi: a `message` row whose assistant `stopReason` is `error`, classified by the
+//!   HTTP status `errorMessage` opens with.
+//! - omp: the same row, classified by its `errorStatus` and the flags of its `errorId`; its
+//!   `errorMessage` is the provider's text and carries no status.
 //!
 //! Only faults a later retry can clear are reported as [`HealthKind::UpstreamError`] or
 //! [`HealthKind::Quota`]. A rejected login, model or request is [`HealthKind::Failed`]: sending
@@ -24,6 +26,11 @@ use super::types::ReferenceNativeHistoryKind;
 const TAIL_BYTES: usize = 512 * 1024;
 /// The longest failure reason a session entry carries.
 const REASON_MAX_CHARS: usize = 200;
+
+/// The bits of omp's `errorId` that a later retry can clear (`Flag` in its `pi-ai` package).
+const OMP_USAGE_LIMIT: i64 = 0x0008_0000;
+const OMP_TRANSIENT: i64 = 0x0002_0000;
+const OMP_TIMEOUT: i64 = 0x0004_0000;
 
 /// What one transcript row says about the turn it belongs to.
 enum Row {
@@ -127,7 +134,7 @@ fn codex_row(row: &Value) -> Row {
         .as_u64()
         .and_then(|status| u16::try_from(status).ok());
     Row::Fault(match class {
-        "usage_limit_exceeded" => HealthKind::Quota { reset_at_ms: None },
+        "usage_limit_exceeded" | "rate_limit_exceeded" => HealthKind::Quota { reset_at_ms: None },
         "server_overloaded"
         | "internal_server_error"
         | "http_connection_failed"
@@ -152,18 +159,27 @@ fn pi_row(row: &Value) -> Row {
         return Row::Clear;
     }
     let text = message["errorMessage"].as_str().unwrap_or("unknown error");
-    // The engine opens the message with the response's status; one that never got a response
-    // opens with `transport error:`.
-    let status = text
-        .split_once(':')
-        .and_then(|(head, _)| head.trim().parse::<u16>().ok())
+    // omp ended the turn itself; no request failed, so a retry has nothing to clear.
+    if message["errorFromAgentLoop"] == true {
+        return Row::Fault(failed(text));
+    }
+    let flags = message["errorId"].as_i64().unwrap_or(0);
+    // Without omp's fields, the engine opens the message with the response's status; one that
+    // never got a response opens with `transport error:`.
+    let status = message["errorStatus"]
+        .as_u64()
+        .and_then(|status| u16::try_from(status).ok())
+        .or_else(|| text.split_once(':')?.0.trim().parse().ok())
         .filter(|status| (400..600).contains(status));
     Row::Fault(match status {
+        _ if flags & OMP_USAGE_LIMIT != 0 => HealthKind::Quota { reset_at_ms: None },
         Some(429) => HealthKind::Quota { reset_at_ms: None },
-        Some(status @ (408 | 500..)) => HealthKind::UpstreamError {
-            status: Some(status),
-        },
-        None if text.starts_with("transport error:") => HealthKind::UpstreamError { status: None },
+        Some(408 | 500..) => HealthKind::UpstreamError { status },
+        None if flags & (OMP_TRANSIENT | OMP_TIMEOUT) != 0
+            || text.starts_with("transport error:") =>
+        {
+            HealthKind::UpstreamError { status: None }
+        }
         _ => failed(text),
     })
 }
@@ -239,6 +255,15 @@ mod tests {
             ),
             Some(failed("no such model"))
         );
+        assert_eq!(
+            read(
+                kind,
+                &[done(
+                    json!({"message": "slow down", "codex_error_info": "rate_limit_exceeded"})
+                )]
+            ),
+            Some(HealthKind::Quota { reset_at_ms: None })
+        );
         assert_eq!(read(kind, &[done(Value::Null)]), None);
     }
 
@@ -271,6 +296,44 @@ mod tests {
                 "role": "assistant", "stopReason": "aborted", "errorMessage": "stopped"}});
             assert_eq!(read(kind, &[aborted]), None);
         }
+    }
+
+    /// The rows omp writes: the status is a field, the message is the provider's own text.
+    #[test]
+    fn omp_failures_are_read_from_their_typed_fields() {
+        let fault = |fields: Value| {
+            let mut row = pi("Overloaded");
+            for (key, value) in fields.as_object().unwrap() {
+                row["message"][key] = value.clone();
+            }
+            read(ReferenceNativeHistoryKind::Omp, &[row])
+        };
+        assert_eq!(
+            fault(json!({"errorStatus": 529})),
+            Some(HealthKind::UpstreamError { status: Some(529) })
+        );
+        assert_eq!(
+            fault(
+                json!({"errorStatus": 429, "errorMessage": "rate_limit_error: too many requests"})
+            ),
+            Some(HealthKind::Quota { reset_at_ms: None })
+        );
+        assert_eq!(
+            fault(json!({"errorStatus": 403, "errorId": 0x0008_1000})),
+            Some(HealthKind::Quota { reset_at_ms: None })
+        );
+        assert_eq!(
+            fault(json!({"errorId": 0x0002_1000})),
+            Some(HealthKind::UpstreamError { status: None })
+        );
+        assert_eq!(
+            fault(json!({"errorStatus": 413, "errorId": 0x8000_1000_u32})),
+            Some(failed("Overloaded"))
+        );
+        assert_eq!(
+            fault(json!({"errorId": 0x0002_1000, "errorFromAgentLoop": true})),
+            Some(failed("Overloaded"))
+        );
     }
 
     #[test]
