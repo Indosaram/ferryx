@@ -1,3 +1,4 @@
+import { testEnv } from '../lib/test-env.mjs';
 import { mkdir } from "node:fs/promises";
 
 const root = process.argv[2];
@@ -8,7 +9,7 @@ for (const name of ["home", "data", "runtime", "sessions", "config", "cache", "s
 }
 const child = Bun.spawn([binary], {
   env: {
-    ...process.env,
+    ...testEnv(),
     HOME: `${root}/home`,
     XDG_CONFIG_HOME: `${root}/config`,
     XDG_DATA_HOME: `${root}/share`,

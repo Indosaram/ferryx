@@ -10,6 +10,7 @@
 //                                          requires, and print one FLEET_RESULT line
 // Every machine derives the same split from the sorted `--list` output, so nothing but the
 // shard number has to be agreed on. merge proves it: all shards must report the same list hash.
+import { testEnv } from '../lib/test-env.mjs';
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { totalmem } from "node:os";
@@ -267,7 +268,7 @@ async function baseEnv() {
 }
 
 async function runTargets(r, targets, exe) {
-  const env = { ...cargoStack(), ...process.env, CARGO_MANIFEST_DIR: resolve("src-tauri") };
+  const env = { ...cargoStack(), ...testEnv(), CARGO_MANIFEST_DIR: resolve("src-tauri") };
   for (const m of exe.built.filter(m => m.target.kind.includes("bin") && !m.profile.test)) env[`CARGO_BIN_EXE_${m.target.name}`] = m.executable;
   // ps hides the environment of protected system programs, so the macOS provider fixture needs a
   // user-installed shell (docs/evidence/paired-daemon/A12-session-metadata.md).
@@ -314,7 +315,7 @@ async function run({ from, shards, index, out }) {
   const { exe: bin, cli, keeper, ...built } = JSON.parse(readFileSync(join(from, "bins.json"), "utf8"));
   const commit = await head();
   if (built.commit !== commit) throw new Error(`the binaries were built from ${built.commit ?? "an unrecorded revision"}, not the checked out ${commit}`);
-  const env = { ...built.env, ...process.env, "CARGO_BIN_EXE_ferryx-cli": cli, ...(keeper && { FERRYX_PTY_KEEPER_BIN: keeper }) };
+  const env = { ...built.env, ...testEnv(), "CARGO_BIN_EXE_ferryx-cli": cli, ...(keeper && { FERRYX_PTY_KEEPER_BIN: keeper }) };
   const all = await listTests(bin);
   const listSha = listHash(all);
   if (built.listSha !== listSha) throw new Error(`the binary lists other tests than at build time: ${listSha}, not ${built.listSha}`);
