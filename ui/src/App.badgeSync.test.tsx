@@ -145,7 +145,8 @@ const {
   SIDEBAR_OPEN_STORAGE_KEY,
 } = await import("./lib/storageKeys");
 const { emptyPanelSnapshot } = await import("./lib/supervisorPanel/emptySnapshot");
-const { resetSessionStatusStoreForTests, applySessionStatusEvent } = await import("./lib/sessionStatusStore");
+const { applySessionStatusEvent } = await import("./lib/sessionStatusStore");
+const { resetDaemonAttentionForTest } = await import("./lib/attentionFeed");
 const {
   publishWindowAttentionItems,
   removeWindowAttentionItems,
@@ -281,7 +282,7 @@ describe("App badge synchronization across Dock, Inbox, and Worktrees rail", () 
 
   beforeEach(() => {
     localStorage.clear();
-    resetSessionStatusStoreForTests();
+    resetDaemonAttentionForTest();
     resetNotificationLeaderForTests();
     native.panelHandlers.length = 0;
     vi.clearAllMocks();
@@ -317,7 +318,7 @@ describe("App badge synchronization across Dock, Inbox, and Worktrees rail", () 
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
-    resetSessionStatusStoreForTests();
+    resetDaemonAttentionForTest();
     resetNotificationLeaderForTests();
   });
 
