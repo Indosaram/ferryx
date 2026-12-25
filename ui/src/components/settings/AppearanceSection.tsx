@@ -788,7 +788,7 @@ export function ThemeLibrary({
       <ThemeImportDialog
         open={importDialogOpen}
         onOpenChange={setImportDialogOpen}
-        existingIds={existingIds}
+        installedThemes={settings.customThemes}
         onImport={(doc) => saveAndActivateDocument(doc)}
       />
     </SettingsGroup>

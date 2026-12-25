@@ -200,7 +200,7 @@ function AppearanceControls({ importOpen, setImportOpen, compact = false }: { im
             onSelectTheme={selectTheme}
           />
           <button type="button" className={CONTROL} aria-haspopup="dialog" onClick={() => setImportOpen(true)}>Import T3 / VS Code</button>
-          <ThemeImportDialog open={importOpen} onOpenChange={setImportOpen} existingIds={existingIds} onImport={(doc) => { installThemes([doc]); }} />
+          <ThemeImportDialog open={importOpen} onOpenChange={setImportOpen} installedThemes={settings.customThemes} onImport={(doc) => { installThemes([doc]); }} />
         </>
       )}
 
