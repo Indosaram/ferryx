@@ -1136,7 +1136,8 @@ async fn s12_no_reply_posts_nothing_on_slack_app_and_telegram() {
         use std::sync::Arc;
 
         use crate::chat::telegram::stub_tests::{calls_of, private, serve_stub, OWNER_ID, TOKEN};
-        use crate::chat::telegram::{parse_update, with_test_api, Engine, Handled, Telegram};
+        use crate::chat::owner_turn::Engine;
+        use crate::chat::telegram::{parse_update, with_test_api, Handled, Telegram};
         let pool = owner_pool().await;
         let (base, calls) = serve_stub(Vec::new()).await;
         let telegram = Telegram::new(
@@ -1319,8 +1320,9 @@ async fn s18_telegram_converses_with_the_owner_and_ignores_anyone_else() {
     use std::sync::Arc;
 
     use crate::chat::telegram::stub_tests::{calls_of, private, serve_stub, OWNER_ID, TOKEN};
+    use crate::chat::owner_turn::Engine;
     use crate::chat::telegram::{
-        parse_update, with_test_api, Engine, Handled, Telegram, TelegramWorkTools,
+        parse_update, with_test_api, Handled, Telegram, TelegramWorkTools,
     };
     let pool = owner_pool().await;
     let (base, calls) = serve_stub(Vec::new()).await;

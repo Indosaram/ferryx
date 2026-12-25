@@ -457,7 +457,7 @@ pub async fn apply_dispatch(
                 let handled = super::discord_supervisor::handle(
                     pool,
                     message,
-                    &super::telegram::Engine::Installed,
+                    &super::owner_turn::Engine::Installed,
                     true,
                 )
                 .await;

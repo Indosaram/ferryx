@@ -449,7 +449,7 @@ pub async fn resume_forever(
     loop {
         ticks.tick().await;
         if !crate::holder::is_holder_now()
-            || crate::chat::telegram::Engine::Installed.resolve().is_none()
+            || crate::chat::owner_turn::Engine::Installed.resolve().is_none()
         {
             continue;
         }

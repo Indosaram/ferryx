@@ -8,7 +8,9 @@ use serde_json::json;
 use sqlx::SqlitePool;
 
 use super::*;
+use crate::supervisor::app_work::QuestionAnswer;
 use crate::agent_control::{AgentOp, RecordingControl};
+use crate::chat::owner_turn::ENGINE_UNAVAILABLE_NOTICE;
 use crate::chat::router::{Outbound, ProfileRouter};
 use crate::supervisor::system_work::tests::{owner_pool, OWNER};
 
@@ -443,7 +445,7 @@ async fn a_reply_to_the_question_message_answers_that_question() {
         .await
         .unwrap();
     }
-    let answer = answered_question(&pool, OWNER, "908", "2", Some("q-msg-1")).await;
+    let answer = owner_turn::answered_question(&pool, OWNER, &owner_channel("908"), &session("908"), "2", Some("q-msg-1")).await;
     assert_eq!(
         answer,
         Some(QuestionAnswer::Named(
@@ -452,7 +454,7 @@ async fn a_reply_to_the_question_message_answers_that_question() {
     );
     // A reply to some other message, with a bare number, binds no question it cannot name.
     assert_eq!(
-        answered_question(&pool, OWNER, "908", "2", Some("other")).await,
+        owner_turn::answered_question(&pool, OWNER, &owner_channel("908"), &session("908"), "2", Some("other")).await,
         None
     );
 }

@@ -137,7 +137,7 @@ pub async fn try_handle(
     let storage_key = admitted.key.storage_key();
     let request = open_owner_request(pool, admitted, &routed.source_message_id, &owner_text).await;
     let session = reply_session(&admitted.channel, admitted.reply_thread.as_deref());
-    let lock = super::slack_turn::session_lock(&storage_key);
+    let lock = super::owner_turn::session_lock(&storage_key);
     let _turn = lock.lock().await;
     request.started().await;
     persist_session(pool, &admitted.key).await;
@@ -573,7 +573,7 @@ pub(crate) async fn run_dashboard(
         },
     )
     .await;
-    let lock = super::slack_turn::session_lock(&storage_key);
+    let lock = super::owner_turn::session_lock(&storage_key);
     let _turn = lock.lock().await;
     if !request.resumed() {
         if let Err(error) = super::transcript::record(pool, &storage_key, "user", text).await {
@@ -652,7 +652,7 @@ async fn dashboard_turn(
         super::slack_turn::outgoing_text(&answer)
     };
     Ok((
-        super::discord_supervisor::render_reply(&model, &outcomes),
+        super::owner_turn::render_reply(&model, &outcomes),
         silent,
     ))
 }

@@ -12,7 +12,8 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
 use crate::agent_control::RecordingControl;
-use crate::chat::telegram::{parse_update, Conversation, Engine, Telegram};
+use crate::chat::owner_turn::{Conversation, Engine};
+use crate::chat::telegram::{parse_update, Telegram};
 use crate::error::{HubError, Result as HubResult};
 use crate::meta::mhc_supervisor::tests::{all_capabilities, Harness, Script};
 use crate::meta::mhc_supervisor::{FleetSource, MhcSupervisor, SessionTools};

@@ -175,12 +175,25 @@ async fn a_telegram_question_is_the_chats_and_is_answered_there() {
     .unwrap();
     assert_eq!((adapter.as_str(), chat.as_str()), ("telegram", "4242"));
 
-    use crate::chat::telegram::answered_question;
+    let answered = |chat: &'static str, text: String| {
+        let pool = pool.clone();
+        async move {
+            crate::chat::owner_turn::answered_question(
+                &pool,
+                OWNER,
+                &crate::chat::telegram::owner_channel(chat),
+                &crate::chat::telegram::Telegram::session(chat),
+                &text,
+                None,
+            )
+            .await
+        }
+    };
     let transcript = crate::chat::telegram::Telegram::session("4242").storage_key();
     let named = Some(QuestionAnswer::Named(question_id.clone()));
     let bare = Some(QuestionAnswer::Bare(question_id.clone()));
     assert_eq!(
-        answered_question(&pool, OWNER, "4242", "2").await,
+        answered("4242", "2".to_owned()).await,
         None,
         "no reply asked it yet"
     );
@@ -192,17 +205,17 @@ async fn a_telegram_question_is_the_chats_and_is_answered_there() {
     crate::chat::transcript::record(&pool, &transcript, "user", "2")
         .await
         .unwrap();
-    assert_eq!(answered_question(&pool, OWNER, "4242", "2").await, bare);
+    assert_eq!(answered("4242", "2".to_owned()).await, bare);
     assert_eq!(
-        answered_question(&pool, OWNER, "4242", &format!("{question_id} 2")).await,
+        answered("4242", format!("{question_id} 2")).await,
         named
     );
     assert_eq!(
-        answered_question(&pool, OWNER, "4242", "fix the build").await,
+        answered("4242", "fix the build".to_owned()).await,
         None
     );
     assert_eq!(
-        answered_question(&pool, OWNER, "99", "2").await,
+        answered("99", "2".to_owned()).await,
         None,
         "another chat's question"
     );
@@ -240,12 +253,12 @@ async fn a_telegram_question_is_the_chats_and_is_answered_there() {
         .await
         .unwrap();
     assert_eq!(
-        answered_question(&pool, OWNER, "4242", "2").await,
+        answered("4242", "2".to_owned()).await,
         None,
         "a later reply asked nothing"
     );
     assert_eq!(
-        answered_question(&pool, OWNER, "4242", &format!("{question_id} 2")).await,
+        answered("4242", format!("{question_id} 2")).await,
         named
     );
 
@@ -255,7 +268,7 @@ async fn a_telegram_question_is_the_chats_and_is_answered_there() {
         "m-2",
         &format!("{question_id} 2"),
         None,
-        answered_question(&pool, OWNER, "4242", &format!("{question_id} 2")).await,
+        answered("4242", format!("{question_id} 2")).await,
     );
     let admitted = tools
         .handle(request(channel.scope(), Some(answer.token()), submit()))

@@ -110,7 +110,7 @@ async fn an_unanswered_owner_message_gets_a_holding_line_at_60s() {
 async fn a_queued_message_behind_a_running_turn_still_gets_its_60s_line() {
     let pool = memory_pool_long_timeout().await;
     let key = "slack|C_OBL_QUEUED|T_OBL_QUEUED";
-    let lock = crate::chat::slack_turn::session_lock(key);
+    let lock = crate::chat::owner_turn::session_lock(key);
     let holding_turn = lock.lock().await;
     // The queued message opens its obligation before it waits on the lock, exactly as
     // `try_handle` does.
