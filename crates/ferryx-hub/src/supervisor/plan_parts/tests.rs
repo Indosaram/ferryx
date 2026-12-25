@@ -279,6 +279,42 @@ async fn parts_wait_for_their_dependencies_and_the_parent_for_all_after_a_restar
 }
 
 #[tokio::test]
+async fn a_part_settles_without_the_objection_window_of_its_parent() {
+    use crate::lanes::settle::{claim_done, ClaimRequest, SettleTarget, OBJECTION_WINDOW_SECS};
+    let pool = owner_pool().await;
+    let rt = SupervisorRuntime::of_test_thread();
+    let parent = admitted(plan(&pool, &rt, "m-1", &[part("a", &[])]).await.unwrap());
+    let child = parts_of(&pool, &parent.receipt.goal_id).await.unwrap()[0]
+        .goal_id
+        .clone();
+    let now = chrono::Utc::now();
+    for (goal_id, window) in [
+        (child, 0),
+        (parent.receipt.goal_id.clone(), OBJECTION_WINDOW_SECS),
+    ] {
+        let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
+        crate::lanes::state::transition(
+            &pool,
+            &goal.lane_key,
+            crate::lanes::state::LaneStatus::Working,
+            None,
+        )
+        .await
+        .unwrap();
+        let request = ClaimRequest {
+            target: SettleTarget {
+                key: &goal.lane_key,
+                cwd: "/tmp",
+            },
+            evidence: "done",
+            advisory: None,
+        };
+        let claim = claim_done(&pool, &rt, request, now).await.unwrap();
+        assert_eq!((claim.close_at - now).num_seconds(), window);
+    }
+}
+
+#[tokio::test]
 async fn cancelling_a_parent_cancels_its_parts() {
     let pool = owner_pool().await;
     let rt = SupervisorRuntime::of_test_thread();

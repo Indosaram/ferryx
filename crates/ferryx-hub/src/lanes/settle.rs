@@ -137,7 +137,17 @@ pub async fn claim_done(
             announced: false,
         });
     }
-    let close_at = now + chrono::Duration::seconds(OBJECTION_WINDOW_SECS);
+    // One part of a split command has nobody to object: its parent checks the combined result and
+    // has its own window, so the parts after it must not wait for this one.
+    let part: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_goal_parts p
+           JOIN supervisor_goals g ON g.goal_id = p.child_goal_id WHERE g.lane_key = ?)",
+    )
+    .bind(key)
+    .fetch_one(pool)
+    .await?;
+    let window = if part { 0 } else { OBJECTION_WINDOW_SECS };
+    let close_at = now + chrono::Duration::seconds(window);
     let stamp = now.to_rfc3339();
     sqlx::query(
         "UPDATE lanes SET claim_evidence = ?, claim_at = ?, claim_objection_until = ?,
