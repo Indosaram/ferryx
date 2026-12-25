@@ -288,7 +288,7 @@ struct Attempt<'a> {
 
 /// One core call, recorded once in `supervisor_model_calls` however it ends: a call dropped
 /// before it ended was cancelled.
-pub(super) struct CallLog {
+pub(crate) struct CallLog {
     pool: SqlitePool,
     runtime: Arc<SupervisorRuntime>,
     call: Option<ModelCall>,
@@ -300,7 +300,7 @@ pub(super) struct CallLog {
 }
 
 impl CallLog {
-    pub(super) fn ran_on(&mut self, choice: &CoreChoice) {
+    pub(crate) fn ran_on(&mut self, choice: &CoreChoice) {
         self.harness.clone_from(&choice.harness);
         if let Some(call) = self.call.as_mut() {
             call.provider = Some(choice.harness.clone());
@@ -309,7 +309,7 @@ impl CallLog {
     }
 
     /// A harness reports a run's usage so far, so the largest report is its usage.
-    pub(super) fn used(&mut self, tokens: u64) {
+    pub(crate) fn used(&mut self, tokens: u64) {
         if let Some(call) = self.call.as_mut() {
             call.usage.total = call.usage.total.max(Some(tokens));
         }
@@ -331,7 +331,7 @@ impl CallLog {
         Some(call)
     }
 
-    pub(super) async fn end(mut self, outcome: &str) {
+    pub(crate) async fn end(mut self, outcome: &str) {
         if let Some(call) = self.taken(outcome) {
             write_call(&self.pool, &self.runtime, &call).await;
         }
@@ -479,7 +479,7 @@ impl AgentCore {
         self.runtime.clone()
     }
 
-    pub(super) fn call_log(&self, role: &str, prompt: &str) -> CallLog {
+    pub(crate) fn call_log(&self, role: &str, prompt: &str) -> CallLog {
         CallLog {
             pool: self.pool.clone(),
             runtime: self.runtime.clone(),
@@ -637,6 +637,39 @@ impl AgentCore {
         Ok(())
     }
 
+    /// The guard every run passes before it starts, on any harness: `Err(why)` when a stop, a
+    /// limit or a fence holds it, else the model its goal's lane is pinned to, if any.
+    pub(crate) async fn guarded(
+        &self,
+        harness: &str,
+    ) -> Result<std::result::Result<Option<String>, String>> {
+        let goal = current_goal();
+        let goal = goal.as_deref();
+        if let Some(why) = crate::spend_guard::hold(&self.pool, harness, goal).await? {
+            return Ok(Err(why));
+        }
+        // Only a goal has a lane, so only then are the harness's models asked for.
+        let listed = match goal {
+            Some(_) => self.host.models(harness).await,
+            None => Vec::new(),
+        };
+        crate::spend_guard::model_for(&self.pool, goal, harness, &listed).await
+    }
+
+    /// Reads a failed run on `harness` for a spend signal.
+    pub(crate) async fn observe_failed(&self, harness: &str, message: &str) {
+        let goal = current_goal();
+        let observed =
+            crate::spend_guard::observe_failure(&self.pool, harness, goal.as_deref(), message);
+        if let Err(error) = observed.await {
+            tracing::warn!(%error, "a failed run was not read for a spend signal");
+        }
+    }
+
+    pub(crate) fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
     /// `choice` as it may start: nothing stops, limits or fences it, and it names the model its
     /// goal's lane is pinned to. A call that may not start is not recorded as a model call.
     async fn admit(
@@ -644,24 +677,7 @@ impl AgentCore {
         choice: &CoreChoice,
         log: &mut CallLog,
     ) -> std::result::Result<CoreChoice, Failure> {
-        let goal = current_goal();
-        let goal = goal.as_deref();
-        let held = crate::spend_guard::hold(&self.pool, &choice.harness, goal)
-            .await
-            .map_err(Failure::before)?;
-        let pinned = match held {
-            Some(reason) => Err(reason),
-            None => {
-                // Only a goal has a lane, so only then are the harness's models asked for.
-                let listed = match goal {
-                    Some(_) => self.host.models(&choice.harness).await,
-                    None => Vec::new(),
-                };
-                crate::spend_guard::model_for(&self.pool, goal, &choice.harness, &listed)
-                    .await
-                    .map_err(Failure::before)?
-            }
-        };
+        let pinned = self.guarded(&choice.harness).await.map_err(Failure::before)?;
         match pinned {
             Ok(model) => Ok(CoreChoice {
                 harness: choice.harness.clone(),
@@ -962,16 +978,7 @@ impl AgentCore {
                 }
                 RunEvent::Ended(RunEnd::Succeeded { response }) => break Ok(response),
                 RunEvent::Ended(RunEnd::Failed { code, message }) => {
-                    let goal = current_goal();
-                    let observed = crate::spend_guard::observe_failure(
-                        &self.pool,
-                        &log.harness,
-                        goal.as_deref(),
-                        &message,
-                    );
-                    if let Err(error) = observed.await {
-                        tracing::warn!(%error, "a failed turn was not read for a spend signal");
-                    }
+                    self.observe_failed(&log.harness, &message).await;
                     break Err(Failure::before(format!("{code}: {message}")))
                 }
                 RunEvent::Ended(RunEnd::Stopped) => {

@@ -19,12 +19,17 @@ use crate::harness::{tool_args, unattended_preset, Unattendee};
 
 /// Leads the error of a job that cannot run with the rights it is allowed.
 pub const JOB_REFUSED: &str = "job refused: ";
+/// Leads the error of a job that a stop, a limit or a fence kept from running this time.
+pub const JOB_HELD: &str = "job held: ";
+/// `TurnOutcome::turn_id` of a guest turn that did not run: its text only says so.
+pub const HELD_TURN: &str = "held";
 /// Cron turns use a tighter whole-turn ceiling (default 600s).
 pub const CRON_TURN_TOTAL_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// How a restricted turn may run on this hub now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
+    who: Unattendee,
     harness: String,
     preset: &'static str,
     args: Vec<String>,
@@ -44,6 +49,7 @@ pub async fn plan(core: &AgentCore, who: Unattendee, toolsets: &[String]) -> Res
     let preset = unattended_preset(&harness, who).map_err(HubError::message)?;
     let args = tool_args(&harness, toolsets).map_err(HubError::message)?;
     Ok(Plan {
+        who,
         harness,
         preset,
         args,
@@ -72,6 +78,10 @@ pub struct RestrictedTurn {
 /// Runs `turn` as `plan` allows. The outcome's thread is empty when the harness cannot
 /// continue one.
 pub async fn run(core: &AgentCore, plan: &Plan, turn: RestrictedTurn) -> Result<TurnOutcome> {
+    let pinned = match core.guarded(&plan.harness).await? {
+        Ok(model) => model,
+        Err(why) => return held(core, plan, &turn, why).await,
+    };
     let host = core.host();
     let resumable = host
         .listing()
@@ -81,7 +91,7 @@ pub async fn run(core: &AgentCore, plan: &Plan, turn: RestrictedTurn) -> Result<
     let choice = core
         .chosen(&CoreChoice {
             harness: plan.harness.clone(),
-            model: turn.model.clone(),
+            model: pinned.or_else(|| turn.model.clone()),
         })
         .await;
     let mut log = core.call_log(
@@ -125,7 +135,11 @@ pub async fn run(core: &AgentCore, plan: &Plan, turn: RestrictedTurn) -> Result<
                 Ok(receiver) => receiver,
                 Err(error) => {
                     log.end("failed").await;
-                    return Err(error);
+                    core.observe_failed(&plan.harness, &error.to_string()).await;
+                    return match core.guarded(&plan.harness).await? {
+                        Err(why) => held(core, plan, &turn, why).await,
+                        Ok(_) => Err(error),
+                    };
                 }
             }
         }
@@ -139,6 +153,8 @@ pub async fn run(core: &AgentCore, plan: &Plan, turn: RestrictedTurn) -> Result<
     let mut delivered = 0;
     let mut tool_calls = 0;
     let mut refused: Vec<String> = Vec::new();
+    // The harness asked to spend: the turn ends and nobody is shown the offer.
+    let mut offered = None;
     let failure = loop {
         let stop = async {
             match cancel.as_mut() {
@@ -184,9 +200,23 @@ pub async fn run(core: &AgentCore, plan: &Plan, turn: RestrictedTurn) -> Result<
                     refused.push(name);
                 }
             }
-            RunEvent::NeedsAnswer { prompt, .. } => {
+            RunEvent::NeedsAnswer { request_id, prompt } => {
                 // Nobody here may approve or answer: the turn ends and names what it asked.
                 interrupt(core, &thread).await;
+                let offer = crate::spend_guard::observe_question(
+                    &core.pool,
+                    &plan.harness,
+                    &request_id,
+                    &prompt,
+                );
+                match offer.await {
+                    Ok(None) => {}
+                    Ok(Some(refusal)) => {
+                        offered = Some(refusal);
+                        break Some(("failed", refusal.message().to_owned()));
+                    }
+                    Err(error) => break Some(("failed", error.to_string())),
+                }
                 refused.push(core_agent::question_text(&prompt));
                 response = std::mem::take(&mut said);
                 break None;
@@ -208,6 +238,7 @@ pub async fn run(core: &AgentCore, plan: &Plan, turn: RestrictedTurn) -> Result<
                 break None;
             }
             RunEvent::Ended(RunEnd::Failed { code, message }) => {
+                core.observe_failed(&plan.harness, &message).await;
                 let error = format!("{code}: {message}");
                 break Some((
                     if code == TURN_TIMED_OUT { "timeout" } else { "failed" },
@@ -230,7 +261,16 @@ pub async fn run(core: &AgentCore, plan: &Plan, turn: RestrictedTurn) -> Result<
             tracing::warn!(%error, thread, "a finished restricted thread was not closed");
         }
     }
-    if let Some((_, error)) = failure {
+    if let Some((outcome, error)) = failure {
+        if let Some(refusal) = offered {
+            return held(core, plan, &turn, refusal.message().to_owned()).await;
+        }
+        // A failure that left the harness held is the owner's to read, not the guest's.
+        if outcome == "failed" {
+            if let Err(why) = core.guarded(&plan.harness).await? {
+                return held(core, plan, &turn, why).await;
+            }
+        }
         return Err(HubError::message(error));
     }
     if !refused.is_empty() {
@@ -245,6 +285,34 @@ pub async fn run(core: &AgentCore, plan: &Plan, turn: RestrictedTurn) -> Result<
         approvals_denied: u32::try_from(refused.len()).unwrap_or(u32::MAX),
         messages_delivered: delivered,
         tool_calls,
+    })
+}
+
+/// A turn that may not run. A job's error carries the reason for the scheduler to report; a guest
+/// only learns that the bot cannot answer now, and the owner is told why.
+async fn held(
+    core: &AgentCore,
+    plan: &Plan,
+    turn: &RestrictedTurn,
+    why: String,
+) -> Result<TurnOutcome> {
+    if plan.who == Unattendee::Job {
+        return Err(HubError::message(format!("{JOB_HELD}{why}")));
+    }
+    crate::spend_guard::tell_held(&core.pool, &plan.harness, None, &why).await?;
+    let text = match turn.language {
+        OwnerLanguage::Korean => "지금은 답변할 수 없어요.",
+        OwnerLanguage::English => "I cannot answer right now.",
+    };
+    Ok(TurnOutcome {
+        thread_id: turn.thread.clone().unwrap_or_default(),
+        resumed: turn.thread.is_some(),
+        turn_id: HELD_TURN.to_owned(),
+        text: text.to_owned(),
+        approvals_allowed: 0,
+        approvals_denied: 0,
+        messages_delivered: 0,
+        tool_calls: 0,
     })
 }
 
@@ -429,6 +497,47 @@ mod tests {
         let error = run_job(&core, "do it", None, &[]).await.unwrap_err();
         assert!(error.to_string().starts_with(JOB_REFUSED));
         assert!(host.runs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_guest_over_the_limit_is_not_run_and_only_the_owner_learns_why() {
+        use crate::supervisor::usage_limits::{set_limit, Scope};
+        let pool = crate::storage::memory().await.unwrap();
+        let (core, host, _data) = core_on(&pool, "omo-compatible").await;
+        set_limit(&pool, Scope::Day, Some(0)).await.unwrap();
+        let plan = plan(&core, Unattendee::Guest, &[]).await.unwrap();
+        let outcome = run(&core, &plan, turn("hello")).await.unwrap();
+        assert!(host.runs().is_empty());
+        assert_eq!(outcome.turn_id, HELD_TURN);
+        assert_eq!(outcome.text, "I cannot answer right now.");
+        let notice: String = sqlx::query_scalar(
+            "SELECT value FROM hub_meta WHERE key LIKE 'spend_notice:held:%'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(notice.contains("usage limit"), "{notice}");
+    }
+
+    #[tokio::test]
+    async fn a_job_over_the_limit_is_not_run_and_is_reported_once() {
+        use crate::supervisor::usage_limits::{set_limit, Scope};
+        let pool = crate::storage::memory().await.unwrap();
+        let (core, host, _data) = core_on(&pool, "omo-compatible").await;
+        set_limit(&pool, Scope::Day, Some(0)).await.unwrap();
+        let error = run_job(&core, "do it", None, &[]).await.unwrap_err().to_string();
+        assert!(host.runs().is_empty());
+        assert!(error.starts_with(JOB_HELD) && error.contains("usage limit"), "{error}");
+        for _ in 0..2 {
+            crate::spend_guard::tell_job_held(&pool, "digest", &error).await.unwrap();
+        }
+        let notices: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM hub_meta WHERE key LIKE 'spend_notice:held-job:digest:%'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(notices, 1);
     }
 
     #[test]

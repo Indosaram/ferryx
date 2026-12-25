@@ -839,6 +839,24 @@ pub async fn tell_held(
     .await
 }
 
+/// Tells the owner why scheduled job `job_id` did not run, once a day however often it is due. A
+/// stop the owner asked for is not reported back.
+pub async fn tell_job_held(pool: &SqlitePool, job_id: &str, why: &str) -> Result<()> {
+    if crate::supervisor::owner_commands::is_stopped(pool).await? {
+        return Ok(());
+    }
+    let day = chrono::Utc::now().date_naive();
+    tell_owner(
+        pool,
+        &format!("held-job:{job_id}:{day}"),
+        &crate::locale::text(
+            &format!("예약 작업 {job_id}을 실행하지 않았습니다: {why}"),
+            &format!("Scheduled job {job_id} did not run: {why}"),
+        ),
+    )
+    .await
+}
+
 /// Sends the lines not yet sent. Returns how many.
 pub async fn send_notices(pool: &SqlitePool, owner_session: &str) -> Result<usize> {
     let waiting: Vec<(String, String)> =

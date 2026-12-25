@@ -1335,7 +1335,8 @@ pub async fn run_session_turn(
     let Ok(outcome) = result else {
         return None;
     };
-    if let Some(briefings) = &briefings {
+    // A turn that was held never read the briefings; they wait for the next one.
+    if let Some(briefings) = briefings.as_ref().filter(|_| outcome.turn_id != restricted::HELD_TURN) {
         if let Err(error) =
             crate::mirror::mark_cron_briefings_injected(pool, &briefings.message_ids).await
         {

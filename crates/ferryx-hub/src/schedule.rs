@@ -2435,6 +2435,14 @@ pub async fn finish_run(
     occurrence: Option<&str>,
 ) -> Result<bool> {
     let now = Utc::now();
+    // A run that a stop, a limit or a fence kept from starting is skipped, not failed: it never
+    // counts toward the breaker.
+    if let Some(why) = error.filter(|error| error.starts_with(crate::supervisor::restricted::JOB_HELD))
+    {
+        crate::spend_guard::tell_job_held(pool, job_id, why).await?;
+        settle_busy_skipped_run(pool, job_id, run_id, why, now).await?;
+        return Ok(false);
+    }
     let status = if ok { "succeeded" } else { "failed" };
     let changed = sqlx::query(
         "UPDATE cron_runs SET status = ?, finished_at = ?, error = ?, output = ? WHERE id = ? AND job_id = ? AND status = 'running'",
@@ -3214,6 +3222,12 @@ pub(crate) async fn note_run_health(
         }
         _ => None,
     };
+    // A held run is not an outage of the job (a run-now reaches here; `finish_run` skips it).
+    if let Some(("failed", detail)) = &problem {
+        if detail.starts_with(crate::supervisor::restricted::JOB_HELD) {
+            return crate::spend_guard::tell_job_held(pool, job_id, detail).await;
+        }
+    }
     // A job refused for lack of a proven limit cannot be remediated: the owner is told once,
     // and again only after a clean run or a changed reason. `payload` is the job before this run.
     if let Some(("failed", detail)) = &problem {

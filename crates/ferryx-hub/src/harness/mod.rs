@@ -1191,6 +1191,7 @@ pub async fn execute_turn_with_control(
         kind => {
             let core = core_agent::installed().ok_or_else(core_stopped)?;
             let turn = host_turn::HostTurn {
+                core: &core,
                 host: core.host(),
                 cwd: core.cwd(),
                 idle: host_turn::ANSWER_IDLE,
