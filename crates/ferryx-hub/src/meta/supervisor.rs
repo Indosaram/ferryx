@@ -37,15 +37,21 @@ fn exe_file(name: &str) -> String {
 /// tauri-build), or a staged daemon generation (`<key>/mhc`, which is `../../../mhc` from a macOS
 /// staged bundle executable).
 pub fn bundled_mhc_dir_near(executable: &Path) -> Option<PathBuf> {
+    resource_dirs_near(executable, BUNDLED_MHC_DIR)?
+        .into_iter()
+        .find(|dir| bundled_mhc_in(dir).is_some())
+}
+
+/// Where the bundled resource dir `name` can sit relative to `executable`, in the layouts listed
+/// on [`bundled_mhc_dir_near`].
+pub(crate) fn resource_dirs_near(executable: &Path, name: &str) -> Option<[PathBuf; 4]> {
     let exe_dir = executable.parent()?;
-    [
-        exe_dir.join(BUNDLED_MHC_DIR),
-        exe_dir.join("../Resources").join(BUNDLED_MHC_DIR),
-        exe_dir.join("../lib/Ferryx").join(BUNDLED_MHC_DIR),
-        exe_dir.join("../../..").join(BUNDLED_MHC_DIR),
-    ]
-    .into_iter()
-    .find(|dir| bundled_mhc_in(dir).is_some())
+    Some([
+        exe_dir.join(name),
+        exe_dir.join("../Resources").join(name),
+        exe_dir.join("../lib/Ferryx").join(name),
+        exe_dir.join("../../..").join(name),
+    ])
 }
 
 /// `<dir>/<host triple>/mhc/mhc[.exe]` when it exists. The release's `mhc` binary is run directly

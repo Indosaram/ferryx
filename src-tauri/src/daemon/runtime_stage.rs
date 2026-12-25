@@ -20,7 +20,8 @@
 //! - Windows: `<root>\\<key>\\ferryx-daemon.exe`.
 //!
 //! Next to the executable, every generation also carries a copy of the app's bundled mhc payload
-//! (`<key>/mhc/<triple>`), so the staged daemon never reaches back into the app install for it.
+//! (`<key>/mhc/<triple>`) and of its Bun and fap-drivers (`<key>/fap/<triple>`), so the staged
+//! daemon never reaches back into the app install for them.
 
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
@@ -382,6 +383,20 @@ pub fn stage_runtime(root: &Path, source_exe: &Path) -> Result<StagedRuntime, Ru
             tracing::info!(source = %source_exe.display(), "No bundled mhc next to the daemon source; hub turns use mhc on PATH");
         }
     }
+    let bundled_fap = std::env::current_exe()
+        .ok()
+        .and_then(|exe| ferryx_hub::supervisor::fap_assets::bundled_fap_dir_near(&exe))
+        .or_else(|| ferryx_hub::supervisor::fap_assets::bundled_fap_dir_near(source_exe));
+    match bundled_fap {
+        Some(fap) => {
+            if let Err(error) = ensure_bundled_fap(&generation, &fap) {
+                tracing::warn!(%error, generation = %staged.key, "Could not stage the bundled Bun and fap-drivers; agent runs from this daemon are unavailable once the app is replaced");
+            }
+        }
+        None => {
+            tracing::info!(source = %source_exe.display(), "No bundled Bun and fap-drivers next to the daemon source");
+        }
+    }
     #[cfg(feature = "remote-desktop")]
     stage_ffmpeg(&generation, source_exe, &staged.key);
     Ok(staged)
@@ -601,10 +616,36 @@ pub fn ensure_ffmpeg(
 /// generation shares a volume with the install (the payload is ~300 MB) and copied otherwise.
 /// The copy lands complete (temp dir, then rename) and an existing one is never overwritten.
 pub fn ensure_bundled_mhc(generation: &Path, mhc: &Path) -> Result<(), RuntimeStageError> {
+    ensure_bundled_payload(
+        generation,
+        mhc,
+        ferryx_hub::meta::supervisor::BUNDLED_MHC_DIR,
+        |dir| ferryx_hub::meta::supervisor::bundled_mhc_in(dir).is_some(),
+    )
+}
+
+/// [`ensure_bundled_mhc`] for the bundled Bun and fap-drivers (`<generation>/fap/<host triple>`).
+pub fn ensure_bundled_fap(generation: &Path, fap: &Path) -> Result<(), RuntimeStageError> {
+    ensure_bundled_payload(
+        generation,
+        fap,
+        ferryx_hub::supervisor::fap_assets::BUNDLED_FAP_DIR,
+        |dir| ferryx_hub::supervisor::fap_assets::fap_assets_in(dir).is_some(),
+    )
+}
+
+/// Stages `<payload>/<host triple>` as `<generation>/<name>/<host triple>`; `present` says whether
+/// a payload dir already holds a whole runtime.
+fn ensure_bundled_payload(
+    generation: &Path,
+    payload: &Path,
+    name: &str,
+    present: fn(&Path) -> bool,
+) -> Result<(), RuntimeStageError> {
     let triple = ferryx_hub::meta::supervisor::host_triple();
-    let parent = generation.join(ferryx_hub::meta::supervisor::BUNDLED_MHC_DIR);
+    let parent = generation.join(name);
     let destination = parent.join(triple);
-    if ferryx_hub::meta::supervisor::bundled_mhc_in(&parent).is_some() {
+    if present(&parent) {
         return Ok(());
     }
     fs::create_dir_all(&parent).map_err(io_error(format!("create {}", parent.display())))?;
@@ -614,12 +655,12 @@ pub fn ensure_bundled_mhc(generation: &Path, mhc: &Path) -> Result<(), RuntimeSt
         std::process::id(),
         NEXT_TMP.fetch_add(1, Ordering::Relaxed)
     ));
-    let result = link_or_copy_tree(&mhc.join(triple), &tmp)
+    let result = link_or_copy_tree(&payload.join(triple), &tmp)
         .and_then(|()| sync_dir(&tmp).map_err(io_error(format!("sync {}", tmp.display()))))
         .and_then(|()| match fs::rename(&tmp, &destination) {
             Ok(()) => sync_dir(&parent).map_err(io_error(format!("sync {}", parent.display()))),
             // Another stager won the rename.
-            Err(_) if ferryx_hub::meta::supervisor::bundled_mhc_in(&parent).is_some() => Ok(()),
+            Err(_) if present(&parent) => Ok(()),
             Err(error) => Err(io_error(format!(
                 "rename {} to {}",
                 tmp.display(),
