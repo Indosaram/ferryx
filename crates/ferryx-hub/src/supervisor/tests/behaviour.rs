@@ -786,6 +786,10 @@ mod slack {
     struct FollowsUp {
         tools: SlackWorkTools,
         turns: AtomicUsize,
+        /// The one requirement of the work it submits.
+        requirement: &'static str,
+        /// Its first turn dies before it does anything.
+        first_turn_fails: bool,
     }
 
     #[async_trait]
@@ -797,6 +801,9 @@ mod slack {
             message: &str,
         ) -> Result<String, String> {
             let n = self.turns.fetch_add(1, Ordering::SeqCst);
+            if n == 0 && self.first_turn_fails {
+                return Err("ENGINE_CLOSED".into());
+            }
             let request = |call: WorkToolCall| WorkToolRequest {
                 engine_corrects: true,
                 request_id: format!("req-{n}"),
@@ -806,9 +813,7 @@ mod slack {
             };
             let submit = WorkToolCall::Submit {
                 title: "Write result.txt".into(),
-                requirements: vec![
-                    "result.txt contains READY | check: command [\"cargo\",\"test\"]".into(),
-                ],
+                requirements: vec![self.requirement.into()],
                 worker: WorkerPreference::Any,
                 project: None,
                 cwd: None,
@@ -856,6 +861,8 @@ mod slack {
                 crate::supervisor::SupervisorRuntime::of_test_thread(),
             ),
             turns: AtomicUsize::new(0),
+            requirement: "result.txt contains READY | check: command [\"cargo\",\"test\"]",
+            first_turn_fails: false,
         });
         let conversation: Arc<dyn SupervisorConversation> = engine.clone();
         let root = mention(
@@ -908,6 +915,114 @@ mod slack {
                 .iter()
                 .all(|reply| reply["thread_ts"] == "8011.000001"),
             "{replies:?}"
+        );
+    }
+
+    /// The whole way of one owner message: its first turn dies, so he is told and the request
+    /// stays open; the turn runs again, hands the work to a worker and answers; the worker's
+    /// result is checked; and the finished goal is reported in the thread he wrote in.
+    #[tokio::test]
+    async fn s21_an_owner_message_ends_in_a_report_though_its_first_turn_died() {
+        use super::super::completion::{
+            close_claims, completion_scheduler, dispatcher, epoch, idle_control, settle,
+            use_clean_repo, ScriptedModel, ASSESS_COMPLETE, CONVERGED, PANE,
+        };
+        use crate::supervisor::obligations::{take_due, Resume};
+
+        async fn open(pool: &SqlitePool) -> Vec<(String, Option<String>)> {
+            sqlx::query_as(
+                "SELECT turn_status, last_error FROM owner_answer_obligations
+                  WHERE answered_at IS NULL",
+            )
+            .fetch_all(pool)
+            .await
+            .unwrap()
+        }
+
+        let pool = slack_pool().await;
+        let config = config();
+        let engine = Arc::new(FollowsUp {
+            tools: SlackWorkTools::new(
+                pool.clone(),
+                crate::supervisor::SupervisorRuntime::of_test_thread(),
+            ),
+            turns: AtomicUsize::new(0),
+            requirement: r#"result.txt contains READY | check: command ["sh","verify.sh"]"#,
+            first_turn_fails: true,
+        });
+        let conversation: Arc<dyn SupervisorConversation> = engine.clone();
+        let message = mention(
+            "CBHV21",
+            "8021.000001",
+            "Create result.txt containing READY. Run the verifier.",
+        );
+        let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
+        with_test_api(base, "xoxb-test".into(), async {
+            TEST_CONVERSATION
+                .scope(conversation, async {
+                    let admitted = admit(&config, &message, "UBOT", false).expect("owner mention");
+                    assert!(handle(&config, &pool, admitted).await);
+                    assert_eq!(open(&pool).await.len(), 1, "a failure is not an answer");
+                    let due = take_due(&pool, Utc::now() + Duration::minutes(2))
+                        .await
+                        .unwrap()
+                        .pop()
+                        .expect("the turn runs again");
+                    let Resume::Slack(admitted) = due.resume.clone() else {
+                        panic!("a Slack request");
+                    };
+                    crate::chat::slack_turn::run_admitted_turn(&config, &pool, *admitted).await;
+                    assert_eq!(open(&pool).await, [], "answered");
+                })
+                .await;
+
+            let (goal, lane): (String, String) =
+                sqlx::query_as("SELECT goal_id, lane_key FROM supervisor_goals")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            let control = idle_control();
+            dispatcher(&pool, control.clone(), PANE).drain().await;
+            let _repo = use_clean_repo(&pool, &lane, "READY").await;
+            settle(&pool, PANE, 1_000).await;
+            let model = ScriptedModel::new(&[ASSESS_COMPLETE, CONVERGED]);
+            completion_scheduler(&pool, model, control)
+                .tick(epoch())
+                .await
+                .unwrap();
+            let settled = close_claims(&pool).await;
+            assert!(
+                settled.iter().all(|settlement| settlement.passed()),
+                "{settled:?}"
+            );
+            let goal = crate::supervisor::goal_of(&pool, &goal)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(goal.run_state, RunState::Completed, "{goal:?}");
+            crate::chat::reply::flush_pending(&pool).await.unwrap();
+        })
+        .await;
+        assert_eq!(engine.turns.load(Ordering::SeqCst), 2);
+        let posts = posted(&calls);
+        assert!(
+            posts.iter().all(|post| post["thread_ts"] == "8021.000001"),
+            "{posts:?}"
+        );
+        let texts: Vec<&str> = posts
+            .iter()
+            .map(|post| post["text"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(texts.len(), 3, "failure, answer, report: {texts:?}");
+        assert!(texts[1].contains("On it."), "{texts:?}");
+        assert!(texts[2].contains("Write result.txt"), "{texts:?}");
+        assert_eq!(
+            count(
+                &pool,
+                "SELECT COUNT(*) FROM chat_outbox WHERE delivered_at IS NULL"
+            )
+            .await,
+            0
         );
     }
 

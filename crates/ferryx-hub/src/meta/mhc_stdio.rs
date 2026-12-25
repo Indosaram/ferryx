@@ -7,18 +7,18 @@
 //! Malformed or oversized lines from the engine are counted and skipped; they never end the
 //! transport or reach a caller.
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use super::mhc_supervisor::pending::PendingTurn;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, watch};
 
 struct Outbound {
     text: String,
-    pending: Option<Arc<PendingTurn>>,
+    /// Set just before the first byte of the line is written.
+    written: Option<Arc<AtomicBool>>,
     delivered: oneshot::Sender<()>,
 }
 
@@ -140,7 +140,7 @@ impl Shared {
             sender
                 .send(Outbound {
                     text: line,
-                    pending: None,
+                    written: None,
                     delivered: oneshot::channel().0,
                 })
                 .is_ok()
@@ -298,11 +298,8 @@ impl StdioClient {
                     _ = gone.wait_for(Option::is_some) => return,
                     line = lines.recv() => match line { Some(line) => line, None => break },
                 };
-                if let Some(pending) = &line.pending {
-                    if let Err(error) = pending.before_write().await {
-                        writer_shared.mark_gone(&format!("pending prompt receipt failed: {error}"));
-                        return;
-                    }
+                if let Some(flag) = &line.written {
+                    flag.store(true, Ordering::SeqCst);
                 }
                 let written = tokio::select! {
                     biased;
@@ -412,7 +409,7 @@ impl StdioClient {
     fn send_tracked(
         &self,
         command: &Value,
-        pending: Option<Arc<PendingTurn>>,
+        written: Option<Arc<AtomicBool>>,
     ) -> Result<oneshot::Receiver<()>, RequestError> {
         let (delivered, receiver) = oneshot::channel();
         if self.is_gone() {
@@ -425,7 +422,7 @@ impl StdioClient {
             Some(sender) => sender
                 .send(Outbound {
                     text: line,
-                    pending,
+                    written,
                     delivered,
                 })
                 .map_err(|_| self.gone_error())?,
@@ -460,7 +457,7 @@ impl StdioClient {
         &self,
         command: Value,
         deadline: Duration,
-        pending: Option<Arc<PendingTurn>>,
+        written: Option<Arc<AtomicBool>>,
     ) -> Result<(Value, u64), RequestError> {
         let mut command = command;
         let id = format!("fx-{}", self.next_id.fetch_add(1, Ordering::Relaxed) + 1);
@@ -478,7 +475,7 @@ impl StdioClient {
             };
             routes.pending.insert(id.clone(), sender);
         }
-        let delivered = match self.send_tracked(&command, pending) {
+        let delivered = match self.send_tracked(&command, written) {
             Ok(delivered) => delivered,
             Err(error) => {
                 self.forget_pending(&id);

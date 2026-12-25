@@ -1,0 +1,498 @@
+//! How an owner request ends, the same on every surface.
+//!
+//! A request is answered by an answer that reached the owner or by a silence the supervisor
+//! chose, by nothing else. Its answer is a `chat_outbox` row linked to the request, and the
+//! delivery of that row is what closes it (the triggers of migration 0940), whoever posts the
+//! row and however much later. A failed turn tells the owner once and runs again by itself; a
+//! turn cut off by a crash, a restart or a dropped connection runs again the same way.
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sqlx::SqlitePool;
+
+use super::{Continuation, OwnerLanguage, STOPPED, UNANSWERED};
+use crate::chat::reply::{self, PostedMessage};
+use crate::chat::session::SessionKey;
+use crate::error::Result;
+use crate::storage::WriteTx as _;
+
+/// Status of a request whose answer is queued: its delivery settles it.
+const ANSWERING: &str = "answering";
+/// Status of a request whose turn failed; `retry_at` says when it runs again, if it does.
+pub const FAILED: &str = "failed";
+/// Status of a request the owner was told to send another way: nobody continues it.
+pub const REFUSED: &str = "refused";
+
+/// Waits before a failed turn runs again. After the last one the owner is asked to resend.
+const RETRY_MINUTES: [i64; 5] = [1, 5, 15, 30, 60];
+/// How old a request may be and still run again.
+const RETRY_WINDOW_HOURS: i64 = 24;
+/// How long a claimed request waits for its turn to register before another pass takes it.
+const CLAIM_MINUTES: i64 = 2;
+const RESUME_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// How one owner turn ended.
+#[derive(Debug, Clone, Copy)]
+pub enum TurnEnd<'a> {
+    /// What the owner reads as the answer.
+    Answer(&'a str),
+    /// The supervisor chose to say nothing.
+    Silence,
+    /// Nothing to post and no chosen silence: the lead continues.
+    Nothing,
+    /// The turn failed: `error` is recorded, `notice` is what the owner reads.
+    Failed { error: &'a str, notice: &'a str },
+    /// The hub cannot take this message as sent; the notice tells the owner what to do.
+    Refused(&'a str),
+    /// The owner stopped it.
+    Stopped,
+}
+
+/// What a surface needs to run a request's turn again.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Resume {
+    #[cfg(feature = "hub-slack")]
+    Slack(Box<crate::chat::slack_turn::Admitted>),
+    #[cfg(feature = "hub-slack")]
+    Dashboard {
+        key: SessionKey,
+        request_id: String,
+        text: String,
+    },
+    Telegram(crate::chat::telegram::OwnerText),
+    Discord {
+        inbound: Box<crate::chat::router::Inbound>,
+        facts: crate::chat::discord_supervisor::MessageFacts,
+    },
+    App {
+        adapter: String,
+        input: crate::supervisor::transcript::ConverseInput,
+    },
+}
+
+type RequestId = (String, String);
+
+/// The requests a turn of this process is running or waiting to run, with how many hold each.
+static RUNNING: LazyLock<Mutex<HashMap<RequestId, usize>>> = LazyLock::new(Default::default);
+
+/// Holds a request as running in this process.
+struct Running(RequestId);
+
+impl Running {
+    fn hold(id: RequestId) -> Self {
+        *RUNNING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(id.clone())
+            .or_default() += 1;
+        Self(id)
+    }
+
+    fn held(id: &RequestId) -> bool {
+        RUNNING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(id)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = running.get_mut(&self.0) {
+            *count -= 1;
+            if *count == 0 {
+                running.remove(&self.0);
+            }
+        }
+    }
+}
+
+/// One owner request while its turn runs. Dropped without [`Self::settle`] (the turn was cut
+/// off), the request runs again.
+pub struct OpenRequest {
+    pool: SqlitePool,
+    running: Running,
+    resumed: bool,
+}
+
+impl OpenRequest {
+    pub(super) fn hold(pool: &SqlitePool, adapter: &str, source_message_id: &str) -> Self {
+        Self {
+            pool: pool.clone(),
+            running: Running::hold((adapter.to_owned(), source_message_id.to_owned())),
+            resumed: false,
+        }
+    }
+
+    pub(super) fn set_resumed(&mut self, resumed: bool) {
+        self.resumed = resumed;
+    }
+
+    /// Whether this is a later turn of a request an earlier turn did not answer.
+    pub fn resumed(&self) -> bool {
+        self.resumed
+    }
+
+    /// The turn left its queue and runs now.
+    pub async fn started(&self) {
+        let (adapter, source) = &self.running.0;
+        super::note_status(&self.pool, adapter, source, "running").await;
+    }
+
+    /// Ends the turn. The answer or notice goes to `session` through the outbox; without one
+    /// (the app reads its transcript) an answer is delivered as it is. Returns where it landed
+    /// when it was posted now.
+    pub async fn settle(
+        &self,
+        session: Option<&SessionKey>,
+        end: TurnEnd<'_>,
+    ) -> Option<PostedMessage> {
+        settle(
+            &self.pool,
+            std::slice::from_ref(&self.running.0),
+            session,
+            end,
+        )
+        .await
+    }
+}
+
+impl Continuation {
+    /// Ends the continuation, and with it every request it covers.
+    pub async fn settle(
+        &self,
+        pool: &SqlitePool,
+        session: &SessionKey,
+        end: TurnEnd<'_>,
+    ) -> Option<PostedMessage> {
+        settle(pool, &self.requests, Some(session), end).await
+    }
+}
+
+async fn settle(
+    pool: &SqlitePool,
+    requests: &[RequestId],
+    session: Option<&SessionKey>,
+    end: TurnEnd<'_>,
+) -> Option<PostedMessage> {
+    let queued = match try_settle(pool, requests, session, end).await {
+        Ok(queued) => queued,
+        Err(error) => {
+            tracing::error!(%error, ?requests, "an owner request was not settled");
+            None
+        }
+    };
+    reply::post_queued(pool, queued?, session?).await
+}
+
+/// Records the end of the turn and queues what the owner reads, in one transaction.
+async fn try_settle(
+    pool: &SqlitePool,
+    requests: &[RequestId],
+    session: Option<&SessionKey>,
+    end: TurnEnd<'_>,
+) -> Result<Option<i64>> {
+    let now = Utc::now();
+    let mut tx = pool.begin_write().await?;
+    let mut queued = None;
+    match end {
+        TurnEnd::Answer(text) => {
+            if let Some(session) = session {
+                queued = Some(reply::enqueue(&mut tx, session, text, true).await?);
+            }
+            for (adapter, source) in requests {
+                sqlx::query(
+                    "UPDATE owner_answer_obligations
+                        SET answer_outbox_id = ?, turn_status = ?, delivery_state = ?,
+                            answered_at = ?, last_error = NULL, retry_at = NULL
+                      WHERE adapter = ? AND source_message_id = ? AND answered_at IS NULL",
+                )
+                .bind(queued)
+                .bind(if queued.is_some() {
+                    ANSWERING
+                } else {
+                    "answered"
+                })
+                .bind(if queued.is_some() {
+                    "pending"
+                } else {
+                    "delivered"
+                })
+                .bind(queued.is_none().then(|| now.to_rfc3339()))
+                .bind(adapter)
+                .bind(source)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        TurnEnd::Silence => {
+            for (adapter, source) in requests {
+                sqlx::query(
+                    "UPDATE owner_answer_obligations
+                        SET answered_at = ?, turn_status = 'answered',
+                            delivery_state = 'delivered', last_error = NULL, retry_at = NULL
+                      WHERE adapter = ? AND source_message_id = ? AND answered_at IS NULL",
+                )
+                .bind(now.to_rfc3339())
+                .bind(adapter)
+                .bind(source)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        TurnEnd::Nothing | TurnEnd::Stopped | TurnEnd::Refused(_) => {
+            if let (TurnEnd::Refused(notice), Some(session)) = (end, session) {
+                queued = Some(reply::enqueue(&mut tx, session, notice, true).await?);
+            }
+            let status = match end {
+                TurnEnd::Stopped => STOPPED,
+                TurnEnd::Refused(_) => REFUSED,
+                _ => UNANSWERED,
+            };
+            for (adapter, source) in requests {
+                sqlx::query(
+                    "UPDATE owner_answer_obligations SET turn_status = ?, retry_at = NULL
+                      WHERE adapter = ? AND source_message_id = ? AND answered_at IS NULL",
+                )
+                .bind(status)
+                .bind(adapter)
+                .bind(source)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        TurnEnd::Failed { error, notice } => {
+            let mut told = None;
+            for (adapter, source) in requests {
+                let row: Option<(i64, Option<String>, bool, String)> = sqlx::query_as(
+                    "SELECT attempts, last_error, resume_json IS NOT NULL, language
+                       FROM owner_answer_obligations
+                      WHERE adapter = ? AND source_message_id = ? AND answered_at IS NULL",
+                )
+                .bind(adapter)
+                .bind(source)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let (attempts, before, resumable, language) =
+                    row.unwrap_or((0, None, false, String::new()));
+                let wait = usize::try_from(attempts)
+                    .ok()
+                    .and_then(|attempt| RETRY_MINUTES.get(attempt))
+                    .filter(|_| resumable);
+                // He is told once that it failed and once that the hub gave up.
+                if before.is_none() || (resumable && wait.is_none()) {
+                    told = Some(match (resumable, wait) {
+                        (true, Some(_)) => format!("{notice}\n{}", retry_line(&language)),
+                        (true, None) => format!("{notice}\n{}", gave_up_line(&language)),
+                        (false, _) => notice.to_owned(),
+                    });
+                }
+                sqlx::query(
+                    "UPDATE owner_answer_obligations
+                        SET turn_status = ?, last_error = ?, retry_at = ?
+                      WHERE adapter = ? AND source_message_id = ? AND answered_at IS NULL",
+                )
+                .bind(FAILED)
+                .bind(crate::outbound_redact::redact(error))
+                .bind(wait.map(|minutes| (now + chrono::Duration::minutes(*minutes)).to_rfc3339()))
+                .bind(adapter)
+                .bind(source)
+                .execute(&mut *tx)
+                .await?;
+            }
+            if let (Some(told), Some(session)) = (told, session) {
+                queued = Some(reply::enqueue(&mut tx, session, &told, true).await?);
+            }
+        }
+    }
+    tx.commit().await?;
+    Ok(queued)
+}
+
+fn retry_line(language: &str) -> &'static str {
+    match OwnerLanguage::from_code(language) {
+        OwnerLanguage::Korean => "다시 보내지 않으셔도 돼요. 제가 이어서 다시 시도할게요.",
+        OwnerLanguage::English => "No need to resend it: I'll try again by myself.",
+    }
+}
+
+fn gave_up_line(language: &str) -> &'static str {
+    match OwnerLanguage::from_code(language) {
+        OwnerLanguage::Korean => "여러 번 다시 시도했지만 답하지 못했어요. 다시 보내 주세요.",
+        OwnerLanguage::English => {
+            "I tried several times and could not answer. Please send it again."
+        }
+    }
+}
+
+/// One request whose turn runs again now.
+pub struct Due {
+    pub resume: Resume,
+    _running: Running,
+}
+
+/// Ends every request that would run again but may not: its last attempt was cut off, or it
+/// waited past the retry window (a hub that was down for a day). The owner is asked to resend.
+async fn give_up_spent(pool: &SqlitePool, now: DateTime<Utc>) -> Result<()> {
+    let spent: Vec<super::Obligation> = sqlx::query_as(
+        "SELECT * FROM owner_answer_obligations
+          WHERE answered_at IS NULL AND resume_json IS NOT NULL
+            AND turn_status IN (?, 'queued', 'running')
+            AND julianday(retry_at) <= julianday(?)
+            AND (attempts >= ? OR julianday(admitted_at) <= julianday(?))
+          ORDER BY id",
+    )
+    .bind(FAILED)
+    .bind(now.to_rfc3339())
+    .bind(RETRY_MINUTES.len() as i64)
+    .bind((now - chrono::Duration::hours(RETRY_WINDOW_HOURS)).to_rfc3339())
+    .fetch_all(pool)
+    .await?;
+    for request in spent {
+        let id = (request.adapter.clone(), request.source_message_id.clone());
+        if Running::held(&id) {
+            continue;
+        }
+        let session = super::chat_session(&request);
+        let queued = async {
+            let mut tx = pool.begin_write().await?;
+            sqlx::query(
+                "UPDATE owner_answer_obligations
+                    SET turn_status = ?, retry_at = NULL,
+                        last_error = COALESCE(last_error, 'the turn was cut off')
+                  WHERE id = ? AND answered_at IS NULL",
+            )
+            .bind(FAILED)
+            .bind(request.id)
+            .execute(&mut *tx)
+            .await?;
+            let queued = match &session {
+                Some(session) => Some(
+                    reply::enqueue(&mut tx, session, gave_up_line(&request.language), true).await?,
+                ),
+                None => None,
+            };
+            tx.commit().await?;
+            Result::Ok(queued)
+        }
+        .await?;
+        if let (Some(queued), Some(session)) = (queued, &session) {
+            reply::post_queued(pool, queued, session).await;
+        }
+    }
+    Ok(())
+}
+
+/// Claims every request whose turn has to run again: a failed one whose wait is over, and one
+/// left queued or running that no turn of this process holds. Each claim counts an attempt.
+pub async fn take_due(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<Due>> {
+    give_up_spent(pool, now).await?;
+    let rows: Vec<(i64, String, String, String)> = sqlx::query_as(
+        "SELECT id, adapter, source_message_id, resume_json FROM owner_answer_obligations
+          WHERE answered_at IS NULL AND resume_json IS NOT NULL
+            AND turn_status IN (?, 'queued', 'running')
+            AND julianday(retry_at) <= julianday(?) AND julianday(admitted_at) > julianday(?)
+          ORDER BY id",
+    )
+    .bind(FAILED)
+    .bind(now.to_rfc3339())
+    .bind((now - chrono::Duration::hours(RETRY_WINDOW_HOURS)).to_rfc3339())
+    .fetch_all(pool)
+    .await?;
+    let mut due = Vec::new();
+    for (id, adapter, source, resume) in rows {
+        let key = (adapter, source);
+        if Running::held(&key) {
+            continue;
+        }
+        let running = Running::hold(key);
+        let claimed = sqlx::query(
+            "UPDATE owner_answer_obligations
+                SET turn_status = 'queued', attempts = attempts + 1, retry_at = ?
+              WHERE id = ? AND answered_at IS NULL AND attempts < ?",
+        )
+        .bind((now + chrono::Duration::minutes(CLAIM_MINUTES)).to_rfc3339())
+        .bind(id)
+        .bind(RETRY_MINUTES.len() as i64)
+        .execute(pool)
+        .await?
+        .rows_affected();
+        if claimed == 0 {
+            continue;
+        }
+        match serde_json::from_str(&resume) {
+            Ok(resume) => due.push(Due {
+                resume,
+                _running: running,
+            }),
+            Err(error) => {
+                tracing::error!(%error, obligation_id = id, "an owner request cannot be run again")
+            }
+        }
+    }
+    Ok(due)
+}
+
+/// Runs unanswered owner requests again for as long as the hub generation lives. Nothing is
+/// claimed while no engine can take a turn, so requests wait for the next engine launch
+/// without using up their attempts.
+pub async fn resume_forever(
+    pool: SqlitePool,
+    control: Arc<dyn crate::agent_control::AgentControl>,
+) {
+    let mut ticks = tokio::time::interval(RESUME_EVERY);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        ticks.tick().await;
+        if !crate::holder::is_holder_now()
+            || crate::chat::telegram::Engine::Installed.resolve().is_none()
+        {
+            continue;
+        }
+        let due = match take_due(&pool, Utc::now()).await {
+            Ok(due) => due,
+            Err(error) => {
+                tracing::warn!(%error, "unanswered owner requests were not read");
+                continue;
+            }
+        };
+        for due in due {
+            let (pool, control) = (pool.clone(), control.clone());
+            crate::running_bot::spawn(async move { run_again(&pool, control, due).await });
+        }
+    }
+}
+
+async fn run_again(
+    pool: &SqlitePool,
+    control: Arc<dyn crate::agent_control::AgentControl>,
+    due: Due,
+) {
+    match due.resume {
+        #[cfg(feature = "hub-slack")]
+        Resume::Slack(admitted) => {
+            crate::chat::slack_turn::resume(pool, *admitted).await;
+        }
+        #[cfg(feature = "hub-slack")]
+        Resume::Dashboard {
+            key,
+            request_id,
+            text,
+        } => {
+            crate::chat::slack_supervisor::run_dashboard(pool, &key, &request_id, &text).await;
+        }
+        Resume::Telegram(message) => {
+            crate::chat::telegram::resume(pool, control, &message).await;
+        }
+        Resume::Discord { inbound, facts } => {
+            crate::chat::discord_supervisor::resume(pool, &inbound, facts).await;
+        }
+        Resume::App { adapter, input } => {
+            crate::supervisor::transcript::resume(pool, &adapter, &input).await;
+        }
+    }
+}

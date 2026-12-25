@@ -237,6 +237,8 @@ pub enum TurnContext {
 #[derive(Debug)]
 pub enum TurnFault {
     Supervisor(SupervisorFault),
+    /// The caller's deadline passed on a backend that names no failure of its own.
+    TimedOut,
     Other(HubError),
 }
 
@@ -244,6 +246,7 @@ impl std::fmt::Display for TurnFault {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Supervisor(fault) => fault.fmt(formatter),
+            Self::TimedOut => formatter.write_str("the model turn passed its deadline"),
             Self::Other(error) => error.fmt(formatter),
         }
     }

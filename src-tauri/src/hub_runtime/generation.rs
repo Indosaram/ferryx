@@ -300,29 +300,36 @@ pub(super) fn spawn_claim_due_driver(
 /// Re-arms the owner answer obligations a stop left open: every `owner_answer_obligations` row
 /// still unanswered and inside its reminder window gets its holding-line timer again, with a
 /// notifier for its own adapter, so an owner whose answer was cut off by a restart is told the
-/// hub is still on it instead of being silently dropped. Runs as this generation's task, so a
+/// hub is still on it instead of being silently dropped. A request whose turn was cut off or
+/// failed also runs again (`obligations::resume_forever`). Runs as this generation's task, so a
 /// stand-down ends the timers with the generation.
 pub(super) fn spawn_supervisor_obligation_recovery(
     launch: &HubLaunch,
 ) -> tokio::task::JoinHandle<()> {
     let pool = launch.hub.pool.clone();
+    let control: Arc<dyn ferryx_hub::agent_control::AgentControl> = launch.bridge.clone();
     tokio::spawn(ferryx_hub::running_bot::carry(async move {
-        match rearm_owner_obligations(&pool).await {
-            Ok(mut timers) => {
-                if !timers.is_empty() {
-                    tracing::info!(
-                        rearmed = timers.len(),
-                        "pending owner answer obligations were re-armed"
-                    );
-                }
-                // Own the timers until they finish: ending this task drops the set and aborts them.
-                while timers.join_next().await.is_some() {}
-            }
-            Err(error) => {
-                tracing::warn!(%error, "pending owner answer obligations were not re-armed")
-            }
-        }
+        let resuming = ferryx_hub::supervisor::obligations::resume_forever(pool.clone(), control);
+        tokio::join!(rearm_owner_timers(&pool), resuming);
     }))
+}
+
+async fn rearm_owner_timers(pool: &ferryx_hub::goals::SqlitePool) {
+    match rearm_owner_obligations(pool).await {
+        Ok(mut timers) => {
+            if !timers.is_empty() {
+                tracing::info!(
+                    rearmed = timers.len(),
+                    "pending owner answer obligations were re-armed"
+                );
+            }
+            // Own the timers until they finish: ending this task drops the set and aborts them.
+            while timers.join_next().await.is_some() {}
+        }
+        Err(error) => {
+            tracing::warn!(%error, "pending owner answer obligations were not re-armed")
+        }
+    }
 }
 
 /// [`spawn_supervisor_obligation_recovery`] without the generation task, so the start-up re-arm
@@ -1161,11 +1168,9 @@ pub(super) async fn spawn_generation(
     #[cfg(feature = "hub-slack")]
     if installed.slack_turns.is_some() {
         let pool = launch.hub.pool.clone();
-        let (owner, fallback) = (lead_owner, lead_fallback);
-        tasks.push(tokio::spawn(ferryx_hub::running_bot::carry(async move {
-            let lead = ferryx_hub::lanes::lead::resolve(&pool, &owner, &fallback).await;
-            ferryx_hub::chat::slack_turn::serve_slack_delivery(pool, lead).await;
-        })));
+        tasks.push(tokio::spawn(ferryx_hub::running_bot::carry(
+            ferryx_hub::chat::slack_turn::serve_slack_delivery(pool),
+        )));
     }
     tasks.push(tokio::spawn(ferryx_hub::running_bot::carry(
         ferryx_hub::owner_alert::serve_delivery(
@@ -1226,7 +1231,7 @@ pub(super) async fn spawn_generation(
         })));
     }
     tasks.push(tokio::spawn(ferryx_hub::running_bot::carry(
-        ferryx_hub::retention::serve(launch.hub.pool.clone()),
+        ferryx_hub::retention::serve(launch.hub.pool.clone(), super::checkpoint::daemon_hub_dir()),
     )));
     // T7: hourly supervisor measurement rollup (see docs/supervisor/measurements.md).
     tasks.push(tokio::spawn(ferryx_hub::running_bot::carry(

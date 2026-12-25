@@ -407,6 +407,9 @@ pub struct MhcProfileConfig {
     /// lane) before the hub ends the engine and keeps only its sessions. [`LEAD_IDLE_SLEEP`] in
     /// production; `None` disables the sleep and arms no timer at all.
     pub idle_sleep: Option<Duration>,
+    /// mhc's agent settings file, read before every turn for the default model a supervisor
+    /// session must run on. `None` leaves each session on the model it was saved with.
+    pub agent_settings: Option<PathBuf>,
     pub timeouts: MhcTimeouts,
 }
 
@@ -444,6 +447,7 @@ impl Default for MhcProfileConfig {
                 .map(|tool| (*tool).to_owned())
                 .collect(),
             idle_sleep: Some(LEAD_IDLE_SLEEP),
+            agent_settings: None,
             timeouts: MhcTimeouts::default(),
         }
     }
@@ -533,6 +537,8 @@ impl MhcProfileConfig {
                 std::env::current_exe().ok().as_deref(),
                 crate::meta::supervisor::installed_mhc_dir().as_deref(),
             ),
+            agent_settings: crate::meta::supervisor::agent_dir()
+                .map(|dir| dir.join("settings.json")),
             ..Self::default()
         };
         config.thinking_level = env_text("FERRYX_HUB_MHC_THINKING", shared);
@@ -668,6 +674,11 @@ impl MhcProfile {
 
     pub fn state_dir(&self) -> &Path {
         &self.state_dir
+    }
+
+    /// The (provider, model) every supervisor session runs on now.
+    pub async fn default_model(&self) -> Option<(String, String)> {
+        crate::model_policy::configured_default(self.config.agent_settings.as_deref()?).await
     }
 
     pub fn sessions_path(&self) -> PathBuf {

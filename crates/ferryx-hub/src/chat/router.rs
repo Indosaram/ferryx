@@ -319,7 +319,7 @@ impl PlatformRouter {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Inbound {
     pub platform: String,
     pub guild_id: Option<String>,

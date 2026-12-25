@@ -376,6 +376,27 @@ pub(super) async fn generation_cancel_signal(cancel: &mut Option<watch::Receiver
     }
 }
 
+/// Resolves at `deadline`; never without one.
+pub(super) async fn passed(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+impl TurnLink<'_> {
+    /// Resolves with the fault that ends the turn from outside the engine. A passed deadline is
+    /// a typed timeout, which counts against the role's health; only the hub's cancellation and
+    /// a caller that went away are [`SupervisorFault::Cancelled`].
+    pub(super) async fn interrupted(&mut self) -> SupervisorFault {
+        tokio::select! {
+            () = cancel_signal(self.cancel, self.epoch, self.cancellable) => SupervisorFault::Cancelled,
+            () = self.caller.closed() => SupervisorFault::Cancelled,
+            () = passed(self.deadline) => SupervisorFault::timeout("supervisor turn"),
+        }
+    }
+}
+
 pub(super) fn cleanup(
     engine: Arc<Engine>,
     handle: String,

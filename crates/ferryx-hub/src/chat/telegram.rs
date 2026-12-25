@@ -11,8 +11,8 @@
 //! - **Long polling only.** `getUpdates` with `offset`, `timeout=50` and
 //!   `allowed_updates=["message","callback_query"]`; no webhook and no public endpoint. The
 //!   next offset is written to `hub_meta.telegram_update_offset` before any update of a batch
-//!   is handled, so a restart never replays one (an update cut short by a crash is dropped,
-//!   never handled twice). HTTP 409 (another poller or a webhook holds the bot) backs off and
+//!   is handled, so a restart never replays one; an owner message cut short by a crash runs
+//!   again from its stored request ([`obligations::Resume`]). HTTP 409 (another poller or a webhook holds the bot) backs off and
 //!   warns; the hub keeps running.
 //! - **Conversation.** An owner message is one turn of the retained supervisor conversation in
 //!   scope `telegram:<chat id>` ([`scope`]). The chat is bound once in
@@ -52,6 +52,7 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
 use super::approval::{answer_op, ApprovalClick};
+use super::discord_supervisor::{failure_text, render_reply};
 use super::reply::PostedMessage;
 use super::session::SessionKey;
 use crate::agent_control::AgentControl;
@@ -60,9 +61,8 @@ use crate::meta::mhc_profile::ConversationScope;
 use crate::meta::mhc_supervisor::{
     MhcSupervisor, SessionTools, WorkToolCall, WorkToolHandler, WorkToolRejection, WorkToolRequest,
 };
-use crate::supervisor::admission::SubmitOutcome;
 use crate::supervisor::app_work::{AppTurnGuard, AppWorkTools, OwnerChannel, QuestionAnswer};
-use crate::supervisor::obligations;
+use crate::supervisor::obligations::{self, TurnEnd};
 use crate::supervisor::ChannelProvider;
 
 pub const PLATFORM: &str = "telegram";
@@ -97,7 +97,7 @@ const CALLBACK_PREFIX: &str = "ap:";
 const CARD_RETENTION_DAYS: i64 = 7;
 /// How old a queued Telegram row must be before [`drain_outbox`] takes it, so the writer's own
 /// first post normally wins (the send claim keeps a race from posting twice either way).
-const DRAIN_SETTLE_SECONDS: i64 = 3;
+const DRAIN_SETTLE: chrono::Duration = chrono::Duration::seconds(3);
 /// How often [`drain_outbox`] runs while the connector is up.
 const DRAIN_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 /// The hint `hub status` shows while Telegram answers `getUpdates` with HTTP 409.
@@ -864,6 +864,16 @@ pub enum Handled {
     Refused,
 }
 
+/// One message of the owner's private chat. `owner_authored` is false for a forwarded message
+/// (`text` is then already quoted): its turn reads and reports status only.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct OwnerText {
+    pub chat: String,
+    pub message_id: i64,
+    pub text: String,
+    pub owner_authored: bool,
+}
+
 /// The connector: the hub database, the pane control approvals answer through, the owner's
 /// numeric user id and the conversation engine.
 #[derive(Clone)]
@@ -929,9 +939,14 @@ impl Telegram {
                 let chat = chat_id.to_string();
                 // Someone else's words never reach a pane, even as a reply to a notice.
                 if let Some(origin) = forwarded_from {
-                    return self
-                        .converse(&chat, message_id, &quote_forwarded(&origin, text), false)
-                        .await;
+                    return Ok(self
+                        .converse(&OwnerText {
+                            chat,
+                            message_id,
+                            text: quote_forwarded(&origin, text),
+                            owner_authored: false,
+                        })
+                        .await);
                 }
                 if let Some(notice) = reply_to {
                     if super::notice_reply::deliver_watch_reply(
@@ -947,7 +962,14 @@ impl Telegram {
                         return Ok(Handled::NoticeReply);
                     }
                 }
-                self.converse(&chat, message_id, text, true).await
+                Ok(self
+                    .converse(&OwnerText {
+                        chat,
+                        message_id,
+                        text: text.to_owned(),
+                        owner_authored: true,
+                    })
+                    .await)
             }
             Update::Callback {
                 id, from_id, data, ..
@@ -967,33 +989,6 @@ impl Telegram {
     /// The owner's private chat, as an outbox session: the chat id is the owner's user id.
     pub(crate) fn session(chat: &str) -> SessionKey {
         SessionKey::new(PLATFORM, None::<String>, chat, None::<String>, chat)
-    }
-
-    /// Queues `text` for the owner's chat and posts it now; a post that fails stays queued for
-    /// [`drain_outbox`]. Returns whether it was posted.
-    async fn say(&self, chat: &str, text: &str) -> Result<bool> {
-        let key = Self::session(chat).storage_key();
-        let id = sqlx::query(
-            "INSERT INTO chat_outbox(session_key, platform, text, created_at) VALUES(?, ?, ?, ?)",
-        )
-        .bind(&key)
-        .bind(PLATFORM)
-        .bind(crate::outbound_redact::redact(text))
-        .bind(crate::storage::now_rfc3339())
-        .execute(&self.pool)
-        .await?
-        .last_insert_rowid();
-        match super::reply::deliver_stored_posted(&self.pool, id, &key, text).await {
-            Ok(Some(posted)) => {
-                crate::report_feedback::posted_from_outbox(&self.pool, id, &posted).await?;
-                Ok(true)
-            }
-            Ok(None) => Ok(false),
-            Err(error) => {
-                tracing::warn!(%error, outbox_id = id, "telegram reply was not posted; the outbox drain retries it");
-                Ok(false)
-            }
-        }
     }
 
     /// The chat's binding to the owner's supervisor, created on first contact.
@@ -1045,45 +1040,24 @@ impl Telegram {
         }
     }
 
-    /// Posts an answer to the owner's request `source` and settles its obligation: posted now
-    /// answers it; a reply left queued for the outbox drain may still reach him, so it stays
-    /// open as an uncertain delivery.
-    async fn answer(&self, chat: &str, source: &str, text: &str) -> Result<bool> {
-        let posted = self.say(chat, text).await?;
-        if posted {
-            obligations::note_answered(&self.pool, PLATFORM, source).await;
-        } else if let Err(error) = obligations::mark_delivery_uncertain(
-            &self.pool,
-            PLATFORM,
-            source,
-            "the reply is queued for the Telegram outbox retry",
-        )
-        .await
-        {
-            tracing::error!(%error, "uncertain Telegram owner answer was not recorded");
-        }
-        Ok(posted)
-    }
-
-    /// One turn for the owner's message `text`. `owner_authored` is false for a forwarded
-    /// message (`text` is then already quoted): the turn reads and reports status only.
-    ///
-    /// The owner gets the same reply obligation as on Slack: a read receipt at once, an
-    /// obligation whose holding lines go into this chat, a failure reply when the turn fails,
-    /// and one continuation of the lead when a turn settled with requests still unanswered.
-    async fn converse(
-        &self,
-        chat: &str,
-        message_id: i64,
-        text: &str,
-        owner_authored: bool,
-    ) -> Result<Handled> {
+    /// One turn for the owner's message, which gets the same request lifecycle as on Slack: a
+    /// read receipt at once, holding lines in this chat, an answer or a failure notice, and one
+    /// continuation of the lead when a turn settled with requests still unanswered.
+    async fn converse(&self, message: &OwnerText) -> Handled {
+        let OwnerText {
+            chat,
+            message_id,
+            text,
+            owner_authored,
+        } = message;
+        let (message_id, owner_authored) = (*message_id, *owner_authored);
         let conversation = format!("{CHANNEL_PREFIX}{chat}");
         // The admission source id of this message ([`OwnerChannel::actor`]), so the obligation
         // finds the goal the message admitted.
         let source = format!("{conversation}:{message_id}");
+        let session = Self::session(chat);
         acknowledge_receipt(chat, message_id).await;
-        obligations::open_and_arm(
+        let request = obligations::open_and_arm(
             &self.pool,
             &obligations::OwnerRequest {
                 adapter: PLATFORM,
@@ -1092,30 +1066,38 @@ impl Telegram {
                 channel_id: Some(chat),
                 thread_id: None,
                 text,
+                resume: Some(&obligations::Resume::Telegram(message.clone())),
             },
-            Arc::new(obligations::OwnerChatNotifier(self.pool.clone())),
         )
         .await;
         let Some(engine) = self.engine.resolve() else {
-            self.answer(chat, &source, ENGINE_UNAVAILABLE_NOTICE)
-                .await?;
-            return Ok(Handled::Unavailable);
+            let end = TurnEnd::Failed {
+                error: "MHC_NOT_RUNNING",
+                notice: ENGINE_UNAVAILABLE_NOTICE,
+            };
+            request.settle(Some(&session), end).await;
+            return Handled::Unavailable;
         };
         let owner = match crate::supervisor::admission::installation_owner(&self.pool).await {
             Ok(owner) => owner,
             Err(error) => {
                 tracing::warn!(%error, "a Telegram owner message has no supervisor owner to act for");
-                self.answer(chat, &source, NO_OWNER_NOTICE).await?;
-                return Ok(Handled::Unavailable);
+                request
+                    .settle(Some(&session), TurnEnd::Refused(NO_OWNER_NOTICE))
+                    .await;
+                return Handled::Unavailable;
             }
         };
         let binding = self.binding(chat, &owner).await;
         let _turn = turn_lock().lock().await;
-        obligations::note_status(&self.pool, PLATFORM, &source, "running").await;
-        let storage_key = Self::session(chat).storage_key();
-        if let Err(error) = super::transcript::record(&self.pool, &storage_key, "user", text).await
-        {
-            tracing::warn!(%error, "telegram owner message was not stored");
+        request.started().await;
+        let storage_key = session.storage_key();
+        if !request.resumed() {
+            if let Err(error) =
+                super::transcript::record(&self.pool, &storage_key, "user", text).await
+            {
+                tracing::warn!(%error, "telegram owner message was not stored");
+            }
         }
         let channel = if owner_authored {
             owner_channel(chat)
@@ -1157,38 +1139,55 @@ impl Telegram {
                 .await;
         let outcomes = guard.outcomes();
         drop(guard);
-        let (reply, silent) = match reply {
-            // An explicit silence drops only the model's own words: what admission did (a
-            // receipt, a question to answer) is still the owner's to read.
-            Ok(reply) if super::reply::is_explicit_silence(&reply) => {
-                (render_reply("", &outcomes), true)
+        let handled = match reply {
+            Ok(model) => {
+                // An explicit silence drops only the model's own words: what admission did (a
+                // receipt, a question to answer) is still the owner's to read.
+                let silent = super::reply::is_explicit_silence(&model);
+                let reply = render_reply(if silent { "" } else { &model }, &outcomes);
+                if reply.trim().is_empty() {
+                    let end = if silent {
+                        TurnEnd::Silence
+                    } else {
+                        TurnEnd::Nothing
+                    };
+                    request.settle(None, end).await;
+                    Handled::Silent
+                } else {
+                    self.record_reply(&storage_key, &reply).await;
+                    let posted = request
+                        .settle(Some(&session), TurnEnd::Answer(&reply))
+                        .await;
+                    Handled::Conversed {
+                        posted: posted.is_some(),
+                    }
+                }
             }
-            Ok(reply) => (render_reply(&reply, &outcomes), false),
             Err(error) => {
                 tracing::warn!(%error, "telegram supervisor turn failed");
-                (failure_text(&error), false)
+                let notice = failure_text(&error);
+                self.record_reply(&storage_key, &notice).await;
+                let end = TurnEnd::Failed {
+                    error: &error,
+                    notice: &notice,
+                };
+                let posted = request.settle(Some(&session), end).await;
+                Handled::Conversed {
+                    posted: posted.is_some(),
+                }
             }
         };
-        let handled = if reply.trim().is_empty() {
-            if silent {
-                // The supervisor chose silence: that answered the owner.
-                obligations::note_answered(&self.pool, PLATFORM, &source).await;
-            }
-            Handled::Silent
-        } else {
-            if let Err(error) =
-                super::transcript::record(&self.pool, &storage_key, "assistant", &reply).await
-            {
-                tracing::warn!(%error, "telegram supervisor reply was not stored");
-            }
-            let posted = self.answer(chat, &source, &reply).await?;
-            Handled::Conversed { posted }
-        };
-        // A turn that ended without answering leaves its request open; the lead continues once.
-        obligations::settle_turn(&self.pool, PLATFORM, &source).await;
         self.continue_open_requests(engine.as_ref(), chat, &conversation, message_id)
             .await;
-        Ok(handled)
+        handled
+    }
+
+    async fn record_reply(&self, storage_key: &str, reply: &str) {
+        if let Err(error) =
+            super::transcript::record(&self.pool, storage_key, "assistant", reply).await
+        {
+            tracing::warn!(%error, "telegram supervisor reply was not stored");
+        }
     }
 
     /// Cataly's stop gate for this chat: when the lead turn settled and requests here are still
@@ -1218,39 +1217,14 @@ impl Telegram {
                 return;
             }
         };
-        let channel = quoted_channel(chat);
-        let scope = channel.scope();
-        let guard = AppTurnGuard::begin_on(
-            &engine.turns(),
-            channel,
-            &format!("{message_id}:continue"),
-            &continuation.notice,
-        );
         let cause = crate::usage::CallCause::new("owner_continuation:telegram")
             .events([format!("telegram:{chat}/{message_id}")]);
-        let reply = crate::usage::with_cause(
-            cause,
-            engine.converse(&scope, guard.token(), &continuation.notice),
-        )
-        .await;
-        let outcomes = guard.outcomes();
-        drop(guard);
-        let text = match reply {
-            Ok(reply) if super::reply::is_explicit_silence(&reply) => render_reply("", &outcomes),
-            Ok(reply) => render_reply(&reply, &outcomes),
-            Err(error) => {
-                tracing::warn!(%error, "telegram lead continuation failed");
-                return;
-            }
-        };
-        if text.trim().is_empty() {
-            return;
-        }
-        match self.say(chat, &text).await {
-            Ok(true) => obligations::answer_continuation(&self.pool, &continuation).await,
-            Ok(false) => {}
-            Err(error) => tracing::warn!(%error, "telegram lead continuation was not posted"),
-        }
+        let message = format!("{message_id}:continue");
+        let turn = continue_as_quoted(engine, quoted_channel(chat), &message, &continuation);
+        let end = crate::usage::with_cause(cause, turn).await;
+        continuation
+            .settle(&self.pool, &Self::session(chat), end.as_turn_end())
+            .await;
     }
 
     async fn answer_click(&self, callback_id: &str, data: &str) -> Result<Handled> {
@@ -1342,77 +1316,70 @@ pub(crate) async fn answered_question(
         .map(QuestionAnswer::Bare)
 }
 
-/// The reply as the owner reads it: the model's answer, then the acknowledgment of every goal
-/// this turn persisted and the choice any submit is waiting for, so the reply never hides what
-/// admission did.
-fn render_reply(model: &str, outcomes: &[SubmitOutcome]) -> String {
-    let mut parts = vec![model.trim().to_owned()];
-    for outcome in outcomes {
-        let note = match outcome {
-            SubmitOutcome::Admitted(work) | SubmitOutcome::AwaitingOwner(work) => {
-                work.acknowledgment.clone()
-            }
-            SubmitOutcome::NeedsChoice { missing, detail } => {
-                crate::supervisor::questions::not_registered_note(missing, detail)
-            }
-            SubmitOutcome::Conversational { .. } => continue,
-        };
-        if !note.trim().is_empty() && !parts.iter().any(|part| part.contains(note.trim())) {
-            parts.push(note);
-        }
-    }
-    parts
-        .into_iter()
-        .filter(|part| !part.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n")
+/// How a lead continuation ended, with the text its [`TurnEnd`] borrows.
+pub(crate) enum ContinuationEnd {
+    Answer(String),
+    Nothing,
+    Failed { error: String, notice: String },
 }
 
-/// The owner-facing line of a failed turn: its code, never the raw engine error.
-fn failure_text(error: &str) -> String {
-    let code = error
-        .split(':')
-        .next()
-        .map(str::trim)
-        .filter(|code| !code.is_empty() && code.chars().all(|c| c.is_ascii_uppercase() || c == '_'))
-        .unwrap_or("SUPERVISOR_TURN_FAILED");
-    format!(
-        "The supervisor could not answer this message ({code}). Nothing new was registered by it."
-    )
-}
-
-/// Posts every due, undelivered Telegram outbox row: rows queued without a post of their own
-/// (system-turn reports, digests) and rows whose first post failed. The send claim keeps a row
-/// from going out twice. Returns how many were posted.
-pub async fn drain_outbox(pool: &SqlitePool) -> Result<usize> {
-    let now = chrono::Utc::now();
-    let rows: Vec<(i64, String, String)> = sqlx::query_as(
-        "SELECT id, session_key, text FROM chat_outbox
-          WHERE delivered_at IS NULL AND cancelled_at IS NULL AND platform = 'telegram'
-            AND julianday(COALESCE(report_not_before, created_at)) <= julianday(?)
-            AND (julianday(COALESCE(report_not_before, created_at)) >= julianday(?)
-                 OR EXISTS (SELECT 1 FROM report_delivery_parts p WHERE p.outbox_id = chat_outbox.id))
-          ORDER BY id",
-    )
-    .bind((now - chrono::Duration::seconds(DRAIN_SETTLE_SECONDS)).to_rfc3339())
-    .bind((now - chrono::Duration::hours(24)).to_rfc3339())
-    .fetch_all(pool)
-    .await?;
-    let mut sent = 0;
-    for (id, key, text) in rows {
-        match super::reply::deliver_stored_posted(pool, id, &key, &text).await {
-            Ok(Some(posted)) => {
-                crate::report_feedback::posted_from_outbox(pool, id, &posted).await?;
-                sent += 1;
-            }
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(%error, outbox_id = id, "telegram outbox row was not posted");
-                return Ok(sent);
-            }
+impl ContinuationEnd {
+    pub(crate) fn as_turn_end(&self) -> TurnEnd<'_> {
+        match self {
+            Self::Answer(text) => TurnEnd::Answer(text),
+            Self::Nothing => TurnEnd::Nothing,
+            Self::Failed { error, notice } => TurnEnd::Failed { error, notice },
         }
     }
-    Ok(sent)
+}
+
+/// Runs a continuation's notice as a quoted turn of `channel`.
+pub(crate) async fn continue_as_quoted(
+    engine: &dyn Conversation,
+    channel: OwnerChannel,
+    turn_id: &str,
+    continuation: &obligations::Continuation,
+) -> ContinuationEnd {
+    let scope = channel.scope();
+    let guard = AppTurnGuard::begin_on(&engine.turns(), channel, turn_id, &continuation.notice);
+    let reply = engine
+        .converse(&scope, guard.token(), &continuation.notice)
+        .await;
+    let text = match reply {
+        Ok(reply) if super::reply::is_explicit_silence(&reply) => {
+            render_reply("", &guard.outcomes())
+        }
+        Ok(reply) => render_reply(&reply, &guard.outcomes()),
+        Err(error) => {
+            tracing::warn!(%error, scope = %scope.channel_key, "lead continuation failed");
+            let notice = failure_text(&error);
+            return ContinuationEnd::Failed { error, notice };
+        }
+    };
+    if text.trim().is_empty() {
+        ContinuationEnd::Nothing
+    } else {
+        ContinuationEnd::Answer(text)
+    }
+}
+
+/// Runs the owner's message again: its earlier turn failed or was cut off.
+pub(crate) async fn resume(pool: &SqlitePool, control: Arc<dyn AgentControl>, message: &OwnerText) {
+    Telegram::new(pool.clone(), control, &message.chat, Engine::Installed)
+        .converse(message)
+        .await;
+}
+
+/// Posts every due Telegram outbox row: rows queued without a post of their own (system-turn
+/// reports, digests) and rows whose first post failed.
+pub async fn drain_outbox(pool: &SqlitePool) -> Result<u64> {
+    super::reply::drain(
+        pool,
+        Some(PLATFORM),
+        DRAIN_SETTLE,
+        super::reply::OUTBOX_MAX_AGE,
+    )
+    .await
 }
 
 /// [`drain_outbox`] every few seconds, and the approval-prompt prune once an hour.
@@ -1485,7 +1452,12 @@ impl std::fmt::Display for ApiError {
 
 impl From<ApiError> for HubError {
     fn from(error: ApiError) -> Self {
-        HubError::message(error.to_string())
+        match error {
+            ApiError::Refused {
+                code, description, ..
+            } => HubError::TelegramRefused { code, description },
+            error => HubError::message(error.to_string()),
+        }
     }
 }
 
@@ -1752,7 +1724,7 @@ pub async fn post_part(
     #[cfg(feature = "hub-telegram")]
     {
         let Some(api) = Api::current() else {
-            return SlackSend::NotConfigured;
+            return SlackSend::NotSent;
         };
         let mut body = json!({
             "chat_id": session.channel_id,
@@ -1779,7 +1751,7 @@ pub async fn post_part(
     #[cfg(not(feature = "hub-telegram"))]
     {
         let _ = (session, text, keyboard);
-        SlackSend::NotConfigured
+        SlackSend::NotSent
     }
 }
 

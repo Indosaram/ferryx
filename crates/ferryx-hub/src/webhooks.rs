@@ -1264,7 +1264,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migration_0938_dual_table_rebuild_preserves_deliveries_rowids_and_fk_integrity() {
+    async fn migration_0942_dual_table_rebuild_preserves_deliveries_rowids_and_fk_integrity() {
         use sqlx::sqlite::SqlitePoolOptions;
 
         let pool = SqlitePoolOptions::new()
@@ -1302,10 +1302,10 @@ mod tests {
         .await
         .unwrap();
 
-        // Execute 0937 inside a transaction with foreign_keys = ON, mirroring sqlx::migrate!.
+        // Execute 0942 inside a transaction with foreign_keys = ON, mirroring sqlx::migrate!.
         let mut tx = pool.begin().await.unwrap();
         sqlx::raw_sql(include_str!(
-            "../migrations/0938_inbound_webhooks_thread_target.sql"
+            "../migrations/0942_inbound_webhooks_thread_target.sql"
         ))
         .execute(&mut *tx)
         .await
