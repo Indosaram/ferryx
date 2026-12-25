@@ -2535,6 +2535,9 @@ describe("App project workspace flow", () => {
       daemonEpoch: "epoch-try",
       incarnation: "inc-try",
     });
+    // The try step is not the last one: the wizard moves on to pairing a phone and closes from there.
+    expect(await screen.findByRole("heading", { name: "Connect your phone" })).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("onboarding-finish"));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Welcome to Ferryx" })).toBeNull());
   }, 15000);
 
