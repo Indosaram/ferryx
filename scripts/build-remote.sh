@@ -263,6 +263,15 @@ if [ -n \"\${CARGO_TARGET_DIR:-}\" ] && [ -z \"\${FERRYX_SHARED_TARGET:-}\" ]; t
   export FERRYX_SHARED_TARGET=\"\$CARGO_TARGET_DIR\"
 fi"
 
+# Linux hosts often keep /tmp in a few GB of RAM, so a run's temporary files go to the home disk,
+# where nothing else ages them out. The sccache server outlives a run, so its files stay.
+slot_env="$slot_env
+if [ -z \"\${TMPDIR:-}\" ] && [ \"\$(uname -s)\" = Linux ]; then
+  export TMPDIR=\"\$HOME/.cache/fx-tmp\"
+  mkdir -p \"\$TMPDIR\" || exit 1
+  find \"\$TMPDIR\" -mindepth 1 -maxdepth 1 -mtime +3 ! -name 'fx-sccache-*' -exec rm -rf {} + 2>/dev/null
+fi"
+
 quoted=$(fx_quote_argv "$@")
 echo "build-remote: $host ($transport, slot $build_slot) <- $quoted" >&2
 batch_remote_enter=""
