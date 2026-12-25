@@ -217,3 +217,44 @@ fn the_panel_snapshot_carries_the_pr_lane_feed_with_each_failing_check() {
     let read: PanelSnapshot = serde_json::from_value(wire).unwrap();
     assert_eq!(read.pr_lane, Some(lane.feed()));
 }
+
+/// A computer paired without a machine grant never reaches the supervisor, so the panel names it;
+/// one paired with a machine grant is supervised and is not listed.
+#[tokio::test]
+async fn the_panel_names_a_paired_computer_the_supervisor_may_not_act_on() {
+    use crate::paired_host::inventory::{GrantScope, Inventory, Pairing};
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().to_path_buf();
+    let service = ferryx_foundation::blocking::run_blocking(move || {
+        let mut inventory = Inventory::open(&directory).unwrap();
+        for (machine, label, grant_scope) in [
+            ("studio", "Studio", GrantScope::Mirror),
+            ("lab", "Lab", GrantScope::Machine),
+        ] {
+            inventory
+                .pair(&Pairing {
+                    relay_origin: "https://relay.example".into(),
+                    machine_id: machine.into(),
+                    display_label: label.into(),
+                    grant_scope,
+                    device_token: format!("fixture-bearer-token-{machine}"),
+                })
+                .unwrap();
+        }
+        drop(inventory);
+        Ok(crate::paired_host::service::PairedHostService::open(
+            directory,
+        ))
+    })
+    .await
+    .unwrap();
+    let state = Arc::new(RemoteGatewayState::new(
+        Arc::new(crate::terminal::TerminalService::default()),
+        crate::WorkspaceRegistry::new(),
+    ));
+    state.set_paired_hosts(service);
+
+    let snapshot = supervisor_panel(&state).await;
+
+    assert_eq!(snapshot.unsupervised_hosts, ["Studio"]);
+}
