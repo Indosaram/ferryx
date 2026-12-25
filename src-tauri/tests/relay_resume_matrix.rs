@@ -68,8 +68,9 @@ const EXPIRY: Duration = Duration::from_secs(120);
 const SETTLE_LOOKS: usize = 15;
 /// Times all streams are started, detached and expired.
 const ROUNDS: usize = 3;
-/// How far the last round may raise the host's resident memory.
-const SLACK_KIB: u64 = 16 * 1024;
+/// How far the last round may raise the host's resident memory. Twelve rounds stayed level while
+/// single ones moved by up to 20 MiB; a round holds about 80 MiB, so keeping it still fails.
+const SLACK_KIB: u64 = 32 * 1024;
 /// Prints about 640 KiB/s for as long as it runs; a trailing argument identifies the process.
 const PACED_OUTPUT: &str = "while :; do head -c 65536 /dev/zero; sleep 0.1; done";
 /// Held by each test while its host daemon owns the fixed gateway port.
