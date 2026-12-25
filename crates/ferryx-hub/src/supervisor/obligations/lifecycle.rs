@@ -116,7 +116,6 @@ impl Drop for Running {
 pub struct OpenRequest {
     pool: SqlitePool,
     running: Running,
-    resumed: bool,
 }
 
 impl OpenRequest {
@@ -124,17 +123,7 @@ impl OpenRequest {
         Self {
             pool: pool.clone(),
             running: Running::hold((adapter.to_owned(), source_message_id.to_owned())),
-            resumed: false,
         }
-    }
-
-    pub(super) fn set_resumed(&mut self, resumed: bool) {
-        self.resumed = resumed;
-    }
-
-    /// Whether this is a later turn of a request an earlier turn did not answer.
-    pub fn resumed(&self) -> bool {
-        self.resumed
     }
 
     /// The turn left its queue and runs now.

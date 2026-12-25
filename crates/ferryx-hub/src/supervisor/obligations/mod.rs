@@ -345,17 +345,14 @@ pub async fn open_owner_request(
 /// Opens the owner request and arms its timer, whose lines go where the request came from. The
 /// returned handle settles it. A failure to record it is logged: the turn still runs.
 pub async fn open_and_arm(pool: &SqlitePool, request: &OwnerRequest<'_>) -> OpenRequest {
-    let mut open = OpenRequest::hold(pool, request.adapter, request.source_message_id);
-    match open_armed(pool, request).await {
-        Ok(resumed) => open.set_resumed(resumed),
-        Err(error) => {
-            tracing::error!(%error, adapter = request.adapter, "owner answer obligation was not recorded");
-        }
+    let open = OpenRequest::hold(pool, request.adapter, request.source_message_id);
+    if let Err(error) = open_armed(pool, request).await {
+        tracing::error!(%error, adapter = request.adapter, "owner answer obligation was not recorded");
     }
     open
 }
 
-async fn open_armed(pool: &SqlitePool, request: &OwnerRequest<'_>) -> crate::error::Result<bool> {
+async fn open_armed(pool: &SqlitePool, request: &OwnerRequest<'_>) -> crate::error::Result<()> {
     let id = open_owner_request(pool, request).await?;
     let attempts: i64 =
         sqlx::query_scalar("SELECT attempts FROM owner_answer_obligations WHERE id = ?")
@@ -364,7 +361,7 @@ async fn open_armed(pool: &SqlitePool, request: &OwnerRequest<'_>) -> crate::err
             .await?;
     // The owner already heard about a request that runs again.
     if attempts > 0 {
-        return Ok(true);
+        return Ok(());
     }
     let pool = pool.clone();
     crate::running_bot::spawn(async move {
@@ -373,7 +370,7 @@ async fn open_armed(pool: &SqlitePool, request: &OwnerRequest<'_>) -> crate::err
             tracing::error!(obligation_id = id, %error, "owner answer obligation timer failed");
         }
     });
-    Ok(false)
+    Ok(())
 }
 
 pub async fn update_status(
