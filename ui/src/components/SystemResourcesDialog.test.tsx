@@ -1,7 +1,13 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { HostResourceSnapshot, PairedResourceResult, ProcessListSnapshot } from "../lib/systemResources";
+import {
+  RESOURCE_SAMPLE_INTERVAL_MS,
+  SSH_RESOURCE_SAMPLE_INTERVAL_MS,
+  type HostResourceSnapshot,
+  type PairedResourceResult,
+  type ProcessListSnapshot,
+} from "../lib/systemResources";
 import { remoteHostStore, type HostEndpoint } from "../state/remoteHostStore";
 
 const {
@@ -1249,7 +1255,7 @@ describe("SystemResourcesDialog process viewer and kill", () => {
     await waitFor(() => expect(screen.queryByRole("alertdialog", { name: "Kill process" })).not.toBeInTheDocument());
   });
 
-  it("shows repair-required notice for paired hosts and stops resource polling for terminal statuses", async () => {
+  it("shows repair-required notice for paired hosts and polls them less often", async () => {
     vi.useFakeTimers();
     try {
       fetchSystemResources.mockResolvedValue(snapshot);
@@ -1271,6 +1277,36 @@ describe("SystemResourcesDialog process viewer and kill", () => {
         await vi.advanceTimersByTimeAsync(6000);
       });
       expect(fetchPairedResources).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("resumes normal sampling of an update-required host once it has been updated", async () => {
+    vi.useFakeTimers();
+    try {
+      fetchSystemResources.mockResolvedValue(snapshot);
+      withHosts([pairedHost("h-old", "old-box")]);
+      fetchPairedResources.mockResolvedValueOnce({ status: "update-required" });
+      fetchPairedResources.mockResolvedValue({ status: "sampled", snapshot });
+
+      render(<SystemResourcesDialog onClose={() => undefined} />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      const notice = "Update Ferryx on old-box to see its resources.";
+      expect(screen.getAllByTestId("resource-machine")[1]).toHaveTextContent(notice);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(SSH_RESOURCE_SAMPLE_INTERVAL_MS);
+      });
+      expect(screen.getAllByTestId("resource-machine")[1]).not.toHaveTextContent(notice);
+      expect(fetchPairedResources).toHaveBeenCalledTimes(2);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(RESOURCE_SAMPLE_INTERVAL_MS);
+      });
+      expect(fetchPairedResources).toHaveBeenCalledTimes(3);
     } finally {
       vi.useRealTimers();
     }

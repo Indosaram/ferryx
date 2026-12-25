@@ -1930,7 +1930,6 @@ export function SystemResourcesDialog({
     let cancelled = false;
     const timers = new Map<string, number>();
     const inFlight = new Set<string>();
-    const stoppedHosts = new Set<string>();
     const isHidden = () => typeof document !== "undefined" && document.hidden;
     const targets = pairedSampleKey.split("\n").map((entry) => {
       const [hostId, generation] = entry.split("\u0000");
@@ -1941,7 +1940,7 @@ export function SystemResourcesDialog({
       timers.clear();
     };
     const sample = async (target: { hostId: string; generation: string }) => {
-      if (cancelled || stoppedHosts.has(target.hostId) || inFlight.has(target.hostId) || isHidden()) return;
+      if (cancelled || inFlight.has(target.hostId) || isHidden()) return;
       inFlight.add(target.hostId);
       const reqId = nextPairedReqId(target.hostId);
       let result: PairedResourceResult | null = null;
@@ -1953,10 +1952,12 @@ export function SystemResourcesDialog({
         inFlight.delete(target.hostId);
       }
       if (cancelled || isHidden()) return;
-      if (result && (result.status === "update-required" || result.status === "repair-required")) {
-        stoppedHosts.add(target.hostId);
-        return;
-      }
+      // These hosts answer the same way until someone updates or re-adds them, so ask less often,
+      // but keep asking: the panel recovers on its own once they do.
+      const intervalMs =
+        result?.status === "update-required" || result?.status === "repair-required"
+          ? SSH_RESOURCE_SAMPLE_INTERVAL_MS
+          : RESOURCE_SAMPLE_INTERVAL_MS;
       const existing = timers.get(target.hostId);
       if (existing !== undefined) window.clearTimeout(existing);
       timers.set(
@@ -1964,7 +1965,7 @@ export function SystemResourcesDialog({
         window.setTimeout(() => {
           timers.delete(target.hostId);
           void sample(target);
-        }, RESOURCE_SAMPLE_INTERVAL_MS),
+        }, intervalMs),
       );
     };
     const onVisibilityChange = () => {
@@ -1974,7 +1975,7 @@ export function SystemResourcesDialog({
         return;
       }
       targets.forEach((target) => {
-        if (!stoppedHosts.has(target.hostId) && !timers.has(target.hostId) && !inFlight.has(target.hostId)) {
+        if (!timers.has(target.hostId) && !inFlight.has(target.hostId)) {
           void sample(target);
         }
       });
