@@ -105,6 +105,15 @@ pub async fn run(
     bot: &BotIdentity,
     settle: Option<Duration>,
 ) -> Result<usize> {
+    // Messages an earlier process took and never finished; the cursors may be past them.
+    for payload in super::intake::abandoned(pool).await? {
+        match serde_json::from_str(&payload) {
+            Ok(admitted) => {
+                super::slack_turn::handle(config, pool, admitted).await;
+            }
+            Err(error) => tracing::warn!(%error, "a held slack message could not be replayed"),
+        }
+    }
     let window = format!("-{THREAD_TARGET_WINDOW_DAYS} days");
     let rows: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT channel_id, thread_ts, last_ts FROM slack_cursors

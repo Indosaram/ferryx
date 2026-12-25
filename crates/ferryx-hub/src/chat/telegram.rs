@@ -879,7 +879,8 @@ impl Telegram {
                 };
                 let id = message.message_id.to_string();
                 let turn = self.owner_message(&message, &id);
-                if turn.exchange.already_owned().await {
+                if owner_turn::already_owned(&self.pool, ChannelProvider::Telegram, &turn.exchange.source_message_id)
+                    .await {
                     super::intake::keep(&self.pool, PLATFORM, &message.chat, &id).await;
                     return done(Handled::Ignored);
                 }

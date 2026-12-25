@@ -241,24 +241,6 @@ impl Exchange<'_> {
         .await
     }
 
-    /// Whether the hub already owns this message: it is answered, or stored so that it runs
-    /// again by itself ([`obligations::resume_forever`]). A redelivery of it runs no second turn.
-    pub(crate) async fn already_owned(&self) -> bool {
-        sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(SELECT 1 FROM owner_answer_obligations
-              WHERE adapter = ? AND source_message_id = ?
-                AND (resume_json IS NOT NULL OR answered_at IS NOT NULL))",
-        )
-        .bind(self.adapter.as_str())
-        .bind(&self.source_message_id)
-        .fetch_one(self.pool)
-        .await
-        .unwrap_or_else(|error| {
-            tracing::warn!(%error, "an owner request was not looked up");
-            false
-        })
-    }
-
     /// Waits for the chat's earlier turns, then starts this one and records `heard`, the message
     /// as the conversation reads it. The turn holds the returned guard until it is settled.
     pub(crate) async fn begin(
@@ -353,6 +335,29 @@ impl Exchange<'_> {
             tracing::warn!(%error, role, "a message of an owner chat was not stored");
         }
     }
+}
+
+/// Whether the hub already owns the message `source_message_id`: it is answered, or stored so
+/// that it runs again by itself ([`obligations::resume_forever`]). A redelivery runs no second
+/// turn.
+pub(crate) async fn already_owned(
+    pool: &SqlitePool,
+    adapter: ChannelProvider,
+    source_message_id: &str,
+) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM owner_answer_obligations
+          WHERE adapter = ? AND source_message_id = ?
+            AND (resume_json IS NOT NULL OR answered_at IS NOT NULL))",
+    )
+    .bind(adapter.as_str())
+    .bind(source_message_id)
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|error| {
+        tracing::warn!(%error, "an owner request was not looked up");
+        false
+    })
 }
 
 /// An owner message of a channel whose turns register in the shared turn registry
