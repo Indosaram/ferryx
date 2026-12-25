@@ -478,6 +478,50 @@ export function getStoredAccountSessionToken(origin: string = getConfiguredAccou
 }
 
 export const ACCOUNT_SESSION_CHANGED_EVENT = "ferryx:account-session";
+export const ACCOUNT_SESSION_EXPIRED_ORIGIN_KEY = "ferryx.account.sessionExpiredOrigin";
+
+function sessionExpiredStorage(): Storage | null {
+  try {
+    if (typeof window === "undefined") return null;
+    return window.sessionStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function getAccountSessionExpiredOrigin(
+  storage: Pick<Storage, "getItem"> | null = sessionExpiredStorage(),
+): string | null {
+  try {
+    const raw = storage?.getItem(ACCOUNT_SESSION_EXPIRED_ORIGIN_KEY);
+    return normalizeAccountOrigin(raw);
+  } catch {
+    return null;
+  }
+}
+
+export function markAccountSessionExpired(
+  origin: string = getConfiguredAccountOrigin(),
+  storage: Pick<Storage, "setItem"> | null = sessionExpiredStorage(),
+): void {
+  const issuer = cleanOrigin(origin);
+  try {
+    storage?.setItem(ACCOUNT_SESSION_EXPIRED_ORIGIN_KEY, issuer);
+  } catch {
+    // Blocked or full sessionStorage must never break session cleanup.
+  }
+  dispatchAccountSessionChanged(issuer);
+}
+
+export function clearAccountSessionExpired(
+  storage: Pick<Storage, "removeItem"> | null = sessionExpiredStorage(),
+): void {
+  try {
+    storage?.removeItem(ACCOUNT_SESSION_EXPIRED_ORIGIN_KEY);
+  } catch {
+    // Removal failures are not actionable.
+  }
+}
 
 function dispatchAccountSessionChanged(origin: string, identityResolved = false): void {
   if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
@@ -589,6 +633,7 @@ export function storeAccountSessionToken(token: string, origin: string = getConf
       console.warn("Failed to persist account identity", err instanceof Error ? err.message : String(err));
     }
   }
+  clearAccountSessionExpired();
   dispatchAccountSessionChanged(issuer);
 }
 

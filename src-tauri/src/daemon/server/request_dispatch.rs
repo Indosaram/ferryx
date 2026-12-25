@@ -2230,11 +2230,18 @@ impl DaemonServer {
                         .await;
                     DaemonResponse::PairedHostReconcileOk { report }
                 }
-                Ok(DaemonRequest::PairedHostAdoptAccountSession { account_origin, session_token }) => {
+                Ok(DaemonRequest::PairedHostAdoptAccountSession {
+                    account_origin,
+                    session_token,
+                    forget_account_hosts,
+                }) => {
                     let report = self
                         .reconcile_and_open_account_machines(
-                            self.paired_hosts
-                                .adopt_account_session(account_origin, session_token),
+                            self.paired_hosts.adopt_account_session_with_options(
+                                account_origin,
+                                session_token,
+                                forget_account_hosts,
+                            ),
                         )
                         .await;
                     DaemonResponse::PairedHostReconcileOk { report }

@@ -275,10 +275,21 @@ impl DaemonServer {
                     );
                 }
                 // Not signed in is the normal state of a machine that never used an account:
-                // say it once, not every pass.
+                // say it once at debug, not every pass. Any other blocked reason (such as
+                // UNAUTHORIZED from an expired session) surfaces at warn so daemon logs
+                // explain why new account machines stopped syncing.
                 if report.blocked != last_blocked {
                     if let Some(blocked) = &report.blocked {
-                        tracing::debug!(blocked, "account machine reconcile did not run");
+                        if blocked == "NOT_SIGNED_IN" {
+                            tracing::debug!(blocked, "account machine reconcile did not run");
+                        } else if blocked == "UNAUTHORIZED" || blocked == "SESSION_EXPIRED" {
+                            tracing::warn!(
+                                blocked,
+                                "account machine reconcile blocked by expired session; sign in again to sync account machines"
+                            );
+                        } else {
+                            tracing::warn!(blocked, "account machine reconcile blocked");
+                        }
                     }
                     last_blocked = report.blocked.clone();
                 }
