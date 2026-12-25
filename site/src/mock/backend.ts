@@ -1,92 +1,96 @@
 import type { BrowserSessionSummary, BrowserState, DirtyState, Worktree, TerminalLifecyclePayload } from '@ui/lib/types';
+import { mailCall } from '../demo/mail';
 import { setLocalSplitPersistence } from '@ui/lib/localSplitLifecycle';
 
 // The demo preview has no desktop daemon; register a no-op durable binding persistence handler
 // so NativeTerminalPane's attach flow can complete registration without throwing missingDurablePersistence.
 setLocalSplitPersistence(async () => {});
 
+import type { BookmarkTree } from '@ui/lib/browserLibrary';
+import type { NativeMenuCommand, NativeMenuEntry, NativeMenuPoint } from '@ui/lib/contextMenu';
+import type { HostResourceSnapshot, ProcessListSnapshot } from '@ui/lib/systemResources';
+
 type Listener = (payload: unknown) => void;
 const listeners = new Map<string, Set<Listener>>();
-export function on(event: string, handler: Listener) { if (!listeners.has(event)) listeners.set(event, new Set()); listeners.get(event)!.add(handler); return () => listeners.get(event)?.delete(handler); }
+export function on(event: string, handler: Listener) { if (!listeners.has(event)) listeners.set(event, new Set()); listeners.get(event)!.add(handler); return () => { listeners.get(event)?.delete(handler); }; }
 export function emitEvent(event: string, payload: unknown) { listeners.get(event)?.forEach((handler) => handler(payload)); }
 
 const worktrees: Worktree[] = [
   { path: '.', head: '6794d53', branch: 'main', bare: false, detached: false, locked: null, prunable: null },
-  { path: '../ferryx-wt-supervisor', head: 'a4e91c2', branch: 'feat/supervisor-fleet', bare: false, detached: false, locked: null, prunable: null },
-  { path: '../ferryx-wt-ime', head: 'f31c08b', branch: 'fix/native-ime-preedit', bare: false, detached: false, locked: null, prunable: null },
-  { path: '../ferryx-wt-relay', head: '8d2b7a1', branch: 'feat/remote-relay-e2e', bare: false, detached: false, locked: null, prunable: null },
+  { path: '../website-login', head: 'a4e91c2', branch: 'fix-login', identity: { wsId: 'website', slug: 'fix-login' }, bare: false, detached: false, locked: null, prunable: null },
+  { path: '../website-dark', head: 'f31c08b', branch: 'dark-theme', identity: { wsId: 'website', slug: 'dark-theme' }, bare: false, detached: false, locked: null, prunable: null },
 ];
-const sessions = new Map<string, { cwd: string; line: string }>();
+/** The agent's dev server does not exist here; its page is a file on this site. */
+export const PRICING_PAGE = `${import.meta.env.BASE_URL.replace(/\/$/, '')}/demo/pricing/`;
+export const DEMO_BROWSER_URL = 'http://localhost:3000/pricing';
+/** Every address shows the pricing page; asking for another one says so. */
+function pageUrl(url: string | null | undefined) {
+  if (url && url !== 'about:blank' && !url.startsWith('http://localhost:3000')) emitEvent('demo_other_site', url);
+  return DEMO_BROWSER_URL;
+}
+let rdHost = { running: false, enabled: false, allowInput: true, allowClipboard: true, sessions: [], pending: [], error: null };
+const bookmarks: BookmarkTree = { version: 1, folders: [], bookmarks: [] };
+const GiB = 1024 ** 3, MiB = 1024 ** 2;
+const processes: ProcessListSnapshot['processes'] = [
+  { pid: 4120, parentPid: 1, name: 'claude', startedAt: 1, cpuPercent: 6.4, residentBytes: 318 * MiB },
+  { pid: 4188, parentPid: 4120, name: 'bun', startedAt: 2, cpuPercent: 11.2, residentBytes: 204 * MiB },
+  { pid: 4302, parentPid: 1, name: 'claude', startedAt: 3, cpuPercent: 0.8, residentBytes: 291 * MiB },
+];
+// Loaded on use: it imports the app's modules, which import this one.
+const remoteComputer = async () => (await import('../demo/remoteDesktop')).remoteComputer;
+let samples = 0;
+const resources = (): HostResourceSnapshot => {
+  const cpuUtilization = 0.22 + 0.06 * Math.sin(++samples / 2);
+  return {
+    sampledAtMs: Date.now(), platform: 'macos', cpuCount: 10, cpuUtilization, loadAverage1m: cpuUtilization * 11, memoryTotalBytes: 16 * GiB, memoryUsedBytes: 9.4 * GiB,
+    swapTotalBytes: 4 * GiB, swapUsedBytes: 0.3 * GiB, uptimeSeconds: 93_600, diskTotalBytes: 460 * GiB, diskFreeBytes: 281 * GiB, processCount: 512, unavailable: [],
+    sessions: [...sessions].map(([sessionId, s], i) => ({ sessionId, pid: 4120 + i * 91, worktreePath: s.cwd, cpuPercent: i ? 0.8 : 17.6, residentBytes: (i ? 291 : 522) * MiB, processCount: i ? 1 : 2 })),
+  };
+};
+async function showMenu(command: string, items: NativeMenuEntry[], position: NativeMenuPoint) {
+  const { openContextMenu } = await import('@ui/lib/contextMenu');
+  await new Promise<void>((resolve) => void openContextMenu(command as NativeMenuCommand, items, position, (itemId) => { emitEvent('ferryx://menu-action', { id: itemId }); resolve(); }, { preferDom: true, onDismiss: resolve }));
+}
+const sessions = new Map<string, { cwd: string }>();
 const browsers = new Map<string, BrowserState>();
 let nextId = 1;
 const id = (prefix: string) => `${prefix}-${nextId++}`;
 const argsOf = (args: unknown) => (args && typeof args === 'object' ? args as Record<string, any> : {});
-const branchOf = (cwd: string) => worktrees.find((w) => w.path === cwd)?.branch ?? 'main';
-const prompt = (s: { cwd: string }) => `ferryx on git:${branchOf(s.cwd)} % `;
-
-// Real PTY output reaches the UI as v1 binary frames on the channel registered by
-// cmd_terminal_output_channel: a 20-byte header, the session id, then the bytes.
-let outputChannel: { send(frame: ArrayBuffer): void } | null = null;
-function emitOutput(sessionId: string, text: string) {
-  const name = new TextEncoder().encode(sessionId);
-  const data = new TextEncoder().encode(text);
-  const frame = new Uint8Array(20 + name.byteLength + data.byteLength);
-  frame[0] = 1;
-  new DataView(frame.buffer).setUint16(2, name.byteLength, true);
-  frame.set(name, 20);
-  frame.set(data, 20 + name.byteLength);
-  outputChannel?.send(frame.buffer);
-}
-
-function shell(session: { cwd: string; line: string }, command: string) {
-  const [name, ...rest] = command.trim().split(/\s+/); const arg = rest.join(' ');
-  if (name === 'cd' && arg) { session.cwd = arg; return ''; }
-  if (name === 'ls') return 'README.md  package.json  src  ui  site';
-  if (name === 'pwd') return `/workspace/ferryx/${session.cwd === '.' ? '' : session.cwd}`;
-  if (name === 'git' && rest[0] === 'status') return 'On branch main\nnothing to commit, working tree clean';
-  if (name === 'git' && rest[0] === 'branch') return '* main\n  feat/supervisor-fleet\n  fix/native-ime-preedit\n  feat/remote-relay-e2e';
-  if (name === 'git' && rest[0] === 'log') return '6794d53 (HEAD -> main) polish(site): enforce 12px dropdown floor\na4e91c2 feat(supervisor): multi-worktree fleet status';
-  if (name === 'cargo' && rest[0] === 'test' || name === 'bun' && rest[0] === 'test') return 'running 8 tests\ntest result: ok. 8 passed; 0 failed';
-  if (name === 'echo') return arg;
-  if (name === 'help') return 'Commands: ls, pwd, git status, git branch, git log --oneline, cargo test, bun test, echo, clear';
-  if (name === 'clear') return '\u001b[2J\u001b[H';
-  return `${command}: command not found`;
-}
 
 export async function invoke(command: string, rawArgs?: unknown): Promise<unknown> {
   const a = argsOf(rawArgs); const request = argsOf(a.request);
   switch (command) {
     case 'cmd_project_register': return { workspaceId: request.workspaceId, repoRoot: request.repoPath };
     case 'cmd_project_refs': return { branches: worktrees.map((w, i) => ({ name: w.branch ?? 'main', isCurrent: i === 0 })), tags: [] };
-    case 'cmd_worktree_list': return worktrees;
+    case 'cmd_worktree_list': return [...worktrees];
     case 'cmd_worktree_status': {
-      const target = String(request.worktreePath ?? a.worktreePath ?? '.');
-      if (target === '../ferryx-wt-supervisor') {
-        const result: DirtyState = { isDirty: true, files: [{ path: 'src-tauri/src/supervisor/fleet.rs', status: 'M' }, { path: 'ui/src/components/Sidebar.tsx', status: 'M' }, { path: 'ui/src/lib/supervisorModel.ts', status: 'M' }] };
-        return result;
-      }
-      if (target === '../ferryx-wt-ime') {
-        const result: DirtyState = { isDirty: true, files: [{ path: 'ui/src/components/NativeTerminalPane.tsx', status: 'M' }, { path: 'src-tauri/src/native_terminal/mod.rs', status: 'M' }] };
-        return result;
-      }
       const result: DirtyState = { isDirty: false, files: [] };
       return result;
     }
-    case 'cmd_worktree_create': return { ...worktrees[1], path: `../${request.worktree?.slug ?? 'new-worktree'}` };
-    case 'cmd_worktree_delete': case 'cmd_worktree_delete_destructive': case 'cmd_worktree_resize': return undefined;
-    case 'cmd_worktree_delete_preview': return { branch: request.worktree?.slug ?? 'feature/live-demo', head: 'd4e5f6a', upstream: null, merged: false, ahead: 0, behind: 0 };
+    case 'cmd_worktree_create': {
+      const slug = String(request.worktree?.slug ?? 'new-worktree');
+      const worktree: Worktree = { ...worktrees[0], path: `../website-${slug}`, branch: slug, identity: { wsId: 'website', slug } };
+      worktrees.push(worktree);
+      return worktree;
+    }
+    case 'cmd_worktree_delete': case 'cmd_worktree_delete_destructive': {
+      const index = worktrees.findIndex((w) => w.identity?.slug === request.worktree?.slug);
+      if (index > 0) worktrees.splice(index, 1);
+      return undefined;
+    }
+    case 'cmd_worktree_resize': return undefined;
+    case 'cmd_worktree_delete_preview': return { branch: request.worktree?.slug, head: 'd4e5f6a', upstream: null, merged: false, ahead: 0, behind: 0 };
     case 'cmd_terminal_spawn': {
       const sessionId = id('terminal');
-      const s = { cwd: request.cwd || '.', line: '' };
+      const s = { cwd: request.cwd || '.' };
       sessions.set(sessionId, s);
       emitEvent('terminal_lifecycle', { sessionId, state: 'started', exitCode: null, reason: null } satisfies TerminalLifecyclePayload);
-      emitOutput(sessionId, prompt(s));
       return {
         sessionId,
         daemonEpoch: 'demo-epoch',
         session: {
           sessionId,
-          workspaceId: request.workspaceId ?? 'ferryx-demo',
+          workspaceId: request.workspaceId ?? 'website',
           worktree: null,
           cwd: s.cwd,
           cols: 80,
@@ -96,10 +100,9 @@ export async function invoke(command: string, rawArgs?: unknown): Promise<unknow
         },
       };
     }
-    case 'cmd_terminal_output_channel': outputChannel = a.channel; return undefined;
-    case 'cmd_terminal_output_listen': return undefined;
     case 'cmd_terminal_list': return [...sessions].map(([sessionId, s]) => ({ sessionId, worktreePath: s.cwd }));
-    case 'cmd_terminal_write': { const s = sessions.get(a.sessionId); if (!s) throw new Error(`Unknown terminal session: ${a.sessionId}`); for (const ch of String(a.data ?? '')) { if (ch === '\n' || ch === '\r') { const output = shell(s, s.line); emitOutput(a.sessionId, output ? `${ch}${output}\r\n${prompt(s)}` : `${ch}${prompt(s)}`); s.line = ''; } else if (ch === '\u007f') { s.line = s.line.slice(0, -1); } else if (ch !== '\b') { s.line += ch; emitOutput(a.sessionId, ch); } } return undefined; }
+    // The terminal view is drawn by DemoTerminal, so nothing reads or writes a PTY here.
+    case 'cmd_terminal_output_channel': case 'cmd_terminal_output_listen': case 'cmd_terminal_write': return undefined;
     case 'cmd_terminal_get_cwd': { const s = sessions.get(a.sessionId); return { cwd: s?.cwd ?? '.' }; }
     case 'cmd_terminal_resize': case 'cmd_terminal_signal': return undefined;
     case 'cmd_terminal_close': sessions.delete(a.sessionId); return undefined;
@@ -119,18 +122,19 @@ export async function invoke(command: string, rawArgs?: unknown): Promise<unknow
     case 'cmd_native_terminal_scrollbar': return { total: 0, offset: 0, len: 0 };
     case 'cmd_native_qa_enabled': return false;
     case 'cmd_native_terminal_copy_selection': return null;
-    case 'cmd_browser_create': { const browserId = id('browser'); const b: BrowserState = { browserId, webviewLabel: browserId, workspaceId: request.workspaceId, worktreePath: request.worktreePath, profileId: request.profile ?? 'default', generation: 0, url: request.url, title: request.url, loading: false, canGoBack: false, canGoForward: false, zoomFactor: 1, loadError: null, visible: request.visible ?? true }; browsers.set(browserId, b); return b; }
-    case 'cmd_browser_navigate': { const b = browsers.get(a.browserId); if (b) { b.url = a.url; b.title = a.url; b.generation++; } return undefined; }
-    case 'cmd_browser_reload': { const b = browsers.get(a.browserId); if (b) b.generation++; return undefined; }
+    case 'cmd_browser_create': { const browserId = id('browser'); const b: BrowserState = { browserId, webviewLabel: browserId, workspaceId: request.workspaceId, worktreePath: request.worktreePath, profileId: request.profile ?? 'default', generation: 0, url: pageUrl(request.url), title: 'Pricing', loading: false, canGoBack: false, canGoForward: false, zoomFactor: 1, loadError: null, visible: request.visible ?? true }; browsers.set(browserId, b); return b; }
+    case 'cmd_browser_navigate': { const b = browsers.get(a.browserId); if (b) { b.url = pageUrl(a.url); b.generation++; } return undefined; }
+    case 'cmd_browser_reload': { const b = browsers.get(a.browserId); if (b) b.generation++; emitEvent('demo_reload', a.browserId); return undefined; }
     case 'cmd_browser_get_state': return browsers.get(a.browserId);
     case 'cmd_browser_list': return [...browsers.values()].map((b): BrowserSessionSummary => ({ browserId: b.browserId, webviewLabel: b.webviewLabel, workspaceId: b.workspaceId, url: b.url, title: b.title, visible: b.visible, profileId: b.profileId }));
     case 'cmd_browser_set_bounds': return undefined;
     case 'cmd_browser_set_visible': { const b = browsers.get(a.browserId); if (b) b.visible = a.visible; return undefined; }
     case 'cmd_browser_set_zoom': { const b = browsers.get(a.browserId); if (b) b.zoomFactor = a.zoomFactor; return a.zoomFactor; }
+    case 'cmd_browser_vault_matches': return [];
     case 'cmd_browser_focus': return undefined;
     case 'cmd_browser_focus_app': return undefined;
     case 'cmd_browser_close': browsers.delete(a.browserId); return undefined;
-    case 'cmd_browser_open_external': return undefined;
+    case 'cmd_browser_open_external': window.open(PRICING_PAGE, '_blank', 'noopener'); return undefined;
     case 'cmd_browser_download_list': return [];
     case 'cmd_browser_download_cancel': return false;
     case 'cmd_browser_download_pause': return false;
@@ -146,9 +150,42 @@ export async function invoke(command: string, rawArgs?: unknown): Promise<unknow
     case 'cmd_browser_permission_decide': case 'cmd_browser_site_permission_revoke': return false;
     case 'cmd_remote_status': return { enabled: false, mode: 'off', port: 43821, boundAddress: null, localIp: null, tailscale: { installed: false, running: false, tailnetName: null, selfDns: null, serveActive: false } };
     case 'cmd_remote_enable': case 'cmd_remote_disable': return invoke('cmd_remote_status');
-    case 'cmd_remote_pairing_create': return { code: '4F2A-91', expiresInSeconds: 300 };
+    case 'cmd_remote_pairing_create': return { code: '482 913', expiresInSeconds: 300 };
     case 'cmd_remote_devices': return []; case 'cmd_remote_device_revoke': return false;
     case 'cmd_tailscale_status': return { installed: false, running: false, tailnetName: null, selfDns: null, serveActive: false };
-    default: throw new Error(`Mock backend does not implement IPC command: ${command}`);
+    case 'cmd_mail_call': return mailCall(a.method, a.args ?? []);
+    case 'cmd_mail_status': return { configured: true, opened: true };
+    case 'cmd_mail_watch': case 'cmd_mail_watch_passive': return true;
+    case 'cmd_rd_supported': return true;
+    case 'cmd_rd_connect': return (await remoteComputer()).connect(a.frames);
+    case 'cmd_rd_disconnect': return (await remoteComputer()).disconnect();
+    case 'cmd_rd_input': return (await remoteComputer()).input(a.events);
+    case 'cmd_rd_request_keyframe': return (await remoteComputer()).refresh();
+    case 'cmd_rd_surface_attach': return { backend: 'canvas2d', reason: null };
+    case 'cmd_rd_list_audio_devices': case 'cmd_ssh_hosts_list': case 'cmd_ssh_list_hosts': return [];
+    case 'cmd_rd_host_state': return rdHost;
+    case 'cmd_rd_host_set': return (rdHost = { ...rdHost, running: a.enabled, enabled: a.enabled, allowInput: a.allowInput, allowClipboard: a.allowClipboard });
+    case 'cmd_browser_bookmarks_get': return { tree: bookmarks, recovery: null };
+    case 'cmd_browser_bookmark_add': {
+      const bookmark = { id: id('bookmark'), title: a.title, url: a.url, parentId: a.parentId ?? 'bar', position: bookmarks.bookmarks.length, createdAt: Date.now() };
+      bookmarks.bookmarks = [...bookmarks.bookmarks, bookmark];
+      emitEvent('browser_library_changed', { kind: 'bookmarks' });
+      return bookmark;
+    }
+    case 'cmd_browser_bookmark_delete':
+      bookmarks.bookmarks = bookmarks.bookmarks.filter((bookmark) => bookmark.id !== a.id);
+      emitEvent('browser_library_changed', { kind: 'bookmarks' });
+      return { tree: bookmarks, recovery: null };
+    case 'cmd_browser_history_list': case 'cmd_browser_history_suggest': case 'cmd_browser_extensions_list': return [];
+    case 'cmd_system_resources': return resources();
+    case 'paired_host_operation':
+      if (request.operation?.kind !== 'resources') throw { code: 'PAIRED_HOST_CAPABILITY_UNAVAILABLE', message: 'Not available on this page.' };
+      return { hostId: request.hostId, result: { kind: 'resources', data: { ...resources(), platform: 'windows', cpuCount: 16, memoryTotalBytes: 32 * GiB, memoryUsedBytes: 12.1 * GiB, sessions: [] } } };
+    case 'cmd_system_processes': return { sampledAtMs: Date.now(), platform: 'macos', totalCount: processes.length, truncated: false, processes, unavailable: [] };
+    default:
+      // Menus the desktop app opens natively are drawn by the page instead.
+      if (Array.isArray(a.items) && a.position) return showMenu(command, a.items, a.position);
+      // Settings sections and other read-only probes take null as "nothing configured".
+      return null;
   }
 }

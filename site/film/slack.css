@@ -1,0 +1,56 @@
+/* Slack's own light theme, measured from the product shots on slack.com. Used by the film and by
+   SlackStage on the page: the scene only works if it is recognised as Slack at a glance. */
+.slack { container-type: inline-size; position: relative; display: flex; flex-direction: column; overflow: hidden; background: linear-gradient(#3f0152, #4a1259 45%, #702263); color: #1d1c1d; font: 400 15px/1.47 Lato, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif; letter-spacing: 0; text-align: left; }
+.slack svg { width: 18px; height: 18px; flex: none; }
+.slack b { font-weight: 900; }
+.slack-top { position: relative; height: 40px; flex: none; display: flex; align-items: center; justify-content: center; color: #fff; }
+.slack-lights { position: absolute; left: 16px; display: flex; gap: 8px; }
+.slack-lights i { width: 11px; height: 11px; border-radius: 50%; }
+.slack-search { width: 46%; margin-left: 12%; height: 27px; padding: 0 10px; border-radius: 6px; background: rgb(255 255 255 / 0.22); display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.slack-search svg { width: 15px; height: 15px; }
+.slack-top > svg { position: absolute; right: 14px; }
+.slack-body { flex: 1; min-height: 0; display: flex; padding: 0 5px 5px 0; }
+.slack-rail { width: 68px; flex: none; display: flex; flex-direction: column; align-items: center; gap: 11px; padding-top: 6px; color: #fff; font-size: 11px; font-weight: 700; line-height: 1.2; }
+.slack-rail p { display: grid; justify-items: center; gap: 3px; }
+.slack-rail p i { display: grid; place-items: center; width: 34px; height: 32px; border-radius: 8px; }
+.slack-rail p.on i { background: rgb(255 255 255 / 0.22); }
+.slack-ws { display: grid; place-items: center; width: 36px; height: 36px; margin-bottom: 3px; border-radius: 9px; background: #fff; }
+.slack-ws svg { width: 22px; height: 22px; }
+.slack-side { width: 206px; flex: none; padding: 0 8px; border-radius: 7px 0 0 7px; background: rgb(255 255 255 / 0.1); color: #eee0f0; }
+.slack-side h4 { display: flex; align-items: center; gap: 6px; height: 48px; padding: 0 8px; color: #fff; font-size: 18px; font-weight: 900; }
+.slack-side p { display: flex; align-items: center; gap: 9px; height: 28px; padding: 0 8px; border-radius: 6px; white-space: nowrap; }
+.slack-side p svg { width: 16px; height: 16px; }
+.slack-side p.head { margin-top: 12px; font-weight: 700; gap: 7px; }
+.slack-side p.on { background: #f9edff; color: #39063a; }
+.slack-side img { width: 20px; height: 20px; border-radius: 5px; }
+.slack-main { position: relative; flex: 1; min-width: 0; display: flex; flex-direction: column; border-radius: 0 7px 7px 0; background: #fff; }
+.slack-head { height: 48px; flex: none; display: flex; align-items: center; gap: 4px; padding: 0 16px; border-bottom: 1px solid #e3e3e3; font-size: 18px; font-weight: 900; }
+.slack-head .pill { display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 9px; border: 1px solid #d5d5d5; border-radius: 8px; font-size: 13px; font-weight: 700; color: #454447; }
+.slack-head .pill:first-of-type { margin-left: auto; }
+.slack-head .pill + .pill { margin-left: 6px; }
+.slack-list { flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: flex-end; gap: 15px; padding: 14px 18px 16px; }
+.slack-msg { display: flex; gap: 10px; }
+.slack-av { width: 36px; height: 36px; flex: none; border-radius: 8px; display: grid; place-items: center; background: #0b8a63; color: #fff; font-weight: 900; font-size: 17px; }
+.slack-msg img.slack-av { background: #000; }
+.slack-msg .by { display: flex; align-items: center; gap: 6px; line-height: 20px; }
+.slack-msg .by em { padding: 0 4px; border-radius: 3px; background: #e4e4e4; color: #55545a; font: 700 10px/15px Lato, sans-serif; }
+.slack-msg .by time { color: #616061; font-size: 12px; }
+.slack-msg .at { padding: 0 3px; border-radius: 3px; background: #e6f1fb; color: #1264a3; }
+.slack-btns { display: flex; gap: 8px; margin-top: 8px; }
+.slack-btns span { position: relative; height: 30px; padding: 0 13px; border: 1px solid #bbb9bc; border-radius: 6px; font-size: 13px; font-weight: 700; line-height: 28px; }
+.slack-btns span.pressed { background: #dedbdf; }
+.slack-box { margin: 0 18px 16px; flex: none; border: 1px solid #8d8b8f; border-radius: 9px; color: #5c5a5e; overflow: hidden; }
+.slack-box p { padding: 9px 12px 5px; color: #77757a; }
+.slack-box div { display: flex; align-items: center; gap: 13px; height: 34px; padding: 0 10px; }
+.slack-box div svg { width: 16px; height: 16px; }
+.slack-box div svg:first-child { box-sizing: content-box; padding: 4px; border-radius: 50%; background: #f1f1f1; }
+.slack-box div svg:last-child { margin-left: auto; }
+@container (max-width: 640px) {
+  .slack-side { display: none; }
+  .slack-main { border-radius: 7px; }
+  .slack-search { width: 56%; margin-left: 8%; }
+}
+@container (max-width: 460px) {
+  .slack-rail { display: none; }
+  .slack-body { padding: 0 4px 4px; }
+}
