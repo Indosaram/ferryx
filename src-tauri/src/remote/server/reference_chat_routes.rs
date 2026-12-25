@@ -815,6 +815,27 @@ pub(crate) fn search_workspace_files(root: &Path, query: &str, limit: usize) -> 
         .collect()
 }
 
+/// The folder a file search runs in: the live process folder, else the session's bound folder.
+///
+/// A session's folder follows its processes and can leave every workspace. A Control device may
+/// follow it, because its mentions must resolve where the agent runs, and passes no `jail`; any
+/// other device is held to the session's registered workspace, as it is for file reads.
+fn workspace_search_root(
+    live_cwd: Option<PathBuf>,
+    bound_cwd: Option<PathBuf>,
+    workspace_id: Option<&str>,
+    jail: Option<&SessionRoots>,
+) -> Option<PathBuf> {
+    let allowed = |dir: &Path| match jail {
+        Some(roots) => roots.registered_session_root(workspace_id, dir).is_some(),
+        None => true,
+    };
+    live_cwd
+        .into_iter()
+        .chain(bound_cwd)
+        .find(|dir| dir.is_dir() && allowed(dir))
+}
+
 /// GET /api/v1/reference-chat/{sessionId}/workspace-files?q=&limit=
 pub(super) async fn reference_chat_workspace_files(
     State(state): State<Arc<RemoteGatewayState>>,
@@ -868,9 +889,6 @@ pub(super) async fn reference_chat_workspace_files(
         Ok(details) => (details.workspace_id, details.worktree_path),
         Err(_) => (None, None),
     };
-    // A session's folder follows its processes and can leave every workspace. A Control device may
-    // follow it, because its mentions must resolve where the agent runs; any other device is held
-    // to the session's registered workspace, as it is for file reads.
     let jail =
         (read.device.permission != DevicePermission::Control).then(|| SessionRoots::of(&state));
     let filter = query.q.unwrap_or_default();
@@ -879,14 +897,8 @@ pub(super) async fn reference_chat_workspace_files(
         .unwrap_or(REFERENCE_WORKSPACE_FILES_MAX_LIMIT)
         .clamp(1, REFERENCE_WORKSPACE_FILES_MAX_LIMIT);
     let searched = crate::ipc::run_blocking(move || {
-        let root = live_cwd.into_iter().chain(bound_cwd).find(|dir| {
-            dir.is_dir()
-                && jail.as_ref().is_none_or(|roots| {
-                    roots
-                        .registered_session_root(workspace_id.as_deref(), dir)
-                        .is_some()
-                })
-        });
+        let root =
+            workspace_search_root(live_cwd, bound_cwd, workspace_id.as_deref(), jail.as_ref());
         Ok::<_, crate::ipc::error::IpcError>(
             root.map(|root| search_workspace_files(&root, &filter, limit))
                 .unwrap_or_default(),
@@ -2099,5 +2111,38 @@ pub(super) async fn reference_chat_control(
             &body.request_id,
             reference_control::outcome_data(&disposition),
         ),
+    }
+}
+
+#[cfg(test)]
+mod workspace_search_root_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_control_device_follows_the_live_folder_out_of_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let bound = dir.path().join("workspace");
+        let inside = bound.join("src");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let registry = crate::worktree::WorkspaceRegistry::new();
+        registry.register("ws", &bound).unwrap();
+        let roots = SessionRoots {
+            registry,
+            machine: None,
+        };
+        let root = |live: &Path, jail: Option<&SessionRoots>| {
+            workspace_search_root(
+                Some(live.to_path_buf()),
+                Some(bound.clone()),
+                Some("ws"),
+                jail,
+            )
+        };
+
+        assert_eq!(root(&outside, Some(&roots)), Some(bound.clone()));
+        assert_eq!(root(&outside, None), Some(outside.clone()));
+        assert_eq!(root(&inside, Some(&roots)), Some(inside.clone()));
     }
 }
