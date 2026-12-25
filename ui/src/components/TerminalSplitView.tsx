@@ -2228,11 +2228,15 @@ const PaneLeafView = React.memo(function PaneLeafView({
       data-tab-id={tab.id}
       data-dnd-type="pane-leaf"
       onPointerDown={(event) => {
-        if (event.button !== 0) return;
+        if (event.button !== 0 && event.button !== 2) return;
         // React portals bubble through this pane without belonging to its DOM surface.
         if (!event.currentTarget.contains(event.target as Node)) return;
         if (isInteractiveTarget(event.target as HTMLElement | null)) return;
-        focusPaneInput();
+        // A right click moves keyboard focus into this pane's terminal, so shortcuts and menu
+        // commands must target it too. The terminal focuses its own input before the menu opens;
+        // the delayed refocus of a left click would pull focus back out of that menu.
+        if (event.button === 2) onFocusPane(tab.id, leafId);
+        else focusPaneInput();
       }}
       onClick={(event) => {
         if (!event.currentTarget.contains(event.target as Node)) return;
