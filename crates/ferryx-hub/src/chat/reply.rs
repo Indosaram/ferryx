@@ -397,16 +397,15 @@ pub async fn deliver_stored_posted(
     if !crate::holder::is_holder_now() {
         return Ok(None);
     }
-    let session = match (chat_address(key), SessionKey::from_storage_key(key)) {
-        (Some(session), _) => session,
-        (None, parsed) => match (owner_address(pool, None).await?, parsed) {
-            (Some(owner), _) => {
-                readdress(pool, id, &owner).await?;
-                owner
-            }
-            (None, Ok(session)) => session,
-            (None, Err(_)) => return Ok(None),
-        },
+    let session = match chat_address(key) {
+        Some(session) => session,
+        None => {
+            let Some(owner) = owner_address(pool, None).await? else {
+                return Ok(None);
+            };
+            readdress(pool, id, &owner).await?;
+            owner
+        }
     };
     let Some(claim) = claim_send(pool, id).await? else {
         return Ok(None);
@@ -1070,6 +1069,35 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(flushed, 1);
+        assert_eq!(transport.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(pending(&pool).await.unwrap().is_empty());
+    }
+
+    /// A notice queued before an owner is configured carries the placeholder channel. It is not
+    /// tried there; it waits and goes out once the owner's chat is known.
+    #[tokio::test]
+    async fn a_notice_without_an_owner_waits_until_one_is_configured() {
+        let pool = crate::storage::memory().await.unwrap();
+        let unset = SessionKey::new(
+            "slack",
+            None::<String>,
+            UNADDRESSED,
+            None::<String>,
+            UNADDRESSED,
+        );
+        let owner = SessionKey::new("slack", None::<String>, "U1", None::<String>, "U1");
+        let transport = Arc::new(Counting(std::sync::atomic::AtomicUsize::new(0)));
+        with_transport(transport.clone(), async {
+            let posted = queue_and_post(&pool, &unset, "needs you").await.unwrap();
+            assert!(posted.is_none());
+            assert_eq!(transport.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(pending(&pool).await.unwrap().len(), 1, "still queued");
+            note_owner_address(&pool, &owner.storage_key())
+                .await
+                .unwrap();
+            assert_eq!(flush_pending(&pool).await.unwrap(), 1);
+        })
+        .await;
         assert_eq!(transport.0.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(pending(&pool).await.unwrap().is_empty());
     }
