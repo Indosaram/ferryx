@@ -12,10 +12,12 @@
 //! the paired-host client. Only library API present at b8360fa86 is used, so the same file
 //! measures the base revision and later ones.
 //!
-//! Flags: `--workload echo|echo+bulk|media|direct` (default echo), `--fault none|close|
-//! blackhole SECS|address-change|relay-restart` (default none), `--runs N` (20), `--secs N` (10),
-//! `--out DIR`. One JSON document per run, then a summary JSON with the verdict;
-//! `compare BASE NEW` checks two `echo+bulk` summaries for bulk speed.
+//! Flags: `--workload echo|echo+bulk|media|direct|direct-echo|direct-echo+bulk` (default echo),
+//! `--fault none|close|blackhole SECS|address-change|relay-restart` (default none), `--runs N`
+//! (20), `--secs N` (10), `--out DIR`. `direct` types next to the media stream; `direct-echo` and
+//! `direct-echo+bulk` are `echo` and `echo+bulk` on the direct path. One JSON document per run,
+//! then a summary JSON with the verdict; `compare BASE NEW` checks two `echo+bulk` summaries for
+//! bulk speed.
 //!
 //! A fault run holds a typing stream, an output-only stream and a silent stream across the fault
 //! (`media` holds its datagram stream) and reports each one's recovery. Recovery counts from the
@@ -447,7 +449,10 @@ enum Workload {
     Echo,
     EchoBulk,
     Media,
+    /// Typing next to the media stream, on the direct path.
     Direct,
+    DirectEcho,
+    DirectEchoBulk,
 }
 
 impl Workload {
@@ -457,7 +462,21 @@ impl Workload {
             Self::EchoBulk => "echo+bulk",
             Self::Media => "media",
             Self::Direct => "direct",
+            Self::DirectEcho => "direct-echo",
+            Self::DirectEchoBulk => "direct-echo+bulk",
         }
+    }
+
+    fn is_direct(self) -> bool {
+        matches!(self, Self::Direct | Self::DirectEcho | Self::DirectEchoBulk)
+    }
+
+    fn has_media(self) -> bool {
+        matches!(self, Self::Media | Self::Direct)
+    }
+
+    fn has_bulk(self) -> bool {
+        matches!(self, Self::EchoBulk | Self::DirectEchoBulk)
     }
 }
 
@@ -505,9 +524,15 @@ impl Plan {
     fn channels(&self) -> &'static [&'static str] {
         match (self.fault, self.workload) {
             (Fault::None, _) => &[],
-            (_, Workload::Echo | Workload::EchoBulk) => &["typing", "output", "idle"],
             (_, Workload::Media) => &["media"],
             (_, Workload::Direct) => &["typing", "output", "idle", "media"],
+            (
+                _,
+                Workload::Echo
+                | Workload::EchoBulk
+                | Workload::DirectEcho
+                | Workload::DirectEchoBulk,
+            ) => &["typing", "output", "idle"],
         }
     }
 
@@ -538,6 +563,8 @@ impl Plan {
                         "echo+bulk" => Workload::EchoBulk,
                         "media" => Workload::Media,
                         "direct" => Workload::Direct,
+                        "direct-echo" => Workload::DirectEcho,
+                        "direct-echo+bulk" => Workload::DirectEchoBulk,
                         other => return Err(format!("unknown workload {other:?}")),
                     }
                 }
@@ -806,7 +833,7 @@ async fn setup(plan: &Plan) -> Result<Bench, String> {
     let dir = ferryx_foundation::remote_paths::canonical_remote_dir()
         .ok_or("cannot resolve the client data directory")?;
     private_dir(&dir)?;
-    let direct = plan.workload == Workload::Direct;
+    let direct = plan.workload.is_direct();
     if direct {
         let identity = load_or_generate_machine_identity(&dir)?;
         command
@@ -1582,7 +1609,7 @@ async fn run_once(bench: &mut Bench, plan: &Plan, loss: u64) -> Value {
         ..
     } = bench;
     let (client, service, host) = (&*client, &*service, &*host);
-    let direct = plan.workload == Workload::Direct;
+    let direct = plan.workload.is_direct();
     let was_direct = GLOBAL_DIRECT_ROUTES.direct_for(&host.host_id).is_some();
     let (stop, stopped) = watch::channel(false);
     let typing = async {
@@ -1594,15 +1621,14 @@ async fn run_once(bench: &mut Bench, plan: &Plan, loss: u64) -> Value {
         Some(series)
     };
     let viewing = async {
-        match plan.workload {
-            Workload::Media | Workload::Direct => {
-                Some(watch_media(client, service, host, end, direct).await)
-            }
-            Workload::Echo | Workload::EchoBulk => None,
+        if plan.workload.has_media() {
+            Some(watch_media(client, service, host, end, direct).await)
+        } else {
+            None
         }
     };
     let downloading = async {
-        if plan.workload == Workload::EchoBulk {
+        if plan.workload.has_bulk() {
             Some(download_repeatedly(client, service, host, stopped).await)
         } else {
             None
