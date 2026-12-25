@@ -344,10 +344,6 @@ fn fleet_session(
         // Typed agent-event provenance. Absent from older peers: no supervisor decision may
         // treat such a session as typed.
         event_sequence: value.get("eventSequence").and_then(Value::as_u64),
-        event_is_snapshot: value
-            .get("eventIsSnapshot")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
         state_since_ms: millis("stateSince"),
         screen_changed_at_ms: millis("screenChangedAt"),
         pending_prompt: value
@@ -360,8 +356,7 @@ fn fleet_session(
         stale,
         health: value
             .get("health")
-            .and_then(|health| serde_json::from_value::<HealthKind>(health.clone()).ok())
-            .filter(|health| matches!(health, HealthKind::Failed { .. })),
+            .and_then(|health| serde_json::from_value::<HealthKind>(health.clone()).ok()),
         attention: value
             .get("attention")
             .and_then(|attention| serde_json::from_value::<Attention>(attention.clone()).ok()),

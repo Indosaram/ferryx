@@ -917,7 +917,6 @@ mod panel_frame_tests {
             state_source: "screen".into(),
             screen_readable: true,
             event_sequence: None,
-            event_is_snapshot: false,
             state_since_ms: None,
             screen_changed_at_ms: None,
             pending_prompt: Some(PendingPrompt {

@@ -1,0 +1,289 @@
+//! Why an agent's newest turn failed, read from the failure record the agent itself writes.
+//!
+//! Each reader keys on a typed field of one agent's own transcript, never on what the pane shows:
+//!
+//! - claude: an `assistant` row with `isApiErrorMessage`, classified by `error` and
+//!   `apiErrorStatus`; a usage limit's reset is `quotaLimits.resetsAt` (epoch seconds).
+//! - codex: an `event_msg` `task_complete` whose `error.codex_error_info` names the fault.
+//! - mhc, omo, pi and omp: a `message` row whose assistant `stopReason` is `error`, classified by
+//!   the HTTP status `errorMessage` opens with.
+//!
+//! Only faults a later retry can clear are reported as [`HealthKind::UpstreamError`] or
+//! [`HealthKind::Quota`]. A rejected login, model or request is [`HealthKind::Failed`]: sending
+//! the turn again cannot help, so it is the owner's.
+use std::path::Path;
+
+use ferryx_hub::supervisor::panel_contract::HealthKind;
+use serde_json::Value;
+
+use super::history::read_reference_history_tail_file;
+use super::types::ReferenceNativeHistoryKind;
+
+/// How much of a transcript's end is searched. A failure record closes its turn, so it is among
+/// the last rows; a turn that ends without one is healthy.
+const TAIL_BYTES: usize = 512 * 1024;
+/// The longest failure reason a session entry carries.
+const REASON_MAX_CHARS: usize = 200;
+
+/// What one transcript row says about the turn it belongs to.
+enum Row {
+    /// The turn is running again or ended well: any earlier failure is over.
+    Clear,
+    Fault(HealthKind),
+    /// Says nothing about how a turn ended.
+    Silent,
+}
+
+/// The fault the newest turn in `path` ended with, or `None` when it did not fail, the agent has
+/// no failure record this reads, or the store cannot be read. Synchronous: callers run it through
+/// [`crate::ipc::run_blocking`].
+pub fn read_turn_fault(kind: ReferenceNativeHistoryKind, path: &Path) -> Option<HealthKind> {
+    let bytes = read_reference_history_tail_file(path, TAIL_BYTES).ok()?;
+    turn_fault(kind, &bytes)
+}
+
+fn turn_fault(kind: ReferenceNativeHistoryKind, bytes: &[u8]) -> Option<HealthKind> {
+    let read: fn(&Value) -> Row = match kind {
+        ReferenceNativeHistoryKind::Claude => claude_row,
+        ReferenceNativeHistoryKind::Codex => codex_row,
+        ReferenceNativeHistoryKind::Omo
+        | ReferenceNativeHistoryKind::Omp
+        | ReferenceNativeHistoryKind::Pi => pi_row,
+        _ => return None,
+    };
+    // Newest first. The first line may be cut by the tail window; it does not parse and is passed.
+    bytes
+        .rsplit(|byte| *byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .find_map(|row| match read(&row) {
+            Row::Clear => Some(None),
+            Row::Fault(fault) => Some(Some(fault)),
+            Row::Silent => None,
+        })
+        .flatten()
+}
+
+fn failed(reason: &str) -> HealthKind {
+    HealthKind::Failed {
+        reason: reason.chars().take(REASON_MAX_CHARS).collect(),
+    }
+}
+
+fn claude_row(row: &Value) -> Row {
+    // A subagent's rows share the file; its failure is its parent's to handle.
+    if row["isSidechain"] == true {
+        return Row::Silent;
+    }
+    match row["type"].as_str() {
+        Some("user") => return Row::Clear,
+        Some("assistant") => {}
+        _ => return Row::Silent,
+    }
+    if row["isApiErrorMessage"] != true {
+        return Row::Clear;
+    }
+    let status = row["apiErrorStatus"]
+        .as_u64()
+        .and_then(|status| u16::try_from(status).ok());
+    Row::Fault(match row["error"].as_str().unwrap_or("unknown") {
+        "rate_limit" => HealthKind::Quota {
+            reset_at_ms: row["quotaLimits"]["resetsAt"]
+                .as_i64()
+                .and_then(|secs| secs.checked_mul(1000)),
+        },
+        "server_error" | "overloaded" => HealthKind::UpstreamError { status },
+        // A dropped connection has no error class of its own; a 5xx status names it upstream.
+        "unknown" if status.is_none_or(|status| status >= 500) => {
+            HealthKind::UpstreamError { status }
+        }
+        error => failed(error),
+    })
+}
+
+fn codex_row(row: &Value) -> Row {
+    let payload = &row["payload"];
+    match (row["type"].as_str(), payload["type"].as_str()) {
+        (Some("event_msg"), Some("task_started" | "user_message")) => return Row::Clear,
+        (Some("event_msg"), Some("task_complete")) => {}
+        _ => return Row::Silent,
+    }
+    let error = &payload["error"];
+    if error.is_null() {
+        return Row::Clear;
+    }
+    // A plain class is a string; one with details is an object keyed by the class.
+    let info = &error["codex_error_info"];
+    let (class, detail) = match info {
+        Value::String(class) => (class.as_str(), &Value::Null),
+        Value::Object(fields) => fields
+            .iter()
+            .next()
+            .map_or(("other", &Value::Null), |(class, detail)| {
+                (class.as_str(), detail)
+            }),
+        _ => ("other", &Value::Null),
+    };
+    let status = detail["http_status_code"]
+        .as_u64()
+        .and_then(|status| u16::try_from(status).ok());
+    Row::Fault(match class {
+        "usage_limit_exceeded" => HealthKind::Quota { reset_at_ms: None },
+        "server_overloaded"
+        | "internal_server_error"
+        | "http_connection_failed"
+        | "response_stream_connection_failed"
+        | "response_stream_disconnected"
+        | "response_too_many_failed_attempts" => HealthKind::UpstreamError { status },
+        _ => failed(error["message"].as_str().unwrap_or(class)),
+    })
+}
+
+fn pi_row(row: &Value) -> Row {
+    if row["type"] != "message" {
+        return Row::Silent;
+    }
+    let message = &row["message"];
+    match message["role"].as_str() {
+        Some("user" | "toolResult") => return Row::Clear,
+        Some("assistant") => {}
+        _ => return Row::Silent,
+    }
+    if message["stopReason"] != "error" {
+        return Row::Clear;
+    }
+    let text = message["errorMessage"].as_str().unwrap_or("unknown error");
+    // The engine opens the message with the response's status; one that never got a response
+    // opens with `transport error:`.
+    let status = text
+        .split_once(':')
+        .and_then(|(head, _)| head.trim().parse::<u16>().ok())
+        .filter(|status| (400..600).contains(status));
+    Row::Fault(match status {
+        Some(429) => HealthKind::Quota { reset_at_ms: None },
+        Some(status @ (408 | 500..)) => HealthKind::UpstreamError {
+            status: Some(status),
+        },
+        None if text.starts_with("transport error:") => HealthKind::UpstreamError { status: None },
+        _ => failed(text),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn read(kind: ReferenceNativeHistoryKind, rows: &[Value]) -> Option<HealthKind> {
+        let lines: Vec<String> = rows.iter().map(Value::to_string).collect();
+        turn_fault(kind, lines.join("\n").as_bytes())
+    }
+
+    fn pi(error: &str) -> Value {
+        json!({"type": "message", "message": {
+            "role": "assistant", "stopReason": "error", "errorMessage": error}})
+    }
+
+    #[test]
+    fn claude_failures_are_read_from_their_typed_fields() {
+        let kind = ReferenceNativeHistoryKind::Claude;
+        let limit = json!({"type": "assistant", "isApiErrorMessage": true, "error": "rate_limit",
+            "apiErrorStatus": 429, "quotaLimits": {"resetsAt": 1_796_785_800}});
+        assert_eq!(
+            read(kind, &[limit.clone(), json!({"type": "system"})]),
+            Some(HealthKind::Quota {
+                reset_at_ms: Some(1_796_785_800_000)
+            })
+        );
+        let overloaded = json!({"type": "assistant", "isApiErrorMessage": true,
+            "error": "server_error", "apiErrorStatus": 529});
+        assert_eq!(
+            read(kind, &[overloaded]),
+            Some(HealthKind::UpstreamError { status: Some(529) })
+        );
+        let login = json!({"type": "assistant", "isApiErrorMessage": true,
+            "error": "authentication_failed"});
+        assert_eq!(
+            read(kind, &[login]),
+            Some(failed("authentication_failed"))
+        );
+        assert_eq!(read(kind, &[limit.clone(), json!({"type": "user"})]), None);
+        let mut subagent = limit;
+        subagent["isSidechain"] = json!(true);
+        assert_eq!(read(kind, &[json!({"type": "assistant"}), subagent]), None);
+    }
+
+    #[test]
+    fn codex_failures_are_read_from_the_turn_that_completed() {
+        let kind = ReferenceNativeHistoryKind::Codex;
+        let done = |error: Value| {
+            json!({"type": "event_msg", "payload": {"type": "task_complete", "error": error}})
+        };
+        assert_eq!(
+            read(
+                kind,
+                &[done(
+                    json!({"message": "limit", "codex_error_info": "usage_limit_exceeded"})
+                )]
+            ),
+            Some(HealthKind::Quota { reset_at_ms: None })
+        );
+        assert_eq!(
+            read(
+                kind,
+                &[done(json!({"message": "gone", "codex_error_info": {
+                    "response_stream_disconnected": {"http_status_code": 502}}}))]
+            ),
+            Some(HealthKind::UpstreamError { status: Some(502) })
+        );
+        assert_eq!(
+            read(
+                kind,
+                &[done(
+                    json!({"message": "no such model", "codex_error_info": "model_not_found"})
+                )]
+            ),
+            Some(failed("no such model"))
+        );
+        assert_eq!(read(kind, &[done(Value::Null)]), None);
+    }
+
+    #[test]
+    fn mhc_and_omp_failures_are_read_from_the_stop_reason() {
+        for kind in [
+            ReferenceNativeHistoryKind::Omo,
+            ReferenceNativeHistoryKind::Omp,
+            ReferenceNativeHistoryKind::Pi,
+        ] {
+            assert_eq!(
+                read(kind, &[pi("503: {\"message\":\"no available accounts\"}")]),
+                Some(HealthKind::UpstreamError { status: Some(503) })
+            );
+            assert_eq!(
+                read(kind, &[pi("429: {\"message\":\"Too many requests\"}")]),
+                Some(HealthKind::Quota { reset_at_ms: None })
+            );
+            assert_eq!(
+                read(kind, &[pi("transport error: error sending request")]),
+                Some(HealthKind::UpstreamError { status: None })
+            );
+            assert_eq!(
+                read(kind, &[pi("401: unauthorized")]),
+                Some(failed("401: unauthorized"))
+            );
+            let retried = json!({"type": "message", "message": {"role": "user"}});
+            assert_eq!(read(kind, &[pi("503: down"), retried]), None);
+            let aborted = json!({"type": "message", "message": {
+                "role": "assistant", "stopReason": "aborted", "errorMessage": "stopped"}});
+            assert_eq!(read(kind, &[aborted]), None);
+        }
+    }
+
+    #[test]
+    fn a_window_that_opens_inside_a_row_still_reads_the_last_one() {
+        let bytes = format!("half\":1}}\n{}\n", pi("502: bad gateway"));
+        assert_eq!(
+            turn_fault(ReferenceNativeHistoryKind::Omo, bytes.as_bytes()),
+            Some(HealthKind::UpstreamError { status: Some(502) })
+        );
+    }
+}

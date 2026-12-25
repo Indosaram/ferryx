@@ -160,9 +160,6 @@ pub struct FleetSession {
     /// Observation ingress). `None` means the session has no typed provenance: observe-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_sequence: Option<u64>,
-    /// Whether that typed event is a full snapshot that resyncs a sequence gap.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub event_is_snapshot: bool,
     pub state_since_ms: Option<i64>,
     pub screen_changed_at_ms: Option<i64>,
     pub pending_prompt: Option<PendingPrompt>,
@@ -578,11 +575,7 @@ pub struct WorkItem {
 
 /// Text sent to resume a session after a retry or cancel. `None`: unknown agent, escalate.
 pub fn resume_text(agent: &str) -> Option<&'static str> {
-    match agent {
-        "claude" | "claude-code" => Some("continue"),
-        "codex" => Some("continue"),
-        _ => None,
-    }
+    crate::lanes::oversight::Backend::of_pane(agent, true).resume_text()
 }
 
 /// Persisted action log (task 2).
@@ -702,7 +695,6 @@ mod tests {
             state_source: "provider".into(),
             screen_readable: true,
             event_sequence: None,
-            event_is_snapshot: false,
             state_since_ms: Some(1_000),
             screen_changed_at_ms: None,
             pending_prompt: Some(PendingPrompt {
@@ -1205,10 +1197,10 @@ mod tests {
 
     #[test]
     fn resume_text_known_agents_only() {
-        assert_eq!(resume_text("claude"), Some("continue"));
-        assert_eq!(resume_text("claude-code"), Some("continue"));
-        assert_eq!(resume_text("codex"), Some("continue"));
-        assert_eq!(resume_text("omo"), None);
+        for agent in ["claude", "claude-code", "codex", "mhc", "maho", "omo", "omp"] {
+            assert_eq!(resume_text(agent), Some("continue"), "{agent}");
+        }
+        assert_eq!(resume_text("bash"), None);
     }
 
     /// Drives `attention_group` and `effective_attention_group` through one session's life.

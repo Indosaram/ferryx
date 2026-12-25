@@ -11,7 +11,6 @@
 //! reminder, alert, stuck verdict or hold, and its lane status says so. Ceilings are fed from
 //! typed usage ([`record_usage_total`]); usage the hub cannot read is shown as unknown, never as
 //! under the ceiling.
-use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 
@@ -127,12 +126,23 @@ impl Backend {
         self.capabilities().typed_events
     }
 
+    /// What is typed into a pane of this agent to run its failed or stopped turn again. Every one
+    /// of them starts a new turn on a plain message; `None` is an agent nothing is known about.
+    pub const fn resume_text(self) -> Option<&'static str> {
+        match self {
+            Self::MhcPane | Self::Claude | Self::Codex => Some("continue"),
+            Self::PairedHost | Self::MhcEngine | Self::Unknown => None,
+        }
+    }
+
     /// The backend of a pane from its fleet `agent` and host. A paired host pane running no
     /// known coding agent is [`Self::Unknown`], as a local one is.
     pub fn of_pane(agent: &str, local: bool) -> Self {
         let backend = match agent.trim().to_ascii_lowercase().as_str() {
-            "mhc" | "maho" | "omp" => Self::MhcPane,
-            "claude" => Self::Claude,
+            // `omo` and `pi` are what a pane on the same engine reports when mhc's ownership of
+            // it was not proven.
+            "mhc" | "maho" | "omo" | "pi" | "omp" => Self::MhcPane,
+            "claude" | "claude-code" => Self::Claude,
             "codex" => Self::Codex,
             _ => return Self::Unknown,
         };
@@ -197,172 +207,6 @@ pub enum StateSource {
     Screen,
     /// No trustworthy source (older peer, missing source, or a sequence gap before resync).
     ObserveOnly,
-}
-
-/// One typed agent event in the per-session/lane sequence domain.
-///
-/// `snapshot` marks a full state resync: it may restart the sequence and always clears a gap.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentEvent {
-    pub sequence: u64,
-    pub state: AgentState,
-    pub source: StateSource,
-    pub snapshot: bool,
-    /// A typed approval/prompt event names the prompt it is asking about.
-    pub prompt_id: Option<String>,
-}
-
-impl AgentEvent {
-    /// A state-only typed event (no prompt/approval).
-    pub fn state(sequence: u64, state: AgentState, source: StateSource, snapshot: bool) -> Self {
-        Self {
-            sequence,
-            state,
-            source,
-            snapshot,
-            prompt_id: None,
-        }
-    }
-
-    /// A typed approval/prompt event with its prompt id.
-    pub fn prompt(sequence: u64, state: AgentState, source: StateSource, prompt_id: &str) -> Self {
-        Self {
-            sequence,
-            state,
-            source,
-            snapshot: false,
-            prompt_id: Some(prompt_id.to_owned()),
-        }
-    }
-}
-
-/// Per-stream supervision state: the last sequence and whether a gap left it untrustworthy.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EventSupervision {
-    pub state: AgentState,
-    pub source: StateSource,
-    last_sequence: Option<u64>,
-    gap: bool,
-    /// Prompt ids seen in typed prompt/approval events since the last full snapshot.
-    pub(crate) typed_prompt: HashSet<String>,
-}
-
-impl Default for EventSupervision {
-    fn default() -> Self {
-        Self {
-            state: AgentState::Unknown,
-            source: StateSource::ObserveOnly,
-            last_sequence: None,
-            gap: false,
-            typed_prompt: HashSet::new(),
-        }
-    }
-}
-
-impl EventSupervision {
-    fn new(
-        state: AgentState,
-        source: StateSource,
-        last_sequence: Option<u64>,
-        typed_prompt: HashSet<String>,
-    ) -> Self {
-        Self {
-            state,
-            source,
-            last_sequence,
-            gap: false,
-            typed_prompt,
-        }
-    }
-
-    /// The state a supervisor may act on: a gap or an untyped source is always Unknown.
-    pub fn trusted_state(&self) -> AgentState {
-        if self.gap || self.source != StateSource::TypedEvent {
-            AgentState::Unknown
-        } else {
-            self.state
-        }
-    }
-
-    pub fn in_gap(&self) -> bool {
-        self.gap
-    }
-
-    /// Applies one typed event. A skipped sequence invalidates the state until a full snapshot
-    /// arrives; duplicate and out-of-order old events never move the state backwards.
-    pub fn apply(&mut self, event: AgentEvent) {
-        if event.source != StateSource::TypedEvent {
-            return;
-        }
-        if event.snapshot {
-            let mut prompts = HashSet::new();
-            if let Some(id) = event.prompt_id {
-                prompts.insert(id);
-            }
-            *self = Self::new(
-                event.state,
-                StateSource::TypedEvent,
-                Some(event.sequence),
-                prompts,
-            );
-            return;
-        }
-        if let Some(last) = self.last_sequence {
-            if event.sequence <= last {
-                return;
-            }
-            if event.sequence != last.saturating_add(1) {
-                self.state = AgentState::Unknown;
-                self.source = StateSource::ObserveOnly;
-                self.gap = true;
-                self.last_sequence = Some(event.sequence);
-                self.typed_prompt.clear();
-                return;
-            }
-        }
-        self.state = event.state;
-        self.source = StateSource::TypedEvent;
-        self.last_sequence = Some(event.sequence);
-        if let Some(id) = event.prompt_id {
-            self.typed_prompt.insert(id);
-        }
-    }
-}
-
-/// Sequence tracking per session/lane key. Backends without typed events are never admitted:
-/// a screen reading cannot bootstrap a trustworthy state.
-#[derive(Debug, Default)]
-pub struct SupervisionTracker {
-    streams: HashMap<String, EventSupervision>,
-}
-
-impl SupervisionTracker {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Applies a typed event from `backend` to the stream named `session` (a session id or a
-    /// lane key). A backend without typed events returns `false` and changes nothing.
-    pub fn apply(&mut self, backend: Backend, session: &str, event: AgentEvent) -> bool {
-        if !backend.typed_events() || event.source != StateSource::TypedEvent {
-            return false;
-        }
-        self.streams
-            .entry(session.to_owned())
-            .or_default()
-            .apply(event);
-        true
-    }
-
-    /// The last supervision state of `session`, Unknown when nothing trustworthy was seen.
-    pub fn state(&self, session: &str) -> EventSupervision {
-        self.streams.get(session).cloned().unwrap_or_default()
-    }
-
-    /// Drops the stream when a session/lane ends; a reused id starts at a fresh snapshot.
-    pub fn forget(&mut self, session: &str) {
-        self.streams.remove(session);
-    }
 }
 
 /// Ceilings of one run. `None` is off. Set at open; the wall ceiling defaults to 240 minutes.

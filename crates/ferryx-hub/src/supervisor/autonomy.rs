@@ -31,7 +31,7 @@ use super::rules::SqliteRuleStore;
 use super::undo::{ActionUndo, UndoError};
 use crate::error::Result;
 use crate::fleet::EscalationSource;
-use crate::lanes::oversight::{AgentEvent, Backend, EventSupervision, StateSource};
+use crate::lanes::oversight::Backend;
 use crate::meta::mhc_supervisor::AnswerGate;
 use crate::security::{auto_answer_decided, AutoDecision, Reading};
 
@@ -249,8 +249,6 @@ pub struct DecisionGate {
     /// every supervisor-initiated answer passes ([`Self::allow`]) stays rules, contract and
     /// history, so an answer the engine proposed never costs a second model call.
     judge: Option<Arc<dyn PromptJudge>>,
-    /// Typed agent-event state per session ref. Screen text never reaches it.
-    events: Arc<Mutex<HashMap<SessionRef, EventSupervision>>>,
 }
 
 impl DecisionGate {
@@ -266,64 +264,15 @@ impl DecisionGate {
             rules,
             repos,
             judge,
-            events: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    /// Applies one typed agent event (mhc RPC, or the Ferryx agent hook / agent-state ingress)
-    /// for a session. A backend without typed events is observe-only: nothing is recorded.
-    pub fn note_event(&self, session: &SessionRef, backend: Backend, event: AgentEvent) {
-        if !backend.typed_events() {
-            return;
-        }
-        let mut events = self.events.lock().unwrap_or_else(PoisonError::into_inner);
-        events.entry(session.clone()).or_default().apply(event);
-    }
-
-    /// The supervision state a decision may rely on. A sequence gap or untyped source is Unknown.
-    pub fn supervision(&self, session: &SessionRef) -> EventSupervision {
-        self.events
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(session)
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    /// Whether this session's pending prompt came from a typed event. A `FleetSession` with no
-    /// `event_sequence`, or a screen-tier reading, is observe-only.
-    fn prompt_source(&self, session: &FleetSession) -> PromptSource {
-        let backend = Backend::of_pane(&session.agent, true);
-        if !backend.typed_events()
-            || session.state_source == "screen"
-            || session.state_source.is_empty()
-        {
-            return PromptSource::ObserveOnly;
-        }
-        let Some(_seq) = session.event_sequence else {
-            return PromptSource::ObserveOnly;
-        };
-        let tracked = self
-            .events
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&session.session_ref)
-            .cloned();
-        if let Some(state) = tracked {
-            if state.source != StateSource::TypedEvent || state.in_gap() {
-                return PromptSource::ObserveOnly;
-            }
-            let prompt_id = session
-                .pending_prompt
-                .as_ref()
-                .map(|prompt| prompt.prompt_id.as_str());
-            let typed_prompt = prompt_id.is_some_and(|id| state.typed_prompt.contains(id));
-            if typed_prompt || session.event_is_snapshot {
-                PromptSource::TypedEvent
-            } else {
-                PromptSource::ObserveOnly
-            }
-        } else if session.event_is_snapshot {
+    /// Whether this session's pending prompt came from a typed event: an agent known to report its
+    /// own events, whose entry carries the sequence of the one it was read at.
+    fn prompt_source(session: &FleetSession) -> PromptSource {
+        let typed = Backend::of_pane(&session.agent, true).typed_events()
+            && super::health::typed_provenance(session);
+        if typed {
             PromptSource::TypedEvent
         } else {
             PromptSource::ObserveOnly
@@ -402,7 +351,7 @@ impl DecisionGate {
             agent: &session.agent,
             host_id: &session.host_id,
             worktree,
-            prompt_source: self.prompt_source(session),
+            prompt_source: DecisionGate::prompt_source(session),
         };
         let decisions = self.contract_decisions(session).await?;
         self.history
@@ -581,7 +530,7 @@ impl AnswerGate for DecisionGate {
         if self.session_paused(&session.session_ref).await {
             return Err("the supervisor is paused; the owner decides".to_owned());
         }
-        if self.prompt_source(session) != PromptSource::TypedEvent {
+        if DecisionGate::prompt_source(session) != PromptSource::TypedEvent {
             return Err(
                 "the prompt was not reported by a typed agent event; the owner decides".to_owned(),
             );
@@ -925,7 +874,7 @@ impl Autonomy {
             screen_readable: session.screen_readable,
         };
         let worktree = (!session.cwd.is_empty()).then_some(session.cwd.as_str());
-        let source = self.gate.prompt_source(session);
+        let source = DecisionGate::prompt_source(session);
         match decision {
             Ok(AnswerDecision::Answer {
                 option_index,

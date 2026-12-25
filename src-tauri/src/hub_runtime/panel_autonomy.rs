@@ -18,9 +18,11 @@ use ferryx_hub::supervisor::recovery::{
 };
 use ferryx_hub::supervisor::session_control::AgentSessionControl;
 use ferryx_hub::supervisor::Admission;
+use tokio::sync::broadcast::{self, error::RecvError};
 
 use super::HubLaunch;
 use crate::agent_control::AgentControlOp;
+use crate::paired_host::fleet_watcher::FleetChange;
 use crate::remote::state::RemoteGatewayState;
 
 /// The autonomy service of one opened hub and everything built over its stores: the recovery
@@ -495,20 +497,80 @@ pub(super) async fn install(launch: &HubLaunch) {
     );
 }
 
-/// One pane observation: read the session in the fleet shape and let autonomy answer or
-/// escalate its pending prompt. Event driven, called from the daemon's observer loop.
-pub async fn observe(state: &Arc<RemoteGatewayState>, session_id: &str) {
-    let Some(autonomy) = installed() else { return };
-    match super::local_fleet_session(state, session_id).await {
-        Some(session) => autonomy.observe(&session).await,
-        None => {
-            let session_ref = SessionRef::new(
-                &crate::remote::reference_chat::files::reference_host_id(),
-                session_id,
-            );
-            autonomy.clear(&session_ref);
+/// The supervisor's one intake of session changes. Every session of this computer and of every
+/// paired computer reaches [`Autonomy`] here, whichever feed announced it, so a prompt is judged
+/// by the same rules wherever its pane runs. The whole fleet is read at the start and again
+/// whenever a feed dropped changes, so a prompt that opened while nobody listened is still
+/// answered. Runs until its generation ends.
+pub(super) async fn supervise_sessions(state: Arc<RemoteGatewayState>) {
+    let mut local = state.agent_events.subscribe();
+    let watcher = state.paired_fleet();
+    let mut paired = watcher.as_ref().map(|watcher| watcher.subscribe());
+    supervise_fleet(&state).await;
+    loop {
+        tokio::select! {
+            observation = local.recv() => match observation {
+                Ok(observation) => supervise_local(&state, &observation),
+                Err(RecvError::Lagged(_)) => supervise_fleet(&state).await,
+                Err(RecvError::Closed) => return,
+            },
+            change = next_change(&mut paired) => match change {
+                Ok(FleetChange::Upserted(session)) => supervise(session),
+                Ok(FleetChange::Removed(session_ref)) => {
+                    if let Some(autonomy) = installed() {
+                        autonomy.clear(&session_ref);
+                    }
+                }
+                Err(RecvError::Lagged(_)) => supervise_fleet(&state).await,
+                Err(RecvError::Closed) => paired = None,
+            },
         }
     }
+}
+
+/// The next paired change; never resolves without a paired-host watcher.
+async fn next_change(
+    paired: &mut Option<broadcast::Receiver<FleetChange>>,
+) -> Result<FleetChange, RecvError> {
+    match paired {
+        Some(changes) => changes.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn supervise_fleet(state: &Arc<RemoteGatewayState>) {
+    for session in raw_fleet_sessions(state).await {
+        supervise(session);
+    }
+}
+
+/// Judges one session in its own task: a model may be asked, and the intake never waits on it.
+fn supervise(session: FleetSession) {
+    let Some(autonomy) = installed() else { return };
+    ferryx_hub::running_bot::spawn(async move { autonomy.observe(&session).await });
+}
+
+/// A reading of this computer's pane carries no prompt body, so a waiting pane is read first.
+fn supervise_local(
+    state: &Arc<RemoteGatewayState>,
+    observation: &crate::agent_control::events::AgentObservation,
+) {
+    let Some(autonomy) = installed() else { return };
+    let host = crate::remote::reference_chat::files::reference_host_id();
+    let session_ref = SessionRef::new(&host, &observation.session_id);
+    let waiting = observation.prompt_id.is_some()
+        || observation.state == crate::agent_control::AgentControlState::Blocked;
+    if !waiting {
+        autonomy.clear(&session_ref);
+        return;
+    }
+    let (state, session_id) = (Arc::clone(state), observation.session_id.clone());
+    ferryx_hub::running_bot::spawn(async move {
+        match super::local_fleet_session(&state, &session_id).await {
+            Some(session) => autonomy.observe(&session).await,
+            None => autonomy.clear(&session_ref),
+        }
+    });
 }
 
 /// An answer typed into a pane (card tap, phone, desktop or terminal) by anyone but the
@@ -624,28 +686,6 @@ pub(crate) fn typed_answer_with(
     })
 }
 
-/// One daemon observation: a blocked or prompting pane is read and handed to autonomy; any
-/// other reading only clears the card of a prompt that is gone. The read runs in its own task
-/// so the observer loop never waits on it.
-pub fn observed(
-    state: &Arc<RemoteGatewayState>,
-    observation: &crate::agent_control::events::AgentObservation,
-) {
-    let Some(autonomy) = installed() else { return };
-    let blocked = observation.prompt_id.is_some()
-        || matches!(
-            observation.state,
-            crate::agent_control::AgentControlState::Blocked
-        );
-    if !blocked {
-        let host = crate::remote::reference_chat::files::reference_host_id();
-        autonomy.clear(&SessionRef::new(&host, &observation.session_id));
-        return;
-    }
-    let (state, session_id) = (Arc::clone(state), observation.session_id.clone());
-    ferryx_hub::running_bot::spawn(async move { observe(&state, &session_id).await });
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -688,7 +728,6 @@ pub(crate) mod tests {
             state_source: "screen".into(),
             screen_readable: true,
             event_sequence: None,
-            event_is_snapshot: false,
             state_since_ms: None,
             screen_changed_at_ms: None,
             pending_prompt: Some(PendingPrompt {
@@ -1338,7 +1377,6 @@ pub(crate) mod tests {
             state_source: "provider".into(),
             screen_readable: true,
             event_sequence: Some(1),
-            event_is_snapshot: true,
             state_since_ms: Some(START_MS),
             screen_changed_at_ms: Some(START_MS),
             pending_prompt: None,

@@ -442,58 +442,6 @@ async fn the_wall_ceiling_holds_the_lane() {
         .unwrap());
 }
 
-#[test]
-fn a_sequence_gap_marks_supervision_unknown_until_a_snapshot() {
-    let mut tracker = SupervisionTracker::new();
-    const PANE: &str = "pane-1";
-
-    tracker.apply(
-        Backend::Claude,
-        PANE,
-        AgentEvent::state(1, AgentState::Working, StateSource::TypedEvent, false),
-    );
-    assert_eq!(tracker.state(PANE).trusted_state(), AgentState::Working);
-
-    // Sequence 3 skips 2: no idle/working/approval verdict until a full snapshot resyncs.
-    tracker.apply(
-        Backend::Claude,
-        PANE,
-        AgentEvent::state(3, AgentState::Idle, StateSource::TypedEvent, false),
-    );
-    let state = tracker.state(PANE);
-    assert!(state.in_gap());
-    assert_eq!(state.trusted_state(), AgentState::Unknown);
-
-    // Another gap event cannot clear the gap; it just moves the cursor forward.
-    tracker.apply(
-        Backend::Claude,
-        PANE,
-        AgentEvent::state(7, AgentState::Idle, StateSource::TypedEvent, false),
-    );
-    assert_eq!(tracker.state(PANE).trusted_state(), AgentState::Unknown);
-
-    // A full snapshot resyncs the stream even though its sequence does not continue.
-    tracker.apply(
-        Backend::Claude,
-        PANE,
-        AgentEvent::state(1, AgentState::AwaitingOwner, StateSource::TypedEvent, true),
-    );
-    let synced = tracker.state(PANE);
-    assert!(!synced.in_gap());
-    assert_eq!(synced.trusted_state(), AgentState::AwaitingOwner);
-
-    // Screen text never enters a typed stream; the session stays observe-only.
-    assert!(!tracker.apply(
-        Backend::Claude,
-        "screen-only",
-        AgentEvent::state(1, AgentState::Idle, StateSource::Screen, true),
-    ));
-    assert_eq!(
-        tracker.state("screen-only").trusted_state(),
-        AgentState::Unknown
-    );
-}
-
 #[tokio::test]
 async fn an_observe_only_backend_never_auto_answers_or_holds() {
     for backend in [Backend::MhcEngine, Backend::Unknown] {
@@ -713,18 +661,6 @@ fn a_paired_host_pane_is_typed_only_from_provider_events() {
         super::tick::reading_of(&shell, "far", "pane-9").backend,
         Backend::Unknown
     );
-    let mut tracker = SupervisionTracker::new();
-    assert!(!tracker.apply(
-        Backend::PairedHost,
-        "pane-9",
-        AgentEvent::state(1, AgentState::Idle, StateSource::Screen, true)
-    ));
-    assert!(tracker.apply(
-        Backend::PairedHost,
-        "pane-9",
-        AgentEvent::state(1, AgentState::Idle, StateSource::TypedEvent, true)
-    ));
-    assert_eq!(tracker.state("pane-9").trusted_state(), AgentState::Idle);
 }
 
 /// The stuck rule's fingerprint of a paired-host worktree is read with git on that host; an

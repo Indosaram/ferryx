@@ -169,7 +169,6 @@ mod tests {
             state_source: source.into(),
             screen_readable: true,
             event_sequence: typed.then_some(7),
-            event_is_snapshot: typed,
             state_since_ms: None,
             screen_changed_at_ms: Some(NOW - 3_600_000),
             pending_prompt: None,

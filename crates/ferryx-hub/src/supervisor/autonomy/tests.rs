@@ -4,7 +4,6 @@
 use std::sync::Mutex;
 
 use super::*;
-use crate::lanes::oversight::AgentState;
 use crate::meta::mhc_supervisor::{parse_work_call, FleetSource, SessionTools, WorkToolCall};
 use crate::supervisor::prompt_judge::{JudgeVerdict, PromptJudge};
 use serde_json::json;
@@ -261,7 +260,6 @@ fn session(prompt: Option<PendingPrompt>) -> FleetSession {
         state_source: "provider".to_owned(),
         screen_readable: true,
         event_sequence: Some(1),
-        event_is_snapshot: true,
         state_since_ms: None,
         screen_changed_at_ms: None,
         pending_prompt: prompt,
@@ -723,17 +721,6 @@ async fn a_typed_prompt_event_is_answered_but_screen_text_only_is_refused() {
     let prompt = question("typed-1", "Which package manager should I use?", None);
     let mut live = session(Some(prompt.clone()));
     live.event_sequence = Some(1);
-    live.event_is_snapshot = true;
-    fixture.autonomy.gate().note_event(
-        &live.session_ref,
-        Backend::Claude,
-        AgentEvent::prompt(
-            1,
-            AgentState::AwaitingOwner,
-            StateSource::TypedEvent,
-            &prompt.prompt_id,
-        ),
-    );
     assert!(fixture
         .autonomy
         .gate()
@@ -745,7 +732,6 @@ async fn a_typed_prompt_event_is_answered_but_screen_text_only_is_refused() {
     let mut blind = session(Some(prompt.clone()));
     blind.state_source = "screen".to_owned();
     blind.event_sequence = None;
-    blind.event_is_snapshot = false;
     let refused = fixture
         .autonomy
         .gate()
@@ -754,53 +740,6 @@ async fn a_typed_prompt_event_is_answered_but_screen_text_only_is_refused() {
         .unwrap_err();
     assert!(refused.contains("typed agent event"), "{refused}");
     assert!(fixture.control.calls().is_empty());
-}
-
-#[tokio::test]
-async fn a_sequence_gap_refuses_auto_answers_until_a_snapshot_resyncs() {
-    let fixture = fixture().await;
-    teach(&fixture, 1, 3).await;
-    let prompt = question("typed-2", "Which package manager should I use?", None);
-    let mut live = session(Some(prompt.clone()));
-    live.event_sequence = Some(5);
-    live.event_is_snapshot = false;
-    let gate = fixture.autonomy.gate();
-    gate.note_event(
-        &live.session_ref,
-        Backend::Claude,
-        AgentEvent::prompt(
-            1,
-            AgentState::AwaitingOwner,
-            StateSource::TypedEvent,
-            &prompt.prompt_id,
-        ),
-    );
-    gate.note_event(
-        &live.session_ref,
-        Backend::Claude,
-        AgentEvent::prompt(
-            5,
-            AgentState::AwaitingOwner,
-            StateSource::TypedEvent,
-            &prompt.prompt_id,
-        ),
-    );
-    assert!(gate.supervision(&live.session_ref).in_gap());
-    assert!(gate.allow(&live, &prompt, 1).await.is_err());
-
-    // A full snapshot resyncs the stream and the typed prompt is trusted again.
-    gate.note_event(
-        &live.session_ref,
-        Backend::Claude,
-        AgentEvent {
-            sequence: 6,
-            state: AgentState::AwaitingOwner,
-            source: StateSource::TypedEvent,
-            snapshot: true,
-            prompt_id: Some(prompt.prompt_id.clone()),
-        },
-    );
-    assert!(gate.allow(&live, &prompt, 1).await.is_ok());
 }
 
 /// Teaches three owner answers, lets the supervisor answer `p4` on its own, and returns the
@@ -1352,7 +1291,6 @@ async fn an_unreadable_screen_is_held_and_types_nothing_even_with_a_confident_ve
     blind.screen_readable = false;
     blind.state_source = "screen".to_owned();
     blind.event_sequence = None;
-    blind.event_is_snapshot = false;
     fixture.autonomy.observe(&blind).await;
 
     assert!(fixture.control.calls().is_empty());

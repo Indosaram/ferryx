@@ -180,8 +180,6 @@ struct World {
     mute: AtomicBool,
     /// While set, a send only redraws the screen (a spinner): no typed event reaches the hub.
     spinner: AtomicBool,
-    /// While set, listings are incremental (not snapshots), so a skipped sequence is a gap.
-    incremental: AtomicBool,
     ops: Mutex<Vec<String>>,
     error: Mutex<String>,
 }
@@ -223,10 +221,8 @@ impl World {
             || stream.seq == 0
         {
             session.event_sequence = None;
-            session.event_is_snapshot = false;
         } else {
             session.event_sequence = Some(stream.seq);
-            session.event_is_snapshot = !self.incremental.load(Ordering::SeqCst);
         }
         if session.health.is_none() || stream.fault.is_some() {
             session.health = stream.fault;
@@ -302,7 +298,6 @@ fn session(
         state_source: source.to_owned(),
         screen_readable: true,
         event_sequence: None,
-        event_is_snapshot: false,
         state_since_ms: Some(changed),
         screen_changed_at_ms: Some(changed),
         pending_prompt: None,
@@ -831,13 +826,13 @@ async fn pause_stops_every_recovery_action() {
 #[tokio::test]
 async fn an_unknown_agent_is_refused_with_a_typed_error_and_nothing_is_sent() {
     assert_eq!(
-        resume_for("omo"),
+        resume_for("aider"),
         Err(Refusal::UnknownAgent {
-            agent: "omo".to_owned()
+            agent: "aider".to_owned()
         })
     );
     let rig = rig(
-        vec![session("mac-2", "s1", "omo", "working", "provider", T0)],
+        vec![session("mac-2", "s1", "aider", "working", "provider", T0)],
         BAD_GATEWAY,
     );
     rig.sched.tick().await;
@@ -1573,7 +1568,7 @@ async fn refuse_visibly(rig: &Rig) {
 #[tokio::test]
 async fn a_refused_row_and_card_are_cleared_when_the_session_moves_on() {
     let rig = rig(
-        vec![session("mac-2", "s1", "omo", "working", "provider", T0)],
+        vec![session("mac-2", "s1", "aider", "working", "provider", T0)],
         BAD_GATEWAY,
     );
     rig.sched.tick().await;
@@ -1605,7 +1600,7 @@ async fn a_refused_row_and_card_are_cleared_when_the_session_moves_on() {
 #[tokio::test]
 async fn a_refused_row_and_card_are_cleared_when_the_session_ends() {
     let rig = rig(
-        vec![session("mac-2", "s1", "omo", "working", "provider", T0)],
+        vec![session("mac-2", "s1", "aider", "working", "provider", T0)],
         BAD_GATEWAY,
     );
     rig.sched.tick().await;
@@ -1626,7 +1621,7 @@ async fn a_transient_refusal_opens_no_card_and_writes_no_row() {
     // GAP-S10: an unknown-agent fault that clears inside the confirmation window is no
     // action of the supervisor's, so the action log and the owner never see it.
     let rig = rig(
-        vec![session("mac-2", "s1", "omo", "working", "provider", T0)],
+        vec![session("mac-2", "s1", "aider", "working", "provider", T0)],
         BAD_GATEWAY,
     );
     rig.sched.tick().await;
@@ -1656,7 +1651,7 @@ async fn a_transient_refusal_opens_no_card_and_writes_no_row() {
 #[tokio::test]
 async fn a_card_withdrawn_before_its_row_writes_no_row() {
     let rig = rig(
-        vec![session("mac-2", "s1", "omo", "working", "provider", T0)],
+        vec![session("mac-2", "s1", "aider", "working", "provider", T0)],
         BAD_GATEWAY,
     );
     rig.sched.tick().await;
@@ -1810,35 +1805,4 @@ async fn an_observe_only_session_never_gets_a_stall_restart() {
     }
     assert!(rig.world.ops().is_empty(), "{:?}", rig.world.ops());
     assert!(rig.rows().is_empty());
-}
-
-#[tokio::test]
-async fn a_sequence_gap_is_unknown_until_a_snapshot_and_nothing_is_done_meanwhile() {
-    let rig = rig(vec![provider_working(T0)], BAD_GATEWAY);
-    rig.sched.tick().await;
-    // Incremental listings resume: two events are missed and the third is a fault.
-    rig.world.incremental.store(true, Ordering::SeqCst);
-    rig.world.push(&rig.refs[0], "missed one");
-    rig.world.push(&rig.refs[0], "missed two");
-    rig.outbreak(BAD_GATEWAY);
-    for _ in 0..20 {
-        rig.step(30_000).await;
-    }
-    assert!(
-        rig.world.ops().is_empty(),
-        "a gap is unknown, never acted on: {:?}",
-        rig.world.ops()
-    );
-    assert!(rig.rows().is_empty(), "{:?}", rig.rows());
-    // A snapshot resyncs the stream: the fault after the baseline is news again.
-    rig.world.incremental.store(false, Ordering::SeqCst);
-    for _ in 0..4 {
-        rig.step(30_000).await;
-    }
-    assert_eq!(
-        rig.world.ops().len(),
-        1,
-        "resumed after the snapshot: {:?}",
-        rig.world.ops()
-    );
 }
