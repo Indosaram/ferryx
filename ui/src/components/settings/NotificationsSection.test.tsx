@@ -307,6 +307,31 @@ describe("NotificationsSection", () => {
       )
     ).toBeInTheDocument();
   });
+
+  it("hides Request Permission on non-authoritative OSes and when macOS permission is denied", async () => {
+    native.getNotificationPermissionStatus.mockResolvedValue({
+      authorization: "unknown",
+      authoritative: false,
+      supported: true,
+      platform: "windows",
+    });
+    const { unmount } = render(<NotificationsSection />);
+    await waitFor(() => {
+      expect(screen.getByTestId("notification-permission-status")).toHaveTextContent("Managed by OS");
+    });
+    expect(screen.queryByRole("button", { name: /request permission/i })).not.toBeInTheDocument();
+    unmount();
+
+    native.getNotificationPermissionStatus.mockResolvedValue({
+      authorization: "denied",
+      authoritative: true,
+      supported: true,
+      platform: "macos",
+    });
+    await act(async () => { render(<NotificationsSection />); });
+    expect(screen.getByTestId("notification-permission-status")).toHaveTextContent("Blocked");
+    expect(screen.queryByRole("button", { name: /request permission/i })).not.toBeInTheDocument();
+  });
 });
 
 describe("PhoneAlertsSettings", () => {

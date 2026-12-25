@@ -430,10 +430,19 @@ describe("visiblePermissionKeys", () => {
     ]);
   });
 
-  it("returns only notifications on Windows", () => {
-    expect(visiblePermissionKeys(windowsPermissionsStatus)).toEqual([
-      "notifications",
-    ]);
+  it("returns empty array on Windows when notifications are non-authoritative unknown", () => {
+    expect(visiblePermissionKeys(windowsPermissionsStatus)).toEqual([]);
+  });
+
+  it("omits supervisor from wizardSteps when advancedFeatures is false", () => {
+    const steps = wizardSteps({
+      permissions: macosPermissionsStatus,
+      agents: [],
+      cli: cliNotInstalled,
+      projectCount: 0,
+      advancedFeatures: false,
+    });
+    expect(steps).not.toContain("supervisor");
   });
 
   it("returns empty array on Linux", () => {

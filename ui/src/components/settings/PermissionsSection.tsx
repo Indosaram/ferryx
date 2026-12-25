@@ -15,6 +15,7 @@ import {
   openPermissionsSystemSettings,
   requestAccessibilityPermission,
   requestNotificationPermission,
+  requestScreenRecordingPermission,
 } from "../../lib/tauri";
 import type { PermissionItemStatus, SystemPermissionsStatus } from "../../lib/types";
 import { Alert, AlertDescription } from "../ui/alert";
@@ -60,6 +61,20 @@ function StatusBadge({ item }: { item?: PermissionItemStatus }) {
   );
 }
 
+function extractErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) return err.message;
+  if (
+    typeof err === "object" &&
+    err !== null &&
+    "message" in err &&
+    typeof (err as { message?: unknown }).message === "string" &&
+    (err as { message: string }).message.trim().length > 0
+  ) {
+    return (err as { message: string }).message;
+  }
+  return fallback;
+}
+
 export function PermissionsSection() {
   const [status, setStatus] = useState<SystemPermissionsStatus | null>(null);
   const [loading, setLoading] = useState(true);
@@ -83,9 +98,9 @@ export function PermissionsSection() {
       if (isMountedRef.current) {
         setStatus(res);
       }
-    } catch {
+    } catch (err) {
       if (isMountedRef.current) {
-        setStatus(null);
+        setRequestError(extractErrorMessage(err, "Could not load system permissions status."));
       }
     } finally {
       if (isMountedRef.current) {
@@ -110,6 +125,7 @@ export function PermissionsSection() {
   }, [fetchStatus]);
 
   const handleRefresh = useCallback(() => {
+    setRequestError(null);
     setRefreshing(true);
     void fetchStatus();
   }, [fetchStatus]);
@@ -120,8 +136,8 @@ export function PermissionsSection() {
       if (!res.opened && res.reason) {
         toast.error(`Could not open system settings: ${res.reason}`);
       }
-    } catch {
-      setStatus(null);
+    } catch (err) {
+      toast.error(extractErrorMessage(err, "Could not open system settings."));
     }
   }, []);
 
@@ -129,8 +145,17 @@ export function PermissionsSection() {
     try {
       await requestAccessibilityPermission();
       void fetchStatus();
-    } catch {
-      setStatus(null);
+    } catch (err) {
+      toast.error(extractErrorMessage(err, "Could not request Accessibility permission."));
+    }
+  }, [fetchStatus]);
+
+  const handleRequestScreenRecording = useCallback(async () => {
+    try {
+      await requestScreenRecordingPermission();
+      void fetchStatus();
+    } catch (err) {
+      toast.error(extractErrorMessage(err, "Could not request Screen Recording permission."));
     }
   }, [fetchStatus]);
 
@@ -141,7 +166,7 @@ export function PermissionsSection() {
       if (result?.error) setRequestError(result.error);
       void fetchStatus();
     } catch (err) {
-      setRequestError(err instanceof Error ? err.message : "Notification permission request failed.");
+      setRequestError(extractErrorMessage(err, "Notification permission request failed."));
     }
   }, [fetchStatus]);
 
@@ -158,6 +183,7 @@ export function PermissionsSection() {
   }, []);
 
   const allGranted = status?.allGranted ?? false;
+  const daemonLabel = status?.daemonBundleName || "Ferryx Daemon";
 
   return (
     <div className="space-y-6">
@@ -196,7 +222,7 @@ export function PermissionsSection() {
         <Alert className="border-status-warning-border bg-status-warning-container text-status-warning-on">
           <AlertTriangle className="size-4 text-status-warning" />
           <AlertDescription className="text-xs">
-            Granting Full Disk Access stops macOS from showing alerts such as &ldquo;Ferryx would like to access your Photo Library&rdquo; or folder access prompts when subagents and terminal tools inspect files.
+            Full Disk Access, Accessibility, and Screen Recording are owned by <strong>{daemonLabel}</strong> (the background service that runs terminals, subagents, and Remote Desktop), while Desktop Notifications are owned by <strong>Ferryx</strong>.
           </AlertDescription>
         </Alert>
       ) : null}
@@ -280,6 +306,55 @@ export function PermissionsSection() {
         </Card>
         )}
 
+        {status?.platform === "macos" && status.screenRecording && (
+        <Card className="p-4 bg-card/60 border-border">
+          <div className="flex items-start justify-between gap-4">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <span className="font-medium text-sm text-foreground">Screen Recording</span>
+                <StatusBadge item={status.screenRecording} />
+              </div>
+              <p className="text-xs text-muted-foreground leading-relaxed">
+                {status.screenRecording.description ||
+                  "Allows Ferryx Daemon to capture the display and system audio during Remote Desktop sessions."}
+              </p>
+              {!status.screenRecording.granted && (
+                <div className="pt-1 flex items-center gap-1.5 text-[12px] text-status-warning">
+                  <Info className="size-3.5 shrink-0" />
+                  <span>
+                    Enable &ldquo;{daemonLabel}&rdquo; and restart Ferryx Daemon for macOS to apply Screen Recording access.
+                  </span>
+                </div>
+              )}
+            </div>
+            <div className="shrink-0 flex items-center gap-2">
+              {status.screenRecording.canRequest && !status.screenRecording.granted ? (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  data-testid="request-screen-recording"
+                  onClick={handleRequestScreenRecording}
+                  className="gap-1.5 text-xs"
+                >
+                  Request Access
+                </Button>
+              ) : null}
+              <Button
+                variant="secondary"
+                size="sm"
+                data-testid="open-screen-recording-settings"
+                disabled={status.screenRecording.status === "unsupported"}
+                onClick={() => handleOpenSettings("screen_recording")}
+                className="gap-1.5 text-xs"
+              >
+                <ExternalLink className="size-3.5" />
+                Open System Settings
+              </Button>
+            </div>
+          </div>
+        </Card>
+        )}
+
         <Card className="p-4 bg-card/60 border-border">
           <div className="flex items-start justify-between gap-4">
             <div className="space-y-1">
@@ -299,30 +374,32 @@ export function PermissionsSection() {
             </div>
             {status ? (
               <div className="shrink-0 flex items-center gap-2">
-                {status.platform === "macos" && !status.notifications.granted ? (
-                  status.notifications.canRequest ? (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      data-testid="request-notifications"
-                      onClick={handleRequestNotifications}
-                      className="gap-1.5 text-xs"
-                    >
-                      Enable Notifications
-                    </Button>
-                  ) : (
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      data-testid="open-notifications-settings"
-                      disabled={!status.notifications.canOpenSettings}
-                      onClick={() => handleOpenSettings("notifications")}
-                      className="gap-1.5 text-xs"
-                    >
-                      <ExternalLink className="size-3.5" />
-                      Open System Settings
-                    </Button>
-                  )
+                {status.platform === "macos" ? (
+                  <>
+                    {!status.notifications.granted && status.notifications.canRequest ? (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        data-testid="request-notifications"
+                        onClick={handleRequestNotifications}
+                        className="gap-1.5 text-xs"
+                      >
+                        Enable Notifications
+                      </Button>
+                    ) : null}
+                    {status.notifications.canOpenSettings ? (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        data-testid="open-notifications-settings"
+                        onClick={() => handleOpenSettings("notifications")}
+                        className="gap-1.5 text-xs"
+                      >
+                        <ExternalLink className="size-3.5" />
+                        Open System Settings
+                      </Button>
+                    ) : null}
+                  </>
                 ) : null}
                 {status.platform === "windows" && status.notifications.canOpenSettings ? (
                   <Button
@@ -364,9 +441,9 @@ export function PermissionsSection() {
           <p className="font-medium text-foreground">How to grant permissions in macOS:</p>
           <ol className="list-decimal pl-4 space-y-1">
             <li>Click &ldquo;Open System Settings&rdquo; next to the permission you wish to grant.</li>
-            <li>In the macOS System Settings pane that opens, find Ferryx in the list and toggle the switch to ON.</li>
-            <li>If Ferryx is not listed, click the &ldquo;+&rdquo; button and select Ferryx from Applications.</li>
-            <li>Return to Ferryx and click &ldquo;Refresh Status&rdquo; to confirm the permission is granted.</li>
+            <li>For Full Disk Access, Accessibility, and Screen Recording, find <strong>{daemonLabel}</strong> in the list and toggle it ON. For Desktop Notifications, enable <strong>Ferryx</strong>.</li>
+            <li>If {daemonLabel} is not listed yet, click &ldquo;Request Access&rdquo; first, or click &ldquo;+&rdquo; and choose Ferryx Daemon inside Applications &gt; Ferryx.app &gt; Contents &gt; Helpers.</li>
+            <li>Restart Ferryx (or Ferryx Daemon) after granting Full Disk Access or Screen Recording, then click &ldquo;Refresh Status&rdquo;.</li>
           </ol>
         </div>
       )}

@@ -195,9 +195,8 @@ function SettingsDialogBody({ onClose, initialSection, hasActiveWorkspaceBrowser
   const isNavItemDisabled = useCallback(
     (id: SectionId) =>
       (id === "browser" && !allowBrowserSection) ||
-      (id === "notifications" && !advancedFeatures) ||
       (id === "plan" && !planAvailable),
-    [advancedFeatures, allowBrowserSection, planAvailable],
+    [allowBrowserSection, planAvailable],
   );
   const filteredNavGroups = useMemo(() => {
     const query = navQuery.trim().toLowerCase();

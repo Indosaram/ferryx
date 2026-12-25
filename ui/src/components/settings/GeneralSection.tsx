@@ -291,6 +291,20 @@ export function SoftwareUpdateCard() {
   );
 }
 
+function extractErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) return err.message;
+  if (
+    typeof err === "object" &&
+    err !== null &&
+    "message" in err &&
+    typeof (err as { message?: unknown }).message === "string" &&
+    (err as { message: string }).message.trim().length > 0
+  ) {
+    return (err as { message: string }).message;
+  }
+  return fallback;
+}
+
 export function CliLauncherCard() {
   const [status, setStatus] = useState<CliLauncherStatus | null>(null);
   const [loading, setLoading] = useState(true);
@@ -302,7 +316,7 @@ export function CliLauncherCard() {
       setError(null);
       setStatus(await getCliLauncherStatus());
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to retrieve CLI launcher status");
+      setError(extractErrorMessage(err, "Failed to retrieve CLI launcher status"));
     } finally {
       setLoading(false);
     }
@@ -318,7 +332,7 @@ export function CliLauncherCard() {
     try {
       setStatus(await installCliLauncher());
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to install CLI launcher");
+      setError(extractErrorMessage(err, "Failed to install CLI launcher"));
     } finally {
       setInstalling(false);
     }

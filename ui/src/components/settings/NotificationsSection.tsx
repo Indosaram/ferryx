@@ -29,6 +29,7 @@ import {
   requestNotificationPermission,
 } from "../../lib/tauri";
 import type { NotificationPermissionStatus } from "../../lib/types";
+import { toast } from "../ui/sonner";
 
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
@@ -227,7 +228,36 @@ export function NotificationsSection() {
 
   const isAuthorized = auth === "authorized" || auth === "provisional";
   const isDenied = auth === "denied";
-  const canRequestPermission = auth !== "unavailable";
+  // Only offer the OS permission prompt when the platform authoritatively tracks permission
+  // and has not yet been answered (or already authorized for macOS badge re-registration).
+  // Off-macOS (`authoritative === false`) and macOS `denied` have no prompt to trigger.
+  const canRequestPermission =
+    permissionStatus?.authoritative === true && auth !== "denied" && auth !== "unavailable";
+
+  const authLabel =
+    auth === "authorized" || auth === "provisional"
+      ? "Granted"
+      : auth === "denied"
+        ? "Blocked"
+        : auth === "not-determined"
+          ? "Not requested"
+          : auth === "unavailable"
+            ? "Unavailable"
+            : "Managed by OS";
+
+function extractErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) return err.message;
+  if (
+    typeof err === "object" &&
+    err !== null &&
+    "message" in err &&
+    typeof (err as { message?: unknown }).message === "string" &&
+    (err as { message: string }).message.trim().length > 0
+  ) {
+    return (err as { message: string }).message;
+  }
+  return fallback;
+}
 
   const handleRequestPermission = async () => {
     const preClickAuth = auth;
@@ -245,15 +275,18 @@ export function NotificationsSection() {
         );
       }
     } catch (err) {
-      console.error("Failed to request notification permission:", err);
+      setRequestNotice(extractErrorMessage(err, "Notification permission request failed."));
     }
   };
 
   const handleOpenSettings = async () => {
     try {
-      await openNotificationSystemSettings();
+      const result = await openNotificationSystemSettings();
+      if (result && !result.opened && result.reason) {
+        toast.error(`Could not open notification settings: ${result.reason}`);
+      }
     } catch (err) {
-      console.error("Failed to open system notification settings:", err);
+      toast.error(extractErrorMessage(err, "Could not open notification settings."));
     }
   };
 
@@ -306,7 +339,7 @@ export function NotificationsSection() {
     } catch (err) {
       setTestResult({
         tone: "error",
-        message: err instanceof Error ? err.message : "Failed to send test notification.",
+        message: extractErrorMessage(err, "Failed to send test notification."),
       });
     } finally {
       setIsTesting(false);
@@ -321,6 +354,8 @@ export function NotificationsSection() {
   } else if (isDenied) {
     permissionBadgeClass =
       "border-destructive/20 bg-destructive/10 text-destructive";
+  } else if (auth === "unknown" || auth === "unavailable") {
+    permissionBadgeClass = "border-border text-muted-foreground";
   }
 
   return (
@@ -348,7 +383,7 @@ export function NotificationsSection() {
             >
               {isAuthorized ? <CheckCircle2 className="size-3" /> : null}
               {isDenied ? <AlertTriangle className="size-3" /> : null}
-              {auth}
+              {authLabel}
             </Badge>
           </div>
           {canRequestPermission ? (

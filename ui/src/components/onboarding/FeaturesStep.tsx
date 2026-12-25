@@ -71,10 +71,10 @@ function ProjectsIllustration(): JSX.Element {
       </span>
       <span className="ml-2 flex flex-col gap-1.5 border-l border-border pl-2">
         <span className="rounded-sm bg-accent px-1.5 py-1 font-mono text-[9px] text-foreground">
-          orca/main
+          ferryx/main
         </span>
         <span className="rounded-sm bg-muted/60 px-1.5 py-1 font-mono text-[9px] text-muted-foreground">
-          orca/fix-ui
+          ferryx/fix-ui
         </span>
       </span>
     </div>

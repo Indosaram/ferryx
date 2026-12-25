@@ -29,7 +29,12 @@ export type AccountStepProps = {
   onLinked?: () => void;
 };
 
-type Phase = { kind: "loading" } | { kind: "linked" } | { kind: "signed-out" };
+type Phase =
+  | { kind: "loading" }
+  | { kind: "linking" }
+  | { kind: "linked" }
+  | { kind: "signed-out" }
+  | { kind: "error"; message: string };
 
 export function AccountStep({ origin, deps, onLinked }: AccountStepProps): JSX.Element {
   const accountOrigin = origin ?? getConfiguredAccountOrigin();
@@ -39,13 +44,23 @@ export function AccountStep({ origin, deps, onLinked }: AccountStepProps): JSX.E
   const mountedRef = useRef(true);
   const [phase, setPhase] = useState<Phase>({ kind: "loading" });
 
-  // There is nothing to await: the session the user just obtained is the pairing. The daemon
-  // enrolls and pairs from it, so the step completes the moment sign-in returns. Onboarding is
-  // its own surface and Settings may never mount, so the handoff happens here too.
-  const link = useCallback(() => {
-    void depsRef.current.adopt(accountOrigin, depsRef.current.readToken(accountOrigin));
-    setPhase({ kind: "linked" });
-    onLinkedRef.current?.();
+  const link = useCallback(async () => {
+    setPhase({ kind: "linking" });
+    try {
+      await depsRef.current.adopt(accountOrigin, depsRef.current.readToken(accountOrigin));
+      if (!mountedRef.current) return;
+      setPhase({ kind: "linked" });
+      onLinkedRef.current?.();
+    } catch (error) {
+      if (!mountedRef.current) return;
+      const message =
+        error instanceof Error
+          ? error.message
+          : typeof error === "object" && error !== null && "message" in error && typeof error.message === "string"
+            ? error.message
+            : "Could not link this computer to your account.";
+      setPhase({ kind: "error", message });
+    }
   }, [accountOrigin]);
 
   useEffect(() => {
@@ -57,11 +72,12 @@ export function AccountStep({ origin, deps, onLinked }: AccountStepProps): JSX.E
         if (!mountedRef.current) return;
         if (status.enrolled) {
           setPhase({ kind: "linked" });
+          onLinkedRef.current?.();
           return;
         }
         const token = depsRef.current.readToken(accountOrigin);
         if (token) {
-          link();
+          void link();
         } else {
           setPhase({ kind: "signed-out" });
         }
@@ -75,17 +91,22 @@ export function AccountStep({ origin, deps, onLinked }: AccountStepProps): JSX.E
     return (
       <AccountSignIn
         origin={accountOrigin}
-        onSignIn={() => link()}
+        onSignIn={() => {
+          void link();
+        }}
       />
     );
   }
 
-  const status = phase.kind === "linked"
-    ? <WizardStatus tone="success" label="Linked" />
-    : <WizardStatus tone="neutral" label="Checking…" />;
+  const status =
+    phase.kind === "linked"
+      ? <WizardStatus tone="success" label="Linked" />
+      : phase.kind === "error"
+        ? <WizardStatus tone="warning" label="Link failed" />
+        : <WizardStatus tone="neutral" label={phase.kind === "linking" ? "Linking…" : "Checking…"} />;
 
   return (
-    <div data-testid="onboarding-account" data-phase={phase.kind}>
+    <div data-testid="onboarding-account" data-phase={phase.kind} className="space-y-3">
       <WizardRowList>
         <WizardRow
           testId="onboarding-account-this-computer"
@@ -94,6 +115,18 @@ export function AccountStep({ origin, deps, onLinked }: AccountStepProps): JSX.E
           status={status}
         />
       </WizardRowList>
+      {phase.kind === "error" ? (
+        <div role="alert" className="flex items-center justify-between gap-2 text-[12px] text-status-warning">
+          <span>{phase.message}</span>
+          <button
+            type="button"
+            className="shrink-0 underline hover:text-foreground"
+            onClick={() => void link()}
+          >
+            Retry
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 }

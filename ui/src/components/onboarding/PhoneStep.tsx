@@ -124,9 +124,11 @@ export function PhoneStep({ paired, onPaired }: PhoneStepProps): JSX.Element {
           Open the Ferryx app on your phone and sign in with the same email as on this computer. No code is needed.
         </p>
       ) : null}
-      <p data-testid="onboarding-phone-waiting" className="text-[11px] text-muted-foreground">
-        This step finishes when the phone appears in your device list.
-      </p>
+      {status?.enabled && status.mode === "relay" && !statusError ? (
+        <p data-testid="onboarding-phone-waiting" className="text-[11px] text-muted-foreground">
+          This step finishes when the phone appears in your device list.
+        </p>
+      ) : null}
     </div>
   );
 }
