@@ -64,7 +64,7 @@ ClaimTabLease(c, t) ==
                /\ UNCHANGED <<now, standing, reclaimed, leaseExpires, leaseEpoch, nextLeaseEpoch>>
            ELSE IF liveOwner[t] # None /\ liveOwner[t] # c THEN
                /\ leaseOwner' = liveOwner
-               /\ lastClaimError' = "BusyOnLive"
+               /\ lastClaimError' = IF now >= leaseExpires[t] THEN "BusyOnExpired" ELSE "BusyOnLive"
                /\ UNCHANGED <<now, standing, reclaimed, leaseExpires, leaseEpoch, nextLeaseEpoch>>
            ELSE IF liveOwner[t] = c THEN
                /\ leaseOwner' = liveOwner
