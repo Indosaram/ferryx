@@ -216,6 +216,12 @@ describe("ModelReasoningSheet", () => {
       agentType: "codex",
       model: "o3",
       effort: "xhigh",
+      // What the sheet shows for Codex with this saved mode, so the approval flag reaches the host.
+      permissionMode: "supervised",
+    });
+    expect(buildSessionAgentLaunchStartup({ agentType: "codex" })).toEqual({
+      kind: "agentLaunch",
+      agentType: "codex",
     });
 
     expect(

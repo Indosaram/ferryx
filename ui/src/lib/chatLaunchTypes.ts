@@ -243,13 +243,18 @@ export function resolveLaunchEffort(
   return null;
 }
 
+/**
+ * The mode a launch applies: the requested one, or `supervised` for an agent that does not offer
+ * it. The host adds approval flags only for a mode it receives, so the sheet shows this same value.
+ */
 export function resolveLaunchPermissionMode(
   agentType: string | null | undefined,
   permissionMode: ChatPermissionMode | null | undefined,
 ): ChatPermissionMode | null {
-  const spec = getChatAgentLaunchCapabilities(agentType);
-  if (!spec || spec.supportedPermissionModes.length === 0 || !permissionMode) return null;
-  return spec.supportedPermissionModes.includes(permissionMode) ? permissionMode : null;
+  if (!permissionMode) return null;
+  const supported = supportedLaunchPermissionModes(agentType);
+  if (supported.includes(permissionMode)) return permissionMode;
+  return supported.includes("supervised") ? "supervised" : null;
 }
 
 const MAX_LAUNCH_MODEL_BYTES = 256;
