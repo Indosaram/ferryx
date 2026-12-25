@@ -203,6 +203,21 @@ pub trait CoreHost: AgentHost {
         servers: &[McpServer],
     ) -> Result<mpsc::Receiver<RunEvent>>;
 
+    /// [`AgentHost::run`] with `extra_args` added to a new thread's harness command line.
+    async fn run_with_args(
+        &self,
+        request: RunRequest,
+        extra_args: &[String],
+    ) -> Result<mpsc::Receiver<RunEvent>> {
+        if extra_args.is_empty() {
+            return self.run_with_mcp(request, &[]).await;
+        }
+        Err(failure(
+            "HARNESS_ARGS_UNSUPPORTED",
+            "this host passes no arguments to a harness",
+        ))
+    }
+
     /// [`AgentHost::harnesses`] without the model lists, which cost a process per harness.
     async fn listing(&self) -> Result<Vec<HarnessInfo>> {
         self.harnesses().await
@@ -342,7 +357,12 @@ impl FapHost {
     }
 
     /// Sends the request and returns `(thread, turn)`.
-    async fn start(&self, request: &RunRequest, servers: &[McpServer]) -> Result<(String, String)> {
+    async fn start(
+        &self,
+        request: &RunRequest,
+        servers: &[McpServer],
+        extra_args: &[String],
+    ) -> Result<(String, String)> {
         if let Some(mode) = &request.permission {
             self.check_permission(request, mode).await?;
         }
@@ -396,6 +416,9 @@ impl FapHost {
                 }
                 if let Some(mode) = &request.permission {
                     params.insert("permission_preset".into(), json!(mode));
+                }
+                if !extra_args.is_empty() {
+                    params.insert("extra_args".into(), json!(extra_args));
                 }
                 if !servers.is_empty() {
                     let servers: Vec<Value> = servers
@@ -632,7 +655,16 @@ impl CoreHost for FapHost {
         request: RunRequest,
         servers: &[McpServer],
     ) -> Result<mpsc::Receiver<RunEvent>> {
-        let (thread, turn) = self.start(&request, servers).await?;
+        let (thread, turn) = self.start(&request, servers, &[]).await?;
+        self.follow(&request.harness_id, thread, turn)
+    }
+
+    async fn run_with_args(
+        &self,
+        request: RunRequest,
+        extra_args: &[String],
+    ) -> Result<mpsc::Receiver<RunEvent>> {
+        let (thread, turn) = self.start(&request, &[], extra_args).await?;
         self.follow(&request.harness_id, thread, turn)
     }
 

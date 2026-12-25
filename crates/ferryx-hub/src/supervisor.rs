@@ -992,6 +992,7 @@ pub mod receipts;
 pub mod recovery;
 pub mod reference_docs;
 pub mod request;
+pub mod restricted;
 pub mod role_health;
 pub mod rules;
 pub mod run_queue;

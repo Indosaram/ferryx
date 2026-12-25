@@ -288,7 +288,7 @@ struct Attempt<'a> {
 
 /// One core call, recorded once in `supervisor_model_calls` however it ends: a call dropped
 /// before it ended was cancelled.
-struct CallLog {
+pub(super) struct CallLog {
     pool: SqlitePool,
     runtime: Arc<SupervisorRuntime>,
     call: Option<ModelCall>,
@@ -298,7 +298,7 @@ struct CallLog {
 }
 
 impl CallLog {
-    fn ran_on(&mut self, choice: &CoreChoice) {
+    pub(super) fn ran_on(&mut self, choice: &CoreChoice) {
         if let Some(call) = self.call.as_mut() {
             call.provider = Some(choice.harness.clone());
             call.model.clone_from(&choice.model);
@@ -306,7 +306,7 @@ impl CallLog {
     }
 
     /// A harness reports a run's usage so far, so the largest report is its usage.
-    fn used(&mut self, tokens: u64) {
+    pub(super) fn used(&mut self, tokens: u64) {
         if let Some(call) = self.call.as_mut() {
             call.usage.total = call.usage.total.max(Some(tokens));
         }
@@ -328,7 +328,7 @@ impl CallLog {
         Some(call)
     }
 
-    async fn end(mut self, outcome: &str) {
+    pub(super) async fn end(mut self, outcome: &str) {
         if let Some(call) = self.taken(outcome) {
             write_call(&self.pool, &self.runtime, &call).await;
         }
@@ -367,7 +367,7 @@ impl Drop for LiveTurn {
 }
 
 pub struct AgentCore {
-    pool: SqlitePool,
+    pub(super) pool: SqlitePool,
     host: Arc<dyn CoreHost>,
     runtime: Arc<SupervisorRuntime>,
     cwd: String,
@@ -471,7 +471,7 @@ impl AgentCore {
         self.runtime.clone()
     }
 
-    fn call_log(&self, role: &str, prompt: &str) -> CallLog {
+    pub(super) fn call_log(&self, role: &str, prompt: &str) -> CallLog {
         CallLog {
             pool: self.pool.clone(),
             runtime: self.runtime.clone(),
@@ -481,7 +481,7 @@ impl AgentCore {
         }
     }
 
-    async fn settings(&self) -> Result<CoreSettings> {
+    pub(super) async fn settings(&self) -> Result<CoreSettings> {
         load_settings(&self.pool)
             .await?
             .ok_or_else(|| stopped("no core harness is configured"))
@@ -583,7 +583,7 @@ impl AgentCore {
 
     /// The model a new thread of `choice` names: the chosen one, else the machine's configured
     /// default for that harness; `None` leaves it to the harness.
-    async fn chosen(&self, choice: &CoreChoice) -> CoreChoice {
+    pub(super) async fn chosen(&self, choice: &CoreChoice) -> CoreChoice {
         let model = match &choice.model {
             Some(model) => Some(model.clone()),
             None => self.host.default_model(&choice.harness).await,
@@ -875,6 +875,10 @@ impl AgentCore {
             match event {
                 RunEvent::Started { thread: id } => {
                     self.live().insert(scope_key.to_owned(), id.clone());
+                    // A chat turn registers itself, so `/omo-steer` reaches this thread.
+                    if let Some(session) = crate::chat::turns::current_key() {
+                        crate::chat::turns::started(&session, &id, "");
+                    }
                     thread = id;
                     if let Some(state) = state.as_deref_mut() {
                         if let Some(running) = state.running.as_mut() {

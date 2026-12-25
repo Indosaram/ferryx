@@ -41,7 +41,14 @@
     "fx": { "reason": "no limit on what it runs without asking has been verified" },
     "omp": { "reason": "no limit on what it runs without asking has been verified" },
     "omo": { "reason": "no limit on what it runs without asking has been verified" },
-    "omo-compatible": { "auto": "auto", "readOnly": "read-only" },
+    "omo-compatible": {
+      "auto": "auto",
+      "readOnly": "read-only",
+      "tools": {
+        "flag": "--tools",
+        "names": ["read", "write", "edit", "bash", "eval", "todo", "web_search", "webfetch"]
+      }
+    },
     "t3code": { "reason": "no limit on what it runs without asking has been verified" }
   },
   "presets": {

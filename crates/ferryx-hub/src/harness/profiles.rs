@@ -33,6 +33,16 @@ struct Unattended {
     read_only: Option<String>,
     /// Why neither is proven, as the person reads it.
     reason: Option<String>,
+    /// How a turn is limited to named tools; absent where no flag is verified to do it.
+    tools: Option<ToolFlag>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolFlag {
+    /// Takes the allowed names as one comma-separated argument.
+    flag: String,
+    names: Vec<String>,
 }
 
 /// Who a turn without the owner's rights runs for.
@@ -64,6 +74,32 @@ impl Table {
 /// The preset for a turn without the owner's rights on `harness`, or why it is refused.
 pub fn unattended_preset(harness: &str, who: Unattendee) -> std::result::Result<&'static str, String> {
     TABLE.unattended_preset(harness, who)
+}
+
+/// The harness arguments that limit a turn to `toolsets` (none for an empty list), or why the
+/// limit cannot be applied: a turn never runs with more tools than it was given.
+pub fn tool_args(harness: &str, toolsets: &[String]) -> std::result::Result<Vec<String>, String> {
+    if toolsets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tools = TABLE
+        .unattended
+        .get(harness)
+        .and_then(|facts| facts.tools.as_ref())
+        .ok_or_else(|| format!("the harness {harness} cannot be limited to a toolset"))?;
+    let unknown: Vec<&str> = toolsets
+        .iter()
+        .filter(|name| !tools.names.contains(name))
+        .map(String::as_str)
+        .collect();
+    if !unknown.is_empty() {
+        return Err(format!(
+            "the harness {harness} has no tool named {} (it has: {})",
+            unknown.join(", "),
+            tools.names.join(", ")
+        ));
+    }
+    Ok(vec![tools.flag.clone(), toolsets.join(",")])
 }
 
 #[derive(Default, Deserialize)]
@@ -290,6 +326,18 @@ mod tests {
     fn a_guest_is_read_only_where_a_job_may_write() {
         assert_eq!(unattended_preset("claude", Unattendee::Guest), Ok("read-only"));
         assert_eq!(unattended_preset("claude", Unattendee::Job), Ok("auto"));
+    }
+
+    #[test]
+    fn a_toolset_is_passed_only_where_it_can_be_enforced() {
+        let read = ["read".to_owned()];
+        assert_eq!(
+            tool_args("omo-compatible", &read),
+            Ok(vec!["--tools".to_owned(), "read".to_owned()])
+        );
+        assert!(tool_args("claude", &read).is_err());
+        assert!(tool_args("omo-compatible", &["terminal".to_owned()]).is_err());
+        assert_eq!(tool_args("claude", &[]), Ok(Vec::new()));
     }
 
     #[test]
