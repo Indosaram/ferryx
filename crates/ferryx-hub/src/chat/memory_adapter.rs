@@ -43,6 +43,14 @@ impl ChannelAdapter for MemoryAdapter {
         ChannelProvider::messenger("memory")
     }
 
+    fn label(&self) -> (&'static str, &'static str) {
+        ("메모리", "Memory")
+    }
+
+    fn owner_variable(&self) -> &'static str {
+        "FERRYX_HUB_MEMORY_OWNER"
+    }
+
     /// Never listed or started outside the tests that ask for it by name.
     fn available(&self) -> bool {
         false

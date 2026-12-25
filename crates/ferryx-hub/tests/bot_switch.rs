@@ -59,7 +59,7 @@ fn confirm(home: &Path, bot: &Bot) {
     let claims = Claims {
         unchecked: false,
         tokens: vec![Claim::new(
-            chat_gate::SLACK,
+            ferryx_hub::chat::slack::PLATFORM,
             ferryx_hub::usage::sha256_hex(bot.token),
         )],
     };

@@ -245,7 +245,7 @@ async fn one_telegram_poller_runs_per_generation_and_none_without_a_token() {
         .unwrap();
     use ferryx_hub::chat::adapter::ChannelAdapter;
     let owned = HubConfig {
-        owner_telegram_id: Some("4242".into()),
+        messengers: ferryx_hub::config::messenger_settings([("ownerTelegramId", "4242")]),
         ..HubConfig::default()
     };
     let (launch, _) = test_launch(pool.clone(), owned, &CountingEffects::new());

@@ -193,6 +193,14 @@ impl ChannelAdapter for StandIn {
         true
     }
 
+    fn label(&self) -> (&'static str, &'static str) {
+        self.messenger.label()
+    }
+
+    fn owner_variable(&self) -> &'static str {
+        self.messenger.owner_variable()
+    }
+
     fn abilities(&self) -> Abilities {
         self.messenger.abilities()
     }

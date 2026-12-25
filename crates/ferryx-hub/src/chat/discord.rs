@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use super::adapter::{
     split_text, Abilities, Attachment, Capabilities, ChannelAdapter, Delivery, DeliveryError,
-    LengthUnit, ListenContext, Listener, Received,
+    LengthUnit, ListenContext, Listener, Received, Secret,
 };
 use super::approval::{parse_omon_approval, ApprovalClick};
 use super::intake::{intake, keep, Incoming, Intake};
@@ -13,11 +13,15 @@ use super::reply::PostedMessage;
 use super::session::SessionKey;
 use super::slack::SlackSend;
 use super::router::Inbound;
-use crate::config::{secret_from_env, HubConfig};
+use crate::config::{normalize_channel_home, secret_from_env, HubConfig};
 use crate::error::{HubError, Result};
 use crate::supervisor::ChannelProvider;
 
 pub const PLATFORM: &str = "discord";
+
+/// Its keys in the hub config file.
+const OWNER_KEY: &str = "ownerDiscordId";
+const HOME_KEY: &str = "discordHomeChannel";
 
 impl ChannelProvider {
     pub const DISCORD: Self = Self::messenger(PLATFORM);
@@ -1136,7 +1140,48 @@ impl ChannelAdapter for DiscordAdapter {
     }
 
     fn configured_owner<'a>(&self, config: &'a HubConfig) -> Option<&'a str> {
-        config.owner_discord_id.as_deref()
+        config.setting(OWNER_KEY)
+    }
+
+    fn label(&self) -> (&'static str, &'static str) {
+        ("디스코드", "Discord")
+    }
+
+    fn secrets(&self) -> &'static [Secret] {
+        &[Secret {
+            names: &["DISCORD_BOT_TOKEN", "DISCORD_TOKEN"],
+            file: "discord-bot-token",
+            prefix: "",
+        }]
+    }
+
+    fn apply_env(&self, config: &mut HubConfig, lookup: &dyn Fn(&str) -> Option<String>) {
+        if let Some(id) = lookup("FERRYX_HUB_DISCORD_OWNER") {
+            config.set_setting(OWNER_KEY, Some(id));
+        }
+        if let Some(channel) = lookup("DISCORD_HOME_CHANNEL") {
+            config.set_setting(HOME_KEY, normalize_channel_home(&channel));
+        }
+    }
+
+    fn owner_variable(&self) -> &'static str {
+        "FERRYX_HUB_DISCORD_OWNER"
+    }
+
+    fn owner_hint(&self) -> String {
+        "set FERRYX_HUB_DISCORD_OWNER (or ownerDiscordId in the hub config file) to the owner's Discord user id".to_owned()
+    }
+
+    fn has_home_channel(&self) -> bool {
+        true
+    }
+
+    fn home_channel(&self, config: &HubConfig) -> Option<String> {
+        config.setting(HOME_KEY).map(str::to_owned)
+    }
+
+    fn takes_bare_targets(&self) -> bool {
+        true
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -1381,7 +1426,7 @@ fn gateway(context: &ListenContext) -> Option<Listener> {
                 let ended = connect_gateway(move |frame| {
                     let context = context.clone();
                     async move {
-                        let owner = context.config.owner_discord_id.clone().unwrap_or_default();
+                        let owner = context.config.setting(OWNER_KEY).unwrap_or_default().to_owned();
                         if let Ok(DiscordDispatch::Inbound(inbound)) = handle_dispatch(&frame) {
                             if let Err(error) =
                                 crate::inbox_watch::note_gateway(&context.pool, &inbound, &owner)

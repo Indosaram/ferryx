@@ -50,7 +50,7 @@ async fn read_snapshot(state: &RemoteGatewayState) -> Value {
         .map(ToString::to_string);
     let lease = live_lease(Some(&hub.pool)).await;
     let config_owner =
-        supervisor_launch().and_then(|launch| launch.config.owner_telegram_id.clone());
+        supervisor_launch().and_then(|launch| launch.config.owner_on(ferryx_hub::chat::telegram::PLATFORM));
     let telegram = snapshot_telegram(&hub.pool, &telegram_setup(config_owner).await).await;
     json!({
         "hub": snapshot_hub(json!({ "available": true, "running": running, "error": error, "telegram": telegram }), &lease, memory_sync),

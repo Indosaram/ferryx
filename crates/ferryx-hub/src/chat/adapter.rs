@@ -134,6 +134,16 @@ impl From<HubError> for DeliveryError {
 
 pub type Delivery<T> = std::result::Result<T, DeliveryError>;
 
+/// One chat token of a messenger.
+pub struct Secret {
+    /// The names it is read by, in order; the first that is set decides.
+    pub names: &'static [&'static str],
+    /// Its file under the bot's secrets directory.
+    pub file: &'static str,
+    /// What every valid value starts with; empty for any value.
+    pub prefix: &'static str,
+}
+
 /// What a messenger needs to connect.
 #[derive(Clone)]
 pub struct ListenContext {
@@ -171,6 +181,75 @@ pub trait ChannelAdapter: Send + Sync {
 
     fn capabilities(&self) -> Capabilities {
         Capabilities::default()
+    }
+
+    /// Its name as the owner reads it: Korean, then English.
+    fn label(&self) -> (&'static str, &'static str);
+
+    /// Its chat tokens, which the token gate checks before any use.
+    fn secrets(&self) -> &'static [Secret] {
+        &[]
+    }
+
+    /// Applies its environment settings (`lookup`) over the hub config file's.
+    fn apply_env(&self, config: &mut HubConfig, lookup: &dyn Fn(&str) -> Option<String>) {
+        let _ = (config, lookup);
+    }
+
+    /// The variable that names the owner's user id here.
+    fn owner_variable(&self) -> &'static str;
+
+    /// What to tell whoever runs the hub when it is the home platform and has no owner.
+    fn owner_hint(&self) -> String {
+        format!(
+            "set {} to the owner's user id on this platform",
+            self.owner_variable()
+        )
+    }
+
+    /// Whether owner notices can go to a channel of its own rather than the owner's DM.
+    fn has_home_channel(&self) -> bool {
+        false
+    }
+
+    /// The channel the config names for owner notices; `None` is the owner DM.
+    fn home_channel(&self, config: &HubConfig) -> Option<String> {
+        let _ = config;
+        None
+    }
+
+    /// Fills the home channel the config leaves unset from what the hub imported.
+    async fn settle_home(&self, config: &mut HubConfig, pool: &SqlitePool) -> Result<()> {
+        let _ = (config, pool);
+        Ok(())
+    }
+
+    /// The home channel an import left in the database, for work that runs without a config.
+    async fn imported_home(&self, pool: &SqlitePool) -> Result<Option<String>> {
+        let _ = pool;
+        Ok(None)
+    }
+
+    /// The conversation a cron `deliver` target `<id>:rest` names, as chat and thread.
+    fn cron_target(&self, rest: &str) -> Option<(String, Option<String>)> {
+        let chat = rest.trim().trim_start_matches('#').to_owned();
+        (!chat.is_empty()).then_some((chat, None))
+    }
+
+    /// Whether a cron target that names no messenger is one of its chats (the legacy payloads).
+    fn takes_bare_targets(&self) -> bool {
+        false
+    }
+
+    /// Whether a cron payload's `home_channel` answers for its name when it has no origin.
+    fn takes_payload_home(&self) -> bool {
+        false
+    }
+
+    /// Whether cron output is queued in the outbox, which holds its receipt and retries it,
+    /// rather than posted at once.
+    fn delivers_through_outbox(&self) -> bool {
+        false
     }
 
     /// The owner's user id on this messenger, when the hub config names one.
@@ -323,10 +402,11 @@ pub trait ChannelAdapter: Send + Sync {
 }
 
 /// Every messenger with an implementation.
-pub(super) static ADAPTERS: &[&dyn ChannelAdapter] = &[
+/// The first entry is the home platform of a hub that names none.
+pub(crate) static ADAPTERS: &[&dyn ChannelAdapter] = &[
     &super::slack_transport::SlackChannel,
-    &super::telegram::TelegramAdapter,
     &super::discord::DiscordAdapter,
+    &super::telegram::TelegramAdapter,
     #[cfg(test)]
     &super::memory_adapter::MemoryAdapter,
 ];
@@ -337,6 +417,23 @@ pub fn adapter_for(platform: &str) -> Option<&'static dyn ChannelAdapter> {
         .iter()
         .copied()
         .find(|adapter| platform.eq_ignore_ascii_case(adapter.id()))
+}
+
+/// The home platform of a hub whose settings name none.
+pub fn default_home() -> &'static dyn ChannelAdapter {
+    ADAPTERS[0]
+}
+
+/// The first home channel an import left, with the messenger it belongs to.
+pub async fn imported_home(
+    pool: &SqlitePool,
+) -> Result<Option<(&'static dyn ChannelAdapter, String)>> {
+    for &adapter in ADAPTERS {
+        if let Some(channel) = adapter.imported_home(pool).await? {
+            return Ok(Some((adapter, channel)));
+        }
+    }
+    Ok(None)
 }
 
 /// The messengers this build can use.

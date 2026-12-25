@@ -2,8 +2,9 @@
 //!
 //! A due job is claimed with a lease. An expired lease is reclaimed when its owner
 //! is gone, or after the stale-lease safety net. Retries back off. Delivery targets
-//! come from the job payload (`slack:CHANNEL:THREAD`, `discord:ID`, `origin`).
+//! come from the job payload (`<messenger>:CHAT`, `origin`).
 //! The scheduler sleeps until the next `next_run_at`; it does not poll.
+use crate::chat::adapter::{adapter_for, imported_home, ADAPTERS};
 use crate::storage::WriteTx;
 use std::collections::HashSet;
 use std::str::FromStr;
@@ -158,39 +159,40 @@ pub fn next_run_after_failure(
     Ok(Some(std::cmp::max(scheduled, now + backoff)))
 }
 
-/// `deliver` may be a string or a list. `slack:C1:1700.1` is a thread. `local` is dropped.
+/// `deliver` may be a string or a list. `<messenger>:CHAT` names a chat (some messengers take
+/// `:THREAD` too), a bare messenger name its origin. `local` is dropped.
 pub fn delivery_targets(payload: &Value) -> Vec<Delivery> {
     let mut out = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
-    let push = |out: &mut Vec<Delivery>,
-                seen: &mut std::collections::BTreeSet<(String, String, String)>,
-                item: Delivery| {
+    let mut push = |platform: &str, chat_id: String, thread_id: Option<String>| {
         let key = (
-            item.platform.clone(),
-            item.chat_id.clone(),
-            item.thread_id.clone().unwrap_or_default(),
+            platform.to_owned(),
+            chat_id.clone(),
+            thread_id.clone().unwrap_or_default(),
         );
         if seen.insert(key) {
-            out.push(item);
+            out.push(Delivery {
+                platform: platform.to_owned(),
+                chat_id,
+                thread_id,
+            });
         }
     };
-    if let Some(chat) = payload.get("channel_id").and_then(|value| {
+    // Bare chats (the legacy `channel_id` and unprefixed targets) belong to one messenger.
+    let bare = ADAPTERS
+        .iter()
+        .find(|adapter| adapter.takes_bare_targets())
+        .map(|adapter| adapter.id());
+    let named = |name: &str| ADAPTERS.iter().find(|adapter| adapter.id() == name);
+    if let Some((platform, chat)) = bare.zip(payload.get("channel_id").and_then(|value| {
         value
             .as_u64()
             .map(|n| n.to_string())
             .or_else(|| value.as_str().map(str::to_owned))
-    }) {
+    })) {
         let chat = chat.trim().to_owned();
         if !chat.is_empty() {
-            push(
-                &mut out,
-                &mut seen,
-                Delivery {
-                    platform: "discord".into(),
-                    chat_id: chat,
-                    thread_id: None,
-                },
-            );
+            push(platform, chat, None);
         }
     }
     let deliver = match payload.get("deliver") {
@@ -207,36 +209,15 @@ pub fn delivery_targets(payload: &Value) -> Vec<Delivery> {
         if part.is_empty() || part == "local" {
             continue;
         }
-        if let Some(rest) = part
-            .get(6..)
-            .filter(|_| part[..6].eq_ignore_ascii_case("slack:"))
-        {
-            let (chat, thread) = match rest.split_once(':') {
-                Some((chat, thread)) if !thread.trim().is_empty() => {
-                    (chat, Some(thread.trim().to_owned()))
+        if let Some((name, rest)) = part.split_once(':') {
+            if let Some(adapter) = adapter_for(name) {
+                if let Some((chat, thread)) = adapter.cron_target(rest) {
+                    push(adapter.id(), chat, thread);
                 }
-                _ => (rest, None),
-            };
-            let chat = chat.trim().trim_start_matches('#').to_owned();
-            if !chat.is_empty() {
-                push(
-                    &mut out,
-                    &mut seen,
-                    Delivery {
-                        platform: "slack".into(),
-                        chat_id: chat,
-                        thread_id: thread,
-                    },
-                );
             }
             continue;
         }
-        if part == "slack"
-            || part == "origin"
-            || part == "all"
-            || part == "discord"
-            || part == "telegram"
-        {
+        if part == "origin" || part == "all" || named(part).is_some() {
             if let Some(origin) = payload.get("origin") {
                 let platform = origin
                     .get("platform")
@@ -253,80 +234,21 @@ pub fn delivery_targets(payload: &Value) -> Vec<Delivery> {
                     .get("thread_id")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
-                if matches!(platform.as_str(), "slack" | "discord" | "telegram") && !chat.is_empty()
-                {
-                    push(
-                        &mut out,
-                        &mut seen,
-                        Delivery {
-                            platform,
-                            chat_id: chat,
-                            thread_id: thread,
-                        },
-                    );
+                if named(&platform).is_some() && !chat.is_empty() {
+                    push(&platform, chat, thread);
                 }
-            } else if part == "slack" {
+            } else if let Some(adapter) = named(part).filter(|adapter| adapter.takes_payload_home())
+            {
                 if let Some(home) = payload.get("home_channel").and_then(Value::as_str) {
-                    push(
-                        &mut out,
-                        &mut seen,
-                        Delivery {
-                            platform: "slack".into(),
-                            chat_id: home.trim().trim_start_matches('#').to_owned(),
-                            thread_id: None,
-                        },
-                    );
+                    let chat = home.trim().trim_start_matches('#').to_owned();
+                    push(adapter.id(), chat, None);
                 }
             }
-            continue;
-        }
-        if let Some(channel) = part.strip_prefix("discord:") {
-            let chat = channel.trim().trim_start_matches('#').to_owned();
-            if !chat.is_empty() {
-                push(
-                    &mut out,
-                    &mut seen,
-                    Delivery {
-                        platform: "discord".into(),
-                        chat_id: chat,
-                        thread_id: None,
-                    },
-                );
-            }
-            continue;
-        }
-        if let Some(chat) = part
-            .get(9..)
-            .filter(|_| part[..9].eq_ignore_ascii_case("telegram:"))
-        {
-            let chat = chat.trim().to_owned();
-            if !chat.is_empty() {
-                push(
-                    &mut out,
-                    &mut seen,
-                    Delivery {
-                        platform: "telegram".into(),
-                        chat_id: chat,
-                        thread_id: None,
-                    },
-                );
-            }
-            continue;
-        }
-        if part.contains(':') {
             continue;
         }
         let chat = part.trim_start_matches('#').trim().to_owned();
-        if !chat.is_empty() {
-            push(
-                &mut out,
-                &mut seen,
-                Delivery {
-                    platform: "discord".into(),
-                    chat_id: chat,
-                    thread_id: None,
-                },
-            );
+        if let Some(platform) = bare.filter(|_| !chat.is_empty()) {
+            push(platform, chat, None);
         }
     }
     out
@@ -3454,16 +3376,16 @@ async fn announce_cron_failure(
     if !crate::sessions::watch::owner_post(mode, "failure") {
         return;
     }
-    let channel = match crate::import::imported_slack_home(pool).await {
-        Ok(Some(channel)) => channel,
+    let (adapter, channel) = match imported_home(pool).await {
+        Ok(Some(home)) => home,
         Ok(None) => return,
         Err(error) => {
-            tracing::warn!(%error, %job_id, "cron failure has no slack home to post to");
+            tracing::warn!(%error, %job_id, "cron failure has no home channel to post to");
             return;
         }
     };
     let session = crate::chat::session::SessionKey::new(
-        "slack",
+        adapter.id(),
         None::<String>,
         channel,
         None::<String>,
@@ -3602,12 +3524,17 @@ fn deliver_wants_home(payload: &Value) -> bool {
     };
     parts
         .iter()
-        .any(|part| matches!(*part, "origin" | "slack" | "all" | "discord"))
+        .any(|part| {
+            matches!(*part, "origin" | "all")
+                || ADAPTERS
+                    .iter()
+                    .any(|adapter| adapter.id() == *part && adapter.has_home_channel())
+        })
 }
 
-/// Concrete `deliver` targets, then the stored delivery column, then the Slack
-/// home channel copied at import when the job asked for origin, slack, all, or
-/// discord and named no chat.
+/// Concrete `deliver` targets, then the stored delivery column, then the home channel copied at
+/// import when the job asked for origin, all, or a messenger with home channels and named no
+/// chat.
 pub async fn targets_for_job(
     pool: &SqlitePool,
     job_id: &str,
@@ -3627,11 +3554,11 @@ pub async fn targets_for_job(
         }
     }
     if targets.is_empty() && deliver_wants_home(payload) {
-        if let Some(home) = crate::import::imported_slack_home(pool).await? {
+        if let Some((adapter, home)) = imported_home(pool).await? {
             let chat = home.trim().trim_start_matches('#').to_owned();
             if !chat.is_empty() {
                 targets.push(Delivery {
-                    platform: "slack".into(),
+                    platform: adapter.id().into(),
                     chat_id: chat,
                     thread_id: None,
                 });
@@ -3702,9 +3629,11 @@ async fn deliver_run_output(
             target.chat_id,
             target.thread_id.as_deref().unwrap_or("")
         );
-        if target.platform == "slack" {
+        if let Some(adapter) =
+            adapter_for(&target.platform).filter(|adapter| adapter.delivers_through_outbox())
+        {
             let session = crate::chat::session::SessionKey::new(
-                "slack",
+                adapter.id(),
                 None::<String>,
                 &target.chat_id,
                 target.thread_id.clone(),
@@ -3728,8 +3657,10 @@ async fn deliver_run_output(
                                 errors.push(error.to_string());
                             }
                         }
-                        Ok(None) => errors
-                            .push("Slack delivery has no receipt yet; queued for retry".into()),
+                        Ok(None) => errors.push(format!(
+                            "{} delivery has no receipt yet; queued for retry",
+                            adapter.label().1
+                        )),
                         Err(error) => errors.push(error.to_string()),
                     }
                 }
@@ -3794,12 +3725,15 @@ pub async fn post_targets<'a>(
     let mut errors = Vec::new();
     let mut delivered = Vec::new();
     for target in targets {
-        let posted = match target.platform.as_str() {
-            "slack" => post_slack_target(&target.chat_id, target.thread_id.as_deref(), text).await,
-            "discord" => post_discord_target(&target.chat_id, text).await,
-            "telegram" => post_telegram_target(&target.chat_id, text).await,
-            other => Err(HubError::message(format!(
-                "unconfigured delivery transport: {other}"
+        let posted = match adapter_for(&target.platform) {
+            Some(adapter) => {
+                adapter
+                    .deliver(&target.chat_id, target.thread_id.as_deref(), text)
+                    .await
+            }
+            None => Err(HubError::message(format!(
+                "unconfigured delivery transport: {}",
+                target.platform
             ))),
         };
         match posted {
@@ -3813,42 +3747,6 @@ pub async fn post_targets<'a>(
     }
     let error = (!errors.is_empty()).then(|| errors.join("; "));
     (error, delivered)
-}
-
-async fn post_slack_target(channel: &str, thread: Option<&str>, text: &str) -> Result<bool> {
-    #[cfg(feature = "hub-slack")]
-    {
-        crate::chat::slack::deliver(channel, thread, text).await
-    }
-    #[cfg(not(feature = "hub-slack"))]
-    {
-        let _ = (channel, thread, text);
-        Ok(false)
-    }
-}
-
-async fn post_discord_target(channel: &str, text: &str) -> Result<bool> {
-    #[cfg(feature = "hub-discord")]
-    {
-        crate::chat::discord::deliver(channel, text).await
-    }
-    #[cfg(not(feature = "hub-discord"))]
-    {
-        let _ = (channel, text);
-        Ok(false)
-    }
-}
-
-async fn post_telegram_target(chat_id: &str, text: &str) -> Result<bool> {
-    #[cfg(feature = "hub-telegram")]
-    {
-        crate::chat::telegram::deliver(chat_id, text).await
-    }
-    #[cfg(not(feature = "hub-telegram"))]
-    {
-        let _ = (chat_id, text);
-        Ok(false)
-    }
 }
 
 pub async fn remember_delivery(pool: &SqlitePool, job_id: &str, error: Option<&str>) -> Result<()> {

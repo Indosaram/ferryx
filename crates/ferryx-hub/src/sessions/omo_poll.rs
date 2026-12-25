@@ -273,7 +273,7 @@ mod tests {
 
     async fn hub(pool: SqlitePool) -> Arc<Hub> {
         let config = HubConfig {
-            owner_slack_id: Some("U0OWNER".into()),
+            messengers: crate::config::messenger_settings([("ownerSlackId", "U0OWNER")]),
             ..HubConfig::default()
         };
         Hub::with_policy(

@@ -659,7 +659,7 @@ pub(super) async fn spawn_generation(
     tasks.push(ferryx_foundation::task::spawn(
         ferryx_hub::running_bot::carry(setup::rekey_owner_on_start(
             launch.hub.pool.clone(),
-            launch.config.owner_slack_id.clone(),
+            launch.config.owner_on(ferryx_hub::chat::slack::PLATFORM),
         )),
     ));
     // Each conversation scope has exactly one work-tool handler, registered with the router:

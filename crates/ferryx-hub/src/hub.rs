@@ -63,18 +63,8 @@ impl Hub {
                 import_once(&pool, source).await?;
             }
         }
-        // The file and SLACK_HOME_CHANNEL already won in HubConfig::load. The import
-        // fills the channel only when neither of those set one.
-        if crate::config::normalize_slack_home(config.slack_home_channel.as_deref().unwrap_or(""))
-            .is_none()
-        {
-            if let Some(channel) = crate::import::imported_slack_home(&pool).await? {
-                config.slack_home_channel = Some(channel);
-            }
-        } else if let Some(channel) =
-            crate::config::normalize_slack_home(config.slack_home_channel.as_deref().unwrap_or(""))
-        {
-            config.slack_home_channel = Some(channel);
+        for adapter in crate::chat::adapter::ADAPTERS {
+            adapter.settle_home(&mut config, &pool).await?;
         }
         // Finish recorded closes, report lost lanes once, and leave every worktree in place.
         // A failure keeps admission closed; the dispatcher retries before its first drain.
@@ -147,13 +137,13 @@ impl Hub {
         })
     }
 
-    /// The platform owner traffic goes to: `discord` or `telegram` when configured, Slack
-    /// otherwise.
+    /// The platform owner traffic goes to: the configured one, else the first of the adapter
+    /// table.
     fn home_platform(&self) -> String {
         self.config
             .home_platform
             .as_deref()
-            .unwrap_or("slack")
+            .unwrap_or_else(|| crate::chat::adapter::default_home().id())
             .to_owned()
     }
 
@@ -170,26 +160,16 @@ impl Hub {
         if self.configured_owner_id().is_some() {
             return None;
         }
-        let platform = self.home_platform();
-        Some(if platform.eq_ignore_ascii_case("discord") {
-            "FERRYX_HUB_DISCORD_OWNER"
-        } else if platform.eq_ignore_ascii_case("telegram") {
-            "FERRYX_HUB_TELEGRAM_OWNER"
-        } else {
-            "FERRYX_HUB_SLACK_OWNER"
-        })
+        Some(self.home_adapter().owner_variable())
+    }
+
+    fn home_adapter(&self) -> &'static dyn crate::chat::adapter::ChannelAdapter {
+        crate::chat::adapter::adapter_for(&self.home_platform())
+            .unwrap_or_else(crate::chat::adapter::default_home)
     }
 
     fn configured_owner_id(&self) -> Option<String> {
-        let platform = self.home_platform();
-        let configured = if platform.eq_ignore_ascii_case("discord") {
-            self.config.owner_discord_id.clone()
-        } else if platform.eq_ignore_ascii_case("telegram") {
-            self.config.owner_telegram_id.clone()
-        } else {
-            self.config.owner_slack_id.clone()
-        };
-        configured.filter(|id| !id.trim().is_empty())
+        self.config.owner_on(self.home_adapter().id())
     }
 
     /// Where anything that needs the owner to act goes: approval cards, questions, auto-answer
@@ -211,17 +191,8 @@ impl Hub {
     pub fn home_session(&self) -> SessionKey {
         let owner = self.owner_id();
         let platform = self.home_platform();
-        let configured = if platform.eq_ignore_ascii_case("discord") {
-            self.config.discord_home_channel.clone()
-        } else if platform.eq_ignore_ascii_case("telegram") {
-            // Telegram has no home channel: everything goes to the owner's private chat.
-            None
-        } else {
-            self.config
-                .slack_home_channel
-                .as_deref()
-                .and_then(crate::config::normalize_slack_home)
-        };
+        // A platform without a home channel sends everything to the owner DM.
+        let configured = self.home_adapter().home_channel(&self.config);
         let channel = configured
             .filter(|channel| !channel.trim().is_empty())
             .unwrap_or_else(|| owner.clone());
@@ -643,8 +614,7 @@ mod tests {
 
     fn home_config() -> HubConfig {
         HubConfig {
-            owner_slack_id: Some("UOWNER".into()),
-            slack_home_channel: Some("CHOME".into()),
+            messengers: crate::config::messenger_settings([("ownerSlackId", "UOWNER"), ("slackHomeChannel", "CHOME")]),
             ..HubConfig::default()
         }
     }
@@ -674,7 +644,7 @@ mod tests {
             let config = HubConfig {
                 home_platform: Some(platform.into()),
                 // A Slack owner does not stand in for the home platform's.
-                owner_slack_id: Some("UOWNER".into()),
+                messengers: crate::config::messenger_settings([("ownerSlackId", "UOWNER")]),
                 ..HubConfig::default()
             };
             assert_eq!(missing(config), Some(variable), "{platform}");
@@ -688,7 +658,7 @@ mod tests {
             pool.clone(),
             std::time::Duration::ZERO,
             HubConfig {
-                owner_slack_id: Some("UOWNER".into()),
+                messengers: crate::config::messenger_settings([("ownerSlackId", "UOWNER")]),
                 ..HubConfig::default()
             },
         );
@@ -704,8 +674,7 @@ mod tests {
             pool,
             std::time::Duration::ZERO,
             HubConfig {
-                owner_slack_id: Some("UOWNER".into()),
-                slack_home_channel: Some(" #C0C9XG5FP8W , COTHER ".into()),
+                messengers: crate::config::messenger_settings([("ownerSlackId", "UOWNER"), ("slackHomeChannel", " #C0C9XG5FP8W , COTHER ")]),
                 ..HubConfig::default()
             },
         );
@@ -724,8 +693,7 @@ mod tests {
             pool,
             std::time::Duration::ZERO,
             HubConfig {
-                owner_slack_id: Some("UOWNER".into()),
-                owner_discord_id: Some("D123".into()),
+                messengers: crate::config::messenger_settings([("ownerSlackId", "UOWNER"), ("ownerDiscordId", "D123")]),
                 home_platform: Some("discord".into()),
                 ..HubConfig::default()
             },
@@ -740,9 +708,8 @@ mod tests {
             crate::storage::memory().await.unwrap(),
             std::time::Duration::ZERO,
             HubConfig {
-                owner_discord_id: Some("D123".into()),
+                messengers: crate::config::messenger_settings([("ownerDiscordId", "D123"), ("discordHomeChannel", "C456")]),
                 home_platform: Some("discord".into()),
-                discord_home_channel: Some("C456".into()),
                 ..HubConfig::default()
             },
         );
@@ -759,8 +726,7 @@ mod tests {
             pool.clone(),
             std::time::Duration::ZERO,
             HubConfig {
-                owner_slack_id: Some("UOWNER".into()),
-                owner_telegram_id: Some("4242".into()),
+                messengers: crate::config::messenger_settings([("ownerSlackId", "UOWNER"), ("ownerTelegramId", "4242")]),
                 home_platform: Some("telegram".into()),
                 ..HubConfig::default()
             },
@@ -817,8 +783,7 @@ mod tests {
             pool.clone(),
             std::time::Duration::ZERO,
             HubConfig {
-                owner_slack_id: Some("UOWNER".into()),
-                slack_home_channel: Some("CHOME".into()),
+                messengers: crate::config::messenger_settings([("ownerSlackId", "UOWNER"), ("slackHomeChannel", "CHOME")]),
                 ..HubConfig::default()
             },
         );
@@ -1147,7 +1112,7 @@ mod tests {
     async fn a_watched_completion_reaches_the_owner_dm_only_as_its_origin_result() {
         let pool = crate::storage::memory().await.unwrap();
         let config = HubConfig {
-            owner_slack_id: Some("UOWNER".into()),
+            messengers: crate::config::messenger_settings([("ownerSlackId", "UOWNER")]),
             ..HubConfig::default()
         };
         let hub = hub_with(pool.clone(), std::time::Duration::ZERO, config);

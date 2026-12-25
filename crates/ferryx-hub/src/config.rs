@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 
 use crate::chat::router::ProfileRoute;
+use crate::chat::adapter::{adapter_for, default_home, ADAPTERS};
 use crate::error::{HubError, Result};
 
 /// Browser bridge settings in hub config (`browser.loopback_allowlist`).
@@ -29,26 +30,12 @@ pub struct HubConfig {
     pub supervisor_cwd: Option<PathBuf>,
     /// Launch the supervisor pane preset. The headless engine starts either way.
     pub supervisor_pane: bool,
-    /// The owner's Slack user id (`FERRYX_HUB_SLACK_OWNER`, else the first
-    /// `SLACK_ALLOWED_USERS` entry). There is no built-in owner: unset, the hub runs without
-    /// one and logs a configuration error at load.
-    pub owner_slack_id: Option<String>,
-    /// Slack channel for owner notices and approval cards (`SLACK_HOME_CHANNEL`).
-    /// Absent means those posts go to the owner DM.
-    pub slack_home_channel: Option<String>,
-    /// The owner's Discord user id (`FERRYX_HUB_DISCORD_OWNER`). With
-    /// `home_platform = "discord"` this is the DM owner notices go to.
-    pub owner_discord_id: Option<String>,
-    /// Discord channel for owner notices when `home_platform` is Discord
-    /// (`DISCORD_HOME_CHANNEL`). Absent means those posts go to the owner DM.
-    pub discord_home_channel: Option<String>,
-    /// The owner's numeric Telegram user id (`FERRYX_HUB_TELEGRAM_OWNER`). Only private-chat
-    /// messages from this id reach the supervisor; with `home_platform = "telegram"` owner
-    /// notices go to the private chat with it (a private chat's id is the user's id).
-    pub owner_telegram_id: Option<String>,
-    /// Where owner-facing traffic (lead, digest, alerts) goes. omo-gateway reads
-    /// `OMON_HOME_PLATFORM`: `discord` stays Discord, `telegram` is Telegram, everything else is
-    /// Slack.
+    /// The messengers' settings (owner ids, home channels), under the keys their adapters read
+    /// ([`crate::chat::adapter::ChannelAdapter::configured_owner`]).
+    #[serde(flatten)]
+    pub messengers: BTreeMap<String, serde_json::Value>,
+    /// Where owner-facing traffic (lead, digest, alerts) goes: a messenger's id, from
+    /// `OMON_HOME_PLATFORM` as omo-gateway reads it, else the first of the adapter table.
     #[serde(default)]
     pub home_platform: Option<String>,
     pub tracker_addr: Option<String>,
@@ -148,30 +135,9 @@ impl HubConfig {
         if let Some(token) = lookup("FERRYX_HUB_TRACKER_TOKEN") {
             config.tracker_owner_token = Some(token);
         }
-        if let Some(id) = lookup("FERRYX_HUB_SLACK_OWNER") {
-            config.owner_slack_id = Some(id);
+        for adapter in ADAPTERS {
+            adapter.apply_env(config, &lookup);
         }
-        if config
-            .owner_slack_id
-            .as_deref()
-            .is_none_or(|id| id.trim().is_empty())
-        {
-            config.owner_slack_id = slack_owner_from(lookup("SLACK_ALLOWED_USERS").as_deref());
-        }
-        if let Some(id) = lookup("FERRYX_HUB_DISCORD_OWNER") {
-            config.owner_discord_id = Some(id);
-        }
-        if let Some(id) = lookup("FERRYX_HUB_TELEGRAM_OWNER") {
-            config.owner_telegram_id = Some(id);
-        }
-        config.owner_telegram_id = config
-            .owner_telegram_id
-            .as_deref()
-            .and_then(telegram_owner_from);
-        if let Some(channel) = lookup("DISCORD_HOME_CHANNEL") {
-            config.discord_home_channel = normalize_channel_home(&channel);
-        }
-        config.apply_slack_home_override(lookup("SLACK_HOME_CHANNEL").as_deref());
         config.home_platform = Some(
             home_platform_from(
                 lookup("OMON_HOME_PLATFORM").as_deref(),
@@ -179,28 +145,44 @@ impl HubConfig {
             )
             .to_owned(),
         );
-        // The hub has one owner, named on the platform that carries owner traffic: the id of the
-        // other platform is not a substitute, and the hub never falls back to a person.
-        if config.home_platform.as_deref() == Some("telegram") {
-            if config.owner_telegram_id.is_none() {
-                tracing::error!(
-                    "no hub owner is configured: set FERRYX_HUB_TELEGRAM_OWNER (or ownerTelegramId in the hub config file) to the owner's numeric Telegram user id, since OMON_HOME_PLATFORM is telegram; owner messages, approvals and notices are disabled until then"
-                );
-            }
-        } else if config.home_platform.as_deref() == Some("discord") {
-            if config
-                .owner_discord_id
-                .as_deref()
+        // The hub has one owner, named on the platform that carries owner traffic: the id of
+        // another platform is not a substitute, and the hub never falls back to a person.
+        let home = config.home_platform.clone().unwrap_or_default();
+        if let Some(adapter) = adapter_for(&home) {
+            if adapter
+                .configured_owner(config)
                 .is_none_or(|id| id.trim().is_empty())
             {
                 tracing::error!(
-                    "no hub owner is configured: set FERRYX_HUB_DISCORD_OWNER (or ownerDiscordId in the hub config file) to the owner's Discord user id, since OMON_HOME_PLATFORM is discord; owner DMs, approvals and notices are disabled until then"
+                    "no hub owner is configured: {}; {home} is the home platform, and owner messages, approvals and notices are disabled until then",
+                    adapter.owner_hint()
                 );
             }
-        } else if config.owner_slack_id.is_none() {
-            tracing::error!(
-                "no hub owner is configured: set FERRYX_HUB_SLACK_OWNER (or SLACK_ALLOWED_USERS, or ownerSlackId in the hub config file) to the owner's Slack user id; owner DMs, approvals and button clicks are disabled until then"
-            );
+        }
+    }
+
+    /// The owner's user id on the messenger named `platform`, when one is configured.
+    pub fn owner_on(&self, platform: &str) -> Option<String> {
+        adapter_for(platform)?
+            .configured_owner(self)
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_owned)
+    }
+
+    /// The messenger setting `key`, when the file or the environment wrote it.
+    pub fn setting(&self, key: &str) -> Option<&str> {
+        self.messengers.get(key).and_then(serde_json::Value::as_str)
+    }
+
+    /// Writes the messenger setting `key`; `None` removes it.
+    pub fn set_setting(&mut self, key: &str, value: Option<String>) {
+        match value {
+            Some(value) => {
+                self.messengers.insert(key.to_owned(), value.into());
+            }
+            None => {
+                self.messengers.remove(key);
+            }
         }
     }
 
@@ -233,53 +215,51 @@ impl HubConfig {
         serde_json::from_str(&text)
             .map_err(|error| HubError::config(format!("hub config: {error}")))
     }
-
-    /// `SLACK_HOME_CHANNEL` wins over the file. A blank value leaves the file alone.
-    /// The first id is the channel, matching omo-gateway's list.
-    pub fn apply_slack_home_override(&mut self, raw: Option<&str>) {
-        if let Some(channel) = raw.and_then(normalize_slack_home) {
-            self.slack_home_channel = Some(channel);
-        }
-    }
 }
 
-/// `OMON_HOME_PLATFORM`, resolved to a platform name. Owner traffic follows the configured
-/// platform: `discord` stays Discord, `telegram` stays Telegram, and Slack is the fallback for
-/// `slack`, an empty value and anything unrecognised, so a typo never silently moves the
-/// owner's alerts.
+/// [`HubConfig::messengers`] holding `settings`.
+pub fn messenger_settings<const N: usize>(
+    settings: [(&str, &str); N],
+) -> BTreeMap<String, serde_json::Value> {
+    settings
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value.into()))
+        .collect()
+}
+
+/// `OMON_HOME_PLATFORM`, resolved to a messenger's id. A name no messenger has, or none, is the
+/// first of the adapter table, so a typo never silently moves the owner's alerts.
 pub fn home_platform(raw: Option<&str>) -> &'static str {
-    match raw.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(value) if value.eq_ignore_ascii_case("discord") => "discord",
-        Some(value) if value.eq_ignore_ascii_case("telegram") => "telegram",
-        Some(value) if value.eq_ignore_ascii_case("slack") => "slack",
-        Some(value) => {
+    let Some(value) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return default_home().id();
+    };
+    match adapter_for(value) {
+        Some(adapter) => adapter.id(),
+        None => {
+            let kept = default_home().id();
             tracing::warn!(
                 value,
-                "OMON_HOME_PLATFORM is not a known platform; owner traffic stays on Slack"
+                "OMON_HOME_PLATFORM is not a known platform; owner traffic stays on {kept}"
             );
-            "slack"
+            kept
         }
-        None => "slack",
     }
 }
 
 /// The home platform to keep: `OMON_HOME_PLATFORM` when it names one, else the config file's
-/// `homePlatform`, else Slack. An unset variable must not discard the file's value, and a
-/// value naming neither platform is not a decision to move the owner's traffic.
+/// `homePlatform`, else the default. An unset variable must not discard the file's value, and a
+/// value naming no messenger is not a decision to move the owner's traffic.
 pub fn home_platform_from(env: Option<&str>, file: Option<&str>) -> &'static str {
     fn trimmed(value: Option<&str>) -> Option<&str> {
         value.map(str::trim).filter(|value| !value.is_empty())
     }
     let written = [trimmed(env), trimmed(file)];
     for value in written.into_iter().flatten() {
-        if ["discord", "telegram", "slack"]
-            .iter()
-            .any(|platform| value.eq_ignore_ascii_case(platform))
-        {
+        if adapter_for(value).is_some() {
             return home_platform(Some(value));
         }
     }
-    // Neither setting names a platform: warn about whichever one was written, and stay on Slack.
+    // Neither setting names a platform: warn about whichever one was written.
     home_platform(written[0].or(written[1]))
 }
 
@@ -625,21 +605,13 @@ pub fn remove_secret_at(name: &str, home: &Path) -> Result<bool> {
 
 fn omon_secret_name(name: &str) -> Option<&'static str> {
     match name {
-        "SLACK_BOT_TOKEN" => Some("slack-bot-token"),
-        "SLACK_APP_TOKEN" => Some("slack-app-token"),
-        "DISCORD_TOKEN" | "DISCORD_BOT_TOKEN" => Some("discord-bot-token"),
-        "FERRYX_HUB_TELEGRAM_TOKEN" => Some("telegram-bot-token"),
         "OPENAI_API_KEY" | "OMON_STT_API_KEY" | "OMON_TTS_API_KEY" => Some("openai-api-key"),
-        _ => None,
+        _ => crate::chat_gate::declared(name).map(|secret| secret.file),
     }
 }
 
 fn omon_prefix_ok(name: &str, value: &str) -> bool {
-    match name {
-        "SLACK_BOT_TOKEN" => value.starts_with("xoxb-"),
-        "SLACK_APP_TOKEN" => value.starts_with("xapp-"),
-        _ => true,
-    }
+    crate::chat_gate::declared(name).is_none_or(|secret| value.starts_with(secret.prefix))
 }
 
 #[cfg(test)]
@@ -715,12 +687,14 @@ mod tests {
         assert_eq!(normalize_slack_home(" , ").as_deref(), None);
         let parsed: HubConfig =
             serde_json::from_str(r#"{"slackHomeChannel":" from-file "}"#).unwrap();
-        assert_eq!(parsed.slack_home_channel.as_deref(), Some(" from-file "));
+        assert_eq!(parsed.setting("slackHomeChannel"), Some(" from-file "));
         let mut config = parsed;
-        config.apply_slack_home_override(Some("  "));
-        assert_eq!(config.slack_home_channel.as_deref(), Some(" from-file "));
-        config.apply_slack_home_override(Some("CHOME,COTHER"));
-        assert_eq!(config.slack_home_channel.as_deref(), Some("CHOME"));
+        config.apply_env_overrides(|key| (key == "SLACK_HOME_CHANNEL").then(|| "  ".to_owned()));
+        assert_eq!(config.setting("slackHomeChannel"), Some(" from-file "));
+        config.apply_env_overrides(|key| {
+            (key == "SLACK_HOME_CHANNEL").then(|| "CHOME,COTHER".to_owned())
+        });
+        assert_eq!(config.setting("slackHomeChannel"), Some("CHOME"));
     }
 
     #[test]
@@ -829,7 +803,7 @@ mod tests {
         }
         let parsed: HubConfig =
             serde_json::from_str(r#"{"ownerTelegramId":"42","homePlatform":"telegram"}"#).unwrap();
-        assert_eq!(parsed.owner_telegram_id.as_deref(), Some("42"));
+        assert_eq!(parsed.setting("ownerTelegramId"), Some("42"));
         assert_eq!(
             home_platform_from(None, parsed.home_platform.as_deref()),
             "telegram"

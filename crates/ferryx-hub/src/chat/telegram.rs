@@ -55,6 +55,7 @@ use sqlx::SqlitePool;
 use super::adapter::{
     Abilities, Attachment, Capabilities, ChannelAdapter, Delivery, DeliveryError, LengthUnit,
     ListenContext, Listener, Received,
+    Secret,
 };
 use super::approval::{answer_op, ApprovalClick};
 use super::intake::{intake, Incoming, Intake};
@@ -63,7 +64,7 @@ use super::reply::PostedMessage;
 use super::session::SessionKey;
 use super::slack::SlackSend;
 use crate::agent_control::AgentControl;
-use crate::config::HubConfig;
+use crate::config::{telegram_owner_from, HubConfig};
 use crate::error::{HubError, Result};
 use crate::sessions::watch::ApprovalCard;
 use crate::supervisor::scope::ConversationScope;
@@ -74,6 +75,9 @@ use crate::supervisor::obligations::{OpenRequest, Resume};
 use crate::supervisor::ChannelProvider;
 
 pub const PLATFORM: &str = "telegram";
+
+/// The owner's key in the hub config file.
+const CONFIG_OWNER_KEY: &str = "ownerTelegramId";
 
 impl ChannelProvider {
     pub const TELEGRAM: Self = Self::messenger(PLATFORM);
@@ -1618,7 +1622,37 @@ impl ChannelAdapter for TelegramAdapter {
     }
 
     fn configured_owner<'a>(&self, config: &'a HubConfig) -> Option<&'a str> {
-        config.owner_telegram_id.as_deref()
+        config.setting(CONFIG_OWNER_KEY)
+    }
+
+    fn label(&self) -> (&'static str, &'static str) {
+        ("텔레그램", "Telegram")
+    }
+
+    fn secrets(&self) -> &'static [Secret] {
+        &[Secret {
+            names: &[TOKEN_KEY],
+            file: "telegram-bot-token",
+            prefix: "",
+        }]
+    }
+
+    fn apply_env(&self, config: &mut HubConfig, lookup: &dyn Fn(&str) -> Option<String>) {
+        if let Some(id) = lookup(OWNER_KEY) {
+            config.set_setting(CONFIG_OWNER_KEY, Some(id));
+        }
+        let owner = config
+            .setting(CONFIG_OWNER_KEY)
+            .and_then(telegram_owner_from);
+        config.set_setting(CONFIG_OWNER_KEY, owner);
+    }
+
+    fn owner_variable(&self) -> &'static str {
+        OWNER_KEY
+    }
+
+    fn owner_hint(&self) -> String {
+        format!("set {OWNER_KEY} (or ownerTelegramId in the hub config file) to the owner's numeric Telegram user id")
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -1635,7 +1669,7 @@ impl ChannelAdapter for TelegramAdapter {
     async fn connect(&self, context: &ListenContext) -> Option<Listener> {
         #[cfg(feature = "hub-telegram")]
         {
-            let configured = context.config.owner_telegram_id.clone();
+            let configured = context.config.setting(CONFIG_OWNER_KEY).map(str::to_owned);
             // A test's stand-in is task-local: the blocking thread below does not see it.
             #[cfg(any(test, feature = "telegram-stub-api"))]
             let stubbed = test_api().is_some();

@@ -234,7 +234,7 @@ pub(super) async fn control_reply(
         Ok(ferryx_hub::control::ControlOp::Status) => {
             let running_now = running.lock().await.is_some();
             let lease = live_lease(Some(&launch.hub.pool)).await;
-            let telegram = telegram_setup(launch.config.owner_telegram_id.clone()).await;
+            let telegram = telegram_setup(launch.config.owner_on(ferryx_hub::chat::telegram::PLATFORM)).await;
             let report = ferryx_hub::control::status_report(
                 &launch.hub.pool,
                 &live_hub(running_now, &launch.config, lease, &telegram),
@@ -280,7 +280,7 @@ pub(super) async fn parked_status() -> Value {
         },
     };
     let lease = live_lease(Some(&pool)).await;
-    let telegram = telegram_setup(config.owner_telegram_id.clone()).await;
+    let telegram = telegram_setup(config.owner_on(ferryx_hub::chat::telegram::PLATFORM)).await;
     let report =
         ferryx_hub::control::status_report(&pool, &live_hub(false, &config, lease, &telegram))
             .await;

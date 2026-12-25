@@ -6,7 +6,7 @@ use sqlx::SqlitePool;
 
 use super::adapter::{
     Abilities, Attachment, Capabilities, ChannelAdapter, Delivery, DeliveryError, ListenContext,
-    Listener, Received,
+    Listener, Received, Secret,
 };
 use super::intake::Incoming;
 use super::reply::PostedMessage;
@@ -15,12 +15,16 @@ use super::slack::{
     approval_blocks, deliver_omo, finish_outbox_post, outbox_chunks, post_chunk, publish_posted,
     SlackSend,
 };
-use crate::config::HubConfig;
+use crate::config::{normalize_slack_home, slack_owner_from, HubConfig};
 #[cfg(feature = "hub-slack")]
 use crate::error::HubError;
 use crate::error::Result;
 use crate::sessions::watch::ApprovalCard;
 use crate::supervisor::ChannelProvider;
+
+/// Its keys in the hub config file.
+const OWNER_KEY: &str = "ownerSlackId";
+const HOME_KEY: &str = "slackHomeChannel";
 
 impl ChannelProvider {
     pub const SLACK: Self = Self::messenger(super::slack::PLATFORM);
@@ -46,8 +50,99 @@ impl ChannelAdapter for SlackChannel {
         }
     }
 
+    fn label(&self) -> (&'static str, &'static str) {
+        ("슬랙", "Slack")
+    }
+
+    fn secrets(&self) -> &'static [Secret] {
+        &[
+            Secret {
+                names: &["SLACK_APP_TOKEN"],
+                file: "slack-app-token",
+                prefix: "xapp-",
+            },
+            Secret {
+                names: &["SLACK_BOT_TOKEN"],
+                file: "slack-bot-token",
+                prefix: "xoxb-",
+            },
+        ]
+    }
+
+    fn apply_env(&self, config: &mut HubConfig, lookup: &dyn Fn(&str) -> Option<String>) {
+        if let Some(id) = lookup("FERRYX_HUB_SLACK_OWNER") {
+            config.set_setting(OWNER_KEY, Some(id));
+        }
+        if self
+            .configured_owner(config)
+            .is_none_or(|id| id.trim().is_empty())
+        {
+            let allowed = lookup("SLACK_ALLOWED_USERS");
+            config.set_setting(OWNER_KEY, slack_owner_from(allowed.as_deref()));
+        }
+        // A blank variable leaves the file alone.
+        if let Some(channel) = lookup("SLACK_HOME_CHANNEL")
+            .as_deref()
+            .and_then(normalize_slack_home)
+        {
+            config.set_setting(HOME_KEY, Some(channel));
+        }
+    }
+
+    fn owner_variable(&self) -> &'static str {
+        "FERRYX_HUB_SLACK_OWNER"
+    }
+
+    fn owner_hint(&self) -> String {
+        "set FERRYX_HUB_SLACK_OWNER (or SLACK_ALLOWED_USERS, or ownerSlackId in the hub config file) to the owner's Slack user id".to_owned()
+    }
+
     fn configured_owner<'a>(&self, config: &'a HubConfig) -> Option<&'a str> {
-        config.owner_slack_id.as_deref()
+        config.setting(OWNER_KEY)
+    }
+
+    fn has_home_channel(&self) -> bool {
+        true
+    }
+
+    fn home_channel(&self, config: &HubConfig) -> Option<String> {
+        config.setting(HOME_KEY).and_then(normalize_slack_home)
+    }
+
+    async fn settle_home(&self, config: &mut HubConfig, pool: &SqlitePool) -> Result<()> {
+        // The file and SLACK_HOME_CHANNEL already won in HubConfig::load. The import fills
+        // the channel only when neither of those set one.
+        let channel = match self.home_channel(config) {
+            Some(channel) => Some(channel),
+            None => self.imported_home(pool).await?,
+        };
+        if channel.is_some() {
+            config.set_setting(HOME_KEY, channel);
+        }
+        Ok(())
+    }
+
+    async fn imported_home(&self, pool: &SqlitePool) -> Result<Option<String>> {
+        crate::import::imported_slack_home(pool).await
+    }
+
+    fn cron_target(&self, rest: &str) -> Option<(String, Option<String>)> {
+        let (chat, thread) = match rest.split_once(':') {
+            Some((chat, thread)) if !thread.trim().is_empty() => {
+                (chat, Some(thread.trim().to_owned()))
+            }
+            _ => (rest, None),
+        };
+        let chat = chat.trim().trim_start_matches('#').to_owned();
+        (!chat.is_empty()).then_some((chat, thread))
+    }
+
+    fn takes_payload_home(&self) -> bool {
+        true
+    }
+
+    fn delivers_through_outbox(&self) -> bool {
+        true
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -322,7 +417,9 @@ async fn connection(context: &ListenContext) -> Option<Listener> {
         Vec::new();
     let mut installed: Option<Box<dyn std::any::Any + Send + Sync>> = None;
     if turns_enabled(&context.config) {
-        let owner = context.config.owner_slack_id.clone();
+        let owner = SlackChannel
+            .configured_owner(&context.config)
+            .map(str::to_owned);
         // from_env reads the hub env file and creates the Slack workspace root.
         let read = crate::running_bot::spawn_blocking(move || {
             super::slack_turn::SlackTurnConfig::from_env(owner.as_deref())
@@ -385,7 +482,10 @@ async fn connection(context: &ListenContext) -> Option<Listener> {
         run: Box::new(move || {
             let context = context.clone();
             Box::pin(async move {
-                let owner = context.config.owner_slack_id.clone().unwrap_or_default();
+                let owner = SlackChannel
+                    .configured_owner(&context.config)
+                    .unwrap_or_default()
+                    .to_owned();
                 let ended = super::slack::connect_socket_mode(move |text| {
                     let context = context.clone();
                     let owner = owner.clone();

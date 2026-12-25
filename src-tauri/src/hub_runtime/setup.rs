@@ -196,7 +196,7 @@ async fn slack_owner_of(pool: &ferryx_hub::goals::SqlitePool, user: Option<Strin
 
 /// The Slack owner of this daemon's hub launch ([`slack_owner_of`]).
 async fn slack_owner(pool: &ferryx_hub::goals::SqlitePool) -> SlackOwner {
-    let user = supervisor_launch().and_then(|launch| launch.config.owner_slack_id.clone());
+    let user = supervisor_launch().and_then(|launch| launch.config.owner_on(ferryx_hub::chat::slack::PLATFORM));
     slack_owner_of(pool, user).await
 }
 
@@ -1151,7 +1151,7 @@ async fn setup_locally(args: &HubSetupArgs) -> Result<Value, (String, String)> {
             .map(|status| serde_json::to_value(status).unwrap_or(Value::Null))
             .map_err(|error| fail(error.into()))
     } else {
-        let slack = slack_owner_of(&pool, config.owner_slack_id.clone()).await;
+        let slack = slack_owner_of(&pool, config.owner_on(ferryx_hub::chat::slack::PLATFORM)).await;
         run_setup_on(
             &pool,
             &HubEnv::Live,

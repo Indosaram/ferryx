@@ -12,6 +12,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
+use crate::chat::adapter::{Secret, ADAPTERS};
 use crate::supervisor_home::SupervisorId;
 use crate::usage::sha256_hex;
 
@@ -20,48 +21,55 @@ pub const CHAT_TOKEN_IN_USE: &str = "CHAT_TOKEN_IN_USE";
 /// The relay has not confirmed that no other bot uses the token.
 pub const CHAT_TOKEN_UNCONFIRMED: &str = "CHAT_TOKEN_UNCONFIRMED";
 
-pub const SLACK: &str = "slack";
-pub const DISCORD: &str = "discord";
-pub const TELEGRAM: &str = "telegram";
-
 const CLAIMS_FILE: &str = "token-claims.json";
 const LOCK_FILE: &str = "token-claims.lock";
 /// How long a running connector goes without re-reading its token.
 const RECHECK: Duration = Duration::from_secs(5);
 
+/// The one rule for which chat tokens a bot uses: the secrets each messenger of the adapter
+/// table declares ([`Secret`]), with its platform.
+/// [`crate::config::configured_secret_for`] resolves every name through this.
+fn secrets() -> impl Iterator<Item = (&'static str, &'static Secret)> {
+    ADAPTERS.iter().flat_map(|adapter| {
+        adapter
+            .secrets()
+            .iter()
+            .map(move |secret| (adapter.id(), secret))
+    })
+}
+
+fn secret_entry(name: &str) -> Option<(&'static str, &'static Secret)> {
+    secrets().find(|(_, secret)| secret.names.contains(&name))
+}
+
 /// The platforms whose tokens are checked.
-pub const PLATFORMS: [&str; 3] = [SLACK, DISCORD, TELEGRAM];
+pub fn platforms() -> impl Iterator<Item = &'static str> {
+    ADAPTERS
+        .iter()
+        .filter(|adapter| !adapter.secrets().is_empty())
+        .map(|adapter| adapter.id())
+}
 
-/// The one rule for which chat tokens a bot uses: each secret with its platform and the names it
-/// is read by. The first name that is set decides; the others are only other spellings of it.
-/// [`crate::config::configured_secret_for`] resolves every name through this table.
-const SECRETS: [(&str, &[&str]); 4] = [
-    (SLACK, &["SLACK_APP_TOKEN"]),
-    (SLACK, &["SLACK_BOT_TOKEN"]),
-    (DISCORD, &["DISCORD_BOT_TOKEN", "DISCORD_TOKEN"]),
-    (TELEGRAM, &["FERRYX_HUB_TELEGRAM_TOKEN"]),
-];
-
-fn secret_of(name: &str) -> Option<(&'static str, &'static [&'static str])> {
-    SECRETS.into_iter().find(|(_, names)| names.contains(&name))
+/// The declaration of the chat token `name`, `None` for any other secret.
+pub fn declared(name: &str) -> Option<&'static Secret> {
+    Some(secret_entry(name)?.1)
 }
 
 /// The platform whose chat token the secret `name` is, `None` for any other secret.
 pub fn platform_of(name: &str) -> Option<&'static str> {
-    Some(secret_of(name)?.0)
+    Some(secret_entry(name)?.0)
 }
 
 /// Every name the chat token `name` is read by, in order; `None` for any other secret.
 pub fn names_of(name: &str) -> Option<&'static [&'static str]> {
-    Some(secret_of(name)?.1)
+    Some(secret_entry(name)?.1.names)
 }
 
 /// The secrets `platform` uses, by their first name.
 pub fn secrets_of(platform: &str) -> impl Iterator<Item = &'static str> + '_ {
-    SECRETS
-        .into_iter()
+    secrets()
         .filter(move |(owner, _)| *owner == platform)
-        .map(|(_, names)| names[0])
+        .map(|(_, secret)| secret.names[0])
 }
 
 /// One token, as its platform and the SHA-256 of the raw value.
@@ -449,7 +457,7 @@ mod tests {
     fn confirm(home: &Path, token: &str) {
         let claims = Claims {
             unchecked: false,
-            tokens: vec![Claim::new(SLACK, sha256_hex(token))],
+            tokens: vec![Claim::new(crate::chat::slack::PLATFORM, sha256_hex(token))],
         };
         store_claims(home, &claims).unwrap();
     }
@@ -460,7 +468,7 @@ mod tests {
         let work = SupervisorId::parse("work").unwrap();
         let (home, other) = (TempHome::new(), TempHome::new());
         confirm(home.path(), "xoxb-one");
-        let admit = |dir: &Path, token: &str| gate.admit(SLACK, token.to_owned(), dir, &work, true);
+        let admit = |dir: &Path, token: &str| gate.admit(crate::chat::slack::PLATFORM, token.to_owned(), dir, &work, true);
         assert!(admit(home.path(), "xoxb-one").is_some());
         // Replaced while running, or read from another bot's home.
         assert_eq!(admit(home.path(), "xoxb-two"), None);
@@ -469,7 +477,7 @@ mod tests {
         assert_eq!(admit(other.path(), "xoxb-one"), None);
         assert_eq!(*gate.subscribe_wake().borrow(), 2);
         assert!(gate
-            .admit(SLACK, "xoxb-two".into(), home.path(), &work, false)
+            .admit(crate::chat::slack::PLATFORM, "xoxb-two".into(), home.path(), &work, false)
             .is_some());
     }
 
@@ -482,7 +490,7 @@ mod tests {
             tokens: Vec::new(),
         };
         store_claims(home.path(), &claims).unwrap();
-        let admit = |bot: &SupervisorId| gate.admit(SLACK, "xoxb".into(), home.path(), bot, true);
+        let admit = |bot: &SupervisorId| gate.admit(crate::chat::slack::PLATFORM, "xoxb".into(), home.path(), bot, true);
         assert!(admit(&SupervisorId::default()).is_some());
         assert!(admit(&SupervisorId::parse("work").unwrap()).is_none());
     }
@@ -559,9 +567,9 @@ mod tests {
             code: CHAT_TOKEN_IN_USE,
             message: "the Slack token is used by another bot".into(),
             bot: SupervisorId::parse("work").unwrap(),
-            tokens: vec![Claim::new(SLACK, sha256_hex("xoxb-one"))],
+            tokens: vec![Claim::new(crate::chat::slack::PLATFORM, sha256_hex("xoxb-one"))],
         };
-        gate.publish(BTreeMap::from([(SLACK, withheld)]));
+        gate.publish(BTreeMap::from([(crate::chat::slack::PLATFORM, withheld)]));
         let reading = |token: &'static str| {
             move |name: &str| (name == "SLACK_BOT_TOKEN").then(|| token.to_owned())
         };
