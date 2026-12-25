@@ -66,5 +66,8 @@ bun scripts/run-tlc.mjs --trace <spec> <path/to/trace.ndjson>
 bun scripts/run-tlc.mjs --all
 
 # Run the TLC runner self-proving gate tests (kept outside scripts/ so `bun test scripts/` stays Java-free)
-bun test specs/tests/run-tlc.test.mjs
+bun test specs/tests/run-tlc.test.mjs specs/tests/verify-rejected-traces.test.mjs
+
+# Check that TLC rejects mutated traces, one `SPEC TRACE_FILE EXPECTED` row per line on stdin
+bash scripts/verify-rejected-traces.sh <trace-dir> < rows
 ```

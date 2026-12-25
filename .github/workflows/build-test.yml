@@ -875,7 +875,7 @@ jobs:
             ./crates/ferryx-hub -> target
 
       - name: Run TLC runner self-tests
-        run: bun test specs/tests/run-tlc.test.mjs
+        run: bun test specs/tests/run-tlc.test.mjs specs/tests/verify-rejected-traces.test.mjs
 
       - name: Check all TLA+ model specs
         run: bun scripts/run-tlc.mjs --all
@@ -926,34 +926,10 @@ jobs:
           bun scripts/run-tlc.mjs --trace NotificationDeliveryTrace $T/notification_coordinator.valid.ndjson
           bun scripts/run-tlc.mjs --trace NotificationDeliveryTrace $T/notification_fence.valid.ndjson
 
-      # Each mutated trace must be rejected as an invariant violation (TLC exit 12), and on
-      # the invariant it was written to break; "-" accepts any violated invariant. "~Name" is a
-      # temporal property instead (TLC exit 13): the spec cannot follow the trace to its end.
+      # What each row expects is described in the script.
       - name: Verify negative NDJSON traces are rejected
         run: |
-          set -u
-          T=/tmp/ferryx-traces
-          fail=0
-          while read -r spec trace invariant; do
-            [ -z "$spec" ] && continue
-            echo "Expecting rejection: $spec <- $trace ($invariant)"
-            case "$invariant" in
-              -) want=12 text="is violated" ;;
-              "~"*) want=13 text="Temporal property ${invariant#?} was violated" ;;
-              *) want=12 text="Invariant $invariant is violated" ;;
-            esac
-            out="$(bun scripts/run-tlc.mjs --trace "$spec" "$T/$trace" 2>&1)"
-            code=$?
-            if [ "$code" -ne "$want" ]; then
-              echo "$out" | tail -20
-              echo "ERROR: expected TLC exit $want (violation), got $code: $spec <- $trace" >&2
-              fail=1
-            elif ! printf '%s\n' "$out" | grep -qF "$text"; then
-              echo "$out" | grep -i violated
-              echo "ERROR: $trace was not rejected by $invariant" >&2
-              fail=1
-            fi
-          done <<'PAIRS'
+          bash scripts/verify-rejected-traces.sh /tmp/ferryx-traces <<'PAIRS'
           DaemonHandoverTrace invalid_active_to_retired.ndjson ~EventuallyFinished
           SessionReplayGapTrace session_replay_gap.negative.ndjson -
           RemoteDesktopLockTrace remote_desktop_lock.negative.ndjson -
@@ -993,8 +969,6 @@ jobs:
           NotificationDeliveryTrace notification_fence.negative_resurrected_dispatch.ndjson NoStaleResurrection
           NotificationDeliveryTrace notification_fence.negative_dropped_withdraw.ndjson NoBannerAfterWithdraw
           PAIRS
-          [ "$fail" -eq 0 ] || exit 1
-          echo "All negative traces rejected as expected."
 
   # =========================================================================
   # 4. KANI BOUNDED MODEL CHECKING (ferryx-core)
