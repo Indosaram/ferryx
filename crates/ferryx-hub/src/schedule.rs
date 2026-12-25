@@ -2024,6 +2024,10 @@ pub async fn claim_due_as(
     recover_stale_runs(pool, now, process_alive).await?;
     clear_resumed_pauses(pool, now).await?;
     clear_resumed_retirements(pool, now).await?;
+    // Held while the owner has everything stopped; the jobs stay due.
+    if crate::supervisor::owner_commands::is_stopped(pool).await? {
+        return Ok(Vec::new());
+    }
     let now_text = now.to_rfc3339();
     let lease = (now + LEASE).to_rfc3339();
     // Compare parsed UTC instants rather than raw RFC3339 strings so jobs stored with non-UTC
@@ -2767,6 +2771,9 @@ pub fn poke_scheduler() {
     scheduler_wake().notify_one();
 }
 
+/// How long the scheduler sleeps while the owner has everything stopped.
+const STOPPED_RESCAN: Duration = Duration::from_secs(60);
+
 pub async fn next_wait(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Duration> {
     next_wait_as(pool, now, &crate::cron_pin::current()).await
 }
@@ -2778,6 +2785,11 @@ pub async fn next_wait_as(
     now: DateTime<Utc>,
     pinning: &crate::cron_pin::Pinning,
 ) -> Result<Duration> {
+    // Nothing is claimed under a stop, so a due job must not wake the scheduler at once; resume
+    // pokes it.
+    if crate::supervisor::owner_commands::is_stopped(pool).await? {
+        return Ok(STOPPED_RESCAN);
+    }
     let scheduled_rows: Vec<(String, String)> = sqlx::query_as(&format!(
         "SELECT id, next_run_at FROM scheduled_jobs
          WHERE enabled = 1 AND next_run_at IS NOT NULL AND {OWNED_JOB}"

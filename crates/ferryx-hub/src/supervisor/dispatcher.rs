@@ -85,6 +85,8 @@ pub const DISPATCH_RESCAN: Duration = Duration::from_secs(5);
 
 /// Most ready intents one drain considers.
 const DRAIN_LIMIT: u32 = 256;
+/// Most pane launches and sends one drain has under way at once.
+const PANE_SENDS_AT_ONCE: usize = 8;
 
 /// Attempts at restart reconciliation before the first drain, and the first retry delay
 /// (doubled after each failure: at most 0.25 + 0.5 + 1 + 2 + 4 seconds in all).
@@ -189,6 +191,48 @@ fn refusals_at(record: Option<&RefusedRetry>, revision: i64) -> u32 {
 
 fn epoch_ms(at: chrono::DateTime<chrono::Utc>) -> i64 {
     at.timestamp_millis()
+}
+
+/// What admitting one ready intent came to.
+enum Admission {
+    Done(DispatchResult),
+    /// Claimed; the launch and send are still to do.
+    Send(Box<ClaimedSend>),
+}
+
+struct ClaimedSend {
+    goal: SupervisorGoal,
+    binding: ExecutionBinding,
+    claimed: Dispatch,
+    unreported: Option<HostRefusal>,
+}
+
+/// Runs `futures` in this task, at most `limit` at a time, and returns their outputs as they
+/// finish.
+async fn join_bounded<F: std::future::Future + Unpin>(futures: Vec<F>, limit: usize) -> Vec<F::Output> {
+    let mut waiting = futures.into_iter();
+    let mut live: Vec<F> = Vec::with_capacity(limit);
+    let mut done = Vec::new();
+    std::future::poll_fn(|cx| loop {
+        live.extend(waiting.by_ref().take(limit - live.len()));
+        let before = done.len();
+        live.retain_mut(|future| match std::future::Future::poll(std::pin::Pin::new(future), cx) {
+            std::task::Poll::Ready(output) => {
+                done.push(output);
+                false
+            }
+            std::task::Poll::Pending => true,
+        });
+        if done.len() == before {
+            return if live.is_empty() {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            };
+        }
+    })
+    .await;
+    done
 }
 
 /// What one drain did with one ready intent.
@@ -813,17 +857,62 @@ impl Dispatcher {
                 return Vec::new();
             }
         };
-        let mut results = Vec::with_capacity(ready.len());
+        // Admission and claims are one at a time, so every limit counts the claims before it;
+        // the launches and sends behind the claims then go out side by side.
+        let mut results: Vec<Option<DispatchResult>> = Vec::with_capacity(ready.len());
+        let mut sends = Vec::new();
         for dispatch in &ready {
-            match self.dispatch_one(dispatch).await {
-                Ok(result) => results.push(result),
+            let result = match self.dispatch_one(dispatch).await {
+                Ok(Admission::Done(result)) => Some(result),
+                Ok(Admission::Send(send)) => {
+                    let index = results.len();
+                    sends.push(Box::pin(async move { (index, self.send_claimed(*send).await) }));
+                    None
+                }
                 Err(error) => {
                     tracing::warn!(%error, request_id = %dispatch.request_id, "supervisor dispatch failed");
-                    results.push(skipped(&dispatch.request_id, error.code()));
+                    Some(skipped(&dispatch.request_id, error.code()))
                 }
-            }
+            };
+            results.push(result);
         }
-        results
+        for (index, sent) in join_bounded(sends, PANE_SENDS_AT_ONCE).await {
+            results[index] = Some(sent.unwrap_or_else(|error| {
+                let request_id = &ready[index].request_id;
+                tracing::warn!(%error, %request_id, "supervisor dispatch failed");
+                skipped(request_id, error.code())
+            }));
+        }
+        results.into_iter().flatten().collect()
+    }
+
+    /// Launches and transmits one claimed intent.
+    async fn send_claimed(&self, send: ClaimedSend) -> Result<DispatchResult, SupervisorError> {
+        let ClaimedSend {
+            goal,
+            binding,
+            claimed,
+            unreported,
+        } = send;
+        let request_id = claimed.request_id.as_str();
+        // From here the claim is ours: every exit makes one effective confirm call, which
+        // either releases the claim (hold) or clears the transmit that follows it. An error
+        // can only happen while nothing was sent, so it holds the goal and releases the claim
+        // instead of leaving it `claimed` until the next restart.
+        let result = match self.run_claimed(&goal, &binding, &claimed, unreported).await {
+            Ok(result) => Ok(result),
+            Err(error) => {
+                tracing::warn!(%error, request_id, "supervisor dispatch failed after its claim; holding the goal");
+                self.hold_claimed(
+                    &claimed,
+                    RunState::Degraded,
+                    format!("{DISPATCH_FAILED}: {error}; nothing was sent"),
+                )
+                .await
+            }
+        };
+        self.runtime.revocations().forget(request_id);
+        result
     }
 
     /// Restart census, once per hub generation after [`reconcile_claims_after_restart`]: every
@@ -960,24 +1049,26 @@ impl Dispatcher {
         None
     }
 
-    async fn dispatch_one(&self, dispatch: &Dispatch) -> Result<DispatchResult, SupervisorError> {
+    /// Takes one ready intent as far as its claim.
+    async fn dispatch_one(&self, dispatch: &Dispatch) -> Result<Admission, SupervisorError> {
+        let done = |result| Ok(Admission::Done(result));
         let request_id = dispatch.request_id.as_str();
         let Some(goal) = goal_of(&self.pool, &dispatch.goal_id).await? else {
-            return Ok(skipped(request_id, "NOT_FOUND"));
+            return done(skipped(request_id, "NOT_FOUND"));
         };
         if goal.run_state != RunState::Ready || goal.revision != dispatch.goal_revision {
-            return Ok(skipped(request_id, "REVISION_CONFLICT"));
+            return done(skipped(request_id, "REVISION_CONFLICT"));
         }
         // The resend of a busy-pane refusal waits out its delay; the record is durable, so a
         // restart does not shorten it. Nothing is written: the intent stays `ready`.
         if self.refused_retry_waiting(&goal).await? {
-            return Ok(skipped(request_id, SEND_REFUSED_RETRY));
+            return done(skipped(request_id, SEND_REFUSED_RETRY));
         }
         let Some(binding) = execution_binding_of(&self.pool, &goal.goal_id).await? else {
-            return Ok(skipped(request_id, "NOT_FOUND"));
+            return done(skipped(request_id, "NOT_FOUND"));
         };
         if let Some((to, detail)) = self.grant_hold(&goal, &binding).await? {
-            return match transition_goal(
+            let result = match transition_goal(
                 &self.pool,
                 &self.runtime,
                 &goal.goal_id,
@@ -996,9 +1087,10 @@ impl Dispatcher {
                 Err(SupervisorError::Sql(error)) => Err(SupervisorError::Sql(error)),
                 Err(error) => Ok(skipped(request_id, error.code())),
             };
+            return result.map(Admission::Done);
         }
         if self.lane_paused(&goal).await {
-            return Ok(skipped(request_id, LANE_PAUSED));
+            return done(skipped(request_id, LANE_PAUSED));
         }
         // Nothing is claimed for a paired host that is offline: the intent stays ready, the goal
         // says why, and the dispatch goes out on the first pass after the host answers again.
@@ -1008,7 +1100,7 @@ impl Dispatcher {
             {
                 self.note_host_wait(&goal, &binding.host_id, &reason)
                     .await?;
-                return Ok(skipped(request_id, PAIRED_HOST_UNREACHABLE));
+                return done(skipped(request_id, PAIRED_HOST_UNREACHABLE));
             }
         }
         // The target host must hold this holder's fence before anything is claimed for it;
@@ -1017,7 +1109,7 @@ impl Dispatcher {
             let host = (binding.host_id != self.local_host_id).then_some(binding.host_id.as_str());
             if let Err(why) = gate.ensure(host).await {
                 tracing::warn!(request_id, host = %binding.host_id, %why, "the supervisor fence is not on the target host yet; the dispatch waits");
-                return Ok(skipped(request_id, SUPERVISOR_FENCE_PENDING));
+                return done(skipped(request_id, SUPERVISOR_FENCE_PENDING));
             }
         }
         let queue = match &self.queue {
@@ -1034,7 +1126,7 @@ impl Dispatcher {
                 Ok(Some(reason)) => {
                     let code = reason.split(':').next().unwrap_or(RUN_QUEUED).to_owned();
                     self.note_wait(&goal, &code, &reason, queue).await?;
-                    return Ok(skipped(request_id, &code));
+                    return done(skipped(request_id, &code));
                 }
                 Err(refusal) => unreported = Some(refusal),
             }
@@ -1060,13 +1152,13 @@ impl Dispatcher {
                         configured,
                     );
                     self.note_wait(&goal, &detail, &detail, queue).await?;
-                    return Ok(skipped(request_id, crate::lanes::guard::BUILD_LANES_FULL));
+                    return done(skipped(request_id, crate::lanes::guard::BUILD_LANES_FULL));
                 }
                 _build_slot = Some(slot);
             }
         }
         if let Some(queue) = queue {
-            return match queue.admit(&goal, &binding, dispatch).await {
+            let result = match queue.admit(&goal, &binding, dispatch).await {
                 Ok(RunAdmission::Admitted(run)) => {
                     crate::lanes::guard::set_queued_reason(&self.pool, &goal.lane_key, None)
                         .await
@@ -1085,6 +1177,7 @@ impl Dispatcher {
                 Err(SupervisorError::Sql(error)) => Err(SupervisorError::Sql(error)),
                 Err(error) => Ok(skipped(request_id, error.code())),
             };
+            return result.map(Admission::Done);
         }
         let claimed = match claim_dispatch(
             &self.pool,
@@ -1097,7 +1190,7 @@ impl Dispatcher {
         {
             Ok(claimed) => claimed,
             Err(SupervisorError::Sql(error)) => return Err(SupervisorError::Sql(error)),
-            Err(error) => return Ok(skipped(request_id, error.code())),
+            Err(error) => return done(skipped(request_id, error.code())),
         };
         // The claim counts this goal now.
         drop(_build_slot);
@@ -1105,24 +1198,12 @@ impl Dispatcher {
             .await
             .map_err(|error| SupervisorError::Storage(error.to_string()))?;
 
-        // From here the claim is ours: every exit makes one effective confirm call, which
-        // either releases the claim (hold) or clears the transmit that follows it. An error
-        // can only happen while nothing was sent, so it holds the goal and releases the claim
-        // instead of leaving it `claimed` until the next restart.
-        let result = match self.run_claimed(&goal, &binding, &claimed, unreported).await {
-            Ok(result) => Ok(result),
-            Err(error) => {
-                tracing::warn!(%error, request_id, "supervisor dispatch failed after its claim; holding the goal");
-                self.hold_claimed(
-                    &claimed,
-                    RunState::Degraded,
-                    format!("{DISPATCH_FAILED}: {error}; nothing was sent"),
-                )
-                .await
-            }
-        };
-        self.runtime.revocations().forget(request_id);
-        result
+        Ok(Admission::Send(Box::new(ClaimedSend {
+            goal,
+            binding,
+            claimed,
+            unreported,
+        })))
     }
 
     /// Launch, re-check, confirm and transmit for a claimed intent. Returns `Err` only while

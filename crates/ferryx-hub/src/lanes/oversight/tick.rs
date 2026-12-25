@@ -134,6 +134,10 @@ impl Oversight {
                LEFT JOIN supervisor_goals g ON g.lane_key = l.key
                LEFT JOIN supervisor_execution_bindings b ON b.goal_id = g.goal_id AND b.kind = 'pty'
               WHERE l.status IN ('working','not_done')
+                -- A hub run is followed by the run queue; its thread is no pane.
+                AND NOT EXISTS(SELECT 1 FROM supervisor_goal_runs r
+                     WHERE r.goal_id = g.goal_id
+                       AND (r.state = 'running' OR r.fap_thread = b.provider_session_id))
                 AND NOT EXISTS(SELECT 1 FROM hub_meta m WHERE m.key = ? || g.goal_id)
               ORDER BY l.key",
         )

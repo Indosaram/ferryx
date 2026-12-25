@@ -225,6 +225,35 @@ pub struct FleetSession {
     pub unsupervised: Option<Unsupervised>,
 }
 
+impl FleetSession {
+    /// A hub run that asked `prompt`, as the decision gate reads a session. `None` only if the
+    /// wire shape stops being readable.
+    pub(crate) fn of_run(
+        session_ref: SessionRef,
+        cwd: &str,
+        prompt: &PendingPrompt,
+    ) -> Option<Self> {
+        serde_json::from_value(serde_json::json!({
+            "sessionRef": session_ref,
+            "hostId": session_ref.host_id(),
+            "hostLabel": "",
+            "title": "",
+            "cwd": cwd,
+            "agent": "",
+            "state": "blocked",
+            "stateSource": "provider",
+            "stateSinceMs": null,
+            "screenChangedAtMs": null,
+            "pendingPrompt": prompt,
+            "lastAssistantLine": null,
+            "updatedAtMs": 0,
+            "stale": false,
+        }))
+        .map_err(|error| tracing::warn!(%error, "a run was not read as a session"))
+        .ok()
+    }
+}
+
 /// Why the supervisor can only show a session: every other one is answered and recovered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
