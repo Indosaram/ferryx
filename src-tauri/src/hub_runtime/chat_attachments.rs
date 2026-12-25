@@ -705,13 +705,12 @@ mod tests {
         let ttl = Duration::from_millis(ATTACHMENT_UNREFERENCED_TTL_MS);
 
         let before = modified + ttl - Duration::from_millis(1);
-        assert_eq!(cleanup_expired_sync(&root, ttl, before).expect("cleanup"), 0);
+        let removed = cleanup_expired_sync(&root, ttl, before).expect("cleanup");
+        assert_eq!(removed, 0);
         assert!(entry.exists());
 
-        assert_eq!(
-            cleanup_expired_sync(&root, ttl, modified + ttl).expect("cleanup"),
-            1
-        );
+        let removed = cleanup_expired_sync(&root, ttl, modified + ttl).expect("cleanup");
+        assert_eq!(removed, 1);
         assert!(!entry.exists());
     }
 }
