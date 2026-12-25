@@ -59,7 +59,7 @@ const MARKER_NAMES: &[&str] = &[
 
 /// The accepted forms, quoted in every refusal so the caller can fix its check in place. Kept
 /// short enough that a refusal carrying it stays whole under the work tool's message cap
-/// ([`crate::meta::mhc_fault::FAULT_DETAIL_MAX_CHARS`]).
+/// ([`crate::supervisor::fault::FAULT_DETAIL_MAX_CHARS`]).
 pub const CHECK_SYNTAX: &str = "Give each requirement one check Ferryx runs itself, as \
 `<text> | check: <spec>` or a `checks` entry: `command [\"cargo\",\"test\"]` (no shell, <= 120 s), \
 `pr_merged owner/repo#12`, `file_hash <path> sha256=<hex>`, `http <url> status=200 body=<regex>`, \
@@ -430,7 +430,7 @@ mod tests {
             quoted_requirement(&"word ".repeat(100))
         );
         assert!(
-            refusal.chars().count() <= crate::meta::mhc_fault::FAULT_DETAIL_MAX_CHARS,
+            refusal.chars().count() <= crate::supervisor::fault::FAULT_DETAIL_MAX_CHARS,
             "{}",
             refusal.chars().count()
         );

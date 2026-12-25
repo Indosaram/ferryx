@@ -12,7 +12,7 @@ use sqlx::SqlitePool;
 use tokio::sync::Notify;
 
 use crate::error::Result as HubResult;
-use crate::meta::mhc_fault::SupervisorFault;
+use crate::supervisor::fault::SupervisorFault;
 use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::memory::{IngestOutcome, MemoryRequestError, OwnerMemory};
 use crate::supervisor::panel_contract::{

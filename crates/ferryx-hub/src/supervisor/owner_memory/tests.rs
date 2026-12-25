@@ -5,7 +5,7 @@ use chrono::TimeZone;
 use serde_json::{json, Value};
 
 use super::*;
-use crate::meta::mhc_fault::SupervisorFault;
+use crate::supervisor::fault::SupervisorFault;
 use crate::supervisor::memory::MemoryRequestError;
 use crate::supervisor::memory::{queue_owner_text, queued_owner_text};
 use crate::supervisor::ChannelProvider;

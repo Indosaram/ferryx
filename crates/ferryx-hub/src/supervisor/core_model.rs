@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use super::core_agent::{self, SupervisorCore, TURN_TIMED_OUT};
 use crate::error::{HubError, Result};
 use crate::lanes::kibitzer::ModelTurn;
-use crate::meta::mhc_fault::{TurnContext, TurnFault};
+use crate::supervisor::fault::{TurnContext, TurnFault};
 
 /// How long the judge's model turn may run when its caller names no deadline.
 pub const JUDGE_DEADLINE: Duration = Duration::from_secs(10 * 60);

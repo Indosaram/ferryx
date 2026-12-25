@@ -896,7 +896,7 @@ async fn written_turn_engine_exit_fault_posts_interruption_notice_to_slack_threa
     .unwrap();
 
     let config = slack_config(false);
-    let fault = crate::meta::mhc_fault::SupervisorFault::engine_exited(
+    let fault = crate::supervisor::fault::SupervisorFault::engine_exited(
         "엔진이 재시작되어 작업이 중단됐습니다: process terminated by SIGKILL",
     );
     let fake = FakeConversation::with_error(&pool, &format!("{}: {fault}", fault.code()));

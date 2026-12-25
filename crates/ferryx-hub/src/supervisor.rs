@@ -964,6 +964,7 @@ pub mod handover;
 pub mod health;
 pub mod hold;
 pub mod lane_admission;
+pub mod fault;
 pub mod instructions;
 pub mod lane_launch;
 pub mod legacy_profile;

@@ -829,7 +829,7 @@ impl ferryx_hub::supervisor::transcript::AppConversation for EchoEngine {
         &self,
         scope: &ferryx_hub::supervisor::scope::ConversationScope,
         message: &str,
-    ) -> Result<String, ferryx_hub::meta::mhc_fault::SupervisorFault> {
+    ) -> Result<String, ferryx_hub::supervisor::fault::SupervisorFault> {
         assert_eq!(scope.channel_key, "app");
         Ok(format!("heard: {message}"))
     }

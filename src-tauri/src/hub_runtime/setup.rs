@@ -1846,7 +1846,7 @@ mod tests {
             _text: &str,
         ) -> Result<
             ferryx_hub::supervisor::memory::IngestOutcome,
-            ferryx_hub::meta::mhc_fault::SupervisorFault,
+            ferryx_hub::supervisor::fault::SupervisorFault,
         > {
             Ok(ferryx_hub::supervisor::memory::IngestOutcome::Duplicate)
         }

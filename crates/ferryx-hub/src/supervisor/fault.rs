@@ -1,4 +1,4 @@
-//! Typed failures of the retained mhc supervisor engine.
+//! Typed failures of a supervisor model turn. The `MHC_*` codes are stored in the database.
 //!
 //! Every fault names one structured code, and its free text is secret-redacted when the fault is
 //! built, so a fault can be logged, stored or shown without leaking credentials. The supervisor
@@ -17,10 +17,6 @@ pub const FAULT_DETAIL_MAX_CHARS: usize = 512;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SupervisorFault {
-    /// The configured mhc executable was not found on the hub child PATH.
-    MissingExecutable { program: String },
-    /// The engine does not advertise every capability the supervisor requires.
-    Capability { missing: Vec<String> },
     /// The provider refused the credentials (or none are configured).
     Auth { detail: String },
     /// The provider refused for quota, rate limit or billing reasons.
@@ -33,14 +29,6 @@ pub enum SupervisorFault {
     Launch { detail: String },
     /// The engine transport ended. An in-flight turn is never retransmitted.
     EngineExited { detail: String },
-    /// The engine ended the session mid-turn. The next use resumes it.
-    SessionClosed { reason: String },
-    /// A resumed session returned another identity than the persisted one; it was refused.
-    SessionMismatch {
-        role: String,
-        expected: String,
-        actual: String,
-    },
     /// A bounded deadline passed.
     Timeout { operation: String },
     /// The engine is not running in this process: the hub stopped it, or this process (the
@@ -49,9 +37,6 @@ pub enum SupervisorFault {
     /// An explicitly configured supervisor turn budget is spent. There is no budget unless the
     /// operator configured one; exhaustion is a visible hold, never another model.
     Budget { detail: String },
-    /// Another supervisor process still owns the engine profile (`<data>/mhc-supervisor.lock`)
-    /// after the bounded wait. Nothing was launched or sent.
-    ProfileBusy { detail: String },
     /// The turn's own task ended without delivering an outcome (it panicked or was dropped).
     /// A failure of the call, unlike [`Self::Cancelled`].
     TaskLost { detail: String },
@@ -64,28 +49,17 @@ impl SupervisorFault {
     /// Stable machine code of the fault.
     pub fn code(&self) -> &'static str {
         match self {
-            Self::MissingExecutable { .. } => "MHC_MISSING_EXECUTABLE",
-            Self::Capability { .. } => "MHC_CAPABILITY_MISSING",
             Self::Auth { .. } => "MHC_AUTH",
             Self::Quota { .. } => "MHC_QUOTA",
             Self::Provider { .. } => "MHC_PROVIDER",
             Self::Protocol { .. } => "MHC_PROTOCOL",
             Self::Launch { .. } => "MHC_LAUNCH_FAILED",
             Self::EngineExited { .. } => "MHC_ENGINE_EXITED",
-            Self::SessionClosed { .. } => "MHC_SESSION_CLOSED",
-            Self::SessionMismatch { .. } => "MHC_SESSION_MISMATCH",
             Self::Timeout { .. } => "MHC_TIMEOUT",
             Self::NotRunning { .. } => "MHC_NOT_RUNNING",
             Self::Budget { .. } => "MHC_BUDGET",
-            Self::ProfileBusy { .. } => "MHC_PROFILE_BUSY",
             Self::TaskLost { .. } => "MHC_TASK_LOST",
             Self::Cancelled => "MHC_CANCELLED",
-        }
-    }
-
-    pub fn missing_executable(program: &str) -> Self {
-        Self::MissingExecutable {
-            program: redact(program),
         }
     }
 
@@ -125,12 +99,6 @@ impl SupervisorFault {
         }
     }
 
-    pub fn session_closed(reason: &str) -> Self {
-        Self::SessionClosed {
-            reason: redact(reason),
-        }
-    }
-
     pub fn timeout(operation: &str) -> Self {
         Self::Timeout {
             operation: redact(operation),
@@ -155,12 +123,6 @@ impl SupervisorFault {
         }
     }
 
-    pub fn profile_busy(detail: &str) -> Self {
-        Self::ProfileBusy {
-            detail: redact(detail),
-        }
-    }
-
     /// The fault for a turn the engine reported as failed: auth, quota, or a provider failure.
     pub fn from_turn_error(text: &str) -> Self {
         match classify_error_text(text) {
@@ -170,24 +132,8 @@ impl SupervisorFault {
         }
     }
 
-    /// The fault for a command the engine refused: auth or quota when the text says so,
-    /// otherwise a protocol fault naming the command.
-    pub fn from_refusal(command: &str, error: &str, code: Option<&str>) -> Self {
-        let text = match code {
-            Some(code) if !code.is_empty() => format!("{command} refused ({code}): {error}"),
-            _ => format!("{command} refused: {error}"),
-        };
-        match classify_error_text(error) {
-            ErrorClass::Quota => Self::quota(&text),
-            ErrorClass::Auth => Self::auth(&text),
-            ErrorClass::Other => Self::protocol(&text),
-        }
-    }
-
     fn detail(&self) -> String {
         match self {
-            Self::MissingExecutable { program } => format!("{program} was not found"),
-            Self::Capability { missing } => format!("missing capabilities: {}", missing.join(", ")),
             Self::Auth { detail }
             | Self::Quota { detail }
             | Self::Provider { detail }
@@ -196,14 +142,7 @@ impl SupervisorFault {
             | Self::EngineExited { detail }
             | Self::NotRunning { detail }
             | Self::Budget { detail }
-            | Self::ProfileBusy { detail }
             | Self::TaskLost { detail } => detail.clone(),
-            Self::SessionClosed { reason } => format!("session closed: {reason}"),
-            Self::SessionMismatch {
-                role,
-                expected,
-                actual,
-            } => format!("{role} resumed as {actual}, expected {expected}"),
             Self::Timeout { operation } => format!("{operation} timed out"),
             Self::Cancelled => "cancelled".to_owned(),
         }

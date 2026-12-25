@@ -23,7 +23,7 @@ use sqlx::SqlitePool;
 
 use super::core_agent::{self, CoreStatus};
 use super::{identities, SupervisorError, ADOPT_MESSAGE_PREFIX, LANE_KEY_PREFIX};
-use crate::meta::mhc_fault::SupervisorFault;
+use crate::supervisor::fault::SupervisorFault;
 
 /// `hub_meta` key: `1` when the owner opted in to seeding owner memory from earlier sessions.
 pub const MEMORY_IMPORT_KEY: &str = "supervisor_memory_import";

@@ -1,7 +1,7 @@
 use chrono::{TimeZone, Utc};
 use sqlx::SqlitePool;
 
-use crate::meta::mhc_fault::SupervisorFault;
+use crate::supervisor::fault::SupervisorFault;
 use crate::supervisor::memory::{IngestOutcome, MemoryRequestError, OwnerMemory};
 use crate::supervisor::memory_import::{daily_tokens, OMO_MEMORY_CAUSE};
 use crate::supervisor::{

@@ -8,7 +8,6 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
@@ -18,7 +17,6 @@ use crate::agent_control::{
 };
 use crate::goals::contract::RequirementSpec;
 use crate::goals::types::SendOutcome;
-use crate::meta::mhc_stdio::StdioClient;
 use crate::supervisor::admission::{
     submit_work, ActorContext, OperationClass, OwnerChoices, SubmitOutcome, SubmitWork,
 };
@@ -26,8 +24,8 @@ use crate::supervisor::dispatcher::{
     DispatchResult, Dispatcher, MHC_WORKER_UNAVAILABLE, START_NOT_RECORDED,
 };
 use crate::supervisor::receipts::{
-    mhc_run_id, record_pty_settle, settle_after_start, IdleLedger, MhcWorker, PtySettle, PtyWorker,
-    SettleReport, SettleWatch, StdioEngine, MHC_PROMPT_QUEUED, PAIRED_SETTLE_UNOBSERVED,
+    record_pty_settle, IdleLedger, PtySettle, PtyWorker, SettleReport, SettleWatch,
+    PAIRED_SETTLE_UNOBSERVED,
 };
 use crate::supervisor::{
     attach_session, bind_project_host, create_project, ensure_identity, execution_binding_of,
@@ -758,204 +756,4 @@ async fn an_mhc_goal_without_a_worker_engine_is_held() {
         "{results:?}"
     );
     assert!(control.ops().is_empty(), "an mhc goal never reaches a pane");
-}
-
-/// A scripted `mhc --mode rpc --multi-session` engine. A prompt containing `QUEUE` is queued,
-/// `REFUSE` is refused as `session_closing`; any other starts a turn, after first replaying a
-/// settle of an earlier turn. The turn settles when the test sends its handle on `settle`.
-async fn mhc_peer(stream: DuplexStream, mut settle: mpsc::UnboundedReceiver<String>) {
-    let (read, mut write) = tokio::io::split(stream);
-    let mut lines = BufReader::new(read).lines();
-    loop {
-        let out: Vec<Value> = tokio::select! {
-            line = lines.next_line() => {
-                let Ok(Some(line)) = line else { return };
-                let frame: Value = serde_json::from_str(&line).expect("the client writes JSON lines");
-                if frame["type"] != "prompt" {
-                    vec![json!({"type": "response", "id": frame["id"], "command": frame["type"], "success": true})]
-                } else {
-                    let handle = frame["sessionId"].clone();
-                    let message = frame["message"].as_str().unwrap_or_default();
-                    let ok = |disposition: &str| json!({"type": "response", "id": frame["id"],
-                        "command": "prompt", "success": true, "data": {"disposition": disposition}});
-                    if message.contains("QUEUE") {
-                        vec![ok("queued")]
-                    } else if message.contains("REFUSE") {
-                        vec![json!({"type": "response", "id": frame["id"], "command": "prompt",
-                            "success": false, "error": "closing", "errorCode": "session_closing"})]
-                    } else {
-                        vec![
-                            json!({"type": "agent_settled", "sessionId": handle}),
-                            ok("started"),
-                            json!({"type": "agent_start", "sessionId": handle}),
-                        ]
-                    }
-                }
-            }
-            handle = settle.recv() => {
-                let Some(handle) = handle else { return };
-                vec![json!({"type": "agent_settled", "sessionId": handle})]
-            }
-        };
-        for value in out {
-            if write
-                .write_all(format!("{value}\n").as_bytes())
-                .await
-                .is_err()
-            {
-                return;
-            }
-        }
-    }
-}
-
-/// An mhc goal bound to [`MHC_SESSION`] and a dispatcher wired to a scripted engine. Returns
-/// (goal id, request id, dispatcher, settle trigger, settle probe).
-async fn mhc_fixture(
-    pool: &SqlitePool,
-    instruction: &str,
-) -> (
-    String,
-    String,
-    Dispatcher,
-    mpsc::UnboundedSender<String>,
-    mpsc::UnboundedReceiver<String>,
-) {
-    let (goal_id, request_id) = admit(pool, Some(ExecutionKind::Mhc), instruction).await;
-    let binding = execution_binding_of(pool, &goal_id).await.unwrap().unwrap();
-    attach_session(pool, &goal_id, binding.generation, MHC_SESSION)
-        .await
-        .unwrap();
-    let (client_side, peer_side) = tokio::io::duplex(1 << 16);
-    let (settle_tx, settle_rx) = mpsc::unbounded_channel();
-    tokio::spawn(mhc_peer(peer_side, settle_rx));
-    let (read, write) = tokio::io::split(client_side);
-    let (client, _work) = StdioClient::start(Box::new(read), Box::new(write), 1 << 20);
-    let worker = MhcWorker::new(Arc::new(StdioEngine(client)), DEADLINE);
-    let (probe_tx, probe_rx) = mpsc::unbounded_channel();
-    let dispatcher = Dispatcher::new(
-        pool.clone(),
-        crate::supervisor::SupervisorRuntime::of_test_thread(),
-        Arc::new(RecordingControl::observing()),
-        Arc::new(FixedLauncher::new(PANE)),
-        HOST,
-    )
-    .with_mhc_worker(Arc::new(worker))
-    .with_settle_probe(probe_tx);
-    (goal_id, request_id, dispatcher, settle_tx, probe_rx)
-}
-
-#[tokio::test]
-async fn an_mhc_started_prompt_starts_and_its_own_turn_settles_the_run() {
-    let pool = owner_pool().await;
-    let (goal_id, request_id, dispatcher, settle, mut settled) =
-        mhc_fixture(&pool, "Create result.txt containing READY.").await;
-    assert_eq!(
-        dispatcher.drain().await,
-        vec![DispatchResult::Transmitted {
-            request_id: request_id.clone(),
-            outcome: SendOutcome::Started,
-        }]
-    );
-    let run = mhc_run_id(MHC_SESSION, &request_id);
-    assert_eq!(
-        dispatch_row(&pool, &request_id).await,
-        ("started".to_owned(), None, Some(run.clone()))
-    );
-    assert_eq!(run_state(&pool, &goal_id).await, RunState::Running);
-
-    settle.send(MHC_SESSION.to_owned()).unwrap();
-    let noticed = timeout(DEADLINE, settled.recv())
-        .await
-        .expect("settle probe");
-    assert_eq!(noticed.as_deref(), Some(request_id.as_str()));
-    assert_eq!(
-        dispatch_row(&pool, &request_id).await,
-        ("settled".to_owned(), None, Some(run))
-    );
-    assert_eq!(bound_run(&pool, &goal_id).await, None);
-}
-
-#[tokio::test]
-async fn an_mhc_queued_prompt_is_accepted_but_not_started() {
-    let pool = owner_pool().await;
-    let (goal_id, request_id, dispatcher, _settle, _settled) =
-        mhc_fixture(&pool, "QUEUE behind the running turn.").await;
-    assert_eq!(
-        dispatcher.drain().await,
-        vec![DispatchResult::Transmitted {
-            request_id: request_id.clone(),
-            outcome: SendOutcome::Uncertain {
-                code: MHC_PROMPT_QUEUED.into()
-            },
-        }]
-    );
-    assert_eq!(
-        dispatch_row(&pool, &request_id).await,
-        (
-            "uncertain".to_owned(),
-            Some(MHC_PROMPT_QUEUED.to_owned()),
-            None
-        )
-    );
-    assert_eq!(
-        run_state(&pool, &goal_id).await,
-        RunState::DeliveryUncertain
-    );
-    assert!(dispatcher.drain().await.is_empty(), "never resent");
-}
-
-#[tokio::test]
-async fn an_mhc_refused_prompt_is_held_for_the_owner() {
-    let pool = owner_pool().await;
-    let (goal_id, request_id, dispatcher, _settle, _settled) =
-        mhc_fixture(&pool, "REFUSE this one.").await;
-    let results = dispatcher.drain().await;
-    assert!(
-        matches!(
-            &results[..],
-            [DispatchResult::Held { state: RunState::AwaitingOwner, detail, .. }]
-                if detail.contains("MHC_SESSION_CLOSING")
-        ),
-        "{results:?}"
-    );
-    assert_eq!(dispatch_row(&pool, &request_id).await.0, "released");
-    assert_eq!(run_state(&pool, &goal_id).await, RunState::AwaitingOwner);
-}
-
-fn receipt() -> StartReceipt {
-    StartReceipt {
-        request_id: "sv-goal-r1-d1".into(),
-        session_id: MHC_SESSION.into(),
-        run_id: mhc_run_id(MHC_SESSION, "sv-goal-r1-d1"),
-    }
-}
-
-#[tokio::test]
-async fn an_mhc_settle_before_the_runs_start_never_ends_it() {
-    // An earlier turn's settle, then the session closes: no settle is reported.
-    let (events_tx, events) = mpsc::unbounded_channel();
-    let (notice, noticed) = oneshot::channel();
-    events_tx.send(json!({"type": "agent_settled"})).unwrap();
-    events_tx.send(json!({"type": "session_closed"})).unwrap();
-    timeout(DEADLINE, settle_after_start(events, receipt(), notice))
-        .await
-        .expect("the watcher returns at session_closed");
-    assert!(noticed.await.is_err(), "the notice was dropped unsent");
-
-    // The settle after this run's start is the one reported.
-    let (events_tx, events) = mpsc::unbounded_channel();
-    let (notice, noticed) = oneshot::channel();
-    for kind in [
-        "agent_settled",
-        "agent_start",
-        "message_end",
-        "agent_settled",
-    ] {
-        events_tx.send(json!({"type": kind})).unwrap();
-    }
-    timeout(DEADLINE, settle_after_start(events, receipt(), notice))
-        .await
-        .expect("the watcher returns at the settle");
-    assert_eq!(noticed.await.unwrap(), SettleReport::Settled(receipt()));
 }

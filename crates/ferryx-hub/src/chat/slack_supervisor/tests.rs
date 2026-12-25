@@ -61,31 +61,14 @@ const OWNER: &str = "slack:T1:UOWNER";
 const WORK: &str = "Create result.txt containing READY. Run the verifier.";
 const CLAIM: &str = "Done, I registered the task and started work.";
 
-fn pinned_capabilities() -> Vec<String> {
-    crate::meta::mhc_profile::PINNED_ENGINE_CAPABILITIES
-        .iter()
-        .map(|capability| (*capability).to_owned())
-        .collect()
-}
-
-/// An engine older than the pinned one: the pinned set without
-/// [`crate::meta::mhc_profile::WORK_CORRECT_CAPABILITY`], so it has no tool that sends
-/// `correct`.
-fn older_capabilities() -> Vec<String> {
-    pinned_capabilities()
-        .into_iter()
-        .filter(|name| name != crate::meta::mhc_profile::WORK_CORRECT_CAPABILITY)
-        .collect()
-}
-
 /// The retained conversation as a stand-in: it records every turn and owner-ingest call,
 /// and when `submit` is set it calls the typed `submit` work tool the way the engine does.
 struct FakeConversation {
     tools: ChatWorkTools,
     submit: bool,
-    /// What the engine advertised at its handshake: an older, non-correcting engine's set
-    /// unless the test builds a [`Self::correcting`] one.
-    capabilities: Vec<String>,
+    /// Whether the turn can send a follow-up to running work as a correction, as the core
+    /// does; off unless the test builds a [`Self::correcting`] one.
+    corrects: bool,
     reply: String,
     fail: AtomicBool,
     error: Mutex<Option<String>>,
@@ -105,7 +88,7 @@ impl FakeConversation {
                 crate::supervisor::SupervisorRuntime::of_test_thread(),
             ),
             submit,
-            capabilities: older_capabilities(),
+            corrects: false,
             reply: reply.into(),
             fail: AtomicBool::new(false),
             error: Mutex::new(None),
@@ -116,13 +99,10 @@ impl FakeConversation {
         })
     }
 
-    /// A submitting conversation on the pinned engine, which advertises
-    /// [`crate::meta::mhc_profile::WORK_CORRECT_CAPABILITY`].
+    /// A submitting conversation that corrects running work with a follow-up.
     fn correcting(pool: &SqlitePool, reply: &str) -> Arc<Self> {
-        let capabilities = pinned_capabilities();
-        assert!(crate::meta::mhc_profile::engine_corrects(&capabilities));
         Arc::new(Self {
-            capabilities,
+            corrects: true,
             ..Arc::into_inner(Self::new(pool, true, reply)).unwrap()
         })
     }
@@ -134,7 +114,7 @@ impl FakeConversation {
                 crate::supervisor::SupervisorRuntime::of_test_thread(),
             ),
             submit: false,
-            capabilities: older_capabilities(),
+            corrects: false,
             reply: String::new(),
             fail: AtomicBool::new(false),
             error: Mutex::new(Some(error.to_owned())),
@@ -153,7 +133,7 @@ impl FakeConversation {
                 crate::supervisor::SupervisorRuntime::of_test_thread(),
             ),
             submit: false,
-            capabilities: older_capabilities(),
+            corrects: false,
             reply: String::new(),
             fail: AtomicBool::new(false),
             error: Mutex::new(None),
@@ -196,7 +176,7 @@ impl Conversation for FakeConversation {
         if self.submit {
             self.tools
                 .handle(WorkToolRequest {
-                    engine_corrects: crate::meta::mhc_profile::engine_corrects(&self.capabilities),
+                    engine_corrects: self.corrects,
                     request_id: "req-1".into(),
                     scope: scope.clone(),
                     turn: Some(turn),

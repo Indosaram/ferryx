@@ -32,7 +32,7 @@ use super::memory_import::looks_like_secret;
 use super::owner_memory::{self, MemoryKind, NewMemory, SOURCE_OWNER};
 use super::request::{RequestContext, RequestFailure};
 use super::{identity_of, ChannelProvider, SupervisorError, SupervisorIdentity};
-use crate::meta::mhc_fault::SupervisorFault;
+use crate::supervisor::fault::SupervisorFault;
 
 /// How long one learning turn on the core may take.
 const LEARN_DEADLINE: Duration = Duration::from_secs(120);

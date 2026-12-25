@@ -583,7 +583,7 @@ mod project_items_tests {
             _text: &str,
         ) -> Result<
             crate::supervisor::memory::IngestOutcome,
-            crate::meta::mhc_fault::SupervisorFault,
+            crate::supervisor::fault::SupervisorFault,
         > {
             Ok(crate::supervisor::memory::IngestOutcome::Duplicate)
         }

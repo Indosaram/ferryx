@@ -709,7 +709,7 @@ fn failure(code: &'static str, message: impl Into<String>) -> HubError {
 
 fn tail(bytes: &[u8]) -> String {
     let start = bytes.len().saturating_sub(STDERR_TAIL_BYTES);
-    crate::meta::mhc_fault::redact(String::from_utf8_lossy(&bytes[start..]).trim())
+    crate::supervisor::fault::redact(String::from_utf8_lossy(&bytes[start..]).trim())
 }
 
 /// The hub's code for a fap error code.
@@ -745,7 +745,7 @@ fn parse_answer(op: &str, answer: Value) -> Result<Value> {
                 Some("mcp_unsupported") => MCP_UNSUPPORTED,
                 _ => error_code(code),
             };
-            Err(failure(code, crate::meta::mhc_fault::redact(&message)))
+            Err(failure(code, crate::supervisor::fault::redact(&message)))
         }
         _ => Err(failure("HARNESS_HOST_FAILED", format!("{op} answered without a kind"))),
     }
@@ -911,7 +911,7 @@ impl EventReader {
                             .as_str()
                             .unwrap_or(status.unwrap_or("error"))
                             .to_owned(),
-                        message: crate::meta::mhc_fault::redact(
+                        message: crate::supervisor::fault::redact(
                             fields["error"].as_str().unwrap_or("the turn failed"),
                         ),
                     },

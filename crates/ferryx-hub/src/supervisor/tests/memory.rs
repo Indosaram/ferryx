@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use tokio::sync::Notify;
 
-use crate::meta::mhc_fault::SupervisorFault;
+use crate::supervisor::fault::SupervisorFault;
 use crate::supervisor::memory::{IngestOutcome, MemoryRequestError, OwnerMemory};
 use crate::supervisor::memory::{ingest, learns_from, split_task_only, task_only_block};
 use crate::supervisor::request::{handle, RequestContext};

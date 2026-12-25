@@ -741,11 +741,9 @@ async fn an_owner_mention_in_a_channel_binds_its_thread_and_follow_ups_reuse_it(
         2,
         "both owner messages reached the supervisor"
     );
-    // An older engine has no way to send a follow-up to the running goal, so the
-    // follow-up is admitted as its own work, as before plan todo 15.
-    assert!(!crate::meta::mhc_profile::engine_corrects(
-        &fake.capabilities
-    ));
+    // A turn that cannot send a follow-up to the running goal admits the follow-up as its
+    // own work.
+    assert!(!fake.corrects);
     assert_eq!(
         goals(&pool).await,
         2,

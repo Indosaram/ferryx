@@ -2434,11 +2434,11 @@ impl ModelTurn for CancelledModel {
     async fn complete_typed(
         &self,
         _prompt: &str,
-        _context: crate::meta::mhc_fault::TurnContext,
+        _context: crate::supervisor::fault::TurnContext,
         _deadline: Option<std::time::Duration>,
-    ) -> std::result::Result<String, crate::meta::mhc_fault::TurnFault> {
-        Err(crate::meta::mhc_fault::TurnFault::Supervisor(
-            crate::meta::mhc_fault::SupervisorFault::Cancelled,
+    ) -> std::result::Result<String, crate::supervisor::fault::TurnFault> {
+        Err(crate::supervisor::fault::TurnFault::Supervisor(
+            crate::supervisor::fault::SupervisorFault::Cancelled,
         ))
     }
 }
@@ -2590,11 +2590,11 @@ impl ModelTurn for LostTaskModel {
     async fn complete_typed(
         &self,
         _prompt: &str,
-        _context: crate::meta::mhc_fault::TurnContext,
+        _context: crate::supervisor::fault::TurnContext,
         _deadline: Option<std::time::Duration>,
-    ) -> std::result::Result<String, crate::meta::mhc_fault::TurnFault> {
-        Err(crate::meta::mhc_fault::TurnFault::Supervisor(
-            crate::meta::mhc_fault::SupervisorFault::task_lost("the turn's task ended"),
+    ) -> std::result::Result<String, crate::supervisor::fault::TurnFault> {
+        Err(crate::supervisor::fault::TurnFault::Supervisor(
+            crate::supervisor::fault::SupervisorFault::task_lost("the turn's task ended"),
         ))
     }
 }

@@ -105,7 +105,7 @@ use crate::goals::types::{Decision, GoalError, GoalMode, RequirementStatus, Stop
 use crate::goals::{assess, evidence, turns};
 use crate::judge::Judge;
 use crate::lanes::signals::DoneSignal;
-use crate::meta::mhc_fault::SupervisorFault;
+use crate::supervisor::fault::SupervisorFault;
 use crate::storage::{now_rfc3339, WriteTx};
 
 /// State-detail prefix of a completed goal; the rest is its [`RunEvidence`] as JSON.

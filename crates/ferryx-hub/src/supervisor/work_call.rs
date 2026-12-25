@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::meta::mhc_fault::redact;
+use crate::supervisor::fault::redact;
 use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::memory::MemoryCall;
 use crate::supervisor::panel_contract::SessionRef;
@@ -107,8 +107,7 @@ pub struct WorkToolRequest {
     /// The caller's token of the conversation turn that emitted the request
     /// ; a request from any other turn is never passed on.
     pub turn: Option<u64>,
-    /// The engine advertised [`crate::meta::mhc_profile::WORK_CORRECT_CAPABILITY`]: it has a
-    /// tool that sends `correct`, so a submit in a thread with running work is refused and
+    /// The turn has a tool that sends `correct`, so a submit in a thread with running work is refused and
     /// sent there instead. Without it a follow-up is admitted as new work, as before.
     pub engine_corrects: bool,
     pub call: WorkToolCall,

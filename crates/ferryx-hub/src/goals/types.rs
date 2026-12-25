@@ -28,7 +28,7 @@ pub enum GoalError {
     JudgeUnavailable,
     /// The retained mhc supervisor engine failed with a typed, secret-redacted fault.
     #[error("the supervisor engine failed: {0}")]
-    SupervisorFault(crate::meta::mhc_fault::SupervisorFault),
+    SupervisorFault(crate::supervisor::fault::SupervisorFault),
     #[error("a turn is in flight on lane {0}; its contract cannot be replaced now")]
     TurnInFlight(String),
     #[error("lane {0} has no goal contract")]
