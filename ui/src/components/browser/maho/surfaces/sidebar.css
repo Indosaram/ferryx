@@ -465,7 +465,8 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar .maho-space-header__input:focus {
-  outline: none;
+  outline: 1.5px solid transparent;
+  outline-offset: -1.5px;
   border-color: color-mix(in srgb, var(--maho-space-accent) 75%, transparent);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--maho-space-accent) 22%, transparent);
 }
