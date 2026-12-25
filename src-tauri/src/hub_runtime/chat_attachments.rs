@@ -337,7 +337,7 @@ pub async fn stage_attachment_in(
             let attachment_id = format!("att-{}", uuid::Uuid::new_v4().simple());
 
             let ttl = Duration::from_millis(ATTACHMENT_UNREFERENCED_TTL_MS);
-            let _ = cleanup_expired_sync(&root, ttl);
+            let _ = cleanup_expired_sync(&root, ttl, SystemTime::now());
 
             if let Err(err) = check_staging_quota_sync(&root, size_bytes) {
                 return Ok(Err(err));
@@ -467,11 +467,15 @@ pub async fn read_staged_attachment(
     }
 }
 
-fn cleanup_expired_sync(root: &Path, max_age: Duration) -> Result<usize, std::io::Error> {
+/// Removes staged attachment entries that are at least `max_age` old at `now`.
+fn cleanup_expired_sync(
+    root: &Path,
+    max_age: Duration,
+    now: SystemTime,
+) -> Result<usize, std::io::Error> {
     if !root.exists() {
         return Ok(0);
     }
-    let now = SystemTime::now();
     let mut removed = 0usize;
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
@@ -497,19 +501,6 @@ fn cleanup_expired_sync(root: &Path, max_age: Duration) -> Result<usize, std::io
         }
     }
     Ok(removed)
-}
-
-/// Removes unreferenced staged attachment entries older than `max_age`.
-pub async fn cleanup_expired(
-    root: PathBuf,
-    max_age: Duration,
-) -> Result<usize, AttachmentStageError> {
-    ferryx_foundation::blocking::run_blocking(move || {
-        cleanup_expired_sync(&root, max_age)
-            .map_err(|e| IpcError::internal(format!("cleanup failed: {e}")))
-    })
-    .await
-    .map_err(|e| AttachmentStageError::Storage(e.to_string()))
 }
 
 #[cfg(test)]
@@ -692,42 +683,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ttl_cleanup_removes_only_expired_entries() {
+    async fn ttl_cleanup_removes_an_entry_only_once_it_expires() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join(STAGING_DIR_NAME);
-        let old = stage_attachment_in(
+        let staged = stage_attachment_in(
             root.clone(),
             StageAttachmentRequest {
-                name: "old.txt".to_owned(),
+                name: "note.txt".to_owned(),
                 media_type: "text/plain".to_owned(),
-                data: b64(b"old"),
+                data: b64(b"note"),
                 existing_files: 0,
                 existing_turn_bytes: 0,
             },
         )
         .await
-        .expect("stage old");
+        .expect("stage note");
+        let entry = root.join(&staged.attachment_id);
+        let modified = std::fs::symlink_metadata(&entry)
+            .and_then(|metadata| metadata.modified())
+            .expect("entry modification time");
+        let ttl = Duration::from_millis(ATTACHMENT_UNREFERENCED_TTL_MS);
 
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        let before = modified + ttl - Duration::from_millis(1);
+        assert_eq!(cleanup_expired_sync(&root, ttl, before).expect("cleanup"), 0);
+        assert!(entry.exists());
 
-        let fresh = stage_attachment_in(
-            root.clone(),
-            StageAttachmentRequest {
-                name: "fresh.txt".to_owned(),
-                media_type: "text/plain".to_owned(),
-                data: b64(b"fresh"),
-                existing_files: 0,
-                existing_turn_bytes: 0,
-            },
-        )
-        .await
-        .expect("stage fresh");
-
-        let removed = cleanup_expired(root.clone(), Duration::from_millis(40))
-            .await
-            .expect("cleanup");
-        assert_eq!(removed, 1);
-        assert!(!root.join(&old.attachment_id).exists());
-        assert!(root.join(&fresh.attachment_id).exists());
+        assert_eq!(
+            cleanup_expired_sync(&root, ttl, modified + ttl).expect("cleanup"),
+            1
+        );
+        assert!(!entry.exists());
     }
 }
