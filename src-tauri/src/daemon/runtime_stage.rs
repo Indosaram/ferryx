@@ -367,36 +367,44 @@ pub fn stage_runtime(root: &Path, source_exe: &Path) -> Result<StagedRuntime, Ru
         );
     }
     let generation = root.join(&staged.key);
-    // The running process is the app being staged (or a staged generation of it); an AppImage
-    // `source_exe` sits outside its mounted image, so look next to the live executable first.
-    let bundled_mhc = std::env::current_exe()
-        .ok()
-        .and_then(|exe| ferryx_hub::meta::supervisor::bundled_mhc_dir_near(&exe))
-        .or_else(|| ferryx_hub::meta::supervisor::bundled_mhc_dir_near(source_exe));
-    match bundled_mhc {
-        Some(mhc) => {
-            if let Err(error) = ensure_bundled_mhc(&generation, &mhc) {
-                tracing::warn!(%error, generation = %staged.key, "Could not stage the bundled mhc; hub turns from this daemon fall back to mhc on PATH");
+    #[cfg(feature = "hub")]
+    {
+        // The running process is the app being staged (or a staged generation of it); an AppImage
+        // `source_exe` sits outside its mounted image, so look next to the live executable first.
+        let bundled_mhc = std::env::current_exe()
+            .ok()
+            .and_then(|exe| ferryx_hub::meta::supervisor::bundled_mhc_dir_near(&exe))
+            .or_else(|| ferryx_hub::meta::supervisor::bundled_mhc_dir_near(source_exe));
+        match bundled_mhc {
+            Some(mhc) => {
+                if let Err(error) = ensure_bundled_mhc(&generation, &mhc) {
+                    tracing::warn!(%error, generation = %staged.key, "Could not stage the bundled mhc; hub turns from this daemon fall back to mhc on PATH");
+                }
+            }
+            None => {
+                tracing::info!(source = %source_exe.display(), "No bundled mhc next to the daemon source; hub turns use mhc on PATH");
             }
         }
-        None => {
-            tracing::info!(source = %source_exe.display(), "No bundled mhc next to the daemon source; hub turns use mhc on PATH");
-        }
     }
-    let bundled_fap = std::env::current_exe()
-        .ok()
-        .and_then(|exe| ferryx_hub::supervisor::fap_assets::bundled_fap_dir_near(&exe))
-        .or_else(|| ferryx_hub::supervisor::fap_assets::bundled_fap_dir_near(source_exe));
-    match bundled_fap {
-        Some(fap) => {
-            if let Err(error) = ensure_bundled_fap(&generation, &fap) {
-                tracing::warn!(%error, generation = %staged.key, "Could not stage the bundled Bun and fap-drivers; agent runs from this daemon are unavailable once the app is replaced");
+    #[cfg(feature = "hub")]
+    {
+        let bundled_fap = std::env::current_exe()
+            .ok()
+            .and_then(|exe| ferryx_hub::supervisor::fap_assets::bundled_fap_dir_near(&exe))
+            .or_else(|| ferryx_hub::supervisor::fap_assets::bundled_fap_dir_near(source_exe));
+        match bundled_fap {
+            Some(fap) => {
+                if let Err(error) = ensure_bundled_fap(&generation, &fap) {
+                    tracing::warn!(%error, generation = %staged.key, "Could not stage the bundled Bun and fap-drivers; agent runs from this daemon are unavailable once the app is replaced");
+                }
+            }
+            None => {
+                tracing::info!(source = %source_exe.display(), "No bundled Bun and fap-drivers next to the daemon source");
             }
         }
-        None => {
-            tracing::info!(source = %source_exe.display(), "No bundled Bun and fap-drivers next to the daemon source");
-        }
     }
+    #[cfg(not(any(feature = "hub", feature = "remote-desktop")))]
+    let _ = &generation;
     #[cfg(feature = "remote-desktop")]
     stage_ffmpeg(&generation, source_exe, &staged.key);
     Ok(staged)
@@ -615,6 +623,7 @@ pub fn ensure_ffmpeg(
 /// staged daemon's hub keeps its mhc when the app is replaced. Files are hard-linked when the
 /// generation shares a volume with the install (the payload is ~300 MB) and copied otherwise.
 /// The copy lands complete (temp dir, then rename) and an existing one is never overwritten.
+#[cfg(feature = "hub")]
 pub fn ensure_bundled_mhc(generation: &Path, mhc: &Path) -> Result<(), RuntimeStageError> {
     ensure_bundled_payload(
         generation,
@@ -624,6 +633,7 @@ pub fn ensure_bundled_mhc(generation: &Path, mhc: &Path) -> Result<(), RuntimeSt
     )
 }
 
+#[cfg(feature = "hub")]
 /// [`ensure_bundled_mhc`] for the bundled Bun and fap-drivers (`<generation>/fap/<host triple>`).
 pub fn ensure_bundled_fap(generation: &Path, fap: &Path) -> Result<(), RuntimeStageError> {
     ensure_bundled_payload(
@@ -634,6 +644,7 @@ pub fn ensure_bundled_fap(generation: &Path, fap: &Path) -> Result<(), RuntimeSt
     )
 }
 
+#[cfg(feature = "hub")]
 /// Stages `<payload>/<host triple>` as `<generation>/<name>/<host triple>`; `present` says whether
 /// a payload dir already holds a whole runtime.
 fn ensure_bundled_payload(

@@ -1,0 +1,16 @@
+[package]
+name = "ferryx-mail-proto"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Wire event types for the Ferryx mail backend, without SQLCipher, OpenSSL, IMAP or SMTP"
+license = "MIT"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"
+
+[workspace]

@@ -781,7 +781,15 @@ impl Inventory {
         row.generation = self.next_generation(&id)?;
         row.device_id = device_id;
         row.attach = attach;
-        row.ssh_host_id = ssh_host_id;
+        // Re-pairing an existing row through account reconcile passes `ssh_host_id: None`;
+        // keep any previously linked/adopted SSH host id unless explicitly unlinked via
+        // `set_ssh_host_id(..., None)` or forgotten.
+        row.ssh_host_id = ssh_host_id.or_else(|| {
+            self.disk
+                .hosts
+                .get(&id)
+                .and_then(|existing| existing.ssh_host_id.clone())
+        });
         let mut candidate = self.disk.clone();
         candidate.generations.insert(id.clone(), row.generation);
         candidate.hosts.insert(id.clone(), row);

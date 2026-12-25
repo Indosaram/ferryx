@@ -855,7 +855,7 @@ test('a run with no receipts has no identity to compare and does not pass by acc
 test('an absent procedure document is a gap and never a verdict change', () => {
   const evaluated = evaluateProcedureDocs({
     repoRoot: '/nonexistent-root-for-test',
-    docs: [{ path: '.omo/evidence/supervisor/GATE-COMMAND.md', step: 'phase2-launchd-chain' }],
+    docs: [{ path: 'docs/qa/supervisor-launchd-gate.md', step: 'phase2-launchd-chain' }],
     stepIds: ['phase2-launchd-chain'],
   });
   assert.equal(evaluated.status, 'pass');

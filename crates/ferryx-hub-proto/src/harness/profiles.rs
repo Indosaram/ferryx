@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 use serde::{Deserialize, Serialize};
 
 use super::PermissionMode;
-use crate::error::{HubError, Result};
+use crate::ProtoError;
 
 /// The stored kind of a profile that runs the owner's own command.
 const CUSTOM: &str = "custom";
@@ -161,10 +161,10 @@ impl HarnessKind {
     }
 
     /// Reads a stored or submitted kind; an earlier build's name becomes the harness id.
-    pub fn parse(raw: &str) -> Result<Self> {
+    pub fn parse(raw: &str) -> Result<Self, ProtoError> {
         let raw = raw.trim().to_ascii_lowercase();
         if raw.is_empty() {
-            return Err(HubError::message("harness kind must not be empty"));
+            return Err(ProtoError::message("harness kind must not be empty"));
         }
         if raw == CUSTOM {
             return Ok(Self::Custom);
@@ -181,7 +181,7 @@ impl HarnessKind {
     }
 
     /// The kind that runs on the configured supervisor core.
-    pub(super) fn core() -> Self {
+    pub fn core() -> Self {
         let kind = TABLE.kinds.iter().find(|(_, kind)| kind.core);
         Self::Registered(kind.expect("the profile table names the core kind").0.clone())
     }
@@ -205,7 +205,7 @@ impl HarnessKind {
             .cloned()
     }
 
-    pub(super) fn byok(&self) -> Option<&'static Byok> {
+    pub fn byok(&self) -> Option<&'static Byok> {
         entry(self.as_str()).and_then(|kind| kind.byok.as_ref())
     }
 
@@ -215,9 +215,9 @@ impl HarnessKind {
 }
 
 impl TryFrom<String> for HarnessKind {
-    type Error = HubError;
+    type Error = ProtoError;
 
-    fn try_from(raw: String) -> Result<Self> {
+    fn try_from(raw: String) -> Result<Self, ProtoError> {
         Self::parse(&raw)
     }
 }

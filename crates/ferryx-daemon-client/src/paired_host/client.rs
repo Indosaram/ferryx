@@ -602,7 +602,7 @@ impl Operation {
                 // A send runs the holder's harness turn (up to 600 s) before it answers.
                 r.budget_secs = Some(660);
                 // A turn carries its images inline.
-                r.request_limit = ferryx_hub::supervisor_chat::SEND_TURN_BODY_MAX;
+                r.request_limit = ferryx_hub_proto::supervisor_chat::SEND_TURN_BODY_MAX;
                 r.too_large = CHAT_TURN_TOO_LARGE;
                 // A sent turn answers with up to 8 recalled memories of up to
                 // `MEMORY_CONTENT_MAX_BYTES` each beside the reply and its user turn, past the
@@ -616,8 +616,8 @@ impl Operation {
                 r.e2e_only = true;
                 // Each direction carries one exchange page (`EXCHANGE_PAGE_BYTES`) plus its
                 // envelope: the bound the holder's route takes its body with.
-                r.request_limit = ferryx_hub::sync::EXCHANGE_BODY_MAX;
-                r.response_limit = ferryx_hub::sync::EXCHANGE_BODY_MAX;
+                r.request_limit = ferryx_hub_proto::sync::EXCHANGE_BODY_MAX;
+                r.response_limit = ferryx_hub_proto::sync::EXCHANGE_BODY_MAX;
             }
             Self::Directories {
                 path: p,
@@ -1079,7 +1079,7 @@ impl Operation {
                 match body.get("supervisorId") {
                     None => {}
                     Some(serde_json::Value::String(raw)) => {
-                        let bot = ferryx_hub::supervisor_home::SupervisorId::parse(raw)
+                        let bot = ferryx_hub_proto::supervisor_home::SupervisorId::parse(raw)
                             .map_err(|_| ClientError::local("INVALID_REQUEST"))?;
                         r.bot_wire_id = Some(raw.clone());
                         if !bot.is_default() {

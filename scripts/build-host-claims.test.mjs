@@ -576,6 +576,7 @@ function remoteSandbox(t, mode) {
   writeFileSync(join(scripts, "lib", "prune-shared-target.sh"), "");
   stubSccache(scripts);
   copyFileSync(join(SCRIPTS, "build-remote.sh"), join(scripts, "build-remote.sh"));
+  for (const f of ["test-env.sh", "test-inputs.txt"]) copyFileSync(join(SCRIPTS, "lib", f), join(scripts, "lib", f));
   chmodSync(join(scripts, "build-remote.sh"), 0o755);
   writeFileSync(join(scripts, "pick-build-host.sh"), [
     "#!/usr/bin/env bash",
@@ -701,6 +702,7 @@ function liveRemote(t) {
   writeFileSync(join(scripts, "lib", "prune-shared-target.sh"), "");
   stubSccache(scripts);
   copyFileSync(join(SCRIPTS, "build-remote.sh"), join(scripts, "build-remote.sh"));
+  for (const f of ["test-env.sh", "test-inputs.txt"]) copyFileSync(join(SCRIPTS, "lib", f), join(scripts, "lib", f));
   copyFileSync(join(SCRIPTS, "pick-build-host.sh"), join(real, "pick-build-host.sh"));
   writeFileSync(join(scripts, "pick-build-host.sh"), [
     "#!/usr/bin/env bash",

@@ -1,6 +1,7 @@
 import { createPairedDaemonProjectAdapter, type PairedDaemonProjectAdapter } from "./pairedDaemonProject";
 import { storedProjects } from "./effectiveProjects";
 import { accountRemoteHash, repoFolderName } from "./projectGrouping";
+import { listRemoteProjects, toRegisteredProject } from "./remoteProject";
 import {
   getRemoteStatus,
   listCatalogProjects,
@@ -65,6 +66,30 @@ function identityKey(machineId: string | null | undefined, workspaceId: string |
   return isAccountIdentitySegment(machineId) && isAccountIdentitySegment(workspaceId) ? `${machineId}/${workspaceId}` : null;
 }
 
+function pairedHostMachineIdFromKey(hostId: string): string | null {
+  const marker = "/host/";
+  const index = hostId.lastIndexOf(marker);
+  if (index < 0) return null;
+  const encoded = hostId.slice(index + marker.length);
+  if (!encoded) return null;
+  try {
+    const decoded = decodeURIComponent(encoded);
+    return isAccountIdentitySegment(decoded) ? decoded : null;
+  } catch {
+    return null;
+  }
+}
+
+function findPairedHostForTarget(hostId: string, remoteState: RemoteHostState): HostEndpoint | undefined {
+  const direct = remoteState.hosts[hostId];
+  if (direct) return direct;
+  const machineId = pairedHostMachineIdFromKey(hostId);
+  if (!machineId) return undefined;
+  const candidates = Object.values(remoteState.hosts).filter((candidate) => candidate.machineId === machineId);
+  if (candidates.length === 0) return undefined;
+  return candidates.find((candidate) => readyPairedHost(remoteState, candidate.hostId) !== null) ?? candidates[0];
+}
+
 /** The account server's limit on a project label, in UTF-8 bytes. */
 export const ACCOUNT_LABEL_MAX_BYTES = 200;
 
@@ -108,6 +133,7 @@ export interface AccountProjectIdentityDependencies {
   /** Whether this machine's daemon serves the account sidebar's requests (`closeWorkspaceSessionsV1`). */
   closeSessionsSupported(): Promise<boolean>;
   hostProjects(host: HostEndpoint & { generation: string }): Promise<readonly AccountInventoryRow[]>;
+  remoteSshProjects?(): Promise<readonly RegisteredProject[]>;
   localProjects(): RegisteredProject[];
   addLocalProject(project: RegisteredProject): void;
 }
@@ -141,6 +167,9 @@ export const desktopAccountProjectIdentityDependencies: AccountProjectIdentityDe
     const adapter = createPairedDaemonProjectAdapter({ hostId: host.hostId, generation: host.generation });
     await adapter.capabilities();
     return (await adapter.projects()).projects;
+  },
+  async remoteSshProjects() {
+    return (await listRemoteProjects()).map(toRegisteredProject);
   },
   localProjects: storedProjects,
   addLocalProject(project) {
@@ -254,6 +283,11 @@ export function createAccountProjectIdentity(deps: AccountProjectIdentityDepende
       return () => (rows ??= deps.catalogProjects());
     },
 
+    /** Enabled SSH remote projects persisted in this desktop's `remote_projects.json`. */
+    remoteSshProjects(): Promise<readonly RegisteredProject[]> {
+      return deps.remoteSshProjects ? deps.remoteSshProjects().catch(() => []) : Promise.resolve([]);
+    },
+
     /** Called whenever an entry may resolve differently: an inventory answered or its retries ran out. */
     subscribe(listener: () => void): () => void {
       listeners.add(listener);
@@ -276,7 +310,7 @@ export function createAccountProjectIdentity(deps: AccountProjectIdentityDepende
       const target = project.target;
       if (!target || target.kind === "local") return identityKey(self, project.workspaceId);
       if (target.kind === "pairedDaemon") {
-        const host = remoteState.hosts[target.hostId];
+        const host = findPairedHostForTarget(target.hostId, remoteState);
         return host ? identityKey(host.machineId, project.remoteWorkspaceId) : undefined;
       }
       if (remoteState.nativeStatus !== "ready" || sshHosts === null) return undefined;

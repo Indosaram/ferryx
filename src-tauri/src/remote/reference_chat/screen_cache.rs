@@ -108,6 +108,10 @@ pub struct ReferenceScreenCache {
     full_reads: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     discontinuous_reads: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    mirror_reads: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    peer_replay_reads: std::sync::atomic::AtomicUsize,
 }
 
 /// What a resume attach says about the output since the cached read.
@@ -132,6 +136,10 @@ impl ReferenceScreenCache {
             full_reads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             discontinuous_reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            mirror_reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            peer_replay_reads: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -163,7 +171,8 @@ impl ReferenceScreenCache {
         backend: &dyn RemoteSessionBackend,
         session_id: &str,
     ) -> Option<ReferenceScreenSnapshot> {
-        let (frame, title, incomplete) = backend.grid_hub(session_id)?.screen_frame(session_id)?;
+        let (frame, title, incomplete) =
+            backend.screen_hub(session_id)?.screen_frame(session_id)?;
         if incomplete {
             let revision = super::screen::reference_screen_revision(frame.cols, frame.rows, "");
             return Some(ReferenceScreenSnapshot {
@@ -211,15 +220,16 @@ impl ReferenceScreenCache {
         // costs nothing per poll and never storms.
         if details.hub_owned {
             if let Some(snapshot) = self.hub_screen_snapshot(backend, session_id) {
-                increment(Counter::ScreenMirror);
+                self.count(Counter::ScreenMirror);
                 return Ok(snapshot);
             }
-            increment(Counter::ScreenPeerReplay);
+            self.count(Counter::ScreenPeerReplay);
         }
         let geometry = (details.cols, details.rows);
         let slot = self.slot(session_id);
         let mut guard = slot.lock().await;
         let cached = guard.take().filter(|cached| cached.geometry == geometry);
+        let mut empty_cached: Option<Reconstruction> = None;
 
         if let Some(mut cached) = cached {
             if passive
@@ -289,14 +299,33 @@ impl ReferenceScreenCache {
                     }
                     Resume::Discontinuous => self.count(Counter::ScreenDiscontinuous),
                 }
+            } else if !cached.snapshot.gap {
+                empty_cached = Some(cached);
             }
         }
 
-        self.count(Counter::ScreenFull);
         let history = backend
             .snapshot_with_sequence(session_id, None)
             .await
             .map_err(ReferenceScreenReadError::Attach)?;
+        // A session that still has no output at all matches its cached empty screen: reuse the
+        // memo instead of rebuilding a fresh VT parser on every poll.
+        if let Some(cached) = empty_cached {
+            if history.history_end_sequence.is_none()
+                && history.gap.is_none()
+                && !history.history_incomplete
+                && history
+                    .history_segments
+                    .iter()
+                    .all(|segment| segment.bytes.is_empty())
+            {
+                increment(Counter::ScreenUnchanged);
+                let snapshot = cached.snapshot.clone();
+                *guard = Some(cached);
+                return Ok(snapshot);
+            }
+        }
+        self.count(Counter::ScreenFull);
         let next = self.full_replay(geometry, history).await?;
         let snapshot = next.snapshot.clone();
         *guard = Some(next);
@@ -347,24 +376,28 @@ impl ReferenceScreenCache {
         match counter {
             Counter::ScreenFull => &self.full_reads,
             Counter::ScreenDiscontinuous => &self.discontinuous_reads,
+            Counter::ScreenMirror => &self.mirror_reads,
+            Counter::ScreenPeerReplay => &self.peer_replay_reads,
             _ => return,
         }
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// How often this cache counted `counter` (full or discontinuous reads only).
+    /// How often this cache counted `counter` (per-cache test counters).
     #[cfg(test)]
-    fn counted(&self, counter: Counter) -> usize {
+    pub(crate) fn counted(&self, counter: Counter) -> usize {
         match counter {
             Counter::ScreenFull => &self.full_reads,
             Counter::ScreenDiscontinuous => &self.discontinuous_reads,
-            _ => unreachable!("only full and discontinuous reads are counted per cache"),
+            Counter::ScreenMirror => &self.mirror_reads,
+            Counter::ScreenPeerReplay => &self.peer_replay_reads,
+            _ => unreachable!("counter is not tracked per cache"),
         }
         .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     #[cfg(test)]
-    fn mirrors_built(&self) -> usize {
+    pub(crate) fn mirrors_built(&self) -> usize {
         self.mirrors_built.load(std::sync::atomic::Ordering::SeqCst)
     }
 
@@ -1466,6 +1499,104 @@ mod tests {
             "incomplete hub snapshot must return empty text like snapshot_reference_screen(..., None)"
         );
         assert!(!screen.truncated);
+    }
+
+    #[tokio::test]
+    async fn screen_hub_serves_hub_owned_reads_even_when_grid_hub_is_none() {
+        struct ScreenHubOnlyBackend(HubOwnedBackend);
+        impl RemoteSessionBackend for ScreenHubOnlyBackend {
+            fn list_sessions(&self) -> BoxFuture<'_, Vec<String>> {
+                self.0.list_sessions()
+            }
+            fn grid_hub(&self, _session_id: &str) -> Option<std::sync::Arc<TerminalOutputHub>> {
+                None
+            }
+            fn screen_hub(&self, session_id: &str) -> Option<std::sync::Arc<TerminalOutputHub>> {
+                self.0.grid_hub(session_id)
+            }
+            fn describe_session<'a>(
+                &'a self,
+                session_id: &'a str,
+            ) -> BoxFuture<'a, Result<RemoteSessionDetails, String>> {
+                self.0.describe_session(session_id)
+            }
+            fn attach_with_sequence<'a>(
+                &'a self,
+                session_id: &'a str,
+                after_sequence: Option<u64>,
+            ) -> BoxFuture<'a, Result<SessionAttachment, String>> {
+                self.0.attach_with_sequence(session_id, after_sequence)
+            }
+            fn write_input<'a>(
+                &'a self,
+                session_id: &'a str,
+                data: &'a [u8],
+            ) -> BoxFuture<'a, Result<(), String>> {
+                self.0.write_input(session_id, data)
+            }
+            fn resize<'a>(
+                &'a self,
+                session_id: &'a str,
+                cols: u16,
+                rows: u16,
+            ) -> BoxFuture<'a, Result<(), String>> {
+                self.0.resize(session_id, cols, rows)
+            }
+            fn signal<'a>(
+                &'a self,
+                session_id: &'a str,
+                signal: TerminalSignal,
+            ) -> BoxFuture<'a, Result<(), String>> {
+                self.0.signal(session_id, signal)
+            }
+        }
+
+        let backend = ScreenHubOnlyBackend(HubOwnedBackend::new(80, 24));
+        backend.0.hub.register_session(SESSION);
+        backend.0.hub.record_initial_size(SESSION, 80, 24);
+        backend
+            .0
+            .hub
+            .publish(SESSION, b"ssh mirror frame\r\n> ".to_vec())
+            .expect("published");
+        let cache = ReferenceScreenCache::new();
+
+        for _ in 0..5 {
+            let snap = cache.read(&backend, SESSION).await.expect("mirror read");
+            assert!(snap.text.contains("ssh mirror frame"), "{:?}", snap.text);
+        }
+
+        assert_eq!(backend.0.attaches(), 0);
+        assert_eq!(cache.counted(Counter::ScreenMirror), 5);
+        assert_eq!(cache.counted(Counter::ScreenPeerReplay), 0);
+        assert_eq!(cache.counted(Counter::ScreenFull), 0);
+        assert_eq!(cache.mirrors_built(), 0);
+    }
+
+    #[tokio::test]
+    async fn empty_fallback_session_reuses_memo_until_first_output_arrives() {
+        let backend = HubBackend::new(SESSION, 80, 24);
+        let cache = ReferenceScreenCache::new();
+
+        let first = cache.read_passive(&backend, SESSION).await.expect("first");
+        assert!(first.text.is_empty());
+        assert_eq!(cache.counted(Counter::ScreenFull), 1);
+        assert_eq!(cache.mirrors_built(), 1);
+
+        // Repeated reads while no output has arrived yet must not rebuild a fresh VT mirror.
+        for _ in 0..5 {
+            let repeat = cache.read_passive(&backend, SESSION).await.expect("repeat");
+            assert_eq!(repeat, first);
+        }
+        assert_eq!(cache.counted(Counter::ScreenFull), 1);
+        assert_eq!(cache.mirrors_built(), 1);
+
+        // Once the first output arrives, the next read replays and sees it immediately.
+        backend.publish(b"hello after empty\r\n");
+        let after = cache.read_passive(&backend, SESSION).await.expect("after");
+        assert!(after.text.contains("hello after empty"), "{:?}", after.text);
+        assert_eq!(cache.counted(Counter::ScreenFull), 2);
+        assert_eq!(cache.mirrors_built(), 2);
     }
 
     #[cfg(target_os = "linux")]

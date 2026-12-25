@@ -183,6 +183,15 @@ pub trait RemoteSessionBackend: Send + Sync {
     ) -> Option<std::sync::Arc<crate::terminal::output_hub::TerminalOutputHub>> {
         None
     }
+    /// The output hub whose shared screen mirror holds this session for read-only screen
+    /// snapshots (local PTYs, keeper panes and SSH controller sessions this daemon owns).
+    /// Defaults to [`Self::grid_hub`] so backends that only expose a grid hub keep working.
+    fn screen_hub(
+        &self,
+        session_id: &str,
+    ) -> Option<std::sync::Arc<crate::terminal::output_hub::TerminalOutputHub>> {
+        self.grid_hub(session_id)
+    }
     fn list_sessions(&self) -> BoxFuture<'_, Vec<String>>;
     fn describe_session<'a>(
         &'a self,
@@ -289,6 +298,12 @@ impl RemoteSessionBackend for crate::daemon::session_service::DaemonSessionServi
     ) -> Option<std::sync::Arc<crate::terminal::output_hub::TerminalOutputHub>> {
         self.router().grid_hub(id)
     }
+    fn screen_hub(
+        &self,
+        id: &str,
+    ) -> Option<std::sync::Arc<crate::terminal::output_hub::TerminalOutputHub>> {
+        self.router().screen_hub(id)
+    }
     fn describe_session<'a>(
         &'a self,
         id: &'a str,
@@ -377,6 +392,14 @@ impl RemoteSessionBackend for TerminalService {
             && !self.remote().contains(session_id)
             && !crate::terminal::paired_runtime::Runtime::owns(session_id))
         .then(|| std::sync::Arc::clone(hub))
+    }
+    fn screen_hub(
+        &self,
+        session_id: &str,
+    ) -> Option<std::sync::Arc<crate::terminal::output_hub::TerminalOutputHub>> {
+        let hub = self.output_hub();
+        (hub.has_session(session_id) && !crate::terminal::paired_runtime::Runtime::owns(session_id))
+            .then(|| std::sync::Arc::clone(hub))
     }
     fn acknowledge_agent_outcome<'a>(
         &'a self,

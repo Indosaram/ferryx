@@ -1,0 +1,35 @@
+# The FERRYX_* variables a test harness may take from the shell that runs it, one name or PREFIX*
+# per line. Every other inherited FERRYX_* variable is a setting of the machine (a build host runs
+# Ferryx itself) and is dropped before a harness starts a process. Add a line when a test documents
+# a new input; a harness sets everything else explicitly.
+
+# Programs and fixtures a test is pointed at.
+FERRYX_BASE_BIN_DIR
+FERRYX_BINARY
+FERRYX_CANDIDATE_BINARY
+FERRYX_DAEMON_BIN
+FERRYX_PTY_KEEPER_BIN
+FERRYX_QA_BUMPED_DAEMON
+FERRYX_UI_DIST_DIR
+# Hosts and identities of opt-in live tests.
+FERRYX_IDENTITY_HOST
+FERRYX_IDENTITY_PATH
+FERRYX_SSH_BROWSE_HOST
+FERRYX_SSH_POSIX_HOST
+FERRYX_SSH_WINDOWS_HOST
+FERRYX_PRIVATE_TEST
+FERRYX_LIVE_WORKTREE_PROBE
+# Where evidence goes, and probe parameters.
+FERRYX_E2E_EVIDENCE_PATH
+FERRYX_EVIDENCE_DIR
+FERRYX_IMAGE_EVIDENCE_DIR
+FERRYX_PROBE_*
+FERRYX_TRACE_OUT_DIR
+# Mutations that prove a safety test fails.
+FERRYX_V01_SAFETY_MUTATION
+FERRYX_V02_CANONICAL_FIRST_MUTATION
+FERRYX_V02_SAFETY_MUTATION
+# Build tooling; no Ferryx process reads these.
+FERRYX_BUILD_*
+FERRYX_PREFLIGHT_*
+FERRYX_SCCACHE_*

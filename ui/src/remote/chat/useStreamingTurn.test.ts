@@ -533,7 +533,6 @@ describe("useStreamingTurn", () => {
         kind: "turnAssistant",
         threadId: "thr-1",
         turnId: "turn-1",
-        assistantTurnId: "asst-1",
         requestId: "req-1",
         content: "Part 1 done",
         createdAt: "2026-12-25T00:00:00Z",

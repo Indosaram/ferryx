@@ -315,6 +315,7 @@ function writeRun(tmp, key) {
     "linux/Ferryx_2026.908.1_amd64.deb": "deb",
     "linux/ferryx-cli-linux-amd64": "linux cli",
     "linux/ferryx-cli-linux-amd64.tar.gz": "linux cli bundle",
+    "linux/ferryx-cli-linux-amd64-headless": "linux cli headless",
   };
   for (const [rel, body] of Object.entries(files)) writeFileSync(join(artifacts, rel), body);
   // The release-local Store gate reads the MSIX Identity version, so this one is a real zip.
@@ -346,6 +347,7 @@ function writeRun(tmp, key) {
     art("deb", "linux/Ferryx_2026.908.1_amd64.deb", false),
     art("cli-linux-amd64", "linux/ferryx-cli-linux-amd64", false),
     art("cli-bundle-linux-amd64", "linux/ferryx-cli-linux-amd64.tar.gz", false),
+    art("cli-linux-amd64-headless", "linux/ferryx-cli-linux-amd64-headless", false),
     writeRdClientArtifact(join(artifacts, "linux"), "linux"),
     writeSshTargetCliArtifact(join(artifacts, "linux"), "linux"),
   ]);

@@ -294,16 +294,15 @@ fn words(line: &str) -> Result<Vec<String>, IpcError> {
     let mut result = Vec::new();
     let mut word = String::new();
     let mut quote = None;
-    let mut escaped = false;
     let mut separator = false;
-    for c in line.trim_start().chars() {
-        if escaped {
-            word.push(c);
-            escaped = false;
-            continue;
-        }
+    let mut chars = line.trim_start().chars().peekable();
+    while let Some(c) = chars.next() {
+        // As OpenSSH's argv_split: a backslash escapes only a quote, a backslash or an
+        // unquoted space. Anywhere else it is literal, as in every Windows path.
         if c == '\\' {
-            escaped = true;
+            let escaped =
+                chars.next_if(|n| matches!(n, '\'' | '"' | '\\') || (*n == ' ' && quote.is_none()));
+            word.push(escaped.unwrap_or(c));
             continue;
         }
         if let Some(q) = quote {
@@ -331,7 +330,7 @@ fn words(line: &str) -> Result<Vec<String>, IpcError> {
             word.push(c);
         }
     }
-    if quote.is_some() || escaped {
+    if quote.is_some() {
         return Err(unsupported("bad_option"));
     }
     if !word.is_empty() {
@@ -647,6 +646,18 @@ fn value<'a>(settings: &'a Settings, key: &str) -> Option<&'a str> {
         .map(String::as_str)
 }
 
+// `-G` echoes each source's own spelling: either separator from a config, and `/c/...` for an
+// `-i` path that Git for Windows' ssh expanded. Windows reads all of them as one file.
+fn windows_identity(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    match path.as_bytes() {
+        [b'/', drive, b'/', ..] if drive.is_ascii_alphabetic() => {
+            format!("{}:{}", drive.to_ascii_uppercase() as char, &path[2..])
+        }
+        _ => path,
+    }
+}
+
 fn normalize_identity(raw: &str) -> Result<String, IpcError> {
     let mut path = expand_home(raw);
     while let Some(start) = path.find("${") {
@@ -664,7 +675,11 @@ fn normalize_identity(raw: &str) -> Result<String, IpcError> {
     if path.contains('%') {
         return Err(unsupported("identity_file_token"));
     }
-    let path = PathBuf::from(path);
+    let path = PathBuf::from(if cfg!(windows) {
+        windows_identity(&path)
+    } else {
+        path
+    });
     Ok(if path.is_absolute() {
         path
     } else {
@@ -787,10 +802,19 @@ fn quote_agent(value: &str) -> Result<String, IpcError> {
     {
         return Err(unsupported("identity_agent"));
     }
-    Ok(format!(
-        "IdentityAgent=\"{}\"",
-        value.replace('\\', "\\\\").replace('"', "\\\"")
-    ))
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    // Quote only a value ssh's splitter would break up. Git for Windows' ssh (MSYS) rejects
+    // `\"` in an argument with no whitespace, which the Windows command line leaves unquoted.
+    Ok(
+        if value
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '#'))
+        {
+            format!("IdentityAgent=\"{escaped}\"")
+        } else {
+            format!("IdentityAgent={escaped}")
+        },
+    )
 }
 
 fn aliases(config: &Config, host: &SshHost) -> Result<Vec<String>, IpcError> {
@@ -1793,6 +1817,22 @@ mod tests {
         );
     }
     #[test]
+    fn backslashes_split_as_openssh_splits_them() {
+        for (line, expected) in [
+            (r"Include C:\Users\me\extra.conf", r"C:\Users\me\extra.conf"),
+            (
+                r#"Include "C:\Program Files\x.conf""#,
+                r"C:\Program Files\x.conf",
+            ),
+            (r"Include a\ b", "a b"),
+            (r"Include a\\b", r"a\b"),
+            (r#"Include a\"b"#, r#"a"b"#),
+            (r"Include trailing\", r"trailing\"),
+        ] {
+            assert_eq!(words(line).unwrap()[1], expected, "{line}");
+        }
+    }
+    #[test]
     fn refuse_match_host() {
         let f = Fixture::new();
         for text in [
@@ -1913,6 +1953,27 @@ mod tests {
     }
     #[test]
     fn per_setting_equivalence_refusals() {
+        // Git for Windows' ssh expands `~` from HOME, which the hermetic test home moves, while
+        // Ferryx resolves the account profile. Run with them equal, as with HOME unset.
+        #[cfg(windows)]
+        if std::env::var_os("HOME") != Some(ssh_home().into_os_string()) {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "ssh::tunnel::argv::tests::per_setting_equivalence_refusals",
+                    "--nocapture",
+                ])
+                .env("HOME", ssh_home())
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&child.stdout);
+            let errors = String::from_utf8_lossy(&child.stderr);
+            assert!(
+                child.status.success() && text.contains("1 passed"),
+                "{text}{errors}"
+            );
+            return;
+        }
         let f = Fixture::new();
         let rows = [
             (
@@ -2056,6 +2117,22 @@ mod tests {
             ),
             "bad_option"
         );
+    }
+    #[test]
+    fn windows_identity_spellings_name_one_file() {
+        for spelling in [r"C:\Users\me/.ssh\id", "/c/Users/me/.ssh/id"] {
+            assert_eq!(windows_identity(spelling), "C:/Users/me/.ssh/id");
+        }
+        assert_eq!(windows_identity("//server/share/id"), "//server/share/id");
+    }
+    #[test]
+    fn identity_agent_without_spaces_is_not_quoted() {
+        for (value, expected) in [
+            ("/tmp/agent.sock", "IdentityAgent=/tmp/agent.sock"),
+            (r"\\.\pipe\agent", r"IdentityAgent=\\\\.\\pipe\\agent"),
+        ] {
+            assert_eq!(quote_agent(value).unwrap(), expected);
+        }
     }
     #[test]
     fn identity_agent_spaced_path_is_quoted() {

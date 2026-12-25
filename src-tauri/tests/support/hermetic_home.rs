@@ -41,6 +41,11 @@ extern "C" fn isolate_home() {
         for key in ["USERPROFILE", "LOCALAPPDATA", "APPDATA"] {
             std::env::set_var(key, &value);
         }
+        // Windows derives its application data folders from USERPROFILE and reports them
+        // as unknown until they exist.
+        for dir in ["Roaming", "Local"] {
+            std::fs::create_dir_all(home.join("AppData").join(dir)).expect("create app data");
+        }
     }
     std::env::set_var(ISOLATED_HOME_ENV, &value);
     let _ = HOME.set(home);

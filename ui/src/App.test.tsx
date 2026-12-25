@@ -7110,6 +7110,7 @@ describe("App project workspace flow", () => {
     }
 
     let identitySpies: { mockRestore(): void }[] = [];
+    const remoteSshProjects = vi.fn<() => Promise<readonly RegisteredProject[]>>();
 
     beforeEach(() => {
       server = createAccountServer();
@@ -7117,10 +7118,12 @@ describe("App project workspace flow", () => {
       running = null;
       hostProjects.mockReset().mockResolvedValue([]);
       catalogProjects.mockReset().mockResolvedValue([]);
+      remoteSshProjects.mockReset().mockResolvedValue([]);
       identitySpies = [
         vi.spyOn(desktopAccountProjectIdentityDependencies, "remoteStatus").mockImplementation(async () => ({ machineId: selfMachine })),
         vi.spyOn(desktopAccountProjectIdentityDependencies, "hostProjects").mockImplementation(hostProjects),
         vi.spyOn(desktopAccountProjectIdentityDependencies, "catalogProjects").mockImplementation(catalogProjects),
+        vi.spyOn(desktopAccountProjectIdentityDependencies, "remoteSshProjects").mockImplementation(remoteSshProjects),
         vi.spyOn(desktopAccountProjectIdentityDependencies, "pairedDesktopWorkspaceId")
           .mockImplementation(async (_hostId, remoteWorkspaceId) => pairedWorkspaceId(remoteWorkspaceId)),
       ];
@@ -7297,6 +7300,182 @@ describe("App project workspace flow", () => {
       await waitFor(() => expect(shown()).toEqual(["beta", PAIRED_ALPHA]), settled);
       shutdown();
       expect(storedProjectIds(b)).toEqual(["beta", PAIRED_ALPHA]);
+    });
+
+    it("a local ssh:* project whose machine was forgotten during importLocal backfills once when the machine returns and stays removed after delete", async () => {
+      const { mergeTailscaleSshHosts, resetSshHostsCache } = await import("./lib/sshHosts");
+      const sshAlpha: RegisteredProject = {
+        workspaceId: "ssh:studio-alpha",
+        repoRoot: "/repo/alpha",
+        gitRoot: "/repo/alpha",
+        gitRemote: REMOTE,
+        target: { kind: "ssh", hostId: "ssh-studio" },
+      };
+      hostProjects.mockResolvedValue(HOST_A_PROJECTS);
+      mergeTailscaleSshHosts([
+        { id: "ssh-studio", label: "Studio", hostname: "100.64.0.10", username: "indo", source: "manual", authMethod: "agent" },
+      ]);
+      try {
+        // B signs in while Studio (m-a) is missing from remoteHostStore (unpaired/forgotten):
+        // accountProjectKey returns null for sshAlpha, so importLocal skips it without queuing unkeyed.
+        const b = machine("m-b", [beta, sshAlpha]);
+        await boot(b);
+        await act(async () => {
+          remoteHostStore.setState((s) => ({ ...s, nativeStatus: "ready", machineFeaturesEnabled: true, hosts: {} }));
+        });
+        await signIn(ACCOUNT_1);
+
+        await waitFor(() => expect(server.state(ACCOUNT_1.token).document?.importedMachines).toEqual(["m-b"]), settled);
+        expect(server.keys(ACCOUNT_1.token)).toEqual(["m-b/beta"]);
+        await waitFor(() => expect(shown()).toEqual(["beta", "ssh:studio-alpha"]), settled);
+
+        // Studio re-enrolls/recovers and lists /repo/alpha (and /repo/apex) in its daemon catalog.
+        // sshAlpha must backfill once as m-a/alpha instead of disappearing, without auto-importing apex.
+        await act(async () => {
+          remoteHostStore.setState(() => ({
+            ...pairedHostState(),
+            hosts: {
+              [PAIRED_HOST_ID]: {
+                ...pairedHostState().hosts[PAIRED_HOST_ID],
+                sshHostId: "ssh-studio",
+              },
+            },
+          }));
+        });
+
+        await waitFor(() => expect(server.keys(ACCOUNT_1.token)).toEqual(["m-b/beta", "m-a/alpha"]), settled);
+        await waitFor(() => expect(shown()).toEqual(["beta", PAIRED_ALPHA]), settled);
+
+        // Explicit removal on another machine must never be resurrected even if sshAlpha is still in ferryx.projects.
+        await act(async () => {
+          server.edit(ACCOUNT_1.token, (document) => ({
+            ...document,
+            projects: document.projects.filter((entry) => entry.key !== "m-a/alpha"),
+          }));
+        });
+        await waitFor(() => expect(shown()).toEqual(["beta"]), settled);
+        shutdown();
+
+        b.storage.set(PROJECTS_STORAGE_KEY, JSON.stringify([beta, sshAlpha]));
+        await boot(b);
+        await act(async () => {
+          remoteHostStore.setState(() => ({
+            ...pairedHostState(),
+            hosts: {
+              [PAIRED_HOST_ID]: {
+                ...pairedHostState().hosts[PAIRED_HOST_ID],
+                sshHostId: "ssh-studio",
+              },
+            },
+          }));
+        });
+        await waitFor(() => expect(shown()).toEqual(["beta"]), settled);
+        expect(server.keys(ACCOUNT_1.token)).toEqual(["m-b/beta"]);
+      } finally {
+        resetSshHostsCache();
+      }
+    });
+
+    it("backfills projects persisted in remote_projects.json (dropped from ferryx.projects) when their machine returns, ignores stale rows, and never resurrects deleted ones", async () => {
+      const { mergeTailscaleSshHosts, resetSshHostsCache } = await import("./lib/sshHosts");
+      const persistedApex: RegisteredProject = {
+        workspaceId: "ssh:studio-apex",
+        repoRoot: "/repo/apex",
+        gitRoot: "/repo/apex",
+        target: { kind: "ssh", hostId: "ssh-studio" },
+      };
+      const staleRemote: RegisteredProject = {
+        workspaceId: "ssh:studio-archived",
+        repoRoot: "/repo/archived-not-on-host",
+        gitRoot: "/repo/archived-not-on-host",
+        target: { kind: "ssh", hostId: "ssh-studio" },
+      };
+      hostProjects.mockResolvedValue(HOST_A_PROJECTS);
+      remoteSshProjects.mockResolvedValue([persistedApex, staleRemote]);
+      mergeTailscaleSshHosts([
+        { id: "ssh-studio", label: "Studio", hostname: "100.64.0.10", username: "indo", source: "manual", authMethod: "agent" },
+      ]);
+      try {
+        // B has only beta in ferryx.projects (apex was previously dropped from ferryx.projects by promotion
+        // and exists only in remote_projects.json + Studio's daemon inventory).
+        const b = machine("m-b", [beta]);
+        await boot(b);
+        await act(async () => {
+          remoteHostStore.setState((s) => ({ ...s, nativeStatus: "ready", machineFeaturesEnabled: true, hosts: {} }));
+        });
+        await signIn(ACCOUNT_1);
+        await waitFor(() => expect(server.state(ACCOUNT_1.token).document?.importedMachines).toEqual(["m-b"]), settled);
+        expect(server.keys(ACCOUNT_1.token)).toEqual(["m-b/beta"]);
+
+        // Studio returns: only persistedApex (present in both remote_projects.json and HOST_A_PROJECTS)
+        // backfills; m-a/alpha (not in remote_projects.json) and staleRemote (not in HOST_A_PROJECTS) do not.
+        await act(async () => {
+          remoteHostStore.setState(() => ({
+            ...pairedHostState(),
+            hosts: {
+              [PAIRED_HOST_ID]: {
+                ...pairedHostState().hosts[PAIRED_HOST_ID],
+                sshHostId: "ssh-studio",
+              },
+            },
+          }));
+        });
+        await waitFor(() => expect(server.keys(ACCOUNT_1.token)).toEqual(["m-b/beta", "m-a/apex"]), settled);
+        await waitFor(() => expect(shown()).toEqual(["beta", pairedWorkspaceId("apex")]), settled);
+
+        // Removing m-a/apex stays removed across reload even though remote_projects.json still holds it.
+        await act(async () => {
+          server.edit(ACCOUNT_1.token, (document) => ({
+            ...document,
+            projects: document.projects.filter((entry) => entry.key !== "m-a/apex"),
+          }));
+        });
+        await waitFor(() => expect(shown()).toEqual(["beta"]), settled);
+        shutdown();
+
+        await boot(b);
+        await act(async () => {
+          remoteHostStore.setState(() => ({
+            ...pairedHostState(),
+            hosts: {
+              [PAIRED_HOST_ID]: {
+                ...pairedHostState().hosts[PAIRED_HOST_ID],
+                sshHostId: "ssh-studio",
+              },
+            },
+          }));
+        });
+        await waitFor(() => expect(shown()).toEqual(["beta"]), settled);
+        expect(server.keys(ACCOUNT_1.token)).toEqual(["m-b/beta"]);
+      } finally {
+        resetSshHostsCache();
+      }
+    });
+
+    it("a pairedDaemon project in ferryx.projects backfills once when its host re-enrolls under a new hostId", async () => {
+      hostProjects.mockResolvedValue(HOST_A_PROJECTS);
+      const oldHostId = "https://old-relay.test/host/m-a";
+      const reenrolledPairedAlpha: RegisteredProject = {
+        ...pairedAlpha,
+        target: { kind: "pairedDaemon", hostId: oldHostId },
+      };
+      // Machine B already imported while m-a was forgotten and not in unkeyed.
+      const b = machine("m-b", [beta, reenrolledPairedAlpha]);
+      server.edit(ACCOUNT_1.token, () => ({
+        schemaVersion: 1,
+        projects: [{ key: "m-b/beta", machineId: "m-b", workspaceId: "beta", label: "beta" }],
+        collapsedKeys: [],
+        showWorktrees: null,
+        importedMachines: ["m-b"],
+      }));
+      await boot(b);
+      await signIn(ACCOUNT_1);
+      await waitFor(() => expect(shown()).toEqual(["beta"]), settled);
+
+      // Studio re-enrolls under PAIRED_HOST_ID (different hostId, same machineId "m-a").
+      await act(async () => { remoteHostStore.setState(pairedHostState); });
+      await waitFor(() => expect(server.keys(ACCOUNT_1.token)).toEqual(["m-b/beta", "m-a/alpha"]), settled);
+      await waitFor(() => expect(shown()).toEqual(["beta", PAIRED_ALPHA]), settled);
     });
 
     it("signed-out stays local", async () => {

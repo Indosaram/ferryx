@@ -1961,12 +1961,14 @@ mod tests {
         // The canonical resolver is the authority; this module must not carry its own copy of the
         // layout that could drift from it.
         let canonical = crate::remote::auth::resolve_canonical_remote_dir(|variable| {
-            (variable == "HOME").then(|| std::ffi::OsString::from("/home/tester"))
+            matches!(variable, "HOME" | "USERPROFILE")
+                .then(|| std::ffi::OsString::from("/home/tester"))
         })
         .expect("resolve");
+        // A Windows build joins with its own separator; the box path is always POSIX.
         assert_eq!(
             box_remote_dir("/home/tester"),
-            canonical.to_string_lossy().as_ref()
+            canonical.to_string_lossy().replace('\\', "/")
         );
     }
 

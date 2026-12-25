@@ -1,0 +1,297 @@
+//! Supervisor chat wire DTOs and constants.
+
+use serde::{Deserialize, Serialize};
+
+use crate::harness::{HarnessUpsert, PermissionMode};
+use crate::holder::SUPERVISOR_STANDBY as HOLDER_SUPERVISOR_STANDBY;
+use crate::mcp_client::UpsertMcpServerInput;
+use crate::sync::{MemoryQuery, MemoryScope};
+
+/// Most images one turn carries.
+pub const MAX_TURN_IMAGES: usize = 8;
+/// Largest one image may be, decoded.
+pub const MAX_TURN_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+/// Room a send-turn body needs: every image at its base64 size, plus the prompt and context.
+pub const SEND_TURN_BODY_MAX: usize =
+    MAX_TURN_IMAGES * MAX_TURN_IMAGE_BYTES.div_ceil(3) * 4 + 4 * 1024 * 1024;
+
+pub const SUPERVISOR_STANDBY: &str = HOLDER_SUPERVISOR_STANDBY;
+pub const TURN_IN_PROGRESS: &str = "TURN_IN_PROGRESS";
+pub const CHAT_OUTBOX_FULL: &str = "CHAT_OUTBOX_FULL";
+pub const CHAT_ATTACHMENTS_NOT_QUEUEABLE: &str = "CHAT_ATTACHMENTS_NOT_QUEUEABLE";
+pub const UNLEASED_MACHINE_ID: &str = "local";
+pub const SUPERVISOR_CHAT_EVENT: &str = "supervisor_chat_event";
+pub const SUPERVISOR_CHAT_FRAME: &str = "supervisorChat";
+
+/// Input to create a supervisor chat thread.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateThreadInput {
+    pub thread_id: Option<String>,
+    pub parent_thread_id: Option<String>,
+    pub title: Option<String>,
+    pub project_binding: Option<String>,
+    pub workspace_path: Option<String>,
+    /// Ignored: a thread is bound to its parent's host, else to this hub's installed machine id.
+    pub host_id: Option<String>,
+    pub harness_id: Option<String>,
+    pub model_override: Option<String>,
+    pub permission_mode: Option<PermissionMode>,
+}
+
+/// Query filter for listing supervisor chat threads.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadListQuery {
+    pub project_binding: Option<String>,
+    pub parent_thread_id: Option<String>,
+    #[serde(default)]
+    pub top_level_only: bool,
+    pub limit: Option<usize>,
+}
+
+fn default_recall_memories() -> bool {
+    true
+}
+
+/// Input to send a user turn on a supervisor chat thread.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendTurnInput {
+    pub prompt: String,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    pub harness_id: Option<String>,
+    pub model_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_override: Option<String>,
+    pub permission_override: Option<PermissionMode>,
+    pub system_context: Option<String>,
+    pub host_id: Option<String>,
+    pub timeout_secs: Option<u64>,
+    #[serde(default = "default_recall_memories")]
+    pub recall_memories: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<TurnAttachment>,
+}
+
+/// Metadata reference to a staged chat attachment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentRef {
+    pub attachment_id: String,
+    pub media_type: String,
+    pub name: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+/// One image sent with a turn.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnAttachment {
+    /// The file name the sender picked it as; shown only, never used as a path.
+    pub name: String,
+    pub mime: String,
+    /// The image bytes, standard base64 without a `data:` prefix.
+    pub data: String,
+}
+
+impl std::fmt::Debug for TurnAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnAttachment")
+            .field("name", &self.name)
+            .field("mime", &self.mime)
+            .field("data_len", &self.data.len())
+            .finish()
+    }
+}
+
+fn default_edited_by_user() -> bool {
+    true
+}
+
+/// A memory written through chat: the store stamps `originHostId` with the writing machine.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PutMemoryInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_id: Option<String>,
+    pub scope: MemoryScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_binding: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    pub content: String,
+    #[serde(default = "default_edited_by_user")]
+    pub edited_by_user: bool,
+}
+
+/// One supervisor chat operation. Tagged by `op`; every other field is camelCase.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum ChatOp {
+    ListThreads {
+        #[serde(default)]
+        query: ThreadListQuery,
+    },
+    CreateThread {
+        input: CreateThreadInput,
+    },
+    CreateChildThread {
+        parent_thread_id: String,
+        input: CreateThreadInput,
+    },
+    ThreadDetail {
+        thread_id: String,
+    },
+    ThreadEvents {
+        thread_id: String,
+        #[serde(default)]
+        since_revision: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
+    SendTurn {
+        thread_id: String,
+        input: SendTurnInput,
+    },
+    ListHarnesses {},
+    DiscoverHarnesses {},
+    UpsertHarness {
+        input: HarnessUpsert,
+    },
+    DeleteHarness {
+        harness_id: String,
+    },
+    RuntimeStamps {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
+    QueryMemories {
+        #[serde(default)]
+        query: MemoryQuery,
+    },
+    PutMemory {
+        input: PutMemoryInput,
+    },
+    ForgetMemory {
+        memory_id: String,
+    },
+    /// This daemon's queued and failed sends (the daemon answers; the hub refuses it).
+    OutboxList {},
+    /// Drops one queued or failed send from this daemon's outbox.
+    OutboxDiscard {
+        request_id: String,
+    },
+    /// Cancels an in-flight turn on the holder.
+    CancelTurn {
+        thread_id: String,
+        request_id: String,
+    },
+    /// Resumes a thread's live streaming frame buffer after `after_seq`.
+    ResumeStream {
+        thread_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_seq: Option<u64>,
+    },
+    /// Lists registered external MCP servers.
+    ListMcpServers {},
+    /// Registers or updates an external MCP server.
+    UpsertMcpServer {
+        input: UpsertMcpServerInput,
+    },
+    /// Removes an external MCP server by id.
+    DeleteMcpServer {
+        id: String,
+    },
+}
+
+impl ChatOp {
+    /// The wire name of this op (`sendTurn`, ...), for logs and refusals.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::ListThreads { .. } => "listThreads",
+            Self::CreateThread { .. } => "createThread",
+            Self::CreateChildThread { .. } => "createChildThread",
+            Self::ThreadDetail { .. } => "threadDetail",
+            Self::ThreadEvents { .. } => "threadEvents",
+            Self::SendTurn { .. } => "sendTurn",
+            Self::ListHarnesses {} => "listHarnesses",
+            Self::DiscoverHarnesses {} => "discoverHarnesses",
+            Self::UpsertHarness { .. } => "upsertHarness",
+            Self::DeleteHarness { .. } => "deleteHarness",
+            Self::RuntimeStamps { .. } => "runtimeStamps",
+            Self::QueryMemories { .. } => "queryMemories",
+            Self::PutMemory { .. } => "putMemory",
+            Self::ForgetMemory { .. } => "forgetMemory",
+            Self::OutboxList {} => "outboxList",
+            Self::OutboxDiscard { .. } => "outboxDiscard",
+            Self::CancelTurn { .. } => "cancelTurn",
+            Self::ResumeStream { .. } => "resumeStream",
+            Self::ListMcpServers {} => "listMcpServers",
+            Self::UpsertMcpServer { .. } => "upsertMcpServer",
+            Self::DeleteMcpServer { .. } => "deleteMcpServer",
+        }
+    }
+
+    /// Whether the op changes state. A process inside a pane may read but never mutate.
+    pub fn mutates(&self) -> bool {
+        matches!(
+            self,
+            Self::CreateThread { .. }
+                | Self::CreateChildThread { .. }
+                | Self::SendTurn { .. }
+                | Self::UpsertHarness { .. }
+                | Self::DeleteHarness { .. }
+                | Self::PutMemory { .. }
+                | Self::ForgetMemory { .. }
+                | Self::OutboxDiscard { .. }
+                | Self::CancelTurn { .. }
+                | Self::UpsertMcpServer { .. }
+                | Self::DeleteMcpServer { .. }
+        )
+    }
+
+    /// Memory ops: answered by the local memory store on every role, never forwarded.
+    pub fn is_memory(&self) -> bool {
+        matches!(
+            self,
+            Self::QueryMemories { .. } | Self::PutMemory { .. } | Self::ForgetMemory { .. }
+        )
+    }
+
+    /// Outbox ops: answered by this daemon's outbox on every role, never by a hub.
+    pub fn is_outbox(&self) -> bool {
+        matches!(self, Self::OutboxList {} | Self::OutboxDiscard { .. })
+    }
+
+    /// The caller's `requestId` of a `sendTurn` or `cancelTurn`, when it named one.
+    pub fn request_id(&self) -> Option<&str> {
+        match self {
+            Self::SendTurn { input, .. } => input.request_id.as_deref(),
+            Self::CancelTurn { request_id, .. } => Some(request_id.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// Who asked: the owner at this machine, a same-account standby machine, or a paired device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "machineId", rename_all = "camelCase")]
+pub enum ChatCaller {
+    Owner,
+    PeerMachine(String),
+    Device(String),
+    /// Internal-only caller for inbound webhook dispatches. `#[serde(skip)]` makes it impossible
+    /// to deserialize from any external JSON wire boundary.
+    #[serde(skip)]
+    Webhook { hook_id: String },
+}
+
+/// The `originMachineId` a paired device's send is recorded with.
+pub fn device_origin(device_id: &str) -> String {
+    format!("device:{device_id}")
+}

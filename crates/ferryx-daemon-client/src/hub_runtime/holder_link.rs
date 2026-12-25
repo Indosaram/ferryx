@@ -10,7 +10,7 @@ use crate::paired_host::client::Operation;
 /// so a request that sent it stays answered even if this machine's bot is switched away.
 pub fn holder_writes(operation: &Operation) -> bool {
     use crate::remote::server::supervisor_api::peer::SupervisorPeerControl;
-    use ferryx_hub::supervisor_chat::ops::ChatOp;
+    use ferryx_hub_proto::supervisor_chat::ChatOp;
     match operation {
         Operation::SupervisorConverse { .. } | Operation::SupervisorObserve { .. } => true,
         Operation::SupervisorRequest { envelope } => super::request_writes(envelope),

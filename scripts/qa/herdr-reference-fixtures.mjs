@@ -1,3 +1,4 @@
+import { testEnv } from '../lib/test-env.mjs';
 import { runGit } from "./unified-supervisor/git-env.mjs";
 import { machineGrantRequest } from "./fixtures/machine-pairing.mjs";
 /**
@@ -954,7 +955,7 @@ export function setupIsolatedProfile(label) {
     root,
     paths,
     env: {
-      ...process.env,
+      ...testEnv(),
       FERRYX_QA_ISOLATED: "1",
       FERRYX_DATA_DIR: paths.data,
       FERRYX_RUNTIME_DIR: paths.runtime,

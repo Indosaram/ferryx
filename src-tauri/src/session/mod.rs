@@ -1525,14 +1525,16 @@ fn exchange_paths(from: &Path, to: &Path) -> std::io::Result<()> {
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
     let to = CString::new(to.as_os_str().as_bytes())
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    // SAFETY: both pointers are valid NUL-terminated paths that outlive the call.
+    // SAFETY: both pointers are valid NUL-terminated paths that outlive the syscall.
+    // Call `SYS_renameat2` directly because musl does not export a `renameat2` libc wrapper.
     let result = unsafe {
-        libc::renameat2(
+        libc::syscall(
+            libc::SYS_renameat2,
             libc::AT_FDCWD,
             from.as_ptr(),
             libc::AT_FDCWD,
             to.as_ptr(),
-            libc::RENAME_EXCHANGE,
+            libc::RENAME_EXCHANGE as libc::c_uint,
         )
     };
     if result == 0 {
@@ -1583,14 +1585,16 @@ fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
     let to = CString::new(to.as_os_str().as_bytes())
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-    // SAFETY: both pointers are valid NUL-terminated paths that outlive the call.
+    // SAFETY: both pointers are valid NUL-terminated paths that outlive the syscall.
+    // Call `SYS_renameat2` directly because musl does not export a `renameat2` libc wrapper.
     let result = unsafe {
-        libc::renameat2(
+        libc::syscall(
+            libc::SYS_renameat2,
             libc::AT_FDCWD,
             from.as_ptr(),
             libc::AT_FDCWD,
             to.as_ptr(),
-            libc::RENAME_NOREPLACE,
+            libc::RENAME_NOREPLACE as libc::c_uint,
         )
     };
     if result == 0 {

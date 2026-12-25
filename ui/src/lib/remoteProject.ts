@@ -157,6 +157,18 @@ export async function registerRemoteProject(
   return invoke<RegisteredRemoteProject>("cmd_project_register_remote", { request });
 }
 
+/** Reads enabled SSH remote projects persisted in `remote_projects.json` on this desktop. */
+export async function listRemoteProjects(): Promise<RegisteredRemoteProject[]> {
+  if (!isTauri()) {
+    return [];
+  }
+  try {
+    return await invoke<RegisteredRemoteProject[]>("cmd_project_list_remote");
+  } catch {
+    return [];
+  }
+}
+
 export interface RemoteDropUploadProgress {
   uploadId: string;
   fileIndex: number;

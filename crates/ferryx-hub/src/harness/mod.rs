@@ -9,9 +9,7 @@ mod core_turn;
 mod custom;
 mod discovery;
 mod host_turn;
-mod profiles;
 
-pub use profiles::HarnessKind;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -34,39 +32,7 @@ use crate::supervisor_chat::ops::{ActivityState, SupervisorToolCall};
 /// Default timeout for a single harness turn.
 pub const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Execution permission mode recorded on every [`RuntimeStamp`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum PermissionMode {
-    #[default]
-    Supervised,
-    Auto,
-    Plan,
-    FullAccess,
-}
-
-impl PermissionMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Supervised => "supervised",
-            Self::Auto => "auto",
-            Self::Plan => "plan",
-            Self::FullAccess => "full_access",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Result<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "supervised" => Ok(Self::Supervised),
-            "auto" => Ok(Self::Auto),
-            "plan" => Ok(Self::Plan),
-            "full_access" | "full-access" => Ok(Self::FullAccess),
-            other => Err(HubError::message(format!(
-                "unsupported permission mode: {other}"
-            ))),
-        }
-    }
-}
+pub use ferryx_hub_proto::harness::{HarnessKind, PermissionMode};
 
 /// Redacted BYOK status surfaced over HTTP and runtime stamps.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -354,29 +320,7 @@ fn core_stopped() -> HubError {
 }
 
 /// Input payload to register or update a BYO harness profile.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HarnessUpsert {
-    pub id: Option<String>,
-    pub name: String,
-    pub kind: HarnessKind,
-    /// The owner's command; only a `custom` profile needs one.
-    #[serde(default)]
-    pub command: String,
-    #[serde(default)]
-    pub args: Vec<String>,
-    pub default_model: Option<String>,
-    pub byok_provider: Option<String>,
-    pub byok_env_var: Option<String>,
-    #[serde(default)]
-    pub permission_mode: PermissionMode,
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-}
-
-fn default_true() -> bool {
-    true
-}
+pub use ferryx_hub_proto::harness::HarnessUpsert;
 
 /// One harness the host reports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

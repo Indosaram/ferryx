@@ -21,6 +21,10 @@
 # Evidence: runbook.log (every block with its output) and drain-timeout.log (the session that never
 # ends). Needs Linux, bun, curl and sqlite3. Takes about 15 minutes: the drain has to be 10 minutes old.
 set -euo pipefail
+# The relay and daemons started here must not see this machine's own Ferryx settings.
+fx_lib=$(cd "$(dirname "$0")/lib" && pwd)
+. "$fx_lib/test-env.sh"
+eval "$(fx_scrub_script "$fx_lib/test-inputs.txt")"
 
 SCRIPTS="$(cd "$(dirname "$0")" && pwd)"
 DOC="$SCRIPTS/../docs/relay-scaling.md"

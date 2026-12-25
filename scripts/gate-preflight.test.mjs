@@ -234,6 +234,7 @@ test("preflight opt-out (FERRYX_NO_PREFLIGHT=1 and build-remote --no-preflight) 
   copyFileSync(CLAIMS_LIB, join(scriptsDir, "lib", "build-host-claims.sh"));
   copyFileSync(PREFLIGHT_LIB, join(scriptsDir, "lib", "gate-preflight.sh"));
   copyFileSync(SPLIT_LIB, join(scriptsDir, "lib", "split-crates.sh"));
+  for (const f of ["test-env.sh", "test-inputs.txt"]) copyFileSync(join(SCRIPTS, "lib", f), join(scriptsDir, "lib", f));
   writeFileSync(join(scriptsDir, "lib", "prune-shared-target.sh"), "");
   for (const f of ["install-host.sh", "sccache-wrap", "s3.toml"]) writeFileSync(join(scriptsDir, "sccache", f), "");
   writeFileSync(join(scriptsDir, "sccache", "ensure-host.sh"), "echo __FERRYX_SCCACHE_READY__\n");

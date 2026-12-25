@@ -1136,38 +1136,49 @@ async fn establish_stream_with_path(
                             });
                     }
                     let candidate_direct_epoch = candidate.direct_epoch;
-                    let attached = dial_direct_attach(
-                        &candidate.base_origin,
-                        &identity,
-                        &pub_key,
-                        &machine_id,
-                        &epoch,
-                    )
-                    .await
-                    .map_err(|cause| {
-                        // Only retire a direct route on a confirmed transport dial failure
-                        // during a primary (`All`) attach when no live Direct mux is already
-                        // serving traffic — never on HTTP/handshake refusals or speculative
-                        // promotions (`DirectOnly` / `NonRelayOnly`), and always fenced by the
-                        // epoch captured atomically with `candidate.base_origin`.
-                        if path == AttachPath::Direct
-                            && scope == CandidateScope::All
-                            && matches!(cause, DirectDialError::Transport(_))
-                        {
-                            if let (Some(host_id), Some(epoch)) =
-                                (host_id.as_deref(), candidate_direct_epoch)
+                    let budget = candidate
+                        .probe_budget
+                        .unwrap_or(super::path_select::PATH_PROBE_DEADLINE);
+                    // The first winner aborts the other candidates, but a dead direct route must
+                    // still be retired, and Windows needs about 2 s to refuse a loopback connect,
+                    // longer than the relay needs to win. The dial is its own task, bounded by the
+                    // probe budget, so that its verdict outlives the race.
+                    let dial = tokio::spawn(tokio::time::timeout(budget, async move {
+                        dial_direct_attach(
+                            &candidate.base_origin,
+                            &identity,
+                            &pub_key,
+                            &machine_id,
+                            &epoch,
+                        )
+                        .await
+                        .map_err(|cause| {
+                            // Only retire a direct route on a confirmed transport dial failure
+                            // during a primary (`All`) attach when no live Direct mux is already
+                            // serving traffic — never on HTTP/handshake refusals or speculative
+                            // promotions (`DirectOnly` / `NonRelayOnly`), and always fenced by
+                            // the epoch captured atomically with `candidate.base_origin`.
+                            if path == AttachPath::Direct
+                                && scope == CandidateScope::All
+                                && matches!(cause, DirectDialError::Transport(_))
                             {
-                                if !super::relay_mux::is_direct_live(host_id) {
-                                    super::direct_route::GLOBAL_DIRECT_ROUTES.mark_disconnected(
-                                        host_id,
-                                        epoch,
-                                        std::time::Instant::now(),
-                                    );
+                                if let (Some(hid), Some(epoch)) =
+                                    (host_id.as_deref(), candidate_direct_epoch)
+                                {
+                                    if !super::relay_mux::is_direct_live(hid) {
+                                        super::direct_route::GLOBAL_DIRECT_ROUTES
+                                            .mark_disconnected(
+                                                hid,
+                                                epoch,
+                                                std::time::Instant::now(),
+                                            );
+                                    }
                                 }
                             }
-                        }
-                        record_candidate_failure(failures.as_ref(), path, cause.into_message())
-                    })?;
+                            record_candidate_failure(failures.as_ref(), path, cause.into_message())
+                        })
+                    }));
+                    let attached = dial.await.map_err(|_| ())?.map_err(|_| ())??;
                     direct_attached.store(true, Ordering::SeqCst);
                     Ok(((attached, None), start.elapsed()))
                 }

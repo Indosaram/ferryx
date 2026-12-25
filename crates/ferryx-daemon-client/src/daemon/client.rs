@@ -1466,7 +1466,7 @@ fn answered_after_a_turn(request: &DaemonRequest) -> bool {
     match request {
         DaemonRequest::SupervisorChatV1 { op, .. } => matches!(
             op,
-            ferryx_hub::supervisor_chat::ops::ChatOp::SendTurn { .. }
+            ferryx_hub_proto::supervisor_chat::ChatOp::SendTurn { .. }
         ),
         DaemonRequest::SupervisorConverseV1 { .. }
         | DaemonRequest::SupervisorRequestV1 { .. }
@@ -1495,7 +1495,7 @@ pub fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
         }
         // A send runs the harness turn on the holder (up to 600 s), possibly after a forward.
         DaemonRequest::SupervisorChatV1 {
-            op: ferryx_hub::supervisor_chat::ops::ChatOp::SendTurn { .. },
+            op: ferryx_hub_proto::supervisor_chat::ChatOp::SendTurn { .. },
             ..
         } => SUPERVISOR_CHAT_TURN_REQUEST_TIMEOUT,
         DaemonRequest::SupervisorChatV1 { .. } => SUPERVISOR_GOAL_REQUEST_TIMEOUT,
@@ -2005,18 +2005,18 @@ impl<L> DaemonClient<L> {
     /// operations. Covers the largest valid paired-host request body (`EXCHANGE_BODY_MAX` = 2 MiB
     /// for `SupervisorPeerMemorySync`, plus `MACHINE_JSON_MAX_BYTES` = 64 KiB for chunked uploads
     /// like `PasteUploadChunk` where 32 KiB raw bytes base64-encode to ~44 KiB) with envelope room.
-    pub const PAIRED_HOST_REQUEST_LIMIT: usize = ferryx_hub::sync::EXCHANGE_BODY_MAX + 64 * 1024;
+    pub const PAIRED_HOST_REQUEST_LIMIT: usize = ferryx_hub_proto::sync::EXCHANGE_BODY_MAX + 64 * 1024;
 
     /// Upper bound on a single JSON-line `DaemonResponse` read back from the local daemon for
     /// paired-host operations. Covers both `SUPERVISOR_READ_JSON_MAX_BYTES` and
     /// `EXCHANGE_BODY_MAX` (2 MiB each) with envelope room.
     const PAIRED_HOST_RESPONSE_LIMIT: usize = {
         let max_body = if crate::remote::machine_protocol::SUPERVISOR_READ_JSON_MAX_BYTES
-            > ferryx_hub::sync::EXCHANGE_BODY_MAX
+            > ferryx_hub_proto::sync::EXCHANGE_BODY_MAX
         {
             crate::remote::machine_protocol::SUPERVISOR_READ_JSON_MAX_BYTES
         } else {
-            ferryx_hub::sync::EXCHANGE_BODY_MAX
+            ferryx_hub_proto::sync::EXCHANGE_BODY_MAX
         };
         max_body + 64 * 1024
     };
@@ -3831,7 +3831,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
             .supports_capability(ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY)
             .await?
         {
-            if bot_id != ferryx_hub::supervisor_home::DEFAULT_SUPERVISOR_ID {
+            if bot_id != ferryx_hub_proto::supervisor_home::DEFAULT_SUPERVISOR_ID {
                 return Err(IpcError::new(
                     IpcErrorCode::Custom("SUPERVISOR_DAEMON_TOO_OLD".into()),
                     format!(
@@ -3899,7 +3899,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
                 }
             }
             if !conn.has_capability(bots_cap) {
-                if bot_id != ferryx_hub::supervisor_home::DEFAULT_SUPERVISOR_ID {
+                if bot_id != ferryx_hub_proto::supervisor_home::DEFAULT_SUPERVISOR_ID {
                     return Err(IpcError::new(
                         IpcErrorCode::Custom("SUPERVISOR_DAEMON_TOO_OLD".into()),
                         format!(
@@ -5174,7 +5174,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
     /// the receiver is dropped. `None`: this daemon predates the mail backend.
     pub async fn subscribe_mail(
         &self,
-    ) -> Result<Option<mpsc::Receiver<ferryx_mail::host::MailEvent>>, IpcError> {
+    ) -> Result<Option<mpsc::Receiver<ferryx_mail_proto::MailEvent>>, IpcError> {
         self.subscribe_mail_request(DaemonRequest::SubscribeMail)
             .await
     }
@@ -5183,7 +5183,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
     /// OS keystore when Mail has never been configured on this machine.
     pub async fn subscribe_mail_passive(
         &self,
-    ) -> Result<Option<mpsc::Receiver<ferryx_mail::host::MailEvent>>, IpcError> {
+    ) -> Result<Option<mpsc::Receiver<ferryx_mail_proto::MailEvent>>, IpcError> {
         self.subscribe_mail_request(DaemonRequest::SubscribeMailPassive)
             .await
     }
@@ -5191,7 +5191,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
     async fn subscribe_mail_request(
         &self,
         subscribe_req: DaemonRequest,
-    ) -> Result<Option<mpsc::Receiver<ferryx_mail::host::MailEvent>>, IpcError> {
+    ) -> Result<Option<mpsc::Receiver<ferryx_mail_proto::MailEvent>>, IpcError> {
         let ActiveConnection {
             mut reader,
             writer: mut write_half,
@@ -6923,7 +6923,7 @@ mod forwarded_timeout_tests {
     #[test]
     fn a_forwarded_request_waits_as_long_as_the_request_it_wraps() {
         let turn = DaemonRequest::SupervisorChatV1 {
-            op: ferryx_hub::supervisor_chat::ops::ChatOp::SendTurn {
+            op: ferryx_hub_proto::supervisor_chat::ChatOp::SendTurn {
                 thread_id: "t".into(),
                 input: serde_json::from_value(serde_json::json!({ "prompt": "p" })).unwrap(),
             },

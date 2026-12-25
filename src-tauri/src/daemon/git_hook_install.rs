@@ -24,7 +24,9 @@ pub fn install_git_hooks(dir: &Path, exe: &Path) -> std::io::Result<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::git_hook_stage::{is_ferryx_hook, CLIENT_HOOKS, SCRIPT_MARKER};
+    use super::git_hook_stage::{
+        is_ferryx_hook, quote_executable_for, CLIENT_HOOKS, SCRIPT_MARKER,
+    };
     use super::*;
 
     #[test]
@@ -92,7 +94,8 @@ mod tests {
             21
         );
         let refreshed = std::fs::read_to_string(hooks.join("post-commit")).unwrap();
-        assert!(is_ferryx_hook(&refreshed) && refreshed.contains("'/opt/ferryx-next/ferryx'"));
+        let quoted = quote_executable_for("/opt/ferryx-next/ferryx", cfg!(windows));
+        assert!(is_ferryx_hook(&refreshed) && refreshed.contains(&quoted));
     }
 
     #[test]

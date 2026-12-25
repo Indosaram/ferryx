@@ -366,4 +366,25 @@ describe("account project identity", () => {
     expect(await identity.selfMachineId()).toBe(SELF);
     expect(remoteStatus).toHaveBeenCalledTimes(2);
   });
+
+  it("matches a pairedDaemon project by machineId when its host re-enrolled under a new hostId", () => {
+    const { identity } = setup();
+    const oldHostId = "https://old-relay.test/host/machine-omarchy";
+    const newHostId = "https://new-relay.test/host/machine-omarchy";
+    const project: RegisteredProject = {
+      workspaceId: "daemon:old-omarchy-mhc",
+      remoteWorkspaceId: "mhc",
+      repoRoot: "/home/projects/mhc",
+      gitRoot: "/home/projects/mhc",
+      target: { kind: "pairedDaemon", hostId: oldHostId },
+    };
+    const state = remote(host("machine-omarchy", {
+      hostId: newHostId,
+      name: "Omarchy",
+      address: "https://new-relay.test",
+      relayOrigin: "https://new-relay.test",
+      generation: "2",
+    }));
+    expect(identity.accountProjectKey(project, SELF, state)).toBe("machine-omarchy/mhc");
+  });
 });

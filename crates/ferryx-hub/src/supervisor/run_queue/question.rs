@@ -158,7 +158,7 @@ impl RunQueue {
             return None;
         }
         // The harness reported this itself: a typed event of the session bound to the goal.
-        let session = FleetSession::of_run(
+        let session = session_of_run(
             SessionRef::new(crate::agent_control::LOCAL_HOST_ID, thread),
             cwd,
             asked,
@@ -283,4 +283,31 @@ impl RunQueue {
     pub(super) async fn asking_goals(&self) -> Result<Vec<String>, SupervisorError> {
         Ok(self.questions().await?.into_iter().map(|(goal, _)| goal).collect())
     }
+}
+
+/// A hub run that asked `prompt`, as the decision gate reads a session. `None` only if the
+/// wire shape stops being readable.
+fn session_of_run(
+    session_ref: SessionRef,
+    cwd: &str,
+    prompt: &PendingPrompt,
+) -> Option<FleetSession> {
+    serde_json::from_value(serde_json::json!({
+        "sessionRef": session_ref,
+        "hostId": session_ref.host_id(),
+        "hostLabel": "",
+        "title": "",
+        "cwd": cwd,
+        "agent": "",
+        "state": "blocked",
+        "stateSource": "provider",
+        "stateSinceMs": null,
+        "screenChangedAtMs": null,
+        "pendingPrompt": prompt,
+        "lastAssistantLine": null,
+        "updatedAtMs": 0,
+        "stale": false,
+    }))
+    .map_err(|error| tracing::warn!(%error, "a run was not read as a session"))
+    .ok()
 }

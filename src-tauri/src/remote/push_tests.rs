@@ -5,7 +5,7 @@ use crate::remote::state::RemoteGatewayState;
 use axum::{
     extract::State as AxState, http::StatusCode, response::IntoResponse, routing::post, Router,
 };
-use ferryx_hub::supervisor::push_policy::{DECISION_BATCH_WINDOW, PANEL_PRESENCE_STALE};
+use ferryx_hub_proto::supervisor::push_policy::{DECISION_BATCH_WINDOW, PANEL_PRESENCE_STALE};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
@@ -584,7 +584,7 @@ async fn the_panel_channel_feeds_push_and_a_muted_session_stays_silent() {
 #[test]
 fn deep_links_open_the_card_and_name_no_terminal_content() {
     assert_eq!(
-        ferryx_hub::supervisor::push_policy::decision_deep_link("mac:s1"),
+        ferryx_hub_proto::supervisor::push_policy::decision_deep_link("mac:s1"),
         "/?panel=decision&session=mac%3As1"
     );
     let one = decision_notification(&["mac:s1".to_string()], "Claude Code", Some("feature-x"));
@@ -1106,6 +1106,7 @@ async fn push_test_reports_a_missing_apple_key_instead_of_success() {
     server.abort();
 }
 
+#[cfg(feature = "hub")]
 #[tokio::test]
 async fn a_settled_phone_goal_sends_one_report_push_unless_the_panel_is_shown() {
     use ferryx_hub::supervisor::goal_report::ReportNotice;

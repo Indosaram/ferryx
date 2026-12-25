@@ -6,11 +6,13 @@
 //                                          run those shards of the build in DIR, one DIR/shard-<i>.json each
 //   merge --shards N DIR...                one verdict; fails on a missing, doubled or failed test
 //   integration --index I --of N           compile and run slice I of src-tauri's integration test
-//                                          targets (from cargo metadata), print one FLEET_RESULT line
+//                                          targets (from cargo metadata), each with the features it
+//                                          requires, and print one FLEET_RESULT line
 // Every machine derives the same split from the sorted `--list` output, so nothing but the
 // shard number has to be agreed on. merge proves it: all shards must report the same list hash.
+import { testEnv } from '../lib/test-env.mjs';
 import { createHash } from "node:crypto";
-import { copyFileSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { totalmem } from "node:os";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
@@ -20,7 +22,8 @@ import { metadata, packageOf } from "../lib/crate-features.mjs";
 const SKIP = ["native_terminal::renderer::", "terminal::tests::test_spawn_startup_command_omo"];
 // Windows caps a command line at 32,767 characters.
 const MAX_ARGS = 24_000;
-// A whole shard takes one to three minutes, so a process still running after this is stuck.
+// A process in which no new test starts for this long is stuck. A whole library shard takes one to
+// three minutes; an integration target may take longer in total than this, one test at a time.
 const CHUNK_TIMEOUT_MS = 600_000;
 
 const listed = text => text.split(/\r?\n/).filter(l => l.endsWith(": test")).map(l => l.slice(0, -": test".length));
@@ -29,14 +32,29 @@ export function parseList(text) {
   return listed(text).filter(n => !SKIP.some(s => n.includes(s))).sort();
 }
 
-// Every integration test target of src-tauri, with what its default build lacks to compile it.
+// Every integration test target of src-tauri, with the features it needs on top of the default ones.
 export function integrationTargets(meta, manifest) {
   const { pkg, features } = packageOf(meta, "src-tauri/Cargo.toml");
   return pkg.targets.filter(t => t.kind.includes("test")).map(t => ({
     name: t.name,
-    missing: (t["required-features"] ?? []).filter(f => !features.includes(f)),
+    features: (t["required-features"] ?? []).filter(f => !features.includes(f)),
+    source: t.src_path,
     harness: manifest.test?.find(x => x.name === t.name)?.harness !== false,
   })).sort((a, b) => (a.name < b.name ? -1 : 1));
+}
+
+// The same targets by name, from the revision's file list and manifest, without cargo.
+export function testTargets(files, manifestText) {
+  const found = files.map(f => f.match(/^src-tauri\/tests\/([^/]+)(?:\.rs|\/main\.rs)$/)?.[1]).filter(Boolean);
+  const declared = (Bun.TOML.parse(manifestText).test ?? []).map(t => t.name);
+  return [...new Set([...found, ...declared])].sort();
+}
+
+// Off Linux only the targets that compile something this OS alone has are run: their source gates an
+// item on it, outside not() and any(). The rest is the Linux run's, which lists them all.
+export function osOnly(source, platform) {
+  const gate = { darwin: 'target_os = "macos"', win32: "\\bwindows\\b" }[platform];
+  return !gate || new RegExp(`#!?\\[cfg(_attr)?\\((?![^\\]]*\\b(not|any)\\()[^\\]]*${gate}`).test(source);
 }
 
 export function shardOf(tests, shards, index) {
@@ -84,7 +102,8 @@ export function lastStarted(text, names) {
   return [...text.matchAll(/^test (\S+)(?: - should panic)? \.\.\. /gm)].map(m => m[1]).filter(n => known.has(n)).at(-1);
 }
 
-export function merge(results, shards) {
+// excused(test, result): a failure that is not a problem of this run.
+export function merge(results, shards, excused = () => false) {
   const problems = [];
   const seen = new Map();
   for (const r of results) {
@@ -92,7 +111,7 @@ export function merge(results, shards) {
     if (seen.has(r.index)) problems.push(`shard ${r.index} was reported twice`);
     seen.set(r.index, r);
     if (!r.complete) problems.push(`shard ${r.index} on ${r.machine} did not finish every test`);
-    for (const f of r.failed) problems.push(`FAILED ${f} (shard ${r.index} on ${r.machine})`);
+    for (const f of r.failed) if (!excused(f, r)) problems.push(`FAILED ${f} (shard ${r.index} on ${r.machine})`);
   }
   for (let i = 0; i < shards; i++) if (!seen.has(i)) problems.push(`shard ${i} has no result`);
   for (const key of ["commit", "listSha", "total"]) {
@@ -113,7 +132,7 @@ async function capture(cmd, opts = {}) {
 }
 
 // Children a killed test leaves behind keep the pipe open, so reading stops with the process.
-async function readUntilExit(stream, exited) {
+async function readUntilExit(stream, exited, onText = () => {}) {
   const reader = stream.getReader(), decoder = new TextDecoder();
   const gone = exited.then(() => Bun.sleep(1000)).then(() => ({ done: true }));
   let text = "";
@@ -121,6 +140,7 @@ async function readUntilExit(stream, exited) {
     const { done, value } = await Promise.race([reader.read(), gone]);
     if (done) { reader.cancel().catch(() => {}); return text + decoder.decode(); }
     text += decoder.decode(value, { stream: true });
+    onText(text);
   }
 }
 
@@ -185,17 +205,38 @@ async function build(out, bundle) {
 }
 
 // Runs the named tests of one libtest binary; a test that hangs or kills the process is failed by name.
-async function runNames(bin, tests, env) {
+export async function runNames(bin, tests, env, limit = CHUNK_TIMEOUT_MS) {
   const r = { passed: 0, ignored: 0, failed: [], complete: true, log: "" };
   for (let names of chunk(tests)) {
     for (;;) {
-      const p = Bun.spawn([bin, "--exact", "--test-threads=1", ...names], { cwd: "src-tauri", env, stdout: "pipe", stderr: "pipe", timeout: CHUNK_TIMEOUT_MS, killSignal: "SIGKILL" });
-      const [so, se] = await Promise.all([readUntilExit(p.stdout, p.exited), readUntilExit(p.stderr, p.exited)]);
+      const p = Bun.spawn([bin, "--exact", "--test-threads=1", ...names], { cwd: "src-tauri", env, stdout: "pipe", stderr: "pipe" });
+      // The limit starts again each time libtest announces the next test.
+      let stuck = setTimeout(() => p.kill("SIGKILL"), limit), running, scanned = 0;
+      const progress = text => {
+        const started = lastStarted(text.slice(text.lastIndexOf("\n", scanned) + 1), names);
+        scanned = text.length;
+        if (!started || started === running) return;
+        running = started;
+        clearTimeout(stuck);
+        stuck = setTimeout(() => p.kill("SIGKILL"), limit);
+      };
+      const [so, se] = await Promise.all([readUntilExit(p.stdout, p.exited, progress), readUntilExit(p.stderr, p.exited)]);
+      // The pipes can close before the process is reaped, and only then is its status known.
+      await p.exited;
+      clearTimeout(stuck);
       r.log += so + se;
       const c = parseRun(so, names.length);
       const culprit = c.complete ? undefined : lastStarted(so, names);
       if (!culprit) {
-        r.passed += c.passed; r.ignored += c.ignored; r.failed.push(...c.failed); r.complete &&= c.complete;
+        r.passed += c.passed; r.ignored += c.ignored; r.failed.push(...c.failed);
+        // A process can print its summary and still die, in a destructor or an exit handler.
+        const clean = c.complete && (c.failed.length > 0 || p.exitCode === 0);
+        if (!clean && !c.failed.length) {
+          const line = `fleet: ${basename(bin)} exited with ${p.signalCode ?? p.exitCode} without reporting a failed test`;
+          console.log(line);
+          r.log += `${line}\n`;
+        }
+        r.complete &&= clean;
         break;
       }
       // The process never reported, so nothing it ran counts: fail the culprit, run the rest again.
@@ -208,23 +249,45 @@ async function runNames(bin, tests, env) {
   return r;
 }
 
-// One compile per machine, of this slice's targets only: linked against ferryx_lib they are far too
-// big to ship in the bundle. The unit that merge() counts is the target.
+// One compile per machine and feature set, of this slice's targets only: linked against ferryx_lib
+// they are far too big to ship in the bundle. The unit that merge() counts is the target.
 async function integration({ index, of }) {
-  const all = integrationTargets(metadata(), Bun.TOML.parse(readFileSync("src-tauri/Cargo.toml", "utf8")));
-  const mine = shardOf(all, of, index), runnable = mine.filter(t => !t.missing.length);
+  const all = integrationTargets(metadata(), Bun.TOML.parse(readFileSync("src-tauri/Cargo.toml", "utf8")))
+    .filter(t => osOnly(readFileSync(t.source, "utf8"), process.platform));
+  const mine = shardOf(all, of, index);
   // Each target links all of ferryx_lib. Four links at once starved 16 GB GitHub runners until they
   // stopped answering, so a small machine builds two things at a time.
   const jobs = totalmem() < 32 * 2 ** 30 ? ["--jobs", "2"] : [];
-  const exe = await cargo("test", "--manifest-path", "src-tauri/Cargo.toml", "--no-run", ...jobs, ...runnable.flatMap(t => ["--test", t.name]));
-  const env = { ...cargoStack(), ...process.env, CARGO_MANIFEST_DIR: resolve("src-tauri") };
-  for (const m of exe.built.filter(m => m.target.kind.includes("bin") && !m.profile.test)) env[`CARGO_BIN_EXE_${m.target.name}`] = m.executable;
-  if (process.platform !== "win32") env.FERRYX_PTY_KEEPER_BIN = (await cargo("build", "--manifest-path", "crates/ferryx-ptykeeper/Cargo.toml"))("ferryx-ptykeeper", "bin");
-  const r = { kind: "integration", index, shards: of, commit: await head(), listSha: listHash(all.map(t => t.name)), total: all.length, machine: process.env.FLEET_MACHINE ?? process.platform, tests: mine.map(t => t.name), listed: 0, passed: 0, ignored: 0, failed: [], skipped: [], complete: true };
+  const r = { kind: "integration", index, shards: of, commit: await head(), listSha: listHash(all.map(t => t.name)), total: all.length, machine: process.env.FLEET_MACHINE ?? process.platform, tests: mine.map(t => t.name), ran: [], names: [], listed: 0, passed: 0, ignored: 0, failed: [], skipped: [], complete: true };
   const started = Date.now();
-  for (const t of mine) {
-    if (t.missing.length) {
-      r.skipped.push({ name: t.name, reason: `target needs features ${t.missing}` });
+  // A build overwrites the programs of the one before it, so each feature set runs before the next.
+  for (const features of new Set(mine.map(t => t.features.join(",")))) {
+    const group = mine.filter(t => t.features.join(",") === features);
+    const exe = await cargo("test", "--manifest-path", "src-tauri/Cargo.toml", "--no-run", ...jobs, ...(features ? ["--features", features] : []), ...group.flatMap(t => ["--test", t.name]));
+    await runTargets(r, group, exe);
+  }
+  r.seconds = (Date.now() - started) / 1000;
+  for (const f of r.failed) console.log(`fleet: FAILED ${f}`);
+  for (const s of r.skipped) console.log(`fleet: SKIPPED ${s.name}: ${s.reason}`);
+  console.log(`FLEET_RESULT ${gzipSync(JSON.stringify(r)).toString("base64")}`);
+  return !r.complete || r.failed.length ? 1 : 0;
+}
+
+async function runTargets(r, targets, exe) {
+  const env = { ...cargoStack(), ...testEnv(), CARGO_MANIFEST_DIR: resolve("src-tauri") };
+  for (const m of exe.built.filter(m => m.target.kind.includes("bin") && !m.profile.test)) env[`CARGO_BIN_EXE_${m.target.name}`] = m.executable;
+  // ps hides the environment of protected system programs, so the macOS provider fixture needs a
+  // user-installed shell (docs/evidence/paired-daemon/A12-session-metadata.md).
+  if (process.platform === "darwin" && !env.A12_PROVIDER_FIXTURE_SHELL) {
+    const shell = "/opt/homebrew/bin/bash";
+    // Hosted images ship only the system bash. A machine of ours is never installed into.
+    if (!existsSync(shell) && process.env.GITHUB_ACTIONS) await capture(["brew", "install", "bash"]);
+    env.A12_PROVIDER_FIXTURE_SHELL = shell;
+  }
+  if (process.platform !== "win32") env.FERRYX_PTY_KEEPER_BIN = (await cargo("build", "--manifest-path", "crates/ferryx-ptykeeper/Cargo.toml"))("ferryx-ptykeeper", "bin");
+  for (const t of targets) {
+    if (t.name === "relay_mixed_versions" && !env.FERRYX_BASE_BIN_DIR) {
+      r.skipped.push({ name: t.name, reason: "needs the programs of an earlier revision (FERRYX_BASE_BIN_DIR)" });
       continue;
     }
     const bin = exe(t.name, "test");
@@ -234,6 +297,7 @@ async function integration({ index, of }) {
       const names = parseList(list.text);
       for (const n of listed(list.text).filter(n => !names.includes(n))) r.skipped.push({ name: `${t.name}::${n}`, reason: "needs a real GPU or the omo CLI" });
       r.listed += names.length;
+      r.names.push(...names.map(n => `${t.name}::${n}`));
       done = await runNames(bin, names, env);
       done.complete &&= list.code === 0;
       for (const m of done.log.matchAll(/^test (\S+)(?: - should panic)? \.\.\. ignored(?:, (.*))?$/gm)) r.skipped.push({ name: `${t.name}::${m[1]}`, reason: m[2] ?? "#[ignore]" });
@@ -242,25 +306,22 @@ async function integration({ index, of }) {
       const p = Bun.spawn([bin], { cwd: "src-tauri", env, stdout: "inherit", stderr: "inherit", timeout: CHUNK_TIMEOUT_MS, killSignal: "SIGKILL" });
       const ok = (await p.exited) === 0;
       r.listed += 1;
+      r.names.push(`${t.name}::main`);
       done = { passed: ok ? 1 : 0, ignored: 0, failed: ok ? [] : ["main"], complete: true, log: "" };
     }
     r.passed += done.passed; r.ignored += done.ignored; r.failed.push(...done.failed.map(f => `${t.name}::${f}`));
     if (!done.complete) console.log(done.log.slice(-3000));
     else for (const f of done.failed) console.log(done.log.split(`---- ${f} stdout ----`)[1]?.slice(0, 1500) ?? "");
     r.complete &&= done.complete;
+    if (done.passed + done.failed.length) r.ran.push(t.name);
   }
-  r.seconds = (Date.now() - started) / 1000;
-  for (const f of r.failed) console.log(`fleet: FAILED ${f}`);
-  for (const s of r.skipped) console.log(`fleet: SKIPPED ${s.name}: ${s.reason}`);
-  console.log(`FLEET_RESULT ${gzipSync(JSON.stringify(r)).toString("base64")}`);
-  return !r.complete || r.failed.length ? 1 : 0;
 }
 
 async function run({ from, shards, index, out }) {
   const { exe: bin, cli, keeper, ...built } = JSON.parse(readFileSync(join(from, "bins.json"), "utf8"));
   const commit = await head();
   if (built.commit !== commit) throw new Error(`the binaries were built from ${built.commit ?? "an unrecorded revision"}, not the checked out ${commit}`);
-  const env = { ...built.env, ...process.env, "CARGO_BIN_EXE_ferryx-cli": cli, ...(keeper && { FERRYX_PTY_KEEPER_BIN: keeper }) };
+  const env = { ...built.env, ...testEnv(), "CARGO_BIN_EXE_ferryx-cli": cli, ...(keeper && { FERRYX_PTY_KEEPER_BIN: keeper }) };
   const all = await listTests(bin);
   const listSha = listHash(all);
   if (built.listSha !== listSha) throw new Error(`the binary lists other tests than at build time: ${listSha}, not ${built.listSha}`);

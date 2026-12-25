@@ -581,7 +581,7 @@ pub struct SupervisorLeaseTransfer {
     /// milliseconds since the Unix epoch. Predecessor and successor share the machine's clock.
     pub deadline_unix_ms: u64,
     /// The supervisor bot the lease is for. A record written before bots existed parses as
-    /// [`ferryx_hub::supervisor_home::DEFAULT_SUPERVISOR_ID`]; a successor hosting another bot
+    /// [`ferryx_hub_proto::supervisor_home::DEFAULT_SUPERVISOR_ID`]; a successor hosting another bot
     /// ignores the transfer.
     #[serde(
         default = "default_supervisor_id",
@@ -591,7 +591,7 @@ pub struct SupervisorLeaseTransfer {
 }
 
 fn default_supervisor_id() -> String {
-    ferryx_hub::supervisor_home::DEFAULT_SUPERVISOR_ID.to_owned()
+    ferryx_hub_proto::supervisor_home::DEFAULT_SUPERVISOR_ID.to_owned()
 }
 
 pub struct HandoverInventories {

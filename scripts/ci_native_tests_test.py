@@ -19,12 +19,29 @@ TARGETS = '''backend_hardening daemon_handover_contract daemon_handover_transfer
  session_persistence_integration updater_config_contract updater_endpoint_contract worktree_safety'''.split()
 
 
+# What `cargo metadata` answers: one feature per split crate, as scripts/lib/crate-features.mjs reads it.
+METADATA = {
+    'packages': [{'id': manifest, 'manifest_path': str(ROOT / manifest)} for manifest in SPLIT_CRATES],
+    'resolve': {'nodes': [{'id': manifest, 'features': ['default', 'on-' + Path(manifest).parent.name]}
+                          for manifest in SPLIT_CRATES]},
+}
+
+
 class NativeSuiteTests(unittest.TestCase):
     def invoke(self, mode, suite):
         with tempfile.TemporaryDirectory() as directory:
+            metadata = Path(directory) / 'metadata.json'
+            metadata.write_text(json.dumps(METADATA))
             cargo = Path(directory) / 'cargo'
-            cargo.write_text('#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n')
+            cargo.write_text('#!/usr/bin/env python3\nimport json, sys\n'
+                             'if sys.argv[1] == "metadata":\n'
+                             f'    print(open({str(metadata)!r}).read())\n'
+                             'else:\n'
+                             '    print(json.dumps(sys.argv[1:]))\n')
             cargo.chmod(0o755)
+            rustc = Path(directory) / 'rustc'
+            rustc.write_text('#!/bin/sh\necho "host: aarch64-apple-darwin"\n')
+            rustc.chmod(0o755)
             env = dict(os.environ, PATH=directory + os.pathsep + os.environ['PATH'], TEST_SUITE=suite)
             return subprocess.run(['bash', str(SCRIPT), mode], cwd=ROOT, env=env,
                                   capture_output=True, text=True)
@@ -42,7 +59,8 @@ class NativeSuiteTests(unittest.TestCase):
                              '--skip', 'terminal::tests::test_spawn_startup_command_omo']
                 runs = [expected]
                 for manifest in SPLIT_CRATES:
-                    crate = ['test', '--manifest-path', manifest, '--target',
+                    crate = ['test', '--manifest-path', manifest,
+                             '--features', 'on-' + Path(manifest).parent.name, '--target',
                              'aarch64-apple-darwin', '--no-fail-fast']
                     if suite == 'full':
                         runs.append(crate)

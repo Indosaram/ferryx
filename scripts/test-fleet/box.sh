@@ -103,6 +103,8 @@ run() {
   ensure_ferryx_linux_deps
   phase bundle
   unpack_bundle
+  # They let their holder write this box's result; the outer process keeps its own copy.
+  unset BUNDLE_URL RESULT_URL
   git config --global user.name ferryx-ci
   git config --global user.email ferryx-ci@users.noreply.github.com
   git config --global init.defaultBranch main
@@ -122,6 +124,8 @@ main() {
     # shellcheck source=/dev/null
     . "$ENVFILE"
     set +a
+    # A test must not be able to read the URLs back from the file.
+    rm -f "$ENVFILE"
   fi
   rm -rf "$out" /tmp/fleet-root
   mkdir -p "$out"

@@ -17,7 +17,7 @@ use super::{
     HarnessStreamEvent, HarnessTurnRequest, PermissionMode,
 };
 use crate::error::{HubError, Result};
-use super::profiles::Format;
+use ferryx_hub_proto::harness::Format;
 use crate::supervisor_chat::cancel::TurnCancelHandle;
 use crate::supervisor_chat::ops::SupervisorToolCall;
 

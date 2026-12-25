@@ -119,6 +119,7 @@ pub mod remote_file;
 pub mod session;
 pub mod ssh;
 pub mod ssh_tunnel;
+#[cfg(feature = "hub")]
 pub mod summary;
 #[cfg(feature = "desktop")]
 pub mod supervisor;
@@ -136,6 +137,7 @@ pub mod updater;
 pub mod vault_mcp;
 #[cfg(feature = "desktop")]
 pub mod vault_owner;
+#[cfg(feature = "hub")]
 pub mod voice_call;
 #[cfg(feature = "desktop")]
 pub mod window;

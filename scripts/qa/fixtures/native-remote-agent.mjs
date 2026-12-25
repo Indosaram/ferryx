@@ -1,4 +1,5 @@
 // Runs only when the sole verifier starts it over SSH. JSONL RPC, no GUI actions.
+import { testEnv } from '../../lib/test-env.mjs';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -576,7 +577,7 @@ export async function launchNativeDaemon(spec, deps = {}) {
   if (Object.entries(required).some(([key, value]) => setup.env?.[key] !== value)) throw fail('Daemon environment is not isolated');
   if (await io.realpath(binary) !== binary || await io.hashFile(binary) !== setup.binarySha256) throw fail('Daemon candidate hash/path mismatch');
   signal.throwIfAborted();
-  const child = io.spawn(binary, ['--daemon'], { cwd: setup.worktree, env: { ...process.env, ...setup.env }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = io.spawn(binary, ['--daemon'], { cwd: setup.worktree, env: { ...testEnv(), ...setup.env }, stdio: ['ignore', 'pipe', 'pipe'] });
   const pid = child.pid;
   let ended = false;
   let rejectReady;
@@ -665,7 +666,7 @@ export async function launchNativeGui(spec, deps = {}) {
   for (const name of ['gui-stdout.log', 'gui-stderr.log']) {
     handles.push(await io.open(join(profile, 'evidence', name), 'wx', 0o600));
   }
-  const child = io.spawn(binary, [], { cwd: worktree, env: { ...process.env, ...env },
+  const child = io.spawn(binary, [], { cwd: worktree, env: { ...testEnv(), ...env },
     stdio: ['ignore', handles[0].fd, handles[1].fd] });
   const pid = child.pid;
   let ended = false;

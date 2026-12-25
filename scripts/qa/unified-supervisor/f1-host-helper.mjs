@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 // This process runs outside bwrap. Only recorded task identities cross its socket;
 // no proc mount, process root link, namespace fd, or arbitrary host signal is exported.
+import { testEnv } from '../../lib/test-env.mjs';
 import { exitWatchSource } from './f1-exit-watch.mjs';
 import { spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, readlinkSync, writeFileSync } from 'node:fs';
@@ -193,7 +194,7 @@ export async function supervise(root, args) {
   await new Promise((resolveListen, rejectListen) => { server.once('error', rejectListen); server.listen(socket, resolveListen); });
   chmodSync(socket, 0o600);
   const bun = process.env.F1_BUN ?? join(root, 'bun');
-  const env = { ...process.env, F1_PID_ISOLATED: '1', F1_BUN: bun, F1_HOST_HELPER: socket,
+  const env = { ...testEnv(), F1_PID_ISOLATED: '1', F1_BUN: bun, F1_HOST_HELPER: socket,
     HOME: join(root, 'base-home'), TMPDIR: join(root, 'base-tmp'), FERRYX_DATA_DIR: join(root, 'base-data'), FERRYX_RUNTIME_DIR: join(root, 'base-runtime') };
   delete env.F1_HOST_PROC;
   const gitObjects = gitObjectsSource();
