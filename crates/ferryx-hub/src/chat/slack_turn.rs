@@ -7,12 +7,12 @@
 //!
 //! The session key is omo-gateway's, so a Slack thread omo already answered resumes the same
 //! engine thread (`metadata.omo_thread_id` in `sessions`). One turn per session runs at a time.
-use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
+use super::intake::{intake, Incoming, Intake};
 use super::session::{SessionKey, SessionState};
 use crate::error::Result;
 use crate::meta::omo_client::{self, OmoClientConfig, TurnRequest};
@@ -353,55 +353,6 @@ fn rooted_by_bot(payload: &Value, event: &Value) -> bool {
         return false;
     };
     reply_thread_ts(event).is_some() && str_field(event, "parent_user_id") == Some(bot)
-}
-
-static SEEN: BotSlot<(HashSet<String>, VecDeque<String>)> = BotSlot::new();
-
-/// True the first time a channel/ts pair is offered; Slack redelivers unacked events.
-fn first_delivery(channel: &str, ts: &str) -> bool {
-    let id = format!("{channel}/{ts}");
-    SEEN.with(|seen| {
-        if !seen.0.insert(id.clone()) {
-            return false;
-        }
-        seen.1.push_back(id);
-        while seen.1.len() > 512 {
-            if let Some(old) = seen.1.pop_front() {
-                seen.0.remove(&old);
-            }
-        }
-        true
-    })
-}
-
-/// Persisted twin of [`first_delivery`]: the in-process set is empty after a restart, so a
-/// redelivered or re-swept event `ts` that was already answered must not start a second turn.
-async fn first_delivery_persisted(pool: &SqlitePool, channel: &str, ts: &str) -> bool {
-    let id = format!("{channel}/{ts}");
-    let now = chrono::Utc::now();
-    let recorded = async {
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS slack_inbound_seen (id TEXT PRIMARY KEY NOT NULL, seen_at TEXT NOT NULL)",
-        )
-        .execute(pool)
-        .await?;
-        sqlx::query("DELETE FROM slack_inbound_seen WHERE seen_at < ?")
-            .bind((now - chrono::Duration::days(7)).to_rfc3339())
-            .execute(pool)
-            .await?;
-        let inserted =
-            sqlx::query("INSERT OR IGNORE INTO slack_inbound_seen(id, seen_at) VALUES(?, ?)")
-                .bind(&id)
-                .bind(now.to_rfc3339())
-                .execute(pool)
-                .await?;
-        Ok::<_, sqlx::Error>(inserted.rows_affected() == 1)
-    }
-    .await;
-    recorded.unwrap_or_else(|error| {
-        tracing::warn!(%error, "slack inbound dedupe was not recorded; answering anyway");
-        true
-    })
 }
 
 async fn load_state(pool: &SqlitePool, key: &SessionKey) -> Option<SessionState> {
@@ -2166,15 +2117,48 @@ async fn prepare_prompt_with(
     (prompt, root)
 }
 
-/// Runs one admitted message through omo and posts the reply in its thread. Returns false when
-/// the message was already delivered (live and backfill both see it). Afterwards the Slack
-/// cursor moves past it, as omo's `advance_cursor` did, so a restart's backfill skips it.
-pub async fn handle(config: &SlackTurnConfig, pool: &SqlitePool, admitted: Admitted) -> bool {
-    if !first_delivery(&admitted.channel, &admitted.message_ts) {
-        return false;
+/// Takes one admitted message through the shared intake ([`super::intake`]): a reply of the
+/// hub owner to a notice goes to that pane; everyone else's messages, and the owner's files
+/// without text, are only deduplicated. A message with a shared block is not a pane answer.
+async fn take_delivery(
+    control: Option<&dyn crate::agent_control::AgentControl>,
+    config: &SlackTurnConfig,
+    pool: &SqlitePool,
+    admitted: &Admitted,
+) -> Intake {
+    let shared = !super::slack_ingress::forwarded(&admitted.event).0.is_empty();
+    let message = Incoming {
+        chat: admitted.channel.clone(),
+        message_id: admitted.message_ts.clone(),
+        sender: admitted.user.clone(),
+        // `allow_bots` already decided in `admit`; a bot is never the owner's user id.
+        sender_is_bot: false,
+        private: admitted.dm,
+        text: admitted.text.clone(),
+        reply_to: reply_thread_ts(&admitted.event).map(str::to_owned),
+        forwarded_from: shared.then(|| "a Slack share".to_owned()),
+    };
+    let owner = owner_id(config).unwrap_or_default();
+    match intake(pool, control, &super::slack::SlackAdapter, owner, &message).await {
+        Intake::Ignored
+            if !super::intake::take(pool, PLATFORM, &message.chat, &message.message_id).await =>
+        {
+            Intake::Duplicate
+        }
+        taken => taken,
     }
-    if !first_delivery_persisted(pool, &admitted.channel, &admitted.message_ts).await {
-        tracing::info!(channel = %admitted.channel, ts = %admitted.message_ts, "slack message already answered before a restart; not replayed");
+}
+
+/// Runs one admitted message and posts the reply in its thread. Returns false when the message
+/// was already taken (live and backfill both see it). Afterwards the Slack cursor moves past it,
+/// as omo's `advance_cursor` did, so a restart's backfill skips it.
+pub async fn handle(config: &SlackTurnConfig, pool: &SqlitePool, admitted: Admitted) -> bool {
+    let control = crate::sessions::live::installed();
+    let control = control
+        .as_ref()
+        .map(|control| control.as_ref() as &dyn crate::agent_control::AgentControl);
+    let taken = take_delivery(control, config, pool, &admitted).await;
+    if taken == Intake::Duplicate {
         return false;
     }
     let cursor = (
@@ -2183,16 +2167,14 @@ pub async fn handle(config: &SlackTurnConfig, pool: &SqlitePool, admitted: Admit
         admitted.key.thread_id.clone().unwrap_or_default(),
         admitted.message_ts.clone(),
     );
+    owner_commitment_reply(config, pool, &admitted).await;
     // Owner alert feedback ("이거 그만 보내") is handled by the bot itself, before and instead
     // of an agent turn.
-    owner_commitment_reply(config, pool, &admitted).await;
-    // A reply in a session-watch notice's thread is that pane's answer, and runs no turn.
-    if !owner_watch_reply(config, pool, &admitted).await
-        && !owner_report_feedback(config, pool, &admitted).await
-    {
+    if taken != Intake::NoticeReply && !owner_report_feedback(config, pool, &admitted).await {
         Box::pin(run_admitted_turn(config, pool, admitted)).await;
     }
     let (bot, channel, thread, ts) = cursor;
+    super::intake::keep(pool, PLATFORM, &channel, &ts).await;
     if !bot.is_empty() {
         // A top-level message that roots its own thread is read back from channel history.
         let roots_own = !thread.is_empty() && thread == ts;
@@ -2297,47 +2279,6 @@ async fn owner_commitment_reply(config: &SlackTurnConfig, pool: &SqlitePool, adm
         Ok(_) => {}
         Err(error) => tracing::warn!(%error, "owner reply was not checked against commitments"),
     }
-}
-
-/// An owner message in the thread of a session-watch notice is that pane's answer, not a new
-/// turn: it goes to the session the notice came from and the outcome is posted back in the
-/// thread. Returns whether the message was a notice reply, in which case no agent turn runs.
-async fn owner_watch_reply(
-    config: &SlackTurnConfig,
-    pool: &SqlitePool,
-    admitted: &Admitted,
-) -> bool {
-    let Some(control) = crate::sessions::live::installed() else {
-        return false;
-    };
-    deliver_watch_reply(control.as_ref(), config, pool, admitted).await
-}
-
-/// `owner_watch_reply` against a given control, so a test needs no installed daemon bridge.
-async fn deliver_watch_reply(
-    control: &dyn crate::agent_control::AgentControl,
-    config: &SlackTurnConfig,
-    pool: &SqlitePool,
-    admitted: &Admitted,
-) -> bool {
-    let Some(owner) = owner_id(config) else {
-        return false;
-    };
-    if admitted.user != owner {
-        return false;
-    }
-    let Some(thread) = reply_thread_ts(&admitted.event) else {
-        return false;
-    };
-    super::notice_reply::deliver_watch_reply(
-        control,
-        pool,
-        "slack",
-        &admitted.channel,
-        thread,
-        &admitted.text,
-    )
-    .await
 }
 
 /// Owner alert feedback (docs/design/hub-owner-reporting.md section 3, Capture): an owner
@@ -2579,6 +2520,14 @@ mod tests {
         .unwrap();
     }
 
+    async fn answers_the_notice(
+        control: &crate::agent_control::RecordingControl,
+        pool: &sqlx::SqlitePool,
+        admitted: &Admitted,
+    ) -> bool {
+        take_delivery(Some(control), &config(), pool, admitted).await == Intake::NoticeReply
+    }
+
     #[tokio::test]
     async fn an_owner_reply_in_a_notice_thread_answers_that_pane() {
         let pool = crate::storage::memory().await.unwrap();
@@ -2587,7 +2536,7 @@ mod tests {
         *control.result.lock().unwrap() = json!({
             "session": {"sessionId": "pane", "pending": {"id": "prompt-1"}, "screenRevision": "r9"}
         });
-        let taken = deliver_watch_reply(&control, &config(), &pool, &watch_admitted("2")).await;
+        let taken = answers_the_notice(&control, &pool, &watch_admitted("2")).await;
         assert!(taken);
         let ops = control.ops();
         assert_eq!(
@@ -2618,7 +2567,7 @@ mod tests {
         let control = crate::agent_control::RecordingControl::default();
         *control.result.lock().unwrap() = json!({"session": {"sessionId": "pane"}});
         let taken =
-            deliver_watch_reply(&control, &config(), &pool, &watch_admitted("ship it")).await;
+            answers_the_notice(&control, &pool, &watch_admitted("ship it")).await;
         assert!(taken);
         let ops = control.ops();
         assert!(
@@ -2637,11 +2586,11 @@ mod tests {
         let mut elsewhere = watch_admitted("2");
         elsewhere.event = json!({"channel": "D1", "ts": "200.2", "thread_ts": "200.1"});
         elsewhere.channel = "D1".into();
-        assert!(!deliver_watch_reply(&control, &config(), &pool, &elsewhere).await);
+        assert!(!answers_the_notice(&control, &pool, &elsewhere).await);
         // A stranger's reply in the notice thread is not the owner's answer.
         let mut stranger = watch_admitted("2");
         stranger.user = "UOTHER".into();
-        assert!(!deliver_watch_reply(&control, &config(), &pool, &stranger).await);
+        assert!(!answers_the_notice(&control, &pool, &stranger).await);
         assert!(control.ops().is_empty());
     }
 
@@ -2650,7 +2599,7 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         post_watch_notice(&pool, "D1", "100.1", "pane-no-machine", None).await;
         let control = crate::agent_control::RecordingControl::default();
-        assert!(deliver_watch_reply(&control, &config(), &pool, &watch_admitted("2")).await);
+        assert!(answers_the_notice(&control, &pool, &watch_admitted("2")).await);
         assert!(
             control.ops().is_empty(),
             "nothing is sent to a pane the notice never named"
@@ -3405,12 +3354,6 @@ mod tests {
     }
 
     #[test]
-    fn redelivered_events_run_once() {
-        assert!(first_delivery("C9", "9.9"));
-        assert!(!first_delivery("C9", "9.9"));
-    }
-
-    #[test]
     fn every_thread_starts_with_the_turn_rules_and_a_leaked_handoff_is_dropped() {
         assert!(with_turn_rules(None).starts_with(TURN_RULES_MARKER));
         let persona = with_turn_rules(Some("You are wawabot."));
@@ -3639,15 +3582,6 @@ mod tests {
             json!({"type":"message","channel_type":"im","user":"UOWNER","channel":"D1","ts":"1.6","text":"yo"}),
         );
         assert!(admit(&c, &dm, "UBOT", false).is_none());
-    }
-
-    #[tokio::test]
-    async fn a_message_answered_before_a_restart_is_not_replayed() {
-        let pool = crate::storage::memory().await.unwrap();
-        assert!(first_delivery_persisted(&pool, "C1", "1.000001").await);
-        assert!(!first_delivery_persisted(&pool, "C1", "1.000001").await);
-        assert!(first_delivery_persisted(&pool, "C1", "1.000002").await);
-        assert!(first_delivery_persisted(&pool, "C2", "1.000001").await);
     }
 
     fn ack_turn(ts: &str) -> SessionTurn {

@@ -711,9 +711,20 @@ async fn slack_two_open_questions_select_nothing() {
     sqlx::query("UPDATE supervisor_questions SET question_message_ts = 'match.ts' WHERE question_id IN (?, ?)")
         .bind(&q1).bind(&q2).execute(&pool).await.unwrap();
 
-    let matched = referenced_question(&pool, &actor, &scope, "match.ts")
-        .await
-        .unwrap();
+    let matched = crate::chat::owner_turn::answered_question(
+        &pool,
+        &actor.principal,
+        &crate::supervisor::app_work::OwnerChannel {
+            channel_key: "slack:D8".into(),
+            adapter: ChannelProvider::Slack,
+            owner_authored: true,
+        },
+        &crate::chat::session::SessionKey::new("slack", None::<String>, "D8", None::<String>, "UOWNER"),
+        &actor.source_body,
+        Some("match.ts"),
+        Some("match.ts"),
+    )
+    .await;
     assert_eq!(
         matched, None,
         "when two open questions could match, nothing is selected"

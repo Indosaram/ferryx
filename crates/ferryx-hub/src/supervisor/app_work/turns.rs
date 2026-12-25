@@ -1,4 +1,5 @@
 use super::*;
+use crate::supervisor::execution_binding_of;
 
 /// How a turn's message answers an open question.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -286,18 +287,81 @@ pub(super) fn correction_text(model_text: &str, owner_words: &str) -> String {
     }
 }
 
+/// An open goal as its owner reads it back from any of his channels.
+#[derive(sqlx::FromRow, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OpenGoal {
+    goal_id: String,
+    title: String,
+    run_state: String,
+    state_detail: Option<String>,
+    revision: i64,
+}
+
+/// What a status call without a goal id answers: this turn's own outcomes and, when there are
+/// any, every goal of `owner` that is still open, whichever channel asked for it.
+pub(crate) async fn status_reply(
+    pool: &SqlitePool,
+    owner: &str,
+    outcomes: &[SubmitOutcome],
+) -> Result<Value, WorkToolRejection> {
+    let open: Vec<OpenGoal> = sqlx::query_as(
+        "SELECT g.goal_id, l.title, g.run_state, g.state_detail, g.revision
+           FROM supervisor_goals g JOIN lanes l ON l.key = g.lane_key
+          WHERE g.owner_principal = ? AND g.run_state NOT IN ('completed','cancelled')
+          ORDER BY g.created_at, g.goal_id",
+    )
+    .bind(owner)
+    .fetch_all(pool)
+    .await
+    .map_err(|error| WorkToolRejection::new("SUPERVISOR_STORE", &error.to_string()))?;
+    let mut reply = json!({ "outcomes": outcomes });
+    if !open.is_empty() {
+        reply["openGoals"] = json!(open);
+    }
+    Ok(reply)
+}
+
+/// The owner's whole message, besides the goal id, when he asks to stop that goal.
+const STOP_GOAL_PHRASES: [&str; 6] = [
+    "stop goal",
+    "cancel goal",
+    "stop the goal",
+    "cancel the goal",
+    "목표 중단",
+    "목표 취소",
+];
+
+/// Whether the owner's own words are a request to stop `goal_id` and nothing else; a message
+/// that says more is a correction.
+fn asks_to_stop(owner_text: &str, goal_id: &str) -> bool {
+    if !owner_text.contains(goal_id) {
+        return false;
+    }
+    let rest = owner_text.replace(goal_id, " ").to_lowercase();
+    let words: Vec<&str> = rest
+        .split(|c: char| c.is_whitespace() || c.is_ascii_punctuation())
+        .filter(|word| !word.is_empty())
+        .collect();
+    STOP_GOAL_PHRASES.contains(&words.join(" ").as_str())
+}
+
 /// The owner's follow-up to one open goal, for every conversation that has an authenticated
 /// actor (the app, a Telegram chat, a Slack thread): one owner goal correction through the
 /// request service ([`super::request`] `correct`) at the goal's current revision, with the
 /// actor's principal, adapter and channel binding. Its revision fence, supersede of unsent
 /// intents and claimed-send revoke are the request service's own; nothing here widens them. A
 /// goal of another owner is `NOT_FOUND`; a closed one is refused by the request service.
+///
+/// When the owner's message only asks to stop the goal ([`asks_to_stop`]) the goal is cancelled
+/// instead, and its live worker is stopped through `sessions`.
 pub(crate) async fn correct_for_actor(
     pool: &SqlitePool,
     runtime: &Arc<SupervisorRuntime>,
     actor: &ActorContext,
     goal_id: &str,
     text: &str,
+    sessions: Option<&SessionTools>,
 ) -> Result<Value, WorkToolRejection> {
     let goal = goal_of(pool, goal_id)
         .await
@@ -312,7 +376,16 @@ pub(crate) async fn correct_for_actor(
         memory: None,
         runtime: Arc::clone(runtime),
     };
-    let request_id: String = format!("correct:{}:{goal_id}", actor.source_message_id)
+    let stop = asks_to_stop(&actor.source_body, goal_id);
+    let (action, payload) = if stop {
+        ("cancel", json!({}))
+    } else {
+        (
+            "correct",
+            json!({ "text": correction_text(text, &actor.source_body) }),
+        )
+    };
+    let request_id: String = format!("{action}:{}:{goal_id}", actor.source_message_id)
         .chars()
         .filter(|c| !c.is_control())
         .take(256)
@@ -321,10 +394,35 @@ pub(crate) async fn correct_for_actor(
         "requestId": request_id.trim(),
         "goalId": goal.goal_id,
         "expectedRevision": goal.revision,
-        "action": "correct",
-        "payload": { "text": correction_text(text, &actor.source_body) },
+        "action": action,
+        "payload": payload,
     });
-    super::request::handle(pool, &context, envelope)
+    // Read before the cancel: the binding names the pane to stop.
+    let binding = match stop {
+        true => execution_binding_of(pool, goal_id)
+            .await
+            .map_err(|error| WorkToolRejection::new(error.code(), &error.to_string()))?,
+        false => None,
+    };
+    let mut receipt = super::request::handle(pool, &context, envelope)
         .await
-        .map_err(|failure| WorkToolRejection::new(&failure.code, &failure.message))
+        .map_err(|failure| WorkToolRejection::new(&failure.code, &failure.message))?;
+    // The request service has no agent control here, so it left a live worker to this call.
+    if receipt["workerStop"]["state"] == "not_available" {
+        let pane = binding.and_then(|b| Some((b.host_id, b.provider_session_id?)));
+        if let (Some(sessions), Some((host, session))) = (sessions, pane) {
+            let stopped = sessions
+                .execute(WorkToolCall::StopSession {
+                    session_ref: SessionRef::new(&host, &session),
+                })
+                .await;
+            receipt["workerStop"] = match stopped {
+                Ok(_) => json!({"state": "sent", "sessionId": session}),
+                Err(error) => {
+                    json!({"state": "failed", "sessionId": session, "detail": error.message})
+                }
+            };
+        }
+    }
+    Ok(receipt)
 }

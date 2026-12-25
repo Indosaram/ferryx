@@ -42,7 +42,7 @@ use crate::meta::mhc_supervisor::{
     SessionTools, WorkToolCall, WorkToolHandler, WorkToolRejection, WorkToolRequest,
 };
 use crate::supervisor::admission::{self, ActorContext, OwnerChoices, SubmitOutcome};
-use crate::supervisor::app_work::submit_from_call;
+use crate::supervisor::app_work::{submit_from_call, QuestionAnswer};
 use crate::supervisor::{goal_of, ChannelProvider, RunState, SupervisorGoal};
 
 mod ingress;
@@ -69,7 +69,7 @@ struct TurnActor {
     actor: ActorContext,
     generation: u64,
     record: TurnRecord,
-    reply_reference: Option<String>,
+    question: Option<QuestionAnswer>,
 }
 
 /// Registers the actor of one Slack turn for its conversation scope; dropped with the turn.

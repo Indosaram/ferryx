@@ -3,10 +3,16 @@
 //! its `_FILE` form or the bot's secrets file ([`crate::chat_gate::names_of`]).
 use serde_json::Value;
 
+use super::adapter::{split_text, Abilities, ChannelAdapter, LengthUnit};
 use super::approval::{parse_omon_approval, ApprovalClick};
+use super::intake::{intake, keep, Incoming, Intake};
+use super::reply::PostedMessage;
+use super::session::SessionKey;
+use super::slack::SlackSend;
 use super::router::Inbound;
 use crate::config::secret_from_env;
 use crate::error::{HubError, Result};
+use crate::supervisor::ChannelProvider;
 
 pub const PLATFORM: &str = "discord";
 pub const INTENT_GUILDS: u64 = 1;
@@ -19,7 +25,10 @@ pub const PAIRING_RATE_LIMIT_SECONDS: i64 = 600;
 pub const PAIRING_MAX_ATTEMPTS: i64 = 5;
 pub const PAIRING_LOCKOUT_SECONDS: i64 = 900;
 
+const ADAPTER: DiscordAdapter = DiscordAdapter;
+
 /// `GUILDS | GUILD_MESSAGES | DIRECT_MESSAGES | MESSAGE_CONTENT`, plus voice when asked.
+
 pub fn gateway_intents(voice_receive: bool) -> u64 {
     let base =
         INTENT_GUILDS | INTENT_GUILD_MESSAGES | INTENT_DIRECT_MESSAGES | INTENT_MESSAGE_CONTENT;
@@ -424,22 +433,22 @@ pub async fn apply_dispatch(
     let parsed = handle_dispatch(frame)?;
     match &parsed {
         DiscordDispatch::Inbound(inbound) => {
-            if let (Some(message_id), true) = (
-                inbound.reply_to_message_id.as_deref(),
-                !owner_id.trim().is_empty(),
-            ) {
-                if inbound.user_id == owner_id
-                    && super::notice_reply::deliver_watch_reply(
-                        control,
-                        pool,
-                        PLATFORM,
-                        &inbound.channel_id,
-                        message_id,
-                        &inbound.text,
-                    )
-                    .await
-                {
-                    return Ok(parsed);
+            let facts = super::discord_supervisor::MessageFacts::of(frame);
+            if let Some(message_id) = inbound.event_id.as_deref() {
+                let message = Incoming {
+                    chat: inbound.channel_id.clone(),
+                    message_id: message_id.to_owned(),
+                    sender: inbound.user_id.clone(),
+                    sender_is_bot: false,
+                    private: inbound.guild_id.is_none(),
+                    text: inbound.text.clone(),
+                    reply_to: inbound.reply_to_message_id.clone(),
+                    forwarded_from: facts.forwarded.then(|| "a Discord forward".to_owned()),
+                };
+                match intake(pool, Some(control), &ADAPTER, owner_id, &message).await {
+                    Intake::Duplicate | Intake::NoticeReply => return Ok(parsed),
+                    // Another author's message keeps the routing below.
+                    Intake::Ignored | Intake::Turn { .. } => {}
                 }
             }
             // The owner's message is the supervisor's: his DM,
@@ -449,7 +458,7 @@ pub async fn apply_dispatch(
             if !owner_id.trim().is_empty() && inbound.user_id == owner_id {
                 let message = super::discord_supervisor::OwnerMessage {
                     inbound,
-                    facts: super::discord_supervisor::MessageFacts::of(frame),
+                    facts,
                     profiles,
                     meta_session_id,
                     control,
@@ -462,6 +471,7 @@ pub async fn apply_dispatch(
                 )
                 .await;
                 if handled != super::discord_supervisor::Handled::Legacy {
+                    keep_taken(pool, inbound).await;
                     return Ok(parsed);
                 }
             }
@@ -472,6 +482,7 @@ pub async fn apply_dispatch(
             {
                 tracing::warn!(%error, "discord chat origin was not stored");
             }
+            keep_taken(pool, inbound).await;
         }
         DiscordDispatch::Approval(click) => {
             let op =
@@ -504,6 +515,13 @@ pub async fn apply_dispatch(
         DiscordDispatch::Ignore => {}
     }
     Ok(parsed)
+}
+
+/// The handled message is kept: a redelivery does not run it again.
+async fn keep_taken(pool: &sqlx::SqlitePool, inbound: &super::router::Inbound) {
+    if let Some(message_id) = inbound.event_id.as_deref() {
+        keep(pool, "discord", &inbound.channel_id, message_id).await;
+    }
 }
 
 fn command_values(data: &Value) -> Vec<&str> {
@@ -739,23 +757,8 @@ async fn answer_sessions(
 
 /// Posts `text` when the bot has a Discord token it may use. No token reports that nothing was
 /// sent.
-#[cfg(feature = "hub-discord")]
-pub async fn post_if_configured(session: &super::session::SessionKey, text: &str) -> Result<bool> {
-    Ok(post_if_configured_posted(session, text).await?.is_some())
-}
-
-/// [`post_if_configured`] that returns where the message landed: Discord answers a created
-/// message with its id, which is what a reply to it references. `None` when no token is
-/// configured.
-#[cfg(feature = "hub-discord")]
-pub async fn post_if_configured_posted(
-    session: &super::session::SessionKey,
-    text: &str,
-) -> Result<Option<super::reply::PostedMessage>> {
-    post_message(session, text, None).await
-}
-
-/// Posts one message into the session's channel, as a Discord reply to `reply_to` when given.
+/// Posts `text` into the session's channel in as many messages as Discord's limit needs, the
+/// first as a reply to `reply_to` when given. Returns the first message.
 #[cfg(feature = "hub-discord")]
 async fn post_message(
     session: &super::session::SessionKey,
@@ -777,10 +780,27 @@ async fn post_message(
     } else {
         session.channel_id.clone()
     };
+    let mut first = None;
+    for (index, part) in ADAPTER.split(text, false).iter().enumerate() {
+        let reply_to = reply_to.filter(|_| index == 0);
+        let posted = post_one(&client, &token, &channel, part, reply_to).await?;
+        first.get_or_insert(posted);
+    }
+    Ok(first)
+}
+
+#[cfg(feature = "hub-discord")]
+async fn post_one(
+    client: &reqwest::Client,
+    token: &str,
+    channel: &str,
+    text: &str,
+    reply_to: Option<&str>,
+) -> Result<super::reply::PostedMessage> {
     let delay = message_rate()
         .lock()
         .await
-        .reserve(&channel, std::time::Instant::now());
+        .reserve(channel, std::time::Instant::now());
     if !delay.is_zero() {
         tokio::time::sleep(delay).await;
     }
@@ -843,7 +863,10 @@ async fn post_message(
         .and_then(Value::as_str)
         .filter(|id| !id.trim().is_empty())
         .map(str::to_owned);
-    Ok(Some(super::reply::PostedMessage { channel, ts: id }))
+    Ok(super::reply::PostedMessage {
+        channel: channel.to_owned(),
+        ts: id,
+    })
 }
 
 /// The direct-message channel between the bot and `user_id`. Discord creates it on first ask and
@@ -877,20 +900,72 @@ async fn dm_channel(client: &reqwest::Client, token: &str, user_id: &str) -> Res
         .ok_or_else(|| HubError::message(format!("discord returned no DM channel for {user_id}")))
 }
 
-/// [`post_if_configured`] that names the posted message, so an owner alert remembers which
-/// Discord message carried it and a reply to that message can be routed back.
-pub async fn publish_posted(
-    session: &super::session::SessionKey,
-    text: &str,
-) -> Result<Option<super::reply::PostedMessage>> {
-    #[cfg(feature = "hub-discord")]
-    {
-        return post_if_configured_posted(session, text).await;
+/// Discord as a [`ChannelAdapter`].
+pub struct DiscordAdapter;
+
+#[async_trait::async_trait]
+impl ChannelAdapter for DiscordAdapter {
+    fn provider(&self) -> ChannelProvider {
+        ChannelProvider::Discord
     }
-    #[cfg(not(feature = "hub-discord"))]
-    {
-        let _ = (session, text);
-        Ok(None)
+
+    fn available(&self) -> bool {
+        cfg!(feature = "hub-discord")
+    }
+
+    fn abilities(&self) -> Abilities {
+        Abilities {
+            buttons: false,
+            max_text: 2000,
+            unit: LengthUnit::Chars,
+        }
+    }
+
+    /// A text whose tables, once drawn as images, leave it within the limit stays whole, so no
+    /// table is cut in two.
+    fn split(&self, text: &str, _card: bool) -> Vec<String> {
+        let abilities = self.abilities();
+        let (content, images) = crate::table_image::transform_markdown_tables(text);
+        if !images.is_empty() && content.chars().count() <= abilities.max_text {
+            return vec![text.to_owned()];
+        }
+        split_text(text, abilities.max_text, abilities.unit)
+    }
+
+    async fn send(&self, session: &SessionKey, text: &str) -> Result<Option<PostedMessage>> {
+        #[cfg(feature = "hub-discord")]
+        {
+            post_message(session, text, None).await
+        }
+        #[cfg(not(feature = "hub-discord"))]
+        {
+            let _ = (session, text);
+            Ok(None)
+        }
+    }
+
+    /// Discord has no outbound buttons here. A failed post stays retryable.
+    async fn send_part(&self, session: &SessionKey, part: &str, _buttons: Option<Value>) -> SlackSend {
+        match self.send(session, part).await {
+            Ok(Some(posted)) => SlackSend::Posted(posted),
+            Ok(None) => SlackSend::NotSent,
+            Err(error) => SlackSend::Rejected(error),
+        }
+    }
+
+    async fn reply(&self, channel: &str, message_id: &str, text: &str) -> Result<()> {
+        #[cfg(feature = "hub-discord")]
+        {
+            // A reply goes to the channel the notice was posted in; the empty user id keeps the
+            // DM lookup out of the way.
+            let session = SessionKey::new(PLATFORM, None::<String>, channel, None::<String>, "");
+            post_message(&session, text, Some(message_id)).await?;
+        }
+        #[cfg(not(feature = "hub-discord"))]
+        {
+            let _ = (channel, message_id, text);
+        }
+        Ok(())
     }
 }
 
@@ -939,43 +1014,12 @@ pub async fn react(channel: &str, message_id: &str, emoji: &str, add: bool) {
     }
 }
 
-/// Posts `text` as a Discord reply to `message_id` in `channel`.
-pub async fn reply(channel: &str, message_id: &str, text: &str) -> Result<bool> {
-    #[cfg(feature = "hub-discord")]
-    {
-        // A reply goes to the channel the notice was posted in; no guild and no member are
-        // involved in addressing it, and the empty user id keeps the DM lookup out of the way.
-        let session =
-            super::session::SessionKey::new("discord", None::<String>, channel, None::<String>, "");
-        return Ok(post_message(&session, text, Some(message_id))
-            .await?
-            .is_some());
-    }
-    #[cfg(not(feature = "hub-discord"))]
-    {
-        let _ = (channel, message_id, text);
-        Ok(false)
-    }
-}
-
 /// Posts one cron or lane delivery into a Discord channel.
 #[cfg(feature = "hub-discord")]
 pub async fn deliver(channel: &str, text: &str) -> Result<bool> {
     let session =
         super::session::SessionKey::new("discord", Some(channel), channel, None::<String>, "");
-    post_if_configured(&session, text).await
-}
-
-pub async fn publish(session: &super::session::SessionKey, text: &str) -> Result<bool> {
-    #[cfg(feature = "hub-discord")]
-    {
-        return post_if_configured(session, text).await;
-    }
-    #[cfg(not(feature = "hub-discord"))]
-    {
-        let _ = (session, text);
-        Ok(false)
-    }
+    Ok(ADAPTER.send(&session, text).await?.is_some())
 }
 
 #[cfg(feature = "hub-discord")]

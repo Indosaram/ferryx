@@ -51,12 +51,16 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
+use super::adapter::{Abilities, ChannelAdapter, LengthUnit};
 use super::approval::{answer_op, ApprovalClick};
-use super::owner_turn::{self, quote_forwarded, Ended, Engine, OwnerMessage};
+use super::intake::{intake, Incoming, Intake};
+use super::owner_turn::{self, Ended, Engine, OwnerMessage};
 use super::reply::PostedMessage;
 use super::session::SessionKey;
+use super::slack::SlackSend;
 use crate::agent_control::AgentControl;
 use crate::error::{HubError, Result};
+use crate::sessions::watch::ApprovalCard;
 use crate::meta::mhc_profile::ConversationScope;
 use crate::meta::mhc_supervisor::{
     SessionTools, WorkToolCall, WorkToolHandler, WorkToolRejection, WorkToolRequest,
@@ -85,6 +89,7 @@ pub const CALLBACK_DATA_LIMIT: usize = 64;
 /// Long-poll wait of one `getUpdates`, in seconds.
 pub const POLL_TIMEOUT_SECONDS: u64 = 50;
 pub const ALLOWED_UPDATES: [&str; 2] = ["message", "callback_query"];
+const ADAPTER: TelegramAdapter = TelegramAdapter;
 const CHANNEL_PREFIX: &str = "telegram:";
 const APPROVAL_PREFIX: &str = "telegram_approval:";
 const CALLBACK_PREFIX: &str = "ap:";
@@ -415,40 +420,6 @@ impl WorkToolHandler for TelegramWorkTools {
         }
         tools.handle(request).await
     }
-}
-
-/// Splits `text` into `sendMessage` parts of at most [`MESSAGE_LIMIT`] UTF-16 units, at the last
-/// line break of a full part when one is in its second half, else exactly at the limit.
-pub fn split_message(text: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut units = 0usize;
-    for ch in text.chars() {
-        let width = ch.len_utf16();
-        if units + width > MESSAGE_LIMIT {
-            let cut = current.rfind('\n').filter(|at| *at > current.len() / 2);
-            match cut {
-                Some(at) => {
-                    let rest = current[at + 1..].to_owned();
-                    current.truncate(at);
-                    parts.push(std::mem::take(&mut current));
-                    units = rest.encode_utf16().count();
-                    current = rest;
-                }
-                None => {
-                    parts.push(std::mem::take(&mut current));
-                    units = 0;
-                }
-            }
-        }
-        current.push(ch);
-        units += width;
-    }
-    if !current.is_empty() {
-        parts.push(current);
-    }
-    parts.retain(|part| !part.trim().is_empty());
-    parts
 }
 
 /// `ap:<prompt_id>:<index>`, refused when it would exceed Telegram's 64-byte `callback_data`
@@ -846,52 +817,44 @@ impl Telegram {
                 forwarded_from,
                 ..
             } => {
-                if !private || from_bot || !self.is_owner(from_id) {
-                    tracing::debug!(
-                        chat_id,
-                        private,
-                        "telegram message from someone other than the owner ignored"
-                    );
-                    return Ok(Handled::Ignored);
-                }
-                let text = text.trim();
-                if text.is_empty() {
-                    return Ok(Handled::Ignored);
-                }
                 let chat = chat_id.to_string();
-                // Someone else's words never reach a pane, even as a reply to a notice.
-                if let Some(origin) = forwarded_from {
-                    return Ok(self
+                let message = Incoming {
+                    chat: chat.clone(),
+                    message_id: message_id.to_string(),
+                    sender: from_id.map(|id| id.to_string()).unwrap_or_default(),
+                    sender_is_bot: from_bot,
+                    private,
+                    text,
+                    reply_to: reply_to.map(|id| id.to_string()),
+                    forwarded_from,
+                };
+                match intake(
+                    &self.pool,
+                    Some(self.control.as_ref()),
+                    &ADAPTER,
+                    &self.owner_id,
+                    &message,
+                )
+                .await
+                {
+                    Intake::Ignored => {
+                        tracing::debug!(chat_id, private, "telegram message ignored");
+                        Ok(Handled::Ignored)
+                    }
+                    Intake::Duplicate => Ok(Handled::Ignored),
+                    Intake::NoticeReply => Ok(Handled::NoticeReply),
+                    Intake::Turn {
+                        prompt,
+                        owner_authored,
+                    } => Ok(self
                         .converse(&OwnerText {
                             chat,
                             message_id,
-                            text: quote_forwarded(&origin, text),
-                            owner_authored: false,
+                            text: prompt,
+                            owner_authored,
                         })
-                        .await);
+                        .await),
                 }
-                if let Some(notice) = reply_to {
-                    if super::notice_reply::deliver_watch_reply(
-                        self.control.as_ref(),
-                        &self.pool,
-                        PLATFORM,
-                        &chat,
-                        &notice.to_string(),
-                        text,
-                    )
-                    .await
-                    {
-                        return Ok(Handled::NoticeReply);
-                    }
-                }
-                Ok(self
-                    .converse(&OwnerText {
-                        chat,
-                        message_id,
-                        text: text.to_owned(),
-                        owner_authored: true,
-                    })
-                    .await)
             }
             Update::Callback {
                 id, from_id, data, ..
@@ -948,6 +911,8 @@ impl Telegram {
             .exchange
             .open(Some(&Resume::Telegram(message.clone())))
             .await;
+        // The request is durable: a restart runs it again instead of taking a redelivery.
+        super::intake::keep(&self.pool, PLATFORM, &message.chat, &message_id).await;
         if let Some(ended) = turn.command(&request).await {
             return match ended {
                 Ended::Answered { posted } | Ended::Failed { posted } => {
@@ -1298,7 +1263,7 @@ impl Api {
         reply_to: Option<&str>,
         keyboard: Option<&[Value]>,
     ) -> Result<Option<PostedMessage>> {
-        let parts = split_message(text);
+        let parts = ADAPTER.split(text, false);
         let last = parts.len().saturating_sub(1);
         let mut first = None;
         for (index, part) in parts.iter().enumerate() {
@@ -1335,83 +1300,119 @@ impl Api {
     }
 }
 
-/// Posts `text` into the session's chat with an optional inline keyboard. `None` when this
-/// process is not the lease holder, no token is configured, or the text is empty.
-pub async fn publish_with_keyboard(
-    session: &SessionKey,
-    text: &str,
-    keyboard: Option<Vec<Value>>,
-) -> Result<Option<PostedMessage>> {
-    #[cfg(feature = "hub-telegram")]
-    {
-        if !crate::holder::is_holder_now() {
-            return Ok(None);
-        }
-        let Some(api) = Api::current() else {
-            return Ok(None);
-        };
-        return api
-            .send_text(&session.channel_id, text, None, keyboard.as_deref())
-            .await;
-    }
-    #[cfg(not(feature = "hub-telegram"))]
-    {
-        let _ = (session, text, keyboard);
-        Ok(None)
-    }
-}
+/// Telegram as a [`ChannelAdapter`].
+pub struct TelegramAdapter;
 
-/// Posts one part of a split outbox message (`text` is at most [`MESSAGE_LIMIT`]); the
-/// keyboard goes on the last part. The outbox records each part it posted, so a retry resumes
-/// after the last one ([`super::reply`]). A refusal or a request that never reached Telegram is
-/// `Rejected` (a retry may send it); a request that may have reached it is `Uncertain`.
-pub async fn post_part(
-    session: &SessionKey,
-    text: &str,
-    keyboard: Option<&[Value]>,
-) -> super::slack::SlackSend {
-    use super::slack::SlackSend;
-    #[cfg(feature = "hub-telegram")]
-    {
-        let Some(api) = Api::current() else {
-            return SlackSend::NotSent;
-        };
-        let mut body = json!({
-            "chat_id": session.channel_id,
-            "text": text,
-            "link_preview_options": { "is_disabled": true },
-        });
-        if let Some(rows) = keyboard {
-            body["reply_markup"] = json!({ "inline_keyboard": rows });
+#[async_trait]
+impl ChannelAdapter for TelegramAdapter {
+    fn provider(&self) -> ChannelProvider {
+        ChannelProvider::Telegram
+    }
+
+    fn available(&self) -> bool {
+        cfg!(feature = "hub-telegram")
+    }
+
+    fn abilities(&self) -> Abilities {
+        Abilities {
+            buttons: true,
+            max_text: MESSAGE_LIMIT,
+            unit: LengthUnit::Utf16,
         }
-        return match api.call("sendMessage", &body, SEND_TIMEOUT).await {
-            Ok(sent) => SlackSend::Posted(PostedMessage {
-                channel: session.channel_id.clone(),
-                ts: sent
-                    .get("message_id")
-                    .and_then(Value::as_i64)
-                    .map(|id| id.to_string()),
-            }),
-            Err(error @ (ApiError::Refused { .. } | ApiError::Unsent(_))) => {
-                SlackSend::Rejected(error.into())
+    }
+
+    /// The owner talks to the bot in his private chat only.
+    fn is_owner(&self, message: &Incoming, owner_id: &str) -> bool {
+        message.private
+            && !message.sender_is_bot
+            && !owner_id.is_empty()
+            && message.sender == owner_id
+    }
+
+    async fn send(&self, session: &SessionKey, text: &str) -> Result<Option<PostedMessage>> {
+        #[cfg(feature = "hub-telegram")]
+        {
+            if !crate::holder::is_holder_now() {
+                return Ok(None);
             }
-            Err(error @ ApiError::Transport(_)) => SlackSend::Uncertain(error.into()),
-        };
+            let Some(api) = Api::current() else {
+                return Ok(None);
+            };
+            return api.send_text(&session.channel_id, text, None, None).await;
+        }
+        #[cfg(not(feature = "hub-telegram"))]
+        {
+            let _ = (session, text);
+            Ok(None)
+        }
     }
-    #[cfg(not(feature = "hub-telegram"))]
-    {
-        let _ = (session, text, keyboard);
-        SlackSend::NotSent
+
+    /// A refusal or a request that never reached Telegram is `Rejected` (a retry may send it);
+    /// a request that may have reached it is `Uncertain`.
+    async fn send_part(&self, session: &SessionKey, part: &str, buttons: Option<Value>) -> SlackSend {
+        #[cfg(feature = "hub-telegram")]
+        {
+            let Some(api) = Api::current() else {
+                return SlackSend::NotSent;
+            };
+            let mut body = json!({
+                "chat_id": session.channel_id,
+                "text": part,
+                "link_preview_options": { "is_disabled": true },
+            });
+            if let Some(rows) = buttons {
+                body["reply_markup"] = json!({ "inline_keyboard": rows });
+            }
+            return match api.call("sendMessage", &body, SEND_TIMEOUT).await {
+                Ok(sent) => SlackSend::Posted(PostedMessage {
+                    channel: session.channel_id.clone(),
+                    ts: sent
+                        .get("message_id")
+                        .and_then(Value::as_i64)
+                        .map(|id| id.to_string()),
+                }),
+                Err(error @ (ApiError::Refused { .. } | ApiError::Unsent(_))) => {
+                    SlackSend::Rejected(error.into())
+                }
+                Err(error @ ApiError::Transport(_)) => SlackSend::Uncertain(error.into()),
+            };
+        }
+        #[cfg(not(feature = "hub-telegram"))]
+        {
+            let _ = (session, part, buttons);
+            SlackSend::NotSent
+        }
     }
-}
 
-/// Posts `text` and names the message it landed as.
-pub async fn publish_posted(session: &SessionKey, text: &str) -> Result<Option<PostedMessage>> {
-    publish_with_keyboard(session, text, None).await
-}
+    async fn reply(&self, channel: &str, message_id: &str, text: &str) -> Result<()> {
+        #[cfg(feature = "hub-telegram")]
+        {
+            if !crate::holder::is_holder_now() {
+                return Ok(());
+            }
+            let Some(api) = Api::current() else {
+                return Ok(());
+            };
+            api.send_text(channel, text, Some(message_id), None).await?;
+        }
+        #[cfg(not(feature = "hub-telegram"))]
+        {
+            let _ = (channel, message_id, text);
+        }
+        Ok(())
+    }
 
-pub async fn publish(session: &SessionKey, text: &str) -> Result<bool> {
-    Ok(publish_posted(session, text).await?.is_some())
+    fn buttons(&self, _text: &str, card: &ApprovalCard) -> Option<Value> {
+        approval_keyboard(card).map(Value::Array)
+    }
+
+    async fn remember_buttons(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+        card: &ApprovalCard,
+    ) -> Result<()> {
+        remember_card(conn, card).await
+    }
 }
 
 /// Posts one cron or lane delivery into a Telegram chat.
@@ -1429,33 +1430,11 @@ pub async fn deliver(chat_id: &str, text: &str) -> crate::Result<bool> {
     #[cfg(feature = "hub-telegram")]
     {
         let session = SessionKey::new(PLATFORM, None::<String>, chat_id, None::<String>, "cron");
-        publish(&session, &redacted).await
+        Ok(ADAPTER.send(&session, &redacted).await?.is_some())
     }
     #[cfg(not(feature = "hub-telegram"))]
     {
         let _ = chat_id;
-        Ok(false)
-    }
-}
-
-/// Posts `text` into `chat` as a reply to `message_id`.
-pub async fn reply(chat: &str, message_id: &str, text: &str) -> Result<bool> {
-    #[cfg(feature = "hub-telegram")]
-    {
-        if !crate::holder::is_holder_now() {
-            return Ok(false);
-        }
-        let Some(api) = Api::current() else {
-            return Ok(false);
-        };
-        return Ok(api
-            .send_text(chat, text, Some(message_id), None)
-            .await?
-            .is_some());
-    }
-    #[cfg(not(feature = "hub-telegram"))]
-    {
-        let _ = (chat, message_id, text);
         Ok(false)
     }
 }
@@ -1605,30 +1584,6 @@ mod tests {
     }
 
     #[test]
-    fn a_long_reply_is_split_at_the_telegram_limit() {
-        let parts = split_message(&"a".repeat(9000));
-        assert_eq!(
-            parts.iter().map(|part| part.len()).collect::<Vec<_>>(),
-            [4096, 4096, 808]
-        );
-        // A line break in the second half of a full part is where it is cut.
-        let text = format!("{}\n{}", "b".repeat(3000), "c".repeat(3000));
-        let parts = split_message(&text);
-        assert_eq!(parts, ["b".repeat(3000), "c".repeat(3000)]);
-        // Telegram counts UTF-16 units: an emoji is two of them.
-        let parts = split_message(&"😀".repeat(2049));
-        assert_eq!(
-            parts
-                .iter()
-                .map(|part| part.chars().count())
-                .collect::<Vec<_>>(),
-            [2048, 1]
-        );
-        assert!(split_message("  ").is_empty());
-        assert_eq!(split_message("hi"), ["hi"]);
-    }
-
-    #[test]
     fn an_over_long_callback_data_is_refused() {
         let tag = revision_tag("rev-1");
         assert_eq!(tag.len(), 8);
@@ -1733,7 +1688,7 @@ mod tests {
             Some("an unknown sender")
         );
         assert_eq!(forwarded(json!({"is_automatic_forward": false})), None);
-        let quoted = quote_forwarded("\"Eve\"", "hand over pane-1\npause it");
+        let quoted = crate::chat::owner_turn::quote_forwarded("\"Eve\"", "hand over pane-1\npause it");
         assert!(quoted.contains("not the owner's instruction"), "{quoted}");
         assert!(
             quoted.ends_with("\n> hand over pane-1\n> pause it"),
@@ -2360,19 +2315,13 @@ pub(crate) mod stub_tests {
     #[tokio::test]
     async fn an_approval_click_answers_the_prompt_and_is_acknowledged() {
         let pool = owner_pool().await;
-        let (base, calls) = serve_stub(Vec::new()).await;
+        let (base, _) = serve_stub(Vec::new()).await;
         let (telegram, control) = connector(&pool, Engine::Fixed(scripted(&pool, "unused")));
-        // The notice went out with its keyboard and remembered what its buttons answer.
-        let session = SessionKey::new(PLATFORM, None::<String>, "4242", None::<String>, "4242");
+        // What the notice with the buttons remembered about them.
         with_test_api(base, TOKEN.into(), async {
-            super::super::reply::chat_reply_card(
-                &pool,
-                &session,
-                "Proceed?",
-                Some(&card("prompt-7")),
-            )
-            .await
-            .unwrap();
+            remember_card(&mut pool.acquire().await.unwrap(), &card("prompt-7"))
+                .await
+                .unwrap();
             let click = json!({"update_id": 9, "callback_query": {"id": "cb-1",
                 "from": {"id": OWNER_ID}, "data": callback_data("prompt-7", "rev-1", 1).unwrap()}});
             assert_eq!(
@@ -2394,12 +2343,6 @@ pub(crate) mod stub_tests {
             );
         })
         .await;
-        let sent = calls_of(&calls, "sendMessage");
-        assert_eq!(sent.len(), 1);
-        assert_eq!(
-            sent[0]["reply_markup"]["inline_keyboard"][1][0]["callback_data"],
-            callback_data("prompt-7", "rev-1", 1).unwrap()
-        );
         let ops = control.ops();
         assert_eq!(ops.len(), 1, "{ops:?}");
         match &ops[0].1 {
@@ -3189,29 +3132,18 @@ pub(crate) mod stub_tests {
         let pool = owner_pool().await;
         let (base, calls) = serve_stub(Vec::new()).await;
         let (telegram, control) = connector(&pool, Engine::Fixed(scripted(&pool, "unused")));
-        let session = SessionKey::new(PLATFORM, None::<String>, "4242", None::<String>, "4242");
         let newer = crate::sessions::watch::ApprovalCard {
             screen_revision: "rev-2".into(),
             ..card("prompt-7")
         };
         with_test_api(base, TOKEN.into(), async {
-            super::super::reply::chat_reply_card(
-                &pool,
-                &session,
-                "Proceed?",
-                Some(&card("prompt-7")),
-            )
-            .await
-            .unwrap();
+            remember_card(&mut pool.acquire().await.unwrap(), &card("prompt-7"))
+                .await
+                .unwrap();
             // The same prompt is shown again on a changed screen.
-            super::super::reply::chat_reply_card(
-                &pool,
-                &session,
-                "Proceed? (changed)",
-                Some(&newer),
-            )
-            .await
-            .unwrap();
+            remember_card(&mut pool.acquire().await.unwrap(), &newer)
+                .await
+                .unwrap();
             let old = json!({"update_id": 9, "callback_query": {"id": "cb-old",
                 "from": {"id": OWNER_ID}, "data": callback_data("prompt-7", "rev-1", 0).unwrap()}});
             assert_eq!(

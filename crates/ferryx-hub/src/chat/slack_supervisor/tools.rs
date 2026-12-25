@@ -99,38 +99,25 @@ impl WorkToolHandler for SlackWorkTools {
                 "no authenticated owner message is in flight for this conversation turn",
             ));
         };
-        if let Some(reference) = reply_reference_for(&request.scope, turn) {
-            match referenced_question(&self.pool, &actor, &request.scope, &reference).await {
-                Ok(Some((question_id, answer, explicitly))) => {
-                    match self
-                        .answer_question(&actor, &question_id, &answer, request.engine_corrects)
-                        .await
-                    {
-                        Ok(outcome) => {
-                            update_record(&request.scope, turn, |record| {
-                                record.outcomes.push(outcome.clone());
-                            });
-                            return serde_json::to_value(&outcome).map_err(|error| {
-                                WorkToolRejection::new(
-                                    "SUPERVISOR_WORK_INVALID",
-                                    &error.to_string(),
-                                )
-                            });
-                        }
-                        // A thread message that names no option is not an answer: it goes on
-                        // as the request it is.
-                        Err(rejection)
-                            if !explicitly && rejection.code == "SUPERVISOR_QUESTION_INVALID" => {}
-                        Err(rejection) => {
-                            let code = rejection.code.clone();
-                            update_record(&request.scope, turn, |record| {
-                                record.rejected.push(code);
-                            });
-                            return Err(rejection);
-                        }
-                    }
+        if let Some(question) = question_for(&request.scope, turn) {
+            let answer = actor.source_body.trim();
+            match self
+                .answer_question(&actor, question.id(), answer, request.engine_corrects)
+                .await
+            {
+                Ok(outcome) => {
+                    update_record(&request.scope, turn, |record| {
+                        record.outcomes.push(outcome.clone());
+                    });
+                    return serde_json::to_value(&outcome).map_err(|error| {
+                        WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
+                    });
                 }
-                Ok(None) => {}
+                // A thread message that names no option is not an answer: it goes on as the
+                // request it is.
+                Err(rejection)
+                    if matches!(question, QuestionAnswer::Bare(_))
+                        && rejection.code == "SUPERVISOR_QUESTION_INVALID" => {}
                 Err(rejection) => {
                     let code = rejection.code.clone();
                     update_record(&request.scope, turn, |record| {
@@ -475,7 +462,14 @@ impl WorkToolHandler for SlackWorkTools {
                 update_record(&request.scope, turn, |record| {
                     outcomes = record.outcomes.clone()
                 });
-                Ok(json!({ "outcomes": outcomes }))
+                let reply =
+                    crate::supervisor::app_work::status_reply(&self.pool, &actor.principal, &outcomes)
+                        .await?;
+                // A listed goal is a reading of earlier work, like a status by id.
+                if reply.get("openGoals").is_some() {
+                    update_record(&request.scope, turn, |record| record.status_used = true);
+                }
+                Ok(reply)
             }
             WorkToolCall::Status {
                 goal_id: Some(goal_id),
@@ -505,6 +499,7 @@ impl WorkToolHandler for SlackWorkTools {
                     &actor,
                     &goal_id,
                     &text,
+                    self.sessions.as_deref(),
                 )
                 .await
                 {
@@ -521,7 +516,12 @@ impl WorkToolHandler for SlackWorkTools {
                     .and_then(Value::as_i64)
                     .unwrap_or_default();
                 update_record(&request.scope, turn, |record| {
-                    record.corrected.push((goal_id.clone(), revision));
+                    if corrected["action"] == "cancel" {
+                        record.status_used = true;
+                        record.picked.push(format!("Stopped goal {goal_id}."));
+                    } else {
+                        record.corrected.push((goal_id.clone(), revision));
+                    }
                 });
                 Ok(corrected)
             }

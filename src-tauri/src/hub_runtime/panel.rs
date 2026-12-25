@@ -102,7 +102,8 @@ pub(super) async fn snapshot_setup_unless_standby(pool: &ferryx_hub::goals::Sqli
 /// The snapshot's `hub` object: `base` plus the supervisor lease fields (camelCase), among
 /// them `holderPaired`, and next to it `holderPairing` (`"paired"`, `"not paired to holder"`
 /// or `"no holder"`), and `memorySync` (`memory_sync::snapshot`: the sync status, among it a
-/// holder without `supervisorMemorySyncV1`, and this store's sync peers).
+/// holder without `supervisorMemorySyncV1`, and this store's sync peers), and `messengers`
+/// ([`ferryx_hub::control::messengers`]).
 pub(super) fn snapshot_hub(
     mut base: Value,
     lease: &ferryx_hub::control::LiveLease,
@@ -112,6 +113,7 @@ pub(super) fn snapshot_hub(
         (base.as_object_mut(), serde_json::to_value(lease))
     {
         hub.extend(fields);
+        hub.insert("messengers".into(), ferryx_hub::control::messengers());
         hub.insert("memorySync".into(), memory_sync);
         hub.insert("holderPairing".into(), json!(holder_pairing_state()));
         if let Some(reason) = holder_pairing_reason() {

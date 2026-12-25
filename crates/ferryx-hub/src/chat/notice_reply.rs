@@ -121,20 +121,12 @@ fn click_failure_reply(message: &str) -> String {
 /// Posts one reply where the owner wrote it: in the notice's thread on Slack, and as a reply to
 /// the notice's own message on Discord and Telegram.
 async fn post_reply(platform: &str, channel: &str, message_id: &str, text: &str) {
-    if platform.eq_ignore_ascii_case(super::telegram::PLATFORM) {
-        if let Err(error) = super::telegram::reply(channel, message_id, text).await {
-            tracing::warn!(%error, "telegram notice reply was not posted");
-        }
+    let Some(adapter) = super::adapter::adapter_for(platform) else {
+        tracing::warn!(platform, "no messenger can post a notice reply here");
         return;
-    }
-    if platform.eq_ignore_ascii_case("discord") {
-        if let Err(error) = super::discord::reply(channel, message_id, text).await {
-            tracing::warn!(%error, "discord notice reply was not posted");
-        }
-        return;
-    }
-    if let Err(error) = super::slack::deliver_omo(channel, Some(message_id), text).await {
-        tracing::warn!(%error, "slack notice reply was not posted");
+    };
+    if let Err(error) = adapter.reply(channel, message_id, text).await {
+        tracing::warn!(%error, platform, "notice reply was not posted");
     }
 }
 

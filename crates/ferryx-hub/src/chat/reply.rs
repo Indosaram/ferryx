@@ -33,12 +33,11 @@ pub async fn chat_reply(
         platforms.send(session, text).await?;
     }
     let id = enqueue(&mut *pool.acquire().await?, session, text, false).await?;
-    if session
-        .platform
-        .eq_ignore_ascii_case(super::telegram::PLATFORM)
-        && !has_test_transport()
+    if !has_test_transport()
+        && super::adapter::adapter_for(&session.platform)
+            .is_some_and(|adapter| adapter.posts_in_parts())
     {
-        deliver_telegram(pool, id, session, text).await;
+        post_queued(pool, id, session).await;
         return Ok(id);
     }
     if publish(session, text).await? {
@@ -222,60 +221,6 @@ async fn note_failed_post(
     Ok(())
 }
 
-/// Posts a stored Telegram row through the claimed, part-by-part path, so a part that fails
-/// is resumed by the Telegram outbox drain instead of the whole text being sent again. A
-/// failure leaves the row queued.
-async fn deliver_telegram(pool: &SqlitePool, id: i64, session: &SessionKey, text: &str) {
-    if let Err(error) = deliver_stored_posted(pool, id, &session.storage_key(), text).await {
-        tracing::warn!(%error, outbox_id = id, "telegram message was not posted; the outbox drain retries it");
-    }
-}
-
-/// An owner notice. On Slack a detected prompt is posted as answer buttons under the text;
-/// the stored outbox row is the text alone, so a later flush never replays a stale card.
-pub async fn chat_reply_card(
-    pool: &SqlitePool,
-    session: &SessionKey,
-    text: &str,
-    approval: Option<&crate::sessions::watch::ApprovalCard>,
-) -> Result<i64> {
-    let Some(card) = approval else {
-        return chat_reply(pool, session, text, None).await;
-    };
-    let id = enqueue(&mut *pool.acquire().await?, session, text, false).await?;
-    if session
-        .platform
-        .eq_ignore_ascii_case(super::telegram::PLATFORM)
-        && !has_test_transport()
-    {
-        // The keyboard names only the prompt, the option and the screen revision; the click
-        // finds the pane from what is remembered here. The rows stay with the outbox row, so
-        // a retry (by part, see `post_slack_chunks`) still carries them.
-        if let Some(keyboard) = super::telegram::approval_keyboard(card) {
-            sqlx::query("UPDATE chat_outbox SET blocks_json = ? WHERE id = ?")
-                .bind(serde_json::Value::Array(keyboard).to_string())
-                .bind(id)
-                .execute(pool)
-                .await?;
-            let mut conn = pool.acquire().await?;
-            super::telegram::remember_card(&mut conn, card).await?;
-        }
-        deliver_telegram(pool, id, session, text).await;
-        return Ok(id);
-    }
-    let posted = if !crate::holder::is_holder_now() {
-        false
-    } else if session.platform.eq_ignore_ascii_case("slack") {
-        super::slack::publish_card(session, text, card).await?
-    } else {
-        publish(session, text).await?
-    };
-    if posted {
-        mark_delivered(pool, id).await?;
-    }
-    Ok(id)
-}
-
 /// Where a posted message landed: the channel the platform reports and the message id
 /// (Slack `ts`) when it returned one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -288,18 +233,10 @@ pub struct PostedMessage {
 /// reports, so an owner alert can remember which message carried it and a reply to that message
 /// can be routed back to the pane.
 async fn publish_posted(session: &SessionKey, text: &str) -> Result<Option<PostedMessage>> {
-    if session.platform.eq_ignore_ascii_case("slack") && !has_test_transport() {
-        return super::slack::publish_posted(session, text).await;
-    }
-    if session.platform.eq_ignore_ascii_case("discord") && !has_test_transport() {
-        return super::discord::publish_posted(session, text).await;
-    }
-    if session
-        .platform
-        .eq_ignore_ascii_case(super::telegram::PLATFORM)
-        && !has_test_transport()
+    if let Some(adapter) =
+        super::adapter::adapter_for(&session.platform).filter(|_| !has_test_transport())
     {
-        return super::telegram::publish_posted(session, text).await;
+        return adapter.send(session, text).await;
     }
     Ok(publish(session, text).await?.then(|| PostedMessage {
         channel: session.channel_id.clone(),
@@ -321,19 +258,9 @@ async fn publish(session: &SessionKey, text: &str) -> Result<bool> {
         transport.send(session, text).await?;
         return Ok(true);
     }
-    if session.platform.eq_ignore_ascii_case("slack") {
-        return super::slack::publish(session, text).await;
+    if let Some(adapter) = super::adapter::adapter_for(&session.platform) {
+        return Ok(adapter.send(session, text).await?.is_some());
     }
-    if session.platform.eq_ignore_ascii_case("discord") {
-        return super::discord::publish(session, text).await;
-    }
-    if session
-        .platform
-        .eq_ignore_ascii_case(super::telegram::PLATFORM)
-    {
-        return super::telegram::publish(session, text).await;
-    }
-    let _ = text;
     Ok(false)
 }
 
@@ -499,17 +426,30 @@ async fn post_claimed(
     session: &SessionKey,
     claim: &str,
 ) -> Result<Option<PostedMessage>> {
-    let chunked = session.platform.eq_ignore_ascii_case("slack")
-        || session
-            .platform
-            .eq_ignore_ascii_case(super::telegram::PLATFORM);
-    if chunked && !has_test_transport() {
-        return post_slack_chunks(pool, id, session, claim).await;
+    if let Some(adapter) = outbox_adapter(&session.platform) {
+        return post_parts(pool, id, session, claim, adapter).await;
     }
     let Some(text) = crate::report_gate::prepare_delivery(pool, id).await? else {
         return Ok(None);
     };
     publish_posted(session, &text).await
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// A stand-in messenger that takes the parts posted to its platform by this task.
+    pub(super) static STAND_IN: &'static dyn super::adapter::ChannelAdapter;
+}
+
+/// The adapter that posts a claimed row of `platform` part by part.
+fn outbox_adapter(platform: &str) -> Option<&'static dyn super::adapter::ChannelAdapter> {
+    #[cfg(test)]
+    if let Ok(stand_in) = STAND_IN.try_with(|adapter| *adapter) {
+        if stand_in.provider().as_str() == platform {
+            return Some(stand_in);
+        }
+    }
+    super::adapter::adapter_for(platform).filter(|_| !has_test_transport())
 }
 
 type ChunkRow = (
@@ -525,21 +465,19 @@ fn decode<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {
     serde_json::from_str(raw).map_err(|error| crate::HubError::message(error.to_string()))
 }
 
-/// Posts a claimed Slack or Telegram row chunk by chunk with durable progress (see
+/// Posts a claimed row part by part with durable progress (see
 /// [`deliver_stored_posted`]), so a retry resumes after the last chunk posted. On Slack the
 /// first chunk carries the row's blocks; on Telegram the row's `blocks_json` holds inline
 /// keyboard rows, which go on the last part. The first chunk is the message the row's receipt
 /// names.
-async fn post_slack_chunks(
+async fn post_parts(
     pool: &SqlitePool,
     id: i64,
     session: &SessionKey,
     claim: &str,
+    adapter: &dyn super::adapter::ChannelAdapter,
 ) -> Result<Option<PostedMessage>> {
     use super::slack::SlackSend;
-    let telegram = session
-        .platform
-        .eq_ignore_ascii_case(super::telegram::PLATFORM);
     let (_, stored, done, blocks, channel, ts): ChunkRow = sqlx::query_as(
         "SELECT text, send_chunks_json, send_chunks_done, blocks_json, posted_channel, posted_ts
            FROM chat_outbox WHERE id = ?",
@@ -557,13 +495,7 @@ async fn post_slack_chunks(
             };
             // The chunks are stored and replayed as is, so they are cut from the masked text.
             let text = crate::outbound_redact::redact(&text);
-            let mut chunks = if telegram {
-                super::telegram::split_message(&text)
-            } else if blocks.is_some() {
-                vec![text.clone()]
-            } else {
-                super::slack::outbox_chunks(&text)
-            };
+            let mut chunks = adapter.split(&text, blocks.is_some());
             if chunks.is_empty() {
                 chunks.push(text);
             }
@@ -617,16 +549,9 @@ async fn post_slack_chunks(
                 "outbox send claim was lost before posting",
             ));
         }
-        let sent = if telegram {
-            let keyboard = blocks
-                .as_ref()
-                .and_then(serde_json::Value::as_array)
-                .filter(|rows| !rows.is_empty() && index + 1 == chunks.len());
-            super::telegram::post_part(session, chunk, keyboard.map(Vec::as_slice)).await
-        } else {
-            let card = if index == 0 { blocks.clone() } else { None };
-            super::slack::post_chunk(session, chunk, card).await
-        };
+        // A card's buttons go under the last part.
+        let card = blocks.clone().filter(|_| index + 1 == chunks.len());
+        let sent = adapter.send_part(session, chunk, card).await;
         match sent {
             SlackSend::Posted(receipt) => {
                 record_chunk(pool, id, claim, index as i64, &receipt).await?;
@@ -671,45 +596,9 @@ async fn post_slack_chunks(
         uncertain_chunk(pool, id, "completion fence lost").await?;
         return Err(crate::HubError::message("outbox completion fence lost"));
     }
-    if recorded == 1 && !telegram {
-        let text: String = sqlx::query_scalar("SELECT text FROM chat_outbox WHERE id = ?")
-            .bind(id)
-            .fetch_one(pool)
-            .await?;
-        super::slack::finish_outbox_post(session, &text, blocks.is_none()).await;
-        // The supervisor's own turn replies are already in its conversation; only what the hub
-        // posted on its own (notices, alerts, reports) is mirrored back as context. The row is
-        // already posted, so a failure here only skips the mirror.
-        let turn_reply: Result<bool> = sqlx::query_scalar(
-            "SELECT direct OR EXISTS(SELECT 1 FROM report_delivery_parts p
-                WHERE p.outbox_id = chat_outbox.id
-                  AND json_extract(p.report_json, '$.source') IN ('slack_turn', 'kibitzer'))
-               FROM chat_outbox WHERE id = ?",
-        )
-        .bind(id)
-        .fetch_one(pool)
-        .await
-        .map_err(Into::into);
-        let mirrored = match turn_reply {
-            Ok(true) => Ok(false),
-            Ok(false) => {
-                crate::mirror::mirror_hub_delivery(
-                    pool,
-                    &session.platform,
-                    &posted.channel,
-                    session.thread_id.as_deref(),
-                    (!session.user_id.is_empty()).then_some(session.user_id.as_str()),
-                    &text,
-                    "hub:outbox",
-                )
-                .await
-            }
-            Err(error) => Err(error),
-        };
-        if let Err(error) = mirrored {
-            tracing::warn!(%error, outbox_id = id, channel = %posted.channel, "hub outbox delivery was not mirrored to session");
-        }
-    }
+    adapter
+        .delivered(pool, id, session, &posted, blocks.is_none())
+        .await;
     Ok(Some(posted))
 }
 
@@ -1636,7 +1525,13 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        assert!(post_slack_chunks(&pool, id, &session, &claim)
+        assert!(post_parts(
+            &pool,
+            id,
+            &session,
+            &claim,
+            super::super::adapter::adapter_for("slack").unwrap(),
+        )
             .await
             .is_err());
         let state: (bool, bool, i64) = sqlx::query_as(

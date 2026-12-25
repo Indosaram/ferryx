@@ -334,28 +334,19 @@ impl Hub {
     ) -> Result<()> {
         use crate::storage::WriteTx;
         let report = notice_report(notice);
-        let text = format!("{}\n{}", report.body, notice.text);
+        let mut text = format!("{}\n{}", report.body, notice.text);
         let mut tx = self.pool.begin_write().await?;
-        // Approval buttons are Slack Block Kit JSON on Slack and an inline keyboard on Telegram
-        // (its rows stored where the blocks go); another platform posts the notice as text and
-        // its options are still answerable from the pane.
-        let blocks = match notice.approval.as_ref() {
-            Some(card) if session.platform.eq_ignore_ascii_case("slack") => {
-                crate::chat::slack::approval_blocks(&text, card)
+        // The messenger's answer buttons (stored where the blocks go), or, without buttons, the
+        // options numbered in the notice text.
+        let adapter = crate::chat::adapter::adapter_for(&session.platform);
+        let mut blocks = None;
+        if let (Some(adapter), Some(card)) = (adapter, notice.approval.as_ref()) {
+            text = adapter.notice_text(&text, card);
+            blocks = adapter.buttons(&text, card);
+            if blocks.is_some() {
+                adapter.remember_buttons(&mut tx, card).await?;
             }
-            Some(card)
-                if session
-                    .platform
-                    .eq_ignore_ascii_case(crate::chat::telegram::PLATFORM) =>
-            {
-                let keyboard = crate::chat::telegram::approval_keyboard(card);
-                if keyboard.is_some() {
-                    crate::chat::telegram::remember_card(&mut tx, card).await?;
-                }
-                keyboard.map(serde_json::Value::Array)
-            }
-            _ => None,
-        };
+        }
         let (_, id) = match blocks.as_ref().and_then(serde_json::Value::as_array) {
             Some(blocks) => {
                 crate::report_gate::queue_card_in(

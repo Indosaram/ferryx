@@ -674,7 +674,15 @@ impl WorkToolHandler for AppWorkTools {
                 // Only the owner's own live turn corrects: a hub event or a forwarded message
                 // was refused above.
                 let actor = turn_actor(turns, &self.channel, &owner, turn).ok_or_else(no_turn)?;
-                correct_for_actor(&self.pool, &self.runtime, &actor, &goal_id, &text).await
+                correct_for_actor(
+                    &self.pool,
+                    &self.runtime,
+                    &actor,
+                    &goal_id,
+                    &text,
+                    self.sessions.as_deref(),
+                )
+                .await
             }
             WorkToolCall::Secretary(call) => {
                 // The owner's own live turn only: a hub event or a forwarded message was refused
@@ -688,17 +696,18 @@ impl WorkToolHandler for AppWorkTools {
                 crate::owner_directives::apply_work_directive(&self.pool, &text, effect).await
             }
             WorkToolCall::Status { goal_id: None } => {
-                // This turn's own outcomes: not a statement about earlier work.
-                let outcomes: Vec<SubmitOutcome> = match turn {
-                    None => Vec::new(),
-                    Some(token) => turns
-                        .lock()
-                        .live
-                        .get(&token)
-                        .map(|live| live.outcomes.clone())
-                        .ok_or_else(no_turn)?,
+                // The outcomes are this turn's own; the open goals are the owner's, so only a
+                // live turn lists them.
+                let Some(token) = turn else {
+                    return Ok(json!({ "outcomes": [] }));
                 };
-                Ok(json!({ "outcomes": outcomes }))
+                let outcomes = turns
+                    .lock()
+                    .live
+                    .get(&token)
+                    .map(|live| live.outcomes.clone())
+                    .ok_or_else(no_turn)?;
+                status_reply(&self.pool, &owner, &outcomes).await
             }
             WorkToolCall::Status {
                 goal_id: Some(goal_id),

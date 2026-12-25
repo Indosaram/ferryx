@@ -185,6 +185,7 @@ async fn a_telegram_question_is_the_chats_and_is_answered_there() {
                 &crate::chat::telegram::Telegram::session(chat),
                 &text,
                 None,
+                None,
             )
             .await
         }
@@ -421,4 +422,84 @@ async fn a_submit_without_checks_is_refused_and_admits_nothing() {
 
     assert_eq!(refused.code, SUPERVISOR_CHECK_INVALID);
     assert_eq!(goals(&pool).await, 0);
+}
+
+/// A goal belongs to its owner, not to the channel he asked on.
+#[tokio::test]
+async fn a_goal_of_one_channel_is_listed_read_corrected_and_stopped_from_another() {
+    let pool = owner_pool().await;
+    let app_tools = AppWorkTools::new(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+    );
+    let first = AppTurnGuard::begin(
+        crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+        "req-cross-1",
+        WORK,
+    );
+    let submitted = app_tools
+        .handle(app(Some(first.token()), submit()))
+        .await
+        .unwrap();
+    drop(first);
+    let goal_id = submitted["receipt"]["goal_id"].as_str().unwrap().to_owned();
+
+    let channel = crate::chat::telegram::owner_channel("4242");
+    let tools = AppWorkTools::on(
+        pool.clone(),
+        crate::supervisor::SupervisorRuntime::of_test_thread(),
+        channel.clone(),
+    );
+    let call = |message: String, call: WorkToolCall| {
+        let (tools, channel) = (&tools, channel.clone());
+        async move {
+            let turn = AppTurnGuard::begin_on(
+                crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
+                channel.clone(),
+                &uuid::Uuid::new_v4().to_string(),
+                &message,
+            );
+            tools
+                .handle(request(channel.scope(), Some(turn.token()), call))
+                .await
+                .unwrap()
+        }
+    };
+    let listed = call("what is open?".into(), WorkToolCall::Status { goal_id: None }).await;
+    assert_eq!(listed["openGoals"][0]["goalId"], goal_id.as_str(), "{listed}");
+    let status = WorkToolCall::Status {
+        goal_id: Some(goal_id.clone()),
+    };
+    let read = call("how is it?".into(), status.clone()).await;
+    assert_eq!(read["goal_id"], goal_id.as_str(), "{read}");
+    let corrected = call(
+        "also write DONE".into(),
+        correct(&goal_id, "also write DONE"),
+    )
+    .await;
+    assert_eq!(corrected["action"], "correct", "{corrected}");
+
+    let stranger = APP_TURNS.actor("desktop:stranger", "req-x", &format!("stop goal {goal_id}"));
+    let refused = correct_for_actor(
+        &pool,
+        &crate::supervisor::SupervisorRuntime::of_test_thread(),
+        &stranger,
+        &goal_id,
+        "stop",
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, "NOT_FOUND");
+    let others = status_reply(&pool, "desktop:stranger", &[]).await.unwrap();
+    assert!(others.get("openGoals").is_none(), "{others}");
+
+    let stopped = call(
+        format!("stop goal {goal_id}"),
+        correct(&goal_id, "stop"),
+    )
+    .await;
+    assert_eq!(stopped["action"], "cancel", "{stopped}");
+    let listed = call("what is open?".into(), WorkToolCall::Status { goal_id: None }).await;
+    assert!(listed.get("openGoals").is_none(), "{listed}");
 }

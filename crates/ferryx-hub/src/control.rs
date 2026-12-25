@@ -580,6 +580,21 @@ pub async fn unmapped_hosts(pool: &sqlx::SqlitePool) -> Vec<String> {
     hosts.into_iter().collect()
 }
 
+/// The messengers this build can use, as hub status and the app's panel list them:
+/// `[{"id", "buttons", "maxText"}]`.
+pub fn messengers() -> Value {
+    crate::chat::adapter::available()
+        .map(|adapter| {
+            let abilities = adapter.abilities();
+            json!({
+                "id": adapter.provider().as_str(),
+                "buttons": abilities.buttons,
+                "maxText": abilities.max_text,
+            })
+        })
+        .collect()
+}
+
 /// The `status` reply. Counts and states only: no tokens, message text, or watcher stderr.
 /// `healthy` is false when the hub is stopped, HTTP is not bound, a configured Slack app has
 /// no open socket, an inbox watcher's last run failed, or cron jobs from before machine pinning
@@ -833,6 +848,7 @@ pub async fn status_report_with(
             "last_error": live.slack.as_ref().and_then(|slack| slack.last_error.clone()),
         },
         "discord": {"configured": live.discord_configured},
+        "messengers": messengers(),
         "telegram": {
             "configured": live.telegram_configured,
             "owner": live.telegram_owner,

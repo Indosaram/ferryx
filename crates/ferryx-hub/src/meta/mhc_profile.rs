@@ -137,8 +137,10 @@ addresses, and one saying \"이 세션 계속\" or \"resume this session\" resum
 
 ## Reading work back
 
-`supervisor_work_status` reports the admitted work of this conversation. Pass the `goal_id` of an
-earlier receipt to read one goal instead.
+`supervisor_work_status` reports the admitted work of this conversation and, as `openGoals`, every
+goal the owner still has open, whichever channel he asked on. Pass a `goal_id` to read one goal.
+An owner message that only says \"stop goal <goal id>\" stops it: pass that goal id to
+`supervisor_correct_work` and the hub cancels the goal.
 
 ## Hub events
 
