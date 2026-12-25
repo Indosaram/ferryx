@@ -141,10 +141,16 @@ pub async fn try_handle(
     let _turn = lock.lock().await;
     request.started().await;
     persist_session(pool, &admitted.key).await;
-    if !request.resumed() {
-        if let Err(error) = super::transcript::record(pool, &storage_key, "user", prepared).await {
-            tracing::warn!(%error, "supervisor slack message was not stored");
-        }
+    if let Err(error) = super::transcript::record_owner_message(
+        pool,
+        &storage_key,
+        super::slack_turn::PLATFORM,
+        &routed.source_message_id,
+        prepared,
+    )
+    .await
+    {
+        tracing::warn!(%error, "supervisor slack message was not stored");
     }
     let actor = ActorContext {
         principal: routed.principal.clone(),
@@ -575,10 +581,16 @@ pub(crate) async fn run_dashboard(
     .await;
     let lock = super::slack_turn::session_lock(&storage_key);
     let _turn = lock.lock().await;
-    if !request.resumed() {
-        if let Err(error) = super::transcript::record(pool, &storage_key, "user", text).await {
-            tracing::warn!(%error, "dashboard owner message was not stored");
-        }
+    if let Err(error) = super::transcript::record_owner_message(
+        pool,
+        &storage_key,
+        ChannelProvider::Desktop.as_str(),
+        request_id,
+        text,
+    )
+    .await
+    {
+        tracing::warn!(%error, "dashboard owner message was not stored");
     }
     let answer = match engine() {
         Err(_) => Err((
@@ -671,13 +683,24 @@ pub async fn refuse_without_engine(pool: &SqlitePool, admitted: &Admitted) -> bo
     }
     let storage_key = admitted.key.storage_key();
     persist_session(pool, &admitted.key).await;
+    let source = format!("{}/{}", admitted.channel, admitted.message_ts);
+    if let Err(error) = super::transcript::record_owner_message(
+        pool,
+        &storage_key,
+        super::slack_turn::PLATFORM,
+        &source,
+        &admitted.text,
+    )
+    .await
+    {
+        tracing::warn!(%error, "supervisor slack message was not stored");
+    }
     if let Err(error) =
         super::transcript::record(pool, &storage_key, "assistant", ENGINE_UNAVAILABLE_NOTICE).await
     {
         tracing::warn!(%error, "supervisor unavailable reply was not stored");
     }
     let owner_text = owner_authored_text(&admitted.event, &admitted.bot_user);
-    let source = format!("{}/{}", admitted.channel, admitted.message_ts);
     let request = open_owner_request(pool, admitted, &source, &owner_text).await;
     request
         .settle(

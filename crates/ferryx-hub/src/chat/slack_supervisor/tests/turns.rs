@@ -214,6 +214,15 @@ async fn without_an_engine_the_owner_gets_the_notice_on_every_hub_and_a_stranger
     assert!(posts.iter().all(is_unavailable_notice), "{posts:?}");
     assert_eq!(unanswered(&pool).await, 2, "a notice is not an answer");
     assert_eq!(goals(&pool).await, 0);
+    let first: Vec<(String, String)> = sqlx::query_as(
+        "SELECT role, content FROM messages WHERE session_key = ? ORDER BY sequence",
+    )
+    .bind(owner("7901.000001").key.storage_key())
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(first[0], ("user".to_owned(), WORK.to_owned()));
+    assert_eq!(first[1].0, "assistant");
 
     // A stranger is never answered by the supervisor: their message keeps its omo turn.
     let stranger_config = slack_config(true);

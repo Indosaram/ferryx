@@ -1092,12 +1092,16 @@ impl Telegram {
         let _turn = turn_lock().lock().await;
         request.started().await;
         let storage_key = session.storage_key();
-        if !request.resumed() {
-            if let Err(error) =
-                super::transcript::record(&self.pool, &storage_key, "user", text).await
-            {
-                tracing::warn!(%error, "telegram owner message was not stored");
-            }
+        if let Err(error) = super::transcript::record_owner_message(
+            &self.pool,
+            &storage_key,
+            PLATFORM,
+            &source,
+            text,
+        )
+        .await
+        {
+            tracing::warn!(%error, "telegram owner message was not stored");
         }
         let channel = if owner_authored {
             owner_channel(chat)
@@ -2605,6 +2609,40 @@ pub(crate) mod stub_tests {
         let sent = calls_of(&calls, "sendMessage");
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0]["text"], ENGINE_UNAVAILABLE_NOTICE);
+    }
+
+    /// A message that came while no engine ran is stored by the turn that answers it, before
+    /// the answer, and a later turn of the same message does not store it again.
+    #[tokio::test]
+    async fn a_message_first_refused_without_an_engine_is_stored_once_before_its_answer() {
+        let pool = owner_pool().await;
+        let (base, _calls) = serve_stub(Vec::new()).await;
+        let (absent, _) = connector(&pool, Engine::Installed);
+        let (answering, _) = connector(&pool, Engine::Fixed(scripted(&pool, "all quiet")));
+        let message = OwnerText {
+            chat: OWNER_ID.to_string(),
+            message_id: 5,
+            text: "anything new?".into(),
+            owner_authored: true,
+        };
+        with_test_api(base, TOKEN.into(), async {
+            assert_eq!(absent.converse(&message).await, Handled::Unavailable);
+            // The hub runs it again once an engine is there, as a resumed request.
+            sqlx::query("UPDATE owner_answer_obligations SET attempts = 1")
+                .execute(&pool)
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                let handled = answering.converse(&message).await;
+                assert!(matches!(handled, Handled::Conversed { .. }), "{handled:?}");
+            }
+        })
+        .await;
+        let roles: Vec<String> = sqlx::query_scalar("SELECT role FROM messages ORDER BY sequence")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(roles, ["user", "assistant", "assistant"]);
     }
 
     /// The owner's message gets the read receipt at once (the typing action where the chat

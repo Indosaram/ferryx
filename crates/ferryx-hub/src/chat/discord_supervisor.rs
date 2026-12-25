@@ -648,12 +648,16 @@ async fn converse(
     let _turn = lock.lock().await;
     request.started().await;
     let storage_key = session(channel_id).storage_key();
-    if !request.resumed() {
-        if let Err(error) =
-            super::transcript::record(pool, &storage_key, "user", &inbound.text).await
-        {
-            tracing::warn!(%error, "discord owner message was not stored");
-        }
+    if let Err(error) = super::transcript::record_owner_message(
+        pool,
+        &storage_key,
+        PLATFORM,
+        &source_id(channel_id, message_id),
+        &inbound.text,
+    )
+    .await
+    {
+        tracing::warn!(%error, "discord owner message was not stored");
     }
     let owner_authored = !facts.forwarded;
     let channel = if owner_authored {

@@ -21,23 +21,49 @@ pub async fn record(
         content.to_owned()
     };
     let id = uuid::Uuid::new_v4().to_string();
+    insert(pool, &id, session_key, role, &content).await?;
+    Ok(id)
+}
+
+/// Appends the owner's message `source_message_id` once, however often its request runs again:
+/// a turn that ended before it stored the message leaves that to the next one.
+pub async fn record_owner_message(
+    pool: &SqlitePool,
+    session_key: &str,
+    adapter: &str,
+    source_message_id: &str,
+    content: &str,
+) -> Result<()> {
+    let id = format!("owner-message:{adapter}:{source_message_id}");
+    insert(pool, &id, session_key, "user", content).await
+}
+
+/// Appends a message unless `id` is stored already.
+async fn insert(
+    pool: &SqlitePool,
+    id: &str,
+    session_key: &str,
+    role: &str,
+    content: &str,
+) -> Result<()> {
     let mut tx = pool.begin_write().await?;
     let sequence: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(sequence), 0) + 1 FROM messages")
         .fetch_one(&mut *tx)
         .await?;
     sqlx::query(
-        "INSERT INTO messages (id, session_key, role, content, sequence, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO messages (id, session_key, role, content, sequence, created_at) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO NOTHING",
     )
-    .bind(&id)
+    .bind(id)
     .bind(session_key)
     .bind(role)
-    .bind(&content)
+    .bind(content)
     .bind(sequence)
     .bind(now_rfc3339())
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(id)
+    Ok(())
 }
 
 #[cfg(test)]
