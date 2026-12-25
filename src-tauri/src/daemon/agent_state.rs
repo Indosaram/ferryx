@@ -840,6 +840,14 @@ mod tests {
             Some(provider("old"))
         );
 
+        // Launching the agent again with the same id makes it current.
+        assert!(hub.publish_launch_argv(discovered("s4", "claude", "old"), None));
+        assert!(hub.publish_discovered(discovered("s4", "claude", "old"), Some(&provider("old"))));
+        assert_eq!(
+            hub.current("s4").unwrap().provider_session,
+            Some(provider("old"))
+        );
+
         // A release keeps the identity, and what is known about it.
         hub.release_foreground("s1");
         let attached = hub.subscribe("s1");

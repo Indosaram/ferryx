@@ -1053,7 +1053,13 @@ impl DaemonServer {
             .as_ref()
             .and_then(|state| state.provider_session.as_ref())
             .is_some_and(|provider| provider.id == id);
-        if already_published
+        // An id marked as read from an older launch is news once a new launch names it.
+        let confirms = !launch_argv
+            && self
+                .agent_states
+                .current(session_id)
+                .is_some_and(|state| state.provider_session.is_none());
+        if (already_published && !confirms)
             || crate::daemon::agent_state::holds_live_provider(retained.as_ref(), baseline.as_ref())
         {
             return true;
