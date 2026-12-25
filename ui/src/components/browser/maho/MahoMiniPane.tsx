@@ -190,6 +190,7 @@ export function MahoMiniPane({
   const [viewport, setViewport] = useState<{ width: number; height: number } | null>(() => viewportSize());
   const geometryRef = useRef(geometry);
   geometryRef.current = geometry;
+  const cardRef = useRef<HTMLElement>(null);
   const dragRef = useRef<null | { kind: "move" | "resize"; startX: number; startY: number; base: MahoMiniPaneGeometry }>(null);
   const addressComposingRef = useRef(false);
   const settingsRef = useRef<BrowserSettingsState>(loadBrowserSettings());
@@ -273,18 +274,31 @@ export function MahoMiniPane({
     const dragViewport = vp && insetRight > 0 && vp.width - insetRight - MINI_PANE_VIEWPORT_MARGIN * 2 >= MIN_MINI_PANE_WIDTH
       ? { width: vp.width - insetRight, height: vp.height }
       : vp;
-    const clampedBase = isDockedGeometry(current)
+    const wasDocked = isDockedGeometry(current);
+    const clampedBase = wasDocked
       ? current
       : clampMiniPaneGeometry(current, dragViewport);
-    dragRef.current = { kind, startX: event.clientX, startY: event.clientY, base: clampedBase };
+    // A docked card stores no position, so moving it starts from where it is drawn.
+    const card = kind === "move" && wasDocked ? cardRef.current?.getBoundingClientRect() : undefined;
+    const base = card ? { ...current, x: card.left, y: card.top } : clampedBase;
+    dragRef.current = { kind, startX: event.clientX, startY: event.clientY, base };
     let latest = clampedBase;
+    let moved = false;
     const onMove = (moveEvent: PointerEvent) => {
       const drag = dragRef.current;
       if (!drag) return;
       const dx = moveEvent.clientX - drag.startX;
       const dy = moveEvent.clientY - drag.startY;
+      // A click can report a move without motion; it must not undock the card.
+      if (!moved && dx === 0 && dy === 0) return;
+      moved = true;
+      // Past the left or top edge the position would turn negative, which means docked.
       const next = drag.kind === "move"
-        ? { ...drag.base, x: drag.base.x + dx, y: drag.base.y + dy }
+        ? {
+          ...drag.base,
+          x: Math.max(MINI_PANE_VIEWPORT_MARGIN, drag.base.x + dx),
+          y: Math.max(MINI_PANE_VIEWPORT_MARGIN, drag.base.y + dy),
+        }
         : { ...drag.base, width: drag.base.width + dx, height: drag.base.height + dy };
       const moveViewport = viewportSize();
       const moveClampTarget = moveViewport && insetRight > 0 && moveViewport.width - insetRight - MINI_PANE_VIEWPORT_MARGIN * 2 >= MIN_MINI_PANE_WIDTH
@@ -478,6 +492,7 @@ export function MahoMiniPane({
 
   return (
     <section
+      ref={cardRef}
       className="maho-mini-pane maho-mini-card flex min-h-0 flex-col overflow-hidden"
       data-maho-space={chosenSpace?.id ?? ""}
       data-testid="maho-mini-pane"

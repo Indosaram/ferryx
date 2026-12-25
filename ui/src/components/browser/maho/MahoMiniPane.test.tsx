@@ -76,6 +76,7 @@ import {
   DEFAULT_MINI_PANE_HEIGHT,
   DEFAULT_MINI_PANE_WIDTH,
   MINI_PANE_VIEWPORT_MARGIN,
+  loadMahoMiniPaneGeometry,
   saveMahoMiniPaneGeometry,
 } from "../../../lib/mahoMiniPanePrefs";
 import { toast } from "../../ui/sonner";
@@ -448,6 +449,30 @@ describe("MahoMiniPane as Peek's card", () => {
     expect(document.querySelector('[data-maho-mini-drag="move"]')).not.toBeNull();
     expect(document.querySelector('[data-maho-mini-drag="resize"]')).not.toBeNull();
     expect(screen.getByRole("button", { name: "Resize Mini window" })).toBeInTheDocument();
+  });
+
+  it("moves a docked card from where it is drawn, keeps it undocked past an edge, and leaves it docked on a click", () => {
+    const { props } = openMini();
+    render(<MahoMiniPane {...props} />);
+    const card = screen.getByTestId("maho-mini-pane");
+    card.getBoundingClientRect = () => new DOMRect(632, 64, 380, 520);
+    const bar = document.querySelector<HTMLElement>('[data-maho-mini-drag="move"]')!;
+
+    fireEvent.pointerDown(bar, { clientX: 700, clientY: 80 });
+    fireEvent.pointerMove(window, { clientX: 700, clientY: 80 });
+    fireEvent.pointerUp(window, { clientX: 700, clientY: 80 });
+    expect(card).toHaveAttribute("data-docked", "true");
+    expect(loadMahoMiniPaneGeometry(window.localStorage)).toEqual(DEFAULT_MINI_PANE_GEOMETRY);
+
+    fireEvent.pointerDown(bar, { clientX: 700, clientY: 80 });
+    fireEvent.pointerMove(window, { clientX: 600, clientY: 80 });
+    expect(card).toHaveAttribute("data-docked", "false");
+    expect([card.style.left, card.style.top]).toEqual(["532px", "64px"]);
+
+    fireEvent.pointerMove(window, { clientX: 600, clientY: -200 });
+    fireEvent.pointerUp(window, { clientX: 600, clientY: -200 });
+    expect(card).toHaveAttribute("data-docked", "false");
+    expect([card.style.left, card.style.top]).toEqual(["532px", `${MINI_PANE_VIEWPORT_MARGIN}px`]);
   });
 
   it("hides the card without dropping the session when the host hides it", () => {
