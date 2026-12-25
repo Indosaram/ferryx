@@ -1538,7 +1538,7 @@ mod stream_tests {
         );
         assert!(without_mem.contains("Disk filling"), "{without_mem}");
         assert!(
-            without_mem.ends_with("\n\nwhere is ferryx at?"),
+            without_mem.ends_with("\n\nwhere is ferryx deployment status?"),
             "{without_mem}"
         );
     }
