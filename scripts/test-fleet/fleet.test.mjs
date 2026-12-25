@@ -440,8 +440,9 @@ function behaving(time, lane, plan) {
       alive(`${lane.name}-box`, how !== "queued");
       return new Promise(resolve => {
         const beat = () => { if (!signal?.aborted) { alive(undefined, how !== "queued"); time.timer(5, beat); } };
+        // Only a lane with a deadline keeps beating while stuck: a sandbox lane beats once.
+        if (how === "silent" || (how === "stuck" && !lane.deadline)) return;
         if (how === "stuck" || how === "queued") return how === "stuck" || lane.queue ? void time.timer(5, beat) : resolve([]);
-        if (how === "silent") return;
         time.timer(how === "late" ? 1000 : 10, () => resolve(how === "lost" ? [] : answer(how !== "fail")));
       });
     },
@@ -485,7 +486,8 @@ test("in any order of lost, late, hedged, failed, queued and unavailable lanes e
     const said = [];
     console.log = line => said.push(line);
     try {
-      await time.drive(dispatch(jobs, lanes, { timer: time.timer, every: 500, record: results => counted.push(...results.map(r => r.id)) }));
+      await time.drive(dispatch(jobs, lanes, { timer: time.timer, every: 500, record: results => counted.push(...results.map(r => r.id)) }))
+        .catch(e => { throw new Error(`round ${round}: ${e.message}: ${said.slice(-4).join(" | ")}`); });
     } finally {
       console.log = log;
     }

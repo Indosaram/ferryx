@@ -68,6 +68,15 @@ function crateCommand(manifest) {
 // run a test, whatever features it needs.
 export const NOT_RUN_ON_LINUX = {
   keeper_adopt_real_launchd: "macOS only: it drives a real launchd agent",
+  native_terminal_drag_drop_coordinates: "macOS only: AppKit drag coordinates",
+  wry_delegate_classes_macos: "macOS only: the Objective-C classes of a wry webview",
+  q4_windows_paths: "Windows only: Windows path forms",
+  ssh_windows_live: "Windows only: needs a Windows OpenSSH endpoint, every case is #[ignore]d",
+  // Not tied to an OS: nothing in the fleet provides what they need, and every case is #[ignore]d.
+  ssh_browse_live: "needs an SSH host (FERRYX_SSH_BROWSE_HOST)",
+  ssh_posix_live: "needs an SSH host (FERRYX_SSH_POSIX_HOST)",
+  ssh_project_identity_live: "needs a remote checkout over SSH (FERRYX_IDENTITY_HOST)",
+  daemon_update_pending_contract: "needs a daemon built with --features qa-protocol-bump (FERRYX_QA_BUMPED_DAEMON)",
 };
 
 export function jobList({ os, shards, crates, gha, integration = 4 }) {
