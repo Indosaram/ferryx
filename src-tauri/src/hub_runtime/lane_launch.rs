@@ -68,37 +68,10 @@ pub(crate) fn trust_dialog(agent: &str) -> Option<&'static TrustDialog> {
     TRUST_DIALOGS.iter().find(|dialog| dialog.agent == agent)
 }
 
-/// Live panes on this machine that run a coding agent, from the agent-control list.
-pub(crate) async fn live_agent_panes(state: &Arc<RemoteGatewayState>) -> Option<u64> {
-    let listed = crate::remote::server::agent_control_service::handle(state, AgentControlOp::List)
-        .await
-        .ok()?;
-    agent_panes_of(&listed)
-}
-
-/// The running panes with a coding agent in an agent-control list reply.
-pub(crate) fn agent_panes_of(listed: &Value) -> Option<u64> {
-    let sessions = listed.get("sessions")?.as_array()?;
-    Some(
-        sessions
-            .iter()
-            .filter(|session| {
-                session.get("running").and_then(Value::as_bool) == Some(true)
-                    && session
-                        .get("agent")
-                        .and_then(Value::as_str)
-                        .is_some_and(|agent| !agent.trim().is_empty())
-            })
-            .count() as u64,
-    )
-}
-
 /// This daemon's readings for a lane launch: free disk on the lane directory's volume and the
-/// host's memory from the platform sampler (on a blocking thread), and the live agent panes
-/// from agent control. A reading it cannot take is `None`, which holds the launch.
-pub(crate) struct DaemonResourceProbe {
-    pub gateway: Option<Arc<RemoteGatewayState>>,
-}
+/// host's memory from the platform sampler (on a blocking thread). A reading it cannot take is
+/// `None`, which keeps the goal queued.
+pub(crate) struct DaemonResourceProbe;
 
 #[async_trait]
 impl ResourceProbe for DaemonResourceProbe {
@@ -109,15 +82,10 @@ impl ResourceProbe for DaemonResourceProbe {
         })
         .await
         .unwrap_or_default();
-        let live_agent_panes = match &self.gateway {
-            Some(gateway) => live_agent_panes(gateway).await,
-            None => None,
-        };
         HostReadings {
             disk_free_bytes: host.disk_free_bytes,
             memory_total_bytes: host.memory_total_bytes,
             memory_available_bytes: host.memory_available_bytes,
-            live_agent_panes,
         }
     }
 }

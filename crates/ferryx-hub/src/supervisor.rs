@@ -988,6 +988,7 @@ pub mod reference_docs;
 pub mod request;
 pub mod role_health;
 pub mod rules;
+pub mod run_queue;
 pub mod runtime;
 pub mod session_control;
 pub mod settings;

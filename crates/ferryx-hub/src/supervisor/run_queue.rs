@@ -1,0 +1,919 @@
+//! Runs a goal's worker on a registered harness through [`AgentHost`], one row of
+//! `supervisor_goal_runs` per attempt.
+//!
+//! The dispatcher hands a ready intent to [`RunQueue::admit`] after its own checks (grant, lane
+//! pause, build lanes, free memory and disk). A goal that cannot start now (stop in force,
+//! harness unavailable or at its limit, a sibling writing the same paths) keeps a `queued` row
+//! with the reason and is offered again on the next pass; waiting never fails or degrades it. An
+//! admitted intent is claimed and [`RunQueue::execute`] drives the run to its end with the same
+//! receipts a terminal worker records, so verification and reporting are unchanged.
+//!
+//! A failed run is retried once on the same harness and once on another available one, each with
+//! the cause in the prompt; then only that goal is held for the owner.
+use std::sync::Arc;
+
+use serde_json::Value;
+use sqlx::{SqliteConnection, SqlitePool};
+use tokio::sync::{broadcast, Mutex};
+
+use super::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
+use super::{
+    attach_session, claim_dispatch, confirm_claim_before_transmit, goal_of, record_start,
+    require_goal, transition_goal_in, Dispatch, ExecutionBinding, ExecutionKind, Receipt,
+    RunState, SupervisorError, SupervisorGoal, SupervisorRuntime,
+};
+use crate::storage::{now_rfc3339, WriteTx};
+
+/// The goal is waiting for a run slot; the reason follows the code.
+pub const RUN_QUEUED: &str = "RUN_QUEUED";
+/// A run failed; the cause follows the code.
+pub const RUN_FAILED: &str = "RUN_FAILED";
+/// The harness is waiting for an answer ([`RunQueue::answer`]).
+pub const RUN_NEEDS_ANSWER: &str = "RUN_NEEDS_ANSWER";
+/// A run left by an earlier process could not be confirmed stopped.
+pub const RUN_UNCONFIRMED: &str = "RUN_UNCONFIRMED";
+/// Marks the failure that used up a goal's retries; counting starts again after it.
+const EXHAUSTED: &str = "EXHAUSTED: ";
+
+/// Names the harness (and account, `''` for none) a goal asks to run on, inside the caller's
+/// transaction. Without it the goal runs on the default harness.
+pub async fn request_harness(
+    conn: &mut SqliteConnection,
+    goal_id: &str,
+    harness_id: &str,
+    account_id: &str,
+) -> Result<(), SupervisorError> {
+    sqlx::query(
+        "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, account_id, state, created_at)
+         SELECT ?, ?, COALESCE(MAX(attempt), 0) + 1, ?, ?, 'queued', ?
+           FROM supervisor_goal_runs WHERE goal_id = ?",
+    )
+    .bind(new_run_id())
+    .bind(goal_id)
+    .bind(harness_id)
+    .bind(account_id)
+    .bind(now_rfc3339())
+    .bind(goal_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+fn new_run_id() -> String {
+    format!("run-{}", uuid::Uuid::new_v4().simple())
+}
+
+/// The goal's waiting row, written when it has none.
+async fn queued_run(conn: &mut SqliteConnection, goal_id: &str) -> Result<String, SupervisorError> {
+    let find = "SELECT run_id FROM supervisor_goal_runs WHERE goal_id = ? AND state = 'queued'";
+    let found: Option<String> = sqlx::query_scalar(find)
+        .bind(goal_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    if let Some(run_id) = found {
+        return Ok(run_id);
+    }
+    request_harness(conn, goal_id, "", "").await?;
+    Ok(sqlx::query_scalar(find).bind(goal_id).fetch_one(&mut *conn).await?)
+}
+
+/// The fixed part of a write scope entry: separators normalised, cut before the first pattern.
+fn scope_path(entry: &str) -> Vec<&str> {
+    entry
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".")
+        .take_while(|part| !part.contains(['*', '?', '[', '{']))
+        .collect()
+}
+
+/// Whether two write scopes can touch the same path. An empty scope writes nothing.
+fn scopes_overlap(left: &[String], right: &[String]) -> bool {
+    left.iter().any(|a| {
+        let a = scope_path(a);
+        right.iter().any(|b| {
+            a.iter()
+                .zip(scope_path(b))
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        })
+    })
+}
+
+/// An admitted, claimed run that [`RunQueue::execute`] has yet to start.
+pub struct AdmittedRun {
+    run_id: String,
+    goal: SupervisorGoal,
+    dispatch: Dispatch,
+    harness: HarnessInfo,
+    thread: Option<String>,
+    cause: Option<String>,
+    changes: broadcast::Receiver<String>,
+}
+
+impl AdmittedRun {
+    pub fn run_id(&self) -> &str {
+        &self.run_id
+    }
+}
+
+pub enum RunAdmission {
+    Admitted(Box<AdmittedRun>),
+    /// Not now, and why. Nothing was claimed.
+    Waiting(String),
+}
+
+enum Outcome {
+    Succeeded,
+    Failed(String),
+    Stopped(String),
+}
+
+#[derive(Debug, Default)]
+struct History {
+    /// Harness of each failed run since the last success or exhaustion, oldest first.
+    failed: Vec<String>,
+    cause: Option<String>,
+    /// Harness and account of the latest run that started.
+    last: Option<(String, String)>,
+    /// Harness and account the waiting row asks for.
+    requested: Option<(String, String)>,
+}
+
+#[derive(Clone)]
+pub struct RunQueue {
+    pool: SqlitePool,
+    runtime: Arc<SupervisorRuntime>,
+    host: Arc<dyn AgentHost>,
+    default_harness: Option<String>,
+    /// Held from counting slots until the run row says `running`.
+    admission: Arc<Mutex<()>>,
+    /// Told the goal id after each run's end is recorded.
+    #[cfg(test)]
+    pub(crate) ended: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+}
+
+impl RunQueue {
+    pub fn new(pool: SqlitePool, runtime: Arc<SupervisorRuntime>, host: Arc<dyn AgentHost>) -> Self {
+        Self {
+            pool,
+            runtime,
+            host,
+            default_harness: None,
+            admission: Arc::new(Mutex::new(())),
+            #[cfg(test)]
+            ended: None,
+        }
+    }
+
+    /// The harness of goals that name none; otherwise the first available one.
+    pub fn with_default_harness(mut self, harness_id: impl Into<String>) -> Self {
+        self.default_harness = Some(harness_id.into());
+        self
+    }
+
+    /// Whether this goal's worker runs here: a local worker with no session yet, or one this
+    /// queue started. A terminal session bound by the owner is not.
+    pub async fn owns(&self, binding: &ExecutionBinding, local_host: &str) -> Result<bool, SupervisorError> {
+        if binding.kind != ExecutionKind::Pty || binding.host_id != local_host {
+            return Ok(false);
+        }
+        if binding.provider_session_id.is_none() {
+            return Ok(true);
+        }
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM supervisor_goal_runs WHERE goal_id = ? AND fap_thread = ?)",
+        )
+        .bind(&binding.goal_id)
+        .bind(&binding.provider_session_id)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// Sends the harness the answer to a question a live run of `goal_id` asked.
+    pub async fn answer(&self, goal_id: &str, request_id: &str, answer: Value) -> Result<(), SupervisorError> {
+        let thread: Option<String> = sqlx::query_scalar(
+            "SELECT fap_thread FROM supervisor_goal_runs
+              WHERE goal_id = ? AND state = 'running' AND fap_thread IS NOT NULL",
+        )
+        .bind(goal_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(thread) = thread else {
+            return Err(SupervisorError::NotFound {
+                kind: "live run",
+                id: goal_id.to_owned(),
+            });
+        };
+        self.host
+            .answer(&thread, request_id, answer)
+            .await
+            .map_err(|error| SupervisorError::Storage(error.to_string()))?;
+        sqlx::query(
+            "UPDATE supervisor_goals SET state_detail = NULL, updated_at = ?
+              WHERE goal_id = ? AND run_state = 'running' AND instr(state_detail, ?) = 1",
+        )
+        .bind(now_rfc3339())
+        .bind(goal_id)
+        .bind(RUN_NEEDS_ANSWER)
+        .execute(&self.pool)
+        .await?;
+        self.runtime.changes().announce(goal_id);
+        Ok(())
+    }
+
+    /// Records why a goal waits, on its `queued` row.
+    pub async fn note_queued(&self, goal_id: &str, reason: &str) -> Result<(), SupervisorError> {
+        let mut tx = self.pool.begin_write().await?;
+        let run_id = queued_run(&mut tx, goal_id).await?;
+        sqlx::query("UPDATE supervisor_goal_runs SET queued_reason = ? WHERE run_id = ?")
+        .bind(reason)
+        .bind(run_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Claims `dispatch` for a run when a slot is free for it.
+    pub async fn admit(
+        &self,
+        goal: &SupervisorGoal,
+        binding: &ExecutionBinding,
+        dispatch: &Dispatch,
+    ) -> Result<RunAdmission, SupervisorError> {
+        let harnesses = match self.host.harnesses().await {
+            Ok(harnesses) => harnesses,
+            Err(error) => {
+                return Ok(RunAdmission::Waiting(format!(
+                    "{RUN_QUEUED}: the agent host did not list its harnesses: {error}"
+                )))
+            }
+        };
+        let _admission = self.admission.lock().await;
+        let stopped: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM supervisor_stop)")
+            .fetch_one(&self.pool)
+            .await?;
+        if stopped {
+            return Ok(RunAdmission::Waiting(format!(
+                "{RUN_QUEUED}: the owner stopped everything"
+            )));
+        }
+        let history = self.history(&goal.goal_id).await?;
+        let (harness_id, account) = match self.choose(&history, &harnesses) {
+            Ok(choice) => choice,
+            Err(reason) => return Ok(RunAdmission::Waiting(format!("{RUN_QUEUED}: {reason}"))),
+        };
+        let Some(harness) = harnesses.into_iter().find(|info| info.id == harness_id) else {
+            return Ok(RunAdmission::Waiting(format!(
+                "{RUN_QUEUED}: harness {harness_id} is not registered"
+            )));
+        };
+        if !harness.available {
+            let why = harness.unavailable_reason.as_deref().unwrap_or("no reason given");
+            return Ok(RunAdmission::Waiting(format!(
+                "{RUN_QUEUED}: harness {harness_id} is unavailable: {why}"
+            )));
+        }
+        if let Some(reason) = self.slot_hold(&harness_id, &account).await? {
+            return Ok(RunAdmission::Waiting(format!("{RUN_QUEUED}: {reason}")));
+        }
+        if let Some(sibling) = self.writing_sibling(&goal.goal_id).await? {
+            return Ok(RunAdmission::Waiting(format!(
+                "{RUN_QUEUED}: goal {sibling} is writing the same paths"
+            )));
+        }
+        // Subscribe before the claim, so no hold committed after it is missed.
+        let changes = self.runtime.changes().subscribe();
+        let thread = binding.provider_session_id.clone().filter(|_| {
+            harness.resume && history.last.as_ref().is_some_and(|(last, _)| *last == harness_id)
+        });
+        // The slot is taken before the claim, so a failed write never strands a claim.
+        let mut tx = self.pool.begin_write().await?;
+        if thread.is_none() {
+            clear_session(&mut tx, &goal.goal_id).await?;
+        }
+        let run_id = queued_run(&mut tx, &goal.goal_id).await?;
+        sqlx::query(
+            "UPDATE supervisor_goal_runs SET state = 'running', harness_id = ?, account_id = ?,
+                    queued_reason = NULL, fap_thread = ?
+              WHERE run_id = ?",
+        )
+        .bind(&harness_id)
+        .bind(&account)
+        .bind(&thread)
+        .bind(&run_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let claimed = claim_dispatch(
+            &self.pool,
+            &self.runtime,
+            &dispatch.request_id,
+            goal.revision,
+            binding.generation,
+        )
+        .await;
+        let claimed = match claimed {
+            Ok(claimed) => claimed,
+            Err(error) => {
+                sqlx::query(
+                    "UPDATE supervisor_goal_runs SET state = 'queued', fap_thread = NULL WHERE run_id = ?",
+                )
+                .bind(&run_id)
+                .execute(&self.pool)
+                .await?;
+                return Err(error);
+            }
+        };
+        Ok(RunAdmission::Admitted(Box::new(AdmittedRun {
+            run_id,
+            goal: goal.clone(),
+            dispatch: claimed,
+            harness,
+            thread,
+            cause: history.cause,
+            changes,
+        })))
+    }
+
+    async fn history(&self, goal_id: &str) -> Result<History, SupervisorError> {
+        let rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
+            "SELECT state, harness_id, account_id, failure FROM supervisor_goal_runs
+              WHERE goal_id = ? ORDER BY attempt",
+        )
+        .bind(goal_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut history = History::default();
+        for (state, harness, account, failure) in rows {
+            if state == "queued" {
+                history.requested = Some((harness, account)).filter(|(harness, _)| !harness.is_empty());
+                continue;
+            }
+            history.last = Some((harness.clone(), account));
+            let exhausted = failure.as_deref().is_some_and(|f| f.starts_with(EXHAUSTED));
+            if state == "succeeded" || exhausted {
+                history.failed.clear();
+                history.cause = None;
+            } else if state == "failed" {
+                history.failed.push(harness);
+                history.cause = failure;
+            }
+        }
+        Ok(history)
+    }
+
+    /// The harness and account of the next run, or why none can be named now.
+    fn choose(&self, history: &History, harnesses: &[HarnessInfo]) -> Result<(String, String), String> {
+        let same_account = |harness: &str| {
+            history
+                .last
+                .as_ref()
+                .filter(|(last, _)| last == harness)
+                .map(|(_, account)| account.clone())
+                .unwrap_or_default()
+        };
+        match history.failed.as_slice() {
+            [] => {
+                if let Some(requested) = &history.requested {
+                    return Ok(requested.clone());
+                }
+                if let Some(last) = &history.last {
+                    return Ok(last.clone());
+                }
+                self.default_harness
+                    .clone()
+                    .or_else(|| harnesses.iter().find(|h| h.available).map(|h| h.id.clone()))
+                    .map(|harness| (harness, String::new()))
+                    .ok_or_else(|| "no harness is available".to_owned())
+            }
+            [once] => Ok((once.clone(), same_account(once))),
+            failed => other_harness(harnesses, failed)
+                .map(|harness| (harness, String::new()))
+                .ok_or_else(|| "no other harness is available".to_owned()),
+        }
+    }
+
+    async fn slot_hold(&self, harness: &str, account: &str) -> Result<Option<String>, SupervisorError> {
+        let limits: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT account_id, max_running FROM supervisor_harness_limits
+              WHERE harness_id = ? AND account_id IN ('', ?)",
+        )
+        .bind(harness)
+        .bind(account)
+        .fetch_all(&self.pool)
+        .await?;
+        for (scope, max) in limits {
+            let running: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM supervisor_goal_runs
+                  WHERE harness_id = ? AND state = 'running' AND (? = '' OR account_id = ?)",
+            )
+            .bind(harness)
+            .bind(&scope)
+            .bind(&scope)
+            .fetch_one(&self.pool)
+            .await?;
+            if running >= max {
+                let account = if scope.is_empty() {
+                    String::new()
+                } else {
+                    format!(" account {scope}")
+                };
+                return Ok(Some(format!(
+                    "harness {harness}{account} already runs its limit of {max}"
+                )));
+            }
+        }
+        Ok(None)
+    }
+
+    /// A running sibling of the same parent whose write scope overlaps this goal's.
+    async fn writing_sibling(&self, goal_id: &str) -> Result<Option<String>, SupervisorError> {
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT s.child_goal_id, mine.write_scope, s.write_scope
+               FROM supervisor_goal_parts mine
+               JOIN supervisor_goal_parts s
+                 ON s.parent_goal_id = mine.parent_goal_id AND s.child_goal_id <> mine.child_goal_id
+               JOIN supervisor_goal_runs r ON r.goal_id = s.child_goal_id AND r.state = 'running'
+              WHERE mine.child_goal_id = ?",
+        )
+        .bind(goal_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let scope = |json: &str| {
+            serde_json::from_str::<Vec<String>>(json).map_err(|error| {
+                SupervisorError::Invalid(format!("a write scope is unreadable: {error}"))
+            })
+        };
+        for (sibling, mine, theirs) in rows {
+            if scopes_overlap(&scope(&mine)?, &scope(&theirs)?) {
+                return Ok(Some(sibling));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Prepares the goal's own worktree, starts the run and follows it to its recorded end.
+    pub async fn execute(self, mut run: AdmittedRun) {
+        let outcome = self.drive(&mut run).await;
+        let goal_id = run.goal.goal_id.clone();
+        if let Some(outcome) = outcome {
+            if let Err(error) = self.finish(&run.run_id, &goal_id, &run.dispatch, outcome).await {
+                tracing::error!(%error, %goal_id, run_id = %run.run_id, "the end of a run was not recorded");
+            }
+        }
+        self.runtime.revocations().forget(&run.dispatch.request_id);
+        self.runtime.changes().announce(&goal_id);
+        self.runtime.poke_wakes();
+        self.runtime.poke_dispatcher();
+        #[cfg(test)]
+        if let Some(ended) = &self.ended {
+            let _ = ended.send(goal_id);
+        }
+    }
+
+    async fn request_of(&self, run: &AdmittedRun) -> Result<RunRequest, SupervisorError> {
+        let cwd: Option<String> = sqlx::query_scalar("SELECT cwd FROM lanes WHERE key = ?")
+            .bind(&run.goal.lane_key)
+            .fetch_optional(&self.pool)
+            .await?;
+        let cwd = cwd.ok_or_else(|| SupervisorError::NotFound {
+            kind: "lane",
+            id: run.goal.lane_key.clone(),
+        })?;
+        // A cron goal fixes the live checkout its verifier runs; every other goal gets its own tree.
+        let tree = if super::system_work::is_cron_goal(&self.pool, &run.goal.goal_id).await? {
+            None
+        } else {
+            crate::lanes::worktree::create(&self.pool, &run.goal.lane_key, &cwd)
+                .await
+                .map_err(|error| SupervisorError::Storage(format!("the worktree was not created: {error}")))?
+        };
+        let mut prompt = run.dispatch.instruction.clone();
+        if let Some(cause) = &run.cause {
+            prompt.push_str(&format!(
+                "\n\nThe previous attempt at this work failed: {cause}\nDeal with that cause; keep what is already done."
+            ));
+        }
+        Ok(RunRequest {
+            run_id: run.run_id.clone(),
+            harness_id: run.harness.id.clone(),
+            model: None,
+            cwd: tree.unwrap_or(cwd),
+            prompt,
+            thread: run.thread.clone(),
+            image_paths: Vec::new(),
+            env: Vec::new(),
+        })
+    }
+
+    /// `None` when the claim was released before anything was sent.
+    async fn drive(&self, run: &mut AdmittedRun) -> Option<Outcome> {
+        let request = match self.request_of(run).await {
+            Ok(request) => request,
+            Err(error) => return Some(Outcome::Failed(error.to_string())),
+        };
+        // The last check; the run follows with no other await in between.
+        if let Err(error) =
+            confirm_claim_before_transmit(&self.pool, &self.runtime, &run.dispatch.request_id).await
+        {
+            return Some(Outcome::Stopped(error.to_string()));
+        }
+        let mut events = match self.host.run(request).await {
+            Ok(events) => events,
+            Err(error) => return Some(Outcome::Failed(error.to_string())),
+        };
+        let mut thread = None;
+        let mut stopping = false;
+        loop {
+            tokio::select! {
+                event = events.recv() => match event {
+                    Some(RunEvent::Started { thread: started }) => {
+                        if let Err(error) = self.started(run, &started).await {
+                            self.stop(&started).await;
+                            return Some(Outcome::Failed(format!("the start was not recorded: {error}")));
+                        }
+                        thread = Some(started);
+                        stopping = self.stop_if_held(&run.goal.goal_id, thread.as_deref()).await;
+                    }
+                    Some(RunEvent::NeedsAnswer { request_id, prompt }) => {
+                        if let Err(error) = self.needs_answer(&run.goal.goal_id, &request_id, &prompt).await {
+                            tracing::error!(%error, goal_id = %run.goal.goal_id, "a question of a run was not recorded");
+                        }
+                    }
+                    Some(RunEvent::Usage { tokens }) => {
+                        if let Err(error) = self.usage(&run.run_id, tokens).await {
+                            tracing::warn!(%error, run_id = %run.run_id, "run usage was not recorded");
+                        }
+                    }
+                    Some(RunEvent::Text(_) | RunEvent::Tool { .. }) => {}
+                    Some(RunEvent::Ended(RunEnd::Succeeded { .. })) if thread.is_some() => {
+                        return Some(Outcome::Succeeded)
+                    }
+                    Some(RunEvent::Ended(RunEnd::Succeeded { .. })) => {
+                        return Some(Outcome::Failed("the harness ended without starting a thread".into()))
+                    }
+                    Some(RunEvent::Ended(RunEnd::Failed { code, message })) => {
+                        return Some(Outcome::Failed(format!("{code}: {message}")))
+                    }
+                    Some(RunEvent::Ended(RunEnd::Stopped)) => {
+                        return Some(Outcome::Stopped("the run was stopped".into()))
+                    }
+                    None => return Some(Outcome::Failed("the harness closed the run without an end".into())),
+                },
+                change = run.changes.recv() => {
+                    let mine = match change {
+                        Ok(goal_id) => goal_id == run.goal.goal_id,
+                        Err(broadcast::error::RecvError::Lagged(_)) => true,
+                        Err(broadcast::error::RecvError::Closed) => false,
+                    };
+                    if mine && !stopping {
+                        stopping = self.stop_if_held(&run.goal.goal_id, thread.as_deref()).await;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn started(&self, run: &AdmittedRun, thread: &str) -> Result<(), SupervisorError> {
+        let generation = run.dispatch.generation;
+        attach_session(&self.pool, &run.goal.goal_id, generation, thread).await?;
+        sqlx::query("UPDATE supervisor_goal_runs SET fap_thread = ? WHERE run_id = ?")
+            .bind(thread)
+            .bind(&run.run_id)
+            .execute(&self.pool)
+            .await?;
+        record_start(
+            &self.pool,
+            &self.runtime,
+            &run.dispatch.request_id,
+            generation,
+            &run.run_id,
+            thread,
+        )
+        .await?;
+        super::dispatcher::record_dispatch_turn(&self.pool, &run.goal.lane_key, &run.dispatch).await;
+        Ok(())
+    }
+
+    async fn stop(&self, thread: &str) -> bool {
+        match self.host.stop(thread).await {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(%error, thread, "a run was not stopped");
+                false
+            }
+        }
+    }
+
+    /// Stops the run of a goal the owner paused, cancelled or took over. True once asked.
+    async fn stop_if_held(&self, goal_id: &str, thread: Option<&str>) -> bool {
+        let Some(thread) = thread else {
+            return false;
+        };
+        match goal_of(&self.pool, goal_id).await {
+            Ok(Some(goal)) if goal.run_state.is_owner_hold() => self.stop(thread).await,
+            Ok(_) => false,
+            Err(error) => {
+                tracing::warn!(%error, goal_id, "the goal of a run was not read");
+                false
+            }
+        }
+    }
+
+    async fn needs_answer(&self, goal_id: &str, request_id: &str, prompt: &Value) -> Result<(), SupervisorError> {
+        sqlx::query(
+            "UPDATE supervisor_goals SET state_detail = ?, updated_at = ?
+              WHERE goal_id = ? AND run_state = 'running'",
+        )
+        .bind(format!("{RUN_NEEDS_ANSWER}: {request_id}: {prompt}"))
+        .bind(now_rfc3339())
+        .bind(goal_id)
+        .execute(&self.pool)
+        .await?;
+        self.runtime.changes().announce(goal_id);
+        Ok(())
+    }
+
+    async fn usage(&self, run_id: &str, tokens: u64) -> Result<(), SupervisorError> {
+        sqlx::query(
+            "INSERT INTO supervisor_run_usage(run_id, tokens, updated_at) VALUES(?, ?, ?)
+             ON CONFLICT(run_id) DO UPDATE SET tokens = MAX(tokens, excluded.tokens),
+                    updated_at = excluded.updated_at",
+        )
+        .bind(run_id)
+        .bind(i64::try_from(tokens).unwrap_or(i64::MAX))
+        .bind(now_rfc3339())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Records a run's end and what follows from it for its goal, in one transaction.
+    async fn finish(
+        &self,
+        run_id: &str,
+        goal_id: &str,
+        dispatch: &Dispatch,
+        outcome: Outcome,
+    ) -> Result<(), SupervisorError> {
+        match outcome {
+            Outcome::Succeeded => self.succeed(run_id, dispatch).await,
+            Outcome::Failed(cause) => self.fail(run_id, goal_id, &dispatch.request_id, &cause).await,
+            Outcome::Stopped(why) => self.interrupt(run_id, goal_id, &dispatch.request_id, &why).await,
+        }
+    }
+
+    async fn succeed(&self, run_id: &str, dispatch: &Dispatch) -> Result<(), SupervisorError> {
+        let session: Option<String> =
+            sqlx::query_scalar("SELECT fap_thread FROM supervisor_goal_runs WHERE run_id = ?")
+                .bind(run_id)
+                .fetch_one(&self.pool)
+                .await?;
+        let mut tx = self.pool.begin_write().await?;
+        end_run(&mut tx, run_id, "succeeded", None).await?;
+        tx.commit().await?;
+        // Committed first: a succeeded run is never run again, whatever the receipt meets.
+        let settled = Receipt::Settled {
+            run_id: run_id.to_owned(),
+            provider_session_id: session.unwrap_or_default(),
+        };
+        super::record_receipt(
+            &self.pool,
+            &self.runtime,
+            &dispatch.request_id,
+            dispatch.generation,
+            &settled,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn fail(
+        &self,
+        run_id: &str,
+        goal_id: &str,
+        request_id: &str,
+        cause: &str,
+    ) -> Result<(), SupervisorError> {
+        let history = self.history(goal_id).await?;
+        let harness: String =
+            sqlx::query_scalar("SELECT harness_id FROM supervisor_goal_runs WHERE run_id = ?")
+                .bind(run_id)
+                .fetch_one(&self.pool)
+                .await?;
+        let mut failed = history.failed;
+        failed.push(harness);
+        let retry = match failed.len() {
+            1 => true,
+            2 => self
+                .host
+                .harnesses()
+                .await
+                .is_ok_and(|harnesses| other_harness(&harnesses, &failed).is_some()),
+            _ => false,
+        };
+        let failure = if retry {
+            cause.to_owned()
+        } else {
+            format!("{EXHAUSTED}{cause}")
+        };
+        let detail = format!("{RUN_FAILED}: {cause}");
+        let mut tx = self.pool.begin_write().await?;
+        end_run(&mut tx, run_id, "failed", Some(&failure)).await?;
+        let goal = require_goal(&mut tx, goal_id).await?;
+        release_dispatch(&mut tx, goal_id, request_id).await?;
+        let mut held = false;
+        if matches!(goal.run_state, RunState::Dispatching | RunState::Running) {
+            let degraded = transition_goal_in(
+                &mut tx,
+                &self.runtime,
+                goal_id,
+                goal.revision,
+                goal.run_state,
+                RunState::Degraded,
+                Some(&detail),
+            )
+            .await?;
+            if retry {
+                self.requeue(&mut tx, goal_id, degraded.revision).await?;
+            } else {
+                transition_goal_in(
+                    &mut tx,
+                    &self.runtime,
+                    goal_id,
+                    degraded.revision,
+                    RunState::Degraded,
+                    RunState::AwaitingOwner,
+                    Some(&detail),
+                )
+                .await?;
+                held = true;
+            }
+        }
+        tx.commit().await?;
+        if held {
+            super::after_settle(&self.pool, &self.runtime, goal_id, RunState::AwaitingOwner).await;
+        }
+        Ok(())
+    }
+
+    /// Gives a `degraded` goal its next intent; one a correction already wrote is used as it is.
+    async fn requeue(
+        &self,
+        conn: &mut SqliteConnection,
+        goal_id: &str,
+        revision: i64,
+    ) -> Result<(), SupervisorError> {
+        let pending: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM supervisor_dispatches WHERE goal_id = ? AND state = 'ready')",
+        )
+        .bind(goal_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if pending {
+            transition_goal_in(
+                conn,
+                &self.runtime,
+                goal_id,
+                revision,
+                RunState::Degraded,
+                RunState::Ready,
+                None,
+            )
+            .await?;
+        } else {
+            super::requeue_degraded_in(conn, &self.runtime, goal_id, revision, &now_rfc3339()).await?;
+        }
+        Ok(())
+    }
+
+    /// A run that ended neither way (stopped, or lost with its process). The goal goes back to
+    /// the queue unless the owner holds it; this is not a failed attempt.
+    async fn interrupt(
+        &self,
+        run_id: &str,
+        goal_id: &str,
+        request_id: &str,
+        why: &str,
+    ) -> Result<(), SupervisorError> {
+        let mut tx = self.pool.begin_write().await?;
+        end_run(&mut tx, run_id, "stopped", Some(why)).await?;
+        let goal = require_goal(&mut tx, goal_id).await?;
+        release_dispatch(&mut tx, goal_id, request_id).await?;
+        if matches!(goal.run_state, RunState::Dispatching | RunState::Running) {
+            let degraded = transition_goal_in(
+                &mut tx,
+                &self.runtime,
+                goal_id,
+                goal.revision,
+                goal.run_state,
+                RunState::Degraded,
+                Some(why),
+            )
+            .await?;
+            self.requeue(&mut tx, goal_id, degraded.revision).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Settles what an earlier process left running, before the first dispatch. A run with a
+    /// thread is stopped before its goal is queued again. One that never reported a thread is
+    /// closed, and restart reconciliation holds its claim as an uncertain delivery.
+    pub async fn recover(&self) -> Result<(), SupervisorError> {
+        let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT run_id, goal_id, fap_thread FROM supervisor_goal_runs WHERE state = 'running'",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        for (run_id, goal_id, thread) in rows {
+            let Some(thread) = thread else {
+                let mut conn = self.pool.acquire().await?;
+                end_run(&mut conn, &run_id, "stopped", Some("the hub restarted before the run reported a thread")).await?;
+                continue;
+            };
+            if !self.stop(&thread).await {
+                let goal = goal_of(&self.pool, &goal_id).await?;
+                if let Some(goal) = goal.filter(|goal| !goal.run_state.is_owner_hold() && !goal.run_state.is_terminal()) {
+                    super::transition_goal(
+                        &self.pool,
+                        &self.runtime,
+                        &goal_id,
+                        goal.revision,
+                        goal.run_state,
+                        RunState::AwaitingOwner,
+                        Some(&format!("{RUN_UNCONFIRMED}: run {run_id} may still be live and was not stopped")),
+                    )
+                    .await?;
+                }
+                continue;
+            }
+            let request_id: Option<String> = sqlx::query_scalar(
+                "SELECT request_id FROM supervisor_dispatches
+                  WHERE goal_id = ? AND state IN ('claimed','accepted','started')
+                  ORDER BY id DESC LIMIT 1",
+            )
+            .bind(&goal_id)
+            .fetch_optional(&self.pool)
+            .await?;
+            self.interrupt(&run_id, &goal_id, request_id.as_deref().unwrap_or_default(), "the hub restarted during the run")
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+fn other_harness(harnesses: &[HarnessInfo], failed: &[String]) -> Option<String> {
+    harnesses
+        .iter()
+        .find(|harness| harness.available && !failed.contains(&harness.id))
+        .map(|harness| harness.id.clone())
+}
+
+async fn end_run(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    state: &str,
+    failure: Option<&str>,
+) -> Result<(), SupervisorError> {
+    sqlx::query("UPDATE supervisor_goal_runs SET state = ?, failure = ?, ended_at = ? WHERE run_id = ?")
+        .bind(state)
+        .bind(failure)
+        .bind(now_rfc3339())
+        .bind(run_id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+async fn clear_session(conn: &mut SqliteConnection, goal_id: &str) -> Result<(), SupervisorError> {
+    sqlx::query(
+        "UPDATE supervisor_execution_bindings SET provider_session_id = NULL, run_id = NULL, updated_at = ?
+          WHERE goal_id = ?",
+    )
+    .bind(now_rfc3339())
+    .bind(goal_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Takes an ended run's dispatch out of flight, so the goal can be given a new one.
+async fn release_dispatch(
+    conn: &mut SqliteConnection,
+    goal_id: &str,
+    request_id: &str,
+) -> Result<(), SupervisorError> {
+    sqlx::query(
+        "UPDATE supervisor_dispatches SET state = 'superseded', updated_at = ?
+          WHERE request_id = ? AND state IN ('claimed','accepted','started')",
+    )
+    .bind(now_rfc3339())
+    .bind(request_id)
+    .execute(&mut *conn)
+    .await?;
+    clear_session(conn, goal_id).await
+}
+
+#[cfg(test)]
+mod tests;

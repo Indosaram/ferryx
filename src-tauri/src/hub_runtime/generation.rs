@@ -227,9 +227,7 @@ pub(super) fn spawn_supervisor_dispatcher(
     )
     .with_idle_ledger(idle)
     .with_fence_gate(fence_gate)
-    .with_resource_probe(Arc::new(lane_launch::DaemonResourceProbe {
-        gateway: launch.bridge.gateway.clone(),
-    }));
+    .with_resource_probe(Arc::new(lane_launch::DaemonResourceProbe));
     // Lanes on a paired host are launched, checked and overseen through that host.
     ferryx_hub::paired_lane::install(Arc::new(paired_lane::PairedLanes(launch.bridge.clone())));
     let wake = supervisor.dispatch_wake();

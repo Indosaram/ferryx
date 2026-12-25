@@ -1,18 +1,17 @@
-//! Resource admission before a supervisor lane launches a new worker pane.
+//! Resource admission before a supervisor goal launches a new worker.
 //!
-//! A lane launch creates a worktree and starts a coding agent; on a machine that is already
-//! short of disk or memory, or already runs many agents, that launch degrades every pane on it.
-//! The bar (Dori, Cataly): free disk on the worktree's volume at least
-//! [`DEFAULT_MIN_FREE_DISK_GB`] GB, free memory at least [`DEFAULT_MIN_FREE_MEMORY_PERCENT`] %
-//! of the machine's, and fewer than [`DEFAULT_MAX_LIVE_AGENT_PANES`] live agent panes. Each
+//! A launch creates a worktree and starts a coding agent; on a machine that is already short of
+//! disk or memory, that launch degrades every agent on it. The bar: free disk on the worktree's
+//! volume at least [`DEFAULT_MIN_FREE_DISK_GB`] GB and free memory at least
+//! [`DEFAULT_MIN_FREE_MEMORY_PERCENT`] % of the machine's. A goal below it stays queued. How
+//! many agents run is limited per harness ([`super::run_queue`]), not per machine. Each
 //! bound is a hub setting ([`crate::hub_env::var`]):
 //!
 //! - `FERRYX_HUB_LANE_MIN_FREE_DISK_GB` (whole GB, 0 turns the disk bound off),
-//! - `FERRYX_HUB_LANE_MIN_FREE_MEMORY_PERCENT` (0-100, 0 turns it off),
-//! - `FERRYX_HUB_LANE_MAX_AGENT_PANES` (0 turns it off).
+//! - `FERRYX_HUB_LANE_MIN_FREE_MEMORY_PERCENT` (0-100, 0 turns it off).
 //!
 //! An unreadable setting keeps its default. A reading this host could not take is never
-//! guessed: an enabled bound whose reading is unknown holds the launch ([`LANE_RESOURCES_UNKNOWN`]),
+//! guessed: an enabled bound whose reading is unknown keeps the goal queued ([`LANE_RESOURCES_UNKNOWN`]),
 //! exactly like a reading below its bound ([`LANE_RESOURCES_LOW`]). The readings come from a
 //! [`ResourceProbe`] the daemon wires (its platform sampler runs on a blocking thread); the
 //! decision here is pure, so it is tested with injected readings.
@@ -25,11 +24,9 @@ pub const LANE_RESOURCES_UNKNOWN: &str = "LANE_RESOURCES_UNKNOWN";
 
 pub const DEFAULT_MIN_FREE_DISK_GB: u64 = 50;
 pub const DEFAULT_MIN_FREE_MEMORY_PERCENT: u64 = 20;
-pub const DEFAULT_MAX_LIVE_AGENT_PANES: u64 = 20;
 
 pub const MIN_FREE_DISK_GB_KEY: &str = "FERRYX_HUB_LANE_MIN_FREE_DISK_GB";
 pub const MIN_FREE_MEMORY_PERCENT_KEY: &str = "FERRYX_HUB_LANE_MIN_FREE_MEMORY_PERCENT";
-pub const MAX_AGENT_PANES_KEY: &str = "FERRYX_HUB_LANE_MAX_AGENT_PANES";
 
 const GB: u64 = 1_000_000_000;
 
@@ -38,8 +35,6 @@ const GB: u64 = 1_000_000_000;
 pub struct AdmissionLimits {
     pub min_free_disk_bytes: u64,
     pub min_free_memory_percent: u64,
-    /// Live agent panes must stay below this.
-    pub max_live_agent_panes: u64,
 }
 
 impl Default for AdmissionLimits {
@@ -47,7 +42,6 @@ impl Default for AdmissionLimits {
         Self {
             min_free_disk_bytes: DEFAULT_MIN_FREE_DISK_GB * GB,
             min_free_memory_percent: DEFAULT_MIN_FREE_MEMORY_PERCENT,
-            max_live_agent_panes: DEFAULT_MAX_LIVE_AGENT_PANES,
         }
     }
 }
@@ -68,8 +62,6 @@ impl AdmissionLimits {
                 .map_or(defaults.min_free_disk_bytes, |gb| gb.saturating_mul(GB)),
             min_free_memory_percent: read(MIN_FREE_MEMORY_PERCENT_KEY)
                 .map_or(defaults.min_free_memory_percent, |percent| percent.min(100)),
-            max_live_agent_panes: read(MAX_AGENT_PANES_KEY)
-                .unwrap_or(defaults.max_live_agent_panes),
         }
     }
 }
@@ -83,8 +75,6 @@ pub struct HostReadings {
     /// Memory a new workload could claim (Linux `MemAvailable`, macOS free + inactive +
     /// speculative pages, Windows free physical memory).
     pub memory_available_bytes: Option<u64>,
-    /// Live panes that run a coding agent on this machine.
-    pub live_agent_panes: Option<u64>,
 }
 
 /// Reads [`HostReadings`] for a launch in `cwd`. Never fails: what it cannot read is `None`.
@@ -145,16 +135,6 @@ pub fn admit(limits: &AdmissionLimits, readings: &HostReadings, cwd: &str) -> Re
             _ => unknown.push("free memory".to_owned()),
         }
     }
-    if limits.max_live_agent_panes > 0 {
-        match readings.live_agent_panes {
-            Some(live) if live >= limits.max_live_agent_panes => low.push(format!(
-                "{live} live agent panes reach the limit of {}",
-                limits.max_live_agent_panes
-            )),
-            Some(_) => {}
-            None => unknown.push("the live agent pane count".to_owned()),
-        }
-    }
     if !low.is_empty() {
         let mut detail = format!("{LANE_RESOURCES_LOW}: {}", low.join("; "));
         if !unknown.is_empty() {
@@ -164,7 +144,7 @@ pub fn admit(limits: &AdmissionLimits, readings: &HostReadings, cwd: &str) -> Re
     }
     if !unknown.is_empty() {
         return Err(format!(
-            "{LANE_RESOURCES_UNKNOWN}: {} could not be read on this host, so the lane was not launched",
+            "{LANE_RESOURCES_UNKNOWN}: {} could not be read on this host, so no worker is launched",
             unknown.join(", ")
         ));
     }
@@ -180,7 +160,6 @@ mod tests {
             disk_free_bytes: Some(200 * GB),
             memory_total_bytes: Some(64 * GB),
             memory_available_bytes: Some(32 * GB),
-            live_agent_panes: Some(3),
         }
     }
 
@@ -229,14 +208,6 @@ mod tests {
             "{detail}"
         );
         assert_eq!(admit(&limits, &memory(2 * GB), "/repo"), Ok(()));
-
-        let panes = |live| HostReadings {
-            live_agent_panes: Some(live),
-            ..plenty()
-        };
-        let detail = admit(&limits, &panes(20), "/repo").unwrap_err();
-        assert!(detail.contains("20 live agent panes"), "{detail}");
-        assert_eq!(admit(&limits, &panes(19), "/repo"), Ok(()));
     }
 
     #[test]
@@ -271,13 +242,6 @@ mod tests {
                 },
                 "free memory",
             ),
-            (
-                HostReadings {
-                    live_agent_panes: None,
-                    ..plenty()
-                },
-                "live agent pane count",
-            ),
         ] {
             let detail = admit(&limits, &readings, "/repo").unwrap_err();
             assert!(detail.starts_with(LANE_RESOURCES_UNKNOWN), "{detail}");
@@ -289,13 +253,13 @@ mod tests {
             .starts_with(LANE_RESOURCES_UNKNOWN));
         let both = HostReadings {
             disk_free_bytes: Some(GB),
-            live_agent_panes: None,
+            memory_available_bytes: None,
             ..plenty()
         };
         let detail = admit(&limits, &both, "/repo").unwrap_err();
         assert!(detail.starts_with(LANE_RESOURCES_LOW), "{detail}");
         assert!(
-            detail.contains("also unread: the live agent pane count"),
+            detail.contains("also unread: free memory"),
             "{detail}"
         );
     }
@@ -305,7 +269,6 @@ mod tests {
         let limits = AdmissionLimits {
             min_free_disk_bytes: 0,
             min_free_memory_percent: 0,
-            max_live_agent_panes: 0,
         };
         assert_eq!(admit(&limits, &HostReadings::default(), "/repo"), Ok(()));
     }
@@ -315,7 +278,6 @@ mod tests {
         let limits = AdmissionLimits::from_lookup(|key| match key {
             MIN_FREE_DISK_GB_KEY => Some(" 10 ".into()),
             MIN_FREE_MEMORY_PERCENT_KEY => Some("150".into()),
-            MAX_AGENT_PANES_KEY => Some("many".into()),
             _ => None,
         });
         assert_eq!(
@@ -323,7 +285,6 @@ mod tests {
             AdmissionLimits {
                 min_free_disk_bytes: 10 * GB,
                 min_free_memory_percent: 100,
-                max_live_agent_panes: DEFAULT_MAX_LIVE_AGENT_PANES,
             }
         );
         assert_eq!(
