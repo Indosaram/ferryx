@@ -6312,7 +6312,26 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
         mappedState = "waiting";
       } else if (action.state === "idle") {
         if (!action.isSnapshot && (!previous || (previous.state !== "working" && previous.state !== "waiting"))) {
-          return nextState;
+          // Nothing was running, so the activity is no news, but the conversation can be: an agent
+          // that starts at its prompt reports idle first.
+          const session = nextState.sessions[action.sessionId];
+          if (
+            !session
+            || !reportedProviderSession
+            || sameProviderSession(session.providerSession, reportedProviderSession)
+            || isAgentReplacement(session.agentType ?? null, action.agentType ?? null)
+          ) return nextState;
+          return {
+            ...nextState,
+            sessions: {
+              ...nextState.sessions,
+              [action.sessionId]: {
+                ...session,
+                agentType: session.agentType ?? action.agentType,
+                providerSession: reportedProviderSession,
+              },
+            },
+          };
         }
         mappedState = "done";
       } else {

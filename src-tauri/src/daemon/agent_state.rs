@@ -657,7 +657,20 @@ impl AgentStateHub {
         }
     }
 
+    /// The session's state as readers may act on it. An identity known only from the launch
+    /// arguments is left out: the agent may have left that conversation, and a client can hold
+    /// the newer one. Subscribers get it with its mark instead.
     pub fn current(&self, session_id: &str) -> Option<AgentState> {
+        let retained = self.retained.lock();
+        let mut state = retained.get(session_id)?.clone();
+        if self.names_launch_argv(&state) {
+            state.provider_session = None;
+        }
+        Some(state)
+    }
+
+    /// The retained state itself, for publishers that compare or replace its identity.
+    pub(crate) fn retained_state(&self, session_id: &str) -> Option<AgentState> {
         self.retained.lock().get(session_id).cloned()
     }
 
@@ -820,6 +833,12 @@ mod tests {
         let source = Some(AgentStateWireSource::LaunchArgv);
         let marked = (Some(provider("old")), source);
         assert_eq!(wire_identity(&update.state, update.launch_argv), marked);
+        // Readers that cannot carry the mark (session rows, the chat's target check) get no id.
+        assert_eq!(hub.current("s1").unwrap().provider_session, None);
+        assert_eq!(
+            hub.retained_state("s1").unwrap().provider_session,
+            Some(provider("old"))
+        );
 
         // A release keeps the identity, and what is known about it.
         hub.release_foreground("s1");

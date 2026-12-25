@@ -171,6 +171,13 @@ pub(crate) fn binding_discovery(
     (!(launch_only && argv_goes_stale)).then_some(found)
 }
 
+/// Whether an agent process started after this daemon did. Its launch arguments then name the
+/// conversation it was just started with, so a relaunch in the pane is a new conversation. One
+/// that outlived an earlier daemon may have switched since. Start times share one unit per OS.
+pub(super) fn launched_under_daemon(agent: Option<u64>, daemon: Option<u64>) -> bool {
+    matches!((agent, daemon), (Some(agent), Some(daemon)) if agent >= daemon)
+}
+
 /// What one attempt to apply a corrected identity achieved.
 pub(super) enum Correction {
     Applied,
@@ -754,7 +761,7 @@ impl DaemonServer {
         // cover every mover (protocol publication, discovery, removal); a source that genuinely
         // flaps is bounded to one attempt per call rather than being allowed to spin here.
         for _ in 0..3 {
-            let Some(previous) = self.agent_states.current(session_id) else {
+            let Some(previous) = self.agent_states.retained_state(session_id) else {
                 return false;
             };
             let Some(reported_agent) = previous.agent.clone() else {
@@ -1017,22 +1024,31 @@ impl DaemonServer {
         self: &Arc<Self>,
         session_id: &str,
         agent: &'static str,
+        agent_pid: u32,
         pty_pid: u32,
         baseline: Option<AgentProviderSession>,
     ) -> bool {
         let discovered = crate::ipc::run_blocking(move || {
-            Ok(crate::ipc::agents::discover_agent_session(pty_pid, agent))
+            use crate::daemon::owner_admission::process_start_time;
+            let found = crate::ipc::agents::discover_agent_session(pty_pid, agent);
+            Ok(found.map(|(id, source)| {
+                let launched_here = launched_under_daemon(
+                    process_start_time(agent_pid),
+                    process_start_time(std::process::id()),
+                );
+                (id, source, launched_here)
+            }))
         })
         .await
         .ok()
         .flatten();
-        let Some((id, source)) = discovered else {
+        let Some((id, source, launched_here)) = discovered else {
             return false;
         };
         // Still the best guess for a pane nothing else names, but it must not replace the
         // conversation a client already stored.
-        let launch_argv = binding_discovery(agent, id.clone(), source).is_none();
-        let retained = self.agent_states.current(session_id);
+        let launch_argv = !launched_here && binding_discovery(agent, id.clone(), source).is_none();
+        let retained = self.agent_states.retained_state(session_id);
         let already_published = retained
             .as_ref()
             .and_then(|state| state.provider_session.as_ref())
@@ -1104,7 +1120,7 @@ impl DaemonServer {
         if !same_process {
             let baseline = self
                 .agent_states
-                .current(session_id)
+                .retained_state(session_id)
                 .and_then(|state| state.provider_session);
             probes.insert(
                 session_id.to_string(),
@@ -1126,7 +1142,7 @@ impl DaemonServer {
             return;
         }
         if crate::daemon::agent_state::holds_live_provider(
-            self.agent_states.current(session_id).as_ref(),
+            self.agent_states.retained_state(session_id).as_ref(),
             probe.baseline.as_ref(),
         ) {
             // A held identity is normally left alone, but a pane whose retained label contradicts
@@ -1171,12 +1187,18 @@ impl DaemonServer {
         let session_id = session_id.to_string();
         ferryx_foundation::task::spawn(async move {
             let holds = crate::daemon::agent_state::holds_live_provider(
-                server.agent_states.current(&session_id).as_ref(),
+                server.agent_states.retained_state(&session_id).as_ref(),
                 baseline.as_ref(),
             );
             let finished = if machine_identity_probe_wanted(agent, holds) {
                 server
-                    .admit_discovered_machine_agent(&session_id, agent, pty_pid, baseline)
+                    .admit_discovered_machine_agent(
+                        &session_id,
+                        agent,
+                        agent_pid,
+                        pty_pid,
+                        baseline,
+                    )
                     .await
             } else {
                 // An identity already present stays.

@@ -42,6 +42,7 @@ function report(
     state?: "working" | "idle";
     providerSession?: AgentProviderSession;
     stateSource?: "launchArgv";
+    isSnapshot?: boolean;
   } = {},
 ): WorkspaceState {
   return workspaceReducer(state, {
@@ -53,7 +54,8 @@ function report(
     manifestId: agentType,
     agentType,
     ...(options.authoritativeIdentity ? { authoritativeIdentity: true } : {}),
-    ...(options.providerSession ? { providerSession: options.providerSession, isSnapshot: true } : {}),
+    ...(options.providerSession ? { providerSession: options.providerSession } : {}),
+    ...(options.isSnapshot ? { isSnapshot: true } : {}),
     ...(options.stateSource ? { stateSource: options.stateSource } : {}),
   });
 }
@@ -61,8 +63,9 @@ function report(
 describe("a conversation known only from the agent's launch arguments", () => {
   const LAUNCHED: AgentProviderSession = { key: "session_id", id: "claude-launched" };
 
-  it("fills an empty conversation but never replaces the stored one", () => {
-    const argv = { providerSession: LAUNCHED, stateSource: "launchArgv" } as const;
+  it.each([false, true])("fills an empty conversation but never replaces the stored one (snapshot: %s)", (isSnapshot) => {
+    const argv = { providerSession: LAUNCHED, stateSource: "launchArgv", isSnapshot } as const;
+    expect(report(fixture(null), "claude", argv).sessions.a).toMatchObject({ agentType: "claude", providerSession: LAUNCHED });
     expect(report(fixture("claude"), "claude", argv).sessions.a.providerSession).toEqual(LAUNCHED);
     const state = report(fixture("claude", CLAUDE_CONVERSATION), "claude", argv);
     expect(state.sessions.a.providerSession).toEqual(CLAUDE_CONVERSATION);

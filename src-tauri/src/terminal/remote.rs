@@ -125,7 +125,7 @@ impl AgentStateSink for crate::daemon::agent_state::AgentStateHub {
     }
 
     fn accept_launch_argv(&self, state: crate::daemon::agent_state::AgentState) -> bool {
-        if self.current(&state.session_id).as_ref() != Some(&state) {
+        if self.retained_state(&state.session_id).as_ref() != Some(&state) {
             self.publish_canonical_launch_argv(state);
         }
         true

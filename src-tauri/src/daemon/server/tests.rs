@@ -2704,6 +2704,14 @@ fn reported_claim(id: &str, path: Option<&str>) -> AgentProviderSession {
 }
 
 #[test]
+fn launch_arguments_name_the_conversation_only_for_an_agent_this_daemon_saw_start() {
+    assert!(launched_under_daemon(Some(20), Some(10)));
+    assert!(!launched_under_daemon(Some(5), Some(10)));
+    assert!(!launched_under_daemon(None, Some(10)));
+    assert!(!launched_under_daemon(Some(20), None));
+}
+
+#[test]
 fn a_launch_argv_id_never_vetoes_a_switched_claude_or_omp_conversation() {
     use crate::ipc::agents::DiscoverySource;
     let stale = "96b3d95c-0000-4000-8000-000000000000";
