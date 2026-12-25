@@ -833,6 +833,16 @@ pub async fn status_report_with(
             "last_error": live.slack.as_ref().and_then(|slack| slack.last_error.clone()),
         },
         "discord": {"configured": live.discord_configured},
+        "messengers": crate::chat::adapter::available()
+            .map(|adapter| {
+                let abilities = adapter.abilities();
+                json!({
+                    "id": adapter.provider().as_str(),
+                    "buttons": abilities.buttons,
+                    "maxText": abilities.max_text,
+                })
+            })
+            .collect::<Vec<_>>(),
         "telegram": {
             "configured": live.telegram_configured,
             "owner": live.telegram_owner,
