@@ -208,8 +208,9 @@ pub async fn issue_machine_grant(
         .ok_or_else(|| format!("grant response missing machineAttachPublicKey: {body}"))?;
     let enrollment_epoch = body["enrollmentEpoch"]
         .as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| format!("grant response missing enrollmentEpoch: {body}"))?;
+        .or_else(|| body["sealedOffer"]["enrollmentEpoch"].as_str())
+        .unwrap_or(enrollment_epoch)
+        .to_owned();
     Ok(IssuedGrant {
         pairing_token,
         machine_attach_public_key,

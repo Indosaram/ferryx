@@ -698,7 +698,10 @@ impl RelayCommand {
             .args(["--port", &RELAY_PORT.to_string()])
             .args(["--machine-token", &self.token])
             .env("FERRYX_DEPLOYMENT_MODE", "selfhost")
-            .env("FERRYX_ACCOUNT_ORIGIN", format!("http://localhost:{RELAY_PORT}"))
+            .env(
+                "FERRYX_ACCOUNT_ORIGIN",
+                format!("http://localhost:{RELAY_PORT}"),
+            )
             .env(
                 "FERRYX_ACCOUNT_RELAY_ORIGIN",
                 format!("http://127.0.0.1:{RELAY_PORT}"),
@@ -788,7 +791,10 @@ async fn setup(plan: &Plan) -> Result<Bench, String> {
             "--relay",
             &format!("http://{}:{RELAY_PORT}", env("RPQ_HOST_RELAY_IP")?),
         ])
-        .args(["--account-origin", &format!("http://localhost:{RELAY_PORT}")])
+        .args([
+            "--account-origin",
+            &format!("http://localhost:{RELAY_PORT}"),
+        ])
         .args(["--enroll-code", &enroll_code])
         .env("HOME", work.join("host"))
         .env("FERRYX_DATA_DIR", work.join("host/data"))
