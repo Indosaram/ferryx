@@ -774,12 +774,11 @@ describe("WelcomeWizard", () => {
       { name: "mhc", path: "/code/mhc" },
     ];
     const setup = (nextAction: string, over: Record<string, unknown> = {}) => ({
-      engineEnabled: nextAction !== "enable_engine",
-      engineInstalled: true,
-      engineState: nextAction === "none" ? "ready" : "absent",
-      engineFault: null,
-      missingCapabilities: [],
-      restartRequired: false,
+      core: { harness: "codex", available: true, reason: null, fallback: null },
+      coreModel: null,
+      modelRequired: false,
+      signInRequired: false,
+      fault: null,
       owner: null,
       projects: 0,
       intake: { unifiedOpen: false, legacy: "open", origin: "upgrade", legacyHistory: true },
@@ -817,14 +816,14 @@ describe("WelcomeWizard", () => {
     });
 
     it("turns the supervisor on with the memory opt-in and checked projects, then completes when ready", async () => {
-      daemon(setup("enable_engine"), setup("none"));
+      daemon(setup("create_owner"), setup("none"));
       const onStepCompleted = vi.fn();
       await act(async () => {
         render(<WelcomeWizard {...createDefaultProps({ steps, initialStepIndex: 1, onStepCompleted, supervisorProjects: projects })} />);
       });
 
       expect(screen.getByRole("heading", { level: 2 }).textContent).toBe("Let the supervisor run your work");
-      expect(screen.getByTestId("onboarding-supervisor-label").textContent).toBe("Turn on the supervisor");
+      expect(screen.getByTestId("onboarding-supervisor-label").textContent).toBe("Finish supervisor setup");
       const memory = screen.getByLabelText("Learn from my recent Claude, Codex and Ferryx sessions (only what I typed)");
       expect((memory as HTMLInputElement).checked).toBe(false);
       const boxes = screen.getAllByTestId("onboarding-supervisor-project") as HTMLInputElement[];
@@ -843,10 +842,10 @@ describe("WelcomeWizard", () => {
       expect(screen.getByTestId("onboarding-next").textContent).toBe("Continue");
     });
 
-    it("shows the engine fault instead of spinning when setup is blocked", async () => {
+    it("shows the core fault instead of spinning when setup is blocked", async () => {
       daemon(
-        setup("enable_engine"),
-        setup("fix_engine", { engineFault: { code: "MHC_CAPABILITY_MISSING", message: "Engine is too old." }, missingCapabilities: ["memory_receipts"] }),
+        setup("create_owner"),
+        setup("fix_core", { core: { harness: "codex", available: false, reason: "binary not found" }, fault: { code: "GOAL_LAUNCH_FAILED", message: "1 goal failed." } }),
       );
       const onStepCompleted = vi.fn();
       await act(async () => {
@@ -858,16 +857,16 @@ describe("WelcomeWizard", () => {
 
       const box = screen.getByTestId("onboarding-supervisor-status");
       expect(box.getAttribute("role")).toBe("alert");
-      expect(box.textContent).toContain("The supervisor engine needs attention");
-      expect(screen.getByTestId("onboarding-supervisor-description").textContent).toContain("memory_receipts");
-      expect(screen.getByTestId("onboarding-supervisor-description").textContent).toContain("MHC_CAPABILITY_MISSING");
+      expect(box.textContent).toContain("The supervisor core can't run");
+      expect(screen.getByTestId("onboarding-supervisor-description").textContent).toContain("binary not found");
+      expect(screen.getByTestId("onboarding-supervisor-description").textContent).toContain("GOAL_LAUNCH_FAILED");
       expect(onStepCompleted).not.toHaveBeenCalled();
       fireEvent.click(screen.getByTestId("onboarding-next"));
       expect(onStepCompleted).not.toHaveBeenCalled();
     });
 
     it("shows every setup stage as a checklist under the status box", async () => {
-      daemon(setup("enable_engine"), setup("enable_engine"));
+      daemon(setup("create_owner"), setup("create_owner"));
       await act(async () => {
         render(<WelcomeWizard {...createDefaultProps({ steps, initialStepIndex: 1, supervisorProjects: [] })} />);
       });
@@ -876,8 +875,8 @@ describe("WelcomeWizard", () => {
         .getAllByRole("listitem")
         .map((item) => [item.getAttribute("data-testid"), item.getAttribute("data-state")]);
       expect(states).toEqual([
-        ["setup-checklist-engine_on", "pending"],
-        ["setup-checklist-engine_ready", "pending"],
+        ["setup-checklist-core", "done"],
+        ["setup-checklist-model", "done"],
         ["setup-checklist-owner", "pending"],
         ["setup-checklist-projects", "pending"],
         ["setup-checklist-cutover", "pending"],
@@ -887,7 +886,7 @@ describe("WelcomeWizard", () => {
     });
 
     it("offers to adopt earlier jobs once the supervisor runs and summarises the result", async () => {
-      daemon(setup("adopt", { adoptable: 3, engineState: "ready" }), setup("none"));
+      daemon(setup("adopt", { adoptable: 3 }), setup("none"));
       const onStepCompleted = vi.fn();
       await act(async () => {
         render(<WelcomeWizard {...createDefaultProps({ steps, initialStepIndex: 1, onStepCompleted })} />);

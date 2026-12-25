@@ -74,14 +74,14 @@ describe("remote supervisor client", () => {
   });
 
   it("posts setup with its options and parses the SetupStatus", async () => {
-    const fetchLike = vi.fn<SupervisorFetch>(() => Promise.resolve(json(200, { nextAction: "wait_engine", engineState: "starting" })));
+    const fetchLike = vi.fn<SupervisorFetch>(() => Promise.resolve(json(200, { nextAction: "wait_core", core: { harness: "codex" } })));
     const result = await runRemoteSetup(fetchLike, { importMemory: true, projects: [{ name: "ferryx", path: "/code/ferryx" }] });
     expect(fetchLike).toHaveBeenCalledWith("/api/v1/supervisor/setup", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ importMemory: true, projects: [{ name: "ferryx", path: "/code/ferryx" }] }),
     });
-    expect(result).toMatchObject({ kind: "ok", status: { nextAction: "wait_engine", engineState: "starting" } });
+    expect(result).toMatchObject({ kind: "ok", status: { nextAction: "wait_core", core: { harness: "codex" } } });
   });
 
   it("reads setup and adopt-all through their routes", async () => {

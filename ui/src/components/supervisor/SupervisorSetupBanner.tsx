@@ -43,10 +43,6 @@ export type SupervisorSetupBannerProps = {
 
 type Notice = { tone: "error" | "info"; text: string };
 
-function runButtonLabel(kind: SetupNextAction): string {
-  return kind === "enable_engine" ? "Turn on supervisor" : "Finish setup";
-}
-
 function useDismissedKinds(): readonly SetupNextAction[] {
   const [kinds, setKinds] = useState<readonly SetupNextAction[]>(() => loadDismissedSetupKinds());
   useEffect(() => {
@@ -101,7 +97,7 @@ export function SupervisorSetupBanner({
   const primaryLabel =
     action.primary === "adopt"
       ? `Adopt ${status.adoptable} earlier job${status.adoptable === 1 ? "" : "s"}`
-      : (runLabel ?? runButtonLabel(status.nextAction));
+      : (runLabel ?? "Finish setup");
   const Icon = blocked ? AlertCircle : Sparkles;
 
   return (

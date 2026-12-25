@@ -239,7 +239,7 @@ export function SupervisorStep({ projects, onReady, localAgents, chat }: Supervi
 
           <Button type="button" size="sm" data-testid="onboarding-supervisor-run" disabled={running} onClick={() => void turnOn()}>
             {running ? <Loader2 aria-hidden="true" className="animate-spin" /> : null}
-            {started ? "Finish setup" : "Turn on supervisor"}
+            {started ? "Finish setup" : "Set up supervisor"}
           </Button>
         </>
       ) : null}

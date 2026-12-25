@@ -1,6 +1,6 @@
 // Real-browser QA for supervisor setup (no daemon): the onboarding SupervisorStep, the desktop
 // setup banner over a main area, and the phone Supervisor home, each with a fixture SetupStatus.
-//   ?view=step|banner|phone  &kind=enable_engine|fix_engine|adopt|none|...  &theme=dark|light
+//   ?view=step|banner|phone  &kind=create_owner|sign_in|fix_core|adopt|none|...  &theme=dark|light
 //   &fixture=upgrade-done|imported-adopt overrides kind with a named end state.
 import React from "react";
 import ReactDOM from "react-dom/client";
@@ -15,8 +15,8 @@ import { SETUP_NEXT_ACTIONS, type SetupActions, type SetupNextAction, type Setup
 
 const params = new URLSearchParams(window.location.search);
 const view = params.get("view") ?? "step";
-const kindParam = params.get("kind") ?? "enable_engine";
-const kind: SetupNextAction = (SETUP_NEXT_ACTIONS as readonly string[]).includes(kindParam) ? (kindParam as SetupNextAction) : "enable_engine";
+const kindParam = params.get("kind") ?? "create_owner";
+const kind: SetupNextAction = (SETUP_NEXT_ACTIONS as readonly string[]).includes(kindParam) ? (kindParam as SetupNextAction) : "create_owner";
 const viewOnly = params.get("viewOnly") === "1";
 const theme = params.get("theme") ?? "dark";
 document.documentElement.classList.remove(theme === "light" ? "dark" : "light");
@@ -26,13 +26,17 @@ document.documentElement.dataset.theme = theme === "light" ? "light" : "dark";
 function fixtureStatus(next: SetupNextAction): SetupStatus {
   const ready = next === "none" || next === "adopt" || next === "import_memory";
   return {
-    engineEnabled: next !== "enable_engine",
-    engineInstalled: true,
-    engineState: next === "fix_engine" ? "degraded" : ready ? "ready" : next === "enable_engine" ? "absent" : "starting",
-    engineFault: next === "fix_engine" ? { code: "MHC_CAPABILITY_MISSING", message: "The engine refused to start the supervisor profile." } : null,
-    supervisorHealthy: next !== "fix_engine",
-    missingCapabilities: next === "fix_engine" ? ["memory_receipts", "memory_forget", "supervisor_work_tools", "effect_tools_deny"] : [],
-    restartRequired: next === "restart_required",
+    core: {
+      harness: next === "unsupported_platform" || next === "wait_core" ? null : "codex",
+      available: !["unsupported_platform", "wait_core", "sign_in", "fix_core"].includes(next),
+      reason: next === "fix_core" || next === "sign_in" ? "The harness did not start." : null,
+      fallback: null,
+    },
+    coreModel: null,
+    modelRequired: next === "choose_model",
+    signInRequired: next === "sign_in",
+    fault: null,
+    supervisorHealthy: next !== "fix_core" && next !== "sign_in",
     owner: ready ? { supervisorId: "sup-01", ownerPrincipal: "slack:T024BE7LD:U0G9QF9C6" } : null,
     projects: ready ? 3 : 0,
     intake: { unifiedOpen: ready, legacy: ready ? "stopped" : "open", origin: ready ? "cutover" : "upgrade", legacyHistory: true },
