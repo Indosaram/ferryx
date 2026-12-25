@@ -17,17 +17,18 @@
 //! that is the window-close path, which hands sessions to another window.
 //!
 //! Its remote desktop sessions end too, also when the reload is suppressed: they live in the page,
-//! so after a crash nothing in the app shows them or can turn their microphone off.
+//! so after a crash nothing in the app shows them or can turn their microphone off. So do its
+//! streams of paired hosts' browser tabs, which would otherwise keep their viewer slots.
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-#[cfg(all(target_os = "linux", feature = "desktop", feature = "remote-desktop"))]
+#[cfg(all(target_os = "linux", feature = "desktop"))]
 #[path = "webview_recovery/linux.rs"]
 mod page_crash;
-#[cfg(all(windows, feature = "desktop", feature = "remote-desktop"))]
+#[cfg(all(windows, feature = "desktop"))]
 #[path = "webview_recovery/windows.rs"]
 mod page_crash;
 
@@ -117,8 +118,8 @@ trait WebviewRecoveryTarget {
     fn label(&self) -> &str;
     /// Drops the native terminal viewers this label held; returns the affected session ids.
     fn detach_viewers(&self, label: &str) -> Vec<String>;
-    /// Ends the remote desktop sessions of the page that died.
-    fn end_remote_desktop_page(&self);
+    /// Ends what only the page that died could show or stop.
+    fn end_page(&self);
     /// Reloads the webview.
     fn reload(&self) -> Result<(), String>;
 }
@@ -136,9 +137,8 @@ impl<R: tauri::Runtime> WebviewRecoveryTarget for LiveWebview<'_, R> {
         detach_window_viewers(self.0, label)
     }
 
-    fn end_remote_desktop_page(&self) {
-        #[cfg(feature = "remote-desktop")]
-        end_remote_desktop_page(self.0, self.0.label());
+    fn end_page(&self) {
+        end_page(self.0, self.0.label());
     }
 
     fn reload(&self) -> Result<(), String> {
@@ -166,43 +166,66 @@ fn detach_window_viewers<R: tauri::Runtime>(
     }
 }
 
-/// Ends the remote desktop sessions of an app window whose page is gone, microphones first. A
-/// guest `browser-*` webview shows none, and its page loads leave its window's sessions alone.
-#[cfg(all(feature = "desktop", feature = "remote-desktop"))]
-fn end_remote_desktop_page<R: tauri::Runtime>(manager: &impl tauri::Manager<R>, label: &str) {
+/// Ends the paired browser streams and remote desktop sessions of an app window whose page is gone,
+/// microphones first. A guest `browser-*` webview shows none, and its page loads leave its window's
+/// alone.
+#[cfg(feature = "desktop")]
+fn end_page<R: tauri::Runtime>(manager: &impl tauri::Manager<R>, label: &str) {
     if !crate::window_registry::is_app_window_label(label) {
         return;
     }
+    end_paired_browser_page(manager, label);
+    #[cfg(feature = "remote-desktop")]
     if let Some(state) = manager.try_state::<crate::ipc::remote_desktop::RemoteDesktopState>() {
         state.end_page(label);
     }
 }
 
+#[cfg(feature = "desktop")]
+fn end_paired_browser_page<R: tauri::Runtime>(manager: &impl tauri::Manager<R>, label: &str) {
+    use crate::ipc::paired_browser::PairedBrowserStreams;
+
+    if let Some(streams) = manager.try_state::<PairedBrowserStreams>() {
+        streams.end_page(label);
+    }
+}
+
 /// The start of a page load means the window's previous page is gone, whatever the reason: a
 /// reload key, crash recovery or a dev server.
-#[cfg(all(feature = "desktop", feature = "remote-desktop"))]
+#[cfg(feature = "desktop")]
 fn page_load_changed<R: tauri::Runtime>(
     webview: &tauri::Webview<R>,
     event: tauri::webview::PageLoadEvent,
 ) {
     if matches!(event, tauri::webview::PageLoadEvent::Started) {
-        end_remote_desktop_page(webview, webview.label());
+        end_page(webview, webview.label());
     }
 }
 
-/// Ends a page's remote desktop sessions when the page is replaced or its process dies. It also
-/// owns the state every remote desktop command needs, so without these hooks no session can start
-/// that would outlive its page.
-#[cfg(all(feature = "desktop", feature = "remote-desktop"))]
+/// Ends a page's remote desktop sessions and paired browser streams when the page is replaced or
+/// its process dies, and the streams when its window closes. It also owns the state every remote
+/// desktop command needs, so without these hooks no session can start that would outlive its page.
+#[cfg(feature = "desktop")]
 pub fn remote_desktop_pages<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
-    use tauri::Manager;
-
     let plugin = tauri::plugin::Builder::<R>::new("ferryx-rd-pages")
-        .setup(|app, _| {
-            app.manage(crate::ipc::remote_desktop::RemoteDesktopState::default());
-            Ok(())
-        })
-        .on_page_load(|webview, payload| page_load_changed(webview, payload.event()));
+        .on_page_load(|webview, payload| page_load_changed(webview, payload.event()))
+        .on_event(|app, event| {
+            if let tauri::RunEvent::WindowEvent {
+                label,
+                event: tauri::WindowEvent::Destroyed,
+                ..
+            } = event
+            {
+                end_paired_browser_page(app, label);
+            }
+        });
+    #[cfg(feature = "remote-desktop")]
+    let plugin = plugin.setup(|app, _| {
+        use tauri::Manager;
+
+        app.manage(crate::ipc::remote_desktop::RemoteDesktopState::default());
+        Ok(())
+    });
     // macOS reports a dead page through [`handle_web_content_process_terminated`].
     #[cfg(any(windows, target_os = "linux"))]
     let plugin = plugin.on_webview_ready(|webview| {
@@ -220,7 +243,7 @@ fn recover_webview(
     guard: &WebviewCrashLoopGuard,
     now: Instant,
 ) -> ReloadDecision {
-    target.end_remote_desktop_page();
+    target.end_page();
     let label = target.label();
     if guard.decide(label, now) == ReloadDecision::Suppress {
         tracing::error!(
@@ -360,7 +383,7 @@ mod tests {
                 Vec::new()
             }
 
-            fn end_remote_desktop_page(&self) {}
+            fn end_page(&self) {}
 
             fn reload(&self) -> Result<(), String> {
                 *self.reloads.lock().unwrap() += 1;
@@ -495,6 +518,51 @@ mod tests {
             page_load_changed(main.as_ref(), PageLoadEvent::Started);
             assert_ne!(state.page("main"), first);
             assert_eq!(state.page("ws-abc").generation, 0);
+        }
+
+        #[tokio::test]
+        async fn a_lost_page_ends_only_its_own_windows_paired_browser_streams() {
+            use tauri::webview::PageLoadEvent;
+            use tokio::sync::mpsc;
+
+            let (app, windows) = app_with(&["main", "ws-abc"]);
+            app.manage(crate::ipc::paired_browser::PairedBrowserStreams::default());
+            let streams = app.state::<crate::ipc::paired_browser::PairedBrowserStreams>();
+            let open = |label: &str| {
+                let (outgoing, to_host) = mpsc::channel(1);
+                let (from_host, incoming) = mpsc::channel(1);
+                let messages = crate::daemon::PairedBrowserMessages { outgoing, incoming };
+                streams
+                    .open(
+                        streams.page(label),
+                        messages,
+                        tauri::ipc::Channel::new(|_| Ok(())),
+                    )
+                    .expect("stream");
+                (to_host, from_host)
+            };
+            let (mut elsewhere, _elsewhere_from_host) = open("ws-abc");
+
+            let (mut reloaded, _from_host) = open("main");
+            page_load_changed(windows[0].as_ref(), PageLoadEvent::Finished);
+            assert_eq!(reloaded.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+            page_load_changed(windows[0].as_ref(), PageLoadEvent::Started);
+            assert_eq!(
+                reloaded.try_recv(),
+                Err(mpsc::error::TryRecvError::Disconnected)
+            );
+
+            let (mut crashed, _from_host) = open("main");
+            handle_web_content_process_terminated(
+                windows[0].as_ref(),
+                &WebviewCrashLoopGuard::default(),
+                Instant::now(),
+            );
+            assert_eq!(
+                crashed.try_recv(),
+                Err(mpsc::error::TryRecvError::Disconnected)
+            );
+            assert_eq!(elsewhere.try_recv(), Err(mpsc::error::TryRecvError::Empty));
         }
 
         #[test]

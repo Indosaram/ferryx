@@ -8,7 +8,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 };
 use webview2_com::ProcessFailedEventHandler;
 
-/// Ends the remote desktop sessions of this app window's page when its process dies.
+/// Ends what only this app window's page could show or stop when its process dies.
 pub(super) fn watch<R: tauri::Runtime>(webview: &tauri::Webview<R>) {
     let app = webview.app_handle().clone();
     let label = webview.label().to_owned();
@@ -23,7 +23,7 @@ pub(super) fn watch<R: tauri::Runtime>(webview: &tauri::Webview<R>) {
                 || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
             {
                 tracing::warn!(label = %label, kind = kind.0, "app page's process died");
-                super::end_remote_desktop_page(&app, &label);
+                super::end_page(&app, &label);
             }
             Ok(())
         }));
