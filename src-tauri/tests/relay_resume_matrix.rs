@@ -11,7 +11,9 @@
 //! `detached_streams_are_held_until_their_limit_and_then_freed` needs no base set; run it alone
 //! by giving its name as the test filter.
 //!
-//! The host daemon listens on the fixed gateway port, so no other Ferryx daemon may run.
+//! Host daemons of the base set are normal builds and listen on the fixed gateway port, so no other
+//! Ferryx daemon may run beside `connections_resume_across_versions_and_faults`. Current daemons are
+//! built with the crate's test features and take any free port.
 
 #![cfg(unix)]
 
@@ -73,8 +75,10 @@ const ROUNDS: usize = 3;
 const SLACK_KIB: u64 = 32 * 1024;
 /// Prints about 640 KiB/s for as long as it runs; a trailing argument identifies the process.
 const PACED_OUTPUT: &str = "while :; do head -c 65536 /dev/zero; sleep 0.1; done";
-/// Held by each test while its host daemon owns the fixed gateway port.
-static GATEWAY_PORT: Mutex<()> = Mutex::const_new(());
+/// The gateway port of a normal build. `REMOTE_GATEWAY_PORT` is 0 in this test build.
+const BASE_GATEWAY_PORT: u16 = 43821;
+/// Held by each test while it runs: both are timed, and one measures its host's memory.
+static EXCLUSIVE: Mutex<()> = Mutex::const_new(());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fault {
@@ -1260,16 +1264,15 @@ async fn check_expiry(
     after_kib
 }
 
-fn assert_gateway_port_free() {
-    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, REMOTE_GATEWAY_PORT))
+fn assert_base_gateway_port_free() {
+    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, BASE_GATEWAY_PORT))
         .expect("the gateway port is taken: stop the Ferryx daemon on this machine");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "starts real daemons and a relay and waits out the 45 s detach limit"]
 async fn detached_streams_are_held_until_their_limit_and_then_freed() {
-    let _port = GATEWAY_PORT.lock().await;
-    assert_gateway_port_free();
+    let _turn = EXCLUSIVE.lock().await;
     let logs = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("relay-resume-resources");
     check_detached_resources(&Set::current(), &logs).await;
 }
@@ -1279,8 +1282,8 @@ async fn detached_streams_are_held_until_their_limit_and_then_freed() {
 async fn connections_resume_across_versions_and_faults() {
     let base = Set::base();
     let current = Set::current();
-    let _port = GATEWAY_PORT.lock().await;
-    assert_gateway_port_free();
+    let _turn = EXCLUSIVE.lock().await;
+    assert_base_gateway_port_free();
     let logs = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("relay-resume-matrix");
 
     for combo in 0..8u8 {
