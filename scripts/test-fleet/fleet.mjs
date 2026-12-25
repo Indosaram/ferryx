@@ -48,7 +48,7 @@ const GATE = {
   bins: "cargo test --locked --manifest-path src-tauri/Cargo.toml --features server --bins --no-fail-fast",
   fmt: 'bad=0; for m in src-tauri/Cargo.toml crates/*/Cargo.toml; do cargo fmt --manifest-path "$m" --all -- --check || bad=1; done; [ $bad = 0 ]',
   ui: "bun run --cwd ui build && { bad=0; bun run --cwd ui typecheck:test || bad=1; bun run --cwd ui test || bad=1; [ $bad = 0 ]; }",
-  policy: "bun scripts/release-workflow-policy.mjs && bun scripts/native-terminal-thread-policy.mjs && bun test scripts/native-terminal-thread-policy.test.mjs && bun scripts/multi-window-policy.mjs && bun test scripts/multi-window-policy.test.mjs && bun scripts/crate-policy.mjs && bun test scripts/crate-policy.test.mjs",
+  policy: "bun scripts/release-workflow-policy.mjs && bun scripts/native-terminal-thread-policy.mjs && bun test scripts/native-terminal-thread-policy.test.mjs && bun scripts/multi-window-policy.mjs && bun test scripts/multi-window-policy.test.mjs && bun scripts/crate-policy.mjs && bun test scripts/crate-policy.test.mjs && python3 scripts/ci_native_tests_test.py",
 };
 const CRATE_ALSO = { "crates/ferryx-rd/Cargo.toml": "cargo test --manifest-path crates/ferryx-rd/ferryx-rd-app/Cargo.toml --features agent --lib dispatch_contract" };
 
@@ -195,7 +195,10 @@ export async function dispatch(jobs, lanes, { options, record = () => {}, timer 
       if (lane.silence) cancel = timer(lane.silence, () => finish({ silent: "no heartbeat" }));
       if (!working || expire) return;
       dequeue();
-      expire = lane.deadline ? timer(lane.deadline * batch.length, () => finish({ silent: "over its deadline" })) : () => {};
+      // An integration slice compiles up to twice more than other commands: the server targets, and the
+      // base programs.
+      const weight = batch.reduce((n, j) => n + (j.group === "integration" ? 2 : 1), 0);
+      expire = lane.deadline ? timer(lane.deadline * weight, () => finish({ silent: "over its deadline" })) : () => {};
       const [build] = batch;
       if (lane.hedge && build.kind === "build" && !build.hedged) {
         unhedge = timer(lane.hedge, () => {
