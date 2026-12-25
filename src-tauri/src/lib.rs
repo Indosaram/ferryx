@@ -2194,7 +2194,7 @@ fn install_notification_activation_routing<R: tauri::Runtime>(
         if let Some(actor) = app_handle.try_state::<DesktopNotificationActor>() {
             actor.handle_os_click(target);
         } else {
-            window_registry::dispatch_attention_navigation(&app_handle, target);
+            window_registry::dispatch_attention_navigation(&app_handle, target, None);
         }
     }));
 

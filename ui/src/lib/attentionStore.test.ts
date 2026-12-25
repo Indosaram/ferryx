@@ -22,6 +22,7 @@ import { EMPTY_ATTENTION_SNAPSHOT, type AttentionSnapshot } from "./attentionTyp
 import {
   getAttentionSnapshot,
   overlayAttentionOnPaneActivity,
+  overlayAttentionOnTabSummaries,
   overlayAttentionOnWorktreeSummaries,
   resetAttentionStoreForTests,
   setAttentionSnapshotForTests,
@@ -94,6 +95,32 @@ describe("attentionStore", () => {
     resolvePairedSessionOwners(["daemon-session:p1"]);
     await resolved;
     expect(overlayAttentionOnPaneActivity(snapshot, sessions, {}).s1).toMatchObject({ failed: true, seen: false });
+  });
+
+  it("marks a paired pane, its tab and its worktree for a bell stored under the proxy id", async () => {
+    const sessions = {
+      s1: { id: "s1", cwd: "/wt", workspaceId: "ws-1", backendSessionId: "daemon-session:p1" },
+    } as unknown as Record<string, import("./types").TerminalSession>;
+    const base = makeSnapshot(5, "bell");
+    const snapshot = {
+      ...base,
+      items: base.items.map((item) => ({
+        ...item,
+        key: { type: "session" as const, hostId: "local", backendSessionId: "daemon-session:p1" },
+      })),
+    };
+    invoke.mockResolvedValue("b-1");
+    const resolved = new Promise<void>((resolve) => {
+      const unsubscribe = subscribePairedSessionOwners(() => { unsubscribe(); resolve(); });
+    });
+    resolvePairedSessionOwners(["daemon-session:p1"]);
+    await resolved;
+
+    expect(overlayAttentionOnPaneActivity(snapshot, sessions, {}).s1).toMatchObject({ seen: false });
+    const layout = { tabs: [{ id: "t1", sessionId: "s1" }] } as unknown as import("./types").LayoutState;
+    expect(overlayAttentionOnTabSummaries(snapshot, layout, sessions, {}).t1).toMatchObject({ hasUnread: true });
+    const worktrees = [{ path: "/wt" }] as unknown as import("./types").Worktree[];
+    expect(overlayAttentionOnWorktreeSummaries(snapshot, worktrees, sessions, {})["/wt"]).toMatchObject({ hasUnread: true });
   });
 
   it("notifies external subscribers on snapshot updates and resets cleanly", () => {

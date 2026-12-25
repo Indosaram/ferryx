@@ -145,13 +145,17 @@ function itemPriority(item: AttentionItem): number {
   }
 }
 
+/**
+ * Active session items by the id each session has on the machine that runs it. An alert read from a
+ * paired pane's output can carry the pane's proxy id; it lands under the same key as the owner's items.
+ */
 export function selectAttentionByBackendSessionId(
   snapshot: AttentionSnapshot,
 ): Map<string, AttentionItem> {
   const byBackendId = new Map<string, AttentionItem>();
   for (const item of snapshot.items) {
     if (item.key.type !== "session" || !isAttentionItemActive(item)) continue;
-    const bid = item.key.backendSessionId;
+    const bid = owningBackendSessionId("", item.key.backendSessionId);
     const existing = byBackendId.get(bid);
     if (!existing || itemPriority(item) > itemPriority(existing) || (itemPriority(item) === itemPriority(existing) && item.updatedAtMs > existing.updatedAtMs)) {
       byBackendId.set(bid, item);

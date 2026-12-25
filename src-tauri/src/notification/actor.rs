@@ -47,6 +47,19 @@ struct CachedSessionMeta {
     agent: Option<String>,
     workspace_id: Option<String>,
     title: Option<String>,
+    /// The paired host that runs this session reports its state here itself.
+    reported_by_owner: bool,
+}
+
+/// How long an alert waits for the daemon to name the session behind a paired pane's proxy id.
+const PAIRED_OWNER_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The session a paired pane's proxy id (`daemon-session:<hash>`) stands for, as the machine that
+/// runs it names it. The UI and the paired host's own reports use this id, never the proxy's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PairedOwner {
+    host_id: String,
+    session_id: String,
 }
 
 /// Sanitized alert summary for a pending browser automation approval.
@@ -451,6 +464,7 @@ async fn run_actor_loop<R: Runtime>(
 
     let mut kernel = ferryx_notify::AttentionKernel::new(initial_settings);
     let mut session_meta: HashMap<String, CachedSessionMeta> = HashMap::new();
+    let mut paired_owners: HashMap<String, PairedOwner> = HashMap::new();
     let mut active_browser_approvals: HashSet<String> = HashSet::new();
     let mut next_deadline_ms: Option<u64> = None;
 
@@ -827,15 +841,35 @@ async fn run_actor_loop<R: Runtime>(
                                 t,
                             );
                         }
-                        window_registry::dispatch_attention_navigation(&app, target);
+                        let pane_session_id = proxy_id_of(&paired_owners, &target);
+                        window_registry::dispatch_attention_navigation(
+                            &app,
+                            target,
+                            pane_session_id,
+                        );
                     }
                     ActorCmd::IngestRemoteEvent(event) => {
-                        effects_to_run = ingest_daemon_event(
-                            &mut kernel,
-                            &mut session_meta,
-                            event,
-                            t,
-                        );
+                        let owner = resolve_paired_owner(
+                            daemon_client.as_deref(),
+                            &mut paired_owners,
+                            &event,
+                        )
+                        .await;
+                        effects_to_run = match owner {
+                            Some(owner) => ingest_paired_pane_event(
+                                &mut kernel,
+                                &mut session_meta,
+                                event,
+                                &owner,
+                                t,
+                            ),
+                            None => ingest_daemon_event(
+                                &mut kernel,
+                                &mut session_meta,
+                                event,
+                                t,
+                            ),
+                        };
                     }
                     ActorCmd::IngestPanelFallback(panel) => {
                         effects_to_run = ingest_panel_snapshot(
@@ -1364,6 +1398,92 @@ async fn forward_prompt_response(
     }
 }
 
+/// Names the owner's session when `event` is about a paired pane's proxy. A proxy id is a hash of
+/// its target, so an answer is kept for good.
+async fn resolve_paired_owner(
+    daemon_client: Option<&DaemonClient>,
+    known: &mut HashMap<String, PairedOwner>,
+    event: &DaemonRemoteEvent,
+) -> Option<PairedOwner> {
+    let proxy_id = event.payload.get("sessionId")?.as_str()?;
+    if !crate::terminal::paired_runtime::Runtime::owns(proxy_id) {
+        return None;
+    }
+    if let Some(owner) = known.get(proxy_id) {
+        return Some(owner.clone());
+    }
+    let lookup = daemon_client?.paired_terminal_descriptor(proxy_id.to_string());
+    let descriptor = match tokio::time::timeout(PAIRED_OWNER_TIMEOUT, lookup).await {
+        Ok(Ok(descriptor)) => descriptor?,
+        Ok(Err(error)) => {
+            tracing::debug!(code = %error.code, "paired pane's session lookup failed");
+            return None;
+        }
+        Err(_) => {
+            tracing::debug!("paired pane's session lookup timed out");
+            return None;
+        }
+    };
+    let owner = PairedOwner {
+        host_id: descriptor.host_id,
+        session_id: descriptor.target.session_id,
+    };
+    known.insert(proxy_id.to_string(), owner.clone());
+    Some(owner)
+}
+
+/// The proxy id the windows know the pane of `target` by, when a paired host runs it.
+fn proxy_id_of<'a>(
+    known: &'a HashMap<String, PairedOwner>,
+    target: &NavigationTarget,
+) -> Option<&'a str> {
+    let NavigationTarget::Session {
+        host_id,
+        backend_session_id,
+        ..
+    } = target
+    else {
+        return None;
+    };
+    known
+        .iter()
+        .find(|(_, owner)| owner.host_id == *host_id && owner.session_id == *backend_session_id)
+        .map(|(proxy_id, _)| proxy_id.as_str())
+}
+
+/// Files an event of a paired pane's proxy under the session its owner runs, so the pane has one
+/// item. Agent state the owner reports itself wins over what this daemon reads from the output.
+fn ingest_paired_pane_event(
+    kernel: &mut ferryx_notify::AttentionKernel,
+    session_meta: &mut HashMap<String, CachedSessionMeta>,
+    mut event: DaemonRemoteEvent,
+    owner: &PairedOwner,
+    now_ms: u64,
+) -> Vec<KernelEffect> {
+    let meta = session_meta.entry(owner.session_id.clone()).or_default();
+    meta.host_id.clone_from(&owner.host_id);
+    if meta.reported_by_owner {
+        let key = AttentionKey::Session {
+            host_id: owner.host_id.clone(),
+            backend_session_id: owner.session_id.clone(),
+        };
+        let from_owner = match event.event.as_str() {
+            crate::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA => true,
+            // Closing the pane here does not end the session there.
+            crate::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_REMOVED => kernel
+                .items
+                .get(&key)
+                .is_none_or(|item| item.kind.is_agent()),
+            _ => false,
+        };
+        if from_owner {
+            return Vec::new();
+        }
+    }
+    event.payload["sessionId"] = serde_json::Value::String(owner.session_id.clone());
+    ingest_daemon_event(kernel, session_meta, event, now_ms)
+}
+
 fn ingest_daemon_event(
     kernel: &mut ferryx_notify::AttentionKernel,
     session_meta: &mut HashMap<String, CachedSessionMeta>,
@@ -1766,6 +1886,7 @@ fn ingest_fleet_session(
             agent: agent.clone(),
             workspace_id: workspace_id.clone(),
             title: title_str.clone(),
+            reported_by_owner: host_id != "local",
         },
     );
 
@@ -2434,6 +2555,132 @@ mod tests {
         );
         assert!(kernel.items.contains_key(&bell_key));
         assert!(kernel.items.contains_key(&osc_key));
+    }
+
+    fn paired_event(event: &str, extra: serde_json::Value) -> DaemonRemoteEvent {
+        let mut payload = serde_json::json!({ "sessionId": "daemon-session:p1" });
+        for (key, value) in extra.as_object().unwrap() {
+            payload[key] = value.clone();
+        }
+        DaemonRemoteEvent {
+            event: event.to_string(),
+            payload,
+        }
+    }
+
+    fn paired_owner() -> PairedOwner {
+        PairedOwner {
+            host_id: "omarchy".into(),
+            session_id: "owner-1".into(),
+        }
+    }
+
+    #[test]
+    fn a_paired_panes_alert_is_filed_under_its_owners_session() {
+        let mut settings = NotificationSettings::default();
+        settings.terminal_bell = true;
+        settings.osc_notifications = true;
+        let owner_key = AttentionKey::Session {
+            host_id: "omarchy".into(),
+            backend_session_id: "owner-1".into(),
+        };
+        for event in [
+            crate::daemon::protocol::DAEMON_EVENT_TERMINAL_BELL,
+            crate::daemon::protocol::DAEMON_EVENT_DESKTOP_NOTIFICATION,
+        ] {
+            let alert =
+                || paired_event(event, serde_json::json!({ "title": "Build", "body": "OK" }));
+            let mut kernel = ferryx_notify::AttentionKernel::new(settings.clone());
+            let mut session_meta = HashMap::new();
+            ingest_paired_pane_event(
+                &mut kernel,
+                &mut session_meta,
+                alert(),
+                &paired_owner(),
+                1_000,
+            );
+            assert_eq!(kernel.items.keys().collect::<Vec<_>>(), [&owner_key]);
+
+            // The pane the user is looking at is reported by its owner's id and raises nothing.
+            let mut watched = ferryx_notify::AttentionKernel::new(settings.clone());
+            watched.presence.set_focus("main", true, 1_000);
+            watched.presence.observe(
+                "main",
+                "worktrees".into(),
+                Some("omarchy:owner-1".into()),
+                Some(1_000),
+            );
+            ingest_paired_pane_event(
+                &mut watched,
+                &mut HashMap::new(),
+                alert(),
+                &paired_owner(),
+                1_100,
+            );
+            assert!(watched.items.is_empty(), "{event}");
+        }
+    }
+
+    #[test]
+    fn a_paired_panes_proxy_does_not_override_what_its_owner_reported() {
+        let mut kernel = ferryx_notify::AttentionKernel::new(NotificationSettings::default());
+        let mut session_meta = HashMap::new();
+        let question = serde_json::json!({
+            "sessionRef": "omarchy:owner-1",
+            "state": "blocked",
+            "agent": "Claude",
+            "episodeId": "ep-owner"
+        });
+        ingest_fleet_session(&mut kernel, &mut session_meta, &question, 1_000);
+        for event in [
+            paired_event(
+                crate::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_DELTA,
+                serde_json::json!({
+                    "sequence": 1,
+                    "state": "working",
+                    "stateSource": "provider",
+                    "read": false
+                }),
+            ),
+            paired_event(
+                crate::daemon::protocol::DAEMON_EVENT_AGENT_ATTENTION_REMOVED,
+                serde_json::json!({}),
+            ),
+        ] {
+            ingest_paired_pane_event(
+                &mut kernel,
+                &mut session_meta,
+                event,
+                &paired_owner(),
+                1_100,
+            );
+            let item = kernel.items.values().next().expect("the owner's question");
+            assert_eq!(item.kind, AttentionKind::Question);
+            assert_eq!(item.episode_id.as_deref(), Some("ep-owner"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resolved_proxy_needs_no_daemon_and_names_the_pane_of_a_click() {
+        let mut known = HashMap::from([("daemon-session:p1".to_string(), paired_owner())]);
+        let bell = paired_event(
+            crate::daemon::protocol::DAEMON_EVENT_TERMINAL_BELL,
+            serde_json::json!({}),
+        );
+        assert_eq!(
+            resolve_paired_owner(None, &mut known, &bell).await,
+            Some(paired_owner())
+        );
+        let click = |host_id: &str| NavigationTarget::Session {
+            host_id: host_id.into(),
+            backend_session_id: "owner-1".into(),
+            workspace_hint: None,
+        };
+        assert_eq!(
+            proxy_id_of(&known, &click("omarchy")),
+            Some("daemon-session:p1")
+        );
+        assert_eq!(proxy_id_of(&known, &click("local")), None);
     }
 
     #[tokio::test]

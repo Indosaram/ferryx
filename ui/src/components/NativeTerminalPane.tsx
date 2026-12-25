@@ -70,6 +70,7 @@ import {
 } from "../lib/tauri";
 import { getNativeWindowFocused } from "../lib/nativeWindowFocus";
 import { findListedProject } from "../lib/effectiveProjects";
+import { owningBackendSessionId } from "../lib/pairedSessionOwners";
 import { currentWindowLabel } from "../lib/windowIdentity";
 import { decodeBase64 } from "../lib/terminalOutput";
 import { terminalEventBus } from "../lib/terminalEvents";
@@ -1480,6 +1481,19 @@ export function NativeTerminalPane({
       });
   }, [targetSessionId, updateImeAnchor, visible]);
 
+  // The owner of a paired pane reports the session under its own id, which the pane's proxy id is not.
+  const reportObserved = useCallback(() => {
+    if (!targetSessionId || typeof observeAttention !== "function") return;
+    const observed = sessionRef.current;
+    const hostId = resolveAttentionHostId(hostIdRef.current, observed);
+    void observeAttention({
+      windowLabel: currentWindowLabel(),
+      activityMode: "worktrees",
+      activeSessionRef: `${hostId}:${owningBackendSessionId(observed?.id ?? targetSessionId, targetSessionId)}`,
+      interactedAtMs: Date.now(),
+    }).catch(() => undefined);
+  }, [targetSessionId]);
+
   const previousFocusOwnerRef = useRef({ active, targetSessionId: null as string | null });
   useEffect(() => {
     const previousOwner = previousFocusOwnerRef.current;
@@ -1509,15 +1523,7 @@ export function NativeTerminalPane({
         if (!targetSessionId || !isTauri()) return;
         if (getNativeWindowFocused() === false) return;
         if (typeof document !== "undefined" && typeof document.hasFocus === "function" && !document.hasFocus()) return;
-        const resolvedHostId = resolveAttentionHostId(hostIdRef.current, sessionRef.current);
-        if (typeof observeAttention === "function") {
-          void observeAttention({
-            windowLabel: currentWindowLabel(),
-            activityMode: "worktrees",
-            activeSessionRef: `${resolvedHostId}:${targetSessionId}`,
-            interactedAtMs: Date.now(),
-          }).catch(() => undefined);
-        }
+        reportObserved();
         acknowledgeOutcomeOnce(targetSessionId, activityAckRef.current.key, activityAckRef.current.episodeId);
       };
 
@@ -1551,7 +1557,7 @@ export function NativeTerminalPane({
         sendFocus(false);
       }
     }
-  }, [active, externalInputOwned, sendFocus, targetSessionId, visible]);
+  }, [active, externalInputOwned, reportObserved, sendFocus, targetSessionId, visible]);
 
   const measureGeometry = useCallback((): GeometryState | null => {
     const element = viewportRef.current;
@@ -4821,17 +4827,7 @@ export function NativeTerminalPane({
             const snapshot = writeCurrentNativeSnapshot();
             if (snapshot) void writeNativeRecoverySnapshot(snapshot).catch(() => {});
             sendFocus(true);
-            if (targetSessionId && isTauri() && getNativeWindowFocused() !== false) {
-              const resolvedHostId = resolveAttentionHostId(hostIdRef.current, sessionRef.current);
-              if (typeof observeAttention === "function") {
-                void observeAttention({
-                  windowLabel: currentWindowLabel(),
-                  activityMode: "worktrees",
-                  activeSessionRef: `${resolvedHostId}:${targetSessionId}`,
-                  interactedAtMs: Date.now(),
-                }).catch(() => undefined);
-              }
-            }
+            if (isTauri() && getNativeWindowFocused() !== false) reportObserved();
           }}
           onBlur={(event) => {
             const bounds = event.currentTarget.getBoundingClientRect();
