@@ -241,6 +241,24 @@ impl Exchange<'_> {
         .await
     }
 
+    /// Whether the hub already owns this message: it is answered, or stored so that it runs
+    /// again by itself ([`obligations::resume_forever`]). A redelivery of it runs no second turn.
+    pub(crate) async fn already_owned(&self) -> bool {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM owner_answer_obligations
+              WHERE adapter = ? AND source_message_id = ?
+                AND (resume_json IS NOT NULL OR answered_at IS NOT NULL))",
+        )
+        .bind(self.adapter.as_str())
+        .bind(&self.source_message_id)
+        .fetch_one(self.pool)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "an owner request was not looked up");
+            false
+        })
+    }
+
     /// Waits for the chat's earlier turns, then starts this one and records `heard`, the message
     /// as the conversation reads it. The turn holds the returned guard until it is settled.
     pub(crate) async fn begin(
