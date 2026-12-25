@@ -403,3 +403,96 @@ test("a verdict read again fails when the leftover checks never ran", () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// A clock that jumps to its next timer, and drives a dispatch with it until that ends.
+function virtual() {
+  let now = 0;
+  const timers = new Set();
+  const timer = (ms, fn) => {
+    const t = { at: now + ms, fn };
+    timers.add(t);
+    return () => timers.delete(t);
+  };
+  const drive = async promise => {
+    let ended = false;
+    const result = promise.finally(() => { ended = true; });
+    for (let step = 0; ; step++) {
+      await new Promise(setImmediate);
+      if (ended) return result;
+      const next = [...timers].sort((a, b) => a.at - b.at)[0];
+      if (!next || step > 20_000) throw new Error(next ? "the fleet did not end" : "the fleet waits and nothing can wake it");
+      timers.delete(next);
+      now = next.at;
+      next.fn();
+    }
+  };
+  return { timer, drive };
+}
+
+// What a lane's run does with a batch: answers, beats for ever, says nothing, waits in a queue.
+function behaving(time, lane, plan) {
+  return {
+    ...lane,
+    run: (batch, alive, signal) => {
+      const how = plan(batch, signal);
+      const answer = (ok = true) => batch.map(j => ({ id: j.id, ok, machine: lane.name, seconds: 1, shard: j.kind === "shard" ? shard(j.index, { machine: lane.name, ...(ok ? {} : { passed: 0, failed: ["t"] }) }) : undefined }));
+      if (how === "throw") return Promise.reject(new Error("unavailable"));
+      alive(`${lane.name}-box`, how !== "queued");
+      return new Promise(resolve => {
+        const beat = () => { if (!signal?.aborted) { alive(undefined, how !== "queued"); time.timer(5, beat); } };
+        if (how === "stuck" || how === "queued") return how === "stuck" || lane.queue ? void time.timer(5, beat) : resolve([]);
+        if (how === "silent") return;
+        time.timer(how === "late" ? 1000 : 10, () => resolve(how === "lost" ? [] : answer(how !== "fail")));
+      });
+    },
+  };
+}
+
+const limited = { gha: { silence: 40, deadline: 100, hedge: 30, queue: 200, renew: true }, "gha-shard": { silence: 40, deadline: 100, queue: 200, renew: true }, sandbox: { silence: 40 }, host: { silence: 40, deadline: 100 } };
+
+test("the order that left a fleet waiting ends with every job run, and says what it waits for", async () => {
+  const time = virtual(), jobs = list({ shards: 2, integration: 1 }).filter(j => ["itest-0", "ui", "lib-build", "lib-0", "lib-1"].includes(j.id));
+  const tries = {};
+  const once = (id, how) => batch => (batch.some(j => j.id === id) && !(tries[id] ??= 0, tries[id]++) ? how : undefined);
+  const plan = batch => once("itest-0", "lost")(batch) ?? once("lib-build", "stuck")(batch) ?? once("ui", "stuck")(batch) ?? once("lib-0", "stuck")(batch) ?? "ok";
+  // No spare lane: every slot given up on has to open again.
+  const lanes = [["gha", "g1"], ["gha", "g2"], ["gha-shard", "s1"]].map(([cls, name]) => behaving(time, { cls, name, ...limited[cls] }, plan));
+  const said = [], log = console.log;
+  console.log = line => said.push(line);
+  try {
+    expect(await time.drive(dispatch(jobs, lanes, { timer: time.timer, every: 50 }))).toEqual([]);
+  } finally {
+    console.log = log;
+  }
+  expect(jobs.map(j => [j.id, j.state, j.ok, j.reports])).toEqual(jobs.map(j => [j.id, "done", true, 1]));
+  expect(said.join("\n")).toContain("fleet: waiting for lib-0,lib-1 on s1-box");
+});
+
+test("in any order of lost, late, hedged, failed, queued and unavailable lanes every job ends with one verdict", async () => {
+  let seed = 7;
+  const pick = n => (seed = (seed * 48271) % 2147483647) % n;
+  const hows = ["ok", "ok", "ok", "fail", "lost", "late", "silent", "stuck", "queued", "throw"];
+  const log = console.log;
+  for (let round = 0; round < 400; round++) {
+    const time = virtual(), jobs = list({ shards: 4, integration: 0 }), counted = [];
+    const classes = ["gha", "gha-shard", "sandbox", "host"];
+    const lanes = Array.from({ length: 1 + pick(6) }, (_, n) => {
+      const cls = classes[pick(classes.length)];
+      // How often this round's machines misbehave.
+      const rough = pick(4);
+      return behaving(time, { cls, name: `${cls}-${n}`, ...limited[cls] }, () => (pick(4) < rough ? hows[pick(hows.length)] : "ok"));
+    });
+    const said = [];
+    console.log = line => said.push(line);
+    try {
+      await time.drive(dispatch(jobs, lanes, { timer: time.timer, every: 500, record: results => counted.push(...results.map(r => r.id)) }));
+    } finally {
+      console.log = log;
+    }
+    const unrun = jobs.filter(j => j.state === "pending").map(j => j.id);
+    expect([round, jobs.filter(j => !["done", "lost", "pending"].includes(j.state)).map(j => j.id)]).toEqual([round, []]);
+    expect([round, counted.sort()]).toEqual([round, jobs.filter(j => j.state === "done").map(j => j.id).sort()]);
+    for (const j of jobs) expect([round, j.id, j.reports]).toEqual([round, j.id, j.state === "done" ? 1 : 0]);
+    if (unrun.length) expect([round, said.at(-1)]).toEqual([round, `fleet: ERROR no machine can run ${unrun.join(", ")}`]);
+  }
+});
