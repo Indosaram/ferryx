@@ -51,6 +51,7 @@ pub mod relay_tls;
 pub mod remote_desktop;
 pub(crate) mod repo_discovery;
 pub(crate) mod resources_api;
+pub use ferryx_remote_core::resume_pipe;
 pub use ferryx_remote_core::sealed_offer;
 pub mod security_settings;
 pub mod server;

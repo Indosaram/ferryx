@@ -98,6 +98,7 @@ impl SessionConfig {
             | Capabilities::UDP_INPUT
             | Capabilities::CURSOR_SHAPE
             | Capabilities::DIRECT_PATH
+            | Capabilities::DIRECT_PATH_ECHO
             | Capabilities::DISPLAY_MODE
             | Capabilities::CLIPBOARD_TEXT_CHUNK
             | Capabilities::UNICODE_TEXT
@@ -515,10 +516,8 @@ pub struct ClientSession {
     relay_stop: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
     relay_worker: Arc<Mutex<Option<thread::JoinHandle<()>>>>,
     direct_path: Arc<Mutex<direct_path::DirectPathClient>>,
-    /// Set while a switched direct path waits for its first authenticated datagram.
-    direct_path_verifying: Arc<AtomicBool>,
-    /// Authenticated datagrams received, for direct path verification.
-    udp_authenticated: Arc<AtomicU64>,
+    /// Set while a switched direct path is watched by `check_direct_path`.
+    direct_path_watched: Arc<AtomicBool>,
     trace: ReceiverTrace,
     #[cfg(test)]
     tcp_wait: Arc<Mutex<Option<mpsc::Sender<()>>>>,
@@ -560,8 +559,7 @@ impl ClientSession {
             relay_stop: Arc::new(Mutex::new(None)),
             relay_worker: Arc::new(Mutex::new(None)),
             direct_path: Arc::new(Mutex::new(direct_path::DirectPathClient::default())),
-            direct_path_verifying: Arc::new(AtomicBool::new(false)),
-            udp_authenticated: Arc::new(AtomicU64::new(0)),
+            direct_path_watched: Arc::new(AtomicBool::new(false)),
             trace: std::env::var_os("MAHO_RECEIVER_TRACE_PATH")
                 .map(|path| ReceiverTrace::at_path(path.into()))
                 .unwrap_or_default(),
@@ -888,6 +886,26 @@ impl ClientSession {
             state.parity.probe = Some((timestamp, now));
             timestamp
         };
+        self.send_timed_probe(timestamp)
+    }
+
+    /// Sends one more control round trip probe for the direct path. Unlike the single heartbeat
+    /// slot, several may be outstanding, each matched by its own timestamp.
+    fn send_path_probe(&self) -> Result<(), SessionError> {
+        if !self.negotiated(Capabilities::RTT_PROBE)? {
+            return Ok(());
+        }
+        let timestamp = {
+            let mut state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
+            let now = std::time::Instant::now();
+            let timestamp = now.duration_since(state.parity.epoch).as_micros() as u64;
+            state.parity.add_path_probe(timestamp, now);
+            timestamp
+        };
+        self.send_timed_probe(timestamp)
+    }
+
+    fn send_timed_probe(&self, timestamp: u64) -> Result<(), SessionError> {
         if self.negotiated(Capabilities::CLOCK_CORRELATION)? {
             self.send_control(ControlMessage::ClockPing(ferryx_rd_proto::ClockProbe {
                 client_send_us: timestamp,
@@ -2056,6 +2074,11 @@ impl ClientSession {
             }
         }
         self.trace.record(received_at, record);
+        // Echo replies are plaintext: they carry only a nonce this session sent sealed.
+        if self.take_echo_reply(&udp, &datagram[..count], received_at)? {
+            self.check_direct_path(received_at)?;
+            return Ok(SessionEvent::Ignored);
+        }
         let mut cipher_guard = self
             .udp_receive
             .lock()
@@ -2084,7 +2107,7 @@ impl ClientSession {
         };
         record.event = ReceiverTraceEvent::Authenticated;
         self.udp_registered.store(true, Ordering::Relaxed);
-        self.udp_authenticated.fetch_add(1, Ordering::Relaxed);
+        udp.authenticated.fetch_add(1, Ordering::Relaxed);
         self.check_direct_path(received_at)?;
         record.frame = if self.trace.enabled() {
             match header.packet_type {
@@ -2114,7 +2137,7 @@ impl ClientSession {
 
     /// Abandons any direct path attempt and releases the tunnel transport it held.
     fn end_direct_path(&self) -> Result<(), SessionError> {
-        self.direct_path_verifying.store(false, Ordering::Release);
+        self.direct_path_watched.store(false, Ordering::Release);
         let tunnel = self
             .direct_path
             .lock()
@@ -2919,11 +2942,7 @@ impl ClientSession {
                     }
                     ControlMessage::ClockPong(probe) => {
                         let now = std::time::Instant::now();
-                        if state
-                            .parity
-                            .probe
-                            .is_some_and(|(sent, _)| sent == probe.client_send_us)
-                        {
+                        if state.parity.awaits(probe.client_send_us) {
                             let received =
                                 now.duration_since(state.parity.epoch).as_micros() as u64;
                             self.clock
@@ -3202,6 +3221,9 @@ struct UdpTransport {
     cancel: tokio::sync::watch::Sender<bool>,
     timeout: Mutex<Option<Duration>>,
     state: Mutex<UdpRecvState>,
+    /// Datagrams from this socket that authenticated, so a direct path is verified only by what
+    /// arrived on it.
+    authenticated: AtomicU64,
     #[cfg(test)]
     alloc_count: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -3230,6 +3252,7 @@ impl UdpTransport {
                 received_at: std::time::Instant::now(),
                 applied_slice: timeout,
             }),
+            authenticated: AtomicU64::new(0),
             #[cfg(test)]
             alloc_count: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]

@@ -9,9 +9,11 @@ pub mod direct_metrics;
 pub mod direct_route;
 pub mod direct_trust;
 pub mod direct_wire;
+pub mod local_route;
 pub mod path_select;
 mod published_origin;
 pub mod relay_mux;
+pub mod resume_link;
 pub mod route_view;
 
 pub use client_error::ClientError;

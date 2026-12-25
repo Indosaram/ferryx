@@ -2,10 +2,60 @@ use super::*;
 use ferryx_attach_core::crypto::{AttachError, AttachInitiator};
 use ferryx_remote_core::relay_mux::RELAY_MUX_HELLO;
 use ferryx_remote_core::session_transport::{establish_session, SessionTransport};
-use ferryx_remote_core::test_support::{make_mux_pair, random_attach_identity};
+use ferryx_remote_core::test_support::{make_delayed_mux, make_mux_pair, random_attach_identity};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// Offers a Lan mux `candidate_ms` away to a host whose relay mux is `relay_ms` away, and answers
+/// the promoted path, the failed promotion attempts and whether the offered mux survived.
+async fn offer_promotion(relay_ms: u64, candidate_ms: u64) -> (Option<AttachPath>, u32, bool) {
+    let registry = Arc::new(Mutex::new(Registry::new()));
+    let key = MuxKey {
+        host_id: "host-rtt-gate".into(),
+        generation: 1,
+    };
+    let t0 = Instant::now();
+    let relay = make_delayed_mux(Duration::from_millis(relay_ms)).await;
+    let _ = open_channel_in_at(&registry, key.clone(), true, t0, || async move {
+        Ok((relay, AttachPath::Relay.into()))
+    })
+    .await
+    .unwrap();
+    let permit = try_begin_promotion_in(&registry, &key, t0 + RELAY_PROMOTE_BASE).unwrap();
+    let candidate = make_delayed_mux(Duration::from_millis(candidate_ms)).await;
+
+    let promoted = permit
+        .finish_if_as_fast(Some((Arc::clone(&candidate), AttachPath::Lan, None)))
+        .await;
+
+    let failures = registry
+        .lock()
+        .unwrap()
+        .promote
+        .get(&key)
+        .map_or(0, |state| state.failures);
+    (promoted, failures, candidate.is_live())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slower_route_is_refused_and_backed_off() {
+    assert_eq!(offer_promotion(60, 300).await, (None, 1, false));
+    // A slow relay is still compared, and still beats a far slower route.
+    assert_eq!(offer_promotion(450, 3_000).await, (None, 1, false));
+    // A route that answers nothing is refused.
+    assert_eq!(offer_promotion(60, 3_600_000).await, (None, 1, false));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_route_as_fast_as_the_relay_is_promoted() {
+    let promoted = (Some(AttachPath::Lan), 0, true);
+    assert_eq!(offer_promotion(60, 40).await, promoted);
+    assert_eq!(offer_promotion(60, 74).await, promoted, "within 25 %");
+    assert_eq!(offer_promotion(4, 13).await, promoted, "within 10 ms");
+    // A relay that answers no ping does not hold the host on it.
+    assert_eq!(offer_promotion(3_600_000, 40).await, promoted);
+}
 
 #[tokio::test]
 async fn concurrent_callers_coalesce_into_a_single_dial() {

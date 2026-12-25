@@ -185,6 +185,93 @@ impl WireCodec for DirectPathProbe {
     }
 }
 
+/// Bytes of the random nonce that pairs an echo reply with its request.
+pub const DIRECT_PATH_ECHO_NONCE_LEN: usize = 16;
+
+const ECHO_REQUEST_MAGIC: &[u8; 8] = b"FXRDEREQ";
+const ECHO_REPLY_MAGIC: &[u8; 8] = b"FXRDEREP";
+
+/// Payload of the authenticated `Ping` datagram that measures one host candidate. Unlike a
+/// [`DirectPathProbe`] it never moves media: the host only returns the nonce.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectPathEchoRequest {
+    pub token: u64,
+    pub candidate_index: u8,
+    pub nonce: [u8; DIRECT_PATH_ECHO_NONCE_LEN],
+}
+
+impl DirectPathEchoRequest {
+    pub const SIZE: usize = ECHO_REQUEST_MAGIC.len() + 9 + DIRECT_PATH_ECHO_NONCE_LEN;
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut output = Vec::with_capacity(Self::SIZE);
+        output.extend_from_slice(ECHO_REQUEST_MAGIC);
+        push_u64(&mut output, self.token);
+        output.push(self.candidate_index);
+        output.extend_from_slice(&self.nonce);
+        output
+    }
+
+    pub fn decode(input: &[u8]) -> Result<Self, CodecError> {
+        let mut decoder = Decoder::new(input);
+        echo_magic(&mut decoder, ECHO_REQUEST_MAGIC)?;
+        let token = decoder.u64("direct path token")?;
+        let candidate_index = decoder.u8("direct path candidate index")?;
+        let nonce = echo_nonce(&mut decoder)?;
+        decoder.finish("direct path echo request")?;
+        Ok(Self {
+            token,
+            candidate_index,
+            nonce,
+        })
+    }
+}
+
+/// The host's plaintext answer to a [`DirectPathEchoRequest`], sent from its media socket to the
+/// address the request came from. It carries only the nonce, which was secret until now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectPathEchoReply {
+    pub nonce: [u8; DIRECT_PATH_ECHO_NONCE_LEN],
+}
+
+impl DirectPathEchoReply {
+    pub const SIZE: usize = ECHO_REPLY_MAGIC.len() + DIRECT_PATH_ECHO_NONCE_LEN;
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut output = Vec::with_capacity(Self::SIZE);
+        output.extend_from_slice(ECHO_REPLY_MAGIC);
+        output.extend_from_slice(&self.nonce);
+        output
+    }
+
+    pub fn decode(input: &[u8]) -> Result<Self, CodecError> {
+        let mut decoder = Decoder::new(input);
+        echo_magic(&mut decoder, ECHO_REPLY_MAGIC)?;
+        let nonce = echo_nonce(&mut decoder)?;
+        decoder.finish("direct path echo reply")?;
+        Ok(Self { nonce })
+    }
+}
+
+fn echo_magic(decoder: &mut Decoder<'_>, expected: &[u8; 8]) -> Result<(), CodecError> {
+    let found = decoder.u64("direct path echo magic")?;
+    if found == u64::from_le_bytes(*expected) {
+        Ok(())
+    } else {
+        Err(CodecError::InvalidValue {
+            field: "direct path echo magic",
+            value: found,
+        })
+    }
+}
+
+fn echo_nonce(decoder: &mut Decoder<'_>) -> Result<[u8; DIRECT_PATH_ECHO_NONCE_LEN], CodecError> {
+    Ok(decoder
+        .take(DIRECT_PATH_ECHO_NONCE_LEN, "direct path echo nonce")?
+        .try_into()
+        .expect("sixteen bytes"))
+}
+
 /// Plaintext datagram the host sends toward each offered client address before the client
 /// probes, so a stateful host firewall admits the probes as replies. The client never
 /// authenticates or interprets it.
@@ -267,5 +354,71 @@ mod tests {
         assert_eq!(encoded.len(), DirectPathProbe::SIZE);
         assert_eq!(DirectPathProbe::decode(&encoded).unwrap(), probe);
         assert!(DirectPathProbe::decode(&[]).is_err());
+    }
+
+    #[test]
+    fn echo_request_and_reply_round_trip() {
+        let request = DirectPathEchoRequest {
+            token: 0x0102_0304_0506_0708,
+            candidate_index: 7,
+            nonce: [0xa5; DIRECT_PATH_ECHO_NONCE_LEN],
+        };
+        let encoded = request.encode();
+        assert_eq!(encoded.len(), DirectPathEchoRequest::SIZE);
+        assert_eq!(&encoded[..8], b"FXRDEREQ");
+        assert_eq!(&encoded[8..16], &request.token.to_le_bytes());
+        assert_eq!(DirectPathEchoRequest::decode(&encoded).unwrap(), request);
+        let reply = DirectPathEchoReply {
+            nonce: request.nonce,
+        };
+        let encoded = reply.encode();
+        assert_eq!(encoded.len(), DirectPathEchoReply::SIZE);
+        assert_eq!(&encoded[..8], b"FXRDEREP");
+        assert_eq!(DirectPathEchoReply::decode(&encoded).unwrap(), reply);
+    }
+
+    #[test]
+    fn echo_messages_reject_wrong_magic_truncation_and_trailing_bytes() {
+        let request = DirectPathEchoRequest {
+            token: 9,
+            candidate_index: 1,
+            nonce: [3; DIRECT_PATH_ECHO_NONCE_LEN],
+        }
+        .encode();
+        let reply = DirectPathEchoReply {
+            nonce: [3; DIRECT_PATH_ECHO_NONCE_LEN],
+        }
+        .encode();
+        // Each message carries its own magic, so neither parses as the other.
+        assert!(matches!(
+            DirectPathEchoRequest::decode(&reply),
+            Err(CodecError::InvalidValue { .. })
+        ));
+        assert!(matches!(
+            DirectPathEchoReply::decode(&request),
+            Err(CodecError::InvalidValue { .. })
+        ));
+        assert!(matches!(
+            DirectPathEchoRequest::decode(&request[..request.len() - 1]),
+            Err(CodecError::Truncated { .. })
+        ));
+        assert!(matches!(
+            DirectPathEchoReply::decode(&reply[..23]),
+            Err(CodecError::Truncated { .. })
+        ));
+        let mut long = request.clone();
+        long.push(0);
+        assert!(matches!(
+            DirectPathEchoRequest::decode(&long),
+            Err(CodecError::TrailingBytes { .. })
+        ));
+        let mut long = reply.clone();
+        long.push(0);
+        assert!(matches!(
+            DirectPathEchoReply::decode(&long),
+            Err(CodecError::TrailingBytes { .. })
+        ));
+        // A host that predates echoes cannot mistake one for a probe that moves media.
+        assert!(DirectPathProbe::decode(&request).is_err());
     }
 }

@@ -67,10 +67,16 @@ impl Drop for KickClaimGuard {
 }
 
 use super::client::ClientError;
-use super::direct_connect::{ensure_direct as start_direct, is_running, DirectAttempt};
+use super::direct_connect::{
+    ensure_direct as start_direct, is_running, DirectAttempt, GatewayReply, OfferTunnel,
+};
 use super::direct_route::{RouteState, GLOBAL_DIRECT_ROUTES};
 use super::direct_trust::{trusted_key, DirectTrustStore};
-use super::inventory::{CredentialLease, HostView};
+use super::inventory::{CredentialLease, HostAttach, HostView};
+use super::secure_http::{shared_request, SecureTarget, CLIENT_BUILD};
+use crate::remote::relay_server::SessionKind;
+use futures_util::future::BoxFuture;
+use std::sync::Arc;
 
 /// Base URL for one request/stream plus the direct epoch it used, if any.
 /// Callers must reuse one base for a ticket and the socket it authorizes.
@@ -209,9 +215,10 @@ pub(crate) fn kick(http: &reqwest::Client, host: &HostView, lease: &CredentialLe
     };
     let http = http.clone();
     let host = host.clone();
+    let tunnel = HostTunnel::of(&host, lease, &bearer);
     ferryx_foundation::task::spawn(async move {
         let mut claim = claim;
-        let attempt = load_attempt(dir, &host, bearer).await;
+        let attempt = load_attempt(dir, &host, bearer, tunnel).await;
         if *cancelled.borrow_and_update() {
             return;
         }
@@ -239,16 +246,89 @@ pub(crate) fn kick(http: &reqwest::Client, host: &HostView, lease: &CredentialLe
     });
 }
 
+/// A paired host's encrypted tunnel for the offer: the relay refuses plaintext requests.
+pub(crate) struct HostTunnel {
+    host: HostView,
+    attach: HostAttach,
+    generation: u64,
+    bearer: String,
+}
+
+impl HostTunnel {
+    /// `None` for a pairing without the machine's attach key.
+    pub(crate) fn of(host: &HostView, lease: &CredentialLease, bearer: &str) -> Option<Arc<Self>> {
+        Some(Arc::new(Self {
+            host: host.clone(),
+            attach: lease.attach()?.clone(),
+            generation: lease.generation().0,
+            bearer: bearer.to_owned(),
+        }))
+    }
+}
+
+impl OfferTunnel for HostTunnel {
+    fn request<'a>(
+        &'a self,
+        http: &'a reqwest::Client,
+        method: &'static str,
+        route: &'a [&'a str],
+        body: Option<Vec<u8>>,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<GatewayReply, String>> {
+        Box::pin(async move {
+            let mut headers = vec![
+                ("Authorization", format!("Bearer {}", self.bearer)),
+                ("Accept", "application/json".to_owned()),
+                ("X-Ferryx-Client-Build", CLIENT_BUILD.to_owned()),
+            ];
+            if body.is_some() {
+                headers.push(("Content-Type", "application/json".to_owned()));
+            }
+            let relay_origin = crate::remote::relay_client::live_relay_url(&self.host.relay_origin);
+            let target = SecureTarget {
+                http,
+                host_id: &self.host.host_id,
+                generation: self.generation,
+                relay_origin: &relay_origin,
+                machine_id: &self.host.machine_id,
+                display_label: &self.host.display_label,
+                ssh_host_id: self.host.ssh_host_id.as_deref(),
+                attach: &self.attach,
+                bearer: &self.bearer,
+                published_origins: &self.host.published_origins,
+                session_kind: SessionKind::Http,
+            };
+            let path = format!("/api/v1/{}", route.join("/"));
+            let response = shared_request(
+                &target,
+                method,
+                &path,
+                &headers,
+                body.as_deref(),
+                limit,
+                method == "GET",
+            )
+            .await
+            .map_err(|error| error.code.to_string())?;
+            Ok(GatewayReply {
+                status: response.status,
+                body: response.body,
+            })
+        })
+    }
+}
+
 pub(crate) async fn load_attempt(
     dir: std::path::PathBuf,
     host: &HostView,
     bearer: String,
+    tunnel: Option<Arc<HostTunnel>>,
 ) -> Option<DirectAttempt> {
     // Read direct-trust.json once; a pinned host proceeds immediately without
     // waiting on account availability.
     let pinned = trusted_key(DirectTrustStore::at(&dir), host.machine_id.clone()).await;
     if pinned.is_some() {
-        return load_attempt_with_pinned(dir, host, bearer, pinned, None).await;
+        return load_attempt_with_pinned(dir, host, bearer, pinned, None, tunnel).await;
     }
     let http = super::direct_autotrust::account_http();
     let account_key = if super::direct_trust::auto_trust_enabled() {
@@ -264,6 +344,7 @@ pub(crate) async fn load_attempt(
         bearer,
         None,
         account_key.as_deref().map(|key| (&http, key)),
+        tunnel,
     )
     .await
 }
@@ -282,7 +363,7 @@ pub(crate) async fn load_attempt_in(
     auto_trust: Option<(&reqwest::Client, &str)>,
 ) -> Option<DirectAttempt> {
     let pinned = trusted_key(DirectTrustStore::at(&dir), host.machine_id.clone()).await;
-    load_attempt_with_pinned(dir, host, bearer, pinned, auto_trust).await
+    load_attempt_with_pinned(dir, host, bearer, pinned, auto_trust, None).await
 }
 
 async fn load_attempt_with_pinned(
@@ -291,6 +372,7 @@ async fn load_attempt_with_pinned(
     bearer: String,
     pinned: Option<ed25519_dalek::VerifyingKey>,
     auto_trust: Option<(&reqwest::Client, &str)>,
+    tunnel: Option<Arc<HostTunnel>>,
 ) -> Option<DirectAttempt> {
     if pinned.is_none() && auto_trust.is_none() {
         return None;
@@ -355,6 +437,7 @@ async fn load_attempt_with_pinned(
         host_machine_id: host.machine_id.clone(),
         signing_key: ed25519_dalek::SigningKey::from_bytes(&seed),
         host_key,
+        tunnel: tunnel.map(|tunnel| tunnel as Arc<dyn OfferTunnel>),
     })
 }
 
@@ -387,10 +470,22 @@ mod tests {
                 Json, Router,
             };
 
-            let relay_gateway = Router::new().route(
-                "/api/v1/remote-desktop/pair",
-                post(|| async { Json(serde_json::json!({ "transport": "relay" })) }),
-            );
+            let relay_gateway = Router::new()
+                .route(
+                    "/api/v1/remote-desktop/pair",
+                    post(|| async { Json(serde_json::json!({ "transport": "relay" })) }),
+                )
+                .route(
+                    "/api/v1/direct/offer",
+                    post(|headers: axum::http::HeaderMap| async move {
+                        assert_eq!(headers["authorization"], "Bearer rd-bearer");
+                        let code = super::super::direct_connect::DIRECT_SYMMETRIC_NAT_CODE;
+                        (
+                            axum::http::StatusCode::CONFLICT,
+                            Json(serde_json::json!({ "error": { "code": code } })),
+                        )
+                    }),
+                );
             let relay = crate::paired_host::test_e2e_relay::MockE2eRelay::spawn_with_relay_delay(
                 "rd-host",
                 relay_gateway,
@@ -509,6 +604,38 @@ mod tests {
             .await
             .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn an_offer_reaches_the_host_through_its_encrypted_tunnel() {
+        use crate::paired_host::direct_connect::{post_offer, DirectConnectError};
+        use crate::paired_host::direct_trust::PinSource;
+        let fixture = DesktopFixture::new(Some(PinSource::Manual)).await;
+        let (host, lease) = fixture
+            .service
+            .capture_operation(fixture.host.host_id.clone(), fixture.host.generation)
+            .await
+            .unwrap();
+        let tunnel = HostTunnel::of(&host, &lease, "rd-bearer");
+        assert!(tunnel.is_some());
+        let dir = fixture.root.path().join("remote");
+        let attempt = load_attempt(dir, &host, "rd-bearer".into(), tunnel)
+            .await
+            .expect("trusted attempt");
+        // The mock relay serves encrypted sessions only, as ferryx-relay does.
+        let refused = tokio::time::timeout(
+            LIMIT,
+            post_offer::<_, serde_json::Value>(
+                &reqwest::Client::new(),
+                &attempt,
+                &serde_json::json!({}),
+            ),
+        )
+        .await
+        .expect("bounded offer")
+        .unwrap_err();
+        assert_eq!(refused, DirectConnectError::SymmetricNat);
+        fixture.close().await;
     }
 
     #[tokio::test]

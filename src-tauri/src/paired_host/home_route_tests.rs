@@ -10,7 +10,10 @@ use crate::{
     remote::{
         attach_identity::AttachIdentity,
         machine_protocol as m,
-        session_transport::{establish_session, serve_secure_gateway, SessionTransport},
+        resume_pipe::ResumeOwner,
+        session_transport::{
+            establish_session, serve_resumable_gateway, serve_secure_gateway, SessionTransport,
+        },
     },
 };
 use axum::{
@@ -50,6 +53,8 @@ struct Machine {
     mutated: Arc<Notify>,
     /// While set, a mutation arrives and is never answered.
     silent: Arc<AtomicBool>,
+    /// While set, it serves FXMUX1 only, so a request ends with the relay that carried it.
+    old: Arc<AtomicBool>,
 }
 
 impl Machine {
@@ -65,6 +70,7 @@ impl Machine {
             mutations: Arc::default(),
             mutated: Arc::default(),
             silent: Arc::default(),
+            old: Arc::default(),
         };
         let gateway = machine.router();
         tokio::spawn(async move { axum::serve(listener, gateway).await.unwrap() });
@@ -206,9 +212,18 @@ async fn carry(socket: WebSocket, session: String, mut relay: RelayState) {
             |_| true,
         )
         .await;
-        if let Ok(SessionTransport::Attached { secure, .. }) = attached {
+        if let Ok(SessionTransport::Attached { secure, device_key }) = attached {
             let gateway = machine.gateway;
-            let _ = serve_secure_gateway(secure, move || TcpStream::connect(gateway)).await;
+            let connect = move || TcpStream::connect(gateway);
+            let _ = if machine.old.load(Ordering::SeqCst) {
+                serve_secure_gateway(secure, connect).await
+            } else {
+                let owner = ResumeOwner {
+                    device_key,
+                    enrollment_epoch: "1".to_owned(),
+                };
+                serve_resumable_gateway(secure, owner, connect).await
+            };
         }
     };
     let (mut read, mut write) = tokio::io::split(near);
@@ -523,6 +538,7 @@ async fn a_post_that_reached_the_machine_is_not_repeated_when_its_home_dies() {
     let desktop = Desktop::paired(&canonical, &machine).await;
     desktop.learn(Some(home.home(4))).await;
 
+    machine.old.store(true, Ordering::SeqCst);
     machine.silent.store(true, Ordering::SeqCst);
     let die = async {
         machine.mutated.notified().await;
@@ -538,7 +554,8 @@ async fn a_post_that_reached_the_machine_is_not_repeated_when_its_home_dies() {
 
     machine.silent.store(false, Ordering::SeqCst);
     desktop.request("GET").await.unwrap();
-    assert_eq!(home.take_seen(), [ATTACH, ATTACH]);
+    // The refused FXMUX2 session, the mux that carried the POST, and the GET.
+    assert_eq!(home.take_seen(), [ATTACH, ATTACH, ATTACH]);
     assert_eq!(canonical.take_seen(), [ATTACH]);
     assert_eq!(machine.mutations(), 1);
     println!(

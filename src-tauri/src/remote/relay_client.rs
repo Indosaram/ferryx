@@ -93,6 +93,31 @@ where
     }
 }
 
+/// Ends a control session whose socket is bound to an address this machine no longer has, so
+/// that it is redialed at once.
+#[derive(Debug, thiserror::Error)]
+#[error("the relay control link's local address is no longer in use")]
+struct ControlAddressGone;
+
+/// The network changes a control session redials on.
+#[derive(Clone)]
+struct LocalRouteLink {
+    changes: watch::Receiver<u64>,
+    address_in_use: fn(std::net::IpAddr) -> bool,
+}
+
+impl LocalRouteLink {
+    /// Resolves once a network change left this machine without the address `ip`.
+    async fn address_gone(&mut self, ip: Option<std::net::IpAddr>) {
+        while self.changes.changed().await.is_ok() {
+            if ip.is_some_and(|ip| !(self.address_in_use)(ip)) {
+                return;
+            }
+        }
+        std::future::pending().await
+    }
+}
+
 fn control_ping_interval() -> tokio::time::Interval {
     let mut interval = tokio::time::interval(CONTROL_PING_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -915,19 +940,27 @@ impl RelayClient {
     ///
     /// A client that follows a home relay keeps that node's channel beside it.
     pub async fn run(&self) {
+        self.run_with_local_route(LocalRouteLink {
+            changes: crate::paired_host::local_route::subscribe(),
+            address_in_use: crate::remote::tcp_keepalive::local_ip_in_use,
+        })
+        .await;
+    }
+
+    async fn run_with_local_route(&self, local_route: LocalRouteLink) {
         match (&self.home, &self.identity) {
             (Some(home), Some(identity)) => {
                 self.restore_home_route(home).await;
                 tokio::join!(
-                    self.run_directory_channel(),
-                    home_channel::follow(self, home, identity)
+                    self.run_directory_channel(local_route.clone()),
+                    home_channel::follow(self, home, identity, local_route)
                 );
             }
-            _ => self.run_directory_channel().await,
+            _ => self.run_directory_channel(local_route).await,
         }
     }
 
-    async fn run_directory_channel(&self) {
+    async fn run_directory_channel(&self, mut local_route: LocalRouteLink) {
         let mut backoff = INITIAL_BACKOFF;
         let mut first_attempt = true;
         // Data channels outlive the control session that announced them: each has its own relay
@@ -944,8 +977,18 @@ impl RelayClient {
             first_attempt = false;
             let started = tokio::time::Instant::now();
             let result = self
-                .run_control_session_with_ip(&mut sessions, Some(&active_local_ip))
+                .run_control_session_with_ip(
+                    &mut sessions,
+                    Some(&active_local_ip),
+                    Some(&mut local_route),
+                )
                 .await;
+            // Nothing is wrong with the relay, so this neither waits nor fails over.
+            if matches!(&result, Err(error) if error.is::<ControlAddressGone>()) {
+                tracing::info!("local address changed; redialing the relay control link");
+                backoff = INITIAL_BACKOFF;
+                continue;
+            }
             backoff = self.backoff_after_session(started.elapsed(), backoff);
             match result {
                 // Still reconnect - the daemon is expected to stay tunneled for as long
@@ -1037,13 +1080,14 @@ impl RelayClient {
         &self,
         sessions: &mut tokio::task::JoinSet<()>,
     ) -> anyhow::Result<()> {
-        self.run_control_session_with_ip(sessions, None).await
+        self.run_control_session_with_ip(sessions, None, None).await
     }
 
     async fn run_control_session_with_ip(
         &self,
         sessions: &mut tokio::task::JoinSet<()>,
         active_local_ip: Option<&watch::Sender<ActiveLocalIp>>,
+        local_route: Option<&mut LocalRouteLink>,
     ) -> anyhow::Result<()> {
         let result = match self.connect_control_with_capabilities().await {
             Ok((socket, local_ip, capabilities)) => {
@@ -1053,6 +1097,7 @@ impl RelayClient {
                     &capabilities,
                     sessions,
                     active_local_ip,
+                    local_route,
                 )
                 .await
             }
@@ -1095,7 +1140,7 @@ impl RelayClient {
         capabilities: &[String],
         sessions: &mut tokio::task::JoinSet<()>,
     ) -> anyhow::Result<()> {
-        self.serve_control_session_with_ip(socket, None, capabilities, sessions, None)
+        self.serve_control_session_with_ip(socket, None, capabilities, sessions, None, None)
             .await
     }
 
@@ -1106,6 +1151,7 @@ impl RelayClient {
         capabilities: &[String],
         sessions: &mut tokio::task::JoinSet<()>,
         active_local_ip: Option<&watch::Sender<ActiveLocalIp>>,
+        mut local_route: Option<&mut LocalRouteLink>,
     ) -> anyhow::Result<()> {
         // Set only after authentication succeeds. Drop clears every exit, including a later reject.
         let reconnected = self
@@ -1224,6 +1270,9 @@ impl RelayClient {
                 _ = async { pending_attach.as_mut().unwrap().ack.closed().await }, if pending_attach.is_some() => {
                     pending_attach = None;
                     continue;
+                }
+                () = async { local_route.as_mut().unwrap().address_gone(control_local_ip).await }, if local_route.is_some() => {
+                    return Err(ControlAddressGone.into());
                 }
                 message = read.next() => {
                     last_inbound = tokio::time::Instant::now();
@@ -1506,7 +1555,11 @@ impl RelayClient {
         // Each gateway connection is registered with the attached device's key for as long as it
         // is open, so the gateway can tell it from a plain loopback caller.
         let registry = crate::remote::session_transport::AttachPeerRegistry::process();
-        crate::remote::session_transport::serve_secure_gateway(secure, move || {
+        let owner = crate::remote::resume_pipe::ResumeOwner {
+            device_key,
+            enrollment_epoch,
+        };
+        crate::remote::session_transport::serve_resumable_gateway(secure, owner, move || {
             let gateway_addr = gateway_addr.clone();
             let registry = Arc::clone(&registry);
             async move {
@@ -2967,6 +3020,44 @@ mod tests {
         assert!(!client.control_channel_accepted());
         release_tx.send(()).ok();
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_local_address_change_redials_the_control_link_before_the_idle_limit() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = RelayClient::new(format!("http://{}", listener.local_addr().unwrap()), "tok");
+        let (accepted_tx, mut accepted) = mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            // Sockets are held and never read, so only the client can end a session early.
+            let mut sockets = Vec::new();
+            while let Ok((tcp, _)) = listener.accept().await {
+                sockets.push(tokio_tungstenite::accept_async(tcp).await.unwrap());
+                accepted_tx.send(()).unwrap();
+            }
+        });
+        let (change, changes) = watch::channel(0);
+        let control = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .run_with_local_route(LocalRouteLink {
+                        changes,
+                        address_in_use: |_| false,
+                    })
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), accepted.recv())
+            .await
+            .expect("first control connection");
+
+        change.send_modify(|generation| *generation += 1);
+
+        tokio::time::timeout(Duration::from_secs(10), accepted.recv())
+            .await
+            .expect("redial well before the control idle limit");
+        control.abort();
+        server.abort();
     }
 
     #[tokio::test]

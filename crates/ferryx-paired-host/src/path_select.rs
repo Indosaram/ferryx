@@ -1,29 +1,9 @@
+pub use ferryx_remote_core::attached_via::AttachPath;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const PATH_PROBE_DEADLINE: Duration = Duration::from_secs(3);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum AttachPath {
-    Lan,
-    Direct,
-    Tailscale,
-    SshForward,
-    Relay,
-}
-
-impl AttachPath {
-    pub fn tie_break_rank(self) -> u8 {
-        match self {
-            AttachPath::Lan => 0,
-            AttachPath::Direct => 1,
-            AttachPath::Tailscale => 2,
-            AttachPath::SshForward => 3,
-            AttachPath::Relay => 4,
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PathOutcome {

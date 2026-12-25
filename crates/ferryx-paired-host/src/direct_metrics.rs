@@ -43,6 +43,8 @@ pub enum DirectFailureReason {
     /// Both ends are endpoint-dependent (symmetric) NAT, so the punch was skipped (D1.14). A
     /// predicted relay outcome, not a failed attempt: M5 does not count it as a failure.
     SymmetricNat,
+    /// Client side: the route works but answers slower than the live relay, so it is not used.
+    SlowerThanRelay,
 }
 
 impl DirectFailureReason {
@@ -56,6 +58,7 @@ impl DirectFailureReason {
             Self::Capacity => "capacity",
             Self::Refused => "refused",
             Self::SymmetricNat => "symmetric_nat",
+            Self::SlowerThanRelay => "slowerThanRelay",
         }
     }
 

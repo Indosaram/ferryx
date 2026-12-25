@@ -47,6 +47,9 @@ pub(super) struct ParityState {
     pub stats: SessionStats,
     pub epoch: Instant,
     pub probe: Option<(u64, Instant)>,
+    /// Outstanding control probes of the direct path, and the round trips they measured.
+    path_probes: Vec<(u64, Instant)>,
+    pub path_samples: Vec<Duration>,
     pub sas_pending: Option<u32>,
     pub next_sas: u32,
     pub images: ImageAssembly,
@@ -61,6 +64,8 @@ impl Default for ParityState {
             stats: SessionStats::default(),
             epoch: Instant::now(),
             probe: None,
+            path_probes: Vec::new(),
+            path_samples: Vec::new(),
             sas_pending: None,
             next_sas: 0,
             images: ImageAssembly::default(),
@@ -71,7 +76,29 @@ impl Default for ParityState {
 }
 
 impl ParityState {
+    /// Records a direct path probe, dropping those too old to be answered.
+    pub fn add_path_probe(&mut self, timestamp: u64, now: Instant) {
+        self.path_probes
+            .retain(|(_, sent)| now.duration_since(*sent) <= Duration::from_secs(10));
+        self.path_probes.push((timestamp, now));
+    }
+
+    /// Whether a probe carrying `timestamp` is outstanding.
+    pub fn awaits(&self, timestamp: u64) -> bool {
+        self.probe.is_some_and(|(sent, _)| sent == timestamp)
+            || self.path_probes.iter().any(|(sent, _)| *sent == timestamp)
+    }
+
     pub fn pong(&mut self, timestamp: u64, now: Instant) {
+        if let Some(position) = self
+            .path_probes
+            .iter()
+            .position(|(expected, _)| *expected == timestamp)
+        {
+            let (_, sent) = self.path_probes.swap_remove(position);
+            self.path_samples.push(now.saturating_duration_since(sent));
+            return;
+        }
         if let Some((expected, sent)) = self.probe {
             if expected == timestamp
                 && now >= sent
@@ -208,6 +235,25 @@ mod tests {
         assert_eq!(state.stats.rtt_latest_ms, Some(20.0));
         state.pong(1, now + Duration::from_millis(30));
         assert_eq!(state.stats.rtt_latest_ms, Some(20.0));
+    }
+
+    #[test]
+    fn path_probes_are_each_matched_by_their_own_timestamp() {
+        let mut state = ParityState::default();
+        let now = state.epoch;
+        for timestamp in [1, 2, 3] {
+            state.add_path_probe(timestamp, now);
+        }
+        state.pong(9, now + Duration::from_millis(10));
+        state.pong(2, now + Duration::from_millis(20));
+        state.pong(2, now + Duration::from_millis(30));
+        state.pong(1, now + Duration::from_millis(40));
+        assert_eq!(
+            state.path_samples,
+            [Duration::from_millis(20), Duration::from_millis(40)]
+        );
+        assert!(state.awaits(3));
+        assert!(!state.awaits(2));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! In-memory native relay ownership. No PTY, shell, or SSH launcher exists here.
 use super::paired_daemon::Proxy;
+use crate::remote::resume_pipe::ResumeState;
 use crate::scoped_contracts::Epoch;
 #[cfg(feature = "local-split-qa")]
 pub use ferryx_daemon_client::terminal::paired_runtime::{
@@ -534,6 +535,31 @@ fn publish_outcome(
         *current = next;
         true
     });
+}
+
+/// How long a mux outage lasts before the panes riding it say Reconnecting.
+const MUX_DETACHED_NOTICE: Duration = Duration::from_secs(2);
+
+/// The outcome to publish for a proxy whose own outcome is `outcome` and whose mux stream, if it
+/// rides one, is in state `mux`: an attached proxy on a mux detached for
+/// [`MUX_DETACHED_NOTICE`] is shown as waiting for its owner, while it and its channel stay. Also
+/// when that answer changes by time alone.
+fn shown_outcome(
+    outcome: &str,
+    mux: Option<ResumeState>,
+    now: tokio::time::Instant,
+) -> (&str, Option<tokio::time::Instant>) {
+    match mux {
+        Some(ResumeState::Interrupted { since }) if outcome == "proxy_attached" => {
+            let notice_at = since + MUX_DETACHED_NOTICE;
+            if now < notice_at {
+                (outcome, Some(notice_at))
+            } else {
+                ("owner_unavailable", None)
+            }
+        }
+        _ => (outcome, None),
+    }
 }
 
 /// A failing recovery streak logs its first failure, every change of failure code, and otherwise
@@ -1110,7 +1136,10 @@ impl Runtime {
                     }
                 }
                 *task_live.lock() = proxy.live_state();
+                let mut mux_state = proxy.mux_state();
+                let mux = mux_state.as_mut().map(|state| *state.borrow_and_update());
                 let (outcome, exit_code) = proxy.outcome();
+                let (outcome, notice_at) = shown_outcome(outcome, mux, tokio::time::Instant::now());
                 *actor_status.lock() = (outcome.into(), proxy.controller(), exit_code, proxy.blocked_reason().map(str::to_owned));
                 // Every pass of this loop republishes, including keepalive pings and route
                 // wake-ups that change nothing. Subscribers (attach streams, the machine
@@ -1162,6 +1191,10 @@ impl Runtime {
                             if direct { keepalive.reset(); }
                         }
                     }
+                    Ok(()) = async { mux_state.as_mut().expect("guarded").changed().await },
+                        if mux_state.is_some() => {}
+                    _ = async { tokio::time::sleep_until(notice_at.expect("guarded")).await },
+                        if notice_at.is_some() => {}
                     command = receiver.recv() => match command {
                         Some(Command::Write(g, data, reply)) => {
                             let gen = if g == 0 { proxy.controller().unwrap_or(Epoch(0)) } else { Epoch(g) };
@@ -3831,6 +3864,31 @@ mod tests {
             "a changed outcome must notify"
         );
         assert_eq!(receiver.borrow_and_update().state, "owner_unavailable");
+    }
+
+    #[test]
+    fn a_pane_says_reconnecting_two_seconds_into_a_mux_outage() {
+        let since = tokio::time::Instant::now();
+        let detached = Some(ResumeState::Interrupted { since });
+        let just_before = since + Duration::from_millis(1999);
+        let due = since + Duration::from_secs(2);
+        assert_eq!(
+            shown_outcome("proxy_attached", detached, just_before),
+            ("proxy_attached", Some(due))
+        );
+        assert_eq!(
+            shown_outcome("proxy_attached", detached, due),
+            ("owner_unavailable", None)
+        );
+        assert_eq!(
+            shown_outcome("proxy_attached", Some(ResumeState::Live), due),
+            ("proxy_attached", None)
+        );
+        assert_eq!(
+            shown_outcome("blocked", detached, due),
+            ("blocked", None),
+            "only an attached proxy depends on the mux"
+        );
     }
 
     #[cfg(feature = "local-split-qa")]

@@ -918,7 +918,8 @@ pub struct SyntheticHostSpec {
 
 /// The interface addresses a direct path is offered on (see
 /// [`ferryx_rd_net::direct_path::local_ipv4_candidates`]) at which this process receives a
-/// datagram it sends to itself.
+/// datagram it sends to itself, from that same address (Docker's NAT rewrites the source of a
+/// datagram to one of its own bridge addresses).
 ///
 /// Dev-only: loopback direct-path tests run the host and the client in one process, so they can
 /// only exercise the path on an address the host firewall delivers to that process. A macOS
@@ -939,7 +940,7 @@ pub fn self_deliverable_ipv4_candidates() -> Vec<std::net::Ipv4Addr> {
         let mut buffer = [0_u8; 16];
         loop {
             match receiver.recv_from(&mut buffer) {
-                Ok((length, _)) if buffer[..length] == nonce => return Ok(true),
+                Ok((length, from)) if buffer[..length] == nonce => return Ok(from.ip() == ip),
                 Ok(_) => continue,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(false),
                 Err(error) if error.kind() == io::ErrorKind::TimedOut => return Ok(false),
@@ -3862,6 +3863,9 @@ pub struct HostServer {
     /// received input is recorded here instead of reaching a platform injector.
     #[cfg(feature = "testing")]
     synthetic: Option<Arc<SyntheticHostObserver>>,
+    /// Capabilities a test keeps this host from advertising.
+    #[cfg(feature = "testing")]
+    withheld_capabilities: Capabilities,
     #[cfg(test)]
     synthetic_starts: Option<Arc<std::sync::atomic::AtomicUsize>>,
     lockout: Arc<Mutex<BootstrapLockout>>,
@@ -3901,6 +3905,7 @@ fn host_guest_capabilities() -> Capabilities {
         | Capabilities::AUDIO_OPUS
         | Capabilities::CLOCK_CORRELATION
         | Capabilities::DIRECT_PATH
+        | Capabilities::DIRECT_PATH_ECHO
         | Capabilities::INPUT_ECHO
         | Capabilities::UNICODE_TEXT
         | Capabilities::WHEEL_UNIT
@@ -4199,6 +4204,12 @@ impl HostServer {
                 .with_file_name(DISPLAY_MODE_RESTORE_FILE),
         ));
         Ok((server, observer))
+    }
+
+    /// Keeps this host from advertising `capabilities`, standing in for a build without them.
+    #[cfg(feature = "testing")]
+    pub fn withhold_capabilities_for_test(&mut self, capabilities: Capabilities) {
+        self.withheld_capabilities = capabilities;
     }
 
     #[cfg(target_os = "macos")]
@@ -4504,6 +4515,8 @@ impl HostServer {
             restart_factory,
             #[cfg(feature = "testing")]
             synthetic: None,
+            #[cfg(feature = "testing")]
+            withheld_capabilities: Capabilities::empty(),
             #[cfg(test)]
             synthetic_starts: None,
             lockout,
@@ -4842,6 +4855,9 @@ impl HostServer {
         let mut active_guest = None;
         // Platform probes (uinput, clipboard tools) are costly; resolve once per connection.
         let host_caps = host_guest_capabilities();
+        #[cfg(feature = "testing")]
+        let host_caps =
+            Capabilities::from_bits_retain(host_caps.bits() & !self.withheld_capabilities.bits());
         let mut grant_permissions = self.permission_ceiling(host_caps, true);
         let mut effective_permissions = self.permission_ceiling(host_caps, false);
         let audio_allowed = Arc::new(AtomicBool::new(false));
@@ -4982,7 +4998,6 @@ impl HostServer {
         #[cfg(target_os = "windows")]
         let mut probes = ProbeWorker::spawn(self.display_probe())?;
         // The last TLS read returned a frame, so more may already be buffered.
-        #[cfg(unix)]
         let mut control_read_backlog = false;
         let mut peer_has_stream_options = false;
         let mut last_sent_policy = self.config.host_policy();
@@ -5154,12 +5169,12 @@ impl HostServer {
                 let read = if state == SessionState::Authenticated {
                     // Wait on the control socket and the UDP lane together, so input and
                     // NACKs drained below never sit behind a 5 ms blocking TLS read.
-                    #[cfg(unix)]
                     let read = if control_read_backlog {
                         read_frame_nonblocking(&mut stream)
                     } else {
                         let udp_lane = (peer_caps.contains(Capabilities::FEC_NACK)
                             || peer_caps.contains(Capabilities::UDP_INPUT)
+                            || direct_path::echo_negotiated(host_caps, peer_caps)
                             || mic.is_some())
                             && udp_peer.is_some()
                             && c2h_cipher.is_some();
@@ -5176,12 +5191,7 @@ impl HostServer {
                             Ok(None)
                         }
                     };
-                    #[cfg(unix)]
-                    {
-                        control_read_backlog = matches!(read, Ok(Some(_)));
-                    }
-                    #[cfg(not(unix))]
-                    let read = stream.read_frame_step();
+                    control_read_backlog = matches!(read, Ok(Some(_)));
                     read
                 } else {
                     stream.read_frame_until(admission_deadline)
@@ -5614,27 +5624,16 @@ impl HostServer {
                             )?;
                         }
                     }
-                    if let (Some(tunnel), Some(cipher)) = (udp_peer, c2h_cipher.as_mut()) {
-                        if let Some((direct, candidate_index)) =
-                            self.discover_direct_path(&direct_path, cipher, Instant::now())?
+                    if let (Some(_), Some(cipher)) = (udp_peer, c2h_cipher.as_mut()) {
+                        if let Some(choice) =
+                            self.discover_direct_path(&mut direct_path, cipher, Instant::now())?
                         {
-                            self.udp_recovery
-                                .lock()
-                                .expect("UDP recovery routes poisoned")
-                                .register(direct);
-                            udp_peer = Some(direct);
-                            if let Some(shared) = &sender_peer {
-                                *shared.lock().expect("sender peer poisoned") = direct;
-                            }
-                            let token = direct_path.switched(tunnel);
-                            info!(%tunnel, %direct, "media moved to a direct UDP path");
-                            send_tcp_control(
+                            self.switch_to_direct_path(
                                 &mut stream,
-                                ControlMessage::DirectPathSwitch(DirectPathSwitch {
-                                    token,
-                                    direct: true,
-                                    candidate_index,
-                                }),
+                                &mut direct_path,
+                                &mut udp_peer,
+                                sender_peer.as_ref(),
+                                choice,
                             )?;
                         }
                     }
@@ -5643,7 +5642,9 @@ impl HostServer {
                     // other's packets or advance the replay window separately.
                     let recovery = peer_caps.contains(Capabilities::FEC_NACK);
                     let input_lane = peer_caps.contains(Capabilities::UDP_INPUT);
-                    if recovery || input_lane || mic.is_some() {
+                    // Echo requests arrive from the registered peer once media moved there.
+                    let echo = direct_path::echo_negotiated(host_caps, peer_caps);
+                    if recovery || input_lane || echo || mic.is_some() {
                         if let (Some(peer), Some(cipher)) = (udp_peer, c2h_cipher.as_mut()) {
                             self.receive_udp_datagrams(
                                 peer,
@@ -5655,6 +5656,7 @@ impl HostServer {
                                     echo: peer_caps.contains(Capabilities::INPUT_ECHO),
                                     permissions: effective_permissions,
                                 }),
+                                echo.then_some(&mut direct_path),
                                 mic.as_mut(),
                             )?;
                         }
@@ -6555,15 +6557,35 @@ impl HostServer {
                             ControlMessage::DirectPathOffer(offer) => {
                                 // Starts resolving the STUN servers before the answer needs them.
                                 let _ = ferryx_rd_net::direct_path::stun_servers_nonblocking();
-                                if let Some(refused) =
-                                    direct_path.offer(offer, &self.udp_socket, Instant::now())
-                                {
+                                if let Some(refused) = direct_path.offer(
+                                    offer,
+                                    &self.udp_socket,
+                                    Instant::now(),
+                                    direct_path::echo_negotiated(host_caps, peer_caps),
+                                ) {
                                     send_tcp_control(
                                         &mut stream,
                                         ControlMessage::DirectPathCandidates(refused),
                                     )?
                                 }
                             }
+                            ControlMessage::DirectPathSwitch(DirectPathSwitch {
+                                token,
+                                direct: true,
+                                candidate_index,
+                            }) => match direct_path.chosen(token, candidate_index) {
+                                Some(direct) => self.switch_to_direct_path(
+                                    &mut stream,
+                                    &mut direct_path,
+                                    &mut udp_peer,
+                                    sender_peer.as_ref(),
+                                    (direct, candidate_index),
+                                )?,
+                                None => debug!(
+                                    candidate_index,
+                                    "ignoring a direct path choice for an unprobed candidate"
+                                ),
+                            },
                             ControlMessage::DirectPathSwitch(DirectPathSwitch {
                                 token,
                                 direct: false,
@@ -7288,11 +7310,12 @@ impl HostServer {
         result
     }
 
-    /// The first authenticated probe for the current direct path offer, from an offered client
-    /// IP, whose reply the client can receive, with the host candidate index it names.
+    /// Reads datagrams from the current offer's client IPs: answers echo requests, and returns
+    /// the first authenticated probe whose reply the client can receive: its address with the
+    /// host candidate index it names.
     fn discover_direct_path(
         &self,
-        direct: &direct_path::DirectPathHost,
+        direct: &mut direct_path::DirectPathHost,
         cipher: &mut DatagramCipher,
         now: Instant,
     ) -> Result<Option<(SocketAddr, u8)>, SessionError> {
@@ -7319,9 +7342,47 @@ impl HostServer {
                         return Ok(Some((peer, index)));
                     }
                 }
+                if let Some(reply) = direct.answer_echo(peer, header.packet_type, &payload, now) {
+                    direct_path::send_echo_reply(&self.udp_socket, peer, reply);
+                }
             }
         }
         Ok(None)
+    }
+
+    /// Moves media from the registered tunnel endpoint to `choice` (the client's address and the
+    /// host candidate it reached) and reports the switch.
+    fn switch_to_direct_path(
+        &self,
+        stream: &mut ferryx_rd_net::TlsPskStream<TcpStream>,
+        direct_path: &mut direct_path::DirectPathHost,
+        udp_peer: &mut Option<SocketAddr>,
+        sender_peer: Option<&Arc<Mutex<SocketAddr>>>,
+        choice: (SocketAddr, u8),
+    ) -> Result<(), SessionError> {
+        let (direct, candidate_index) = choice;
+        let Some(tunnel) = *udp_peer else {
+            debug!("ignoring a direct path choice before the tunnel endpoint registered");
+            return Ok(());
+        };
+        self.udp_recovery
+            .lock()
+            .expect("UDP recovery routes poisoned")
+            .register(direct);
+        *udp_peer = Some(direct);
+        if let Some(shared) = sender_peer {
+            *shared.lock().expect("sender peer poisoned") = direct;
+        }
+        let token = direct_path.switched(tunnel);
+        info!(%tunnel, %direct, candidate_index, "media moved to a direct UDP path");
+        send_tcp_control(
+            stream,
+            ControlMessage::DirectPathSwitch(DirectPathSwitch {
+                token,
+                direct: true,
+                candidate_index,
+            }),
+        )
     }
 
     fn discover_udp_peer(
@@ -8849,7 +8910,6 @@ fn send_tcp_control(
 }
 
 /// Longest the authenticated control loop waits for TCP or UDP readiness.
-#[cfg(unix)]
 const CONTROL_READ_WAIT: Duration = Duration::from_millis(5);
 
 /// Waits up to `timeout` for the control socket or, when given, the shared UDP
@@ -8857,7 +8917,6 @@ const CONTROL_READ_WAIT: Duration = Duration::from_millis(5);
 /// readable (or hung up), or `poll` failed and the read falls back to the
 /// socket's own timeout. UDP readiness alone returns `false`, so the loop
 /// drains datagrams without first blocking in a TLS read.
-#[cfg(unix)]
 fn control_socket_ready(tcp: &TcpStream, udp: Option<&UdpSocket>, timeout: Duration) -> bool {
     use rustix::event::{poll, PollFd, PollFlags, Timespec};
     let Ok(timeout) = Timespec::try_from(timeout) else {
@@ -8883,7 +8942,6 @@ fn control_socket_ready(tcp: &TcpStream, udp: Option<&UdpSocket>, timeout: Durat
 /// One TLS read step that never waits. After a read returned a frame, more may
 /// be buffered above the socket where `poll` cannot see them; this drains them
 /// without blocking for the read timeout once none remain.
-#[cfg(unix)]
 fn read_frame_nonblocking(
     stream: &mut ferryx_rd_net::TlsPskStream<TcpStream>,
 ) -> Result<Option<Vec<u8>>, TlsPskError> {
@@ -9864,6 +9922,7 @@ mod tests {
                     echo: false,
                     permissions,
                 }),
+                None,
                 None,
             )
             .unwrap();
