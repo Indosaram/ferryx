@@ -279,6 +279,7 @@ export function PanelSurface({ snapshot, actions, touch, nowMs, health, goals, c
           {otherRows.map(sessionRow)}
         </section>
       ) : null}
+      {view.unsupervisedHosts ? <p className="text-xs text-muted-foreground">{view.unsupervisedHosts}</p> : null}
       <fieldset disabled={readOnly} className={READ_ONLY_GROUP}>
       {prView ? <PrSection view={prView} actions={actions} touch={touch} checks={prChecks} status={prLane?.status} /> : null}
       {view.log.total > 0 ? (

@@ -1149,6 +1149,9 @@ export function DesktopSupervisorWorkspace({
                         </article>
                         );
                       })}
+                    {view.unsupervisedHosts ? (
+                      <p className="text-xs text-muted-foreground">{view.unsupervisedHosts}</p>
+                    ) : null}
                     {needsYouCount(view) === 0 && confirmed.length === 0 ? (
                       <div className="flex flex-col items-center gap-1.5 rounded-xl border border-border bg-card px-5 py-7 text-center">
                         <StatusGlyph state="done" className="size-6" />

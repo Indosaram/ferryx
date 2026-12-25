@@ -613,6 +613,9 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
             <p className="text-sm text-chat-foreground-secondary">{SUPERVISOR_COPY.questionsShowHere}</p>
           </div>
         )}
+        {view.unsupervisedHosts ? (
+          <p className="px-1 text-sm text-chat-foreground-secondary">{view.unsupervisedHosts}</p>
+        ) : null}
 
         {runningSessions.length > 0 ? (
           <section aria-label={SUPERVISOR_COPY.runningNow} className="flex flex-col gap-1.5" data-testid="phone-running-preview">
