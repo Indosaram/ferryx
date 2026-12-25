@@ -2062,11 +2062,29 @@ mod tests {
         assert_eq!(status, "target_not_found");
 
         // Existing thread -> 202 Accepted with expected camelCase body.
+        crate::harness::upsert_harness(
+            &pool,
+            crate::harness::HarnessUpsert {
+                id: Some("hook-test-harness".to_string()),
+                name: "Webhook Test Harness".to_string(),
+                kind: crate::harness::HarnessKind::Custom,
+                command: "echo".to_string(),
+                args: vec!["ok".to_string()],
+                default_model: None,
+                byok_provider: None,
+                byok_env_var: None,
+                permission_mode: crate::harness::PermissionMode::Supervised,
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap();
         let thread = crate::supervisor_chat::create_thread(
             &pool,
             crate::supervisor_chat::CreateThreadInput {
                 thread_id: Some("thr-hook-ok".to_string()),
                 title: Some("Webhook Target".to_string()),
+                harness_id: Some("hook-test-harness".to_string()),
                 ..Default::default()
             },
         )
