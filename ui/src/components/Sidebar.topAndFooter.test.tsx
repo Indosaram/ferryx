@@ -172,11 +172,15 @@ describe("Sidebar status footer", () => {
         })}
       />,
     );
-    expect(screen.queryByTestId("sidebar-status-footer")).toBeNull();
-    expect(screen.queryByTestId("sidebar-sync-status")).toBeNull();
+    const footerBar = () => view.container.querySelector('[data-slot="sidebar-footer"]');
+    expect(footerBar()).toBeNull();
+    expect(view.container.textContent).not.toMatch(/\d+ (?:running|needs? input)/i);
 
     view.rerender(<Sidebar {...props({ hideRailControls: true })} />);
-    expect(screen.queryByTestId("sidebar-status-footer")).toBeNull();
+    expect(footerBar()).toBeNull();
+
+    view.rerender(<Sidebar {...props({ onOpenResources: vi.fn() })} />);
+    expect(footerBar()).not.toBeNull();
   });
 });
 

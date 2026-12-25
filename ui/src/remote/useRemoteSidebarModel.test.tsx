@@ -405,7 +405,7 @@ describe("useRemoteSidebarModel", () => {
     cleanup();
     draw(plain!.model!);
     expect(screen.queryByTestId("sidebar-sync-status")).toBeNull();
-    expect(screen.queryByTestId("sidebar-status-footer")).toBeNull();
+    expect(document.querySelector('[data-slot="sidebar-footer"]')).toBeNull();
     expect(screen.getAllByText("ferryx").length).toBeGreaterThan(0);
   });
 

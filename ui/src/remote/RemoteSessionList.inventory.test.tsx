@@ -234,7 +234,6 @@ describe("remote sidebar drawn by the desktop sidebar view", () => {
     const docsRow = rowButton(machineSection(MACHINE_A), "main", 1);
     expect(docsRow.querySelector('[data-status-state="waiting"]')).not.toBeNull();
     expect(rowButton(machineSection(MACHINE_A), "main", 0).querySelector("[data-status-state]")).toBeNull();
-    expect(screen.queryByTestId("sidebar-status-footer")).toBeNull();
   });
 
   it("selects a worktree with its machine identity and closes the drawer", () => {

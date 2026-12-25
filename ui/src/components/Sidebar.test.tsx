@@ -1149,7 +1149,7 @@ describe("Sidebar navigation", () => {
     expect(screen.queryByRole("button", { name: "Settings" })).toBeNull();
     expect(screen.getByRole("button", { name: "Add project" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Open inbox" })).toBeInTheDocument();
-    expect(screen.queryByTestId("sidebar-status-footer")).toBeNull();
+    expect(document.querySelector('[data-slot="sidebar-footer"]')).toBeNull();
   });
 
   it("renders emptyState hint text when a project has zero worktrees", () => {
