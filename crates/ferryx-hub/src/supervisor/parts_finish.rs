@@ -536,6 +536,35 @@ impl Finisher {
             Ok(harness) => harness,
             Err(why) => return Ok(Review::Unavailable(why)),
         };
+        let listed = self
+            .host
+            .harnesses()
+            .await
+            .map_err(storage)?
+            .into_iter()
+            .find(|info| info.id == harness)
+            .map(|info| info.models)
+            .unwrap_or_default();
+        let goal_id = Some(goal.goal_id.as_str());
+        let pinned = match crate::spend_guard::hold(&self.pool, &harness, goal_id)
+            .await
+            .map_err(storage)?
+        {
+            Some(reason) => Err(reason),
+            None => crate::spend_guard::model_for(&self.pool, goal_id, &harness, &listed)
+                .await
+                .map_err(storage)?,
+        };
+        let model = match pinned {
+            Ok(model) => model,
+            Err(reason) => {
+                crate::spend_guard::tell_held(&self.pool, &harness, goal_id, &reason)
+                    .await
+                    .map_err(storage)?;
+                // Asked again on a later pass, like a stop.
+                return Ok(Review::Pending);
+            }
+        };
         let prompt = self.prompt(goal, base.as_deref(), &head).await?;
         let run_id = format!("{prefix}{}", rows.len() + 1);
         {
@@ -567,7 +596,7 @@ impl Finisher {
         let request = RunRequest {
             run_id: run_id.clone(),
             harness_id: harness,
-            model: None,
+            model,
             cwd: tree.to_string_lossy().into_owned(),
             prompt,
             thread: None,

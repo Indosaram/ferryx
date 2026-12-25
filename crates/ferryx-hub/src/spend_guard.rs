@@ -1,10 +1,11 @@
 //! Code-level spend refusal, offer fencing and model-pin enforcement (T5).
 //!
 //! The hub never buys credit, resets a quota, enables overage or switches account, provider or
-//! model outside mhc's own configured retry fallback. An mhc dialog or event offering one of
-//! those is cancelled at once; three offers on a session inside ten minutes fence it. A
-//! provider overage signal fences before the next request, and a fully exhausted quota blocks
-//! the lane so oversight stops reminding and the lead gets exactly one notice.
+//! model on a harness's offer. Every agent run the core or a queue starts asks [`hold`] and
+//! [`model_for`] first. A question offering to spend ends the run; three offers on a harness
+//! inside ten minutes fence it. A run that fails with a provider overage fences the harness, and
+//! an exhausted quota blocks the lane (or, without one, fences the harness). The owner's
+//! `resume` releases harness fences.
 //!
 //! Every decision is pure or a small idempotent database write; nothing here calls a model.
 use std::sync::OnceLock;
@@ -87,21 +88,6 @@ impl RefusalError {
             code: refusal.code(),
             message: refusal.message(),
         }
-    }
-}
-
-/// The turn must stop: the provider/model it reports is not the lane's pinned one.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("MODEL_PIN_MISMATCH: lane {lane} is pinned to {expected}, the turn reported {actual}")]
-pub struct ModelPinMismatch {
-    pub lane: String,
-    pub expected: String,
-    pub actual: String,
-}
-
-impl ModelPinMismatch {
-    pub fn code(&self) -> &'static str {
-        "MODEL_PIN_MISMATCH"
     }
 }
 
@@ -257,38 +243,6 @@ pub fn fence_after(offers: &[i64], now: Option<i64>) -> bool {
         None => offers.len(),
     };
     count >= FENCE_THRESHOLD as usize
-}
-
-/// Whether a reported provider/model is allowed for a lane. `pinned` is `provider/model`; a
-/// `None` pin leaves the engine default alone. A `None` report cannot be checked, so it is
-/// refused when a pin exists.
-pub fn check_model_pin(
-    pinned: Option<&str>,
-    reported: Option<&str>,
-) -> std::result::Result<(), ModelPinMismatch> {
-    let Some(pinned) = pinned else { return Ok(()) };
-    let reported = reported.unwrap_or("");
-    if reported == pinned {
-        Ok(())
-    } else {
-        Err(ModelPinMismatch {
-            lane: String::new(),
-            expected: pinned.to_owned(),
-            actual: reported.to_owned(),
-        })
-    }
-}
-
-/// The same check for one lane, with the lane key on the typed error.
-pub fn check_lane_pin(
-    lane: &str,
-    pinned: Option<&str>,
-    reported: Option<&str>,
-) -> std::result::Result<(), ModelPinMismatch> {
-    check_model_pin(pinned, reported).map_err(|mut error| {
-        error.lane = lane.to_owned();
-        error
-    })
 }
 
 /// Refuse a spend action in code before any request is sent.
@@ -722,14 +676,208 @@ pub async fn set_pinned_model(pool: &SqlitePool, lane: &str, model: Option<&str>
     Ok(())
 }
 
-/// Removes a session's fence after an explicit owner release. A blocked quota is not cleared
-/// here: that needs a real quota restoration, never an automatic retry.
-pub async fn release_fence(pool: &SqlitePool, session: &str) -> Result<()> {
-    sqlx::query("UPDATE spend_guard_sessions SET fenced = 0, reason = '' WHERE session_key = ?")
-        .bind(session)
+const HARNESS_SESSION: &str = "harness:";
+/// `hub_meta` key prefix of a line for the owner; the value is emptied once it is sent.
+const NOTICE_PREFIX: &str = "spend_notice:";
+
+fn harness_session(harness: &str) -> String {
+    format!("{HARNESS_SESSION}{harness}")
+}
+
+/// Why no run on `harness` may start for `goal_id` now: a stop, a usage limit or a fence.
+pub async fn hold(pool: &SqlitePool, harness: &str, goal_id: Option<&str>) -> Result<Option<String>> {
+    let limit =
+        crate::supervisor::usage_limits::may_start(pool, goal_id.unwrap_or_default()).await?;
+    if limit.is_some() {
+        return Ok(limit);
+    }
+    Ok(match guard_request(pool, &harness_session(harness)).await {
+        Guard::Allow => None,
+        Guard::Fenced { reason } => Some(format!(
+            "harness {harness} is fenced ({reason}); it starts nothing until the owner says resume"
+        )),
+    })
+}
+
+/// The model a run for `goal_id` must name because its lane is pinned; `Ok(Ok(None))` without
+/// a pin, `Ok(Err(why))` when `harness` cannot keep the pin. `listed` are the harness's models.
+/// No harness reports which model answered, so the owner is told once that a pin is only
+/// requested.
+pub async fn model_for(
+    pool: &SqlitePool,
+    goal_id: Option<&str>,
+    harness: &str,
+    listed: &[String],
+) -> Result<std::result::Result<Option<String>, String>> {
+    let Some(goal_id) = goal_id else {
+        return Ok(Ok(None));
+    };
+    let Some(lane) = lane_of_goal(pool, goal_id).await? else {
+        return Ok(Ok(None));
+    };
+    let Some(model) = pinned_model(pool, &lane).await? else {
+        return Ok(Ok(None));
+    };
+    if !listed.is_empty() && !listed.contains(&model) {
+        return Ok(Err(format!(
+            "MODEL_PIN_MISMATCH: lane {lane} is pinned to {model}, which harness {harness} does \
+             not list"
+        )));
+    }
+    tell_owner(
+        pool,
+        &format!("pin:{lane}:{harness}:{model}"),
+        &crate::locale::text(
+            &format!("레인 {lane}은 {model}에 고정되어 있습니다. 하네스 {harness}는 실제로 답한 모델을 알려주지 않아, 고정 모델을 요청만 하고 확인하지 못합니다."),
+            &format!("Lane {lane} is pinned to {model}. Harness {harness} does not report which model answered, so the pin is requested but cannot be checked."),
+        ),
+    )
+    .await?;
+    Ok(Ok(Some(model)))
+}
+
+/// Records a harness question that offers to spend; the run that asked it must end with the
+/// returned refusal.
+pub async fn observe_question(
+    pool: &SqlitePool,
+    harness: &str,
+    request_id: &str,
+    prompt: &serde_json::Value,
+) -> Result<Option<Refusal>> {
+    let asked = serde_json::json!({
+        "type": "dialog",
+        "title": prompt["title"],
+        "message": prompt["message"],
+        "text": crate::supervisor::core_agent::question_text(prompt),
+    });
+    let Some(refusal) = classify(&asked) else {
+        return Ok(None);
+    };
+    let now = chrono::Utc::now().timestamp_millis();
+    let session = harness_session(harness);
+    let id = Some(request_id);
+    if record_offer(pool, &session, refusal, id, refusal.as_str(), now).await? {
+        tell_fenced(pool, harness, refusal.as_str(), now).await?;
+    }
+    Ok(Some(refusal))
+}
+
+/// Reads a failed run for a spend signal: an overage fences the harness; an exhausted quota
+/// blocks the goal's lane, or fences the harness when there is none.
+pub async fn observe_failure(
+    pool: &SqlitePool,
+    harness: &str,
+    goal_id: Option<&str>,
+    message: &str,
+) -> Result<()> {
+    let signal = serde_json::json!({"type": "provider_overage", "message": message});
+    let now = chrono::Utc::now().timestamp_millis();
+    let reason = if is_overage_signal(&signal) {
+        "overage"
+    } else if is_quota_exhausted(&signal) {
+        if let Some(goal_id) = goal_id {
+            if let Some(lane) = lane_of_goal(pool, goal_id).await? {
+                mark_quota_blocked(pool, &lane, message, now).await?;
+                return Ok(());
+            }
+        }
+        "quota_blocked"
+    } else {
+        return Ok(());
+    };
+    let session = harness_session(harness);
+    if guard_request(pool, &session).await.allow() {
+        fence_overage(pool, &session, reason, now).await?;
+        tell_fenced(pool, harness, reason, now).await?;
+    }
+    Ok(())
+}
+
+async fn tell_fenced(pool: &SqlitePool, harness: &str, reason: &str, now_ms: i64) -> Result<()> {
+    tell_owner(
+        pool,
+        &format!("fence:{harness}:{now_ms}"),
+        &crate::locale::text(
+            &format!("하네스 {harness}를 차단했습니다 ({reason}). '다시 시작'이라고 하기 전에는 이 하네스로 아무것도 시작하지 않습니다."),
+            &format!("Harness {harness} is fenced ({reason}). Nothing starts on it until you say 'resume'."),
+        ),
+    )
+    .await
+}
+
+/// Keeps one line for the owner under `key`; a key already used says nothing again.
+async fn tell_owner(pool: &SqlitePool, key: &str, text: &str) -> Result<()> {
+    sqlx::query("INSERT OR IGNORE INTO hub_meta(key, value) VALUES(?, ?)")
+        .bind(format!("{NOTICE_PREFIX}{key}"))
+        .bind(text)
         .execute(pool)
         .await?;
     Ok(())
+}
+
+/// Tells the owner why a run for `goal_id` did not start, once a day per goal and harness. A
+/// stop the owner asked for is not reported back.
+pub async fn tell_held(
+    pool: &SqlitePool,
+    harness: &str,
+    goal_id: Option<&str>,
+    why: &str,
+) -> Result<()> {
+    if crate::supervisor::owner_commands::is_stopped(pool).await? {
+        return Ok(());
+    }
+    let day = chrono::Utc::now().date_naive();
+    let goal = goal_id.unwrap_or("-");
+    tell_owner(
+        pool,
+        &format!("held:{harness}:{goal}:{day}"),
+        &crate::locale::text(
+            &format!("작업을 시작하지 않았습니다 (하네스 {harness}, 작업 {goal}): {why}"),
+            &format!("A run did not start (harness {harness}, task {goal}): {why}"),
+        ),
+    )
+    .await
+}
+
+/// Sends the lines not yet sent. Returns how many.
+pub async fn send_notices(pool: &SqlitePool, owner_session: &str) -> Result<usize> {
+    let waiting: Vec<(String, String)> =
+        sqlx::query_as("SELECT key, value FROM hub_meta WHERE key LIKE ? AND value <> ''")
+            .bind(format!("{NOTICE_PREFIX}%"))
+            .fetch_all(pool)
+            .await?;
+    for (key, text) in &waiting {
+        // Kept in the outbox and retried there when no transport takes it now.
+        crate::owner_alert::notify_owner(pool, owner_session, text).await?;
+        sqlx::query("UPDATE hub_meta SET value = '' WHERE key = ?")
+            .bind(key)
+            .execute(pool)
+            .await?;
+    }
+    Ok(waiting.len())
+}
+
+/// Whether any harness is fenced.
+pub async fn harness_fenced(pool: &SqlitePool) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM spend_guard_sessions WHERE fenced = 1 AND session_key LIKE ?)",
+    )
+    .bind(format!("{HARNESS_SESSION}%"))
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Lifts every harness fence on the owner's word; returns whether there was one.
+pub async fn release_harness_fences(pool: &SqlitePool) -> Result<bool> {
+    Ok(sqlx::query(
+        "UPDATE spend_guard_sessions SET fenced = 0, reason = ''
+          WHERE fenced = 1 AND session_key LIKE ?",
+    )
+    .bind(format!("{HARNESS_SESSION}%"))
+    .execute(pool)
+    .await?
+    .rows_affected()
+        > 0)
 }
 
 static OFFER_RE: OnceLock<Regex> = OnceLock::new();
@@ -822,19 +970,6 @@ mod tests {
         assert!(fence_after(&[t, t + 1000, t + 2000], None));
     }
 
-    #[test]
-    fn a_pinned_model_mismatch_is_a_typed_error() {
-        assert!(check_lane_pin("lane-a", None, Some("any/model")).is_ok());
-        assert!(check_lane_pin("lane-a", Some("p/m"), Some("p/m")).is_ok());
-        let error = check_lane_pin("lane-a", Some("p/m"), Some("p/other")).unwrap_err();
-        assert_eq!(error.code(), "MODEL_PIN_MISMATCH");
-        assert_eq!(error.lane, "lane-a");
-        assert_eq!(error.expected, "p/m");
-        assert_eq!(error.actual, "p/other");
-        let error = check_lane_pin("lane-a", Some("p/m"), None).unwrap_err();
-        assert_eq!(error.actual, "");
-    }
-
     #[tokio::test]
     async fn recorded_offers_fence_only_at_the_third_distinct_offer() {
         let pool = crate::storage::memory().await.unwrap();
@@ -889,8 +1024,15 @@ mod tests {
                 reason: "provider overage fence"
             }
         );
-        release_fence(&pool, "s").await.unwrap();
-        assert!(guard_request(&pool, "s").await.allow());
+        // Only harness fences are the owner's "resume" to lift.
+        assert!(!release_harness_fences(&pool).await.unwrap());
+        observe_failure(&pool, "h", None, "extra usage billing is active")
+            .await
+            .unwrap();
+        assert!(hold(&pool, "h", None).await.unwrap().is_some());
+        assert_eq!(hold(&pool, "other", None).await.unwrap(), None);
+        assert!(release_harness_fences(&pool).await.unwrap());
+        assert_eq!(hold(&pool, "h", None).await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -929,9 +1071,6 @@ mod tests {
             pinned_model(&pool, "ledger").await.unwrap().as_deref(),
             Some("mahoquot/gpt-6-astra")
         );
-        let reported = pinned_model(&pool, "ledger").await.unwrap();
-        let error = check_lane_pin("ledger", reported.as_deref(), Some("other/model")).unwrap_err();
-        assert_eq!(error.code(), "MODEL_PIN_MISMATCH");
         set_pinned_model(&pool, "ledger", None).await.unwrap();
         assert_eq!(pinned_model(&pool, "ledger").await.unwrap(), None);
     }

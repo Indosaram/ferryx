@@ -209,8 +209,9 @@ pub async fn stop_all(pool: &SqlitePool) -> Result<Stopped> {
     Ok(outcome)
 }
 
-/// Returns whether a stop was in force.
+/// Lifts a stop and every harness fence; returns whether there was either.
 pub async fn resume(pool: &SqlitePool) -> Result<bool> {
+    let fenced = crate::spend_guard::release_harness_fences(pool).await?;
     let stopped = sqlx::query("DELETE FROM supervisor_stop")
         .execute(pool)
         .await?
@@ -218,7 +219,7 @@ pub async fn resume(pool: &SqlitePool) -> Result<bool> {
         > 0;
     // Cron jobs that fell due under the stop run now.
     crate::schedule::poke_scheduler();
-    Ok(stopped)
+    Ok(stopped || fenced)
 }
 
 async fn status(pool: &SqlitePool) -> Result<String> {
@@ -377,7 +378,10 @@ pub async fn is_immediate(pool: &SqlitePool, text: &str) -> bool {
     match parse(text) {
         None => false,
         // An unreadable stop state leaves "resume" to [`handle`], which reports the failure.
-        Some(Command::Resume) => is_stopped(pool).await.unwrap_or(true),
+        Some(Command::Resume) => {
+            is_stopped(pool).await.unwrap_or(true)
+                || crate::spend_guard::harness_fenced(pool).await.unwrap_or(true)
+        }
         Some(_) => true,
     }
 }
