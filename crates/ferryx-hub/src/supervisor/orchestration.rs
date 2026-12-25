@@ -43,6 +43,9 @@ pub struct RunRequest {
     /// own default when absent. A thread keeps the mode it was created with, so a continued
     /// thread names none.
     pub permission: Option<String>,
+    /// Reasoning effort of this turn and the thread's later ones, one of
+    /// [`HarnessInfo::efforts`]; unchanged when absent.
+    pub effort: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +87,9 @@ pub struct HarnessInfo {
     pub models: Vec<String>,
     /// The permission modes a new thread can be given.
     pub permissions: Vec<String>,
+    /// The reasoning effort levels a run can name.
+    #[serde(default)]
+    pub efforts: Vec<String>,
 }
 
 /// The one way the hub runs an agent, as the bot's core or as a worker.

@@ -661,9 +661,9 @@ pub async fn run_op(
         }
         ChatOp::DiscoverHarnesses {} => {
             let machine_id = installed_machine_id();
-            let candidates = crate::running_bot::spawn_blocking(harness::discover_local_harnesses)
+            let candidates = harness::discover_local_harnesses()
                 .await
-                .map_err(|error| RequestFailure::new("INTERNAL", error.to_string()))?;
+                .map_err(hub_failure)?;
             to_value(&harness::HarnessDiscovery {
                 candidates,
                 machine_id,
@@ -673,10 +673,7 @@ pub async fn run_op(
             let profile = harness::upsert_harness(pool, input)
                 .await
                 .map_err(hub_failure)?;
-            // `to_view` looks the command up on PATH: filesystem work, off the async workers.
-            let view = crate::running_bot::spawn_blocking(move || profile.to_view())
-                .await
-                .map_err(|error| RequestFailure::new("INTERNAL", error.to_string()))?;
+            let view = harness::view(profile).await.map_err(hub_failure)?;
             Ok(json!({ "harness": view }))
         }
         ChatOp::DeleteHarness { harness_id } => {

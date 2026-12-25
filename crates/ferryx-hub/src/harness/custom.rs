@@ -1,0 +1,395 @@
+//! The one-shot runner of a `custom` profile: an arbitrary command of the owner, which no
+//! registered harness can stand in for.
+
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
+use tokio::sync::watch;
+
+use super::{
+    byok_secret, discovery, wait_generation_cancel, CliExecutionOutcome, HarnessProfile,
+    HarnessStreamEvent, HarnessTurnRequest, PermissionMode,
+};
+use crate::error::{HubError, Result};
+use crate::supervisor_chat::cancel::TurnCancelHandle;
+
+/// Stdout as it arrives, split only at UTF-8 boundaries.
+struct Reply {
+    stream: bool,
+    on_event: Arc<dyn Fn(HarnessStreamEvent) + Send + Sync>,
+    carry: Vec<u8>,
+    text: String,
+}
+
+impl Reply {
+    fn new(stream: bool, on_event: Arc<dyn Fn(HarnessStreamEvent) + Send + Sync>) -> Self {
+        Self {
+            stream,
+            on_event,
+            carry: Vec::new(),
+            text: String::new(),
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        self.carry.extend_from_slice(bytes);
+        let mut text = String::new();
+        loop {
+            match std::str::from_utf8(&self.carry) {
+                Ok(valid) => {
+                    text.push_str(valid);
+                    self.carry.clear();
+                    break;
+                }
+                Err(error) => {
+                    let valid = error.valid_up_to();
+                    text.push_str(&String::from_utf8_lossy(&self.carry[..valid]));
+                    match error.error_len() {
+                        Some(bad) => {
+                            text.push(char::REPLACEMENT_CHARACTER);
+                            self.carry.drain(..valid + bad);
+                        }
+                        None => {
+                            self.carry.drain(..valid);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.emit(text);
+    }
+
+    fn finish(&mut self) {
+        let rest = std::mem::take(&mut self.carry);
+        self.emit(String::from_utf8_lossy(&rest).into_owned());
+    }
+
+    fn emit(&mut self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        self.text.push_str(&text);
+        if self.stream {
+            (self.on_event)(HarnessStreamEvent::TextDelta(text));
+        }
+    }
+}
+
+/// Runs the owner's command once: the prompt fills `{prompt}` or goes to stdin, and stdout is
+/// the reply.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn execute(
+    profile: &HarnessProfile,
+    req: &HarnessTurnRequest,
+    model: Option<&str>,
+    permission: PermissionMode,
+    byok_env_var: Option<&str>,
+    cancel: TurnCancelHandle,
+    mut generation_cancel: watch::Receiver<bool>,
+    on_event: Arc<dyn Fn(HarnessStreamEvent) + Send + Sync>,
+) -> Result<CliExecutionOutcome> {
+    // A bare name is spawned as the file discovery found (`claude.cmd` on Windows): `Command`
+    // alone looks only for `.exe`, so an npm shim shown as installed would fail to start.
+    // The PATH/PATHEXT search and the workspace check touch the filesystem: off the async workers.
+    let command = profile.command.clone();
+    let workspace = req.workspace_path.clone();
+    let (program, workspace_dir) = crate::running_bot::spawn_blocking(move || {
+        let workspace_dir = workspace.filter(|ws| Path::new(ws).is_dir());
+        (discovery::spawn_program(&command), workspace_dir)
+    })
+    .await
+    .map_err(|error| HubError::message(format!("resolve harness program: {error}")))?;
+    let effort = req.effort_override.as_deref();
+    let prompt = req.prompt.clone();
+    let (resolved_args, prompt_on_stdin) = render_args(
+        &profile.args,
+        &prompt,
+        model,
+        effort,
+        req.workspace_path.as_deref(),
+        discovery::is_batch_script(&program),
+    );
+    let stream_turns = crate::hub_env::var("FERRYX_HUB_STREAM_TURNS")
+        .ok()
+        .as_deref()
+        != Some("0");
+
+    let mut cmd = Command::new(&program);
+    crate::child_env::bot_env(cmd.as_std_mut());
+    // A turn abandoned by its task (timeout, generation end) never leaves the CLI running: the
+    // `ProcessTree` guard below kills its whole tree, `kill_on_drop` the direct child.
+    #[cfg(unix)]
+    cmd.process_group(0);
+    cmd.args(&resolved_args)
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("FERRYX_SUPERVISOR_THREAD_ID", &req.thread_id)
+        .env("FERRYX_SUPERVISOR_TURN_ID", &req.turn_id)
+        .env("FERRYX_SUPERVISOR_PERMISSION_MODE", permission.as_str());
+    if let Some(m) = model {
+        cmd.env("FERRYX_SUPERVISOR_MODEL", m);
+    }
+    if let Some(e) = effort {
+        cmd.env("FERRYX_SUPERVISOR_EFFORT", e);
+    }
+    if let Some(ctx) = req.system_context.as_deref() {
+        cmd.env("FERRYX_SUPERVISOR_SYSTEM_CONTEXT", ctx);
+    }
+    if let Some(ws) = workspace_dir {
+        cmd.current_dir(ws);
+    }
+    // Local-only BYOK pass-through: reads on the executing host and never persists/echoes. A key
+    // the bot does not have is not inherited from the daemon either.
+    if let Some(env_name) = byok_env_var {
+        match byok_secret(env_name) {
+            Some(secret) => cmd.env(env_name, secret),
+            None => cmd.env_remove(env_name),
+        };
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| HubError::message(format!("spawn harness '{}': {e}", profile.command)))?;
+
+    let stdin = child.stdin.take();
+    let mut stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    // Declared after `child`, so it drops first: on a timeout or a dropped caller the tree is
+    // killed while its root is still alive.
+    let mut tree = crate::child_env::ProcessTree::arm(&child);
+
+    let feed_task = prompt_on_stdin.then(|| {
+        let prompt_bytes = prompt.into_bytes();
+        crate::running_bot::spawn(async move {
+            if let Some(mut stdin) = stdin {
+                let _ = stdin.write_all(&prompt_bytes).await;
+                let _ = stdin.shutdown().await;
+            }
+        })
+    });
+    let stderr_task =
+        crate::running_bot::spawn(async move { read_pipe(stderr).await.unwrap_or_default() });
+
+    let deadline = tokio::time::Instant::now() + req.timeout;
+    let mut reply = Reply::new(stream_turns, on_event);
+    let mut buf = [0_u8; 4096];
+    let mut cancelled = false;
+    let mut timed_out = false;
+
+    if let Some(ref mut out) = stdout {
+        loop {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    cancelled = true;
+                    break;
+                }
+                () = wait_generation_cancel(&mut generation_cancel) => {
+                    cancelled = true;
+                    break;
+                }
+                () = tokio::time::sleep_until(deadline) => {
+                    timed_out = true;
+                    break;
+                }
+                read_res = out.read(&mut buf) => {
+                    match read_res {
+                        Ok(0) => break,
+                        Ok(n) => reply.push(&buf[..n]),
+                        Err(e) => {
+                            if let Some(task) = feed_task {
+                                task.abort();
+                            }
+                            stderr_task.abort();
+                            tree.terminate_gracefully(&mut child, Duration::from_secs(3)).await;
+                            return Err(HubError::message(format!(
+                                "read harness '{}' stdout: {e}",
+                                profile.id
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    reply.finish();
+
+    if cancelled {
+        if let Some(task) = feed_task {
+            task.abort();
+        }
+        stderr_task.abort();
+        tree.terminate_gracefully(&mut child, Duration::from_secs(3))
+            .await;
+        let partial_reply = reply.text;
+        return Ok(CliExecutionOutcome::Cancelled {
+            partial_reply,
+            tool_calls: Vec::new(),
+        });
+    }
+
+    if timed_out {
+        if let Some(task) = feed_task {
+            task.abort();
+        }
+        stderr_task.abort();
+        tree.terminate_gracefully(&mut child, Duration::from_secs(1))
+            .await;
+        return Err(HubError::message(format!(
+            "harness '{}' timed out after {}s",
+            profile.id,
+            req.timeout.as_secs()
+        )));
+    }
+
+    let status = tokio::select! {
+        biased;
+        () = cancel.cancelled() => {
+            if let Some(task) = feed_task {
+                task.abort();
+            }
+            stderr_task.abort();
+            tree.terminate_gracefully(&mut child, Duration::from_secs(3)).await;
+            let partial_reply = reply.text;
+            return Ok(CliExecutionOutcome::Cancelled {
+                partial_reply,
+                tool_calls: Vec::new(),
+            });
+        }
+        () = wait_generation_cancel(&mut generation_cancel) => {
+            if let Some(task) = feed_task {
+                task.abort();
+            }
+            stderr_task.abort();
+            tree.terminate_gracefully(&mut child, Duration::from_secs(3)).await;
+            let partial_reply = reply.text;
+            return Ok(CliExecutionOutcome::Cancelled {
+                partial_reply,
+                tool_calls: Vec::new(),
+            });
+        }
+        () = tokio::time::sleep_until(deadline) => {
+            if let Some(task) = feed_task {
+                task.abort();
+            }
+            stderr_task.abort();
+            tree.terminate_gracefully(&mut child, Duration::from_secs(1)).await;
+            return Err(HubError::message(format!(
+                "harness '{}' timed out after {}s",
+                profile.id,
+                req.timeout.as_secs()
+            )));
+        }
+        res = child.wait() => {
+            res.map_err(|e| HubError::message(format!("wait harness '{}': {e}", profile.id)))?
+        }
+    };
+    if let Some(task) = feed_task {
+        task.abort();
+    }
+    // The CLI finished on its own terms; work it deliberately backgrounded keeps running.
+    tree.disarm();
+
+    let stderr_bytes = tokio::time::timeout(Duration::from_secs(1), stderr_task)
+        .await
+        .ok()
+        .and_then(|res| res.ok())
+        .unwrap_or_default();
+    let code = status.code().unwrap_or(-1);
+    let reply = reply.text;
+    let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+    if !status.success() {
+        return Err(HubError::message(format!(
+            "harness '{}' exited with {code}: {}",
+            profile.id,
+            if stderr.is_empty() { reply } else { stderr }
+        )));
+    }
+    Ok(CliExecutionOutcome::Completed {
+        reply,
+        exit_code: code,
+        tool_calls: Vec::new(),
+    })
+}
+
+/// Everything a child's output pipe carries until it closes; an absent pipe is empty.
+async fn read_pipe(pipe: Option<impl AsyncRead + Unpin>) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    if let Some(mut pipe) = pipe {
+        pipe.read_to_end(&mut bytes).await?;
+    }
+    Ok(bytes)
+}
+
+/// The harness arguments with `{prompt}`, `{model}`, `{effort}` and `{workspace}` filled in, and
+/// whether the prompt goes to stdin (no `{prompt}` placeholder). An argument holding `{effort}` is
+/// left out when the turn names no effort, so a template writes it as one token
+/// (`--effort={effort}`). cmd.exe re-parses a batch script's arguments, so for a `.cmd`/`.bat`
+/// program the placeholder is dropped and the prompt goes to stdin: a prompt is never passed to
+/// cmd.exe as an argument.
+fn render_args(
+    args: &[String],
+    prompt: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+    workspace: Option<&str>,
+    batch_script: bool,
+) -> (Vec<String>, bool) {
+    let mut prompt_in_args = false;
+    let rendered = args
+        .iter()
+        .filter_map(|arg| {
+            let mut out = arg.clone();
+            if out.contains("{effort}") {
+                out = out.replace("{effort}", effort?);
+            }
+            if out.contains("{prompt}") {
+                if batch_script {
+                    out = out.replace("{prompt}", "");
+                    if out.is_empty() {
+                        return None;
+                    }
+                } else {
+                    prompt_in_args = true;
+                    out = out.replace("{prompt}", prompt);
+                }
+            }
+            if out.contains("{model}") {
+                out = out.replace("{model}", model.unwrap_or("default"));
+            }
+            if out.contains("{workspace}") {
+                out = out.replace("{workspace}", workspace.unwrap_or("."));
+            }
+            Some(out)
+        })
+        .collect();
+    (rendered, !prompt_in_args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_batch_shim_gets_its_prompt_on_stdin_never_as_an_argument() {
+        let args = vec!["-p".to_owned(), "{prompt}".to_owned()];
+        let (rendered, on_stdin) = render_args(&args, "a & b", None, None, None, true);
+        assert_eq!(rendered, ["-p"]);
+        assert!(on_stdin);
+    }
+
+    #[test]
+    fn an_effort_template_renders_the_effort_or_drops_its_argument() {
+        let args = vec!["--effort={effort}".to_owned()];
+        let named = render_args(&args, "p", None, Some("high"), None, false);
+        assert_eq!(named.0, ["--effort=high"]);
+        assert!(render_args(&args, "p", None, None, None, false).0.is_empty());
+    }
+}

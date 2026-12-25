@@ -1,0 +1,30 @@
+{
+  "kinds": {
+    "mhc": { "core": true },
+    "claude_code": {
+      "aliases": ["claude-code"],
+      "harness": "claude",
+      "byok": { "provider": "anthropic", "envVar": "ANTHROPIC_API_KEY" }
+    },
+    "codex": {
+      "harness": "codex",
+      "byok": { "provider": "openai", "envVar": "OPENAI_API_KEY" }
+    },
+    "opencode": {
+      "aliases": ["open_code"],
+      "harness": "opencode",
+      "presets": { "auto": "read-only" }
+    },
+    "cursor": {
+      "harness": "cursor",
+      "byok": { "provider": "cursor", "envVar": "CURSOR_API_KEY" }
+    },
+    "acp": { "harness": "acp" }
+  },
+  "presets": {
+    "supervised": "read-only",
+    "plan": "read-only",
+    "auto": "auto",
+    "full_access": "full-access"
+  }
+}

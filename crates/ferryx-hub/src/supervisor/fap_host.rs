@@ -37,6 +37,18 @@ pub const MCP_UNSUPPORTED: &str = "HARNESS_MCP_UNSUPPORTED";
 /// The error code of a run asking for a permission mode its harness does not offer.
 pub const PERMISSION_UNSUPPORTED: &str = "HARNESS_PERMISSION_UNSUPPORTED";
 
+/// The error code of a run asking for a reasoning effort its harness does not take.
+pub const EFFORT_UNSUPPORTED: &str = "HARNESS_EFFORT_UNSUPPORTED";
+
+/// One model a harness lists.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListedModel {
+    pub id: String,
+    pub label: String,
+    /// The reasoning effort levels it takes, lowest first.
+    pub efforts: Vec<String>,
+}
+
 /// The bun script every call goes through: `connect` with the configured binaries, one call.
 const LAUNCHER: &str = r#"const [scripts] = process.argv.slice(2);
 const { connect } = await import(`${scripts}/sdk.ts`);
@@ -216,6 +228,19 @@ pub trait CoreHost: AgentHost {
         }
     }
 
+    /// [`CoreHost::models`] with each model's label and effort levels.
+    async fn catalog(&self, harness: &str) -> Vec<ListedModel> {
+        self.models(harness)
+            .await
+            .into_iter()
+            .map(|id| ListedModel {
+                label: id.clone(),
+                id,
+                efforts: Vec::new(),
+            })
+            .collect()
+    }
+
     /// The model this machine's own configuration names for `harness`.
     async fn default_model(&self, _harness: &str) -> Option<String> {
         None
@@ -321,6 +346,9 @@ impl FapHost {
         if let Some(mode) = &request.permission {
             self.check_permission(request, mode).await?;
         }
+        if let Some(level) = &request.effort {
+            self.check_effort(&request.harness_id, level).await?;
+        }
         let message = self.message(&request.prompt).await?;
         let mut params = Map::new();
         params.insert("idempotency_key".into(), json!(request.run_id));
@@ -331,6 +359,10 @@ impl FapHost {
             Some(thread) => {
                 if let Some(model) = &request.model {
                     self.call("thread_set_model", json!({"thread": thread, "model": model}), &[])
+                        .await?;
+                }
+                if let Some(level) = &request.effort {
+                    self.call("thread_set_reasoning", json!({"thread": thread, "level": level}), &[])
                         .await?;
                 }
                 params.insert("thread".into(), json!(thread));
@@ -358,6 +390,9 @@ impl FapHost {
                 params.insert("requests".into(), json!("wait"));
                 if let Some(model) = &request.model {
                     params.insert("model".into(), json!(model));
+                }
+                if let Some(level) = &request.effort {
+                    params.insert("reasoning".into(), json!(level));
                 }
                 if let Some(mode) = &request.permission {
                     params.insert("permission_preset".into(), json!(mode));
@@ -418,6 +453,29 @@ impl FapHost {
                 "harness {} does not offer the permission mode {mode} (offered: {offered})",
                 request.harness_id
             ),
+        ))
+    }
+
+    /// Refuses a reasoning effort the harness does not take, with the reason.
+    async fn check_effort(&self, harness: &str, level: &str) -> Result<()> {
+        let offered = self
+            .listing()
+            .await?
+            .into_iter()
+            .find(|info| info.id == harness)
+            .map(|info| info.efforts)
+            .unwrap_or_default();
+        if offered.iter().any(|offer| offer == level) {
+            return Ok(());
+        }
+        let offered = if offered.is_empty() {
+            "none".to_owned()
+        } else {
+            offered.join(", ")
+        };
+        Err(failure(
+            EFFORT_UNSUPPORTED,
+            format!("harness {harness} does not take the reasoning effort {level} (offered: {offered})"),
         ))
     }
 
@@ -586,12 +644,27 @@ impl CoreHost for FapHost {
     }
 
     async fn models(&self, harness: &str) -> Vec<String> {
+        self.catalog(harness)
+            .await
+            .into_iter()
+            .map(|model| model.id)
+            .collect()
+    }
+
+    async fn catalog(&self, harness: &str) -> Vec<ListedModel> {
         match self.call("models", json!({"harness": harness}), &[]).await {
             Ok(answer) => answer["models"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter_map(|model| model["id"].as_str().map(str::to_owned))
+                .filter_map(|model| {
+                    let id = model["id"].as_str()?.to_owned();
+                    Some(ListedModel {
+                        label: model["label"].as_str().unwrap_or(&id).to_owned(),
+                        efforts: strings(&model["reasoning"]),
+                        id,
+                    })
+                })
                 .collect(),
             Err(error) => {
                 // A harness that takes any model name lists none; that is not unavailability.
@@ -697,13 +770,19 @@ fn parse_harnesses(answer: &Value) -> Vec<HarnessInfo> {
                 images: listed("content").iter().any(|kind| kind == "image"),
                 mcp: listed("mcp").iter().any(|transport| transport == "stdio"),
                 models: Vec::new(),
-                permissions: listed("presets")
-                    .iter()
-                    .filter_map(|preset| preset.as_str().map(str::to_owned))
-                    .collect(),
+                permissions: strings(&capabilities["presets"]),
+                efforts: strings(&capabilities["reasoning"]),
                 id,
             })
         })
+        .collect()
+}
+
+fn strings(list: &Value) -> Vec<String> {
+    list.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.as_str().map(str::to_owned))
         .collect()
 }
 
@@ -877,13 +956,15 @@ mod tests {
         let listed = parse_harnesses(&json!({"harnesses": [
             {"id": "a", "label": "A", "available": true,
              "capabilities": {"steer": true, "resume": true, "mcp": ["stdio"], "content": ["image"],
-                              "presets": ["read-only"]}},
+                              "presets": ["read-only"], "reasoning": ["high"]}},
             {"id": "b", "available": false, "capabilities": {},
              "surfaces": [{"id": "s", "reason": "not_located"}]},
         ]}));
         assert!(listed[0].steer && listed[0].mcp && listed[0].images);
         assert_eq!(listed[0].permissions, ["read-only"]);
         assert!(listed[1].permissions.is_empty());
+        assert_eq!(listed[0].efforts, ["high"]);
+        assert!(listed[1].efforts.is_empty());
         assert_eq!(listed[0].unavailable_reason, None);
         assert!(!listed[1].mcp);
         assert_eq!(listed[1].unavailable_reason.as_deref(), Some("not_located"));
@@ -955,6 +1036,7 @@ mod tests {
                 image_paths: Vec::new(),
                 env: Vec::new(),
                 permission: None,
+                effort: None,
             })
             .await
             .expect("run");
@@ -1008,6 +1090,8 @@ mod tests {
                     thread,
                     image_paths: Vec::new(),
                     env: Vec::new(),
+                    permission: None,
+                    effort: None,
                 })
                 .await
                 .expect("run");

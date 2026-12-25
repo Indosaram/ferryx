@@ -5,84 +5,34 @@
 //! API keys or tokens; HTTP views expose only `{ provider, envVar, configured: bool }`.
 
 pub mod api;
-mod catalog;
 mod core_turn;
+mod custom;
 mod discovery;
+mod host_turn;
+mod profiles;
 
-pub use catalog::{find_model, models_for, HarnessModel};
-pub use discovery::discover_local_harnesses;
+pub use profiles::HarnessKind;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::process::Command;
 use tokio::sync::watch;
 
 use crate::error::{HubError, Result};
 #[cfg(feature = "hub-slack")]
 use crate::storage::{now_rfc3339, WriteTx};
+use crate::supervisor::core_agent::{self, SupervisorCore};
+use crate::supervisor::fap_host::ListedModel;
+use crate::supervisor::orchestration::HarnessInfo;
 use crate::supervisor::memory_import::looks_like_secret;
 use crate::supervisor_chat::cancel::{TurnCancelHandle, TurnCancellationRegistry};
 use crate::supervisor_chat::ops::{ActivityState, SupervisorToolCall};
 
-/// Default timeout for a single BYO CLI harness turn.
+/// Default timeout for a single harness turn.
 pub const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(120);
-
-/// Supported supervisor/worker harness kinds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HarnessKind {
-    Mhc,
-    ClaudeCode,
-    Codex,
-    OpenCode,
-    Cursor,
-    Acp,
-    Custom,
-}
-
-impl HarnessKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Mhc => "mhc",
-            Self::ClaudeCode => "claude_code",
-            Self::Codex => "codex",
-            Self::OpenCode => "opencode",
-            Self::Cursor => "cursor",
-            Self::Acp => "acp",
-            Self::Custom => "custom",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Result<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "mhc" => Ok(Self::Mhc),
-            "claude_code" | "claude-code" | "claude" => Ok(Self::ClaudeCode),
-            "codex" => Ok(Self::Codex),
-            "opencode" | "open_code" => Ok(Self::OpenCode),
-            "cursor" => Ok(Self::Cursor),
-            "acp" => Ok(Self::Acp),
-            "custom" => Ok(Self::Custom),
-            other => Err(HubError::message(format!(
-                "unsupported harness kind: {other}"
-            ))),
-        }
-    }
-
-    pub fn default_byok_env_var(self) -> Option<&'static str> {
-        match self {
-            Self::ClaudeCode => Some("ANTHROPIC_API_KEY"),
-            Self::Codex => Some("OPENAI_API_KEY"),
-            Self::Cursor => Some("CURSOR_API_KEY"),
-            Self::Mhc | Self::OpenCode | Self::Acp | Self::Custom => None,
-        }
-    }
-}
 
 /// Execution permission mode recorded on every [`RuntimeStamp`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -155,8 +105,8 @@ pub struct HarnessView {
     pub command: String,
     pub args: Vec<String>,
     pub default_model: Option<String>,
-    /// The models this harness's kind can run ([`models_for`]); empty when the kind lists none,
-    /// and the picker then offers `default_model` alone.
+    /// The models the profile's harness lists; empty when it lists none, and the picker then offers
+    /// `default_model` alone.
     pub models: Vec<HarnessModel>,
     pub byok: ByokStatus,
     pub permission_mode: PermissionMode,
@@ -166,76 +116,195 @@ pub struct HarnessView {
     pub updated_at: String,
 }
 
+/// One model a harness can run, as the composer's model picker shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessModel {
+    /// Sent back as `modelOverride`.
+    pub id: String,
+    pub name: String,
+    /// Zero when the harness does not say.
+    pub context_tokens: u64,
+    /// Accepts image input.
+    pub images: bool,
+    /// Reasoning effort levels, lowest first (`effortOverride`); empty when the model takes none.
+    pub efforts: Vec<String>,
+    /// The level the model runs at when a turn names none; `None` when the harness does not say.
+    pub default_effort: Option<String>,
+}
+
+impl HarnessModel {
+    fn listed(model: ListedModel, images: bool) -> Self {
+        Self {
+            id: model.id,
+            name: model.label,
+            context_tokens: 0,
+            images,
+            efforts: model.efforts,
+            default_effort: None,
+        }
+    }
+}
+
 impl HarnessProfile {
-    pub fn to_view(&self) -> HarnessView {
+    /// The key the profile's turns are handed, and whether it is set here.
+    fn byok(&self) -> ByokStatus {
         let env_var = self
             .byok_env_var
             .clone()
             .or_else(|| self.kind.default_byok_env_var().map(str::to_owned));
-        let configured = env_var.as_deref().is_some_and(env_var_configured);
+        ByokStatus {
+            provider: self.byok_provider.clone(),
+            configured: env_var.as_deref().is_some_and(env_var_configured),
+            env_var,
+        }
+    }
+
+    fn view(&self, available: bool, models: Vec<HarnessModel>) -> HarnessView {
         HarnessView {
             id: self.id.clone(),
             name: self.name.clone(),
-            kind: self.kind,
+            kind: self.kind.clone(),
             command: self.command.clone(),
             args: self.args.clone(),
             default_model: self.default_model.clone(),
-            models: models_for(self.kind),
-            byok: ByokStatus {
-                provider: self.byok_provider.clone(),
-                env_var,
-                configured,
-            },
+            models,
+            byok: self.byok(),
             permission_mode: self.permission_mode,
             enabled: self.enabled,
-            available: command_exists(&self.command),
+            available,
             created_at: self.created_at.clone(),
             updated_at: self.updated_at.clone(),
         }
     }
 }
 
-/// The views of `profiles`, a supervisor's with the models its running engine lists.
+/// The views of `profiles`, each with what its harness reports now.
 pub async fn views(profiles: Vec<HarnessProfile>) -> Result<Vec<HarnessView>> {
-    // `to_view` looks each command up on PATH: filesystem work, off the async workers.
-    let mut views = crate::running_bot::spawn_blocking(move || {
-        profiles
-            .iter()
-            .map(HarnessProfile::to_view)
-            .collect::<Vec<_>>()
-    })
-    .await
-    .map_err(|error| HubError::message(format!("harness view: {error}")))?;
-    if views.iter().any(|view| view.kind == HarnessKind::Mhc) {
-        if let Some(core) = crate::supervisor::core_agent::installed() {
-            let models = core_models(core.as_ref()).await;
-            for view in views.iter_mut().filter(|v| v.kind == HarnessKind::Mhc) {
-                view.models.clone_from(&models);
-            }
+    let core = core_agent::installed();
+    let mut listed: Vec<HarnessInfo> = Vec::new();
+    if let Some(core) = &core {
+        match core.host().listing().await {
+            Ok(rows) => listed = rows,
+            Err(error) => tracing::warn!(%error, "the harnesses were not listed"),
         }
+    }
+    let mut catalogs: HashMap<String, Vec<HarnessModel>> = HashMap::new();
+    let mut views = Vec::with_capacity(profiles.len());
+    for profile in profiles {
+        let (available, models) = match (&profile.kind, &core) {
+            (HarnessKind::Custom, _) => {
+                let command = profile.command.clone();
+                // A PATH lookup: filesystem work, off the async workers.
+                let found = crate::running_bot::spawn_blocking(move || command_exists(&command))
+                    .await
+                    .map_err(|error| HubError::message(format!("harness view: {error}")))?;
+                (found, Vec::new())
+            }
+            (_, None) => (false, Vec::new()),
+            (kind, Some(core)) if kind.is_core() => match core.readiness().await {
+                Ok(status) => (status.available, core_models(core.as_ref()).await),
+                Err(error) => {
+                    tracing::warn!(%error, "the core's readiness was not read");
+                    (false, Vec::new())
+                }
+            },
+            (HarnessKind::Registered(id), Some(core)) => {
+                match listed.iter().find(|info| info.id == *id) {
+                    Some(info) if info.available => {
+                        if !catalogs.contains_key(id) {
+                            let models = core.host().catalog(id).await;
+                            let models = models
+                                .into_iter()
+                                .map(|model| HarnessModel::listed(model, info.images))
+                                .collect();
+                            catalogs.insert(id.clone(), models);
+                        }
+                        (true, catalogs[id].clone())
+                    }
+                    _ => (false, Vec::new()),
+                }
+            }
+        };
+        views.push(profile.view(available, models));
     }
     Ok(views)
 }
 
+/// [`views`] of one profile.
+pub async fn view(profile: HarnessProfile) -> Result<HarnessView> {
+    views(vec![profile])
+        .await?
+        .pop()
+        .ok_or_else(|| HubError::message("the harness has no view"))
+}
+
 /// The models the core's harness lists, for the composer's picker; none when they cannot be read.
-async fn core_models(core: &crate::supervisor::core_agent::AgentCore) -> Vec<HarnessModel> {
-    use crate::supervisor::core_agent::SupervisorCore;
+async fn core_models(core: &core_agent::AgentCore) -> Vec<HarnessModel> {
     match core.models().await {
         Ok(ids) => ids
             .into_iter()
-            .map(|id| HarnessModel {
-                name: id.clone(),
-                id,
-                context_tokens: 0,
-                images: false,
-                efforts: Vec::new(),
-                default_effort: None,
+            .map(|id| {
+                let label = id.clone();
+                let model = ListedModel {
+                    id,
+                    label,
+                    efforts: Vec::new(),
+                };
+                // The core answers for what its harness takes, so images are not ruled out here.
+                HarnessModel::listed(model, true)
             })
             .collect(),
         Err(error) => {
             tracing::warn!(%error, "the core's models were not listed");
             Vec::new()
         }
+    }
+}
+
+/// The harnesses the host runs on this machine, to register as profiles.
+pub async fn discover_local_harnesses() -> Result<Vec<DiscoveredHarness>> {
+    let core = core_agent::installed().ok_or_else(core_stopped)?;
+    let listed = core.host().listing().await?;
+    // The supervisor core is offered beside the harnesses it could run on.
+    let core_kind = HarnessKind::core();
+    let status = core.readiness().await?;
+    let own = DiscoveredHarness {
+        suggested_id: core_kind.as_str().to_owned(),
+        display_name: "Supervisor core".to_owned(),
+        command: core_kind.as_str().to_owned(),
+        kind: core_kind,
+        available: status.available,
+        resolved_path: None,
+        default_args: Vec::new(),
+        byok: None,
+    };
+    Ok(std::iter::once(own)
+        .chain(listed.into_iter().map(|info| {
+            let kind = HarnessKind::Registered(info.id.clone());
+            let byok = kind.byok().map(|byok| ByokStatus {
+                provider: Some(byok.provider.clone()),
+                env_var: Some(byok.env_var.clone()),
+                configured: env_var_configured(&byok.env_var),
+            });
+            DiscoveredHarness {
+                kind,
+                suggested_id: info.id.clone(),
+                display_name: info.label,
+                command: info.id,
+                available: info.available,
+                resolved_path: None,
+                default_args: Vec::new(),
+                byok,
+            }
+        }))
+        .collect())
+}
+
+fn core_stopped() -> HubError {
+    HubError::Agent {
+        code: core_agent::CORE_STOPPED,
+        message: "the supervisor core has not started on this computer".to_owned(),
     }
 }
 
@@ -246,6 +315,8 @@ pub struct HarnessUpsert {
     pub id: Option<String>,
     pub name: String,
     pub kind: HarnessKind,
+    /// The owner's command; only a `custom` profile needs one.
+    #[serde(default)]
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
@@ -262,7 +333,7 @@ fn default_true() -> bool {
     true
 }
 
-/// One harness CLI this machine could run, found on `PATH` without executing anything.
+/// One harness the host reports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscoveredHarness {
@@ -478,38 +549,6 @@ impl Drop for TurnImageDir {
     }
 }
 
-/// Refuses a turn its model cannot take: images on a model that does not accept them, or an
-/// effort the model's catalog entry does not list. A model the kind does not list takes no
-/// images and passes its effort only to an `{effort}` arg template.
-fn check_turn_options(
-    kind: HarnessKind,
-    model: Option<&str>,
-    effort: Option<&str>,
-    image_count: usize,
-) -> Result<()> {
-    let entry = model.and_then(|m| find_model(kind, m));
-    // The supervisor engine knows its own models and answers for what they take.
-    if kind != HarnessKind::Mhc && image_count > 0 && !entry.as_ref().is_some_and(|e| e.images) {
-        return Err(HubError::message(format!(
-            "model '{}' on a {} harness does not accept images",
-            model.unwrap_or("default"),
-            kind.as_str()
-        )));
-    }
-    if let (Some(effort), Some(entry)) = (effort, entry.as_ref()) {
-        if !entry.efforts.iter().any(|e| e == effort) {
-            let message = if entry.efforts.is_empty() {
-                format!("model '{}' takes no reasoning effort", entry.id)
-            } else {
-                let known = entry.efforts.join("/");
-                format!("model '{}' takes effort {known}, not '{effort}'", entry.id)
-            };
-            return Err(HubError::message(message));
-        }
-    }
-    Ok(())
-}
-
 /// Result of executing one turn through a BYO harness.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -619,10 +658,14 @@ pub async fn upsert_harness(pool: &SqlitePool, input: HarnessUpsert) -> Result<H
     if name.is_empty() {
         return Err(HubError::message("harness name must not be empty"));
     }
-    let command = input.command.trim();
-    if command.is_empty() {
-        return Err(HubError::message("harness command must not be empty"));
-    }
+    let command = match (&input.kind, input.command.trim()) {
+        (HarnessKind::Custom, "") => {
+            return Err(HubError::message("harness command must not be empty"));
+        }
+        // A registered harness is run by its id; the column is kept for the API.
+        (kind, "") => kind.as_str(),
+        (_, command) => command,
+    };
     let byok_env_var = match input.byok_env_var.as_deref().map(str::trim) {
         Some(v) if !v.is_empty() => Some(validate_byok_env_var(v)?),
         _ => None,
@@ -1014,35 +1057,29 @@ pub async fn execute_turn_with_control(
             "harness '{harness_id}' is disabled"
         )));
     }
-    // `to_view` looks the command up on PATH: filesystem work, off the async workers.
-    let (profile, view) = crate::running_bot::spawn_blocking(move || {
-        let view = profile.to_view();
-        (profile, view)
-    })
-    .await
-    .map_err(|error| HubError::message(format!("harness view: {error}")))?;
     let effective_model = req
         .model_override
         .clone()
         .or_else(|| profile.default_model.clone());
     let effective_permission = req.permission_override.unwrap_or(profile.permission_mode);
-    check_turn_options(
-        profile.kind,
-        effective_model.as_deref(),
-        req.effort_override.as_deref(),
-        req.images.len(),
-    )?;
+    if !req.images.is_empty() {
+        host_turn::check_images(&profile.kind).await?;
+    }
+    let byok = profile.byok();
     let stamp = RuntimeStamp {
         stamp_id: format!("stamp-{}", uuid::Uuid::new_v4()),
         thread_id: req.thread_id.clone(),
         turn_id: req.turn_id.clone(),
         harness_id: profile.id.clone(),
-        harness_kind: profile.kind,
-        cli_binary: profile.command.clone(),
+        harness_kind: profile.kind.clone(),
+        cli_binary: match &profile.kind {
+            HarnessKind::Custom => profile.command.clone(),
+            HarnessKind::Registered(id) => id.clone(),
+        },
         cli_version: None,
         model: effective_model.clone(),
         host_id: req.host_id.clone(),
-        byok: view.byok.clone(),
+        byok: byok.clone(),
         permission_mode: effective_permission,
         workspace_path: req.workspace_path.clone(),
         created_at: now_rfc3339(),
@@ -1079,9 +1116,22 @@ pub async fn execute_turn_with_control(
         });
     }
 
-    let run: Result<CliExecutionOutcome> = match profile.kind {
-        HarnessKind::Mhc => {
-            let paths = images.as_ref().map_or(&[][..], |dir| &dir.paths);
+    let paths = images.as_ref().map_or(&[][..], |dir| &dir.paths);
+    let run: Result<CliExecutionOutcome> = match &profile.kind {
+        HarnessKind::Custom => {
+            custom::execute(
+                &profile,
+                &req,
+                effective_model.as_deref(),
+                effective_permission,
+                byok.env_var.as_deref(),
+                cancel,
+                generation_cancel,
+                on_event,
+            )
+            .await
+        }
+        kind if kind.is_core() => {
             core_turn::execute(
                 &req,
                 effective_model.clone(),
@@ -1092,19 +1142,16 @@ pub async fn execute_turn_with_control(
             )
             .await
         }
-        _ => {
-            execute_cli_subprocess(
-                &profile,
-                &req,
-                effective_model.as_deref(),
-                effective_permission,
-                view.byok.env_var.as_deref(),
-                images.as_ref(),
-                cancel,
-                generation_cancel,
-                on_event,
-            )
-            .await
+        kind => {
+            let turn = host_turn::HostTurn {
+                kind,
+                req: &req,
+                model: effective_model.clone(),
+                permission: effective_permission,
+                byok_env_var: byok.env_var.as_deref(),
+                images: paths,
+            };
+            host_turn::execute(turn, cancel, generation_cancel, on_event).await
         }
     };
     if let Some(images) = images {
@@ -1144,891 +1191,6 @@ enum CliExecutionOutcome {
         partial_reply: String,
         tool_calls: Vec<SupervisorToolCall>,
     },
-}
-
-/// Transforms rendered CLI arguments to request incremental JSON streaming where supported.
-///
-/// - `ClaudeCode`: normalizes `--output-format text` / `--output-format=text` (or injects when
-///   omitted) to `["--output-format", "stream-json"]` and appends `--verbose` if absent.
-/// - `Cursor`: normalizes `--output-format text` / `--output-format=text` (or injects when
-///   omitted) to `["--output-format", "stream-json"]` WITHOUT injecting Claude-only `--verbose`.
-/// - `Codex`: inserts `"--json"` immediately after `"exec"` and BEFORE `"-"` when `"exec"` is
-///   present and `--json` is absent.
-/// - Other kinds: unchanged (incremental UTF-8 stdout streaming).
-pub(crate) fn apply_streaming_args(kind: HarnessKind, args: Vec<String>) -> Vec<String> {
-    match kind {
-        HarnessKind::ClaudeCode => {
-            let mut out = Vec::with_capacity(args.len() + 3);
-            let mut has_output_format = false;
-            let mut is_stream_json = false;
-            let mut iter = args.into_iter().peekable();
-            while let Some(arg) = iter.next() {
-                if arg == "--output-format" {
-                    has_output_format = true;
-                    out.push(arg);
-                    if let Some(val) = iter.next() {
-                        if val == "text" {
-                            out.push("stream-json".to_owned());
-                            is_stream_json = true;
-                        } else {
-                            is_stream_json = val == "stream-json";
-                            out.push(val);
-                        }
-                    }
-                } else if arg == "--output-format=text" {
-                    has_output_format = true;
-                    is_stream_json = true;
-                    out.push("--output-format".to_owned());
-                    out.push("stream-json".to_owned());
-                } else if let Some(val) = arg.strip_prefix("--output-format=") {
-                    has_output_format = true;
-                    is_stream_json = val == "stream-json";
-                    out.push(arg);
-                } else {
-                    out.push(arg);
-                }
-            }
-            if !has_output_format {
-                out.push("--output-format".to_owned());
-                out.push("stream-json".to_owned());
-                is_stream_json = true;
-            }
-            if is_stream_json && !out.iter().any(|a| a == "--verbose") {
-                out.push("--verbose".to_owned());
-            }
-            out
-        }
-        HarnessKind::Cursor => {
-            let mut out = Vec::with_capacity(args.len() + 2);
-            let mut has_output_format = false;
-            let mut iter = args.into_iter().peekable();
-            while let Some(arg) = iter.next() {
-                if arg == "--output-format" {
-                    has_output_format = true;
-                    out.push(arg);
-                    if let Some(val) = iter.next() {
-                        if val == "text" {
-                            out.push("stream-json".to_owned());
-                        } else {
-                            out.push(val);
-                        }
-                    }
-                } else if arg == "--output-format=text" {
-                    has_output_format = true;
-                    out.push("--output-format".to_owned());
-                    out.push("stream-json".to_owned());
-                } else if arg.starts_with("--output-format=") {
-                    has_output_format = true;
-                    out.push(arg);
-                } else {
-                    out.push(arg);
-                }
-            }
-            if !has_output_format {
-                let insert_at = out
-                    .iter()
-                    .position(|a| a == "-p" || a == "--print")
-                    .map_or(0, |pos| pos + 1);
-                out.insert(insert_at, "--output-format".to_owned());
-                out.insert(insert_at + 1, "stream-json".to_owned());
-            }
-            out
-        }
-        HarnessKind::Codex => {
-            if args
-                .iter()
-                .any(|a| a == "--json" || a == "--experimental-json")
-            {
-                return args;
-            }
-            let Some(exec_pos) = args.iter().position(|a| a == "exec") else {
-                return args;
-            };
-            let mut out = args;
-            out.insert(exec_pos + 1, "--json".to_owned());
-            out
-        }
-        HarnessKind::Mhc | HarnessKind::OpenCode | HarnessKind::Acp | HarnessKind::Custom => args,
-    }
-}
-
-/// Incremental stdout parser for streaming CLI harnesses.
-struct CliStreamParser {
-    kind: HarnessKind,
-    stream_enabled: bool,
-    on_event: Arc<dyn Fn(HarnessStreamEvent) + Send + Sync>,
-    utf8_carry: Vec<u8>,
-    line_buf: String,
-    reply: String,
-    saw_incremental_deltas: bool,
-    tool_calls: Vec<SupervisorToolCall>,
-}
-
-impl CliStreamParser {
-    fn new(
-        kind: HarnessKind,
-        stream_enabled: bool,
-        on_event: Arc<dyn Fn(HarnessStreamEvent) + Send + Sync>,
-    ) -> Self {
-        Self {
-            kind,
-            stream_enabled,
-            on_event,
-            utf8_carry: Vec::new(),
-            line_buf: String::new(),
-            reply: String::new(),
-            saw_incremental_deltas: false,
-            tool_calls: Vec::new(),
-        }
-    }
-
-    fn uses_ndjson(&self) -> bool {
-        self.stream_enabled
-            && matches!(
-                self.kind,
-                HarnessKind::ClaudeCode | HarnessKind::Cursor | HarnessKind::Codex
-            )
-    }
-
-    fn push_bytes(&mut self, bytes: &[u8]) {
-        self.utf8_carry.extend_from_slice(bytes);
-        let text = self.drain_valid_utf8(false);
-        if text.is_empty() {
-            return;
-        }
-        if self.uses_ndjson() {
-            self.line_buf.push_str(&text);
-            while let Some(nl) = self.line_buf.find('\n') {
-                let line = self.line_buf[..nl].to_owned();
-                self.line_buf.drain(..=nl);
-                self.process_ndjson_line(&line, true);
-            }
-        } else {
-            self.reply.push_str(&text);
-            if self.stream_enabled {
-                (self.on_event)(HarnessStreamEvent::TextDelta(text));
-            }
-        }
-    }
-
-    fn finish(&mut self) {
-        let trailing = self.drain_valid_utf8(true);
-        if !trailing.is_empty() {
-            if self.uses_ndjson() {
-                self.line_buf.push_str(&trailing);
-            } else {
-                self.reply.push_str(&trailing);
-                if self.stream_enabled {
-                    (self.on_event)(HarnessStreamEvent::TextDelta(trailing));
-                }
-            }
-        }
-        if self.uses_ndjson() && !self.line_buf.is_empty() {
-            let line = std::mem::take(&mut self.line_buf);
-            self.process_ndjson_line(&line, false);
-        }
-    }
-
-    fn drain_valid_utf8(&mut self, flush_incomplete: bool) -> String {
-        let mut out = String::new();
-        loop {
-            match std::str::from_utf8(&self.utf8_carry) {
-                Ok(valid) => {
-                    out.push_str(valid);
-                    self.utf8_carry.clear();
-                    break;
-                }
-                Err(err) => {
-                    let valid_up_to = err.valid_up_to();
-                    if valid_up_to > 0 {
-                        if let Ok(valid) = std::str::from_utf8(&self.utf8_carry[..valid_up_to]) {
-                            out.push_str(valid);
-                        }
-                        self.utf8_carry.drain(..valid_up_to);
-                    }
-                    match err.error_len() {
-                        Some(invalid_len) => {
-                            out.push('\u{FFFD}');
-                            self.utf8_carry.drain(..invalid_len);
-                        }
-                        None => {
-                            if flush_incomplete && !self.utf8_carry.is_empty() {
-                                out.push('\u{FFFD}');
-                                self.utf8_carry.clear();
-                            }
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    fn emit_delta(&mut self, text: &str, incremental: bool) {
-        if text.is_empty() {
-            return;
-        }
-        if incremental {
-            self.saw_incremental_deltas = true;
-        }
-        self.reply.push_str(text);
-        (self.on_event)(HarnessStreamEvent::TextDelta(text.to_owned()));
-    }
-
-    fn record_tool_start(&mut self, call_id: String, name: String, summary: Option<String>) {
-        if self.tool_calls.iter().any(|t| t.call_id == call_id) {
-            return;
-        }
-        self.tool_calls.push(SupervisorToolCall {
-            call_id: call_id.clone(),
-            name: name.clone(),
-            status: "running".to_owned(),
-            summary: summary.clone(),
-            ok: None,
-        });
-        (self.on_event)(HarnessStreamEvent::ToolStart {
-            call_id,
-            name,
-            summary,
-        });
-    }
-
-    fn record_tool_end(
-        &mut self,
-        call_id: String,
-        name: Option<String>,
-        ok: bool,
-        summary: Option<String>,
-    ) {
-        let resolved_name =
-            if let Some(existing) = self.tool_calls.iter_mut().find(|t| t.call_id == call_id) {
-                if let Some(n) = name.filter(|s| !s.is_empty()) {
-                    existing.name = n;
-                }
-                existing.status = if ok { "completed" } else { "error" }.to_owned();
-                existing.ok = Some(ok);
-                if summary.is_some() {
-                    existing.summary = summary.clone();
-                }
-                existing.name.clone()
-            } else {
-                let resolved = name.unwrap_or_else(|| "tool".to_owned());
-                self.tool_calls.push(SupervisorToolCall {
-                    call_id: call_id.clone(),
-                    name: resolved.clone(),
-                    status: if ok { "completed" } else { "error" }.to_owned(),
-                    summary: summary.clone(),
-                    ok: Some(ok),
-                });
-                resolved
-            };
-        (self.on_event)(HarnessStreamEvent::ToolEnd {
-            call_id,
-            name: resolved_name,
-            ok,
-            summary,
-        });
-    }
-
-    fn process_ndjson_line(&mut self, raw_line: &str, had_newline: bool) {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-            // Non-JSON plain text fallback (e.g. shell-script test harnesses or plain text CLI output).
-            let mut text = raw_line.to_owned();
-            if had_newline {
-                text.push('\n');
-            }
-            self.emit_delta(&text, true);
-            return;
-        };
-        let Some(obj) = value.as_object() else {
-            let mut text = raw_line.to_owned();
-            if had_newline {
-                text.push('\n');
-            }
-            self.emit_delta(&text, true);
-            return;
-        };
-
-        match self.kind {
-            HarnessKind::ClaudeCode | HarnessKind::Cursor => self.parse_claude_cursor_json(obj),
-            HarnessKind::Codex => self.parse_codex_json(obj),
-            _ => {}
-        }
-    }
-
-    fn parse_claude_cursor_json(&mut self, obj: &serde_json::Map<String, serde_json::Value>) {
-        let event_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        match event_type {
-            "stream_event" => {
-                if let Some(inner) = obj.get("event").and_then(|v| v.as_object()) {
-                    self.parse_claude_cursor_json(inner);
-                }
-            }
-            "content_block_delta" => {
-                if let Some(delta) = obj.get("delta") {
-                    if delta.get("type").and_then(|v| v.as_str()) == Some("text_delta") {
-                        if let Some(text) = delta.get("text").and_then(|v| v.as_str()) {
-                            self.emit_delta(text, true);
-                        }
-                    }
-                }
-            }
-            "content_block_start" => {
-                if let Some(block) = obj.get("content_block") {
-                    if block.get("type").and_then(|v| v.as_str()) == Some("tool_use") {
-                        let call_id = block
-                            .get("id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("tool-call")
-                            .to_owned();
-                        let name = block
-                            .get("name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("tool")
-                            .to_owned();
-                        self.record_tool_start(call_id, name, None);
-                    }
-                }
-            }
-            "assistant" => {
-                if let Some(parts) = obj
-                    .get("message")
-                    .and_then(|m| m.get("content"))
-                    .and_then(|c| c.as_array())
-                {
-                    for part in parts {
-                        match part.get("type").and_then(|v| v.as_str()) {
-                            Some("text") => {
-                                if !self.saw_incremental_deltas {
-                                    if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
-                                        self.emit_delta(text, false);
-                                    }
-                                }
-                            }
-                            Some("tool_use") => {
-                                let call_id = part
-                                    .get("id")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("tool-call")
-                                    .to_owned();
-                                let name = part
-                                    .get("name")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("tool")
-                                    .to_owned();
-                                let summary = summarize_tool_input(part.get("input"));
-                                self.record_tool_start(call_id, name, summary);
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            "user" => {
-                if let Some(parts) = obj
-                    .get("message")
-                    .and_then(|m| m.get("content"))
-                    .and_then(|c| c.as_array())
-                {
-                    for part in parts {
-                        if part.get("type").and_then(|v| v.as_str()) == Some("tool_result") {
-                            let call_id = part
-                                .get("tool_use_id")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("tool-call")
-                                .to_owned();
-                            let ok = !part
-                                .get("is_error")
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false);
-                            self.record_tool_end(call_id, None, ok, None);
-                        }
-                    }
-                }
-            }
-            "tool_call" => {
-                let call_id = obj
-                    .get("call_id")
-                    .or_else(|| obj.get("id"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("tool-call")
-                    .to_owned();
-                let name = obj
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("tool")
-                    .to_owned();
-                match obj.get("subtype").and_then(|v| v.as_str()) {
-                    Some("started") => self.record_tool_start(call_id, name, None),
-                    Some("completed") => {
-                        let ok = !obj
-                            .get("is_error")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                        self.record_tool_end(call_id, Some(name), ok, None);
-                    }
-                    _ => {}
-                }
-            }
-            "text" => {
-                if let Some(text) = obj.get("text").and_then(|v| v.as_str()) {
-                    self.emit_delta(text, true);
-                }
-            }
-            "result" => {
-                if self.reply.is_empty() {
-                    if let Some(text) = obj.get("result").and_then(|v| v.as_str()) {
-                        self.emit_delta(text, false);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn parse_codex_json(&mut self, obj: &serde_json::Map<String, serde_json::Value>) {
-        let event_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        match event_type {
-            "item.started" => {
-                if let Some(item) = obj.get("item") {
-                    let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                    if matches!(
-                        item_type,
-                        "command_execution" | "mcp_tool_call" | "tool_call" | "function_call"
-                    ) {
-                        let call_id = item
-                            .get("id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("codex-tool")
-                            .to_owned();
-                        let name = item
-                            .get("tool")
-                            .or_else(|| item.get("name"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(item_type)
-                            .to_owned();
-                        let summary = item
-                            .get("command")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.chars().take(160).collect());
-                        self.record_tool_start(call_id, name, summary);
-                    }
-                }
-            }
-            "item.updated" | "item.delta" | "response.output_text.delta" => {
-                if let Some(delta) = obj
-                    .get("delta")
-                    .or_else(|| obj.get("text"))
-                    .and_then(|v| v.as_str())
-                {
-                    self.emit_delta(delta, true);
-                }
-            }
-            "item.completed" => {
-                if let Some(item) = obj.get("item") {
-                    let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                    match item_type {
-                        "agent_message" | "message" => {
-                            if !self.saw_incremental_deltas {
-                                if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
-                                    self.emit_delta(text, false);
-                                }
-                            }
-                        }
-                        "command_execution" | "mcp_tool_call" | "tool_call" | "function_call" => {
-                            let call_id = item
-                                .get("id")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("codex-tool")
-                                .to_owned();
-                            let name = item
-                                .get("tool")
-                                .or_else(|| item.get("name"))
-                                .and_then(|v| v.as_str())
-                                .map(str::to_owned);
-                            let exit_ok = item
-                                .get("exit_code")
-                                .and_then(|v| v.as_i64())
-                                .is_none_or(|code| code == 0);
-                            let status_ok = item
-                                .get("status")
-                                .and_then(|v| v.as_str())
-                                .is_none_or(|s| s != "failed" && s != "error");
-                            self.record_tool_end(call_id, name, exit_ok && status_ok, None);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn into_output(self) -> (String, Vec<SupervisorToolCall>) {
-        (self.reply.trim().to_owned(), self.tool_calls)
-    }
-}
-
-fn summarize_tool_input(input: Option<&serde_json::Value>) -> Option<String> {
-    let map = input?.as_object()?;
-    for key in ["command", "file_path", "path", "pattern", "query", "url"] {
-        if let Some(val) = map.get(key).and_then(|v| v.as_str()) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.chars().take(160).collect());
-            }
-        }
-    }
-    None
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn execute_cli_subprocess(
-    profile: &HarnessProfile,
-    req: &HarnessTurnRequest,
-    model: Option<&str>,
-    permission: PermissionMode,
-    byok_env_var: Option<&str>,
-    images: Option<&TurnImageDir>,
-    cancel: TurnCancelHandle,
-    mut generation_cancel: watch::Receiver<bool>,
-    on_event: Arc<dyn Fn(HarnessStreamEvent) + Send + Sync>,
-) -> Result<CliExecutionOutcome> {
-    // A bare name is spawned as the file discovery found (`claude.cmd` on Windows): `Command`
-    // alone looks only for `.exe`, so an npm shim shown as installed would fail to start.
-    // The PATH/PATHEXT search and the workspace check touch the filesystem: off the async workers.
-    let command = profile.command.clone();
-    let workspace = req.workspace_path.clone();
-    let (program, workspace_dir) = crate::running_bot::spawn_blocking(move || {
-        let workspace_dir = workspace.filter(|ws| Path::new(ws).is_dir());
-        (discovery::spawn_program(&command), workspace_dir)
-    })
-    .await
-    .map_err(|error| HubError::message(format!("resolve harness program: {error}")))?;
-    let effort = req.effort_override.as_deref();
-    let image_paths = images.map_or(&[][..], |dir| dir.paths.as_slice());
-    let batch_script = discovery::is_batch_script(&program);
-    check_image_args(profile.kind, image_paths, batch_script)?;
-    let prompt = catalog::prompt_with_images(profile.kind, &req.prompt, image_paths);
-    let (resolved_args, prompt_on_stdin) = render_args(
-        &profile.args,
-        &prompt,
-        model,
-        effort,
-        req.workspace_path.as_deref(),
-        batch_script,
-    );
-    let stream_turns = crate::hub_env::var("FERRYX_HUB_STREAM_TURNS")
-        .ok()
-        .as_deref()
-        != Some("0");
-    let mut resolved_args = if stream_turns {
-        apply_streaming_args(profile.kind, resolved_args)
-    } else {
-        resolved_args
-    };
-    resolved_args.extend(catalog::kind_args(
-        profile.kind,
-        &profile.args,
-        &catalog::KindTurn {
-            model,
-            // A built-in flag carries only an effort the model's catalog entry lists.
-            effort: effort.filter(|e| {
-                model
-                    .and_then(|m| find_model(profile.kind, m))
-                    .is_some_and(|entry| entry.efforts.iter().any(|known| known == *e))
-            }),
-            permission,
-            images: image_paths,
-            image_dir: images.map(|dir| dir.dir.as_path()),
-        },
-    ));
-
-    let mut cmd = Command::new(&program);
-    crate::child_env::bot_env(cmd.as_std_mut());
-    // A turn abandoned by its task (timeout, generation end) never leaves the CLI running: the
-    // `ProcessTree` guard below kills its whole tree, `kill_on_drop` the direct child.
-    #[cfg(unix)]
-    cmd.process_group(0);
-    cmd.args(&resolved_args)
-        .kill_on_drop(true)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("FERRYX_SUPERVISOR_THREAD_ID", &req.thread_id)
-        .env("FERRYX_SUPERVISOR_TURN_ID", &req.turn_id)
-        .env("FERRYX_SUPERVISOR_PERMISSION_MODE", permission.as_str());
-    if let Some(m) = model {
-        cmd.env("FERRYX_SUPERVISOR_MODEL", m);
-    }
-    if let Some(e) = effort {
-        cmd.env("FERRYX_SUPERVISOR_EFFORT", e);
-    }
-    if let Some(ctx) = req.system_context.as_deref() {
-        cmd.env("FERRYX_SUPERVISOR_SYSTEM_CONTEXT", ctx);
-    }
-    if let Some(ws) = workspace_dir {
-        cmd.current_dir(ws);
-    }
-    // Local-only BYOK pass-through: reads on the executing host and never persists/echoes. A key
-    // the bot does not have is not inherited from the daemon either.
-    if let Some(env_name) = byok_env_var {
-        match byok_secret(env_name) {
-            Some(secret) => cmd.env(env_name, secret),
-            None => cmd.env_remove(env_name),
-        };
-    }
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| HubError::message(format!("spawn harness '{}': {e}", profile.command)))?;
-
-    let stdin = child.stdin.take();
-    let mut stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    // Declared after `child`, so it drops first: on a timeout or a dropped caller the tree is
-    // killed while its root is still alive.
-    let mut tree = crate::child_env::ProcessTree::arm(&child);
-
-    let feed_task = prompt_on_stdin.then(|| {
-        let prompt_bytes = prompt.into_bytes();
-        crate::running_bot::spawn(async move {
-            if let Some(mut stdin) = stdin {
-                let _ = stdin.write_all(&prompt_bytes).await;
-                let _ = stdin.shutdown().await;
-            }
-        })
-    });
-    let stderr_task =
-        crate::running_bot::spawn(async move { read_pipe(stderr).await.unwrap_or_default() });
-
-    let deadline = tokio::time::Instant::now() + req.timeout;
-    let mut parser = CliStreamParser::new(profile.kind, stream_turns, on_event);
-    let mut buf = [0_u8; 4096];
-    let mut cancelled = false;
-    let mut timed_out = false;
-
-    if let Some(ref mut out) = stdout {
-        loop {
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => {
-                    cancelled = true;
-                    break;
-                }
-                () = wait_generation_cancel(&mut generation_cancel) => {
-                    cancelled = true;
-                    break;
-                }
-                () = tokio::time::sleep_until(deadline) => {
-                    timed_out = true;
-                    break;
-                }
-                read_res = out.read(&mut buf) => {
-                    match read_res {
-                        Ok(0) => break,
-                        Ok(n) => parser.push_bytes(&buf[..n]),
-                        Err(e) => {
-                            if let Some(task) = feed_task {
-                                task.abort();
-                            }
-                            stderr_task.abort();
-                            tree.terminate_gracefully(&mut child, Duration::from_secs(3)).await;
-                            return Err(HubError::message(format!(
-                                "read harness '{}' stdout: {e}",
-                                profile.id
-                            )));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    parser.finish();
-
-    if cancelled {
-        if let Some(task) = feed_task {
-            task.abort();
-        }
-        stderr_task.abort();
-        tree.terminate_gracefully(&mut child, Duration::from_secs(3))
-            .await;
-        let (partial_reply, tool_calls) = parser.into_output();
-        return Ok(CliExecutionOutcome::Cancelled {
-            partial_reply,
-            tool_calls,
-        });
-    }
-
-    if timed_out {
-        if let Some(task) = feed_task {
-            task.abort();
-        }
-        stderr_task.abort();
-        tree.terminate_gracefully(&mut child, Duration::from_secs(1))
-            .await;
-        return Err(HubError::message(format!(
-            "harness '{}' timed out after {}s",
-            profile.id,
-            req.timeout.as_secs()
-        )));
-    }
-
-    let status = tokio::select! {
-        biased;
-        () = cancel.cancelled() => {
-            if let Some(task) = feed_task {
-                task.abort();
-            }
-            stderr_task.abort();
-            tree.terminate_gracefully(&mut child, Duration::from_secs(3)).await;
-            let (partial_reply, tool_calls) = parser.into_output();
-            return Ok(CliExecutionOutcome::Cancelled {
-                partial_reply,
-                tool_calls,
-            });
-        }
-        () = wait_generation_cancel(&mut generation_cancel) => {
-            if let Some(task) = feed_task {
-                task.abort();
-            }
-            stderr_task.abort();
-            tree.terminate_gracefully(&mut child, Duration::from_secs(3)).await;
-            let (partial_reply, tool_calls) = parser.into_output();
-            return Ok(CliExecutionOutcome::Cancelled {
-                partial_reply,
-                tool_calls,
-            });
-        }
-        () = tokio::time::sleep_until(deadline) => {
-            if let Some(task) = feed_task {
-                task.abort();
-            }
-            stderr_task.abort();
-            tree.terminate_gracefully(&mut child, Duration::from_secs(1)).await;
-            return Err(HubError::message(format!(
-                "harness '{}' timed out after {}s",
-                profile.id,
-                req.timeout.as_secs()
-            )));
-        }
-        res = child.wait() => {
-            res.map_err(|e| HubError::message(format!("wait harness '{}': {e}", profile.id)))?
-        }
-    };
-    if let Some(task) = feed_task {
-        task.abort();
-    }
-    // The CLI finished on its own terms; work it deliberately backgrounded keeps running.
-    tree.disarm();
-
-    let stderr_bytes = tokio::time::timeout(Duration::from_secs(1), stderr_task)
-        .await
-        .ok()
-        .and_then(|res| res.ok())
-        .unwrap_or_default();
-    let code = status.code().unwrap_or(-1);
-    let (reply, tool_calls) = parser.into_output();
-    let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
-    if !status.success() {
-        return Err(HubError::message(format!(
-            "harness '{}' exited with {code}: {}",
-            profile.id,
-            if stderr.is_empty() { reply } else { stderr }
-        )));
-    }
-    Ok(CliExecutionOutcome::Completed {
-        reply,
-        exit_code: code,
-        tool_calls,
-    })
-}
-
-/// Everything a child's output pipe carries until it closes; an absent pipe is empty.
-async fn read_pipe(pipe: Option<impl AsyncRead + Unpin>) -> std::io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    if let Some(mut pipe) = pipe {
-        pipe.read_to_end(&mut bytes).await?;
-    }
-    Ok(bytes)
-}
-
-/// Refuses turn image paths a CLI argument cannot carry intact. Codex splits an `--image` value on
-/// commas, so a path holding one would name two files; the per-turn dir name is only
-/// `[a-z0-9-]`, so only a temp dir with a comma trips this. cmd.exe re-parses a `.cmd`/`.bat`
-/// program's arguments, so a path holding a cmd.exe metacharacter is refused rather than passed,
-/// as a prompt never is (see [`render_args`]).
-fn check_image_args(kind: HarnessKind, paths: &[PathBuf], batch_script: bool) -> Result<()> {
-    for path in paths {
-        let text = path.to_string_lossy();
-        if kind == HarnessKind::Codex && text.contains(',') {
-            return Err(HubError::message(format!(
-                "turn image path {text} contains a comma, which codex --image splits on; \
-                 point the temp dir (TMPDIR/TEMP) at a path without one"
-            )));
-        }
-        if batch_script
-            && text
-                .chars()
-                .any(|c| c.is_control() || "\"%!^&|<>".contains(c))
-        {
-            return Err(HubError::message(format!(
-                "turn image path {text} holds a character cmd.exe would re-parse; \
-                 point the temp dir (TEMP) at a plain path"
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// The harness arguments with `{prompt}`, `{model}`, `{effort}` and `{workspace}` filled in, and
-/// whether the prompt goes to stdin (no `{prompt}` placeholder). An argument holding `{effort}` is
-/// left out when the turn names no effort, so a template writes it as one token
-/// (`--effort={effort}`). cmd.exe re-parses a batch script's arguments, so for a `.cmd`/`.bat`
-/// program the placeholder is dropped and the prompt goes to stdin: a prompt is never passed to
-/// cmd.exe as an argument.
-fn render_args(
-    args: &[String],
-    prompt: &str,
-    model: Option<&str>,
-    effort: Option<&str>,
-    workspace: Option<&str>,
-    batch_script: bool,
-) -> (Vec<String>, bool) {
-    let mut prompt_in_args = false;
-    let rendered = args
-        .iter()
-        .filter_map(|arg| {
-            let mut out = arg.clone();
-            if out.contains("{effort}") {
-                out = out.replace("{effort}", effort?);
-            }
-            if out.contains("{prompt}") {
-                if batch_script {
-                    out = out.replace("{prompt}", "");
-                    if out.is_empty() {
-                        return None;
-                    }
-                } else {
-                    prompt_in_args = true;
-                    out = out.replace("{prompt}", prompt);
-                }
-            }
-            if out.contains("{model}") {
-                out = out.replace("{model}", model.unwrap_or("default"));
-            }
-            if out.contains("{workspace}") {
-                out = out.replace("{workspace}", workspace.unwrap_or("."));
-            }
-            Some(out)
-        })
-        .collect();
-    (rendered, !prompt_in_args)
 }
 
 #[cfg(test)]
@@ -2218,381 +1380,6 @@ mod tests {
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
 
-    #[test]
-    fn a_batch_shim_gets_its_prompt_on_stdin_never_as_an_argument() {
-        let args: Vec<String> = ["run", "{prompt}", "--model={model}", "--ask={prompt}"]
-            .map(str::to_owned)
-            .to_vec();
-        let (plain, on_stdin) = render_args(&args, "hi\n\"there\"", Some("m1"), None, None, false);
-        assert_eq!(
-            plain,
-            ["run", "hi\n\"there\"", "--model=m1", "--ask=hi\n\"there\""]
-        );
-        assert!(!on_stdin);
-        let (batch, on_stdin) = render_args(&args, "hi\n\"there\"", Some("m1"), None, None, true);
-        assert_eq!(batch, ["run", "--model=m1", "--ask="]);
-        assert!(on_stdin, "a batch shim reads the prompt from stdin");
-        let (none, on_stdin) = render_args(&["-p".to_owned()], "x", None, None, None, false);
-        assert_eq!(none, ["-p"]);
-        assert!(on_stdin);
-    }
-
-    #[test]
-    fn an_effort_template_renders_the_effort_or_drops_its_argument() {
-        let args: Vec<String> = ["run", "--effort={effort}", "--model={model}"]
-            .map(str::to_owned)
-            .to_vec();
-        let (with, _) = render_args(&args, "p", Some("m1"), Some("high"), None, false);
-        assert_eq!(with, ["run", "--effort=high", "--model=m1"]);
-        let (without, _) = render_args(&args, "p", Some("m1"), None, None, false);
-        assert_eq!(without, ["run", "--model=m1"]);
-    }
-
-    fn image(mime: &str, bytes: &[u8]) -> TurnImage {
-        TurnImage {
-            mime: mime.to_owned(),
-            bytes: bytes.to_vec(),
-        }
-    }
-
-    #[test]
-    fn the_catalog_lists_models_for_claude_and_codex_only() {
-        let claude = models_for(HarnessKind::ClaudeCode);
-        let ids: Vec<_> = claude.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(
-            ids,
-            [
-                "claude-opus-5-5",
-                "claude-fable-5-2",
-                "claude-sonnet-5-5",
-                "claude-haiku-5-5"
-            ]
-        );
-        for model in &claude {
-            assert!(model.images);
-            assert_eq!(model.efforts, ["low", "medium", "high", "xhigh", "max"]);
-            let default = model.default_effort.clone().unwrap();
-            assert!(model.efforts.contains(&default));
-        }
-        let codex = models_for(HarnessKind::Codex);
-        assert!(codex.iter().any(|m| m.id == "gpt-6-luna"));
-        for model in &codex {
-            assert!(model.images);
-            assert!(model.efforts.iter().any(|e| e == "xhigh"));
-        }
-        for kind in [
-            HarnessKind::Mhc,
-            HarnessKind::OpenCode,
-            HarnessKind::Cursor,
-            HarnessKind::Acp,
-            HarnessKind::Custom,
-        ] {
-            assert!(models_for(kind).is_empty(), "{kind:?} lists no models");
-        }
-        let luna = find_model(HarnessKind::Codex, "gpt-6-luna").unwrap();
-        assert_eq!(luna.context_tokens, 272_000);
-        assert!(find_model(HarnessKind::Codex, "claude-opus-5-5").is_none());
-
-        let profile = HarnessProfile {
-            id: "c".into(),
-            name: "C".into(),
-            kind: HarnessKind::ClaudeCode,
-            command: "claude".into(),
-            args: vec![],
-            default_model: None,
-            byok_provider: None,
-            byok_env_var: None,
-            permission_mode: PermissionMode::Supervised,
-            enabled: true,
-            created_at: String::new(),
-            updated_at: String::new(),
-        };
-        let json = serde_json::to_value(profile.to_view()).unwrap();
-        let first = &json["models"][0];
-        assert_eq!(first["id"], "claude-opus-5-5");
-        assert_eq!(first["contextTokens"], 1_000_000);
-        assert_eq!(first["images"], true);
-        assert_eq!(first["efforts"][4], "max");
-        assert_eq!(first["defaultEffort"], "medium");
-    }
-
-    #[test]
-    fn built_in_kinds_get_their_model_effort_and_image_flags() {
-        let images = [
-            PathBuf::from("/t/image-1.png"),
-            PathBuf::from("/t/image-2.jpg"),
-        ];
-        let turn = catalog::KindTurn {
-            model: Some("gpt-6-luna"),
-            effort: Some("high"),
-            permission: PermissionMode::Supervised,
-            images: &images,
-            image_dir: Some(Path::new("/t")),
-        };
-        let codex_args = ["exec".to_owned(), "-".to_owned()];
-        let codex = catalog::kind_args(HarnessKind::Codex, &codex_args, &turn);
-        assert_eq!(
-            codex,
-            [
-                "-m",
-                "gpt-6-luna",
-                "-c",
-                "model_reasoning_effort=high",
-                "-s",
-                "read-only",
-                "--image=/t/image-1.png",
-                "--image=/t/image-2.jpg"
-            ]
-        );
-        // A Codex profile that sets the effort config itself gets no second one.
-        let preset = ["-c".to_owned(), "model_reasoning_effort=low".to_owned()];
-        assert_eq!(
-            catalog::kind_args(HarnessKind::Codex, &preset, &turn),
-            [
-                "-m",
-                "gpt-6-luna",
-                "-s",
-                "read-only",
-                "--image=/t/image-1.png",
-                "--image=/t/image-2.jpg"
-            ]
-        );
-        let claude_args = ["-p".to_owned(), "text".to_owned()];
-        let claude_turn = catalog::KindTurn {
-            model: Some("claude-opus-5-5"),
-            ..turn
-        };
-        let claude = catalog::kind_args(HarnessKind::ClaudeCode, &claude_args, &claude_turn);
-        assert_eq!(
-            claude,
-            [
-                "--model",
-                "claude-opus-5-5",
-                "--effort",
-                "high",
-                "--permission-mode",
-                "dontAsk",
-                "--add-dir",
-                "/t"
-            ]
-        );
-        // A profile that templates the model, effort or access mode itself gets no flag twice.
-        let templated = [
-            "--model={model}".to_owned(),
-            "--effort".to_owned(),
-            "{effort}".to_owned(),
-            "--permission-mode=plan".to_owned(),
-        ];
-        let text_only = catalog::KindTurn {
-            images: &[],
-            image_dir: None,
-            ..claude_turn
-        };
-        let kind = HarnessKind::ClaudeCode;
-        assert!(catalog::kind_args(kind, &templated, &text_only).is_empty());
-        let custom = catalog::kind_args(HarnessKind::Custom, &[], &turn);
-        assert!(custom.is_empty());
-
-        let named = catalog::prompt_with_images(kind, "look", &images[..1]);
-        assert_eq!(
-            named,
-            "look\n\nAttached images (read each file to see it):\n- /t/image-1.png"
-        );
-        let codex_prompt = catalog::prompt_with_images(HarnessKind::Codex, "look", &images);
-        assert_eq!(codex_prompt, "look");
-    }
-
-    #[test]
-    fn built_in_kinds_get_their_access_mode_flags_once() {
-        let flags = |kind, args: &[String], permission| {
-            let turn = catalog::KindTurn {
-                model: None,
-                effort: None,
-                permission,
-                images: &[],
-                image_dir: None,
-            };
-            catalog::kind_args(kind, args, &turn)
-        };
-        let (claude, codex) = (HarnessKind::ClaudeCode, HarnessKind::Codex);
-        let cases: [(PermissionMode, &[&str], &[&str]); 4] = [
-            (
-                PermissionMode::Supervised,
-                &["--permission-mode", "dontAsk"],
-                &["-s", "read-only"],
-            ),
-            (
-                PermissionMode::Auto,
-                &["--permission-mode", "auto"],
-                &["-s", "workspace-write"],
-            ),
-            (
-                PermissionMode::Plan,
-                &["--permission-mode", "plan"],
-                &["-s", "read-only"],
-            ),
-            (
-                PermissionMode::FullAccess,
-                &["--permission-mode", "bypassPermissions"],
-                &["--dangerously-bypass-approvals-and-sandbox"],
-            ),
-        ];
-        for (mode, claude_flags, codex_flags) in cases {
-            assert_eq!(flags(claude, &[], mode), claude_flags, "{mode:?}");
-            assert_eq!(flags(codex, &[], mode), codex_flags, "{mode:?}");
-        }
-        // A profile that already picks an access mode gets no second one.
-        for preset in ["--permission-mode", "--dangerously-skip-permissions"] {
-            let args = [preset.to_owned()];
-            assert!(flags(claude, &args, PermissionMode::FullAccess).is_empty());
-        }
-        for preset in [
-            "-s",
-            "--sandbox=workspace-write",
-            "--dangerously-bypass-approvals-and-sandbox",
-            "--full-auto",
-        ] {
-            let args = [preset.to_owned()];
-            assert!(flags(codex, &args, PermissionMode::Auto).is_empty());
-        }
-        assert!(flags(HarnessKind::Custom, &[], PermissionMode::FullAccess).is_empty());
-    }
-
-    #[test]
-    fn image_paths_a_cli_argument_would_mangle_are_refused() {
-        let plain = [PathBuf::from(
-            r"C:\Users\a b\Temp\ferryx-turn-images-1\image-1.png",
-        )];
-        assert!(check_image_args(HarnessKind::Codex, &plain, true).is_ok());
-        let comma = [PathBuf::from("/tmp/a,b/ferryx-turn-images-1/image-1.png")];
-        let split = check_image_args(HarnessKind::Codex, &comma, false).unwrap_err();
-        assert!(split.to_string().contains("comma"));
-        // Claude Code names its images in the prompt, where a comma is harmless.
-        assert!(check_image_args(HarnessKind::ClaudeCode, &comma, false).is_ok());
-        for bad in [
-            r"C:\a&b\image-1.png",
-            r"C:\100%\image-1.png",
-            "C:\\a\"b\\i.png",
-        ] {
-            let path = [PathBuf::from(bad)];
-            assert!(
-                check_image_args(HarnessKind::Codex, &path, true).is_err(),
-                "{bad}"
-            );
-            assert!(
-                check_image_args(HarnessKind::Codex, &path, false).is_ok(),
-                "{bad}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_turn_its_model_cannot_take_is_refused() {
-        let codex = HarnessKind::Codex;
-        let luna = Some("gpt-6-luna");
-        assert!(check_turn_options(codex, luna, Some("xhigh"), 2).is_ok());
-        let effort = check_turn_options(codex, luna, Some("ultra"), 0);
-        let effort = effort.unwrap_err().to_string();
-        assert!(effort.contains("takes effort low/medium/high/xhigh/max"));
-        let open_code = check_turn_options(HarnessKind::OpenCode, Some("any"), None, 1);
-        let open_code = open_code.unwrap_err().to_string();
-        assert!(open_code.contains("does not accept images"));
-        assert!(check_turn_options(HarnessKind::Mhc, None, None, 1).is_ok());
-        let no_model = check_turn_options(HarnessKind::ClaudeCode, None, None, 1);
-        assert!(no_model.is_err());
-        // A model the kind does not list passes its effort only to an `{effort}` template.
-        let custom = HarnessKind::Custom;
-        let byo = check_turn_options(custom, Some("byo"), Some("turbo"), 0);
-        assert!(byo.is_ok());
-        assert_eq!(image("image/svg+xml", b"").extension(), "svg");
-        assert_eq!(image("image/jpeg", b"").extension(), "jpg");
-        assert_eq!(image("image/", b"").extension(), "img");
-    }
-
-    /// A Codex-kind turn with an effort and two images runs the CLI with `-m`, the effort config,
-    /// the supervised sandbox and one `--image=<path>` per image file, each file holding the
-    /// image's bytes while the turn runs; the per-turn image directory is gone once the turn has
-    /// returned.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_codex_turn_passes_effort_and_image_files_and_removes_them_after() {
-        let pool = crate::storage::memory().await.unwrap();
-        // Prints every argument after the script, the effort env, then each `--image` file's bytes.
-        let script = "printf '%s|' \"$@\"; printf 'effort=%s|' \"$FERRYX_SUPERVISOR_EFFORT\"; \
-                      while [ $# -gt 0 ]; do \
-                      case \"$1\" in --image=*) cat \"${1#--image=}\"; printf '|';; esac; \
-                      shift; done";
-        upsert_harness(
-            &pool,
-            HarnessUpsert {
-                id: Some("codex-sh".into()),
-                name: "Codex shell".into(),
-                kind: HarnessKind::Codex,
-                command: "/bin/sh".into(),
-                args: vec!["-c".into(), script.into(), "sh".into()],
-                default_model: Some("gpt-6-luna".into()),
-                byok_provider: None,
-                byok_env_var: None,
-                permission_mode: PermissionMode::Supervised,
-                enabled: true,
-            },
-        )
-        .await
-        .unwrap();
-        fn request(
-            turn_id: &str,
-            model: Option<&str>,
-            images: Vec<TurnImage>,
-        ) -> HarnessTurnRequest {
-            HarnessTurnRequest {
-                thread_id: "thread-img".into(),
-                turn_id: turn_id.into(),
-                request_id: None,
-                prompt: "describe".into(),
-                system_context: None,
-                model_override: model.map(str::to_owned),
-                effort_override: Some("xhigh".into()),
-                permission_override: None,
-                workspace_path: None,
-                host_id: "mac-studio".into(),
-                timeout: Duration::from_secs(10),
-                images,
-                tainted: false,
-            }
-        }
-
-        let images = vec![
-            image("image/png", b"PNGDATA"),
-            image("image/jpeg", b"JPGDATA"),
-        ];
-        let out = execute_turn(&pool, "codex-sh", request("turn-1", None, images))
-            .await
-            .unwrap();
-        let parts: Vec<&str> = out.reply.split('|').collect();
-        let effort = ["-m", "gpt-6-luna", "-c", "model_reasoning_effort=xhigh"];
-        assert_eq!(&parts[..4], effort);
-        assert_eq!(&parts[4..6], ["-s", "read-only"]);
-        let png = parts[6].strip_prefix("--image=").unwrap();
-        assert!(png.ends_with("image-1.png"), "{}", out.reply);
-        let jpg = parts[7].strip_prefix("--image=").unwrap();
-        assert!(jpg.ends_with("image-2.jpg"), "{}", out.reply);
-        assert_eq!(parts[8], "effort=xhigh");
-        assert_eq!(&parts[9..11], ["PNGDATA", "JPGDATA"]);
-        let dir = Path::new(png).parent().unwrap();
-        assert!(!dir.exists(), "{dir:?} outlived the turn");
-
-        // A model that does not accept images is refused before a stamp is kept or a file written.
-        let one = vec![image("image/png", b"x")];
-        let refused = execute_turn(&pool, "codex-sh", request("turn-2", Some("byo"), one))
-            .await
-            .unwrap_err();
-        assert!(refused.to_string().contains("does not accept images"));
-        let stamps = list_runtime_stamps(&pool, Some("thread-img"), 10)
-            .await
-            .unwrap();
-        assert_eq!(stamps.len(), 1);
-    }
-
     #[cfg(unix)]
     #[tokio::test]
     async fn harness_crud_redacts_byok_and_rejects_raw_secrets() {
@@ -2604,7 +1391,7 @@ mod tests {
             HarnessUpsert {
                 id: Some("bad".into()),
                 name: "Bad".into(),
-                kind: HarnessKind::ClaudeCode,
+                kind: HarnessKind::parse("claude_code").unwrap(),
                 command: "claude".into(),
                 args: vec![],
                 default_model: None,
@@ -2623,7 +1410,7 @@ mod tests {
             HarnessUpsert {
                 id: Some("codex-local".into()),
                 name: "Codex Local".into(),
-                kind: HarnessKind::Codex,
+                kind: HarnessKind::parse("codex").unwrap(),
                 command: "/bin/sh".into(),
                 args: vec!["-c".into(), "cat".into()],
                 default_model: Some("gpt-5.3-codex".into()),
@@ -2636,9 +1423,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(saved.id, "codex-local");
-        let view = saved.to_view();
+        let view = view(saved).await.unwrap();
         assert_eq!(view.byok.env_var.as_deref(), Some("FERRYX_TEST_BYOK_KEY"));
-        assert!(view.available);
+        // Without a running core nothing can say the harness is there.
+        assert!(!view.available);
 
         let all = list_harnesses(&pool).await.unwrap();
         assert_eq!(all.len(), 1);
@@ -2761,12 +1549,11 @@ mod tests {
         let reg = TurnCancellationRegistry::new();
         let cancel = reg.register(&req.thread_id, &req.turn_id);
         let (_tx, gen_rx) = watch::channel(false);
-        let turn = execute_cli_subprocess(
+        let turn = custom::execute(
             &profile,
             &req,
             None,
             PermissionMode::Supervised,
-            None,
             None,
             cancel,
             gen_rx,
@@ -2910,61 +1697,6 @@ mod tests {
                 "expected {rejected} to be rejected"
             );
         }
-    }
-
-    #[test]
-    fn streaming_arg_transforms_match_claude_cursor_and_codex_contracts() {
-        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
-
-        // ClaudeCode: normalizes --output-format text / =text, injects if missing, adds --verbose once.
-        assert_eq!(
-            apply_streaming_args(
-                HarnessKind::ClaudeCode,
-                s(&["-p", "--output-format", "text"])
-            ),
-            s(&["-p", "--output-format", "stream-json", "--verbose"])
-        );
-        assert_eq!(
-            apply_streaming_args(
-                HarnessKind::ClaudeCode,
-                s(&["-p", "--output-format=text", "--verbose"])
-            ),
-            s(&["-p", "--output-format", "stream-json", "--verbose"])
-        );
-        assert_eq!(
-            apply_streaming_args(HarnessKind::ClaudeCode, s(&["-p"])),
-            s(&["-p", "--output-format", "stream-json", "--verbose"])
-        );
-
-        // Cursor: normalizes text -> stream-json WITHOUT injecting Claude-only --verbose.
-        assert_eq!(
-            apply_streaming_args(
-                HarnessKind::Cursor,
-                s(&["-p", "--output-format", "text", "hello"])
-            ),
-            s(&["-p", "--output-format", "stream-json", "hello"])
-        );
-        assert_eq!(
-            apply_streaming_args(
-                HarnessKind::Cursor,
-                s(&["-p", "--output-format=text", "hello"])
-            ),
-            s(&["-p", "--output-format", "stream-json", "hello"])
-        );
-
-        // Codex: inserts --json immediately after "exec" and before "-"; skips when no "exec".
-        assert_eq!(
-            apply_streaming_args(HarnessKind::Codex, s(&["exec", "-"])),
-            s(&["exec", "--json", "-"])
-        );
-        assert_eq!(
-            apply_streaming_args(HarnessKind::Codex, s(&["exec", "--json", "-"])),
-            s(&["exec", "--json", "-"])
-        );
-        assert_eq!(
-            apply_streaming_args(HarnessKind::Codex, s(&["-c", "echo ok", "sh"])),
-            s(&["-c", "echo ok", "sh"])
-        );
     }
 
     #[tokio::test]

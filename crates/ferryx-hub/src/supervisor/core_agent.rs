@@ -25,7 +25,8 @@ use super::work_list::SqliteWorkList;
 use super::SupervisorRuntime;
 use crate::checkpoint_import::write_private_file;
 use crate::error::{HubError, Result};
-use crate::meta::mhc_profile::{ConversationScope, PLAN_INSTRUCTIONS};
+use crate::supervisor::scope::ConversationScope;
+use crate::supervisor::instructions::PLAN_INSTRUCTIONS;
 use crate::running_bot::BotSlot;
 
 /// The `hub_meta` key of [`CoreSettings`].
@@ -168,6 +169,8 @@ pub struct TurnRequest {
     pub cwd: Option<String>,
     /// The permission mode of the thread, one the harness offers; its default when absent.
     pub permission: Option<String>,
+    /// Reasoning effort, one the harness takes; unchanged when absent.
+    pub effort: Option<String>,
     /// How long the turn may run.
     pub deadline: Duration,
     /// Receives the run's text, tool and question events as they happen.
@@ -183,6 +186,7 @@ impl TurnRequest {
             model: None,
             cwd: None,
             permission: None,
+            effort: None,
             deadline: TURN_TIMEOUT,
             events: None,
         }
@@ -319,6 +323,16 @@ impl AgentCore {
         }
     }
 
+    /// The host every agent of this generation runs on.
+    pub fn host(&self) -> Arc<dyn CoreHost> {
+        self.host.clone()
+    }
+
+    /// The folder a run with no work folder of its own starts in.
+    pub fn cwd(&self) -> &str {
+        &self.cwd
+    }
+
     pub fn runtime(&self) -> Arc<SupervisorRuntime> {
         self.runtime.clone()
     }
@@ -411,6 +425,7 @@ impl AgentCore {
             image_paths,
             env,
             permission: None,
+            effort: None,
         }
     }
 
@@ -514,6 +529,8 @@ impl AgentCore {
                         turn.request.image_paths.clone(),
                         env,
                     );
+                    let mut request = request;
+                    request.effort.clone_from(&turn.request.effort);
                     let run = request.run_id.clone();
                     match self.host.run_with_mcp(request, servers).await {
                         Ok(receiver) => {
@@ -575,6 +592,7 @@ impl AgentCore {
                 env,
             );
             request.permission.clone_from(&turn.request.permission);
+            request.effort.clone_from(&turn.request.effort);
             let run = request.run_id.clone();
             match self.host.run_with_mcp(request, servers).await {
                 Ok(receiver) => break (run, receiver),
@@ -1095,7 +1113,7 @@ mod tests {
 
     use super::super::orchestration::HarnessInfo;
     use super::*;
-    use crate::meta::mhc_supervisor::{WorkToolHandler, WorkToolRejection, WorkToolRequest};
+    use crate::supervisor::work_call::{WorkToolHandler, WorkToolRejection, WorkToolRequest};
 
     /// Accepts every tool call: which calls reach it is what the credential decides.
     struct Accept;

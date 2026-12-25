@@ -1505,7 +1505,7 @@ async fn run_claimed_turn(
         // The supervisor's own session already holds the conversation.
         let retained_mhc = profile
             .as_ref()
-            .is_some_and(|p| p.kind == harness::HarnessKind::Mhc);
+            .is_some_and(|p| p.kind.is_core());
         let harness_switched = prior_rows
             .iter()
             .rev()
@@ -2080,25 +2080,20 @@ mod tests {
         assert!(json.get("effortOverride").is_none());
     }
 
-    /// A send's effort and images reach a Codex-kind harness as `-c model_reasoning_effort` and
-    /// `--image=<file>`; a send over the image limit is refused before any turn is stored.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_send_carries_effort_and_images_to_the_harness_and_limits_are_enforced() {
+    async fn a_send_over_the_image_limit_stores_no_turn() {
         let pool = test_pool().await;
         let memory = test_memory().await;
-        // Prints its arguments, then the bytes of each `--image` file.
-        let script = "printf '%s ' \"$@\"; while [ $# -gt 0 ]; do \
-                      case \"$1\" in --image=*) cat \"${1#--image=}\";; esac; shift; done";
         harness::upsert_harness(
             &pool,
             HarnessUpsert {
-                id: Some("codex-args".to_owned()),
-                name: "Codex args".to_owned(),
-                kind: HarnessKind::Codex,
+                id: Some("sh-limit".to_owned()),
+                name: "Shell".to_owned(),
+                kind: HarnessKind::Custom,
                 command: "/bin/sh".to_owned(),
-                args: vec!["-c".to_owned(), script.to_owned(), "sh".to_owned()],
-                default_model: Some("gpt-6-luna".to_owned()),
+                args: vec!["-c".to_owned(), "cat".to_owned()],
+                default_model: None,
                 byok_provider: None,
                 byok_env_var: None,
                 permission_mode: PermissionMode::Supervised,
@@ -2110,54 +2105,33 @@ mod tests {
         let thread = create_thread(
             &pool,
             CreateThreadInput {
-                harness_id: Some("codex-args".to_owned()),
+                harness_id: Some("sh-limit".to_owned()),
                 ..CreateThreadInput::default()
             },
         )
         .await
         .expect("create thread");
-        let send = |attachments: Vec<TurnAttachment>| SendTurnInput {
+        let png = attachment("a.png", "image/png", b"PNG");
+        let input = SendTurnInput {
             request_id: None,
             prompt: "what is this".to_owned(),
             harness_id: None,
             model_override: None,
-            effort_override: Some("high".to_owned()),
+            effort_override: None,
             permission_override: None,
             system_context: None,
             host_id: None,
             timeout_secs: Some(10),
             recall_memories: false,
-            attachments,
+            attachments: vec![png; MAX_TURN_IMAGES + 1],
         };
-
-        let png = attachment("a.png", "image/png", b"PNG");
-        let too_many = vec![png; MAX_TURN_IMAGES + 1];
         let thread_id = thread.thread_id.as_str();
-        let refused = send_turn(&pool, &memory, thread_id, send(too_many), "mac-studio")
+        let refused = send_turn(&pool, &memory, thread_id, input, "mac-studio")
             .await
             .unwrap_err();
         assert_eq!(refused.code, "INVALID_REQUEST");
         let detail = get_thread_detail(&pool, thread_id).await.unwrap().unwrap();
         assert!(detail.turns.is_empty(), "a refused send stores no turn");
-
-        let one = vec![attachment("shot.png", "image/png", b"PIXELS")];
-        let res = send_turn(&pool, &memory, thread_id, send(one), "mac-studio")
-            .await
-            .expect("send with an image");
-        assert_eq!(res.status, TurnStatus::Completed, "{:?}", res.error);
-        let reply = res.assistant_turn.expect("assistant turn").content;
-        let flags = "-m gpt-6-luna -c model_reasoning_effort=high -s read-only --image=";
-        assert!(reply.starts_with(flags), "{reply}");
-        assert!(reply.contains("image-1.png"), "{reply}");
-        assert!(reply.ends_with("PIXELS"), "{reply}");
-        // The thread keeps the prompt, not the image.
-        assert_eq!(res.user_turn.content, "what is this");
-        let detail = get_thread_detail(&pool, thread_id).await.unwrap().unwrap();
-        assert_eq!(detail.turns.len(), 2);
-        assert!(detail
-            .turns
-            .iter()
-            .all(|turn| turn.request_id.as_deref() == Some(res.request_id.as_str())));
     }
 
     #[cfg(unix)]

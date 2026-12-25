@@ -5,13 +5,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::{mpsc, watch};
 
 use super::{
-    record_tool_call_event, wait_generation_cancel, CliExecutionOutcome, HarnessStreamEvent,
+    core_stopped, record_tool_call_event, wait_generation_cancel, CliExecutionOutcome, HarnessStreamEvent,
     HarnessTurnRequest,
 };
-use crate::error::{HubError, Result};
+use crate::error::Result;
 use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::app_work::{AppTurnGuard, OwnerChannel};
-use crate::supervisor::core_agent::{self, SupervisorCore, TurnRequest, CORE_STOPPED};
+use crate::supervisor::core_agent::{self, SupervisorCore, TurnRequest};
 use crate::supervisor::orchestration::RunEvent;
 use crate::supervisor_chat::cancel::TurnCancelHandle;
 use crate::supervisor_chat::ops::SupervisorToolCall;
@@ -20,14 +20,14 @@ use crate::supervisor_chat::ops::SupervisorToolCall;
 const EVENT_BUFFER: usize = 64;
 
 /// The text and tool calls seen so far, in the chat's event form.
-struct Forward {
-    on_event: Arc<dyn Fn(HarnessStreamEvent) + Send + Sync>,
-    text: String,
-    tools: Mutex<Vec<SupervisorToolCall>>,
+pub(super) struct Forward {
+    pub(super) on_event: Arc<dyn Fn(HarnessStreamEvent) + Send + Sync>,
+    pub(super) text: String,
+    pub(super) tools: Mutex<Vec<SupervisorToolCall>>,
 }
 
 impl Forward {
-    fn take(&mut self, event: RunEvent) {
+    pub(super) fn take(&mut self, event: RunEvent) {
         let mapped = match event {
             RunEvent::Text(delta) => {
                 self.text.push_str(&delta);
@@ -63,7 +63,7 @@ impl Forward {
         (self.on_event)(mapped);
     }
 
-    fn tool_calls(&self) -> Vec<SupervisorToolCall> {
+    pub(super) fn tool_calls(&self) -> Vec<SupervisorToolCall> {
         self.tools
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -79,10 +79,7 @@ pub(super) async fn execute(
     mut generation_cancel: watch::Receiver<bool>,
     on_event: Arc<dyn Fn(HarnessStreamEvent) + Send + Sync>,
 ) -> Result<CliExecutionOutcome> {
-    let core = core_agent::installed().ok_or_else(|| HubError::Agent {
-        code: CORE_STOPPED,
-        message: "the supervisor core has not started on this computer".to_owned(),
-    })?;
+    let core = core_agent::installed().ok_or_else(core_stopped)?;
     let channel_key = format!("chat:{}", req.thread_id);
     let scope = ConversationScope {
         project_id: None,
@@ -108,6 +105,7 @@ pub(super) async fn execute(
     request.request_id = req.request_id.clone();
     request.model = model;
     request.cwd = req.workspace_path.clone();
+    request.effort = req.effort_override.clone();
     request.deadline = req.timeout;
     request.image_paths = images
         .iter()

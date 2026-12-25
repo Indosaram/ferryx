@@ -9,7 +9,7 @@ use serde_json::json;
 
 use super::{
     delete_harness, discover_local_harnesses, get_harness, list_harnesses, list_runtime_stamps,
-    upsert_harness, HarnessDiscovery, HarnessUpsert,
+    upsert_harness, HarnessDiscovery, HarnessProfile, HarnessUpsert,
 };
 use crate::holder;
 use crate::http::HttpState;
@@ -24,7 +24,7 @@ pub fn router() -> Router<HttpState> {
 }
 
 async fn discover() -> Response {
-    match crate::running_bot::spawn_blocking(discover_local_harnesses).await {
+    match discover_local_harnesses().await {
         Ok(candidates) => Json(HarnessDiscovery {
             candidates,
             machine_id: installed_machine_id(),
@@ -52,12 +52,23 @@ async fn list(State(state): State<HttpState>) -> Response {
 
 async fn get_one(State(state): State<HttpState>, UrlPath(id): UrlPath<String>) -> Response {
     match get_harness(&state.pool, &id).await {
-        Ok(Some(item)) => Json(json!({ "harness": item.to_view() })).into_response(),
+        Ok(Some(item)) => view_response(StatusCode::OK, item).await,
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": format!("harness not found: {id}") })),
         )
             .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn view_response(status: StatusCode, item: HarnessProfile) -> Response {
+    match super::view(item).await {
+        Ok(view) => (status, Json(json!({ "harness": view }))).into_response(),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": err.to_string() })),
@@ -82,11 +93,7 @@ async fn upsert(State(state): State<HttpState>, Json(input): Json<HarnessUpsert>
         return refused;
     }
     match upsert_harness(&state.pool, input).await {
-        Ok(item) => (
-            StatusCode::CREATED,
-            Json(json!({ "harness": item.to_view() })),
-        )
-            .into_response(),
+        Ok(item) => view_response(StatusCode::CREATED, item).await,
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": err.to_string() })),

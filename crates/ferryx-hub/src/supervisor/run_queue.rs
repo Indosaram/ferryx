@@ -553,6 +553,7 @@ impl RunQueue {
             // own actions to anything that names a session.
             env: vec![(SESSION_ENV.to_owned(), run.run_id.clone())],
             permission: None,
+            effort: None,
         })
     }
 
