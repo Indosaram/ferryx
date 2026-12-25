@@ -11,6 +11,7 @@ const DB_NAME = "ferryx.themeBackgrounds";
 const DB_VERSION = 1;
 const STORE_NAME = "backgrounds";
 const FETCH_TIMEOUT_MS = 15_000;
+const CHANGE_CHANNEL = "ferryx:theme-backgrounds";
 
 export type StoredThemeBackground = {
   themeId: string;
@@ -24,6 +25,24 @@ const memoryStore = new Map<string, StoredThemeBackground>();
 const objectUrlCache = new Map<string, { blob: Blob; url: string }>();
 const listeners = new Set<() => void>();
 let storeVersion = 0;
+/** Open while this window has listeners; tells the app's other windows which background changed. */
+let changeChannel: BroadcastChannel | null = null;
+
+function openChangeChannel(): BroadcastChannel | null {
+  if (typeof BroadcastChannel === "undefined") return null;
+  try {
+    const channel = new BroadcastChannel(CHANGE_CHANNEL);
+    channel.onmessage = (event: MessageEvent<{ themeId: string }>) => {
+      memoryStore.delete(event.data.themeId);
+      revokeCachedUrl(event.data.themeId);
+      notifyListeners();
+    };
+    return channel;
+  } catch {
+    // An opaque origin has no channel; this window still notifies itself.
+    return null;
+  }
+}
 
 function notifyListeners(): void {
   storeVersion += 1;
@@ -31,8 +50,14 @@ function notifyListeners(): void {
 }
 
 export function subscribeThemeBackgrounds(listener: () => void): () => void {
+  if (listeners.size === 0) changeChannel = openChangeChannel();
   listeners.add(listener);
-  return () => listeners.delete(listener);
+  return () => {
+    listeners.delete(listener);
+    if (listeners.size > 0) return;
+    changeChannel?.close();
+    changeChannel = null;
+  };
 }
 
 export function getThemeBackgroundStoreVersion(): number {
@@ -97,6 +122,26 @@ function openDb(): Promise<IDBDatabase | null> {
   });
 }
 
+/** Applies one change to the store. True when it is durable; without IndexedDB, memory is the store. */
+async function writeStore(themeId: string, change: (store: IDBObjectStore) => void): Promise<boolean> {
+  if (typeof indexedDB === "undefined") return true;
+  const db = await openDb();
+  if (!db) return false;
+  const committed = await new Promise<boolean>((resolve) => {
+    try {
+      const tx = db.transaction(STORE_NAME, "readwrite");
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+      tx.onabort = () => resolve(false);
+      change(tx.objectStore(STORE_NAME));
+    } catch {
+      resolve(false);
+    }
+  });
+  if (committed) changeChannel?.postMessage({ themeId });
+  return committed;
+}
+
 function revokeCachedUrl(themeId: string): void {
   const cached = objectUrlCache.get(themeId);
   if (!cached) return;
@@ -152,20 +197,7 @@ export async function saveThemeBackground(
   memoryStore.set(themeId, record);
   revokeCachedUrl(themeId);
 
-  const db = await openDb();
-  if (db) {
-    await new Promise<void>((resolve) => {
-      try {
-        const tx = db.transaction(STORE_NAME, "readwrite");
-        tx.objectStore(STORE_NAME).put(record);
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
-        tx.onabort = () => resolve();
-      } catch {
-        resolve();
-      }
-    });
-  }
+  await writeStore(themeId, (store) => store.put(record));
   notifyListeners();
   return { ok: true, record };
 }
@@ -241,20 +273,7 @@ export function hasCachedThemeBackground(themeId: string): boolean {
 export async function deleteThemeBackground(themeId: string): Promise<void> {
   memoryStore.delete(themeId);
   revokeCachedUrl(themeId);
-  const db = await openDb();
-  if (db) {
-    await new Promise<void>((resolve) => {
-      try {
-        const tx = db.transaction(STORE_NAME, "readwrite");
-        tx.objectStore(STORE_NAME).delete(themeId);
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
-        tx.onabort = () => resolve();
-      } catch {
-        resolve();
-      }
-    });
-  }
+  await writeStore(themeId, (store) => store.delete(themeId));
   notifyListeners();
 }
 
