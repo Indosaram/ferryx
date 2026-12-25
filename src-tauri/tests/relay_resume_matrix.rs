@@ -27,10 +27,13 @@ use ferryx_lib::daemon::protocol::{DaemonRequest, DaemonResponse, DaemonStreamMe
 use ferryx_lib::daemon::{DaemonAttachment, DaemonClient};
 use ferryx_lib::paired_host::client::{Operation, OperationRequest, OperationResult};
 use ferryx_lib::paired_host::inventory::HostView;
-use ferryx_lib::paired_host::service::{PairRequest, Secret};
+use ferryx_lib::paired_host::service::{RedeemGrantRequest, Secret};
 use ferryx_lib::remote::machine_protocol::{CreateSessionRequest, RegisterRequest, Startup};
 use ferryx_lib::remote::state::{RemoteGatewayConfig, RemoteNetworkMode, REMOTE_GATEWAY_PORT};
 use ferryx_lib::terminal::paired_daemon::Descriptor;
+
+#[path = "support/account_grant.rs"]
+mod account_grant;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
@@ -56,8 +59,6 @@ const EXIT_TRANSPORT: i32 = 255;
 const DEVICES: usize = 4;
 /// A pairing also holds a stream for bulk transfers, and the host keeps 64 in all.
 const STREAMS_PER_DEVICE: usize = 7;
-/// The relay's limit on one host's pairing codes.
-const PAIRINGS_PER_RELAY: usize = 5;
 /// Age of the detached streams when the host is measured, below its 45 s detach limit.
 const DETACHED_FOR: Duration = Duration::from_secs(40);
 /// Bound on the host having dropped every detached stream: it notices a lost attachment within
@@ -295,6 +296,7 @@ fn isolate(command: &mut Command, home: &Path) {
         .env("FERRYX_DATA_DIR", home.join("data"))
         .env("FERRYX_RUNTIME_DIR", home.join("run"))
         .env("FERRYX_ALLOW_INSECURE_RELAY", "1")
+        .env("FERRYX_ENROLL_DEVICE_KEY", "0")
         // glibc then returns freed memory at once, so a process's size follows what it holds.
         .env("MALLOC_ARENA_MAX", "1")
         .env("MALLOC_MMAP_THRESHOLD_", "65536")
@@ -304,6 +306,8 @@ fn isolate(command: &mut Command, home: &Path) {
         "FERRYX_RELAY_URL",
         "FERRYX_RELAY_MUX",
         "FERRYX_RELAY_MUX_RESUME",
+        "FERRYX_ACCOUNT_ORIGIN",
+        "FERRYX_ACCOUNT_SESSION_TOKEN",
         "XDG_CONFIG_HOME",
         "XDG_DATA_HOME",
         "XDG_STATE_HOME",
@@ -332,9 +336,13 @@ impl RelayProcess {
             .env("FERRYX_ACCOUNT_ORIGIN", format!("http://127.0.0.1:{port}"));
         for name in [
             "FERRYX_ACCOUNT_DATA_DIR",
+            "FERRYX_ACCOUNT_RELAY_ORIGIN",
             "FERRYX_RELAY_DATA_DIR",
             "FERRYX_RELAY_MACHINE_TOKENS",
             "FERRYX_RELAY_PORT",
+            "RESEND_API_KEY",
+            "FERRYX_MAIL_WEBHOOK_URL",
+            "FERRYX_MAIL_WEBHOOK_TOKEN",
         ] {
             command.env_remove(name);
         }
@@ -357,12 +365,7 @@ async fn ask(daemon: &DaemonClient, request: DaemonRequest) -> DaemonResponse {
 }
 
 /// A daemon with its own `home`, ready to serve its socket.
-async fn start_daemon(
-    binary: &Path,
-    home: &Path,
-    machine_token: Option<&str>,
-    log: &Path,
-) -> Child {
+async fn start_daemon(binary: &Path, home: &Path, log: &Path) -> Child {
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -371,9 +374,6 @@ async fn start_daemon(
     let mut command = Command::new(binary);
     command.arg("--daemon");
     isolate(&mut command, home);
-    if let Some(token) = machine_token {
-        command.env("FERRYX_MACHINE_TOKEN", token);
-    }
     start(command, "FERRYX_DAEMON_READY", log).await
 }
 
@@ -381,28 +381,96 @@ fn daemon_client(home: &Path) -> DaemonClient {
     DaemonClient::existing_only_at(home.join("run/daemon.sock"), Duration::from_secs(10))
 }
 
-/// Pairs `client` with `host` through the relay at `relay_origin`.
-async fn pair(host: &DaemonClient, client: &DaemonClient, relay_origin: String) -> HostView {
-    // The daemon exposes no event for the relay accepting it: ask until a PIN registers.
-    let mut answer = None;
-    let code = timeout(LIMIT, async {
-        let mut retry = tokio::time::interval(Duration::from_millis(200));
-        loop {
-            retry.tick().await;
-            match ask(host, DaemonRequest::RemoteCreateMachinePairingCode).await {
-                DaemonResponse::RemotePairingCodeOk { code, .. } => return code,
-                refused => answer = Some(refused),
-            }
-        }
-    })
-    .await;
-    let code = code.unwrap_or_else(|_| panic!("the host registered no pairing code: {answer:?}"));
-    let request = PairRequest {
-        relay_origin,
-        pin: Secret(code),
-        display_label: "matrix-host".into(),
+struct AccountHost {
+    http: reqwest::Client,
+    account_origin: String,
+    session_token: String,
+    machine_id: String,
+    machine_record_id: String,
+    enrollment_epoch: String,
+}
+
+async fn enroll_host(
+    cli: &Path,
+    home: &Path,
+    account_origin: &str,
+    code: &str,
+) -> (String, String, String) {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(home)
+        .expect("create host home");
+    let code_file = home.join("enroll.code");
+    std::fs::write(&code_file, code).expect("write enroll code file");
+    let mut command = Command::new(cli);
+    command
+        .args(["account", "enroll", "--code-file"])
+        .arg(&code_file)
+        .args(["--origin", account_origin]);
+    isolate(&mut command, home);
+    let output = timeout(LIMIT, command.output())
+        .await
+        .expect("account enroll finished in time")
+        .expect("run account enroll");
+    let _ = std::fs::remove_file(&code_file);
+    assert!(
+        output.status.success(),
+        "account enroll failed ({:?}): stdout={:?} stderr={:?}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("utf-8 enroll stdout");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert!(
+        lines.len() >= 4,
+        "unexpected account enroll output: {stdout:?}"
+    );
+    let identity_bytes =
+        std::fs::read(home.join("data/remote/identity.json")).expect("read enrolled identity.json");
+    let identity: serde_json::Value =
+        serde_json::from_slice(&identity_bytes).expect("parse identity.json");
+    let machine_id = identity["machineId"]
+        .as_str()
+        .expect("identity.json missing machineId")
+        .to_string();
+    (
+        machine_id,
+        lines[1].trim().to_string(),
+        lines[3].trim().to_string(),
+    )
+}
+
+/// Pairs `client` with `account` through the relay at `relay_origin` using a Machine grant.
+async fn pair(account: &AccountHost, client: &DaemonClient, relay_origin: String) -> HostView {
+    let attach_public_key = match ask(client, DaemonRequest::PairedHostClientAttachKey).await {
+        DaemonResponse::PairedHostClientAttachKeyOk { public_key } => public_key,
+        other => panic!("client attach key failed: {other:?}"),
     };
-    match ask(client, DaemonRequest::PairedHostPair { request }).await {
+    let grant = account_grant::issue_machine_grant(
+        &account.http,
+        &account.account_origin,
+        &account.session_token,
+        &account.machine_record_id,
+        &account.enrollment_epoch,
+        "matrix-host",
+        &format!("matrix-{}", uuid::Uuid::new_v4()),
+        &attach_public_key,
+        LIMIT,
+    )
+    .await
+    .expect("host grant issuance failed");
+    let request = RedeemGrantRequest {
+        relay_origin,
+        machine_id: account.machine_id.clone(),
+        display_label: "matrix-host".into(),
+        pairing_token: Secret(grant.pairing_token),
+        account_session_token: Secret(account.session_token.clone()),
+        machine_attach_public_key: grant.machine_attach_public_key,
+        enrollment_epoch: grant.enrollment_epoch,
+    };
+    match ask(client, DaemonRequest::PairedHostRedeemGrant { request }).await {
         DaemonResponse::PairedHostPairOk { host } => host,
         other => panic!("pairing failed: {other:?}"),
     }
@@ -447,6 +515,7 @@ struct Rig {
     _host_proxy: Proxy,
     client_proxy: Proxy,
     host: DaemonClient,
+    account: AccountHost,
     client: DaemonClient,
     paired: HostView,
     cli: PathBuf,
@@ -490,18 +559,25 @@ impl Rig {
         let upstream = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let host_proxy = Proxy::start(upstream).await;
         let client_proxy = Proxy::start(upstream).await;
+        let account_origin = format!("http://127.0.0.1:{port}");
+        let http = reqwest::Client::new();
+        let mail_dir = root.path().join("relay/.ferryx/account-data/mail");
+        let session_token =
+            account_grant::sign_in(&http, &account_origin, &mail_dir, "matrix@ferryx.test")
+                .await
+                .expect("account sign-in");
+        let enrollment_code =
+            account_grant::issue_enrollment_code(&http, &account_origin, &session_token)
+                .await
+                .expect("issue enrollment code");
 
         let host_home = root.path().join("host");
-        let host_daemon = start_daemon(
-            &host.daemon,
-            &host_home,
-            Some(&relay_process.token),
-            &logs.join("host.log"),
-        )
-        .await;
+        let (machine_id, machine_record_id, enrollment_epoch) =
+            enroll_host(&host.cli, &host_home, &account_origin, &enrollment_code).await;
+        let host_daemon = start_daemon(&host.daemon, &host_home, &logs.join("host.log")).await;
         let client_home = root.path().join("client");
         let client_daemon =
-            start_daemon(&client.daemon, &client_home, None, &logs.join("client.log")).await;
+            start_daemon(&client.daemon, &client_home, &logs.join("client.log")).await;
         let host = daemon_client(&host_home);
         let client_side = daemon_client(&client_home);
 
@@ -521,7 +597,15 @@ impl Rig {
             matches!(configured, DaemonResponse::RemoteConfigureOk),
             "{configured:?}"
         );
-        let paired = pair(&host, &client_side, client_proxy.origin()).await;
+        let account = AccountHost {
+            http,
+            account_origin,
+            session_token,
+            machine_id,
+            machine_record_id,
+            enrollment_epoch,
+        };
+        let paired = pair(&account, &client_side, client_proxy.origin()).await;
         Self {
             relay_process,
             relay,
@@ -530,6 +614,7 @@ impl Rig {
             _host_proxy: host_proxy,
             client_proxy,
             host,
+            account,
             client: client_side,
             paired,
             cli: client.cli.clone(),
@@ -1051,7 +1136,7 @@ async fn running(parent: u32, marker: &str) -> usize {
 /// Streams of several devices whose clients vanish: the host holds them until its detach limit,
 /// then ends their commands and gives the memory back.
 async fn check_detached_resources(current: &Set, logs: &Path) {
-    let mut rig = Rig::start(current, current, current, logs, None).await;
+    let rig = Rig::start(current, current, current, logs, None).await;
     // One relay origin is one paired host, so this many origins give a device as many streams.
     let upstream = SocketAddr::from((Ipv4Addr::LOCALHOST, rig.relay_process.port));
     let mut proxies = Vec::new();
@@ -1063,14 +1148,10 @@ async fn check_detached_resources(current: &Set, logs: &Path) {
     for device in 0..DEVICES {
         let home = rig.root.path().join(format!("device{device}"));
         let log = logs.join(format!("device{device}.log"));
-        daemons.push(start_daemon(&current.daemon, &home, None, &log).await);
+        daemons.push(start_daemon(&current.daemon, &home, &log).await);
         let client = daemon_client(&home);
         for proxy in &proxies {
-            // The relay counts used codes too, for ten minutes; only a restart forgets them.
-            if (paired.len() + 1) % PAIRINGS_PER_RELAY == 0 {
-                rig.inject(Fault::RelayRestart).await;
-            }
-            let host = pair(&rig.host, &client, proxy.origin()).await;
+            let host = pair(&rig.account, &client, proxy.origin()).await;
             paired.push((home.clone(), host.host_id));
         }
     }
@@ -1084,7 +1165,7 @@ async fn check_detached_resources(current: &Set, logs: &Path) {
             for device in 0..DEVICES {
                 let home = rig.root.path().join(format!("device{device}"));
                 let log = logs.join(format!("device{device}-round{round}.log"));
-                daemons.push(start_daemon(&current.daemon, &home, None, &log).await);
+                daemons.push(start_daemon(&current.daemon, &home, &log).await);
             }
         }
         let round_daemons = std::mem::take(&mut daemons);

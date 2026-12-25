@@ -4,7 +4,7 @@
 //! in the host namespace. The client dials the hop as `localhost`, which the script's private
 //! mount namespace resolves to the relay's veth address.
 //!
-//! The host role is the real token-mode `RelayClient` in front of the real gateway router, with
+//! The host role is the real enrolled-identity `RelayClient` in front of the real gateway router, with
 //! three test routes: an `execV1` stream that sends a patterned 8 MiB body, a browser tab stream
 //! that echoes or ticks (a build with a separate mux for transfers keeps it off that mux, as it
 //! does a terminal), and a media stream on the remote desktop route. The forwarder also answers
@@ -40,14 +40,14 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
+use ferryx_lib::account::enroll_client::{enroll_machine_named, DeviceKeyPolicy};
 use ferryx_lib::paired_host::client::{MachineClient, PairedExecStream, RdBridgeTransport};
 use ferryx_lib::paired_host::direct_route::GLOBAL_DIRECT_ROUTES;
 use ferryx_lib::paired_host::direct_trust::{self, DirectTrustStore};
 use ferryx_lib::paired_host::inventory::HostView;
-use ferryx_lib::paired_host::service::{PairRequest, PairedHostService, Secret};
-use ferryx_lib::remote::auth::{
-    load_or_generate_machine_identity, DeviceAccessScope, DevicePermission,
-};
+use ferryx_lib::paired_host::secure_http::client_attach_public_key;
+use ferryx_lib::paired_host::service::{PairedHostService, RedeemGrantRequest, Secret};
+use ferryx_lib::remote::auth::load_or_generate_machine_identity;
 use ferryx_lib::remote::exec_api::{
     ExecClientControl, ExecServerControl, ExecStartRequest, EXEC_CAPABILITY, EXEC_CHUNK_MAX_BYTES,
     EXEC_FRAME_STDIN, EXEC_FRAME_STDOUT,
@@ -65,6 +65,9 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{Instant, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::Message;
+
+#[path = "../tests/support/account_grant.rs"]
+mod account_grant;
 
 /// Where the client dials: the hop in front of the relay, whose dropped connections are `close`.
 const FORWARD_PORT: u16 = 8787;
@@ -189,10 +192,19 @@ fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 async fn host(args: &[String]) -> Result<(), String> {
     set_allow_insecure_relay(true);
     let relay = flag(args, "--relay").ok_or("host needs --relay")?;
-    let token = flag(args, "--token").ok_or("host needs --token")?;
+    let account_origin = flag(args, "--account-origin").ok_or("host needs --account-origin")?;
+    let enroll_code = flag(args, "--enroll-code").ok_or("host needs --enroll-code")?;
     let dir = ferryx_foundation::remote_paths::canonical_remote_dir()
         .ok_or("cannot resolve the host data directory")?;
     private_dir(&dir)?;
+    let enrolled = enroll_machine_named(
+        account_origin,
+        enroll_code,
+        Some("netem-host"),
+        DeviceKeyPolicy::Omit,
+    )
+    .await
+    .map_err(|error| format!("host enrollment failed: {error}"))?;
     let identity = load_or_generate_machine_identity(&dir)?;
     if let (Some(peer), Some(key)) = (
         flag(args, "--client-machine-id"),
@@ -230,8 +242,7 @@ async fn host(args: &[String]) -> Result<(), String> {
         .await
     });
 
-    let client = RelayClient::with_gateway(relay, token, gateway.to_string())
-        .with_machine_id(identity.machine_id.clone())
+    let client = RelayClient::with_identity(relay, identity.clone(), gateway.to_string())
         .with_auth_manager((*state.auth_manager).clone());
     let runner = client.clone();
     let tunnel = tokio::spawn(async move { runner.run().await });
@@ -248,22 +259,15 @@ async fn host(args: &[String]) -> Result<(), String> {
             client.last_control_close_reason()
         )
     })?;
-    let pairing = client
-        .pairing_coordinator()
-        .generate_scoped_pairing(
-            Duration::from_secs(120),
-            DevicePermission::Control,
-            DeviceAccessScope::Machine,
-        )
-        .await?;
     println!(
         "{}",
         json!({
             "event": "ready",
             "atUs": now_us(),
-            "pin": pairing.pin,
             "machineId": identity.machine_id,
             "publicKey": identity.public_key,
+            "machineRecordId": enrolled.machine_record_id,
+            "enrollmentEpoch": enrolled.enrollment_epoch,
         })
     );
     // Report every control link change; the bench times relay restarts from readmission.
@@ -694,8 +698,20 @@ impl RelayCommand {
             .args(["--port", &RELAY_PORT.to_string()])
             .args(["--machine-token", &self.token])
             .env("FERRYX_DEPLOYMENT_MODE", "selfhost")
+            .env("FERRYX_ACCOUNT_ORIGIN", format!("http://localhost:{RELAY_PORT}"))
+            .env(
+                "FERRYX_ACCOUNT_RELAY_ORIGIN",
+                format!("http://127.0.0.1:{RELAY_PORT}"),
+            )
             .env("HOME", &self.home)
             .env_remove("FERRYX_DATA_DIR")
+            .env_remove("FERRYX_ACCOUNT_DATA_DIR")
+            .env_remove("FERRYX_RELAY_DATA_DIR")
+            .env_remove("FERRYX_RELAY_MACHINE_TOKENS")
+            .env_remove("FERRYX_RELAY_PORT")
+            .env_remove("RESEND_API_KEY")
+            .env_remove("FERRYX_MAIL_WEBHOOK_URL")
+            .env_remove("FERRYX_MAIL_WEBHOOK_TOKEN")
             .stdout(log)
             .stderr(stderr)
             .spawn()
@@ -719,6 +735,52 @@ async fn setup(plan: &Plan) -> Result<Bench, String> {
     let relay = relay_command.spawn()?;
 
     let exe = std::env::current_exe().map_err(|error| format!("current executable: {error}"))?;
+    let relay_ip = env("RPQ_RELAY_IP")?;
+    let mut forwarder_process = in_netns(&relay_command.netns, &exe)
+        .arg("forward")
+        .args(["--listen", &format!("{relay_ip}:{FORWARD_PORT}")])
+        .args(["--to", &format!("127.0.0.1:{RELAY_PORT}")])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("cannot start the forwarder: {error}"))?;
+    let forwarder = forwarder_process
+        .stdin
+        .take()
+        .ok_or("the forwarder has no stdin")?;
+    let announced = forwarder_process
+        .stdout
+        .take()
+        .ok_or("the forwarder has no stdout")?;
+    let mut announced = BufReader::new(announced).lines();
+    match tokio::time::timeout(Duration::from_secs(30), announced.next_line()).await {
+        Ok(Ok(Some(line))) if line == "ready" => {}
+        other => return Err(format!("the forwarder was not ready: {other:?}")),
+    }
+    // A client dialing anything else would keep a loopback source address through `ip addr`.
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host(("localhost", FORWARD_PORT))
+        .await
+        .map_err(|error| format!("cannot resolve localhost: {error}"))?
+        .collect();
+    if resolved.is_empty()
+        || resolved
+            .iter()
+            .any(|addr| addr.ip().to_string() != relay_ip)
+    {
+        return Err(format!(
+            "localhost resolves to {resolved:?}, not to {relay_ip}; run this through netem.sh"
+        ));
+    }
+
+    let forward_origin = format!("http://localhost:{FORWARD_PORT}");
+    let http = reqwest::Client::new();
+    account_grant::wait_until_ready(&http, &forward_origin, Duration::from_secs(30)).await?;
+    let mail_dir = work.join("relay/.ferryx/account-data/mail");
+    let session_token =
+        account_grant::sign_in(&http, &forward_origin, &mail_dir, "bench@ferryx.test").await?;
+    let enroll_code =
+        account_grant::issue_enrollment_code(&http, &forward_origin, &session_token).await?;
+
     let mut command = in_netns(&env("RPQ_HOST_PID")?, &exe);
     command
         .arg("host")
@@ -726,7 +788,8 @@ async fn setup(plan: &Plan) -> Result<Bench, String> {
             "--relay",
             &format!("http://{}:{RELAY_PORT}", env("RPQ_HOST_RELAY_IP")?),
         ])
-        .args(["--token", &relay_command.token])
+        .args(["--account-origin", &format!("http://localhost:{RELAY_PORT}")])
+        .args(["--enroll-code", &enroll_code])
         .env("HOME", work.join("host"))
         .env("FERRYX_DATA_DIR", work.join("host/data"))
         .stdout(Stdio::piped())
@@ -777,48 +840,30 @@ async fn setup(plan: &Plan) -> Result<Bench, String> {
             .ok_or_else(|| format!("the host's ready line has no {key}"))
     };
 
-    let relay_ip = env("RPQ_RELAY_IP")?;
-    let mut forwarder_process = in_netns(&relay_command.netns, &exe)
-        .arg("forward")
-        .args(["--listen", &format!("{relay_ip}:{FORWARD_PORT}")])
-        .args(["--to", &format!("127.0.0.1:{RELAY_PORT}")])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("cannot start the forwarder: {error}"))?;
-    let forwarder = forwarder_process
-        .stdin
-        .take()
-        .ok_or("the forwarder has no stdin")?;
-    let announced = forwarder_process
-        .stdout
-        .take()
-        .ok_or("the forwarder has no stdout")?;
-    let mut announced = BufReader::new(announced).lines();
-    match tokio::time::timeout(Duration::from_secs(30), announced.next_line()).await {
-        Ok(Ok(Some(line))) if line == "ready" => {}
-        other => return Err(format!("the forwarder was not ready: {other:?}")),
-    }
-    // A client dialing anything else would keep a loopback source address through `ip addr`.
-    let resolved: Vec<SocketAddr> = tokio::net::lookup_host(("localhost", FORWARD_PORT))
-        .await
-        .map_err(|error| format!("cannot resolve localhost: {error}"))?
-        .collect();
-    if resolved.is_empty()
-        || resolved
-            .iter()
-            .any(|addr| addr.ip().to_string() != relay_ip)
-    {
-        return Err(format!(
-            "localhost resolves to {resolved:?}, not to {relay_ip}; run this through netem.sh"
-        ));
-    }
+    let attach_public_key = client_attach_public_key()
+        .map_err(|error| format!("cannot load client attach key: {error:?}"))?;
+    let grant = account_grant::issue_machine_grant(
+        &http,
+        &forward_origin,
+        &session_token,
+        &text("machineRecordId")?,
+        &text("enrollmentEpoch")?,
+        "netem-host",
+        &format!("netem-{}", uuid::Uuid::new_v4()),
+        &attach_public_key,
+        Duration::from_secs(30),
+    )
+    .await?;
     let service = PairedHostService::open(work.join("client/paired"));
     let host = service
-        .pair(PairRequest {
-            relay_origin: format!("http://localhost:{FORWARD_PORT}"),
-            pin: Secret(text("pin")?),
+        .redeem_grant(RedeemGrantRequest {
+            relay_origin: forward_origin,
+            machine_id: text("machineId")?,
             display_label: "netem-host".into(),
+            pairing_token: Secret(grant.pairing_token),
+            account_session_token: Secret(session_token),
+            machine_attach_public_key: grant.machine_attach_public_key,
+            enrollment_epoch: grant.enrollment_epoch,
         })
         .await
         .map_err(|error| format!("pairing failed: {error:?}"))?;
