@@ -187,6 +187,7 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     }
     capabilities.push(crate::daemon::protocol::LIST_SESSION_SUMMARIES_CAPABILITY);
     capabilities.push(crate::daemon::protocol::RESOURCE_PROCESSES_CAPABILITY);
+    capabilities.push(crate::daemon::protocol::DAEMON_PERMISSIONS_CAPABILITY);
     capabilities.push(crate::daemon::protocol::HANDSHAKE_FULL_CAPABILITIES_V1);
     capabilities.push(crate::daemon::protocol::LOCAL_SPLIT_LIFECYCLE_CAPABILITY);
     capabilities.push(crate::daemon::protocol::CLOSE_WORKSPACE_SESSIONS_CAPABILITY);
