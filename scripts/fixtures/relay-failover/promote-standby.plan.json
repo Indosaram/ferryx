@@ -53,6 +53,14 @@
       "when": "primary-reachable"
     },
     {
+      "id": "sync-machine-keys",
+      "host": "root@primary.example.net",
+      "kind": "run",
+      "description": "copy the machine key registry to the standby, so that a copy that cannot work stops the promotion before anything is stopped",
+      "command": "sudo true || { echo 'SUDO_FAILED: the ssh login cannot use sudo' >&2; exit 1; }; if sudo test -e '/var/lib/ferryx/relay/machine_keys.json'; then sudo /usr/local/bin/ferryx-machine-keys-sync.sh '/var/lib/ferryx/relay' '/var/lib/ferryx/account-data' 'root@standby.example.net' '/var/lib/ferryx/account-data' '/var/lib/ferryx/relay' 'ferryx'; fi",
+      "when": "primary-reachable"
+    },
+    {
       "id": "fence-primary",
       "host": "root@primary.example.net",
       "kind": "run",
@@ -66,6 +74,14 @@
       "kind": "run",
       "description": "restore the replica on the stopped primary and compare it with the stopped database",
       "command": "sudo sh -c 'set -a && . /etc/ferryx/litestream.env && set +a && /usr/local/bin/ferryx-replica-compare.sh '\\''/var/lib/ferryx/account-data/account-store.sqlite3'\\'''",
+      "when": "primary-reachable"
+    },
+    {
+      "id": "final-machine-keys",
+      "host": "root@primary.example.net",
+      "kind": "run",
+      "description": "copy the stopped relay's machine key registry, with every key it accepted since the last copy, while the standby still carries its marker",
+      "command": "sudo true || { echo 'SUDO_FAILED: the ssh login cannot use sudo' >&2; exit 1; }; if sudo test -e '/var/lib/ferryx/relay/machine_keys.json'; then sudo /usr/local/bin/ferryx-machine-keys-sync.sh '/var/lib/ferryx/relay' '/var/lib/ferryx/account-data' 'root@standby.example.net' '/var/lib/ferryx/account-data' '/var/lib/ferryx/relay' 'ferryx'; fi",
       "when": "primary-reachable"
     },
     {

@@ -323,15 +323,19 @@ one `A` record and no `AAAA`/`CNAME` records exist for `publicHostname`):
    the fence, so a standby that cannot take over never causes an outage.
 3. `probe-primary` asks the old primary to answer over SSH, which decides how it is taken out:
    - It answers. `verify-replication` first requires that it replicates to the path in this config and
-     is at most 30 s behind; nothing is stopped otherwise. `fence-primary` then stops the sync jobs,
+     is at most 30 s behind, and `sync-machine-keys` copies `machine_keys.json` to the standby; nothing is
+     stopped if either fails. `fence-primary` then stops the sync jobs,
      `ferryx-relay.service` and `litestream.service`, which ships the last writes as it stops, and
      verifies that both units are down and nothing answers on the relay port. `prove-last-write`
      restores the replica on the stopped primary and compares it with the stopped database, so an
-     acknowledged write cannot get lost unnoticed. `--confirm-power-off` skips none of this.
+     acknowledged write cannot get lost unnoticed. `final-machine-keys` copies `machine_keys.json` once
+     more, with the machine keys the relay accepted after the last copy. A primary without that file has
+     none to copy. `--confirm-power-off` skips none of this.
    - SSH cannot connect at all (timeout, no route). Power the host off in the provider console,
      confirm it is powered off, and rerun with `--apply --confirm-power-off`. The relay port of
      `primary.ip` must be silent too. The tool prints the time of the newest replicated write. Compare it
-     with when the outage began: writes that the old primary accepted in between are lost. If that
+     with when the outage began: writes that the old primary accepted in between are lost, and so are
+     machine keys it accepted after the last run of `ferryx-machine-keys-sync.timer`. If that
      write is older than 60 s now, `--accept-stale-replica` is needed too. The age includes the
      outage so far and any idle time, and it does not say how many writes are missing.
    - Anything else is refused with `PRIMARY_NOT_PROVEN_OFF`, whatever the flags: a refused connection,
