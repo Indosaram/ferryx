@@ -348,7 +348,10 @@ pub fn get_system_permissions_status_with_daemon(
     let notif_granted = notifications.granted;
     let can_request = |status: PermissionStatus| {
         cfg!(target_os = "macos")
-            && !matches!(status, PermissionStatus::Granted | PermissionStatus::Unknown)
+            && !matches!(
+                status,
+                PermissionStatus::Granted | PermissionStatus::Unknown
+            )
     };
 
     #[cfg(target_os = "macos")]

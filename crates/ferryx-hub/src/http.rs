@@ -406,18 +406,17 @@ async fn deliver_cron_run_once(
         tracing::warn!(%error, %run_id, "the run's earlier delivery was not read");
     }
     let claimed_at = chrono::Utc::now();
-    let claimed = match crate::schedule::claim_cron_run_delivery(&state.pool, &run_id, claimed_at)
-        .await
-    {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"ok": false, "error": error.to_string()})),
-            )
-                .into_response();
-        }
-    };
+    let claimed =
+        match crate::schedule::claim_cron_run_delivery(&state.pool, &run_id, claimed_at).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"ok": false, "error": error.to_string()})),
+                )
+                    .into_response();
+            }
+        };
     let release = || async {
         let released =
             crate::schedule::release_cron_run_delivery(&state.pool, &run_id, claimed_at).await;

@@ -17,9 +17,7 @@ use crate::holder::{
     SUPERVISOR_HOLDER_UNREACHABLE, SUPERVISOR_NOT_HOSTED, SUPERVISOR_PEER_TOO_OLD,
     SUPERVISOR_STANDBY,
 };
-use crate::supervisor_chat::{
-    CHAT_ATTACHMENTS_NOT_QUEUEABLE, CHAT_OUTBOX_FULL, TURN_IN_PROGRESS,
-};
+use crate::supervisor_chat::{CHAT_ATTACHMENTS_NOT_QUEUEABLE, CHAT_OUTBOX_FULL, TURN_IN_PROGRESS};
 use crate::supervisor_home::InvalidSupervisorId;
 use crate::ProtoError;
 

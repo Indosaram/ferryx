@@ -623,8 +623,9 @@ async fn observe_entry(
         ownership_for(lineage.is_some()),
         inbox,
     );
-    entry["attention"] =
-        serde_json::json!(ferryx_hub_proto::supervisor::panel_contract::Attention::of(axes));
+    entry["attention"] = serde_json::json!(
+        ferryx_hub_proto::supervisor::panel_contract::Attention::of(axes)
+    );
     Ok(Observed {
         entry,
         screen,
@@ -873,7 +874,9 @@ fn stop_cause(state: AgentControlState, failed: bool, completed: bool) -> Option
 
 /// Who acts on the session next, as this daemon knows it: a pane spawned as another pane's
 /// child is `delegated`, every other pane the owner's; the hub alone sets `supervisor`.
-fn ownership_for(spawned: bool) -> ferryx_hub_proto::supervisor::panel_contract::AttentionOwnership {
+fn ownership_for(
+    spawned: bool,
+) -> ferryx_hub_proto::supervisor::panel_contract::AttentionOwnership {
     use ferryx_hub_proto::supervisor::panel_contract::AttentionOwnership;
     if spawned {
         AttentionOwnership::Delegated

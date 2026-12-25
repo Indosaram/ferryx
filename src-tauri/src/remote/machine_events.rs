@@ -112,10 +112,12 @@ fn panel_session_frame(
     frame["screenWorking"] = json!(signs.screen_working);
     frame["type"] = json!(PANEL_SESSION_EVENT);
     frame["sequence"] = json!(observation.sequence);
-    frame["sessionRef"] = json!(ferryx_hub_proto::supervisor::panel_contract::SessionRef::new(
-        host_id,
-        &observation.session_id
-    ));
+    frame["sessionRef"] = json!(
+        ferryx_hub_proto::supervisor::panel_contract::SessionRef::new(
+            host_id,
+            &observation.session_id
+        )
+    );
     if let Some(session) = session {
         frame["session"] = serde_json::to_value(session).unwrap_or(Value::Null);
     }
@@ -219,10 +221,12 @@ fn panel_work_frame(host_id: &str, work: &PanelWork, owner: bool) -> String {
         return panel_resync_frame(
             "sessionUnavailable",
             None,
-            Some(&ferryx_hub_proto::supervisor::panel_contract::SessionRef::new(
-                host_id,
-                &work.observation.session_id,
-            )),
+            Some(
+                &ferryx_hub_proto::supervisor::panel_contract::SessionRef::new(
+                    host_id,
+                    &work.observation.session_id,
+                ),
+            ),
         );
     }
     panel_session_frame(

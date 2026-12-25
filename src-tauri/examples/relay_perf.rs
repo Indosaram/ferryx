@@ -409,9 +409,8 @@ async fn daemon(args: &Args) -> Outcome {
                     .collect::<Vec<u8>>(),
             ),
         });
-    let serve = async move {
-        axum::serve(tokio::net::TcpListener::from_std(listener)?, router).await
-    };
+    let serve =
+        async move { axum::serve(tokio::net::TcpListener::from_std(listener)?, router).await };
     let server = if args.flag("gateway-thread") {
         // A current-thread runtime on one named thread: all gateway work is charged to it.
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();

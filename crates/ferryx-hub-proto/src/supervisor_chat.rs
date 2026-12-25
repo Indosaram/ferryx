@@ -277,7 +277,9 @@ pub enum ChatCaller {
     /// Internal-only caller for inbound webhook dispatches. `#[serde(skip)]` makes it impossible
     /// to deserialize from any external JSON wire boundary.
     #[serde(skip)]
-    Webhook { hook_id: String },
+    Webhook {
+        hook_id: String,
+    },
 }
 
 /// The `originMachineId` a paired device's send is recorded with.

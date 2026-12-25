@@ -3215,9 +3215,7 @@ mod tests {
     /// message stay joined.
     #[test]
     fn a_new_text_block_starts_a_new_paragraph() {
-        let claude_text = |text: &str| {
-            json!({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}})
-        };
+        let claude_text = |text: &str| json!({"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}});
         let claude_tool = json!({"type": "assistant", "message": {"content": [
             {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "a.rs"}}
         ]}});

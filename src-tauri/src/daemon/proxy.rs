@@ -2,7 +2,9 @@
 mod legacy_peer_liveness;
 #[path = "machine_peer.rs"]
 mod machine_peer;
-use crate::daemon::agent_state::{wire_identity, AgentState, AgentStateHub, AgentStateSubscription};
+use crate::daemon::agent_state::{
+    wire_identity, AgentState, AgentStateHub, AgentStateSubscription,
+};
 use crate::daemon::client::read_transport_token;
 use crate::daemon::manifest::{get_manifest_path, HandoverManifest};
 use crate::daemon::protocol::{

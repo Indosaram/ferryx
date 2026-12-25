@@ -3024,7 +3024,9 @@ fn every_supervisor_read_view_accepts_a_real_holder_panel() {
 /// memories of `MEMORY_CONTENT_MAX_BYTES` each.
 #[test]
 fn peer_memory_sync_and_chat_carry_a_full_page_and_a_full_recall() {
-    use ferryx_hub_proto::sync::{EXCHANGE_BODY_MAX, EXCHANGE_PAGE_BYTES, MEMORY_CONTENT_MAX_BYTES};
+    use ferryx_hub_proto::sync::{
+        EXCHANGE_BODY_MAX, EXCHANGE_PAGE_BYTES, MEMORY_CONTENT_MAX_BYTES,
+    };
     let pushed = "m".repeat(EXCHANGE_PAGE_BYTES);
     let sync = Operation::SupervisorPeerMemorySync {
         exchange: json!({ "fromMachineId": "mach-a", "pushed": [pushed], "pullSince": null }),
