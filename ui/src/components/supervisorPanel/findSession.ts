@@ -1,4 +1,5 @@
 import { backendSessionIdOf } from '../../lib/attentionGroup';
+import { owningBackendSessionId } from '../../lib/pairedSessionOwners';
 import type { WorkspaceState } from '../../state/workspaceStore';
 
 /** The daemon session id a `local:<backendSessionId>` ref names on this computer, else null. */
@@ -17,7 +18,8 @@ export function findSessionByBackendId(
   if (!backendId) return null;
   for (const [workspaceId, state] of states) {
     for (const session of Object.values(state.sessions)) {
-      if (session.backendSessionId === backendId) return { workspaceId, sessionId: session.id };
+      if (!session.backendSessionId) continue;
+      if (session.backendSessionId === backendId || owningBackendSessionId(session.id, session.backendSessionId) === backendId) return { workspaceId, sessionId: session.id };
     }
   }
   return null;

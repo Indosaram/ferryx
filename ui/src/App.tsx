@@ -281,6 +281,7 @@ import { useTailscaleTargetsByHost } from "./lib/tailscaleDiscovery";
 import { createPairedDaemonProjectAdapter } from "./lib/pairedDaemonProject";
 import { reconnectAgentSession } from "./lib/agentReconnect";
 import { isChatCapablePane, isPairedProxySessionId, isPairedWorkspaceId, isRemoteProject, isRemoteWorkspaceId, registerRemoteProject, toRegisteredProject } from "./lib/remoteProject";
+import { owningBackendSessionId, pairedSessionOwnersVersion, resolvePairedSessionOwners, subscribePairedSessionOwners } from "./lib/pairedSessionOwners";
 import { previewRequestForSource } from "./lib/filePreviewTabRegistry";
 import { healMissingSshRegistrations } from "./lib/sshRegistrationHeal";
 import { hasValidProjectTarget, projectRootWorktree, sshProjectWorktrees } from "./lib/projectIdentity";
@@ -1369,6 +1370,18 @@ function ownedBackendSessionKeyOf(views: WorkspaceActivityViews): string {
   return [...collectBackendSessionIds([views.state, ...views.parkedSnapshots.map(([, snapshot]) => snapshot)])].sort().join("\u0000");
 }
 
+/** Every paired proxy with its connection, so an id the daemon could not resolve is asked again on reconnect. */
+function pairedProxyKeyOf(views: WorkspaceActivityViews): string {
+  const keys = new Set<string>();
+  for (const { sessions } of [views.state, ...views.parkedSnapshots.map(([, snapshot]) => snapshot)]) {
+    for (const session of Object.values(sessions)) {
+      const backendId = publishableBackendSessionId(session.backendSessionId);
+      if (backendId && isPairedProxySessionId(backendId)) keys.add(`${backendId}\t${session.remoteConnectionState ?? ""}`);
+    }
+  }
+  return [...keys].sort().join("\n");
+}
+
 type BellEpisodes = { byTab: Map<string, { episodeId: string; bellAtMs: number }>; seq: number };
 
 function selectLocalWorkspacesAttention(
@@ -1395,12 +1408,7 @@ function selectLocalWorkspacesAttention(
     const tabsWithActivity = new Set<string>();
     const resolveRefBackendId = (sid: string, raw: string | null | undefined): string | null => {
       const published = publishableBackendSessionId(raw);
-      if (!published) return null;
-      if (isPairedProxySessionId(published) && sid.startsWith("layout-sync:")) {
-        const remoteId = sid.slice("layout-sync:".length);
-        if (remoteId) return remoteId;
-      }
-      return published;
+      return published ? owningBackendSessionId(sid, published) : null;
     };
     for (const ownerLayout of [wsState.layout, ...Object.values(wsState.worktreeLayouts ?? {})]) {
       if (!ownerLayout) continue;
@@ -1515,14 +1523,16 @@ function createUnifiedAttentionSource(activity: WorkspaceActivitySource): Unifie
     subscribe: (listener) => {
       const unsubscribeActivity = activity.subscribe(listener);
       const unsubscribePeers = subscribePeerWindowAttentionItems(listener);
+      const unsubscribeOwners = subscribePairedSessionOwners(listener);
       return () => {
         unsubscribeActivity();
         unsubscribePeers();
+        unsubscribeOwners();
       };
     },
     get: (projects, activeWorkspaceId) => {
       const views = activity.getViews();
-      const localDeps = [views.state, views.parkedSnapshots, views.sessionStatus, views.attentionBySessionId, projects, activeWorkspaceId];
+      const localDeps = [views.state, views.parkedSnapshots, views.sessionStatus, views.attentionBySessionId, projects, activeWorkspaceId, pairedSessionOwnersVersion()];
       if (!local || !same(localDeps, local.deps)) {
         const workspaces = selectLocalWorkspacesAttention(views, projects, activeWorkspaceId, bells);
         const activeBellKeys = new Set<string>();
@@ -1591,13 +1601,19 @@ const selectPaneActivity = (views: WorkspaceActivityViews) => views.paneActivity
 
 /** Publishes this window's inbox to its peers and its count to the backend's dock badge. */
 function UnifiedAttentionEffects({
+  activity,
   attention,
   projects,
   activeWorkspaceId,
   reportRuntimeErrorRef,
 }: AttentionScope & {
+  activity: WorkspaceActivitySource;
   reportRuntimeErrorRef: { current: (error: unknown) => void };
 }): null {
+  const pairedProxyKey = useWorkspaceActivity(activity, pairedProxyKeyOf);
+  useEffect(() => {
+    if (pairedProxyKey) resolvePairedSessionOwners(pairedProxyKey.split("\n").map((key) => key.split("\t")[0]));
+  }, [pairedProxyKey]);
   const localItems = useUnifiedAttention(attention, projects, activeWorkspaceId, selectLocalInboxItems);
   const unifiedCounts = useUnifiedAttention(attention, projects, activeWorkspaceId, selectUnifiedCounts);
   useEffect(() => {
@@ -8163,6 +8179,7 @@ function WorkspaceApp({
       <TerminalLinkActions />
       <TerminalFileLinkActions />
       <UnifiedAttentionEffects
+        activity={activity}
         attention={unifiedAttention}
         projects={projects}
         activeWorkspaceId={activeProject.workspaceId}

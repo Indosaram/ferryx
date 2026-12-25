@@ -321,6 +321,64 @@ describe("App badge synchronization across Dock, Inbox, and Worktrees rail", () 
     resetNotificationLeaderForTests();
   });
 
+  it("opens the local tab of a paired pane from the inbox row its owner reported", async () => {
+    const internals = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string) => Promise<unknown> } }).__TAURI_INTERNALS__;
+    const original = internals.invoke;
+    const invoke = vi.spyOn(internals, "invoke").mockImplementation((cmd: string) =>
+      cmd === "cmd_paired_session_owner" ? Promise.resolve("owner-wait") : original(cmd));
+    storeState = {
+      ...storeState,
+      sessions: {
+        ...storeState.sessions,
+        "sess-wait": { ...storeState.sessions["sess-wait"], backendSessionId: "daemon-session:wait" },
+      },
+      activityBySessionId: {
+        "sess-wait": { state: "done", title: "Paired task", isAgent: true, seen: false, episodeAtMs: 10 },
+      },
+    };
+    render(<App />);
+    await waitFor(() => expect(invoke.mock.calls.some(([cmd]) => cmd === "cmd_paired_session_owner")).toBe(true));
+    await act(async () => {
+      applySessionStatusEvent({
+        type: "panel.session",
+        session: {
+          sessionRef: "local:owner-wait",
+          hostId: "local",
+          hostLabel: "This computer",
+          workspaceId: "owner-ws",
+          cwd: "/owner/wt",
+          title: "Paired task",
+          agent: "codex",
+          state: "idle",
+          stateSource: "daemon",
+          screenChangedAtMs: null,
+          stale: false,
+          pendingPrompt: null,
+          reason: null,
+          lastAssistantLine: null,
+          episodeId: "ep-owner",
+          completedAtMs: 40,
+          lastSeenAtMs: null,
+          stateSinceMs: 40,
+          updatedAtMs: 40,
+          leaseExpiresAtMs: null,
+          outcome: null,
+          attention: {
+            axes: { demand: "none", activity: "stopped", completion: "reported", read: "unread", ownership: "owner" },
+            group: "unread",
+          },
+        },
+      });
+    });
+    fireEvent.click(await screen.findByTestId("inbox-open-button"));
+    const popup = await screen.findByTestId("inbox-popover");
+    const items = within(popup).getAllByRole("region", { name: /^Inbox item for/ });
+    expect(items).toHaveLength(1);
+    fireEvent.click(within(items[0]!).getByRole("button", { name: /^Paired task/ }));
+
+    expect(dispatchWorkspaceAction).toHaveBeenCalledWith({ type: "FOCUS_EXISTING_SESSION", sessionId: "sess-wait" });
+  });
+
   it("keeps dockBadge === inboxBadge === worktreesBadge === unifiedInboxItems.length across waiting, failed, completed, bell, unopened daemon session, peer union, dismiss, and mark-all-read", async () => {
     const view = render(<App />);
 

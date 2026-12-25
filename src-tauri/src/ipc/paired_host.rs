@@ -494,6 +494,23 @@ pub async fn cmd_daemon_paste_clipboard_image<R: tauri::Runtime>(
     }
 }
 
+/// The session id a relayed proxy (`daemon-session:<hash>`) stands for on the machine that runs it.
+/// The paired host's own reports name that id, so the UI needs it to match them to its pane.
+#[cfg(feature = "desktop")]
+#[tauri::command]
+pub async fn cmd_paired_session_owner(
+    daemon: State<'_, Arc<DaemonClient>>,
+    session_id: String,
+) -> std::result::Result<Option<String>, crate::ipc::IpcError> {
+    crate::paired_host::file_read::resolve_host_session_id(Some(session_id), |id| async {
+        daemon
+            .paired_terminal_descriptor(id)
+            .await
+            .map(|descriptor| descriptor.map(|d| d.target.session_id))
+    })
+    .await
+}
+
 #[cfg(feature = "desktop")]
 /// Fetches a file a paired-host terminal names into the local remote-files cache.
 ///

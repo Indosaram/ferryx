@@ -3034,6 +3034,7 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         ipc::ssh_tunnel::cmd_ssh_tunnel_specs_save,
         ipc::paired_host::cmd_daemon_paste_clipboard_image,
         ipc::paired_host::cmd_paired_file_fetch,
+        ipc::paired_host::cmd_paired_session_owner,
         ipc::remote_drop::cmd_remote_upload_dropped_files,
         ipc::remote_drop::cmd_remote_upload_cancel,
         clipboard_image::cmd_local_paste_clipboard_image,
