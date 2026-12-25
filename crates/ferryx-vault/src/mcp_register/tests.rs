@@ -750,6 +750,64 @@ fn opencode_mhc_list_and_uninstall_all_respect_ownership() {
 }
 
 #[test]
+fn mhc_uninstall_also_removes_the_entry_an_older_build_wrote() {
+    let home = TempDir::new().unwrap();
+    let legacy_dir = home.path().join(".maho").join("agent");
+    fs::create_dir_all(&legacy_dir).unwrap();
+    let legacy = legacy_dir.join("mcp.json");
+    let owned = concat!(
+        "{\"mcpServers\": {\n",
+        "  \"mahord\": {\"command\": \"/bin/maho\", \"args\": []},\n",
+        "  \"ferryx-vault\": {\"command\": \"/opt/ferryx/ferryx-cli\", \"args\": [\"vault\", \"mcp\"]}\n",
+        "}}\n",
+    );
+    let servers = |path: &Path| {
+        let config: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        config["mcpServers"].clone()
+    };
+
+    // Only the old file has an entry.
+    fs::write(&legacy, owned).unwrap();
+    let outcome = uninstall(McpAgent::Mhc, Some(home.path())).unwrap();
+    assert!(outcome.removed);
+    assert_eq!(outcome.config_path, legacy);
+    assert_eq!(
+        fs::read_to_string(outcome.backup_path.unwrap()).unwrap(),
+        owned
+    );
+    assert!(servers(&legacy).get("ferryx-vault").is_none());
+    assert!(servers(&legacy).get("mahord").is_some());
+
+    // Both files have one.
+    fs::write(&legacy, owned).unwrap();
+    install_at(
+        McpAgent::Mhc,
+        home.path(),
+        "/opt/ferryx/ferryx-cli",
+        &NoCliRunner,
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(&legacy).unwrap(),
+        owned,
+        "install leaves the old file alone"
+    );
+    let outcome = uninstall(McpAgent::Mhc, Some(home.path())).unwrap();
+    assert!(outcome.removed);
+    let current = home.path().join(".omo").join("agent").join("mcp.json");
+    assert_eq!(outcome.config_path, current);
+    assert!(servers(&current).get("ferryx-vault").is_none());
+    assert!(servers(&legacy).get("ferryx-vault").is_none());
+
+    // An entry the user edited stays.
+    let edited = owned.replace("/opt/ferryx/ferryx-cli", "/usr/bin/custom");
+    fs::write(&legacy, &edited).unwrap();
+    let outcome = uninstall(McpAgent::Mhc, Some(home.path())).unwrap();
+    assert!(!outcome.removed);
+    assert_eq!(fs::read_to_string(&legacy).unwrap(), edited);
+}
+
+#[test]
 fn uninstall_all_keeps_successful_cleanups_when_one_config_is_unparsable() {
     let home = TempDir::new().unwrap();
     fs::write(home.path().join(".claude.json"), "{ not valid json").unwrap();

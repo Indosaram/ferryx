@@ -33,7 +33,10 @@ pub use types::{
 };
 
 use formats::{inspect_text, merge_text, remove_text, EntryStatus};
-use fs::{config_path_for, create_backup, read_existing_utf8, resolve_home, write_atomic};
+use fs::{
+    config_path_for, create_backup, legacy_config_path_for, read_existing_utf8, resolve_home,
+    write_atomic,
+};
 
 /// Registers `ferryx-vault` for `agent` using the resolved stable `ferryx-cli` path.
 pub fn install(
@@ -175,14 +178,36 @@ pub fn uninstall(
     uninstall_server(VAULT_SERVER, agent, home_override)
 }
 
-/// Removes `server` from `agent`'s config only when it has the exact Ferryx-owned shape.
+/// Removes `server` from `agent`'s config only when it has the exact Ferryx-owned shape, and from
+/// the config file an earlier Ferryx build registered it in. `removed` covers both files.
 pub fn uninstall_server(
     server: McpServerSpec,
     agent: McpAgent,
     home_override: Option<&Path>,
 ) -> Result<UninstallResult, McpRegisterError> {
     let home = resolve_home(home_override)?;
-    let config_path = config_path_for(agent, &home, home_override.is_some());
+    let isolated = home_override.is_some();
+    let current = uninstall_from(server, agent, config_path_for(agent, &home, isolated));
+    let Some(legacy_path) = legacy_config_path_for(agent, &home, isolated) else {
+        return current;
+    };
+    // Run before either error is reported, so one broken file never keeps the other registered.
+    let legacy = uninstall_from(server, agent, legacy_path);
+    let (current, legacy) = (current?, legacy?);
+    if current.removed || !legacy.removed {
+        return Ok(current);
+    }
+    Ok(UninstallResult {
+        preserved_user_entry: current.preserved_user_entry,
+        ..legacy
+    })
+}
+
+fn uninstall_from(
+    server: McpServerSpec,
+    agent: McpAgent,
+    config_path: PathBuf,
+) -> Result<UninstallResult, McpRegisterError> {
     let Some(raw) = read_existing_utf8(&config_path)? else {
         return Ok(UninstallResult {
             agent,

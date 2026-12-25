@@ -60,6 +60,18 @@ fn resolve_mhc_config_path(home: &Path, isolated: bool) -> PathBuf {
     home.join(".omo").join("agent").join("mcp.json")
 }
 
+/// The mhc config earlier Ferryx builds registered into (`~/.maho/agent/mcp.json`). Nothing is
+/// written there any more, but uninstall still has to remove what those builds left behind.
+/// `None` for every other agent, and while `MAHO_CODING_AGENT_DIR` names the only store.
+pub fn legacy_config_path_for(agent: McpAgent, home: &Path, isolated: bool) -> Option<PathBuf> {
+    let env_store =
+        !isolated && std::env::var_os("MAHO_CODING_AGENT_DIR").is_some_and(|dir| !dir.is_empty());
+    if agent != McpAgent::Mhc || env_store {
+        return None;
+    }
+    Some(home.join(".maho").join("agent").join("mcp.json"))
+}
+
 /// Resolves the stable `ferryx-cli` alias written into MCP configs.
 ///
 /// The daemon runs from a generation-keyed staged copy whose path changes on every update, so an
