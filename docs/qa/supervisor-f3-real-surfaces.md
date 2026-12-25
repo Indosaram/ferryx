@@ -37,12 +37,12 @@ New files:
 - **Control host:** the MacBook. It holds MahoRD (`maho-client`), `tesseract`, the SSH keys and the WDA endpoint. It builds nothing and tests nothing.
 - **Session host (`sessionHost`, default `omarchy`, Linux):** runs the run-owned `ferryx-relay` with its embedded account service, and an isolated headless candidate daemon (`ferryx-cli --daemon`) that holds three fixture panes (`f3decision`, `f3push`, `f3upstream`), the agent sessions every surface acts on.
   - `relayFront.kind: "tailscale-serve"`: the relay listens on plain HTTP `backendPort` (47931). The run adds `tailscale serve --bg --yes --https=<publicPort> http://127.0.0.1:<backendPort>` (47930), checks that only that entry was added, and turns it off at cleanup, proving the serve config equals the snapshot taken before. A port already served is refused. tailscaled terminates TLS with the node certificate, so no key file is copied.
-  - `relayFront.kind: "tls"`: the relay serves an operator PEM (`cert`, `key`) itself on `relayOrigin`'s port.
-  - The relay is not loopback-only: it binds `0.0.0.0:<backendPort>`, which tailnet peers can reach in plain HTTP. Behind serve, every client is `127.0.0.1` to the relay, so all lanes share one admission bucket (30 admissions per 60 s; 5 auth failures lock everyone out for 60 s).
+  - `relayFront.kind: "tls"`: `web-front.mjs` serves an operator PEM (`cert`, `key`) on `relayOrigin`'s port.
+  - `web-front.mjs` listens on that port, serves the candidate `uiDist` and forwards everything else to the relay on a free port. Both bind `0.0.0.0`, which tailnet peers can reach in plain HTTP. Behind it, every client is `127.0.0.1` to the relay, so all lanes share one admission bucket (30 admissions per 60 s; 5 auth failures lock everyone out for 60 s).
 - **Windows (`maho-win`) and macOS (`maho-mac`):** each joins the same account through the relay (`ferryx-cli account login` device authorization) and runs its own isolated candidate daemon and GUI.
   - Windows: MahoRD types the launcher's 8.3 short path into the Run dialog.
   - macOS: the host helper writes a run-owned `F3Launch.app` into the profile and runs `open -n` on it. LaunchServices starts it in the logged-in Aqua session; an SSH child has no window server. Its executable `exec`s `bun native-remote-agent.mjs --launch-gui <spec>`, which checks the candidate hash and the isolated env, spawns the GUI and writes the exact-pid launch and exit receipts. No shell hotkey is needed.
-- **iPhone:** loads the relay-served UI in Safari, signs in to the same account through the emailed link, and uses the Home Screen web app for push.
+- **iPhone:** loads the candidate UI from `web-front.mjs` in Safari, signs in to the same account through the emailed link, and uses the Home Screen web app for push.
 
 All remote GUI input goes through MahoRD. SSH does setup, daemon-protocol reads, file reads, the serve endpoint and (macOS) opening the launcher bundle.
 

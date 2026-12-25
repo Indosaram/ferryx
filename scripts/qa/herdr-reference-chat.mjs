@@ -718,6 +718,7 @@ async function openChatPage(ctx, host, session, options) {
   const coarse = settings.coarse !== false;
   const apiBase = settings.apiBase || host.url;
   const entryUrl = settings.entryUrl || apiBase;
+  if (!ctx.candidateRaw.uiDist) throw blocked("ui-dist-missing", "the candidate names no built client (uiDist) to open");
   // A caller that paired its own device passes that bearer as deviceToken; other pages use the
   // host's provisioned credential.
   const token = settings.deviceToken || readCredentialToken(host);
