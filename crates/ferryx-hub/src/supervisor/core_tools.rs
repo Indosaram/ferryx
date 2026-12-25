@@ -12,7 +12,9 @@ use sha2::{Digest, Sha256};
 use super::fap_host::McpServer;
 use super::request::RequestFailure;
 use crate::supervisor::scope::ConversationScope;
-use crate::supervisor::work_call::{parse_work_call, WorkToolHandler, WorkToolRejection, WorkToolRequest};
+use crate::supervisor::work_call::{
+    parse_work_call, WorkToolHandler, WorkToolRejection, WorkToolRequest,
+};
 
 /// The environment variable a thread's credential travels in.
 pub const CREDENTIAL_ENV: &str = "FERRYX_CORE_CREDENTIAL";
@@ -100,8 +102,14 @@ pub static TOOLS: &[CoreTool] = &[
     tool!("supervisor_correct", "correct", true, ["goalId", "text"],
         {"goalId": text(), "text": text()},
         "Send the owner's follow-up to a goal that is still open."),
-    tool!("supervisor_list_sessions", "list_sessions", false, [], {},
-        "List every agent session."),
+    tool!(
+        "supervisor_list_sessions",
+        "list_sessions",
+        false,
+        [],
+        {},
+        "List every agent session."
+    ),
     tool!("supervisor_read_session", "read_session", false, ["sessionRef"],
         {"sessionRef": text(), "lines": integer()},
         "Read one session's screen."),
@@ -343,9 +351,7 @@ impl Registry {
     }
 
     fn begin_turn(&self, scope: &ConversationScope, turn: u64, grants: Grants) {
-        self.state()
-            .live
-            .insert(scope.key(), Live { turn, grants });
+        self.state().live.insert(scope.key(), Live { turn, grants });
     }
 
     fn end_turn(&self, turn: u64) {
@@ -420,8 +426,8 @@ mod tests {
 
     use super::*;
     use crate::mcp::{dispatch_core, OwnerRoute};
-    use crate::supervisor::work_router::{WorkScopeKind, WorkToolRouter};
     use crate::supervisor::work_call::WorkToolCall;
+    use crate::supervisor::work_router::{WorkScopeKind, WorkToolRouter};
 
     #[derive(Default)]
     struct Recording(Mutex<Vec<WorkToolRequest>>);
@@ -508,14 +514,20 @@ mod tests {
         let between = registry.dispatch(&status(&credential)).await;
         assert_eq!(between.expect_err("between turns").code, "UNAUTHORIZED");
         registry.begin_turn(&app(), 8, Grants::All);
-        registry.dispatch(&status(&credential)).await.expect("next turn");
+        registry
+            .dispatch(&status(&credential))
+            .await
+            .expect("next turn");
         let replaced = thread(&registry, &app(), 9);
         let other_hub = thread(&Registry::default(), &app(), 9);
         for stale in [credential.as_str(), other_hub.as_str(), ""] {
             let refused = registry.dispatch(&status(stale)).await;
             assert_eq!(refused.expect_err("refused").code, "UNAUTHORIZED");
         }
-        registry.dispatch(&status(&replaced)).await.expect("new thread");
+        registry
+            .dispatch(&status(&replaced))
+            .await
+            .expect("new thread");
         recording.0.lock().expect("lock").clear();
         let system = crate::supervisor::system_work::system_scope();
         let other_scope = thread(&registry, &system, 10);

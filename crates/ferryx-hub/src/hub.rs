@@ -614,7 +614,10 @@ mod tests {
 
     fn home_config() -> HubConfig {
         HubConfig {
-            messengers: crate::config::messenger_settings([("ownerSlackId", "UOWNER"), ("slackHomeChannel", "CHOME")]),
+            messengers: crate::config::messenger_settings([
+                ("ownerSlackId", "UOWNER"),
+                ("slackHomeChannel", "CHOME"),
+            ]),
             ..HubConfig::default()
         }
     }
@@ -674,7 +677,10 @@ mod tests {
             pool,
             std::time::Duration::ZERO,
             HubConfig {
-                messengers: crate::config::messenger_settings([("ownerSlackId", "UOWNER"), ("slackHomeChannel", " #C0C9XG5FP8W , COTHER ")]),
+                messengers: crate::config::messenger_settings([
+                    ("ownerSlackId", "UOWNER"),
+                    ("slackHomeChannel", " #C0C9XG5FP8W , COTHER "),
+                ]),
                 ..HubConfig::default()
             },
         );
@@ -693,7 +699,10 @@ mod tests {
             pool,
             std::time::Duration::ZERO,
             HubConfig {
-                messengers: crate::config::messenger_settings([("ownerSlackId", "UOWNER"), ("ownerDiscordId", "D123")]),
+                messengers: crate::config::messenger_settings([
+                    ("ownerSlackId", "UOWNER"),
+                    ("ownerDiscordId", "D123"),
+                ]),
                 home_platform: Some("discord".into()),
                 ..HubConfig::default()
             },
@@ -708,7 +717,10 @@ mod tests {
             crate::storage::memory().await.unwrap(),
             std::time::Duration::ZERO,
             HubConfig {
-                messengers: crate::config::messenger_settings([("ownerDiscordId", "D123"), ("discordHomeChannel", "C456")]),
+                messengers: crate::config::messenger_settings([
+                    ("ownerDiscordId", "D123"),
+                    ("discordHomeChannel", "C456"),
+                ]),
                 home_platform: Some("discord".into()),
                 ..HubConfig::default()
             },
@@ -726,7 +738,10 @@ mod tests {
             pool.clone(),
             std::time::Duration::ZERO,
             HubConfig {
-                messengers: crate::config::messenger_settings([("ownerSlackId", "UOWNER"), ("ownerTelegramId", "4242")]),
+                messengers: crate::config::messenger_settings([
+                    ("ownerSlackId", "UOWNER"),
+                    ("ownerTelegramId", "4242"),
+                ]),
                 home_platform: Some("telegram".into()),
                 ..HubConfig::default()
             },
@@ -783,7 +798,10 @@ mod tests {
             pool.clone(),
             std::time::Duration::ZERO,
             HubConfig {
-                messengers: crate::config::messenger_settings([("ownerSlackId", "UOWNER"), ("slackHomeChannel", "CHOME")]),
+                messengers: crate::config::messenger_settings([
+                    ("ownerSlackId", "UOWNER"),
+                    ("slackHomeChannel", "CHOME"),
+                ]),
                 ..HubConfig::default()
             },
         );

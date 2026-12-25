@@ -14,8 +14,8 @@ use tokio::time::timeout;
 
 use crate::inbox_prefilter::PrefilterRules;
 use crate::lanes::kibitzer::ModelTurn;
-use crate::supervisor::fake_core_host;
 use crate::owner_alert::{self, sweep_with, KAKAO_HOLD_MINUTES};
+use crate::supervisor::fake_core_host;
 use crate::supervisor::system_work::tests::{dm, owner_pool, queue_event};
 use crate::supervisor::system_work::SystemTurns;
 use crate::supervisor::RunState;
@@ -704,12 +704,14 @@ mod slack {
     use crate::chat::owner_turn::{Conversation, TEST_CONVERSATION};
     use crate::chat::slack::with_test_api;
     use crate::chat::slack_supervisor::route;
-    use crate::chat::work_tools::ChatWorkTools;
     use crate::chat::slack_turn::{admit, handle, known_thread, AllowBots, SlackTurnConfig};
     use crate::chat::slack_web::mock::{serve_scripted, Calls};
-    use crate::supervisor::scope::ConversationScope;
-    use crate::supervisor::work_call::{WorkToolCall, WorkToolHandler, WorkToolRequest, WorkerPreference};
+    use crate::chat::work_tools::ChatWorkTools;
     use crate::supervisor::admission::SUPERVISOR_GOAL_LIVE;
+    use crate::supervisor::scope::ConversationScope;
+    use crate::supervisor::work_call::{
+        WorkToolCall, WorkToolHandler, WorkToolRequest, WorkerPreference,
+    };
     use crate::supervisor::{bind_project_host, create_project, ensure_identity};
 
     pub(super) fn config() -> SlackTurnConfig {

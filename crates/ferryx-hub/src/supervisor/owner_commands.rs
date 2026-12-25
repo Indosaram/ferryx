@@ -66,15 +66,14 @@ enum Command {
 }
 
 fn parse(text: &str) -> Option<Command> {
-    let line = text
-        .trim()
-        .trim_end_matches(['.', '!', '?'])
-        .to_lowercase();
+    let line = text.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
     match line.as_str() {
         "stop everything" | "stop all" | "모두 멈춰" | "전부 멈춰" | "다 멈춰" => {
             return Some(Command::Stop)
         }
-        "resume" | "resume everything" | "다시 시작" | "재개" => return Some(Command::Resume),
+        "resume" | "resume everything" | "다시 시작" | "재개" => {
+            return Some(Command::Resume)
+        }
         "status" | "상태" => return Some(Command::Status),
         "rules" | "autonomy rules" | "규칙 목록" => return Some(Command::Rules),
         _ => {}
@@ -170,8 +169,7 @@ pub async fn stop_all(pool: &SqlitePool) -> Result<Stopped> {
     .await?;
     let mut outcome = Stopped::default();
     // A bot turn already under way is work too.
-    outcome.stopped +=
-        crate::chat::turns::stop_all(crate::chat::turns::current_key().as_deref());
+    outcome.stopped += crate::chat::turns::stop_all(crate::chat::turns::current_key().as_deref());
     if let Some(core) = super::core_agent::installed() {
         outcome.failed.extend(core.stop_running_turns().await);
     }
@@ -380,7 +378,9 @@ pub async fn is_immediate(pool: &SqlitePool, text: &str) -> bool {
         // An unreadable stop state leaves "resume" to [`handle`], which reports the failure.
         Some(Command::Resume) => {
             is_stopped(pool).await.unwrap_or(true)
-                || crate::spend_guard::harness_fenced(pool).await.unwrap_or(true)
+                || crate::spend_guard::harness_fenced(pool)
+                    .await
+                    .unwrap_or(true)
         }
         Some(_) => true,
     }
@@ -451,7 +451,10 @@ mod tests {
     #[tokio::test]
     async fn stop_blocks_starts_and_stops_running_runs_until_resume() {
         let pool = crate::storage::memory().await.unwrap();
-        sqlx::query("PRAGMA foreign_keys = OFF").execute(&pool).await.unwrap();
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&pool)
+            .await
+            .unwrap();
         for (run, state) in [("r1", "running"), ("r2", "queued")] {
             sqlx::query(
                 "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, state, created_at)
@@ -476,12 +479,21 @@ mod tests {
         assert!(handle(&pool, "resume").await.is_none());
         assert!(handle(&pool, "stop everything").await.is_some());
         assert!(is_stopped(&pool).await.unwrap());
-        assert!(usage_limits::may_start(&pool, "r2").await.unwrap().is_some());
+        assert!(usage_limits::may_start(&pool, "r2")
+            .await
+            .unwrap()
+            .is_some());
         assert!(*cancelled.borrow());
         assert!(crate::control::is_paused(&pool).await.unwrap());
         let now = chrono::Utc::now();
-        assert!(crate::schedule::claim_due(&pool, now, 1).await.unwrap().is_empty());
-        assert!(!crate::schedule::next_wait(&pool, now).await.unwrap().is_zero());
+        assert!(crate::schedule::claim_due(&pool, now, 1)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(!crate::schedule::next_wait(&pool, now)
+            .await
+            .unwrap()
+            .is_zero());
         let states: Vec<String> =
             sqlx::query_scalar("SELECT state FROM supervisor_goal_runs ORDER BY run_id")
                 .fetch_all(&pool)
@@ -493,7 +505,10 @@ mod tests {
         assert_eq!(usage_limits::may_start(&pool, "r2").await.unwrap(), None);
         assert!(!crate::control::is_paused(&pool).await.unwrap());
         assert_eq!(
-            crate::schedule::claim_due(&pool, chrono::Utc::now(), 1).await.unwrap().len(),
+            crate::schedule::claim_due(&pool, chrono::Utc::now(), 1)
+                .await
+                .unwrap()
+                .len(),
             1
         );
     }

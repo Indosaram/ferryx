@@ -150,22 +150,15 @@ impl ChannelAdapter for MemoryAdapter {
             .and_then(|id| id.checked_sub(1));
         with_room(|room| -> Delivery<bool> {
             let slot = index.and_then(|index| room.posted.get_mut(index));
-            let slot = slot.ok_or_else(|| {
-                DeliveryError::Permanent(HubError::message("no such message"))
-            })?;
+            let slot =
+                slot.ok_or_else(|| DeliveryError::Permanent(HubError::message("no such message")))?;
             *slot = text.to_owned();
             Ok(true)
         })
         .unwrap_or(Ok(false))
     }
 
-    async fn upload(
-        &self,
-        _: &str,
-        _: Option<&str>,
-        name: &str,
-        bytes: Vec<u8>,
-    ) -> Delivery<bool> {
+    async fn upload(&self, _: &str, _: Option<&str>, name: &str, bytes: Vec<u8>) -> Delivery<bool> {
         Ok(with_room(|room| room.files.push((name.to_owned(), bytes))).is_some())
     }
 

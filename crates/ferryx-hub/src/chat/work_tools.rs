@@ -9,7 +9,9 @@ use sqlx::SqlitePool;
 use super::adapter::{ScopeOwner, ADAPTERS};
 use crate::supervisor::app_work::{AppWorkTools, OwnerChannel};
 use crate::supervisor::session_tools::SessionTools;
-use crate::supervisor::work_call::{WorkToolCall, WorkToolHandler, WorkToolRejection, WorkToolRequest};
+use crate::supervisor::work_call::{
+    WorkToolCall, WorkToolHandler, WorkToolRejection, WorkToolRequest,
+};
 
 /// What a forwarded (quoted) turn may call: reading and status. Starting work, answering a
 /// prompt, typing into or stopping a session are the owner's own decisions.

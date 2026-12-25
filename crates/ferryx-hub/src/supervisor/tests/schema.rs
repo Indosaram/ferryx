@@ -3774,7 +3774,11 @@ async fn open_channel_providers_keep_every_row_and_need_no_list_for_a_new_messen
     crate::storage::migrate(pool).await.unwrap();
 
     for (table, key) in REBUILT_0074 {
-        assert_eq!(rebuilt_ids(pool, table, key).await, ids_before[table], "{table}");
+        assert_eq!(
+            rebuilt_ids(pool, table, key).await,
+            ids_before[table],
+            "{table}"
+        );
     }
     let counts_after = row_counts(pool).await;
     for (table, rows) in &counts_before {

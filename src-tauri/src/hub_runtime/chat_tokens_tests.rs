@@ -348,7 +348,10 @@ async fn a_token_another_bot_uses_is_refused_naming_it_and_a_different_one_is_ac
         &[(BOT, "xoxb-shared-secret"), (TG, "1:work")],
     );
     work.round().await;
-    let refused = work.gate.withheld(ferryx_hub::chat::slack::PLATFORM).expect("slack refused");
+    let refused = work
+        .gate
+        .withheld(ferryx_hub::chat::slack::PLATFORM)
+        .expect("slack refused");
     assert_eq!(refused.code, "CHAT_TOKEN_IN_USE");
     assert!(refused.message.contains("(default)"), "{}", refused.message);
     assert!(!refused.message.contains("xoxb-shared-secret"));
@@ -519,7 +522,15 @@ async fn a_rejected_token_is_claimed_and_a_waiting_send_goes_on() {
     work.set(&[(BOT, "xoxb-added")]);
     let held = || work.read("slack", "xoxb-added").is_none();
     let read = |name: &str| (work.check().lookup)(name);
-    let waited = settle_with(&work.gate, ferryx_hub::chat::slack::PLATFORM, read, held, &work.bot, BOUND).await;
+    let waited = settle_with(
+        &work.gate,
+        ferryx_hub::chat::slack::PLATFORM,
+        read,
+        held,
+        &work.bot,
+        BOUND,
+    )
+    .await;
     assert_eq!(waited, None);
     following.abort();
 }
@@ -557,7 +568,14 @@ async fn a_send_and_a_hub_start_report_the_refusal() {
     work.set(&[(BOT, "xoxb-replacement")]);
     let held = || work.read("slack", "xoxb-replacement").is_none();
     let (waited, ()) = tokio::join!(
-        settle_with(&work.gate, ferryx_hub::chat::slack::PLATFORM, read, held, &work.bot, BOUND),
+        settle_with(
+            &work.gate,
+            ferryx_hub::chat::slack::PLATFORM,
+            read,
+            held,
+            &work.bot,
+            BOUND
+        ),
         work.round()
     );
     assert_eq!(waited, None);
@@ -728,7 +746,10 @@ async fn a_token_an_older_relay_left_unchecked_is_not_confirmed_without_an_answe
     round(&check, &default.gate, &upgraded.machine(HOLDER)).await;
     let claims = chat_gate::load_claims(&default.bot_home());
     assert!(!claims.unchecked);
-    assert!(claims.tokens.iter().all(|t| t.platform == ferryx_hub::chat::slack::PLATFORM));
+    assert!(claims
+        .tokens
+        .iter()
+        .all(|t| t.platform == ferryx_hub::chat::slack::PLATFORM));
     assert_eq!(default.refusal("telegram"), Some("CHAT_TOKEN_UNCONFIRMED"));
     assert!(default.read("slack", "xoxb-shared-secret").is_some());
 }
@@ -740,7 +761,10 @@ async fn claims_that_cannot_be_locked_say_why_the_token_is_withheld() {
     // A file where the bot's home should be, so there is nowhere to lock.
     std::fs::write(default.home.path().join(".ferryx"), "").unwrap();
     default.round().await;
-    let withheld = default.gate.withheld(ferryx_hub::chat::slack::PLATFORM).expect("a reason");
+    let withheld = default
+        .gate
+        .withheld(ferryx_hub::chat::slack::PLATFORM)
+        .expect("a reason");
     assert_eq!(withheld.code, "CHAT_TOKEN_UNCONFIRMED");
     assert!(withheld.message.contains("locked"), "{}", withheld.message);
 }

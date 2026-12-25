@@ -1,8 +1,8 @@
 use super::*;
 use crate::chat::owner_reply::finish_reply;
 use crate::chat::owner_turn::{Ended, Exchange, Failure, Reply};
-use crate::supervisor::app_work::{AppTurnGuard, OwnerChannel, TurnOrigin};
 use crate::chat::slack_turn::{reply_session, say};
+use crate::supervisor::app_work::{AppTurnGuard, OwnerChannel, TurnOrigin};
 use crate::supervisor::obligations::{self, OpenRequest, OwnerRequest, Resume, TurnEnd};
 
 /// Swaps the read receipt of the owner's message for how its turn ended.
@@ -61,7 +61,14 @@ pub async fn try_handle(
     )
     .await
     {
-        answer_command(pool, admitted, &routed.source_message_id, &owner_text, &reply).await;
+        answer_command(
+            pool,
+            admitted,
+            &routed.source_message_id,
+            &owner_text,
+            &reply,
+        )
+        .await;
         return Some(reply);
     }
     let storage_key = admitted.key.storage_key();
@@ -545,11 +552,7 @@ async fn dashboard_turn(
     request_id: &str,
     text: &str,
 ) -> Result<Reply, Failure> {
-    let guard = AppTurnGuard::begin(
-        conversation.runtime().turns(),
-        request_id,
-        text,
-    );
+    let guard = AppTurnGuard::begin(conversation.runtime().turns(), request_id, text);
     let cause = crate::usage::CallCause::new("owner_message:dashboard")
         .events([format!("dashboard:{storage_key}")]);
     // The owner typed this in the dashboard: it closes the record items it names.

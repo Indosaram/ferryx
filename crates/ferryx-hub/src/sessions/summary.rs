@@ -324,9 +324,8 @@ impl Summarizer {
     /// The hub's backend: a fresh core judgment per call (no thread), reading transcripts through
     /// the agent control. Unit tests get no model, so nothing can reach a provider.
     pub fn production(control: Arc<dyn AgentControl>) -> Self {
-        let model = (!cfg!(test)).then(|| {
-            Arc::new(crate::supervisor::core_model::InstalledModel) as Arc<dyn ModelTurn>
-        });
+        let model = (!cfg!(test))
+            .then(|| Arc::new(crate::supervisor::core_model::InstalledModel) as Arc<dyn ModelTurn>);
         Self::new(model, Arc::new(ControlTranscript(control)))
     }
 

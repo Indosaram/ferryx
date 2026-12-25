@@ -17,7 +17,11 @@ pub(crate) fn credential() -> Option<String> {
 
 pub fn run_core_tools_cli(args: &[String]) -> i32 {
     let Some(credential) = credential() else {
-        return fail("UNAUTHORIZED", "no core turn credential in this environment", 1);
+        return fail(
+            "UNAUTHORIZED",
+            "no core turn credential in this environment",
+            1,
+        );
     };
     let words: Vec<&str> = args.iter().skip(2).map(String::as_str).collect();
     let (tool, arguments) = match words.as_slice() {

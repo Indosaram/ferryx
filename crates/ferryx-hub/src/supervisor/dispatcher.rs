@@ -58,11 +58,11 @@ use tokio::sync::{mpsc, oneshot, Notify};
 use super::admission::goal_grant;
 use super::fence_gate::{FenceGate, SUPERVISOR_FENCE_PENDING};
 use super::lane_admission::{AdmissionLimits, ResourceProbe};
-use super::run_queue::{RunAdmission, RunQueue, RUN_QUEUED};
 use super::receipts::{
     record_pty_settle, watch_paired_settle, IdleLedger, PtySettle, PtyWorker, SettleReport,
     SettleWatch, WorkerTransport,
 };
+use super::run_queue::{RunAdmission, RunQueue, RUN_QUEUED};
 use super::{
     attach_session, claim_dispatch, confirm_claim_before_transmit, execution_binding_of, goal_of,
     hold_live_run, identity_of, ready_dispatches, reconcile_claims_after_restart, record_receipt,
@@ -209,20 +209,25 @@ struct ClaimedSend {
 
 /// Runs `futures` in this task, at most `limit` at a time, and returns their outputs as they
 /// finish.
-async fn join_bounded<F: std::future::Future + Unpin>(futures: Vec<F>, limit: usize) -> Vec<F::Output> {
+async fn join_bounded<F: std::future::Future + Unpin>(
+    futures: Vec<F>,
+    limit: usize,
+) -> Vec<F::Output> {
     let mut waiting = futures.into_iter();
     let mut live: Vec<F> = Vec::with_capacity(limit);
     let mut done = Vec::new();
     std::future::poll_fn(|cx| loop {
         live.extend(waiting.by_ref().take(limit - live.len()));
         let before = done.len();
-        live.retain_mut(|future| match std::future::Future::poll(std::pin::Pin::new(future), cx) {
-            std::task::Poll::Ready(output) => {
-                done.push(output);
-                false
-            }
-            std::task::Poll::Pending => true,
-        });
+        live.retain_mut(
+            |future| match std::future::Future::poll(std::pin::Pin::new(future), cx) {
+                std::task::Poll::Ready(output) => {
+                    done.push(output);
+                    false
+                }
+                std::task::Poll::Pending => true,
+            },
+        );
         if done.len() == before {
             return if live.is_empty() {
                 std::task::Poll::Ready(())
@@ -854,7 +859,9 @@ impl Dispatcher {
                 Ok(Admission::Done(result)) => Some(result),
                 Ok(Admission::Send(send)) => {
                     let index = results.len();
-                    sends.push(Box::pin(async move { (index, self.send_claimed(*send).await) }));
+                    sends.push(Box::pin(
+                        async move { (index, self.send_claimed(*send).await) },
+                    ));
                     None
                 }
                 Err(error) => {
@@ -887,7 +894,10 @@ impl Dispatcher {
         // either releases the claim (hold) or clears the transmit that follows it. An error
         // can only happen while nothing was sent, so it holds the goal and releases the claim
         // instead of leaving it `claimed` until the next restart.
-        let result = match self.run_claimed(&goal, &binding, &claimed, unreported).await {
+        let result = match self
+            .run_claimed(&goal, &binding, &claimed, unreported)
+            .await
+        {
             Ok(result) => Ok(result),
             Err(error) => {
                 tracing::warn!(%error, request_id, "supervisor dispatch failed after its claim; holding the goal");
@@ -1288,9 +1298,7 @@ impl Dispatcher {
         if binding.kind == ExecutionKind::Mhc {
             return Ok(Some((
                 RunState::Degraded,
-                format!(
-                    "{MHC_WORKER_UNAVAILABLE}: no transport serves a native worker session"
-                ),
+                format!("{MHC_WORKER_UNAVAILABLE}: no transport serves a native worker session"),
             )));
         }
         let owner = identity_of(&self.pool, &goal.owner_principal).await?;
@@ -2167,14 +2175,9 @@ pub(super) async fn record_dispatch_turn(pool: &SqlitePool, lane_key: &str, sent
     let Some(origin) = crate::goals::turns::origin_for_request_id(Some(&sent.request_id)) else {
         return;
     };
-    if let Err(error) = crate::goals::turns::record_turn(
-        pool,
-        lane_key,
-        origin,
-        Some(&sent.instruction),
-        None,
-    )
-    .await
+    if let Err(error) =
+        crate::goals::turns::record_turn(pool, lane_key, origin, Some(&sent.instruction), None)
+            .await
     {
         tracing::warn!(%error, request_id = %sent.request_id, "the dispatch turn was not recorded");
     }

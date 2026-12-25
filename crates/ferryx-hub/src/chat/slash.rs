@@ -304,7 +304,8 @@ async fn steer(
         };
         // Only the owner steers his own turn: guidance from anybody else would act with his rights.
         let running = super::turns::thread(&target).filter(|(_, owners)| owner || !owners);
-        if let (Some((thread, _)), Some(core)) = (running, crate::supervisor::core_agent::installed())
+        if let (Some((thread, _)), Some(core)) =
+            (running, crate::supervisor::core_agent::installed())
         {
             match core.host().steer(&thread, &prompt).await {
                 Ok(()) => {
@@ -491,8 +492,7 @@ async fn thread(
                 dm: false,
                 bot_user: String::new(),
             };
-            let owner =
-                super::slack_turn::is_owner(&config, env.pool, &invocation.user_id).await;
+            let owner = super::slack_turn::is_owner(&config, env.pool, &invocation.user_id).await;
             start_turn(config, env.pool.clone(), admitted, owner);
         }
         Ok(SlashReply::public(format!("🧵 Created thread {link}.")))

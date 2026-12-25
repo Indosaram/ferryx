@@ -21,7 +21,8 @@ pub const HUB_FEATURE_NOT_COMPILED: &str = "HUB_FEATURE_NOT_COMPILED";
 
 const LOCAL_FLEET_LABEL: &str = "This computer";
 
-static PANEL_EVENTS: LazyLock<broadcast::Sender<Value>> = LazyLock::new(|| broadcast::channel(64).0);
+static PANEL_EVENTS: LazyLock<broadcast::Sender<Value>> =
+    LazyLock::new(|| broadcast::channel(64).0);
 
 fn unix_ms() -> i64 {
     std::time::SystemTime::now()

@@ -74,7 +74,8 @@ pub(super) async fn snapshot_telegram(
         running: false,
         config,
     };
-    let health = match ferryx_hub::chat::adapter::adapter_for(ferryx_hub::chat::telegram::PLATFORM) {
+    let health = match ferryx_hub::chat::adapter::adapter_for(ferryx_hub::chat::telegram::PLATFORM)
+    {
         Some(adapter) => adapter.health(&probe).await,
         None => return Value::Null,
     };

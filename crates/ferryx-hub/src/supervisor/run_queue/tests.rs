@@ -54,7 +54,12 @@ impl AgentHost for FakeHost {
         let _ = self.calls.send(format!("steer {text}"));
         Ok(())
     }
-    async fn answer(&self, _thread: &str, _request_id: &str, answer: Value) -> crate::error::Result<()> {
+    async fn answer(
+        &self,
+        _thread: &str,
+        _request_id: &str,
+        answer: Value,
+    ) -> crate::error::Result<()> {
         let _ = self.calls.send(format!("answer {answer}"));
         Ok(())
     }
@@ -80,9 +85,16 @@ struct Fixture {
 
 async fn fixture() -> Fixture {
     let pool = crate::storage::memory().await.unwrap();
-    provision_owner(&pool, OWNER, "qa-supervisor", "qa:qa-supervisor", LOCAL_HOST_ID, "/work/qa/.git")
-        .await
-        .unwrap();
+    provision_owner(
+        &pool,
+        OWNER,
+        "qa-supervisor",
+        "qa:qa-supervisor",
+        LOCAL_HOST_ID,
+        "/work/qa/.git",
+    )
+    .await
+    .unwrap();
     let (run_tx, runs) = mpsc::unbounded_channel();
     let (ended_tx, ended) = mpsc::unbounded_channel();
     let (call_tx, calls) = mpsc::unbounded_channel();
@@ -239,10 +251,12 @@ async fn run_states(pool: &SqlitePool, goal: &str) -> Vec<(String, String)> {
 #[tokio::test]
 async fn a_full_harness_queues_the_goal_until_a_run_ends() {
     let mut f = fixture().await;
-    sqlx::query("INSERT INTO supervisor_harness_limits(harness_id, max_running) VALUES('alpha', 1)")
-        .execute(&f.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO supervisor_harness_limits(harness_id, max_running) VALUES('alpha', 1)",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
     admit(&f.pool, "m-1").await;
     admit(&f.pool, "m-2").await;
     let results = f.dispatcher.drain().await;
@@ -264,9 +278,19 @@ async fn a_full_harness_queues_the_goal_until_a_run_ends() {
     assert!(waiting.1.is_some());
 
     let (_, events) = next(&mut f.runs).await;
-    end(&events, "thread-1", RunEnd::Succeeded { response: "done".into() }).await;
+    end(
+        &events,
+        "thread-1",
+        RunEnd::Succeeded {
+            response: "done".into(),
+        },
+    )
+    .await;
     let first = next(&mut f.ended).await;
-    assert_eq!(run_states(&f.pool, &first).await, [("alpha".into(), "succeeded".into())]);
+    assert_eq!(
+        run_states(&f.pool, &first).await,
+        [("alpha".into(), "succeeded".into())]
+    );
 
     let results = f.dispatcher.drain().await;
     assert!(
@@ -274,7 +298,10 @@ async fn a_full_harness_queues_the_goal_until_a_run_ends() {
         "{results:?}"
     );
     next(&mut f.runs).await;
-    assert_eq!(run_states(&f.pool, &waiting.0).await, [("alpha".into(), "running".into())]);
+    assert_eq!(
+        run_states(&f.pool, &waiting.0).await,
+        [("alpha".into(), "running".into())]
+    );
 }
 
 #[tokio::test]
@@ -324,7 +351,10 @@ async fn a_restart_stops_the_live_run_before_queueing_the_goal_again() {
     f.queue.recover().await.unwrap();
 
     assert_eq!(*f.host.stopped.lock().unwrap(), ["thread-1"]);
-    assert_eq!(run_states(&f.pool, &goal).await, [("alpha".into(), "stopped".into())]);
+    assert_eq!(
+        run_states(&f.pool, &goal).await,
+        [("alpha".into(), "stopped".into())]
+    );
     let queued = goal_of(&f.pool, &goal).await.unwrap().unwrap();
     assert_eq!(queued.run_state, RunState::Ready);
 }
@@ -348,7 +378,9 @@ async fn a_run_reports_as_itself_and_its_usage_and_response_are_kept() {
     }
     let response = "result.txt written".to_owned();
     events
-        .send(RunEvent::Ended(RunEnd::Succeeded { response: response.clone() }))
+        .send(RunEvent::Ended(RunEnd::Succeeded {
+            response: response.clone(),
+        }))
         .await
         .unwrap();
     next(&mut f.ended).await;
@@ -357,7 +389,10 @@ async fn a_run_reports_as_itself_and_its_usage_and_response_are_kept() {
         .await
         .unwrap();
     assert_eq!(used, 13);
-    assert_eq!(final_response(&f.pool, &goal).await.unwrap(), Some(response));
+    assert_eq!(
+        final_response(&f.pool, &goal).await.unwrap(),
+        Some(response)
+    );
 
     admit(&f.pool, "m-2").await;
     let results = f.dispatcher.drain().await;
@@ -420,7 +455,9 @@ async fn a_correction_is_steered_into_a_run_that_can_take_it() {
     correct(&f, &goal).await;
     assert_eq!(next(&mut f.calls).await, "steer Write STEADY instead.");
     events
-        .send(RunEvent::Ended(RunEnd::Succeeded { response: "done".into() }))
+        .send(RunEvent::Ended(RunEnd::Succeeded {
+            response: "done".into(),
+        }))
         .await
         .unwrap();
     next(&mut f.ended).await;
@@ -461,7 +498,11 @@ impl crate::agent_control::TaskLauncher for PairedLauncher {
         &self,
         _cwd: &str,
     ) -> crate::error::Result<crate::agent_control::LaunchedAgent> {
-        let session = if self.0.wait().await.is_leader() { "pane-a" } else { "pane-b" };
+        let session = if self.0.wait().await.is_leader() {
+            "pane-a"
+        } else {
+            "pane-b"
+        };
         Ok(crate::agent_control::LaunchedAgent {
             agent: "fixed".into(),
             session_id: session.into(),
@@ -491,10 +532,12 @@ async fn pane_launches_start_side_by_side() {
 #[tokio::test]
 async fn a_review_run_takes_a_slot_but_is_never_recovered() {
     let f = fixture().await;
-    sqlx::query("INSERT INTO supervisor_harness_limits(harness_id, max_running) VALUES('alpha', 1)")
-        .execute(&f.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO supervisor_harness_limits(harness_id, max_running) VALUES('alpha', 1)",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
     let goal = admit(&f.pool, "m-1").await;
     sqlx::query(
         "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, fap_thread, state, created_at)
@@ -532,7 +575,10 @@ async fn stopping_everything_never_treats_a_run_thread_as_a_pane() {
 fn write_scopes_overlap_by_path_prefix() {
     let scope = |entries: &[&str]| entries.iter().map(|e| (*e).to_owned()).collect::<Vec<_>>();
     assert!(scopes_overlap(&scope(&["src/"]), &scope(&["./src/a.rs"])));
-    assert!(scopes_overlap(&scope(&["ui/src/**"]), &scope(&["ui\\src\\lib"])));
+    assert!(scopes_overlap(
+        &scope(&["ui/src/**"]),
+        &scope(&["ui\\src\\lib"])
+    ));
     assert!(scopes_overlap(&scope(&["."]), &scope(&["docs"])));
     assert!(!scopes_overlap(&scope(&["src/a"]), &scope(&["src/ab"])));
     assert!(!scopes_overlap(&scope(&[]), &scope(&["src"])));

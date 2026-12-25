@@ -44,7 +44,10 @@ pub enum Intake {
     /// The owner's message for a turn. `prompt` is what the engine reads; a forward is quoted
     /// and not `owner_authored`. The message is taken but not yet kept: the caller calls
     /// [`keep`] once its request is durable or it is answered.
-    Turn { prompt: String, owner_authored: bool },
+    Turn {
+        prompt: String,
+        owner_authored: bool,
+    },
 }
 
 pub async fn intake(

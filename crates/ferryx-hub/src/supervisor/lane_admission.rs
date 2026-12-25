@@ -258,10 +258,7 @@ mod tests {
         };
         let detail = admit(&limits, &both, "/repo").unwrap_err();
         assert!(detail.starts_with(LANE_RESOURCES_LOW), "{detail}");
-        assert!(
-            detail.contains("also unread: free memory"),
-            "{detail}"
-        );
+        assert!(detail.contains("also unread: free memory"), "{detail}");
     }
 
     #[test]

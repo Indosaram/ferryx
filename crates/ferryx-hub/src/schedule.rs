@@ -2359,7 +2359,8 @@ pub async fn finish_run(
     let now = Utc::now();
     // A run that a stop, a limit or a fence kept from starting is skipped, not failed: it never
     // counts toward the breaker.
-    if let Some(why) = error.filter(|error| error.starts_with(crate::supervisor::restricted::JOB_HELD))
+    if let Some(why) =
+        error.filter(|error| error.starts_with(crate::supervisor::restricted::JOB_HELD))
     {
         crate::spend_guard::tell_job_held(pool, job_id, why).await?;
         settle_busy_skipped_run(pool, job_id, run_id, why, now).await?;
@@ -2414,7 +2415,9 @@ pub async fn finish_run(
             let err = error.unwrap_or("cron run failed").to_owned();
             let lower = err.to_lowercase();
             obj.insert("last_error".to_owned(), Value::String(err.clone()));
-            if lower.contains("deliver") || ADAPTERS.iter().any(|adapter| lower.contains(adapter.id())) {
+            if lower.contains("deliver")
+                || ADAPTERS.iter().any(|adapter| lower.contains(adapter.id()))
+            {
                 obj.insert("last_delivery_error".to_owned(), Value::String(err));
             } else {
                 obj.insert("last_delivery_error".to_owned(), Value::Null);
@@ -3522,14 +3525,12 @@ fn deliver_wants_home(payload: &Value) -> bool {
             .collect(),
         _ => return false,
     };
-    parts
-        .iter()
-        .any(|part| {
-            matches!(*part, "origin" | "all")
-                || ADAPTERS
-                    .iter()
-                    .any(|adapter| adapter.id() == *part && adapter.has_home_channel())
-        })
+    parts.iter().any(|part| {
+        matches!(*part, "origin" | "all")
+            || ADAPTERS
+                .iter()
+                .any(|adapter| adapter.id() == *part && adapter.has_home_channel())
+    })
 }
 
 /// Concrete `deliver` targets, then the stored delivery column, then the home channel copied at

@@ -427,15 +427,16 @@ pub async fn record_pass(
     report: &ImportReport,
     extra: serde_json::Value,
 ) -> Result<serde_json::Value, SupervisorError> {
-    let (calls, input, output, total): (i64, Option<i64>, Option<i64>, Option<i64>) = sqlx::query_as(
-        "SELECT COUNT(*), SUM(input_tokens), SUM(output_tokens), SUM(total_tokens)
+    let (calls, input, output, total): (i64, Option<i64>, Option<i64>, Option<i64>) =
+        sqlx::query_as(
+            "SELECT COUNT(*), SUM(input_tokens), SUM(output_tokens), SUM(total_tokens)
            FROM supervisor_model_calls
           WHERE cause = ? AND julianday(created_at) >= julianday(?)",
-    )
-    .bind(cause)
-    .bind(started_at)
-    .fetch_one(pool)
-    .await?;
+        )
+        .bind(cause)
+        .bind(started_at)
+        .fetch_one(pool)
+        .await?;
     let mut value = serde_json::json!({
         "startedAt": started_at,
         "finishedAt": now_rfc3339(),

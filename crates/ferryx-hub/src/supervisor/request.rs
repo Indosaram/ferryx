@@ -43,8 +43,8 @@ use super::{
 use crate::agent_control::{AgentControl, AgentOp, LOCAL_HOST_ID};
 use crate::goals::contract::{self, RequirementSpec};
 use crate::goals::types::GoalMode;
-use crate::supervisor::memory::OwnerMemory;
 use crate::storage::WriteTx;
+use crate::supervisor::memory::OwnerMemory;
 
 pub use super::memory::MEMORY_UNAVAILABLE;
 /// `state_detail` prefix of an owner pause.
@@ -933,10 +933,10 @@ async fn goal_action(
             // the parts too.
             let mut parts = Vec::new();
             for part in plan_parts::open_parts(pool, goal_id).await? {
-                if part.run_state == RunState::AwaitingOwner && part.state_detail == goal.state_detail
+                if part.run_state == RunState::AwaitingOwner
+                    && part.state_detail == goal.state_detail
                 {
-                    let approved =
-                        approve(pool, &context.runtime, &part, part.revision, by).await;
+                    let approved = approve(pool, &context.runtime, &part, part.revision, by).await;
                     parts.push(part_result(&part.goal_id, approved.map(drop)));
                 }
             }

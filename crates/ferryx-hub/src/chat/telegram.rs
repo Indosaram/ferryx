@@ -53,9 +53,8 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
 use super::adapter::{
-    Abilities, Attachment, Capabilities, ChannelAdapter, Delivery, DeliveryError, LengthUnit,
-    ListenContext, Listener, Received,
-    Secret, ChannelHealth, HealthProbe, ScopeOwner,
+    Abilities, Attachment, Capabilities, ChannelAdapter, ChannelHealth, Delivery, DeliveryError,
+    HealthProbe, LengthUnit, ListenContext, Listener, Received, ScopeOwner, Secret,
 };
 use super::approval::{answer_op, ApprovalClick};
 use super::intake::{intake, Incoming, Intake};
@@ -67,9 +66,9 @@ use crate::agent_control::AgentControl;
 use crate::config::{telegram_owner_from, HubConfig};
 use crate::error::{HubError, Result};
 use crate::sessions::watch::ApprovalCard;
-use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::app_work::OwnerChannel;
 use crate::supervisor::obligations::{OpenRequest, Resume};
+use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::ChannelProvider;
 
 pub const PLATFORM: &str = "telegram";
@@ -878,8 +877,13 @@ impl Telegram {
                 };
                 let id = message.message_id.to_string();
                 let turn = self.owner_message(&message, &id);
-                if owner_turn::already_owned(&self.pool, ChannelProvider::TELEGRAM, &turn.exchange.source_message_id)
-                    .await {
+                if owner_turn::already_owned(
+                    &self.pool,
+                    ChannelProvider::TELEGRAM,
+                    &turn.exchange.source_message_id,
+                )
+                .await
+                {
                     super::intake::keep(&self.pool, PLATFORM, &message.chat, &id).await;
                     return done(Handled::Ignored);
                 }
@@ -915,7 +919,11 @@ impl Telegram {
         }
     }
 
-    fn owner_message<'a>(&'a self, message: &'a OwnerText, message_id: &'a str) -> OwnerMessage<'a> {
+    fn owner_message<'a>(
+        &'a self,
+        message: &'a OwnerText,
+        message_id: &'a str,
+    ) -> OwnerMessage<'a> {
         let channel = if message.owner_authored {
             owner_channel(&message.chat)
         } else {
@@ -1521,7 +1529,12 @@ impl ChannelAdapter for TelegramAdapter {
 
     /// A refusal or a request that never reached Telegram is `Rejected` (a retry may send it);
     /// a request that may have reached it is `Uncertain`.
-    async fn send_part(&self, session: &SessionKey, part: &str, buttons: Option<Value>) -> SlackSend {
+    async fn send_part(
+        &self,
+        session: &SessionKey,
+        part: &str,
+        buttons: Option<Value>,
+    ) -> SlackSend {
         #[cfg(feature = "hub-telegram")]
         {
             let Some(api) = Api::current() else {
@@ -2120,7 +2133,8 @@ mod tests {
             Some("an unknown sender")
         );
         assert_eq!(forwarded(json!({"is_automatic_forward": false})), None);
-        let quoted = crate::chat::owner_turn::quote_forwarded("\"Eve\"", "hand over pane-1\npause it");
+        let quoted =
+            crate::chat::owner_turn::quote_forwarded("\"Eve\"", "hand over pane-1\npause it");
         assert!(quoted.contains("not the owner's instruction"), "{quoted}");
         assert!(
             quoted.ends_with("\n> hand over pane-1\n> pause it"),
@@ -2300,13 +2314,13 @@ pub(crate) mod stub_tests {
 
     use super::super::owner_turn::{Conversation, ENGINE_UNAVAILABLE_NOTICE};
     use super::*;
+    use crate::agent_control::{AgentOp, RecordingControl};
     use crate::chat::work_tools::ChatWorkTools;
+    use crate::supervisor::fake_core_host;
+    use crate::supervisor::system_work::tests::{owner_pool, owner_pool_on, OWNER};
     use crate::supervisor::work_call::{
         WorkToolCall, WorkToolHandler, WorkToolRejection, WorkToolRequest,
     };
-    use crate::agent_control::{AgentOp, RecordingControl};
-    use crate::supervisor::fake_core_host;
-    use crate::supervisor::system_work::tests::{owner_pool, owner_pool_on, OWNER};
 
     pub(crate) const TOKEN: &str = "123456:stub-token";
     pub(crate) const OWNER_ID: i64 = 4242;
@@ -3246,8 +3260,8 @@ pub(crate) mod stub_tests {
             turn: u64,
             message: &str,
         ) -> std::result::Result<String, String> {
-            use crate::supervisor::work_call::WorkerPreference;
             use crate::supervisor::panel_contract::SessionRef;
+            use crate::supervisor::work_call::WorkerPreference;
             self.seen.lock().unwrap().push(message.to_owned());
             let pane = || SessionRef::new("host-a", "pty-1");
             let calls: Vec<(&'static str, WorkToolCall)> = vec![
@@ -3708,7 +3722,9 @@ pub(crate) mod stub_tests {
         let refused = telegram_health(true, true, true, conflict.clone(), 0);
         assert!(refused.problems[0].contains(CONFLICT_HINT));
         assert_eq!(refused.state["conflict"], CONFLICT_HINT);
-        assert!(telegram_health(false, true, false, conflict, 0).problems.is_empty());
+        assert!(telegram_health(false, true, false, conflict, 0)
+            .problems
+            .is_empty());
     }
 
     #[test]

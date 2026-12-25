@@ -395,7 +395,12 @@ mod tests {
             super::super::run_session_turn(&engine_config(), &pool, reply).await;
             super::super::run_session_turn(&engine_config(), &pool, dm.clone()).await;
         };
-        with_test_api(base, "xoxb-test".into(), super::super::TEST_CORE.scope(core, turns)).await;
+        with_test_api(
+            base,
+            "xoxb-test".into(),
+            super::super::TEST_CORE.scope(core, turns),
+        )
+        .await;
         let prompt = host.runs()[0].request.prompt.clone();
         assert!(
             prompt.contains("root (you): BOOST 카드: 외주 입찰 170,000원 제출할까요?"),
@@ -436,7 +441,12 @@ mod tests {
             text: "> [Replying to @wawabot]: BOOST 카드\n\n이거 제출해줘".into(),
         };
         let turn = super::super::run_session_turn(&engine_config(), &pool, first);
-        with_test_api(base, "xoxb-test".into(), super::super::TEST_CORE.scope(core, turn)).await;
+        with_test_api(
+            base,
+            "xoxb-test".into(),
+            super::super::TEST_CORE.scope(core, turn),
+        )
+        .await;
         let prompt = host.runs()[0].request.prompt.clone();
         assert!(!prompt.contains("root (you)"), "{prompt}");
         assert_eq!(prompt.matches("BOOST 카드").count(), 1, "{prompt}");

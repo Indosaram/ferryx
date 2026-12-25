@@ -1312,10 +1312,7 @@ mod tests {
             problems.contains("http 127.0.0.1:9119 is not bound"),
             "{problems}"
         );
-        assert!(
-            problems.contains("m-one is not connected"),
-            "{problems}"
-        );
+        assert!(problems.contains("m-one is not connected"), "{problems}");
 
         live.channels = channels(None);
         live.http_bound = true;
@@ -1545,10 +1542,7 @@ mod tests {
             failed["problems"],
             json!([format!("1 goal(s) failed to launch: {detail}")])
         );
-        assert_eq!(
-            failed["supervisor_setup"]["fault"],
-            "GOAL_LAUNCH_FAILED"
-        );
+        assert_eq!(failed["supervisor_setup"]["fault"], "GOAL_LAUNCH_FAILED");
 
         set("running", detail).await.unwrap();
         let running = status_report_with(&pool, &live, &core).await;

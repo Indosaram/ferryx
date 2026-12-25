@@ -1761,12 +1761,13 @@ pub(super) async fn live_hub(
     lease: ferryx_hub::control::LiveLease,
     pool: &ferryx_hub::goals::SqlitePool,
 ) -> ferryx_hub::control::LiveHub {
-    let channels = ferryx_hub::chat::adapter::health_of_all(&ferryx_hub::chat::adapter::HealthProbe {
-        pool,
-        running,
-        config,
-    })
-    .await;
+    let channels =
+        ferryx_hub::chat::adapter::health_of_all(&ferryx_hub::chat::adapter::HealthProbe {
+            pool,
+            running,
+            config,
+        })
+        .await;
     ferryx_hub::control::LiveHub {
         running,
         http_addr: config

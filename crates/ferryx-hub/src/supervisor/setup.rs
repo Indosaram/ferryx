@@ -385,7 +385,8 @@ pub async fn setup_status(
     let refused: Option<String> = core_agent::read_meta(pool, MODEL_REQUIRED_KEY)
         .await
         .map_err(storage)?;
-    let model_required = core_model.is_none() && refused.is_some() && refused == core.status.harness;
+    let model_required =
+        core_model.is_none() && refused.is_some() && refused == core.status.harness;
     let down = core.started && !core.status.available;
     let sign_in_required = down
         && !core.unsupported
@@ -400,10 +401,8 @@ pub async fn setup_status(
         .await
         .map_err(|error| SupervisorError::Storage(error.to_string()))?;
     let launch_fault = goal_launch_fault(pool).await?;
-    let supervisor_healthy = !down
-        && recorded.is_none()
-        && undelivered_answers.is_empty()
-        && launch_fault.is_none();
+    let supervisor_healthy =
+        !down && recorded.is_none() && undelivered_answers.is_empty() && launch_fault.is_none();
     let undelivered = (!undelivered_answers.is_empty()).then(|| SetupFault {
         code: "OWNER_ANSWER_UNCERTAIN".to_owned(),
         message: format!(

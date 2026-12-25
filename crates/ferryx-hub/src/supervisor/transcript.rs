@@ -31,17 +31,17 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use tokio::sync::watch;
 
+use super::app_work::AppTurnGuard;
+use super::core_agent::{AgentCore, TurnRequest, TURN_TIMED_OUT};
 use super::obligations::{self, TurnEnd};
 use super::panel_contract::{
     EvidenceRef, RuleKind, RuleScope, RuleStore, SessionRef, StandingRule,
 };
 use super::request::{RequestContext, RequestFailure};
 use super::ChannelProvider;
+use crate::chat::owner_turn::{self, Conversation};
 use crate::supervisor::fault::SupervisorFault;
 use crate::supervisor::scope::ConversationScope;
-use super::app_work::AppTurnGuard;
-use super::core_agent::{AgentCore, TurnRequest, TURN_TIMED_OUT};
-use crate::chat::owner_turn::{self, Conversation};
 
 /// The conversation channel of the app transcript.
 pub const APP_CHANNEL: &str = "app";

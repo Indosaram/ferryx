@@ -477,8 +477,9 @@ mod status {
     #[tokio::test]
     async fn the_status_wire_shape_is_camel_case_with_snake_case_actions() {
         let pool = crate::storage::memory().await.unwrap();
-        let value = serde_json::to_value(setup_status(&pool, CoreReading::default()).await.unwrap())
-            .unwrap();
+        let value =
+            serde_json::to_value(setup_status(&pool, CoreReading::default()).await.unwrap())
+                .unwrap();
         let mut keys: Vec<&str> = value
             .as_object()
             .unwrap()

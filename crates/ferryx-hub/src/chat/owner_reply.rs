@@ -125,11 +125,7 @@ fn goal_id_pattern() -> &'static Regex {
 }
 
 /// The persisted goals owned by `principal` that `reply` names.
-async fn owned_goals_cited(
-    pool: &SqlitePool,
-    principal: &str,
-    reply: &str,
-) -> Vec<SupervisorGoal> {
+async fn owned_goals_cited(pool: &SqlitePool, principal: &str, reply: &str) -> Vec<SupervisorGoal> {
     let mut goals = Vec::new();
     for id in goal_id_pattern().find_iter(reply) {
         if let Ok(Some(goal)) = goal_of(pool, id.as_str()).await {

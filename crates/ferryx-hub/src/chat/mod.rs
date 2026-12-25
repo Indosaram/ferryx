@@ -9,9 +9,9 @@ pub mod debounce;
 pub mod discord;
 pub mod discord_supervisor;
 pub mod fence;
-pub mod intake;
 #[cfg(test)]
 mod id_literal_tests;
+pub mod intake;
 #[cfg(test)]
 mod memory_adapter;
 pub mod mrkdwn;
@@ -24,11 +24,11 @@ pub mod report_claims;
 pub mod router;
 pub mod session;
 pub mod slack;
-pub(crate) mod slack_lead;
 #[cfg(feature = "hub-slack")]
 pub mod slack_backfill;
 #[cfg(feature = "hub-slack")]
 pub mod slack_ingress;
+pub(crate) mod slack_lead;
 #[cfg(feature = "hub-slack")]
 pub mod slack_supervisor;
 pub mod slack_transport;

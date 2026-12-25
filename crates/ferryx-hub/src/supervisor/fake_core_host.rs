@@ -165,7 +165,9 @@ impl FakeCoreHost {
         }
         script.push(RunEvent::Ended(RunEnd::Succeeded { response }));
         for event in script {
-            events.try_send(event).expect("the channel holds the whole run");
+            events
+                .try_send(event)
+                .expect("the channel holds the whole run");
         }
         Ok(receiver)
     }

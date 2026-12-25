@@ -514,12 +514,10 @@ pub(crate) async fn run_again(
         } => {
             crate::chat::discord_supervisor::resume(pool, &inbound, facts, &files).await;
         }
-        Resume::Messenger { adapter, data } => {
-            match crate::chat::adapter::adapter_for(&adapter) {
-                Some(messenger) => messenger.resume(pool, control, data).await,
-                None => tracing::warn!(%adapter, "a stored turn names no messenger of this build"),
-            }
-        }
+        Resume::Messenger { adapter, data } => match crate::chat::adapter::adapter_for(&adapter) {
+            Some(messenger) => messenger.resume(pool, control, data).await,
+            None => tracing::warn!(%adapter, "a stored turn names no messenger of this build"),
+        },
         Resume::App { adapter, input } => {
             crate::supervisor::transcript::resume(pool, &adapter, &input).await;
         }

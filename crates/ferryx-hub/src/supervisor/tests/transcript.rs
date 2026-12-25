@@ -13,12 +13,12 @@ use tokio::sync::Notify;
 
 use crate::error::Result as HubResult;
 use crate::supervisor::fault::SupervisorFault;
-use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::memory::{IngestOutcome, MemoryRequestError, OwnerMemory};
 use crate::supervisor::panel_contract::{
     EvidenceRef, RuleKind, RuleScope, RuleStore, StandingRule,
 };
 use crate::supervisor::request::{RequestContext, RequestFailure};
+use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::transcript::{
     app_scope, append, by_request, converse, page, store_report, AppConversation, Converse,
     ConverseInput, Flights, Role, REPORT_PREFIX,

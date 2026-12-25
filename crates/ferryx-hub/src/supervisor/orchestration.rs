@@ -50,7 +50,9 @@ pub struct RunRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunEvent {
-    Started { thread: String },
+    Started {
+        thread: String,
+    },
     Text(String),
     /// A tool call started (`done` false) or ended; `id` pairs the two, `failed` says an ended
     /// call did not succeed.
@@ -60,8 +62,13 @@ pub enum RunEvent {
         done: bool,
         failed: bool,
     },
-    NeedsAnswer { request_id: String, prompt: Value },
-    Usage { tokens: u64 },
+    NeedsAnswer {
+        request_id: String,
+        prompt: Value,
+    },
+    Usage {
+        tokens: u64,
+    },
     Ended(RunEnd),
 }
 

@@ -235,7 +235,10 @@ mod tests {
     async fn pool() -> SqlitePool {
         let pool = crate::storage::memory().await.unwrap();
         // Usage is read from runs and parts alone; whole goals are not needed here.
-        sqlx::query("PRAGMA foreign_keys = OFF").execute(&pool).await.unwrap();
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&pool)
+            .await
+            .unwrap();
         sqlx::query(
             "INSERT INTO supervisor_goal_parts(child_goal_id, parent_goal_id, part_key, position)
              VALUES('child', 'parent', 'a', 0)",

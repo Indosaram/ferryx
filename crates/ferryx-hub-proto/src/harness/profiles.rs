@@ -55,7 +55,11 @@ pub enum Unattendee {
 }
 
 impl Table {
-    fn unattended_preset(&self, harness: &str, who: Unattendee) -> std::result::Result<&str, String> {
+    fn unattended_preset(
+        &self,
+        harness: &str,
+        who: Unattendee,
+    ) -> std::result::Result<&str, String> {
         let facts = self.unattended.get(harness);
         let auto = match who {
             Unattendee::Job => facts.and_then(|facts| facts.auto.as_deref()),
@@ -72,7 +76,10 @@ impl Table {
 }
 
 /// The preset for a turn without the owner's rights on `harness`, or why it is refused.
-pub fn unattended_preset(harness: &str, who: Unattendee) -> std::result::Result<&'static str, String> {
+pub fn unattended_preset(
+    harness: &str,
+    who: Unattendee,
+) -> std::result::Result<&'static str, String> {
     TABLE.unattended_preset(harness, who)
 }
 
@@ -196,10 +203,11 @@ impl Output {
     /// Whether `args` ask for the format, so stdout has to be parsed.
     pub fn requested(&self, args: &[String]) -> bool {
         let (flag, name) = (self.flag.as_str(), self.format.name());
-        args.windows(2).any(|pair| pair[0] == flag && pair[1] == name)
-            || args.iter().any(|arg| {
-                arg.strip_prefix(flag).and_then(|v| v.strip_prefix('=')) == Some(name)
-            })
+        args.windows(2)
+            .any(|pair| pair[0] == flag && pair[1] == name)
+            || args
+                .iter()
+                .any(|arg| arg.strip_prefix(flag).and_then(|v| v.strip_prefix('=')) == Some(name))
     }
 }
 
@@ -265,7 +273,11 @@ impl HarnessKind {
     /// The kind that runs on the configured supervisor core.
     pub fn core() -> Self {
         let kind = TABLE.kinds.iter().find(|(_, kind)| kind.core);
-        Self::Registered(kind.expect("the profile table names the core kind").0.clone())
+        Self::Registered(
+            kind.expect("the profile table names the core kind")
+                .0
+                .clone(),
+        )
     }
 
     /// Whether a turn of this kind runs on the configured supervisor core.
@@ -324,7 +336,10 @@ mod tests {
 
     #[test]
     fn a_guest_is_read_only_where_a_job_may_write() {
-        assert_eq!(unattended_preset("claude", Unattendee::Guest), Ok("read-only"));
+        assert_eq!(
+            unattended_preset("claude", Unattendee::Guest),
+            Ok("read-only")
+        );
         assert_eq!(unattended_preset("claude", Unattendee::Job), Ok("auto"));
     }
 

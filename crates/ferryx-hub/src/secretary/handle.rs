@@ -14,8 +14,8 @@ use sqlx::SqlitePool;
 use super::store::{self, JobRow, Origin};
 use super::tools::{self, JobKind, SecretaryCall, INVALID, MAX_CALENDAR_DAYS};
 use super::Deps;
-use crate::supervisor::work_call::WorkToolRejection;
 use crate::supervisor::admission::ActorContext;
+use crate::supervisor::work_call::WorkToolRejection;
 
 /// No calendar is connected, or none can take the write.
 pub const CALENDAR_UNAVAILABLE: &str = "SECRETARY_CALENDAR_UNAVAILABLE";

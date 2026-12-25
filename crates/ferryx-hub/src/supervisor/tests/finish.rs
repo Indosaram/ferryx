@@ -25,9 +25,8 @@ use crate::supervisor::goal_report::report_settled;
 use crate::supervisor::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
 use crate::supervisor::parts_finish::{integrate, merge_when_allowed, Integration};
 use crate::supervisor::{
-    admit_request_bound, bind_project_host, create_project, ensure_identity, goal_of,
-    AdmitRequest, AdmitTerms, ChannelProvider, ExecutionKind, ExecutionTarget, RunState,
-    SupervisorRuntime,
+    admit_request_bound, bind_project_host, create_project, ensure_identity, goal_of, AdmitRequest,
+    AdmitTerms, ChannelProvider, ExecutionKind, ExecutionTarget, RunState, SupervisorRuntime,
 };
 
 const OWNER: &str = "slack:T1:U-owner";
@@ -294,13 +293,17 @@ async fn a_conflict_between_two_parts_is_left_for_the_integration_run() {
     split.part("part-b", 1, "shared.txt").await;
     let parent = goal_of(&split.pool, &split.parent).await.unwrap().unwrap();
 
-    let Integration::Ready { brief, merged } = integrate(&split.pool, &parent).await.unwrap() else {
+    let Integration::Ready { brief, merged } = integrate(&split.pool, &parent).await.unwrap()
+    else {
         panic!("both parts completed");
     };
     assert!(!merged);
     assert!(brief.contains("shared.txt") && brief.contains("part-b"));
     let tree = split.parent_tree().await;
-    assert_ne!(tree, split.repo, "parts are merged in the parent's own tree");
+    assert_ne!(
+        tree, split.repo,
+        "parts are merged in the parent's own tree"
+    );
 
     commit(&tree, "shared.txt", "part-a\npart-b\n");
     assert!(matches!(
@@ -308,7 +311,9 @@ async fn a_conflict_between_two_parts_is_left_for_the_integration_run() {
         Integration::Ready { merged: true, .. }
     ));
     split.complete(&split.parent).await;
-    merge_when_allowed(&split.pool, &split.parent).await.unwrap();
+    merge_when_allowed(&split.pool, &split.parent)
+        .await
+        .unwrap();
     assert_eq!(
         git(&split.repo, &["log", "--format=%s", "main"]),
         "base.txt",
@@ -321,7 +326,9 @@ async fn a_conflict_between_two_parts_is_left_for_the_integration_run() {
     .execute(&split.pool)
     .await
     .unwrap();
-    merge_when_allowed(&split.pool, &split.parent).await.unwrap();
+    merge_when_allowed(&split.pool, &split.parent)
+        .await
+        .unwrap();
     assert_eq!(
         git(&split.repo, &["rev-parse", "main"]),
         git(&tree, &["rev-parse", "HEAD"])
@@ -423,7 +430,9 @@ async fn a_crash_between_merge_and_report_still_gives_one_report() {
     ));
     split.complete(&split.parent).await;
 
-    assert!(!report_settled(&split.pool, &split.rt, &child).await.unwrap());
+    assert!(!report_settled(&split.pool, &split.rt, &child)
+        .await
+        .unwrap());
     assert!(report_settled(&split.pool, &split.rt, &split.parent)
         .await
         .unwrap());

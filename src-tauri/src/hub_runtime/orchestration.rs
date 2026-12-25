@@ -69,7 +69,12 @@ pub(super) async fn serve(
     let mut stop_failures = Vec::new();
     match op {
         "view" => {}
-        "stop" => stop_failures = owner_commands::stop_all(pool).await.map_err(failure)?.failed,
+        "stop" => {
+            stop_failures = owner_commands::stop_all(pool)
+                .await
+                .map_err(failure)?
+                .failed
+        }
         "resume" => {
             owner_commands::resume(pool).await.map_err(failure)?;
         }

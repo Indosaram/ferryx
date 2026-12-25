@@ -18,10 +18,12 @@ const DOWN_GRACE_SECS: i64 = 60;
 const INTERVAL: Duration = Duration::from_secs(60);
 
 async fn state(pool: &SqlitePool) -> Result<Option<String>> {
-    Ok(sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
-        .bind(KEY)
-        .fetch_optional(pool)
-        .await?)
+    Ok(
+        sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+            .bind(KEY)
+            .fetch_optional(pool)
+            .await?,
+    )
 }
 
 async fn remember(pool: &SqlitePool, value: &str) -> Result<()> {
@@ -115,8 +117,7 @@ pub async fn serve(pool: SqlitePool, owner_session: String) {
         if let Err(error) = tick(&pool, &owner_session, core_up, now).await {
             tracing::warn!(%error, "the core watchdog pass failed");
         }
-        if let Err(error) =
-            super::usage_limits::warn_near_limits(&pool, &owner_session, now).await
+        if let Err(error) = super::usage_limits::warn_near_limits(&pool, &owner_session, now).await
         {
             tracing::warn!(%error, "usage limits were not checked");
         }

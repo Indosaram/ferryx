@@ -2006,7 +2006,8 @@ impl<L> DaemonClient<L> {
     /// operations. Covers the largest valid paired-host request body (`EXCHANGE_BODY_MAX` = 2 MiB
     /// for `SupervisorPeerMemorySync`, plus `MACHINE_JSON_MAX_BYTES` = 64 KiB for chunked uploads
     /// like `PasteUploadChunk` where 32 KiB raw bytes base64-encode to ~44 KiB) with envelope room.
-    pub const PAIRED_HOST_REQUEST_LIMIT: usize = ferryx_hub_proto::sync::EXCHANGE_BODY_MAX + 64 * 1024;
+    pub const PAIRED_HOST_REQUEST_LIMIT: usize =
+        ferryx_hub_proto::sync::EXCHANGE_BODY_MAX + 64 * 1024;
 
     /// Upper bound on a single JSON-line `DaemonResponse` read back from the local daemon for
     /// paired-host operations. Covers both `SUPERVISOR_READ_JSON_MAX_BYTES` and

@@ -17,9 +17,9 @@ use super::{
     HarnessStreamEvent, HarnessTurnRequest, PermissionMode,
 };
 use crate::error::{HubError, Result};
-use ferryx_hub_proto::harness::Format;
 use crate::supervisor_chat::cancel::TurnCancelHandle;
 use crate::supervisor_chat::ops::SupervisorToolCall;
+use ferryx_hub_proto::harness::Format;
 
 /// Stdout as it arrives, split only at UTF-8 boundaries and read as `format`.
 struct Reply {
@@ -33,7 +33,11 @@ struct Reply {
 }
 
 impl Reply {
-    fn new(format: Option<Format>, stream: bool, on_event: Arc<dyn Fn(HarnessStreamEvent) + Send + Sync>) -> Self {
+    fn new(
+        format: Option<Format>,
+        stream: bool,
+        on_event: Arc<dyn Fn(HarnessStreamEvent) + Send + Sync>,
+    ) -> Self {
         Self {
             stream,
             on_event,
@@ -100,7 +104,10 @@ impl Reply {
     }
 
     fn into_output(self) -> (String, Vec<SupervisorToolCall>) {
-        let tools = self.tools.into_inner().unwrap_or_else(PoisonError::into_inner);
+        let tools = self
+            .tools
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
         (self.text.trim().to_owned(), tools)
     }
 }
@@ -428,6 +435,8 @@ mod tests {
         let args = vec!["--effort={effort}".to_owned()];
         let named = render_args(&args, "p", None, Some("high"), None, false);
         assert_eq!(named.0, ["--effort=high"]);
-        assert!(render_args(&args, "p", None, None, None, false).0.is_empty());
+        assert!(render_args(&args, "p", None, None, None, false)
+            .0
+            .is_empty());
     }
 }

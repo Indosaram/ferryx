@@ -120,12 +120,13 @@ pub async fn dispatch(
         "terminal" => {
             let command = required_str(args, "command")?;
             let effect = classify_command(command, None).effect;
-            let rule = crate::supervisor::autonomy_rules::decide_command(
-                pool, "", command, effect, false,
-            )
-            .await?;
+            let rule =
+                crate::supervisor::autonomy_rules::decide_command(pool, "", command, effect, false)
+                    .await?;
             if rule == crate::supervisor::autonomy_rules::Decision::Deny {
-                return Err(HubError::message("an owner autonomy rule denies this command"));
+                return Err(HubError::message(
+                    "an owner autonomy rule denies this command",
+                ));
             }
             let output = run_allowed(command, approved).await?;
             Ok(json!({"output": output}))

@@ -4,9 +4,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::supervisor::fault::redact;
-use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::memory::MemoryCall;
 use crate::supervisor::panel_contract::SessionRef;
+use crate::supervisor::scope::ConversationScope;
 
 /// Worker kind a conversation asked for; the hub decides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

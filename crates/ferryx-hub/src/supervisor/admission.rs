@@ -32,10 +32,10 @@ use super::dispatcher::{OWNER_APPROVAL_REQUIRED, TURN_LIMIT};
 use super::orchestration::PlanPart;
 use super::{
     admit_request_bound, goal_of, identity_of, replayed_admission, work_item_request,
-    AdmissionReceipt, AdmitRequest,
-    AdmitTerms, BoundSession, ChannelProvider, ExecutionKind, ExecutionTarget, LegacyGoalRead,
-    RunState, SupervisorError, SupervisorIdentity, SupervisorRuntime, ADOPT_MESSAGE_PREFIX,
-    ADOPT_SESSION_PREFIX, DEFAULT_TURN_LIMIT, LANE_KEY_PREFIX,
+    AdmissionReceipt, AdmitRequest, AdmitTerms, BoundSession, ChannelProvider, ExecutionKind,
+    ExecutionTarget, LegacyGoalRead, RunState, SupervisorError, SupervisorIdentity,
+    SupervisorRuntime, ADOPT_MESSAGE_PREFIX, ADOPT_SESSION_PREFIX, DEFAULT_TURN_LIMIT,
+    LANE_KEY_PREFIX,
 };
 use crate::goals::contract::{contract_of, RequirementSpec};
 use crate::goals::types::{GoalError, GoalMode};
@@ -283,9 +283,7 @@ pub async fn handle_message(
         None => Ok(SubmitOutcome::Conversational {
             reason: "a message without a work submission is conversation".into(),
         }),
-        Some(work) => {
-            submit_scoped(pool, rt, actor, work, None, engine_corrects, None, None).await
-        }
+        Some(work) => submit_scoped(pool, rt, actor, work, None, engine_corrects, None, None).await,
     }
 }
 
@@ -395,8 +393,7 @@ impl<'a> WorkItem<'a> {
             .iter()
             .map(|requirement| (requirement.text.trim(), requirement.verifier.trim()))
             .collect();
-        let asked =
-            serde_json::json!([work.title.trim(), requirements, work.project_id, parts]);
+        let asked = serde_json::json!([work.title.trim(), requirements, work.project_id, parts]);
         Self {
             digest: super::sha256_hex(&asked.to_string()),
             turn_admitted,

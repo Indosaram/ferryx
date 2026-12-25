@@ -132,7 +132,11 @@ fn check_shape(parts: &[PlanPart], grant: &[OperationClass]) -> Result<(), PlanR
                 reason: "it writes files, and the command grants no edit".into(),
             });
         }
-        if let Some(path) = part.write_scope.iter().find(|path| !inside_repository(path)) {
+        if let Some(path) = part
+            .write_scope
+            .iter()
+            .find(|path| !inside_repository(path))
+        {
             return Err(PlanRefusal::ScopeExceeded {
                 key: key.clone(),
                 reason: format!("{path:?} is not a path inside the repository"),
@@ -140,7 +144,11 @@ fn check_shape(parts: &[PlanPart], grant: &[OperationClass]) -> Result<(), PlanR
         }
     }
     for part in parts {
-        if let Some(after) = part.after.iter().find(|after| !keys.contains(after.as_str())) {
+        if let Some(after) = part
+            .after
+            .iter()
+            .find(|after| !keys.contains(after.as_str()))
+        {
             return Err(PlanRefusal::UnknownDependency {
                 key: part.key.clone(),
                 after: after.clone(),
@@ -258,10 +266,9 @@ pub async fn submit_plan(
         "\n\nThis command was split into parts that other workers finish before you start:",
     );
     for child in &children {
-        parent.instruction.push_str(&format!(
-            "\n- {}: {}",
-            child.part.key, child.request.title
-        ));
+        parent
+            .instruction
+            .push_str(&format!("\n- {}: {}", child.part.key, child.request.title));
     }
     parent
         .instruction
@@ -509,7 +516,10 @@ pub(in crate::supervisor) async fn open_parts(
 }
 
 /// The plan `goal_id` is a part of.
-pub async fn parent_of(pool: &SqlitePool, goal_id: &str) -> Result<Option<String>, SupervisorError> {
+pub async fn parent_of(
+    pool: &SqlitePool,
+    goal_id: &str,
+) -> Result<Option<String>, SupervisorError> {
     Ok(sqlx::query_scalar(
         "SELECT parent_goal_id FROM supervisor_goal_parts WHERE child_goal_id = ?",
     )
@@ -524,8 +534,8 @@ pub async fn goal_status(
     pool: &SqlitePool,
     goal: &SupervisorGoal,
 ) -> Result<Value, SupervisorError> {
-    let mut status = serde_json::to_value(goal)
-        .map_err(|error| SupervisorError::Invalid(error.to_string()))?;
+    let mut status =
+        serde_json::to_value(goal).map_err(|error| SupervisorError::Invalid(error.to_string()))?;
     let parts = parts_of(pool, &goal.goal_id).await?;
     let parent = parent_of(pool, &goal.goal_id).await?;
     if let Some(fields) = status.as_object_mut() {

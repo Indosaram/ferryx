@@ -13,9 +13,7 @@ use crate::paired_lane::{fake::FakeHost, scoped, HostRefusal, PAIRED_HOST_UNREAC
 use crate::supervisor::admission::{
     submit_work, ActorContext, OperationClass, OwnerChoices, SubmitOutcome, SubmitWork,
 };
-use crate::supervisor::dispatcher::{
-    DispatchResult, Dispatcher, REMOTE_LAUNCH_UNAVAILABLE,
-};
+use crate::supervisor::dispatcher::{DispatchResult, Dispatcher, REMOTE_LAUNCH_UNAVAILABLE};
 use crate::supervisor::lane_admission::{AdmissionLimits, HostReadings, LANE_RESOURCES_LOW};
 use crate::supervisor::*;
 

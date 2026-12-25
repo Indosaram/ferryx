@@ -68,7 +68,11 @@ fn registered<'a>(harnesses: &'a [HarnessInfo], id: &str) -> Result<&'a HarnessI
 
 /// Saves one owner setting. A harness must be one the host reports; a new core choice must also
 /// be available.
-pub async fn apply(pool: &SqlitePool, change: OwnerChange, harnesses: &[HarnessInfo]) -> Result<()> {
+pub async fn apply(
+    pool: &SqlitePool,
+    change: OwnerChange,
+    harnesses: &[HarnessInfo],
+) -> Result<()> {
     match change {
         OwnerChange::Core {
             core,
@@ -78,7 +82,9 @@ pub async fn apply(pool: &SqlitePool, change: OwnerChange, harnesses: &[HarnessI
         } => {
             let core = core.ok_or_else(|| HubError::config("choose a core harness"))?;
             if fallback.as_ref() == Some(&core) {
-                return Err(HubError::config("the fallback core must differ from the core"));
+                return Err(HubError::config(
+                    "the fallback core must differ from the core",
+                ));
             }
             let before = core_agent::load_settings(pool).await?;
             let (was_core, was_fallback) = match before {
@@ -297,7 +303,10 @@ async fn parents(pool: &SqlitePool) -> Result<Vec<Value>> {
         let mut entries = Vec::with_capacity(parts.len());
         for part in parts {
             let scope: Vec<String> = serde_json::from_str(&part.write_scope).map_err(|error| {
-                HubError::message(format!("write scope of {} is unreadable: {error}", part.part_key))
+                HubError::message(format!(
+                    "write scope of {} is unreadable: {error}",
+                    part.part_key
+                ))
             })?;
             let mut entry = goal_entry(pool, part.goal).await?;
             entry.insert("key".into(), json!(part.part_key));
@@ -325,7 +334,12 @@ fn live_core(
     let status = match status {
         Some(Ok(status)) => status,
         Some(Err(error)) => return ("stopped", Some(error)),
-        None => return ("stopped", Some("the core is not running in this hub".to_owned())),
+        None => {
+            return (
+                "stopped",
+                Some("the core is not running in this hub".to_owned()),
+            )
+        }
     };
     if status.available {
         return ("running", None);
@@ -335,7 +349,11 @@ fn live_core(
             .iter()
             .any(|harness| harness.id == id && harness.available)
     });
-    let state = if fallback_ready { "fallback" } else { "stopped" };
+    let state = if fallback_ready {
+        "fallback"
+    } else {
+        "stopped"
+    };
     (state, status.reason)
 }
 
@@ -365,7 +383,12 @@ pub async fn view(
     let tokens_today = usage_limits::used_today(pool, Utc::now()).await?;
     let core = core_agent::load_settings(pool).await?;
     let status = match core_agent::installed() {
-        Some(installed) => Some(installed.readiness().await.map_err(|error| error.to_string())),
+        Some(installed) => Some(
+            installed
+                .readiness()
+                .await
+                .map_err(|error| error.to_string()),
+        ),
         None => None,
     };
     let (core_state, core_reason) = live_core(core.as_ref(), status, &harnesses);
@@ -432,11 +455,13 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
-        sqlx::query("INSERT INTO lane_goal(lane_key, updated_at) VALUES(?, '2026-01-01T00:00:00Z')")
-            .bind(lane)
-            .execute(pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO lane_goal(lane_key, updated_at) VALUES(?, '2026-01-01T00:00:00Z')",
+        )
+        .bind(lane)
+        .execute(pool)
+        .await
+        .unwrap();
         sqlx::query(
             "INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key, owner_principal, run_state, created_at, updated_at)
              SELECT ?, i.supervisor_id, p.project_id, ?, i.owner_principal, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
@@ -452,7 +477,9 @@ mod tests {
 
     async fn fixture() -> SqlitePool {
         let pool = crate::storage::memory().await.unwrap();
-        let identity = crate::supervisor::ensure_identity(&pool, "owner").await.unwrap();
+        let identity = crate::supervisor::ensure_identity(&pool, "owner")
+            .await
+            .unwrap();
         crate::supervisor::create_project(&pool, &identity.supervisor_id, "repo", "git:repo")
             .await
             .unwrap();

@@ -14,15 +14,15 @@ use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
 use super::intake::{intake, Incoming, Intake};
-use crate::supervisor::ChannelProvider;
 use super::session::{SessionKey, SessionState};
-use crate::error::Result;
 use super::turn_outcome::{self, TurnRequest};
+use crate::error::Result;
 use crate::harness::Unattendee;
+use crate::running_bot::BotSlot;
 use crate::supervisor::core_agent::{self, AgentCore};
 use crate::supervisor::obligations::OwnerLanguage;
 use crate::supervisor::restricted::{self, RestrictedTurn};
-use crate::running_bot::BotSlot;
+use crate::supervisor::ChannelProvider;
 
 #[path = "slack_turn_thread_context.rs"]
 pub(crate) mod thread_context;
@@ -1136,7 +1136,8 @@ pub async fn run_session_turn(
         .and_then(Value::as_str)
         .map(str::to_owned);
     let core_folder = core.cwd().to_owned();
-    let cwd = match crate::running_bot::spawn_blocking(move || guest_cwd(route, core_folder)).await {
+    let cwd = match crate::running_bot::spawn_blocking(move || guest_cwd(route, core_folder)).await
+    {
         Ok(Ok(cwd)) => cwd,
         Ok(Err(error)) => return Some(refuse_turn(pool, &turn, &error.to_string()).await),
         Err(error) => return Some(refuse_turn(pool, &turn, &error.to_string()).await),
@@ -1285,8 +1286,8 @@ pub async fn run_session_turn(
             restricted::run(&core, &plan, restricted_turn(&request, progress.clone())).await;
         // A failed attempt is retried once by the hub itself, so nobody has to resend; a
         // failure after side effects continues the thread the failed run worked in.
-        let Some(error) =
-            turn_outcome::attempt_failure(&result).filter(|_| turn_outcome::retry_eligible(&result))
+        let Some(error) = turn_outcome::attempt_failure(&result)
+            .filter(|_| turn_outcome::retry_eligible(&result))
         else {
             return result;
         };
@@ -1306,7 +1307,8 @@ pub async fn run_session_turn(
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .take();
-    let stopped = matches!(&result, Err(error) if error.to_string().contains(turn_outcome::STOPPED));
+    let stopped =
+        matches!(&result, Err(error) if error.to_string().contains(turn_outcome::STOPPED));
     let failure = turn_outcome::attempt_failure(&result);
     if let Some(status_message) = status_message {
         let outcome = match (&failure, stopped) {
@@ -1336,7 +1338,10 @@ pub async fn run_session_turn(
         return None;
     };
     // A turn that was held never read the briefings; they wait for the next one.
-    if let Some(briefings) = briefings.as_ref().filter(|_| outcome.turn_id != restricted::HELD_TURN) {
+    if let Some(briefings) = briefings
+        .as_ref()
+        .filter(|_| outcome.turn_id != restricted::HELD_TURN)
+    {
         if let Err(error) =
             crate::mirror::mark_cron_briefings_injected(pool, &briefings.message_ids).await
         {
@@ -1361,7 +1366,11 @@ pub async fn run_session_turn(
     let reply = turn_outcome::final_reply(&outcome).ok().flatten();
     // A turn whose last words were an interim note folded into the status message answers
     // with that note: it is the answer, and the status message is gone.
-    let reply = final_or_held(reply, held, turn_outcome::is_explicit_silence(&outcome.text));
+    let reply = final_or_held(
+        reply,
+        held,
+        turn_outcome::is_explicit_silence(&outcome.text),
+    );
     let mut pending = false;
     let (reply, claims) = match reply {
         Some(text) => {
@@ -1777,17 +1786,15 @@ async fn queue_next_resume(
     .bind(release.to_rfc3339())
     .execute(&mut *tx)
     .await?;
-    sqlx::query(
-        GUEST_RESUME_INSERT,
-    )
-    .bind(&session_key)
-    .bind(resume_body(turn, failure, owner_turn))
-    .bind(now.to_rfc3339())
-    .bind(release.to_rfc3339())
-    .bind(format!("owner-turn:{owner_turn}"))
-    .bind(now.to_rfc3339())
-    .execute(&mut *tx)
-    .await?;
+    sqlx::query(GUEST_RESUME_INSERT)
+        .bind(&session_key)
+        .bind(resume_body(turn, failure, owner_turn))
+        .bind(now.to_rfc3339())
+        .bind(release.to_rfc3339())
+        .bind(format!("owner-turn:{owner_turn}"))
+        .bind(now.to_rfc3339())
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(Resume::Queued {
         attempt: done + 1,
@@ -1879,17 +1886,15 @@ pub(crate) async fn retry_ambiguous_turn(
     if claimed == 0 {
         return Ok(false);
     }
-    sqlx::query(
-        GUEST_RESUME_INSERT,
-    )
-    .bind(session_key)
-    .bind(body)
-    .bind(now.to_rfc3339())
-    .bind(now.to_rfc3339())
-    .bind(format!("owner-turn:{owner_turn}"))
-    .bind(now.to_rfc3339())
-    .execute(&mut *tx)
-    .await?;
+    sqlx::query(GUEST_RESUME_INSERT)
+        .bind(session_key)
+        .bind(body)
+        .bind(now.to_rfc3339())
+        .bind(now.to_rfc3339())
+        .bind(format!("owner-turn:{owner_turn}"))
+        .bind(now.to_rfc3339())
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(true)
 }
@@ -2188,7 +2193,9 @@ async fn take_delivery(
     pool: &SqlitePool,
     admitted: &Admitted,
 ) -> Intake {
-    let shared = !super::slack_ingress::forwarded(&admitted.event).0.is_empty();
+    let shared = !super::slack_ingress::forwarded(&admitted.event)
+        .0
+        .is_empty();
     let message = Incoming {
         chat: admitted.channel.clone(),
         message_id: admitted.message_ts.clone(),
@@ -2201,7 +2208,15 @@ async fn take_delivery(
         forwarded_from: shared.then(|| "a Slack share".to_owned()),
     };
     let owner = owner_id(config).unwrap_or_default();
-    match intake(pool, control, &super::slack_transport::SlackChannel, owner, &message).await {
+    match intake(
+        pool,
+        control,
+        &super::slack_transport::SlackChannel,
+        owner,
+        &message,
+    )
+    .await
+    {
         Intake::Ignored
             if !super::intake::take(pool, PLATFORM, &message.chat, &message.message_id).await =>
         {
@@ -2642,8 +2657,7 @@ mod tests {
         // The agent answered its own prompt and moved on: no pending question is left.
         let control = crate::agent_control::RecordingControl::default();
         *control.result.lock().unwrap() = json!({"session": {"sessionId": "pane"}});
-        let taken =
-            answers_the_notice(&control, &pool, &watch_admitted("ship it")).await;
+        let taken = answers_the_notice(&control, &pool, &watch_admitted("ship it")).await;
         assert!(taken);
         let ops = control.ops();
         assert!(
@@ -3670,7 +3684,9 @@ mod tests {
     }
 
     fn ack_timeout() -> Result<turn_outcome::TurnOutcome> {
-        Err(crate::HubError::message(turn_outcome::TURN_START_ACK_TIMEOUT))
+        Err(crate::HubError::message(
+            turn_outcome::TURN_START_ACK_TIMEOUT,
+        ))
     }
 
     async fn ack_notices(pool: &SqlitePool) -> Vec<(String, Option<i64>)> {
@@ -4099,13 +4115,11 @@ mod tests {
             "SELECT id, body FROM lane_events WHERE delivery_reason='guest_resume_pending' ORDER BY id DESC LIMIT 1",
         )
         .fetch_one(pool).await.unwrap();
-        sqlx::query(
-            "UPDATE lane_events SET delivery_reason='guest_resume' WHERE id=?",
-        )
-        .bind(id)
-        .execute(pool)
-        .await
-        .unwrap();
+        sqlx::query("UPDATE lane_events SET delivery_reason='guest_resume' WHERE id=?")
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
         SessionTurn {
             status_ts: None,
             text: body,
@@ -4437,7 +4451,10 @@ mod tests {
         .await;
         assert_eq!(replies, [None, None, Some("배포 끝났어요".to_owned())]);
         let posts = posted_texts(&calls);
-        let notices = posts.iter().filter(|text| text.contains('\u{26a0}')).count();
+        let notices = posts
+            .iter()
+            .filter(|text| text.contains('\u{26a0}'))
+            .count();
         assert_eq!(notices, 1, "{posts:?}");
         assert_eq!(
             ladder_row(&pool, &turn, "500.1").await,
@@ -4464,9 +4481,15 @@ mod tests {
         })
         .await;
         let posts = posted_texts(&calls);
-        let notices = posts.iter().filter(|text| text.contains('\u{26a0}')).count();
+        let notices = posts
+            .iter()
+            .filter(|text| text.contains('\u{26a0}'))
+            .count();
         assert_eq!(notices, 2, "{posts:?}");
-        assert_eq!(release_minutes(&pool, "600.1").await, vec![5, 15, 30, 60, 120]);
+        assert_eq!(
+            release_minutes(&pool, "600.1").await,
+            vec![5, 15, 30, 60, 120]
+        );
         assert_eq!(
             ladder_row(&pool, &turn, "600.1").await,
             Some((5, "exhausted".to_owned()))
@@ -4487,7 +4510,8 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(open, 0, "no supervisor turn may take it");
-        let (base, _calls) = super::super::slack_web::mock::serve_scripted("UBOT", Vec::new()).await;
+        let (base, _calls) =
+            super::super::slack_web::mock::serve_scripted("UBOT", Vec::new()).await;
         let config = Arc::new(config());
         let due = now + chrono::Duration::minutes(RESUME_LADDER_MINUTES[0]);
         let early = release_guest_resumes(&config, &pool, now).await.unwrap();
@@ -4508,7 +4532,8 @@ mod tests {
     async fn a_guest_on_an_unproven_harness_is_refused_with_the_reason() {
         let pool = crate::storage::memory().await.unwrap();
         let unproven = core_on(&pool, "codex").await;
-        let (base, _calls) = super::super::slack_web::mock::serve_scripted("UBOT", Vec::new()).await;
+        let (base, _calls) =
+            super::super::slack_web::mock::serve_scripted("UBOT", Vec::new()).await;
         let reply = super::super::slack::with_test_api(
             base,
             "xoxb-test".into(),

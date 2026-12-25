@@ -1248,7 +1248,8 @@ pub fn decision_notification(
 
 /// How long a desktop "focused" report stays believed. A GUI that stops reporting (crashed,
 /// detached, asleep) must not silence the phone forever.
-pub const DESKTOP_FOCUS_STALE: Duration = ferryx_hub_proto::supervisor::push_policy::DESKTOP_FOCUS_STALE;
+pub const DESKTOP_FOCUS_STALE: Duration =
+    ferryx_hub_proto::supervisor::push_policy::DESKTOP_FOCUS_STALE;
 
 /// Whether the last desktop window-focus report still suppresses phone pushes at `now`.
 pub fn desktop_focus_suppresses(

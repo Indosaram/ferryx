@@ -11,16 +11,28 @@ const ALLOWED: &[(&str, &str)] = &[
     ("bin/feedback_replay.rs", "replays recorded Slack feedback"),
     ("chat/buttons.rs", "the Slack button helper's environment"),
     ("chat/commands.rs", "Slack slash commands"),
-    ("chat/intake.rs", "Slack message ids keep the form checkpoint imports wrote"),
+    (
+        "chat/intake.rs",
+        "Slack message ids keep the form checkpoint imports wrote",
+    ),
     ("chat/router.rs", "the two transports of the lane router"),
     ("commitments.rs", "promises tracked in Slack threads"),
-    ("cron_remediate.rs", "remediation reports into the Slack home channel"),
-    ("hub_env.rs", "the Telegram settings the daemon environment may carry"),
+    (
+        "cron_remediate.rs",
+        "remediation reports into the Slack home channel",
+    ),
+    (
+        "hub_env.rs",
+        "the Telegram settings the daemon environment may carry",
+    ),
     ("import.rs", "omo's Slack config section"),
     ("inbox.rs", "the Slack and Discord inbox sources"),
     ("inbox_cards.rs", "Slack inbox cards"),
     ("inbox_cards/approval.rs", "Slack inbox card clicks"),
-    ("inbox_watch.rs", "the inbox watchers, each a source of its own"),
+    (
+        "inbox_watch.rs",
+        "the inbox watchers, each a source of its own",
+    ),
     ("judge.rs", "judges Slack reports"),
     ("lanes/threads.rs", "Slack thread references of lanes"),
     ("mcp.rs", "Slack sessions of the Slack owner"),
@@ -28,8 +40,14 @@ const ALLOWED: &[(&str, &str)] = &[
     ("outbound_rate.rs", "the Slack Web API's post body"),
     ("report_adoption.rs", "adopts messages already in Slack"),
     ("report_mutation.rs", "edits Slack report cards"),
-    ("supervisor/admission.rs", "the Slack owner principal `slack:<team>:<user>`"),
-    ("supervisor/app_work/project.rs", "work named by a Slack thread"),
+    (
+        "supervisor/admission.rs",
+        "the Slack owner principal `slack:<team>:<user>`",
+    ),
+    (
+        "supervisor/app_work/project.rs",
+        "work named by a Slack thread",
+    ),
     ("supervisor/setup.rs", "the Slack owner principal"),
     ("voice_session.rs", "Discord voice"),
 ];
@@ -57,9 +75,7 @@ fn names_a_messenger(line: &str) -> bool {
     messengers().any(|id| {
         ['"', '\''].iter().any(|quote| {
             line.match_indices(&format!("{quote}{id}"))
-                .any(|(at, found)| {
-                    line[at + found.len()..].starts_with([*quote, ':'])
-                })
+                .any(|(at, found)| line[at + found.len()..].starts_with([*quote, ':']))
         })
     })
 }

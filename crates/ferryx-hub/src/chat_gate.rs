@@ -468,7 +468,15 @@ mod tests {
         let work = SupervisorId::parse("work").unwrap();
         let (home, other) = (TempHome::new(), TempHome::new());
         confirm(home.path(), "xoxb-one");
-        let admit = |dir: &Path, token: &str| gate.admit(crate::chat::slack::PLATFORM, token.to_owned(), dir, &work, true);
+        let admit = |dir: &Path, token: &str| {
+            gate.admit(
+                crate::chat::slack::PLATFORM,
+                token.to_owned(),
+                dir,
+                &work,
+                true,
+            )
+        };
         assert!(admit(home.path(), "xoxb-one").is_some());
         // Replaced while running, or read from another bot's home.
         assert_eq!(admit(home.path(), "xoxb-two"), None);
@@ -477,7 +485,13 @@ mod tests {
         assert_eq!(admit(other.path(), "xoxb-one"), None);
         assert_eq!(*gate.subscribe_wake().borrow(), 2);
         assert!(gate
-            .admit(crate::chat::slack::PLATFORM, "xoxb-two".into(), home.path(), &work, false)
+            .admit(
+                crate::chat::slack::PLATFORM,
+                "xoxb-two".into(),
+                home.path(),
+                &work,
+                false
+            )
             .is_some());
     }
 
@@ -490,7 +504,15 @@ mod tests {
             tokens: Vec::new(),
         };
         store_claims(home.path(), &claims).unwrap();
-        let admit = |bot: &SupervisorId| gate.admit(crate::chat::slack::PLATFORM, "xoxb".into(), home.path(), bot, true);
+        let admit = |bot: &SupervisorId| {
+            gate.admit(
+                crate::chat::slack::PLATFORM,
+                "xoxb".into(),
+                home.path(),
+                bot,
+                true,
+            )
+        };
         assert!(admit(&SupervisorId::default()).is_some());
         assert!(admit(&SupervisorId::parse("work").unwrap()).is_none());
     }
@@ -567,7 +589,10 @@ mod tests {
             code: CHAT_TOKEN_IN_USE,
             message: "the Slack token is used by another bot".into(),
             bot: SupervisorId::parse("work").unwrap(),
-            tokens: vec![Claim::new(crate::chat::slack::PLATFORM, sha256_hex("xoxb-one"))],
+            tokens: vec![Claim::new(
+                crate::chat::slack::PLATFORM,
+                sha256_hex("xoxb-one"),
+            )],
         };
         gate.publish(BTreeMap::from([(crate::chat::slack::PLATFORM, withheld)]));
         let reading = |token: &'static str| {

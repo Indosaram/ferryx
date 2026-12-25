@@ -87,9 +87,9 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
 use super::admission::{goal_grant, OperationClass};
+use super::dispatcher::{LANE_PAUSED, OWNER_APPROVAL_REQUIRED, TURN_LIMIT};
 use super::orchestration::AgentHost;
 use super::parts_finish::{self, Finisher, Integration, Review, REVIEW_MARKER};
-use super::dispatcher::{LANE_PAUSED, OWNER_APPROVAL_REQUIRED, TURN_LIMIT};
 use super::wakes::{StateHandler, WakeAck, WakeHandler, WakeTurn, STALE_SETTLE};
 use super::{
     check_revision, execution_binding_of, insert_dispatch, require_binding, require_goal,
@@ -105,8 +105,8 @@ use crate::goals::types::{Decision, GoalError, GoalMode, RequirementStatus, Stop
 use crate::goals::{assess, evidence, turns};
 use crate::judge::Judge;
 use crate::lanes::signals::DoneSignal;
-use crate::supervisor::fault::SupervisorFault;
 use crate::storage::{now_rfc3339, WriteTx};
+use crate::supervisor::fault::SupervisorFault;
 
 /// State-detail prefix of a completed goal; the rest is its [`RunEvidence`] as JSON.
 pub const VERIFIED: &str = "VERIFIED";

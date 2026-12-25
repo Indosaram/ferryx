@@ -31,10 +31,7 @@ pub fn fap_assets() -> Result<FapAssets, FapAssetsError> {
     let checkout = cfg!(debug_assertions).then(|| {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../src-tauri/resources/fap/payload")
     });
-    fap_assets_near(
-        std::env::current_exe().ok().as_deref(),
-        checkout.as_deref(),
-    )
+    fap_assets_near(std::env::current_exe().ok().as_deref(), checkout.as_deref())
 }
 
 /// [`fap_assets`] with its inputs explicit: the dirs next to `executable` first, then `checkout`

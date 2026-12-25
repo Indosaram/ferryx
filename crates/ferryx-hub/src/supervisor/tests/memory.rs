@@ -15,8 +15,8 @@ use sqlx::SqlitePool;
 use tokio::sync::Notify;
 
 use crate::supervisor::fault::SupervisorFault;
-use crate::supervisor::memory::{IngestOutcome, MemoryRequestError, OwnerMemory};
 use crate::supervisor::memory::{ingest, learns_from, split_task_only, task_only_block};
+use crate::supervisor::memory::{IngestOutcome, MemoryRequestError, OwnerMemory};
 use crate::supervisor::request::{handle, RequestContext};
 use crate::supervisor::{bind_project_host, create_project, ensure_identity, ChannelProvider};
 

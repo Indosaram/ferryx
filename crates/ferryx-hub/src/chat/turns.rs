@@ -120,7 +120,10 @@ pub fn stop(key: &str) -> bool {
 /// Asks every running turn except `keep`, the one carrying the request, to stop.
 pub fn stop_all(keep: Option<&str>) -> usize {
     let registry = turns().lock().expect("turn registry");
-    let others = registry.1.iter().filter(|(key, _)| Some(key.as_str()) != keep);
+    let others = registry
+        .1
+        .iter()
+        .filter(|(key, _)| Some(key.as_str()) != keep);
     #[cfg(test)]
     let others = others.filter(|(_, entry)| entry.thread == std::thread::current().id());
     others

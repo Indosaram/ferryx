@@ -153,7 +153,6 @@ impl HubEnv {
             Self::At { file, .. } => file.parent().map(Path::to_path_buf),
         }
     }
-
 }
 
 pub(crate) fn local_account() -> String {
@@ -196,7 +195,8 @@ async fn slack_owner_of(pool: &ferryx_hub::goals::SqlitePool, user: Option<Strin
 
 /// The Slack owner of this daemon's hub launch ([`slack_owner_of`]).
 async fn slack_owner(pool: &ferryx_hub::goals::SqlitePool) -> SlackOwner {
-    let user = supervisor_launch().and_then(|launch| launch.config.owner_on(ferryx_hub::chat::slack::PLATFORM));
+    let user = supervisor_launch()
+        .and_then(|launch| launch.config.owner_on(ferryx_hub::chat::slack::PLATFORM));
     slack_owner_of(pool, user).await
 }
 
@@ -1629,9 +1629,17 @@ mod tests {
         };
         for _ in 0..2 {
             let request = SetupRunRequest::default();
-            let answer = run_setup_on(&pool, &env, request, &slack, "tester", false, CoreReading::default())
-                .await
-                .unwrap();
+            let answer = run_setup_on(
+                &pool,
+                &env,
+                request,
+                &slack,
+                "tester",
+                false,
+                CoreReading::default(),
+            )
+            .await
+            .unwrap();
             assert_eq!(answer["owner"]["ownerPrincipal"], "slack:T1:U9");
             assert_eq!(
                 answer["owner"]["supervisorId"],

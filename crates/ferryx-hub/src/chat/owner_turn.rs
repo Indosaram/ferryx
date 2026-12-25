@@ -18,14 +18,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use sqlx::SqlitePool;
 
+use super::adapter::{adapter_for, Attachment, ChannelAdapter};
 use super::owner_reply::finish_reply;
 use super::session::SessionKey;
-use super::adapter::{adapter_for, Attachment, ChannelAdapter};
-use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::app_work::{AppTurnGuard, OwnerChannel, QuestionAnswer};
 use crate::supervisor::core_agent::{AgentCore, SupervisorCore, TurnReply, TurnRequest};
 use crate::supervisor::obligations::{self, OpenRequest, Resume, TurnEnd};
 use crate::supervisor::questions::{self, QuestionDraft, QuestionOption};
+use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::{ChannelAddress, ChannelProvider};
 
 /// The owner gets this when no ready supervisor engine can take his message.
@@ -141,7 +141,10 @@ pub(crate) async fn record_question(
             let id = option
                 .as_str()
                 .or_else(|| text(&["optionId", "option_id", "id", "label", "name"]))?;
-            let name = option.as_str().or_else(|| text(&["name", "label"])).unwrap_or(id);
+            let name = option
+                .as_str()
+                .or_else(|| text(&["name", "label"]))
+                .unwrap_or(id);
             Some(QuestionOption {
                 id: id.to_owned(),
                 name: name.to_owned(),
@@ -527,13 +530,12 @@ async fn name_files(
         return prompt;
     }
     let plain = |name: &str| {
-        Path::new(name)
-            .file_name()
-            .map_or_else(|| "file".to_owned(), |name| name.to_string_lossy().into_owned())
+        Path::new(name).file_name().map_or_else(
+            || "file".to_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        )
     };
-    let folder = files_dir()
-        .join(messenger.id())
-        .join(plain(message_id));
+    let folder = files_dir().join(messenger.id()).join(plain(message_id));
     for (index, file) in files.iter().enumerate() {
         let path = folder.join(format!("{index}-{}", plain(&file.name)));
         let saved = match messenger.download(file).await {
@@ -671,11 +673,7 @@ impl<'a> OwnerMessage<'a> {
 
     /// Runs the message when it is one of the owner's direct commands ([`hub_command`]). No
     /// engine takes part and it waits for no turn. A reply names the thread it is in.
-    pub(crate) async fn command(
-        &self,
-        request: &OpenRequest,
-        engine: &Engine,
-    ) -> Option<Ended> {
+    pub(crate) async fn command(&self, request: &OpenRequest, engine: &Engine) -> Option<Ended> {
         if !self.channel.owner_authored {
             return None;
         }
@@ -1071,7 +1069,11 @@ async fn thread_hold(
     }
     let names = |held: Vec<String>| {
         held.iter()
-            .map(|entry| entry.split_once(':').map_or(entry.as_str(), |(lane, _)| lane))
+            .map(|entry| {
+                entry
+                    .split_once(':')
+                    .map_or(entry.as_str(), |(lane, _)| lane)
+            })
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -1162,14 +1164,18 @@ mod tests {
     async fn a_core_question_is_recorded_and_its_number_answers_it() {
         let pool = crate::storage::memory().await.unwrap();
         let owner = "slack:C:U";
-        crate::supervisor::provision_identity(&pool, owner).await.unwrap();
+        crate::supervisor::provision_identity(&pool, owner)
+            .await
+            .unwrap();
         let reply = TurnReply {
             text: "Which?".into(),
             note: None,
             question: Some(serde_json::json!({"question": "Which?", "options": ["a", "b"]})),
         };
         let app = ChannelProvider::DESKTOP;
-        record_question(&pool, owner, app, "app", "app", reply).await.unwrap();
+        record_question(&pool, owner, app, "app", "app", reply)
+            .await
+            .unwrap();
         let id: String = sqlx::query_scalar(
             "SELECT question_id FROM supervisor_questions WHERE status = 'open'",
         )
@@ -1179,12 +1185,11 @@ mod tests {
         let answer = core_answer(&pool, &id, "2").await.expect("a core question");
         assert!(answer.ends_with(": b"), "{answer}");
         close_core_questions(&pool, app, "app").await;
-        let open: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM supervisor_questions WHERE status = 'open'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        let open: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_questions WHERE status = 'open'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(open, 0);
     }
 

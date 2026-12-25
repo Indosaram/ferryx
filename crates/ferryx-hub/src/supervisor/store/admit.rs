@@ -320,10 +320,12 @@ pub(in crate::supervisor) async fn work_item_request(
     message_id: &str,
     item: &str,
 ) -> Result<Option<String>, SupervisorError> {
-    Ok(sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
-        .bind(work_item_key(source_adapter, message_id, item))
-        .fetch_optional(&mut *conn)
-        .await?)
+    Ok(
+        sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+            .bind(work_item_key(source_adapter, message_id, item))
+            .fetch_optional(&mut *conn)
+            .await?,
+    )
 }
 
 fn work_item_key(source_adapter: ChannelProvider, message_id: &str, item: &str) -> String {

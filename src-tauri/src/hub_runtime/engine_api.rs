@@ -318,7 +318,9 @@ pub async fn supervisor_request(
                 "core tool calls are served on this computer only",
             ));
         }
-        let answer = ferryx_hub::supervisor::core_tools::hub().dispatch(call).await?;
+        let answer = ferryx_hub::supervisor::core_tools::hub()
+            .dispatch(call)
+            .await?;
         if answer.mutated {
             mark_committed();
             crate::remote::server::agent_control_service::publish_supervisor_changed(
@@ -363,7 +365,9 @@ pub async fn supervisor_request(
         adapter: caller.adapter(),
         channel_binding_id: None,
         control,
-        memory: Some(ferryx_hub::supervisor::memory::HubMemory::shared(pool.clone())),
+        memory: Some(ferryx_hub::supervisor::memory::HubMemory::shared(
+            pool.clone(),
+        )),
         runtime: generation_runtime(),
     };
     let writes = request_writes(&envelope);
@@ -484,7 +488,9 @@ pub async fn supervisor_converse(
         adapter: caller.adapter(),
         channel_binding_id: None,
         control: None,
-        memory: Some(ferryx_hub::supervisor::memory::HubMemory::shared(pool.clone())),
+        memory: Some(ferryx_hub::supervisor::memory::HubMemory::shared(
+            pool.clone(),
+        )),
         runtime: generation_runtime(),
     };
     let announce = || {
@@ -547,7 +553,9 @@ pub async fn supervisor_memory(
         adapter: caller.adapter(),
         channel_binding_id: None,
         control: None,
-        memory: Some(ferryx_hub::supervisor::memory::HubMemory::shared(pool.clone())),
+        memory: Some(ferryx_hub::supervisor::memory::HubMemory::shared(
+            pool.clone(),
+        )),
         runtime: generation_runtime(),
     };
     let receipts = request::memory_receipts(&pool, &context).await;

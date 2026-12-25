@@ -24,8 +24,8 @@ use crate::error::{HubError, Result};
 use crate::storage::{now_rfc3339, WriteTx};
 use crate::supervisor::core_agent::{self, SupervisorCore};
 use crate::supervisor::fap_host::ListedModel;
-use crate::supervisor::orchestration::HarnessInfo;
 use crate::supervisor::memory_import::looks_like_secret;
+use crate::supervisor::orchestration::HarnessInfo;
 use crate::supervisor_chat::cancel::{TurnCancelHandle, TurnCancellationRegistry};
 use crate::supervisor_chat::ops::{ActivityState, SupervisorToolCall};
 
@@ -222,22 +222,20 @@ pub async fn views(profiles: Vec<HarnessProfile>) -> Result<Vec<HarnessView>> {
                 Some(status) => (status.available, core_models(core.as_ref()).await),
                 None => (false, Vec::new()),
             },
-            (HarnessKind::Registered(id), Some(core)) => {
-                match info {
-                    Some(info) if info.available => {
-                        if !catalogs.contains_key(id) {
-                            let models = core.host().catalog(id).await;
-                            let models = models
-                                .into_iter()
-                                .map(|model| HarnessModel::listed(model, info.images))
-                                .collect();
-                            catalogs.insert(id.clone(), models);
-                        }
-                        (true, catalogs[id].clone())
+            (HarnessKind::Registered(id), Some(core)) => match info {
+                Some(info) if info.available => {
+                    if !catalogs.contains_key(id) {
+                        let models = core.host().catalog(id).await;
+                        let models = models
+                            .into_iter()
+                            .map(|model| HarnessModel::listed(model, info.images))
+                            .collect();
+                        catalogs.insert(id.clone(), models);
                     }
-                    _ => (false, Vec::new()),
+                    (true, catalogs[id].clone())
                 }
-            }
+                _ => (false, Vec::new()),
+            },
         };
         views.push(profile.view(available, models, info));
     }
@@ -654,7 +652,9 @@ pub async fn upsert_harness(pool: &SqlitePool, input: HarnessUpsert) -> Result<H
             return Err(HubError::message("harness command must not be empty"));
         }
         // A registered harness is run by its id; the column is kept for the API.
-        (kind, "") => kind.one_shot().map_or(kind.as_str(), |line| line.command.as_str()),
+        (kind, "") => kind
+            .one_shot()
+            .map_or(kind.as_str(), |line| line.command.as_str()),
         (_, command) => command,
     };
     let byok_env_var = match input.byok_env_var.as_deref().map(str::trim) {

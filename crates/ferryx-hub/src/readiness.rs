@@ -968,9 +968,7 @@ async fn preflight_local_harnesses() -> PreflightCheck {
                     why: Some(
                         "The harness host reports none of its harnesses as available".to_owned(),
                     ),
-                    fix: Some(
-                        "Install a harness and sign in to it".to_owned(),
-                    ),
+                    fix: Some("Install a harness and sign in to it".to_owned()),
                     then_run: Some("ferryx hub doctor".to_owned()),
                 }
             } else {

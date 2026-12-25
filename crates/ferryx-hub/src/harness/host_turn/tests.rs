@@ -164,7 +164,11 @@ fn reply(outcome: Result<CliExecutionOutcome>) -> String {
 
 #[tokio::test]
 async fn text_streams_images_are_sent_and_the_thread_is_closed() {
-    let host = fake(vec![started(), RunEvent::Text("hi".to_owned()), ended("hi")]);
+    let host = fake(vec![
+        started(),
+        RunEvent::Text("hi".to_owned()),
+        ended("hi"),
+    ]);
     let images = [PathBuf::from("a.png")];
     let (outcome, seen) = turn(&host, "stream", "p", &images, false, ANSWER_IDLE).await;
     assert_eq!(reply(outcome), "hi");

@@ -17,11 +17,11 @@ use super::router::ProfileRouter;
 use super::session::SessionKey;
 use super::slack::SlackSend;
 use crate::agent_control::AgentControl;
-use crate::supervisor::scope::ConversationScope;
 use crate::agent_control::AgentControl;
 use crate::config::HubConfig;
 use crate::error::{HubError, Result};
 use crate::sessions::watch::ApprovalCard;
+use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::ChannelProvider;
 
 /// What a messenger can do; the shared code uses only these to decide how to deliver.
@@ -447,8 +447,12 @@ pub trait ChannelAdapter: Send + Sync {
     async fn send(&self, session: &SessionKey, text: &str) -> Result<Option<PostedMessage>>;
 
     /// Posts one outbox part with its stored buttons, saying whether a retry is safe.
-    async fn send_part(&self, session: &SessionKey, part: &str, buttons: Option<Value>)
-        -> SlackSend;
+    async fn send_part(
+        &self,
+        session: &SessionKey,
+        part: &str,
+        buttons: Option<Value>,
+    ) -> SlackSend;
 
     /// Posts `text` where the owner wrote `message_id`.
     async fn reply(&self, channel: &str, message_id: &str, text: &str) -> Result<()>;
@@ -534,7 +538,10 @@ pub async fn imported_home(
 
 /// The messengers this build can use.
 pub fn available() -> impl Iterator<Item = &'static dyn ChannelAdapter> {
-    ADAPTERS.iter().copied().filter(|adapter| adapter.available())
+    ADAPTERS
+        .iter()
+        .copied()
+        .filter(|adapter| adapter.available())
 }
 
 #[cfg(test)]

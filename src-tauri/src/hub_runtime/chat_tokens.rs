@@ -622,7 +622,9 @@ pub(super) fn save_telegram(
     match ask(sha256.clone()) {
         Asked::Refused(refusal) => return Err(format!("{refusal}; nothing was stored")),
         Asked::Unanswered => return write().map(Saved::Inactive),
-        Asked::Confirmed => claims.tokens.push(Claim::new(ferryx_hub::chat::telegram::PLATFORM, sha256)),
+        Asked::Confirmed => claims
+            .tokens
+            .push(Claim::new(ferryx_hub::chat::telegram::PLATFORM, sha256)),
         Asked::Unchecked => claims.unchecked = true,
     }
     chat_gate::store_claims(&bot_home, &claims).map_err(|error| error.to_string())?;

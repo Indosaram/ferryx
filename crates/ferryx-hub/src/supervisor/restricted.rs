@@ -144,7 +144,10 @@ pub async fn run(core: &AgentCore, plan: &Plan, turn: RestrictedTurn) -> Result<
             }
         }
     };
-    let mut cancel = turn.session.as_deref().and_then(crate::chat::turns::cancelled);
+    let mut cancel = turn
+        .session
+        .as_deref()
+        .and_then(crate::chat::turns::cancelled);
     let deadline = tokio::time::Instant::now() + turn.deadline;
     let mut thread = String::new();
     let mut response = String::new();
@@ -241,7 +244,11 @@ pub async fn run(core: &AgentCore, plan: &Plan, turn: RestrictedTurn) -> Result<
                 core.observe_failed(&plan.harness, &message).await;
                 let error = format!("{code}: {message}");
                 break Some((
-                    if code == TURN_TIMED_OUT { "timeout" } else { "failed" },
+                    if code == TURN_TIMED_OUT {
+                        "timeout"
+                    } else {
+                        "failed"
+                    },
                     if code == "HARNESS_STREAM_ENDED" {
                         format!("{TRANSPORT_LOST_MID_TURN}: {error}")
                     } else if tool_calls == 0 {
@@ -328,9 +335,9 @@ fn with_refusals(reply: &str, refused: &[String], language: OwnerLanguage) -> St
         OwnerLanguage::Korean => {
             format!("실행하지 않음(거절되었거나 실패): {names}. 오너가 직접 요청해야 해요.")
         }
-        OwnerLanguage::English => format!(
-            "Not done (refused or failed): {names}. The owner has to ask for it himself."
-        ),
+        OwnerLanguage::English => {
+            format!("Not done (refused or failed): {names}. The owner has to ask for it himself.")
+        }
     };
     if reply.trim().is_empty() || crate::chat::reply::is_explicit_silence(reply) {
         line
@@ -510,12 +517,11 @@ mod tests {
         assert!(host.runs().is_empty());
         assert_eq!(outcome.turn_id, HELD_TURN);
         assert_eq!(outcome.text, "I cannot answer right now.");
-        let notice: String = sqlx::query_scalar(
-            "SELECT value FROM hub_meta WHERE key LIKE 'spend_notice:held:%'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        let notice: String =
+            sqlx::query_scalar("SELECT value FROM hub_meta WHERE key LIKE 'spend_notice:held:%'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert!(notice.contains("usage limit"), "{notice}");
     }
 
@@ -525,11 +531,19 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let (core, host, _data) = core_on(&pool, "omo-compatible").await;
         set_limit(&pool, Scope::Day, Some(0)).await.unwrap();
-        let error = run_job(&core, "do it", None, &[]).await.unwrap_err().to_string();
+        let error = run_job(&core, "do it", None, &[])
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(host.runs().is_empty());
-        assert!(error.starts_with(JOB_HELD) && error.contains("usage limit"), "{error}");
+        assert!(
+            error.starts_with(JOB_HELD) && error.contains("usage limit"),
+            "{error}"
+        );
         for _ in 0..2 {
-            crate::spend_guard::tell_job_held(&pool, "digest", &error).await.unwrap();
+            crate::spend_guard::tell_job_held(&pool, "digest", &error)
+                .await
+                .unwrap();
         }
         let notices: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM hub_meta WHERE key LIKE 'spend_notice:held-job:digest:%'",

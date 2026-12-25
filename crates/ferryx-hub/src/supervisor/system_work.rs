@@ -33,12 +33,12 @@ use sqlx::SqlitePool;
 use super::admission::{self, AdmissionError, SubmitOutcome, SubmitWork};
 use super::app_work::{AppTurnGuard, AppWorkTools, OwnerChannel};
 use super::{ChannelProvider, SupervisorRuntime};
-use crate::chat::session::SessionKey;
-use crate::supervisor::scope::ConversationScope;
 use crate::chat::owner_turn::Conversation;
+use crate::chat::session::SessionKey;
+use crate::report_gate::{self, Decision, Report, Salience};
+use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::session_tools::SessionTools;
 use crate::supervisor::work_call::{WorkToolHandler, WorkToolRejection, WorkToolRequest};
-use crate::report_gate::{self, Decision, Report, Salience};
 
 /// The conversation channel of the hub's own events.
 pub const SYSTEM_CHANNEL: &str = "system";
@@ -276,8 +276,12 @@ impl SystemTurns {
         crate::running_bot::spawn(async move {
             let _busy = busy;
             let request_id = uuid::Uuid::new_v4().to_string();
-            let turn =
-                AppTurnGuard::begin_on(supervisor.runtime().turns(), SYSTEM_TURNS, &request_id, &text);
+            let turn = AppTurnGuard::begin_on(
+                supervisor.runtime().turns(),
+                SYSTEM_TURNS,
+                &request_id,
+                &text,
+            );
             let reply = crate::usage::with_cause(
                 crate::usage::CallCause::new(SYSTEM_TURN_SOURCE),
                 supervisor.converse(&system_scope(), turn.token(), &text),
@@ -451,9 +455,9 @@ pub(crate) mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::supervisor::admission::OperationClass;
     use crate::supervisor::fake_core_host;
     use crate::supervisor::work_call::{WorkToolCall, WorkerPreference};
-    use crate::supervisor::admission::OperationClass;
     use crate::supervisor::{bind_project_host, create_project, ensure_identity};
 
     pub(crate) const OWNER: &str = "desktop:owner";

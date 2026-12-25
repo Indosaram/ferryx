@@ -28,10 +28,10 @@ use super::work_list::SqliteWorkList;
 use super::SupervisorRuntime;
 use crate::checkpoint_import::write_private_file;
 use crate::error::{HubError, Result};
-use crate::supervisor::scope::ConversationScope;
-use crate::supervisor::instructions::{PLAN_INSTRUCTIONS, SUPERVISOR_INSTRUCTIONS};
-use crate::usage::ModelCall;
 use crate::running_bot::BotSlot;
+use crate::supervisor::instructions::{PLAN_INSTRUCTIONS, SUPERVISOR_INSTRUCTIONS};
+use crate::supervisor::scope::ConversationScope;
+use crate::usage::ModelCall;
 
 /// The `hub_meta` key of [`CoreSettings`].
 pub const CORE_SETTINGS_KEY: &str = "supervisor_core";
@@ -86,13 +86,18 @@ pub(super) async fn read_meta<T: serde::de::DeserializeOwned>(
         .await?;
     stored
         .map(|text| {
-            serde_json::from_str(&text)
-                .map_err(|error| HubError::message(format!("hub_meta {key} is unreadable: {error}")))
+            serde_json::from_str(&text).map_err(|error| {
+                HubError::message(format!("hub_meta {key} is unreadable: {error}"))
+            })
         })
         .transpose()
 }
 
-pub(super) async fn write_meta<T: Serialize>(pool: &SqlitePool, key: &str, value: &T) -> Result<()> {
+pub(super) async fn write_meta<T: Serialize>(
+    pool: &SqlitePool,
+    key: &str,
+    value: &T,
+) -> Result<()> {
     let text = serde_json::to_string(value)
         .map_err(|error| HubError::message(format!("hub_meta {key}: {error}")))?;
     sqlx::query(
@@ -483,7 +488,11 @@ impl AgentCore {
         CallLog {
             pool: self.pool.clone(),
             runtime: self.runtime.clone(),
-            call: Some(ModelCall::start(role, prompt, crate::usage::current_cause())),
+            call: Some(ModelCall::start(
+                role,
+                prompt,
+                crate::usage::current_cause(),
+            )),
             harness: String::new(),
             started: tokio::time::Instant::now(),
             stopped: false,
@@ -529,8 +538,15 @@ impl AgentCore {
     ) -> Result<String> {
         let mut out = format!("{ROLE}\n\n{SUPERVISOR_INSTRUCTIONS}\n{PLAN_INSTRUCTIONS}");
         if mcp {
-            let names: Vec<&str> = tools.mcp.iter().map(|server| server.name.as_str()).collect();
-            out.push_str(&format!("Orchestration tools: MCP server {}.\n", names.join(", ")));
+            let names: Vec<&str> = tools
+                .mcp
+                .iter()
+                .map(|server| server.name.as_str())
+                .collect();
+            out.push_str(&format!(
+                "Orchestration tools: MCP server {}.\n",
+                names.join(", ")
+            ));
         } else {
             out.push_str(&tools.cli_instructions);
             out.push('\n');
@@ -677,7 +693,10 @@ impl AgentCore {
         choice: &CoreChoice,
         log: &mut CallLog,
     ) -> std::result::Result<CoreChoice, Failure> {
-        let pinned = self.guarded(&choice.harness).await.map_err(Failure::before)?;
+        let pinned = self
+            .guarded(&choice.harness)
+            .await
+            .map_err(Failure::before)?;
         match pinned {
             Ok(model) => Ok(CoreChoice {
                 harness: choice.harness.clone(),
@@ -895,8 +914,16 @@ impl AgentCore {
         let scope_key = turn.scope.key();
         state.running = Some(running);
         let events = turn.request.events.as_ref();
-        self.collect(&scope_key, run_id, receiver, turn.deadline, events, Some(state), log)
-            .await
+        self.collect(
+            &scope_key,
+            run_id,
+            receiver,
+            turn.deadline,
+            events,
+            Some(state),
+            log,
+        )
+        .await
     }
 
     async fn close(&self, thread: &str) {
@@ -979,7 +1006,7 @@ impl AgentCore {
                 RunEvent::Ended(RunEnd::Succeeded { response }) => break Ok(response),
                 RunEvent::Ended(RunEnd::Failed { code, message }) => {
                     self.observe_failed(&log.harness, &message).await;
-                    break Err(Failure::before(format!("{code}: {message}")))
+                    break Err(Failure::before(format!("{code}: {message}")));
                 }
                 RunEvent::Ended(RunEnd::Stopped) => {
                     acted = true;
@@ -1140,7 +1167,11 @@ impl SupervisorCore for AgentCore {
                 }
                 Err(failed) => {
                     let last = failed.acted || failed.code == TURN_TIMED_OUT;
-                    tracing::warn!(core = choice.harness, reason = failed.reason, "a core turn failed");
+                    tracing::warn!(
+                        core = choice.harness,
+                        reason = failed.reason,
+                        "a core turn failed"
+                    );
                     failures.push((choice, failed));
                     if last {
                         break;
@@ -1572,7 +1603,10 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .expect("pool");
-        sqlx::migrate!("./migrations").run(&pool).await.expect("migrate");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("migrate");
         save_settings(&pool, &settings).await.expect("settings");
         let host = Arc::new(host);
         let data = DataDir(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
@@ -1617,7 +1651,10 @@ mod tests {
 
     fn models_run(host: &Echo) -> Vec<Option<String>> {
         let requests = host.requests.lock().expect("lock");
-        requests.iter().map(|request| request.model.clone()).collect()
+        requests
+            .iter()
+            .map(|request| request.model.clone())
+            .collect()
     }
 
     #[tokio::test]
@@ -1701,7 +1738,10 @@ mod tests {
         let error = core.turn(&scope(), 1, request).await.expect_err("timeout");
         assert_eq!(error.code(), Some(TURN_TIMED_OUT));
         assert_eq!(host.stopped.lock().expect("lock").len(), 1);
-        assert_eq!(recorded(&core).await, [("conversation".into(), "timeout".into())]);
+        assert_eq!(
+            recorded(&core).await,
+            [("conversation".into(), "timeout".into())]
+        );
     }
 
     #[tokio::test]
@@ -1835,8 +1875,12 @@ mod tests {
         })
         .await;
         let scope = scope();
-        core.turn(&scope, 1, TurnRequest::new("first")).await.expect("turn");
-        core.turn(&scope, 2, TurnRequest::new("second")).await.expect("turn");
+        core.turn(&scope, 1, TurnRequest::new("first"))
+            .await
+            .expect("turn");
+        core.turn(&scope, 2, TurnRequest::new("second"))
+            .await
+            .expect("turn");
         let held = host.credentials.lock().expect("lock").clone();
         assert_eq!(held[0], held[1]);
         let between = core_tools::hub().dispatch(&submit(&held[0])).await;
@@ -1846,7 +1890,9 @@ mod tests {
             fallback: None,
         };
         save_settings(&core.pool, &swapped).await.expect("swap");
-        core.turn(&scope, 3, TurnRequest::new("third")).await.expect("turn");
+        core.turn(&scope, 3, TurnRequest::new("third"))
+            .await
+            .expect("turn");
         core_tools::begin_turn(&scope, 4, Grants::All);
         let old = core_tools::hub().dispatch(&submit(&held[0])).await;
         assert_eq!(old.expect_err("revoked").code, "UNAUTHORIZED");
@@ -1860,7 +1906,10 @@ mod tests {
             fallback: None,
         })
         .await;
-        let refused = alone.turn(&scope(), 1, TurnRequest::new("hi")).await.expect_err("stopped");
+        let refused = alone
+            .turn(&scope(), 1, TurnRequest::new("hi"))
+            .await
+            .expect_err("stopped");
         assert_eq!(refused.code(), Some("CORE_STOPPED"));
         let (covered, _, _other) = agent(CoreSettings {
             core: choice("down"),

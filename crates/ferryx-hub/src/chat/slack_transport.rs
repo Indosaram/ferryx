@@ -5,8 +5,8 @@ use serde_json::Value;
 use sqlx::SqlitePool;
 
 use super::adapter::{
-    Abilities, Attachment, Capabilities, ChannelAdapter, Delivery, DeliveryError, ListenContext,
-    ChannelHealth, HealthProbe, ScopeOwner, Listener, Received, Secret,
+    Abilities, Attachment, Capabilities, ChannelAdapter, ChannelHealth, Delivery, DeliveryError,
+    HealthProbe, ListenContext, Listener, Received, ScopeOwner, Secret,
 };
 use super::intake::Incoming;
 use super::reply::PostedMessage;
@@ -15,12 +15,12 @@ use super::slack::{
     approval_blocks, deliver_omo, finish_outbox_post, outbox_chunks, post_chunk, publish_posted,
     SlackSend,
 };
-use crate::supervisor::scope::ConversationScope;
 use crate::config::{normalize_slack_home, slack_owner_from, HubConfig};
 #[cfg(feature = "hub-slack")]
 use crate::error::HubError;
 use crate::error::Result;
 use crate::sessions::watch::ApprovalCard;
+use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::ChannelProvider;
 
 /// Its keys in the hub config file.
@@ -164,7 +164,10 @@ impl ChannelAdapter for SlackChannel {
     }
 
     fn scope_owner(&self, scope: &ConversationScope) -> Option<ScopeOwner> {
-        scope.channel_key.starts_with("slack:").then_some(ScopeOwner::LiveTurn)
+        scope
+            .channel_key
+            .starts_with("slack:")
+            .then_some(ScopeOwner::LiveTurn)
     }
 
     fn attaches_tables(&self) -> bool {
@@ -399,7 +402,12 @@ impl ChannelAdapter for SlackChannel {
         publish_posted(session, text).await
     }
 
-    async fn send_part(&self, session: &SessionKey, part: &str, buttons: Option<Value>) -> SlackSend {
+    async fn send_part(
+        &self,
+        session: &SessionKey,
+        part: &str,
+        buttons: Option<Value>,
+    ) -> SlackSend {
         post_chunk(session, part, buttons).await
     }
 
@@ -526,12 +534,7 @@ async fn connection(context: &ListenContext) -> Option<Listener> {
                         crate::chat_gate::gate()
                             .supervise(
                                 || vec![crate::secret_from_env("SLACK_BOT_TOKEN")],
-                                || {
-                                    super::slack_backfill::run_forever(
-                                        config.clone(),
-                                        pool.clone(),
-                                    )
-                                },
+                                || super::slack_backfill::run_forever(config.clone(), pool.clone()),
                             )
                             .await;
                     }));

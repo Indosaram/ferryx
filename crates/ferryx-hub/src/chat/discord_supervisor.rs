@@ -31,9 +31,9 @@ use super::owner_turn::{
 };
 use super::router::{Inbound, ProfileRouter};
 use super::session::SessionKey;
-use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::app_work::OwnerChannel;
 use crate::supervisor::obligations::{OpenRequest, OwnerLanguage, Resume, TurnEnd};
+use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::{ChannelAddress, ChannelProvider};
 
 pub const PLATFORM: &str = super::discord::PLATFORM;
@@ -297,7 +297,13 @@ pub async fn handle(
         &message.files,
     );
     // Redelivered after a crash: its stored request is answered or runs again by itself.
-    if owner_turn::already_owned(pool, turn.exchange.adapter, &turn.exchange.source_message_id).await {
+    if owner_turn::already_owned(
+        pool,
+        turn.exchange.adapter,
+        &turn.exchange.source_message_id,
+    )
+    .await
+    {
         return Handled::Silent;
     }
     // A message addressed to a lane pane does not run again.
@@ -335,8 +341,7 @@ pub async fn handle(
                 let facts = message.facts;
                 let files = message.files.clone();
                 crate::running_bot::spawn(async move {
-                    let turn =
-                        owner_message(&pool, &inbound, facts, &message_id, &prompt, &files);
+                    let turn = owner_message(&pool, &inbound, facts, &message_id, &prompt, &files);
                     converse(&turn, &request, conversation.as_ref(), binding).await;
                 });
                 return Handled::Started;

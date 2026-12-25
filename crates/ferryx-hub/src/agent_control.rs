@@ -112,8 +112,8 @@ pub trait AgentControl: Send + Sync {
 }
 
 pub use ferryx_hub_proto::agent_control::{
-    pty_run_id, pty_run_start, send_error_outcome, Delivery, RefusalCode, StartReceipt,
-    WorkerSend, AGENT_LAUNCH_UNAVAILABLE, LOCAL_HOST_ID, OBSERVER_CAPABILITY_MISSING,
+    pty_run_id, pty_run_start, send_error_outcome, Delivery, RefusalCode, StartReceipt, WorkerSend,
+    AGENT_LAUNCH_UNAVAILABLE, LOCAL_HOST_ID, OBSERVER_CAPABILITY_MISSING,
     OPERATION_OUTCOME_UNKNOWN, PAIRED_HOST_CAPABILITY_UNAVAILABLE, PANE_NOT_READY,
     PRE_WRITE_REFUSALS, RECEIPT_MISMATCH, REFUSAL_MESSAGE_MAX_CHARS, SEND_FAILED,
     STALE_SUPERVISOR_FENCE, SUPERVISOR_FENCE_UNAVAILABLE, SUPERVISOR_NOT_HOLDER,

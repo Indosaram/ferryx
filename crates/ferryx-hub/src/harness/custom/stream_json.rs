@@ -77,7 +77,9 @@ impl Reply {
                 }
             }
             "content_block_delta" => {
-                let delta = obj.get("delta").filter(|d| text_of(d, "type") == Some("text_delta"));
+                let delta = obj
+                    .get("delta")
+                    .filter(|d| text_of(d, "type") == Some("text_delta"));
                 if let Some(text) = delta.and_then(|d| text_of(d, "text")) {
                     self.delta(text);
                 }
@@ -188,7 +190,10 @@ mod tests {
     /// The reply, tool calls and events of a cursor row's `stdout`, fed in `chunk`-sized pieces.
     fn read(stdout: &str, chunk: usize) -> (String, usize, Vec<HarnessStreamEvent>) {
         let kind = HarnessKind::parse("cursor").unwrap();
-        let output = kind.one_shot().and_then(|line| line.output.as_ref()).unwrap();
+        let output = kind
+            .one_shot()
+            .and_then(|line| line.output.as_ref())
+            .unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&seen);
         let on_event = Arc::new(move |event: HarnessStreamEvent| sink.lock().unwrap().push(event));
@@ -205,10 +210,14 @@ mod tests {
     #[test]
     fn events_become_text_and_tool_calls_and_never_raw_json() {
         let stdout = concat!(
-            r#"{"type":"system","subtype":"init"}"#, "\n",
-            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"héllo"}]}}"#, "\n",
-            r#"{"type":"tool_call","subtype":"started","call_id":"c","name":"Read"}"#, "\n",
-            r#"{"type":"tool_call","subtype":"completed","call_id":"c","name":"Read"}"#, "\n",
+            r#"{"type":"system","subtype":"init"}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"héllo"}]}}"#,
+            "\n",
+            r#"{"type":"tool_call","subtype":"started","call_id":"c","name":"Read"}"#,
+            "\n",
+            r#"{"type":"tool_call","subtype":"completed","call_id":"c","name":"Read"}"#,
+            "\n",
             r#"{"type":"result","result":"héllo"}"#,
         );
         let (text, tools, seen) = read(stdout, 3);
@@ -227,7 +236,10 @@ mod tests {
     #[test]
     fn the_output_flag_is_normalised_as_before() {
         let kind = HarnessKind::parse("cursor").unwrap();
-        let output = kind.one_shot().and_then(|line| line.output.as_ref()).unwrap();
+        let output = kind
+            .one_shot()
+            .and_then(|line| line.output.as_ref())
+            .unwrap();
         let list = |args: &[&str]| args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
         let wanted = list(&["-p", "--output-format", "stream-json", "hello"]);
         for args in [

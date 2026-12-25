@@ -614,10 +614,7 @@ struct Unsupported(&'static str);
 
 impl Unsupported {
     fn error(&self) -> PortError {
-        PortError::new(
-            "UNSUPPORTED",
-            format!("{} memory cannot be synced", self.0),
-        )
+        PortError::new("UNSUPPORTED", format!("{} memory cannot be synced", self.0))
     }
 }
 

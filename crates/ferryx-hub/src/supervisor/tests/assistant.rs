@@ -15,17 +15,17 @@ use crate::agent_control::RecordingControl;
 use crate::chat::owner_turn::{Conversation, Engine};
 use crate::chat::telegram::{parse_update, Telegram};
 use crate::error::HubError;
-use crate::supervisor::core_agent::AgentCore;
-use crate::supervisor::fake_core_host::{self, DataDir, FakeCoreHost};
-use crate::supervisor::session_tools::FleetSource;
 use crate::secretary::watch::tests::FakeProbe;
 use crate::secretary::{runner, BriefTarget, Deps, Settings};
 use crate::supervisor::assistant::{
     self, AssistantBrief, AssistantLoop, Outcome, BRIEF_TAG, WAKE_TAG,
 };
+use crate::supervisor::core_agent::AgentCore;
+use crate::supervisor::fake_core_host::{self, DataDir, FakeCoreHost};
 use crate::supervisor::panel_contract::{FleetSession, SessionRef};
 use crate::supervisor::pr_lane::{CheckState, PrLane, PrLaneKind, PullRequest};
 use crate::supervisor::project_record::{self, Kind, BLOCK_HEADER, PICTURE_HEADER};
+use crate::supervisor::session_tools::FleetSource;
 use crate::supervisor::system_work::tests::owner_pool;
 use crate::supervisor::{settings, SupervisorRuntime};
 
@@ -513,14 +513,17 @@ async fn s3_only_the_owners_own_words_close_a_finding_and_it_is_not_raised_again
     let telegram = rig.telegram(CHAT);
     let update = parse_update(&forward).unwrap();
     as_standby(telegram.handle_update(update)).await.unwrap();
-    let quoted: Vec<String> = rig.host.messages()
+    let quoted: Vec<String> = rig
+        .host
+        .messages()
         .into_iter()
         .filter(|prompt| prompt.contains(dismiss))
         .collect();
     assert!(!quoted.is_empty(), "the forwarded turn reached the engine");
     assert!(quoted[0].contains(&format!("> {dismiss}")), "{quoted:?}");
     assert!(
-        rig.host.messages()
+        rig.host
+            .messages()
             .iter()
             .all(|prompt| !prompt.contains("Owner closed")),
         "no turn was told of a close"
@@ -614,7 +617,8 @@ async fn s3_only_the_owners_own_words_close_a_finding_and_it_is_not_raised_again
     as_standby(telegram.handle_update(update)).await.unwrap();
     let told = format!("Owner closed R{risk} (declined).");
     assert!(
-        rig.host.messages()
+        rig.host
+            .messages()
             .iter()
             .any(|prompt| prompt.contains(&told) && prompt.ends_with(&own_words)),
         "the owner's Telegram turn is told what closed"
@@ -751,7 +755,9 @@ async fn s7_an_owner_message_naming_the_project_gets_its_picture() {
     let ask = "ferryx 지금 어디까지 됐어?";
     let update = parse_update(&private(CHAT, 1, ask)).unwrap();
     as_standby(telegram.handle_update(update)).await.unwrap();
-    let asked: Vec<String> = rig.host.messages()
+    let asked: Vec<String> = rig
+        .host
+        .messages()
         .into_iter()
         .filter(|prompt| prompt.ends_with(ask))
         .collect();
@@ -773,7 +779,9 @@ async fn s7_an_owner_message_naming_the_project_gets_its_picture() {
     let thanks = "고마워";
     let update = parse_update(&private(CHAT, 2, thanks)).unwrap();
     as_standby(telegram.handle_update(update)).await.unwrap();
-    let plain: Vec<String> = rig.host.messages()
+    let plain: Vec<String> = rig
+        .host
+        .messages()
         .into_iter()
         .filter(|prompt| prompt.ends_with(thanks))
         .collect();
@@ -834,10 +842,7 @@ async fn s8_a_brief_window_with_two_opportunities_sends_one_brief_and_an_empty_o
     let settings = windows_only();
     rig.brief_tick(&settings, one_pm() - TimeDelta::seconds(1))
         .await;
-    assert!(
-        tagged(&rig.host, BRIEF_TAG).is_empty(),
-        "not before 13:00"
-    );
+    assert!(tagged(&rig.host, BRIEF_TAG).is_empty(), "not before 13:00");
     rig.brief_tick(&settings, one_pm()).await;
     rig.brief_tick(&settings, one_pm() + TimeDelta::seconds(30))
         .await;
@@ -860,11 +865,7 @@ async fn s8_a_brief_window_with_two_opportunities_sends_one_brief_and_an_empty_o
     rig.brief_tick(&settings, five_pm()).await;
     rig.brief_tick(&settings, five_pm() + TimeDelta::seconds(30))
         .await;
-    assert_eq!(
-        tagged(&rig.host, BRIEF_TAG).len(),
-        1,
-        "17:00 asks nothing"
-    );
+    assert_eq!(tagged(&rig.host, BRIEF_TAG).len(), 1, "17:00 asks nothing");
     assert_eq!(app_lines(&rig.pool).await.len(), 1, "17:00 sends nothing");
     assert_eq!(rig.host.messages().len(), 2, "one wake, one brief");
 }
@@ -891,11 +892,7 @@ async fn s9_a_paused_supervisor_does_nothing_for_a_day() {
         assert_eq!(rig.tick(now).await, None, "{now}");
         rig.brief_tick(&settings, now).await;
     }
-    assert_eq!(
-        rig.host.messages().len(),
-        1,
-        "no wake and no brief prompt"
-    );
+    assert_eq!(rig.host.messages().len(), 1, "no wake and no brief prompt");
     assert_eq!(wake_starts(&rig.pool).await, [start]);
     assert!(app_lines(&rig.pool).await.is_empty());
     assert_eq!(

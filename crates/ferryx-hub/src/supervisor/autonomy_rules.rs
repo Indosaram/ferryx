@@ -77,7 +77,9 @@ impl Action {
     }
 
     pub fn parse(value: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|action| action.as_str() == value)
+        Self::ALL
+            .into_iter()
+            .find(|action| action.as_str() == value)
     }
 }
 
@@ -228,7 +230,9 @@ fn governed(command: &str, effect: Effect) -> Governed {
                         plain |= first && at == 0 && simple;
                     } else if rest.first() == Some(&"clean")
                         || (rest.first() == Some(&"branch")
-                            && rest.iter().any(|arg| matches!(*arg, "-d" | "-D" | "--delete")))
+                            && rest
+                                .iter()
+                                .any(|arg| matches!(*arg, "-d" | "-D" | "--delete")))
                     {
                         add(Action::Delete);
                         plain |= first;
@@ -279,8 +283,10 @@ fn governed(command: &str, effect: Effect) -> Governed {
 /// explicit remote and branch, at most setting the upstream.
 fn push_action(args: &[&str]) -> (Action, bool) {
     let rewrites = args.iter().any(|arg| {
-        matches!(*arg, "-f" | "--force" | "--delete" | "-d" | "--mirror" | "--prune")
-            || arg.starts_with("--force")
+        matches!(
+            *arg,
+            "-f" | "--force" | "--delete" | "-d" | "--mirror" | "--prune"
+        ) || arg.starts_with("--force")
             || arg.starts_with([':', '+'])
     });
     if rewrites {
@@ -293,10 +299,7 @@ fn push_action(args: &[&str]) -> (Action, bool) {
         .collect();
     let to_main = named.iter().skip(1).any(|refspec| {
         let target = refspec.rsplit(':').next().unwrap_or(refspec);
-        matches!(
-            target.trim_start_matches("refs/heads/"),
-            "main" | "master"
-        )
+        matches!(target.trim_start_matches("refs/heads/"), "main" | "master")
     });
     if to_main {
         return (Action::Merge, false);
@@ -340,11 +343,7 @@ pub async fn decide_command(
 pub const DENIED_REASON: &str = "an owner autonomy rule denies this action; do not retry it";
 
 /// [`decide_command`] for one engine approval frame, in the project its directory belongs to.
-pub async fn decide_frame(
-    pool: &SqlitePool,
-    frame: &Value,
-    cwd: Option<&str>,
-) -> Result<Decision> {
+pub async fn decide_frame(pool: &SqlitePool, frame: &Value, cwd: Option<&str>) -> Result<Decision> {
     let classification = crate::effect::classify_frame(frame, cwd);
     let params = frame.get("params").unwrap_or(frame);
     let command = params
@@ -363,21 +362,39 @@ mod tests {
     #[tokio::test]
     async fn a_project_rule_wins_over_the_general_one_and_no_row_asks() {
         let pool = crate::storage::memory().await.unwrap();
-        assert_eq!(decide(&pool, "p", Action::Merge).await.unwrap(), Decision::Ask);
-        set_rule(&pool, "", Action::Merge, Decision::Deny).await.unwrap();
-        set_rule(&pool, "p", Action::Merge, Decision::Allow).await.unwrap();
-        assert_eq!(decide(&pool, "p", Action::Merge).await.unwrap(), Decision::Allow);
-        assert_eq!(decide(&pool, "q", Action::Merge).await.unwrap(), Decision::Deny);
+        assert_eq!(
+            decide(&pool, "p", Action::Merge).await.unwrap(),
+            Decision::Ask
+        );
+        set_rule(&pool, "", Action::Merge, Decision::Deny)
+            .await
+            .unwrap();
+        set_rule(&pool, "p", Action::Merge, Decision::Allow)
+            .await
+            .unwrap();
+        assert_eq!(
+            decide(&pool, "p", Action::Merge).await.unwrap(),
+            Decision::Allow
+        );
+        assert_eq!(
+            decide(&pool, "q", Action::Merge).await.unwrap(),
+            Decision::Deny
+        );
         assert!(remove_rule(&pool, "p", Action::Merge).await.unwrap());
         assert!(!remove_rule(&pool, "p", Action::Merge).await.unwrap());
-        assert_eq!(decide(&pool, "p", Action::Merge).await.unwrap(), Decision::Deny);
+        assert_eq!(
+            decide(&pool, "p", Action::Merge).await.unwrap(),
+            Decision::Deny
+        );
         assert_eq!(list_rules(&pool).await.unwrap().len(), 1);
     }
 
     #[tokio::test]
     async fn allow_covers_only_a_plain_untainted_command_and_deny_covers_any_form() {
         let pool = crate::storage::memory().await.unwrap();
-        set_rule(&pool, "", Action::PushBranch, Decision::Allow).await.unwrap();
+        set_rule(&pool, "", Action::PushBranch, Decision::Allow)
+            .await
+            .unwrap();
         let verdict = |command: &'static str, tainted| {
             let pool = pool.clone();
             async move {
@@ -386,7 +403,10 @@ mod tests {
                     .unwrap()
             }
         };
-        assert_eq!(verdict("git push origin feat/x", false).await, Decision::Allow);
+        assert_eq!(
+            verdict("git push origin feat/x", false).await,
+            Decision::Allow
+        );
         for command in [
             "git push origin main",
             "git push --force origin feat/x",
@@ -398,7 +418,9 @@ mod tests {
             assert_eq!(verdict(command, false).await, Decision::Ask, "{command}");
         }
         assert_eq!(verdict("git push origin feat/x", true).await, Decision::Ask);
-        set_rule(&pool, "", Action::PushBranch, Decision::Deny).await.unwrap();
+        set_rule(&pool, "", Action::PushBranch, Decision::Deny)
+            .await
+            .unwrap();
         assert_eq!(
             verdict("cd repo && git -C . push origin feat/x", false).await,
             Decision::Deny
@@ -408,11 +430,21 @@ mod tests {
     #[tokio::test]
     async fn an_engine_frame_is_ruled_by_its_command() {
         let pool = crate::storage::memory().await.unwrap();
-        set_rule(&pool, "", Action::OpenPr, Decision::Allow).await.unwrap();
+        set_rule(&pool, "", Action::OpenPr, Decision::Allow)
+            .await
+            .unwrap();
         let frame = serde_json::json!({"params": {"command": "gh pr create --fill"}});
-        assert_eq!(decide_frame(&pool, &frame, None).await.unwrap(), Decision::Allow);
-        set_rule(&pool, "", Action::OpenPr, Decision::Deny).await.unwrap();
-        assert_eq!(decide_frame(&pool, &frame, None).await.unwrap(), Decision::Deny);
+        assert_eq!(
+            decide_frame(&pool, &frame, None).await.unwrap(),
+            Decision::Allow
+        );
+        set_rule(&pool, "", Action::OpenPr, Decision::Deny)
+            .await
+            .unwrap();
+        assert_eq!(
+            decide_frame(&pool, &frame, None).await.unwrap(),
+            Decision::Deny
+        );
     }
 
     #[test]
@@ -430,7 +462,10 @@ mod tests {
     #[tokio::test]
     async fn a_path_inside_a_project_checkout_names_the_project() {
         let pool = crate::storage::memory().await.unwrap();
-        sqlx::query("PRAGMA foreign_keys = OFF").execute(&pool).await.unwrap();
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(&pool)
+            .await
+            .unwrap();
         sqlx::query(
             "INSERT INTO supervisor_project_hosts(project_id, host_id, git_common_dir, updated_at)
              VALUES('p', 'local', '/work/app/.git', 'now')",
@@ -438,8 +473,16 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        assert_eq!(project_for_path(&pool, Some("/work/app/src")).await.unwrap(), "p");
-        assert_eq!(project_for_path(&pool, Some("/work/app2")).await.unwrap(), "");
+        assert_eq!(
+            project_for_path(&pool, Some("/work/app/src"))
+                .await
+                .unwrap(),
+            "p"
+        );
+        assert_eq!(
+            project_for_path(&pool, Some("/work/app2")).await.unwrap(),
+            ""
+        );
         assert_eq!(project_for_path(&pool, None).await.unwrap(), "");
     }
 }

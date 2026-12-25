@@ -152,7 +152,13 @@ async fn owner_address(
         .and_then(chat_address)
         .into_iter()
         .chain(home.map(|(adapter, channel)| {
-            SessionKey::new(adapter.id(), None::<String>, channel, None::<String>, "owner")
+            SessionKey::new(
+                adapter.id(),
+                None::<String>,
+                channel,
+                None::<String>,
+                "owner",
+            )
         }))
         .find(|session| !same(session)))
 }
@@ -1532,8 +1538,8 @@ mod tests {
             &claim,
             super::super::adapter::adapter_for("slack").unwrap(),
         )
-            .await
-            .is_err());
+        .await
+        .is_err());
         let state: (bool, bool, i64) = sqlx::query_as(
             "SELECT send_uncertain_at IS NOT NULL, delivered_at IS NULL, send_chunks_done FROM chat_outbox WHERE id = ?")
             .bind(id).fetch_one(&pool).await.unwrap();

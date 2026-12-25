@@ -123,7 +123,10 @@ impl RunQueue {
             "UPDATE supervisor_goals SET state_detail = ?, updated_at = ?
               WHERE goal_id = ? AND run_state = 'running'",
         )
-        .bind(format!("{RUN_NEEDS_ANSWER}: {request_id}: {}", open.question))
+        .bind(format!(
+            "{RUN_NEEDS_ANSWER}: {request_id}: {}",
+            open.question
+        ))
         .bind(now_rfc3339())
         .bind(goal_id)
         .execute(&self.pool)
@@ -267,7 +270,10 @@ impl RunQueue {
         let open: OpenQuestion = serde_json::from_str(&stored)
             .map_err(|error| SupervisorError::Storage(error.to_string()))?;
         let body = crate::locale::text(
-            &format!("질문({})은 더 답할 수 없습니다: {why}\n{}", open.code, open.question),
+            &format!(
+                "질문({})은 더 답할 수 없습니다: {why}\n{}",
+                open.code, open.question
+            ),
             &format!(
                 "Question {} can no longer be answered: {why}\n{}",
                 open.code, open.question
@@ -281,7 +287,12 @@ impl RunQueue {
 
     /// The goals with a question waiting for the owner.
     pub(super) async fn asking_goals(&self) -> Result<Vec<String>, SupervisorError> {
-        Ok(self.questions().await?.into_iter().map(|(goal, _)| goal).collect())
+        Ok(self
+            .questions()
+            .await?
+            .into_iter()
+            .map(|(goal, _)| goal)
+            .collect())
     }
 }
 

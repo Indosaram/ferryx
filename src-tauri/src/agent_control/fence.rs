@@ -146,8 +146,11 @@ impl FenceRatchet {
 
     /// The stored maximum of the `default` bot for `account` (0 when none was seen).
     pub async fn max_for(&self, account: &str) -> u64 {
-        self.max_for_bot(account, ferryx_hub_proto::supervisor_home::DEFAULT_SUPERVISOR_ID)
-            .await
+        self.max_for_bot(
+            account,
+            ferryx_hub_proto::supervisor_home::DEFAULT_SUPERVISOR_ID,
+        )
+        .await
     }
 
     /// The stored maximum of bot `supervisor_id` for `account` (0 when none was seen).

@@ -100,11 +100,10 @@ impl FapHostConfig {
     pub async fn bundled(pool: &SqlitePool, hub_data_dir: &Path) -> Result<Self> {
         let bins = load_bins(pool).await?;
         // These check files or start a login shell.
-        let (assets, search_path) = crate::running_bot::spawn_blocking(|| {
-            (fap_assets(), crate::child_env::init().clone())
-        })
-        .await
-        .map_err(|error| failure("HARNESS_HOST_FAILED", error.to_string()))?;
+        let (assets, search_path) =
+            crate::running_bot::spawn_blocking(|| (fap_assets(), crate::child_env::init().clone()))
+                .await
+                .map_err(|error| failure("HARNESS_HOST_FAILED", error.to_string()))?;
         Ok(Self {
             assets,
             state_dir: hub_data_dir.join("fap-drivers"),
@@ -318,7 +317,10 @@ impl FapHost {
         let mut command = self.command(launcher)?;
         command.arg(scripts_dir);
         let mut child = command.spawn().map_err(|error| {
-            failure("HARNESS_HOST_UNAVAILABLE", format!("bun did not start: {error}"))
+            failure(
+                "HARNESS_HOST_UNAVAILABLE",
+                format!("bun did not start: {error}"),
+            )
         })?;
         let mut stdin = child
             .stdin
@@ -340,7 +342,11 @@ impl FapHost {
             .ok_or_else(|| {
                 failure(
                     "HARNESS_HOST_FAILED",
-                    format!("{op} gave no answer ({}): {}", output.status, tail(&output.stderr)),
+                    format!(
+                        "{op} gave no answer ({}): {}",
+                        output.status,
+                        tail(&output.stderr)
+                    ),
                 )
             })?;
         parse_answer(op, answer)
@@ -378,12 +384,20 @@ impl FapHost {
         let receipt = match &request.thread {
             Some(thread) => {
                 if let Some(model) = &request.model {
-                    self.call("thread_set_model", json!({"thread": thread, "model": model}), &[])
-                        .await?;
+                    self.call(
+                        "thread_set_model",
+                        json!({"thread": thread, "model": model}),
+                        &[],
+                    )
+                    .await?;
                 }
                 if let Some(level) = &request.effort {
-                    self.call("thread_set_reasoning", json!({"thread": thread, "level": level}), &[])
-                        .await?;
+                    self.call(
+                        "thread_set_reasoning",
+                        json!({"thread": thread, "level": level}),
+                        &[],
+                    )
+                    .await?;
                 }
                 params.insert("thread".into(), json!(thread));
                 params.insert("message".into(), json!(message));
@@ -399,7 +413,8 @@ impl FapHost {
                 if !values.is_empty() {
                     params.insert("mcp_values".into(), Value::Array(values));
                 }
-                self.call("thread_send", Value::Object(params), &request.env).await?
+                self.call("thread_send", Value::Object(params), &request.env)
+                    .await?
             }
             None => {
                 params.insert("harness".into(), json!(request.harness_id));
@@ -443,7 +458,10 @@ impl FapHost {
         };
         match (receipt["thread"].as_str(), receipt["turn_id"].as_str()) {
             (Some(thread), Some(turn)) => Ok((thread.to_owned(), turn.to_owned())),
-            _ => Err(failure("HARNESS_HOST_FAILED", "the turn receipt names no thread and turn")),
+            _ => Err(failure(
+                "HARNESS_HOST_FAILED",
+                "the turn receipt names no thread and turn",
+            )),
         }
     }
 
@@ -498,7 +516,9 @@ impl FapHost {
         };
         Err(failure(
             EFFORT_UNSUPPORTED,
-            format!("harness {harness} does not take the reasoning effort {level} (offered: {offered})"),
+            format!(
+                "harness {harness} does not take the reasoning effort {level} (offered: {offered})"
+            ),
         ))
     }
 
@@ -531,13 +551,27 @@ impl FapHost {
         let usage_thread = thread.clone();
         let mut command = self.command(self.assets()?.scripts_dir.join("cli.ts"))?;
         command
-            .args(["events", &thread, "--from-turn", &turn, "--until-idle", "--vocabulary", "2"])
+            .args([
+                "events",
+                &thread,
+                "--from-turn",
+                &turn,
+                "--until-idle",
+                "--vocabulary",
+                "2",
+            ])
             .stdin(Stdio::null());
         let mut child = command.spawn().map_err(|error| {
-            failure("HARNESS_HOST_UNAVAILABLE", format!("the event stream did not start: {error}"))
+            failure(
+                "HARNESS_HOST_UNAVAILABLE",
+                format!("the event stream did not start: {error}"),
+            )
         })?;
         let (Some(stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
-            return Err(failure("HARNESS_HOST_FAILED", "the event stream has no pipes"));
+            return Err(failure(
+                "HARNESS_HOST_FAILED",
+                "the event stream has no pipes",
+            ));
         };
         let (events, receiver) = mpsc::channel(64);
         crate::running_bot::spawn(async move {
@@ -619,7 +653,9 @@ impl AgentHost for FapHost {
             )
             .await?;
         if receipt["status"] == "failed" {
-            let reason = receipt["reason"].as_str().unwrap_or("the runner could not steer");
+            let reason = receipt["reason"]
+                .as_str()
+                .unwrap_or("the runner could not steer");
             return Err(failure("HARNESS_STEER_FAILED", reason));
         }
         Ok(())
@@ -642,9 +678,13 @@ impl AgentHost for FapHost {
     }
 
     async fn close(&self, thread: &str) -> Result<()> {
-        self.call("thread_close", json!({"thread": thread, "force": true}), &[])
-            .await
-            .map(drop)
+        self.call(
+            "thread_close",
+            json!({"thread": thread, "force": true}),
+            &[],
+        )
+        .await
+        .map(drop)
     }
 }
 
@@ -779,7 +819,10 @@ fn parse_answer(op: &str, answer: Value) -> Result<Value> {
             };
             Err(failure(code, crate::supervisor::fault::redact(&message)))
         }
-        _ => Err(failure("HARNESS_HOST_FAILED", format!("{op} answered without a kind"))),
+        _ => Err(failure(
+            "HARNESS_HOST_FAILED",
+            format!("{op} answered without a kind"),
+        )),
     }
 }
 
@@ -979,8 +1022,14 @@ mod tests {
     #[test]
     fn a_refusal_becomes_its_typed_code() {
         let refused = json!({"kind": "error", "error": {"code": "writes_held", "message": "held"}});
-        assert_eq!(code(parse_answer("thread_create", refused)), Some("HARNESS_WRITES_HELD"));
-        assert_eq!(code(parse_answer("x", json!({}))), Some("HARNESS_HOST_FAILED"));
+        assert_eq!(
+            code(parse_answer("thread_create", refused)),
+            Some("HARNESS_WRITES_HELD")
+        );
+        assert_eq!(
+            code(parse_answer("x", json!({}))),
+            Some("HARNESS_HOST_FAILED")
+        );
     }
 
     #[test]
@@ -1072,7 +1121,12 @@ mod tests {
             })
             .await
             .expect("run");
-        assert_eq!(events.recv().await, Some(RunEvent::Started { thread: "th".into() }));
+        assert_eq!(
+            events.recv().await,
+            Some(RunEvent::Started {
+                thread: "th".into()
+            })
+        );
         assert_eq!(
             events.recv().await,
             Some(RunEvent::Ended(RunEnd::Succeeded {

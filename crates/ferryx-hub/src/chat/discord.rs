@@ -4,18 +4,18 @@
 use serde_json::Value;
 
 use super::adapter::{
-    split_text, Abilities, Attachment, Capabilities, ChannelAdapter, Delivery, DeliveryError,
-    LengthUnit, ListenContext, Listener, Received, Secret, ChannelHealth, HealthProbe, ScopeOwner,
+    split_text, Abilities, Attachment, Capabilities, ChannelAdapter, ChannelHealth, Delivery,
+    DeliveryError, HealthProbe, LengthUnit, ListenContext, Listener, Received, ScopeOwner, Secret,
 };
 use super::approval::{parse_omon_approval, ApprovalClick};
 use super::intake::{intake, keep, Incoming, Intake};
 use super::reply::PostedMessage;
+use super::router::Inbound;
 use super::session::SessionKey;
 use super::slack::SlackSend;
-use super::router::Inbound;
-use crate::supervisor::scope::ConversationScope;
 use crate::config::{normalize_channel_home, secret_from_env, HubConfig};
 use crate::error::{HubError, Result};
+use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::ChannelProvider;
 
 pub const PLATFORM: &str = "discord";
@@ -1339,11 +1339,14 @@ impl ChannelAdapter for DiscordAdapter {
                     || url.starts_with("https://media.discordapp.net/")
                     || (cfg!(test) && url.starts_with(&api_base()))
             };
-            let url = attachment.url.as_deref().filter(|url| cdn(url)).ok_or_else(|| {
-                DeliveryError::Permanent(HubError::message("the file has no Discord CDN URL"))
-            })?;
-            let failed =
-                |error: reqwest::Error| HubError::message(error.without_url().to_string());
+            let url = attachment
+                .url
+                .as_deref()
+                .filter(|url| cdn(url))
+                .ok_or_else(|| {
+                    DeliveryError::Permanent(HubError::message("the file has no Discord CDN URL"))
+                })?;
+            let failed = |error: reqwest::Error| HubError::message(error.without_url().to_string());
             let response = reqwest::Client::new()
                 .get(url)
                 .timeout(std::time::Duration::from_secs(60))
@@ -1399,7 +1402,12 @@ impl ChannelAdapter for DiscordAdapter {
     }
 
     /// Discord has no outbound buttons here. A failed post stays retryable.
-    async fn send_part(&self, session: &SessionKey, part: &str, _buttons: Option<Value>) -> SlackSend {
+    async fn send_part(
+        &self,
+        session: &SessionKey,
+        part: &str,
+        _buttons: Option<Value>,
+    ) -> SlackSend {
         match self.send(session, part).await {
             Ok(Some(posted)) => SlackSend::Posted(posted),
             Ok(None) => SlackSend::NotSent,
@@ -1750,15 +1758,43 @@ mod tests {
     fn a_refused_post_is_permanent_only_when_sending_again_cannot_work() {
         use crate::error::PermanentRefusal::{Address, Content};
         for (status, body, expected) in [
-            (403, r#"{"message":"Missing Access","code":50001}"#, Some(Address)),
-            (403, r#"{"message":"Missing Permissions","code":50013}"#, Some(Address)),
-            (404, r#"{"message":"Unknown Channel","code":10003}"#, Some(Address)),
-            (403, r#"{"message":"Cannot send messages to this user","code":50007}"#, Some(Address)),
-            (400, r#"{"message":"Invalid Form Body","code":50035}"#, Some(Content)),
-            (413, r#"{"message":"Request entity too large","code":40005}"#, Some(Content)),
+            (
+                403,
+                r#"{"message":"Missing Access","code":50001}"#,
+                Some(Address),
+            ),
+            (
+                403,
+                r#"{"message":"Missing Permissions","code":50013}"#,
+                Some(Address),
+            ),
+            (
+                404,
+                r#"{"message":"Unknown Channel","code":10003}"#,
+                Some(Address),
+            ),
+            (
+                403,
+                r#"{"message":"Cannot send messages to this user","code":50007}"#,
+                Some(Address),
+            ),
+            (
+                400,
+                r#"{"message":"Invalid Form Body","code":50035}"#,
+                Some(Content),
+            ),
+            (
+                413,
+                r#"{"message":"Request entity too large","code":40005}"#,
+                Some(Content),
+            ),
             (403, "", Some(Address)),
             (401, r#"{"message":"401: Unauthorized","code":0}"#, None),
-            (429, r#"{"message":"You are being rate limited.","retry_after":1.5}"#, None),
+            (
+                429,
+                r#"{"message":"You are being rate limited.","retry_after":1.5}"#,
+                None,
+            ),
             (500, "", None),
             (502, "<html>Bad Gateway</html>", None),
         ] {

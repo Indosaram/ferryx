@@ -41,7 +41,9 @@ use crate::goals::contract::RequirementSpec;
 use crate::lanes::signals::DoneSignal;
 use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::session_tools::SessionTools;
-use crate::supervisor::work_call::{WorkToolCall, WorkToolHandler, WorkToolRejection, WorkToolRequest, WorkerPreference};
+use crate::supervisor::work_call::{
+    WorkToolCall, WorkToolHandler, WorkToolRejection, WorkToolRequest, WorkerPreference,
+};
 
 mod owner_commands;
 mod project;
@@ -260,8 +262,7 @@ impl AppWorkTools {
         } = answered;
         let mut work = draft.work;
         // A typo the hub read as a project name is named in the reply.
-        let typo_project =
-            (by_typo && draft.missing == "project").then(|| selected.clone());
+        let typo_project = (by_typo && draft.missing == "project").then(|| selected.clone());
         match draft.missing.as_str() {
             "project" => {
                 work.project_id = Some(selected.clone());
@@ -347,9 +348,8 @@ impl AppWorkTools {
             }
         };
         turns.push_outcome(turn, &outcome);
-        serde_json::to_value(&outcome).map_err(|error| {
-            WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string())
-        })
+        serde_json::to_value(&outcome)
+            .map_err(|error| WorkToolRejection::new("SUPERVISOR_WORK_INVALID", &error.to_string()))
     }
 }
 
@@ -606,10 +606,7 @@ impl AppWorkTools {
                         let origin = turns.origin(turn);
                         let (channel_id, thread_id) = match &origin.thread {
                             Some((channel, thread)) => (channel.clone(), thread.clone()),
-                            None => (
-                                self.channel.question_channel_id().to_owned(),
-                                String::new(),
-                            ),
+                            None => (self.channel.question_channel_id().to_owned(), String::new()),
                         };
                         sqlx::query("UPDATE supervisor_questions SET status = 'superseded' WHERE owner_principal = ? AND adapter = ? AND conversation_id = ? AND status = 'open'")
                             .bind(&owner)
@@ -746,9 +743,7 @@ impl AppWorkTools {
                             let code = rejection.code.clone();
                             turns.update(turn, |record| record.rejected.push(code));
                         })?;
-                    if let Some(option) =
-                        super::questions::rendered_option(&now, option_index)
-                    {
+                    if let Some(option) = super::questions::rendered_option(&now, option_index) {
                         let picked = format!(
                             "Picked the {missing} {option}: {}. Say so if it should be another one.",
                             reason.trim()

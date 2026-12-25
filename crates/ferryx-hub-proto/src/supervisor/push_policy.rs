@@ -228,12 +228,16 @@ pub struct HeldAlert {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PanelFrame {
     Ignore,
-    Resolved { session_ref: String },
+    Resolved {
+        session_ref: String,
+    },
     Decision {
         session_ref: String,
         prompt_id: String,
     },
-    LeftNeedsYou { session_ref: String },
+    LeftNeedsYou {
+        session_ref: String,
+    },
 }
 
 /// Reads a frame from the owner panel channel.

@@ -465,8 +465,16 @@ async fn a_goal_of_one_channel_is_listed_read_corrected_and_stopped_from_another
                 .unwrap()
         }
     };
-    let listed = call("what is open?".into(), WorkToolCall::Status { goal_id: None }).await;
-    assert_eq!(listed["openGoals"][0]["goalId"], goal_id.as_str(), "{listed}");
+    let listed = call(
+        "what is open?".into(),
+        WorkToolCall::Status { goal_id: None },
+    )
+    .await;
+    assert_eq!(
+        listed["openGoals"][0]["goalId"],
+        goal_id.as_str(),
+        "{listed}"
+    );
     let status = WorkToolCall::Status {
         goal_id: Some(goal_id.clone()),
     };
@@ -494,12 +502,12 @@ async fn a_goal_of_one_channel_is_listed_read_corrected_and_stopped_from_another
     let others = status_reply(&pool, "desktop:stranger", &[]).await.unwrap();
     assert!(others.get("openGoals").is_none(), "{others}");
 
-    let stopped = call(
-        format!("stop goal {goal_id}"),
-        correct(&goal_id, "stop"),
+    let stopped = call(format!("stop goal {goal_id}"), correct(&goal_id, "stop")).await;
+    assert_eq!(stopped["action"], "cancel", "{stopped}");
+    let listed = call(
+        "what is open?".into(),
+        WorkToolCall::Status { goal_id: None },
     )
     .await;
-    assert_eq!(stopped["action"], "cancel", "{stopped}");
-    let listed = call("what is open?".into(), WorkToolCall::Status { goal_id: None }).await;
     assert!(listed.get("openGoals").is_none(), "{listed}");
 }

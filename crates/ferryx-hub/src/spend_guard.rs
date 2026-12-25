@@ -685,7 +685,11 @@ fn harness_session(harness: &str) -> String {
 }
 
 /// Why no run on `harness` may start for `goal_id` now: a stop, a usage limit or a fence.
-pub async fn hold(pool: &SqlitePool, harness: &str, goal_id: Option<&str>) -> Result<Option<String>> {
+pub async fn hold(
+    pool: &SqlitePool,
+    harness: &str,
+    goal_id: Option<&str>,
+) -> Result<Option<String>> {
     let limit =
         crate::supervisor::usage_limits::may_start(pool, goal_id.unwrap_or_default()).await?;
     if limit.is_some() {

@@ -510,7 +510,9 @@ pub fn hub_delivery(
 
 /// The hub's view of a successful `Deliver` reply (`{delivery}`) from a paired host. The send
 /// was typed, so a reply without a readable report is accepted without a start, never a start.
-pub fn hub_delivery_from_reply(result: &serde_json::Value) -> ferryx_hub_proto::agent_control::Delivery {
+pub fn hub_delivery_from_reply(
+    result: &serde_json::Value,
+) -> ferryx_hub_proto::agent_control::Delivery {
     match result
         .get("delivery")
         .cloned()
@@ -965,7 +967,11 @@ mod tests {
     }
 
     fn run_id(state: &Arc<RemoteGatewayState>, session_id: &str, sequence: u64) -> String {
-        ferryx_hub_proto::agent_control::pty_run_id(session_id, state.agent_events.instance(), sequence)
+        ferryx_hub_proto::agent_control::pty_run_id(
+            session_id,
+            state.agent_events.instance(),
+            sequence,
+        )
     }
 
     #[tokio::test(start_paused = true)]

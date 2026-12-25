@@ -53,17 +53,17 @@ use super::project_digest::{self, ProjectDigest, MAX_TEXT_CHARS as MAX_DIGEST_CH
 use super::project_record::{self, Kind};
 use super::system_work::system_scope;
 use super::{settings, ChannelProvider, SupervisorError, SupervisorRuntime};
+use crate::chat::owner_turn::Conversation;
 use crate::chat::reply::is_explicit_silence;
 use crate::lanes::kibitzer::NudgeClock;
-use crate::supervisor::scope::ConversationScope;
-use crate::chat::owner_turn::Conversation;
-use crate::supervisor::session_tools::{FleetSource, SessionTools};
-use crate::supervisor::work_call::{WorkToolHandler, WorkToolRejection, WorkToolRequest};
 use crate::report_gate::state_hash;
 use crate::secretary::deliver::{self as secretary_deliver, Delivery};
 use crate::secretary::store as secretary_store;
 use crate::secretary::{ProjectBrief, ProjectBriefKind, ProjectSection};
 use crate::storage::WriteTx;
+use crate::supervisor::scope::ConversationScope;
+use crate::supervisor::session_tools::{FleetSource, SessionTools};
+use crate::supervisor::work_call::{WorkToolHandler, WorkToolRejection, WorkToolRequest};
 
 /// The conversation channel of project wakes.
 pub const ASSISTANT_CHANNEL: &str = "assistant";
@@ -945,7 +945,11 @@ pub struct AssistantBrief {
 }
 
 impl AssistantBrief {
-    pub fn new(pool: SqlitePool, supervisor: Arc<dyn Conversation>, owner_home: Option<String>) -> Self {
+    pub fn new(
+        pool: SqlitePool,
+        supervisor: Arc<dyn Conversation>,
+        owner_home: Option<String>,
+    ) -> Self {
         Self {
             pool,
             supervisor,
@@ -2114,11 +2118,11 @@ mod loop_tests {
     use super::*;
     use crate::error::HubError;
     use crate::locale::OwnerLocale;
-    use crate::supervisor::fake_core_host::{self, DataDir, FakeCoreHost};
-    use crate::supervisor::work_call::WorkToolCall;
     use crate::supervisor::app_work::SUPERVISOR_TOOL_NOT_ALLOWED;
+    use crate::supervisor::fake_core_host::{self, DataDir, FakeCoreHost};
     use crate::supervisor::panel_contract::{FleetSession, SessionRef};
     use crate::supervisor::system_work::tests::owner_pool;
+    use crate::supervisor::work_call::WorkToolCall;
 
     const HOME: &str = "/home/owner/.omo";
 
@@ -2785,11 +2789,11 @@ mod brief_tests {
     use chrono::TimeZone;
 
     use super::*;
-    use crate::supervisor::core_agent::AgentCore;
-    use crate::supervisor::fake_core_host::{self, DataDir, FakeCoreHost};
     use crate::secretary::runner;
     use crate::secretary::watch::tests::FakeProbe;
     use crate::secretary::{BriefTarget, Deps, Settings};
+    use crate::supervisor::core_agent::AgentCore;
+    use crate::supervisor::fake_core_host::{self, DataDir, FakeCoreHost};
     use crate::supervisor::system_work::tests::owner_pool;
 
     const HOME: &str = "/home/owner/.omo";

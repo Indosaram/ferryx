@@ -653,11 +653,10 @@ pub(super) async fn spawn_generation(
         launch.hub.pool.clone(),
         Arc::clone(&supervisor),
     );
-    let mut supervisor_chat_tools =
-        ferryx_hub::supervisor::app_work::SupervisorChatWorkTools::new(
-            launch.hub.pool.clone(),
-            Arc::clone(&supervisor),
-        );
+    let mut supervisor_chat_tools = ferryx_hub::supervisor::app_work::SupervisorChatWorkTools::new(
+        launch.hub.pool.clone(),
+        Arc::clone(&supervisor),
+    );
     if let Some(sessions) = &sessions {
         work_tools = work_tools.with_sessions(sessions.clone());
         system_tools = system_tools.with_sessions(sessions.clone());
@@ -675,7 +674,11 @@ pub(super) async fn spawn_generation(
         WorkScopeKind::SupervisorChat,
         std::sync::Arc::new(supervisor_chat_tools),
     );
-    #[cfg(any(feature = "hub-telegram", feature = "hub-discord", feature = "hub-slack"))]
+    #[cfg(any(
+        feature = "hub-telegram",
+        feature = "hub-discord",
+        feature = "hub-slack"
+    ))]
     {
         let mut chats = ferryx_hub::chat::work_tools::ChatWorkTools::new(
             launch.hub.pool.clone(),

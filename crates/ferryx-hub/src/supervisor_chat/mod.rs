@@ -1417,9 +1417,7 @@ async fn run_claimed_turn(
             .await
             .map_err(hub_failure)?;
         // The supervisor's own session already holds the conversation.
-        let retained_mhc = profile
-            .as_ref()
-            .is_some_and(|p| p.kind.is_core());
+        let retained_mhc = profile.as_ref().is_some_and(|p| p.kind.is_core());
         let harness_switched = prior_rows
             .iter()
             .rev()

@@ -5,14 +5,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::{mpsc, watch};
 
 use super::{
-    core_stopped, record_tool_call_event, wait_generation_cancel, CliExecutionOutcome, HarnessStreamEvent,
-    HarnessTurnRequest,
+    core_stopped, record_tool_call_event, wait_generation_cancel, CliExecutionOutcome,
+    HarnessStreamEvent, HarnessTurnRequest,
 };
 use crate::error::Result;
-use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::app_work::{AppTurnGuard, OwnerChannel};
 use crate::supervisor::core_agent::{self, SupervisorCore, TurnRequest};
 use crate::supervisor::orchestration::RunEvent;
+use crate::supervisor::scope::ConversationScope;
 use crate::supervisor_chat::cancel::TurnCancelHandle;
 use crate::supervisor_chat::ops::SupervisorToolCall;
 

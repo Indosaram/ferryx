@@ -66,11 +66,7 @@ fn settled_lead(
         .map(str::trim)
         .filter(|lead| !lead.is_empty())
         .map(str::to_owned)
-        .or_else(|| {
-            adapter
-                .leads_with_owner_chat()
-                .then(|| fallback.to_owned())
-        })
+        .or_else(|| adapter.leads_with_owner_chat().then(|| fallback.to_owned()))
 }
 
 #[cfg(test)]
@@ -80,9 +76,18 @@ mod tests {
     #[test]
     fn a_configured_lead_wins_and_an_owner_chat_leads_without_a_lookup() {
         let chat = adapter_for(crate::chat::telegram::PLATFORM).unwrap();
-        assert_eq!(settled_lead(chat, "chat-key", None).as_deref(), Some("chat-key"));
-        assert_eq!(settled_lead(chat, "chat-key", Some("  ")).as_deref(), Some("chat-key"));
-        assert_eq!(settled_lead(chat, "chat-key", Some("lead-x")).as_deref(), Some("lead-x"));
+        assert_eq!(
+            settled_lead(chat, "chat-key", None).as_deref(),
+            Some("chat-key")
+        );
+        assert_eq!(
+            settled_lead(chat, "chat-key", Some("  ")).as_deref(),
+            Some("chat-key")
+        );
+        assert_eq!(
+            settled_lead(chat, "chat-key", Some("lead-x")).as_deref(),
+            Some("lead-x")
+        );
         assert_eq!(settled_lead(default_home(), "meta", None), None);
     }
 }

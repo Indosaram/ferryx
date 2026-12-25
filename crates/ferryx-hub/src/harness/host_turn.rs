@@ -66,13 +66,17 @@ fn park(host: Arc<dyn CoreHost>, key: String, parked: Parked, idle: Duration) {
 /// The owner's message as the answer: the option it names, else its text.
 fn answer(prompt: &Value, message: &str) -> Value {
     let said = message.trim();
-    let option = prompt["options"].as_array().into_iter().flatten().find(|option| {
-        ["label", "name", "optionId", "id"]
-            .iter()
-            .filter_map(|key| option[*key].as_str())
-            .chain(option.as_str())
-            .any(|name| name.eq_ignore_ascii_case(said))
-    });
+    let option = prompt["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|option| {
+            ["label", "name", "optionId", "id"]
+                .iter()
+                .filter_map(|key| option[*key].as_str())
+                .chain(option.as_str())
+                .any(|name| name.eq_ignore_ascii_case(said))
+        });
     match option.and_then(|option| {
         option["optionId"]
             .as_str()
@@ -100,7 +104,10 @@ pub(super) struct HostTurn<'a> {
 }
 
 /// Refuses images for a profile whose harness does not take them.
-pub(super) async fn check_images(host: Option<Arc<dyn CoreHost>>, kind: &HarnessKind) -> Result<()> {
+pub(super) async fn check_images(
+    host: Option<Arc<dyn CoreHost>>,
+    kind: &HarnessKind,
+) -> Result<()> {
     // The core answers for what its own harness takes.
     if kind.is_core() {
         return Ok(());
@@ -153,7 +160,9 @@ pub(super) async fn execute(
     let key = format!("{}\n{harness}", req.thread_id);
     let waiting = PARKED.with(|map| map.contains_key(&key));
     if waiting && !turn.images.is_empty() {
-        return Err(HubError::message("an answer to a question cannot carry images"));
+        return Err(HubError::message(
+            "an answer to a question cannot carry images",
+        ));
     }
     let pinned = match turn.core.guarded(harness).await? {
         Ok(model) => model,
@@ -173,7 +182,12 @@ pub(super) async fn execute(
                 parked.log.end("failed").await;
                 return Err(error);
             }
-            (parked.events, Some(parked.thread), parked.run_id, parked.log)
+            (
+                parked.events,
+                Some(parked.thread),
+                parked.run_id,
+                parked.log,
+            )
         }
         None => {
             let model = match pinned.or(turn.model) {

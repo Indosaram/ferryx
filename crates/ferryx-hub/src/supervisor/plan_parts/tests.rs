@@ -6,15 +6,15 @@ use sqlx::SqlitePool;
 
 use super::{parse_parts, parts_of, PlanRefusal};
 use crate::supervisor::admission::{
-    submit_turn_plan, submit_turn_work, ActorContext, AdmissionError, AdmittedWork,
-    OperationClass, OwnerChoices, SubmitOutcome, SubmitWork, TurnSubmit,
+    submit_turn_plan, submit_turn_work, ActorContext, AdmissionError, AdmittedWork, OperationClass,
+    OwnerChoices, SubmitOutcome, SubmitWork, TurnSubmit,
 };
 use crate::supervisor::orchestration::PlanPart;
 use crate::supervisor::request::cancel_goal;
 use crate::supervisor::wakes::{StateHandler, WakeScheduler};
 use crate::supervisor::{
-    bind_project_host, create_project, ensure_identity, goal_of, ready_dispatches,
-    transition_goal, ChannelProvider, RunState, SupervisorRuntime,
+    bind_project_host, create_project, ensure_identity, goal_of, ready_dispatches, transition_goal,
+    ChannelProvider, RunState, SupervisorRuntime,
 };
 
 const OWNER: &str = "slack:T1:U-owner";
@@ -31,9 +31,14 @@ async fn owner_pool() -> SqlitePool {
     )
     .await
     .unwrap();
-    bind_project_host(&pool, &project.project_id, "host-a", "/home/owner/ferryx/.git")
-        .await
-        .unwrap();
+    bind_project_host(
+        &pool,
+        &project.project_id,
+        "host-a",
+        "/home/owner/ferryx/.git",
+    )
+    .await
+    .unwrap();
     pool
 }
 

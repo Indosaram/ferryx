@@ -6,15 +6,17 @@ use async_trait::async_trait;
 use serde_json::Value;
 use sqlx::SqlitePool;
 
-#[cfg(all(feature = "hub-telegram", feature = "hub-discord", feature = "hub-slack"))]
+#[cfg(all(
+    feature = "hub-telegram",
+    feature = "hub-discord",
+    feature = "hub-slack"
+))]
 use super::adapter::Attachment;
 use super::adapter::{adapter_for, available, Abilities, ChannelAdapter, DeliveryError, ADAPTERS};
+use super::intake::{intake, Incoming, Intake};
 use super::memory_adapter::{owner_turn, Room, ROOM};
 use super::owner_turn::{Ended, Engine, TEST_CONVERSATION};
-use super::intake::{intake, Incoming, Intake};
-use super::reply::{
-    deliver_stored_posted, enqueue, note_owner_address, PostedMessage, STAND_IN,
-};
+use super::reply::{deliver_stored_posted, enqueue, note_owner_address, PostedMessage, STAND_IN};
 use super::session::SessionKey;
 use super::slack::SlackSend;
 use crate::agent_control::RecordingControl;
@@ -97,7 +99,10 @@ fn long_text_is_split_within_each_limit_without_losing_any() {
         let abilities = adapter.abilities();
         let parts = adapter.split(&text, false);
         assert!(parts.len() > 1);
-        assert_eq!(parts.concat().chars().filter(|ch| *ch == '가').count(), 10_000);
+        assert_eq!(
+            parts.concat().chars().filter(|ch| *ch == '가').count(),
+            10_000
+        );
         for part in parts {
             let units = match abilities.unit {
                 super::adapter::LengthUnit::Bytes => part.len(),
@@ -115,9 +120,14 @@ async fn a_message_that_was_not_sent_stays_queued() {
     for &adapter in ADAPTERS {
         let platform = adapter.id();
         let session = SessionKey::new(platform, None::<String>, "4242", None::<String>, "4242");
-        let id = enqueue(&mut pool.acquire().await.unwrap(), &session, "report", false)
-            .await
-            .unwrap();
+        let id = enqueue(
+            &mut pool.acquire().await.unwrap(),
+            &session,
+            "report",
+            false,
+        )
+        .await
+        .unwrap();
         // A test has no token and refuses live endpoints, so no transport takes the row.
         let posted = deliver_stored_posted(&pool, id, &session.storage_key(), "").await;
         assert!(!matches!(posted, Ok(Some(_))));
@@ -315,14 +325,19 @@ async fn a_permanent_refusal_reaches_the_owner() {
         let pool = crate::storage::memory().await.unwrap();
         let platform = adapter.id();
         let owner = SessionKey::new(platform, None::<String>, "4242", None::<String>, "4242");
-        note_owner_address(&pool, &owner.storage_key()).await.unwrap();
+        note_owner_address(&pool, &owner.storage_key())
+            .await
+            .unwrap();
 
         // A chat that will never take it: the owner gets it in his own.
         let transport = StandIn::of(adapter, [Outcome::BadAddress]);
         let id = queue(&pool, platform, "gone", "report").await;
         assert!(attempt(&pool, transport, id).await.is_err());
         assert!(attempt(&pool, transport, id).await.unwrap().is_some());
-        assert_eq!(transport.taken(), [("4242".to_owned(), "report".to_owned())]);
+        assert_eq!(
+            transport.taken(),
+            [("4242".to_owned(), "report".to_owned())]
+        );
 
         // Text that will never be taken: the row ends as failed, which hub status reports.
         let transport = StandIn::of(adapter, [Outcome::BadContent]);
@@ -364,11 +379,18 @@ async fn a_table_entry_is_a_whole_messenger() {
         let event = message("1", "hello");
         let received = adapter.receive(&event).remove(0);
         assert_eq!(take(&pool, adapter, &received.message).await, turn("hello"));
-        assert_eq!(take(&pool, adapter, &received.message).await, Intake::Duplicate);
+        assert_eq!(
+            take(&pool, adapter, &received.message).await,
+            Intake::Duplicate
+        );
         host.reply("hello", "|a|b|\n|-|-|\n|1|2|");
         let ended = owner_turn(&pool, &event, &engine).await;
         assert_eq!(ended, Some(Ended::Answered { posted: true }));
-        assert!(host.messages()[0].contains("0-a.txt"), "{:?}", host.messages());
+        assert!(
+            host.messages()[0].contains("0-a.txt"),
+            "{:?}",
+            host.messages()
+        );
         ROOM.with(|room| {
             let room = room.lock().unwrap();
             assert_eq!(room.posted.len(), 1);
@@ -407,14 +429,22 @@ async fn a_table_entry_is_a_whole_messenger() {
             .await;
         ROOM.with(|room| {
             let room = room.lock().unwrap();
-            assert!(room.posted.contains(&"recovered".to_owned()), "{:?}", room.posted);
+            assert!(
+                room.posted.contains(&"recovered".to_owned()),
+                "{:?}",
+                room.posted
+            );
         });
     })
     .await;
 }
 
 /// A stand-in for the Telegram and Discord REST APIs: every call succeeds.
-#[cfg(all(feature = "hub-telegram", feature = "hub-discord", feature = "hub-slack"))]
+#[cfg(all(
+    feature = "hub-telegram",
+    feature = "hub-discord",
+    feature = "hub-slack"
+))]
 async fn fake_api() -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
     let calls = std::sync::Arc::new(Mutex::new(Vec::new()));
     let record = std::sync::Arc::clone(&calls);
@@ -443,7 +473,11 @@ async fn fake_api() -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
     (base, calls)
 }
 
-#[cfg(all(feature = "hub-telegram", feature = "hub-discord", feature = "hub-slack"))]
+#[cfg(all(
+    feature = "hub-telegram",
+    feature = "hub-discord",
+    feature = "hub-slack"
+))]
 async fn edits_and_files(adapter: &dyn ChannelAdapter, file_url: Option<String>) {
     let file = Attachment {
         id: "F1".into(),
@@ -451,7 +485,11 @@ async fn edits_and_files(adapter: &dyn ChannelAdapter, file_url: Option<String>)
         url: file_url,
     };
     assert!(adapter.capabilities().edit && adapter.capabilities().download);
-    assert!(adapter.edit("4242", "9", "new").await.unwrap(), "{}", adapter.id());
+    assert!(
+        adapter.edit("4242", "9", "new").await.unwrap(),
+        "{}",
+        adapter.id()
+    );
     assert_eq!(
         adapter.download(&file).await.unwrap(),
         b"abc",
@@ -460,7 +498,11 @@ async fn edits_and_files(adapter: &dyn ChannelAdapter, file_url: Option<String>)
     );
 }
 
-#[cfg(all(feature = "hub-telegram", feature = "hub-discord", feature = "hub-slack"))]
+#[cfg(all(
+    feature = "hub-telegram",
+    feature = "hub-discord",
+    feature = "hub-slack"
+))]
 #[tokio::test]
 async fn the_real_messengers_edit_and_read_files_over_their_apis() {
     let (base, calls) = fake_api().await;
@@ -490,8 +532,16 @@ async fn the_real_messengers_edit_and_read_files_over_their_apis() {
     })
     .await;
     let calls = calls.lock().unwrap_or_else(PoisonError::into_inner);
-    for expected in ["editMessageText", "sendDocument", "/channels/4242/messages/9", "chat.update"] {
-        assert!(calls.iter().any(|path| path.ends_with(expected)), "{expected}: {calls:?}");
+    for expected in [
+        "editMessageText",
+        "sendDocument",
+        "/channels/4242/messages/9",
+        "chat.update",
+    ] {
+        assert!(
+            calls.iter().any(|path| path.ends_with(expected)),
+            "{expected}: {calls:?}"
+        );
     }
 }
 
@@ -520,7 +570,11 @@ fn each_real_messenger_yields_the_same_inbound_form() {
         let received = adapter_for(name).unwrap().receive(&event).remove(0);
         let message = received.message;
         assert_eq!(
-            (message.chat.as_str(), message.message_id.as_str(), message.sender.as_str()),
+            (
+                message.chat.as_str(),
+                message.message_id.as_str(),
+                message.sender.as_str()
+            ),
             ("4242", "1", OWNER),
             "{name}"
         );

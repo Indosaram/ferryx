@@ -281,11 +281,13 @@ async fn contains(tree: &Path, branch: &str) -> Result<bool, SupervisorError> {
 }
 
 async fn merging(tree: &Path) -> Result<bool, SupervisorError> {
-    Ok(git_raw(tree, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"])
-        .await
-        .map_err(storage)?
-        .status
-        .success())
+    Ok(
+        git_raw(tree, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"])
+            .await
+            .map_err(storage)?
+            .status
+            .success(),
+    )
 }
 
 /// Merges the completed parts of `parent` into its worktree, stopping at the first conflict.
@@ -309,7 +311,10 @@ pub async fn integrate(
             failed.join(", ")
         )));
     }
-    if parts.iter().any(|part| part.run_state != RunState::Completed) {
+    if parts
+        .iter()
+        .any(|part| part.run_state != RunState::Completed)
+    {
         return Ok(Integration::Waiting);
     }
     let blocked = |why: String| Ok(Integration::Blocked(format!("INTEGRATION_BLOCKED: {why}")));
@@ -387,7 +392,10 @@ pub async fn completion_block(
     if parts.is_empty() {
         return Ok(None);
     }
-    if parts.iter().any(|part| part.run_state != RunState::Completed) {
+    if parts
+        .iter()
+        .any(|part| part.run_state != RunState::Completed)
+    {
         return Ok(Some("not every part is completed".into()));
     }
     let Some((tree, _)) = parent_tree(pool, &goal.lane_key).await? else {
@@ -421,7 +429,10 @@ pub enum Review {
     /// A review is running, or "stop everything" is in force.
     Pending,
     /// `first` is true while the defects have not yet gone back to the parent.
-    Defects { defects: Vec<String>, first: bool },
+    Defects {
+        defects: Vec<String>,
+        first: bool,
+    },
     /// No verdict can be had; the owner is told why.
     Unavailable(String),
 }
@@ -513,8 +524,7 @@ impl Finisher {
                 }
                 "failed" => match failure.strip_prefix(DEFECTS) {
                     Some(json) => {
-                        let defects: Vec<String> =
-                            serde_json::from_str(json).map_err(storage)?;
+                        let defects: Vec<String> = serde_json::from_str(json).map_err(storage)?;
                         let first = self.first_defects(&goal.goal_id).await?;
                         return Ok(Review::Defects { defects, first });
                     }
@@ -617,10 +627,7 @@ impl Finisher {
                 Ok(verdict) if verdict.pass => ("succeeded", None),
                 Ok(verdict) => (
                     "failed",
-                    Some(format!(
-                        "{DEFECTS}{}",
-                        serde_json::json!(verdict.defects)
-                    )),
+                    Some(format!("{DEFECTS}{}", serde_json::json!(verdict.defects))),
                 ),
                 Err(why) => ("failed", Some(why)),
             };
@@ -742,7 +749,10 @@ impl Finisher {
         .fetch_all(&self.pool)
         .await?;
         let available: Vec<HarnessInfo> = match self.host.harnesses().await {
-            Ok(harnesses) => harnesses.into_iter().filter(|info| info.available).collect(),
+            Ok(harnesses) => harnesses
+                .into_iter()
+                .filter(|info| info.available)
+                .collect(),
             Err(error) => return Ok(Err(error.to_string())),
         };
         Ok(available

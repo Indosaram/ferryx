@@ -362,9 +362,15 @@ async fn a_degraded_goal_reports_its_retry_status() {
     let stalled = |root: &'static str| {
         let pool = pool.clone();
         async move {
-            stalled_goal(&pool, OWNER, &[], ChannelProvider::SLACK, Some(("CRETRY", root)))
-                .await
-                .expect("degraded goal")
+            stalled_goal(
+                &pool,
+                OWNER,
+                &[],
+                ChannelProvider::SLACK,
+                Some(("CRETRY", root)),
+            )
+            .await
+            .expect("degraded goal")
         }
     };
     set_retry_count(&pool, &config, 1).await;

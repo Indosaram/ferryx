@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::chat::router::ProfileRoute;
 use crate::chat::adapter::{adapter_for, default_home, ADAPTERS};
+use crate::chat::router::ProfileRoute;
 use crate::error::{HubError, Result};
 
 /// Browser bridge settings in hub config (`browser.loopback_allowlist`).
