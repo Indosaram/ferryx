@@ -15,6 +15,7 @@ use super::path_select::AttachPath;
 use super::resume_link::{self, OpenError, Redial};
 use crate::client_error::ClientError;
 pub use ferryx_remote_core::attached_via::{set_home_currency, DialedVia, HomeCurrency};
+use ferryx_remote_core::home_relay::HomeRelay;
 use ferryx_remote_core::relay_mux::{
     MuxHandshakeError, RelayMuxClient, RelayMuxStream, ResumeDenial, ResumeReply,
     RELAY_MUX_PING_INTERVAL, RELAY_MUX_SILENCE_LIMIT,

@@ -906,6 +906,7 @@ dependencies = [
  "serde_json",
  "snow",
  "socket2",
+ "thiserror",
  "tokio",
  "tokio-tungstenite",
  "tracing",
