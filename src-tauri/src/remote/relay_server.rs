@@ -6697,17 +6697,23 @@ pub(crate) mod tests {
 
     #[test]
     fn only_exactly_framed_keep_alive_responses_are_reusable() {
-        assert!(response_is_reusable(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"));
+        assert!(response_is_reusable(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
+        ));
         assert!(response_is_reusable(b"HTTP/1.1 204 No Content\r\n\r\n"));
         assert!(!response_is_reusable(
             b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}"
         ));
-        assert!(!response_is_reusable(b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n{}"));
+        assert!(!response_is_reusable(
+            b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n{}"
+        ));
         assert!(!response_is_reusable(
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
         ));
         assert!(!response_is_reusable(b"HTTP/1.1 200 OK\r\n\r\nbody"));
-        assert!(!response_is_reusable(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}extra"));
+        assert!(!response_is_reusable(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}extra"
+        ));
     }
 
     /// Fed one byte at a time, the framing tracker must never hold back a response the parser

@@ -14,8 +14,8 @@
 //! turn, create a thread, write or forget a memory or discard an outbox entry. No harness write
 //! route exists here, by design: a harness row names an arbitrary command.
 //!
-//! A turn may run for up to 600 s, but the relay gives a forwarded `POST .../turns` only
-//! `REFERENCE_SUBMIT_DEADLINE_MS + 15 s`. The route waits [`TURN_WAIT`] (inside that budget) and
+//! A turn may run for up to 600 s, but a relay older than `b638e0fbc`, which still forwards
+//! `POST .../turns` itself, gives it only `REFERENCE_SUBMIT_DEADLINE_MS + 15 s`. The route waits [`TURN_WAIT`] (inside that budget) and
 //! then answers `202 {status: "running", requestId}`; the turn keeps running and the client
 //! follows the `supervisorChat` frame or polls `events`.
 //!
@@ -48,8 +48,8 @@ use ferryx_hub::sync::MemoryQuery;
 use super::supervisor_api::{no_store, service_refusal};
 
 /// How long `POST .../turns` waits for the turn before answering `202 {status: "running"}`.
-/// The relay cuts a forwarded turn at `REFERENCE_SUBMIT_DEADLINE_MS + 15 s`; waiting 5 s less
-/// than the deadline leaves 20 s for admission and the answer.
+/// Relays older than `b638e0fbc` cut a forwarded turn at `REFERENCE_SUBMIT_DEADLINE_MS + 15 s`;
+/// waiting 5 s less than the deadline leaves 20 s for admission and the answer.
 pub(crate) const TURN_WAIT: Duration = Duration::from_millis(
     crate::remote::reference_chat::input::REFERENCE_SUBMIT_DEADLINE_MS - 5_000,
 );
