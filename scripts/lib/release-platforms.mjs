@@ -29,6 +29,7 @@ import {
 } from "./release-hosts.mjs";
 import { downloadRelayFile, runRelayScript, uploadRelayFile } from "./release-relay.mjs";
 import { verifyMinisign } from "./minisign-verify.mjs";
+import { verifyFapResources } from "../fetch-fap.mjs";
 import {
   assertDsymGate,
   isFile,
@@ -1341,6 +1342,7 @@ test -s "${"${appimages[0]}"}" && test -s "${"${debs[0]}"}"
 ${ffmpegBundleCheck}cp "${"${appimages[0]}"}" "$out_dir/Ferryx_amd64.AppImage"
 cp "${"${debs[0]}"}" "$out_dir/Ferryx_amd64.deb"
 test -s "$out_dir/Ferryx_amd64.AppImage" && test -s "$out_dir/Ferryx_amd64.deb"
+bun "$source_dir/scripts/fetch-fap.mjs" --verify-linux "$out_dir/Ferryx_amd64.AppImage" "$out_dir/Ferryx_amd64.deb"
 printf '%s\\n' '---BUILD_RESULT---' "{\\"node\\":\\"$(node --version | sed 's/^v//')\\",\\"bun\\":\\"$(bun --version)\\",\\"zig\\":\\"$(zig version)\\",\\"rust\\":\\"$(rustc --version | awk '{print $2}')\\"}"
 `;
 }
@@ -1765,6 +1767,8 @@ export function finalizeMacosBundle({
     );
   }
 
+  if (isDistributable) verifyFapResources(join(appPath, "Contents", "Resources", "fap"), "aarch64-apple-darwin");
+
   // Re-sign inside-out: the loose Mach-O files, the nested helper bundles, and finally the outer
   // app, so the seal covers every byte written above (a later write to any file is what
   // invalidated the 2026.11.18 seal).
@@ -1904,7 +1908,7 @@ export function finalizeMacosBundle({
 }
 
 /**
- * Entitlements the committed plist grants the bundled bun runtime (mhc's eval kernel): JavaScriptCore
+ * Entitlements the committed plist grants a bundled bun runtime (mhc's eval kernel and the fap-drivers host): JavaScriptCore
  * needs JIT and unsigned executable memory under the hardened runtime, the same set Oven signs its
  * own release with. Kept in src-tauri/resources/mhc/bun.entitlements.plist.
  */
@@ -1919,13 +1923,13 @@ export const BUN_ENTITLEMENTS = resolve(
 );
 
 /**
- * Per-binary entitlements for a loose Mach-O inside the app: the bundled bun
- * (Contents/Resources/mhc/<triple>/bun/bun) gets BUN_ENTITLEMENTS; every other
+ * Per-binary entitlements for a loose Mach-O inside the app: a bundled bun
+ * (Contents/Resources/{mhc,fap}/<triple>/bun/bun) gets BUN_ENTITLEMENTS; every other
  * file, including the bundled mhc binaries, is signed without entitlements.
  */
 export function machoEntitlements(appPath, itemPath) {
   const relative = itemPath.slice(appPath.length).replace(/\\/g, "/");
-  return /^\/Contents\/Resources\/mhc\/[^/]+\/bun\/bun$/.test(relative) ? BUN_ENTITLEMENTS : null;
+  return /^\/Contents\/Resources\/(mhc|fap)\/[^/]+\/bun\/bun$/.test(relative) ? BUN_ENTITLEMENTS : null;
 }
 
 /** Nested bundles under Contents/Helpers, in a stable order. */

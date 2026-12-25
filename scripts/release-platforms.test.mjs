@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync, existsSync, readFileSync, chmodSync, readdirSync, statSync, cpSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 
@@ -39,6 +39,7 @@ import {
 } from "./lib/release-platforms.mjs";
 import { parseReceipt } from "./lib/release-contract.mjs";
 import { quoteSh } from "./lib/release-hosts.mjs";
+import { REQUIRED_FILES as FAP_REQUIRED_FILES } from "./fetch-fap.mjs";
 import { writeRdClientArtifact } from "./fixtures/rd-client-artifact.mjs";
 import { writeSshTargetCliArtifact } from "./fixtures/ssh-target-cli-artifact.mjs";
 
@@ -1607,6 +1608,11 @@ function createMacFinalizeFixture(tmp, { notaryStatus = "Accepted", micDriver = 
   writeFileSync(join(appPath, "Contents", "MacOS", "ferryx"), "macho:main");
   writeFileSync(join(payloadDir, "mhc"), "macho:mhc");
   writeFileSync(join(payloadDir, "README"), "text:readme");
+  const fapDir = join(appPath, "Contents", "Resources", "fap", "aarch64-apple-darwin");
+  for (const file of FAP_REQUIRED_FILES) {
+    mkdirSync(dirname(join(fapDir, file)), { recursive: true });
+    writeFileSync(join(fapDir, file), file === "bun/bun" ? "macho:fap-bun" : "text:fap");
+  }
   if (micDriver) {
     const driver = join(appPath, "Contents", "Resources", "drivers", "macos", "FerryxMic.driver", "Contents", "MacOS");
     mkdirSync(driver, { recursive: true });
@@ -2142,6 +2148,8 @@ test("finalizeMacosBundle: bundled mhc binaries get the Developer ID signature, 
       assert.match(call, /--options runtime --timestamp --sign Developer ID Application: Indo Yoon \(5DUM8WPB4C\)/);
       assert.doesNotMatch(call, /--entitlements/, `${name} gets no entitlements`);
     }
+    const fapBun = signFor(join(fixture.appPath, "Contents", "Resources", "fap", "aarch64-apple-darwin", "bun", "bun"));
+    assert.ok(fapBun?.includes(`--entitlements ${BUN_ENTITLEMENTS}`), "the fap bun is signed with the JIT entitlements");
     const bun = signFor(join(payload, "bun", "bun"));
     assert.ok(bun, "bundled bun is in the signed set");
     assert.ok(bun.includes(`--entitlements ${BUN_ENTITLEMENTS}`), bun);

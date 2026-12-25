@@ -109,6 +109,8 @@ done
 # The FerryxMic driver ships only from the verified, notarized package; without one the payload is
 # emptied and the app carries no driver (scripts/drivers/stage-mic-drivers.mjs).
 bun scripts/drivers/stage-mic-drivers.mjs --target "$triple"
+# The bundle overlay empties beforeBuildCommand, so the bundled Bun + fap-drivers are fetched here.
+bun scripts/fetch-fap.mjs --target "$triple" --prune
 rm -rf "$rel/bundle/macos/Ferryx.app"
 bun tauri build --target "$triple" --bundles app -c "$bundle_overlay"
 cargo build --manifest-path src-tauri/Cargo.toml --release --no-default-features --features remote-desktop --target "$triple" --bin ferryx-cli

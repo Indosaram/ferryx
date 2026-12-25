@@ -74,6 +74,9 @@ keystore.properties
 /src-tauri/resources/mhc/payload/*
 !/src-tauri/resources/mhc/payload/.gitkeep
 /src-tauri/resources/mhc/.staging-*
+# Bundled Bun + fap-drivers, fetched by scripts/fetch-fap.mjs from pinned public sources (never committed)
+/src-tauri/resources/fap/payload/*
+!/src-tauri/resources/fap/payload/.gitkeep
 
 # LGPL FFmpeg for the remote-desktop feature: the dev/CI SDK fetched by scripts/fetch-ffmpeg.mjs
 # and the release payload staged by scripts/stage-ffmpeg.mjs (never committed)
