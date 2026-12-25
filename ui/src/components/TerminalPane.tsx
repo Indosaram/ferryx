@@ -550,9 +550,8 @@ export function TerminalPane({
           scheduleTransientAutoResumeRetry(error);
         })
         .finally(() => {
-          if (mountedRef.current && activeAutoResumeKeyRef.current === key) {
-            setPendingLocal(false);
-          }
+          // Success rebinds the pane to a new backend id, so this must not depend on the key.
+          if (mountedRef.current) setPendingLocal(false);
         });
       return;
     }
@@ -572,9 +571,7 @@ export function TerminalPane({
         scheduleTransientAutoResumeRetry(error);
       })
       .finally(() => {
-        if (mountedRef.current && activeAutoResumeKeyRef.current === key) {
-          setPendingLocal(false);
-        }
+        if (mountedRef.current) setPendingLocal(false);
       });
   }, [active, affordance.canReconnect, autoResumeRetryTick, canReplaceShell, isAgentSession, isExited, isPending, isRecoveryBlocked, isRecoveryExited, isRemoteGone, isSshSession, onOpenNewShell, onReconnect, session.agentSessionId, session.backendSessionId, session.backendUnavailableReason, session.id, session.providerSession, session.reconnectLifecycle]);
 
