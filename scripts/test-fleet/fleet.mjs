@@ -107,9 +107,14 @@ function pack(queue, seconds) {
 
 // What a free machine takes. live: every lane that can still run something.
 export function claim(lane, jobs, live, { batch = 2, hostJobs = 3, seconds } = {}) {
-  const pending = kind => jobs.filter(j => j.state === "pending" && j.kind === kind);
   const build = jobs.find(j => j.kind === "build");
   const bundle = build?.state === "done" && build.ok;
+  const prebuilt = bundle && live.some(l => l.cls === "gha-shard" || l.cls === "sandbox");
+  const serves = (l, kind) => kind === "shard" && prebuilt ? l.cls === "gha-shard" || l.cls === "sandbox"
+    : l.cls === "host" ? kind !== "build" : l.cls === "gha" && kind !== "shard";
+  // A lane that lost or failed a job leaves it to one that has not tried it, even if that one is busy.
+  const elsewhere = j => j.tried?.includes(lane.name) && live.some(l => !j.tried.includes(l.name) && serves(l, j.kind));
+  const pending = kind => jobs.filter(j => j.state === "pending" && j.kind === kind && !elsewhere(j));
   const overdue = jobs.filter(j => j.overdue);
   if (lane.cls === "gha") {
     const first = [...overdue, ...pending("build")].slice(0, 1);
@@ -117,14 +122,13 @@ export function claim(lane, jobs, live, { batch = 2, hostJobs = 3, seconds } = {
   }
   if (lane.cls === "gha-shard" || lane.cls === "sandbox") return bundle ? pending("shard").slice(0, batch) : [];
   // A machine that was asked for takes its share of the suite at once and compiles it itself.
-  if (lane.share) return lane.claimed ? [] : pending("shard").slice(-lane.share);
+  if (lane.share && !lane.claimed) return pending("shard").slice(-lane.share);
   const commands = pending("cmd").slice(0, hostJobs);
   if (commands.length) return commands;
   // Compiling the suite again pays only when no prebuilt route is left. A build that failed means
   // the revision does not build, which another machine will not change.
   const coming = build && (build.state === "running" || (build.state === "pending" && live.some(l => l.cls === "gha")));
   const broken = build?.state === "done" && !build.ok;
-  const prebuilt = bundle && live.some(l => l.cls === "gha-shard" || l.cls === "sandbox");
   return coming || broken || prebuilt ? [] : pending("shard");
 }
 
@@ -144,8 +148,9 @@ export async function dispatch(jobs, lanes, { options, record = () => {}, timer 
   const idle = [...lanes], running = new Map(), dropped = [];
   let wake = () => {};
   // A job lost or failed by one machine may be that machine's doing, so it gets one more.
-  const move = (j, why, failed) => {
+  const move = (j, lane, why, failed) => {
     if (++j.attempts > 1) return false;
+    (j.tried ??= []).push(lane.name);
     Object.assign(j, { state: "pending", hedged: false, moved: { from: j.machine, why, failed } });
     console.log(`fleet: job ${j.id} ${why} on ${j.machine}, running it once more`);
     return true;
@@ -232,7 +237,7 @@ export async function dispatch(jobs, lanes, { options, record = () => {}, timer 
           continue;
         }
         Object.assign(j, { machine: r.machine, seconds: r.seconds, overdue: false });
-        if (!r.ok && move(j, why, true)) continue;
+        if (!r.ok && move(j, lane, why, true)) continue;
         if (other) {
           console.log(`fleet: job ${j.id} finished first on ${r.machine}, cancelling ${other[1].machine}`);
           other[1].abort();
@@ -251,7 +256,7 @@ export async function dispatch(jobs, lanes, { options, record = () => {}, timer 
           j.machine = other[1].machine;
           continue;
         }
-        if (move(j, lost)) continue;
+        if (move(j, lane, lost)) continue;
         Object.assign(j, { state: "lost", overdue: false });
         console.log(`fleet: job ${j.id} lost a second machine, ${j.machine}`);
       }

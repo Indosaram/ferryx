@@ -100,6 +100,33 @@ test("a machine that was asked for takes its share of the suite at once", async 
   expect([ranOn("lib-4"), ranOn("lib-5"), ranOn("lib-0")]).toEqual([["h"], ["h"], ["s"]]);
 });
 
+test("a machine that was asked for also runs the shards nothing else is left for", async () => {
+  // Without GitHub, and with a GitHub that loses the bundle build twice.
+  for (const gha of [false, true]) {
+    const jobs = list({ os: "windows", gha }), { lanes, ranOn } = fleet([["host", "h"], ...(gha ? [["gha", "g", () => undefined], ["gha-shard", "s"]] : [])]);
+    lanes[0].share = 2;
+    await dispatch(jobs, lanes);
+    for (let i = 0; i < 6; i++) expect(ranOn(`lib-${i}`)).toEqual(["h"]);
+    expect(jobs.filter(j => j.kind === "shard").every(j => j.state === "done" && j.ok)).toBe(true);
+  }
+});
+
+test("a machine that quickly loses its jobs leaves them to a busy one", async () => {
+  const jobs = select(list(), "lib"), results = [];
+  let free, tries = 0;
+  const busy = new Promise(resolve => { free = resolve; });
+  const broken = { cls: "sandbox", name: "broken", run: async () => { tries++; return []; } };
+  const record = rs => {
+    collect(results)(rs);
+    // The broken machine has given its jobs back; only now does the other one get anywhere.
+    if (tries) free();
+  };
+  await dispatch(jobs, [shardLane("gha", "g"), broken, shardLane("gha-shard", "s", undefined, () => busy)], { options: { batch: 3 }, record });
+  expect(tries).toBe(1);
+  expect(jobs.map(j => j.state)).toEqual(jobs.map(() => "done"));
+  expect(verdict(jobs, { sha: SHA, shards: 6, results }).problems).toEqual([]);
+});
+
 test("the verdict passes only a complete, single, agreeing, green and clean run", async () => {
   const run = list();
   await dispatch(run, fleet(all).lanes);
