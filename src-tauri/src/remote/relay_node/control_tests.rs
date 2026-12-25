@@ -6,11 +6,12 @@ use crate::account::relay_routes::{
     assign_machine_in, list_nodes_in, list_routes_in, register_node_in, revoke_node_in,
     set_node_state_in,
 };
-use crate::account::service::AccountState;
+use crate::account::service::{revoke_machine, AccountState};
 use crate::account::store::store_sqlite::{STANDBY_MARKER_FILENAME, STORE_SQLITE_FILENAME};
 use crate::account::store::{
     BillingStateRecord, MachineRecord, SessionRecord, SubscriptionRecord, UserRecord,
 };
+use crate::remote::protocol::ControlAuth;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use futures_util::{SinkExt as _, StreamExt as _};
 use serde_json::{json, Value};
@@ -167,6 +168,17 @@ impl Control {
                 Ok(())
             })
             .unwrap();
+    }
+
+    /// Revokes a machine of `u1` through the account API.
+    pub(in crate::remote::relay_node) async fn revoke(&self, machine_id: &str) {
+        let bearer = HeaderValue::from_static("Bearer session-1");
+        let revoked = revoke_machine(
+            State(self.account.clone()),
+            axum::extract::Path(format!("rec-{machine_id}")),
+            HeaderMap::from_iter([(axum::http::header::AUTHORIZATION, bearer)]),
+        );
+        assert_eq!(revoked.await.unwrap(), StatusCode::NO_CONTENT);
     }
 
     pub(in crate::remote::relay_node) fn sign_out(&self, bearer: &str) {
@@ -712,6 +724,21 @@ async fn admission_needs_the_key_control_bound() {
     control.enroll("u1", "fresh", &key(9));
     let fresh: AdmitAnswer = control.ok("admit", unenrolled("fresh")).await;
     assert!(fresh.enrollment_id.is_some());
+
+    // Control's relay took it without an enrollment token, so its binding ends with the enrollment.
+    let auth = ControlAuth {
+        enrollment_token: None,
+        machine_id: "fresh".into(),
+        display_name: "fresh".into(),
+        public_key: key(9),
+        signature: String::new(),
+        timestamp: 0,
+        device_key: None,
+    };
+    assert_eq!(control.relay.bind_machine_key(&auth), Ok(true));
+    control.unenroll("fresh");
+    let unbound = control.refusal("admit", unenrolled("fresh")).await;
+    assert_eq!(unbound.code, MACHINE_KEY_UNBOUND);
 }
 
 #[tokio::test]

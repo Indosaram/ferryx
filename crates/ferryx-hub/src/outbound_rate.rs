@@ -182,16 +182,22 @@ impl RateCap {
             == 1)
     }
 
+    /// Whether a post may leave now; one that may is counted.
+    async fn take_room(&self, conversation: &Conversation, keep: bool) -> Result<bool> {
+        let now = self.clock.now();
+        let room = keep
+            || replies_to_owner(conversation, now)
+            || (!self.has_held(conversation).await? && self.has_room(conversation, now).await?);
+        if room {
+            self.count(conversation, now).await?;
+        }
+        Ok(room)
+    }
+
     /// Decides one plain post: `false` sends it (and counts it), `true` stored it in
     /// `outbound_overflow` instead.
     pub async fn admit(&self, conversation: &Conversation, text: &str, keep: bool) -> Result<bool> {
-        let now = self.clock.now();
-        if keep || replies_to_owner(conversation, now) {
-            self.count(conversation, now).await?;
-            return Ok(false);
-        }
-        if !self.has_held(conversation).await? && self.has_room(conversation, now).await? {
-            self.count(conversation, now).await?;
+        if self.take_room(conversation, keep).await? {
             return Ok(false);
         }
         sqlx::query(
@@ -202,7 +208,7 @@ impl RateCap {
         .bind(&conversation.channel)
         .bind(&conversation.thread)
         .bind(text)
-        .bind(now.to_rfc3339())
+        .bind(self.clock.now().to_rfc3339())
         .execute(&self.pool)
         .await?;
         Ok(true)
@@ -246,6 +252,9 @@ impl RateCap {
             match post(conversation.clone(), collapse_text(&texts)).await {
                 Ok(true) => {}
                 Ok(false) => continue,
+                Err(error) if error.permanent_refusal().is_some() => {
+                    tracing::error!(%error, channel = %conversation.channel, "held posts can never be delivered; they stay on the dashboard only");
+                }
                 Err(error) => {
                     tracing::warn!(%error, channel = %conversation.channel, "collapse line for held posts was not posted");
                     continue;
@@ -356,6 +365,18 @@ async fn post_collapse(conversation: Conversation, text: String) -> Result<bool>
     Ok(false)
 }
 
+#[cfg(feature = "hub-slack")]
+tokio::task_local! {
+    static IN_LEDGER: ();
+}
+
+/// Posts a `chat_outbox` row. A post the cap holds is not sent and not copied: its row stays
+/// undelivered and the outbox retry posts it once there is room.
+#[cfg(feature = "hub-slack")]
+pub(crate) async fn in_ledger<F: std::future::Future>(post: F) -> F::Output {
+    IN_LEDGER.scope((), post).await
+}
+
 /// Whether the transport must hold this Slack write instead of sending it. Only a plain
 /// `chat.postMessage` (no blocks) is ever held; a cap that cannot read its store sends.
 #[cfg(feature = "hub-slack")]
@@ -377,7 +398,12 @@ pub(crate) async fn hold_slack_post(method: &str, body: &serde_json::Value) -> b
             .map(str::to_owned),
     };
     let text = body.get("text").and_then(Value::as_str).unwrap_or_default();
-    match cap.admit(&conversation, text, kept()).await {
+    let held = if IN_LEDGER.try_with(|()| ()).is_ok() {
+        cap.take_room(&conversation, kept()).await.map(|room| !room)
+    } else {
+        cap.admit(&conversation, text, kept()).await
+    };
+    match held {
         Ok(held) => {
             if held {
                 tracing::info!(channel, "owner-channel post held by the outbound rate cap");
@@ -623,7 +649,7 @@ mod tests {
                     }
                     *clock.lock().unwrap() = at(61);
                     let held = deliver_omo_chunks(OWNER_CHANNEL, None, "cron 12").await.unwrap();
-                    let answer = crate::chat::slack_turn::post_checked(
+                    let answer = crate::chat::slack::deliver_omo(
                         OWNER_CHANNEL,
                         None,
                         "continuation answer 61 s later",
@@ -635,7 +661,7 @@ mod tests {
             )
             .await;
             assert!(!held, "a held chunk is not reported as delivered");
-            assert_eq!(answer, crate::chat::slack_turn::PostOutcome::Delivered);
+            assert!(answer);
             let posts = posts(&calls);
             assert!(posts
                 .iter()

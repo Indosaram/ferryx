@@ -18,11 +18,12 @@ use super::*;
 use crate::account::store::{now_secs, token_hash};
 use crate::remote::account_gateway::*;
 use crate::remote::protocol::{SupervisorBotAck, SupervisorLeaseAck};
-use crate::remote::relay_server::{ForwardKey, RelayState, SUSPENSION_REASON};
+use crate::remote::relay_server::{
+    ForwardKey, RelayState, MACHINE_REVOKED_REASON, SUSPENSION_REASON,
+};
 use crate::remote::tcp_keepalive::connect_relay_websocket;
 
 pub const HOME_RELAY_MOVED: &str = "HOME_RELAY_MOVED";
-pub const MACHINE_REVOKED: &str = "MACHINE_REVOKED";
 /// Closes a session whose account session was signed out.
 pub const SESSION_REVOKED: &str = "SESSION_REVOKED";
 
@@ -185,7 +186,8 @@ impl Memory {
 
 /// What the node does to live connections after control's word.
 enum Close {
-    Machine(String, &'static str),
+    Suspended(String),
+    Revoked(String),
     AccountSession(String),
 }
 
@@ -330,7 +332,10 @@ impl RemoteAccountGateway {
                 Ok(NodeAnswer::Refused(refusal)) => {
                     // Other refusals are about the asker, who must not cost others their grants.
                     match refusal.code.as_str() {
-                        SUSPENSION_REASON | HOME_RELAY_MOVED | "ROUTE_WRONG_NODE" => {
+                        SUSPENSION_REASON
+                        | MACHINE_REVOKED_REASON
+                        | HOME_RELAY_MOVED
+                        | "ROUTE_WRONG_NODE" => {
                             memory.evict_machine(key.machine_id());
                         }
                         _ => {
@@ -374,13 +379,13 @@ impl RemoteAccountGateway {
             MachineAccess::Suspended(refusal) => {
                 memory.evict_machine(&id);
                 memory.refusals.insert(id.clone(), refusal);
-                Some(Close::Machine(id, SUSPENSION_REASON))
+                Some(Close::Suspended(id))
             }
             MachineAccess::Revoked => {
                 memory.evict_machine(&id);
                 memory.machines.remove(&id);
                 memory.refusals.remove(&id);
-                Some(Close::Machine(id, MACHINE_REVOKED))
+                Some(Close::Revoked(id))
             }
             MachineAccess::Allowed { .. } if !is_here => {
                 memory.evict_machine(&id);
@@ -432,9 +437,11 @@ impl RemoteAccountGateway {
     fn close(relay: &RelayState, closes: Vec<Close>) {
         for close in closes {
             match close {
-                Close::Machine(machine_id, reason) => {
-                    relay.close_machines(HashSet::from([machine_id]), reason);
+                Close::Suspended(machine_id) => {
+                    relay.close_machines(HashSet::from([machine_id]), SUSPENSION_REASON);
                 }
+                // A node has no key store file, so this does not block.
+                Close::Revoked(machine_id) => relay.disconnect_revoked_machine(&machine_id),
                 Close::AccountSession(session) => {
                     relay.close_account_session(&session, SESSION_REVOKED);
                 }
@@ -604,7 +611,7 @@ impl RemoteAccountGateway {
             let left_over = in_use
                 .into_iter()
                 .filter(|machine_id| !memory.machines.contains_key(machine_id));
-            closes.extend(left_over.map(|id| Close::Machine(id, MACHINE_REVOKED)));
+            closes.extend(left_over.map(Close::Revoked));
             if memory.admissions != admissions {
                 self.resync.notify_one();
             }

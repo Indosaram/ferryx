@@ -111,11 +111,8 @@ async fn a_failed_turn_posts_its_failure_in_the_same_thread() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert!(
-        answered_at.is_some(),
-        "the failure reply closed the obligation"
-    );
-    assert_eq!(delivery_state, "delivered");
+    assert!(answered_at.is_none(), "a failure is not an answer");
+    assert_ne!(delivery_state, "delivered");
 }
 
 /// A supervised failure is the supervisor's own answer, so it never queues the legacy
@@ -184,38 +181,38 @@ async fn omo_stop_interrupts_a_supervisor_turn_and_posts_no_reply() {
     assert_eq!(goals(&pool).await, 0);
 }
 
+/// Whether a post is the engine-unavailable notice, followed by when the hub tries again.
+fn is_unavailable_notice(post: &Value) -> bool {
+    post["text"]
+        .as_str()
+        .is_some_and(|text| text.starts_with(ENGINE_UNAVAILABLE_NOTICE))
+}
+
 #[tokio::test]
 async fn without_an_engine_the_owner_gets_the_notice_on_every_hub_and_a_stranger_keeps_omo() {
     let (pool, _, _) = owner_pool().await;
     let config = slack_config(false);
-    let owner = admit(
-        &config,
-        &dm("UOWNER", "D8", "7901.000001", WORK),
-        "UBOT",
-        false,
-    )
-    .unwrap();
+    let owner = |ts: &str| {
+        let message = dm("UOWNER", "D8", ts, WORK);
+        admit(&config, &message, "UBOT", false).unwrap()
+    };
     let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
     let (fresh, upgraded) = with_test_api(base, "xoxb-test".into(), async {
-        // A fresh hub: the owner's message is the supervisor's, so the notice answers it.
-        let fresh = refuse_without_engine(&pool, &owner).await;
+        // A fresh hub: the owner's message is the supervisor's, so he gets the notice.
+        let fresh = refuse_without_engine(&pool, &owner("7901.000001")).await;
         // An upgraded hub (legacy history) is the same: no legacy turn answers the owner.
         crate::supervisor::cutover::note_import(&pool)
             .await
             .unwrap();
-        let upgraded = refuse_without_engine(&pool, &owner).await;
+        let upgraded = refuse_without_engine(&pool, &owner("7901.000003")).await;
         (fresh, upgraded)
     })
     .await;
     assert!(fresh && upgraded, "the owner always gets the notice");
     let posts = posted(&calls);
     assert_eq!(posts.len(), 2, "{posts:?}");
-    assert!(
-        posts
-            .iter()
-            .all(|post| post["text"] == ENGINE_UNAVAILABLE_NOTICE),
-        "{posts:?}"
-    );
+    assert!(posts.iter().all(is_unavailable_notice), "{posts:?}");
+    assert_eq!(unanswered(&pool).await, 2, "a notice is not an answer");
     assert_eq!(goals(&pool).await, 0);
 
     // A stranger is never answered by the supervisor: their message keeps its omo turn.
@@ -432,7 +429,7 @@ async fn an_installed_engine_that_is_not_ready_refuses_the_owner_with_the_notice
     );
     let posts = posted(&calls);
     assert_eq!(posts.len(), 1, "{posts:?}");
-    assert_eq!(posts[0]["text"], ENGINE_UNAVAILABLE_NOTICE);
+    assert!(is_unavailable_notice(&posts[0]), "{posts:?}");
     assert_eq!(goals(&pool).await, 0);
 }
 
@@ -1195,7 +1192,7 @@ async fn an_unbindable_owner_thread_gets_the_failure_in_its_thread() {
     assert_eq!(replies.len(), 1, "{replies:?}");
     assert_eq!(replies[0]["channel"], "CNOBIND");
     assert_eq!(replies[0]["thread_ts"], "7931.000001");
-    assert_eq!(unanswered(&pool).await, 0, "the failure answered the owner");
+    assert_eq!(unanswered(&pool).await, 1, "a failure is not an answer");
 }
 
 /// Cataly's stop gate: a lead turn that settles without an answer is continued once with
@@ -1270,12 +1267,12 @@ async fn an_owner_message_routed_to_a_lane_is_acknowledged_and_answered() {
             1,
             "an obligation is open while it is routed"
         );
-        finish_lane_message(&pool, &lane, Some("pane gone")).await;
+        finish_lane_message(&lane, Some("pane gone")).await;
         (stranger.is_none(), unanswered(&pool).await)
     })
     .await;
     assert!(stranger, "another author gets nothing");
-    assert_eq!(failed, 0, "the answer settled the obligation");
+    assert_eq!(failed, 1, "a message that reached no pane is not answered");
     let replies = posted(&calls);
     assert_eq!(replies.len(), 1, "{replies:?}");
     assert_eq!(replies[0]["thread_ts"], "7941.000001");
@@ -1307,8 +1304,8 @@ async fn an_owner_message_routed_to_a_lane_is_acknowledged_and_answered() {
     );
 }
 
-/// Without a ready engine the dashboard chat is answered with the notice, its obligation
-/// closed, on an upgraded hub too: no legacy session turn answers the owner.
+/// Without a ready engine the dashboard chat gets the notice and its request stays open for the
+/// next engine, on an upgraded hub too: no legacy session turn answers the owner.
 #[tokio::test]
 async fn without_an_engine_the_dashboard_chat_answers_with_the_notice() {
     let (pool, _, _) = owner_pool().await;
@@ -1322,15 +1319,9 @@ async fn without_an_engine_the_dashboard_chat_answers_with_the_notice() {
         None::<String>,
         "UOWNER",
     );
-    assert_eq!(
-        try_dashboard(&pool, &key, "status?").await,
-        ENGINE_UNAVAILABLE_NOTICE
-    );
-    assert_eq!(
-        unanswered(&pool).await,
-        0,
-        "the transcript reply answered the owner"
-    );
+    let shown = try_dashboard(&pool, &key, "status?").await;
+    assert!(shown.starts_with(ENGINE_UNAVAILABLE_NOTICE), "{shown}");
+    assert_eq!(unanswered(&pool).await, 1, "a notice is not an answer");
 }
 
 /// The dashboard chat is a supervisor turn with an obligation, answered into the session

@@ -184,7 +184,8 @@ async fn a_failed_turn_tells_the_owner_its_code_in_the_same_channel() {
         !posted[0].1.contains("gone"),
         "the raw engine error never reaches the owner"
     );
-    assert!(obligation(&pool, "discord:901:m2").await.0);
+    let answered = obligation(&pool, "discord:901:m2").await.0;
+    assert!(!answered, "a failure is not an answer");
 }
 
 #[tokio::test]
@@ -274,11 +275,14 @@ async fn without_an_engine_the_owner_is_told_on_every_hub_and_nothing_else_answe
     )
     .await;
     assert_eq!(handled, Handled::Refused);
-    assert_eq!(
-        posted,
-        [("904".to_owned(), ENGINE_UNAVAILABLE_NOTICE.to_owned())]
+    assert_eq!(posted.len(), 1, "{posted:?}");
+    assert_eq!(posted[0].0, "904");
+    assert!(
+        posted[0].1.starts_with(ENGINE_UNAVAILABLE_NOTICE),
+        "{posted:?}"
     );
-    assert!(obligation(&fresh, "discord:904:m7").await.0);
+    let answered = obligation(&fresh, "discord:904:m7").await.0;
+    assert!(!answered, "a notice is not an answer");
     let upgraded = owner_pool().await;
     crate::supervisor::cutover::note_import(&upgraded)
         .await
@@ -292,9 +296,11 @@ async fn without_an_engine_the_owner_is_told_on_every_hub_and_nothing_else_answe
     )
     .await;
     assert_eq!(handled, Handled::Refused);
-    assert_eq!(
-        posted,
-        [("904".to_owned(), ENGINE_UNAVAILABLE_NOTICE.to_owned())]
+    assert_eq!(posted.len(), 1, "{posted:?}");
+    assert_eq!(posted[0].0, "904");
+    assert!(
+        posted[0].1.starts_with(ENGINE_UNAVAILABLE_NOTICE),
+        "{posted:?}"
     );
 }
 
@@ -409,7 +415,7 @@ async fn an_empty_turn_continues_once_with_the_open_request_and_its_answer_close
     );
     let (answered, status, _) = obligation(&pool, "discord:907:m11").await;
     assert!(answered);
-    assert_eq!(status, obligations::UNANSWERED);
+    assert_eq!(status, "answered");
 }
 
 #[tokio::test]

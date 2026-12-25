@@ -426,9 +426,9 @@ pub(crate) async fn apply_frame_routed(
         let routed =
             super::router::route_inbound(inbound, profiles, meta_session_id, control).await;
         #[cfg(feature = "hub-slack")]
-        if let (Some(lane), Some(pool)) = (&lane, pool) {
+        if let Some(lane) = &lane {
             let error = routed.as_ref().err().map(ToString::to_string);
-            super::slack_supervisor::finish_lane_message(pool, lane, error.as_deref()).await;
+            super::slack_supervisor::finish_lane_message(lane, error.as_deref()).await;
         }
         routed?;
         if let Some(pool) = pool {
@@ -1398,8 +1398,8 @@ async fn slack_call_checked(
 /// The outcome of one outbox post to Slack, as far as a retry is concerned.
 #[derive(Debug)]
 pub enum SlackSend {
-    /// No bot token is configured; nothing was sent.
-    NotConfigured,
+    /// Nothing was sent: there is no bot token, this hub is a standby, or the rate cap holds it.
+    NotSent,
     Posted(super::reply::PostedMessage),
     /// Slack certainly did not post it; a retry may send it.
     Rejected(HubError),
@@ -1429,8 +1429,11 @@ pub async fn post_chunk(
         if let Some(thread) = &session.thread_id {
             body["thread_ts"] = json!(thread);
         }
-        return match slack_call_checked("chat.postMessage", body).await {
-            Ok(None) => SlackSend::NotConfigured,
+        let sent =
+            crate::outbound_rate::in_ledger(slack_call_checked("chat.postMessage", body)).await;
+        return match sent {
+            Ok(None) => SlackSend::NotSent,
+            Ok(Some(response)) if crate::outbound_rate::was_held(&response) => SlackSend::NotSent,
             Ok(Some(response)) => SlackSend::Posted(super::reply::PostedMessage {
                 channel: response
                     .get("channel")
@@ -1449,7 +1452,7 @@ pub async fn post_chunk(
     #[cfg(not(feature = "hub-slack"))]
     {
         let _ = (session, text, blocks);
-        SlackSend::NotConfigured
+        SlackSend::NotSent
     }
 }
 

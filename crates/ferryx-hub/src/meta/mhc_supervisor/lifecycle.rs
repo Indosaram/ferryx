@@ -448,18 +448,6 @@ impl Inner {
         }
         // Another supervisor process may have written the store while it owned the profile.
         self.store().reload();
-        let pending_store = pending::PendingStore::new(self.profile.state_dir());
-        if let Ok(reconciled) = pending_store.reconcile_on_start("engine launch").await {
-            if !reconciled.is_empty() {
-                let (recoverable, interrupted): (Vec<_>, Vec<_>) =
-                    reconciled.iter().partition(|turn| turn.is_recoverable());
-                tracing::info!(
-                    recoverable = recoverable.len(),
-                    interrupted = interrupted.len(),
-                    "reconciled pending turns on engine launch"
-                );
-            }
-        }
         let Launched {
             reader,
             writer,

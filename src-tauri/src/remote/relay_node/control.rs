@@ -205,6 +205,13 @@ impl NodeHub {
         self.link(node_id).view.lock().last_heartbeat
     }
 
+    /// Makes every open stream compare now, because an enrollment has just ended.
+    pub(crate) fn refresh_now(&self) {
+        for link in self.links() {
+            link.wake.notify_one();
+        }
+    }
+
     /// Tells the nodes that hold one of `machines`, whose owners were found stopped.
     pub(crate) fn announce_suspension(&self, machines: &HashSet<String>) {
         for link in self.links() {
@@ -492,7 +499,7 @@ async fn authorize(
         AuthorizeRequest::Machine(request) => {
             api.routed_here(&node, &request.machine_id, None).await?;
             answer(AuthorizeAnswer::MachineAllowed {
-                ends_in_secs: api.gateway.check_node_machine(request.machine_id).await?,
+                ends_in_secs: api.gateway.check_node_machine(request).await?,
             })
         }
     }
@@ -515,13 +522,17 @@ async fn admit(
         })
         .await?;
     // The same rule as control's own admission, except that a node never creates the binding.
-    let refusal = match api.relay.bound_machine_key(&request.machine_id) {
+    let is_enrolled = admission.enrollment_id.is_some();
+    let bound_key = api
+        .relay
+        .bound_machine_key(&request.machine_id, is_enrolled);
+    let refusal = match bound_key {
         Some(key) if key != request.public_key => Some(AccountRefusal::new(
             StatusCode::CONFLICT,
             MACHINE_ID_CLAIMED,
             "the machine id is bound to another public key",
         )),
-        None if admission.enrollment_id.is_none() => Some(AccountRefusal::new(
+        None if !is_enrolled => Some(AccountRefusal::new(
             StatusCode::FORBIDDEN,
             MACHINE_KEY_UNBOUND,
             "the machine has to connect to the control relay first",

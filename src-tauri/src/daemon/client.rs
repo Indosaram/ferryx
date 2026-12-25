@@ -5215,17 +5215,20 @@ impl DaemonClient {
         }
     }
     /// Hands the account session to the daemon: signing in pairs every machine of the account.
-    /// `session_token: None` is sign-out.
+    /// `session_token: None` clears the session; `forget_account_hosts` drops account-sourced
+    /// paired hosts for `account_origin` on explicit sign-out.
     pub async fn paired_host_adopt_account_session(
         &self,
         account_origin: String,
         session_token: Option<String>,
+        forget_account_hosts: bool,
     ) -> crate::paired_host::service::Result<crate::paired_host::account_reconcile::ReconcileReport>
     {
         match self
             .paired_host_request(DaemonRequest::PairedHostAdoptAccountSession {
                 account_origin,
                 session_token,
+                forget_account_hosts,
             })
             .await?
         {

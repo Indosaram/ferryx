@@ -49,8 +49,8 @@ pub enum NodeAnswer<T> {
 pub enum AuthorizeRequest {
     /// An account session that wants a machine.
     Caller(AuthorizeCallerRequest),
-    /// A caller whose device token the machine itself accepted: only its owner's billing is left
-    /// to check. Control trusts the node for the device check.
+    /// A caller whose device token the machine itself accepted: only the machine's enrollment and
+    /// its owner's billing are left to check. Control trusts the node for the device check.
     Machine(MachineEntitlementRequest),
 }
 

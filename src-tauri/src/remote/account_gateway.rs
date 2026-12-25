@@ -17,7 +17,7 @@ use axum::Json;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-use crate::account::service::{AccountState, ApiError, MachineLivenessProbe};
+use crate::account::service::{AccountState, ApiError, MachineLivenessProbe, MachineRevokedHook};
 use crate::account::store::{now_secs, token_hash, MachineRecord, SupervisorLeaseRecord};
 use crate::account::supervisor_bots::{self as bots, BotError};
 use crate::account::supervisor_lease::{self as lease, LeaseError};
@@ -26,6 +26,7 @@ use crate::remote::protocol::{
     SupervisorLeaseOutcome, SupervisorLeaseRequest, SUPERVISOR_LEASE_CAPABILITY,
     SUPERVISOR_LEASE_V2_CAPABILITY,
 };
+use crate::remote::relay_server::{ForwardKey, MACHINE_REVOKED_REASON};
 
 pub const ACCOUNT_UNAVAILABLE_CODE: &str = "ACCOUNT_UNAVAILABLE";
 pub const ACCOUNT_ENTITLEMENT_UNAVAILABLE_CODE: &str = "ACCOUNT_ENTITLEMENT_UNAVAILABLE";
@@ -232,6 +233,10 @@ pub enum CallerAuthorization {
 #[serde(rename_all = "camelCase")]
 pub struct MachineEntitlementRequest {
     pub machine_id: String,
+    /// The machine's control channel was admitted for its account enrollment, so without one the
+    /// machine was revoked.
+    #[serde(default)]
+    pub account_enrolled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -339,7 +344,7 @@ pub trait AccountGateway: Send + Sync {
 
     /// The billing gate for a caller that is not an account session but holds a device token: it
     /// applies to the machine's enrolled owner, and a machine that never enrolled with this
-    /// account is outside billing.
+    /// account is outside billing. One whose enrollment is gone gets 403 `MACHINE_REVOKED`.
     async fn check_machine_entitlement(
         &self,
         request: MachineEntitlementRequest,
@@ -390,7 +395,7 @@ pub trait AccountGateway: Send + Sync {
     }
 
     /// On a data node, what proves that control forwarded a request.
-    fn forward_key(&self) -> Option<crate::remote::relay_server::ForwardKey> {
+    fn forward_key(&self) -> Option<ForwardKey> {
         None
     }
 
@@ -403,6 +408,10 @@ pub trait AccountGateway: Send + Sync {
     /// Lets an in-process account service ask the relay whether a machine is connected. An
     /// account service in another process has no use for it.
     fn set_liveness_probe(&self, _probe: Option<MachineLivenessProbe>) {}
+
+    /// Lets an in-process account service tell the relay that it has just revoked a machine. A
+    /// data node hears it from control.
+    fn set_revoked_hook(&self, _hook: Option<MachineRevokedHook>) {}
 }
 
 /// The billing gate both attach authorizations share: an owner whose remote access is
@@ -499,15 +508,27 @@ fn authorize_caller(
     Ok((CallerAuthorization::Session(caller), grace_ends_at))
 }
 
-/// The billing gate of the machine's owner, with the end of the running grace period.
+/// The billing gate of the machine's owner, with the end of the running grace period. Refuses a
+/// machine that was admitted for an enrollment and has none any more, with or without billing.
 fn machine_entitlement(
     account: &AccountState,
-    machine_id: &str,
+    request: &MachineEntitlementRequest,
 ) -> Result<Option<u64>, AccountGatewayError> {
+    let is_billing_enabled = account.deployment_mode.is_billing_enabled();
+    if !is_billing_enabled && !request.account_enrolled {
+        return Ok(None);
+    }
     // A store read error refuses with 503 instead of passing as "not enrolled".
-    match crate::account::service::try_enrolled_machine_by_id(account, machine_id) {
-        Ok(Some(record)) => remote_entitlement_gate(account, &record.owner_user_id),
-        Ok(None) => Ok(None),
+    match crate::account::service::try_enrolled_machine_by_id(account, &request.machine_id) {
+        Ok(Some(record)) if is_billing_enabled => {
+            remote_entitlement_gate(account, &record.owner_user_id)
+        }
+        Ok(None) if request.account_enrolled => Err(refused(ApiError::new(
+            StatusCode::FORBIDDEN,
+            MACHINE_REVOKED_REASON,
+            "machine enrollment was revoked",
+        ))),
+        Ok(_) => Ok(None),
         Err(error) => Err(entitlement_unavailable(error)),
     }
 }
@@ -706,13 +727,10 @@ impl LocalAccountGateway {
 
     pub(crate) async fn check_node_machine(
         &self,
-        machine_id: String,
+        request: MachineEntitlementRequest,
     ) -> Result<Option<u64>, AccountGatewayError> {
-        if !self.account.deployment_mode.is_billing_enabled() {
-            return Ok(None);
-        }
         let account = Arc::clone(&self.account);
-        store_task(move || machine_entitlement(&account, &machine_id).map(grace_left)).await
+        store_task(move || machine_entitlement(&account, &request).map(grace_left)).await
     }
 
     pub(crate) async fn admit_node_machine(
@@ -832,11 +850,8 @@ impl AccountGateway for LocalAccountGateway {
         &self,
         request: MachineEntitlementRequest,
     ) -> Result<(), AccountGatewayError> {
-        if !self.account.deployment_mode.is_billing_enabled() {
-            return Ok(());
-        }
         let account = Arc::clone(&self.account);
-        store_task(move || machine_entitlement(&account, &request.machine_id).map(|_| ())).await
+        store_task(move || machine_entitlement(&account, &request).map(|_| ())).await
     }
 
     async fn authorize_control_admission(
@@ -996,6 +1011,10 @@ impl AccountGateway for LocalAccountGateway {
 
     fn set_liveness_probe(&self, probe: Option<MachineLivenessProbe>) {
         self.account.set_liveness_probe(probe);
+    }
+
+    fn set_revoked_hook(&self, hook: Option<MachineRevokedHook>) {
+        self.account.set_revoked_hook(hook);
     }
 }
 
@@ -2086,6 +2105,7 @@ mod tests {
         let ent_err = gateway
             .check_machine_entitlement(MachineEntitlementRequest {
                 machine_id: "owned-m".into(),
+                account_enrolled: false,
             })
             .await
             .expect_err("store error must be Unavailable, never Ok");

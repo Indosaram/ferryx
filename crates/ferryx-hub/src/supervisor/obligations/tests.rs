@@ -240,102 +240,227 @@ async fn overlapping_timers_post_one_holding_line() {
     second.abort();
 }
 
-/// A Slack post that Slack rejects: the real retry-then-uncertain path, not a direct call to
-/// `mark_delivery_uncertain`. The obligation must stay open so health can say the owner may not
-/// have been told.
 #[cfg(feature = "hub-slack")]
-#[tokio::test]
-async fn a_rejected_slack_post_keeps_the_obligation_open() {
-    use crate::chat::slack::with_test_api;
-    use crate::chat::slack_supervisor::{settle_owner_delivery, OwnerAnswer, OwnerDelivery};
-    use crate::chat::slack_web::mock::serve_scripted;
-    use serde_json::json;
+fn thread() -> crate::chat::session::SessionKey {
+    crate::chat::session::SessionKey::new("slack", None::<String>, "C1", Some("T1"), "owner")
+}
 
-    let (pool, id) = setup().await;
-    let rejected = json!({"ok": false, "error": "channel_not_found"});
-    let (base, calls) = serve_scripted("UBOT", vec![("chat.postMessage", vec![rejected])]).await;
-    let outcome = with_test_api(base, "xoxb-test".into(), async {
-        settle_owner_delivery(
-            &pool,
-            "M1",
-            OwnerAnswer {
-                channel: "C1",
-                thread: Some("T1"),
-                text: "the answer",
-            },
-        )
-        .await
-    })
-    .await;
-    assert_eq!(outcome, OwnerDelivery::Unanswered);
-    let ob = load(&pool, id).await.unwrap().unwrap();
-    assert!(
-        ob.answered_at.is_none(),
-        "a rejected post never answers the owner"
-    );
-    assert_eq!(ob.delivery_state, "uncertain");
-    assert!(
-        ob.last_error
-            .as_deref()
-            .unwrap_or("")
-            .contains("channel_not_found"),
-        "{:?}",
-        ob.last_error
-    );
-    assert_eq!(uncertain_deliveries(&pool).await.unwrap().len(), 1);
-    let attempts = calls
+/// A turn of request `source` that can run again. Tests share the process-wide list of running
+/// requests, so each one names its own.
+async fn resumable(pool: &SqlitePool, source: &str) -> OpenRequest {
+    let resume = Resume::Telegram(crate::chat::telegram::OwnerText {
+        chat: "42".into(),
+        message_id: 1,
+        text: "빌드 고쳐줘".into(),
+        owner_authored: true,
+    });
+    open_owner_request(
+        pool,
+        &OwnerRequest {
+            adapter: "slack",
+            conversation_id: "C1",
+            source_message_id: source,
+            channel_id: Some("C1"),
+            thread_id: Some("T1"),
+            text: "빌드 고쳐줘",
+            resume: Some(&resume),
+        },
+    )
+    .await
+    .unwrap();
+    OpenRequest::hold(pool, "slack", source)
+}
+
+#[cfg(feature = "hub-slack")]
+fn texts(calls: &crate::chat::slack_web::mock::Calls) -> Vec<String> {
+    calls
         .lock()
         .unwrap()
         .iter()
         .filter(|(method, _)| method == "chat.postMessage")
-        .count();
-    assert_eq!(attempts, 2, "one retry, then the uncertain record");
+        .map(|(_, body)| body["text"].as_str().unwrap_or_default().to_owned())
+        .collect()
 }
 
-/// An explicit-silence reply is the owner's answer: nothing is posted and the obligation closes,
-/// so health never reports `OWNER_ANSWER_UNCERTAIN` for it.
+/// An answer Slack will never take does not answer the owner: the request stays open and health
+/// names it.
 #[cfg(feature = "hub-slack")]
 #[tokio::test]
-async fn an_explicit_silence_reply_closes_the_obligation_and_leaves_health_clean() {
+async fn an_answer_slack_refuses_keeps_the_request_open() {
     use crate::chat::slack::with_test_api;
-    use crate::chat::slack_supervisor::{settle_owner_delivery, OwnerAnswer, OwnerDelivery};
-    use crate::chat::slack_turn::PostOutcome;
     use crate::chat::slack_web::mock::serve_scripted;
+    use serde_json::json;
+
+    let (pool, id) = setup().await;
+    let request = OpenRequest::hold(&pool, "slack", "M1");
+    let rejected = json!({"ok": false, "error": "channel_not_found"});
+    let (base, _calls) = serve_scripted("UBOT", vec![("chat.postMessage", vec![rejected])]).await;
+    let posted = with_test_api(base, "xoxb-test".into(), async {
+        request
+            .settle(Some(&thread()), TurnEnd::Answer("the answer"))
+            .await
+    })
+    .await;
+    assert!(posted.is_none());
+    let ob = load(&pool, id).await.unwrap().unwrap();
+    assert!(ob.answered_at.is_none(), "{ob:?}");
+    assert_eq!(ob.delivery_state, "failed");
+    assert!(
+        ob.last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("channel_not_found")),
+        "{ob:?}"
+    );
+    assert_eq!(undelivered_answers(&pool).await.unwrap().len(), 1);
+}
+
+/// An answer that could not be posted at once closes its request when the outbox posts it.
+#[cfg(feature = "hub-slack")]
+#[tokio::test]
+async fn a_late_delivery_of_the_answer_closes_the_request() {
+    use crate::chat::slack::with_test_api;
+    use crate::chat::slack_web::mock::serve_scripted;
+    use serde_json::json;
+
+    let (pool, id) = setup().await;
+    let request = OpenRequest::hold(&pool, "slack", "M1");
+    let busy = json!({"ok": false, "error": "ratelimited"});
+    let taken = json!({"ok": true, "channel": "C9", "ts": "9.1"});
+    let script = vec![("chat.postMessage", vec![busy, taken])];
+    let (base, calls) = serve_scripted("UBOT", script).await;
+    with_test_api(base, "xoxb-test".into(), async {
+        let posted = request
+            .settle(Some(&thread()), TurnEnd::Answer("the answer"))
+            .await;
+        assert!(posted.is_none());
+        let open = load(&pool, id).await.unwrap().unwrap();
+        assert!(open.answered_at.is_none(), "{open:?}");
+        assert_eq!(crate::chat::reply::flush_pending(&pool).await.unwrap(), 1);
+    })
+    .await;
+    let ob = load(&pool, id).await.unwrap().unwrap();
+    assert!(ob.answered_at.is_some(), "{ob:?}");
+    assert_eq!(ob.delivery_state, "delivered");
+    assert_eq!(texts(&calls), ["the answer", "the answer"]);
+}
+
+/// An explicit silence is the owner's answer: nothing is posted and health stays clean.
+#[tokio::test]
+async fn a_chosen_silence_answers_the_request() {
     use crate::supervisor::setup::{setup_status, EngineView};
 
     let (pool, id) = setup().await;
-    let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
-    let outcome = with_test_api(base, "xoxb-test".into(), async {
-        settle_owner_delivery(
-            &pool,
-            "M1",
-            OwnerAnswer {
-                channel: "C1",
-                thread: Some("T1"),
-                text: "SILENT",
-            },
-        )
-        .await
-    })
-    .await;
-    assert_eq!(
-        outcome,
-        OwnerDelivery::Answered(PostOutcome::SuppressedSilence),
-        "an explicit silence is an answer, not a failed delivery"
-    );
+    let request = OpenRequest::hold(&pool, "slack", "M1");
+    assert!(request.settle(None, TurnEnd::Silence).await.is_none());
     let ob = load(&pool, id).await.unwrap().unwrap();
     assert!(ob.answered_at.is_some(), "the silence answered the owner");
     assert_eq!(ob.delivery_state, "delivered");
-    assert!(
-        calls.lock().unwrap().is_empty(),
-        "nothing was posted for a silence"
-    );
     let status = setup_status(&pool, EngineView::default()).await.unwrap();
     assert!(status.supervisor_healthy);
-    assert_ne!(
-        status.engine_fault.map(|fault| fault.code).as_deref(),
-        Some("OWNER_ANSWER_UNCERTAIN")
+}
+
+/// A failed turn never answers the owner. He is told once, the turn runs again after its wait,
+/// and he is told once more when the hub gives up.
+#[cfg(feature = "hub-slack")]
+#[tokio::test]
+async fn a_failed_turn_runs_again_and_tells_the_owner_twice_at_most() {
+    use crate::chat::slack::with_test_api;
+    use crate::chat::slack_web::mock::serve_scripted;
+
+    let pool = memory_pool_long_timeout().await;
+    let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
+    let fail = TurnEnd::Failed {
+        error: "ENGINE_CLOSED",
+        notice: "failed",
+    };
+    with_test_api(base, "xoxb-test".into(), async {
+        let request = resumable(&pool, "failing").await;
+        request.settle(Some(&thread()), fail).await;
+        drop(request);
+        let mut now = Utc::now();
+        assert!(
+            take_due(&pool, now).await.unwrap().is_empty(),
+            "its wait is not over"
+        );
+        for attempt in 1..=5 {
+            now += chrono::Duration::hours(2);
+            let due = take_due(&pool, now).await.unwrap();
+            assert_eq!(due.len(), 1, "attempt {attempt}");
+            let request = resumable(&pool, "failing").await;
+            request.settle(Some(&thread()), fail).await;
+            drop((request, due));
+        }
+        now += chrono::Duration::hours(2);
+        assert!(take_due(&pool, now).await.unwrap().is_empty());
+    })
+    .await;
+    let row: (Option<String>, String) =
+        sqlx::query_as("SELECT answered_at, turn_status FROM owner_answer_obligations")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(row, (None, FAILED.to_owned()));
+    let texts = texts(&calls);
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(texts[0].contains("이어서 다시 시도"), "{texts:?}");
+    assert!(texts[1].contains("다시 보내 주세요"), "{texts:?}");
+}
+
+/// A turn cut off by a crash runs again; one still running in this process does not. A row that
+/// cannot be read does not hold back the others.
+#[tokio::test]
+async fn a_cut_off_turn_runs_again_once_nothing_runs_it() {
+    let pool = memory_pool_long_timeout().await;
+    let request = resumable(&pool, "cut-off").await;
+    request.started().await;
+    let broken = open_obligation(&pool, "slack", "C1", "M0", Some("C1"), None)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE owner_answer_obligations SET id = 0, resume_json = '{}', retry_at = admitted_at
+          WHERE id = ?",
+    )
+    .bind(broken)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let now = Utc::now();
+    assert!(
+        take_due(&pool, now).await.unwrap().is_empty(),
+        "this process still runs it"
     );
+    drop(request);
+    let due = take_due(&pool, now).await.unwrap();
+    assert_eq!(due.len(), 1);
+    assert!(matches!(due[0].resume, Resume::Telegram(_)));
+    assert!(
+        take_due(&pool, now + chrono::Duration::hours(1))
+            .await
+            .unwrap()
+            .is_empty(),
+        "claimed and held"
+    );
+}
+
+/// A request that waited past the retry window ends with a word to the owner, not in silence.
+#[cfg(feature = "hub-slack")]
+#[tokio::test]
+async fn a_request_past_its_window_is_given_up_aloud() {
+    use crate::chat::slack::with_test_api;
+    use crate::chat::slack_web::mock::serve_scripted;
+
+    let pool = memory_pool_long_timeout().await;
+    let (base, calls) = serve_scripted("UBOT", Vec::new()).await;
+    with_test_api(base, "xoxb-test".into(), async {
+        drop(resumable(&pool, "past-window").await);
+        let late = Utc::now() + chrono::Duration::hours(25);
+        assert!(take_due(&pool, late).await.unwrap().is_empty());
+        assert!(take_due(&pool, late).await.unwrap().is_empty());
+    })
+    .await;
+    let texts = texts(&calls);
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].contains("다시 보내 주세요"), "{texts:?}");
 }
 
 /// Holding lines read like a person wrote them, in the owner's language, and never show a raw
@@ -650,6 +775,7 @@ async fn unanswered(
             channel_id: Some("42"),
             thread_id: None,
             text,
+            resume: None,
         },
     )
     .await
@@ -661,7 +787,9 @@ async fn unanswered(
         .execute(pool)
         .await
         .unwrap();
-    settle_turn(pool, "telegram", source).await;
+    OpenRequest::hold(pool, "telegram", source)
+        .settle(None, TurnEnd::Nothing)
+        .await;
     id
 }
 
@@ -701,7 +829,14 @@ async fn the_lead_continues_with_open_requests_under_catalys_limits() {
         .await
         .unwrap();
     unanswered(&pool, "telegram:42", "telegram:42:doubt", 1, "in doubt").await;
-    mark_delivery_uncertain(&pool, "telegram", "telegram:42:doubt", "timeout")
+    OpenRequest::hold(&pool, "telegram", "telegram:42:doubt")
+        .settle(
+            Some(&crate::chat::telegram::Telegram::session("42")),
+            TurnEnd::Answer("maybe"),
+        )
+        .await;
+    sqlx::query("UPDATE chat_outbox SET send_uncertain_at = created_at")
+        .execute(&pool)
         .await
         .unwrap();
     // Another conversation's request is its own lead's.
@@ -758,7 +893,14 @@ async fn the_lead_continues_with_open_requests_under_catalys_limits() {
         .await
         .unwrap()
         .unwrap();
-    answer_continuation(&pool, &continuation).await;
+    let session = crate::chat::telegram::Telegram::session("42");
+    continuation
+        .settle(&pool, &session, TurnEnd::Answer("here"))
+        .await;
+    sqlx::query("UPDATE chat_outbox SET delivered_at = created_at")
+        .execute(&pool)
+        .await
+        .unwrap();
     assert!(
         take_continuation(&pool, "telegram", "telegram:42", None, Utc::now())
             .await

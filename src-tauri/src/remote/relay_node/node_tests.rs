@@ -335,6 +335,7 @@ impl Node {
         self.gateway
             .check_machine_entitlement(MachineEntitlementRequest {
                 machine_id: "m1".into(),
+                account_enrolled: true,
             })
             .await
     }
@@ -774,13 +775,39 @@ async fn a_removed_machine_loses_its_grants_and_connections() {
         if !by_event {
             node.gateway.snapshot(&node.relay).await.unwrap();
         }
-        assert_eq!(close_reason(&mut client).await, MACHINE_REVOKED);
-        assert_eq!(close_reason(&mut daemon).await, MACHINE_REVOKED);
+        assert_eq!(close_reason(&mut client).await, MACHINE_REVOKED_REASON);
+        assert_eq!(close_reason(&mut daemon).await, MACHINE_REVOKED_REASON);
         assert!(!holds_grants(&node));
         node.way.set(Line::Down);
         node.gateway.memory.lock().stream_open = false;
         unavailable(node.paired_device().await);
         assert!(node.daemon().await.is_err());
+    }
+}
+
+/// As its owner does it in the account. No comparison and no snapshot is due.
+#[tokio::test]
+async fn a_machine_revoked_in_the_account_ends_on_its_node_at_once_and_stays_out() {
+    // Told by the event stream, or, without one, found when a paired device asks for the machine.
+    for by_event in [true, false] {
+        let mut node = Node::start(DeploymentMode::SelfHost, QUIET).await;
+        let mut daemon = node.daemon().await.unwrap();
+        let (mut client, _data) = node.session(&mut daemon).await;
+        if by_event {
+            node.follow().await;
+        }
+        node.control.revoke("m1").await;
+        if !by_event {
+            let (status, body) = node.attach_device(&mut daemon, "a-phone").await;
+            assert_eq!(
+                (status, &body["code"]),
+                (403, &json!(MACHINE_REVOKED_REASON))
+            );
+        }
+        assert_eq!(close_reason(&mut client).await, MACHINE_REVOKED_REASON);
+        assert_eq!(close_reason(&mut daemon).await, MACHINE_REVOKED_REASON);
+        assert!(!holds_grants(&node));
+        assert_eq!(node.daemon().await.unwrap_err(), MACHINE_KEY_UNBOUND);
     }
 }
 
@@ -791,7 +818,7 @@ async fn a_channel_that_outran_its_revocation_ends_with_the_next_snapshot() {
     // The revocation came between control's admission and the registration of the channel.
     node.gateway.memory.lock().machines.remove("m1");
     node.gateway.snapshot(&node.relay).await.unwrap();
-    assert_eq!(close_reason(&mut daemon).await, MACHINE_REVOKED);
+    assert_eq!(close_reason(&mut daemon).await, MACHINE_REVOKED_REASON);
 }
 
 #[tokio::test]

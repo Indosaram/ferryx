@@ -20,7 +20,7 @@ const MAX_INLINED_ATTACHMENT_BYTES: u64 = 100 * 1024;
 const MAX_DOWNLOAD_BYTES: u64 = 50 * 1024 * 1024;
 
 /// One Slack file of a message (or of a message it forwards).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SlackFile {
     pub id: String,
     pub filename: String,

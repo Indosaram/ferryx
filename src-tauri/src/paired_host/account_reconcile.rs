@@ -714,11 +714,23 @@ impl PairedHostService {
 
     /// Signing in *is* the registration: this writes the daemon's own account session, enrolls
     /// this machine silently when the account has no record for it yet, then pairs every machine
-    /// of the account. Signing out passes `None` and only forgets the credential.
+    /// of the account. Passing `None` clears the stored account session; when
+    /// `forget_account_hosts` is `true` (explicit sign-out or origin switch), it also forgets
+    /// account-sourced paired hosts for `origin` so their device tokens do not outlive sign-out.
     pub async fn adopt_account_session(
         &self,
         origin: String,
         session_token: Option<String>,
+    ) -> ReconcileReport {
+        self.adopt_account_session_with_options(origin, session_token, false)
+            .await
+    }
+
+    pub async fn adopt_account_session_with_options(
+        &self,
+        origin: String,
+        session_token: Option<String>,
+        forget_account_hosts: bool,
     ) -> ReconcileReport {
         let origin = origin.trim_end_matches('/').to_owned();
         match session_token {
@@ -764,13 +776,37 @@ impl PairedHostService {
                 if let Err(error) = cleared {
                     tracing::warn!(%error, "the account session was not cleared");
                 }
+                let forgotten = if forget_account_hosts {
+                    let local = crate::ipc::run_blocking(|| Ok(installation_id()))
+                        .await
+                        .ok()
+                        .flatten();
+                    self.forget_account_hosts_for_origin(&origin, local.as_deref())
+                        .await
+                } else {
+                    Vec::new()
+                };
                 return ReconcileReport {
                     blocked: Some("NOT_SIGNED_IN".into()),
+                    forgotten,
                     ..ReconcileReport::default()
                 };
             }
         }
         self.reconcile_account_machines().await
+    }
+
+    async fn forget_account_hosts_for_origin(
+        &self,
+        origin: &str,
+        local: Option<&str>,
+    ) -> Vec<String> {
+        let credential = Credential {
+            origin: origin.trim_end_matches('/').to_owned(),
+            token: String::new(),
+        };
+        self.forget_unlisted_account_hosts(&credential, &[], local)
+            .await
     }
 
     /// Enrolls this machine into `origin` when it holds no local enrollment there. The enrollment
@@ -1423,6 +1459,45 @@ mod tests {
         assert_eq!(remaining, HashSet::from([host_a, host_c, host_d]));
         // A stale generation from before a concurrent re-pair is a benign skip, not an error:
         // the forget above used the snapshot's generation and only B lost it.
+    }
+
+    /// An SSH-linked host (for example one paired through `ssh-grant` whose target still holds an
+    /// old enrollment epoch) must not be forgotten by account reconcile or sign-out cleanup.
+    #[tokio::test]
+    async fn sign_out_and_prune_keep_ssh_linked_hosts_and_other_origins() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = PairedHostService::open_test_loopback(directory.path().to_owned());
+        let origin = "http://127.0.0.1:9";
+        let account_host = pair_attached(&service, origin, "machine-account").await;
+        let ssh_row = service
+            .test_pair_attached(pairing(origin, "machine-ssh"), test_attach())
+            .await
+            .expect("pair ssh host");
+        service
+            .adopt_verified_ssh_link(
+                ssh_row.host_id.clone(),
+                ssh_row.generation,
+                "ssh-omarchy".into(),
+            )
+            .await
+            .expect("adopt ssh link");
+        let other_origin_host =
+            pair_attached(&service, "http://127.0.0.1:10", "machine-other").await;
+
+        let forgotten = service.forget_account_hosts_for_origin(origin, None).await;
+
+        assert_eq!(forgotten, vec![account_host]);
+        let remaining: HashSet<String> = service
+            .list()
+            .await
+            .expect("list")
+            .into_iter()
+            .map(|host| host.host_id)
+            .collect();
+        assert_eq!(
+            remaining,
+            HashSet::from([ssh_row.host_id, other_origin_host])
+        );
     }
 
     /// A machine still being paired by another pass is never forgotten underneath it, and the
