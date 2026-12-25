@@ -440,7 +440,7 @@ where
     let Ok(mut ledger) = crate::push_seal::SeqLedger::load_from_path(ledger_path) else {
         return BackgroundClearDecision::Rejected;
     };
-    if crate::push_seal::unseal_with_ledger(master_key.as_ref(), envelope, &mut ledger).is_err() {
+    if crate::push_seal::unseal_with_ledger(&*master_key, envelope, &mut ledger).is_err() {
         return BackgroundClearDecision::Rejected;
     }
     if ledger.save_to_path(ledger_path).is_err() {
@@ -1801,7 +1801,7 @@ mod tests {
         wrong_key.copy_from_slice(master.as_ref());
         wrong_key[0] ^= 0xff;
         let next_valid = crate::push_seal::seal_push_envelope(
-            master.as_ref(),
+            &*master,
             "dev-grant-01",
             "notif-0004",
             "clear",
@@ -1837,7 +1837,7 @@ mod tests {
 
         // Blank structural_key is rejected even if sealed with valid key.
         let empty_skey = crate::push_seal::seal_push_envelope(
-            master.as_ref(),
+            &*master,
             "dev-grant-01",
             "notif-0005",
             "clear",
