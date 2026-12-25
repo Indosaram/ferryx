@@ -100,6 +100,7 @@ async fn run(
     let control = Arc::new(RecordingControl::default());
     let posted = Arc::new(Posted::default());
     let message = OwnerMessage {
+        files: Vec::new(),
         inbound,
         facts,
         profiles,

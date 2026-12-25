@@ -95,7 +95,7 @@ pub struct Capabilities {
 }
 
 /// A file that came with an inbound message.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Attachment {
     /// The messenger's id of the file.
     pub id: String,
@@ -395,6 +395,11 @@ pub trait ChannelAdapter: Send + Sync {
     async fn thread_messages(&self, chat: &str, thread: &str) -> Result<Vec<(String, String)>> {
         let _ = (chat, thread);
         Ok(Vec::new())
+    }
+
+    /// Whether its own posting already attaches a reply's rendered tables as images.
+    fn attaches_tables(&self) -> bool {
+        false
     }
 
     /// The session the hub's own lines about a request from this conversation are queued under.

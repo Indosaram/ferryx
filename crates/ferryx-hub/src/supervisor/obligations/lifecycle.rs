@@ -66,6 +66,8 @@ pub enum Resume {
     Discord {
         inbound: Box<crate::chat::router::Inbound>,
         facts: crate::chat::discord_supervisor::MessageFacts,
+        #[serde(default)]
+        files: Vec<crate::chat::adapter::Attachment>,
     },
     App {
         adapter: String,
@@ -499,8 +501,12 @@ async fn run_again(
         Resume::Telegram(message) => {
             crate::chat::telegram::resume(pool, control, &message).await;
         }
-        Resume::Discord { inbound, facts } => {
-            crate::chat::discord_supervisor::resume(pool, &inbound, facts).await;
+        Resume::Discord {
+            inbound,
+            facts,
+            files,
+        } => {
+            crate::chat::discord_supervisor::resume(pool, &inbound, facts, &files).await;
         }
         Resume::App { adapter, input } => {
             crate::supervisor::transcript::resume(pool, &adapter, &input).await;

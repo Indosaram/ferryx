@@ -640,6 +640,11 @@ async fn apply_frame(
                     profiles,
                     meta_session_id,
                     control,
+                    files: ADAPTER
+                        .receive(frame)
+                        .pop()
+                        .map(|received| received.attachments)
+                        .unwrap_or_default(),
                 };
                 let handled = super::discord_supervisor::handle(
                     pool,
@@ -1159,6 +1164,10 @@ impl ChannelAdapter for DiscordAdapter {
 
     fn scope_owner(&self, scope: &ConversationScope) -> Option<ScopeOwner> {
         crate::chat::discord_supervisor::channel_of_scope(scope).map(|_| ScopeOwner::Chat)
+    }
+
+    fn attaches_tables(&self) -> bool {
+        true
     }
 
     fn configured_owner<'a>(&self, config: &'a HubConfig) -> Option<&'a str> {

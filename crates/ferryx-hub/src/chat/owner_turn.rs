@@ -10,13 +10,17 @@
 //!   open afterwards continue the lead once ([`Exchange::settle`],
 //!   [`Exchange::continue_open_requests`]).
 use std::collections::HashMap;
+use std::convert::Infallible;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use sqlx::SqlitePool;
 
 use super::owner_reply::finish_reply;
 use super::session::SessionKey;
+use super::adapter::{adapter_for, Attachment, ChannelAdapter};
 use crate::supervisor::scope::ConversationScope;
 use crate::supervisor::app_work::{AppTurnGuard, OwnerChannel, QuestionAnswer};
 use crate::supervisor::core_agent::{AgentCore, SupervisorCore, TurnReply, TurnRequest};
@@ -416,6 +420,9 @@ impl Exchange<'_> {
                 posted: posted.is_some(),
             };
         }
+        if let (Some(session), Some(_)) = (&self.reply, &posted) {
+            upload_tables(session, text).await;
+        }
         if let (Some(channel), Some(posted)) = (self.channel_id, &posted) {
             remember_question_messages(self.pool, self.adapter, channel, text, posted).await;
         }
@@ -471,6 +478,115 @@ impl Exchange<'_> {
     }
 }
 
+/// How often a messenger is told the bot is still writing; its own indicator lasts longer.
+const TYPING_EVERY: Duration = Duration::from_secs(4);
+
+/// Runs `turn`, showing the owner that the bot is writing for as long as it takes.
+async fn while_typing<T>(
+    messenger: &dyn ChannelAdapter,
+    chat: &str,
+    turn: impl std::future::Future<Output = T>,
+) -> T {
+    if !messenger.capabilities().typing {
+        return turn.await;
+    }
+    tokio::select! {
+        out = turn => out,
+        never = keep_typing(messenger, chat) => match never {},
+    }
+}
+
+async fn keep_typing(messenger: &dyn ChannelAdapter, chat: &str) -> Infallible {
+    loop {
+        if let Err(error) = messenger.typing(chat).await {
+            tracing::debug!(%error, "the typing indicator was not shown");
+        }
+        tokio::time::sleep(TYPING_EVERY).await;
+    }
+}
+
+/// Where the files of owner messages are saved: `attachments` in the running bot's workspace.
+fn files_dir() -> PathBuf {
+    // Tests keep out of the user's workspace.
+    let root = if cfg!(test) {
+        None
+    } else {
+        crate::hub_env::workspace_root()
+    };
+    root.unwrap_or_else(std::env::temp_dir).join("attachments")
+}
+
+/// Saves the message's files where the turn can read them and names each after `prompt`.
+async fn name_files(
+    messenger: &dyn ChannelAdapter,
+    mut prompt: String,
+    files: &[Attachment],
+    message_id: &str,
+) -> String {
+    if !messenger.capabilities().download {
+        return prompt;
+    }
+    let plain = |name: &str| {
+        Path::new(name)
+            .file_name()
+            .map_or_else(|| "file".to_owned(), |name| name.to_string_lossy().into_owned())
+    };
+    let folder = files_dir()
+        .join(messenger.id())
+        .join(plain(message_id));
+    for (index, file) in files.iter().enumerate() {
+        let path = folder.join(format!("{index}-{}", plain(&file.name)));
+        let saved = match messenger.download(file).await {
+            Ok(bytes) => {
+                let (folder, path) = (folder.clone(), path.clone());
+                crate::running_bot::spawn_blocking(move || {
+                    std::fs::create_dir_all(folder).and_then(|()| std::fs::write(path, bytes))
+                })
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|written| written.map_err(|error| error.to_string()))
+            }
+            Err(error) => Err(error.to_string()),
+        };
+        match saved {
+            Ok(()) => prompt.push_str(&format!("\nAttached file: {}", path.display())),
+            Err(error) => {
+                tracing::warn!(%error, "a file of an owner message was not read");
+                prompt.push_str(&format!(
+                    "\nAttached file \"{}\" could not be read.",
+                    plain(&file.name)
+                ));
+            }
+        }
+    }
+    prompt
+}
+
+/// Sends the tables of a posted reply as images, where its messenger takes files and does not
+/// already attach them itself.
+async fn upload_tables(session: &SessionKey, text: &str) {
+    let Some(messenger) = adapter_for(&session.platform)
+        .filter(|messenger| messenger.capabilities().upload && !messenger.attaches_tables())
+    else {
+        return;
+    };
+    let redacted = crate::outbound_redact::redact(text);
+    let (_, tables) = crate::table_image::transform_markdown_tables(&redacted);
+    for table in tables {
+        if let Err(error) = messenger
+            .upload(
+                &session.channel_id,
+                session.thread_id.as_deref(),
+                &table.filename,
+                table.image_bytes,
+            )
+            .await
+        {
+            tracing::warn!(%error, "a table of a reply was not attached");
+        }
+    }
+}
+
 /// Whether the hub already owns the message `source_message_id`: it is answered, or stored so
 /// that it runs again by itself ([`obligations::resume_forever`]). A redelivery runs no second
 /// turn.
@@ -505,6 +621,8 @@ pub(crate) struct OwnerMessage<'a> {
     prompt: &'a str,
     /// The message this one replies to.
     reply_to: Option<&'a str>,
+    /// The files that came with it.
+    files: &'a [Attachment],
 }
 
 impl<'a> OwnerMessage<'a> {
@@ -534,7 +652,12 @@ impl<'a> OwnerMessage<'a> {
             message_id,
             prompt: text,
             reply_to: None,
+            files: &[],
         }
+    }
+
+    pub(crate) fn with_files(self, files: &'a [Attachment]) -> Self {
+        Self { files, ..self }
     }
 
     /// The engine reads `prompt` instead of the text itself.
@@ -635,6 +758,11 @@ impl<'a> OwnerMessage<'a> {
         } else {
             (None, self.prompt.to_owned())
         };
+        let messenger = adapter_for(self.channel.adapter.as_str());
+        let prompt = match messenger {
+            Some(messenger) => name_files(messenger, prompt, self.files, self.message_id).await,
+            None => prompt,
+        };
         let guard = AppTurnGuard::begin_bound_for_question(
             engine.runtime().turns(),
             self.channel.clone(),
@@ -643,9 +771,11 @@ impl<'a> OwnerMessage<'a> {
             binding,
             question,
         );
-        let turn = self
-            .converse(engine, guard, &owner, &prompt, "owner_message")
-            .await;
+        let converse = self.converse(engine, guard, &owner, &prompt, "owner_message");
+        let turn = match (messenger, self.exchange.channel_id) {
+            (Some(messenger), Some(chat)) => while_typing(messenger, chat, converse).await,
+            _ => converse.await,
+        };
         let ended = self.exchange.settle(request, &turn).await;
         let owner = owner.as_str();
         self.exchange

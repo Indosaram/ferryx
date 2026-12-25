@@ -616,6 +616,7 @@ pub enum Update {
         /// Who wrote it, when the sender forwarded it (or Telegram forwarded it automatically):
         /// the text is then someone else's words, never the sender's instruction.
         forwarded_from: Option<String>,
+        files: Vec<Attachment>,
     },
     Callback {
         update_id: i64,
@@ -714,6 +715,7 @@ pub fn parse_update(value: &Value) -> Option<Update> {
                 .pointer("/reply_to_message/message_id")
                 .and_then(Value::as_i64),
             forwarded_from: forward_origin(message),
+            files: attachments_of(message),
         });
     }
     if let Some(query) = value.get("callback_query") {
@@ -764,6 +766,9 @@ pub struct OwnerText {
     pub message_id: i64,
     pub text: String,
     pub owner_authored: bool,
+    /// The files that came with it.
+    #[serde(default)]
+    pub files: Vec<Attachment>,
 }
 
 /// An owner message whose request is stored and whose turn has not run yet.
@@ -830,6 +835,7 @@ impl Telegram {
                 text,
                 reply_to,
                 forwarded_from,
+                files,
                 ..
             } => {
                 let chat = chat_id.to_string();
@@ -868,6 +874,7 @@ impl Telegram {
                     message_id,
                     text: prompt,
                     owner_authored,
+                    files,
                 };
                 let id = message.message_id.to_string();
                 let turn = self.owner_message(&message, &id);
@@ -922,6 +929,7 @@ impl Telegram {
             &message.chat,
             &message.text,
         )
+        .with_files(&message.files)
     }
 
     /// Opens the message's request; once stored, a redelivery is not taken again.
@@ -1711,6 +1719,7 @@ impl ChannelAdapter for TelegramAdapter {
             text,
             reply_to,
             forwarded_from,
+            files,
             ..
         }) = parse_update(event)
         else {
@@ -1728,10 +1737,7 @@ impl ChannelAdapter for TelegramAdapter {
                 forwarded_from,
             ),
             thread: None,
-            attachments: event
-                .get("message")
-                .map(attachments_of)
-                .unwrap_or_default(),
+            attachments: files,
         }]
     }
 
@@ -2065,6 +2071,7 @@ mod tests {
                 text: "hi".into(),
                 reply_to: Some(3),
                 forwarded_from: None,
+                files: Vec::new(),
             })
         );
         // Every form of forward marks the message as someone else's words.

@@ -167,6 +167,10 @@ impl ChannelAdapter for SlackChannel {
         scope.channel_key.starts_with("slack:").then_some(ScopeOwner::LiveTurn)
     }
 
+    fn attaches_tables(&self) -> bool {
+        true
+    }
+
     fn configured_owner<'a>(&self, config: &'a HubConfig) -> Option<&'a str> {
         config.setting(OWNER_KEY)
     }
