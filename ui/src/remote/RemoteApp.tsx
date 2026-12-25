@@ -6720,7 +6720,7 @@ export const RemoteHostConnection: React.FC<{
               ? CHAT_VIEW_ONLY_WARNING
               : CHAT_SEND_FAILED_WARNING;
           setChatComposerNotice(refusal);
-          setChatWarnings((prev) => withChatWarning(prev, refusal));
+          setChatWarnings((prev) => withChatWarning(prev.filter((warning) => warning !== CHAT_QUEUE_BUSY_WARNING), refusal));
         }
         return false;
       }
@@ -6754,7 +6754,10 @@ export const RemoteHostConnection: React.FC<{
       } else if (!unknown) {
         endHeldSend();
       }
-      setChatWarnings((prev) => withChatWarning(prev, refusal));
+      // The send that held the queued rows is over, unless its outcome is still open.
+      setChatWarnings((prev) =>
+        withChatWarning(unknown ? prev : prev.filter((warning) => warning !== CHAT_QUEUE_BUSY_WARNING), refusal),
+      );
       return false;
     },
     [chatTargetIsCurrent, releaseStagedChatFiles],

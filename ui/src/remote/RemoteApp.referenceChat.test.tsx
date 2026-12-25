@@ -4544,6 +4544,41 @@ describe("reference chat lane review fixes", () => {
     expect(calls.filter((call) => call.url.includes("/submit"))).toHaveLength(1);
   });
 
+  it("T10: the reason a row waits goes away when the other message is refused", async () => {
+    const submit = deferred<Response>();
+    installLane((call) => {
+      if (call.url.includes("/workspace/state")) return jsonResponse(workingState("working"));
+      if (call.url.includes("/history") && call.url.includes(SESSION_ID)) {
+        return jsonResponse(nativePage({ composer: followUpComposer(true, false) }));
+      }
+      if (call.url.includes("/submit")) return submit.promise;
+      return undefined;
+    });
+    seedFollowUps([
+      { id: "q1", text: "first", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
+      { id: "q2", text: "second", ownerId: REFERENCE_OWNER_ID, epoch: DAEMON_EPOCH, phase: "queued", requestId: null },
+    ]);
+    render(<RemoteApp />);
+    await laneReady();
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("queued-follow-up-send-now-q1"));
+    });
+    const warning = () => screen.queryByTestId("chat-history-warning")?.textContent ?? "";
+    const before = warning();
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("queued-follow-up-send-now-q2"));
+    });
+    const busy = warning().slice(before.length).trim();
+    expect(busy).not.toBe("");
+
+    await act(async () => {
+      submit.resolve(jsonResponse({ code: "FORBIDDEN", message: "View only" }, false, 403));
+    });
+    await waitFor(() => expect(warning()).not.toContain(busy));
+    expect(warning()).not.toBe(before);
+    expect(screen.getByTestId("queued-follow-up-q2")).toHaveTextContent("second");
+  });
+
   it("T10: editing a queued row keeps its place", async () => {
     installLane((call) => {
       if (call.url.includes("/workspace/state")) return jsonResponse(workingState("working"));
