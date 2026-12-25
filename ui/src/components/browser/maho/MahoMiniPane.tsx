@@ -613,6 +613,7 @@ export function MahoMiniPane({
             tab={miniTabFor(miniTab)}
             visible
             chromeMode="maho-minimal"
+            layoutKey={[cardStyle.left, cardStyle.top, cardStyle.right, cardStyle.bottom].join(" ")}
             onNavigate={(url) => navigateTo(miniTab.browserId, url)}
             onReload={(options) => reload(miniTab.browserId, options)}
           />

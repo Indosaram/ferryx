@@ -190,6 +190,34 @@ describe("BrowserPane native webview lifecycle", () => {
     }
   });
 
+  it("moves the page with its host when only the position changes, and leaves a hidden page alone", async () => {
+    const pane = (layoutKey: string, visible = true) => (
+      <BrowserPane tab={tab} visible={visible} layoutKey={layoutKey} onNavigate={() => undefined} onReload={() => undefined} />
+    );
+    const { rerender } = render(pane("right: 12px"));
+    await waitFor(() => expect(browserMocks.setBrowserVisible).toHaveBeenCalledWith("browser-1", true));
+
+    screen.getByTestId("browser-viewport").getBoundingClientRect = () => new DOMRect(252, 64, 380, 520);
+    rerender(pane("right: 332px"));
+    await waitFor(() => expect(browserMocks.setBrowserBounds).toHaveBeenLastCalledWith("browser-1", {
+      x: 252, y: 64, width: 380, height: 520,
+    }));
+
+    rerender(pane("right: 332px", false));
+    await waitFor(() => expect(browserMocks.setBrowserVisible).toHaveBeenLastCalledWith("browser-1", false));
+    browserMocks.setBrowserBounds.mockClear();
+    browserMocks.setBrowserVisible.mockClear();
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame");
+    try {
+      rerender(pane("right: 12px", false));
+      expect(rafSpy).not.toHaveBeenCalled();
+      expect(browserMocks.setBrowserBounds).not.toHaveBeenCalled();
+      expect(browserMocks.setBrowserVisible).not.toHaveBeenCalled();
+    } finally {
+      rafSpy.mockRestore();
+    }
+  });
+
   it("skips ResizeObserver when hidden and avoids duplicate setBrowserBounds IPC on identical rects", async () => {
     const observeSpy = vi.fn();
     let observerCallback: ResizeObserverCallback | null = null;

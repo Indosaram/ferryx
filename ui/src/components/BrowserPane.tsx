@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { dragDropPositionToLogical } from "./NativeTerminalPane";
@@ -89,6 +89,9 @@ interface BrowserPaneProps {
   /** `maho-minimal` drops the Ferryx-branded chrome (toolbar, bookmark bar, vault bar) for a host
    * that draws its own; the functional rows (find, downloads, errors, shelf) stay. */
   chromeMode?: "default" | "maho-minimal";
+  /** Where the host places this pane, for a host that can move it without resizing it: only a size
+   * change is observed here, so the page is measured again whenever this value changes. */
+  layoutKey?: string;
 }
 
 type BrowserStateChangedPayload = {
@@ -217,6 +220,7 @@ export function BrowserPane({
   designFeedbackTargets = [],
   surfacePriority = 0,
   chromeMode = "default",
+  layoutKey,
 }: BrowserPaneProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const toolbarRef = useRef<HTMLDivElement>(null);
@@ -323,6 +327,8 @@ export function BrowserPane({
   askWhereToSaveRef.current = browserSettings.askWhereToSave;
   const { tree: bookmarkTree } = useBookmarks();
   const updateBoundsRef = useRef<() => void>(() => undefined);
+  // Set only while the page is on screen; unlike `updateBoundsRef` it never hides a masked page.
+  const scheduleBoundsRef = useRef<() => void>(() => undefined);
   // Latest find request wins: async find/clear responses can resolve out of order, so a stale
   // response for a superseded or cleared query must not overwrite the current result.
   const findRequestSeqRef = useRef(0);
@@ -1071,6 +1077,7 @@ export function BrowserPane({
     };
 
     updateBoundsRef.current = () => updateBounds(true);
+    scheduleBoundsRef.current = scheduleUpdateBounds;
     updateBounds(true);
 
     const resizeObserver = new ResizeObserver(scheduleUpdateBounds);
@@ -1084,12 +1091,17 @@ export function BrowserPane({
         pendingRaf = null;
       }
       updateBoundsRef.current = () => undefined;
+      scheduleBoundsRef.current = () => undefined;
       resizeObserver.disconnect();
       window.removeEventListener("resize", scheduleUpdateBounds);
       // Hiding is the owner's release, not this effect's cleanup: an effect re-run must never
       // hide a surface another pane already claimed.
     };
   }, [pageFailed, tab.browserId, maskAwareVisible, maskedByOverlay, ownerOccluded, ownsSurface]);
+
+  useLayoutEffect(() => {
+    scheduleBoundsRef.current();
+  }, [layoutKey]);
 
   // `ensureBrowser`, not a plain create: the host refuses to create an id it still has, and a
   // failure can outlive the session it described.

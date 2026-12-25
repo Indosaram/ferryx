@@ -15,11 +15,13 @@ vi.mock("../../BrowserPane", () => ({
     tab,
     chromeMode,
     visible,
+    layoutKey,
     onReload,
   }: {
     tab: { browserId: string };
     chromeMode?: string;
     visible?: boolean;
+    layoutKey?: string;
     onReload?: (options?: BrowserReloadOptions) => void;
   }) => {
     lastBrowserPaneOnReload = onReload;
@@ -29,6 +31,7 @@ vi.mock("../../BrowserPane", () => ({
         data-browser-id={tab.browserId}
         data-chrome={chromeMode}
         data-visible={String(visible)}
+        data-layout-key={layoutKey}
       />
     );
   },
@@ -473,6 +476,26 @@ describe("MahoMiniPane as Peek's card", () => {
     fireEvent.pointerUp(window, { clientX: 600, clientY: -200 });
     expect(card).toHaveAttribute("data-docked", "false");
     expect([card.style.left, card.style.top]).toEqual(["532px", `${MINI_PANE_VIEWPORT_MARGIN}px`]);
+  });
+
+  it("tells its page the card moved when the agent panel opens or the card is dragged", () => {
+    const { props } = openMini();
+    const { rerender } = render(<MahoMiniPane {...props} />);
+    const layoutKey = () => screen.getByTestId("browser-pane-probe").getAttribute("data-layout-key");
+    const closed = layoutKey();
+
+    rerender(<MahoMiniPane {...props} rightOffset={320} />);
+    const beside = layoutKey();
+    expect(beside).not.toBe(closed);
+
+    const bar = document.querySelector<HTMLElement>('[data-maho-mini-drag="move"]')!;
+    fireEvent.pointerDown(bar, { clientX: 400, clientY: 80 });
+    fireEvent.pointerMove(window, { clientX: 440, clientY: 100 });
+    const dragged = layoutKey();
+    expect(dragged).not.toBe(beside);
+    fireEvent.pointerMove(window, { clientX: 460, clientY: 100 });
+    expect(layoutKey()).not.toBe(dragged);
+    fireEvent.pointerUp(window, { clientX: 460, clientY: 100 });
   });
 
   it("hides the card without dropping the session when the host hides it", () => {
