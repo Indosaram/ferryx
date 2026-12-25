@@ -36,7 +36,7 @@ const HISTORY_TURNS: usize = 6;
 const HISTORY_CHARS: usize = 4_000;
 const TURN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
-const CORE_STOPPED: &str = "CORE_STOPPED";
+pub const CORE_STOPPED: &str = "CORE_STOPPED";
 /// What a harness says when it has no default model and none was named.
 const HARNESS_NEEDS_MODEL: &str = "model_required";
 const RESTARTED: &str = "The hub restarted while you were handling this message. Do not repeat \

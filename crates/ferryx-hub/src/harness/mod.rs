@@ -6,6 +6,7 @@
 
 pub mod api;
 mod catalog;
+mod core_turn;
 mod discovery;
 
 pub use catalog::{find_model, models_for, HarnessModel};
@@ -206,15 +207,36 @@ pub async fn views(profiles: Vec<HarnessProfile>) -> Result<Vec<HarnessView>> {
     .await
     .map_err(|error| HubError::message(format!("harness view: {error}")))?;
     if views.iter().any(|view| view.kind == HarnessKind::Mhc) {
-        if let Some(mhc) = crate::meta::mhc_supervisor::installed() {
-            let (default, models) = mhc.models().await;
+        if let Some(core) = crate::supervisor::core_agent::installed() {
+            let models = core_models(core.as_ref()).await;
             for view in views.iter_mut().filter(|v| v.kind == HarnessKind::Mhc) {
-                view.default_model.clone_from(&default);
                 view.models.clone_from(&models);
             }
         }
     }
     Ok(views)
+}
+
+/// The models the core's harness lists, for the composer's picker; none when they cannot be read.
+async fn core_models(core: &crate::supervisor::core_agent::AgentCore) -> Vec<HarnessModel> {
+    use crate::supervisor::core_agent::SupervisorCore;
+    match core.models().await {
+        Ok(ids) => ids
+            .into_iter()
+            .map(|id| HarnessModel {
+                name: id.clone(),
+                id,
+                context_tokens: 0,
+                images: false,
+                efforts: Vec::new(),
+                default_effort: None,
+            })
+            .collect(),
+        Err(error) => {
+            tracing::warn!(%error, "the core's models were not listed");
+            Vec::new()
+        }
+    }
 }
 
 /// Input payload to register or update a BYO harness profile.
@@ -871,21 +893,6 @@ fn stamp_from_row(row: StampRow) -> Result<RuntimeStamp> {
     })
 }
 
-/// The model an owner chose for a supervisor turn, written `provider/model`.
-fn chosen_model(chosen: Option<&str>) -> Result<Option<(String, String)>> {
-    let Some(chosen) = chosen.map(str::trim).filter(|chosen| !chosen.is_empty()) else {
-        return Ok(None);
-    };
-    match chosen.split_once('/') {
-        Some((provider, model)) if !provider.is_empty() && !model.is_empty() => {
-            Ok(Some((provider.to_owned(), model.to_owned())))
-        }
-        _ => Err(HubError::message(format!(
-            "'{chosen}' does not name a supervisor model; choose one as provider/model"
-        ))),
-    }
-}
-
 async fn wait_generation_cancel(rx: &mut watch::Receiver<bool>) {
     if *rx.borrow_and_update() {
         return;
@@ -1041,12 +1048,7 @@ pub async fn execute_turn_with_control(
         created_at: now_rfc3339(),
     };
     record_runtime_stamp(pool, &stamp).await?;
-    // The supervisor engine takes images in the turn itself; a CLI reads them from files.
-    let images = if profile.kind == HarnessKind::Mhc {
-        None
-    } else {
-        TurnImageDir::write(std::mem::take(&mut req.images)).await?
-    };
+    let images = TurnImageDir::write(std::mem::take(&mut req.images)).await?;
 
     let started = Instant::now();
     #[cfg(test)]
@@ -1079,117 +1081,16 @@ pub async fn execute_turn_with_control(
 
     let run: Result<CliExecutionOutcome> = match profile.kind {
         HarnessKind::Mhc => {
-            let mhc = crate::meta::mhc_supervisor::installed().ok_or_else(|| {
-                HubError::from(crate::meta::mhc_fault::SupervisorFault::NotRunning {
-                    detail: "the supervisor engine has not started on this computer".to_owned(),
-                })
-            });
-            // The engine works in its own folder, so the conversation's folder is told in the turn.
-            let work_folder = req
-                .workspace_path
-                .as_deref()
-                .map(|path| format!("The owner's work folder for this conversation: {path}"));
-            let combined_prompt = [req.system_context.as_deref(), work_folder.as_deref()]
-                .into_iter()
-                .flatten()
-                .filter(|part| !part.trim().is_empty())
-                .chain([req.prompt.as_str()])
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            match (mhc, chosen_model(req.model_override.as_deref())) {
-                (Err(error), _) | (_, Err(error)) => Err(error),
-                (Ok(mhc), Ok(model)) => {
-                    let extras = crate::meta::mhc_supervisor::TurnExtras {
-                        images: std::mem::take(&mut req.images),
-                        model,
-                    };
-                    let channel_key = format!("chat:{}", req.thread_id);
-                    let scope = crate::meta::mhc_profile::ConversationScope {
-                        project_id: None,
-                        channel_key: channel_key.clone(),
-                    };
-                    let guard = crate::supervisor::app_work::AppTurnGuard::begin_on(
-                        &mhc.turns(),
-                        crate::supervisor::app_work::OwnerChannel {
-                            channel_key: std::borrow::Cow::Owned(channel_key),
-                            adapter: crate::supervisor::ChannelProvider::Desktop,
-                            owner_authored: !req.tainted,
-                        },
-                        req.request_id.as_deref().unwrap_or(&req.turn_id),
-                        &req.prompt,
-                    );
-                    let recorded_tools: Arc<Mutex<Vec<SupervisorToolCall>>> =
-                        Arc::new(Mutex::new(Vec::new()));
-                    let mhc_on_event: Arc<
-                        dyn Fn(crate::meta::mhc_supervisor::MhcStreamEvent) + Send + Sync,
-                    > = {
-                        let on_event = Arc::clone(&on_event);
-                        let recorded_tools = Arc::clone(&recorded_tools);
-                        Arc::new(move |ev| {
-                            let mapped = match ev {
-                                crate::meta::mhc_supervisor::MhcStreamEvent::TextDelta(delta) => {
-                                    HarnessStreamEvent::TextDelta(delta)
-                                }
-                                crate::meta::mhc_supervisor::MhcStreamEvent::ToolStart {
-                                    call_id,
-                                    name,
-                                    summary,
-                                } => HarnessStreamEvent::ToolStart {
-                                    call_id,
-                                    name,
-                                    summary,
-                                },
-                                crate::meta::mhc_supervisor::MhcStreamEvent::ToolEnd {
-                                    call_id,
-                                    name,
-                                    ok,
-                                    summary,
-                                } => HarnessStreamEvent::ToolEnd {
-                                    call_id,
-                                    name,
-                                    ok,
-                                    summary,
-                                },
-                            };
-                            record_tool_call_event(&recorded_tools, &mapped);
-                            on_event(mapped);
-                        })
-                    };
-                    let mhc_result = mhc
-                        .converse_stream(
-                            &scope,
-                            Some(guard.token()),
-                            &combined_prompt,
-                            extras,
-                            true,
-                            mhc_on_event,
-                            cancel,
-                            generation_cancel,
-                        )
-                        .await;
-                    drop(guard);
-                    let tool_calls = recorded_tools
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
-                    match mhc_result {
-                        Ok(crate::meta::mhc_supervisor::MhcStreamOutcome::Completed(reply)) => {
-                            Ok(CliExecutionOutcome::Completed {
-                                reply,
-                                exit_code: 0,
-                                tool_calls,
-                            })
-                        }
-                        Ok(crate::meta::mhc_supervisor::MhcStreamOutcome::Cancelled {
-                            partial_reply,
-                        }) => Ok(CliExecutionOutcome::Cancelled {
-                            partial_reply,
-                            tool_calls,
-                        }),
-                        Err(fault) => Err(HubError::from(fault)),
-                    }
-                }
-            }
+            let paths = images.as_ref().map_or(&[][..], |dir| &dir.paths);
+            core_turn::execute(
+                &req,
+                effective_model.clone(),
+                paths,
+                cancel,
+                generation_cancel,
+                on_event,
+            )
+            .await
         }
         _ => {
             execute_cli_subprocess(
@@ -2606,16 +2507,6 @@ mod tests {
         assert_eq!(image("image/svg+xml", b"").extension(), "svg");
         assert_eq!(image("image/jpeg", b"").extension(), "jpg");
         assert_eq!(image("image/", b"").extension(), "img");
-    }
-
-    #[test]
-    fn a_supervisor_model_is_chosen_as_provider_and_id() {
-        assert_eq!(chosen_model(None).unwrap(), None);
-        assert_eq!(
-            chosen_model(Some("gateway/openai/gpt-6")).unwrap(),
-            Some(("gateway".to_owned(), "openai/gpt-6".to_owned()))
-        );
-        assert!(chosen_model(Some("gpt-6")).is_err());
     }
 
     /// A Codex-kind turn with an effort and two images runs the CLI with `-m`, the effort config,
