@@ -174,3 +174,73 @@ fn remote_startup_cannot_use_local_shell_resolver() {
         crate::terminal::shell::AgentResumeError::RemoteSshRequiresWorkspace
     );
 }
+
+#[tokio::test]
+async fn list_remote_projects_reads_enabled_projects_from_remote_projects_store() {
+    let root = tempfile::tempdir().unwrap();
+    let host_store = root.path().join("ssh_hosts.json");
+    let enabled_host = crate::ssh::SshHost {
+        os: None,
+        id: "ssh-omarchy".into(),
+        label: "Omarchy".into(),
+        hostname: "100.91.254.71".into(),
+        port: None,
+        username: Some("indo".into()),
+        identity_file: None,
+        jump_host: None,
+        source: crate::ssh::SshHostSource::Manual,
+        auth_method: crate::ssh::SshAuthMethod::Agent,
+        disabled: Some(false),
+        shell: None,
+    };
+    let second_host = crate::ssh::SshHost {
+        id: "ssh-disabled".into(),
+        ..enabled_host.clone()
+    };
+    let store = crate::ipc::ssh::SshHostStore {
+        hosts: vec![enabled_host.clone(), second_host.clone()],
+        tombstones: Vec::new(),
+    };
+    std::fs::write(&host_store, serde_json::to_vec(&store).unwrap()).unwrap();
+    let kept = projects::RemoteProject {
+        workspace_id: projects::identity("ssh-omarchy", "/home/indo/EclipticRD-Rewrite"),
+        host_id: "ssh-omarchy".into(),
+        repo_root: "/home/indo/EclipticRD-Rewrite".into(),
+        git_root: Some("/home/indo/EclipticRD-Rewrite".into()),
+        git_remote: Some("git@github.com:org/ecliptic.git".into()),
+        git_branch: Some("main".into()),
+        git_head: Some("abc".into()),
+        platform: Some(crate::ssh::runtime::RemotePlatform::Posix),
+    };
+    let skipped = projects::RemoteProject {
+        workspace_id: projects::identity("ssh-disabled", "/home/indo/ignored"),
+        host_id: "ssh-disabled".into(),
+        repo_root: "/home/indo/ignored".into(),
+        git_root: None,
+        git_remote: None,
+        git_branch: None,
+        git_head: None,
+        platform: Some(crate::ssh::runtime::RemotePlatform::Posix),
+    };
+    projects::persist(&host_store, kept.clone()).unwrap();
+    projects::persist(&host_store, skipped).unwrap();
+    let disabled_store = crate::ipc::ssh::SshHostStore {
+        hosts: vec![
+            enabled_host,
+            crate::ssh::SshHost {
+                disabled: Some(true),
+                ..second_host
+            },
+        ],
+        tombstones: Vec::new(),
+    };
+    std::fs::write(&host_store, serde_json::to_vec(&disabled_store).unwrap()).unwrap();
+    projects::invalidate_store_memo(&host_store);
+
+    let listed = list_remote_projects(host_store).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].workspace_id, kept.workspace_id);
+    assert_eq!(listed[0].host_id, "ssh-omarchy");
+    assert_eq!(listed[0].host_label, "Omarchy");
+    assert_eq!(listed[0].repo_root, "/home/indo/EclipticRD-Rewrite");
+}

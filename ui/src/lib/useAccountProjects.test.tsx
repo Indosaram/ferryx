@@ -40,11 +40,27 @@ const sshHosts: SshHost[] = [
 const mocks = vi.hoisted(() => ({
   accountProjectKey: vi.fn(),
   resolveProject: vi.fn(),
+  remoteSshProjects: vi.fn<() => Promise<readonly RegisteredProject[]>>(async () => []),
+  apply: vi.fn(() => true),
   snapshot: {
     status: "synced" as const,
     reason: null,
     received: true,
     revision: 1,
+    confirmed: {
+      version: 1 as const,
+      importedMachines: ["machine-air"],
+      projects: [
+        {
+          key: "machine-pro-acct:/Volumes/T9-Mac/project/ferryx",
+          machineId: "machine-pro-acct",
+          workspaceId: "remote-ferryx",
+          repoRoot: "/Volumes/T9-Mac/project/ferryx",
+          name: "ferryx",
+        },
+      ],
+      collapsedGroupIds: [],
+    },
     document: {
       version: 1 as const,
       importedMachines: ["machine-air"],
@@ -83,6 +99,7 @@ vi.mock("./accountSidebarSync", async (importOriginal) => ({
   createAccountSidebarSync: () => ({
     subscribe: () => () => undefined,
     getSnapshot: () => mocks.snapshot,
+    apply: mocks.apply,
     send: vi.fn(async () => undefined),
     dispose: vi.fn(),
   }),
@@ -97,6 +114,7 @@ vi.mock("./accountProjectIdentity", async (importOriginal) => ({
     serviceTooOld: vi.fn(async () => false),
     accountProjectKey: mocks.accountProjectKey,
     catalogOnce: vi.fn(() => Promise.resolve([])),
+    remoteSshProjects: mocks.remoteSshProjects,
     projectFromAccountEntry: mocks.resolveProject,
   }),
 }));
@@ -106,6 +124,9 @@ describe("useAccountProjects SSH-to-paired dedup guard", () => {
     window.localStorage.clear();
     mocks.accountProjectKey.mockReset();
     mocks.resolveProject.mockReset();
+    mocks.remoteSshProjects.mockReset().mockResolvedValue([]);
+    mocks.apply.mockReset();
+    mocks.apply.mockReturnValue(true);
     // Simulate offline paired host / undecided SSH key -> returns undefined for paired SSH, null for unpaired SSH
     mocks.accountProjectKey.mockImplementation((project: RegisteredProject) => {
       if (project.workspaceId === "ssh:a2e5") return undefined;
@@ -196,5 +217,109 @@ describe("useAccountProjects SSH-to-paired dedup guard", () => {
       "ssh:a2e5",
       "ssh:omarchy",
     ]);
+  });
+
+  it("backfills an already-imported local ssh:* project once its machine recovers and never resurrects it after removal", async () => {
+    mocks.accountProjectKey.mockImplementation((project: RegisteredProject) => {
+      if (project.workspaceId === "ssh:omarchy") return "machine-omarchy/ferryx";
+      return undefined;
+    });
+
+    let latest = null as AccountProjects | null;
+    let rendered!: ReturnType<typeof render>;
+    await act(async () => {
+      rendered = render(
+        <Harness
+          localProjects={[unpairedSsh]}
+          liveSshWorkspaceIds={new Set()}
+          onResult={(value) => { latest = value; }}
+        />,
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Backfilled once into the account document instead of silently hidden.
+    expect(mocks.apply).toHaveBeenCalledTimes(1);
+    expect(mocks.apply).toHaveBeenCalledWith({
+      type: "addProject",
+      project: {
+        key: "machine-omarchy/ferryx",
+        machineId: "machine-omarchy",
+        workspaceId: "ferryx",
+        label: "ferryx",
+      },
+    });
+    // Before server confirmation, the local ssh:* row remains visible without a 1-frame vanish
+    // and is NOT permanently locked into syncedKeys (so a server rejection won't hide it).
+    expect(latest?.projects?.map((p) => p.workspaceId)).toEqual(["daemon:5e8f", "ssh:omarchy"]);
+
+    // Once explicitly removed (or confirmed then removed), remounting with the same local ssh:*
+    // entry must never backfill or resurrect it.
+    act(() => {
+      latest?.apply({ type: "removeProject", key: "machine-omarchy/ferryx" });
+    });
+    mocks.apply.mockClear();
+    rendered.unmount();
+    await act(async () => {
+      render(
+        <Harness
+          localProjects={[unpairedSsh]}
+          liveSshWorkspaceIds={new Set()}
+          onResult={(value) => { latest = value; }}
+        />,
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(mocks.apply).not.toHaveBeenCalled();
+    expect(latest?.projects?.map((p) => p.workspaceId)).toEqual(["daemon:5e8f"]);
+  });
+
+  it("backfills a persisted remote_projects.json SSH entry missing from ferryx.projects once its host recovers", async () => {
+    const persistedEcliptic: RegisteredProject = {
+      workspaceId: "ssh:ecliptic-only-in-store",
+      repoRoot: "/home/indo/EclipticRD-Rewrite",
+      gitRoot: "/home/indo/EclipticRD-Rewrite",
+      target: { kind: "ssh", hostId: "ssh-omarchy" },
+    };
+    mocks.remoteSshProjects.mockResolvedValue([persistedEcliptic]);
+    mocks.accountProjectKey.mockImplementation((project: RegisteredProject) => {
+      if (project.workspaceId === persistedEcliptic.workspaceId) return "machine-omarchy/ecliptic";
+      return null;
+    });
+
+    let latest = null as AccountProjects | null;
+    await act(async () => {
+      render(
+        <Harness
+          localProjects={[]}
+          liveSshWorkspaceIds={new Set()}
+          onResult={(value) => { latest = value; }}
+        />,
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(mocks.apply).toHaveBeenCalledTimes(1);
+    expect(mocks.apply).toHaveBeenCalledWith({
+      type: "addProject",
+      project: {
+        key: "machine-omarchy/ecliptic",
+        machineId: "machine-omarchy",
+        workspaceId: "ecliptic",
+        label: "EclipticRD-Rewrite",
+      },
+    });
+    // remote_projects.json entries never leak into the sidebar as unsynced local ssh:* rows.
+    expect(latest?.projects?.map((p) => p.workspaceId)).toEqual(["daemon:5e8f"]);
   });
 });
