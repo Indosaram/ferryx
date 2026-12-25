@@ -156,7 +156,8 @@ export function claim(lane, jobs, live, { batch = 2, hostJobs = 3, seconds } = {
   }
   if (lane.cls === "gha-shard" || lane.cls === "sandbox") return bundle ? pending("shard").slice(0, batch) : [];
   // A machine that was asked for takes its share of the suite at once and compiles it itself.
-  if (lane.share && !lane.claimed) return pending("shard").slice(-lane.share);
+  const share = lane.share && !lane.claimed ? pending("shard").slice(-lane.share) : [];
+  if (share.length) return share;
   const commands = pending("cmd").slice(0, hostJobs);
   if (commands.length) return commands;
   // Compiling the suite again pays only when no prebuilt route is left. A build that failed means
