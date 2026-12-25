@@ -1082,6 +1082,8 @@ pub async fn cancel_goal(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    // The run queue stops a hub run when it hears of the cancel.
+    rt.changes().announce(goal_id);
     rt.poke_wakes();
     Ok(stop_worker(control, live, goal_id, cancelled.revision).await)
 }
@@ -1734,6 +1736,8 @@ async fn correct_goal(
         .await?;
     }
     tx.commit().await?;
+    // A live hub run takes the correction now ([`super::run_queue`]).
+    rt.changes().announce(goal_id);
     rt.poke_wakes();
     rt.poke_dispatcher();
     Ok(Corrected {
@@ -1793,6 +1797,10 @@ async fn live_run(
     let Some(session) = binding.provider_session_id.clone() else {
         return Ok(None);
     };
+    // Not a pane: the run queue stops it.
+    if super::run_queue::is_run_thread(pool, &session).await? {
+        return Ok(None);
+    }
     let started: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM supervisor_dispatches
          WHERE goal_id = ? AND state = 'started' AND generation = ? AND provider_session_id = ?)",

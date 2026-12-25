@@ -145,7 +145,9 @@ pub async fn stop_all(pool: &SqlitePool) -> Result<Stopped> {
            JOIN supervisor_dispatches d
              ON d.goal_id = b.goal_id AND d.generation = b.generation
             AND d.provider_session_id = b.provider_session_id
-          WHERE d.state = 'started'",
+          WHERE d.state = 'started'
+            AND NOT EXISTS(SELECT 1 FROM supervisor_goal_runs r
+                 WHERE r.fap_thread = b.provider_session_id)",
     )
     .fetch_all(pool)
     .await?;

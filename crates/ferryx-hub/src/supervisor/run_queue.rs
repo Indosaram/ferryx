@@ -79,6 +79,17 @@ pub async fn final_response(
         .await?)
 }
 
+/// Whether `session` is the thread of a hub run. A thread is not a terminal pane: nothing may
+/// read, stop or watch it through agent control.
+pub(super) async fn is_run_thread(pool: &SqlitePool, session: &str) -> Result<bool, SupervisorError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_goal_runs WHERE fap_thread = ?)",
+    )
+    .bind(session)
+    .fetch_one(pool)
+    .await?)
+}
+
 async fn may_start(pool: &SqlitePool, goal_id: &str) -> Result<Option<String>, SupervisorError> {
     super::usage_limits::may_start(pool, goal_id)
         .await
@@ -204,16 +215,10 @@ impl RunQueue {
         if binding.kind != ExecutionKind::Pty || binding.host_id != local_host {
             return Ok(false);
         }
-        if binding.provider_session_id.is_none() {
-            return Ok(true);
+        match &binding.provider_session_id {
+            Some(session) => is_run_thread(&self.pool, session).await,
+            None => Ok(true),
         }
-        Ok(sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM supervisor_goal_runs WHERE goal_id = ? AND fap_thread = ?)",
-        )
-        .bind(&binding.goal_id)
-        .bind(&binding.provider_session_id)
-        .fetch_one(&self.pool)
-        .await?)
     }
 
     /// Sends the harness the answer to a question a live run of `goal_id` asked.

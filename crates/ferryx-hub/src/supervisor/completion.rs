@@ -446,7 +446,14 @@ impl CompletionDriver {
             return self.hold(&goal, RunState::AwaitingOwner, detail).await;
         }
         // The bound pane's agent-control read (its observer state), for the idle check below.
-        let pane = match run.provider_session_id.as_deref() {
+        // A hub run's thread is not a pane: it ended with the run, and nothing is read from it.
+        let pane_session = match run.provider_session_id.clone() {
+            Some(session) if !super::run_queue::is_run_thread(&self.pool, &session).await? => {
+                Some(session)
+            }
+            _ => None,
+        };
+        let pane = match pane_session.as_deref() {
             Some(session_id) => Some(self.read_pane(host, session_id).await),
             None => None,
         };
@@ -527,8 +534,12 @@ impl CompletionDriver {
         }
         // A worker run told to end with the final report is graded only with all of it filed as
         // its typed `finished` report; the screen is never read for it.
-        let report =
+        let mut report =
             crate::lanes::evidence::finished_report(&self.pool, &goal.lane_key, started_ms).await?;
+        // A hub run that filed none still ended with its final response.
+        if report.is_none() {
+            report = super::run_queue::final_response(&self.pool, &goal.goal_id).await?;
+        }
         if run.provider_session_id.is_some()
             && run.instruction.contains(super::admission::REPORT_CONTRACT)
         {
@@ -568,7 +579,7 @@ impl CompletionDriver {
             self.control.as_ref(),
             &goal.lane_key,
             host,
-            run.provider_session_id.clone(),
+            pane_session,
             &contract.requirements,
         )
         .await?;
