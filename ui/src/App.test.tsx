@@ -220,6 +220,9 @@ const workspace = {
   },
 };
 
+const exitApp = vi.fn(async (_code?: number) => undefined);
+vi.mock("@tauri-apps/plugin-process", () => ({ exit: (code?: number) => exitApp(code), relaunch: vi.fn() }));
+
 vi.mock("./lib/tauri", () => ({
   isDemoMode: vi.fn(async () => false),
   listExternalWorktrees: vi.fn(async () => []),
@@ -851,6 +854,17 @@ describe("App project workspace flow", () => {
     expect(model.projects.flatMap((node) => node.members.map((member) => [member.workspaceId, member.kind]))).toEqual(
       expect.arrayContaining([["publish-local", "local"], ["ssh:publish-box", "ssh"], [pairedId, "paired"]]),
     );
+  });
+
+  it("quits the app from Exit Demo in the native runtime", async () => {
+    const { isDemoMode } = await import("./lib/tauri");
+    vi.mocked(isDemoMode).mockResolvedValueOnce(true);
+    native.isTauriRuntime.mockReturnValue(true);
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Exit Demo" }));
+
+    expect(exitApp).toHaveBeenCalledWith(0);
   });
 
   it("does not publish the sidebar model outside the native runtime", async () => {

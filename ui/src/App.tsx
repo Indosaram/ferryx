@@ -1,3 +1,4 @@
+import { exit as exitApp } from "@tauri-apps/plugin-process";
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from "react";
 
 import { STARTUP_TIMEOUT_MS } from "./lib/startupTimeout";
@@ -1042,7 +1043,7 @@ export function App() {
   if (demoMode && demoFixture) {
     const handleExitDemo = () => {
       if (isNativeRuntime) {
-        window.close();
+        void exitApp(0).catch((error: unknown) => console.warn("Could not quit the demo", error));
         return;
       }
       setDemoMode(false);
