@@ -1102,6 +1102,7 @@ impl Runtime {
             let mut route_recheck = true;
             let mut upgrade_due: Option<u64> = None;
             let mut upgrade_tried: Option<u64> = None;
+            let mut was_direct = false;
             let mut network_seen = crate::paired_host::direct_route::network_epoch();
             tokio::select! { biased;
                 _ = cancelled.wait_for(|cancelled| *cancelled) => {},
@@ -1130,6 +1131,14 @@ impl Runtime {
             #[cfg(feature = "local-split-qa")]
             let mut recovery_receipts: Vec<PairedRecoveryAttemptReceipt> = Vec::new();
             loop {
+                let mut mux_route = proxy.mux_route();
+                if let Some(route) = mux_route.as_mut() {
+                    route.borrow_and_update();
+                }
+                // A direct route published before the mux left the old one was not due then.
+                let on_relay = proxy.relay_attached();
+                route_recheck |= was_direct && on_relay;
+                was_direct = proxy.controller().is_some() && !on_relay;
                 if std::mem::take(&mut route_recheck) {
                     if let Some((_, epoch)) = crate::paired_host::direct_route::GLOBAL_DIRECT_ROUTES.direct_for(&route_host) {
                         if upgrade_tried.is_none_or(|tried| epoch > tried) { upgrade_due = upgrade_due.max(Some(epoch)); }
@@ -1193,6 +1202,8 @@ impl Runtime {
                     }
                     Ok(()) = async { mux_state.as_mut().expect("guarded").changed().await },
                         if mux_state.is_some() => {}
+                    Ok(()) = async { mux_route.as_mut().expect("guarded").changed().await },
+                        if mux_route.is_some() => {}
                     _ = async { tokio::time::sleep_until(notice_at.expect("guarded")).await },
                         if notice_at.is_some() => {}
                     command = receiver.recv() => match command {

@@ -924,7 +924,7 @@ pub struct RelayMuxClient {
 /// What an FXMUX2 client has beyond FXMUX1: the stream it runs on and the route carrying it.
 struct ResumableStream {
     pipe: ResumePipe,
-    via: Mutex<DialedVia>,
+    via: watch::Sender<DialedVia>,
     /// Asks whoever keeps the stream attached to move it to another session.
     replace: Arc<Notify>,
 }
@@ -979,7 +979,7 @@ impl RelayMuxClient {
         let (stream_rx, stream_tx) = tokio::io::split(io);
         let resumable = ResumableStream {
             pipe,
-            via: Mutex::new(via),
+            via: watch::Sender::new(via),
             replace: Arc::new(Notify::new()),
         };
         Self::start(stream_rx, stream_tx, MuxCipher::Stream, Some(resumable))
@@ -1069,12 +1069,12 @@ impl RelayMuxClient {
     pub fn attached_via(&self) -> Option<DialedVia> {
         self.resumable
             .as_ref()
-            .map(|stream| stream.via.lock().unwrap_or_else(|p| p.into_inner()).clone())
+            .map(|stream| stream.via.borrow().clone())
     }
 
     pub fn set_attached_via(&self, via: DialedVia) {
         if let Some(stream) = &self.resumable {
-            *stream.via.lock().unwrap_or_else(|p| p.into_inner()) = via;
+            stream.via.send_replace(via);
         }
     }
 
@@ -1415,6 +1415,13 @@ impl RelayMuxStream {
     /// The state of the resumable stream under this channel; `None` for FXMUX1.
     pub fn resume_state(&self) -> Option<watch::Receiver<ResumeState>> {
         self.mux.resume_state()
+    }
+
+    /// The route carrying this channel, which changes when the resumable stream moves to
+    /// another session; `None` for FXMUX1.
+    pub fn attached_via(&self) -> Option<watch::Receiver<DialedVia>> {
+        let resumable = self.mux.resumable.as_ref();
+        resumable.map(|stream| stream.via.subscribe())
     }
 }
 

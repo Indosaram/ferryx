@@ -420,11 +420,14 @@ async fn a_stream_that_left_the_relay_moves_back_when_the_relay_is_faster() {
     host.cut();
     echo(&mut stream, b"two").await;
     assert_eq!(mux.attached_via(), Some(AttachPath::Lan.into()));
+    let mut route = stream.attached_via().expect("a resumable channel");
 
     host.relay_down.store(false, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_secs(45)).await;
 
     assert_eq!(mux.attached_via(), Some(AttachPath::Relay.into()));
+    assert!(route.has_changed().expect("a live mux"));
+    assert_eq!(*route.borrow_and_update(), AttachPath::Relay.into());
     echo(&mut stream, b"three").await;
 }
 

@@ -5,6 +5,8 @@ use crate::{
     paired_host::{
         client::{ClientError, MachineClient},
         inventory::CredentialLease,
+        path_select::AttachPath,
+        relay_mux::DialedVia,
         service::PairedHostService,
     },
     remote::{
@@ -78,7 +80,8 @@ fn invalid_response(session_id: &str, reason: &'static str, sample: &str) -> Cli
 pub struct Transport {
     pub(crate) socket: crate::paired_host::secure_http::PairedSocket,
     pub(crate) lease: CredentialLease,
-    /// Direct-route epoch this socket actually rides; `None` on the relay.
+    /// Direct-route epoch this socket was opened on; `None` on the relay. A resumable mux can
+    /// leave that route: [`Transport::current_direct_epoch`].
     pub(crate) direct_epoch: Option<u64>,
     /// Host-scoped pid the host reported for the attached session.
     pub(crate) remote_pid: Option<crate::ssh::bridge::RemotePid>,
@@ -95,6 +98,24 @@ impl Transport {
     fn mux_state(&self) -> Option<tokio::sync::watch::Receiver<ResumeState>> {
         match self.socket.get_ref() {
             MaybeTlsStream::Plain(PairedStream::Mux(stream)) => stream.resume_state(),
+            _ => None,
+        }
+    }
+    /// The route of the resumable mux stream this socket rides, if it rides one.
+    fn mux_route(&self) -> Option<tokio::sync::watch::Receiver<DialedVia>> {
+        match self.socket.get_ref() {
+            MaybeTlsStream::Plain(PairedStream::Mux(stream)) => stream.attached_via(),
+            _ => None,
+        }
+    }
+    /// Direct-route epoch this socket rides now; `None` on the relay.
+    fn current_direct_epoch(&self) -> Option<u64> {
+        let Some(route) = self.mux_route() else {
+            return self.direct_epoch;
+        };
+        let via = route.borrow();
+        match via.path {
+            AttachPath::Direct => via.direct_epoch.or(self.direct_epoch),
             _ => None,
         }
     }
@@ -259,6 +280,9 @@ impl Proxy {
     }
     pub(crate) fn mux_state(&self) -> Option<tokio::sync::watch::Receiver<ResumeState>> {
         self.transport.as_ref().and_then(Transport::mux_state)
+    }
+    pub(crate) fn mux_route(&self) -> Option<tokio::sync::watch::Receiver<DialedVia>> {
+        self.transport.as_ref().and_then(Transport::mux_route)
     }
     pub(crate) fn set_recovery(&mut self, service: PairedHostService) {
         self.recovery = Some(service);
@@ -559,7 +583,7 @@ impl Proxy {
             && self
                 .transport
                 .as_ref()
-                .is_some_and(|t| t.direct_epoch.is_none())
+                .is_some_and(|t| t.current_direct_epoch().is_none())
     }
     /// Make-before-break move of a live relay stream onto direct route `epoch`.
     ///
@@ -601,19 +625,20 @@ impl Proxy {
         result.map(|()| {
             self.transport
                 .as_ref()
-                .is_some_and(|t| t.direct_epoch.is_some())
+                .is_some_and(|t| t.current_direct_epoch().is_some())
         })
     }
     #[cfg(feature = "local-split-qa")]
     pub(crate) fn qa_route_receipt(&self) -> std::result::Result<PairedRouteReceipt, &'static str> {
         let transport = self.transport.as_ref().ok_or("OWNER_UNAVAILABLE")?;
+        let direct_epoch = transport.current_direct_epoch();
         let loopback = match transport.socket.get_ref() {
             MaybeTlsStream::Plain(PairedStream::Net(socket)) => socket
                 .peer_addr()
                 .map_err(|_| "OWNER_UNAVAILABLE")?
                 .ip()
                 .is_loopback(),
-            MaybeTlsStream::Plain(PairedStream::Mux(_)) if transport.direct_epoch.is_some() => true,
+            MaybeTlsStream::Plain(PairedStream::Mux(_)) if direct_epoch.is_some() => true,
             MaybeTlsStream::Rustls(socket) => match &socket.get_ref().0 {
                 PairedStream::Net(socket) => socket
                     .peer_addr()
@@ -627,7 +652,7 @@ impl Proxy {
             _ => return Err("QA_LOOPBACK_REQUIRED"),
         };
         Ok(PairedRouteReceipt {
-            selected: if transport.direct_epoch.is_some() {
+            selected: if direct_epoch.is_some() {
                 "direct"
             } else {
                 "relay"
@@ -636,7 +661,7 @@ impl Proxy {
             websocket: true,
             target: self.descriptor.target.clone(),
             generation: self.controller,
-            direct_epoch: transport.direct_epoch,
+            direct_epoch,
             loopback,
             after_sequence: self.descriptor.after_sequence,
         })
@@ -688,7 +713,10 @@ impl Proxy {
             .send(message)
             .await;
         if let Err(failure) = &result {
-            let direct = self.transport.as_ref().and_then(|t| t.direct_epoch);
+            let direct = self
+                .transport
+                .as_ref()
+                .and_then(Transport::current_direct_epoch);
             let is_mux = self.transport.as_ref().is_some_and(Transport::is_mux);
             self.transport = None;
             self.controller = None;
@@ -858,10 +886,13 @@ impl Proxy {
     /// One bounded message at a time; consumers subscribe to the native hub.
     /// Lifecycle JSON is returned to the owner and never rendered as PTY bytes.
     pub async fn receive(&mut self) -> Result<Option<serde_json::Value>> {
-        let direct = self.transport.as_ref().and_then(|t| t.direct_epoch);
-        let is_mux = self.transport.as_ref().is_some_and(Transport::is_mux);
         let result = self.receive_inner().await;
         if let Err(failure) = &result {
+            let direct = self
+                .transport
+                .as_ref()
+                .and_then(Transport::current_direct_epoch);
+            let is_mux = self.transport.as_ref().is_some_and(Transport::is_mux);
             self.transport = None;
             self.controller = None;
             self.retire_direct_loss(direct, is_mux, failure);
@@ -1147,6 +1178,62 @@ mod tests {
             },
             after_sequence: None,
         }
+    }
+
+    /// A resumable mux keeps its sockets when it moves from a lost direct route to the relay, so
+    /// the proxy must follow the mux and not the route the socket was opened on.
+    #[tokio::test]
+    async fn a_mux_socket_that_moved_to_the_relay_may_be_upgraded_again() {
+        use crate::remote::{
+            relay_mux::RelayMuxClient,
+            resume_pipe::{ResumeConfig, ResumePipe},
+        };
+        let root = tempfile::tempdir().unwrap();
+        let relay =
+            crate::paired_host::test_e2e_relay::MockE2eRelay::spawn("a", axum::Router::new()).await;
+        let service = PairedHostService::open_test_loopback(root.path().join("data"));
+        let host = relay.pair(&service).await;
+        let (_, lease) = service
+            .capture_operation(host.host_id.clone(), host.generation)
+            .await
+            .unwrap();
+        let (pipe, io) = ResumePipe::new(ResumeConfig::client());
+        let direct = DialedVia {
+            path: AttachPath::Direct,
+            home: None,
+            direct_epoch: Some(5),
+        };
+        let mux = RelayMuxClient::over_stream(pipe, io, direct);
+        let socket = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            MaybeTlsStream::Plain(PairedStream::Mux(mux.open_stream().unwrap())),
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            None,
+        )
+        .await;
+        let hub = Arc::new(TerminalOutputHub::new(1024));
+        let mut proxy = Proxy::new(descriptor(), hub).unwrap();
+        proxy.controller = Some(Epoch(7));
+        proxy.transport = Some(Transport {
+            socket,
+            lease,
+            direct_epoch: Some(5),
+            remote_pid: None,
+        });
+        assert!(!proxy.relay_attached());
+
+        let route = proxy.mux_route().unwrap();
+        mux.set_attached_via(AttachPath::Relay.into());
+        assert!(proxy.relay_attached());
+        assert!(route.has_changed().unwrap(), "the owner loop must wake");
+
+        mux.set_attached_via(DialedVia {
+            path: AttachPath::Direct,
+            home: None,
+            direct_epoch: Some(6),
+        });
+        assert!(!proxy.relay_attached());
+        drop(proxy);
+        relay.shutdown().await;
     }
 
     #[test]
