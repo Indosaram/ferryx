@@ -635,6 +635,13 @@ pub(super) async fn spawn_generation(
     .await
     {
         Ok(host) => {
+            // An owner message that names a project gets its Project picture, live sessions
+            // read from this computer and the paired hosts.
+            if let Some(core) = ferryx_hub::supervisor::core_agent::installed() {
+                core.set_fleet(Arc::new(panel_autonomy::FullFleet {
+                    state: Arc::clone(launch.server.remote_state()),
+                }));
+            }
             super::install_orchestration_host(Arc::clone(&host));
             Some(host)
         }

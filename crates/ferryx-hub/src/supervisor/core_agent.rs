@@ -6,7 +6,8 @@
 //! run is reported with its reason; only the owner's configured fallback takes its place.
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -21,6 +22,8 @@ use super::fap_host::{
 };
 use super::orchestration::{AgentHost, RunEnd, RunEvent, RunRequest};
 use super::panel_contract::WorkSource;
+use super::project_record::{named_projects, project_picture};
+use super::session_tools::FleetSource;
 use super::work_list::SqliteWorkList;
 use super::SupervisorRuntime;
 use crate::checkpoint_import::write_private_file;
@@ -278,6 +281,8 @@ struct Attempt<'a> {
     request: &'a TurnRequest,
     cwd: &'a str,
     deadline: tokio::time::Instant,
+    /// What the hub puts in front of the owner's message ([`AgentCore::owner_context`]).
+    context: &'a str,
 }
 
 /// Lets the conversation's tool credential act until the turn ends, however it ends.
@@ -304,6 +309,10 @@ pub struct AgentCore {
     scope_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// The thread of each scope's running turn.
     live: Mutex<HashMap<String, String>>,
+    /// Where a Project picture reads its live sessions from.
+    fleet: OnceLock<Arc<dyn FleetSource>>,
+    /// Set once an owner turn has been handed the last restart's recovery summary.
+    recovery_given: AtomicBool,
 }
 
 impl AgentCore {
@@ -320,6 +329,66 @@ impl AgentCore {
             cwd,
             scope_locks: Mutex::default(),
             live: Mutex::default(),
+            fleet: OnceLock::new(),
+            recovery_given: AtomicBool::new(false),
+        }
+    }
+
+    /// Installs the fleet an owner message's Project picture reads its live sessions from.
+    /// Without one the picture lists no sessions.
+    pub fn set_fleet(&self, fleet: Arc<dyn FleetSource>) {
+        if self.fleet.set(fleet).is_err() {
+            tracing::warn!("the core's fleet was already installed");
+        }
+    }
+
+    /// The Project picture of every registered project `message` names; a failed read is
+    /// logged and leaves its picture out.
+    async fn project_pictures(&self, message: &str) -> Vec<String> {
+        let projects = match named_projects(&self.pool, message).await {
+            Ok(projects) if !projects.is_empty() => projects,
+            Ok(_) => return Vec::new(),
+            Err(error) => {
+                tracing::warn!(%error, "the projects an owner message names were not read");
+                return Vec::new();
+            }
+        };
+        let sessions = match self.fleet.get() {
+            Some(fleet) => fleet.list().await.unwrap_or_else(|error| {
+                tracing::warn!(%error, "the fleet was not read for a Project picture");
+                Vec::new()
+            }),
+            None => Vec::new(),
+        };
+        let now = chrono::Utc::now();
+        let mut pictures = Vec::with_capacity(projects.len());
+        for project in projects {
+            match project_picture(&self.pool, &sessions, &project, now).await {
+                Ok(Some(picture)) => pictures.push(picture),
+                Ok(None) => {}
+                Err(error) => tracing::warn!(%error, "a Project picture was not built"),
+            }
+        }
+        pictures
+    }
+
+    /// The summary of the work found open at the last restart, for the one owner turn that
+    /// takes it; a turn that fails gives it back.
+    async fn take_recovery(&self) -> Option<String> {
+        if self.recovery_given.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        match crate::lanes::reconcile::load_lead_recovery_summary(&self.pool).await {
+            Ok(Some(summary)) => Some(summary),
+            Ok(None) => {
+                self.recovery_given.store(false, Ordering::SeqCst);
+                None
+            }
+            Err(error) => {
+                tracing::warn!(%error, "the recovery summary was not loaded");
+                self.recovery_given.store(false, Ordering::SeqCst);
+                None
+            }
         }
     }
 
@@ -501,8 +570,12 @@ impl AgentCore {
                 .as_ref()
                 .is_some_and(|running| running.request_id == turn.request.request_id);
         // Every core gets the same owner memory, whatever it remembers itself.
-        let message =
+        let remembered =
             super::owner_memory::conversation_message(&self.pool, &turn.request.message).await;
+        let memory = remembered
+            .strip_suffix(turn.request.message.as_str())
+            .unwrap_or_default();
+        let message = format!("{memory}{}{}", turn.context, turn.request.message);
         let message = if restarted {
             format!("{RESTARTED}\n\n{message}")
         } else {
@@ -852,12 +925,27 @@ impl SupervisorCore for AgentCore {
         // A thread still recorded as running was cut off: nothing else holds this scope's lock.
         self.take_over(&mut state).await;
         let cwd = request.cwd.clone().unwrap_or_else(|| self.cwd.clone());
+        let deadline = tokio::time::Instant::now() + request.deadline;
+        // Text the hub wrote itself carries neither.
+        let mut context = String::new();
+        let mut recovery = false;
+        if super::assistant::is_owner_scope(scope) {
+            if let Some(summary) = self.take_recovery().await {
+                recovery = true;
+                context = format!("{}\n\n", summary.trim_end());
+            }
+            for picture in self.project_pictures(&request.message).await {
+                context.push_str(&picture);
+                context.push_str("\n\n");
+            }
+        }
         let attempt = Attempt {
             scope,
             token,
             request: &request,
             cwd: &cwd,
-            deadline: tokio::time::Instant::now() + request.deadline,
+            deadline,
+            context: &context,
         };
         // The named model, then the harness's default, then the owner's fallback core.
         let mut choices = vec![CoreChoice {
@@ -895,6 +983,9 @@ impl SupervisorCore for AgentCore {
             None => format!("{}: {}", choice.harness, failed.reason),
         };
         let Some((choice, reply)) = answer else {
+            if recovery {
+                self.recovery_given.store(false, Ordering::SeqCst);
+            }
             self.save_state(&scope_key, &state).await?;
             // A missing model or a deadline is what the owner can act on.
             let code = failures

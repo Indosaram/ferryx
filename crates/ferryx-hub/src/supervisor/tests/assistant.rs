@@ -116,6 +116,7 @@ async fn rig() -> Rig {
     let (core, host, data) = fake_core_host::core(&pool).await;
     let fleet = Arc::new(Fleet::default());
     fleet.set(vec![session("s1", "working", "main")]);
+    core.set_fleet(fleet.clone());
     let prs: Arc<Mutex<Option<PrLane>>> = Arc::default();
     let lane = Arc::clone(&prs);
     let assistant = AssistantLoop::new(
@@ -786,6 +787,25 @@ async fn s7_an_owner_message_naming_the_project_gets_its_picture() {
         1,
         "a question closes nothing"
     );
+}
+
+#[tokio::test]
+async fn the_recovery_summary_of_a_restart_reaches_the_first_owner_turn_only() {
+    const CHAT: i64 = 4308;
+    const SUMMARY: &str = "RECOVERY-MARKER";
+    let rig = rig().await;
+    crate::lanes::reconcile::persist_lead_recovery_summary(&rig.pool, SUMMARY)
+        .await
+        .unwrap();
+    let telegram = rig.telegram(CHAT);
+    for (id, text) in [(1, "첫 번째 질문"), (2, "두 번째 질문")] {
+        let update = parse_update(&private(CHAT, id, text)).unwrap();
+        as_standby(telegram.handle_update(update)).await.unwrap();
+    }
+    let asked = rig.host.messages();
+    let summarized: Vec<&String> = asked.iter().filter(|m| m.contains(SUMMARY)).collect();
+    assert_eq!(summarized.len(), 1, "{asked:?}");
+    assert!(summarized[0].ends_with("첫 번째 질문"), "{asked:?}");
 }
 
 /// S8: two opportunities a wake held go out in one brief at 13:00 after one [PROJECT_BRIEF]
