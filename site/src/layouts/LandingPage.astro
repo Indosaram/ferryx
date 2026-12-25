@@ -26,7 +26,8 @@ const socialDescription = language === 'en'
 const socialImageAlt = language === 'en' ? 'One window for your coding agents: Claude Code beside the browser in Ferryx' : 'Ferryx 应用窗口：Claude Code 与浏览器并排';
 // Crawlers reject relative social URLs, so resolve everything against the deployed origin.
 const canonical = new URL(locale.basePath, Astro.site ?? Astro.url).href;
-const socialImage = new URL(`${baseUrl}og-image.png`, Astro.site ?? Astro.url).href;
+// Raise v when the picture changes: chat apps keep the old picture for an address they have seen.
+const socialImage = new URL(`${baseUrl}og-image.png?v=2`, Astro.site ?? Astro.url).href;
 
 // Every value below is checkable against the repository or a release artifact; see
 // /docs/facts/ for the same inventory in prose with its sources.

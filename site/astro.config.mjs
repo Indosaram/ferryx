@@ -16,7 +16,8 @@ const baseUrl = process.env.BASE_URL
 // Defaults to the production domain so a plain `astro build` never publishes canonicals
 // pointing at the legacy GitHub Pages host; SITE_URL still overrides for that deployment.
 const siteOrigin = process.env.SITE_URL ?? 'https://ferryx.dev';
-const socialImage = `${siteOrigin.replace(/\/$/, '')}${baseUrl ?? '/'}og-image.png`;
+// Raise v when the picture changes: chat apps keep the old picture for an address they have seen.
+const socialImage = `${siteOrigin.replace(/\/$/, '')}${baseUrl ?? '/'}og-image.png?v=2`;
 
 // Astro does not rewrite root-relative links or images written inside markdown, so
 // `/compare/warp/` would 404 and `/images/...` would break on a base-path deployment.
