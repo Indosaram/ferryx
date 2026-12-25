@@ -71,6 +71,36 @@ describe("RemoteDesktopHostSection", () => {
     expect(microphone).toBeChecked();
   });
 
+  it("does not grant the microphone again when another switch changes after turning it off failed", async () => {
+    let state: RdHostState = { ...baseState, enabled: true, running: true, allowMicrophone: true, mic: readyMic };
+    serveHost(state, {
+      cmd_rd_host_state: () => state,
+      cmd_rd_host_set: (args) => {
+        // The host saves the change, but its service keeps the microphone on.
+        state = { ...state, ...args, allowMicrophone: true };
+        throw { code: "RD_HOST_MIC_REVOKE_FAILED", message: "The microphone was not turned off.", details: {} };
+      },
+    });
+    render(<RemoteDesktopHostSection />);
+    fireEvent.click(await screen.findByRole("switch", { name: "Allow microphone" }));
+    await screen.findByRole("alert");
+    const input = screen.getByRole("switch", { name: "Allow input" });
+    await waitFor(() => expect(input).toBeEnabled());
+    fireEvent.click(input);
+    await waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("cmd_rd_host_set", {
+        enabled: true,
+        allowInput: true,
+        allowClipboard: false,
+        allowMicrophone: false,
+      }),
+    );
+    // The input change was saved, so its switch follows even though the call failed.
+    await waitFor(() => expect(input).toBeChecked());
+    expect(screen.getByRole("switch", { name: "Allow microphone" })).toBeChecked();
+    expect(screen.getByRole("alert")).toHaveTextContent("The microphone was not turned off.");
+  });
+
   it("renders nothing when the build does not support remote desktop", async () => {
     invoke.mockImplementation(async (command: string) => (command === "cmd_rd_supported" ? false : baseState));
     render(<RemoteDesktopHostSection />);

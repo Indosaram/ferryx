@@ -664,6 +664,14 @@ impl RemoteDesktopHost {
         }
         let mut inner = self.inner.lock();
         self.ensure_loaded(&mut inner);
+        if allow_microphone && self.worker_mic.lock().is_none() {
+            self.probe_external_worker();
+        }
+        // While the worker lets guests talk without the owner's grant, host settings show the
+        // microphone as on, so a request for "on" only repeats what they show. A new grant can
+        // come only after they showed it off.
+        let allow_microphone =
+            allow_microphone && (inner.settings.allow_microphone || !self.worker_mic_on());
         if !allow_microphone {
             // Loading may have just restored a saved grant, and saving can fail; a revoke holds
             // either way.
@@ -2283,6 +2291,37 @@ mod tests {
     }
 
     #[test]
+    fn changing_another_setting_after_a_failed_microphone_revoke_does_not_grant_it_again() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let refuse = Arc::new(AtomicBool::new(false));
+        let mic_on = Arc::new(AtomicBool::new(false));
+        let endpoint = stubborn_worker(Arc::clone(&refuse), Arc::clone(&mic_on));
+        let host = RemoteDesktopHost::new(Some(dir.path().to_path_buf()));
+        host.set_test_worker_control_probe(Arc::new(move || Some(endpoint.clone())));
+        host.set(true, true, true, true).expect("grant microphone");
+        refuse.store(true, Ordering::SeqCst);
+        host.set(true, true, true, false).unwrap_err();
+
+        // Host settings show the microphone as on and send that along with the input change.
+        assert!(host.state().allow_microphone);
+        let error = host.set(true, false, true, true).unwrap_err();
+        assert_eq!(error.code, "RD_HOST_MIC_REVOKE_FAILED");
+        let saved: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join(SETTINGS_FILE)).expect("read settings"),
+        )
+        .expect("settings json");
+        assert_eq!(saved["allowInput"], false);
+        assert_eq!(saved["allowMicrophone"], false);
+
+        refuse.store(false, Ordering::SeqCst);
+        assert!(!host.state().allow_microphone);
+        assert!(!mic_on.load(Ordering::SeqCst));
+        // Shown off again, so this is a grant.
+        let granted = host.set(true, false, true, true).expect("grant microphone");
+        assert!(granted.allow_microphone && mic_on.load(Ordering::SeqCst));
+    }
+
+    #[test]
     fn a_worker_that_never_answered_may_still_have_its_microphone_on() {
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind worker");
         let control_port = listener.local_addr().expect("worker address").port();
@@ -2305,6 +2344,10 @@ mod tests {
         let error = host.set(false, true, true, false).unwrap_err();
         assert_eq!(error.code, "RD_HOST_MIC_REVOKE_FAILED");
         assert!(host.state().allow_microphone);
+
+        // The owner never granted it, so repeating what host settings show does not either.
+        host.set(true, true, true, true).unwrap_err();
+        assert!(!host.inner.lock().settings.allow_microphone);
 
         // No worker at all has no microphone.
         host.set_test_worker_control_probe(Arc::new(|| None));

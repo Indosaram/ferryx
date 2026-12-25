@@ -117,6 +117,8 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
   const [busy, setBusy] = useState(false);
   const [devices, setDevices] = useState<DeviceInfo[]>([]);
   const mountedRef = useRef(true);
+  // The owner turned the microphone off here. The host may go on reporting it as on.
+  const micRevokedRef = useRef(false);
 
   const refresh = useCallback(() => {
     rdHostState().then(
@@ -165,11 +167,12 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
 
   const handleToggle = (key: ToggleKey, value: boolean) => {
     if (!state) return;
+    if (key === "allowMicrophone") micRevokedRef.current = !value;
     const settings: RdHostSettings = {
       enabled: state.enabled,
       allowInput: state.allowInput,
       allowClipboard: state.allowClipboard,
-      allowMicrophone: state.allowMicrophone ?? false,
+      allowMicrophone: !micRevokedRef.current && (state.allowMicrophone ?? false),
       [key]: value,
     };
     setBusy(true);
@@ -180,8 +183,16 @@ export function RemoteDesktopHostSettings({ embedded = false, hideTrustedDevices
           setState(next);
           setError(null);
         },
-        (err: unknown) => {
-          if (mountedRef.current) setError(rdErrorMessage(toIpcError(err)));
+        async (err: unknown) => {
+          if (!mountedRef.current) return;
+          setError(rdErrorMessage(toIpcError(err)));
+          // The host can save a change and still fail to apply it.
+          try {
+            const next = await rdHostState();
+            if (mountedRef.current) setState(next);
+          } catch {
+            // The failed change is already on screen.
+          }
         },
       )
       .finally(() => {
