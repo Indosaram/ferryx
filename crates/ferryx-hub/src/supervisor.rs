@@ -951,6 +951,7 @@ pub mod cutover;
 pub mod delivery;
 pub mod discovery;
 pub mod dispatcher;
+pub mod fap_host;
 pub mod fence_gate;
 pub mod goal_report;
 pub mod handover;

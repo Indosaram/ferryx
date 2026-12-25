@@ -1,0 +1,696 @@
+//! [`AgentHost`] as a caller of the reference FAP host, sisyphuslabs/fap-drivers (pinned 171784a).
+//!
+//! The hub drives it only through its own surfaces: every call runs the SDK's `call` in a fresh
+//! bun process (through [`LAUNCHER`], because `bins` is not a command line option), and a turn's
+//! progress is read from `cli.ts events`. Threads and turns are fap-drivers' records under its own
+//! state directory; the hub keeps only thread ids. Which harnesses exist, and which binary each
+//! runs, is configuration: nothing here names a product. fap-drivers does not run on Windows, so
+//! every harness is reported unavailable there.
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+
+use super::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
+use crate::error::{HubError, Result};
+
+/// Why every harness is unavailable on an unsupported platform.
+pub const UNSUPPORTED_PLATFORM_REASON: &str =
+    "Agent harnesses need fap-drivers, which runs on macOS and Linux only; Windows is not supported yet.";
+
+/// The bun script every call goes through: `connect` with the configured binaries, one call.
+const LAUNCHER: &str = r#"const [skill] = process.argv.slice(2);
+const { connect } = await import(`${skill}/scripts/sdk.ts`);
+const { op, params, bins, env } = JSON.parse(await Bun.stdin.text());
+const options = { bins, ...(Object.keys(env).length ? { env: { ...process.env, ...env } } : {}) };
+const answer = await connect(options).call(op, params);
+process.stdout.write(JSON.stringify(answer) + "\n", () => process.exit(0));
+"#;
+const LAUNCHER_FILE: &str = "ferryx-fap-call.ts";
+/// A listing probes every harness; a create may start a shared server.
+const CALL_TIMEOUT: Duration = Duration::from_secs(150);
+/// A message longer than this goes in a file the agent is told to read (fap's limit is 32768).
+const MAX_MESSAGE_BYTES: usize = 32_000;
+const STDERR_TAIL_BYTES: usize = 2_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FapHostConfig {
+    /// The bun executable (1.5 or newer).
+    pub bun: PathBuf,
+    /// The fap-drivers checkout: the folder holding `scripts/cli.ts`.
+    pub skill_dir: PathBuf,
+    /// `FAP_DRIVERS_STATE`, under the hub data directory.
+    pub state_dir: PathBuf,
+    /// A binary per harness id, ahead of what its driver locates. This is how a harness that is
+    /// compatible with a built-in driver is registered.
+    pub bins: BTreeMap<String, String>,
+    /// `PATH` of every child process; this process's own when absent.
+    pub search_path: Option<OsString>,
+}
+
+impl FapHostConfig {
+    pub fn new(hub_data_dir: &std::path::Path, bun: PathBuf, skill_dir: PathBuf) -> Self {
+        Self {
+            bun,
+            skill_dir,
+            state_dir: hub_data_dir.join("fap-drivers"),
+            bins: BTreeMap::new(),
+            search_path: Some(crate::child_env::init().clone()),
+        }
+    }
+}
+
+/// An MCP server a thread's agent connects to (stdio). `command` must be absolute.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct McpServer {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+}
+
+/// An [`AgentHost`] that can also hand a new thread MCP servers, which only the core gets.
+#[async_trait]
+pub trait CoreHost: AgentHost {
+    /// [`AgentHost::run`]; a created thread connects to `servers`. A continued thread keeps the
+    /// servers it was created with.
+    async fn run_with_mcp(
+        &self,
+        request: RunRequest,
+        servers: &[McpServer],
+    ) -> Result<mpsc::Receiver<RunEvent>>;
+}
+
+pub struct FapHost {
+    config: FapHostConfig,
+    supported: bool,
+}
+
+impl FapHost {
+    pub fn new(config: FapHostConfig) -> Self {
+        Self {
+            config,
+            supported: !cfg!(windows),
+        }
+    }
+
+    fn require_platform(&self) -> Result<()> {
+        if self.supported {
+            Ok(())
+        } else {
+            Err(failure("HARNESS_UNSUPPORTED_PLATFORM", UNSUPPORTED_PLATFORM_REASON))
+        }
+    }
+
+    fn command(&self, script: PathBuf) -> Command {
+        let mut command = Command::new(&self.config.bun);
+        command
+            .arg(script)
+            .env("FAP_DRIVERS_STATE", &self.config.state_dir)
+            // One fixed workspace: fap shows a caller only its own workspace's threads.
+            .env("FAP_DRIVERS_WORKSPACE", &self.config.state_dir)
+            .current_dir(&self.config.state_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(path) = &self.config.search_path {
+            command.env("PATH", path);
+        }
+        command
+    }
+
+    /// One fap call; a refusal is the typed error of its code.
+    async fn call(&self, op: &str, params: Value, env: &[(String, String)]) -> Result<Value> {
+        tokio::fs::create_dir_all(&self.config.state_dir).await?;
+        let launcher = self.config.state_dir.join(LAUNCHER_FILE);
+        if tokio::fs::read_to_string(&launcher).await.ok().as_deref() != Some(LAUNCHER) {
+            // Written beside and renamed, so a concurrent call never runs a half-written file.
+            let staged = launcher.with_extension(uuid::Uuid::new_v4().to_string());
+            tokio::fs::write(&staged, LAUNCHER).await?;
+            tokio::fs::rename(&staged, &launcher).await?;
+        }
+        let env: Map<String, Value> = env
+            .iter()
+            .map(|(name, value)| (name.clone(), Value::String(value.clone())))
+            .collect();
+        // On stdin, so handed environment values never appear in the process list.
+        let input = json!({"op": op, "params": params, "bins": self.config.bins, "env": env});
+        let mut command = self.command(launcher);
+        command.arg(&self.config.skill_dir);
+        let mut child = command.spawn().map_err(|error| {
+            failure(
+                "HARNESS_HOST_UNAVAILABLE",
+                format!("bun at {} did not start: {error}", self.config.bun.display()),
+            )
+        })?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| failure("HARNESS_HOST_FAILED", "the fap call has no stdin"))?;
+        let body = input.to_string();
+        let output = tokio::time::timeout(CALL_TIMEOUT, async move {
+            stdin.write_all(body.as_bytes()).await?;
+            drop(stdin);
+            child.wait_with_output().await
+        })
+        .await
+        .map_err(|_| failure("HARNESS_TIMEOUT", format!("{op} did not answer in time")))??;
+        let answer = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .rev()
+            .find_map(|line| serde_json::from_str::<Value>(line).ok())
+            .ok_or_else(|| {
+                failure(
+                    "HARNESS_HOST_FAILED",
+                    format!("{op} gave no answer ({}): {}", output.status, tail(&output.stderr)),
+                )
+            })?;
+        parse_answer(op, answer)
+    }
+
+    async fn models(&self, harness: &str) -> Vec<String> {
+        match self.call("models", json!({"harness": harness}), &[]).await {
+            Ok(answer) => answer["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|model| model["id"].as_str().map(str::to_owned))
+                .collect(),
+            Err(error) => {
+                // A harness that takes any model name lists none; that is not unavailability.
+                tracing::debug!(harness, %error, "harness lists no models");
+                Vec::new()
+            }
+        }
+    }
+
+    /// Sends the request and returns `(thread, turn)`.
+    async fn start(&self, request: &RunRequest, servers: &[McpServer]) -> Result<(String, String)> {
+        let message = self.message(&request.prompt).await?;
+        let mut params = Map::new();
+        params.insert("idempotency_key".into(), json!(request.run_id));
+        if !request.image_paths.is_empty() {
+            params.insert("attachments".into(), json!(request.image_paths));
+        }
+        let receipt = match &request.thread {
+            Some(thread) => {
+                if let Some(model) = &request.model {
+                    self.call("thread_set_model", json!({"thread": thread, "model": model}), &[])
+                        .await?;
+                }
+                params.insert("thread".into(), json!(thread));
+                params.insert("message".into(), json!(message));
+                params.insert("delivery".into(), json!("follow_up"));
+                self.call("thread_send", Value::Object(params), &request.env).await?
+            }
+            None => {
+                params.insert("harness".into(), json!(request.harness_id));
+                params.insert("cwd".into(), json!(request.cwd));
+                params.insert("prompt".into(), json!(message));
+                params.insert("parent".into(), json!("none"));
+                // A question waits for [`AgentHost::answer`] instead of being declined.
+                params.insert("requests".into(), json!("wait"));
+                if let Some(model) = &request.model {
+                    params.insert("model".into(), json!(model));
+                }
+                if !servers.is_empty() {
+                    let servers: Vec<Value> = servers
+                        .iter()
+                        .map(|server| {
+                            json!({"type": "stdio", "name": server.name,
+                                   "command": server.command, "args": server.args})
+                        })
+                        .collect();
+                    params.insert("mcp_servers".into(), Value::Array(servers));
+                }
+                let mut made = self
+                    .call("thread_create", Value::Object(params), &request.env)
+                    .await?;
+                made["prompt"].take()
+            }
+        };
+        match (receipt["thread"].as_str(), receipt["turn_id"].as_str()) {
+            (Some(thread), Some(turn)) => Ok((thread.to_owned(), turn.to_owned())),
+            _ => Err(failure("HARNESS_HOST_FAILED", "the turn receipt names no thread and turn")),
+        }
+    }
+
+    async fn message(&self, prompt: &str) -> Result<String> {
+        if prompt.len() <= MAX_MESSAGE_BYTES {
+            return Ok(prompt.to_owned());
+        }
+        let folder = self.config.state_dir.join("prompts");
+        tokio::fs::create_dir_all(&folder).await?;
+        let path = folder.join(format!("{}.md", uuid::Uuid::new_v4()));
+        tokio::fs::write(&path, prompt).await?;
+        Ok(format!(
+            "Your instructions are in the file {}. Read the whole file and follow it.",
+            path.display()
+        ))
+    }
+
+    /// Streams the events of `turn` and later until this turn ends.
+    fn follow(&self, thread: String, turn: String) -> Result<mpsc::Receiver<RunEvent>> {
+        let mut command = self.command(self.config.skill_dir.join("scripts").join("cli.ts"));
+        command
+            .args(["events", &thread, "--from-turn", &turn, "--until-idle", "--vocabulary", "2"])
+            .stdin(Stdio::null());
+        let mut child = command.spawn().map_err(|error| {
+            failure("HARNESS_HOST_UNAVAILABLE", format!("the event stream did not start: {error}"))
+        })?;
+        let (Some(stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
+            return Err(failure("HARNESS_HOST_FAILED", "the event stream has no pipes"));
+        };
+        let (events, receiver) = mpsc::channel(64);
+        tokio::spawn(async move {
+            // `child` is killed when this task ends; the turn itself goes on in its runner.
+            let _child = child;
+            if events.send(RunEvent::Started { thread }).await.is_err() {
+                return;
+            }
+            let mut lines = BufReader::new(stdout).lines();
+            let mut reader = EventReader::new(turn);
+            let broken = loop {
+                let line = tokio::select! {
+                    line = lines.next_line() => line,
+                    () = events.closed() => return,
+                };
+                match line {
+                    Ok(Some(line)) => {
+                        for event in reader.read(&line) {
+                            let ended = matches!(event, RunEvent::Ended(_));
+                            if events.send(event).await.is_err() || ended {
+                                return;
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        let mut tail_bytes = Vec::new();
+                        match stderr.read_to_end(&mut tail_bytes).await {
+                            Ok(_) => break tail(&tail_bytes),
+                            Err(error) => break error.to_string(),
+                        }
+                    }
+                    Err(error) => break error.to_string(),
+                }
+            };
+            let end = RunEnd::Failed {
+                code: "HARNESS_STREAM_ENDED".into(),
+                message: format!("the event stream ended before the turn did: {broken}"),
+            };
+            if events.send(RunEvent::Ended(end)).await.is_err() {
+                tracing::debug!("the run's receiver was dropped before its end");
+            }
+        });
+        Ok(receiver)
+    }
+}
+
+#[async_trait]
+impl AgentHost for FapHost {
+    async fn harnesses(&self) -> Result<Vec<HarnessInfo>> {
+        let answer = self.call("harnesses", json!({}), &[]).await;
+        if !self.supported {
+            let listed = match answer {
+                Ok(answer) => parse_harnesses(&answer),
+                Err(error) => {
+                    tracing::debug!(%error, "harnesses were not listed on an unsupported platform");
+                    vec![HarnessInfo {
+                        id: "fap".into(),
+                        label: "FAP harnesses".into(),
+                        ..HarnessInfo::default()
+                    }]
+                }
+            };
+            return Ok(listed
+                .into_iter()
+                .map(|info| HarnessInfo {
+                    available: false,
+                    unavailable_reason: Some(UNSUPPORTED_PLATFORM_REASON.into()),
+                    ..info
+                })
+                .collect());
+        }
+        let mut listed = parse_harnesses(&answer?);
+        for info in listed.iter_mut().filter(|info| info.available) {
+            info.models = self.models(&info.id).await;
+        }
+        Ok(listed)
+    }
+
+    async fn run(&self, request: RunRequest) -> Result<mpsc::Receiver<RunEvent>> {
+        self.run_with_mcp(request, &[]).await
+    }
+
+    async fn steer(&self, thread: &str, text: &str) -> Result<()> {
+        self.require_platform()?;
+        let receipt = self
+            .call(
+                "thread_send",
+                json!({"thread": thread, "message": text, "delivery": "steer"}),
+                &[],
+            )
+            .await?;
+        if receipt["status"] == "failed" {
+            let reason = receipt["reason"].as_str().unwrap_or("the runner could not steer");
+            return Err(failure("HARNESS_STEER_FAILED", reason));
+        }
+        Ok(())
+    }
+
+    /// `answer` is `{"optionId": ..}` for a request with options, else any JSON.
+    async fn answer(&self, thread: &str, request_id: &str, answer: Value) -> Result<()> {
+        self.require_platform()?;
+        let mut params = json!({"thread": thread, "request_id": request_id});
+        match answer["optionId"].as_str() {
+            Some(option) => params["option_id"] = json!(option),
+            None => params["answer"] = answer,
+        }
+        self.call("request_answer", params, &[]).await.map(drop)
+    }
+
+    async fn stop(&self, thread: &str) -> Result<()> {
+        self.require_platform()?;
+        self.call("thread_interrupt", json!({"thread": thread}), &[])
+            .await
+            .map(drop)
+    }
+
+    async fn close(&self, thread: &str) -> Result<()> {
+        self.require_platform()?;
+        self.call("thread_close", json!({"thread": thread, "force": true}), &[])
+            .await
+            .map(drop)
+    }
+}
+
+#[async_trait]
+impl CoreHost for FapHost {
+    async fn run_with_mcp(
+        &self,
+        request: RunRequest,
+        servers: &[McpServer],
+    ) -> Result<mpsc::Receiver<RunEvent>> {
+        self.require_platform()?;
+        let (thread, turn) = self.start(&request, servers).await?;
+        self.follow(thread, turn)
+    }
+}
+
+fn failure(code: &'static str, message: impl Into<String>) -> HubError {
+    HubError::Agent {
+        code,
+        message: message.into(),
+    }
+}
+
+fn tail(bytes: &[u8]) -> String {
+    let start = bytes.len().saturating_sub(STDERR_TAIL_BYTES);
+    crate::meta::mhc_fault::redact(String::from_utf8_lossy(&bytes[start..]).trim())
+}
+
+/// The hub's code for a fap error code.
+fn error_code(code: &str) -> &'static str {
+    match code {
+        "invalid_arguments" => "HARNESS_INVALID_ARGUMENTS",
+        "not_found" | "ambiguous_target" => "HARNESS_THREAD_NOT_FOUND",
+        "scope_denied" => "HARNESS_SCOPE_DENIED",
+        "model_not_found" | "model_ambiguous" | "thinking_level_unsupported" => "HARNESS_MODEL",
+        "unsupported" => "HARNESS_UNSUPPORTED",
+        "closed" => "HARNESS_THREAD_CLOSED",
+        "harness_unavailable" => "HARNESS_UNAVAILABLE",
+        "writes_held" => "HARNESS_WRITES_HELD",
+        "already_answered" => "HARNESS_ALREADY_ANSWERED",
+        "approval_unavailable" => "HARNESS_APPROVAL_UNAVAILABLE",
+        "idempotency_conflict" => "HARNESS_IDEMPOTENCY_CONFLICT",
+        _ => "HARNESS_HOST_FAILED",
+    }
+}
+
+fn parse_answer(op: &str, answer: Value) -> Result<Value> {
+    match answer["kind"].as_str() {
+        Some("ok") => Ok(answer),
+        Some("error") => {
+            let error = &answer["error"];
+            let code = error["code"].as_str().unwrap_or("unknown");
+            let mut message = format!("{op}: {code}: {}", error["message"].as_str().unwrap_or(""));
+            if let Some(next) = error["next_action"].as_str() {
+                message.push(' ');
+                message.push_str(next);
+            }
+            Err(failure(error_code(code), crate::meta::mhc_fault::redact(&message)))
+        }
+        _ => Err(failure("HARNESS_HOST_FAILED", format!("{op} answered without a kind"))),
+    }
+}
+
+fn parse_harnesses(answer: &Value) -> Vec<HarnessInfo> {
+    answer["harnesses"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let id = row["id"].as_str()?.to_owned();
+            let capabilities = &row["capabilities"];
+            let listed = |key: &str| capabilities[key].as_array().cloned().unwrap_or_default();
+            let available = row["available"].as_bool().unwrap_or(false);
+            Some(HarnessInfo {
+                label: row["label"].as_str().unwrap_or(&id).to_owned(),
+                available,
+                unavailable_reason: (!available).then(|| unavailable_reason(row)),
+                steer: capabilities["steer"].as_bool().unwrap_or(false),
+                resume: capabilities["resume"].as_bool().unwrap_or(false),
+                images: listed("content").iter().any(|kind| kind == "image"),
+                mcp: listed("mcp").iter().any(|transport| transport == "stdio"),
+                models: Vec::new(),
+                id,
+            })
+        })
+        .collect()
+}
+
+fn unavailable_reason(row: &Value) -> String {
+    let surfaces: Vec<String> = row["surfaces"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(std::iter::once(row))
+        .filter_map(|entry| {
+            let reason = entry["reason"].as_str()?;
+            Some(match entry["next_action"].as_str() {
+                Some(next) => format!("{reason}: {next}"),
+                None => reason.to_owned(),
+            })
+        })
+        .collect();
+    if surfaces.is_empty() {
+        "the harness is not available on this machine".into()
+    } else {
+        surfaces.join("; ")
+    }
+}
+
+/// Turns the lines of an entity-vocabulary event stream into the run events of one turn.
+struct EventReader {
+    turn: String,
+    response: String,
+    tools: HashMap<String, String>,
+    finished_tools: HashSet<String>,
+}
+
+#[derive(Deserialize)]
+struct Line {
+    kind: String,
+    #[serde(default)]
+    turn_id: Option<String>,
+    #[serde(flatten)]
+    fields: Map<String, Value>,
+}
+
+impl EventReader {
+    fn new(turn: String) -> Self {
+        Self {
+            turn,
+            response: String::new(),
+            tools: HashMap::new(),
+            finished_tools: HashSet::new(),
+        }
+    }
+
+    fn read(&mut self, line: &str) -> Vec<RunEvent> {
+        let line: Line = match serde_json::from_str(line) {
+            Ok(line) => line,
+            Err(error) => {
+                tracing::warn!(%error, "an unreadable harness event line was skipped");
+                return Vec::new();
+            }
+        };
+        if line.turn_id.as_deref() != Some(self.turn.as_str()) {
+            return Vec::new();
+        }
+        let fields = Value::Object(line.fields);
+        let text = |key: &str| fields[key].as_str().unwrap_or("").to_owned();
+        match line.kind.as_str() {
+            "message_chunk" if fields["role"] == "assistant" => {
+                match fields["content"]["text"].as_str() {
+                    Some(chunk) if !chunk.is_empty() => {
+                        self.response.push_str(chunk);
+                        vec![RunEvent::Text(chunk.to_owned())]
+                    }
+                    _ => Vec::new(),
+                }
+            }
+            "tool_call" => {
+                let id = text("tool_call_id");
+                let done = matches!(
+                    fields["status"].as_str(),
+                    Some("completed" | "failed" | "cancelled")
+                );
+                let named = fields["name"].as_str().or(fields["title"].as_str());
+                let mut events = Vec::new();
+                if !self.tools.contains_key(&id) {
+                    let name = named.unwrap_or("tool").to_owned();
+                    events.push(RunEvent::Tool {
+                        name: name.clone(),
+                        done: false,
+                    });
+                    self.tools.insert(id.clone(), name);
+                }
+                if done && self.finished_tools.insert(id.clone()) {
+                    let name = self.tools[&id].clone();
+                    events.push(RunEvent::Tool { name, done: true });
+                }
+                events
+            }
+            "request" => vec![RunEvent::NeedsAnswer {
+                request_id: text("request_id"),
+                prompt: fields.clone(),
+            }],
+            "usage" => {
+                let tokens = fields["total_tokens"].as_u64().unwrap_or_else(|| {
+                    fields["input_tokens"].as_u64().unwrap_or(0)
+                        + fields["output_tokens"].as_u64().unwrap_or(0)
+                });
+                vec![RunEvent::Usage { tokens }]
+            }
+            "turn_ended" => {
+                let end = match fields["status"].as_str() {
+                    Some("success") => RunEnd::Succeeded {
+                        response: fields["response"]
+                            .as_str()
+                            .map_or_else(|| self.response.clone(), str::to_owned),
+                    },
+                    Some("canceled" | "interrupted") => RunEnd::Stopped,
+                    status => RunEnd::Failed {
+                        code: fields["error_kind"]
+                            .as_str()
+                            .unwrap_or(status.unwrap_or("error"))
+                            .to_owned(),
+                        message: crate::meta::mhc_fault::redact(
+                            fields["error"].as_str().unwrap_or("the turn failed"),
+                        ),
+                    },
+                };
+                vec![RunEvent::Ended(end)]
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn code(result: Result<Value>) -> Option<&'static str> {
+        result.err().and_then(|error| error.code())
+    }
+
+    #[test]
+    fn a_refusal_becomes_its_typed_code() {
+        let refused = json!({"kind": "error", "error": {"code": "writes_held", "message": "held"}});
+        assert_eq!(code(parse_answer("thread_create", refused)), Some("HARNESS_WRITES_HELD"));
+        assert_eq!(code(parse_answer("x", json!({}))), Some("HARNESS_HOST_FAILED"));
+    }
+
+    #[test]
+    fn a_harness_row_reports_only_what_it_lists() {
+        let listed = parse_harnesses(&json!({"harnesses": [
+            {"id": "a", "label": "A", "available": true,
+             "capabilities": {"steer": true, "resume": true, "mcp": ["stdio"], "content": ["image"]}},
+            {"id": "b", "available": false, "capabilities": {},
+             "surfaces": [{"id": "s", "reason": "not_located"}]},
+        ]}));
+        assert!(listed[0].steer && listed[0].mcp && listed[0].images);
+        assert_eq!(listed[0].unavailable_reason, None);
+        assert!(!listed[1].mcp);
+        assert_eq!(listed[1].unavailable_reason.as_deref(), Some("not_located"));
+    }
+
+    #[test]
+    fn a_turn_stream_maps_to_run_events_and_ignores_other_turns() {
+        let mut reader = EventReader::new("t2".into());
+        assert!(reader
+            .read(r#"{"kind":"turn_ended","turn_id":"t1","status":"success"}"#)
+            .is_empty());
+        let chunk = r#"{"kind":"message_chunk","turn_id":"t2","role":"assistant","content":{"type":"text","text":"done"}}"#;
+        assert_eq!(reader.read(chunk), vec![RunEvent::Text("done".into())]);
+        let tool = r#"{"kind":"tool_call","turn_id":"t2","tool_call_id":"c","name":"Edit","status":"completed"}"#;
+        assert_eq!(reader.read(tool).len(), 2);
+        assert!(reader.read(tool).is_empty());
+        assert_eq!(
+            reader.read(r#"{"kind":"turn_ended","turn_id":"t2","status":"success"}"#),
+            vec![RunEvent::Ended(RunEnd::Succeeded {
+                response: "done".into()
+            })]
+        );
+    }
+
+    /// A shell script stands in for bun: it answers the launcher call and prints the stream.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_run_creates_a_thread_and_streams_to_its_end() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("fap-host-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let bun = dir.join("bun");
+        std::fs::write(
+            &bun,
+            "#!/bin/sh\ncase \"$2\" in\n\
+             events) echo '{\"kind\":\"turn_ended\",\"turn_id\":\"t1\",\"status\":\"success\",\"response\":\"ok\"}' ;;\n\
+             *) cat >/dev/null; echo '{\"kind\":\"ok\",\"prompt\":{\"thread\":\"th\",\"turn_id\":\"t1\"}}' ;;\nesac\n",
+        )
+        .expect("script");
+        std::fs::set_permissions(&bun, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let host = FapHost::new(FapHostConfig::new(&dir, bun, dir.join("skill")));
+        let mut events = host
+            .run(RunRequest {
+                run_id: "r".into(),
+                harness_id: "h".into(),
+                model: None,
+                cwd: dir.display().to_string(),
+                prompt: "p".into(),
+                thread: None,
+                image_paths: Vec::new(),
+                env: Vec::new(),
+            })
+            .await
+            .expect("run");
+        assert_eq!(events.recv().await, Some(RunEvent::Started { thread: "th".into() }));
+        assert_eq!(
+            events.recv().await,
+            Some(RunEvent::Ended(RunEnd::Succeeded {
+                response: "ok".into()
+            }))
+        );
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+}
