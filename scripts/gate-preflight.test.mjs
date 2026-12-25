@@ -100,6 +100,9 @@ case "$sub" in
       exit 101
     fi
     exit 0 ;;
+  metadata)
+    printf '%s\\n' "\${FAKE_METADATA:-}"
+    exit 0 ;;
   test|clippy|nextest)
     if [ -n "\${FAKE_FAIL_MANIFEST:-}" ]; then
       case "$*" in
@@ -481,6 +484,40 @@ test("a src-tauri without dependencies outside its root also recompiles its root
   expect(touched(b.at("main"))).toBe(true);
 });
 
+for (const [name, spell, configured] of [
+  ["forward slashes", path => `C:${path}`, false],
+  ["backslashes", path => `C:${path.replaceAll("/", "\\")}`, false],
+  ["the target cargo metadata reports", path => `C:${path.replaceAll("/", "\\")}`, true],
+]) {
+  test(`a shared target named by a drive letter is one record for all checkouts: ${name}`, async () => {
+    const { root, bin, log } = makeFixtureRepo("drive-target");
+    // Stands in for Git Bash's cygpath, with drive C: mounted at the file system root.
+    writeFileSync(join(bin, "cygpath"), `#!/usr/bin/env bash\np="\${2#C:}"\nprintf '%s\\n' "\${p//\\\\//}"\n`);
+    chmodSync(join(bin, "cygpath"), 0o755);
+    const target = join(root, "shared");
+    const a = makeCheckout(root, "A", true);
+    const b = makeCheckout(root, "B", true);
+    const build = async checkout => {
+      checkout.ageAll();
+      const env = { PATH: `${bin}:${process.env.PATH}`, CARGO_CALL_LOG: log, CARGO_TARGET_DIR: "", CARGO_BUILD_TARGET_DIR: "" };
+      if (configured) {
+        mkdirSync(join(checkout.repo, ".cargo"), { recursive: true });
+        writeFileSync(join(checkout.repo, ".cargo/config.toml"), "[build]\ntarget-dir = 'elsewhere'\n");
+        env.FAKE_METADATA = JSON.stringify({ target_directory: spell(target) });
+      } else env.CARGO_TARGET_DIR = spell(target);
+      const manifest = spell(join(checkout.repo, "crates/ext/Cargo.toml"));
+      const r = await runBash(`. '${PREFLIGHT_LIB}' && fx_preflight_install_shim && cargo build --manifest-path '${manifest}'`, checkout.repo, env);
+      expect(r.code).toBe(0);
+      return touched(checkout.at("direct"));
+    };
+    await build(a);
+    expect(existsSync(join(target, ".fx-checkout.crates_ext"))).toBe(true);
+    expect(await build(b)).toBe(true);
+    expect(await build(a)).toBe(true);
+    expect(await build(a)).toBe(false);
+  });
+}
+
 test("a login shell still runs the wrapper", async () => {
   const { root, repo, bin, log } = makeFixtureRepo("login-shell");
   const home = join(root, "home");
@@ -539,9 +576,9 @@ test("split crates run when git spells the checkout root another way, as on Wind
     `#!/bin/sh\ncase "$*" in *--show-toplevel*) echo '${join(root, "link")}' ;; *) exec '${Bun.which("git")}' "$@" ;; esac\n`,
   );
   chmodSync(join(bin, "git"), 0o755);
-  expect(await splitCall("cargo test --manifest-path src-tauri/Cargo.toml")).toBeDefined();
+  expect(await splitCall(`CARGO_TARGET_DIR='${join(root, "target")}' cargo test --manifest-path src-tauri/Cargo.toml`)).toBeDefined();
   expect(readFileSync(log, "utf8")).toMatch(/^check .*split-a/m);
-  expect(existsSync(join(repo, "src-tauri/target/.fx-checkout.src-tauri"))).toBe(true);
+  expect(existsSync(join(root, "target/.fx-checkout.src-tauri"))).toBe(true);
   await splitCall("cargo test --manifest-path crates/split-a/Cargo.toml");
   expect(readFileSync(log, "utf8").match(/^fmt .*split-a/gm)).toHaveLength(1);
 });

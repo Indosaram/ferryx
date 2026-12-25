@@ -54,6 +54,16 @@ fx_preflight_find_manifest() {
   return 1
 }
 
+# $2 as an absolute path in the shell's own spelling, relative to directory $1. Git Bash also gets
+# drive-letter paths, which do not start with a slash.
+fx_preflight_abs_path() {
+  case "$2" in
+    /*) printf '%s\n' "$2" ;;
+    [A-Za-z]:[\\/]*) cygpath -u "$2" ;;
+    *) printf '%s\n' "$1/$2" ;;
+  esac
+}
+
 # The checkout's root, spelled like the `pwd -P` paths it is compared with: Git for Windows prints
 # C:/..., while Git Bash's own paths are /c/....
 fx_preflight_repo_root() {
@@ -296,8 +306,8 @@ fx_fresh_cargo() {
     case "$a" in
       *target-dir*=*) config_target=1 ;;
       --config) ;;
-      *) [ -f "$wd/$a" ] && fx_checkout_names_target_dir "$wd/$a" && config_target=1
-         [ "${a#/}" != "$a" ] && [ -f "$a" ] && fx_checkout_names_target_dir "$a" && config_target=1 ;;
+      *) a=$(fx_preflight_abs_path "$wd" "$a") || return 1
+         [ -f "$a" ] && fx_checkout_names_target_dir "$a" && config_target=1 ;;
     esac
   done
 
@@ -307,8 +317,8 @@ fx_fresh_cargo() {
   fi
   if [ -z "$manifest" ]; then
     manifest=$(fx_preflight_find_manifest "$wd") || { "$real" "$@"; return; }
-  elif [ "${manifest#/}" = "$manifest" ]; then
-    manifest="$wd/$manifest"
+  else
+    manifest=$(fx_preflight_abs_path "$wd" "$manifest") || return 1
   fi
   [ -f "$manifest" ] || { "$real" "$@"; return; }
 
@@ -322,14 +332,14 @@ fx_fresh_cargo() {
   [ -n "$tdir" ] || [ "$config_target" -eq 1 ] || tdir=${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-}}
   if [ -z "$tdir" ] && { [ "$config_target" -eq 1 ] || fx_checkout_config_sets_target "$wd"; }; then
     tdir=$(cd "$wd" && "$real" metadata --no-deps --format-version 1 --manifest-path "$manifest" \
-      ${config_args[@]+"${config_args[@]}"} 2>/dev/null | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+      ${config_args[@]+"${config_args[@]}"} 2>/dev/null | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p' | sed 's/\\\\/\\/g')
     if [ -z "$tdir" ]; then
       echo "preflight: a cargo config sets target-dir and cargo metadata could not resolve it; pass --target-dir" >&2
       return 1
     fi
   fi
   tdir=${tdir:-$root/target}
-  [ "${tdir#/}" != "$tdir" ] || tdir="$wd/$tdir"
+  tdir=$(fx_preflight_abs_path "$wd" "$tdir") || return 1
   marker="$tdir/.fx-checkout.$(printf '%s' "$rel" | tr '/' '_')"
 
   # A cargo started by the build or its tests must not touch sources mid-build.
@@ -423,11 +433,7 @@ fx_preflight_cargo_wrapper() {
           i=$((i + 2)); continue ;;
         -C)
           if [ $((i + 1)) -lt "$n" ]; then
-            if [ "${args[$((i + 1))]#/}" = "${args[$((i + 1))]}" ]; then
-              workdir="$workdir/${args[$((i + 1))]}"
-            else
-              workdir="${args[$((i + 1))]}"
-            fi
+            workdir=$(fx_preflight_abs_path "$workdir" "${args[$((i + 1))]}") || exit 1
           fi
           i=$((i + 2)); continue ;;
         -q|--quiet|-v|--verbose|--offline|--locked|--frozen)
@@ -579,8 +585,8 @@ fx_preflight_cargo_wrapper() {
 
   if [ -z "$manifest" ]; then
     manifest=$(fx_preflight_find_manifest "$workdir") || { fx_fresh_cargo "$real_cargo" "$@"; exit; }
-  elif [ "${manifest#/}" = "$manifest" ]; then
-    manifest="$workdir/$manifest"
+  else
+    manifest=$(fx_preflight_abs_path "$workdir" "$manifest") || exit 1
   fi
   [ -f "$manifest" ] || { fx_fresh_cargo "$real_cargo" "$@"; exit; }
   manifest="$(cd "$(dirname "$manifest")" 2>/dev/null && pwd -P)/$(basename "$manifest")"
@@ -737,8 +743,8 @@ fx_preflight_early_fmt() {
     else
       manifest=$(fx_preflight_find_manifest "$PWD" 2>/dev/null || true)
     fi
-  elif [ "${manifest#/}" = "$manifest" ]; then
-    manifest="$PWD/$manifest"
+  else
+    manifest=$(fx_preflight_abs_path "$PWD" "$manifest") || return 0
   fi
   [ -n "$manifest" ] && [ -f "$manifest" ] || return 0
   manifest="$(cd "$(dirname "$manifest")" 2>/dev/null && pwd -P)/$(basename "$manifest")"
@@ -761,6 +767,7 @@ fx_preflight_install_shim() {
   local -a fns=(
     fx_preflight_real_cargo
     fx_preflight_find_manifest
+    fx_preflight_abs_path
     fx_preflight_repo_root
     fx_preflight_changed_rs
     fx_preflight_changed_manifests
