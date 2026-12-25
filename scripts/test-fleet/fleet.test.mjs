@@ -397,12 +397,14 @@ test("a stuck job of a pack is stopped by itself, and the jobs after it still ru
   const dir = mkdtempSync(join(tmpdir(), "fleet-pack-"));
   try {
     // timeout -k 30 SEC bash -c CMD, without the wait.
-    writeFileSync(join(dir, "timeout"), `#!/bin/sh\n[ "$1 $2 $3" = "-k 30 7" ] || exit 1\ncase "$6" in *stuck*) exit 124;; esac\nshift 3\nexec "$@"\n`);
+    writeFileSync(join(dir, "timeout"), `#!/bin/sh\n[ "$1" != --version ] || exit 0\necho "$1 $2 $3" >>'${dir}/limits'\ncase "$6" in *stuck*) exit 124;; esac\nshift 3\nexec "$@"\n`);
     chmodSync(join(dir, "timeout"), 0o755);
-    const jobs = [{ id: "a", cmd: "echo stuck" }, { id: "b", cmd: "x='1 2'; [ \"$x\" = '1 2' ]" }, { id: "c", cmd: "set -e; false; true" }];
+    const jobs = [{ id: "a", cmd: "echo stuck" }, { id: "b", cmd: "x='1 2'; [ \"$x\" = '1 2' ]" }, { id: "c", cmd: "set -e; false; true" }, { id: "itest-0", group: "integration", cmd: "true" }];
     const r = Bun.spawnSync(["bash", "-c", `rc=0\n${packScript(jobs, 7)}`], { env: { ...process.env, PATH: `${dir}:${process.env.PATH}` } });
     expect(r.exitCode).toBe(1);
-    expect(jobResults(r.stdout.toString()).map(j => [j.id, j.ok, j.failed])).toEqual([["a", false, ["stopped at its deadline"]], ["b", true, undefined], ["c", false, []]]);
+    expect(jobResults(r.stdout.toString()).map(j => [j.id, j.ok, j.failed])).toEqual([["a", false, ["stopped at its deadline"]], ["b", true, undefined], ["c", false, []], ["itest-0", true, undefined]]);
+    // An integration slice gets the double time its lane allows it.
+    expect(readFileSync(join(dir, "limits"), "utf8")).toBe("-k 30 7\n-k 30 7\n-k 30 7\n-k 30 14\n");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -139,6 +139,10 @@ function pack(queue, seconds) {
   return [head, ...queue.slice(1).filter(j => !alone(j) && total + cost(j) <= PACK_SECONDS && (total += cost(j)))];
 }
 
+// Deadlines a job may take: an integration slice compiles up to twice more than other commands, the
+// server targets and the base programs.
+const weight = j => (j.group === "integration" ? 2 : 1);
+
 // What a free machine takes. live: every lane that can still run something.
 export function claim(lane, jobs, live, { batch = 2, hostJobs = 3, seconds } = {}) {
   const build = jobs.find(j => j.kind === "build");
@@ -220,10 +224,7 @@ export async function dispatch(jobs, lanes, { options, record = () => {}, timer 
       if (lane.silence) cancel = timer(lane.silence, () => finish({ silent: "no heartbeat" }));
       if (!working || expire) return;
       dequeue();
-      // An integration slice compiles up to twice more than other commands: the server targets, and the
-      // base programs.
-      const weight = batch.reduce((n, j) => n + (j.group === "integration" ? 2 : 1), 0);
-      expire = lane.deadline ? timer(lane.deadline * weight, () => finish({ silent: "over its deadline" })) : () => {};
+      expire = lane.deadline ? timer(lane.deadline * batch.reduce((n, j) => n + weight(j), 0), () => finish({ silent: "over its deadline" })) : () => {};
       const [build] = batch;
       if (lane.hedge && build.kind === "build" && !build.hedged) {
         unhedge = timer(lane.hedge, () => {
@@ -440,11 +441,12 @@ async function runLog(ctx, id) {
 }
 
 // Several command jobs in one shell; each reports by itself, so one failure hides none of the rest,
-// and each may run for deadline seconds, so a stuck one does not hold up the rest. macOS has no
-// timeout command; there only the lane's deadline ends a stuck job.
+// and each may run for deadline seconds times its weight, so a stuck one does not hold up the rest.
+// macOS has no timeout command and Windows has another one of that name; without the GNU one only the
+// lane's deadline ends a stuck job.
 export const packScript = (jobs, deadline = LIMITS.linux.deadline) => [
-  `fleet_job() { if command -v timeout >/dev/null; then timeout -k 30 ${deadline} bash -c "$1"; else bash -c "$1"; fi </dev/null; }`,
-  ...jobs.map(j => `s=$SECONDS; r=0; fleet_job '${j.cmd.replaceAll("'", "'\\''")}' || r=$?; [ $r = 0 ] || rc=1; echo "FLEET_JOB ${j.id} exit=$r seconds=$((SECONDS - s)) machine=$(uname -n)"`),
+  `fleet_job() { if timeout --version >/dev/null 2>&1; then timeout -k 30 "$1" bash -c "$2"; else bash -c "$2"; fi </dev/null; }`,
+  ...jobs.map(j => `s=$SECONDS; r=0; fleet_job ${deadline * weight(j)} '${j.cmd.replaceAll("'", "'\\''")}' || r=$?; [ $r = 0 ] || rc=1; echo "FLEET_JOB ${j.id} exit=$r seconds=$((SECONDS - s)) machine=$(uname -n)"`),
   "exit $rc",
 ].join("\n");
 
