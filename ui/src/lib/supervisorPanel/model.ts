@@ -153,6 +153,8 @@ export interface PanelView {
   handling: ActionView[];
   /** Sessions read most recent state change first within their glyph rank. */
   sessions: SessionRowView[];
+  /** Names the paired computers the supervisor cannot see into; null when there are none. */
+  unsupervisedHosts: string | null;
   /** Every session that is stuck: failed, a decision, waiting on the owner, then stalled. */
   blockers: BlockerLine[];
   log: LogView;
@@ -458,6 +460,18 @@ function hasFailed(session: FleetSession, health: SessionHealth | undefined): bo
   );
 }
 
+const UNSUPERVISED_REASON: Record<NonNullable<FleetSession["unsupervised"]>, string> = {
+  hostUnreachable: "Not supervised: this computer is not answering",
+  unknownAgent: "Not supervised: the supervisor does not support this agent",
+  noAgentEvents: "Not supervised: the agent has not reported its status",
+};
+
+/** Why the session stopped, and why the supervisor cannot help when it cannot. */
+function rowReason(session: FleetSession): string | null {
+  const unsupervised = session.unsupervised ? UNSUPERVISED_REASON[session.unsupervised] : null;
+  return [session.reason?.trim(), unsupervised].filter(Boolean).join(" \u00b7 ") || null;
+}
+
 function sessionRow(
   session: FleetSession,
   nowMs: number,
@@ -492,7 +506,7 @@ function sessionRow(
     glyph,
     stalled,
     age,
-    reason: session.reason?.trim() ? session.reason : null,
+    reason: rowReason(session),
     why: session.state === "unknown" ? "status unknown" : (session.lastAssistantLine ?? ""),
     stale: session.stale,
     judging,
@@ -702,6 +716,9 @@ export function buildPanelView(
     waitingCount,
     paused: snapshot.paused,
     setupRequired: snapshot.setupRequired,
+    unsupervisedHosts: snapshot.unsupervisedHosts?.length
+      ? `Not supervised: ${snapshot.unsupervisedHosts.join(", ")}. Pair again with full access to include it.`
+      : null,
     decisions,
     handling,
     sessions,

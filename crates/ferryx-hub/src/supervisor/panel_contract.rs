@@ -219,6 +219,23 @@ pub struct FleetSession {
     pub delivery_state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_held: Option<bool>,
+    /// Why the supervisor cannot answer or recover this session. Absent when it can, and from
+    /// older peers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsupervised: Option<Unsupervised>,
+}
+
+/// Why the supervisor can only show a session: every other one is answered and recovered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Unsupervised {
+    /// The session's computer is not answering, so nothing about it is current.
+    HostUnreachable,
+    /// An agent the supervisor has no answer or recovery rules for.
+    UnknownAgent,
+    /// The agent has reported no event of its own: only its screen is known, which is never
+    /// acted on.
+    NoAgentEvents,
 }
 
 /// What the session waits on the owner for.
@@ -533,6 +550,10 @@ pub struct PanelSnapshot {
     /// Live action entries (`live == true`).
     pub handling: Vec<ActionEntry>,
     pub sessions: Vec<FleetSession>,
+    /// Paired computers whose sessions the supervisor cannot see at all: paired without the
+    /// permission to act on the whole computer. Their labels, for the owner.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsupervised_hosts: Vec<String>,
     pub log: Vec<ActionEntry>,
     pub rules: Vec<StandingRule>,
     pub paused: bool,
@@ -734,6 +755,7 @@ mod tests {
             host_resource_ref: None,
             delivery_state: None,
             draft_held: None,
+            unsupervised: None,
         }
     }
 

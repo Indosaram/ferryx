@@ -5571,6 +5571,7 @@ mod tests {
             host_resource_ref: None,
             delivery_state: None,
             draft_held: None,
+            unsupervised: None,
         }
     }
 

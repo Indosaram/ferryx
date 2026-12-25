@@ -490,6 +490,7 @@ mod prompt_changed_event_tests {
             host_resource_ref: None,
             delivery_state: None,
             draft_held: None,
+            unsupervised: None,
         });
         let event = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {

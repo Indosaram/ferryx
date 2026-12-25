@@ -3149,6 +3149,7 @@ fn fleet_session(id: &str, question: &str) -> FleetSession {
         host_resource_ref: None,
         delivery_state: None,
         draft_held: None,
+        unsupervised: None,
     }
 }
 

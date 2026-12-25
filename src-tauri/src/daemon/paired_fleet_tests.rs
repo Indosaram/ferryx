@@ -344,6 +344,7 @@ fn diff_remote_fleet_sessions_publishes_only_new_or_changed_paired_sessions() {
         host_resource_ref: None,
         delivery_state: None,
         draft_held: None,
+        unsupervised: None,
     };
     let mut seen = std::collections::HashMap::new();
     let s1 = make("s1", "working", false);

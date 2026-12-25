@@ -155,6 +155,7 @@ fn the_panel_snapshot_carries_the_pr_lane_feed_with_each_failing_check() {
         decisions: Vec::new(),
         handling: Vec::new(),
         sessions: Vec::new(),
+        unsupervised_hosts: Vec::new(),
         log: Vec::new(),
         rules: Vec::new(),
         paused: false,

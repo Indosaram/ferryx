@@ -380,6 +380,7 @@ fn fleet_session(
         host_resource_ref: None,
         delivery_state: None,
         draft_held: None,
+        unsupervised: None,
     })
 }
 
@@ -392,6 +393,7 @@ pub fn overlay_attention(
     handling: &[ActionEntry],
     decisions: &[Escalation],
 ) {
+    session.unsupervised = crate::supervisor::health::unsupervised(session);
     let Some(attention) = session.attention.as_mut() else {
         return;
     };
@@ -572,6 +574,7 @@ pub async fn assemble_panel(
         overlay_attention(session, &log, &decisions);
     }
     PanelSnapshot {
+        unsupervised_hosts: Vec::new(),
         decisions,
         handling: log.iter().filter(|entry| entry.live).cloned().collect(),
         sessions,
