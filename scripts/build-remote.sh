@@ -274,7 +274,7 @@ fi"
 slot_env="$slot_env
 if [ -z \"\${TMPDIR:-}\" ] && [ \"\$(uname -s)\" = Linux ]; then
   export TMPDIR=\"\$HOME/.cache/fx-tmp\"
-  mkdir -p \"\$TMPDIR\" || exit 1
+  mkdir -p \"\$TMPDIR\" || exit $not_started
   find \"\$TMPDIR\" -mindepth 1 -maxdepth 1 -mtime +3 ! -name 'fx-sccache-*' -exec rm -rf {} + 2>/dev/null
 fi"
 
