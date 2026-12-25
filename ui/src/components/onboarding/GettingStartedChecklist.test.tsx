@@ -64,24 +64,34 @@ describe("GettingStartedChecklist", () => {
     expect(onAddProject).not.toHaveBeenCalled();
   });
 
-  it("shows the permissions summary when one is provided", () => {
-    renderChecklist({ granted: 2, total: 3 });
+  it("shows the permissions summary and Review Permissions action when one is provided", () => {
+    const onOpenPermissions = vi.fn();
+    render(
+      <GettingStartedChecklist
+        onAddProject={vi.fn()}
+        onOpenWelcome={vi.fn()}
+        onOpenPermissions={onOpenPermissions}
+        permissionsSummary={{ granted: 2, total: 3 }}
+      />
+    );
 
     expect(screen.getByText("2 of 3 permissions granted")).toBeDefined();
-    expect(screen.queryByText("Permissions, agents, and CLI")).toBeNull();
+    expect(screen.queryByText("Agents, CLI, and workspace tour")).toBeNull();
+    fireEvent.click(screen.getByTestId("checklist-open-permissions"));
+    expect(onOpenPermissions).toHaveBeenCalledTimes(1);
   });
 
   it("falls back to generic setup copy when the summary is null", () => {
     renderChecklist(null);
 
-    expect(screen.getByText("Permissions, agents, and CLI")).toBeDefined();
+    expect(screen.getByText("Agents, CLI, and workspace tour")).toBeDefined();
     expect(screen.queryByText(/permissions granted/)).toBeNull();
   });
 
   it("falls back to generic setup copy when the summary total is zero", () => {
     renderChecklist({ granted: 0, total: 0 });
 
-    expect(screen.getByText("Permissions, agents, and CLI")).toBeDefined();
+    expect(screen.getByText("Agents, CLI, and workspace tour")).toBeDefined();
     expect(screen.queryByText(/permissions granted/)).toBeNull();
   });
 });

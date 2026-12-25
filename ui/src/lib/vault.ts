@@ -426,12 +426,23 @@ export function syncVaultNow(): Promise<{ ok: true }> {
   return ownerOp<{ ok: true }>("sync.now");
 }
 
+export type VaultMcpInstallDetectedResult = {
+  registrations: VaultMcpRegistration[];
+  installed: string[];
+  alreadyEnabled: string[];
+  failed: Array<{ agent: string; code: string; error: string }>;
+};
+
 export function getVaultMcpRegistrations(): Promise<VaultMcpRegistration[]> {
   return ownerOp<VaultMcpRegistration[]>("mcp.list");
 }
 
 export function setVaultMcpRegistration(agent: VaultMcpAgent, enabled: boolean): Promise<VaultMcpRegistration> {
   return ownerOp<VaultMcpRegistration>("mcp.set", { agent, enabled });
+}
+
+export function installDetectedVaultMcpRegistrations(): Promise<VaultMcpInstallDetectedResult> {
+  return ownerOp<VaultMcpInstallDetectedResult>("mcp.install_detected");
 }
 
 // ---------- Remote exec pins (task 20) ----------

@@ -398,7 +398,8 @@ describe("SettingsDialog", () => {
     expect(screen.getByLabelText(/Enable Notifications/i)).toBeInTheDocument();
     expect(screen.getByRole("slider")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Send Test Notification/i })).toBeInTheDocument();
-    expect(screen.getByText(/authorized/i)).toBeInTheDocument();
+    expect(screen.getByTestId("notification-permission-status")).toHaveAttribute("data-permission-state", "authorized");
+    expect(screen.getByText("Granted")).toBeInTheDocument();
   });
 
   it("toggles Enable Notifications and updates state and localStorage", async () => {

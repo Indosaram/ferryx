@@ -154,7 +154,10 @@ function getPermissionsFixture(platform: string): SystemPermissionsStatus {
 function grantAllVisible(status: SystemPermissionsStatus): SystemPermissionsStatus {
   const next: SystemPermissionsStatus = { ...status, allGranted: true };
   for (const key of visiblePermissionKeys(status)) {
-    next[key] = { ...status[key], status: "granted", granted: true, canRequest: false };
+    const item = status[key];
+    if (item) {
+      next[key] = { ...item, status: "granted", granted: true, canRequest: false };
+    }
   }
   return next;
 }

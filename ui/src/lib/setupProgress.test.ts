@@ -84,4 +84,14 @@ describe("buildSetupProgress", () => {
     expect(summary.nextItem).toBeNull();
     expect(summary.done).toBe(summary.total);
   });
+
+  it("omits unsupported cli (Windows) and supervisor when advancedFeatures is false", () => {
+    const items = buildSetupProgress({
+      ...empty,
+      cli: { ...cliNotInstalled, isSupported: false },
+      advancedFeatures: false,
+    });
+
+    expect(items.map((item) => item.id)).toEqual(["project", "agents", "phone", "account"]);
+  });
 });
