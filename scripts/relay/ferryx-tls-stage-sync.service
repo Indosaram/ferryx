@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh staged canonical TLS cache on warm standby (root-only 0700, atomic)
+ConditionPathExists=!@DATA_DIR@/standby.readonly
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/local/bin/ferryx-tls-stage-sync.sh @TLS_CACHE_DIR@ @DATA_DIR@ @STANDBY_SSH@ @TLS_STAGED_DIR@

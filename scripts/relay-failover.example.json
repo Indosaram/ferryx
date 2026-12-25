@@ -2,42 +2,45 @@
   "schemaVersion": 1,
   "publicHostname": "relay.ferryx.dev",
   "deploymentMode": "commercial",
-  "port": 8787,
+  "port": 443,
   "primary": {
-    "name": "omarchy",
-    "ssh": "omarchy",
-    "user": "indo",
-    "binary": "/home/indo/bin/ferryx-relay",
-    "dataDir": "/home/indo/.ferryx/account-data",
-    "relayDataDir": "/home/indo/.ferryx/relay",
+    "name": "relay-primary",
+    "provider": "hetzner",
+    "region": "eu-central",
+    "ssh": "<primary-ssh-host>",
+    "user": "ferryx",
+    "binary": "/usr/local/bin/ferryx-relay",
+    "dataDir": "/var/lib/ferryx/account-data",
+    "relayDataDir": "/var/lib/ferryx/relay",
+    "tlsCacheDir": "/var/lib/ferryx/relay-tls",
     "directHostname": "relay-1.ferryx.dev",
-    "originAddress": "8681ba66-7b83-4645-8b8a-c4f5e1449d88.cfargotunnel.com"
+    "ip": "198.51.100.10"
   },
   "standby": {
     "name": "relay-standby",
+    "provider": "vultr",
+    "region": "ewr",
     "ssh": null,
     "user": "ferryx",
     "binary": "/usr/local/bin/ferryx-relay",
     "dataDir": "/var/lib/ferryx/account-data",
     "relayDataDir": "/var/lib/ferryx/relay",
+    "tlsCacheDir": "/var/lib/ferryx/relay-tls",
     "directHostname": "relay-2.ferryx.dev",
-    "originAddress": null
+    "ip": null
   },
   "litestream": {
     "version": "0.3.13",
+    "provider": "backblaze",
+    "region": "us-west-004",
     "bucket": "ferryx-relay-litestream",
     "path": "account-store",
-    "endpoint": "https://<cloudflare-account-id>.r2.cloudflarestorage.com"
+    "endpoint": "https://s3.us-west-004.backblazeb2.com",
+    "retention": "168h"
   },
   "cloudflare": {
-    "mode": "load-balancer",
+    "mode": "dns",
     "zone": "ferryx.dev",
-    "monitorIntervalSeconds": 15
-  },
-  "drill": {
-    "probeHost": "maho-win",
-    "stopSeconds": 120,
-    "probeEverySeconds": 5,
-    "evidenceDir": ".omo/evidence/ferryx-adoption-objections-remediation/task-37"
+    "ttl": 60
   }
 }

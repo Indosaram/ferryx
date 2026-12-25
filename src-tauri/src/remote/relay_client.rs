@@ -12,19 +12,32 @@
 //! The control connection is expected to stay up for the lifetime of the
 //! daemon process; if it drops (relay restart, network blip, ...) the
 //! client reconnects automatically with exponential backoff.
+//!
+//! That relay can assign the machine to another relay node, its home. The client then holds a
+//! second control channel, to the node, which announces sessions only (see [`home_channel`]).
+//! The first one stays the directory channel for everything else.
 
+mod home_channel;
+mod home_route_file;
+
+use crate::account::relay_routes::{
+    check_origin_against_control, is_valid_node_id, validate_node_origin, CONTROL_NODE_ID,
+    MAX_SAFE_JS_INTEGER,
+};
 use crate::remote::auth::{
     canonical_auth_path, sign_control_challenge, AuthManager, MachineIdentity,
 };
 use crate::remote::protocol::{
     AccountGrantOfferDelivered, AccountGrantOfferDelivery, ControlAuth, ControlAuthResponse,
-    ControlChallenge, SupervisorBotAck, SupervisorBotRequest, SupervisorLeaseAck,
-    SupervisorLeaseRequest, WsBridgeOpen, WsBridgeReady, DAEMON_CAPABILITIES_HEADER,
-    DAEMON_WS_BRIDGE_CAPABILITIES, SUPERVISOR_LEASE_CAPABILITY, SUPERVISOR_LEASE_V2_CAPABILITY,
+    ControlChallenge, HomeRelay, HomeRelayFrame, HomeRelayState, HomeRoute, SupervisorBotAck,
+    SupervisorBotRequest, SupervisorLeaseAck, SupervisorLeaseRequest, WsBridgeOpen, WsBridgeReady,
+    DAEMON_CAPABILITIES_HEADER, DAEMON_WS_BRIDGE_CAPABILITIES, HOME_RELAY_CAPABILITY,
+    ROUTE_EPOCH_HEADER, SUPERVISOR_LEASE_CAPABILITY, SUPERVISOR_LEASE_V2_CAPABILITY,
     WS_BRIDGE_VERSION,
 };
 use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
@@ -86,9 +99,67 @@ where
 struct ControlAddressGone;
 
 /// The network changes a control session redials on.
+#[derive(Clone)]
 struct LocalRouteLink {
     changes: watch::Receiver<u64>,
     address_in_use: fn(std::net::IpAddr) -> bool,
+}
+
+impl LocalRouteLink {
+    /// Resolves once a network change left this machine without the address `ip`.
+    async fn address_gone(&mut self, ip: Option<std::net::IpAddr>) {
+        while self.changes.changed().await.is_ok() {
+            if ip.is_some_and(|ip| !(self.address_in_use)(ip)) {
+                return;
+            }
+        }
+        std::future::pending().await
+    }
+}
+
+fn control_ping_interval() -> tokio::time::Interval {
+    let mut interval = tokio::time::interval(CONTROL_PING_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    interval
+}
+
+/// Pings the relay, or fails a channel that was silent for [`CONTROL_IDLE_TIMEOUT`].
+async fn ping_control<S>(write: &mut S, last_inbound: tokio::time::Instant) -> anyhow::Result<()>
+where
+    S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    if last_inbound.elapsed() >= CONTROL_IDLE_TIMEOUT {
+        return Err(anyhow::anyhow!(
+            "relay control channel silent for {}s; treating it as dead",
+            last_inbound.elapsed().as_secs()
+        ));
+    }
+    send_control(write, Message::Ping(Vec::new().into()))
+        .await
+        .map_err(|err| err.context("relay control ping failed"))
+}
+
+async fn send_home_frame<S>(write: &mut S, frame: HomeRelayFrame) -> anyhow::Result<()>
+where
+    S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    let frame = serde_json::to_string(&frame)?;
+    send_control(write, Message::Text(frame.into()))
+        .await
+        .map_err(|error| error.context("relay home route report failed"))
+}
+
+/// The next home state to report; never resolves on a channel without `homeRelayV1`.
+async fn next_home_state(
+    reports: &mut Option<watch::Receiver<Option<(u64, HomeRelayState)>>>,
+) -> Option<(u64, HomeRelayState)> {
+    match reports {
+        Some(reports) => {
+            reports.changed().await.ok()?;
+            *reports.borrow_and_update()
+        }
+        None => std::future::pending().await,
+    }
 }
 
 pub struct AttachSessionRequest {
@@ -157,6 +228,78 @@ impl LeaseCalls {
             bot_rx: Arc::new(Mutex::new(bot_rx)),
         }
     }
+}
+
+/// Why a home relay from the canonical relay is not used.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum HomeRouteRefusal {
+    #[error("HOME_RELAY_UNSUPPORTED: this client does not follow a home relay")]
+    Unsupported,
+    #[error("HOME_RELAY_NODE_INVALID: {0:?}")]
+    Node(String),
+    #[error("HOME_RELAY_ORIGIN_INVALID: {0}")]
+    Origin(String),
+    #[error("HOME_RELAY_EPOCH_INVALID: {0}")]
+    Epoch(u64),
+    #[error("HOME_RELAY_EPOCH_STALE: {presented} is not above {current}")]
+    StaleEpoch { current: u64, presented: u64 },
+}
+
+/// Checks a published home before anything dials it, and returns it with a normalized origin.
+/// The origin is https, or http when both it and the canonical relay are loopback, and it is
+/// never the canonical relay itself.
+pub fn check_home_relay(
+    canonical_relay: &str,
+    home: &HomeRelay,
+) -> Result<HomeRelay, HomeRouteRefusal> {
+    if !(1..=MAX_SAFE_JS_INTEGER).contains(&home.route_epoch) {
+        return Err(HomeRouteRefusal::Epoch(home.route_epoch));
+    }
+    let canonical = live_relay_url(canonical_relay).into_owned();
+    let home_origin = validate_node_origin(&home.home_origin)
+        .and_then(|origin| {
+            check_origin_against_control(&origin, &[canonical.clone(), canonical])?;
+            Ok(origin)
+        })
+        .map_err(|error| HomeRouteRefusal::Origin(error.to_string()))?;
+    Ok(HomeRelay {
+        home_origin,
+        route_epoch: home.route_epoch,
+    })
+}
+
+/// Checks a route that the relay at `relay_url` assigned, and returns it with the origin to dial.
+/// `node-0` is always `relay_url` itself, whatever origin the route names.
+fn checked_home_route(
+    relay_url: &str,
+    mut route: HomeRoute,
+) -> Result<HomeRoute, HomeRouteRefusal> {
+    if !is_valid_node_id(&route.node_id) {
+        return Err(HomeRouteRefusal::Node(route.node_id));
+    }
+    if route.node_id == CONTROL_NODE_ID {
+        if !(1..=MAX_SAFE_JS_INTEGER).contains(&route.route_epoch) {
+            return Err(HomeRouteRefusal::Epoch(route.route_epoch));
+        }
+        route.origin = relay_url.to_owned();
+    } else {
+        let checked = HomeRelay {
+            home_origin: route.origin,
+            route_epoch: route.route_epoch,
+        };
+        route.origin = check_home_relay(relay_url, &checked)?.home_origin;
+    }
+    Ok(route)
+}
+
+/// The machine's home route, shared by every clone of one [`RelayClient`].
+#[derive(Clone)]
+struct HomeLink {
+    route: Arc<watch::Sender<Option<HomeRoute>>>,
+    /// The last reported state and the epoch it belongs to.
+    state: Arc<watch::Sender<Option<(u64, HomeRelayState)>>>,
+    /// Where accepted routes are kept across restarts, if anywhere.
+    file: Option<PathBuf>,
 }
 
 /// Publishes the live session's lease capability and resets it to `None` on every exit.
@@ -279,6 +422,14 @@ pub struct RelayControlHealth {
     pub relay_last_disconnect_at: Option<u64>,
     pub relay_last_error: Option<String>,
     pub relay_connected_since: Option<u64>,
+    /// The machine's home relay node and the epoch of that route; absent without a route.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_home_node: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_route_epoch: Option<u64>,
+    /// Whether the home serves this machine under that epoch; absent until that is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_home_state: Option<HomeRelayState>,
 }
 
 fn control_timestamp_ms() -> u64 {
@@ -299,8 +450,8 @@ pub struct RelayClient {
     /// Further relay origins tried in order when the current one refuses or drops the control
     /// channel (a warm standby reached directly, bypassing DNS failover). Empty by default.
     fallback_urls: Arc<Vec<String>>,
-    /// Index into `[relay_url, fallback_urls..]` of the endpoint in use. Data channels follow
-    /// the control channel, so both always reach the same relay process.
+    /// Index into `[relay_url, fallback_urls..]` of the directory channel's endpoint. The data half
+    /// of a session goes to the relay that announced it, which a home node may be instead.
     active_endpoint: Arc<std::sync::atomic::AtomicUsize>,
     /// This daemon's Machine Token, presented as a bearer credential on
     /// the control channel.
@@ -320,6 +471,8 @@ pub struct RelayClient {
     control_health: Arc<parking_lot::Mutex<RelayControlHealth>>,
     /// Supervisor lease request queue and the live session's lease capability.
     lease: LeaseCalls,
+    /// Set by [`Self::with_home_relay`]; without it the client never offers `homeRelayV1`.
+    home: Option<HomeLink>,
     /// Why the last control session ended or was refused (the relay's close reason, or the
     /// authentication rejection text). Cleared once a session is accepted again.
     last_close_reason: Arc<parking_lot::Mutex<Option<String>>>,
@@ -394,6 +547,7 @@ impl RelayClient {
             attach_rx: Arc::new(Mutex::new(attach_rx)),
             control_accepted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             lease: LeaseCalls::new(),
+            home: None,
             last_close_reason: Arc::new(parking_lot::Mutex::new(None)),
         }
     }
@@ -428,6 +582,65 @@ impl RelayClient {
     pub fn with_enrollment_token(mut self, token: impl Into<String>) -> Self {
         self.machine_token = token.into();
         self
+    }
+
+    /// Lets this client follow a home relay, starting from the route it `saved` earlier. It then
+    /// offers `homeRelayV1`, so control may assign its machine to a data node.
+    pub fn with_home_relay(mut self, saved: Option<HomeRoute>) -> Self {
+        self.home = Some(HomeLink {
+            route: Arc::new(watch::channel(saved).0),
+            state: Arc::new(watch::channel(None).0),
+            file: None,
+        });
+        self
+    }
+
+    /// The accepted home route; `None` without [`Self::with_home_relay`].
+    pub fn home_route(&self) -> Option<watch::Receiver<Option<HomeRoute>>> {
+        self.home.as_ref().map(|home| home.route.subscribe())
+    }
+
+    /// [`Self::with_home_relay`] with the accepted route kept in `dir`, so that a restart reaches
+    /// the home while the canonical relay is down. [`Self::run`] reads the file.
+    pub fn with_home_route_dir(self, dir: &std::path::Path) -> Self {
+        let mut client = self.with_home_relay(None);
+        if let Some(home) = &mut client.home {
+            home.file = Some(dir.join(home_route_file::FILE_NAME));
+        }
+        client
+    }
+
+    /// Takes a route from the canonical relay if it is valid and newer than the current one.
+    pub fn offer_home_route(&self, route: HomeRoute) -> Result<(), HomeRouteRefusal> {
+        let home = self.home.as_ref().ok_or(HomeRouteRefusal::Unsupported)?;
+        let route = checked_home_route(&self.relay_url, route)?;
+        let mut refusal = None;
+        home.route.send_if_modified(|current| {
+            let current_epoch = current.as_ref().map_or(0, |current| current.route_epoch);
+            if route.route_epoch <= current_epoch {
+                refusal = Some(HomeRouteRefusal::StaleEpoch {
+                    current: current_epoch,
+                    presented: route.route_epoch,
+                });
+                return false;
+            }
+            *current = Some(route);
+            true
+        });
+        refusal.map_or(Ok(()), Err)
+    }
+
+    /// Tells control whether the home serves this machine under `route_epoch`, now and after
+    /// every reconnect.
+    pub fn report_home_relay_state(&self, route_epoch: u64, state: HomeRelayState) {
+        if let Some(home) = &self.home {
+            let report = Some((route_epoch, state));
+            home.state.send_if_modified(|last| {
+                let changed = *last != report;
+                *last = report;
+                changed
+            });
+        }
     }
 
     /// Adds relay origins to fail over to when the primary refuses or drops the control
@@ -509,7 +722,19 @@ impl RelayClient {
     }
 
     pub fn control_health(&self) -> RelayControlHealth {
-        self.control_health.lock().clone()
+        let mut health = self.control_health.lock().clone();
+        if let Some(home) = &self.home {
+            if let Some(route) = home.route.borrow().clone() {
+                health.relay_home_state = home
+                    .state
+                    .borrow()
+                    .filter(|(route_epoch, _)| *route_epoch == route.route_epoch)
+                    .map(|(_, state)| state);
+                health.relay_home_node = Some(route.node_id);
+                health.relay_route_epoch = Some(route.route_epoch);
+            }
+        }
+        health
     }
 
     fn record_close_reason(&self, reason: Option<String>) {
@@ -526,6 +751,7 @@ impl RelayClient {
 
     /// Follows the lease capability of the live control session: `None` while disconnected,
     /// `Some(true)` once the relay advertised [`SUPERVISOR_LEASE_CAPABILITY`] in its challenge.
+    /// This is the directory channel alone: a home relay node decides no lease.
     pub fn subscribe_lease_capability(&self) -> watch::Receiver<Option<bool>> {
         self.lease.capability.subscribe()
     }
@@ -608,14 +834,7 @@ impl RelayClient {
     async fn connect_control_with_capabilities(
         &self,
     ) -> anyhow::Result<(ControlSocket, Option<std::net::IpAddr>, Vec<String>)> {
-        match tokio::time::timeout(CONTROL_CONNECT_TIMEOUT, self.connect_control_unbounded()).await
-        {
-            Ok(result) => result,
-            Err(_) => Err(anyhow::anyhow!(
-                "relay control connect timed out after {}s",
-                CONTROL_CONNECT_TIMEOUT.as_secs()
-            )),
-        }
+        within_connect_timeout(self.connect_control_unbounded()).await
     }
 
     /// Computes the per-install device key when this client is connecting to the relay for an
@@ -670,42 +889,10 @@ impl RelayClient {
             crate::remote::tcp_keepalive::connect_relay_websocket(request, None).await?;
         let mut capabilities = Vec::new();
         if let Some(identity) = &self.identity {
-            capabilities = tokio::time::timeout(REGISTER_ACK_TIMEOUT, async {
-                let challenge: ControlChallenge = read_control_json(&mut socket).await?;
-                let auth = ControlAuth {
-                    enrollment_token: (!self.machine_token.is_empty())
-                        .then(|| self.machine_token.clone()),
-                    machine_id: identity.machine_id.clone(),
-                    display_name: identity.display_name.clone(),
-                    public_key: identity.public_key.clone(),
-                    // Sign the audience this relay announced, so the signature is
-                    // only usable against that relay. A relay that omits the field
-                    // predates it and still expects the legacy constant.
-                    signature: sign_control_challenge(
-                        identity,
-                        challenge
-                            .audience
-                            .as_deref()
-                            .unwrap_or(crate::remote::relay_server::LEGACY_CONTROL_AUDIENCE),
-                        &challenge.nonce,
-                        challenge.timestamp,
-                    )
-                    .map_err(anyhow::Error::msg)?,
-                    timestamp: challenge.timestamp,
-                    device_key,
-                };
-                socket
-                    .send(Message::Text(serde_json::to_string(&auth)?.into()))
-                    .await?;
-                let response: ControlAuthResponse = read_control_json(&mut socket).await?;
-                anyhow::ensure!(
-                    response.success,
-                    "Relay authentication rejected: {}",
-                    response.error.unwrap_or_default()
-                );
-                Ok::<_, anyhow::Error>(challenge.capabilities)
-            })
-            .await??;
+            let enrollment_token =
+                (!self.machine_token.is_empty()).then(|| self.machine_token.clone());
+            capabilities =
+                answer_challenge(&mut socket, identity, None, enrollment_token, device_key).await?;
         }
         Ok((socket, local_ip, capabilities))
     }
@@ -716,7 +903,18 @@ impl RelayClient {
         &self,
         ws_bridge: bool,
     ) -> anyhow::Result<tokio_tungstenite::tungstenite::handshake::client::Request> {
-        let mut request = self.control_url()?.into_client_request()?;
+        // Only a key-authenticated client learns from the challenge what the relay offers.
+        let home_relay = self.home.is_some() && self.identity.is_some();
+        self.upgrade_request(self.control_url()?, ws_bridge, home_relay)
+    }
+
+    fn upgrade_request(
+        &self,
+        control_url: String,
+        ws_bridge: bool,
+        home_relay: bool,
+    ) -> anyhow::Result<tokio_tungstenite::tungstenite::handshake::client::Request> {
+        let mut request = control_url.into_client_request()?;
         if self.identity.is_none() {
             request.headers_mut().insert(
                 AUTHORIZATION,
@@ -729,13 +927,17 @@ impl RelayClient {
                 request.headers_mut().insert("x-ferryx-machine-id", val);
             }
         }
+        let mut capabilities = Vec::new();
         if ws_bridge {
-            request.headers_mut().insert(
-                DAEMON_CAPABILITIES_HEADER,
-                tokio_tungstenite::tungstenite::http::HeaderValue::from_static(
-                    DAEMON_WS_BRIDGE_CAPABILITIES,
-                ),
-            );
+            capabilities.push(DAEMON_WS_BRIDGE_CAPABILITIES);
+        }
+        if home_relay {
+            capabilities.push(HOME_RELAY_CAPABILITY);
+        }
+        if !capabilities.is_empty() {
+            request
+                .headers_mut()
+                .insert(DAEMON_CAPABILITIES_HEADER, capabilities.join(", ").parse()?);
         }
         Ok(request)
     }
@@ -743,24 +945,19 @@ impl RelayClient {
     /// A URL that fails relay validation is never dialed: falling back to the raw string
     /// would reach a plaintext relay the security policy just refused.
     fn control_url(&self) -> Result<String, RelayUrlSecurityError> {
-        Ok(format!(
-            "{}/tunnel/control",
-            to_ws_base(self.active_relay_url())?
-        ))
+        control_url_at(self.active_relay_url())
     }
 
     fn data_url(&self, session_id: &str) -> Result<String, RelayUrlSecurityError> {
-        Ok(format!(
-            "{}/tunnel/data/{}",
-            to_ws_base(self.active_relay_url())?,
-            session_id
-        ))
+        data_url_at(self.active_relay_url(), session_id)
     }
 
     /// Runs the reverse tunnel client forever: connects the control
     /// channel, handles incoming session notifications until the
     /// connection drops, then reconnects with exponential backoff and
     /// repeats. Intended to be spawned onto a dedicated task.
+    ///
+    /// A client that follows a home relay keeps that node's channel beside it.
     pub async fn run(&self) {
         self.run_with_local_route(LocalRouteLink {
             changes: crate::paired_host::local_route::subscribe(),
@@ -769,7 +966,20 @@ impl RelayClient {
         .await;
     }
 
-    async fn run_with_local_route(&self, mut local_route: LocalRouteLink) {
+    async fn run_with_local_route(&self, local_route: LocalRouteLink) {
+        match (&self.home, &self.identity) {
+            (Some(home), Some(identity)) => {
+                self.restore_home_route(home).await;
+                tokio::join!(
+                    self.run_directory_channel(local_route.clone()),
+                    home_channel::follow(self, home, identity, local_route)
+                );
+            }
+            _ => self.run_directory_channel(local_route).await,
+        }
+    }
+
+    async fn run_directory_channel(&self, mut local_route: LocalRouteLink) {
         let mut backoff = INITIAL_BACKOFF;
         let mut first_attempt = true;
         // Data channels outlive the control session that announced them: each has its own relay
@@ -918,6 +1128,27 @@ impl RelayClient {
         result
     }
 
+    fn receive_home_frame(&self, offered: bool, frame: Result<HomeRelayFrame, serde_json::Error>) {
+        let refused = match frame {
+            Ok(HomeRelayFrame::Announce(route)) if offered => {
+                match self.offer_home_route(route.clone()) {
+                    Ok(()) => {
+                        tracing::info!(
+                            node_id = %route.node_id,
+                            route_epoch = route.route_epoch,
+                            "home relay route accepted"
+                        );
+                        return;
+                    }
+                    Err(refusal) => refusal.to_string(),
+                }
+            }
+            Ok(_) => "unexpected frame on this channel".to_string(),
+            Err(error) => error.to_string(),
+        };
+        tracing::warn!("ignored a home relay announcement: {refused}");
+    }
+
     /// Services an authenticated control socket until it closes or errors.
     /// `capabilities` are the ones the relay advertised in its challenge; the data channels it
     /// announces are spawned onto `sessions`, which the caller keeps across reconnects.
@@ -949,21 +1180,8 @@ impl RelayClient {
             .is_some();
         let _admitted =
             ControlChannelAdmission::admit(&self.control_accepted, &self.control_health);
-        if let (Some(tx), Some(ip)) = (active_local_ip, control_local_ip) {
-            if !ip.is_loopback() {
-                tx.send_if_modified(|current| match current.1 {
-                    Some(old) if old != ip => {
-                        current.0 = current.0.wrapping_add(1);
-                        current.1 = Some(ip);
-                        true
-                    }
-                    None => {
-                        current.1 = Some(ip);
-                        true
-                    }
-                    Some(_) => false,
-                });
-            }
+        if let Some(active) = active_local_ip {
+            publish_local_ip(active, control_local_ip);
         }
         // The control link came back after a drop: the network most likely changed (sleep, Wi-Fi
         // switch, VPN). Direct hole punches that kept failing may work now, so their backoff is
@@ -997,22 +1215,31 @@ impl RelayClient {
         let mut pending_lease: Option<SupervisorLeaseCall> = None;
         tracing::info!("relay control channel connected");
         let (mut write, mut read) = socket.split();
-        let mut ping_interval = tokio::time::interval(CONTROL_PING_INTERVAL);
-        ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut ping_interval = control_ping_interval();
         let mut last_inbound = tokio::time::Instant::now();
+        let home = self.home.as_ref().filter(|_| {
+            capabilities
+                .iter()
+                .any(|item| item == HOME_RELAY_CAPABILITY)
+        });
+        let mut home_state = home.map(|home| home.state.subscribe());
+        if let Some(home) = home {
+            let route = home.route.borrow().clone();
+            send_home_frame(&mut write, HomeRelayFrame::SavedRoute { route }).await?;
+        }
+        if let Some(reported) = home_state.as_mut() {
+            reported.mark_changed();
+        }
 
         loop {
             let message = tokio::select! {
+                Some(reported) = next_home_state(&mut home_state) => {
+                    let (route_epoch, state) = reported;
+                    send_home_frame(&mut write, HomeRelayFrame::State { route_epoch, state }).await?;
+                    continue;
+                }
                 _ = ping_interval.tick() => {
-                    if last_inbound.elapsed() >= CONTROL_IDLE_TIMEOUT {
-                        return Err(anyhow::anyhow!(
-                            "relay control channel silent for {}s; treating it as dead",
-                            last_inbound.elapsed().as_secs()
-                        ));
-                    }
-                    if let Err(err) = send_control(&mut write, Message::Ping(Vec::new().into())).await {
-                        return Err(err.context("relay control ping failed"));
-                    }
+                    ping_control(&mut write, last_inbound).await?;
                     continue;
                 }
                 request = attachments.recv(), if pending_attach.is_none() => {
@@ -1063,29 +1290,24 @@ impl RelayClient {
                     pending_attach = None;
                     continue;
                 }
-                Ok(()) = async { local_route.as_mut().unwrap().changes.changed().await }, if local_route.is_some() => {
-                    let gone = local_route
-                        .as_ref()
-                        .zip(control_local_ip)
-                        .is_some_and(|(link, ip)| !(link.address_in_use)(ip));
-                    if gone {
-                        return Err(ControlAddressGone.into());
-                    }
-                    continue;
+                () = async { local_route.as_mut().unwrap().address_gone(control_local_ip).await }, if local_route.is_some() => {
+                    return Err(ControlAddressGone.into());
                 }
                 message = read.next() => {
                     last_inbound = tokio::time::Instant::now();
                     message
                 }
-                result = sessions.join_next(), if !sessions.is_empty() => {
-                    if let Some(Err(err)) = result {
-                        tracing::warn!("relay data channel task failed: {err}");
-                    }
+                Some(ended) = sessions.join_next(), if !sessions.is_empty() => {
+                    log_failed_session(ended);
                     continue;
                 }
             };
             match message {
                 Some(Ok(Message::Text(text))) => {
+                    if let Some(frame) = HomeRelayFrame::parse(&text) {
+                        self.receive_home_frame(home.is_some(), frame);
+                        continue;
+                    }
                     if let Some(ack) = parse_supervisor_lease_ack(&text) {
                         if pending_lease
                             .as_ref()
@@ -1153,11 +1375,7 @@ impl RelayClient {
                         continue;
                     }
                     match serde_json::from_str::<SessionRequest>(&text) {
-                        Ok(SessionRequest {
-                            session_id,
-                            opaque,
-                            ws_bridge,
-                        }) => {
+                        Ok(request) => {
                             // The notice carries no request id, so an opaque notice for a
                             // browser attach can arrive while a local allocation is pending
                             // and be reported to that caller. The notice still means "open
@@ -1165,39 +1383,18 @@ impl RelayClient {
                             // the id finds the daemon's half waiting, and no session is
                             // swallowed. Exact correlation needs a request id echoed by the
                             // relay (AllocateSession -> IncomingSessionNotice).
-                            if opaque {
-                                if let Some(request) = pending_attach.take() {
-                                    if request.ack.send(Ok(session_id.clone())).is_err() {
+                            if request.opaque {
+                                if let Some(attach) = pending_attach.take() {
+                                    if attach.ack.send(Ok(request.session_id.clone())).is_err() {
                                         tracing::debug!(
                                             "opaque session allocated after its caller gave up"
                                         );
                                     }
                                 }
                             }
-                            let client = self.clone();
-                            let ip_rx = active_local_ip.map(|tx| {
-                                let rx = tx.subscribe();
-                                let spawn_epoch = rx.borrow().0;
-                                (spawn_epoch, rx)
-                            });
-                            sessions.spawn(async move {
-                                match client
-                                    .handle_session_with_ip_watch(
-                                        &session_id,
-                                        opaque,
-                                        ws_bridge,
-                                        ip_rx,
-                                    )
-                                    .await
-                                {
-                                    Ok(()) => tracing::debug!(
-                                        "relay data channel for session {session_id} ended"
-                                    ),
-                                    Err(err) => tracing::warn!(
-                                        "relay data channel for session {session_id} failed: {err}"
-                                    ),
-                                }
-                            });
+                            let url = self.data_url(&request.session_id);
+                            let ip_watch = active_local_ip.map(watch::Sender::subscribe);
+                            self.open_session(sessions, url, request, ip_watch);
                         }
                         Err(err) => {
                             tracing::warn!(
@@ -1210,10 +1407,7 @@ impl RelayClient {
                     send_control(&mut write, Message::Pong(payload)).await?;
                 }
                 Some(Ok(Message::Close(frame))) => {
-                    let reason = frame
-                        .map(|frame| frame.reason.to_string())
-                        .filter(|reason| !reason.is_empty())
-                        .unwrap_or_else(|| "relay closed the control channel".into());
+                    let reason = close_reason(frame);
                     tracing::info!("relay closed the control channel: {reason}");
                     self.record_close_reason(Some(reason));
                     break;
@@ -1233,18 +1427,62 @@ impl RelayClient {
         Ok(())
     }
 
-    /// Opens a data channel for `session_id` against the relay and proxies
+    /// Serves an announced session in its own task. `url` is its data half at the relay that
+    /// announced it: no other relay knows the session, wherever later ones go. `active_local_ip`
+    /// is the address of the control channels to that same relay.
+    fn open_session(
+        &self,
+        sessions: &mut tokio::task::JoinSet<()>,
+        url: Result<String, RelayUrlSecurityError>,
+        request: SessionRequest,
+        active_local_ip: Option<watch::Receiver<ActiveLocalIp>>,
+    ) {
+        let client = self.clone();
+        let ip_watch = active_local_ip.map(|mut active| {
+            let spawn_epoch = active.borrow_and_update().0;
+            (spawn_epoch, active)
+        });
+        sessions.spawn(async move {
+            let SessionRequest {
+                session_id,
+                opaque,
+                ws_bridge,
+            } = request;
+            let served = match url {
+                Ok(url) => {
+                    client
+                        .handle_session_with_ip_watch(
+                            &url,
+                            &session_id,
+                            opaque,
+                            ws_bridge,
+                            ip_watch,
+                        )
+                        .await
+                }
+                Err(err) => Err(err.into()),
+            };
+            match served {
+                Ok(()) => tracing::debug!("relay data channel for session {session_id} ended"),
+                Err(err) => {
+                    tracing::warn!("relay data channel for session {session_id} failed: {err}")
+                }
+            }
+        });
+    }
+
+    /// Opens a data channel for `session_id` at `url` and proxies
     /// frames bidirectionally between it and the local loopback gateway
     /// until either side disconnects. A plaintext `ws_bridge` session bridges WebSocket
     /// messages to a gateway WebSocket instead of bytes to a gateway TCP connection.
     async fn handle_session_with_ip_watch(
         &self,
+        url: &str,
         session_id: &str,
         opaque: bool,
         ws_bridge: bool,
         active_local_ip: Option<(u64, watch::Receiver<ActiveLocalIp>)>,
     ) -> anyhow::Result<()> {
-        let url = self.data_url(session_id)?;
         // Nagle off + TCP keepalive on the WAN leg too: terminal echoes must not wait on delayed
         // ACKs and half-open sockets bound to an old local IP must not linger for hours.
         let (ws, _response, session_local_ip) = tokio::time::timeout(
@@ -1363,6 +1601,95 @@ impl RelayClient {
         gateway.set_nodelay(true)?;
         Ok(gateway)
     }
+}
+
+fn control_url_at(relay_url: &str) -> Result<String, RelayUrlSecurityError> {
+    Ok(format!("{}/tunnel/control", to_ws_base(relay_url)?))
+}
+
+fn data_url_at(relay_url: &str, session_id: &str) -> Result<String, RelayUrlSecurityError> {
+    Ok(format!(
+        "{}/tunnel/data/{session_id}",
+        to_ws_base(relay_url)?
+    ))
+}
+
+fn close_reason(frame: Option<tokio_tungstenite::tungstenite::protocol::CloseFrame>) -> String {
+    frame
+        .map(|frame| frame.reason.to_string())
+        .filter(|reason| !reason.is_empty())
+        .unwrap_or_else(|| "relay closed the control channel".into())
+}
+
+fn log_failed_session(ended: Result<(), tokio::task::JoinError>) {
+    if let Err(err) = ended {
+        tracing::warn!("relay data channel task failed: {err}");
+    }
+}
+
+async fn within_connect_timeout<T>(
+    connect: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    match tokio::time::timeout(CONTROL_CONNECT_TIMEOUT, connect).await {
+        Ok(result) => result,
+        Err(_) => Err(anyhow::anyhow!(
+            "relay control connect timed out after {}s",
+            CONTROL_CONNECT_TIMEOUT.as_secs()
+        )),
+    }
+}
+
+/// Signs the relay's control challenge and returns the capabilities it advertised once it
+/// admitted this machine. A relay whose audience is not the `expected` one gets no signature.
+async fn answer_challenge(
+    socket: &mut ControlSocket,
+    identity: &MachineIdentity,
+    expected: Option<&str>,
+    enrollment_token: Option<String>,
+    device_key: Option<String>,
+) -> anyhow::Result<Vec<String>> {
+    tokio::time::timeout(REGISTER_ACK_TIMEOUT, async {
+        let challenge: ControlChallenge = read_control_json(socket).await?;
+        if let Some(expected) = expected {
+            anyhow::ensure!(
+                challenge.audience.as_deref() == Some(expected),
+                "HOME_RELAY_AUDIENCE_MISMATCH: expected {expected:?}, the node announced {:?}",
+                challenge.audience
+            );
+        }
+        let auth = ControlAuth {
+            enrollment_token,
+            machine_id: identity.machine_id.clone(),
+            display_name: identity.display_name.clone(),
+            public_key: identity.public_key.clone(),
+            // Sign the audience this relay announced, so the signature is
+            // only usable against that relay. A relay that omits the field
+            // predates it and still expects the legacy constant.
+            signature: sign_control_challenge(
+                identity,
+                challenge
+                    .audience
+                    .as_deref()
+                    .unwrap_or(crate::remote::relay_server::LEGACY_CONTROL_AUDIENCE),
+                &challenge.nonce,
+                challenge.timestamp,
+            )
+            .map_err(anyhow::Error::msg)?,
+            timestamp: challenge.timestamp,
+            device_key,
+        };
+        socket
+            .send(Message::Text(serde_json::to_string(&auth)?.into()))
+            .await?;
+        let response: ControlAuthResponse = read_control_json(socket).await?;
+        anyhow::ensure!(
+            response.success,
+            "Relay authentication rejected: {}",
+            response.error.unwrap_or_default()
+        );
+        Ok::<_, anyhow::Error>(challenge.capabilities)
+    })
+    .await?
 }
 
 async fn read_control_json<T: serde::de::DeserializeOwned>(
@@ -1562,6 +1889,25 @@ pub fn live_relay_url(url: &str) -> std::borrow::Cow<'_, str> {
 /// letting data channels detect `A -> B -> A` flaps without false-evicting dual-stack or IPv6
 /// privacy-rotated sockets that were dialed on a healthy unchanged network.
 type ActiveLocalIp = (u64, Option<std::net::IpAddr>);
+
+/// Records the address the control channel to one relay was admitted from.
+fn publish_local_ip(active: &watch::Sender<ActiveLocalIp>, ip: Option<std::net::IpAddr>) {
+    let Some(ip) = ip.filter(|ip| !ip.is_loopback()) else {
+        return;
+    };
+    active.send_if_modified(|current| match current.1 {
+        Some(old) if old != ip => {
+            current.0 = current.0.wrapping_add(1);
+            current.1 = Some(ip);
+            true
+        }
+        None => {
+            current.1 = Some(ip);
+            true
+        }
+        Some(_) => false,
+    });
+}
 
 /// Resolves with the new local IP once the control channel reconnects on a different non-loopback
 /// address after this session started dialing, proving this data channel's socket is bound to a
@@ -2040,6 +2386,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod home_relay_client;
+    mod home_relay_client_moves;
+    mod home_relay_contract;
 
     #[test]
     fn control_health_survives_reconnection_and_is_shared_across_clones() {

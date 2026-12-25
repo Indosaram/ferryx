@@ -12,8 +12,10 @@
 
 use super::client::ClientError;
 use super::direct_metrics::{DirectFailureReason, DirectSide, GLOBAL_DIRECT_METRICS};
+use super::home_route::DialedVia;
 use super::path_select::AttachPath;
 use super::resume_link::{self, OpenError, Redial};
+use crate::remote::protocol::HomeRelay;
 use crate::remote::relay_mux::{
     MuxHandshakeError, RelayMuxClient, RelayMuxStream, ResumeDenial, ResumeReply,
     RELAY_MUX_PING_INTERVAL, RELAY_MUX_SILENCE_LIMIT,
@@ -107,15 +109,30 @@ pub struct MuxKey {
 #[derive(Clone)]
 pub struct MuxEntry {
     pub client: Arc<RelayMuxClient>,
-    /// The route the mux was dialed over; see [`Self::current_path`].
+    /// The route the mux was dialed over; see [`Self::current_via`].
     pub path: AttachPath,
+    /// The home node a `Relay` tunnel was dialed on; `None` for the canonical relay.
+    pub home: Option<HomeRelay>,
     pub direct_epoch: Option<u64>,
 }
 
 impl MuxEntry {
-    /// The route carrying the mux now: a resumable one moves between routes.
+    /// How the session carrying the mux now was dialed: a resumable one moves between routes.
+    fn current_via(&self) -> DialedVia {
+        self.client.attached_via().unwrap_or_else(|| DialedVia {
+            path: self.path,
+            home: self.home.clone(),
+            direct_epoch: self.direct_epoch,
+        })
+    }
+
     pub fn current_path(&self) -> AttachPath {
-        self.client.attached_path().unwrap_or(self.path)
+        self.current_via().path
+    }
+
+    /// Whether a relay tunnel still ends at the origin and epoch its host is dialed on now.
+    fn is_current(&self, host_id: &str) -> bool {
+        self.current_via().is_current(host_id)
     }
 }
 
@@ -351,6 +368,7 @@ impl PromotePermit {
                             entry: MuxEntry {
                                 client,
                                 path,
+                                home: None,
                                 direct_epoch,
                             },
                             id: new_id,
@@ -742,9 +760,7 @@ fn evict_dead_slot_in(
     removed.map(|entry| {
         entry.client.mark_dead();
         // A stream that moved off the direct route says nothing about that route.
-        entry
-            .direct_epoch
-            .filter(|_| entry.current_path() == AttachPath::Direct)
+        entry.current_via().direct_epoch
     })
 }
 
@@ -926,7 +942,7 @@ pub async fn open_channel_with<F, Fut>(
 where
     F: FnOnce() -> Fut,
     Fut: Future<
-        Output = Result<(Arc<RelayMuxClient>, AttachPath), Result<MuxHandshakeError, ClientError>>,
+        Output = Result<(Arc<RelayMuxClient>, DialedVia), Result<MuxHandshakeError, ClientError>>,
     >,
 {
     open_channel_in(&GLOBAL_RELAY_MUXES, key, mux_enabled(), dial).await
@@ -944,13 +960,13 @@ where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<
             Output = Result<
-                (Arc<RelayMuxClient>, AttachPath, Option<u64>),
+                (Arc<RelayMuxClient>, DialedVia),
                 Result<MuxHandshakeError, ClientError>,
             >,
         > + Send
         + 'static,
 {
-    open_channel_detached_in_epoch(RegistryRef::Global(lane), key, mux_enabled(), None, dial).await
+    open_channel_detached_in(RegistryRef::Global(lane), key, mux_enabled(), None, dial).await
 }
 
 /// Lets go of `key`'s mux once it has had no channel for [`BULK_IDLE_LIMIT`], which closes its
@@ -989,8 +1005,22 @@ enum OpenAction {
 }
 
 fn prepare_open_action(reg: &mut Registry, key: &MuxKey, now: Instant) -> OpenAction {
+    let replaced = &mut reg.replaced;
     reg.live.retain(|k, slot| {
-        k.host_id != key.host_id || (k.generation == key.generation && slot.entry.client.is_live())
+        if k.host_id != key.host_id {
+            return true;
+        }
+        if k.generation != key.generation || !slot.entry.client.is_live() {
+            return false;
+        }
+        let current = slot.entry.is_current(&k.host_id);
+        if !current {
+            // Streams that are open on a tunnel to a former home keep it until they end, but an
+            // eviction of the host still has to reach them.
+            replaced.retain(|(_, mux)| mux.strong_count() > 0);
+            replaced.push((k.clone(), Arc::downgrade(&slot.entry.client)));
+        }
+        current
     });
     if !reg.promote.is_empty() {
         let live = &reg.live;
@@ -1054,7 +1084,7 @@ fn prepare_open_action(reg: &mut Registry, key: &MuxKey, now: Instant) -> OpenAc
     }
 }
 
-async fn open_channel_detached_in_epoch<F, Fut>(
+async fn open_channel_detached_in<F, Fut>(
     registry: RegistryRef,
     key: MuxKey,
     enabled: bool,
@@ -1065,7 +1095,7 @@ where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<
             Output = Result<
-                (Arc<RelayMuxClient>, AttachPath, Option<u64>),
+                (Arc<RelayMuxClient>, DialedVia),
                 Result<MuxHandshakeError, ClientError>,
             >,
         > + Send
@@ -1121,7 +1151,7 @@ async fn open_channel_in<F, Fut>(
 where
     F: FnOnce() -> Fut,
     Fut: Future<
-        Output = Result<(Arc<RelayMuxClient>, AttachPath), Result<MuxHandshakeError, ClientError>>,
+        Output = Result<(Arc<RelayMuxClient>, DialedVia), Result<MuxHandshakeError, ClientError>>,
     >,
 {
     open_channel_in_inner(registry, key, enabled, None, dial).await
@@ -1138,7 +1168,7 @@ async fn open_channel_in_at<F, Fut>(
 where
     F: FnOnce() -> Fut,
     Fut: Future<
-        Output = Result<(Arc<RelayMuxClient>, AttachPath), Result<MuxHandshakeError, ClientError>>,
+        Output = Result<(Arc<RelayMuxClient>, DialedVia), Result<MuxHandshakeError, ClientError>>,
     >,
 {
     open_channel_in_inner(registry, key, enabled, Some(now), dial).await
@@ -1154,29 +1184,7 @@ async fn open_channel_in_inner<F, Fut>(
 where
     F: FnOnce() -> Fut,
     Fut: Future<
-        Output = Result<(Arc<RelayMuxClient>, AttachPath), Result<MuxHandshakeError, ClientError>>,
-    >,
-{
-    open_channel_in_inner_epoch(registry, key, enabled, now_override, || async move {
-        dial().await.map(|(client, path)| (client, path, None))
-    })
-    .await
-}
-
-async fn open_channel_in_inner_epoch<F, Fut>(
-    registry: &Mutex<Registry>,
-    key: MuxKey,
-    enabled: bool,
-    now_override: Option<Instant>,
-    dial: F,
-) -> Result<OpenChannelOutcome, ClientError>
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<
-        Output = Result<
-            (Arc<RelayMuxClient>, AttachPath, Option<u64>),
-            Result<MuxHandshakeError, ClientError>,
-        >,
+        Output = Result<(Arc<RelayMuxClient>, DialedVia), Result<MuxHandshakeError, ClientError>>,
     >,
 {
     if !enabled {
@@ -1251,17 +1259,15 @@ fn settle_dial_outcome(
     reg: &mut Registry,
     key: &MuxKey,
     settled_at: Instant,
-    result: Result<
-        (Arc<RelayMuxClient>, AttachPath, Option<u64>),
-        Result<MuxHandshakeError, ClientError>,
-    >,
+    result: Result<(Arc<RelayMuxClient>, DialedVia), Result<MuxHandshakeError, ClientError>>,
 ) -> DialOutcome {
     match result {
-        Ok((client, path, direct_epoch)) => {
+        Ok((client, via)) => {
             let entry = MuxEntry {
                 client,
-                path,
-                direct_epoch,
+                path: via.path,
+                home: via.home,
+                direct_epoch: via.direct_epoch,
             };
             let slot_id = reg.alloc_slot_id();
             reg.live.insert(
@@ -1273,7 +1279,7 @@ fn settle_dial_outcome(
             );
             reg.dialing.remove(key);
             reg.promoting.remove(key);
-            if path == AttachPath::Relay {
+            if entry.path == AttachPath::Relay {
                 reg.promote.insert(
                     key.clone(),
                     PromoteState {
@@ -1335,10 +1341,7 @@ async fn run_dial<F, Fut>(
 where
     F: FnOnce() -> Fut,
     Fut: Future<
-        Output = Result<
-            (Arc<RelayMuxClient>, AttachPath, Option<u64>),
-            Result<MuxHandshakeError, ClientError>,
-        >,
+        Output = Result<(Arc<RelayMuxClient>, DialedVia), Result<MuxHandshakeError, ClientError>>,
     >,
 {
     let mut cleanup = DialCleanup {
@@ -1368,10 +1371,7 @@ async fn run_dial_owned<F, Fut>(
 where
     F: FnOnce() -> Fut,
     Fut: Future<
-        Output = Result<
-            (Arc<RelayMuxClient>, AttachPath, Option<u64>),
-            Result<MuxHandshakeError, ClientError>,
-        >,
+        Output = Result<(Arc<RelayMuxClient>, DialedVia), Result<MuxHandshakeError, ClientError>>,
     >,
 {
     let mut cleanup = DialCleanupOwned {
@@ -1447,15 +1447,20 @@ pub(crate) async fn dial_mux<D: Redial>(
     dialer: Arc<D>,
     resume: bool,
     deadline: tokio::time::Instant,
-) -> Result<(Arc<RelayMuxClient>, AttachPath), Result<MuxHandshakeError, ClientError>> {
-    let (mut secure, mut path) = dialer.establish(deadline).await.map_err(Err)?;
+) -> Result<(Arc<RelayMuxClient>, DialedVia), Result<MuxHandshakeError, ClientError>> {
+    let (mut secure, mut via) = dialer.establish(deadline).await.map_err(Err)?;
     if resume && !resume_skipped(key) {
-        let open = resume_link::open(secure, path, Arc::clone(&dialer), key.host_id.clone());
+        let open = resume_link::open(
+            secure,
+            via.clone(),
+            Arc::clone(&dialer),
+            key.host_id.clone(),
+        );
         let opened = tokio::time::timeout_at(deadline, open)
             .await
             .map_err(|_| Err(ClientError::local("TIMEOUT")))?;
         match opened {
-            Ok(mux) => return Ok((mux, path)),
+            Ok(mux) => return Ok((mux, via)),
             Err(OpenError::Transport(error)) => {
                 return Err(Ok(MuxHandshakeError::Transport(error)))
             }
@@ -1469,7 +1474,7 @@ pub(crate) async fn dial_mux<D: Redial>(
                 if reply != ResumeReply::Denied(ResumeDenial::Limit) {
                     skip_resume(key);
                 }
-                (secure, path) = dialer.establish(deadline).await.map_err(Err)?;
+                (secure, via) = dialer.establish(deadline).await.map_err(Err)?;
             }
         }
     }
@@ -1477,7 +1482,7 @@ pub(crate) async fn dial_mux<D: Redial>(
         .await
         .map_err(|_| Err(ClientError::local("TIMEOUT")))?
         .map_err(Ok)?;
-    Ok((mux, path))
+    Ok((mux, via))
 }
 
 #[cfg(test)]

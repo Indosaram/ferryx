@@ -24,7 +24,7 @@
 //! [`RELAY_MUX_SEGMENT`] (32 KiB, well under `MAX_ATTACH_FRAME = 65519`) and served round-robin
 //! across active channels so one busy terminal cannot stall another pane's input or HTTP RPC.
 
-use crate::paired_host::path_select::AttachPath;
+use crate::paired_host::home_route::DialedVia;
 use crate::remote::attach_crypto::{
     read_frame_or_end, write_frame, AttachError, SecureStream, MAX_ATTACH_FRAME,
 };
@@ -926,7 +926,7 @@ pub struct RelayMuxClient {
 /// What an FXMUX2 client has beyond FXMUX1: the stream it runs on and the route carrying it.
 struct ResumableStream {
     pipe: ResumePipe,
-    path: Mutex<AttachPath>,
+    via: Mutex<DialedVia>,
     /// Asks whoever keeps the stream attached to move it to another session.
     replace: Arc<Notify>,
 }
@@ -975,13 +975,13 @@ impl RelayMuxClient {
         Ok(client)
     }
 
-    /// An FXMUX2 client on a stream that already has its first attachment, over `path`. It runs
+    /// An FXMUX2 client on a stream that already has its first attachment, dialed `via`. It runs
     /// no silence or reprobe rule: whoever keeps the stream attached decides about its path.
-    pub(crate) fn over_stream(pipe: ResumePipe, io: ResumeIo, path: AttachPath) -> Arc<Self> {
+    pub(crate) fn over_stream(pipe: ResumePipe, io: ResumeIo, via: DialedVia) -> Arc<Self> {
         let (stream_rx, stream_tx) = tokio::io::split(io);
         let resumable = ResumableStream {
             pipe,
-            path: Mutex::new(path),
+            via: Mutex::new(via),
             replace: Arc::new(Notify::new()),
         };
         Self::start(stream_rx, stream_tx, MuxCipher::Stream, Some(resumable))
@@ -1065,16 +1065,16 @@ impl RelayMuxClient {
         }
     }
 
-    /// The route of the latest attachment; `None` for FXMUX1.
-    pub(crate) fn attached_path(&self) -> Option<AttachPath> {
+    /// How the latest attachment was dialed; `None` for FXMUX1.
+    pub(crate) fn attached_via(&self) -> Option<DialedVia> {
         self.resumable
             .as_ref()
-            .map(|stream| *stream.path.lock().unwrap_or_else(|p| p.into_inner()))
+            .map(|stream| stream.via.lock().unwrap_or_else(|p| p.into_inner()).clone())
     }
 
-    pub(crate) fn set_attached_path(&self, path: AttachPath) {
+    pub(crate) fn set_attached_via(&self, via: DialedVia) {
         if let Some(stream) = &self.resumable {
-            *stream.path.lock().unwrap_or_else(|p| p.into_inner()) = path;
+            *stream.via.lock().unwrap_or_else(|p| p.into_inner()) = via;
         }
     }
 

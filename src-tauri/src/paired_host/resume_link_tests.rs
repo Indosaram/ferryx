@@ -1,9 +1,11 @@
 use super::*;
+use crate::paired_host::home_route;
 use crate::paired_host::relay_mux::{
     self, DirectPromotionAction, MuxKey, MuxLane, OpenChannelOutcome,
 };
 use crate::remote::attach_crypto::AttachInitiator;
 use crate::remote::attach_identity::AttachIdentity;
+use crate::remote::protocol::HomeRelay;
 use crate::remote::relay_mux::{RelayMuxStream, ResumeDenial, ResumeHost};
 use crate::remote::resume_pipe::{EndReason, ResumeOwner, ResumeRegistry};
 use crate::remote::session_transport::{
@@ -131,7 +133,7 @@ impl FakeHost {
     async fn session(
         &self,
         routes: Routes,
-    ) -> Result<(SecureStream<DuplexStream>, AttachPath), ClientError> {
+    ) -> Result<(SecureStream<DuplexStream>, DialedVia), ClientError> {
         let relay_up = !self.relay_down.load(Ordering::SeqCst);
         let other_up = !self.other_down.load(Ordering::SeqCst);
         let path = match routes {
@@ -206,7 +208,7 @@ impl FakeHost {
             .connect(client)
             .await
             .map_err(|_| ClientError::local("HOST_UNAVAILABLE"))?;
-        Ok((secure, path))
+        Ok((secure, path.into()))
     }
 }
 
@@ -216,7 +218,7 @@ impl Redial for FakeHost {
     async fn establish(
         &self,
         _deadline: Instant,
-    ) -> Result<(SecureStream<DuplexStream>, AttachPath), ClientError> {
+    ) -> Result<(SecureStream<DuplexStream>, DialedVia), ClientError> {
         self.established.fetch_add(1, Ordering::SeqCst);
         self.session(Routes::All).await
     }
@@ -225,7 +227,7 @@ impl Redial for FakeHost {
         &self,
         routes: Routes,
         _deadline: Instant,
-    ) -> Result<(SecureStream<DuplexStream>, AttachPath), ClientError> {
+    ) -> Result<(SecureStream<DuplexStream>, DialedVia), ClientError> {
         self.dials.lock().unwrap().push((routes, Instant::now()));
         if self.hang_next.swap(false, Ordering::SeqCst) {
             std::future::pending::<()>().await;
@@ -251,10 +253,10 @@ fn deadline() -> Instant {
 }
 
 async fn mux_over(host: &Arc<FakeHost>) -> Arc<RelayMuxClient> {
-    let (secure, path) = host.establish(deadline()).await.expect("session");
+    let (secure, via) = host.establish(deadline()).await.expect("session");
     open(
         secure,
-        path,
+        via,
         Arc::clone(host),
         "resume-link-test".to_owned(),
     )
@@ -299,7 +301,7 @@ async fn a_dropped_session_is_replaced_and_the_channel_continues_on_the_relay() 
     echo(&mut stream, b"two").await;
 
     assert!(mux.is_live());
-    assert_eq!(mux.attached_path(), Some(AttachPath::Relay));
+    assert_eq!(mux.attached_via(), Some(AttachPath::Relay.into()));
     assert_eq!(host.relay_dials().len(), 1);
     assert_eq!(
         host.dial_count(),
@@ -425,12 +427,12 @@ async fn a_stream_that_left_the_relay_moves_back_when_the_relay_is_faster() {
     host.relay_down.store(true, Ordering::SeqCst);
     host.cut();
     echo(&mut stream, b"two").await;
-    assert_eq!(mux.attached_path(), Some(AttachPath::Lan));
+    assert_eq!(mux.attached_via(), Some(AttachPath::Lan.into()));
 
     host.relay_down.store(false, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_secs(45)).await;
 
-    assert_eq!(mux.attached_path(), Some(AttachPath::Relay));
+    assert_eq!(mux.attached_via(), Some(AttachPath::Relay.into()));
     echo(&mut stream, b"three").await;
 }
 
@@ -543,11 +545,40 @@ async fn eviction_reaches_a_mux_that_a_promotion_replaced() {
     assert_eq!(*state.borrow(), ResumeState::Ended(EndReason::Aborted));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_moved_home_takes_new_channels_while_the_old_mux_keeps_its_own() {
+    let host = FakeHost::new();
+    let directory = tempfile::tempdir().unwrap();
+    let key = MuxKey {
+        host_id: "https://resume-moved.example/host/m1".to_owned(),
+        generation: 1,
+    };
+    home_route::open(directory.path(), &key.host_id);
+    let Ok(OpenChannelOutcome::Stream { mut stream, .. }) = open_channel(&key, &host).await else {
+        panic!("expected a channel");
+    };
+    let state = stream.resume_state().expect("resumable");
+    let home = HomeRelay {
+        home_origin: "https://node-1.resume-moved.example".to_owned(),
+        route_epoch: 1,
+    };
+    home_route::learn(&key.host_id, Some(home)).await;
+
+    let Ok(OpenChannelOutcome::Stream { reused, .. }) = open_channel(&key, &host).await else {
+        panic!("expected a channel");
+    };
+    assert!(!reused, "a tunnel to the former home takes no new channels");
+    host.cut();
+    echo(&mut stream, b"still here").await;
+
+    relay_mux::evict_host(&key.host_id);
+    assert_eq!(*state.borrow(), ResumeState::Ended(EndReason::Aborted));
+}
+
 async fn open_on(lane: MuxLane, key: &MuxKey, host: &Arc<FakeHost>) -> (RelayMuxStream, bool) {
     let (dial_key, dial_host) = (key.clone(), Arc::clone(host));
     let opened = relay_mux::open_lane_channel_with(lane, key.clone(), move || async move {
-        let (mux, path) = relay_mux::dial_mux(&dial_key, dial_host, true, deadline()).await?;
-        Ok((mux, path, None))
+        relay_mux::dial_mux(&dial_key, dial_host, true, deadline()).await
     })
     .await;
     let Ok(OpenChannelOutcome::Stream { stream, reused, .. }) = opened else {

@@ -576,27 +576,27 @@ fn evaluate_and_persist(
     user_id: &str,
     now: u64,
 ) -> Result<OwnerEvaluation, ApiError> {
-    if state.is_read_only() {
-        return evaluate_read_only(state, user_id, now);
-    }
-    state.mutate(|store| {
+    evaluate_in_store(state, |store| {
         let scope = owner_scope_for_user(store, user_id);
-        Ok(evaluate_owner_and_persist(store, &scope, now))
+        evaluate_owner_and_persist(store, &scope, now)
     })
 }
 
+/// Evaluates any number of owners on one load of the store and persists their grace transitions
+/// in one transaction: every write rewrites the whole store, so one per owner does not scale.
+///
 /// A warm standby cannot persist the grace transition, but it must still answer entitlement
 /// checks so enrolled machines keep their tunnels during a failover. It evaluates the same
 /// rules on a loaded snapshot and discards the snapshot; the primary persists the transition
 /// once it is back (or after a promotion).
-fn evaluate_read_only(
+pub(crate) fn evaluate_in_store<T>(
     state: &AccountState,
-    user_id: &str,
-    now: u64,
-) -> Result<OwnerEvaluation, ApiError> {
-    let mut snapshot = load_store(state)?;
-    let scope = owner_scope_for_user(&snapshot, user_id);
-    Ok(evaluate_owner_and_persist(&mut snapshot, &scope, now))
+    evaluate: impl FnOnce(&mut AccountStore) -> T,
+) -> Result<T, ApiError> {
+    if state.is_read_only() {
+        return Ok(evaluate(&mut load_store(state)?));
+    }
+    state.mutate(|store| Ok(evaluate(store)))
 }
 
 pub fn entitlement_for_user_in_store(
@@ -627,7 +627,7 @@ async fn evaluate_user(
     let user_id_owned = user_id.to_string();
     if state.is_read_only() {
         // No transition is persisted on a standby, so no transition notice is sent either.
-        return offload(move || evaluate_read_only(&state_clone, &user_id_owned, now)).await;
+        return offload(move || evaluate_and_persist(&state_clone, &user_id_owned, now)).await;
     }
     let (evaluation, prev_status, owner_key) = offload(move || {
         state_clone.mutate(|store| {

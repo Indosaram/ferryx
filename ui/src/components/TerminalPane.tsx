@@ -7,7 +7,7 @@ import { agentDisplayNameForType } from "../lib/agentTitle";
 import { Button } from "./ui/button";
 import { cn } from "../lib/cn";
 import { localSplitIntent, retryLocalSplit, cancelLocalSplit } from "../lib/localSplitLifecycle";
-import { isPairedWorkspaceId, isRemoteWorkspaceId, resolvePairedStartup } from "../lib/remoteProject";
+import { isPairedProxySessionId, isPairedWorkspaceId, isRemoteWorkspaceId, resolvePairedStartup } from "../lib/remoteProject";
 import { canReplaceShellSession } from "../lib/shellReplacement";
 import { SSH_AUTO_RETRY_LIMIT } from "../lib/sshRecovery";
 import { sshInstallTitle, useSshInstallPhase } from "../lib/sshInstallProgress";
@@ -311,9 +311,26 @@ export function TerminalPane({
   const blockedReasonCode = recoveryReasonCode(recoveryState?.reason);
   const reconnectingReasonText = recoveryReasonCopy(recoveryState?.phase === "recovering" ? recoveryState.reason : null);
 
+  const liveOutageKey = `${session.id}:${session.backendSessionId ?? ""}`;
+  const isLiveSession = !isExited && !isSuspended;
+  const [seenLiveKey, setSeenLiveKey] = useState<string | null>(() => (isLiveSession ? liveOutageKey : null));
+  const isPairedDisconnected =
+    (isPairedSession && isLocalDisconnected) ||
+    (isPairedProxySessionId(session.backendSessionId) && isSshDisconnected && !isSshAutoRetryPaused);
+  const isTransientPairedDisconnect =
+    isPairedDisconnected &&
+    session.lifecycle !== "exited" &&
+    seenLiveKey === liveOutageKey;
+
   // A reconnect that settles within the grace window changes nothing on screen: the docked bar
   // would otherwise resize the PTY (SIGWINCH) twice for a blip. Past the window the notice docks.
-  const isTransientOutage = !isRecoveryBlocked && !isRecoveryExited && (isSshSession ? isSshReconnecting : isLocalReconnecting);
+  const isReconnectingOutage =
+    !isRecoveryBlocked &&
+    !isRecoveryExited &&
+    (isSshSession ? isSshReconnecting : isLocalReconnecting);
+  const isTransientOutage =
+    isReconnectingOutage ||
+    (!isRecoveryBlocked && !isRecoveryExited && isTransientPairedDisconnect);
   const isRecoverableOutage = !isRecoveryBlocked && !isRecoveryExited &&
     (isSshSession ? isSshReconnecting || isSshDisconnected : isLocalReconnecting || isLocalDisconnected);
 
@@ -572,6 +589,13 @@ export function TerminalPane({
     return () => clearTimeout(timer);
   }, [isTransientOutage]);
   const statusBarHidden = isExited && isTransientOutage && !graceElapsed;
+  useEffect(() => {
+    if (isLiveSession) {
+      setSeenLiveKey((prev) => (prev === liveOutageKey ? prev : liveOutageKey));
+    } else if (seenLiveKey !== null && (seenLiveKey !== liveOutageKey || (isExited && !statusBarHidden))) {
+      setSeenLiveKey(null);
+    }
+  }, [isExited, isLiveSession, liveOutageKey, seenLiveKey, statusBarHidden]);
   // Every connection or exit state docks on the same edge, so moving from "reconnecting" to a final
   // state never makes the bar jump across the pane.
   const statusBarEdge = "top" as const;
@@ -705,7 +729,7 @@ export function TerminalPane({
       onKeyDownCapture={(event) => {
         // Enter in an exited or disconnected pane runs the bar's primary action (its first enabled
         // button), so recovery never needs the mouse. A live or still-reconnecting pane keeps Enter.
-        if (!active || !isExited || isPending || isTransientOutage || statusBarHidden) return;
+        if (!active || !isExited || isPending || isReconnectingOutage || statusBarHidden) return;
         if (event.key !== "Enter" || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey || event.nativeEvent.isComposing) return;
         const bar = statusBarRef.current;
         if (!bar || bar.contains(event.target as Node)) return;
@@ -869,7 +893,7 @@ export function TerminalPane({
           data-paired={isPairedSession ? "true" : "false"}
           data-pane-status-bar={statusBarHidden ? "pending" : "docked"}
           data-pane-status-edge={statusBarEdge}
-          aria-keyshortcuts={isPending || isTransientOutage || !statusBarHasAction ? undefined : "Enter"}
+          aria-keyshortcuts={isPending || isReconnectingOutage || statusBarHidden || !statusBarHasAction ? undefined : "Enter"}
           style={topDocked ? { top: dockSearch ? TERMINAL_SEARCH_DOCK_HEIGHT : 0 } : undefined}
           className={cn(
             "absolute inset-x-0 z-20 border-border bg-card px-3 py-1.5 text-left",

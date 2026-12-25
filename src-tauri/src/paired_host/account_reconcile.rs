@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use super::service::{PairedHostService, RedeemGrantRequest, Secret};
+use crate::remote::protocol::HomeRelay;
 
 const RECONCILE_CONCURRENCY: usize = 4;
 
@@ -41,9 +42,23 @@ pub struct AccountMachine {
     /// an account service that predates the field, where every listed machine is tried.
     #[serde(default)]
     pub owned_by_caller: Option<bool>,
+    /// The published home as sent; [`AccountMachine::home_relay`] checks it. A pair that does not
+    /// decode is no route and never drops the machine from the list.
+    #[serde(flatten)]
+    pub home: Option<HomeRelay>,
 }
 
 impl AccountMachine {
+    /// The machine's home relay, once its origin passed the check against the enrolled relay.
+    pub fn home_relay(&self) -> Option<HomeRelay> {
+        let relay_origin = self.relay_origin.as_deref()?;
+        crate::remote::relay_client::check_home_relay(relay_origin, self.home.as_ref()?)
+            .inspect_err(|refusal| {
+                tracing::warn!(machine_id = %self.machine_id, "ignored a listed home relay: {refusal}");
+            })
+            .ok()
+    }
+
     pub(crate) fn parsed_platform(&self) -> Option<crate::remote::machine_protocol::Platform> {
         use crate::remote::machine_protocol::Platform;
         match self.platform.as_deref()? {
@@ -407,6 +422,9 @@ impl PairedHostService {
             .await
             .ok()
             .flatten();
+        if let Some(listed) = &list.listed {
+            self.learn_listed_homes(&credential, listed).await;
+        }
         let mut report = self
             .reconcile_machine_batch(&credential, list.machines, &paired, local.as_deref(), &env)
             .await;
@@ -424,6 +442,30 @@ impl PairedHostService {
             tracing::debug!("account machine list was not an authoritative array; prune skipped");
         }
         report
+    }
+
+    /// Takes the home relay of every listed machine over into its inventory row. A machine that is
+    /// listed without one is dialed on the canonical relay again.
+    async fn learn_listed_homes(&self, credential: &Credential, listed: &[AccountMachine]) {
+        let Ok(hosts) = self.list().await else {
+            return;
+        };
+        let homes = hosts
+            .into_iter()
+            .filter_map(|host| {
+                let origin = normalize_relay_origin(&host.relay_origin)?;
+                let machine = listed.iter().find(|machine| {
+                    let enrolled = machine
+                        .relay_origin
+                        .as_deref()
+                        .unwrap_or(&credential.origin);
+                    machine.machine_id == host.machine_id
+                        && normalize_relay_origin(enrolled).as_ref() == Some(&origin)
+                })?;
+                Some((host.host_id, machine.home_relay()))
+            })
+            .collect();
+        self.learn_homes(homes).await;
     }
 
     /// Forgets every account-sourced inventory row of this account's origins whose machine the
@@ -672,11 +714,23 @@ impl PairedHostService {
 
     /// Signing in *is* the registration: this writes the daemon's own account session, enrolls
     /// this machine silently when the account has no record for it yet, then pairs every machine
-    /// of the account. Signing out passes `None` and only forgets the credential.
+    /// of the account. Passing `None` clears the stored account session; when
+    /// `forget_account_hosts` is `true` (explicit sign-out or origin switch), it also forgets
+    /// account-sourced paired hosts for `origin` so their device tokens do not outlive sign-out.
     pub async fn adopt_account_session(
         &self,
         origin: String,
         session_token: Option<String>,
+    ) -> ReconcileReport {
+        self.adopt_account_session_with_options(origin, session_token, false)
+            .await
+    }
+
+    pub async fn adopt_account_session_with_options(
+        &self,
+        origin: String,
+        session_token: Option<String>,
+        forget_account_hosts: bool,
     ) -> ReconcileReport {
         let origin = origin.trim_end_matches('/').to_owned();
         match session_token {
@@ -722,13 +776,37 @@ impl PairedHostService {
                 if let Err(error) = cleared {
                     tracing::warn!(%error, "the account session was not cleared");
                 }
+                let forgotten = if forget_account_hosts {
+                    let local = crate::ipc::run_blocking(|| Ok(installation_id()))
+                        .await
+                        .ok()
+                        .flatten();
+                    self.forget_account_hosts_for_origin(&origin, local.as_deref())
+                        .await
+                } else {
+                    Vec::new()
+                };
                 return ReconcileReport {
                     blocked: Some("NOT_SIGNED_IN".into()),
+                    forgotten,
                     ..ReconcileReport::default()
                 };
             }
         }
         self.reconcile_account_machines().await
+    }
+
+    async fn forget_account_hosts_for_origin(
+        &self,
+        origin: &str,
+        local: Option<&str>,
+    ) -> Vec<String> {
+        let credential = Credential {
+            origin: origin.trim_end_matches('/').to_owned(),
+            token: String::new(),
+        };
+        self.forget_unlisted_account_hosts(&credential, &[], local)
+            .await
     }
 
     /// Enrolls this machine into `origin` when it holds no local enrollment there. The enrollment
@@ -912,6 +990,8 @@ impl PairedHostService {
             })
             .await
             .map_err(|error| error.code)?;
+        self.learn_homes(vec![(host.host_id.clone(), grant.home)])
+            .await;
         Ok(host.host_id)
     }
 }
@@ -972,6 +1052,59 @@ mod tests {
         for machine_id in ["missing-a", "missing-b", "missing-c"] {
             assert!(service.reconcile_state.is_parked(machine_id).await);
         }
+    }
+
+    /// The list speaks for the rows of its own relay only, and a machine listed without a home goes
+    /// back to the canonical relay.
+    #[tokio::test]
+    async fn the_account_list_sets_and_clears_the_home_of_its_own_rows() {
+        use super::super::{
+            home_route::dial_origin,
+            inventory::{GrantScope, Pairing},
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let service = PairedHostService::open(directory.path().to_owned());
+        let mut hosts = Vec::new();
+        for origin in ["https://listed.example", "https://other.example"] {
+            let pairing = Pairing {
+                relay_origin: origin.into(),
+                machine_id: "homed".into(),
+                display_label: "homed".into(),
+                grant_scope: GrantScope::Machine,
+                device_token: "token".into(),
+            };
+            hosts.push(service.test_pair(pairing).await.unwrap());
+        }
+        let credential = Credential {
+            origin: "https://listed.example".into(),
+            token: String::new(),
+        };
+        let dialed = || -> Vec<String> {
+            hosts
+                .iter()
+                .map(|host| dial_origin(Some(&host.host_id), &host.relay_origin).origin)
+                .collect()
+        };
+        let mut row = serde_json::json!({
+            "machineId": "homed",
+            "relayOrigin": "https://listed.example/",
+            "homeOrigin": "https://node-1.listed.example",
+            "routeEpoch": 3
+        });
+        let listed = machines_of(&serde_json::json!([row]));
+        service.learn_listed_homes(&credential, &listed).await;
+        assert_eq!(
+            dialed(),
+            ["https://node-1.listed.example", "https://other.example"]
+        );
+
+        row.as_object_mut().unwrap().remove("homeOrigin");
+        let listed = machines_of(&serde_json::json!([row]));
+        service.learn_listed_homes(&credential, &listed).await;
+        assert_eq!(
+            dialed(),
+            ["https://listed.example", "https://other.example"]
+        );
     }
 
     /// A team admin's list carries teammates' machines (`ownedByCaller: false`). Grants refuse
@@ -1234,6 +1367,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn home_relay_contract_reads_a_listed_home_and_drops_only_a_bad_one() {
+        let row = |home: serde_json::Value| {
+            let mut row = serde_json::json!({
+                "machineId": "m1", "relayOrigin": "https://relay.test", "enrollmentEpoch": 1,
+            });
+            for (name, value) in home.as_object().unwrap() {
+                row[name] = value.clone();
+            }
+            let machines = machines_of(&serde_json::json!([row]));
+            assert_eq!(machines.len(), 1, "{row}");
+            machines[0].home_relay()
+        };
+        let epoch = (3u64 << 32) | 5;
+        assert_eq!(
+            row(serde_json::json!({
+                "homeOrigin": "https://node-1.relay.test", "routeEpoch": epoch,
+            })),
+            Some(HomeRelay {
+                home_origin: "https://node-1.relay.test".into(),
+                route_epoch: epoch,
+            })
+        );
+        for none in [
+            serde_json::json!({}),
+            serde_json::json!({ "homeOrigin": "https://node-1.relay.test" }),
+            serde_json::json!({ "homeOrigin": "https://node-1.relay.test", "routeEpoch": "7" }),
+            serde_json::json!({ "homeOrigin": "https://node-1.relay.test", "routeEpoch": 0 }),
+            serde_json::json!({ "homeOrigin": "http://127.0.0.1:9", "routeEpoch": 7 }),
+            serde_json::json!({ "homeOrigin": "https://relay.test", "routeEpoch": 7 }),
+        ] {
+            assert_eq!(row(none.clone()), None, "{none}");
+        }
+    }
+
     async fn pair_attached(service: &PairedHostService, origin: &str, machine_id: &str) -> String {
         service
             .test_pair_attached(pairing(origin, machine_id), test_attach())
@@ -1291,6 +1459,45 @@ mod tests {
         assert_eq!(remaining, HashSet::from([host_a, host_c, host_d]));
         // A stale generation from before a concurrent re-pair is a benign skip, not an error:
         // the forget above used the snapshot's generation and only B lost it.
+    }
+
+    /// An SSH-linked host (for example one paired through `ssh-grant` whose target still holds an
+    /// old enrollment epoch) must not be forgotten by account reconcile or sign-out cleanup.
+    #[tokio::test]
+    async fn sign_out_and_prune_keep_ssh_linked_hosts_and_other_origins() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = PairedHostService::open_test_loopback(directory.path().to_owned());
+        let origin = "http://127.0.0.1:9";
+        let account_host = pair_attached(&service, origin, "machine-account").await;
+        let ssh_row = service
+            .test_pair_attached(pairing(origin, "machine-ssh"), test_attach())
+            .await
+            .expect("pair ssh host");
+        service
+            .adopt_verified_ssh_link(
+                ssh_row.host_id.clone(),
+                ssh_row.generation,
+                "ssh-omarchy".into(),
+            )
+            .await
+            .expect("adopt ssh link");
+        let other_origin_host =
+            pair_attached(&service, "http://127.0.0.1:10", "machine-other").await;
+
+        let forgotten = service.forget_account_hosts_for_origin(origin, None).await;
+
+        assert_eq!(forgotten, vec![account_host]);
+        let remaining: HashSet<String> = service
+            .list()
+            .await
+            .expect("list")
+            .into_iter()
+            .map(|host| host.host_id)
+            .collect();
+        assert_eq!(
+            remaining,
+            HashSet::from([ssh_row.host_id, other_origin_host])
+        );
     }
 
     /// A machine still being paired by another pass is never forgotten underneath it, and the

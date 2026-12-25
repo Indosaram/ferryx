@@ -6539,6 +6539,13 @@ async fn get_capabilities(
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(document)).into_response())
 }
 
+fn gateway_identity_dir(state: &RemoteGatewayState) -> Result<std::path::PathBuf, String> {
+    match &state.identity_dir {
+        Some(dir) => Ok(dir.clone()),
+        None => crate::remote::auth::canonical_identity_dir(),
+    }
+}
+
 pub(super) async fn load_gateway_identity(
     state: Arc<RemoteGatewayState>,
 ) -> Result<crate::remote::auth::MachineIdentity, Refusal> {
@@ -6547,11 +6554,7 @@ pub(super) async fn load_gateway_identity(
         if let Some(probe) = state.identity_probe.read().clone() {
             probe();
         }
-        let dir = match &state.identity_dir {
-            Some(dir) => dir.clone(),
-            None => crate::remote::auth::canonical_identity_dir()
-                .map_err(crate::ipc::IpcError::internal)?,
-        };
+        let dir = gateway_identity_dir(&state).map_err(crate::ipc::IpcError::internal)?;
         crate::remote::auth::load_or_generate_machine_identity(&dir)
             .map_err(crate::ipc::IpcError::internal)
     })
@@ -15337,6 +15340,28 @@ impl axum::serve::Listener for GatewayListener {
     }
 }
 
+/// The relay client of a gateway without an operator machine token. Only this one learns from the
+/// relay's challenge whether it can be assigned a home relay, so only this one follows a route.
+fn machine_key_relay_client(
+    state: &RemoteGatewayState,
+    relay_url: &str,
+    identity: crate::remote::auth::MachineIdentity,
+    gateway: SocketAddr,
+) -> crate::remote::relay_client::RelayClient {
+    let client = crate::remote::relay_client::RelayClient::with_identity(
+        relay_url,
+        identity,
+        gateway.to_string(),
+    );
+    match gateway_identity_dir(state) {
+        Ok(dir) => client.with_home_route_dir(&dir),
+        Err(error) => {
+            tracing::warn!("this machine cannot follow a home relay: {error}");
+            client
+        }
+    }
+}
+
 impl RemoteServerHandle {
     /// Everything a relay start needs from the configuration and this machine, checked without
     /// touching the running gateway: the relay origin and the machine identity.
@@ -15375,11 +15400,7 @@ impl RemoteServerHandle {
                 token,
                 address.to_string(),
             ),
-            None => crate::remote::relay_client::RelayClient::with_identity(
-                url,
-                identity.clone(),
-                address.to_string(),
-            ),
+            None => machine_key_relay_client(&state, &url, identity.clone(), address),
         };
         Ok(client
             .with_machine_id(&identity.machine_id)
@@ -15838,12 +15859,13 @@ async fn start_remote_server_inner(
                     token,
                     primary_local_addr.to_string(),
                 ),
-                None => crate::remote::relay_client::RelayClient::with_identity(
+                None => machine_key_relay_client(
+                    &state,
                     url,
                     relay_identity
                         .clone()
                         .expect("relay identity loaded before binding"),
-                    primary_local_addr.to_string(),
+                    primary_local_addr,
                 ),
             };
             if let Some(identity) = &relay_identity {
@@ -20473,6 +20495,74 @@ mod tests {
             reference_chat_session_jsonl(&state, &identity).await,
             None,
             "an SSH-remote session was handed a gateway-local transcript"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_gateway_home_relay_client_starts_from_the_route_beside_its_identity() {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::tungstenite::Message;
+        let root = tempfile::tempdir().unwrap();
+        let server = crate::daemon::server::DaemonServer::new_with_paths(
+            Some(root.path().join("data/config")),
+            Some(root.path().join("data/auth")),
+        );
+        let state = server.remote_state().clone();
+        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_url = format!("http://{}", relay.local_addr().unwrap());
+        let node = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let route = serde_json::json!({
+            "nodeId": "node-1",
+            "origin": format!("http://{}", node.local_addr().unwrap()),
+            "routeEpoch": 7,
+        });
+        let dir = gateway_identity_dir(&state).unwrap();
+        assert!(dir.starts_with(root.path()));
+        crate::remote::auth::write_private_json(
+            &dir.join("home-relay-route.v1.json"),
+            &serde_json::json!({ "relayOrigin": relay_url, "route": route }),
+        )
+        .unwrap();
+        let identity = crate::remote::auth::load_or_generate_machine_identity(&dir).unwrap();
+        let gateway = "127.0.0.1:8899".parse().unwrap();
+        let client = machine_key_relay_client(&state, &relay_url, identity, gateway);
+        let mut running = tokio::task::JoinSet::new();
+        running.spawn(async move { client.run().await });
+
+        let offered = Arc::new(parking_lot::Mutex::new(String::new()));
+        let seen = Arc::clone(&offered);
+        let inspect = crate::remote::InspectHandshake(
+            move |request: &tokio_tungstenite::tungstenite::handshake::server::Request| {
+                let header =
+                    &request.headers()[crate::remote::protocol::DAEMON_CAPABILITIES_HEADER];
+                *seen.lock() = header.to_str().unwrap().to_owned();
+            },
+        );
+        let wait = std::time::Duration::from_secs(20);
+        let served = async {
+            let (tcp, _) = relay.accept().await.unwrap();
+            let mut control = tokio_tungstenite::accept_hdr_async(tcp, inspect)
+                .await
+                .unwrap();
+            assert!(offered.lock().contains("homeRelayV1"));
+            let challenge = serde_json::json!({
+                "nonce": "n", "timestamp": 1, "audience": "relay.test", "capabilities": ["homeRelayV1"],
+            });
+            let challenge = Message::Text(challenge.to_string().into());
+            control.send(challenge).await.unwrap();
+            assert!(control.next().await.unwrap().unwrap().is_text());
+            let admitted = serde_json::json!({ "success": true, "error": null });
+            let admitted = Message::Text(admitted.to_string().into());
+            control.send(admitted).await.unwrap();
+            loop {
+                if let Message::Text(text) = control.next().await.unwrap().unwrap() {
+                    return serde_json::from_str::<serde_json::Value>(&text).unwrap();
+                }
+            }
+        };
+        assert_eq!(
+            tokio::time::timeout(wait, served).await.unwrap(),
+            serde_json::json!({ "type": "homeRelayRouteV1", "route": route })
         );
     }
 

@@ -851,6 +851,30 @@ fn the_stored_unenrolled_epoch_is_never_accepted_as_input() {
     root.close().unwrap();
 }
 
+#[test]
+fn account_sourced_host_ids_excludes_ssh_attached_rows_even_with_epoch() {
+    let root = fixture();
+    let mut store = Inventory::open(root.path()).unwrap();
+    let account_row = store
+        .pair_attached(&pairing("account-peer"), None, host_attach())
+        .unwrap();
+    let ssh_with_epoch = store
+        .pair_ssh_attached(
+            &pairing("ssh-previously-enrolled"),
+            Some("dev-ssh".into()),
+            host_attach(),
+            "ssh-omarchy".into(),
+        )
+        .unwrap();
+    let ssh_unenrolled = pair_ssh_grant(&mut store, "ssh-unenrolled");
+
+    let sourced = store.account_sourced_host_ids();
+    assert_eq!(sourced, vec![account_row.host_id]);
+    assert!(!sourced.contains(&ssh_with_epoch.host_id));
+    assert!(!sourced.contains(&ssh_unenrolled.host_id));
+    root.close().unwrap();
+}
+
 fn origin(kind: PublishedOriginKind, origin: &str, observed_at: u64) -> PublishedOrigin {
     PublishedOrigin {
         kind,

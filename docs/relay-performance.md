@@ -391,3 +391,61 @@ scripts/relay-perf/run.sh --label after \
 - Exit codes: 0 done, 2 usage or a missing precondition, 3 relay unreachable or no idle Linux
   host, 4 staging port reachable from outside, 1 anything else.
 - Pin `--rev` to a pushed SHA. Run outside active Remote Desktop sessions.
+
+### Data nodes and the threshold for adding one
+
+`scripts/relay-perf/run.sh --topology all` compares one relay with a control relay and a data node,
+and measures how much one node carries. It runs in a checkout on one Linux host, builds the relay
+and the harness, starts every process itself on loopback and stops them again; it uses no ssh and
+no relay outside that host.
+
+```
+bash scripts/relay-perf/run.sh --topology all --out <dir>
+bash scripts/relay-perf/run.sh --write-doc <dir>/results.json
+```
+
+The host needs the Ferryx build tools, `taskset` and `ss`, at least 8 CPUs of one kind (4 more
+than twice `--relay-cpus`), a hard open-file limit of 65535 and nothing else to do. The run takes
+about 20 minutes after the release build. Set `--relay-cpus` to the CPU count of a real node:
+the threshold holds for a node of that size and CPU only.
+
+- Each of the 20 pairs measures `single`, `direct-node` and `forwarded` in turn, in a rotating
+  order. Attach latency, RTT p50 and p95, throughput, and the CPU, memory and sockets of the relays
+  are recorded for each. The comparison is the median of the per-pair ratios.
+- The run passes when `direct-node` has at most 5% more RTT p95 and at most 5% less throughput than
+  `single`. Otherwise `results.json` says `"pass": false` and the exit code is 5. The overhead of
+  `forwarded`, the path of clients that know only the canonical origin, is reported without a limit.
+- Sessions are then added to the node until the RTT p95 exceeds 50 ms, output arrives more than 10%
+  late or a session fails. The last level before that is what the node carries safely: busy
+  terminals give CPU and bandwidth, many quiet ones memory and sockets. `limitedBy` is null when
+  the ramp ended first. The harness runs on the same host and can itself be the limit. Loopback has
+  neither TLS nor a network card, so a node that terminates TLS carries less per CPU, and its link
+  must carry the bandwidth in each direction.
+- At the end the node is stopped and the same measurement has to fail without a result (`fail.log`).
+
+Add a node as soon as a relay reaches 60% of any one safe value. `node-0` has to take over the
+machines of a failed node, so its load plus that of the largest other node must also stay within
+the safe values; the last column is its limit beside a node that is itself at 60%.
+
+`--write-doc` replaces the text between the markers below and refuses a result that did not pass.
+
+<!-- relay-perf:threshold:begin -->
+Measured 2026-12-24T07:50:20Z at e48c48492b5d2b34a2484603fe341cac5aa302bf on ab8b19fe38c1 (Intel(R) Xeon(R) Gold 6448H), 2 CPUs per relay, 20 pairs. All traffic was loopback, plain HTTP, without TLS, so a relay that ends TLS itself carries less per CPU.
+
+| One relay | Measured safe | Add a node at | node-0 beside a full node |
+|---|---|---|---|
+| CPU cores | 1.38 | 0.83 | 0.55 |
+| Memory, MiB | 230.13 | 138.08 | 92.05 |
+| Sockets | 4176 | 2505.6 | 1670.4 |
+| Terminal payload, MiB/s | 1352.09 | 811.26 | 540.84 |
+
+The ramp ended before memory or sockets reached a limit, so those two safe values are lower bounds.
+
+| Against a single relay | direct-node | forwarded |
+|---|---|---|
+| Attach latency | 71.48% | 132.32% |
+| RTT p50 | -2.08% | -2.07% |
+| RTT p95 | 0.02% | 0.94% |
+| Throughput | 1.9% | 4.03% |
+| Relay CPU per byte | -3.7% | 103.85% |
+<!-- relay-perf:threshold:end -->

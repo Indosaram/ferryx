@@ -81,8 +81,53 @@ describe("AccountSection", () => {
     expect(invokeMock).toHaveBeenCalledWith("paired_host_adopt_account_session", {
       accountOrigin: customOrigin,
       sessionToken: null,
+      forgetAccountHosts: true,
     });
     expect(onAccountSessionChange).toHaveBeenLastCalledWith(null, customOrigin);
+    expect(screen.queryByTestId("account-session-expired-notice")).toBeNull();
+  });
+
+  it("drops an expired session reported by the daemon and alerts the user instead of showing Account Active", async () => {
+    accountSessionModule.storeAccountSessionToken("expired-session-tok", customOrigin);
+    invokeMock.mockImplementation(async (command: string, payload?: Record<string, unknown>) => {
+      if (command === "cmd_account_enrollment_status") {
+        return { enrolled: true, accountOrigin: customOrigin, enrolledAt: 1 };
+      }
+      if (command === "paired_host_adopt_account_session" && payload?.sessionToken) {
+        return {
+          paired: [],
+          alreadyUsable: [],
+          skipped: [],
+          blocked: "UNAUTHORIZED",
+          forgotten: [],
+        };
+      }
+      return {
+        paired: [],
+        alreadyUsable: [],
+        skipped: [],
+        blocked: "NOT_SIGNED_IN",
+        forgotten: [],
+      };
+    });
+
+    await act(async () => {
+      render(
+        <AccountSection
+          accountOrigin={customOrigin}
+          accountSessionToken="expired-session-tok"
+        />,
+      );
+    });
+
+    expect(screen.queryByText("Account Active")).toBeNull();
+    expect(screen.getByTestId("account-session-expired-notice")).toHaveAttribute("role", "alert");
+    expect(screen.getByTestId("account-session-expired-notice")).toHaveTextContent(/session expired/i);
+    expect(accountSessionModule.getStoredAccountSessionToken(customOrigin)).toBeNull();
+    expect(invokeMock).toHaveBeenCalledWith("paired_host_adopt_account_session", {
+      accountOrigin: customOrigin,
+      sessionToken: null,
+    });
   });
 
   it("switches account authority without sending the previous session token to the new server", async () => {
@@ -100,6 +145,11 @@ describe("AccountSection", () => {
     expect(screen.getByRole("textbox", { name: "Account server URL" })).toHaveValue("https://account.selfhost.example");
     expect(calls.filter(({ url }) => url.startsWith("https://account.selfhost.example"))).toEqual([]);
     expect(screen.queryByText("Account Active")).toBeNull();
+    expect(invokeMock).toHaveBeenCalledWith("paired_host_adopt_account_session", {
+      accountOrigin: DEFAULT_RELAY_ORIGIN,
+      sessionToken: null,
+      forgetAccountHosts: true,
+    });
 
     view.unmount();
     render(<AccountSection />);

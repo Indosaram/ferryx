@@ -27,6 +27,7 @@ use crate::remote::account_protocol::{
     AccountGrantOffer, AccountGrantOfferEnvelope, AccountGrantRequest, AccountGrantResponse,
     AccountGrantScope,
 };
+use crate::remote::protocol::HomeRelay;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ed25519_dalek::{Signer, SigningKey};
 
@@ -54,6 +55,11 @@ const RATE_TABLE_MAX_ENTRIES: usize = 4096;
 pub const MACHINE_ONLINE_FRESHNESS_WINDOW_SECS: u64 = 300;
 
 pub type MachineLivenessProbe = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+pub type MachineRevokedHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Asks the relay beside this account service for a machine's published home. It may read the
+/// store, so it runs on a blocking thread and outside [`AccountState::read`].
+pub type HomeRelayProbe = Arc<dyn Fn(&str) -> Option<HomeRelay> + Send + Sync>;
 
 pub struct AccountState {
     pub data_dir: PathBuf,
@@ -73,6 +79,8 @@ pub struct AccountState {
     challenges: Mutex<HashMap<String, EnrollChallenge>>,
     signing_key: Mutex<Option<Arc<SigningKey>>>,
     liveness_probe: Mutex<Option<MachineLivenessProbe>>,
+    home_relay_probe: Mutex<Option<HomeRelayProbe>>,
+    revoked_hook: Mutex<Option<MachineRevokedHook>>,
     sidebar_watches: Mutex<HashMap<String, tokio::sync::watch::Sender<i64>>>,
 }
 
@@ -174,6 +182,8 @@ impl AccountState {
             challenges: Mutex::new(HashMap::new()),
             signing_key: Mutex::new(None),
             liveness_probe: Mutex::new(None),
+            home_relay_probe: Mutex::new(None),
+            revoked_hook: Mutex::new(None),
             sidebar_watches: Mutex::new(HashMap::new()),
         }
     }
@@ -196,6 +206,28 @@ impl AccountState {
 
     pub fn set_liveness_probe(&self, probe: Option<MachineLivenessProbe>) {
         *self.liveness_probe.lock() = probe;
+    }
+
+    pub fn set_home_relay_probe(&self, probe: HomeRelayProbe) {
+        *self.home_relay_probe.lock() = Some(probe);
+    }
+
+    /// The home to publish for `machine_id`; `None` on the canonical relay, and always `None`
+    /// in a standalone account service.
+    fn home_relay(&self, machine_id: &str) -> Option<HomeRelay> {
+        let probe = self.home_relay_probe.lock().clone()?;
+        probe(machine_id)
+    }
+
+    pub fn set_revoked_hook(&self, hook: Option<MachineRevokedHook>) {
+        *self.revoked_hook.lock() = hook;
+    }
+
+    pub fn notify_machine_revoked(&self, machine_id: &str) {
+        let hook = self.revoked_hook.lock().clone();
+        if let Some(hook) = hook {
+            hook(machine_id);
+        }
     }
 
     pub fn is_machine_online(&self, machine: &MachineRecord, now: u64) -> bool {
@@ -666,6 +698,9 @@ pub struct MachineViewResponse {
     /// a client that pairs from the list skips rows marked `false`. Set only by the list route.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owned_by_caller: Option<bool>,
+    /// Set only by the list route.
+    #[serde(flatten)]
+    pub home: Option<HomeRelay>,
 }
 
 impl MachineViewResponse {
@@ -684,6 +719,7 @@ impl MachineViewResponse {
             enrolled_at: record.enrolled_at,
             device_key: record.device_key.clone(),
             owned_by_caller: None,
+            home: None,
         }
     }
 }
@@ -718,21 +754,18 @@ pub(crate) fn authenticate_user(
     require_user(state, headers)
 }
 
-pub(crate) fn machine_for_owner(
+pub(crate) fn try_machine_for_owner(
     state: &AccountState,
     user_id: &str,
     machine_id: &str,
-) -> Option<MachineRecord> {
-    state
-        .read(|store| {
-            Ok(store
-                .machines
-                .values()
-                .find(|m| m.machine_id == machine_id && m.owner_user_id == user_id)
-                .cloned())
-        })
-        .ok()
-        .flatten()
+) -> Result<Option<MachineRecord>, ApiError> {
+    state.read(|store| {
+        Ok(store
+            .machines
+            .values()
+            .find(|m| m.machine_id == machine_id && m.owner_user_id == user_id)
+            .cloned())
+    })
 }
 
 /// Looks up an enrolled machine by the daemon's own machine id, regardless of owner.
@@ -1863,7 +1896,7 @@ pub async fn revoke_machine(
     // The store mutation is a SQLite transaction plus a full load and save: synchronous disk IO
     // that must stay off the async runtime threads.
     run_account_blocking(move || {
-        state.mutate(|store| {
+        let revoked_machine_id = state.mutate(|store| {
             // Authenticate inside the mutation so a concurrently revoked caller cannot remove peers.
             let user = account_reader_in_store(store, &headers, "POST", &path)?;
             // A missing record and one this caller may not manage answer the same way, so the
@@ -1896,8 +1929,10 @@ pub async fn revoke_machine(
             // A supervisor lease held by the revoked machine would keep refusing its siblings
             // until the lease timed out; release it now so another machine can take over.
             release_supervisor_leases_of(store, &machine.machine_id, now_secs());
-            Ok(())
-        })
+            Ok(machine.machine_id)
+        })?;
+        state.notify_machine_revoked(&revoked_machine_id);
+        Ok(())
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -1975,7 +2010,7 @@ pub async fn list_machines(
     // One store load serves both the authentication and the listing, on a blocking thread.
     run_account_blocking(move || {
         let now = now_secs();
-        state.read(|store| {
+        let mut views: Vec<MachineViewResponse> = state.read(|store| {
             let user = account_reader_in_store(store, &headers, "GET", "/api/account/v1/machines")?;
             let owners = manageable_owner_ids(store, &user.user_id);
             Ok(store
@@ -1988,7 +2023,11 @@ pub async fn list_machines(
                     view
                 })
                 .collect())
-        })
+        })?;
+        for view in &mut views {
+            view.home = state.home_relay(&view.machine_id);
+        }
+        Ok(views)
     })
     .await
     .map(Json)
@@ -2239,12 +2278,14 @@ pub async fn get_peer_record(
 
 pub(crate) fn owner_stopped_at(state: &AccountState, user_id: &str) -> Option<u64> {
     state
-        .read(|store| {
-            let key = owner_key_for_user(store, user_id);
-            Ok(store.billing_states.get(&key).and_then(|b| b.stopped_at))
-        })
+        .read(|store| Ok(owner_stopped_at_in_store(store, user_id)))
         .ok()
         .flatten()
+}
+
+pub(crate) fn owner_stopped_at_in_store(store: &AccountStore, user_id: &str) -> Option<u64> {
+    let key = owner_key_for_user(store, user_id);
+    store.billing_states.get(&key).and_then(|b| b.stopped_at)
 }
 
 pub async fn enroll_challenge(
@@ -2850,6 +2891,15 @@ pub async fn issue_grant(
         }
     }
 
+    let machine_id = machine.machine_id.clone();
+    // The machine already holds the grant, so a lost route answer must not fail it.
+    let home = run_account_blocking(move || Ok(state.home_relay(&machine_id)))
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!("home relay lookup failed: {}", error.message);
+            None
+        });
+
     Ok(Json(AccountGrantResponse {
         grant_id: grant.grant_id,
         machine_id: machine.machine_id,
@@ -2859,6 +2909,7 @@ pub async fn issue_grant(
         grant_scope: request.grant_scope,
         expires_at: grant.expires_at,
         sealed_offer: Some(sealed_offer),
+        home,
     }))
 }
 

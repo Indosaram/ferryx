@@ -5,7 +5,7 @@ use sqlx::SqlitePool;
 
 use super::router::{Outbound, PlatformRouter};
 use super::session::SessionKey;
-use crate::error::Result;
+use crate::error::{PermanentRefusal, Result};
 use crate::storage::now_rfc3339;
 
 tokio::task_local! {
@@ -32,16 +32,7 @@ pub async fn chat_reply(
     if let Some(platforms) = platforms.filter(|_| crate::holder::is_holder_now()) {
         platforms.send(session, text).await?;
     }
-    let inserted = sqlx::query(
-        "INSERT INTO chat_outbox(session_key, platform, text, created_at) VALUES(?,?,?,?)",
-    )
-    .bind(session.storage_key())
-    .bind(&session.platform)
-    .bind(crate::outbound_redact::redact(text))
-    .bind(now_rfc3339())
-    .execute(pool)
-    .await?;
-    let id = inserted.last_insert_rowid();
+    let id = enqueue(&mut *pool.acquire().await?, session, text, false).await?;
     if session
         .platform
         .eq_ignore_ascii_case(super::telegram::PLATFORM)
@@ -64,28 +55,171 @@ pub async fn queue_and_post(
     session: &SessionKey,
     text: &str,
 ) -> Result<Option<PostedMessage>> {
-    let key = session.storage_key();
-    let id = sqlx::query(
-        "INSERT INTO chat_outbox(session_key, platform, text, created_at) VALUES(?, ?, ?, ?)",
+    let id = enqueue(&mut *pool.acquire().await?, session, text, true).await?;
+    Ok(post_queued(pool, id, session).await)
+}
+
+/// Adds one row to the ledger. `direct` marks a line of a conversation with the owner: the
+/// outbound rate cap never holds it and it is not mirrored back as the hub's own notice.
+pub(crate) async fn enqueue(
+    conn: &mut sqlx::SqliteConnection,
+    session: &SessionKey,
+    text: &str,
+    direct: bool,
+) -> Result<i64> {
+    Ok(sqlx::query(
+        "INSERT INTO chat_outbox(session_key, platform, text, created_at, direct)
+         VALUES(?, ?, ?, ?, ?)",
     )
-    .bind(&key)
+    .bind(session.storage_key())
     .bind(&session.platform)
     .bind(crate::outbound_redact::redact(text))
     .bind(now_rfc3339())
-    .execute(pool)
+    .bind(direct)
+    .execute(conn)
     .await?
-    .last_insert_rowid();
-    match deliver_stored_posted(pool, id, &key, text).await {
+    .last_insert_rowid())
+}
+
+/// Posts a row just queued for `session`. `None` when it waits for the outbox retry.
+pub(crate) async fn post_queued(
+    pool: &SqlitePool,
+    id: i64,
+    session: &SessionKey,
+) -> Option<PostedMessage> {
+    match deliver_stored_posted(pool, id, &session.storage_key(), "").await {
         Ok(Some(posted)) => {
-            crate::report_feedback::posted_from_outbox(pool, id, &posted).await?;
-            Ok(Some(posted))
+            if let Err(error) = crate::report_feedback::posted_from_outbox(pool, id, &posted).await
+            {
+                tracing::warn!(%error, outbox_id = id, "posted chat reply was not remembered");
+            }
+            Some(posted)
         }
-        Ok(None) => Ok(None),
+        Ok(None) => None,
         Err(error) => {
             tracing::warn!(%error, outbox_id = id, platform = %session.platform, "chat reply was not posted; the outbox retry sends it");
-            Ok(None)
+            None
         }
     }
+}
+
+/// `hub_meta` key of the owner's own chat (a session storage key), written by the owner alert
+/// loop at every start.
+const OWNER_ADDRESS_KEY: &str = "owner_session";
+/// The channel an owner session carries while no owner id is configured.
+const UNADDRESSED: &str = "owner";
+
+/// Records the owner's own chat, where a row with no usable address of its own goes.
+pub async fn note_owner_address(pool: &SqlitePool, key: &str) -> Result<()> {
+    if chat_address(key).is_none() {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO hub_meta(key, value) VALUES(?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(OWNER_ADDRESS_KEY)
+    .bind(key)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The session `key` names, when it is a chat a message can be posted to.
+fn chat_address(key: &str) -> Option<SessionKey> {
+    SessionKey::from_storage_key(key)
+        .ok()
+        .filter(|session| session.channel_id != UNADDRESSED && !session.channel_id.is_empty())
+}
+
+/// Where the owner can be reached now, other than `except`: his own chat, else the Slack home
+/// channel.
+async fn owner_address(
+    pool: &SqlitePool,
+    except: Option<&SessionKey>,
+) -> Result<Option<SessionKey>> {
+    let stored: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+        .bind(OWNER_ADDRESS_KEY)
+        .fetch_optional(pool)
+        .await?;
+    let home = crate::import::imported_slack_home(pool).await?;
+    let same = |session: &SessionKey| {
+        except.is_some_and(|except| {
+            except.platform == session.platform && except.channel_id == session.channel_id
+        })
+    };
+    Ok(stored
+        .as_deref()
+        .and_then(chat_address)
+        .into_iter()
+        .chain(home.map(|channel| {
+            SessionKey::new("slack", None::<String>, channel, None::<String>, "owner")
+        }))
+        .find(|session| !same(session)))
+}
+
+/// Sends row `id` to `session` from now on. Nothing of it was posted yet, so it is cut into
+/// messages again.
+async fn readdress(pool: &SqlitePool, id: i64, session: &SessionKey) -> Result<()> {
+    sqlx::query(
+        "UPDATE chat_outbox SET rerouted_from = COALESCE(rerouted_from, session_key),
+            session_key = ?, platform = ?, send_chunks_json = NULL, send_next_at = NULL
+          WHERE id = ? AND delivered_at IS NULL AND send_chunks_done = 0",
+    )
+    .bind(session.storage_key())
+    .bind(&session.platform)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Records what a failed post means for its row. A platform that will never take it as
+/// addressed sends it to the owner's own chat, once; one that will never take it at all ends
+/// it as failed; anything else waits longer before each further try.
+async fn note_failed_post(
+    pool: &SqlitePool,
+    id: i64,
+    session: &SessionKey,
+    error: &crate::HubError,
+) -> Result<()> {
+    let (attempts, posted, rerouted, uncertain): (i64, i64, Option<String>, Option<String>) =
+        sqlx::query_as(
+            "SELECT send_attempts + 1, send_chunks_done, rerouted_from, send_uncertain_at
+               FROM chat_outbox WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await?;
+    if uncertain.is_some() {
+        return Ok(());
+    }
+    let refusal = error.permanent_refusal();
+    if refusal == Some(PermanentRefusal::Address) && posted == 0 && rerouted.is_none() {
+        if let Some(owner) = owner_address(pool, Some(session)).await? {
+            tracing::warn!(%error, outbox_id = id, channel = %session.channel_id, "an undeliverable message goes to the owner's own chat instead");
+            return readdress(pool, id, &owner).await;
+        }
+    }
+    let now = chrono::Utc::now();
+    if refusal.is_some() {
+        tracing::error!(%error, outbox_id = id, channel = %session.channel_id, "a message can never be delivered");
+    }
+    let wait = OUTBOX_SETTLE * (1 << (attempts - 1).clamp(0, 5));
+    sqlx::query(
+        "UPDATE chat_outbox SET send_attempts = ?, send_next_at = ?, failure = ?,
+            failed_at = CASE WHEN ? THEN ? END
+          WHERE id = ? AND delivered_at IS NULL",
+    )
+    .bind(attempts)
+    .bind((now + wait).to_rfc3339())
+    .bind(error.to_string())
+    .bind(refusal.is_some())
+    .bind(now.to_rfc3339())
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Posts a stored Telegram row through the claimed, part-by-part path, so a part that fails
@@ -108,16 +242,7 @@ pub async fn chat_reply_card(
     let Some(card) = approval else {
         return chat_reply(pool, session, text, None).await;
     };
-    let inserted = sqlx::query(
-        "INSERT INTO chat_outbox(session_key, platform, text, created_at) VALUES(?,?,?,?)",
-    )
-    .bind(session.storage_key())
-    .bind(&session.platform)
-    .bind(crate::outbound_redact::redact(text))
-    .bind(now_rfc3339())
-    .execute(pool)
-    .await?;
-    let id = inserted.last_insert_rowid();
+    let id = enqueue(&mut *pool.acquire().await?, session, text, false).await?;
     if session
         .platform
         .eq_ignore_ascii_case(super::telegram::PLATFORM)
@@ -214,18 +339,33 @@ async fn publish(session: &SessionKey, text: &str) -> Result<bool> {
 
 /// Delivers replies that were stored before a token was available. One pass, not a poll.
 pub async fn flush_pending(pool: &SqlitePool) -> Result<u64> {
+    Ok(post_rows(pool, pending(pool).await?).await)
+}
+
+/// Posts `rows` one by one; a row that fails never holds back the ones after it.
+async fn post_rows(pool: &SqlitePool, rows: Vec<(i64, String, String)>) -> u64 {
     let mut delivered = 0u64;
-    for (id, key, text) in pending(pool).await? {
-        if let Some(posted) = deliver_stored_posted(pool, id, &key, &text).await? {
-            crate::report_feedback::posted_from_outbox(pool, id, &posted).await?;
-            delivered += 1;
+    for (id, key, text) in rows {
+        match deliver_stored_posted(pool, id, &key, &text).await {
+            Ok(Some(posted)) => {
+                delivered += 1;
+                // A retried owner alert is remembered by its posted message, as on first post.
+                if let Err(error) =
+                    crate::report_feedback::posted_from_outbox(pool, id, &posted).await
+                {
+                    tracing::warn!(id, %error, "retried owner alert was not remembered");
+                }
+            }
+            Ok(None) => {}
+            Err(error) => tracing::warn!(id, %error, "stored chat reply was not delivered"),
         }
     }
-    Ok(delivered)
+    delivered
 }
 
 /// Publishes one stored outbox row now and marks it delivered when the transport took it.
-/// A key that is not a chat session (a lane name) cannot be delivered and reports false.
+/// A key that names no chat (a lane name, an owner not configured yet) goes to the owner's own
+/// chat; false while that is unknown too.
 pub async fn deliver_stored(pool: &SqlitePool, id: i64, key: &str, text: &str) -> Result<bool> {
     Ok(deliver_stored_posted(pool, id, key, text).await?.is_some())
 }
@@ -254,13 +394,30 @@ pub async fn deliver_stored_posted(
     if !crate::holder::is_holder_now() {
         return Ok(None);
     }
-    let Ok(session) = SessionKey::from_storage_key(key) else {
-        return Ok(None);
+    let session = match (chat_address(key), SessionKey::from_storage_key(key)) {
+        (Some(session), _) => session,
+        (None, parsed) => match (owner_address(pool, None).await?, parsed) {
+            (Some(owner), _) => {
+                readdress(pool, id, &owner).await?;
+                owner
+            }
+            (None, Ok(session)) => session,
+            (None, Err(_)) => return Ok(None),
+        },
     };
     let Some(claim) = claim_send(pool, id).await? else {
         return Ok(None);
     };
-    let posted = post_claimed(pool, id, &session, &claim).await;
+    let direct: bool = sqlx::query_scalar("SELECT direct FROM chat_outbox WHERE id = ?")
+        .bind(id)
+        .fetch_one(pool)
+        .await?;
+    let posting = post_claimed(pool, id, &session, &claim);
+    let posted = if direct {
+        crate::outbound_rate::keep(posting).await
+    } else {
+        posting.await
+    };
     match &posted {
         Ok(Some(receipt)) => {
             // Slack chunk delivery already finalized its fenced receipt.
@@ -280,7 +437,11 @@ pub async fn deliver_stored_posted(
         }
         // Nothing (more) was posted, or Slack refused it: the row goes back to the retry. An
         // uncertain post stays excluded by `send_uncertain_at`, not by this claim.
-        Ok(None) | Err(_) => release_send(pool, id, &claim).await?,
+        Ok(None) => release_send(pool, id, &claim).await?,
+        Err(error) => {
+            release_send(pool, id, &claim).await?;
+            note_failed_post(pool, id, &session, error).await?;
+        }
     }
     posted
 }
@@ -290,7 +451,7 @@ pub async fn deliver_stored_posted(
 /// claimant was cancelled or crashed before recording the outcome.
 pub const OUTBOX_SEND_LEASE: chrono::Duration = chrono::Duration::minutes(5);
 
-/// Atomically claims an undelivered, uncancelled row whose previous claim is absent or
+/// Atomically claims an undelivered, uncancelled row that has not failed for good and whose previous claim is absent or
 /// expired. `None` when another sender holds it or it is finished.
 async fn claim_send(pool: &SqlitePool, id: i64) -> Result<Option<String>> {
     let now = chrono::Utc::now();
@@ -304,7 +465,7 @@ async fn claim_send(pool: &SqlitePool, id: i64) -> Result<Option<String>> {
     let claim = uuid::Uuid::new_v4().to_string();
     let claimed = sqlx::query(
         "UPDATE chat_outbox SET send_claim = ?, send_claim_until = ?
-          WHERE id = ? AND delivered_at IS NULL AND cancelled_at IS NULL
+          WHERE id = ? AND delivered_at IS NULL AND cancelled_at IS NULL AND failed_at IS NULL
             AND send_inflight IS NULL AND send_uncertain_at IS NULL
             AND (send_claim IS NULL OR julianday(send_claim_until) <= julianday(?))",
     )
@@ -473,7 +634,7 @@ async fn post_slack_chunks(
                     first = Some(receipt);
                 }
             }
-            SlackSend::NotConfigured => {
+            SlackSend::NotSent => {
                 clear_inflight(pool, id, claim).await?;
                 return Ok(None);
             }
@@ -520,8 +681,10 @@ async fn post_slack_chunks(
         // posted on its own (notices, alerts, reports) is mirrored back as context. The row is
         // already posted, so a failure here only skips the mirror.
         let turn_reply: Result<bool> = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM report_delivery_parts WHERE outbox_id = ?
-                AND json_extract(report_json, '$.source') IN ('slack_turn', 'kibitzer'))",
+            "SELECT direct OR EXISTS(SELECT 1 FROM report_delivery_parts p
+                WHERE p.outbox_id = chat_outbox.id
+                  AND json_extract(p.report_json, '$.source') IN ('slack_turn', 'kibitzer'))
+               FROM chat_outbox WHERE id = ?",
         )
         .bind(id)
         .fetch_one(pool)
@@ -620,52 +783,91 @@ async fn clear_inflight(pool: &SqlitePool, id: i64, claim: &str) -> Result<()> {
 /// Retry pacing for an undelivered row. The send claim, not this delay, excludes other senders.
 pub const OUTBOX_SETTLE: chrono::Duration = chrono::Duration::minutes(2);
 
-/// The periodic retry of the outbox. Only rows older than `settle` are tried, and only rows younger than
-/// `max_age` for ordinary chat. Reports admitted by the owner gate stay retryable until
-/// delivered or explicitly cancelled; their age alone must not silently lose an obligation.
+/// How long an undelivered message is retried.
+pub const OUTBOX_MAX_AGE: chrono::Duration = chrono::Duration::hours(24);
+/// How long an undelivered owner report is retried; other rows end after the drain's `max_age`.
+const REPORT_MAX_AGE: chrono::Duration = chrono::Duration::days(7);
+
+/// The periodic retry of the outbox on every platform: [`drain`].
 /// The owner delivery tick first calls `owner_alert::repair_orphaned_obligations` to cancel
 /// expired owner alerts, suppress their obligations, and queue one summary per expired batch.
-/// One failure does not stop the pass.
 pub async fn flush_stale(
     pool: &SqlitePool,
     settle: chrono::Duration,
     max_age: chrono::Duration,
 ) -> Result<u64> {
+    drain(pool, None, settle, max_age).await
+}
+
+/// Posts every due row of `platform` (all of them when `None`): older than `settle`, past the
+/// wait its last failure earned. A row still undelivered after `max_age` (an owner report:
+/// [`REPORT_MAX_AGE`]) ends as failed, which health reports; no row is dropped silently.
+pub async fn drain(
+    pool: &SqlitePool,
+    platform: Option<&str>,
+    settle: chrono::Duration,
+    max_age: chrono::Duration,
+) -> Result<u64> {
     let now = chrono::Utc::now();
-    let rows: Vec<(i64, String, String)> = sqlx::query_as(
+    expire(pool, max_age, now).await?;
+    Ok(post_rows(pool, due(pool, platform, settle, now).await?).await)
+}
+
+async fn expire(
+    pool: &SqlitePool,
+    max_age: chrono::Duration,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
+    let expired = sqlx::query(
+        "UPDATE chat_outbox SET failed_at = ?, failure = COALESCE(failure, 'EXPIRED')
+          WHERE delivered_at IS NULL AND cancelled_at IS NULL AND failed_at IS NULL
+            AND send_uncertain_at IS NULL AND send_claim IS NULL
+            AND julianday(COALESCE(report_not_before, created_at)) < julianday(
+                CASE WHEN EXISTS (SELECT 1 FROM report_delivery_parts p
+                                   WHERE p.outbox_id = chat_outbox.id)
+                     THEN ? ELSE ? END)",
+    )
+    .bind(now.to_rfc3339())
+    .bind((now - REPORT_MAX_AGE.max(max_age)).to_rfc3339())
+    .bind((now - max_age).to_rfc3339())
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if expired > 0 {
+        tracing::error!(
+            expired,
+            "messages were not delivered within their retry window"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) async fn due(
+    pool: &SqlitePool,
+    platform: Option<&str>,
+    settle: chrono::Duration,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<(i64, String, String)>> {
+    Ok(sqlx::query_as(
         "SELECT id, session_key, text FROM chat_outbox
-          WHERE delivered_at IS NULL AND cancelled_at IS NULL
+          WHERE delivered_at IS NULL AND cancelled_at IS NULL AND failed_at IS NULL
+            AND (? IS NULL OR platform = ?)
             AND julianday(COALESCE(report_not_before, created_at)) <= julianday(?)
-            AND (julianday(COALESCE(report_not_before, created_at)) >= julianday(?)
-                 OR EXISTS (SELECT 1 FROM report_delivery_parts p WHERE p.outbox_id = chat_outbox.id))
+            AND (send_next_at IS NULL OR julianday(send_next_at) <= julianday(?))
           ORDER BY id",
     )
+    .bind(platform)
+    .bind(platform)
     .bind((now - settle).to_rfc3339())
-    .bind((now - max_age).to_rfc3339())
+    .bind(now.to_rfc3339())
     .fetch_all(pool)
-    .await?;
-    let mut delivered = 0u64;
-    for (id, key, text) in rows {
-        match deliver_stored_posted(pool, id, &key, &text).await {
-            Ok(Some(posted)) => {
-                delivered += 1;
-                // A retried owner alert is remembered by its posted message, as on first post.
-                if let Err(error) =
-                    crate::report_feedback::posted_from_outbox(pool, id, &posted).await
-                {
-                    tracing::warn!(id, %error, "retried owner alert was not remembered");
-                }
-            }
-            Ok(None) => {}
-            Err(error) => tracing::warn!(id, %error, "stored chat reply was not delivered"),
-        }
-    }
-    Ok(delivered)
+    .await?)
 }
 
 pub async fn pending(pool: &SqlitePool) -> Result<Vec<(i64, String, String)>> {
     let rows: Vec<(i64, String, String)> = sqlx::query_as(
-        "SELECT id, session_key, text FROM chat_outbox WHERE delivered_at IS NULL AND cancelled_at IS NULL ORDER BY id",
+        "SELECT id, session_key, text FROM chat_outbox
+          WHERE delivered_at IS NULL AND cancelled_at IS NULL AND failed_at IS NULL ORDER BY id",
     )
     .fetch_all(pool)
     .await?;

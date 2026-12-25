@@ -25,6 +25,16 @@ it("hands null on sign-out so the daemon stops using the session", async () => {
   expect(adopt).toHaveBeenCalledWith({ accountOrigin: origin, sessionToken: null });
 });
 
+it("forwards forgetAccountHosts only when explicit sign-out requests host cleanup", async () => {
+  const adopt = vi.spyOn(nativePairedHostCommands, "adoptAccountSession").mockResolvedValue(empty);
+  await adoptAccountSession(origin, null, { forgetAccountHosts: true });
+  expect(adopt).toHaveBeenCalledWith({
+    accountOrigin: origin,
+    sessionToken: null,
+    forgetAccountHosts: true,
+  });
+});
+
 it("resolves with no value for a caller that only triggers the pass", async () => {
   vi.spyOn(nativePairedHostCommands, "adoptAccountSession").mockResolvedValue({ ...empty, paired: ["host-a"] });
   await expect(adoptAccountSession(origin, "session-token")).resolves.toBeUndefined();

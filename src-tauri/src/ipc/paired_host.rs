@@ -333,16 +333,35 @@ pub async fn paired_host_reconcile(
 #[cfg(feature = "desktop")]
 /// The desktop's account session, handed to the daemon. Signing in pairs every machine of the
 /// account and opens agent control; there is no separate registration step in the UI.
-/// `session_token: None` is sign-out.
+/// `session_token: None` clears the session; `forget_account_hosts: Some(true)` (explicit
+/// sign-out) also forgets account-sourced paired hosts for `account_origin`.
 #[tauri::command]
-pub async fn paired_host_adopt_account_session(
+pub async fn paired_host_adopt_account_session<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
     daemon: State<'_, Arc<DaemonClient>>,
     account_origin: String,
     session_token: Option<String>,
+    forget_account_hosts: Option<bool>,
 ) -> Result<crate::paired_host::account_reconcile::ReconcileReport> {
-    daemon
-        .paired_host_adopt_account_session(account_origin, session_token)
-        .await
+    let report = daemon
+        .paired_host_adopt_account_session(
+            account_origin,
+            session_token,
+            forget_account_hosts.unwrap_or(false),
+        )
+        .await?;
+    for host_id in &report.forgotten {
+        let _ = emit_paired_host_inventory_changed(
+            &app,
+            &InventoryChangeEvent {
+                r#type: "forget".into(),
+                host: None,
+                host_id: Some(host_id.clone()),
+                generation: None,
+            },
+        );
+    }
+    Ok(report)
 }
 
 #[cfg(feature = "desktop")]

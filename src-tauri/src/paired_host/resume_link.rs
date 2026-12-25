@@ -3,6 +3,7 @@
 //! once the route that took it is no longer about as fast.
 
 use super::client::ClientError;
+use super::home_route::DialedVia;
 use super::path_select::AttachPath;
 use super::relay_mux::{median_rtt, promote_backoff, slower_than_relay};
 use crate::remote::attach_crypto::{AttachError, SecureStream};
@@ -70,14 +71,14 @@ pub(crate) trait Redial: Send + Sync + 'static {
     fn establish(
         &self,
         deadline: Instant,
-    ) -> impl Future<Output = Result<(SecureStream<Self::Stream>, AttachPath), ClientError>> + Send;
+    ) -> impl Future<Output = Result<(SecureStream<Self::Stream>, DialedVia), ClientError>> + Send;
 
     /// One new attach session on connections of its own.
     fn dial(
         &self,
         routes: Routes,
         deadline: Instant,
-    ) -> impl Future<Output = Result<(SecureStream<Self::Stream>, AttachPath), ClientError>> + Send;
+    ) -> impl Future<Output = Result<(SecureStream<Self::Stream>, DialedVia), ClientError>> + Send;
 
     /// Whether the relay just answered that the machine is offline.
     fn machine_offline(&self) -> bool;
@@ -154,7 +155,7 @@ struct Fresh {
     link: Link,
 }
 
-async fn open_fresh<S>(mut secure: SecureStream<S>, path: AttachPath) -> Result<Fresh, OpenError>
+async fn open_fresh<S>(mut secure: SecureStream<S>, via: DialedVia) -> Result<Fresh, OpenError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -170,7 +171,7 @@ where
     let attachment = SecureAttachment::attach(secure, &pipe)
         .await
         .map_err(|_| OpenError::Transport(AttachError::StreamClosed))?;
-    let mux = RelayMuxClient::over_stream(pipe.clone(), io, path);
+    let mux = RelayMuxClient::over_stream(pipe.clone(), io, via);
     Ok(Fresh {
         id,
         pipe,
@@ -179,19 +180,20 @@ where
     })
 }
 
-/// Opens a resumable mux on `secure`, a session over `path`, and keeps it attached with `dialer`.
+/// Opens a resumable mux on `secure`, a session dialed `via`, and keeps it attached with `dialer`.
 pub(crate) async fn open<D: Redial>(
     secure: SecureStream<D::Stream>,
-    path: AttachPath,
+    via: DialedVia,
     dialer: Arc<D>,
     host_id: String,
 ) -> Result<Arc<RelayMuxClient>, OpenError> {
+    let path = via.path;
     let Fresh {
         id,
         pipe,
         mux,
         link,
-    } = open_fresh(secure, path).await?;
+    } = open_fresh(secure, via).await?;
     let keeper = Keeper {
         id,
         host_id,
@@ -235,7 +237,7 @@ struct Attempt {
 
 struct Dialed {
     link: Link,
-    path: AttachPath,
+    via: DialedVia,
 }
 
 enum DialFailure {
@@ -607,7 +609,8 @@ impl<D: Redial> Keeper<D> {
 
     /// Takes the session a dial attached; its hello already retired the previous one.
     fn adopt(&mut self, dialed: Dialed) {
-        let Dialed { link, path } = dialed;
+        let Dialed { link, via } = dialed;
+        let path = via.path;
         let left_relay = self.path == AttachPath::Relay && path != AttachPath::Relay;
         let outage_ms = self
             .outage
@@ -616,7 +619,7 @@ impl<D: Redial> Keeper<D> {
         self.link = Some(link);
         self.path = path;
         if let Some(mux) = self.mux.upgrade() {
-            mux.set_attached_path(path);
+            mux.set_attached_via(via);
         }
         self.dialer.attached(path);
         if path == AttachPath::Relay {
@@ -671,7 +674,7 @@ async fn resume_once<D: Redial>(
         Plan::RelayFirst => relay_first(dialer.as_ref(), deadline).await,
         Plan::Only(routes) => dialer.dial(routes, deadline).await,
     };
-    let (mut secure, path) = dialed.map_err(|error| DialFailure::Failed(error.code))?;
+    let (mut secure, via) = dialed.map_err(|error| DialFailure::Failed(error.code))?;
     match exchange_hello(&mut secure, ResumeOp::Resume, id).await {
         Ok(Some(ResumeReply::Accepted)) => {}
         Ok(Some(reply)) => return Err(DialFailure::Refused(reply)),
@@ -689,14 +692,14 @@ async fn resume_once<D: Redial>(
         .map_err(|exit| DialFailure::Failed(format!("{exit:?}")))?;
     Ok(Dialed {
         link: Link::spawn(attachment),
-        path,
+        via,
     })
 }
 
 async fn relay_first<D: Redial>(
     dialer: &D,
     deadline: Instant,
-) -> Result<(SecureStream<D::Stream>, AttachPath), ClientError> {
+) -> Result<(SecureStream<D::Stream>, DialedVia), ClientError> {
     let relay = dialer.dial(Routes::Relay, deadline);
     let others = async {
         tokio::time::sleep(RELAY_HEAD_START).await;
@@ -720,11 +723,11 @@ async fn relay_first<D: Redial>(
 async fn current_route_is_slower<D: Redial>(dialer: Arc<D>, current: Weak<RelayMuxClient>) -> bool {
     let deadline = Instant::now() + ATTEMPT_LIMIT;
     let opened = tokio::time::timeout_at(deadline, async {
-        let (secure, path) = dialer
+        let (secure, via) = dialer
             .dial(Routes::Relay, deadline)
             .await
             .map_err(|error| error.code)?;
-        open_fresh(secure, path)
+        open_fresh(secure, via)
             .await
             .map_err(|error| format!("{error:?}"))
     })

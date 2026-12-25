@@ -3,14 +3,86 @@
   "command": "promote-standby",
   "publicHostname": "relay.ferryx.dev",
   "blockedOn": null,
+  "nextReplicaGeneration": 2,
+  "nextReplicaPath": "account-store/gen-2",
   "steps": [
     {
-      "id": "fence-primary",
-      "host": "omarchy",
+      "id": "verify-standby-role",
+      "host": "root@standby.example.net",
       "kind": "run",
-      "description": "stop the old primary's relay and replicator; if it is unreachable, power it off in the provider console and rerun with --force-unfenced",
-      "command": "sudo systemctl disable --now ferryx-relay.service litestream.service",
-      "overridableBy": "--force-unfenced"
+      "description": "confirm the promotion target is a warm standby (not already role=primary; swap primary and standby in config before failback)",
+      "command": "sudo test -f '/var/lib/ferryx/account-data/standby.readonly' || { echo \"promotion target is missing standby.readonly; swap primary and standby in config before failback\" >&2; exit 1; }; if body=$(curl -sf --max-time 5 --resolve 'relay-2.ferryx.dev:443:127.0.0.1' 'https://relay-2.ferryx.dev/healthz' 2>/dev/null); then echo \"$body\" | grep -q '\"role\":\"standby\"' || { echo \"promotion target is not role=standby ($body); swap primary and standby in config before failback\" >&2; exit 1; }; elif sudo systemctl is-active --quiet ferryx-relay.service; then echo \"promotion target relay is active but /healthz failed\" >&2; exit 1; fi"
+    },
+    {
+      "id": "verify-tls-cache",
+      "host": "root@standby.example.net",
+      "kind": "run",
+      "description": "verify the staged canonical TLS cache exists and is non-empty before anything is stopped",
+      "command": "sudo test -d '/var/lib/ferryx-relay-tls-staged' && found=$(sudo find '/var/lib/ferryx-relay-tls-staged' -mindepth 1 -maxdepth 1 -print -quit) && [ -n \"$found\" ]"
+    },
+    {
+      "id": "verify-standby-dirs",
+      "host": "root@standby.example.net",
+      "kind": "run",
+      "description": "the directories this tool replaces are real directories, reached without symbolic links, and hold no other configured path",
+      "command": "sudo true || { echo 'SUDO_FAILED: the ssh login cannot use sudo' >&2; exit 1; }; for dir in '/var/lib/ferryx/relay-tls'; do path=\"$dir\"; while [ \"$path\" != / ]; do if sudo test -L \"$path\"; then echo \"DIRECTORY_UNSAFE: $path is a symbolic link\" >&2; exit 1; fi; path=$(dirname \"$path\"); done; if sudo test -e \"$dir\" && ! sudo test -d \"$dir\"; then echo \"DIRECTORY_UNSAFE: $dir is not a directory\" >&2; exit 1; fi; for other in '/usr/local/bin/ferryx-relay' '/var/lib/ferryx/account-data' '/var/lib/ferryx/relay' '/var/lib/ferryx-relay-tls-staged'; do real=$(sudo readlink -f \"$other\"); [ -n \"$real\" ] || continue; case \"$real/\" in \"$dir\"/*) echo \"DIRECTORY_UNSAFE: $other leads into $dir\" >&2; exit 1 ;; esac; case \"$dir/\" in \"$real\"/*) echo \"DIRECTORY_UNSAFE: $dir sits inside $other\" >&2; exit 1 ;; esac; done; done"
+    },
+    {
+      "id": "standby-litestream-config",
+      "host": "root@standby.example.net",
+      "kind": "file",
+      "description": "write /etc/litestream.yml",
+      "path": "/etc/litestream.yml",
+      "mode": "0644",
+      "content": "# Rendered by scripts/relay-failover.mjs. Credentials come from /etc/ferryx/litestream.env\n# (LITESTREAM_ACCESS_KEY_ID, LITESTREAM_SECRET_ACCESS_KEY), never from this file.\ndbs:\n  - path: /var/lib/ferryx/account-data/account-store.sqlite3\n    replicas:\n      - type: s3\n        bucket: ferryx-relay-litestream\n        path: account-store\n        endpoint: https://s3.us-west-004.backblazeb2.com\n        region: us-west-004\n        force-path-style: true\n        sync-interval: 1s\n        retention: 168h\n        retention-check-interval: 1h\n"
+    },
+    {
+      "id": "probe-primary",
+      "host": "root@primary.example.net",
+      "kind": "probe",
+      "role": "primary",
+      "description": "does the primary run commands over ssh, or can ssh not even connect to it",
+      "command": "echo ferryx-primary-reachable"
+    },
+    {
+      "id": "verify-replication",
+      "host": "root@primary.example.net",
+      "kind": "run",
+      "description": "the old primary replicates to the replica this config names, and is at most 30 s behind, before anything is stopped",
+      "command": "sudo true || { echo 'SUDO_FAILED: the ssh login cannot use sudo' >&2; exit 1; }; for tool in sqlite3 curl tar rsync sha256sum; do command -v \"$tool\" >/dev/null || { echo \"TOOL_MISSING: install $tool on this host\" >&2; exit 1; }; done; if sudo test -e '/var/lib/ferryx/account-data/standby.readonly'; then { echo 'PRIMARY_IS_STANDBY: the configured primary is a standby; swap primary and standby in the config' >&2; exit 1; }; fi; sudo grep -qxF -- '  - path: /var/lib/ferryx/account-data/account-store.sqlite3' /etc/litestream.yml && sudo grep -qxF -- '        bucket: ferryx-relay-litestream' /etc/litestream.yml && sudo grep -qxF -- '        path: account-store' /etc/litestream.yml && sudo grep -qxF -- '        endpoint: https://s3.us-west-004.backblazeb2.com' /etc/litestream.yml && sudo grep -qxF -- '        region: us-west-004' /etc/litestream.yml || { echo 'REPLICA_MISMATCH: the primary'\\''s /etc/litestream.yml names another replica than this config' >&2; exit 1; }; sudo sh -c 'set -a && . /etc/ferryx/litestream.env && set +a && /usr/local/bin/ferryx-backup-status.sh '\\''/var/lib/ferryx/account-data/account-store.sqlite3'\\'' 30'",
+      "when": "primary-reachable"
+    },
+    {
+      "id": "fence-primary",
+      "host": "root@primary.example.net",
+      "kind": "run",
+      "description": "stop the old primary's relay, then its replicator so the last writes are shipped, and verify that both are stopped and nothing answers on the relay port",
+      "command": "sudo true || { echo 'SUDO_FAILED: the ssh login cannot use sudo' >&2; exit 1; }; unit_active() { state=$(sudo systemctl show -p ActiveState --value \"$1\") || { echo 'SYSTEMD_FAILED: cannot read the unit state' >&2; exit 1; }; case \"$state\" in inactive|failed) return 1 ;; \"\") { echo 'SYSTEMD_FAILED: cannot read the unit state' >&2; exit 1; } ;; esac; }; for u in ferryx-machine-keys-sync ferryx-tls-stage-sync; do sudo systemctl disable --now \"$u.timer\" 2>/dev/null || true; sudo systemctl stop \"$u.service\" 2>/dev/null || true; done; sudo systemctl disable --now ferryx-relay.service && sudo systemctl disable --now litestream.service || exit 1; for unit in ferryx-relay.service litestream.service; do if unit_active \"$unit\"; then echo \"$unit is still $state\" >&2; exit 1; fi; done; curl -sk -o /dev/null --max-time 5 --resolve 'relay.ferryx.dev:443:127.0.0.1' 'https://relay.ferryx.dev/healthz'; [ $? -eq 7 ] || { echo \"something still answers on the relay port\" >&2; exit 1; }",
+      "when": "primary-reachable"
+    },
+    {
+      "id": "prove-last-write",
+      "host": "root@primary.example.net",
+      "kind": "run",
+      "description": "restore the replica on the stopped primary and compare it with the stopped database",
+      "command": "sudo sh -c 'set -a && . /etc/ferryx/litestream.env && set +a && /usr/local/bin/ferryx-replica-compare.sh '\\''/var/lib/ferryx/account-data/account-store.sqlite3'\\'''",
+      "when": "primary-reachable"
+    },
+    {
+      "id": "verify-primary-silent",
+      "host": "root@standby.example.net",
+      "kind": "run",
+      "description": "nothing accepts connections on the unreachable primary's relay port, seen from the other host",
+      "command": "connected=$(curl -sk -o /dev/null -w '%{time_connect}' --max-time 5 --resolve 'relay.ferryx.dev:443:198.51.100.10' 'https://relay.ferryx.dev/healthz'); [ \"$connected\" = 0.000000 ] || { echo 'PRIMARY_NOT_PROVEN_OFF: the primary still accepts connections on the relay port' >&2; exit 1; }",
+      "when": "primary-unreachable"
+    },
+    {
+      "id": "replica-age",
+      "host": "root@standby.example.net",
+      "kind": "run",
+      "description": "how old the newest replicated write is",
+      "command": "sudo sh -c 'set -a && . /etc/ferryx/litestream.env && set +a && /usr/local/bin/ferryx-backup-status.sh '\\''/var/lib/ferryx/account-data/account-store.sqlite3'\\'''",
+      "when": "primary-unreachable"
     },
     {
       "id": "stop-restore-timer",
@@ -20,18 +92,18 @@
       "command": "sudo systemctl disable --now ferryx-standby-restore.timer"
     },
     {
-      "id": "final-restore",
-      "host": "root@standby.example.net",
-      "kind": "run",
-      "description": "take the newest replicated state",
-      "command": "sudo systemctl start ferryx-standby-restore.service"
-    },
-    {
       "id": "stop-relay",
       "host": "root@standby.example.net",
       "kind": "run",
-      "description": "the relay must not serve while the store turns writable",
-      "command": "sudo systemctl stop ferryx-relay.service"
+      "description": "stop the standby relay before final restore and marker removal, and keep it from starting at boot",
+      "command": "sudo systemctl disable --now ferryx-relay.service"
+    },
+    {
+      "id": "final-restore",
+      "host": "root@standby.example.net",
+      "kind": "run",
+      "description": "stop any in-flight restore job, then restore the newest replicated state while standby.readonly is still present",
+      "command": "sudo systemctl stop ferryx-standby-restore.service && sudo systemctl start ferryx-standby-restore.service && sudo test -s '/var/lib/ferryx/account-data/account-store.sqlite3'"
     },
     {
       "id": "remove-marker",
@@ -44,22 +116,68 @@
       "id": "bump-lease-epoch",
       "host": "root@standby.example.net",
       "kind": "run",
-      "description": "every supervisor lease fence from here on is above any fence the old primary issued",
+      "description": "every supervisor lease fence and route epoch from here on is above any epoch the old primary issued",
       "command": "sudo -u 'ferryx' env FERRYX_ACCOUNT_DATA_DIR='/var/lib/ferryx/account-data' '/usr/local/bin/ferryx-relay' bump-lease-epoch"
+    },
+    {
+      "id": "install-tls-cache",
+      "host": "root@standby.example.net",
+      "kind": "run",
+      "description": "install the staged canonical TLS cache and drop standby.conf so the relay serves the public hostname",
+      "command": "sudo test -d '/var/lib/ferryx-relay-tls-staged' && sudo rm -rf '/var/lib/ferryx/relay-tls' && sudo install -d -m 0700 -o 'ferryx' -g 'ferryx' '/var/lib/ferryx/relay-tls' && sudo cp -a '/var/lib/ferryx-relay-tls-staged/.' '/var/lib/ferryx/relay-tls/' && sudo chown -R 'ferryx:ferryx' '/var/lib/ferryx/relay-tls' && sudo chmod 700 '/var/lib/ferryx/relay-tls' && sudo rm -f /etc/systemd/system/ferryx-relay.service.d/standby.conf && sudo systemctl daemon-reload"
+    },
+    {
+      "id": "promoted-litestream-config",
+      "host": "root@standby.example.net",
+      "kind": "file",
+      "description": "write /etc/litestream.yml",
+      "path": "/etc/litestream.yml",
+      "mode": "0644",
+      "content": "# Rendered by scripts/relay-failover.mjs. Credentials come from /etc/ferryx/litestream.env\n# (LITESTREAM_ACCESS_KEY_ID, LITESTREAM_SECRET_ACCESS_KEY), never from this file.\ndbs:\n  - path: /var/lib/ferryx/account-data/account-store.sqlite3\n    replicas:\n      - type: s3\n        bucket: ferryx-relay-litestream\n        path: account-store/gen-2\n        endpoint: https://s3.us-west-004.backblazeb2.com\n        region: us-west-004\n        force-path-style: true\n        sync-interval: 1s\n        retention: 168h\n        retention-check-interval: 1h\n"
+    },
+    {
+      "id": "record-generation",
+      "host": "local",
+      "kind": "record",
+      "description": "record replica generation 2 in the failover config before anything replicates to it",
+      "generation": 2
     },
     {
       "id": "start-replication",
       "host": "root@standby.example.net",
       "kind": "run",
-      "description": "the new primary replicates from now on",
-      "command": "sudo systemctl enable --now litestream.service && sudo systemctl start ferryx-relay.service"
+      "description": "start Litestream replication on generation 2 (account-store/gen-2) and the promoted relay",
+      "command": "sudo systemctl restart litestream.service ferryx-relay.service"
     },
     {
       "id": "promoted-health",
       "host": "root@standby.example.net",
       "kind": "run",
-      "description": "local /healthz answers role=primary",
-      "command": "curl -sf http://127.0.0.1:8787/healthz | grep -q '\"role\":\"primary\"'"
+      "description": "direct-TLS /healthz on relay.ferryx.dev answers role=primary",
+      "command": "end=$(( $(date +%s) + 60 )); while :; do if curl -sf --max-time 5 --resolve 'relay.ferryx.dev:443:127.0.0.1' 'https://relay.ferryx.dev/healthz' | grep -q '\"role\":\"primary\"'; then exit 0; fi; if [ \"$(date +%s)\" -ge \"$end\" ]; then echo 'health check timed out for relay.ferryx.dev (expected role=primary)' >&2; exit 1; fi; sleep 1; done"
+    },
+    {
+      "id": "update-dns",
+      "host": "cloudflare",
+      "kind": "api",
+      "description": "point DNS-only A record relay.ferryx.dev -> 198.51.100.20 (TTL 60)",
+      "method": "PUT",
+      "lookupPath": "/zones/{zone_id}/dns_records?name=relay.ferryx.dev",
+      "path": "/zones/{zone_id}/dns_records/{record_id}",
+      "body": {
+        "type": "A",
+        "name": "relay.ferryx.dev",
+        "content": "198.51.100.20",
+        "ttl": 60,
+        "proxied": false
+      }
+    },
+    {
+      "id": "enable-promoted",
+      "host": "root@standby.example.net",
+      "kind": "run",
+      "description": "start the promoted units at boot from now on",
+      "command": "sudo systemctl enable litestream.service ferryx-relay.service"
     }
   ]
 }

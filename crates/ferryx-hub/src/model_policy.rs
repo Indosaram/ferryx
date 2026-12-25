@@ -76,20 +76,35 @@ pub struct ModelProbe {
     pub error: Option<String>,
 }
 
+fn non_empty(value: &Value) -> Option<String> {
+    let text = value.as_str()?.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// `provider/model` of a `model` object in mhc's session state.
+pub fn model_name(model: &Value) -> Option<String> {
+    Some(format!(
+        "{}/{}",
+        non_empty(&model["provider"])?,
+        non_empty(&model["id"])?
+    ))
+}
+
+/// The (provider, model) mhc's agent settings file at `path` names as the default. `None` when
+/// the file is missing, unreadable or names none.
+pub async fn configured_default(path: &std::path::Path) -> Option<(String, String)> {
+    let settings: Value = serde_json::from_slice(&tokio::fs::read(path).await.ok()?).ok()?;
+    Some((
+        non_empty(&settings["defaultProvider"])?,
+        non_empty(&settings["defaultModel"])?,
+    ))
+}
+
 /// Reads mhc's `get_state` answer (`state`) and its agent settings (`settings`).
 pub fn models_from(state: &Value, settings: &Value) -> Result<MhcModels, String> {
-    let text = |value: &Value| value.as_str().map(str::trim).unwrap_or("").to_owned();
-    let (provider, id) = (
-        text(&state["model"]["provider"]),
-        text(&state["model"]["id"]),
-    );
-    if provider.is_empty() || id.is_empty() {
-        return Err(
-            "mhc resolved no default model; set defaultProvider and defaultModel in its settings"
-                .to_owned(),
-        );
-    }
-    let default_model = format!("{provider}/{id}");
+    let default_model = model_name(&state["model"]).ok_or(
+        "mhc resolved no default model; set defaultProvider and defaultModel in its settings",
+    )?;
     let retry = &settings["retry"];
     let fallback_chain = retry["fallbackChains"][default_model.as_str()]
         .as_array()

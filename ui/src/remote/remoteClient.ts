@@ -1,5 +1,6 @@
 import type { HostEndpoint } from "../state/remoteHostStore";
 import type { SessionCreateStartup } from "../lib/chatLaunchTypes";
+import { hostRouteKind } from "../lib/homeRelay";
 
 export {
   SESSION_AGENT_LAUNCH_CAPABILITY,
@@ -47,8 +48,17 @@ export function buildRemoteSessionCreateRequest(args: {
 // Host API calls go through these: a relay base with an encrypted session never sees plaintext.
 export { remoteFetch, remoteOpenSocket, remoteSocketTarget } from "./relayE2E";
 
-export function hostTransportUrl(host: HostEndpoint | null, transportUrl: string): string {
-  return host?.relayOrigin && host.machineId && new URL(transportUrl).origin === host.relayOrigin
+/**
+ * The base URL of the host's API. It is the canonical relay's for every relay origin, a home node
+ * included: only the encrypted transport registered for that base dials the node, so a request
+ * without one never reaches a node in plaintext.
+ */
+export function hostTransportUrl(
+  host: HostEndpoint | null,
+  transportUrl: string,
+  verifiedDirectOrigin: string | null = null,
+): string {
+  return host?.relayOrigin && host.machineId && hostRouteKind(host, transportUrl, verifiedDirectOrigin) === "relay"
     ? `${host.relayOrigin}/host/${encodeURIComponent(host.machineId)}`
     : transportUrl;
 }

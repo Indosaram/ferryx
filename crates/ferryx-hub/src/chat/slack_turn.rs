@@ -23,7 +23,7 @@ mod legacy;
 #[path = "slack_turn_thread_context.rs"]
 pub(crate) mod thread_context;
 
-const PLATFORM: &str = "slack";
+pub(crate) const PLATFORM: &str = "slack";
 
 #[derive(Debug, Clone)]
 pub struct SlackTurnConfig {
@@ -131,7 +131,7 @@ pub fn installed() -> Option<Arc<SlackTurnConfig>> {
     INSTALLED.get()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Admitted {
     pub key: SessionKey,
     pub channel: String,
@@ -525,63 +525,6 @@ fn with_turn_rules(system_prompt: Option<&str>) -> String {
     }
 }
 
-/// What became of one Slack reply the hub tried to post.
-///
-/// The three outcomes are kept apart because they mean different things to the owner answer
-/// obligation: a delivered reply answered the owner, an explicit silence answered it too (the
-/// reply is the silence, not a missing answer), and only a missing token leaves it unanswered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PostOutcome {
-    /// Slack accepted at least one chunk of the reply.
-    Delivered,
-    /// The reply was an explicit silence (`SILENT`, `NO_REPLY`, ...): nothing is posted and the
-    /// owner was still answered by it.
-    SuppressedSilence,
-    /// No bot token is configured, so nothing was sent.
-    NoToken,
-}
-
-impl PostOutcome {
-    /// Whether the reply reached (or answered) the owner.
-    pub fn answered_owner(self) -> bool {
-        match self {
-            Self::Delivered | Self::SuppressedSilence => true,
-            Self::NoToken => false,
-        }
-    }
-}
-
-pub(crate) async fn post(channel: &str, thread: Option<&str>, text: &str) {
-    if let Err(error) = post_checked(channel, thread, text).await {
-        tracing::warn!(%error, "slack reply was not posted");
-    }
-}
-
-/// Posts one reply and says what became of it. An empty reply or an explicit silence posts
-/// nothing and reports [`PostOutcome::SuppressedSilence`], never a failed delivery.
-pub(crate) async fn post_checked(
-    channel: &str,
-    thread: Option<&str>,
-    text: &str,
-) -> crate::error::Result<PostOutcome> {
-    let text = outgoing_text(text);
-    if text.is_empty() || omo_client::is_explicit_silence(&text) {
-        return Ok(PostOutcome::SuppressedSilence);
-    }
-    if super::slack::bot_token().is_none() {
-        return Ok(PostOutcome::NoToken);
-    }
-    super::slack::deliver_omo(channel, thread, &text)
-        .await
-        .map(|posted| {
-            if posted {
-                PostOutcome::Delivered
-            } else {
-                PostOutcome::NoToken
-            }
-        })
-}
-
 pub(crate) async fn react(channel: &str, ts: &str, name: &str, add: bool) {
     let method = if add {
         "reactions.add"
@@ -729,7 +672,20 @@ async fn settle_failure(
         }
     };
     if let Some(channel) = turn.reply_channel.as_deref() {
-        post(channel, thread, &notice).await;
+        say(pool, channel, thread, &notice).await;
+    }
+}
+
+/// Where the answer to a Slack message goes: its channel, in its thread.
+pub(crate) fn reply_session(channel: &str, thread: Option<&str>) -> SessionKey {
+    SessionKey::new(PLATFORM, None::<String>, channel, thread, "owner")
+}
+
+/// Says one line in a Slack conversation through the delivery ledger, which retries it.
+pub(crate) async fn say(pool: &SqlitePool, channel: &str, thread: Option<&str>, text: &str) {
+    let session = reply_session(channel, thread);
+    if let Err(error) = super::reply::queue_and_post(pool, &session, text).await {
+        tracing::error!(%error, channel, "a Slack line was not queued");
     }
 }
 
@@ -762,7 +718,7 @@ async fn notify_unqueued(
                 omo_client::owner_failure_text(failure)
             };
             if let Some(channel) = turn.reply_channel.as_deref() {
-                post(channel, turn.reply_thread.as_deref(), &notice).await;
+                say(pool, channel, turn.reply_thread.as_deref(), &notice).await;
             } else {
                 emit_result(pool, turn, &notice, Commitments::default(), true).await;
             }
@@ -2274,7 +2230,11 @@ pub async fn handle(config: &SlackTurnConfig, pool: &SqlitePool, admitted: Admit
 }
 
 /// The agent turn of an admitted message: the supervisor's conversation or an omo turn.
-async fn run_admitted_turn(config: &SlackTurnConfig, pool: &SqlitePool, admitted: Admitted) {
+pub(crate) async fn run_admitted_turn(
+    config: &SlackTurnConfig,
+    pool: &SqlitePool,
+    admitted: Admitted,
+) {
     // The owner's DM and the channels/threads the owner bound to the supervisor are the
     // supervisor's conversation once its engine is ready; every other message keeps the omo
     // app-server turn.
@@ -2432,7 +2392,7 @@ async fn owner_report_feedback(
     {
         Ok(Some(reply)) => {
             let thread = thread.unwrap_or(admitted.message_ts.as_str());
-            post(&admitted.channel, Some(thread), &reply).await;
+            say(pool, &admitted.channel, Some(thread), &reply).await;
             true
         }
         Ok(None) => false,
@@ -2473,7 +2433,7 @@ async fn owner_reaction(config: &SlackTurnConfig, pool: &SqlitePool, payload: &V
     match crate::report_feedback::handle_reaction(pool, &judge, "slack", channel, ts, reaction)
         .await
     {
-        Ok(Some(reply)) => post(channel, Some(ts), &reply).await,
+        Ok(Some(reply)) => say(pool, channel, Some(ts), &reply).await,
         Ok(None) => {}
         Err(error) => tracing::warn!(%error, "owner alert reaction was not applied"),
     }
@@ -2483,24 +2443,31 @@ async fn owner_reaction(config: &SlackTurnConfig, pool: &SqlitePool, payload: &V
 /// lessons, and posts the owner alerts queued in `chat_outbox` to their session's channel. Lane
 /// events are not dispatched here: the supervisor engine (`supervisor::system_work::serve`)
 /// runs them, and without an engine `system_work::serve_without_engine` relays them as received.
-pub async fn serve_slack_delivery(pool: SqlitePool, lead: String) {
+pub async fn serve_slack_delivery(pool: SqlitePool) {
     let mut ticks = tokio::time::interval(std::time::Duration::from_secs(5));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_sweep: Option<std::time::Instant> = None;
     loop {
         ticks.tick().await;
-        delivery_tick(&pool, &lead, &mut last_sweep).await;
+        delivery_tick(&pool, &mut last_sweep).await;
     }
 }
 
 /// One tick of [`serve_slack_delivery`].
-async fn delivery_tick(pool: &SqlitePool, lead: &str, last_sweep: &mut Option<std::time::Instant>) {
+async fn delivery_tick(pool: &SqlitePool, last_sweep: &mut Option<std::time::Instant>) {
     if last_sweep.is_none_or(|at| at.elapsed() >= COMMITMENT_SWEEP_EVERY) {
         *last_sweep = Some(std::time::Instant::now());
         sweep_commitments(pool).await;
         sweep_report_lessons(pool).await;
     }
-    if let Err(error) = drain_outbox(pool, lead).await {
+    if let Err(error) = super::reply::drain(
+        pool,
+        Some(PLATFORM),
+        super::reply::OUTBOX_SETTLE,
+        super::reply::OUTBOX_MAX_AGE,
+    )
+    .await
+    {
         tracing::warn!(%error, "slack outbox was not drained");
     }
 }
@@ -2525,54 +2492,12 @@ pub async fn run_dashboard_turn(pool: &SqlitePool, key: SessionKey, text: String
     Box::pin(super::slack_supervisor::try_dashboard(pool, &key, &text)).await
 }
 
-/// Undelivered Slack outbox rows from the last day that are older than
-/// `reply::OUTBOX_SETTLE`. A younger row may still be in its writer's own first post
-/// (`deliver_stored` right after the insert); taking it here posted it twice (2026-10-28: the
-/// same cron owner notice appeared twice in the home channel within one second).
-async fn drainable_outbox(
-    pool: &SqlitePool,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Result<Vec<(i64, String, String)>> {
-    let rows = sqlx::query_as(
-        "SELECT id, session_key, text FROM chat_outbox
-         WHERE delivered_at IS NULL AND cancelled_at IS NULL AND platform = 'slack'
-           AND julianday(COALESCE(report_not_before, created_at)) >= julianday(?)
-           AND julianday(COALESCE(report_not_before, created_at)) <= julianday(?)
-         ORDER BY id",
-    )
-    .bind((now - chrono::Duration::hours(24)).to_rfc3339())
-    .bind((now - super::reply::OUTBOX_SETTLE).to_rfc3339())
-    .fetch_all(pool)
-    .await?;
-    Ok(rows)
-}
-
-/// Posts queued Slack outbox rows from the last day. A row addressed to a name that is not a
-/// session key (1022.8 queued owner alerts under `meta`) goes to the lead.
-pub async fn drain_outbox(pool: &SqlitePool, lead: &str) -> Result<usize> {
-    let rows = drainable_outbox(pool, chrono::Utc::now()).await?;
-    let mut sent = 0;
-    for (id, session_key, text) in rows {
-        let Some(key) = SessionKey::from_storage_key(&session_key)
-            .ok()
-            .or_else(|| SessionKey::from_storage_key(lead).ok())
-            .filter(|key| key.platform == PLATFORM)
-        else {
-            continue;
-        };
-        match super::reply::deliver_stored_posted(pool, id, &key.storage_key(), &text).await {
-            Ok(Some(posted)) => {
-                crate::report_feedback::posted_from_outbox(pool, id, &posted).await?;
-                sent += 1;
-            }
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(%error, outbox_id = id, "slack outbox row was not posted");
-                return Ok(sent);
-            }
-        }
-    }
-    Ok(sent)
+/// Runs the owner's message `admitted` again: its earlier turn failed or was cut off.
+pub(crate) async fn resume(pool: &SqlitePool, admitted: Admitted) {
+    let Some(config) = installed() else {
+        return;
+    };
+    Box::pin(run_admitted_turn(&config, pool, admitted)).await;
 }
 
 /// Entry from the Socket Mode frame handler. Returns false when this frame is not an event the
@@ -3483,27 +3408,6 @@ mod tests {
         assert!(results.iter().all(Option::is_none));
     }
 
-    #[tokio::test]
-    async fn the_outbox_drain_leaves_a_row_its_writer_is_still_posting() {
-        let pool = crate::storage::memory().await.unwrap();
-        let now = chrono::Utc::now();
-        for (text, at) in [
-            ("fresh", now),
-            ("settled", now - chrono::Duration::minutes(3)),
-            ("expired", now - chrono::Duration::hours(25)),
-        ] {
-            sqlx::query("INSERT INTO chat_outbox(session_key, platform, text, created_at) VALUES('slack:C1', 'slack', ?, ?)")
-                .bind(text)
-                .bind(at.to_rfc3339())
-                .execute(&pool)
-                .await
-                .unwrap();
-        }
-        let rows = drainable_outbox(&pool, now).await.unwrap();
-        let texts: Vec<&str> = rows.iter().map(|row| row.2.as_str()).collect();
-        assert_eq!(texts, vec!["settled"]);
-    }
-
     #[test]
     fn replies_render_like_omo_gateway() {
         let text = format!("{}\n{}", "a".repeat(3000), "b".repeat(3000));
@@ -4212,7 +4116,7 @@ mod tests {
         let pool = system::owner_pool().await;
         system::queue_event(&pool, &system::dm(), "cron_problem", "a cron job failed").await;
         let mut last_sweep = None;
-        delivery_tick(&pool, &system::dm(), &mut last_sweep).await;
+        delivery_tick(&pool, &mut last_sweep).await;
         assert!(last_sweep.is_some(), "the sweeps ran");
         let open: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL")
@@ -4605,7 +4509,6 @@ mod tests {
         assert_eq!(replies, [None, None, Some("배포 끝났어요".to_owned())]);
         let notices: Vec<&String> = posts
             .iter()
-            .chain(&outbox)
             .filter(|text| text.contains('\u{26a0}'))
             .collect();
         assert_eq!(notices.len(), 1, "one owner notice in total: {notices:?}");

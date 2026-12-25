@@ -44,6 +44,15 @@ export const DEFAULT_TUNNEL_REQUEST_TIMEOUT_MS = 30_000;
 export const MAX_TUNNEL_RESPONSE_HEADER_BYTES = 64 * 1024;
 /** Cap on a response body, whatever its framing. */
 export const MAX_TUNNEL_RESPONSE_BODY_BYTES = 16 * 1024 * 1024;
+/** How long a watched socket may receive nothing before it is pinged. */
+export const SOCKET_QUIET_MS = 20_000;
+/**
+ * How long the ping may stay unanswered. A daemon answers between two reads of the socket, and it
+ * can wait up to 10 s for a program that does not take its input.
+ */
+export const SOCKET_ANSWER_MS = 20_000;
+/** A timer this late means that the page was throttled or suspended, so its wait proves nothing. */
+export const SOCKET_TIMER_SLACK_MS = 2_000;
 
 const WS_CLOSE_PROTOCOL_ERROR = 1002;
 const WS_CLOSE_MESSAGE_TOO_BIG = 1009;
@@ -238,6 +247,10 @@ export interface OpenAccountTunnelOpts {
    * (The literal string "direct" was only used for direct /api/v1/attach machine connections).
    */
   sessionId: string;
+  /** Gives up the handshake; an open tunnel is not affected. */
+  signal?: AbortSignal;
+  /** Watches each WebSocket of the tunnel for silence; see createTunnelTransport. */
+  onSilent?: () => void;
 }
 
 function toCleanBytes(arr: Uint8Array): Uint8Array {
@@ -393,8 +406,11 @@ function encodeClientFrame(opcode: number, payload: Uint8Array): Uint8Array {
  *    in `readBuffer` after the 101 headers are passed to the WebSocket receiver loop as the
  *    initial incoming frame bytes. Any subsequent calls to `fetchLike` or `openWebSocket`
  *    fail immediately with `STREAM_UPGRADED`.
+ *
+ * With `onSilent`, a WebSocket that receives nothing for a while is pinged, and one that does not
+ * answer either is closed as an abnormal closure, right after `onSilent` was called.
  */
-export function createTunnelTransport(stream: TunnelByteStream): TunnelTransport {
+export function createTunnelTransport(stream: TunnelByteStream, onSilent?: () => void): TunnelTransport {
   let readBuffer: Uint8Array = new Uint8Array(0);
   let isUpgraded = false;
   let isClosed = false;
@@ -862,7 +878,7 @@ export function createTunnelTransport(stream: TunnelByteStream): TunnelTransport
     const initialBuffer = readBuffer;
     readBuffer = new Uint8Array(0);
 
-    return createTunnelWebSocketInstance(stream, initialBuffer);
+    return createTunnelWebSocketInstance(stream, initialBuffer, onSilent);
   }
 
   return {
@@ -887,9 +903,33 @@ export function createTunnelTransport(stream: TunnelByteStream): TunnelTransport
   };
 }
 
+/**
+ * Tells a peer that is gone from one that has nothing to say: after SOCKET_QUIET_MS without a byte
+ * it calls `ping`, and after SOCKET_ANSWER_MS more without a byte it calls `onSilent`. A wait
+ * that ended late starts again with a new ping, because the answer may still be queued behind it.
+ */
+function watchForSilence(ping: () => void, onSilent: () => void): { heard(): void; stop(): void } {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const heard = () => {
+    clearTimeout(timer);
+    timer = setTimeout(probe, SOCKET_QUIET_MS);
+  };
+  const probe = () => {
+    const due = Date.now() + SOCKET_ANSWER_MS;
+    timer = setTimeout(() => {
+      if (Date.now() - due > SOCKET_TIMER_SLACK_MS) probe();
+      else onSilent();
+    }, SOCKET_ANSWER_MS);
+    ping();
+  };
+  heard();
+  return { heard, stop: () => clearTimeout(timer) };
+}
+
 function createTunnelWebSocketInstance(
   stream: TunnelByteStream,
   initialBuffer: Uint8Array,
+  onSilent?: () => void,
 ): TunnelWebSocket {
   let readyState = WS_OPEN;
   let binaryType = "arraybuffer";
@@ -908,6 +948,15 @@ function createTunnelWebSocketInstance(
   let undeliveredClose: TunnelCloseEvent | null = null;
 
   let writeQueue: Promise<void> = Promise.resolve();
+
+  // RFC 6455 pings: every daemon's WebSocket library answers them, and no application code sees one.
+  const watch = onSilent && watchForSilence(
+    () => void sendFrame(0x9, new Uint8Array(0)),
+    () => {
+      onSilent();
+      handleClose(1006, "", false);
+    },
+  );
 
   function enqueueWrite(frame: Uint8Array): Promise<void> {
     const next = writeQueue.then(
@@ -929,6 +978,7 @@ function createTunnelWebSocketInstance(
   function handleClose(code: number, reason: string, wasClean: boolean) {
     if (readyState === WS_CLOSED) return;
     readyState = WS_CLOSED;
+    watch?.stop();
     stream.close();
     undeliveredClose = { code, reason, wasClean };
     deliverClose();
@@ -983,6 +1033,8 @@ function createTunnelWebSocketInstance(
         while (total < minLength) {
           const chunk = await stream.read();
           if (chunk.length === 0) return false;
+          // The read loop may still end one read after the close.
+          if (readyState !== WS_CLOSED) watch?.heard();
           parts.push(chunk);
           total += chunk.length;
         }
@@ -1275,6 +1327,7 @@ export async function openAccountTunnel(
 
   const initiator = createNoiseInitiator(primitives, config);
 
+  opts.signal?.throwIfAborted();
   const ws = opts.carrier ? opts.carrier() : webSocketCarrier(opts.socketUrl!);
 
   const HANDSHAKE_TIMEOUT_MS = 10000;
@@ -1354,6 +1407,12 @@ export async function openAccountTunnel(
         reject(new TunnelError("HANDSHAKE_TIMEOUT", "handshake timed out after 10000ms"));
       }
     }, HANDSHAKE_TIMEOUT_MS);
+    opts.signal?.addEventListener("abort", () => {
+      if (handshakeComplete) return;
+      if (timeoutId) clearTimeout(timeoutId);
+      ws.close();
+      reject(new TunnelError("HANDSHAKE_ABORTED", "the caller gave up the handshake"));
+    }, { once: true });
 
     const onOpen = async () => {
       try {
@@ -1460,6 +1519,10 @@ export async function openAccountTunnel(
 
     ws.listen({ open: onOpen, message: onMessage, error: onError, close: onClose });
   });
+  if (opts.signal?.aborted) {
+    ws.close();
+    throw new TunnelError("HANDSHAKE_ABORTED", "the caller gave up the handshake");
+  }
 
   const tunnelByteStream: TunnelByteStream = {
     get isClosed(): boolean {
@@ -1505,7 +1568,7 @@ export async function openAccountTunnel(
     },
   };
 
-  const transport = createTunnelTransport(tunnelByteStream);
+  const transport = createTunnelTransport(tunnelByteStream, opts.onSilent);
   return {
     transport,
     stream: tunnelByteStream,
