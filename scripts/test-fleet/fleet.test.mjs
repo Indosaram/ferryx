@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { featureFlag } from "../lib/crate-features.mjs";
-import { dispatch, failedTests, jobList, select, verdict } from "./fleet.mjs";
+import { dispatch, failedTests, jobList, KNOWN_FAILURES, select, shardResult, verdict } from "./fleet.mjs";
 import { cargoStack, inside, integrationTargets, osOnly, testTargets } from "./shard.mjs";
 
 const SHA = "a".repeat(40);
@@ -504,5 +504,55 @@ test("in any order of lost, late, hedged, failed, queued and unavailable lanes e
     expect([round, counted.sort()]).toEqual([round, jobs.filter(j => j.state === "done").map(j => j.id).sort()]);
     for (const j of jobs) expect([round, j.id, j.reports]).toEqual([round, j.id, j.state === "done" ? 1 : 0]);
     if (unrun.length) expect([round, said.at(-1)]).toEqual([round, `fleet: ERROR no machine can run ${unrun.join(", ")}`]);
+  }
+});
+
+test("a known failure is named and passes, and its entry has to go once it no longer fails", () => {
+  const known = [{ test: "a::broken", os: "linux", reason: "why", date: "2026-12-25" }];
+  const done = select(list({ shards: 1, integration: 1 }), "lib,integration").map(j => ({ ...j, state: "done", ok: true }));
+  const lib = shard(0, { shards: 1, total: 1, tests: ["m::t"] });
+  const itest = over => slice(0, { shards: 1, total: 1, tests: ["a"], ran: ["a"], names: ["a::broken", "a::fine"], listed: 2, passed: 1, ignored: 0, ...over });
+  const judge = (over, more) => verdict(done, { sha: SHA, shards: 1, results: [lib], integration: [itest(over)], known, ...more });
+  const failing = judge({ failed: ["a::broken"] });
+  expect([failing.problems, failing.knownFailures]).toEqual([[], ["KNOWN FAILURE a::broken: why"]]);
+  expect(judge({ failed: ["a::broken", "a::fine"] }).problems).toEqual(["integration: FAILED a::fine (shard 0 on m)"]);
+  expect(judge({ failed: [] }).problems).toEqual(["known failure a::broken did not fail on m: remove its entry"]);
+  expect(judge({ names: ["a::fine"] }).problems).toEqual(["known failure a::broken did not run or no longer exists: remove its entry"]);
+  // On another OS the entry says nothing: the failure fails the run.
+  expect(judge({ failed: ["a::broken"] }, { os: "darwin" }).problems).toEqual(["integration: FAILED a::broken (shard 0 on m)"]);
+  // A run that left a suite out cannot say the test is gone.
+  expect(verdict(select(list({ integration: 0, shards: 1 }), "fmt").map(j => ({ ...j, state: "done", ok: true })), { sha: SHA, shards: 0, results: [], known }).problems).toEqual([]);
+});
+
+test("an entry for hosted runners holds only there, and a slice with only known failures is not run again", () => {
+  const known = [{ test: "a::broken", os: "darwin", machine: "gha-", reason: "why", date: "2026-12-25" }];
+  const slices = select(list({ os: "darwin", integration: 1, shards: 1 }), "integration").map(j => ({ ...j, state: "done", ok: true }));
+  const judge = (machine, failed) => verdict(slices, { sha: SHA, shards: 1, results: [], os: "darwin", known, integration: [slice(0, { shards: 1, total: 1, tests: ["a"], names: ["a::broken"], machine, failed })] }).problems;
+  expect(judge("gha-macos-15#1", ["a::broken"])).toEqual([]);
+  expect(judge("maho-mac", ["a::broken"])).toEqual(["integration: FAILED a::broken (shard 0 on maho-mac)"]);
+  expect(judge("maho-mac", [])).toEqual([]);
+  const entry = KNOWN_FAILURES.find(k => k.machine === "gha-");
+  const report = { kind: "integration", index: 0, complete: true, failed: [entry.test], machine: "gha-macos-15#1", seconds: 1 };
+  expect(shardResult(report, "darwin").ok).toBe(true);
+  expect(shardResult({ ...report, machine: "maho-mac" }, "darwin").ok).toBe(false);
+  expect(shardResult({ ...report, failed: [entry.test, "a::other"] }, "darwin").ok).toBe(false);
+  expect(shardResult({ ...report, complete: false }, "darwin").ok).toBe(false);
+});
+
+test("the final line of a run with a known failure is never a plain PASS", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fleet-test-"));
+  try {
+    const entry = KNOWN_FAILURES.find(k => k.os === "linux");
+    const [target] = entry.test.split("::");
+    mkdirSync(join(dir, "results"));
+    writeFileSync(join(dir, "results", "0-itest-0.json"), JSON.stringify(slice(0, { shards: 1, total: 1, tests: [target], ran: [target], names: [entry.test], listed: 1, passed: 0, ignored: 0, failed: [entry.test] })));
+    writeFileSync(join(dir, "jobs.json"), JSON.stringify({ sha: SHA, os: "linux", shards: 0, leftovers: [], targets: [target], jobs: [{ id: "itest-0", group: "integration", kind: "cmd", state: "done", ok: true, reports: 1 }] }));
+    const { code, out } = cli("verdict", dir);
+    expect(code).toBe(0);
+    expect(out).toContain(`fleet: KNOWN FAILURE ${entry.test}: ${entry.reason}`);
+    expect(out).toContain("PASS with 1 known failures");
+    expect(out).not.toMatch(/: PASS$/m);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

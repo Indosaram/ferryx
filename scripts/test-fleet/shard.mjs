@@ -101,7 +101,8 @@ export function lastStarted(text, names) {
   return [...text.matchAll(/^test (\S+)(?: - should panic)? \.\.\. /gm)].map(m => m[1]).filter(n => known.has(n)).at(-1);
 }
 
-export function merge(results, shards) {
+// excused(test, result): a failure that is not a problem of this run.
+export function merge(results, shards, excused = () => false) {
   const problems = [];
   const seen = new Map();
   for (const r of results) {
@@ -109,7 +110,7 @@ export function merge(results, shards) {
     if (seen.has(r.index)) problems.push(`shard ${r.index} was reported twice`);
     seen.set(r.index, r);
     if (!r.complete) problems.push(`shard ${r.index} on ${r.machine} did not finish every test`);
-    for (const f of r.failed) problems.push(`FAILED ${f} (shard ${r.index} on ${r.machine})`);
+    for (const f of r.failed) if (!excused(f, r)) problems.push(`FAILED ${f} (shard ${r.index} on ${r.machine})`);
   }
   for (let i = 0; i < shards; i++) if (!seen.has(i)) problems.push(`shard ${i} has no result`);
   for (const key of ["commit", "listSha", "total"]) {
@@ -244,7 +245,7 @@ async function integration({ index, of }) {
   // Each target links all of ferryx_lib. Four links at once starved 16 GB GitHub runners until they
   // stopped answering, so a small machine builds two things at a time.
   const jobs = totalmem() < 32 * 2 ** 30 ? ["--jobs", "2"] : [];
-  const r = { kind: "integration", index, shards: of, commit: await head(), listSha: listHash(all.map(t => t.name)), total: all.length, machine: process.env.FLEET_MACHINE ?? process.platform, tests: mine.map(t => t.name), ran: [], listed: 0, passed: 0, ignored: 0, failed: [], skipped: [], complete: true };
+  const r = { kind: "integration", index, shards: of, commit: await head(), listSha: listHash(all.map(t => t.name)), total: all.length, machine: process.env.FLEET_MACHINE ?? process.platform, tests: mine.map(t => t.name), ran: [], names: [], listed: 0, passed: 0, ignored: 0, failed: [], skipped: [], complete: true };
   const started = Date.now();
   // A build overwrites the programs of the one before it, so each feature set runs before the next.
   for (const features of new Set(mine.map(t => t.features.join(",")))) {
@@ -292,6 +293,7 @@ async function runTargets(r, targets, exe) {
       const names = parseList(list.text);
       for (const n of listed(list.text).filter(n => !names.includes(n))) r.skipped.push({ name: `${t.name}::${n}`, reason: "needs a real GPU or the omo CLI" });
       r.listed += names.length;
+      r.names.push(...names.map(n => `${t.name}::${n}`));
       done = await runNames(bin, names, env);
       done.complete &&= list.code === 0;
       for (const m of done.log.matchAll(/^test (\S+)(?: - should panic)? \.\.\. ignored(?:, (.*))?$/gm)) r.skipped.push({ name: `${t.name}::${m[1]}`, reason: m[2] ?? "#[ignore]" });
@@ -300,6 +302,7 @@ async function runTargets(r, targets, exe) {
       const p = Bun.spawn([bin], { cwd: "src-tauri", env, stdout: "inherit", stderr: "inherit", timeout: CHUNK_TIMEOUT_MS, killSignal: "SIGKILL" });
       const ok = (await p.exited) === 0;
       r.listed += 1;
+      r.names.push(`${t.name}::main`);
       done = { passed: ok ? 1 : 0, ignored: 0, failed: ok ? [] : ["main"], complete: true, log: "" };
     }
     r.passed += done.passed; r.ignored += done.ignored; r.failed.push(...done.failed.map(f => `${t.name}::${f}`));

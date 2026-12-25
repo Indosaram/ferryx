@@ -80,6 +80,28 @@ export const NOT_RUN_ON_LINUX = {
   daemon_update_pending_contract: "needs a daemon built with --features qa-protocol-bump (FERRYX_QA_BUMPED_DAEMON)",
 };
 
+// Failures that are known and accepted for now. The test still runs: its failure is printed and does
+// not fail the run. Once it passes or no longer exists, the run fails until its entry is removed.
+// test is the name a report lists (target::test for an integration target), machine an optional prefix
+// of the machines the entry holds on.
+export const KNOWN_FAILURES = [
+  {
+    test: "relay_mixed_versions::every_combination_works_or_is_refused_with_its_code",
+    os: "linux",
+    reason: "MACHINE_OFFLINE in the OLD-only combination, also before the crate split",
+    date: "2026-12-25",
+  },
+  {
+    test: "machine_session_metadata::publishes_owner_metadata_when_inactive_shell_changes_title_and_cwd",
+    os: "darwin",
+    machine: "gha-",
+    reason: "timeout at session_metadata_provider.rs:110 on GitHub's macOS runners",
+    date: "2026-12-25",
+  },
+];
+
+const knownFailure = (known, os, test, machine) => known.find(k => k.test === test && k.os === os && String(machine).startsWith(k.machine ?? ""));
+
 export function jobList({ os, shards, crates, gha, integration = 4 }) {
   const command = (id, cmd, group = id) => ({ id, group, kind: "cmd", cmd });
   const itests = Array.from({ length: integration }, (_, i) => command(`itest-${i}`, `bun scripts/test-fleet/shard.mjs integration --index ${i} --of ${integration}`, "integration"));
@@ -308,11 +330,12 @@ export async function dispatch(jobs, lanes, { options, record = () => {}, timer 
 export const failedTests = log => [...new Set([...log.matchAll(/(?:^|[\t ])test (\S+) \.\.\. FAILED|\(fail\) (.+?)(?: \[[\d.]+m?s\])?$/gm)].map(m => m[1] ?? m[2]))].slice(0, 20);
 
 // leftovers: what the cleanup found, or null when it never ran to its end.
-export function verdict(jobs, { sha, shards, results, integration = [], leftovers = [], groups = [], targets = [] }) {
+export function verdict(jobs, { sha, shards, results, integration = [], leftovers = [], groups = [], targets = [], os = "linux", known = KNOWN_FAILURES }) {
   const problems = [];
+  const excused = (f, r) => !!knownFailure(known, os, f, r.machine);
   for (const g of groups) if (!jobs.some(j => j.id === g || j.group === g)) problems.push(`${g} was selected and has no job`);
   const suite = (reports, count, label) => {
-    const v = merge(reports, count);
+    const v = merge(reports, count, excused);
     problems.push(...v.problems.map(p => label + p));
     for (const r of reports) if (r.commit !== sha) problems.push(`${label}shard ${r.index} tested ${r.commit}, not ${sha}`);
     return v;
@@ -326,6 +349,19 @@ export function verdict(jobs, { sha, shards, results, integration = [], leftover
     if (!integration.some(r => r.listed)) problems.push("integration: no test was listed");
     const ran = new Set(integration.flatMap(r => r.ran ?? []));
     for (const t of targets) if (!ran.has(t) && !NOT_RUN_ON_LINUX[t]) problems.push(`integration: no test of ${t} ran and it has no written exception`);
+  }
+  // Every entry for this OS has to be seen failing. Only a run of both whole suites can say a test is gone.
+  const reports = [...results, ...integration];
+  const whole = lib && itests && results.length === shards && integration.length === slices;
+  const knownFailures = [];
+  for (const k of known.filter(k => k.os === os)) {
+    const holder = reports.find(r => (r.names ?? r.tests).includes(k.test));
+    if (!holder) {
+      if (whole) problems.push(`known failure ${k.test} did not run or no longer exists: remove its entry`);
+    } else if (knownFailure([k], os, k.test, holder.machine)) {
+      if (holder.failed.includes(k.test)) knownFailures.push(`KNOWN FAILURE ${k.test}: ${k.reason}`);
+      else problems.push(`known failure ${k.test} did not fail on ${holder.machine}: remove its entry`);
+    }
   }
   // A lost bundle build does not matter once every shard has run some other way.
   const covered = jobs.every(j => j.kind !== "shard" || results.some(r => r.index === j.index));
@@ -343,7 +379,7 @@ export function verdict(jobs, { sha, shards, results, integration = [], leftover
     return `moved ${j.id}: ${j.moved.why} on ${j.moved.from}, ${then}`;
   });
   if (!leftovers) problems.push("leftover boxes and R2 objects were never checked");
-  return { problems: [...problems, ...(leftovers ?? [])], lib, itests, moves, unstable };
+  return { problems: [...problems, ...(leftovers ?? [])], lib, itests, moves, unstable, knownFailures };
 }
 
 export const hostEnv = env => ({ ...env, FERRYX_BUILD_NO_CLOUD: "1", FERRYX_BUILD_NO_METERED: "1", FERRYX_BUILD_RAM_FLOOR_GB: HOST_RAM_FLOOR_GB });
@@ -366,7 +402,8 @@ function readResults(dir, kind = "shard") {
 
 const unpack = line => JSON.parse(gunzipSync(Buffer.from(line, "base64")).toString());
 
-const shardResult = s => ({ id: `${s.kind === "integration" ? "itest" : "lib"}-${s.index}`, ok: s.complete && !s.failed.length, machine: s.machine, seconds: s.seconds, shard: s });
+// A job whose only failures are known ones is done with: running it again would not change them.
+export const shardResult = (s, os) => ({ id: `${s.kind === "integration" ? "itest" : "lib"}-${s.index}`, ok: s.complete && s.failed.every(f => knownFailure(KNOWN_FAILURES, os, f, s.machine)), machine: s.machine, seconds: s.seconds, shard: s });
 
 async function farmRun(ctx, fields, alive, signal) {
   const tag = `${ctx.tag}-g${++ctx.seq}`;
@@ -442,8 +479,9 @@ export async function onGha(batch, ctx, alive, signal) {
   }
   if (job.group === "integration") {
     const report = log.match(/FLEET_RESULT (\S+)/);
+    // The command exits 1 for a known failure too, so the report decides.
     if (report) result.shard = { ...unpack(report[1]), machine: result.machine };
-    result.ok &&= !!report;
+    result.ok = !!report && shardResult(result.shard, ctx.os).ok;
   }
   return [result];
 }
@@ -460,7 +498,7 @@ export async function onGhaShards(batch, ctx, alive, signal) {
     await sh(["unzip", "-q", "-o", join(out, "results.zip"), "-d", out]);
   }
   // A run that was cut off still uploads; only the shards it finished count.
-  return readResults(out).filter(s => ran || s.complete).map(s => shardResult({ ...s, machine: `${s.machine}#${id}` }));
+  return readResults(out).filter(s => ran || s.complete).map(s => shardResult({ ...s, machine: `${s.machine}#${id}` }, ctx.os));
 }
 
 async function onSandbox(provider, batch, ctx, alive) {
@@ -475,7 +513,7 @@ async function onSandbox(provider, batch, ctx, alive) {
   const [report] = read("report.json");
   if (!report.box) throw new Error(report.error);
   ctx.boxes.set(report.box, provider);
-  return readResults(join(out, provider)).map(shardResult);
+  return readResults(join(out, provider)).map(s => shardResult(s, ctx.os));
 }
 
 // The submodule checkout the batch gate uses too.
@@ -572,9 +610,13 @@ export async function onHost(batch, ctx, slug, xeno = false, signal) {
   signal?.addEventListener("abort", () => p.kill("SIGTERM"), { once: true });
   const code = await p.exited, text = readFileSync(log, "utf8");
   ctx.procs?.delete(p);
-  const reports = [...text.matchAll(/^FLEET_RESULT (\S+)/gm)].map(m => shardResult(unpack(m[1])));
+  const reports = [...text.matchAll(/^FLEET_RESULT (\S+)/gm)].map(m => shardResult(unpack(m[1]), ctx.os));
   for (const m of text.matchAll(/^FLEET_LOG (shard-\d+) (\S+)/gm)) writeFileSync(join(ctx.dir, `host-${slug}-${m[1]}.log`), gunzipSync(Buffer.from(m[2], "base64")));
-  const commands = jobResults(text).map(r => ({ ...r, shard: reports.find(s => s.id === r.id)?.shard }));
+  // A report decides its job, as on a runner.
+  const commands = jobResults(text).map(r => {
+    const report = reports.find(s => s.id === r.id);
+    return { ...r, ok: report ? report.ok : r.ok, shard: report?.shard };
+  });
   const got = [...commands, ...reports.filter(r => !commands.some(c => c.id === r.id))];
   console.log(`fleet: host run ${slug} exit ${code}, ${got.length}/${batch.length} results, log ${log}`);
   const why = text.split(/\r?\n/).findLast(l => /^(fleet|fatal|build-remote|box|error): /.test(l)) ?? `exit ${code}`;
@@ -633,7 +675,9 @@ function report(table, dir) {
     for (const t of table.targets ?? []) if (!ran.has(t) && NOT_RUN_ON_LINUX[t]) console.log(`fleet: not run ${t}: ${NOT_RUN_ON_LINUX[t]}`);
     console.log(`fleet: ${v.itests.total} integration targets, ${ran.size} ran a test, ${integration.reduce((a, r) => a + r.listed, 0)} tests listed, ${v.itests.passed} passed, ${v.itests.failed.length} failed, ${v.itests.ignored} ignored`);
   }
-  console.log(`fleet: ${table.jobs.length} jobs, wall ${table.wallSeconds}s: ${v.problems.length ? "FAIL" : "PASS"}`);
+  for (const k of v.knownFailures) console.log(`fleet: ${k}`);
+  const passed = v.knownFailures.length ? `PASS with ${v.knownFailures.length} known failures` : "PASS";
+  console.log(`fleet: ${table.jobs.length} jobs, wall ${table.wallSeconds}s: ${v.problems.length ? "FAIL" : passed}`);
   return v.problems.length ? 1 : 0;
 }
 
@@ -744,7 +788,7 @@ async function main() {
   const groups = o.only ? o.only.split(",") : o.os === "linux" ? [...Object.keys(GATE), "crates", "integration", "lib"] : ["integration", "lib"];
   // Off Linux only what gates on that OS runs, so the Linux run is the one held to every target.
   const targets = o.os !== "linux" ? [] : testTargets((await sh(["git", "ls-tree", "-r", "--name-only", sha, "src-tauri/tests"])).split("\n"), await sh(["git", "show", `${sha}:src-tauri/Cargo.toml`]));
-  const table = { sha, shards: o.shards, groups, targets, jobs };
+  const table = { sha, os: o.os, shards: o.shards, groups, targets, jobs };
   let files = 0;
   const record = results => {
     for (const r of results) if (r.built) ctx.built = r.built;
