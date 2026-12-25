@@ -1352,7 +1352,7 @@ function InstallStep({ onIssueInstallKey, accountMachines, onBack, onDone }: Ins
     return (
       <div className="space-y-4">
         <p role="status" className="rounded-md border border-border bg-muted/40 p-3 text-[13px] text-muted-foreground">
-          Sign in to get an install command. Sign in from the account panel in Remote settings, then add the machine again.
+          Sign in to get an install command. Sign in from Settings &gt; Account, then add the machine again.
         </p>
         <div className="flex items-center gap-2 border-t border-border pt-3">
           <Button type="button" variant="ghost" size="sm" className="text-[13px]" onClick={onBack}>Back</Button>
@@ -1463,7 +1463,7 @@ function ApproveStep({ onLookupMachineRequest, onApproveMachineRequest, onDenyMa
     return (
       <div className="space-y-4">
         <p role="status" className="rounded-md border border-border bg-muted/40 p-3 text-[13px] text-muted-foreground">
-          Sign in to approve a machine. Sign in from the account panel in Remote settings, then add the machine again.
+          Sign in to approve a machine. Sign in from Settings &gt; Account, then add the machine again.
         </p>
         <div className="flex items-center gap-2 border-t border-border pt-3">
           <Button type="button" variant="ghost" size="sm" className="text-[13px]" onClick={onBack}>Back</Button>
