@@ -87,7 +87,8 @@ describe("RemoteDesktopHostSection", () => {
     });
     render(<RemoteDesktopHostSection />);
     expect(await screen.findByText("Laptop")).toBeInTheDocument();
-    expect(screen.getByRole("switch", { name: "Allow input" })).toBeDisabled();
+    // Dependent switches stay collapsed while hosting is off.
+    expect(screen.queryByRole("switch", { name: "Allow input" })).toBeNull();
     fireEvent.click(screen.getByRole("switch", { name: "Allow remote desktop" }));
     await waitFor(() =>
       expect(invoke).toHaveBeenCalledWith("cmd_rd_host_set", {
@@ -98,6 +99,7 @@ describe("RemoteDesktopHostSection", () => {
       }),
     );
     expect(await screen.findByText("Hosting is running.")).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "Allow input" })).toBeEnabled();
   });
 });
 

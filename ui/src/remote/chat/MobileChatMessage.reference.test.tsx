@@ -330,7 +330,7 @@ describe("reference tool part", () => {
     vi.restoreAllMocks();
   });
 
-  it("opens onto the call's input, output, failure and cut-output request", () => {
+  it("auto-opens failed tool calls onto input, output, and cut-output request, while letting the user collapse them", () => {
     const onRequestWholeOutput = vi.fn();
     const { container } = render(
       <MobileChatMessage
@@ -357,9 +357,6 @@ describe("reference tool part", () => {
     expect(row).toHaveTextContent("Ran bash");
     expect(row).toHaveTextContent("cargo test");
     expect(row).toHaveTextContent("failed");
-    expect(screen.queryByTestId("reference-tool-output")).not.toBeInTheDocument();
-
-    fireEvent.click(screen.getByTestId("work-row"));
     expect(screen.getByTestId("reference-tool-input")).toHaveTextContent("cargo test");
     expect(screen.getByTestId("reference-tool-output")).toHaveTextContent("test failed");
 
@@ -368,6 +365,88 @@ describe("reference tool part", () => {
     fireEvent.click(whole);
     expect(onRequestWholeOutput).toHaveBeenCalledWith("out-1");
     expect(container.textContent).toContain("failed");
+
+    fireEvent.click(screen.getByTestId("work-row"));
+    expect(screen.queryByTestId("reference-tool-output")).not.toBeInTheDocument();
+  });
+
+  it("shows a live duration stopwatch on running tool parts and renders loaded rev3 payloads", () => {
+    vi.useFakeTimers();
+    try {
+      const payloadRef = { ref: "pay-1", byteLength: 2048, digest: "0".repeat(64), truncated: false };
+      const onLoadPayload = vi.fn();
+      const { rerender } = render(
+        <ChatDensityProvider value="desktop">
+          <MobileChatMessage
+            id="msg-tool-live"
+            role="assistant"
+            content=""
+            referenceContext={{ onLoadPayload, loadingPayloadRef: null, loadedPayloads: {} }}
+            referenceParts={[
+              {
+                kind: "tool",
+                name: "bash",
+                summary: "",
+                input: "cargo build",
+                output: "partial",
+                status: "running",
+                outputPayload: payloadRef,
+              },
+            ]}
+          />
+        </ChatDensityProvider>,
+      );
+
+      expect(screen.getByTestId("work-row-duration")).toBeInTheDocument();
+      expect(screen.queryByTestId("reference-tool-output")).not.toBeInTheDocument();
+      fireEvent.click(screen.getByTestId("work-row"));
+      expect(screen.getByTestId("reference-tool-output").parentElement).toHaveClass(
+        "border-l-2",
+        "border-chat-border",
+        "pl-3",
+      );
+      fireEvent.click(screen.getByTestId("reference-load-payload"));
+      expect(onLoadPayload).toHaveBeenCalledWith(payloadRef);
+
+      rerender(
+        <ChatDensityProvider value="desktop">
+          <MobileChatMessage
+            id="msg-tool-live"
+            role="assistant"
+            content=""
+            referenceContext={{
+              onLoadPayload,
+              loadingPayloadRef: null,
+              loadedPayloads: {
+                "pay-1": {
+                  status: "loaded",
+                  kind: "output",
+                  body: "COMPLETE_LOADED_BODY",
+                  byteLength: 20,
+                  digest: "0".repeat(64),
+                  cap: 65_536,
+                  truncated: false,
+                },
+              },
+            }}
+            referenceParts={[
+              {
+                kind: "tool",
+                name: "bash",
+                summary: "",
+                input: "cargo build",
+                output: "partial",
+                status: "completed",
+                outputPayload: payloadRef,
+              },
+            ]}
+          />
+        </ChatDensityProvider>,
+      );
+      expect(screen.getByTestId("reference-tool-output")).toHaveTextContent("COMPLETE_LOADED_BODY");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("offers no whole-output button when nothing can fetch the cut output", () => {

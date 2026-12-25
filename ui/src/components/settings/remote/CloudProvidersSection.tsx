@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
-import { AlertCircle, Check, Cloud, KeyRound } from "lucide-react";
-import { Badge } from "../../ui/badge";
+import { AlertCircle, Cloud, KeyRound } from "lucide-react";
 import { Button } from "../../ui/button";
 import { Input } from "../../ui/input";
+import { MicroButton } from "../primitives";
 import {
   listCloudProviders,
   migrateCloudSecrets,
@@ -15,9 +15,11 @@ const PLAIN_TEXT_KEYS = new Set(["BL_WORKSPACE", "FERRYX_CODESPACE_REPO", "FERRY
 export interface CloudProvidersSectionProps {
   providers?: CloudProviderStatus[];
   onUpdated?: (providers: CloudProviderStatus[]) => void;
+  /** Render a clean empty card when shown as its own tab and no providers are returned. */
+  showEmpty?: boolean;
 }
 
-export function CloudProvidersSection({ providers: initialProviders, onUpdated }: CloudProvidersSectionProps) {
+export function CloudProvidersSection({ providers: initialProviders, onUpdated, showEmpty = false }: CloudProvidersSectionProps) {
   const [providers, setProviders] = useState<CloudProviderStatus[]>(initialProviders ?? []);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
@@ -39,7 +41,25 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated }
     void load();
   }, [initialProviders, load]);
 
-  if (providers.length === 0) return null;
+  if (providers.length === 0) {
+    if (!showEmpty) return null;
+    return (
+      <section aria-labelledby="remote-cloud-providers" className="space-y-2.5">
+        <header className="px-1">
+          <h2 id="remote-cloud-providers" className="flex items-center gap-1.5 text-[12.5px] font-semibold text-foreground">
+            <Cloud className="size-3.5 text-muted-foreground" />
+            Cloud providers
+          </h2>
+          <p className="mt-0.5 text-[12px] text-muted-foreground">
+            Configure once. Cloud tasks pick a ready provider automatically and remove disposable boxes when done.
+          </p>
+        </header>
+        <div className="rounded-[10px] border border-border bg-panel px-4 py-8 text-center text-[12.5px] text-muted-foreground">
+          No cloud providers available in this environment.
+        </div>
+      </section>
+    );
+  }
   const readyCount = providers.filter((p) => p.configured).length;
 
   const handleSave = async (provider: CloudProviderStatus) => {
@@ -111,41 +131,43 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated }
   };
 
   return (
-    <section aria-labelledby="remote-cloud-providers" className="space-y-3">
-      <header className="flex flex-col gap-1 border-b border-border pb-2 sm:flex-row sm:items-end sm:justify-between">
+    <section aria-labelledby="remote-cloud-providers" className="space-y-2.5">
+      <header className="flex flex-wrap items-end justify-between gap-2 px-1">
         <div>
-          <h2 id="remote-cloud-providers" className="flex items-center gap-1.5 text-[15px] font-semibold leading-5 tracking-[-0.01em] text-foreground">
+          <h2 id="remote-cloud-providers" className="flex items-center gap-1.5 text-[12.5px] font-semibold text-foreground">
             <Cloud className="size-3.5 text-muted-foreground" />
             Cloud providers
+            <span className="ml-1 font-normal tabular-nums text-muted-foreground">
+              {readyCount} of {providers.length} ready
+            </span>
           </h2>
-          <p className="text-[13px] text-muted-foreground">
+          <p className="mt-0.5 text-[12px] text-muted-foreground">
             Configure once. Cloud tasks pick a ready provider automatically and remove disposable boxes when done.
           </p>
         </div>
-        <div className="flex items-center gap-2">
-          <p className="text-[13px] text-muted-foreground">
-            {readyCount} of {providers.length} ready
-          </p>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            disabled={migrating}
-            onClick={() => void handleMigrate()}
-          >
-            {migrating ? "Moving..." : "Move cloud keys into the vault"}
-          </Button>
-        </div>
+        <MicroButton
+          type="button"
+          variant="ghost"
+          disabled={migrating}
+          className="text-muted-foreground hover:text-foreground"
+          onClick={() => void handleMigrate()}
+        >
+          {migrating ? "Moving..." : "Move cloud keys into the vault"}
+        </MicroButton>
       </header>
 
       {error ? (
-        <div role="alert" className="flex items-center gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-2.5 text-[13px] text-destructive">
+        <div role="alert" className="flex items-center gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-2.5 text-[12px] text-destructive">
           <AlertCircle className="size-4 shrink-0" />
           <span>{error}</span>
         </div>
       ) : null}
 
-      <div role="list" aria-label="Cloud providers" className="space-y-2">
+      <div
+        role="list"
+        aria-label="Cloud providers"
+        className="divide-y divide-border/50 rounded-[10px] border border-border bg-panel"
+      >
         {providers.map((provider) => {
           const isEditing = editingId === provider.id;
           const isSaving = savingKey === provider.id;
@@ -156,37 +178,32 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated }
               key={provider.id}
               role="listitem"
               data-cloud-provider-config={provider.id}
-              className="space-y-2 rounded-lg border border-border bg-card/50 p-3"
+              className="first:rounded-t-[9px] last:rounded-b-[9px]"
             >
-              <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
                 <div className="min-w-0 space-y-0.5">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-[14px] font-medium text-foreground">{provider.label}</span>
-                    <Badge
-                      variant={provider.configured ? "default" : "outline"}
-                      className="h-4 px-1.5 py-0 text-[12px]"
-                    >
-                      {provider.configured ? (
-                        <span className="inline-flex items-center gap-0.5">
-                          <Check className="size-2.5" />
-                          Ready
-                        </span>
-                      ) : (
-                        "Not configured"
-                      )}
-                    </Badge>
-                    <span className="rounded border border-border/70 bg-muted/40 px-1.5 text-[12px] text-muted-foreground">
-                      {provider.transport}
+                    <span className="text-[13px] font-medium text-foreground">{provider.label}</span>
+                    <span className="inline-flex items-center gap-1.5 text-[12px] font-medium">
+                      <span
+                        aria-hidden="true"
+                        className={`size-2 rounded-full ${provider.configured ? "bg-status-success" : "bg-muted-foreground/45"}`}
+                      />
+                      <span className={provider.configured ? "text-status-success" : "text-muted-foreground"}>
+                        {provider.configured ? "Ready" : "Not configured"}
+                      </span>
                     </span>
-                    <span className="text-[13px] text-muted-foreground">{provider.freeQuota}</span>
                   </div>
-                  <p className="text-[13px] text-muted-foreground">{provider.note}</p>
+                  <p className="text-[12px] text-muted-foreground">
+                    {provider.transport}
+                    {provider.freeQuota ? ` · ${provider.freeQuota}` : ""}
+                    {provider.note ? ` · ${provider.note}` : ""}
+                  </p>
                 </div>
 
                 {hasKeys ? (
-                  <Button
+                  <MicroButton
                     type="button"
-                    size="sm"
                     variant="outline"
                     disabled={isSaving}
                     onClick={() => {
@@ -196,14 +213,14 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated }
                   >
                     <KeyRound className="mr-1 size-3" />
                     {isEditing ? "Cancel" : provider.configured ? "Update" : "Set key"}
-                  </Button>
+                  </MicroButton>
                 ) : null}
               </div>
 
               {isEditing ? (
-                <div className="space-y-2 border-t border-border/60 pt-2">
+                <div className="space-y-3 border-t border-border/60 bg-card/40 px-4 py-3.5">
                   {provider.secretKeys.map((keyName) => (
-                    <label key={keyName} className="block space-y-1 text-[13px] text-muted-foreground">
+                    <label key={keyName} className="block space-y-1 text-[12px] text-muted-foreground">
                       <span className="font-mono">{keyName}</span>
                       <Input
                         type={PLAIN_TEXT_KEYS.has(keyName) ? "text" : "password"}
@@ -211,13 +228,13 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated }
                         placeholder={
                           provider.missingKeys.includes(keyName)
                             ? `Enter ${keyName}`
-                            : `Configured (enter to replace)`
+                            : "Configured (enter to replace)"
                         }
                         value={drafts[keyName] ?? ""}
                         onChange={(e) =>
                           setDrafts((prev) => ({ ...prev, [keyName]: e.target.value }))
                         }
-                        className="h-8 text-[13px]"
+                        className="h-8 text-[12.5px]"
                         autoComplete="off"
                       />
                     </label>

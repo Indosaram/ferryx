@@ -45,19 +45,12 @@ describe("RemoteSection Sign-out & Auth Error Handling", () => {
     vi.restoreAllMocks();
   });
 
-  it("handleSignOut calls logoutAccountSession with issuer origin and token, and clears credentials", async () => {
+  it("clears signed-in state when the account session is signed out from Account settings", async () => {
     const store = createRemoteHostStore();
     const inventory = createPairedHostInventory(store);
     await inventory.refresh();
 
     accountSessionModule.storeAccountSessionToken("test-session-tok", customOrigin);
-
-    let logoutCalledWithOrigin = "";
-    let logoutCalledWithToken = "";
-    const logoutSpy = vi.spyOn(accountSessionModule, "logoutAccountSession").mockImplementation(async (origin, tok) => {
-      logoutCalledWithOrigin = origin;
-      logoutCalledWithToken = tok;
-    });
 
     globalThis.fetch = vi.fn().mockImplementation(async (url: string) => {
       if (url.includes("/api/account/v1/machines")) {
@@ -77,16 +70,13 @@ describe("RemoteSection Sign-out & Auth Error Handling", () => {
       );
     });
 
-    const signOutBtn = screen.getByRole("button", { name: "Sign Out" });
-    expect(signOutBtn).toBeInTheDocument();
+    expect(screen.queryByTestId("remote-signed-out-notice")).toBeNull();
 
     await act(async () => {
-      fireEvent.click(signOutBtn);
+      accountSessionModule.clearStoredAccountSessionToken();
     });
 
-    expect(logoutSpy).toHaveBeenCalledTimes(1);
-    expect(logoutCalledWithOrigin).toBe(customOrigin);
-    expect(logoutCalledWithToken).toBe("test-session-tok");
+    expect(screen.getByTestId("remote-signed-out-notice")).toBeInTheDocument();
     expect(accountSessionModule.getStoredAccountSessionToken(customOrigin)).toBeNull();
   });
 

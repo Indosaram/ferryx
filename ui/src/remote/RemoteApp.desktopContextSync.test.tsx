@@ -836,4 +836,52 @@ describe("always-follow desktop focus", () => {
     expect(marked(sessionRow(SID_SECOND))).toBe(true);
     expect(postSelectPaths()).toHaveLength(0);
   });
+
+  it("preserves Terminal mode across worktree focus changes while following the desktop", async () => {
+    const SID_OTHER_WT = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee5";
+    sessionsPayload = [
+      session(SID_FIRST, "first shell"),
+      session(SID_SECOND, "second shell"),
+      session(SID_OTHER_WT, "other worktree shell", { worktree: { wsId: "ws-ferryx", slug: "feat-other" } }),
+    ];
+    armState(focusOn(SID_FIRST));
+    await mountAccountApp();
+    await pickSession(SID_SECOND);
+    await waitFor(() => {
+      expect(terminalPaths().some((entry) => entry.includes(SID_SECOND))).toBe(true);
+    });
+    openRemoteTerminalView();
+    expect(screen.getByTestId("remote-view-mode-terminal")).toHaveAttribute("aria-pressed", "true");
+
+    armState({
+      activeContext: {
+        workspaceId: "ws-ferryx",
+        worktreeSlug: "feat-other",
+        worktreeLabel: "feat-other",
+        sessionId: SID_OTHER_WT,
+        tabId: `tab-${SID_OTHER_WT}`,
+        terminalTabs: [{ id: `tab-${SID_OTHER_WT}`, label: "other worktree shell", sessionId: SID_OTHER_WT }],
+      },
+      daemonEpoch: EPOCH,
+    });
+    const socket = await eventsSocket();
+    await act(async () => {
+      socket.onmessage?.({
+        data: JSON.stringify({
+          type: "desktopSelectionChanged",
+          sequence: "9200",
+          revision: "9200",
+          workspaceId: "ws-ferryx",
+          sessionId: SID_OTHER_WT,
+          payload: { workspaceId: "ws-ferryx", worktreeSlug: "feat-other" },
+        }),
+      });
+    });
+
+    await waitFor(() => {
+      expect(terminalPaths().some((entry) => entry.includes(SID_OTHER_WT))).toBe(true);
+    });
+    expect(screen.getByTestId("remote-view-mode-terminal")).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("remote-view-mode-chat")).toHaveAttribute("aria-pressed", "false");
+  });
 });

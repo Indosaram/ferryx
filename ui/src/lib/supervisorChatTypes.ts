@@ -61,6 +61,12 @@ export type SupervisorThread = {
   readonly updatedAt: string;
 };
 
+export type SupervisorTurnAttachment = {
+  readonly name: string;
+  readonly mediaType: string;
+  readonly url?: string;
+};
+
 export type SupervisorTurn = {
   readonly turnId: string;
   readonly threadId: string;
@@ -75,6 +81,8 @@ export type SupervisorTurn = {
   readonly createdAt: string;
   /** The send that made this turn, told by thread detail of a current holder. */
   readonly requestId?: string;
+  /** Optional attachments associated with this turn (e.g. sent images). */
+  readonly attachments?: readonly SupervisorTurnAttachment[];
 };
 
 export type FoldedChildSummary = {

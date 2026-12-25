@@ -141,7 +141,7 @@ describe("RemoteAccessSection", () => {
   });
 
   it("never exposes a manual machine secret or token input", async () => {
-    const view = await act(async () => render(<RemoteAccessSection />));
+    const view = await act(async () => render(<><RemoteAccessSection /><RemoteAccessSection view="advanced" /></>));
     expect(view.container.querySelectorAll("input")).toHaveLength(1);
     expect(view.container.querySelector('input[type="password"], input[name*="secret"], input[name*="token"]')).toBeNull();
     expect(screen.queryByLabelText(/secret|token/i)).toBeNull();
@@ -182,7 +182,7 @@ describe("RemoteAccessSection", () => {
   });
 
   it("renders a relay / signaling server URL field with the default relay placeholder", async () => {
-    render(<RemoteAccessSection />);
+    render(<RemoteAccessSection view="advanced" />);
 
     const field = await screen.findByLabelText("Relay / Signaling Server URL");
     expect(field).toHaveAttribute("placeholder", "https://relay.ferryx.dev");
@@ -191,14 +191,14 @@ describe("RemoteAccessSection", () => {
     expect(field).toHaveValue("https://relay.example.com");
   });
 
-  it("sends the typed relay URL when enabling remote access", async () => {
+  it("sends the typed relay URL when applying a relay URL from Advanced", async () => {
     getRemoteStatus.mockResolvedValue(disabledStatus);
 
-    render(<RemoteAccessSection />);
+    render(<RemoteAccessSection view="advanced" />);
 
     const field = await screen.findByLabelText("Relay / Signaling Server URL");
     fireEvent.change(field, { target: { value: "https://relay.example.com" } });
-    fireEvent.click(screen.getByRole("switch", { name: "Remote Access" }));
+    fireEvent.click(screen.getByRole("button", { name: "Apply relay URL" }));
 
     await waitFor(() => {
       expect(enableRemoteGateway).toHaveBeenCalledWith({
@@ -213,7 +213,7 @@ describe("RemoteAccessSection", () => {
     const custom = { ...relayStatus, relayUrl: "https://relay.my-domain.example" };
     enableRemoteGateway.mockResolvedValue(custom);
 
-    const view = render(<RemoteAccessSection />);
+    const view = render(<RemoteAccessSection view="advanced" />);
     const field = await screen.findByLabelText("Relay / Signaling Server URL");
     fireEvent.change(field, { target: { value: custom.relayUrl } });
     fireEvent.click(screen.getByRole("button", { name: "Apply relay URL" }));
@@ -224,19 +224,20 @@ describe("RemoteAccessSection", () => {
     }));
     getRemoteStatus.mockResolvedValue(custom);
     view.unmount();
-    render(<RemoteAccessSection />);
+    render(<RemoteAccessSection view="advanced" />);
     expect(await screen.findByLabelText("Relay / Signaling Server URL")).toHaveValue(custom.relayUrl);
   });
 
   it("keeps the saved relay unchanged when applying an invalid origin fails", async () => {
     getRemoteStatus.mockResolvedValue(relayStatus);
     enableRemoteGateway.mockRejectedValue(new Error("Insecure public relay forbidden"));
-    render(<RemoteAccessSection />);
+    render(<><RemoteAccessSection /><RemoteAccessSection view="advanced" /></>);
     fireEvent.change(await screen.findByLabelText("Relay / Signaling Server URL"), {
       target: { value: "http://relay.my-domain.example" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Apply relay URL" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("Insecure public relay forbidden");
+    expect(await screen.findAllByRole("alert")).not.toHaveLength(0);
+    expect(screen.getByText("Insecure public relay forbidden")).toBeInTheDocument();
     expect(screen.getByRole("switch", { name: "Remote Access" })).toBeChecked();
     expect(enableRemoteGateway).toHaveBeenCalledTimes(1);
   });
@@ -318,17 +319,17 @@ describe("RemoteAccessSection", () => {
 
   it("states loopback reach and relay exposure in the Access card", async () => {
     getRemoteStatus.mockResolvedValue({ ...enabledStatus, boundAddress: "127.0.0.1:43821", bindScope: "loopback", publicExposure: false });
-    render(<RemoteAccessSection />);
+    render(<RemoteAccessSection view="advanced" />);
     const reach = await screen.findByTestId("access-fact-reach");
     await waitFor(() => expect(reach).toHaveAttribute("data-scope", "loopback"));
-    expect(reach).toHaveTextContent("Reachable from: this computer only");
+    expect(reach).toHaveTextContent("this computer only");
     cleanup();
 
     getRemoteStatus.mockResolvedValue({ ...relayStatus, bindScope: "relay", publicExposure: true });
-    render(<RemoteAccessSection />);
+    render(<RemoteAccessSection view="advanced" />);
     const exposure = await screen.findByTestId("access-fact-exposure");
     await waitFor(() => expect(exposure).toHaveAttribute("data-exposed", "true"));
-    expect(exposure).toHaveTextContent("Public exposure: via relay");
+    expect(exposure).toHaveTextContent("via relay");
   });
 
   it("changes a paired device to Watch only from its role control", async () => {
@@ -354,10 +355,10 @@ describe("RemoteAccessSection", () => {
     expect(listRemoteDevices).toHaveBeenCalledTimes(1);
     // When the full section enables access.
     await act(async () => { fireEvent.click(screen.getByRole("switch", { name: "Remote Access" })); });
-    // Then the full view and diagnostics observe the same snapshot.
+    // Then the diagnostics view observes the same snapshot without duplicating the Access card on This machine.
     expect(screen.getByRole("switch", { name: "Remote Access" })).toBeChecked();
     expect(screen.getByTestId("gateway-probe")).toHaveAttribute("data-mode", "localNetwork");
-    expect(view.container.querySelectorAll('[data-scope="loopback"]')).toHaveLength(2);
+    expect(view.container.querySelectorAll('[data-scope="loopback"]')).toHaveLength(1);
   });
 
   it("deduplicates focus refreshes and removes the focus listener when the last consumer unmounts", async () => {
@@ -394,7 +395,7 @@ describe("RemoteAccessSection", () => {
   it.each(["", "https://draft.example"])("preserves the relay draft %j when a background refresh changes the saved URL", async (draft) => {
     // Given an edited (including cleared) relay field.
     getRemoteStatus.mockResolvedValue(relayStatus);
-    await act(async () => { render(<RemoteAccessSection />); });
+    await act(async () => { render(<RemoteAccessSection view="advanced" />); });
     fireEvent.change(screen.getByLabelText("Relay / Signaling Server URL"), { target: { value: draft } });
     getRemoteStatus.mockResolvedValue({ ...relayStatus, relayUrl: "https://elsewhere.example" });
     // When a focus refresh completes.
@@ -408,7 +409,7 @@ describe("RemoteAccessSection", () => {
     getRemoteStatus.mockResolvedValue(relayStatus);
     enableRemoteGateway.mockResolvedValue({ ...enabledStatus, relayUrl: relayStatus.relayUrl });
     await act(async () => { render(<RemoteAccessSection />); });
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Use local network" })); });
+    await act(async () => { fireEvent.click(screen.getByRole("tab", { name: "Local network" })); });
     expect(enableRemoteGateway).toHaveBeenLastCalledWith({ mode: "localNetwork" });
     await act(async () => { fireEvent.click(screen.getByRole("switch", { name: "Remote Access" })); });
     enableRemoteGateway.mockClear();

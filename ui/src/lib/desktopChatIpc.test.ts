@@ -43,6 +43,39 @@ describe("desktop chat IPC", () => {
     expect(ipc.invoke).toHaveBeenCalledTimes(1);
   });
 
+  it("forwards control, payload, image, and workspaceFiles and classifies reads vs mutations on non-2xx", async () => {
+    ipc.invoke.mockResolvedValueOnce({ status: 200, body: { ok: true, data: { status: "applied" } } });
+    expect(
+      await desktopChatIpcTransport(
+        { kind: "control", requestId: "ctrl-1", target, registryId: "claude", params: { controlId: "model", valueId: "opus", apply: "command" } },
+        signal,
+      ),
+    ).toEqual({ ok: true, data: { status: "applied" } });
+
+    ipc.invoke.mockResolvedValueOnce({ status: 502, body: null });
+    expect(
+      await desktopChatIpcTransport(
+        { kind: "control", requestId: "ctrl-2", target, registryId: "claude", params: { controlId: "model", valueId: "opus", apply: "command" } },
+        signal,
+      ),
+    ).toMatchObject({ ok: false, code: "OPERATION_OUTCOME_UNKNOWN" });
+
+    ipc.invoke.mockResolvedValueOnce({ status: 502, body: null });
+    expect(
+      await desktopChatIpcTransport({ kind: "payload", requestId: "p-1", target, registryId: "claude", params: { ref: "pay-1" } }, signal),
+    ).toMatchObject({ ok: false, code: "INTERNAL" });
+
+    ipc.invoke.mockResolvedValueOnce({ status: 502, body: null });
+    expect(
+      await desktopChatIpcTransport({ kind: "image", requestId: "i-1", target, registryId: "claude", params: { ref: "img-1" } }, signal),
+    ).toMatchObject({ ok: false, code: "INTERNAL" });
+
+    ipc.invoke.mockResolvedValueOnce({ status: 200, body: { files: ["ui/src/App.tsx"] } });
+    expect(
+      await desktopChatIpcTransport({ kind: "workspaceFiles", requestId: "w-1", target, registryId: "claude", params: { q: "App", limit: 40 } }, signal),
+    ).toEqual({ ok: true, data: { files: ["ui/src/App.tsx"] } });
+  });
+
   describe("file staging transport", () => {
     const stagePayload = {
       name: "notes.txt",

@@ -65,12 +65,16 @@ let supervisorCalls: string[] = [];
 let sessionCreateBodies: Array<Record<string, unknown>> = [];
 let worktreeCreateCalls: Array<Record<string, unknown>> = [];
 let hubRunning = true;
+let hostCapabilities: string[] = ["sessionAgentLaunchV1"];
+let sessionsCompleteness: "complete" | "partial" = "complete";
 
 beforeEach(() => {
   supervisorCalls = [];
   sessionCreateBodies = [];
   worktreeCreateCalls = [];
   hubRunning = true;
+  hostCapabilities = ["sessionAgentLaunchV1"];
+  sessionsCompleteness = "complete";
   clearStoredAccountSessionToken();
   clearStoredAccountOrigin();
   remoteHostStore.reset();
@@ -126,6 +130,16 @@ beforeEach(() => {
       if (path.startsWith("/api/v1/pair/exchange")) {
         return json({ token: "device-1", device: { id: "dev-1", name: "Phone" }, machineId: "mach-1", displayName: "Studio" });
       }
+      if (path.startsWith("/api/v1/capabilities")) {
+        return json({
+          apiVersion: 1,
+          machineId: "mach-1",
+          daemonEpoch: "1",
+          referenceOwnerId: "owner-1",
+          platform: "darwin",
+          capabilities: hostCapabilities,
+        });
+      }
       if (path.startsWith("/api/v1/supervisor")) {
         supervisorCalls.push(`${init?.method ?? "GET"} ${path}`);
         if (path === "/api/v1/supervisor/start") {
@@ -174,7 +188,7 @@ beforeEach(() => {
           sessionCreateBodies.push(parsed);
           return json({ ...SESSION, workspaceId: parsed.workspaceId ?? "ws-1", worktree: parsed.worktree ?? SESSION.worktree });
         }
-        return json({ revision: "1", completeness: "complete", sessions: [SESSION] });
+        return json({ revision: "1", completeness: sessionsCompleteness, sessions: [SESSION] });
       }
       if (path.startsWith("/api/v1/workspace/select")) return json({ ok: true });
       return { status: 404, headers: {}, body: new Uint8Array(0) };
@@ -266,7 +280,7 @@ describe("RemoteApp phone home", () => {
     expect(screen.getByTestId("phone-home-nav")).toBeInTheDocument();
   });
 
-  it("keeps the phone chat overflow menu focused on session actions without global settings, preview, sign out, or build stamp", async () => {
+  it("keeps the phone chat overflow menu focused on session actions while recovering Find in thread, Chat preferences, Git actions, and connection info", async () => {
     render(<RemoteApp />);
     const inline = await screen.findByTestId("remote-worktrees-inline");
     const mainRow = await waitFor(() => requireSidebarRow("ws-1", "main", inline), { timeout: 3000 });
@@ -274,13 +288,102 @@ describe("RemoteApp phone home", () => {
       fireEvent.click(mainRow);
     });
     await screen.findByTestId("phone-session-screen");
-    act(() => fireEvent.click(screen.getByRole("button", { name: "More actions" })));
+    const moreActionsBtn = await screen.findByRole("button", { name: "More actions" });
+    // Host connection badge is visible in MobileTopBar on phoneHome.
+    await waitFor(() => {
+      expect(screen.getByTestId("remote-connection-badge-label")).toHaveTextContent("Studio");
+    });
+
+    act(() => fireEvent.click(moreActionsBtn));
     const sheet = await screen.findByTestId("mobile-overflow-sheet");
+    expect(within(sheet).getByTestId("overflow-action-find-in-thread")).toBeInTheDocument();
     expect(within(sheet).getByTestId("overflow-action-open-terminal")).toBeInTheDocument();
+    expect(within(sheet).getByTestId("overflow-action-chat-preferences")).toBeInTheDocument();
+    expect(within(sheet).getByTestId("overflow-action-git-commit")).toBeInTheDocument();
+    expect(within(sheet).getByText("Studio")).toBeInTheDocument();
     expect(within(sheet).queryByTestId("overflow-action-preview")).toBeNull();
     expect(within(sheet).queryByTestId("overflow-action-appearance")).toBeNull();
     expect(within(sheet).queryByTestId("overflow-action-sign-out")).toBeNull();
     expect(within(sheet).queryByTestId("overflow-action-open-browser")).toBeNull();
+
+    // Opening Chat preferences exposes all 3 preference groups matching Desktop ChatSection.
+    fireEvent.click(within(sheet).getByTestId("overflow-action-chat-preferences"));
+    const prefs = await screen.findByTestId("remote-chat-preferences-sheet");
+    expect(within(prefs).getByRole("checkbox", { name: "Render math in chat" })).toBeInTheDocument();
+    expect(within(prefs).getByTestId("pane-chat-tool-call-visibility-all")).toBeInTheDocument();
+    expect(within(prefs).getByTestId("pane-chat-tool-call-visibility-hide-successful")).toBeInTheDocument();
+    expect(within(prefs).getByTestId("pane-chat-tool-call-visibility-hide-all")).toBeInTheDocument();
+    expect(within(prefs).getByTestId("pane-chat-tool-call-visibility-zen")).toBeInTheDocument();
+    expect(within(prefs).getByTestId("pane-chat-announce-level-status-only")).toBeInTheDocument();
+    expect(within(prefs).getByTestId("pane-chat-announce-level-status-and-messages")).toBeInTheDocument();
+    expect(within(prefs).getByTestId("pane-chat-announce-level-everything")).toBeInTheDocument();
+
+    fireEvent.click(within(prefs).getByTestId("pane-chat-tool-call-visibility-zen"));
+    fireEvent.click(within(prefs).getByTestId("pane-chat-announce-level-everything"));
+    expect(localStorage.getItem("ferryx.paneChat.toolCallVisibility")).toBe("zen");
+    expect(localStorage.getItem("ferryx.paneChat.announceLevel")).toBe("everything");
+  });
+
+  it("offers 1-tap Back to chat from Terminal mode on phoneHome while keeping Back to home", async () => {
+    render(<RemoteApp />);
+    const inline = await screen.findByTestId("remote-worktrees-inline");
+    const mainRow = await waitFor(() => requireSidebarRow("ws-1", "main", inline), { timeout: 3000 });
+    await act(async () => {
+      fireEvent.click(mainRow);
+    });
+    await screen.findByTestId("phone-session-screen");
+    const moreActionsBtn = await screen.findByRole("button", { name: "More actions" });
+
+    act(() => fireEvent.click(moreActionsBtn));
+    fireEvent.click(await screen.findByTestId("overflow-action-open-terminal"));
+    expect(await screen.findByTestId("mock-remote-terminal")).toBeInTheDocument();
+
+    expect(screen.getByTestId("mobile-session-back")).toBeInTheDocument();
+    const backToChat = screen.getByTestId("remote-view-mode-chat");
+    expect(backToChat).toHaveAccessibleName("Back to chat");
+    fireEvent.click(backToChat);
+    await waitFor(() => {
+      expect(screen.queryByTestId("mock-remote-terminal")).toBeNull();
+    });
+  });
+
+  it("gates New chat and harness trigger on phoneHome when host lacks sessionAgentLaunchV1", async () => {
+    hostCapabilities = [];
+    render(<RemoteApp />);
+    const inline = await screen.findByTestId("remote-worktrees-inline");
+    const mainRow = await waitFor(() => requireSidebarRow("ws-1", "main", inline), { timeout: 3000 });
+    await act(async () => {
+      fireEvent.click(mainRow);
+    });
+    await screen.findByTestId("phone-session-screen");
+    await screen.findByRole("button", { name: "More actions" });
+    await waitFor(() => {
+      expect(screen.queryByTestId("remote-connecting")).toBeNull();
+    });
+    expect(screen.queryByTestId("mobile-topbar-new-chat")).toBeNull();
+    expect(screen.queryByTestId("composer-harness-trigger")).toBeNull();
+  });
+
+  it("proceeds directly to POST /api/v1/sessions for explicit agentLaunch even when session inventory is partial", async () => {
+    sessionsCompleteness = "partial";
+    render(<RemoteApp />);
+    const inline = await screen.findByTestId("remote-worktrees-inline");
+    const mainRow = await waitFor(() => requireSidebarRow("ws-1", "main", inline), { timeout: 3000 });
+    await act(async () => {
+      fireEvent.click(mainRow);
+    });
+    await screen.findByTestId("phone-session-screen");
+    const newChatBtn = await screen.findByTestId("mobile-topbar-new-chat");
+    await waitFor(() => {
+      expect(newChatBtn).not.toBeDisabled();
+    });
+    await act(async () => {
+      fireEvent.click(newChatBtn);
+    });
+    await waitFor(() => {
+      expect(sessionCreateBodies.some((body) => (body.startup as { kind?: string } | undefined)?.kind === "agentLaunch")).toBe(true);
+    });
+    expect(screen.queryByTestId("remote-chat-launch-error")).toBeNull();
   });
 
   it("switches between Worktrees and Supervisor via the bottom tab bar and opens profile account sheet", async () => {

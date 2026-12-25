@@ -7,6 +7,7 @@ export interface ChipItem {
   readonly detail?: string;
 }
 export interface ChipSources {
+  readonly files?: (query: string) => Promise<readonly ChipItem[]>;
   readonly threads?: (query: string) => Promise<readonly ChipItem[]>;
   readonly pullRequests?: (query: string) => Promise<readonly ChipItem[]>;
   readonly models?: readonly ChipItem[];

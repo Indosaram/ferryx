@@ -19,6 +19,7 @@ import {
   REMOTE_TERMINAL_INPUT_MODE_STORAGE_KEY,
 } from "../lib/storageKeys";
 import { MobileSheet } from "./chat/MobileSheet";
+import { EDGE_SWIPE_START_MAX_X } from "./home/useEdgeSwipeBack";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { parseInputControlMessage, type InputAckMessage, type InputResetMessage } from "../lib/terminalProtocol";
 import type { TransportPreference } from "../lib/directPathUpgrade";
@@ -2694,7 +2695,11 @@ export function RemoteTerminal({
           setSelection(null);
           touchGestureRef.current = "scroll";
           scrollDeltaY = totalDeltaY;
-        } else if (Math.abs(totalDeltaX) > 8 && Math.abs(totalDeltaX) > Math.abs(totalDeltaY)) {
+        } else if (
+          touchStartRef.current.x > EDGE_SWIPE_START_MAX_X &&
+          Math.abs(totalDeltaX) > 8 &&
+          Math.abs(totalDeltaX) > Math.abs(totalDeltaY)
+        ) {
           clearLongPressTimer();
           setSelection(null);
           touchGestureRef.current = "swipe";
@@ -2764,7 +2769,13 @@ export function RemoteTerminal({
         const deltaY = endY - touchStartRef.current.y;
 
         // A wide host grid scrolls sideways, so horizontal swipes there belong to the scroller.
-        if (!followHostSize && Math.abs(deltaX) >= SWIPE_THRESHOLD_PX && Math.abs(deltaX) > Math.abs(deltaY)) {
+        // Horizontal gestures starting inside the left-edge back-swipe zone belong to useEdgeSwipeBack.
+        if (
+          !followHostSize &&
+          touchStartRef.current.x > EDGE_SWIPE_START_MAX_X &&
+          Math.abs(deltaX) >= SWIPE_THRESHOLD_PX &&
+          Math.abs(deltaX) > Math.abs(deltaY)
+        ) {
           setSelection(null);
           if (deltaX < 0) {
             if (onSwipeNextTab) {

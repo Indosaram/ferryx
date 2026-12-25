@@ -6226,18 +6226,22 @@ fn gateway_capability_names(
     capabilities
 }
 
-fn reference_chat_read_capabilities() -> [&'static str; 2] {
+fn reference_chat_read_capabilities() -> [&'static str; 4] {
     [
         reference_types::REFERENCE_HISTORY_DELTA_V1,
         reference_types::REFERENCE_PAYLOAD_V1,
+        reference_types::REFERENCE_IMAGE_V1_CAPABILITY,
+        reference_types::REFERENCE_WORKSPACE_FILES_V1_CAPABILITY,
     ]
 }
 
-fn reference_chat_control_capabilities() -> [&'static str; 3] {
-    let [history, payload] = reference_chat_read_capabilities();
+fn reference_chat_control_capabilities() -> [&'static str; 5] {
+    let [history, payload, image, workspace_files] = reference_chat_read_capabilities();
     [
         history,
         payload,
+        image,
+        workspace_files,
         reference_control::REFERENCE_COMPOSER_CONTROL_CAPABILITY,
     ]
 }
@@ -6301,7 +6305,10 @@ mod published_origin_tests {
 mod gateway_capability_name_tests {
     use super::gateway_capability_names;
     use crate::remote::reference_chat::control::REFERENCE_COMPOSER_CONTROL_CAPABILITY;
-    use crate::remote::reference_chat::types::{REFERENCE_HISTORY_DELTA_V1, REFERENCE_PAYLOAD_V1};
+    use crate::remote::reference_chat::types::{
+        REFERENCE_HISTORY_DELTA_V1, REFERENCE_IMAGE_V1_CAPABILITY, REFERENCE_PAYLOAD_V1,
+        REFERENCE_WORKSPACE_FILES_V1_CAPABILITY,
+    };
 
     #[test]
     fn mirror_control_sees_reference_chat_and_not_machine_powers() {
@@ -6311,6 +6318,8 @@ mod gateway_capability_name_tests {
             vec![
                 REFERENCE_HISTORY_DELTA_V1,
                 REFERENCE_PAYLOAD_V1,
+                REFERENCE_IMAGE_V1_CAPABILITY,
+                REFERENCE_WORKSPACE_FILES_V1_CAPABILITY,
                 REFERENCE_COMPOSER_CONTROL_CAPABILITY,
             ]
         );
@@ -6323,7 +6332,12 @@ mod gateway_capability_name_tests {
 
     #[test]
     fn a_view_device_sees_the_two_read_caps_when_the_terminal_is_ready() {
-        let expected = vec![REFERENCE_HISTORY_DELTA_V1, REFERENCE_PAYLOAD_V1];
+        let expected = vec![
+            REFERENCE_HISTORY_DELTA_V1,
+            REFERENCE_PAYLOAD_V1,
+            REFERENCE_IMAGE_V1_CAPABILITY,
+            REFERENCE_WORKSPACE_FILES_V1_CAPABILITY,
+        ];
         assert_eq!(
             gateway_capability_names(true, false, false, true, true, true),
             expected,
@@ -9474,9 +9488,12 @@ pub(crate) struct ReferenceChatReadQuery {
     /// Rev3 replacement anchor, JSON object text. Absent keeps the rev2 page.
     #[serde(default)]
     after: Option<String>,
-    /// Opaque payload ref. Only the payload route reads it. A history read ignores it.
+    /// Opaque payload or image ref. Only the payload and image routes read it.
     #[serde(default, rename = "ref")]
     payload_ref: Option<String>,
+    /// Case-insensitive substring query for workspace-files search.
+    #[serde(default)]
+    q: Option<String>,
 }
 
 /// The frozen mutation envelope plus the identity fields the contract adds where identified.
@@ -11032,6 +11049,488 @@ async fn reference_chat_payload(
     }
 }
 
+const REFERENCE_IMAGE_MAX_BYTES: usize = ATTACHMENT_MAX_FILE_BYTES as usize;
+const REFERENCE_IMAGE_LINEAR_READ_CAP: usize = 32 * 1024 * 1024;
+const REFERENCE_WORKSPACE_FILES_MAX_LIMIT: usize = 40;
+const REFERENCE_WORKSPACE_FILES_WALK_MAX_DEPTH: usize = 6;
+const REFERENCE_WORKSPACE_FILES_WALK_MAX_ENTRIES: usize = 4_000;
+const REFERENCE_WORKSPACE_FILES_GIT_MAX_BYTES: usize = 16 * 1024 * 1024;
+const REFERENCE_WORKSPACE_FILES_SKIP_DIRS: [&str; 6] = [
+    ".git",
+    "node_modules",
+    "target",
+    ".ferryx-worktrees",
+    ".orca-worktrees",
+    reference_files::REFERENCE_STAGING_DIR_NAME,
+];
+
+fn read_and_resolve_reference_image(
+    stream: &reference_history::ReferenceHistoryStream,
+    identity: &reference_history::ReferenceHistoryIdentity,
+    raw_ref: &str,
+) -> Result<crate::remote::reference_chat::DecodedReferenceImage, ScopeError> {
+    use std::io::{BufRead as _, Read as _};
+
+    reference_history::ensure_reference_history_owner(stream, identity).map_err(|error| {
+        reference_chat_scope(error.code, "the transcript image could not be resolved")
+    })?;
+    let reference_history::ReferenceHistoryLocation::File(path) = &stream.location else {
+        return Err(reference_chat_scope(
+            ScopeErrorCode::NotFound,
+            "this pane has no native file transcript",
+        ));
+    };
+    let metadata = std::fs::metadata(path).map_err(|_| {
+        reference_chat_scope(ScopeErrorCode::NotFound, "the transcript could not be read")
+    })?;
+    if !metadata.is_file() {
+        return Err(reference_chat_scope(
+            ScopeErrorCode::NotFound,
+            "the transcript could not be read",
+        ));
+    }
+    let length = metadata.len();
+    let decoded = if stream.kind == reference_types::ReferenceNativeHistoryKind::Pi {
+        if length > reference_history::REFERENCE_HISTORY_MAX_PI_BYTES as u64 {
+            return Err(reference_chat_scope(
+                ScopeErrorCode::PayloadTooLarge,
+                "the transcript is past the read cap",
+            ));
+        }
+        let bytes = std::fs::read(path).map_err(|_| {
+            reference_chat_scope(ScopeErrorCode::NotFound, "the transcript could not be read")
+        })?;
+        crate::remote::reference_chat::resolve_reference_transcript_image(
+            stream.kind,
+            &bytes,
+            raw_ref,
+        )
+    } else if length <= REFERENCE_IMAGE_LINEAR_READ_CAP as u64 {
+        let bytes = std::fs::read(path).map_err(|_| {
+            reference_chat_scope(ScopeErrorCode::NotFound, "the transcript could not be read")
+        })?;
+        crate::remote::reference_chat::resolve_reference_transcript_image(
+            stream.kind,
+            &bytes,
+            raw_ref,
+        )
+    } else {
+        let file = std::fs::File::open(path).map_err(|_| {
+            reference_chat_scope(ScopeErrorCode::NotFound, "the transcript could not be read")
+        })?;
+        let mut reader = std::io::BufReader::new(file);
+        let mut line = Vec::new();
+        let mut found = None;
+        loop {
+            line.clear();
+            let read = {
+                let mut limited = reader
+                    .by_ref()
+                    .take((REFERENCE_IMAGE_LINEAR_READ_CAP + 1) as u64);
+                limited.read_until(b'\n', &mut line)
+            }
+            .map_err(|_| {
+                reference_chat_scope(ScopeErrorCode::NotFound, "the transcript could not be read")
+            })?;
+            if read == 0 {
+                break;
+            }
+            if line.len() > REFERENCE_IMAGE_LINEAR_READ_CAP {
+                if !line.ends_with(b"\n") {
+                    loop {
+                        let buf = reader.fill_buf().unwrap_or(&[]);
+                        if buf.is_empty() {
+                            break;
+                        }
+                        if let Some(pos) = buf.iter().position(|byte| *byte == b'\n') {
+                            reader.consume(pos + 1);
+                            break;
+                        }
+                        let len = buf.len();
+                        reader.consume(len);
+                    }
+                }
+                continue;
+            }
+            if let Some(image) = crate::remote::reference_chat::resolve_reference_transcript_image(
+                stream.kind,
+                &line,
+                raw_ref,
+            ) {
+                found = Some(image);
+                break;
+            }
+        }
+        found
+    };
+    let Some(image) = decoded else {
+        return Err(reference_chat_scope(
+            ScopeErrorCode::NotFound,
+            "the image ref names no image in this transcript",
+        ));
+    };
+    if image.bytes.len() > REFERENCE_IMAGE_MAX_BYTES {
+        return Err(reference_chat_scope(
+            ScopeErrorCode::PayloadTooLarge,
+            "the transcript image exceeds the 10 MiB limit",
+        ));
+    }
+    Ok(image)
+}
+
+/// GET /api/v1/reference-chat/{sessionId}/image?ref=
+///
+/// Resolves an opaque transcript image reference on the owning host through `run_blocking`,
+/// capping decoded bytes at 10 MiB.
+async fn reference_chat_image(
+    State(state): State<Arc<RemoteGatewayState>>,
+    AxumPath(session_id): AxumPath<String>,
+    query: Result<Query<ReferenceChatReadQuery>, QueryRejection>,
+    headers: HeaderMap,
+) -> Response {
+    let query = match reference_chat_read_query(query) {
+        Ok(query) => query,
+        Err(response) => return *response,
+    };
+    let read = match reference_chat_read_context(&state, &headers, &session_id, &query, true).await
+    {
+        Ok(read) => read,
+        Err(response) => return response.into(),
+    };
+    let Some(raw_ref) = query
+        .payload_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+    else {
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "the image request names no ref",
+        );
+    };
+    if let (Some(named), Some(current)) = (
+        read.identity.provider_session_id(),
+        read.identity.agent_session_id.as_deref(),
+    ) {
+        if named != current {
+            return reference_chat_error(
+                ScopeErrorCode::TargetExpired,
+                "the pane's provider session changed; re-read its session rows",
+            );
+        }
+    }
+    if reference_chat_session_is_remote(&state, &session_id).await {
+        return reference_chat_error(
+            ScopeErrorCode::Unsupported,
+            "this session's transcript lives on its paired host; read it through that host's own \
+             reference-chat route",
+        );
+    }
+    let Some(home) = reference_chat_history_home(&state) else {
+        return reference_chat_error(
+            ScopeErrorCode::Unsupported,
+            "this host's transcript root is unknown",
+        );
+    };
+    let siblings = reference_chat_siblings(&state, &session_id).await;
+    let stream = match reference_chat_resolve_history(
+        home,
+        read.identity.clone(),
+        siblings,
+        reference_history::resolve_reference_history_stream,
+    )
+    .await
+    {
+        Ok(stream) => stream,
+        Err(error) => return reference_payload_refusal(&error),
+    };
+    if !stream.is_native() {
+        return reference_chat_error(
+            ScopeErrorCode::NotFound,
+            "this pane has no native transcript",
+        );
+    }
+    let identity = read.identity.clone();
+    let resolved = crate::ipc::run_blocking(move || {
+        Ok::<_, crate::ipc::error::IpcError>(read_and_resolve_reference_image(
+            &stream, &identity, &raw_ref,
+        ))
+    })
+    .await;
+    match resolved {
+        Ok(Ok(image)) => {
+            use base64::Engine as _;
+            let byte_length = image.bytes.len();
+            let content_base64 = base64::engine::general_purpose::STANDARD.encode(&image.bytes);
+            (
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(serde_json::json!({
+                    "mediaType": image.media_type,
+                    "contentBase64": content_base64,
+                    "byteLength": byte_length,
+                })),
+            )
+                .into_response()
+        }
+        Ok(Err(error)) => reference_payload_refusal(&error),
+        Err(_) => reference_chat_error(
+            ScopeErrorCode::Timeout,
+            "the transcript read did not finish",
+        ),
+    }
+}
+
+fn normalize_workspace_relative_path(raw: &str) -> Option<String> {
+    let normalized = raw.replace('\\', "/");
+    let trimmed = normalized.trim_start_matches("./");
+    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let mut chars = trimmed.chars();
+    if matches!((chars.next(), chars.next()), (Some(letter), Some(':')) if letter.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for segment in trimmed.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return None;
+        }
+        if REFERENCE_WORKSPACE_FILES_SKIP_DIRS.contains(&segment) {
+            return None;
+        }
+        segments.push(segment);
+    }
+    (!segments.is_empty()).then(|| segments.join("/"))
+}
+
+fn git_ls_workspace_files(root: &Path) -> Option<Vec<String>> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+
+    let mut child = crate::util::no_window_command("git")
+        .arg("-C")
+        .arg(root)
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let mut buf = Vec::new();
+    let read_ok = stdout
+        .by_ref()
+        .take((REFERENCE_WORKSPACE_FILES_GIT_MAX_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .is_ok();
+    let truncated = buf.len() > REFERENCE_WORKSPACE_FILES_GIT_MAX_BYTES;
+    if !read_ok || truncated {
+        let _ = child.kill();
+        let _ = child.wait();
+        if !read_ok {
+            return None;
+        }
+        buf.truncate(REFERENCE_WORKSPACE_FILES_GIT_MAX_BYTES);
+        if let Some(last_nul) = buf.iter().rposition(|byte| *byte == 0) {
+            buf.truncate(last_nul);
+        }
+    } else {
+        let status = child.wait().ok()?;
+        if !status.success() {
+            return None;
+        }
+    }
+    let mut files = Vec::new();
+    for entry in buf.split(|byte| *byte == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let Ok(raw) = std::str::from_utf8(entry) else {
+            continue;
+        };
+        if let Some(clean) = normalize_workspace_relative_path(raw) {
+            files.push(clean);
+        }
+    }
+    Some(files)
+}
+
+fn walk_workspace_files(root: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut visited = 0usize;
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back((root.to_path_buf(), String::new(), 0usize));
+
+    while let Some((dir, prefix, depth)) = queue.pop_front() {
+        if visited >= REFERENCE_WORKSPACE_FILES_WALK_MAX_ENTRIES {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<std::fs::DirEntry> = entries.flatten().collect();
+        children.sort_by_key(std::fs::DirEntry::file_name);
+        for entry in children {
+            if visited >= REFERENCE_WORKSPACE_FILES_WALK_MAX_ENTRIES {
+                break;
+            }
+            visited += 1;
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if REFERENCE_WORKSPACE_FILES_SKIP_DIRS.contains(&name.as_str()) {
+                continue;
+            }
+            let rel = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if file_type.is_dir() && depth < REFERENCE_WORKSPACE_FILES_WALK_MAX_DEPTH {
+                queue.push_back((entry.path(), rel, depth + 1));
+            } else if file_type.is_file() {
+                if let Some(clean) = normalize_workspace_relative_path(&rel) {
+                    files.push(clean);
+                }
+            }
+        }
+    }
+    files
+}
+
+pub(crate) fn search_workspace_files(root: &Path, query: &str, limit: usize) -> Vec<String> {
+    let cap = limit.clamp(1, REFERENCE_WORKSPACE_FILES_MAX_LIMIT);
+    let mut candidates = git_ls_workspace_files(root).unwrap_or_else(|| walk_workspace_files(root));
+    candidates.sort();
+    candidates.dedup();
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        candidates.truncate(cap);
+        return candidates;
+    }
+    let mut ranked: Vec<(u8, usize, String)> = candidates
+        .into_iter()
+        .filter_map(|path| {
+            let lower = path.to_ascii_lowercase();
+            if !lower.contains(&needle) {
+                return None;
+            }
+            let basename = lower.rsplit('/').next().unwrap_or(lower.as_str());
+            let bucket = if basename.starts_with(&needle) {
+                0u8
+            } else if basename.contains(&needle) {
+                1u8
+            } else {
+                2u8
+            };
+            let len = path.len();
+            Some((bucket, len, path))
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    ranked.truncate(cap);
+    ranked.into_iter().map(|(_, _, path)| path).collect()
+}
+
+/// GET /api/v1/reference-chat/{sessionId}/workspace-files?q=&limit=
+async fn reference_chat_workspace_files(
+    State(state): State<Arc<RemoteGatewayState>>,
+    AxumPath(session_id): AxumPath<String>,
+    query: Result<Query<ReferenceChatReadQuery>, QueryRejection>,
+    headers: HeaderMap,
+) -> Response {
+    let query = match reference_chat_read_query(query) {
+        Ok(query) => query,
+        Err(response) => return *response,
+    };
+    let read = match reference_chat_read_context(&state, &headers, &session_id, &query, false).await
+    {
+        Ok(read) => read,
+        Err(response) => return response.into(),
+    };
+    if reference_chat_session_is_remote(&state, &session_id).await {
+        return reference_chat_error(
+            ScopeErrorCode::Unsupported,
+            "this session's working directory lives on its paired host; search files through that \
+             host's own reference-chat route",
+        );
+    }
+    let live_cwd = match state
+        .terminal_service
+        .get_session(read.target.target.backend_session_id.as_str())
+    {
+        Some(session) => crate::ipc::run_blocking(move || {
+            #[cfg(unix)]
+            let foreground = session.foreground_process_group().ok().flatten();
+            #[cfg(not(unix))]
+            let foreground: Option<u32> = None;
+            Ok::<_, crate::ipc::error::IpcError>(
+                foreground
+                    .and_then(crate::ipc::terminal::process_cwd)
+                    .or_else(|| session.pid().and_then(crate::ipc::terminal::process_cwd))
+                    .map(|cwd| crate::daemon::server::normalize_process_cwd(&cwd))
+                    .filter(|cwd| cwd.is_dir()),
+            )
+        })
+        .await
+        .ok()
+        .flatten(),
+        None => None,
+    };
+    let spawn_worktree = state
+        .session_backend
+        .describe_session(read.target.target.backend_session_id.as_str())
+        .await
+        .ok()
+        .and_then(|details| details.worktree_path)
+        .filter(|path| path.is_dir());
+    let Some(root) = live_cwd.or(spawn_worktree) else {
+        return (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({ "files": Vec::<String>::new() })),
+        )
+            .into_response();
+    };
+    let filter = query.q.unwrap_or_default();
+    let limit = query
+        .limit
+        .unwrap_or(REFERENCE_WORKSPACE_FILES_MAX_LIMIT)
+        .clamp(1, REFERENCE_WORKSPACE_FILES_MAX_LIMIT);
+    let searched = crate::ipc::run_blocking(move || {
+        Ok::<_, crate::ipc::error::IpcError>(search_workspace_files(&root, &filter, limit))
+    })
+    .await;
+    match searched {
+        Ok(files) => (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({ "files": files })),
+        )
+            .into_response(),
+        Err(_) => reference_chat_error(
+            ScopeErrorCode::Timeout,
+            "the workspace file search did not finish",
+        ),
+    }
+}
+
 /// GET /api/v1/reference-chat/{sessionId}/screen
 async fn reference_chat_screen(
     State(state): State<Arc<RemoteGatewayState>>,
@@ -11433,6 +11932,35 @@ pub(crate) async fn reference_chat_submit_with_clock(
             "a view-only device cannot type into a pane",
         );
     }
+    let explicit_registry = body
+        .registry_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if explicit_registry.is_some_and(|id| id.eq_ignore_ascii_case("shell")) {
+        return reference_chat_result_failure(
+            &body.request_id,
+            &reference_chat_scope(
+                ScopeErrorCode::Unsupported,
+                "Chat input cannot be sent to a plain shell; start an agent first",
+            ),
+        );
+    }
+    if let Some(services) = state.machine_services.as_ref() {
+        let detected_agent = services.sessions.session_agent_type(&session_id);
+        let released = services.sessions.session_agent_released(&session_id);
+        if (explicit_registry.is_none() && detected_agent.is_none())
+            || (released && detected_agent.is_none())
+        {
+            return reference_chat_result_failure(
+                &body.request_id,
+                &reference_chat_scope(
+                    ScopeErrorCode::Unsupported,
+                    "Chat input cannot be sent to a plain shell; start an agent first",
+                ),
+            );
+        }
+    }
     let remote_turn = request_is_remote_device(&headers);
     let turn_session = session_id.clone();
     // The pane's OWN bracketed-paste mode, as this host's output hub recorded it: the shaping in
@@ -11690,6 +12218,63 @@ pub(crate) async fn reference_chat_answer(
     match answered.and_then(|result| result) {
         Ok(outcome) => reference_chat_input_response(&request_id, outcome),
         Err(error) => reference_chat_result_failure(&request_id, &error),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReferencePromptResolvePayload {
+    prompt_id: String,
+    screen_revision: String,
+}
+
+/// POST /api/v1/reference-chat/{sessionId}/prompt/resolve
+async fn reference_chat_resolve_prompt(
+    State(state): State<Arc<RemoteGatewayState>>,
+    AxumPath(session_id): AxumPath<String>,
+    request: axum::extract::Request,
+) -> Response {
+    let (headers, body) = match reference_chat_mutation_body::<
+        ReferenceChatMutation<ReferencePromptResolvePayload>,
+    >(request, &state)
+    .await
+    {
+        Ok(parsed) => parsed,
+        Err(response) => return response.into(),
+    };
+    let (device, _target) =
+        match reference_chat_mutation_context(&state, &headers, &session_id, &body).await {
+            Ok(context) => context,
+            Err(response) => return response.into(),
+        };
+    if device.permission != DevicePermission::Control {
+        return reference_chat_error(
+            ScopeErrorCode::Forbidden,
+            "a view-only device cannot resolve an ambiguous prompt",
+        );
+    }
+    let prompt_id = body.params.prompt_id.trim().to_string();
+    let screen_revision = body.params.screen_revision.trim().to_string();
+    if prompt_id.is_empty() || screen_revision.is_empty() {
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "prompt resolve requires promptId and screenRevision",
+        );
+    }
+    match agent_control_service::prompt_resolve_ambiguous(
+        &state,
+        session_id,
+        prompt_id,
+        screen_revision,
+    )
+    .await
+    {
+        Ok(()) => (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(serde_json::json!({ "ok": true })),
+        )
+            .into_response(),
+        Err(error) => reference_chat_refusal(&error),
     }
 }
 
@@ -12177,6 +12762,146 @@ pub(crate) async fn desktop_reference_chat(
     desktop_reference_chat_reply(response).await
 }
 
+/// Stages or removes one chat attachment for a local desktop pane through the same handlers
+/// (`reference_chat_stage_file` / `reference_chat_delete_file`) and `DESKTOP_REFERENCE_TRUST`
+/// that the HTTP routes use, populating and cleaning the daemon's `reference_chat_runtime().staged`.
+pub(crate) async fn desktop_reference_chat_file(
+    state: &Arc<RemoteGatewayState>,
+    session_id: &str,
+    op: crate::daemon::protocol::ReferenceChatFileOp,
+) -> crate::daemon::protocol::DesktopChatFileReply {
+    let response = DESKTOP_REFERENCE_TRUST
+        .scope(
+            desktop_reference_device(),
+            desktop_reference_chat_file_route(
+                Arc::clone(state),
+                session_id.to_string(),
+                op.clone(),
+            ),
+        )
+        .await;
+    let status = response.status().as_u16();
+    match axum::body::to_bytes(response.into_body(), REFERENCE_CHAT_MUTATION_MAX_BYTES).await {
+        Ok(bytes) => {
+            crate::remote::reference_chat::paired_forward::file_reply(&op, status, bytes.to_vec())
+        }
+        Err(error) => crate::daemon::protocol::DesktopChatFileReply {
+            status: 500,
+            body: serde_json::json!({
+                "error": {
+                    "code": "INTERNAL_ERROR",
+                    "message": format!("the reference-chat file response could not be read: {error}"),
+                    "retryable": false,
+                }
+            }),
+        },
+    }
+}
+
+async fn desktop_reference_chat_file_route(
+    state: Arc<RemoteGatewayState>,
+    session_id: String,
+    op: crate::daemon::protocol::ReferenceChatFileOp,
+) -> Response {
+    let identity = desktop_reference_chat_identity(&state);
+    let epoch = state
+        .daemon_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
+    match op {
+        crate::daemon::protocol::ReferenceChatFileOp::Stage { params } => {
+            let target = crate::scoped_contracts::TargetRef {
+                host_id: identity.host_id,
+                owner_id: identity.owner_id,
+                epoch: crate::scoped_contracts::Epoch(epoch),
+                backend_session_id: session_id.clone(),
+            };
+            let envelope = serde_json::json!({
+                "requestId": uuid::Uuid::new_v4().to_string(),
+                "target": target,
+                "params": params,
+            });
+            let body = match serde_json::to_vec(&envelope) {
+                Ok(body) => body,
+                Err(error) => {
+                    return reference_chat_error(
+                        ScopeErrorCode::InvalidRequest,
+                        format!("the stage envelope is not writable: {error}"),
+                    )
+                }
+            };
+            let http = match axum::http::Request::builder()
+                .method(axum::http::Method::POST)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(body))
+            {
+                Ok(http) => http,
+                Err(error) => {
+                    return reference_chat_error(
+                        ScopeErrorCode::InvalidRequest,
+                        format!("the stage request is not buildable: {error}"),
+                    )
+                }
+            };
+            reference_chat_stage_file(State(state), AxumPath(session_id), http).await
+        }
+        crate::daemon::protocol::ReferenceChatFileOp::Remove { attachment_id } => {
+            let query = ReferenceChatReadQuery {
+                host_id: Some(identity.host_id),
+                owner_id: Some(identity.owner_id),
+                epoch: Some(identity.epoch),
+                backend_session_id: Some(session_id.clone()),
+                provider_session_id: None,
+                registry_id: None,
+                limit: None,
+                cursor: None,
+                cursor_stream: None,
+                after: None,
+                payload_ref: None,
+                q: None,
+            };
+            reference_chat_delete_file(
+                State(state),
+                AxumPath((session_id, attachment_id)),
+                Ok(Query(query)),
+                HeaderMap::new(),
+            )
+            .await
+        }
+    }
+}
+
+pub(crate) fn desktop_reference_mutation_envelope(
+    request: &crate::daemon::protocol::DesktopReferenceChatRequest,
+    target: &crate::scoped_contracts::TargetRef,
+) -> serde_json::Value {
+    if request.kind == crate::daemon::protocol::DesktopReferenceChatKind::Control {
+        let mut map = serde_json::Map::new();
+        map.insert("requestId".into(), serde_json::json!(request.request_id));
+        map.insert("target".into(), serde_json::json!(target));
+        map.insert(
+            "providerSessionId".into(),
+            serde_json::json!(request.target.provider_session_id),
+        );
+        map.insert("registryId".into(), serde_json::json!(request.registry_id));
+        if let Some(params) = request.params.as_object() {
+            if let Some(control_id) = params.get("controlId") {
+                map.insert("controlId".into(), control_id.clone());
+            }
+            if let Some(value_id) = params.get("valueId") {
+                map.insert("valueId".into(), value_id.clone());
+            }
+        }
+        return serde_json::Value::Object(map);
+    }
+    serde_json::json!({
+        "requestId": request.request_id,
+        "target": target,
+        "providerSessionId": request.target.provider_session_id,
+        "registryId": request.registry_id,
+        "params": request.params,
+    })
+}
+
 async fn desktop_reference_chat_route(
     state: Arc<RemoteGatewayState>,
     request: crate::daemon::protocol::DesktopReferenceChatRequest,
@@ -12198,7 +12923,7 @@ async fn desktop_reference_chat_route(
                 )
                 .await
             }
-            _ => {
+            Kind::Prompt => {
                 reference_chat_prompt(
                     State(state),
                     AxumPath(session_id),
@@ -12207,15 +12932,39 @@ async fn desktop_reference_chat_route(
                 )
                 .await
             }
+            Kind::Payload => {
+                reference_chat_payload(
+                    State(state),
+                    AxumPath(session_id),
+                    Ok(Query(query)),
+                    HeaderMap::new(),
+                )
+                .await
+            }
+            Kind::Image => {
+                reference_chat_image(
+                    State(state),
+                    AxumPath(session_id),
+                    Ok(Query(query)),
+                    HeaderMap::new(),
+                )
+                .await
+            }
+            Kind::WorkspaceFiles => {
+                reference_chat_workspace_files(
+                    State(state),
+                    AxumPath(session_id),
+                    Ok(Query(query)),
+                    HeaderMap::new(),
+                )
+                .await
+            }
+            Kind::Submit | Kind::Stop | Kind::Answer | Kind::Control | Kind::ResolvePrompt => {
+                unreachable!("read branch only handles read kinds")
+            }
         };
     }
-    let envelope = serde_json::json!({
-        "requestId": request.request_id,
-        "target": request.target.target,
-        "providerSessionId": request.target.provider_session_id,
-        "registryId": request.registry_id,
-        "params": request.params,
-    });
+    let envelope = desktop_reference_mutation_envelope(&request, &request.target.target);
     let body = match serde_json::to_vec(&envelope) {
         Ok(body) => body,
         Err(error) => {
@@ -12241,7 +12990,14 @@ async fn desktop_reference_chat_route(
     match request.kind {
         Kind::Submit => reference_chat_submit(State(state), AxumPath(session_id), http).await,
         Kind::Stop => reference_chat_stop(State(state), AxumPath(session_id), http).await,
-        _ => reference_chat_answer(State(state), AxumPath(session_id), http).await,
+        Kind::Answer => reference_chat_answer(State(state), AxumPath(session_id), http).await,
+        Kind::Control => reference_chat_control(State(state), AxumPath(session_id), http).await,
+        Kind::ResolvePrompt => {
+            reference_chat_resolve_prompt(State(state), AxumPath(session_id), http).await
+        }
+        Kind::History | Kind::Prompt | Kind::Payload | Kind::Image | Kind::WorkspaceFiles => {
+            unreachable!("mutation branch only handles mutation kinds")
+        }
     }
 }
 
@@ -12258,6 +13014,10 @@ pub(crate) fn desktop_reference_read_query(
         limit: Option<usize>,
         #[serde(default)]
         after: Option<serde_json::Value>,
+        #[serde(default, rename = "ref", alias = "payloadRef", alias = "imageRef")]
+        payload_ref: Option<String>,
+        #[serde(default)]
+        q: Option<String>,
     }
     let params = match &request.params {
         serde_json::Value::Null => ReadParams::default(),
@@ -12285,7 +13045,8 @@ pub(crate) fn desktop_reference_read_query(
         cursor: params.cursor.as_ref().map(|cursor| cursor.offset),
         cursor_stream: params.cursor.map(|cursor| cursor.stream_id),
         after,
-        payload_ref: None,
+        payload_ref: params.payload_ref,
+        q: params.q,
     })
 }
 
@@ -13605,6 +14366,14 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
             get(reference_chat_payload),
         )
         .route(
+            "/api/v1/reference-chat/{sessionId}/image",
+            get(reference_chat_image),
+        )
+        .route(
+            "/api/v1/reference-chat/{sessionId}/workspace-files",
+            get(reference_chat_workspace_files),
+        )
+        .route(
             "/api/v1/reference-chat/{sessionId}/screen",
             get(reference_chat_screen),
         )
@@ -13615,6 +14384,10 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         .route(
             "/api/v1/reference-chat/{sessionId}/prompt",
             get(reference_chat_prompt),
+        )
+        .route(
+            "/api/v1/reference-chat/{sessionId}/prompt/resolve",
+            post(reference_chat_resolve_prompt),
         )
         .route(
             "/api/v1/reference-chat/{sessionId}/submit",

@@ -461,15 +461,13 @@ describe("MobileChatComposer parity (G3)", () => {
     expect(screen.getByTestId("chat-composer-textarea")).toHaveValue("plain **md**");
   });
 
-  it("renders the execution mode, agent and thinking selectors and reports a change each", () => {
+  it("renders the execution mode and thinking selectors and reports a change each", () => {
     const onExecutionMode = vi.fn();
-    const onAgent = vi.fn();
     const onThinking = vi.fn();
     render(
       <MobileChatComposer
         onSend={vi.fn()}
         executionModeControl={{ modes: ["plan", "act", "auto", "accept-edits"], current: "act", onChange: onExecutionMode }}
-        agentControl={{ agents: ["claude", "codex", "gemini"], current: "codex", onChange: onAgent }}
         thinkingControl={{ levels: ["off", "minimal", "low", "medium", "high", "xhigh", "max"], current: "medium", onChange: onThinking }}
       />,
     );
@@ -479,105 +477,51 @@ describe("MobileChatComposer parity (G3)", () => {
     expect(screen.getByRole("option", { name: "accept-edits" })).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("composer-execution-mode-control-option-plan"));
     fireEvent.click(screen.getByTestId("composer-tune-pill"));
-    expect(screen.getByTestId("composer-agent-control")).toHaveAttribute("data-value", "codex");
     expect(screen.getByTestId("composer-thinking-control")).toHaveAttribute("data-value", "medium");
     expect(screen.getByRole("option", { name: "max" })).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("composer-agent-control-option-gemini"));
-    fireEvent.click(screen.getByTestId("composer-tune-pill"));
     fireEvent.click(screen.getByTestId("composer-thinking-control-option-xhigh"));
     expect(onExecutionMode).toHaveBeenCalledWith("plan");
-    expect(onAgent).toHaveBeenCalledWith("gemini");
     expect(onThinking).toHaveBeenCalledWith("xhigh");
   });
 
-  it("toggles fast mode and reports the flipped value", () => {
-    const onChange = vi.fn();
-    const { rerender } = render(
-      <MobileChatComposer onSend={vi.fn()} fastModeControl={{ enabled: false, onChange }} />,
-    );
-    expect(screen.queryByTestId("composer-tune-pill-badge")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("composer-tune-pill"));
-    const toggle = screen.getByTestId("composer-fast-mode-toggle");
-    expect(toggle).toHaveAttribute("aria-pressed", "false");
-    fireEvent.click(toggle);
-    expect(onChange).toHaveBeenCalledWith(true);
-    rerender(<MobileChatComposer onSend={vi.fn()} fastModeControl={{ enabled: true, onChange }} />);
-    expect(screen.getByTestId("composer-fast-mode-toggle")).toHaveAttribute("aria-pressed", "true");
-    fireEvent.click(screen.getByTestId("composer-fast-mode-toggle"));
-    expect(onChange).toHaveBeenLastCalledWith(false);
+  it("merges @file, @thread, and @model candidates in order without threads shadowing models", async () => {
+    const chipSources: ChipSources = {
+      files: vi.fn(async () => [{ id: "src/App.tsx", kind: "file" as const, label: "src/App.tsx" }]),
+      threads: vi.fn(async () => [{ id: "thr-1", kind: "thread" as const, label: "App refactor" }]),
+      models: [{ id: "claude-app", kind: "model" as const, label: "Claude App" }],
+    };
+    render(<DraftingComposer chipSources={chipSources} />);
+    const textarea = screen.getByTestId("chat-composer-textarea") as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: "@app", selectionStart: 4 } });
+    await screen.findByTestId("composer-chip-option-@-2");
+    const list = screen.getByTestId("composer-chip-menu");
+    const options = Array.from(list.querySelectorAll('[role="option"]'));
+    expect(options.map((node) => node.getAttribute("data-chip-kind"))).toEqual([
+      "file",
+      "thread",
+      "model",
+    ]);
+    expect(options[0]).toHaveTextContent("src/App.tsx");
+    expect(options[1]).toHaveTextContent("App refactor");
+    expect(options[2]).toHaveTextContent("Claude App");
   });
 
-  it("lists additional directories as pills and adds and removes them", () => {
-    const onAdd = vi.fn();
-    const onRemove = vi.fn();
-    render(
-      <MobileChatComposer
-        onSend={vi.fn()}
-        additionalDirsControl={{ dirs: ["/repo/one", "/repo/two"], onAdd, onRemove }}
-      />,
-    );
-    expect(screen.getByTestId("composer-tune-pill-badge")).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("composer-tune-pill"));
-    const group = screen.getByTestId("composer-additional-dirs");
-    expect(group).toHaveTextContent("/repo/one");
-    expect(group).toHaveTextContent("/repo/two");
-    fireEvent.click(screen.getByTestId("composer-additional-dir-remove-1"));
-    expect(onRemove).toHaveBeenCalledWith("/repo/two");
-    const input = screen.getByTestId("composer-additional-dir-input");
-    fireEvent.change(input, { target: { value: "/repo/three" } });
-    fireEvent.keyDown(input, { key: "Enter", keyCode: 13 });
-    expect(onAdd).toHaveBeenCalledWith("/repo/three");
-    expect(input).toHaveValue("");
-    fireEvent.change(input, { target: { value: "/repo/four" } });
-    fireEvent.click(screen.getByTestId("composer-additional-dir-add"));
-    expect(onAdd).toHaveBeenLastCalledWith("/repo/four");
-  });
-
-  it("never adds an empty additional directory", () => {
-    const onAdd = vi.fn();
-    render(<MobileChatComposer onSend={vi.fn()} additionalDirsControl={{ dirs: [], onAdd, onRemove: vi.fn() }} />);
-    fireEvent.click(screen.getByTestId("composer-tune-pill"));
-    const input = screen.getByTestId("composer-additional-dir-input");
-    fireEvent.change(input, { target: { value: "   " } });
-    fireEvent.keyDown(input, { key: "Enter", keyCode: 13 });
-    fireEvent.click(screen.getByTestId("composer-additional-dir-add"));
-    expect(onAdd).not.toHaveBeenCalled();
-  });
-
-  it("changes the steering and follow-up delivery modes independently", () => {
-    const onChangeSteering = vi.fn();
-    const onChangeFollowUp = vi.fn();
-    render(
-      <MobileChatComposer
-        onSend={vi.fn()}
-        queueModeControl={{
-          steeringMode: "all",
-          followUpMode: "one-at-a-time",
-          onChangeSteering,
-          onChangeFollowUp,
-        }}
-      />,
-    );
-    fireEvent.click(screen.getByTestId("composer-tune-pill"));
-    expect(screen.getByTestId("composer-steering-mode-control")).toHaveAttribute("data-value", "all");
-    expect(screen.getByTestId("composer-followup-mode-control")).toHaveAttribute("data-value", "one-at-a-time");
-    fireEvent.click(screen.getByTestId("composer-steering-mode-control-option-one-at-a-time"));
-    expect(onChangeSteering).toHaveBeenCalledWith("one-at-a-time");
-    expect(onChangeFollowUp).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByTestId("composer-tune-pill"));
-    fireEvent.click(screen.getByTestId("composer-followup-mode-control-option-all"));
-    expect(onChangeFollowUp).toHaveBeenCalledWith("all");
-    expect(onChangeSteering).toHaveBeenCalledTimes(1);
+  it("accepts non-image dropped files through onAttachFiles", () => {
+    const onAttachFiles = vi.fn();
+    render(<DraftingComposer onAttachFiles={onAttachFiles} />);
+    const textarea = screen.getByTestId("chat-composer-textarea");
+    const pdf = new File(["%PDF-1.4"], "spec.pdf", { type: "application/pdf" });
+    const ts = new File(["export const x = 1;"], "index.ts", { type: "text/plain" });
+    fireEvent.drop(textarea, { dataTransfer: { files: [pdf, ts] } });
+    expect(onAttachFiles).toHaveBeenCalledTimes(1);
+    expect(onAttachFiles.mock.calls[0]?.[0]).toEqual([pdf, ts]);
   });
 
   it("hides every harness control when none is supplied", () => {
     render(<MobileChatComposer onSend={vi.fn()} value="x" />);
     expect(screen.queryByTestId("composer-session-options")).not.toBeInTheDocument();
     expect(screen.queryByTestId("composer-execution-mode-control")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("composer-agent-control")).not.toBeInTheDocument();
     expect(screen.queryByTestId("composer-thinking-control")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("composer-fast-mode-toggle")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("composer-additional-dirs")).not.toBeInTheDocument();
     expect(screen.queryByTestId("composer-tune-pill")).not.toBeInTheDocument();
     expect(screen.queryByTestId("composer-permission-control")).not.toBeInTheDocument();
   });

@@ -1,11 +1,11 @@
 /**
- * The shared "SSH tunnels" panel: every tunnel the daemon reports, saved and ad-hoc, plus one
- * ad-hoc forward form. It renders what `listTunnels()` says and never invents a state — the
- * absence of a runtime id in a newer response is the only stop signal this client has, and a
+ * The shared "SSH tunnels" panel: every tunnel the daemon reports, saved and ad-hoc, plus a
+ * collapsible ad-hoc forward form. It renders what `listTunnels()` says and never invents a state —
+ * the absence of a runtime id in a newer response is the only stop signal this client has, and a
  * snapshot older than the stale threshold loses its confident `listening` badge.
  */
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { ArrowRight, RefreshCw } from "lucide-react";
+import { ArrowRight, Plus, RefreshCw } from "lucide-react";
 
 import { extractIpcErrorMessage, type SshHost } from "../../../lib/sshHosts";
 import { hasSshTunnelCapability, type AdHocTunnelSpec } from "../../../lib/sshTunnels";
@@ -14,6 +14,7 @@ import { Button } from "../../ui/button";
 import { Input } from "../../ui/input";
 import { Label } from "../../ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../ui/select";
+import { MicroButton } from "../primitives";
 import {
   buildTunnelRows,
   describeTunnelFailure,
@@ -66,7 +67,7 @@ function StateBadge({ row, stale }: { row: TunnelRow; stale: boolean }) {
       data-testid="tunnel-state"
       data-state={badge.state}
       data-attempt={row.state === "reconnecting" ? String(row.attempt) : undefined}
-      className={`h-4 shrink-0 px-1.5 py-0 text-[12px] ${classes}`}
+      className={`h-5 shrink-0 px-1.5 py-0 text-[11px] ${classes}`}
     >
       {badge.label}
     </Badge>
@@ -95,73 +96,72 @@ function TunnelRowView({ row, hostLabel, stale, busy, dismissible, onRestore, on
       data-state={row.state}
       data-since={row.since ?? undefined}
       data-saved={String(row.saved)}
-      className="space-y-1.5 rounded-lg border border-border bg-card/50 p-3"
+      className="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
     >
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="truncate text-[14px] font-medium text-foreground">{row.label}</span>
-        <Badge variant="outline" className="h-4 shrink-0 px-1.5 py-0 text-[12px]">{hostLabel}</Badge>
-        <StateBadge row={row} stale={stale} />
-        {row.state === "reconnecting" ? (
-          <span className="text-[13px] text-muted-foreground" data-testid="tunnel-attempt">
-            attempt {row.attempt}
-          </span>
+      <div className="min-w-0 space-y-1">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="truncate text-[13px] font-medium text-foreground">{row.label}</span>
+          <span className="text-[12px] text-muted-foreground">{hostLabel}</span>
+          <StateBadge row={row} stale={stale} />
+          {row.state === "reconnecting" ? (
+            <span className="text-[12px] text-muted-foreground" data-testid="tunnel-attempt">
+              attempt {row.attempt}
+            </span>
+          ) : null}
+          <span className="text-[12px] text-muted-foreground" data-testid="tunnel-since">{formatSince(row.since)}</span>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5 font-mono text-[12px] text-muted-foreground">
+          <span data-testid="tunnel-local-port">localhost:{row.localPort}</span>
+          <ArrowRight aria-hidden="true" className="size-3" />
+          <span data-testid="tunnel-remote-target">{`${row.remoteHost}:${row.remotePort}`}</span>
+        </div>
+        {reason ? (
+          <p role="status" data-testid="tunnel-failure-reason" data-failure={row.failure} className="break-words text-[12px] text-destructive">
+            {reason}
+          </p>
         ) : null}
-        <span className="ml-auto text-[13px] text-muted-foreground" data-testid="tunnel-since">{formatSince(row.since)}</span>
       </div>
-      <div className="flex flex-wrap items-center gap-1.5 font-mono text-[13px] text-muted-foreground">
-        <span data-testid="tunnel-local-port">localhost:{row.localPort}</span>
-        <ArrowRight aria-hidden="true" className="size-3" />
-        <span data-testid="tunnel-remote-target">{`${row.remoteHost}:${row.remotePort}`}</span>
-      </div>
-      {reason ? (
-        <p role="status" data-testid="tunnel-failure-reason" data-failure={row.failure} className="break-words text-[13px] text-destructive">
-          {reason}
-        </p>
-      ) : null}
-      <div className="flex flex-wrap gap-2">
+      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
         {row.state === "failed" ? (
-          <Button
+          <MicroButton
             type="button"
             variant="outline"
-            size="sm"
             aria-label={`Restore ${row.label}`}
             disabled={busy}
             onClick={onRestore}
           >
             Restore
-          </Button>
+          </MicroButton>
         ) : null}
         {row.state === "stopped" ? (
-          <Button
+          <MicroButton
             type="button"
             variant="outline"
-            size="sm"
             aria-label={`Start ${row.label}`}
             disabled={busy}
             onClick={onStart}
           >
             Start
-          </Button>
+          </MicroButton>
         ) : null}
         {dismissible ? (
           // Only a row the local history invented can be dismissed: it exists nowhere else,
           // while a saved definition's stopped row belongs to the store the operator still
           // edits, and a stopped view the daemon reported would come straight back.
-          <Button
+          <MicroButton
             type="button"
             variant="ghost"
-            size="sm"
             aria-label={`Dismiss ${row.label}`}
             disabled={busy}
             onClick={onDismiss}
           >
             Dismiss
-          </Button>
+          </MicroButton>
         ) : null}
         {row.state === "listening" || row.state === "reconnecting" ? (
-          <Button type="button" variant="outline" size="sm" aria-label={`Stop ${row.label}`} disabled={busy} onClick={onStop}>
+          <MicroButton type="button" variant="outline" aria-label={`Stop ${row.label}`} disabled={busy} onClick={onStop}>
             Stop
-          </Button>
+          </MicroButton>
         ) : null}
       </div>
     </li>
@@ -184,6 +184,7 @@ export function SshTunnelsPanel({ hosts, clock, capabilities, enabled = true, sn
   const own = useSshTunnels({ clock, enabled: gated && snapshot === undefined });
   const tunnels = snapshot ?? own;
   const now = clock ?? Date.now;
+  const [formOpen, setFormOpen] = useState(false);
   const [form, setForm] = useState({ hostId: "", label: "", localPort: "", remoteHost: "", remotePort: "" });
   const [formError, setFormErrorState] = useState<string | null>(null);
   /* Why the form refused: a token the panel renders so a caller asserts the cause, not the copy. */
@@ -289,140 +290,166 @@ export function SshTunnelsPanel({ hosts, clock, capabilities, enabled = true, sn
     void runMutation(async () => {
       await tunnels.startAdHoc(hostId, spec);
       setForm({ hostId, label: "", localPort: "", remoteHost: "", remotePort: "" });
+      setFormOpen(false);
     });
   };
 
   return (
-    <section aria-label="SSH tunnels" data-testid="ssh-tunnels-panel" className="space-y-3">
-      <div className="flex items-center justify-between gap-2">
-        <h2 className="text-[15px] font-semibold leading-5 tracking-[-0.01em] text-foreground">SSH tunnels</h2>
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          aria-label="Refresh SSH tunnels"
-          disabled={tunnels.refreshing}
-          onClick={() => void tunnels.refresh()}
-        >
-          <RefreshCw aria-hidden="true" className="size-3.5" />
-        </Button>
-      </div>
+    <section aria-label="SSH tunnels" data-testid="ssh-tunnels-panel" className="space-y-2.5">
+      <header className="flex flex-wrap items-end justify-between gap-2 px-1">
+        <div>
+          <h2 className="text-[12.5px] font-semibold text-foreground">SSH tunnels</h2>
+          <p className="mt-0.5 text-[12px] text-muted-foreground">Active port forwards managed by the local daemon.</p>
+        </div>
+        <div className="flex items-center gap-1.5">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            aria-label="Refresh SSH tunnels"
+            disabled={tunnels.refreshing}
+            onClick={() => void tunnels.refresh()}
+            className="size-7 p-0 text-muted-foreground hover:text-foreground"
+          >
+            <RefreshCw aria-hidden="true" className="size-3.5" />
+          </Button>
+          <MicroButton
+            type="button"
+            variant="outline"
+            aria-expanded={formOpen}
+            aria-controls="ssh-tunnel-adhoc-form"
+            onClick={() => {
+              setFormError(null);
+              setFormOpen((open) => !open);
+            }}
+          >
+            <Plus aria-hidden="true" className="mr-1 size-3" />
+            {formOpen ? "Cancel" : "Forward a port"}
+          </MicroButton>
+        </div>
+      </header>
 
       {tunnels.error ? (
-        <p role="alert" data-testid="ssh-tunnels-error" className="break-words text-[13px] text-status-warning">
+        <p role="alert" data-testid="ssh-tunnels-error" className="break-words px-1 text-[12px] text-status-warning">
           {tunnels.error}
         </p>
       ) : null}
 
       {actionError ? (
-        <p role="alert" data-testid="ssh-tunnel-action-error" className="break-words text-[13px] text-destructive">
+        <p role="alert" data-testid="ssh-tunnel-action-error" className="break-words px-1 text-[12px] text-destructive">
           {actionError}
         </p>
       ) : null}
 
-      {rows.length === 0 ? (
-        <p data-testid="ssh-tunnels-empty" className="text-[13px] text-muted-foreground">
-          {tunnels.receivedAt === null ? "Reading tunnels\u2026" : "No tunnels are running."}
-        </p>
-      ) : (
-        <ul aria-label="Tunnels" className="space-y-2">
-          {rows.map((row) => (
-            <TunnelRowView
-              key={row.key}
-              row={row}
-              hostLabel={hostLabels.get(row.hostId) ?? row.hostId}
-              stale={stale}
-              busy={busy}
-              dismissible={!row.saved && retiredKeys.has(row.key)}
-              onRestore={() => void runMutation(() => tunnels.startSaved(row))}
-              onStart={() => void runMutation(() => tunnels.startSaved(row))}
-              onStop={() => void runMutation(() => tunnels.stop(row))}
-              onDismiss={() => tunnels.dismissStopped(row)}
-            />
-          ))}
-        </ul>
-      )}
+      <div className="rounded-[10px] border border-border bg-panel">
+        {rows.length === 0 ? (
+          <p data-testid="ssh-tunnels-empty" className="px-4 py-4 text-center text-[12.5px] text-muted-foreground">
+            {tunnels.receivedAt === null ? "Reading tunnels\u2026" : "No tunnels are running."}
+          </p>
+        ) : (
+          <ul aria-label="Tunnels" className="divide-y divide-border/50">
+            {rows.map((row) => (
+              <TunnelRowView
+                key={row.key}
+                row={row}
+                hostLabel={hostLabels.get(row.hostId) ?? row.hostId}
+                stale={stale}
+                busy={busy}
+                dismissible={!row.saved && retiredKeys.has(row.key)}
+                onRestore={() => void runMutation(() => tunnels.startSaved(row))}
+                onStart={() => void runMutation(() => tunnels.startSaved(row))}
+                onStop={() => void runMutation(() => tunnels.stop(row))}
+                onDismiss={() => tunnels.dismissStopped(row)}
+              />
+            ))}
+          </ul>
+        )}
 
-      <form
-        aria-label="Forward a port now"
-        data-testid="ssh-tunnel-adhoc-form"
-        className="space-y-2 rounded border border-border bg-muted/30 p-3"
-        onSubmit={submitAdHoc}
-      >
-        <p className="text-[13px] font-medium text-foreground">Forward a port now</p>
-        <div className="space-y-1">
-          <Label className="text-[13px]" htmlFor="adhoc-tunnel-host">Machine</Label>
-          <Select
-            value={form.hostId}
-            onValueChange={(value: string) => setForm((prev) => ({ ...prev, hostId: value }))}
+        {formOpen ? (
+          <form
+            id="ssh-tunnel-adhoc-form"
+            aria-label="Forward a port now"
+            data-testid="ssh-tunnel-adhoc-form"
+            className="space-y-3 border-t border-border/60 bg-card/40 p-4"
+            onSubmit={submitAdHoc}
           >
-            <SelectTrigger id="adhoc-tunnel-host" className="h-7 text-[13px]">
-              <SelectValue placeholder="Select a machine" />
-            </SelectTrigger>
-            <SelectContent>
-              {hosts.map((host) => (
-                <SelectItem key={host.id} value={host.id} disabled={host.disabled === true}>
-                  {host.label || host.hostname}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </div>
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-          <div className="space-y-1">
-            <Label className="text-[13px]" htmlFor="adhoc-tunnel-label">Tunnel label</Label>
-            <Input
-              id="adhoc-tunnel-label"
-              className="h-7 text-[13px]"
-              value={form.label}
-              autoComplete="off"
-              spellCheck={false}
-              onChange={(event) => setForm((prev) => ({ ...prev, label: event.target.value }))}
-            />
-          </div>
-          <div className="space-y-1">
-            <Label className="text-[13px]" htmlFor="adhoc-tunnel-local-port">Local port</Label>
-            <Input
-              id="adhoc-tunnel-local-port"
-              className="h-7 text-[13px]"
-              inputMode="numeric"
-              placeholder="auto"
-              value={form.localPort}
-              autoComplete="off"
-              onChange={(event) => setForm((prev) => ({ ...prev, localPort: event.target.value }))}
-            />
-          </div>
-          <div className="space-y-1">
-            <Label className="text-[13px]" htmlFor="adhoc-tunnel-remote-host">Remote host</Label>
-            <Input
-              id="adhoc-tunnel-remote-host"
-              className="h-7 text-[13px]"
-              placeholder="127.0.0.1"
-              value={form.remoteHost}
-              autoComplete="off"
-              spellCheck={false}
-              onChange={(event) => setForm((prev) => ({ ...prev, remoteHost: event.target.value }))}
-            />
-          </div>
-          <div className="space-y-1">
-            <Label className="text-[13px]" htmlFor="adhoc-tunnel-remote-port">Remote port</Label>
-            <Input
-              id="adhoc-tunnel-remote-port"
-              className="h-7 text-[13px]"
-              inputMode="numeric"
-              value={form.remotePort}
-              autoComplete="off"
-              onChange={(event) => setForm((prev) => ({ ...prev, remotePort: event.target.value }))}
-            />
-          </div>
-        </div>
-        {formError ? (
-          <p role="alert" data-testid="ssh-tunnel-form-error" data-error-kind={formErrorKind ?? undefined} className="text-[13px] text-destructive">{formError}</p>
+            <p className="text-[12.5px] font-medium text-foreground">Forward a port now</p>
+            <div className="space-y-1">
+              <Label className="text-[12px]" htmlFor="adhoc-tunnel-host">Machine</Label>
+              <Select
+                value={form.hostId}
+                onValueChange={(value: string) => setForm((prev) => ({ ...prev, hostId: value }))}
+              >
+                <SelectTrigger id="adhoc-tunnel-host" className="h-8 text-[12.5px]">
+                  <SelectValue placeholder="Select a machine" />
+                </SelectTrigger>
+                <SelectContent>
+                  {hosts.map((host) => (
+                    <SelectItem key={host.id} value={host.id} disabled={host.disabled === true}>
+                      {host.label || host.hostname}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              <div className="space-y-1">
+                <Label className="text-[12px]" htmlFor="adhoc-tunnel-label">Tunnel label</Label>
+                <Input
+                  id="adhoc-tunnel-label"
+                  className="h-8 text-[12.5px]"
+                  value={form.label}
+                  autoComplete="off"
+                  spellCheck={false}
+                  onChange={(event) => setForm((prev) => ({ ...prev, label: event.target.value }))}
+                />
+              </div>
+              <div className="space-y-1">
+                <Label className="text-[12px]" htmlFor="adhoc-tunnel-local-port">Local port</Label>
+                <Input
+                  id="adhoc-tunnel-local-port"
+                  className="h-8 text-[12.5px]"
+                  inputMode="numeric"
+                  placeholder="auto"
+                  value={form.localPort}
+                  autoComplete="off"
+                  onChange={(event) => setForm((prev) => ({ ...prev, localPort: event.target.value }))}
+                />
+              </div>
+              <div className="space-y-1">
+                <Label className="text-[12px]" htmlFor="adhoc-tunnel-remote-host">Remote host</Label>
+                <Input
+                  id="adhoc-tunnel-remote-host"
+                  className="h-8 text-[12.5px]"
+                  placeholder="127.0.0.1"
+                  value={form.remoteHost}
+                  autoComplete="off"
+                  spellCheck={false}
+                  onChange={(event) => setForm((prev) => ({ ...prev, remoteHost: event.target.value }))}
+                />
+              </div>
+              <div className="space-y-1">
+                <Label className="text-[12px]" htmlFor="adhoc-tunnel-remote-port">Remote port</Label>
+                <Input
+                  id="adhoc-tunnel-remote-port"
+                  className="h-8 text-[12.5px]"
+                  inputMode="numeric"
+                  value={form.remotePort}
+                  autoComplete="off"
+                  onChange={(event) => setForm((prev) => ({ ...prev, remotePort: event.target.value }))}
+                />
+              </div>
+            </div>
+            {formError ? (
+              <p role="alert" data-testid="ssh-tunnel-form-error" data-error-kind={formErrorKind ?? undefined} className="text-[12px] text-destructive">{formError}</p>
+            ) : null}
+            <div className="flex justify-end gap-2">
+              <MicroButton type="button" variant="ghost" onClick={() => setFormOpen(false)}>Cancel</MicroButton>
+              <MicroButton type="submit" disabled={busy}>Forward port</MicroButton>
+            </div>
+          </form>
         ) : null}
-        <div className="flex justify-end">
-          <Button type="submit" size="sm" disabled={busy}>Forward port</Button>
-        </div>
-      </form>
+      </div>
     </section>
   );
 }
