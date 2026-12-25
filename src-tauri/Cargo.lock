@@ -3377,6 +3377,7 @@ dependencies = [
  "ferryx-mail",
  "ferryx-native-terminal",
  "ferryx-native-vt",
+ "ferryx-notify",
  "ferryx-paired-host",
  "ferryx-ptykeeper",
  "ferryx-rd-app",
@@ -3452,7 +3453,6 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-global-shortcut",
- "tauri-plugin-notification",
  "tauri-plugin-process",
  "tauri-plugin-updater",
  "tauri-plugin-window-state",
@@ -3659,6 +3659,7 @@ dependencies = [
  "ferryx-foundation",
  "ferryx-hub",
  "ferryx-mail",
+ "ferryx-notify",
  "ferryx-paired-host",
  "ferryx-remote-core",
  "ferryx-terminal",
@@ -3853,6 +3854,16 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "ferryx-notify"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
  "tracing",
 ]
 
@@ -12147,25 +12158,6 @@ dependencies = [
  "tauri",
  "tauri-plugin",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "tauri-plugin-notification"
-version = "2.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "01fc2c5ff41105bd1f7242d8201fdf3efd70749b82fa013a17f2126357d194cc"
-dependencies = [
- "log",
- "notify-rust",
- "rand 0.9.5",
- "serde",
- "serde_json",
- "serde_repr",
- "tauri",
- "tauri-plugin",
- "thiserror 2.0.21",
- "time",
- "url",
 ]
 
 [[package]]

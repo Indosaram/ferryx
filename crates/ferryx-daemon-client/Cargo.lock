@@ -1273,6 +1273,7 @@ dependencies = [
  "ferryx-foundation",
  "ferryx-hub",
  "ferryx-mail",
+ "ferryx-notify",
  "ferryx-paired-host",
  "ferryx-remote-core",
  "ferryx-terminal",
@@ -1443,6 +1444,16 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.24",
  "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "ferryx-notify"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
  "tracing",
 ]
 
