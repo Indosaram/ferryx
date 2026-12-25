@@ -25,7 +25,7 @@
 #                           unreachable path)
 #   --runs-m1 N             runs per framing (20)       --runs-m2 N   M2 runs (20)
 #   --m2-secs N             seconds per M2 stream (60)
-#   --rev REV               harness revision to build (relay-perf-wave2)
+#   --rev REV               harness revision to build, on origin (this checkout's HEAD)
 #   --harness-host NAME     roster host to use instead of picking an idle one
 #   --out DIR               result root (<checkout>/.omo/evidence/relay-perf-wave2/relay-perf)
 #   --split-gateway         run the harness daemon's synthetic gateway on its own named thread and
@@ -51,7 +51,7 @@ usage() { sed -n '2,35p' "$0" >&2; exit 2; }
 case "${1:-}" in --topology|--write-doc) exec bash "$HERE/topology.sh" "$@" ;; esac
 
 label='' relay_bin='' port=18443 connect_port='' runs_m1=20 runs_m2=20 m2_secs=60
-rev=relay-perf-wave2 harness_host='' out_root=$REPO/.omo/evidence/relay-perf-wave2/relay-perf split=0
+rev='' harness_host='' out_root=$REPO/.omo/evidence/relay-perf-wave2/relay-perf split=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --label) label=${2:?}; shift 2 ;;
@@ -70,6 +70,7 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$label" ] && [ -n "$relay_bin" ] || usage
 connect_port=${connect_port:-$port}
+rev=${rev:-$(git -C "$REPO" rev-parse HEAD)}
 case "$label" in *[!a-z0-9-]*) echo "--label must be lowercase letters, digits and -" >&2; exit 2 ;; esac
 for n in "$port" "$connect_port" "$runs_m1" "$runs_m2" "$m2_secs"; do
   case "$n" in ''|*[!0-9]*) echo "numeric option expected, got '$n'" >&2; exit 2 ;; esac
