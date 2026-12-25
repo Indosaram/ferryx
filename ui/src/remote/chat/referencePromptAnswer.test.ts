@@ -90,10 +90,14 @@ describe("answering a prompt from the chat", () => {
     expect(
       referenceAnswerFromText(approval, "no, and tell codex what to do differently"),
     ).toEqual({ optionIndex: 2 });
-    expect(referenceAnswerFromText(approval, "4")).toBeNull();
+    // the card shows 1 on the one-off yes and 2 on the refusal; the standing choice has no number
+    expect(referenceAnswerFromText(approval, "1")).toEqual({ optionIndex: 0 });
+    expect(referenceAnswerFromText(approval, "2")).toEqual({ optionIndex: 2 });
+    expect(referenceAnswerFromText(approval, "3")).toBeNull();
+    expect(referenceAnswerFromText(approval, "0")).toBeNull();
     expect(referenceAnswerFromText(approval, "maybe later")).toBeNull();
-    expect(referenceAnswerHint(approval)).toBe("Type 1–3 to choose…");
-    expect(referenceAnswerRefusal(approval)).toBe("Choose one of the options above: type 1–3.");
+    expect(referenceAnswerHint(approval)).toBe("Type 1–2 to choose…");
+    expect(referenceAnswerRefusal(approval)).toBe("Choose one of the options above: type 1–2.");
     // typed, an approval's pick waits for Confirm; a question's does not
     expect(referenceNeedsConfirmation(approval, { optionIndex: 0 })).toBe(true);
     expect(referenceNeedsConfirmation(prompt(["LM-O"], 1), { optionIndex: 0 })).toBe(false);
@@ -108,6 +112,30 @@ describe("answering a prompt from the chat", () => {
         optionIndex: 0,
       }),
     ).toBe(true);
+  });
+
+  it("numbers Grok's approval the way its card does, not in screen order", () => {
+    const grok = prompt(
+      [
+        "Yes, and don't ask again for anything (always-approve mode)",
+        "Yes, proceed",
+        "No, reject (type to add feedback)",
+        "Never allow: rm -f",
+      ],
+      null,
+      false,
+      "approval",
+    );
+    expect(referenceAnswerFromText(grok, "1")).toEqual({ optionIndex: 1 });
+    expect(referenceAnswerFromText(grok, "2")).toEqual({ optionIndex: 2 });
+    expect(referenceAnswerFromText(grok, "4")).toBeNull();
+    expect(referenceAnswerFromText(grok, "never allow: rm -f")).toEqual({ optionIndex: 3 });
+  });
+
+  it("numbers an approval drawn as a list in screen order", () => {
+    const listed = prompt(["Always allow", "Block"], null, false, "approval");
+    expect(referenceAnswerFromText(listed, "1")).toEqual({ optionIndex: 0 });
+    expect(referenceAnswerFromText(listed, "2")).toEqual({ optionIndex: 1 });
   });
 
   it("skips a plan's custom row inside the options and reads several numbers for a multiple choice", () => {

@@ -962,6 +962,43 @@ describe("ReferencePromptCard approval keyboard shortcuts", () => {
     expect(onAnswer.mock.calls[1]?.[0]?.answer).toEqual({ optionIndex: 2 });
   });
 
+  it.each([
+    [
+      "Copilot",
+      ["Yes", "Yes, and approve `touch` for the rest of the running session", "No, and tell Copilot what to do differently (Esc)"],
+      [1],
+    ],
+    [
+      "Cursor",
+      ["Run (once)", "Add Shell(touch) to allowlist?", "Run Everything", "Skip & tell the agent what to do instead"],
+      [1, 2],
+    ],
+    [
+      "Claude",
+      ["Yes", "Yes, and switch to auto mode · auto mode handles these prompts for you", "No"],
+      [1],
+    ],
+  ])("warns about every standing permission %s offers", (_agent, labels, standing) => {
+    renderCard({ prompt: approval({ options: labels.map((label) => ({ label })) }) });
+    expect(screen.getByTestId("approval-accept")).toHaveTextContent(labels[0]!);
+    expect(screen.getByTestId("approval-decline")).toHaveTextContent(labels[labels.length - 1]!);
+    fireEvent.click(screen.getByTestId("approval-more-options"), { detail: 1 });
+    expect(screen.getAllByRole("menuitem")).toHaveLength(standing.length);
+    for (const index of standing) {
+      expect(screen.getByTestId(`approval-option-${index}`)).toHaveAttribute(
+        "aria-description",
+        "Remembered for later requests.",
+      );
+    }
+  });
+
+  it("confirms a typed pick by its label, without a number the card shows on another row", () => {
+    renderCard({ prompt: approval(), typedAnswer: { optionIndex: 1 } });
+    const confirm = screen.getByTestId("reference-prompt-confirm");
+    expect(confirm).toHaveTextContent("Send Allow for session?");
+    expect(confirm).not.toHaveTextContent("2.");
+  });
+
   it("lists the options with a Send step when no one-off approval is offered", () => {
     const { onAnswer } = renderCard({
       prompt: approval({ options: [{ label: "Always allow" }, { label: "Block" }] }),
