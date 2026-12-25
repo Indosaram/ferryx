@@ -1,6 +1,32 @@
 import { switchDebug } from "./switchDebug";
 import type { PaneAttachTuple } from "./types";
 import { createAttemptBudget, matchesAttachTuple, type AttemptBudget } from "./localSplitContract";
+import { isPairedProxySessionId, isPairedWorkspaceId } from "./remoteProject";
+
+/**
+ * Builds the compositor binding key for a native terminal surface.
+ *
+ * `remoteConnectionState` never changes the local daemon PTY or output hub, and
+ * paired daemon proxies (`daemon:` workspaces / `daemon-session:` backends) keep
+ * the same local output hub live across controller generation changes during
+ * make-before-break route upgrades and recoveries. Omitting those transient
+ * fields prevents tearing down and blanking the native compositor view on
+ * transport flaps.
+ */
+export function nativeTerminalBindingKey(
+  backendSessionId: string,
+  identity?: {
+    readonly workspaceId?: string | null;
+    readonly daemonEpoch?: string | null;
+    readonly remoteGeneration?: number | null;
+    readonly incarnation?: string | null;
+  } | null,
+): string {
+  const isPaired =
+    isPairedWorkspaceId(identity?.workspaceId) || isPairedProxySessionId(backendSessionId);
+  const generation = isPaired ? 0 : (identity?.remoteGeneration ?? 0);
+  return `${backendSessionId}:${identity?.daemonEpoch ?? ""}:${generation}:${identity?.incarnation != null ? `:${identity.incarnation}` : ""}`;
+}
 
 const durableBindings = new Map<string, { tuple: PaneAttachTuple; budget: AttemptBudget | null }>();
 

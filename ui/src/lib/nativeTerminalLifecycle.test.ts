@@ -12,6 +12,7 @@ import {
   resetNativeTerminalLifecycleForTest,
   registerDurableNativeBinding,
   getDurableNativeBinding,
+  nativeTerminalBindingKey,
   nativeBindingRemainingMs,
   nativeBindingStartupExpired,
   subscribeNativeTerminalPresentation,
@@ -742,5 +743,64 @@ describe("nativeTerminalLifecycle positive presentation subscriptions", () => {
     // ...without ever notifying typed presentation subscribers.
     expect(received).toEqual([]);
     unsubscribe();
+  });
+});
+
+describe("nativeTerminalBindingKey", () => {
+  it("preserves non-paired format with and without incarnation", () => {
+    expect(nativeTerminalBindingKey("backend-1")).toBe("backend-1::0:");
+    expect(nativeTerminalBindingKey("backend-1", { daemonEpoch: "7" })).toBe("backend-1:7:0:");
+    expect(nativeTerminalBindingKey("backend-1", { daemonEpoch: "7", incarnation: "inc-1" })).toBe("backend-1:7:0::inc-1");
+    expect(nativeTerminalBindingKey("ssh-1", {
+      workspaceId: "ssh:host:repo",
+      daemonEpoch: "7",
+      remoteGeneration: 2,
+      incarnation: "inc-1",
+    })).toBe("ssh-1:7:2::inc-1");
+  });
+
+  it("keeps paired workspace and paired proxy binding keys invariant across remote generation changes", () => {
+    expect(nativeTerminalBindingKey("daemon-session:1", {
+      workspaceId: "daemon:pro",
+      daemonEpoch: "epoch-pro",
+      remoteGeneration: 1,
+      incarnation: "inc-pro",
+    })).toBe("daemon-session:1:epoch-pro:0::inc-pro");
+    expect(nativeTerminalBindingKey("daemon-session:1", {
+      workspaceId: "daemon:pro",
+      daemonEpoch: "epoch-pro",
+      remoteGeneration: 4,
+      incarnation: "inc-pro",
+    })).toBe("daemon-session:1:epoch-pro:0::inc-pro");
+    expect(nativeTerminalBindingKey("daemon-session:1", {
+      workspaceId: "ssh:pro:repo",
+      daemonEpoch: "epoch-pro",
+      remoteGeneration: 9,
+      incarnation: "inc-pro",
+    })).toBe("daemon-session:1:epoch-pro:0::inc-pro");
+    expect(nativeTerminalBindingKey("paired-proxy-1", {
+      workspaceId: "daemon:pro",
+      daemonEpoch: "epoch-pro",
+      remoteGeneration: 5,
+    })).toBe("paired-proxy-1:epoch-pro:0:");
+  });
+
+  it("ignores remoteConnectionState while preserving distinct keys when daemonEpoch or incarnation changes", () => {
+    const base = {
+      workspaceId: "daemon:pro",
+      daemonEpoch: "epoch-1",
+      remoteGeneration: 2,
+      incarnation: "inc-1",
+      remoteConnectionState: "connected" as const,
+    };
+    expect(nativeTerminalBindingKey("daemon-session:1", base)).toBe(
+      nativeTerminalBindingKey("daemon-session:1", { ...base, remoteConnectionState: "reconnecting" as const }),
+    );
+    expect(nativeTerminalBindingKey("daemon-session:1", base)).not.toBe(
+      nativeTerminalBindingKey("daemon-session:1", { ...base, daemonEpoch: "epoch-2" }),
+    );
+    expect(nativeTerminalBindingKey("daemon-session:1", base)).not.toBe(
+      nativeTerminalBindingKey("daemon-session:1", { ...base, incarnation: "inc-2" }),
+    );
   });
 });

@@ -13,7 +13,7 @@ import type {
 } from "./tauri";
 import { toIpcError } from "./tauri";
 import { continuationOutcomeUnknown, continuationUnknownHeld, holdContinuationUnknown } from "./agentResume";
-import { registerDurableNativeBinding, subscribeNativeTerminalPresentation } from "./nativeTerminalLifecycle";
+import { nativeTerminalBindingKey, registerDurableNativeBinding, subscribeNativeTerminalPresentation } from "./nativeTerminalLifecycle";
 import { switchDebug } from "./switchDebug";
 import { matchesAttachTuple, createAttemptBudget, ATTEMPT_TOTAL_BUDGET_MS, STAGE_ATTACH_OR_LISTENER_MAX_MS, STAGE_CREATE_OR_STATUS_MAX_MS } from "./localSplitContract";
 
@@ -421,7 +421,7 @@ export class LocalSplitLifecycle {
 
       // Must equal NativeTerminalPane's bindingKey, which appends the incarnation
       // when known; otherwise every receipt for the split pane reads as stale.
-      const bindingKey = `${backendSessionId}:${session.daemonEpoch ?? ""}:${session.remoteGeneration ?? 0}:${session.remoteConnectionState ?? ""}${session.incarnation != null ? `:${session.incarnation}` : ""}`;
+      const bindingKey = nativeTerminalBindingKey(backendSessionId, session);
       const tuple: PaneAttachTuple = {
         backendSessionId, incarnation: session.incarnation ?? null,
         daemonEpoch: session.daemonEpoch ?? "", frontendSessionId: session.id,
