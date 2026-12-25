@@ -52,12 +52,8 @@ export async function listCloudMachines(): Promise<CloudMachineSummary[]> {
 
 export async function listCloudProviders(): Promise<CloudProviderStatus[]> {
   if (!isTauri()) return [];
-  try {
-    const rows = await invoke<CloudProviderStatus[]>(CLOUD_HOST_PROVIDERS_COMMAND);
-    return Array.isArray(rows) ? rows : [];
-  } catch {
-    return [];
-  }
+  const rows = await invoke<CloudProviderStatus[]>(CLOUD_HOST_PROVIDERS_COMMAND);
+  return Array.isArray(rows) ? rows : [];
 }
 
 export async function setCloudProviderSecret(
