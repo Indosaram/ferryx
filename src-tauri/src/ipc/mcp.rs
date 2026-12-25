@@ -11,7 +11,9 @@ use crate::mcp::config::mcp_config_path_in_dir;
 use crate::mcp::protocol::McpToolCallResult;
 use crate::mcp::tools::{McpBackend, McpToolError, McpToolFuture};
 use crate::mcp::{McpClientSnippetsDto, McpManager, McpRotateTokenDto, McpStatusDto};
-use crate::notification::model::DispatchNotificationRequest;
+use crate::notification::model::{
+    DispatchNotificationRequest, NotificationSource, NotificationTarget,
+};
 use crate::terminal::TerminalSignal;
 use crate::worktree::{WorkspaceRegistry, WorktreeIdentity};
 use serde_json::{json, Value};
@@ -74,6 +76,27 @@ fn parse_signal(raw: &str) -> Result<TerminalSignal, McpToolError> {
             "INVALID_SIGNAL",
             format!("unsupported signal `{other}`; expected interrupt, terminate, or kill"),
         )),
+    }
+}
+
+fn notification_request(args: &Value) -> DispatchNotificationRequest {
+    let text = |key: &str| {
+        args.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    DispatchNotificationRequest {
+        source: NotificationSource::McpMessage,
+        message_title: text("title"),
+        message_body: text("body"),
+        target: Some(NotificationTarget {
+            workspace_id: text("workspaceId").unwrap_or_else(|| "mcp".to_string()),
+            session_id: text("sessionId").unwrap_or_else(|| "mcp".to_string()),
+            mail: None,
+        }),
+        ..Default::default()
     }
 }
 
@@ -546,48 +569,7 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
 
                 // --- Notifications ---
                 "ferryx_notification_send" => {
-                    let title = args
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    let body = args
-                        .get("body")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    let session_id = args
-                        .get("sessionId")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("mcp")
-                        .to_string();
-                    let workspace_id = args
-                        .get("workspaceId")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("mcp")
-                        .to_string();
-                    let request: DispatchNotificationRequest = DispatchNotificationRequest {
-                        source: crate::notification::model::NotificationSource::AgentTaskComplete,
-                        sound: crate::notification::model::NotificationSound::System,
-                        attention_reason:
-                            crate::notification::model::NotificationAttentionReason::Done,
-                        workspace_label: Some(workspace_id.clone()),
-                        worktree_label: body,
-                        terminal_title: title,
-                        agent_label: Some("MCP".to_string()),
-                        target: Some(crate::notification::model::NotificationTarget {
-                            workspace_id,
-                            session_id,
-                            mail: None,
-                        }),
-                        ..Default::default()
-                    };
+                    let request = notification_request(&args);
                     let seq = crate::ipc::notifications::notification_order_fence().next_seq();
                     let result = run_blocking(move || {
                         Ok(
@@ -673,4 +655,23 @@ pub async fn cmd_mcp_audit_list(
 pub async fn cmd_mcp_audit_clear(manager: State<'_, McpManager>) -> Result<(), IpcError> {
     manager.audit_clear();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notification::model::format_notification;
+
+    #[test]
+    fn a_notification_shows_the_title_and_body_the_client_sent() {
+        let request = notification_request(&json!({
+            "title": "Deploy failed",
+            "body": "staging",
+            "sessionId": "s-1"
+        }));
+        let content = format_notification(&request);
+        assert_eq!(content.title, "Deploy failed");
+        assert_eq!(content.body, "staging");
+        assert_eq!(content.target.unwrap().session_id, "s-1");
+    }
 }

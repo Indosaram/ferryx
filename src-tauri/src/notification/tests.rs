@@ -258,6 +258,27 @@ fn remote_microphone_notification_names_the_guest() {
 }
 
 #[test]
+fn mcp_message_shows_the_callers_title_and_body_within_bounds() {
+    let content = format_notification(&DispatchNotificationRequest {
+        source: NotificationSource::McpMessage,
+        message_title: Some("Deploy\n failed".into()),
+        message_body: Some("staging".into()),
+        ..Default::default()
+    });
+    assert_eq!(content.title, "Deploy failed");
+    assert_eq!(content.body, "staging");
+
+    let long = format_notification(&DispatchNotificationRequest {
+        source: NotificationSource::McpMessage,
+        message_title: Some("t".repeat(500)),
+        message_body: Some("b".repeat(500)),
+        ..Default::default()
+    });
+    assert_eq!(long.title.chars().count(), MAX_TITLE_LEN);
+    assert_eq!(long.body.chars().count(), MAX_BODY_LEN);
+}
+
+#[test]
 fn test_notification_has_fixed_content() {
     let content = format_notification(&request(NotificationSource::Test));
 

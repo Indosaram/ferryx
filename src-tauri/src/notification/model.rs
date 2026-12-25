@@ -122,6 +122,9 @@ pub enum NotificationSource {
     /// A remote desktop guest started talking into this host's virtual microphone;
     /// `agent_label` carries the guest's device name.
     RemoteMicrophone,
+    /// Text an MCP client sent with `ferryx_notification_send`, shown in the client's own words
+    /// (`message_title`, `message_body`).
+    McpMessage,
     #[default]
     Test,
 }
@@ -181,6 +184,10 @@ pub struct DispatchNotificationRequest {
     /// `"sender_only"`, or `"none"`.
     #[serde(default)]
     pub mail_preview: Option<String>,
+    #[serde(default)]
+    pub message_title: Option<String>,
+    #[serde(default)]
+    pub message_body: Option<String>,
     /// Pane or mail message to re-select when the user clicks the delivered notification.
     ///
     /// `None` for test and id-less notifications, which must not route focus.
@@ -624,6 +631,12 @@ pub fn format_notification(request: &DispatchNotificationRequest) -> Notificatio
                 "{} is talking into Ferryx Microphone",
                 agent.as_deref().unwrap_or("A remote desktop guest")
             ),
+        ),
+        NotificationSource::McpMessage => (
+            clean_field(request.message_title.as_deref())
+                .unwrap_or_else(|| "MCP message".to_string()),
+            clean_field(request.message_body.as_deref())
+                .unwrap_or_else(|| "Sent by an MCP client".to_string()),
         ),
         NotificationSource::Test => (
             "Ferryx notifications are working".to_string(),
