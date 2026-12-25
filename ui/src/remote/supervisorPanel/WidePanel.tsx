@@ -110,7 +110,7 @@ export function WidePanel({
             <SupervisorEvent label="working on it" atMs={entry.createdAtMs}>
               <HandlingFeedCard
                 entry={entry}
-                title={view.sessions.find((row) => row.sessionRef === ref)?.title}
+                title={state.snapshot.sessions.find((row) => row.sessionRef === ref)?.title}
                 onStop={ref ? () => actions.stop(ref) : undefined}
                 feedback={feedback}
               />
