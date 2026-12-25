@@ -1,5 +1,6 @@
 use super::*;
 use crate::chat::owner_turn::{Ended, Exchange, Failure, Reply};
+use crate::supervisor::app_work::OwnerChannel;
 use crate::chat::slack_turn::{reply_session, say};
 use crate::supervisor::obligations::{self, OpenRequest, OwnerRequest, Resume, TurnEnd};
 
@@ -169,7 +170,22 @@ pub async fn try_handle(
                 .and_then(Value::as_str)
                 .map(str::to_owned)
         });
-    let guard = TurnGuard::register(&routed.scope, actor, reply_reference);
+    // The same matching as every owner channel; a Slack thread reply names the thread root.
+    let question = owner_turn::answered_question(
+        pool,
+        &routed.principal,
+        &OwnerChannel {
+            channel_key: format!("slack:{}", admitted.channel).into(),
+            adapter: ChannelProvider::Slack,
+            owner_authored: true,
+        },
+        &admitted.key,
+        &owner_text,
+        reply_reference.as_deref(),
+        reply_reference.as_deref(),
+    )
+    .await;
+    let guard = TurnGuard::register(&routed.scope, actor, question);
     let turn = guard.generation;
     // Cron deliveries mirrored into this session ride on the turn, consumed only on success.
     let briefings = crate::mirror::peek_pending_cron_briefings(pool, &storage_key)
@@ -387,7 +403,16 @@ fn exchange<'a>(
 async fn open_request(admitted: &Admitted, exchange: &Exchange<'_>) -> OpenRequest {
     super::slack_turn::react(&admitted.channel, &admitted.message_ts, "eyes", true).await;
     let resume = Resume::Slack(Box::new(admitted.clone()));
-    exchange.open(Some(&resume)).await
+    let request = exchange.open(Some(&resume)).await;
+    // The request is durable: a restart runs it again instead of the backfill.
+    crate::chat::intake::keep(
+        exchange.pool,
+        super::slack_turn::PLATFORM,
+        &admitted.channel,
+        &admitted.message_ts,
+    )
+    .await;
+    request
 }
 
 /// Answers the owner's message with `failure` instead of a turn, in its own thread.

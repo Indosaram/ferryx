@@ -452,6 +452,7 @@ async fn a_reply_to_the_question_message_answers_that_question() {
         &session("908"),
         "2",
         Some("q-msg-1"),
+        None,
     )
     .await;
     assert_eq!(
@@ -468,7 +469,8 @@ async fn a_reply_to_the_question_message_answers_that_question() {
             &owner_channel("908"),
             &session("908"),
             "2",
-            Some("other")
+            Some("other"),
+            None,
         )
         .await,
         None
@@ -516,6 +518,7 @@ async fn a_number_never_answers_one_of_two_questions_asked_together() {
             &session("908"),
             "2",
             reply_to,
+            None,
         )
         .await;
         assert_eq!(answer, None, "{reply_to:?}");

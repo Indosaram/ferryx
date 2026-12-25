@@ -396,6 +396,7 @@ impl<'a> OwnerMessage<'a> {
                 &self.session,
                 text,
                 self.reply_to,
+                None,
             );
             let prompt = crate::supervisor::project_record::owner_turn_message(
                 pool,
@@ -519,9 +520,12 @@ pub(crate) async fn bind(pool: &SqlitePool, address: &ChannelAddress) -> Option<
     None
 }
 
-/// The open question of the owner that his message in `channel` answers: the one whose message the owner
-/// replied to, the one whose id the text names, or, for a bare option number, the one the
-/// channel's last reply asked. A reply or a number that fits two open questions answers none.
+/// The open question of the owner that his message in `channel` answers: the one whose message
+/// the owner replied to, the one whose id the text names, the newest one asked in `thread`, or,
+/// for a bare option number, the one the chat's last reply asked. A reply to the message of a
+/// question already answered still names it, so admission refuses it as stale. `Named` answers
+/// that pick no option are refused; `Bare` ones leave the message the request it is. A reply or a
+/// number that fits two open questions answers none.
 pub(crate) async fn answered_question(
     pool: &SqlitePool,
     owner: &str,
@@ -529,16 +533,20 @@ pub(crate) async fn answered_question(
     session: &SessionKey,
     text: &str,
     reply_to: Option<&str>,
+    thread: Option<&str>,
 ) -> Option<QuestionAnswer> {
-    // Questions belong to the owner: any channel of his may name one. A posted message id only
-    // means something in the channel it was posted in.
-    let open: Vec<(String, Option<String>)> = sqlx::query_as(
-        "SELECT question_id,
-                CASE WHEN adapter = ? AND channel_id = ? THEN question_message_ts END
+    // Questions belong to the owner: any channel of his may name one. A posted message id or a
+    // thread only means something in the channel it was in.
+    let questions: Vec<(String, bool, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT question_id, status = 'open',
+                CASE WHEN adapter = ? AND channel_id = ? THEN question_message_ts END,
+                CASE WHEN adapter = ? AND channel_id = ? THEN thread_id END
          FROM supervisor_questions
-         WHERE owner_principal = ? AND status = 'open'
+         WHERE owner_principal = ?
          ORDER BY created_at DESC",
     )
+    .bind(channel.adapter.as_str())
+    .bind(channel.question_channel_id())
     .bind(channel.adapter.as_str())
     .bind(channel.question_channel_id())
     .bind(owner)
@@ -546,21 +554,35 @@ pub(crate) async fn answered_question(
     .await
     .map_err(|error| tracing::warn!(%error, "open questions of an owner chat were not read"))
     .ok()?;
-    if let Some((named, _)) = open.iter().find(|(id, _)| text.contains(id.as_str())) {
+    let open: Vec<&(String, bool, Option<String>, Option<String>)> =
+        questions.iter().filter(|row| row.1).collect();
+    if let Some((named, ..)) = open.iter().find(|(id, ..)| text.contains(id.as_str())) {
         return Some(QuestionAnswer::Named(named.clone()));
     }
     if let Some(reply_to) = reply_to {
-        let carried: Vec<&String> = open
+        let carried: Vec<&(String, bool, Option<String>, Option<String>)> = questions
             .iter()
-            .filter(|(_, ts)| ts.as_deref() == Some(reply_to))
-            .map(|(id, _)| id)
+            .filter(|(_, _, ts, _)| ts.as_deref() == Some(reply_to))
             .collect();
-        // One message may ask several questions; a reply to it then has to name one.
-        if let [only] = carried.as_slice() {
-            return Some(QuestionAnswer::Named((*only).clone()));
+        let asking: Vec<&str> = carried
+            .iter()
+            .filter(|row| row.1)
+            .map(|row| row.0.as_str())
+            .collect();
+        match asking.as_slice() {
+            [only] => return Some(QuestionAnswer::Named((*only).to_owned())),
+            // One message may ask several questions; a reply to it then has to name one.
+            [_, _, ..] => return None,
+            [] => {
+                if let Some((id, ..)) = carried.first() {
+                    return Some(QuestionAnswer::Named(id.clone()));
+                }
+            }
         }
-        if !carried.is_empty() {
-            return None;
+    }
+    if let Some(thread) = thread {
+        if let Some((id, ..)) = open.iter().find(|(.., at)| at.as_deref() == Some(thread)) {
+            return Some(QuestionAnswer::Bare(id.clone()));
         }
     }
     let number = text.trim().trim_end_matches('.');
@@ -581,11 +603,11 @@ pub(crate) async fn answered_question(
     let last_reply = last_reply?;
     let mut asked = open
         .into_iter()
-        .map(|(id, _)| id)
+        .map(|(id, ..)| id)
         .filter(|id| last_reply.contains(id.as_str()));
     // A number after a reply that asked two questions names neither.
     match (asked.next(), asked.next()) {
-        (Some(only), None) => Some(QuestionAnswer::Bare(only)),
+        (Some(only), None) => Some(QuestionAnswer::Bare(only.clone())),
         _ => None,
     }
 }

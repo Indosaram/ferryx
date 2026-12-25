@@ -1,17 +1,20 @@
 //! What every messenger's inbound message goes through before a turn: the owner check, one
-//! handling per message however often or in whatever order it is redelivered, forwards as
+//! handling per message however often or in whatever order it is redelivered ([`take`], the one
+//! dedupe store of all messengers), forwards as
 //! quoted text, and a reply to a notice as that pane's answer. The turn itself, question
 //! matching and delivery are [`super::owner_turn`]'s.
+use std::sync::LazyLock;
+
 use sqlx::SqlitePool;
 
 use super::adapter::ChannelAdapter;
 use super::owner_turn::quote_forwarded;
 use crate::agent_control::AgentControl;
 
-/// `hub_meta` key prefix of the messages already taken.
-const SEEN_PREFIX: &str = "chat_seen:";
 /// How long a taken message is remembered; no messenger redelivers after this.
 const SEEN_DAYS: i64 = 7;
+/// This process, in the record of a message it is still handling.
+static INSTANCE: LazyLock<String> = LazyLock::new(|| uuid::Uuid::new_v4().to_string());
 
 /// One inbound message, normalized by its messenger.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -39,13 +42,14 @@ pub enum Intake {
     /// A reply to a notice, delivered to that notice's pane.
     NoticeReply,
     /// The owner's message for a turn. `prompt` is what the engine reads; a forward is quoted
-    /// and not `owner_authored`.
+    /// and not `owner_authored`. The message is taken but not yet kept: the caller calls
+    /// [`keep`] once its request is durable or it is answered.
     Turn { prompt: String, owner_authored: bool },
 }
 
 pub async fn intake(
     pool: &SqlitePool,
-    control: &dyn AgentControl,
+    control: Option<&dyn AgentControl>,
     adapter: &dyn ChannelAdapter,
     owner_id: &str,
     message: &Incoming,
@@ -58,7 +62,7 @@ pub async fn intake(
         return Intake::Ignored;
     }
     let platform = adapter.provider().as_str();
-    if !claim(pool, platform, &message.chat, &message.message_id).await {
+    if !take(pool, platform, &message.chat, &message.message_id).await {
         return Intake::Duplicate;
     }
     // Someone else's words never reach a pane, even as a reply to a notice.
@@ -68,7 +72,7 @@ pub async fn intake(
             owner_authored: false,
         };
     }
-    if let Some(notice) = &message.reply_to {
+    if let (Some(control), Some(notice)) = (control, &message.reply_to) {
         if super::notice_reply::deliver_watch_reply(
             control,
             pool,
@@ -79,6 +83,7 @@ pub async fn intake(
         )
         .await
         {
+            keep(pool, platform, &message.chat, &message.message_id).await;
             return Intake::NoticeReply;
         }
     }
@@ -88,30 +93,92 @@ pub async fn intake(
     }
 }
 
-/// Records that this message is being taken; false when it already was. When the record cannot
-/// be written the message is taken anyway, so the owner is not left unanswered.
-async fn claim(pool: &SqlitePool, platform: &str, chat: &str, message_id: &str) -> bool {
+/// The record id of a message. Slack keeps `channel/ts`, the form checkpoint imports write.
+fn record_id(platform: &str, chat: &str, message_id: &str) -> String {
+    if platform == "slack" {
+        format!("{chat}/{message_id}")
+    } else {
+        format!("{platform}:{chat}/{message_id}")
+    }
+}
+
+/// Takes the message for this process; false when it is already kept or being handled here. A
+/// message another process took and never [`keep`]-ed (it crashed) is taken again. When the
+/// record cannot be written the message is taken anyway, so the owner is not left unanswered.
+pub async fn take(pool: &SqlitePool, platform: &str, chat: &str, message_id: &str) -> bool {
+    let id = record_id(platform, chat, message_id);
     let now = chrono::Utc::now();
+    // `<time>` once kept, `<time> <instance>` while in flight.
+    let mine = format!("{} {}", now.to_rfc3339(), *INSTANCE);
     let written = async {
-        sqlx::query("DELETE FROM hub_meta WHERE key >= ? AND key < ? AND value < ?")
-            .bind(SEEN_PREFIX)
-            // The first key after every key with the prefix.
-            .bind("chat_seen;")
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS slack_inbound_seen (id TEXT PRIMARY KEY NOT NULL, seen_at TEXT NOT NULL)",
+        )
+        .execute(pool)
+        .await?;
+        sqlx::query("DELETE FROM slack_inbound_seen WHERE seen_at < ?")
             .bind((now - chrono::Duration::days(SEEN_DAYS)).to_rfc3339())
             .execute(pool)
             .await?;
-        sqlx::query("INSERT OR IGNORE INTO hub_meta(key, value) VALUES(?, ?)")
-            .bind(format!("{SEEN_PREFIX}{platform}:{chat}:{message_id}"))
-            .bind(now.to_rfc3339())
-            .execute(pool)
-            .await
+        sqlx::query(
+            "INSERT INTO slack_inbound_seen(id, seen_at) VALUES(?, ?)
+             ON CONFLICT(id) DO UPDATE SET seen_at = excluded.seen_at
+             WHERE instr(seen_at, ' ') > 0 AND instr(seen_at, ?) = 0",
+        )
+        .bind(&id)
+        .bind(&mine)
+        .bind(INSTANCE.as_str())
+        .execute(pool)
+        .await
     }
     .await;
     match written {
         Ok(result) => result.rows_affected() == 1,
         Err(error) => {
-            tracing::warn!(%error, platform, "an owner message was not recorded as taken");
+            tracing::warn!(%error, platform, "an inbound message was not recorded as taken");
             true
         }
+    }
+}
+
+/// Marks a taken message as handled for good: its request is durable or it was answered.
+pub async fn keep(pool: &SqlitePool, platform: &str, chat: &str, message_id: &str) {
+    if let Err(error) = sqlx::query("UPDATE slack_inbound_seen SET seen_at = ? WHERE id = ?")
+        .bind(chrono::Utc::now().to_rfc3339())
+        .bind(record_id(platform, chat, message_id))
+        .execute(pool)
+        .await
+    {
+        tracing::warn!(%error, platform, "an inbound message was not recorded as handled");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_message_is_taken_once_until_the_process_that_never_kept_it_is_gone() {
+        let pool = crate::storage::memory().await.unwrap();
+        assert!(take(&pool, "slack", "C1", "1.000001").await);
+        assert!(!take(&pool, "slack", "C1", "1.000001").await);
+        assert!(take(&pool, "slack", "C2", "1.000001").await);
+        assert!(take(&pool, "telegram", "C1", "1.000001").await);
+        // A crash left this one in flight: the next process answers it.
+        sqlx::query("UPDATE slack_inbound_seen SET seen_at = ? WHERE id = 'C1/1.000001'")
+            .bind(format!("{} dead-process", chrono::Utc::now().to_rfc3339()))
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(take(&pool, "slack", "C1", "1.000001").await);
+        // A kept message is never replayed, by this process or a later one.
+        keep(&pool, "slack", "C1", "1.000001").await;
+        assert!(!take(&pool, "slack", "C1", "1.000001").await);
+        let kept: String =
+            sqlx::query_scalar("SELECT seen_at FROM slack_inbound_seen WHERE id = 'C1/1.000001'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(!kept.contains(' '), "{kept}");
     }
 }

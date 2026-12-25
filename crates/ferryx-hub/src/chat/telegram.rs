@@ -830,7 +830,7 @@ impl Telegram {
                 };
                 match intake(
                     &self.pool,
-                    self.control.as_ref(),
+                    Some(self.control.as_ref()),
                     &ADAPTER,
                     &self.owner_id,
                     &message,
@@ -911,6 +911,8 @@ impl Telegram {
             .exchange
             .open(Some(&Resume::Telegram(message.clone())))
             .await;
+        // The request is durable: a restart runs it again instead of taking a redelivery.
+        super::intake::keep(&self.pool, PLATFORM, &message.chat, &message_id).await;
         let Some(engine) = self.engine.resolve() else {
             turn.unavailable(&request).await;
             return Handled::Unavailable;

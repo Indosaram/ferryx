@@ -76,7 +76,7 @@ impl TurnGuard {
     pub(super) fn register(
         scope: &ConversationScope,
         actor: ActorContext,
-        reply_reference: Option<String>,
+        question: Option<QuestionAnswer>,
     ) -> Self {
         let key = scope.key();
         let mut registry = turns_lock();
@@ -88,7 +88,7 @@ impl TurnGuard {
                 actor,
                 generation,
                 record: TurnRecord::default(),
-                reply_reference,
+                question,
             },
         );
         Self { key, generation }
@@ -127,12 +127,13 @@ pub(super) fn actor_for(scope: &ConversationScope, turn: Option<u64>) -> Option<
         .map(|turn| turn.actor.clone())
 }
 
-pub(super) fn reply_reference_for(scope: &ConversationScope, turn: Option<u64>) -> Option<String> {
+/// The open question the message of turn `turn` answers ([`owner_turn::answered_question`]).
+pub(super) fn question_for(scope: &ConversationScope, turn: Option<u64>) -> Option<QuestionAnswer> {
     turns_lock()
         .1
         .get(&scope.key())
         .filter(|live| Some(live.generation) == turn)
-        .and_then(|live| live.reply_reference.clone())
+        .and_then(|live| live.question.clone())
 }
 
 pub(super) fn update_record(
@@ -147,58 +148,4 @@ pub(super) fn update_record(
     {
         update(&mut live.record);
     }
-}
-
-/// The question the owner's reply answers, with the answer text and whether the reply pointed
-/// at the question message itself (`true`) or was only written in the thread the question was
-/// asked in (`false`). A Slack thread reply carries the thread root as its reference, never
-/// the question message, so the one open question of that thread is the one it answers.
-pub(super) async fn referenced_question(
-    pool: &SqlitePool,
-    actor: &ActorContext,
-    scope: &ConversationScope,
-    reference: &str,
-) -> Result<Option<(String, String, bool)>, WorkToolRejection> {
-    let rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
-        "SELECT question_id, channel_id, status, question_message_ts FROM supervisor_questions
-         WHERE owner_principal = ? AND adapter = 'slack'
-           AND (question_message_ts = ? OR (thread_id = ? AND status = 'open')) ORDER BY created_at",
-    )
-    .bind(&actor.principal)
-    .bind(reference)
-    .bind(reference)
-    .fetch_all(pool)
-    .await
-    .map_err(|error| WorkToolRejection::new("SUPERVISOR_STORE", &error.to_string()))?;
-    let (explicit, in_thread): (Vec<_>, Vec<_>) = rows
-        .into_iter()
-        .partition(|row| row.3.as_deref() == Some(reference));
-    let explicitly = !explicit.is_empty();
-    // Two questions behind one message select nothing; in a thread the newest open question is
-    // the one the owner read last.
-    if explicit.len() > 1 {
-        return Ok(None);
-    }
-    let Some((question_id, channel, status, _)) = (if explicitly {
-        explicit.into_iter().next()
-    } else {
-        in_thread.into_iter().last()
-    }) else {
-        return Ok(None);
-    };
-    let scope_channel = scope.channel_key.split(':').nth(3).unwrap_or_default();
-    if !channel.is_empty() && !scope_channel.is_empty() && channel != scope_channel {
-        return Ok(None);
-    }
-    if status != "open" {
-        return Err(WorkToolRejection::new(
-            "SUPERVISOR_QUESTION_INVALID",
-            "That clarification is stale or the answer is invalid.",
-        ));
-    }
-    Ok(Some((
-        question_id,
-        actor.source_body.trim().to_owned(),
-        explicitly,
-    )))
 }

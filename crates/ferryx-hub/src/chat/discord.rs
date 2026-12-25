@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use super::adapter::{split_text, Abilities, ChannelAdapter, LengthUnit};
 use super::approval::{parse_omon_approval, ApprovalClick};
-use super::intake::{intake, Incoming, Intake};
+use super::intake::{intake, keep, Incoming, Intake};
 use super::reply::PostedMessage;
 use super::session::SessionKey;
 use super::slack::SlackSend;
@@ -445,7 +445,7 @@ pub async fn apply_dispatch(
                     reply_to: inbound.reply_to_message_id.clone(),
                     forwarded_from: facts.forwarded.then(|| "a Discord forward".to_owned()),
                 };
-                match intake(pool, control, &ADAPTER, owner_id, &message).await {
+                match intake(pool, Some(control), &ADAPTER, owner_id, &message).await {
                     Intake::Duplicate | Intake::NoticeReply => return Ok(parsed),
                     // Another author's message keeps the routing below.
                     Intake::Ignored | Intake::Turn { .. } => {}
@@ -471,6 +471,7 @@ pub async fn apply_dispatch(
                 )
                 .await;
                 if handled != super::discord_supervisor::Handled::Legacy {
+                    keep_taken(pool, inbound).await;
                     return Ok(parsed);
                 }
             }
@@ -481,6 +482,7 @@ pub async fn apply_dispatch(
             {
                 tracing::warn!(%error, "discord chat origin was not stored");
             }
+            keep_taken(pool, inbound).await;
         }
         DiscordDispatch::Approval(click) => {
             let op =
@@ -513,6 +515,13 @@ pub async fn apply_dispatch(
         DiscordDispatch::Ignore => {}
     }
     Ok(parsed)
+}
+
+/// The handled message is kept: a redelivery does not run it again.
+async fn keep_taken(pool: &sqlx::SqlitePool, inbound: &super::router::Inbound) {
+    if let Some(message_id) = inbound.event_id.as_deref() {
+        keep(pool, "discord", &inbound.channel_id, message_id).await;
+    }
 }
 
 fn command_values(data: &Value) -> Vec<&str> {

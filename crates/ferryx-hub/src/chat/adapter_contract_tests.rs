@@ -21,7 +21,8 @@ fn from(sender: &str, message_id: &str, text: &str) -> Incoming {
 }
 
 async fn take(pool: &SqlitePool, adapter: &dyn ChannelAdapter, message: &Incoming) -> Intake {
-    intake(pool, &RecordingControl::default(), adapter, OWNER, message).await
+    let control = RecordingControl::default();
+    intake(pool, Some(&control), adapter, OWNER, message).await
 }
 
 fn turn(text: &str) -> Intake {
