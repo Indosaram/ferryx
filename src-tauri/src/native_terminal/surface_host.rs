@@ -3503,6 +3503,19 @@ fn feed_output_batch(
     applied
 }
 
+/// Records how far a scrolled-up reader is from the bottom, for [`restore_reader_after_history`].
+/// True when the viewport was at the bottom.
+fn remember_reader_at_gap(session: &mut NativeTerminalSession) -> bool {
+    let bar = session.terminal.scrollbar().ok();
+    session.rows_below_reader = bar
+        .filter(|bar| {
+            let max_offset = bar.total.saturating_sub(bar.len);
+            bar.offset < max_offset.saturating_sub(BOTTOM_LOCK_TOLERANCE_ROWS)
+        })
+        .map(|bar| bar.total.saturating_sub(bar.offset + bar.len));
+    session.rows_below_reader.is_none()
+}
+
 /// A rebuild that adds older history resets the grid, which drops a scrolled-up reader to the
 /// bottom. Older rows only grow the top, so the same distance from the bottom is the same text.
 fn restore_reader_after_history(session: &mut NativeTerminalSession, data: &[u8]) {
@@ -6267,20 +6280,7 @@ impl NativeTerminalSurfaceHostState {
                                         session_is_registered(&sessions, &session_id_owned, handle)
                                     })
                             }) {
-                                let was_at_bottom =
-                                    sess.terminal.scrollbar().ok().is_none_or(|sb| {
-                                        let max_offset = sb.total.saturating_sub(sb.len);
-                                        max_offset == 0
-                                            || sb.offset
-                                                >= max_offset
-                                                    .saturating_sub(BOTTOM_LOCK_TOLERANCE_ROWS)
-                                    });
-                                sess.rows_below_reader = sess
-                                    .terminal
-                                    .scrollbar()
-                                    .ok()
-                                    .filter(|_| !was_at_bottom)
-                                    .map(|sb| sb.total.saturating_sub(sb.offset + sb.len));
+                                let was_at_bottom = remember_reader_at_gap(sess);
                                 let was_bracketed = sess.bracketed_paste_seen
                                     || sess.terminal.bracketed_paste_enabled().unwrap_or(false);
                                 sess.terminal.set_pty_writes_suppressed(true);
@@ -9283,6 +9283,37 @@ mod tests {
         let bar = session.terminal.scrollbar().unwrap();
         assert_eq!(bar.total - bar.offset - bar.len, 50);
         assert_eq!(session.rows_below_reader, None);
+    }
+
+    #[test]
+    fn a_renewed_history_offer_keeps_a_scrolled_up_reader_through_both_resets() {
+        let state = NativeTerminalSurfaceHostState::default();
+        state
+            .attach_test_session_for_liveness("history-renewed", 1, Some(1))
+            .unwrap();
+        let handle = state.test_session("history-renewed");
+        let mut session = handle.lock();
+        let replay = |range: std::ops::Range<usize>| {
+            let mut bytes = b"\x1bc".to_vec();
+            for line in range {
+                bytes.extend_from_slice(format!("line {line}\r\n").as_bytes());
+            }
+            bytes.extend_from_slice(crate::terminal::paired_daemon::HISTORY_REBUILT);
+            bytes::Bytes::from(bytes)
+        };
+        feed_output_batch(&mut session, "history-renewed", &[(2, replay(200..400))]);
+        let bar = session.terminal.scrollbar().unwrap();
+        let row = (bar.total - bar.len - 50) as usize;
+        let scroll = crate::native_terminal::ScrollViewport::Row(row);
+        session.terminal.scroll_viewport(scroll).unwrap();
+        // The renewed offer sends the tail again and then the whole history, each after a gap.
+        for (sequence, lines) in [(3, 200..400), (4, 0..400)] {
+            assert!(!remember_reader_at_gap(&mut session));
+            let batch = [(sequence, replay(lines))];
+            feed_output_batch(&mut session, "history-renewed", &batch);
+            let bar = session.terminal.scrollbar().unwrap();
+            assert_eq!(bar.total - bar.offset - bar.len, 50);
+        }
     }
 
     #[test]

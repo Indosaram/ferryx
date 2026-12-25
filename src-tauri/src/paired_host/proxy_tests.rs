@@ -764,8 +764,8 @@ async fn deferred_history_loads_after_a_reconnect_and_a_failed_try_keeps_the_str
     while let Ok(chunk) = output.try_recv() {
         published.extend_from_slice(&chunk.bytes);
     }
-    let mut expected = b"TAILMORE\x1bcTAIL\x1bcOLDER".to_vec();
-    expected.extend_from_slice(crate::terminal::paired_daemon::HISTORY_REBUILT);
+    let marker = crate::terminal::paired_daemon::HISTORY_REBUILT;
+    let expected = [b"TAILMORE\x1bcTAIL", marker, b"\x1bcOLDER", marker].concat();
     assert_eq!(published, expected);
     assert_eq!(proxy.descriptor().after_sequence, Some(Epoch(11)));
     // Everything is here: another request must not attach again.
@@ -775,6 +775,66 @@ async fn deferred_history_loads_after_a_reconnect_and_a_failed_try_keeps_the_str
         continued.push(cursor);
     }
     assert_eq!(continued, [false, true, false, false]);
+    drop(proxy);
+    relay.shutdown().await;
+    drop(service);
+    root.close().unwrap();
+}
+
+#[tokio::test]
+async fn history_asked_for_while_disconnected_arrives_with_the_next_attach() {
+    let (asked_tx, mut asked) = tokio::sync::mpsc::unbounded_channel::<Option<String>>();
+    let gateway = terminal_gateway(get(
+        move |axum::extract::RawQuery(query): axum::extract::RawQuery, ws: WebSocketUpgrade| {
+            asked_tx.send(query).unwrap();
+            let first = asked_tx.clone();
+            async move {
+                ws.on_upgrade(move |mut socket| async move {
+                    let attached = json!({"type":"attached","target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"generation":"7","cols":80,"rows":24,"startSequence":"1","endSequence":"10","replayGap":null,"deferredHistory":true});
+                    socket.send(Message::Text(attached.to_string().into())).await.unwrap();
+                    let tail = Metadata::Replay { start: Some(1), end: Some(10), gap: None };
+                    let tail = encode_frame(tail, b"TAIL", false).unwrap();
+                    socket.send(Message::Binary(tail.into())).await.unwrap();
+                    // The first socket is dropped by the client; the second one asks at once.
+                    while let Some(Ok(message)) = socket.recv().await {
+                        if let Message::Text(text) = message {
+                            first.send(Some(text.to_string())).unwrap();
+                        }
+                    }
+                })
+            }
+        },
+    ));
+    let root = tempfile::tempdir().unwrap();
+    let relay = super::test_e2e_relay::MockE2eRelay::spawn("a", gateway).await;
+    let service = super::service::PairedHostService::open_test_loopback(root.path().join("data"));
+    let host = relay.pair(&service).await;
+    let descriptor = Descriptor {
+        host_id: host.host_id,
+        generation: host.generation,
+        target: m::RemoteTerminalTarget {
+            machine_id: "a".into(),
+            daemon_epoch: Epoch(1),
+            session_id: "s".into(),
+        },
+        after_sequence: None,
+    };
+    let mut proxy = Proxy::new(descriptor, Arc::new(TerminalOutputHub::new(4096))).unwrap();
+    let client = MachineClient::new();
+    let bound = Duration::from_secs(5);
+    proxy.reattach(&client, &service).await.unwrap();
+    let tail = tokio::time::timeout(bound, proxy.receive()).await.unwrap();
+    tail.unwrap();
+    proxy.mark_disconnected();
+    proxy.load_history().await.unwrap();
+    proxy.reattach(&client, &service).await.unwrap();
+
+    asked.recv().await.unwrap();
+    let query = tokio::time::timeout(bound, asked.recv()).await.unwrap();
+    assert!(!query.unwrap().unwrap().contains("afterSequence"));
+    let request = tokio::time::timeout(bound, asked.recv()).await.unwrap();
+    let request: serde_json::Value = serde_json::from_str(&request.unwrap().unwrap()).unwrap();
+    assert_eq!(request, json!({"type":"historyBackfill","generation":"7"}));
     drop(proxy);
     relay.shutdown().await;
     drop(service);
