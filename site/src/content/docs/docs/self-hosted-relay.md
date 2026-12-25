@@ -472,8 +472,9 @@ pages the account service needs: the page the emailed sign-in link opens, and th
 you where to approve a new computer.
 
 Connect from another computer with the Ferryx desktop app: set the account server to your relay in
-Settings, Remote, sign in there, then open the enrolled machine. The mobile app currently signs in
-to the default relay (`https://relay.ferryx.dev`) only, so it cannot reach a self-hosted relay yet.
+Settings, Account, sign in there, then open the enrolled machine from Settings, Remote. The mobile
+app currently signs in to the default relay (`https://relay.ferryx.dev`) only, so it cannot reach a
+self-hosted relay yet.
 
 A client allocates a session with `POST /api/v1/attach/session`, which answers `opaque: true`,
 and attaches to `GET /tunnel/opaque/:session_id` with the negotiated session credentials.
