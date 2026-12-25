@@ -64,6 +64,10 @@ export type PhoneChatPanelProps = {
   readonly hideEmptyThreadHeader?: boolean;
   /** The panel is the whole screen: it fills the height it is given instead of sitting in a list. */
   readonly fill?: boolean;
+  /** Notices drawn above the conversation. */
+  readonly banner?: ReactNode;
+  /** Extra controls at the end of the chat's header (wide). */
+  readonly headerMenu?: ReactNode;
   /** Optional Activity tab content rendered inside the unified SupervisorSidePanel. */
   readonly activityContent?: ReactNode;
   readonly nowMs?: number;
@@ -124,6 +128,8 @@ function PhoneChatView({
   active = true,
   hideEmptyThreadHeader = false,
   fill = false,
+  banner,
+  headerMenu,
   activityContent,
   nowMs,
   routing,
@@ -328,8 +334,10 @@ function PhoneChatView({
               {inspectorButton}
               {harnessButton}
               {childrenButton}
+              {headerMenu}
             </>
           ) : undefined}
+          banner={banner}
           composerActions={composerActions}
           voicePort={voicePort}
           decisionItems={decisionItems}

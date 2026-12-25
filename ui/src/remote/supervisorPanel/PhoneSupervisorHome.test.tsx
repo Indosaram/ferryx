@@ -18,6 +18,9 @@ vi.mock("../../components/supervisorChat/SupervisorChatSurface", () => ({
     return (
       <div data-testid="chat-surface" data-thread={props.threadId ?? ""} data-variant={props.variant}>
         {props.headerActions}
+        {/* The phone tests read the feed from the props. */}
+        {props.variant === "desktop" ? props.banner : null}
+        {props.variant === "desktop" ? props.feed?.map((entry) => <div key={entry.key}>{entry.node}</div>) : null}
       </div>
     );
   },
@@ -370,6 +373,48 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
     expect(screen.queryByTestId("phone-chat-open-memory")).toBeNull();
     expect(lastSurface()?.decisionItems).toHaveLength(2);
     expect(lastSurface()?.revoked).toBe(true);
+  });
+
+  it("shows what waits, stops, undoes, pauses and resumes from the wide chat", async () => {
+    const actions = actionsMock({ undo: vi.fn(async () => ({ ok: false, stale: false, message: "It was already reopened." }) as const) });
+    const wide = (paused: boolean) => (
+      <WidePanel
+        state={{
+          kind: "ready",
+          snapshot: {
+            ...panelSnapshotFixture,
+            paused,
+            decisions: [],
+            sessions: panelSnapshotFixture.sessions.map((session) =>
+              session.sessionRef === "mac:relay" ? { ...session, pendingPrompt: null } : session,
+            ),
+          },
+        }}
+        now={NOW}
+        actions={actions}
+        chat={chatInputs([fakeMachine("mach-holder", "Studio", {})], "mach-holder")}
+      />
+    );
+    const view = render(wide(false));
+    const waiting = screen.getByRole("article", { name: "Fix relay reconnect is waiting" });
+    fireEvent.click(within(waiting).getByRole("button", { name: "Open Fix relay reconnect terminal" }));
+    expect(actions.openSession).toHaveBeenCalledWith("mac:relay");
+
+    fireEvent.click(screen.getByRole("button", { name: "Stop Windows installer tests" }));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Stop Windows installer tests now" })));
+    await waitFor(() => expect(actions.stop).toHaveBeenCalledWith("win:wintests"));
+
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: /^Undo/ })));
+    expect(actions.undo).toHaveBeenCalledWith(4);
+    expect(screen.getByTestId("supervisor-panel-error")).toHaveTextContent("It was already reopened.");
+
+    expect(screen.queryByRole("button", { name: "Resume" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "More supervisor actions" }));
+    await act(async () => fireEvent.click(screen.getByRole("menuitem", { name: "Pause supervisor" })));
+    expect(actions.setPaused).toHaveBeenLastCalledWith(true);
+    view.rerender(wide(true));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Resume" })));
+    expect(actions.setPaused).toHaveBeenLastCalledWith(false);
   });
 
   it("keeps the setup card in WidePanel when setupRequired is true even with chat configured", () => {
