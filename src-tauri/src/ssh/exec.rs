@@ -139,7 +139,7 @@ fn append_options(argv: &mut Vec<String>, host: &SshHost) -> Result<(), IpcError
     if let Some(identity) = &host.identity_file {
         argv.push("-i".to_string());
         // Git for Windows' ssh drops the backslashes of a `~` path here; both Windows builds read `/`.
-        argv.push(if cfg!(windows) {
+        argv.push(if cfg!(windows) && identity.starts_with('~') {
             identity.replace('\\', "/")
         } else {
             identity.clone()

@@ -646,6 +646,18 @@ fn value<'a>(settings: &'a Settings, key: &str) -> Option<&'a str> {
         .map(String::as_str)
 }
 
+// `-G` echoes each source's own spelling: either separator from a config, and `/c/...` for an
+// `-i` path that Git for Windows' ssh expanded. Windows reads all of them as one file.
+fn windows_identity(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    match path.as_bytes() {
+        [b'/', drive, b'/', ..] if drive.is_ascii_alphabetic() => {
+            format!("{}:{}", drive.to_ascii_uppercase() as char, &path[2..])
+        }
+        _ => path,
+    }
+}
+
 fn normalize_identity(raw: &str) -> Result<String, IpcError> {
     let mut path = expand_home(raw);
     while let Some(start) = path.find("${") {
@@ -663,9 +675,8 @@ fn normalize_identity(raw: &str) -> Result<String, IpcError> {
     if path.contains('%') {
         return Err(unsupported("identity_file_token"));
     }
-    // Windows reads both separators, and `-G` echoes whichever each source used.
     let path = PathBuf::from(if cfg!(windows) {
-        path.replace('\\', "/")
+        windows_identity(&path)
     } else {
         path
     });
@@ -2085,6 +2096,13 @@ mod tests {
             ),
             "bad_option"
         );
+    }
+    #[test]
+    fn windows_identity_spellings_name_one_file() {
+        for spelling in [r"C:\Users\me/.ssh\id", "/c/Users/me/.ssh/id"] {
+            assert_eq!(windows_identity(spelling), "C:/Users/me/.ssh/id");
+        }
+        assert_eq!(windows_identity("//server/share/id"), "//server/share/id");
     }
     #[test]
     fn identity_agent_without_spaces_is_not_quoted() {
