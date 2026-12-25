@@ -37,6 +37,11 @@ export interface UseStreamingTurnResult {
   reset: () => void;
 }
 
+/** A resume that has not brought the entry up to date yet; `afterSeq` is null to replay the turn whole. */
+interface PendingResume {
+  readonly afterSeq: number | null;
+}
+
 interface ThreadStreamEntry {
   /** The turn the streamed content and `lastSeq` belong to; it outlives the idle activity mark. */
   turnId: string | null;
@@ -54,6 +59,8 @@ interface ThreadStreamEntry {
   lastError: string | null;
   lastCancelResult: CancelTurnResult | null;
   lastFallbackEventCount: number;
+  /** Set until a resume completes, so one that failed or was left behind is asked for again. */
+  pendingResume: PendingResume | null;
 }
 
 function emptyEntry(): ThreadStreamEntry {
@@ -73,6 +80,7 @@ function emptyEntry(): ThreadStreamEntry {
     lastError: null,
     lastCancelResult: null,
     lastFallbackEventCount: 0,
+    pendingResume: null,
   };
 }
 
@@ -89,6 +97,28 @@ function clearStream(entry: ThreadStreamEntry): void {
   entry.activityLabel = undefined;
   entry.isStopping = false;
   entry.stopInFlight = false;
+  entry.pendingResume = null;
+}
+
+/** Makes room for a live frame of another turn, whose frames count from the start again. */
+function startOtherTurn(entry: ThreadStreamEntry): void {
+  const replay = entry.pendingResume !== null;
+  clearStream(entry);
+  entry.lastError = null;
+  if (replay) entry.pendingResume = { afterSeq: null };
+}
+
+/**
+ * Whether a terminal event may end the turn the entry holds. A backlogged host sends the next
+ * turn's first frames before the previous turn's end, which must leave the next turn alone.
+ */
+function endsHeldTurn(
+  entry: ThreadStreamEntry,
+  endedTurnIds: readonly (string | undefined)[],
+  requestId: string | undefined,
+): boolean {
+  if (entry.turnId === null || endedTurnIds.includes(entry.turnId)) return true;
+  return !entry.requestId || !requestId || entry.requestId === requestId;
 }
 
 function isInFlight(entry: ThreadStreamEntry): boolean {
@@ -169,6 +199,9 @@ function snapshotOf(entry: ThreadStreamEntry): Snapshot {
 }
 
 const EMPTY_SNAPSHOT: Snapshot = snapshotOf(emptyEntry());
+
+const RESUME_RETRY_BASE_MS = 1_000;
+const RESUME_RETRY_MAX_MS = 30_000;
 
 function isOlderHolderResumeUnsupported(code: string, status: number | null): boolean {
   return (
@@ -258,18 +291,27 @@ export function useStreamingTurn({
       }
       observeSupervisorChatEvent(supervisorId, event);
 
+      const endTurn = (
+        entry: ThreadStreamEntry,
+        endedTurnIds: readonly (string | undefined)[],
+        requestId: string | undefined,
+        error: string | null,
+      ): boolean => {
+        const ended = endsHeldTurn(entry, endedTurnIds, requestId);
+        if (ended) {
+          clearStream(entry);
+          entry.lastError = error;
+          commitIfActive(currentKey, entry);
+        }
+        onReconcileRef.current?.();
+        return ended;
+      };
+
       if (event.kind === "turnDelta") {
         if (event.threadId !== currentThreadId) return { terminal: false };
         const entry = getOrCreateEntry(currentKey);
         if (entry.turnId !== null && entry.turnId !== event.turnId) {
-          entry.epoch += 1;
-          entry.deltasBySeq.clear();
-          entry.toolCallsById.clear();
-          entry.streamingText = "";
-          entry.lastSeq = null;
-          entry.lastError = null;
-          entry.isStopping = false;
-          entry.stopInFlight = false;
+          startOtherTurn(entry);
         }
         entry.turnId = event.turnId;
         entry.requestId = event.requestId;
@@ -290,14 +332,7 @@ export function useStreamingTurn({
         if (event.threadId !== currentThreadId) return { terminal: false };
         const entry = getOrCreateEntry(currentKey);
         if (entry.turnId !== null && entry.turnId !== event.turnId) {
-          entry.epoch += 1;
-          entry.deltasBySeq.clear();
-          entry.toolCallsById.clear();
-          entry.streamingText = "";
-          entry.lastSeq = null;
-          entry.lastError = null;
-          entry.isStopping = false;
-          entry.stopInFlight = false;
+          startOtherTurn(entry);
         }
         entry.turnId = event.turnId;
         entry.requestId = event.requestId;
@@ -326,15 +361,7 @@ export function useStreamingTurn({
         if (event.threadId !== currentThreadId) return { terminal: false };
         const entry = getOrCreateEntry(currentKey);
         if (entry.turnId !== null && entry.turnId !== event.turnId) {
-          entry.epoch += 1;
-          entry.deltasBySeq.clear();
-          entry.toolCallsById.clear();
-          entry.streamingText = "";
-          entry.requestId = null;
-          entry.lastSeq = null;
-          entry.lastError = null;
-          entry.isStopping = false;
-          entry.stopInFlight = false;
+          startOtherTurn(entry);
         }
         entry.activityState = event.state;
         entry.activityLabel = event.label;
@@ -352,11 +379,7 @@ export function useStreamingTurn({
         if (event.threadId !== currentThreadId) return { terminal: false };
         const entry = getOrCreateEntry(currentKey);
         recordSettledTurn(entry, event.turnId);
-        clearStream(entry);
-        entry.lastError = null;
-        commitIfActive(currentKey, entry);
-        onReconcileRef.current?.();
-        return { terminal: true };
+        return { terminal: endTurn(entry, [event.turnId], event.requestId, null) };
       }
 
       if (event.kind === "turnCancelled") {
@@ -365,11 +388,7 @@ export function useStreamingTurn({
         // `turnId` is the user's turn; the frames carried the assistant's.
         recordSettledTurn(entry, event.turnId);
         recordSettledTurn(entry, event.assistantTurnId);
-        clearStream(entry);
-        entry.lastError = null;
-        commitIfActive(currentKey, entry);
-        onReconcileRef.current?.();
-        return { terminal: true };
+        return { terminal: endTurn(entry, [event.turnId, event.assistantTurnId], event.requestId, null) };
       }
 
       if (event.kind === "turnError") {
@@ -377,14 +396,8 @@ export function useStreamingTurn({
         const entry = getOrCreateEntry(currentKey);
         recordSettledTurn(entry, event.turnId);
         // The error names only the user's turn: the reply it ended is the one held for that request.
-        if (!event.requestId || !entry.requestId || event.requestId === entry.requestId) {
-          recordSettledTurn(entry, entry.turnId);
-        }
-        clearStream(entry);
-        entry.lastError = event.error;
-        commitIfActive(currentKey, entry);
-        onReconcileRef.current?.();
-        return { terminal: true };
+        if (event.requestId && event.requestId === entry.requestId) recordSettledTurn(entry, entry.turnId);
+        return { terminal: endTurn(entry, [event.turnId], event.requestId, event.error) };
       }
 
       return { terminal: false };
@@ -408,25 +421,28 @@ export function useStreamingTurn({
 
   // On socket reconnect, or on coming back to a thread left in flight, resume missed frames via
   // ResumeStream(afterSeq) and fall back silently to threadDetail/threadEvents reconciliation when
-  // talking to an older holder (400/404).
+  // talking to an older holder (400/404). Any other failure is retried while the turn is held.
   useEffect(() => {
     if (!socketConnected) {
       needsResumeRef.current = true;
       return;
     }
-    if (!needsResumeRef.current || !threadId || !activeKey) return;
+    if (!threadId || !activeKey) return;
+    if (!needsResumeRef.current && !entriesRef.current.get(activeKey)?.pendingResume) return;
     needsResumeRef.current = false;
     if (typeof client.resumeStream !== "function") return;
 
     const currentKey = activeKey;
     const currentThreadId = threadId;
     let cancelled = false;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
 
-    const resume = async (afterSeq: number | undefined): Promise<void> => {
+    const resume = async (attempt: number): Promise<void> => {
       const entry = getOrCreateEntry(currentKey);
       const { epoch: startEpoch, turnId: startTurnId, lastSeq: startSeq } = entry;
       const hadInFlight = isInFlight(entry);
-      const res = await client.resumeStream(currentThreadId, afterSeq);
+      if (hadInFlight) entry.pendingResume ??= { afterSeq: startSeq };
+      const res = await client.resumeStream(currentThreadId, entry.pendingResume?.afterSeq ?? undefined);
       if (cancelled || !mountedRef.current) return;
       const beforeReplay = getOrCreateEntry(currentKey);
       const epochAdvanced = beforeReplay.epoch !== startEpoch;
@@ -439,7 +455,13 @@ export function useStreamingTurn({
             commitIfActive(currentKey, beforeReplay);
             resetSupervisorStreaming(supervisorId);
           }
+          beforeReplay.pendingResume = null;
           onReconcileRef.current?.();
+        } else if (beforeReplay.pendingResume) {
+          retryTimer = setTimeout(() => {
+            // The turn may have ended live while this waited.
+            if (getOrCreateEntry(currentKey).pendingResume) void resume(attempt + 1);
+          }, Math.min(RESUME_RETRY_BASE_MS * 2 ** attempt, RESUME_RETRY_MAX_MS));
         }
         return;
       }
@@ -463,9 +485,13 @@ export function useStreamingTurn({
           if (!snapRunning) resetSupervisorStreaming(supervisorId);
         }
         onReconcileRef.current?.();
-        if (snapRunning) await resume(undefined);
+        if (snapRunning) {
+          beforeReplay.pendingResume = { afterSeq: null };
+          await resume(0);
+        }
         return;
       }
+      beforeReplay.pendingResume = null;
       const liveMovedToNewerTurn = Boolean(
         beforeReplay.turnId && snap.turnId && beforeReplay.turnId !== snap.turnId,
       );
@@ -517,10 +543,11 @@ export function useStreamingTurn({
       }
     };
 
-    void resume(getOrCreateEntry(currentKey).lastSeq ?? undefined);
+    void resume(0);
 
     return () => {
       cancelled = true;
+      clearTimeout(retryTimer);
     };
   }, [activeKey, applyChatEvent, client, commitIfActive, getOrCreateEntry, socketConnected, supervisorId, threadId]);
 
@@ -593,8 +620,12 @@ export function useStreamingTurn({
             res.value.status === "cancelled" ||
             res.value.status === "not_running"
           ) {
-            entry.activityState = "idle";
-            entry.activityLabel = undefined;
+            // Nothing more will come to end the partial reply, so the reloaded thread replaces it.
+            if (entry.requestId === rid && isInFlight(entry)) {
+              clearStream(entry);
+              resetSupervisorStreaming(supervisorId);
+              if (activeKeyRef.current === key) onReconcileRef.current?.();
+            }
           }
         }
       } else {

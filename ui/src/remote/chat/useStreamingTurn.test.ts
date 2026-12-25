@@ -716,4 +716,121 @@ describe("useStreamingTurn", () => {
       expect(result.current.streamingText).toBe("Next");
     },
   );
+
+  it("asks again when a resume fails, until the finished turn is settled", async () => {
+    vi.useFakeTimers();
+    const resumeStream = vi
+      .fn<SupervisorChatClient["resumeStream"]>(async () => snapshot("idle", "turn-1", [reply]))
+      .mockResolvedValueOnce({
+        ok: false,
+        error: { code: "OFFLINE", message: "lost", status: null, holderMachineId: null, holderLabel: null },
+      });
+    const { result, rerender, emit, onReconcile } = mountResumable(resumeStream);
+    act(() => emit(delta("turn-1", 1, "Hello ")));
+    rerender({ threadId: "thr-2" });
+    await act(async () => rerender({ threadId: "thr-1" }));
+    expect(resumeStream).toHaveBeenCalledTimes(1);
+    expect(result.current.isStreaming).toBe(true);
+    // A frame that arrives meanwhile does not hide the ones missed before it.
+    act(() => emit(delta("turn-1", 4, "!")));
+
+    await act(async () => { await vi.runOnlyPendingTimersAsync(); });
+    expect(resumeStream.mock.calls).toEqual([["thr-1", 1], ["thr-1", 1]]);
+    expect(result.current.isStreaming).toBe(false);
+    expect(onReconcile).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("stops asking once the turn ends live", async () => {
+    vi.useFakeTimers();
+    const resumeStream = vi.fn<SupervisorChatClient["resumeStream"]>(async () => ({
+      ok: false,
+      error: { code: "INTERNAL", message: "busy", status: 503, holderMachineId: null, holderLabel: null },
+    }));
+    const { emit, reconnect } = mountResumable(resumeStream);
+    act(() => emit(delta("turn-1", 1, "Hello ")));
+    await reconnect();
+    act(() => emit(reply));
+    await act(async () => { await vi.runOnlyPendingTimersAsync(); });
+    expect(resumeStream).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("replays a new turn whole when the thread was left before its replay arrived", async () => {
+    const all = [delta("turn-2", 1, "one "), delta("turn-2", 2, "two")];
+    const resumeStream = vi
+      .fn<SupervisorChatClient["resumeStream"]>(async () => snapshot("streaming", "turn-2", all))
+      .mockResolvedValueOnce(snapshot("streaming", "turn-2", all.slice(1)))
+      .mockImplementationOnce(() => new Promise(() => undefined));
+    const { result, rerender, emit, reconnect } = mountResumable(resumeStream);
+    act(() => emit(delta("turn-1", 1, "old")));
+    await reconnect();
+    expect(resumeStream).toHaveBeenCalledTimes(2);
+
+    rerender({ threadId: "thr-2" });
+    await act(async () => rerender({ threadId: "thr-1" }));
+    expect(resumeStream).toHaveBeenLastCalledWith("thr-1", undefined);
+    expect(result.current.streamingText).toBe("one two");
+  });
+
+  it("drops the held reply when Stop answers that nothing runs", async () => {
+    const { client, emit } = makeMockClient({
+      cancelTurn: vi.fn(async () => ({ ok: true as const, value: { cancelled: false, status: "not_running" as const } })),
+    });
+    const onReconcile = vi.fn();
+    const { result } = renderHook(() =>
+      useStreamingTurn({ client, supervisorId: "sup-1", threadId: "thr-1", onReconcile }),
+    );
+    act(() => emit(delta("turn-1", 1, "Hello ")));
+    await act(async () => { await result.current.cancelTurn(); });
+    expect(result.current.isStreaming).toBe(false);
+    expect(result.current.isStopping).toBe(false);
+    expect(onReconcile).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["reply", reply],
+    ["cancel", {
+      kind: "turnCancelled", threadId: "thr-1", turnId: "user-1", assistantTurnId: "turn-1",
+      requestId: "req-turn-1", createdAt: "2026-12-25T00:00:00Z",
+    }],
+    ["error", {
+      kind: "turnError", threadId: "thr-1", turnId: "user-1", requestId: "req-turn-1", error: "boom",
+      createdAt: "2026-12-25T00:00:00Z",
+    }],
+  ] satisfies readonly (readonly [string, ChatEvent])[])(
+    "keeps the next turn when the previous turn's %s arrives late",
+    (_name, terminal) => {
+      const { client, emit } = makeMockClient();
+      const onReconcile = vi.fn();
+      const { result } = renderHook(() =>
+        useStreamingTurn({ client, supervisorId: "sup-1", threadId: "thr-1", onReconcile }),
+      );
+      act(() => {
+        emit(delta("turn-1", 1, "old"));
+        emit(delta("turn-2", 1, "one "));
+        emit(terminal);
+      });
+      expect(result.current.streamingText).toBe("one ");
+      expect(result.current.lastError).toBeNull();
+      expect(onReconcile).toHaveBeenCalledTimes(1);
+      act(() => emit(delta("turn-2", 2, "two")));
+      expect(result.current.streamingText).toBe("one two");
+    },
+  );
+
+  it("does not take a turn that only started thinking for the one that failed", () => {
+    const { client, emit } = makeMockClient();
+    const { result } = renderHook(() => useStreamingTurn({ client, supervisorId: "sup-1", threadId: "thr-1" }));
+    act(() => {
+      emit(delta("turn-1", 1, "old"));
+      emit({ kind: "activityChanged", threadId: "thr-1", turnId: "turn-2", state: "thinking" });
+      emit({
+        kind: "turnError", threadId: "thr-1", turnId: "user-1", requestId: "req-turn-1", error: "boom",
+        createdAt: "2026-12-25T00:00:00Z",
+      });
+      emit(delta("turn-2", 1, "one"));
+    });
+    expect(result.current.streamingText).toBe("one");
+  });
 });

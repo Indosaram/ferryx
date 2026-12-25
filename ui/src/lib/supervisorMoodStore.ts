@@ -13,6 +13,9 @@ interface MoodRecord {
   activeToolCallIds: Set<string>;
   isStreaming: boolean;
   settledDone: boolean;
+  /** The turn last seen streaming; a failed turn's end names only its request. */
+  liveTurn: { readonly requestId: string; readonly turnId: string } | null;
+  settledTurnIds: Set<string>;
 }
 
 function emptyRecord(): MoodRecord {
@@ -23,7 +26,16 @@ function emptyRecord(): MoodRecord {
     activeToolCallIds: new Set(),
     isStreaming: false,
     settledDone: false,
+    liveTurn: null,
+    settledTurnIds: new Set(),
   };
+}
+
+function settleTurns(record: MoodRecord, ...turnIds: readonly (string | undefined)[]): void {
+  if (record.settledTurnIds.size >= 64) record.settledTurnIds.clear();
+  for (const turnId of turnIds) {
+    if (turnId) record.settledTurnIds.add(turnId);
+  }
 }
 
 function deriveMood(record: MoodRecord | undefined): SupervisorMood {
@@ -79,6 +91,12 @@ export function observeSupervisorChatEvent(supervisorId: string, event: ChatEven
   if (!supervisorId) return;
   const rec = getOrCreate(supervisorId);
 
+  // A frame of a turn that is over must not show the supervisor busy again.
+  if (event.kind === "turnDelta" || event.kind === "toolCallUpdated" || event.kind === "activityChanged") {
+    if (rec.settledTurnIds.has(event.turnId)) return;
+    if (event.kind !== "activityChanged") rec.liveTurn = { requestId: event.requestId, turnId: event.turnId };
+  }
+
   switch (event.kind) {
     case "turnDelta":
       rec.isStreaming = true;
@@ -108,6 +126,7 @@ export function observeSupervisorChatEvent(supervisorId: string, event: ChatEven
       }
       break;
     case "turnAssistant":
+      settleTurns(rec, event.turnId);
       rec.isStreaming = false;
       rec.activityState = "idle";
       rec.activeToolCallIds.clear();
@@ -115,6 +134,12 @@ export function observeSupervisorChatEvent(supervisorId: string, event: ChatEven
       break;
     case "turnError":
     case "turnCancelled":
+      settleTurns(
+        rec,
+        event.turnId,
+        event.kind === "turnCancelled" ? event.assistantTurnId : undefined,
+        event.requestId && rec.liveTurn?.requestId === event.requestId ? rec.liveTurn.turnId : undefined,
+      );
       rec.isStreaming = false;
       rec.activityState = "idle";
       rec.activeToolCallIds.clear();
