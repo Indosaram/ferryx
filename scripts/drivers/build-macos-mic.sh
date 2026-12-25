@@ -39,9 +39,10 @@ while [ $# -gt 0 ]; do
 done
 
 # The git tree of drivers/macos at HEAD; fails when the checkout has uncommitted changes to it.
+# Untracked files count, also inside the libASPL submodule: CMake compiles every libASPL/src/*.cpp.
 committed_source_tree() {
   local dirty
-  dirty=$(git -C "$repo" status --porcelain --untracked-files=no -- drivers/macos) || die "git status failed in $repo"
+  dirty=$(git -C "$repo" status --porcelain --untracked-files=normal -- drivers/macos) || die "git status failed in $repo"
   [ -z "$dirty" ] || die "drivers/macos has uncommitted changes; commit them so the signed package pairs with its source:
 $dirty"
   git -C "$repo" rev-parse HEAD:drivers/macos

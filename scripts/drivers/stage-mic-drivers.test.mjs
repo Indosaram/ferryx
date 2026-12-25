@@ -406,9 +406,24 @@ test("the macOS signing script refuses a prebuilt bundle not built from HEAD's d
   mkdirSync(dirname(script), { recursive: true });
   copyFileSync(join(REPO_ROOT, "scripts/drivers/build-macos-mic.sh"), script);
   writeFile(join(repo, "drivers/macos/FerryxMic/build.sh"), 'mkdir -p "$FERRYXMIC_BUILD_DIR/FerryxMic.driver"\n');
+  const library = join(root, "libASPL");
+  writeFile(join(library, "src/Driver.cpp"), "library");
+  gitIn(library, "init", "--quiet");
+  gitIn(library, "add", ".");
+  gitIn(library, "commit", "--quiet", "-m", "library");
   git("init", "--quiet");
+  git("-c", "protocol.file.allow=always", "submodule", "--quiet", "add", library, "drivers/macos/third_party/libASPL");
   git("add", ".");
   git("commit", "--quiet", "-m", "driver");
+
+  // CMake globs the submodule's sources, so an untracked one would be compiled in unrecorded.
+  const stray = join(repo, "drivers/macos/third_party/libASPL/src/Stray.cpp");
+  writeFile(stray, "stray");
+  const dirty = run("--build-only", join(root, "build"));
+  assert.equal(dirty.status, 1);
+  assert.match(dirty.stderr, /drivers\/macos has uncommitted changes/);
+  assert.ok(!existsSync(join(root, "build")), "nothing is built or recorded");
+  rmSync(stray);
 
   const built = run("--build-only", join(root, "build"));
   assert.equal(built.status, 0, built.stderr);
